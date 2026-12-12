@@ -66,7 +66,7 @@ def _equipment(evidence: ClauseEvidence, *, development: bool) -> None:
             unconfirmed_line = True
             continue
         searched.extend(table.scope.searched_sources)
-        unconfirmed_line |= any(gap.scope_label == "明细表行数" for gap in table.scope.unread)
+        unconfirmed_line |= bool(table.incomplete)
         for row in table.rows:
             line = row.fields["产线/工序"]
             if isinstance(line, Unread):

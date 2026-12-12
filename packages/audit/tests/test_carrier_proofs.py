@@ -581,3 +581,28 @@ def test_pdf_range_addresses_every_mapped_page_and_never_a_neighboring_cell(tmp_
         assert carrier.try_translate_source(block) is None
         assert [s.locator for s in carrier.located_sources((block,))] == [PdfPage(page=2), PdfPage(page=3)]
         assert carrier.located_sources((block, area("B1", "B3"))) == ()
+
+
+def test_printed_pdf_value_wins_over_an_empty_grid_cell(tmp_path, monkeypatch):
+    from audit.models import EvidenceSource, ExcelCell, PdfCell, PdfPage
+
+    path = tmp_path / "proof.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 50), "ACTUAL")
+        pdf.save(path)
+    converted = tmp_path / "grid.xlsx"
+    book = Workbook()
+    book.active["A1"] = "ACTUAL"
+    book.save(converted)
+    book.close()
+    where = (1, (30, 30, 100, 70))
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *a, **kw: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: {"A1": where}}))
+    with open_carrier_workbook(Original("target", path)) as carrier:
+        carrier._native_pdf_cells[where] = (PdfCell(page=1, row=1, column=1), "")
+        cell = ExcelCell(sheet="Sheet", cell="A1")
+        empty = EvidenceSource(file_version_id="target", kind="structure", locator=cell)
+        assert carrier.try_translate_source(empty) is None
+        assert carrier.try_translate_source(empty.model_copy(update={"excerpt": "ACT"})) is None
+        actual = carrier.try_translate_source(empty.model_copy(update={"excerpt": "ACTUAL"}))
+        assert actual is not None and actual.locator == PdfPage(page=1, region=where[1])

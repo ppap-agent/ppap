@@ -1110,7 +1110,6 @@ __all__ = [
 
 PSW_TYPE = PpapDocumentType.PSW
 _PSW_MAIN: dict[str, Any] = {"include": ("PSW", "零件提交保证书", "Part Submission Warrant"), "exclude": ("指南", "清单"), "fallback_all": True}
-_PSW_LIST: dict[str, Any] = {"include": ("生产件批准交付物文件清单",), "content_anchors": ("生产件批准交付物文件清单",)}
 _PSW_EMPTY = frozenset({"", "none", "nan"})
 _PSW_FIELDS: dict[str, tuple[str, ...]] = {
     "零件名称": ("零件名称", "product"),
@@ -1176,44 +1175,6 @@ def _psw_structural(doc: Original, rule_text: str, body: Callable[[Ledger, PswVi
             return ledger.finish("")
         body(ledger, view)
         return ledger.finish(summary)
-
-
-# ── L17:1 附件列 ──
-
-
-def psw_rule_1(doc: Original, rule_text: str) -> Proof:
-    quotes = ("对应的“附件”列内容是否为空", "“附件”列")
-    columns = {"项目": ColumnBindSpec(("项目",)), "附件": ColumnBindSpec(("附件", "attachment"))}
-    with open_psw(doc) as (carrier, _view):
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="零件提交保证书读取")
-        ledger = Ledger(carrier, rule_text)
-        sheets, scope = carrier.select_sheets(**_PSW_LIST)
-        ledger.scope(scope)
-        if not sheets:
-            ledger.violate("sheet", "须有“生产件批准交付物文件清单”表", "未找到“生产件批准交付物文件清单”表", *scope.searched_sources, quotes=quotes, scope=scope)
-            return ledger.finish("")
-        table = carrier.required_table(sheets[0], columns, ("项目", "附件"), stop_tokens=("备注", "remarks"), bands=(2, 1), empty_basis="没有需检查的行")
-        ledger.scope(table.scope)
-        if not table.found:
-            header_defect(ledger, table, "table:header", "表中须有“项目”和“附件”列", quotes=quotes)
-            return ledger.finish("")
-        checked = 0
-        for row in table.rows:
-            item, attachment = row.fields["项目"], row.fields["附件"]
-            if not isinstance(item, Read) or not present(item.raw, na_blank=False) or compact(item.raw) == "零件认证相关":
-                continue
-            checked += 1
-            if isinstance(attachment, Unread):
-                ledger.unread(f"r{row.row_index}:attachment", f"第{row.row_index}行“附件”", attachment)
-            elif isinstance(attachment, Read):
-                if present(attachment.raw, na_blank=False):
-                    ledger.witness(attachment.source)
-                else:
-                    ledger.blank(f"r{row.row_index}:attachment", "附件", attachment.source, quotes=quotes, scope=table.scope)
-        if not checked and not ledger.open:
-            ledger.violate("rows", "“生产件批准交付物文件清单”须有需检查的行", "没有任何需检查的行", *table.scope.searched_sources, quotes=quotes, scope=table.scope)
-        return ledger.finish("清单中除“零件认证相关”行外，各行“附件”均不为空")
 
 
 # ── L17:2 重量 ──

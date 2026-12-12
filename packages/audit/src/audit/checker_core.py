@@ -525,10 +525,10 @@ class _ProofTextReader:
         return original is not None and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"} and inspect_text_window(original, area) is not TextWindow.UNREAD
 
     def table_original(self, version: str):
-        from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+        from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS
 
         path = self._paths.get(version)
-        return self.original(version) if path and path.suffix.lower() in STANDARD_TABLE_FORMATS else None
+        return self.original(version) if path and path.suffix.lower() in DOCX_TABLE_FORMATS else None
 
     def locator_exists(self, version: str, locator: Locator) -> bool:
         path = self._paths.get(version)

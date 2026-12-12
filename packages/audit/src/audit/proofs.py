@@ -1187,6 +1187,26 @@ class EachRow:
 
 
 @dataclass(frozen=True)
+class RowPresence:
+    """For each row, at least one alternative must be written when the condition holds."""
+
+    customer: str
+    fields: tuple[str, ...]
+    when: tuple[str, NonEmptyExpect | InSetExpect] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.fields or len(set(self.columns)) != len(self.columns):
+            raise ValueError("distinct_row_operands_required")
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return (self.when[0], *self.fields) if self.when else self.fields
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
+
+
+@dataclass(frozen=True)
 class RowDateOrder:
     customer: str
     key: str
@@ -1205,7 +1225,7 @@ class RowDateOrder:
 
 @dataclass(frozen=True)
 class BoundEach:
-    criterion: EachCriterion | EachRow | RowDateOrder
+    criterion: EachCriterion | EachRow | RowDateOrder | RowPresence
     select: Callable[[Original, str], ClauseProof]
 
     def covers(self, doc: Original, rule: str, proof: ClauseProof) -> bool:

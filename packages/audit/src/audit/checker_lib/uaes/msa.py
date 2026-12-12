@@ -296,6 +296,7 @@ class PlanTable:
     where: str
     roles: frozenset[str]
     heading: ReadScope
+    gauge_headings: tuple[EvidenceSource, ...]
     header_labelled: bool
     notes: tuple[str, ...]
     places: tuple[Place, ...]
@@ -1496,16 +1497,15 @@ class MsaFacts(TableRead):
         if header_parts:
             notes.append(f"零件号/适用范围取表头所写{'、'.join(header_parts)}" + ("，表头写了不止一个零件号，计划的零件号定不下来" if len(header_parts) > 1 else ""))
         where = self._list_where(plan) + (f"与{self._list_where(partner)}" if partner else "")
-        anchors = tuple(self.facts.cite(segment.ws, segment.header, segment.columns[role]) for segment in plan for role in ("量具名称", "特性名称") if role in segment.columns)
-        unread = tuple(
-            self.facts.cite(segment.ws, segment.header, column) for segment in segments for column, text in segment.headings.items() if UNREADABLE in text and column not in spelled[id(segment)]
-        )
+        # A claim about a missing column needs every inspected heading, including the aligned list.
+        headings = {(id(segment), col): self.facts.cite(segment.ws, segment.header, col) for segment in segments for col in segment.headings}
+        gauge_headings = tuple(headings[id(segment), segment.columns[role]] for segment in plan for role in ("量具名称", "特性名称") if role in segment.columns)
+        unread = tuple(headings[id(segment), col] for segment in segments for col, text in segment.headings.items() if UNREADABLE in text and col not in spelled[id(segment)])
         gaps = (UnreadGap(point_id=f"{where}/header", scope_label="计划表列头", reason="有列头未读清，尚不能确认计划表缺少哪一列。", sources=unread),) if unread else ()
-        count = sum(len(segment.headings) for segment in segments)
-        heading = ReadScope(total=count, checked=count - len(unread), unread=gaps, searched_sources=anchors)
+        heading = ReadScope(total=len(headings), checked=len(headings) - len(unread), unread=gaps, searched_sources=tuple(headings.values()))
         if header_parts and "零件号" not in roles:
             roles.append("零件号")
-        return found, PlanTable(item, where, frozenset(roles), heading, header_labelled, tuple(notes), tuple(header_places))
+        return found, PlanTable(item, where, frozenset(roles), heading, gauge_headings, header_labelled, tuple(notes), tuple(header_places))
 
     def absent_plan_identity(self, rows: list[PlanRow], tables: list[PlanTable]) -> tuple[EvidenceSource, ...]:
         """Repair locations only if every active row actually lacks the required part/scope field.

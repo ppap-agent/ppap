@@ -72,7 +72,7 @@ def _plan(evidence: ClauseEvidence) -> None:
     unread = False
     for table in plans:
         evidence.table_ready(table, _PLAN_REQUIRED, MSA_PLAN_ALIASES)
-        unread |= any(gap.scope_label == "明细表行数" for gap in table.scope.unread)
+        unread |= bool(table.incomplete)
         for row in table.rows:
             serial = row.fields["序号"]
             if evidence.unread("序号", serial):

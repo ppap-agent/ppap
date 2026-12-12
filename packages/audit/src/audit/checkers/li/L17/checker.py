@@ -1,7 +1,6 @@
 """Li Auto L17 零件提交保证书: each clause is a declared check proved over the carrier workbook, DOCX or original pages."""
 
 from audit.checker_lib.li.proof_shard_d import (
-    psw_rule_1,
     psw_rule_2,
     psw_rule_3,
     psw_rule_4,
@@ -12,15 +11,16 @@ from audit.checker_lib.li.proof_shard_d import (
     psw_rule_9,
     psw_rule_10,
 )
+from audit.checker_lib.psw import delivery_attachments, delivery_rows, open_delivery
 from audit.clauses import clause, clause_rule_text
 from audit.contracts import GroupContextInput
-from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS
+from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS, CarrierWorkbook, SelectedRows
 from documents.original import Original
 
 
-@clause("L17:1", formats=DOCX_TABLE_FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput):
-    return psw_rule_1(doc, clause_rule_text(doc, batch, customer="理想"))
+@clause("L17:1", formats=DOCX_TABLE_FORMATS, read=open_delivery, obligations=delivery_attachments("理想"))
+def clause_1(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return delivery_rows(carrier, rule, columns)
 
 
 @clause("L17:2", formats=DOCX_TABLE_FORMATS)

@@ -41,3 +41,14 @@ def test_a_row_divider_is_a_mark_but_not_a_letter(tmp_path):
     assert graphic_inside(str(path), 1, [20, 50, 120, 80], 1.0)
     assert not graphic_inside(str(path), 1, [20, 50, 120, 80], 1.0, letters_only=True)
     assert graphic_inside(str(path), 1, [20, 50, 120, 100], 1.0, letters_only=True)
+
+
+def test_a_vertical_rule_near_the_corner_cannot_hide_a_letter_stroke(tmp_path):
+    path = tmp_path / "vertical.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.draw_rect((19.75, 20, 20.25, 78.95), color=None, fill=(0, 0, 0))
+        page.draw_rect((50, 120, 50.5, 178.95), color=None, fill=(0, 0, 0))
+        pdf.save(path)
+    assert not graphic_inside(str(path), 1, [20, 50, 120, 80], 1.0, letters_only=True)
+    assert graphic_inside(str(path), 1, [20, 150, 120, 180], 1.0, letters_only=True)

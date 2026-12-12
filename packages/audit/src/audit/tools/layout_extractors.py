@@ -352,6 +352,10 @@ def _header_match(grid: WorksheetFacts, labels: Sequence[tuple[int, int, str]], 
     return False, None
 
 
+class IncompleteTable(UnreadGap):
+    """The search did not cover the whole table, independent of unread fields in individual rows."""
+
+
 class HeaderGap(UnreadGap):
     """No unique binding of the requested columns in this layout."""
 
@@ -532,7 +536,7 @@ def scan_detail_rows(
     table = grid.region(start, 1, max(scanned, data_start - 1), last_col)
     if grid.max_row > max_rows and scanned == max_rows:
         beyond = grid.region(max_rows + 1, 1, grid.max_row, last_col)
-        gaps.append(_gap(f"{title}!行数", "明细表行数", f"工作表“{title}”共{grid.max_row}行，超出明细行扫描上限{max_rows}行，其后各行未读取", (beyond,)))
+        gaps.append(IncompleteTable(point_id=f"{title}!行数", scope_label="明细表行数", reason=f"工作表“{title}”共{grid.max_row}行，超出明细行扫描上限{max_rows}行，其后各行未读取", sources=(beyond,)))
     scope = ReadScope(total=len(detail), checked=checked, unread=tuple(gaps), empty_basis=empty_basis if not detail and not gaps else None, searched_sources=(table,))
     return tuple(detail), header_sources, scope
 

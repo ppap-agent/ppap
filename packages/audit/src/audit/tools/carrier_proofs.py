@@ -60,6 +60,7 @@ from audit.proofs import (
     ReadScope,
     RelationCheckpoint,
     RowDateOrder,
+    RowPresence,
     ScopeDefect,
     SupplyDefect,
     TargetCheckpoint,
@@ -75,6 +76,7 @@ from audit.tools.layout_extractors import (
     ColumnBindSpec,
     DetailRow,
     FieldBindSpec,
+    IncompleteTable,
     MissingTableHeader,
     WorksheetFacts,
     bind_fields,
@@ -318,7 +320,31 @@ def _date_order(carrier: CarrierWorkbook, rule: str, point: str, row: DetailRow,
         )
 
 
-def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
+def _row_presence(carrier: CarrierWorkbook, rule: str, point: str, row: DetailRow, each: RowPresence) -> PointOutcome:
+    # A readable false premise or a true consequent suffices. A defect needs both sides.
+    facts = row.fields
+    if each.when:
+        name, predicate = each.when
+        guard = facts[name]
+        if isinstance(guard, Read) and predicate.is_violated_by("" if guard.raw is None else str(guard.raw)):
+            return Met(point_id=point, witnesses=(guard.source,))
+    for name in each.fields:
+        entry = facts[name]
+        if isinstance(entry, Read) and entry.raw is not None and str(entry.raw).strip():
+            return Met(point_id=point, witnesses=(entry.source,))
+    sources = []
+    for name in each.columns:
+        value = facts[name]
+        if not isinstance(value, Read):
+            reason = value.reason if isinstance(value, Unread) else "未定位对应字段"
+            return undetermined_unread(carrier, point_id=point, scope_label=name, reason=reason, sources=(value.source,) if isinstance(value, Unread) and value.source else ())
+        sources.append(value.source)
+    roles = "、".join(each.fields)
+    requirement = f"至少填写{roles}中的一列" if len(each.fields) > 1 else f"填写{roles}"
+    return violated_scope(carrier, point_id=point, requirement=requirement, observation=f"应填行的{roles}为空", rule_text=rule, sources=sources)
+
+
+def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder | RowPresence, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.columns))
     selection = select(carrier, rule, each.columns)
@@ -328,6 +354,9 @@ def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder
     checks: list[TargetCheckpoint] = []
     when = each.when if isinstance(each, EachRow) else None
     for point, row in selection.rows:
+        if isinstance(each, RowPresence):
+            outcomes.append(_row_presence(carrier, rule, point, row, each))
+            continue
         witnesses = []
         applies = True
         for name in (each.key, when[0]) if when else (each.key,):
@@ -462,7 +491,7 @@ class CarrierWorkbook:
         if where is None:
             return None
         native = self._native_pdf_cells.get(where)
-        if native is not None:
+        if native is not None and native[1].strip():
             locator: PdfCell | PdfPage
             locator, original = native
         else:
@@ -477,9 +506,13 @@ class CarrierWorkbook:
                 if not valid_pdf_bbox(list(bounds), page.rect.width, page.rect.height):
                     return None
                 original = str(page.get_text(clip=fitz.Rect(bounds))).strip()
-            if not original and graphic_inside(str(self.doc.path), page_number, list(bounds), 1.0, letters_only=letters_only):
-                return None
-            locator = PdfPage(page=page_number, region=bounds)
+            # A grid can omit printed text. Bind the exact clip when it contradicts a blank grid cell.
+            if native is not None and not original:
+                locator = native[0]
+            else:
+                if not original and graphic_inside(str(self.doc.path), page_number, list(bounds), 1.0, letters_only=letters_only):
+                    return None
+                locator = PdfPage(page=page_number, region=bounds)
         original = original.strip()
         if len(original) > 500:
             return None
@@ -632,7 +665,7 @@ class CarrierWorkbook:
         unread = tuple(gap.model_copy(update={"sources": tuple(dict.fromkeys(self.translate_source(s, unread=True) for s in gap.sources))}) for gap in scope.unread)
         searched = self.located_sources(scope.searched_sources)
         if scope.searched_sources and not searched:
-            unread += (UnreadGap(point_id="original-scope", scope_label="原件范围", reason="未能确认已检查区域在原件中的位置。"),)
+            unread += (IncompleteTable(point_id="original-scope", scope_label="原件范围", reason="未能确认已检查区域在原件中的位置。"),)
         return scope.model_copy(update={"unread": unread, "searched_sources": searched})
 
     def translate_fact(self, fact: RawFact[_T]) -> RawFact[_T]:

@@ -579,7 +579,7 @@ def clause_1(read: MsaFacts) -> ClauseProof:
             listed = "、".join(f"“{item}”{cells(item)}" for item in dict.fromkeys(undecided[:8]))
             ask = f"控制计划{where}的测量技术写了{listed}，计划表里没有同名的行：其中哪些是量具，要在测量系统分析计划表里设行？"
             # At the plan table's heading row, where such rows are added (the control plan's cells are another file's).
-            questions.append(read.question("control-plan-gauges", ask, *tables[0].heading.searched_sources, span=True, merge_scope="batch"))
+            questions.append(read.question("control-plan-gauges", ask, *tables[0].gauge_headings, span=True, merge_scope="batch"))
         if missing_gauges:
             problems.append(f"控制计划“测量技术/评价方法”列使用的{'、'.join(missing_gauges)}在测量系统分析计划表中没有对应行")
             said = "".join(f"“{words}”" for words in dict.fromkeys(words for gauge in missing_gauges for words in written_as.get(gauge, (gauge,))))

@@ -2168,3 +2168,27 @@ def test_phase_picture_search_is_bound_to_the_actual_page(tmp_path, tamper):
     criteria = _host_criteria(snapshot, programs, datetime.now())
     validated = _validate_output(snapshot, result, reader=reader, criteria=criteria)
     assert validated["findings"][0]["status"] == ("PASS" if tamper == "unchanged" else "ERR")
+
+
+@pytest.mark.parametrize("leaf", ["li/L17", "nio/N17"])
+@pytest.mark.parametrize(("item", "attachment", "expected"), [("=Z2", "/", "UNABLE"), ("零件认证相关", None, "PASS"), ("零件认证相关说明", None, "NG"), ("其他", "NA", "PASS")])
+def test_delivery_applies_to_every_readable_project_except_the_exact_exemption(tmp_path, leaf, item, attachment, expected):
+    rows = [["项目", "附件"], ["材料", "/"], [item, attachment], ["备注", None], ["后续", None]]
+    result, validated = _row_audit(tmp_path, leaf, 1, rows, title="生产件批准交付物文件清单")
+    assert validated() == expected
+    if expected == "PASS":
+        proof = result["findings"][0]["proof"]
+        proof["outcomes"].pop()
+        assert validated() == "ERR"
+
+
+@pytest.mark.parametrize("leaf", ["li/L17", "nio/N17"])
+def test_delivery_cannot_drop_the_whole_project_and_its_checkpoint(tmp_path, leaf):
+    rows = [["项目", "附件"], ["材料", "/"], ["尺寸", "报告"], ["备注", None]]
+    result, validated = _row_audit(tmp_path, leaf, 1, rows, title="生产件批准交付物文件清单")
+    assert validated() == "PASS"
+    proof = result["findings"][0]["proof"]
+    assert [c["locator"]["cell"] for c in proof["target_checks"]] == ["B2", "B3"]
+    proof["target_checks"].pop()
+    proof["outcomes"] = [o for o in proof["outcomes"] if all(w["locator"].get("cell") not in {"A3", "B3"} for w in o["witnesses"])]
+    assert validated() == "ERR"

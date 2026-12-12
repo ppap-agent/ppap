@@ -1348,7 +1348,8 @@ def test_unread_plan_heading_cannot_prove_absence_of_a_required_column(tmp_path,
     assert result.status == expected
     points = result.proof.proof_points()
     if heading == "其他":
-        assert any(isinstance(p, ScopeDefect) and "计划分析类型" in p.requirement for p in points)
+        defect = next(p for p in points if isinstance(p, ScopeDefect) and "计划分析类型" in p.requirement)
+        assert {source.locator.cell for source in defect.sources} == {f"{column}1" for column in "ABCDEF"}
     else:
         assert not any(isinstance(p, ScopeDefect) and "计划分析类型" in p.requirement for p in points)
         assert any(isinstance(p, UnreadGap) and any(getattr(s.locator, "cell", None) == "F1" for s in p.sources) for p in points)

@@ -839,7 +839,6 @@ _LABEL_NOISE = (
 )
 _DRAWING_NOISE = frozenset({"模具穴号", "模具穴号:", "模具穴号：", "toolcavity", "tool cavity", "toolcavity:", "tool cavity #", "tool cavity#", "toolcavity#", "shown on drawing number"})
 PSW_REQUIREMENT = {
-    1: "“生产件批准交付物文件清单”各项目行的“附件”列须不为空",
     2: "“重量”须为数值且保留小数点后四位",
     3: "保证书印章文字须以“公司”结尾，否则须有盖有公司章的部门章授权声明",
     4: "“供应商名称/供应商代码”须为“总公司名称/代码”格式",
@@ -851,7 +850,6 @@ PSW_REQUIREMENT = {
     10: "条件批准须填写补充评论",
 }
 PSW_QUOTES = {
-    1: ("对应的“附件”列内容是否为空",),
     2: ("“重量”对应的内容必须为数值",),
     3: ("识别“零件提交保证书”中是否包含印章",),
     4: ("“供应商名称/供应商代码”的内容是否为“总公司名称/代码”这种格式",),
@@ -934,33 +932,6 @@ def psw_main_sheet(carrier: CarrierWorkbook) -> Worksheet:
     return visible[0]
 
 
-def sheets_titled(carrier: CarrierWorkbook, token: str) -> list[Worksheet]:
-    assert carrier.workbook is not None
-    return [sheet for sheet in carrier.workbook.worksheets if sheet.sheet_state == "visible" and token in compact(sheet.title)]
-
-
-def sheet_text(sheet: Worksheet) -> str:
-    return compact("\n".join(str(cell.value) for row in sheet.iter_rows() for cell in row if cell.value is not None))
-
-
-def delivery_sheet(carrier: CarrierWorkbook, main: Worksheet) -> tuple[Worksheet | None, list[Worksheet]]:
-    """The 生产件批准交付物文件清单 sheet: by name, or in a Word or converted original by what the table says."""
-    named = sheets_titled(carrier, "生产件批准交付物文件清单")
-    if len(named) == 1:
-        return named[0], []
-    if named:
-        return None, named
-    if carrier.source_format not in {"docx", "pdf"} or carrier.workbook is None:
-        return None, []
-    anchors = tuple(compact(item) for item in ("生产件批准交付物文件清单", "项目", "附件"))
-    scored = [(sum(anchor in sheet_text(sheet) for anchor in anchors), sheet) for sheet in carrier.workbook.worksheets if sheet is not main]
-    best = max((score for score, _ in scored), default=0)
-    if best < 2:
-        return None, []
-    top = [sheet for score, sheet in scored if score == best]
-    return (top[0], []) if len(top) == 1 else (None, top)
-
-
 # ── N17 clause bodies over a workbook view ────────────────────────────────────────────────────────
 
 
@@ -971,35 +942,6 @@ def psw_gap(p: Psw, base: str, reason: str, *sources: EvidenceSource | None) -> 
 def psw_fail(p: Psw, base: str, observation: str, sources: Sequence[EvidenceSource | None] = (), *, scope: ReadScope | None = None) -> None:
     searched = tuple(source for source in sources if source is not None) or (p.whole(),)
     p.draft.fail(base, PSW_REQUIREMENT[p.rule_no], observation, searched, quotes=PSW_QUOTES[p.rule_no], scope=scope)
-
-
-def psw_delivery(p: Psw) -> Proof:
-    sheet, ambiguous = delivery_sheet(p.carrier, p.sheet)
-    if sheet is None:
-        reason = "DOCX 表格[PSW交付物清单]候选存在歧义: " + ", ".join(item.title for item in ambiguous) if ambiguous else "原件没有“生产件批准交付物文件清单”表"
-        psw_fail(p, "delivery", reason, [p.whole()])
-        return p.draft.finish()
-    columns = {"项目": ColumnBindSpec(("项目", "项目item", "item"), exact=True), "附件": ColumnBindSpec(("附件", "附件attachment", "attachment"), exact=True)}
-
-    def project_rows(fields: Any) -> bool:
-        fact = fields.get("项目")
-        return not isinstance(fact, Read) or (not is_blank(fact.raw, ("none", "nan")) and compact(fact.raw) != compact("零件认证相关"))
-
-    table = p.carrier.required_table(sheet, columns, ("项目", "附件"), header_max_row=40, stop_tokens=("备注", "remarks"), row_filter=project_rows)
-    if header_failure(p.draft, table, sheet, "“生产件批准交付物文件清单”表须含“项目”“附件”列", quotes=("缺少“生产件批准交付物文件清单”表或其“项目”“附件”列时不通过",)):
-        return p.draft.finish()
-    if not table.rows:
-        p.draft.fail("delivery!rows", PSW_REQUIREMENT[1], "生产件批准交付物文件清单没有任何项目行", table.scope.searched_sources, quotes=("表中没有任何需检查的项目行时不通过",), scope=table.scope)
-        return p.draft.finish()
-    for row in table.rows:
-        if row_gaps(p.draft, sheet, row, ("项目", "附件")):
-            continue
-        fact = read_of(row, "附件")
-        if fact is not None:
-            item = read_of(row, "项目")
-            p.draft.filled(f"{sheet.title}!R{row.row_index}:附件", "附件", fact, ("none", "nan"), quotes=PSW_QUOTES[1], scope=table.scope)
-            p.draft.witness(item.source if item is not None else None)
-    return p.draft.finish(table.scope, summary="除“零件认证相关”外各项目行的附件列均有内容")
 
 
 def bind_weight(p: Psw) -> tuple[RawFact[Any], RawFact[Any], ReadScope]:
@@ -1141,7 +1083,7 @@ def psw_structure(doc: Original, batch: GroupContextInput, clause_id: str, rule_
         draft = Draft(carrier, rule_text, PSW_QUOTES[rule_no])
         sheet = psw_main_sheet(carrier)
         audit = audit_of(doc, batch)
-        structure = {1: psw_delivery, 2: psw_weight, 4: psw_supplier, 6: psw_required}
+        structure = {2: psw_weight, 4: psw_supplier, 6: psw_required}
         if rule_no in structure:
             return structure[rule_no](Psw(carrier, sheet, draft, rule_no))
         return prove_carrier(Form(doc, audit, carrier, sheet), rule_no, rule_text=rule_text, policy=NIO_PSW, today=batch.audit_date)

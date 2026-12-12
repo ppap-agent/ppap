@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterable
+from functools import partial
 
 from audit.checker_lib.nio.proof_shard_c import (
     CP_FIELDS,
@@ -50,13 +51,14 @@ from audit.checker_lib.nio.proof_shard_c import (
 )
 from audit.clauses import Original, PreparedProof, clause
 from audit.contracts import GroupContextInput
-from audit.models import EvidenceSource, ExcelCell, PdfCell, PdfPage, WordCell
-from audit.proofs import ClauseProof, RelationCriterion, ValueComparison, Violated
-from audit.tools.audit_ir import Read, Unread
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, unique_point_id
+from audit.models import EvidenceSource, ExcelCell, FileSpan, PdfCell, PdfPage, WordCell
+from audit.proofs import ClauseProof, InSetExpect, NonEmptyExpect, PointOutcome, RelationCriterion, RowPresence, ValueComparison, Violated
+from audit.tools.audit_ir import RawFact, Read, Unread
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, open_carrier_workbook, undetermined_unread, unique_point_id, violated_scope
 from audit.tools.compare import contains_match, normalized_text_key
+from audit.tools.layout_extractors import DetailRow
 
-_CONDITIONAL_SPECIAL = {"关键特殊特性", "重要特殊特性", "[G]", "[Z]", "[SC]", "[CC]", "SC", "CC"}
+_CONDITIONAL_SPECIAL = InSetExpect(allowed=("关键特殊特性", "重要特殊特性", "[G]", "[Z]", "[SC]", "[CC]", "SC", "CC"), compact_match=False)
 _SPECIAL_MARK = re.compile(r"\b(CC|SC|KPC|KCC)\b|[★☆◇◆●]", re.IGNORECASE)
 _OPERATION_FIELDS = ("operation_no", "operation_name")
 _MEASURES = {
@@ -117,62 +119,59 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         return proof.finish()
 
 
-def _detail_requirements(proof: Proof, kind: str) -> ClauseProof | PreparedProof:
-    carrier = proof.carrier
-    if carrier.issue is not None:
-        return proof.finish()
+_open_plan = partial(open_carrier_workbook, doc_type=PLAN)
+_ROLES = {"特殊特性分类": "special", "产品": "product", "过程": "process", "控制方法": "method", "频率/频次": "frequency"}
+
+
+def _detail_rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], kind: str) -> SelectedRows:
     tables = []
+    rows = []
+    layout: list[PointOutcome] = []
     for sheet in workbook(carrier).worksheets:
         table = cp_detail(carrier, sheet, kind)
         if table is None:
             continue
         tables.append(table)
         for row in table.rows:
-            if kind == "frequency":
-                proof.empty("频率/频次", row.fields["frequency"], blank_tokens=())
-                continue
-            special = row.fields["special"]
-            if special.unread:
-                proof.gap("特殊特性分类无法确认", special.source)
-            elif not special.present(()) or (kind == "method" and special.text not in _CONDITIONAL_SPECIAL):
-                proof.met(special.source)
-            elif kind == "method":
-                proof.empty("控制方法", row.fields["method"], blank_tokens=())
-            else:
-                pair = (row.fields["product"], row.fields["process"])
-                present = next((item for item in pair if item.present(())), None)
-                if present is not None:
-                    proof.met(special.source, present.source)
-                elif any(item.unread for item in pair):
-                    proof.gap("产品、过程特性无法确认", special.source, *(item.source for item in pair if item.unread))
+            point = f"{sheet.title}!R{row.index}"
+            fields: dict[str, RawFact[object]] = {}
+            for name in columns:
+                item = row.fields[_ROLES[name]]
+                if item.unread:
+                    layout.append(undetermined_unread(carrier, point_id=point, scope_label=name, reason="原件字段无法读取，需人工核对", sources=(item.source,)))
+                    break
+                if isinstance(item.source.locator, FileSpan):
+                    fields[name] = Unread("未定位到原件单元格", item.source)
                 else:
-                    proof.miss("特殊特性分类对应行的产品、过程列均为空", special.source, *(item.source for item in pair))
+                    fields[name] = carrier.translate_fact(Read(item.raw, item.source))
+            else:
+                rows.append((point, DetailRow(row.index, fields, {})))
         if kind == "frequency":
             break
-    if not tables:
-        labels = {"frequency": "频率或频次", "method": "特殊特性分类或控制方法", "characteristic": "特殊特性分类或含产品、过程的特性"}
-        proof.miss(f"未找到“{labels[kind]}”列", *(span(carrier, sheet, end=min(CP_HEADER_ROWS, sheet.max_row)) for sheet in workbook(carrier).worksheets))
-    elif not any(table.rows for table in tables):
-        proof.miss("控制计划数据区没有任何明细行", *cross_witnesses(*tables))
-    return proof.finish()
+    if not rows and not layout:
+        if tables:
+            observation = "控制计划数据区没有任何明细行"
+            sources = cross_witnesses(*tables)
+        else:
+            observation = "未找到所需列：" + "、".join(columns)
+            sources = tuple(span(carrier, sheet, end=min(CP_HEADER_ROWS, sheet.max_row)) for sheet in workbook(carrier).worksheets)
+        layout.append(violated_scope(carrier, point_id="layout", requirement="控制计划须有对应列及明细行", observation=observation, rule_text=rule, sources=sources))
+    return SelectedRows(tuple(rows), tuple(layout))
 
 
-@clause("N03:2", formats=STANDARD_TABLE_FORMATS)
-def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:2", PLAN, "特殊特性分类有内容时，至少填写产品、过程中的一列") as proof:
-        return _detail_requirements(proof, "characteristic")
+@clause("N03:2", formats=STANDARD_TABLE_FORMATS, read=_open_plan, obligations=RowPresence("蔚来", ("产品", "过程"), when=("特殊特性分类", NonEmptyExpect())))
+def clause_2(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _detail_rows(carrier, rule, columns, "characteristic")
 
 
-@clause("N03:3", formats=STANDARD_TABLE_FORMATS)
-def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:3", PLAN, "关键或重要特殊特性行应填写控制方法") as proof:
-        return _detail_requirements(proof, "method")
+@clause("N03:3", formats=STANDARD_TABLE_FORMATS, read=_open_plan, obligations=RowPresence("蔚来", ("控制方法",), when=("特殊特性分类", _CONDITIONAL_SPECIAL)))
+def clause_3(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _detail_rows(carrier, rule, columns, "method")
 
 
-@clause("N03:4", formats=STANDARD_TABLE_FORMATS)
-def clause_4(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:4", PLAN, "在控制计划的每个明细行填写频率或频次") as proof:
-        return _detail_requirements(proof, "frequency")
+@clause("N03:4", formats=STANDARD_TABLE_FORMATS, read=_open_plan, obligations=RowPresence("蔚来", ("频率/频次",)))
+def clause_4(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _detail_rows(carrier, rule, columns, "frequency")
 
 
 @clause("N03:5", formats=STANDARD_TABLE_FORMATS)

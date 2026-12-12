@@ -33,6 +33,7 @@ from audit.proofs import (
     RelationCheckpoint,
     RelationCriterion,
     RowDateOrder,
+    RowPresence,
     ScalarCriterion,
     SearchCriterion,
     SearchFacts,
@@ -324,7 +325,7 @@ def clause(
     *,
     title: str | None = None,
     formats: frozenset[str] | None = None,
-    obligations: EachRow | RowDateOrder,
+    obligations: EachRow | RowDateOrder | RowPresence,
     read: Callable[[Original], AbstractContextManager[CarrierWorkbook]],
 ) -> Callable[[Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]], Clause]: ...
 
@@ -335,7 +336,7 @@ def clause(
     title: str | None = None,
     formats: frozenset[str] | None = None,
     field_criteria: Mapping[str, FieldCriterion] | None = None,
-    obligations: SearchCriterion | EachCriterion | EachRow | RowDateOrder | None = None,
+    obligations: SearchCriterion | EachCriterion | EachRow | RowDateOrder | RowPresence | None = None,
     read=None,
 ):
     """Name a decision. A reader owns the facts and evidence, or returns an early source availability result."""
@@ -348,13 +349,13 @@ def clause(
         if read is None:
             return Clause(identifier, title, formats, check, declared)
 
-        if isinstance(obligations, (EachCriterion, EachRow, RowDateOrder)):
+        if isinstance(obligations, (EachCriterion, EachRow, RowDateOrder, RowPresence)):
             from audit.tools.carrier_proofs import finish_carrier, prove_each, prove_rows
 
             each = obligations
 
             def derive(carrier: CarrierWorkbook, rule: str) -> ClauseProof:
-                if isinstance(each, (EachRow, RowDateOrder)):
+                if isinstance(each, (EachRow, RowDateOrder, RowPresence)):
                     return prove_rows(carrier, rule, each, check)
                 return prove_each(carrier, rule, each, check)
 

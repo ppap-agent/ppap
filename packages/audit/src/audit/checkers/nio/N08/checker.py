@@ -67,7 +67,7 @@ def _supplier_rows(
             elif isinstance(part, Read) and not is_blank_token(part.raw, blank_tokens=("/", "-", "—", "NA")) and not _footer_value(table, row.row_index, part.raw):
                 seen_part = True
                 check(evidence, table, row)
-        truncated = any(gap.scope_label == "明细表行数" for gap in table.scope.unread)
+        truncated = bool(table.incomplete)
         if not seen_part and not unknown_part and not truncated:
             evidence.missing("零件号数据行", "清单中没有有效零件号的行", table.scope.searched_sources, labels=SUPPLIER_ALIASES["零件号"])
 

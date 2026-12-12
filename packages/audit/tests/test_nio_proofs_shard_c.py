@@ -768,3 +768,35 @@ def test_a_formula_in_an_unrelated_process_column_cannot_hide_a_header_gap_or_ch
     _verify("N05:9", chain, "PASS")
     _change(chain, "N05", {"E1": "=1/0"})
     _verify("N05:1", chain, "UNABLE")
+
+
+@pytest.mark.parametrize(("identifier", "target"), [("N03:2", "D12"), ("N03:3", "F12")])
+@pytest.mark.parametrize("filled", [True, False])
+def test_conditional_row_can_be_proved_without_guessing_a_covered_classification(chain, identifier, target, filled):
+    import io
+
+    from openpyxl import load_workbook
+    from openpyxl.drawing.image import Image as Drawing
+    from PIL import Image
+
+    originals, _ = chain
+    original = originals["N03"]
+    book = load_workbook(original.path)
+    img = io.BytesIO()
+    Image.new("RGB", (7, 7), "gray").save(img, format="PNG")
+    img.seek(0)
+    book.active.add_image(Drawing(img), "C12")
+    if filled:
+        book.active[target] = "/"
+    book.save(original.path)
+    book.close()
+    originals["N03"] = Original(original.file_version_id, original.path)
+    proof = _verify(identifier, chain, "PASS" if filled else "UNABLE")
+    if filled:
+        assert target in {getattr(s.locator, "cell", None) for s in proof.cited_sources()}
+
+
+@pytest.mark.parametrize("identifier", ["N03:2", "N03:3"])
+def test_native_error_is_a_required_review_even_if_the_consequent_is_filled(chain, identifier):
+    _change(chain, "N03", {"C11": "#DIV/0!"})
+    _verify(identifier, chain, "UNABLE")

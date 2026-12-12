@@ -379,7 +379,7 @@ def workbook_cell_sources(path: str, spec, workbook) -> tuple[dict[tuple[int, in
 
 
 def graphic_inside(path: str, page_number: int, bbox: list[float], tolerance: float, *, letters_only: bool = False) -> bool:
-    """A full-width horizontal divider cannot encode a letter. It can still be a mark."""
+    """Table dividers cannot encode a letter. They can still count as marks."""
     drawings, images, corners = _page_graphics(path, page_number)
     if any(_intersects(bbox, image) for image in images):
         return True
@@ -391,6 +391,11 @@ def graphic_inside(path: str, page_number: int, bbox: list[float], tolerance: fl
             left, top, right, bottom = items[0][1]
             if left <= bbox[0] and right >= bbox[2] and bottom - top <= tolerance:
                 continue
+            # The vertical grid line can stop at the inner edge of the crossing horizontal rule.
+            width = right - left
+            if width <= tolerance and top <= bbox[1] + tolerance + width and bottom >= bbox[3] - tolerance - width:
+                if any(max(abs(left - edge), abs(right - edge)) <= tolerance for edge in (bbox[0], bbox[2])):
+                    continue
         return True
     return False
 

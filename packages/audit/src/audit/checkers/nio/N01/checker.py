@@ -159,7 +159,7 @@ def _measured_rows(
     searched: list[EvidenceSource] = []
     for table in _measurement_tables(evidence, fields, target_only=target_only):
         searched.extend(table.scope.searched_sources)
-        unknown |= any(gap.scope_label == "明细表行数" for gap in table.scope.unread)
+        unknown |= bool(table.incomplete)
         for row in _table_rows(table):
             point = row.fields["测点号"]
             if evidence.unread("测点号", point):
@@ -275,7 +275,7 @@ def _markers(evidence: ClauseEvidence) -> None:
             for token in dict.fromkeys(_MARKER.findall(str(drawn.raw).upper())):
                 if token in points:
                     evidence.met(drawn.source, points[token])
-                elif unknown_points or any(gap.scope_label == "明细表行数" for gap in table.scope.unread):
+                elif unknown_points or bool(table.incomplete):
                     evidence.gap("测点图标记", f"测点号列尚未读全，无法确认标记“{token}”是否有对应行", (drawn.source,))
                 else:
                     evidence.fail("测点图标记", "测点图标记应有同页测点号", f"测点图标记“{token}”未在同页测点号列找到", (drawn.source, *table.scope.searched_sources))

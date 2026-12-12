@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from functools import partial
 from typing import Any, cast
 
 from documents.excel.visual import has_region_graphics, renderable_xlsx
@@ -22,11 +23,13 @@ from audit.engine.checkers.psw_docx_evidence import _no_opaque_docx_graphics, re
 from audit.engine.checkers.psw_evidence_trace import required_psw_evidence
 from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswPolicy, prove_psw_company_stamp, prove_psw_observation
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, Undetermined, UnreadGap
+from audit.proofs import ClauseProof, EachRow, NonEmptyExpect, PointOutcome, ReadScope, Undetermined, UnreadGap
 from audit.tools.audit_ir import Read, Unread
-from audit.tools.carrier_proofs import CarrierWorkbook
+from audit.tools.carrier_proofs import CarrierWorkbook, DocxTableContract, SelectedRows, open_carrier_workbook, violated_scope
 from audit.tools.compare import compact
+from audit.tools.layout_extractors import ColumnBindSpec, IncompleteTable
 from audit.tools.read import evidence_source
 from audit.tools.visual import VisualFactsUnavailable
 
@@ -475,3 +478,46 @@ def prove_pdf(doc: Original, audit: AuditInput, rule_no: int, *, rule_text: str,
         (EvidenceDiagnostic(code="psw.visual.fact_unconfirmed", stage="visual", severity="warning", message="原件视觉事实尚未定位或无法核实。", blocks_pass=True),) if proof.status == "UNABLE" else ()
     )
     return _prepared(proof, rule_no, source="pdf", prepared="pdf", strategies=("native_pdf", "ocr_llm") if visual else ("native_pdf",), diagnostics=diagnostics)
+
+
+_DELIVERY = "生产件批准交付物文件清单"
+_DELIVERY_COLUMNS = {
+    "项目": ColumnBindSpec(("项目", "项目item", "item"), exact=True),
+    "附件": ColumnBindSpec(("附件", "附件attachment", "attachment"), exact=True),
+}
+open_delivery = partial(open_carrier_workbook, doc_type=PpapDocumentType.PSW, docx_contract=DocxTableContract(title=_DELIVERY, anchors=(_DELIVERY, "项目", "附件")))
+
+
+def delivery_attachments(customer: str) -> EachRow:
+    return EachRow(customer, "项目", ("附件",), NonEmptyExpect())
+
+
+def delivery_rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    """A project is excluded only by its own readable value. Keep unread keys for the row proof."""
+
+    def missing(point: str, reason: str, scope: ReadScope) -> PointOutcome:
+        return violated_scope(
+            carrier, point_id=point, requirement="“生产件批准交付物文件清单”须有项目及对应的附件列", observation=reason, rule_text=rule, preferred_quotes=("对应的“附件”列内容是否为空",), scope=scope
+        )
+
+    sheets, search = carrier.select_sheets(include=(_DELIVERY,), content_anchors=(_DELIVERY,))
+    if not sheets:
+        return SelectedRows((), (missing("delivery", "未找到“生产件批准交付物文件清单”表", search),))
+    rows = []
+    layout: list[PointOutcome] = []
+    scopes = []
+    for sheet in sheets:
+        table = carrier.required_table(sheet, _DELIVERY_COLUMNS, columns, stop_tokens=("备注", "remarks"), empty_basis="没有项目行")
+        if not table.found:
+            layout.append(missing(f"{sheet.title}!header", table.header_failure or "缺少项目或附件列", table.scope))
+            continue
+        scopes.append(table.scope)
+        layout.extend(Undetermined(gap=UnreadGap.model_validate(gap.model_dump())) for gap in table.scope.unread if isinstance(gap, IncompleteTable))
+        for row in table.rows:
+            item = row.fields["项目"]
+            if isinstance(item, Read) and (item.raw is None or str(item.raw).strip() in {"", "零件认证相关"}):
+                continue
+            rows.append((f"{sheet.title}!R{row.row_index}", row))
+    if not rows and not layout:
+        layout.append(missing("delivery!rows", "清单中没有任何需检查的项目行", ReadScope.combine(*scopes) or search))
+    return SelectedRows(tuple(rows), tuple(layout))

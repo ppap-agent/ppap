@@ -33,7 +33,7 @@ from audit.tools.carrier_proofs import (
     violated_scope,
 )
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, MissingTableHeader, header_failure, scan_detail_rows
+from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, IncompleteTable, MissingTableHeader, header_failure, scan_detail_rows
 
 WORKBOOK_BLANKS = ("none", "nan")
 MEASUREMENT_BLANKS = ("none", "null")
@@ -230,6 +230,10 @@ class ScannedTable:
     header_band: int
 
     @property
+    def incomplete(self) -> tuple[IncompleteTable, ...]:
+        return tuple(gap for gap in self.scope.unread if isinstance(gap, IncompleteTable))
+
+    @property
     def data_start(self) -> int:
         locator = self.scope.searched_sources[0].locator
         assert isinstance(locator, ExcelRange)
@@ -330,9 +334,8 @@ class ClauseEvidence:
     def table_ready(self, table: ScannedTable, required: Sequence[str], aliases: Mapping[str, tuple[str, ...]]) -> bool:
         if table.present(required):
             # A rule consumes individual unread cell facts only when they apply.
-            for gap in table.scope.unread:
-                if gap.scope_label == "明细表行数":
-                    self.gap(gap.scope_label, gap.reason, gap.sources)
+            for gap in table.incomplete:
+                self.gap(gap.scope_label, gap.reason, gap.sources)
             return True
         missing = [role for role in required if role not in table.headers]
         failure = table.scope.unread[0]
