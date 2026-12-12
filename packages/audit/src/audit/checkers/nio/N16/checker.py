@@ -5,27 +5,25 @@ from audit.checker_lib.nio.proof_shard_d import (
     ANNUAL_REQUIREMENTS,
     ANNUAL_SAMPLES,
     FREQUENCY_CRITERIA,
-    QUALITY_LEVEL,
     annual_columns,
-    annual_field,
+    annual_sheets,
     check_frequency,
     check_requirement_columns,
     check_sample_count,
-    check_supplier_format,
-    check_vehicle_filled,
 )
+from audit.checker_lib.report_headers import ANNUAL_REPORT, QUALITY, SUPPLIER, VEHICLE, annual_fields
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
-from audit.proofs import ClauseProof
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.proofs import ClauseProof, EachCriterion
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields
 from documents.original import Original
 
 Result = ClauseProof | PreparedProof
 
 
-@clause("N16:1", formats=STANDARD_TABLE_FORMATS, field_criteria={"质量等级": QUALITY_LEVEL})
-def quality_level_is_a_listed_level(doc: Original, batch: GroupContextInput) -> Result:
-    return annual_field(doc, batch, "N16:1", "质量等级", ("质量等级",), QUALITY_LEVEL, "年度试验要求表格须含“质量等级”字段", "是否为“关键件”、“重要件”、“一般件”之一")
+@clause("N16:1", formats=STANDARD_TABLE_FORMATS, read=ANNUAL_REPORT, obligations=EachCriterion("蔚来", ("质量等级",), QUALITY))
+def quality_level_is_a_listed_level(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    return annual_fields(carrier, rule, role, *annual_sheets(carrier))
 
 
 @clause("N16:2", formats=STANDARD_TABLE_FORMATS, field_criteria={"测试频率": FREQUENCY_CRITERIA})
@@ -33,9 +31,9 @@ def test_frequency_matches_item(doc: Original, batch: GroupContextInput) -> Resu
     return annual_columns(doc, batch, "N16:2", ANNUAL_FREQUENCY, check_frequency, empty="“试验项目”或“测试频率”有内容的行", quotes=("缺少“试验项目”或“测试频率”列时不通过",), stop_after_empty=6)
 
 
-@clause("N16:3", formats=STANDARD_TABLE_FORMATS)
-def supplier_name_is_code_dash_full_name(doc: Original, batch: GroupContextInput) -> Result:
-    return annual_field(doc, batch, "N16:3", "供应商名称", ("供应商名称", "供应商代码-全称"), check_supplier_format, "年度试验要求表格须含“供应商名称”字段", "供应商名称内容必填")
+@clause("N16:3", formats=STANDARD_TABLE_FORMATS, read=ANNUAL_REPORT, obligations=EachCriterion("蔚来", ("供应商名称",), SUPPLIER))
+def supplier_name_is_code_dash_full_name(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    return annual_fields(carrier, rule, role, *annual_sheets(carrier))
 
 
 @clause("N16:4", formats=STANDARD_TABLE_FORMATS)
@@ -48,6 +46,6 @@ def test_requirement_columns_filled(doc: Original, batch: GroupContextInput) -> 
     return annual_columns(doc, batch, "N16:5", ANNUAL_REQUIREMENTS, check_requirement_columns, empty="三列任一列有内容的行", quotes=("三列，如果没有则不通过",), stop_after_empty=6)
 
 
-@clause("N16:6", formats=STANDARD_TABLE_FORMATS)
-def vehicle_model_is_filled(doc: Original, batch: GroupContextInput) -> Result:
-    return annual_field(doc, batch, "N16:6", "车型", ("车型",), check_vehicle_filled, "年度试验要求表格须含“车型”字段", "不为空则通过")
+@clause("N16:6", formats=STANDARD_TABLE_FORMATS, read=ANNUAL_REPORT, obligations=EachCriterion("蔚来", ("车型",), VEHICLE))
+def vehicle_model_is_filled(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    return annual_fields(carrier, rule, role, *annual_sheets(carrier))

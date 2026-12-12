@@ -7,7 +7,7 @@ import pytest
 from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checker_lib.uaes.fmea import TABLES
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
-from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_imprint, require_marks_and_legend
+from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_marks_and_legend
 from audit.contracts import AuditInput, GroupContextInput
 from audit.presets import preset_rule
 from audit.proofs import ClauseProof
@@ -282,18 +282,6 @@ def test_flow_symbol_search_reads_beyond_a_note_or_unclassified_step(tmp_path, m
         assert any("第3行" in gap.reason and "注塑" in gap.reason for gap in result.proof.scope.unread)
 
 
-@pytest.mark.parametrize(("complete", "expected"), [(False, "UNABLE"), (True, "NG")])
-def test_stamp_absence_has_to_cover_the_full_native_page(tmp_path, monkeypatch, complete, expected):
-    path = tmp_path / "imprint.pdf"
-    with fitz.open() as doc:
-        doc.new_page().insert_text((40, 50), "Process flow")
-        doc.save(path)
-    receipt = dict(fully_examined=complete, seal_present=False, controlled_stamp=False, bbox=[])
-    monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: receipt))
-    result = checked(require_imprint, path)
-    assert result.status == expected, result.suggestions
-
-
 @pytest.mark.parametrize(("note", "expected"), [("不设独立异常处理工序", "PASS"), ("拟不设独立异常处理工序，尚未获准，现行流程正常执行", "NG")])
 def test_effective_and_proposed_exemptions(tmp_path, note, expected):
     rows = [["来料免检"], ["发运免检"], ["单件试制无成品仓储"], [note]]
@@ -318,7 +306,7 @@ def test_pdf_symbols_are_compared_in_code_against_located_legend(tmp_path, monke
         ],
         "legend": [{"mark": mark, "glyph": mark, "activity": name, "quote": f"{mark} {name}", "bbox": [50, y, 300, y + 20]} for mark, name, y in [("□", "检验", 225), ("○", "加工", 250)]],
     }
-    monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: receipt))
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: receipt)
     result = checked(compare_symbols, path)
     assert result.status == expected, result.suggestions
     assert any(s.excerpt == f"70 最终检验 {used}" and getattr(s.locator, "page", None) == 1 for s in result.evidence.sources)
@@ -361,7 +349,7 @@ def test_same_broad_legend_is_not_an_independent_activity_type(tmp_path, monkeyp
             ],
             "legend": [{"mark": mark, "glyph": mark, "activity": name, "quote": f"{mark} {name}", "bbox": [30, 400 + i * 10, 300, 408 + i * 10]} for i, (_, _, mark, name) in enumerate(entries)],
         }
-        monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: receipt))
+        monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: receipt)
     result = checked(compare_symbols, path)
     assert result.status == expected, result.suggestions
     # A table names the lane a symbol stands in; a page reading names the operation's own activity.

@@ -17,14 +17,10 @@ from audit.checker_lib.uaes.process_flow import (
     _INTEGRATED,
     _LEGEND_WORDS,
     _SPECIAL_COLUMN,
-    CROP_PROMPT,
-    CROP_SCHEMA,
     FORMATS,
     NATIVE_PAGES,
     NODES,
     READ_EXTENT,
-    STAMP_PROMPT,
-    STAMP_SCHEMA,
     TABLES,
     Chart,
     DefinitionRegion,
@@ -33,7 +29,7 @@ from audit.checker_lib.uaes.process_flow import (
 from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 from audit.checker_lib.uaes.resources import flowchart as flow_resources
 from audit.checker_lib.uaes.tables import sheet_extent
-from audit.checker_lib.uaes.visual import controlled_stamp, read_visual_fields
+from audit.checker_lib.uaes.visual import controlled_label, controlled_stamp, read_visual_fields, transcribe_field
 from audit.clauses import ClauseReadError, clause
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
@@ -338,9 +334,9 @@ def require_marks_and_legend(read: Chart) -> ClauseProof:
             # Drawings are found as for PCE:6, comparison files of no recognised type included (materials.untyped_drawings).
             cache: dict = {}
             witness = read.facts.reads.record
-            untyped, unresolved = untyped_drawings(read.batch, read.target.audit_id, read_image=read.transcribe, witness=witness, cache=cache)
+            untyped, unresolved = untyped_drawings(read.batch, read.target.audit_id, read_image=transcribe_field, witness=witness, cache=cache)
             peers = [*read.batch_files("图纸", "产品图纸"), *(item for item, _ in untyped)]
-            drawings, excluded = own_drawings(peers, str(read.doc.path), read_image=read.transcribe, witness=witness, version=read.doc.file_version_id, cache=cache)
+            drawings, excluded = own_drawings(peers, str(read.doc.path), read_image=transcribe_field, witness=witness, version=read.doc.file_version_id, cache=cache)
             others = f"同批{'；'.join(excluded)}，不据以核对特殊特性列是否漏标。" if excluded else ""
             counterparts = [kind for kind, found in (("控制计划", read.batch_files("控制计划")), ("图纸", drawings)) if found]
             if not counterparts and unresolved:
@@ -478,7 +474,6 @@ def compare_page_observations(read: Chart) -> ClauseProof:
     """Use the independently located legend, then compare individual observed operations in code."""
     native = read.native_symbols()
     pages = []
-    stopped = False
     # The text layer is the original's own characters: where it binds one glyph to a step or a legend line,
     # it replaces the visual transcription of that glyph.
     for number, (page, where) in enumerate(read.symbol_pages(), start=1):
@@ -496,12 +491,6 @@ def compare_page_observations(read: Chart) -> ClauseProof:
             entries += [DefinitionRegion(bbox=[0, 0, 1000, 1000], quote=f"{activity} {mark}", mark=mark, glyph=mark, activity=activity) for mark, activity in written.items()]
             page = page.model_copy(update={"operations": operations, "legend": entries, "legend_fully_examined": legend_read})
         pages.append((page, where))
-        # An operation proved unmarked needs no legend: the later pages are not transcribed, and what they hold stays open.
-        # A tick or line with its symbol unread proves nothing to fix, so reading goes on.
-        unproved = ("unknown", "checked_lane", "linked_lane")
-        if page is not None and any(op.step and op.description and op.marks_fully_examined and op.form not in unproved and (op.form == "plain_text" or not op.marks) for op in page.operations):
-            stopped = True
-            break
     legend: dict[str, set[tuple[str, str]]] = {}
     legend_sites: dict[str, list[EvidenceSource | None]] = {}
     controlled = any(controlled_reference(w.quote) for p, _ in pages if p is not None for w in p.standard_references)
@@ -513,7 +502,7 @@ def compare_page_observations(read: Chart) -> ClauseProof:
             for entry in page.legend:
                 legend.setdefault(entry.mark, set()).add((entry.activity.strip(), entry.glyph))
                 legend_sites.setdefault(entry.mark, []).append(entry._site)
-    legend_complete = not stopped and bool(pages) and all(page is not None and page.legend_fully_examined for page, _ in pages)
+    legend_complete = bool(pages) and all(page is not None and page.legend_fully_examined for page, _ in pages)
     uses: list[tuple[str, str, str, Callable[[], tuple[EvidenceSource | None, ...]]]] = []
     stations: list[str] = []
     inspected = False
@@ -591,15 +580,13 @@ def compare_page_observations(read: Chart) -> ClauseProof:
                             )
                         )
     outcomes.extend(symbol_consistency(read, uses))
-    if stopped:
-        outcomes.append(_gap("later-pages", "后续工序和图例", "发现漏标后未继续作图像识读。"))
-    elif not inspected:
+    if not inspected:
         coverage = all(page is not None and page.operations_fully_examined for page, _ in pages)
         if coverage:
             outcomes.append(_inspection_gap(read, "未定位到已知的检验活动，是否应设检验工序须客户确认。"))
     if not outcomes:
         outcomes.append(_met(_sources(read), "已按原页逐工序比较全部分类符号及其图例，检验活动使用检验符号。（目视取证，请人工复核。）"))
-    reminder = "" if controlled or stopped or any(isinstance(outcome, Undetermined) for outcome in outcomes) else STANDARD_REMINDER
+    reminder = "" if controlled or any(isinstance(outcome, Undetermined) for outcome in outcomes) else STANDARD_REMINDER
     return _proof(read, *outcomes, notes=(*stations, reminder))
 
 
@@ -821,12 +808,7 @@ def require_imprint(read: Chart) -> ClauseProof:
 
     path = str(read.doc.path)
     if path.lower().endswith(".pdf"):
-        mark = read.regions((STAMP_PROMPT, STAMP_SCHEMA), (CROP_PROMPT, CROP_SCHEMA), present="seal_present", label="受控章", fact="controlled_stamp")
-        return check_located_text(
-            read,
-            mark,
-            accepted=lambda text: bool(re.search(r"受控|\bcontrolled\b", text, re.I)) and not re.search(r"非受控|不受控|未受控|not\s+controlled|uncontrolled", text, re.I),
-        )
+        return check_stamps(read)
     try:
         pictures = carries_pictures(path)
     except Exception:
@@ -998,9 +980,6 @@ def cover_groups(read: Chart, observations: tuple[DiagramPage, ...] | None) -> S
 
     pending_statement, statement_regions = _node_statements(read, witnessed) if len(witnessed) < len(NODES) else (False, [])
     missing = [node for node in NODES if node not in witnessed]
-    if missing and unread_pages:
-        pages = "、".join(map(str, unread_pages))
-        return SearchFacts(witnessed, (_gap("unread-pages", "控制节点或书面说明", f"流程图含扫描页，请人工复核。未读页：{pages}。"),))
     if missing and not places:
         return SearchFacts(witnessed, (_gap("flow-text", "控制节点", "过程流程图未能读出任何工序或文字，需人工复核。"),))
     if not missing:
@@ -1009,6 +988,9 @@ def cover_groups(read: Chart, observations: tuple[DiagramPage, ...] | None) -> S
     if missing == ["异常处理"] and drawings.witness:
         witnessed["异常处理"] = SearchHit(drawings.witness, "异常处理" + drawings.witness.excerpt)
         return SearchFacts(witnessed, diagram_pages=drawings.pages)
+    if unread_pages:
+        pages = "、".join(map(str, unread_pages))
+        return SearchFacts(witnessed, (_gap("unread-pages", "控制节点或书面说明", f"流程图含扫描页，请人工复核。未读页：{pages}。"),))
     leads = [f"{loc}“{raw[:65]}”" for loc, raw, _ in sorted(places, key=lambda entry: not entry[0].startswith("第")) if re.search(r"分选|sorting", raw, re.I)]
     clue = f"；原件有{leads[0]}，未从该表述确认异常去向" if "异常处理" in missing and leads else ""
     if not located and any(_naming(read, node, phrase, True) == "node" for node in missing for _, text, _ in places for phrase in re.split(r"[；;。]", text)):
@@ -1074,10 +1056,10 @@ def visual_requirements(read: Chart, fields: dict[str, str], description: str) -
     return _proof(read, *outcomes)
 
 
-def check_located_text(read: Chart, pages, *, accepted) -> ClauseProof:
-    """An observed imprint is existential; its absence requires an exhaustive page inventory."""
+def check_stamps(read: Chart) -> ClauseProof:
+    """A legible stamp and absence of illegible marks are separate requirements."""
     unknown, unclear, negatives = [], [], []
-    positive: str | None = None
+    positive: list[str] = []
     checked: list[EvidenceSource] = []
     doubtful: list[EvidenceSource] = []
 
@@ -1086,44 +1068,45 @@ def check_located_text(read: Chart, pages, *, accepted) -> ClauseProof:
         read.facts.reads.include((source,))
         checked.append(source)
 
-    for n, whole, crop, locator, gap in pages:
+    for n, whole, crop, locator, gap in read.stamp_pages():
         if gap:
             unknown.append(gap)
             continue
-        controlled = whole.get("controlled_stamp")
-        if whole.get("fully_examined") is True and whole.get("seal_present") is False and controlled is not True and whole.get("bbox") in ([], None):
+        controlled = whole.controlled_stamp
+        if whole.fully_examined is True and whole.seal_present is False and controlled is not True and not whole.bbox:
             negatives.append(n)
             observed(locator, "整页未见印迹")
             continue
         if crop is None:
             unknown.append(f"第{n}页未能定位或确认印迹")
             continue
-        text = _text(crop.get("text"))
-        matches = accepted(text)
-        if crop.get("seal_present") is True:
-            if all_of((controlled is True, crop.get("legible") is True, matches)) is True:
+        text = _text(crop.text)
+        matches = controlled_label(text)
+        if crop.seal_present is True:
+            if all_of((controlled is True, crop.legible is True, matches)) is True:
                 observed(locator, text)
-                positive = f"原件第{n}页的印迹内可读“{text[:80]}”（全页定位后读印迹局部，请对照原件核实）。"
-                break  # One located imprint suffices; do not render later pages merely to repeat the witness.
-
-            if controlled is None and crop.get("legible") is False and not matches:
+                positive.append(f"原件第{n}页的印迹内可读“{text[:80]}”（全页定位后读印迹局部，请对照原件核实）。")
+                if not whole.fully_examined:
+                    unknown.append(f"第{n}页其他印迹尚未核实")
+                continue
+            if controlled is None and crop.legible is False and not matches:
                 observed(locator, "疑似印章图形，章内受控标识不可辨")
                 doubtful.append(checked[-1])
                 unclear.append(n)
                 continue
-            if whole.get("fully_examined") is True and controlled is False and crop.get("legible") is True and text and not matches:
+            if whole.fully_examined is True and controlled is False and crop.legible is True and text and not matches:
                 observed(locator, text)
                 negatives.append(n)
                 continue
         unknown.append(f"第{n}页整页与局部读数未能共同确认印迹性质")
-    if positive:
-        return _proof(read, Met(witnesses=(checked[-1],), summary=positive))
     gaps = [_gap("stamp-pages", "页面印迹", "；".join(unknown[:6]) + "；需人工复核。")] if unknown else []
     if unclear:
         detail = f"第{'、'.join(map(str, unclear))}页图像识读定位到疑似印章并核对局部，未能辨认章内文字或受控标识，请人工复核。"
         return _proof(read, _violation(read, "unreadable-imprint", _UNREADABLE_STAMP_RULE, CONTROLLED_STAMP, ILLEGIBLE_STAMP, *doubtful, fixed_id=True), *gaps, notes=(detail,))
     if gaps:
         return _proof(read, *gaps)
+    if positive:
+        return _proof(read, Met(witnesses=tuple(checked), summary="；".join(positive)))
     if not negatives:
         return _proof(read, _gap("stamp-no-observation", "页面印迹", "没有取得可核实的页面观察，需人工复核。"))
     return _proof(read, _violation(read, "controlled-stamp", _STAMP_RULE, CONTROLLED_STAMP, NO_STAMP, *checked), notes=(f"已逐页查看原件全部{len(negatives)}页（原件图像目视识读，请对照原件核实）。",))

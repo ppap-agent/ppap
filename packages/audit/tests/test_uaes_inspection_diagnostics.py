@@ -56,7 +56,7 @@ def test_same_number_drawing_inscription_mismatch_preserves_both_originals(tmp_p
         pdf.new_page().insert_text((50, 100), "Drawing no. 1 nominal tolerance.")
         pdf.save(pdf_path)
     monkeypatch.setattr(
-        "audit.checker_lib.uaes.inspection_drawing.transcribe",
+        "audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts",
         lambda *_a, **_kw: {
             "part": "XJ2",
             "drawing_number": None,

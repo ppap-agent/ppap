@@ -1,28 +1,32 @@
 """NIO N14 生产系统产能评估报告: each clause reads the capacity evaluation sheet and returns a proof over located cells."""
 
+from typing import Any
+
 from audit.checker_lib.nio.proof_shard_d import (
+    CAPACITY_BLANK,
     MONTHLY_FACTORS,
     capacity_complete,
+    capacity_fields,
     capacity_formula,
-    capacity_header,
     capacity_risk,
     jph_problem,
     monthly_problem,
     yield_problem,
 )
+from audit.checker_lib.report_headers import CAPACITY_FIELDS, CAPACITY_REPORT, required
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.proofs import ClauseProof
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.tools.audit_ir import RawFact
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook
 from documents.original import Original
 
 Result = ClauseProof | PreparedProof
 
 
-@clause("N14:1", formats=STANDARD_TABLE_FORMATS)
-def header_fields_filled(doc: Original, batch: GroupContextInput) -> Result:
-    roles = ("零件名称", "零件号", "供应商名称", "供应商编码", "产能评估总体结论")
-    return capacity_header(doc, batch, "N14:1", roles, "对应内容（字段右侧的单元格）均不为空则通过")
+@clause("N14:1", formats=STANDARD_TABLE_FORMATS, read=CAPACITY_REPORT, obligations=required("蔚来", CAPACITY_FIELDS, CAPACITY_BLANK))
+def header_fields_filled(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    return capacity_fields(carrier, roles)
 
 
 @clause("N14:2", formats=STANDARD_TABLE_FORMATS)

@@ -24,6 +24,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.contracts import EvidenceSource
 from audit.models import ExcelCell, ExcelRange, ExcelSheet
+from audit.proofs import NonEmptyExpect
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, ReadScope, Unread, UnreadGap
 from audit.tools.compare import compact
 from audit.tools.row_fields import split_unit_header
@@ -177,6 +178,8 @@ class FieldBindSpec:
     directions: tuple[Literal["inline", "right", "below"], ...] = ("inline", "right")
     max_offset: int = 4
     stop_labels: tuple[str, ...] = ()
+    any_written: NonEmptyExpect | None = None
+    stop_rows: tuple[str, ...] = ()
 
 
 def _prefix(line: str) -> tuple[str, str] | None:
@@ -200,6 +203,7 @@ def _bind_value(grid: WorksheetFacts, spec: FieldBindSpec, known: frozenset[str]
     """
     first_row, first_col, last_row, last_col = label
     boundaries = [label_source]
+    stop_rows = {compact(label) for label in spec.stop_rows}
     blank_neighbour: Read[Any] | Unread | None = None
     for direction in spec.directions:
         if direction == "inline":
@@ -208,11 +212,21 @@ def _bind_value(grid: WorksheetFacts, spec: FieldBindSpec, known: frozenset[str]
             row, col = (first_row, last_col + offset) if direction == "right" else (last_row + offset, first_col)
             if offset > 1 and (row > grid.max_row or col > grid.max_col):
                 break
+            if direction == "below" and stop_rows:
+                stop = next((c for c in range(1, grid.max_col + 1) if compact(grid.text(row, c)) in stop_rows), None)
+                if stop is not None:
+                    boundaries.append(grid.source(row, stop, grid.text(row, stop)))
+                    break
             if grid.is_filled(row, col):
                 if _is_label(grid.text(row, col), known):
                     boundaries.append(grid.source(row, col, grid.text(row, col)))
                     break
-                return grid.read(row, col, label_source=label_source)
+                fact = grid.read(row, col, label_source=label_source)
+                if spec.any_written is None or isinstance(fact, Read) and not spec.any_written.is_violated_by(_text(fact.raw)):
+                    return fact
+                if isinstance(fact, Unread) or blank_neighbour is None:
+                    blank_neighbour = fact
+                continue
             if offset == 1 and blank_neighbour is None:
                 blank_neighbour = grid.read(row, col, label_source=label_source)
     if blank_neighbour is not None:

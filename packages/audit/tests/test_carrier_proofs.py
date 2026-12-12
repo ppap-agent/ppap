@@ -632,3 +632,176 @@ def test_pdf_word_overflow_requires_a_complete_neighbor_witness(tmp_path, monkey
         carrier._native_pdf_cells[1, (30, 30, 78, 85)] = (PdfCell(page=1, row=1, column=1), other)
         empty = EvidenceSource(file_version_id="target", kind="structure", locator=ExcelCell(sheet="Sheet", cell="B1"))
         assert (carrier.try_translate_source(empty) is not None) is blank
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+@pytest.mark.parametrize("leaf", ["14", "15"])
+def test_one_actual_value_cannot_prove_the_whole_header(tmp_path, customer, leaf):
+    from importlib import import_module
+
+    from audit.presets import preset_clause_text
+    from audit.proofs import ClauseProof, Met
+
+    family, prefix, entry = ("li", "L", "clause_1") if customer == "理想" else ("nio", "N", "header_fields_filled")
+    check = getattr(import_module(f"audit.checkers.{family}.{prefix}{leaf}.checker"), entry)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "产能测试及评估" if leaf == "14" else "项目问题清单汇总"
+    sheet.append(["供应商名称", "示例"])
+    sheet.append(["零件名称", "支架"])
+    sheet.append(["零件号", "X1"])
+    if leaf == "14":
+        sheet.append(["供应商编码", "T1"])
+        sheet.append(["产能评估总体结论", "通过"])
+    else:
+        sheet.append(["车型", "M"])
+    path = tmp_path / "header.xlsx"
+    book.save(path)
+    book.close()
+    result = check(Original("target", path))
+    assert result.status == "PASS", result.suggestions
+
+    def verify(proof):
+        return ProofChecker.verify_clause_proof(
+            proof,
+            target_version="target",
+            allowed_versions={"target"},
+            rule_text=preset_clause_text(customer, check.identifier),
+            text_reader=_proof_text_reader({"target": path}),
+            field_criteria=check.criteria_at(None),
+        )
+
+    assert verify(result.proof).ok
+
+    actual = next(s for s in result.proof.cited_sources() if s.excerpt == "支架")
+    incomplete = ClauseProof(outcomes=(Met(witnesses=(actual,)),))
+    assert "selected_field_mismatch" in verify(incomplete).errors
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+@pytest.mark.parametrize("number", [3, 4])
+def test_issue_proof_must_cover_later_described_rows(tmp_path, customer, number):
+    from importlib import import_module
+
+    from audit.presets import preset_clause_text
+
+    module = import_module("audit.checkers.li.L15.checker" if customer == "理想" else "audit.checkers.nio.N15.checker")
+    entry = f"clause_{number}" if customer == "理想" else {3: "corrective_actions_complete_and_current", 4: "risk_classification_is_yes_or_no"}[number]
+    check = getattr(module, entry)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "项目问题清单汇总"
+    sheet.append(["问题描述", "对应措施", "时间节点", "负责人", "SOP+3产能风险"])
+    sheet.append(["异响", "更换", "2031/06/16", "甲", "Yes"])
+    sheet.append(["NA", None, None, None, None])
+    path = tmp_path / "issues.xlsx"
+    batch = GroupContextInput(audit_at=datetime(2031, 6, 15, 14, 30))
+    book.save(path)
+    initial = check(Original("target", path), batch)
+    assert initial.status == "PASS", initial.suggestions
+    sheet.append(["毛刺", None, None, None, "未评估"])
+    book.save(path)
+    book.close()
+    assert check(Original("target", path), batch).status == "NG"
+    checked = ProofChecker.verify_clause_proof(
+        initial.proof,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=preset_clause_text(customer, check.identifier),
+        text_reader=_proof_text_reader({"target": path}),
+        field_criteria=check.criteria_at(batch.audit_at),
+    )
+    assert not checked.ok
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+def test_issue_closure_requires_the_trigger_and_the_description_from_the_same_sheet(tmp_path, customer):
+    from audit.checkers.li.L15.checker import clause_2
+    from audit.checkers.nio.N15.checker import open_status_has_issue_description
+    from audit.presets import preset_clause_text
+    from audit.proofs import ClauseProof, Met
+
+    check = clause_2 if customer == "理想" else open_status_has_issue_description
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "项目问题清单汇总"
+    sheet.append(["过程审核问题是否完全关闭？", "检验体系审核问题是否完全关闭？", "供应商追溯体系评审问题是否完全关闭？", "其他专项问题"])
+    sheet.append(["Yes", "Yes", "Yes", "No"])
+    sheet.append(["问题描述"])
+    sheet.append(["划痕"])
+    path = tmp_path / "issues.xlsx"
+    batch = GroupContextInput(audit_at=datetime(2031, 6, 15))
+    book.save(path)
+    result = check(Original("target", path), batch)
+    assert result.status == "PASS"
+
+    def verify(proof):
+        return ProofChecker.verify_clause_proof(
+            proof,
+            target_version="target",
+            allowed_versions={"target"},
+            rule_text=preset_clause_text(customer, check.identifier),
+            text_reader=_proof_text_reader({"target": path}),
+            field_criteria=check.criteria_at(batch.audit_at),
+        )
+
+    assert verify(result.proof).ok
+    description = next(s for s in result.proof.cited_sources() if s.excerpt == "划痕")
+    assert not verify(ClauseProof(outcomes=(Met(witnesses=(description,)),))).ok
+    sheet["A4"] = "#DIV/0!"
+    book.save(path)
+    assert check(Original("target", path), batch).status == "UNABLE"
+    sheet["A4"] = "NA"
+    book.save(path)
+    assert check(Original("target", path), batch).status == "NG"
+    sheet["D2"] = "No:"
+    book.save(path)
+    book.close()
+    assert check(Original("target", path), batch).status == "PASS"
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+@pytest.mark.parametrize("number", [1, 3, 6])
+def test_annual_fields_apply_to_each_selected_sheet(tmp_path, customer, number):
+    from audit.checkers.li.L16 import checker as li
+    from audit.checkers.nio.N16 import checker as nio
+    from audit.presets import preset_clause_text
+
+    check = (
+        {1: li.clause_1, 3: li.clause_3, 6: li.clause_6}[number]
+        if customer == "理想"
+        else {
+            1: nio.quality_level_is_a_listed_level,
+            3: nio.supplier_name_is_code_dash_full_name,
+            6: nio.vehicle_model_is_filled,
+        }[number]
+    )
+    book = Workbook()
+    first = book.active
+    first.title = "年度试验甲"
+    first.append(["质量等级", "供应商名称", "车型"])
+    first.append(["一般件", "A9-测试-工厂", "A1"])
+    path = tmp_path / "annual.xlsx"
+    batch = GroupContextInput(audit_at=datetime(2031, 6, 15))
+    book.save(path)
+    original = check(Original("target", path), batch)
+    assert original.status == "PASS"
+    second = book.copy_worksheet(first)
+    second.title = "年度试验乙"
+    second["A2"], second["B2"], second["C2"] = "其他", "无代码", "NA"
+    book.save(path)
+    assert check(Original("target", path), batch).status == "NG"
+    verified = ProofChecker.verify_clause_proof(
+        original.proof,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=preset_clause_text(customer, check.identifier),
+        text_reader=_proof_text_reader({"target": path}),
+        field_criteria=check.criteria_at(batch.audit_at),
+    )
+    assert not verified.ok
+    second["A2"], second["B2"] = None, None
+    second["A16"], second["B16"], second["C16"] = "重要件", "A8-测试", "A2"
+    book.save(path)
+    book.close()
+    assert check(Original("target", path), batch).status == "PASS"

@@ -48,6 +48,7 @@ from audit.proofs import (
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
 from audit.tools.compare import any_of, compact, same_unique
+from documents.original import Original
 from documents.table.address import ref
 
 READ = partial(read_inspection, resource=combine(INSPECTION), layouts=PDF_SPECS, reports=REPORTS)
@@ -566,11 +567,11 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
         number = None if part == "未写" else part
         lacking = SupplyDefect(point_id=f"document:气泡图:{number or ''}", mode="missing", document="气泡图", part_number=number)
         return proof(inspection, [Violated(defect=lacking)], (f"同批次没有物料编号“{part}”、物料名称“{name}”的气泡图，ISIR内也没有气泡图页，缺少气泡图",))
-    drawings = [(inspection.doc.path, title, inspection.doc.file_version_id, None) for title in embedded]
-    drawings.extend((Path(item.file_url), None, version_of(item), (item.file_metadata or {}).get("source_sha256")) for item in found)
+    drawings: list[tuple[Original, str | None]] = [(inspection.doc, title) for title in embedded]
+    drawings.extend((Original(version_of(item), Path(item.file_url)), None) for item in found)
     if len(drawings) == 1 and part not in {"", "未写"} and name not in {"", "未写"}:
-        path, sheet, version, digest = drawings[0]
-        drawing = numbered_drawing(path, sheet, version, inspection.tables.reads.record, expected_digest=digest)
+        original, sheet = drawings[0]
+        drawing = numbered_drawing(original, sheet, inspection.tables.reads.record)
         if drawing:
             # The drawing's part number is compared as written, only layout spaces removed.
             if (drawing.part, drawing.name) != ("".join(part.split()), name):

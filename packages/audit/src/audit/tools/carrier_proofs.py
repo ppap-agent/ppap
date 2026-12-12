@@ -50,6 +50,7 @@ from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
     ClauseProof,
+    DeadlineCriterion,
     DecimalPlaces,
     DelimitedPair,
     EachCriterion,
@@ -66,14 +67,17 @@ from audit.proofs import (
     ReadScope,
     RelationCheckpoint,
     RowDateOrder,
+    RowFields,
     RowPresence,
     ScopeDefect,
     SupplyDefect,
     TargetCheckpoint,
     TargetDefect,
+    TriggeredColumn,
     Undetermined,
     UnreadGap,
     Violated,
+    is_blank_token,
     proof_any,
 )
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_each, check_scalar
@@ -294,6 +298,7 @@ class SelectedRows:
 
     rows: tuple[tuple[str, DetailRow], ...]
     layout: tuple[PointOutcome, ...] = ()
+    scope: ReadScope | None = None
 
 
 def _date_order(carrier: CarrierWorkbook, rule: str, point: str, row: DetailRow, order: RowDateOrder) -> Iterator[PointOutcome]:
@@ -361,7 +366,7 @@ def _row_presence(carrier: CarrierWorkbook, rule: str, point: str, row: DetailRo
     return violated_scope(carrier, point_id=point, requirement=requirement, observation=f"应填行的{roles}为空", rule_text=rule, sources=sources)
 
 
-def _row_witness(row: DetailRow, each: EachRow | RowDateOrder, point: str) -> tuple[PointOutcome, bool]:
+def _row_witness(row: DetailRow, each: EachRow | RowFields | RowDateOrder, point: str) -> tuple[PointOutcome, bool]:
     key = row.fields[each.key]
     witnesses = []
     if isinstance(key, Read):
@@ -400,12 +405,14 @@ def _exactly_one(carrier: CarrierWorkbook, rule: str, point: str, facts: Sequenc
     return violated_scope(carrier, point_id=point, requirement=f"{choice.role}列必须且仅能勾选一列", observation=f"{choice.role}勾选了 {len(selected)} 列", rule_text=rule, sources=selected or sources)
 
 
-def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder | RowPresence, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
+def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowFields | RowDateOrder | RowPresence, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.columns))
     selection = select(carrier, rule, each.columns)
     outcomes = list(selection.layout)
-    if not selection.rows and not any(isinstance(item, (Violated, Undetermined)) for item in outcomes):
+    if not selection.rows and not outcomes and selection.scope and selection.scope.empty_basis and selection.scope.is_complete:
+        outcomes.append(met_outcome(carrier, scope=selection.scope, summary=selection.scope.empty_basis))
+    elif not selection.rows and not any(isinstance(item, (Violated, Undetermined)) for item in outcomes):
         raise ClauseReadError("未取得应查行或范围证据。", None)
     checks: list[TargetCheckpoint] = []
     for point, row in selection.rows:
@@ -425,6 +432,14 @@ def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder
         if isinstance(each, RowDateOrder):
             outcomes.extend(_date_order(carrier, rule, point, row, each))
             continue
+        if isinstance(each, RowFields):
+            for role, expected in each.fields.items():
+                if isinstance(expected, DeadlineCriterion):
+                    raise ClauseReadError("时间条件尚未绑定本轮审核时刻。", None)
+                proof = check_scalar(row.fields[role], expected, point_id=f"{point}/{role}", field=role, rule_quote=rule)
+                outcomes.extend(proof.outcomes)
+                checks.extend(proof.target_checks)
+            continue
         if isinstance(each.predicate, ExactlyOne):
             outcomes.append(_exactly_one(carrier, rule, point, [row.fields[name] for name in each.fields], each.predicate))
             continue
@@ -435,7 +450,7 @@ def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder
                 proof = check_scalar(row.fields[role], each.predicate, point_id=f"{point}/{role}", field=role, rule_quote=rule)
                 outcomes.extend(proof.outcomes)
                 checks.extend(proof.target_checks)
-    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
+    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks), scope=selection.scope)
 
 
 def decimal_places(value: object, number_format: str, criterion: DecimalPlaces) -> int | None:
@@ -501,6 +516,78 @@ class SelectedSheets:
     layout: tuple[PointOutcome, ...] = ()
 
 
+@dataclass(frozen=True)
+class FormColumn:
+    statuses: Mapping[str, RawFact[Any]]
+    detail: Callable[[str], RequiredTable]
+
+
+def prove_trigger(carrier: CarrierWorkbook, rule: str, when: TriggeredColumn, select: Callable[[CarrierWorkbook, tuple[str, ...]], FormColumn | MissingSlot]) -> ClauseProof:
+    requirement = "、".join(when.statuses)
+    if carrier.issue:
+        return issue_proof(carrier, rule_text=rule, requirement=requirement)
+    form = select(carrier, when.statuses)
+    if isinstance(form, MissingSlot):
+        return ClauseProof(outcomes=(violated_scope(carrier, point_id="sheet", requirement=requirement, observation="未找到所需工作表", rule_text=rule, scope=form.searched),))
+    outcomes: list[PointOutcome] = []
+    values: list[Read[Any]] = []
+    for role in when.statuses:
+        fact = form.statuses[role]
+        if isinstance(fact, MissingSlot):
+            outcomes.append(violated_scope(carrier, point_id=role, requirement=f"须有{role}字段", observation=f"缺少{role}", rule_text=rule, scope=fact.searched))
+        elif isinstance(fact, Unread):
+            outcomes.append(undetermined_unread(carrier, point_id=role, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ()))
+        else:
+            values.append(fact)
+            if when.require_each and is_blank_token(fact.raw):
+                outcomes.append(violated_scope(carrier, point_id=role, requirement=f"填写{role}", observation=f"{role}为空", rule_text=rule, sources=(fact.source,)))
+    sites = tuple(fact.source for fact in values)
+    if not outcomes and all(is_blank_token(fact.raw) for fact in values):
+        outcomes.append(violated_scope(carrier, point_id="status", requirement=f"{requirement}至少填写一项", observation="所有状态均为空", rule_text=rule, sources=sites))
+    triggers = tuple(fact.source for fact in values if not when.trigger.is_violated_by(str(fact.raw)))
+    if not triggers:
+        return ClauseProof(outcomes=tuple(outcomes) or (met_outcome(carrier, *sites, summary=f"未触发{when.column}要求"),))
+
+    table = form.detail(when.column)
+    cells = [row.fields[when.column] for row in table.rows]
+    witness = next((cell.source for cell in cells if isinstance(cell, Read) and not is_blank_token(cell.raw, blank_tokens=when.written.blank_tokens)), None)
+    if witness:
+        outcomes.append(met_outcome(carrier, *sites, witness, summary=f"已找到非空{when.column}"))
+    elif unread := [cell for cell in cells if isinstance(cell, Unread)]:
+        outcomes.append(undetermined_unread(carrier, point_id=when.column, scope_label=when.column, reason=unread[0].reason, sources=tuple(cell.source for cell in unread if cell.source)))
+    else:
+        outcomes.append(
+            violated_scope(
+                carrier,
+                point_id=when.column,
+                requirement=f"存在“{'、'.join(when.trigger.allowed)}”时须填写{when.column}",
+                observation=table.header_failure or f"未找到非空{when.column}",
+                rule_text=rule,
+                sources=(*triggers, *table.scope.searched_sources),
+                scope=table.scope,
+            )
+        )
+    return ClauseProof(outcomes=tuple(outcomes))
+
+
+def _form_value(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact: RawFact[Any], expected: NonEmptyExpect | DelimitedPair) -> ClauseProof:
+    if isinstance(expected, NonEmptyExpect):
+        return check_scalar(fact, expected, point_id=point, field=role, rule_quote=rule)
+    outcome: PointOutcome
+    if isinstance(fact, MissingSlot):
+        outcome = violated_scope(carrier, point_id=point, requirement=f"填写{role}", observation=f"{role}缺失或为空", rule_text=rule, scope=fact.searched)
+    elif isinstance(fact, Unread):
+        outcome = undetermined_unread(carrier, point_id=point, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ())
+    elif is_blank_token(fact.raw):
+        return check_scalar(fact, NonEmptyExpect(), point_id=point, field=role, rule_quote=rule)
+    elif expected.accepts(str(fact.raw)):
+        outcome = Met(point_id=point, witnesses=(fact.source,))
+    else:
+        requirement = f"{role}须为“{expected.left}{expected.separator}{expected.right}”格式"
+        outcome = violated_scope(carrier, point_id=point, requirement=requirement, observation=f"{role}格式错误", rule_text=rule, sources=(fact.source,))
+    return ClauseProof(outcomes=(outcome,))
+
+
 def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields, select: Callable[[CarrierWorkbook, tuple[str, ...]], Mapping[str, RawFact[Any]]]) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(form.fields))
@@ -508,26 +595,12 @@ def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields, select: Ca
     outcomes: list[PointOutcome] = []
     checks: list[TargetCheckpoint] = []
     for role, expected in form.fields.items():
-        fact = facts[role]
-        if isinstance(expected, DelimitedPair):
-            if isinstance(fact, MissingSlot):
-                outcomes.append(violated_scope(carrier, point_id=role, requirement=f"填写{role}", observation=f"{role}缺失或为空", rule_text=rule, scope=fact.searched))
-                continue
-            if isinstance(fact, Unread):
-                outcomes.append(undetermined_unread(carrier, point_id=role, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ()))
-                continue
-            if isinstance(fact, Read) and fact.raw is not None and str(fact.raw).strip():
-                if expected.accepts(str(fact.raw)):
-                    outcomes.append(Met(point_id=role, witnesses=(fact.source,)))
-                else:
-                    requirement = f"{role}须为“{expected.left}{expected.separator}{expected.right}”格式"
-                    outcomes.append(violated_scope(carrier, point_id=role, requirement=requirement, observation=f"{role}格式错误", rule_text=rule, sources=(fact.source,)))
-                continue
-            expected = NonEmptyExpect()
-        proof = check_scalar(fact, expected, point_id=role, field=role, rule_quote=rule)
+        proof = _form_value(carrier, rule, role, role, facts[role], expected)
         outcomes.extend(proof.outcomes)
         checks.extend(proof.target_checks)
-    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
+    gaps = tuple(item.gap for item in outcomes if isinstance(item, Undetermined) and isinstance(item.gap, UnreadGap))
+    scope = ReadScope(total=len(form.fields), checked=len(form.fields) - len(gaps), unread=gaps)
+    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks), scope=scope)
 
 
 def prove_grid(carrier: CarrierWorkbook, rule: str, grid: FilledGrid, select: Callable[[CarrierWorkbook, str], SelectedSheets]) -> ClauseProof:
@@ -596,6 +669,11 @@ def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select:
         if not selected.entries:
             if not any(isinstance(item, (Violated, Undetermined)) for item in selected.layout):
                 raise ClauseReadError("未取得应查字段或范围证据。", None)
+        elif isinstance(each.predicate, DelimitedPair):
+            for point, fact in selected.entries:
+                proof = _form_value(carrier, rule, point, role, fact, each.predicate)
+                outcomes.extend(proof.outcomes)
+                checks.extend(proof.target_checks)
         elif isinstance(each.predicate, Marked):
             for point, fact in selected.entries:
                 outcomes.append(_mark(carrier, rule, point, role, fact, each.predicate))

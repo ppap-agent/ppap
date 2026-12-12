@@ -34,7 +34,7 @@ def test_unobserved_drawings_do_not_prove_absence(tmp_path, monkeypatch, reads):
             page.insert_text((45, 72 + i * 20), text, fontname="china-s")
         doc.save(path)
     observed = iter(reads)
-    monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: next(observed)))
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: next(observed))
     result = cover_groups(path)
     assert result.status == "UNABLE"
     assert "异常处理" in result.suggestions
@@ -98,3 +98,19 @@ def test_every_symbol_defect_of_a_chart_is_its_own_point_and_a_fix_clears_only_i
     result = chart(rows)
     assert result.status == "NG" and result.proof.scope.unread, result.suggestions
     assert {point.sources[0].excerpt for point in result.proof.proof_points() if point.kind == "scope_defect"} == {"最终检验", "进货检验"}
+
+
+@pytest.mark.parametrize(("first_read", "last_arrow", "expected"), [(True, True, "PASS"), (False, True, "PASS"), (False, False, "UNABLE"), (True, False, "NG")])
+def test_disposition_search_requires_all_pages_only_for_absence(tmp_path, monkeypatch, first_read, last_arrow, expected):
+    path = tmp_path / "flow.pdf"
+    with fitz.open() as doc:
+        for text in ("不设来料检验", "不设发运控制", "无独立成品仓储段", "加工", "装配", "包装", "判定"):
+            doc.new_page().insert_text((45, 72), text, fontname="china-s")
+        doc.save(path)
+    absent = {"box": None, "fully_examined": True}
+    last = [{"box": [10, 10, 200, 150], "fully_examined": True}, {"condition": "NG", "destination": "隔离", "arrow": True}] if last_arrow else [absent]
+    observed = iter([{"box": None, "fully_examined": first_read}, *[absent] * 5, *last])
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **kwargs: next(observed))
+    result = cover_groups(path)
+    assert result.status == expected, result.suggestions
+    assert [(p.page, p.link.destination) for p in result.proof.diagram_pages if p.link] == ([(7, "隔离")] if last_arrow else [])

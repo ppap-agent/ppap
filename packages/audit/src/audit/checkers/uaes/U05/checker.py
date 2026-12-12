@@ -389,6 +389,19 @@ def checked(report: Report) -> str:
     return f"{report.label}结论“{said}”（计数型分析，没有Kappa值）"
 
 
+def _plan_field(read: MsaFacts, row: PlanRow, name: str) -> Read[str] | Unread:
+    sources = read.located_fields(row, name)
+    if not sources:
+        return Unread(f"未能定位计划表的{name}。")
+    value = row.values[name]
+    if UNREADABLE in value:
+        return Unread(f"计划表的{name}看不清，需对照原件。", sources[0])
+    cell = row.fields[name].cell
+    if not _c(value) and cell and read.uncomputed(Sheet(read.scope, cell[0]), cell[1], cell[2]):
+        return Unread(f"计划表的{name}公式没有可读结果。", sources[0])
+    return Read(value, sources[0])
+
+
 @clause("MSA:1", title="MSA计划表五类核心字段与控制计划量具覆盖", formats=FORMATS, read=read_msa)
 def clause_1(read: MsaFacts) -> ClauseProof:
     ctx = read.scope
@@ -404,6 +417,9 @@ def clause_1(read: MsaFacts) -> ClauseProof:
     problems, notes = [], []
     read_as: list[str] = []
     gaps: list[Undetermined] = []
+    limitation = read.facts.coverage_gap(read.target)
+    if limitation:
+        gaps.append(_gap("plan-coverage", "计划表范围", limitation, _read_sources(read)))
     # One proven defect for each problem; the part-number problems share the plan-identity point below.
     defects: list[PointOutcome] = []
     identity_issues: list[tuple[str, tuple[EvidenceSource, ...]]] = []
@@ -438,57 +454,56 @@ def clause_1(read: MsaFacts) -> ClauseProof:
         return _proof(
             read, [observed_defect("plan-rows", "计划表有实际使用的有效行", "测量系统分析计划表没有任何有效行。", PLAN_ROWS, [source for table in tables for source in table.heading.searched_sources])]
         )
+    gauges: list[Read[str]] = []
     for row in rows:
+        where = str(row.place) if row.place is not None else f"“{row.sheet}”第{row.row}行"
+        fields: dict[str, Read[str]] = {}
         for name in ("序号", *_CORE):
-            if name in row.fields:
-                read.named(row.fields[name])
-        where = read.named(row.place) if row.place is not None else f"“{row.sheet}”第{row.row}行"
+            if name not in row.fields:
+                continue
+            fact = _plan_field(read, row, name)
+            if isinstance(fact, Unread):
+                gaps.append(_gap(f"{where}/{name}", name, fact.reason, (fact.source,) if fact.source else ()))
+            else:
+                fields[name] = fact
+        if "量具名称" in fields:
+            gauges.append(fields["量具名称"])
 
         def record_field(name: str, text: str, observation: str = "", tokens: Iterable[str] = (), quote: str = PLAN_FIELDS) -> None:
             problems.append(text)
+            source = fields[name].source
             if name == "零件号":
-                identity_issues.append((text, read.located_fields(row, name)))
+                identity_issues.append((text, (source,)))
                 return
             label = _CORE_LABEL.get(name, name)
             point_id, requirement = f"{where}/{name}", _PLAN_VALUE.get(name, f"填写{label}")
-            sources = read.located_fields(row, name)
-            if sources and not _c(row.values[name]):
-                # Do not turn an uncached formula or synthetic PDF table position into a blank-cell fix.
-                place = row.fields[name]
-                if (
-                    place.cell is None
-                    or read.doc.path.suffix.lower() not in {".xlsx", ".xlsm", ".xls"}
-                    or read.uncomputed(Sheet(ctx, place.cell[0]), place.cell[1], place.cell[2])
-                    or sources[0].excerpt.strip()
-                ):
-                    defects.append(observed_defect(point_id, requirement, text, quote, sources))
-                else:
-                    defects.append(Violated(defect=TargetDefect(point_id=point_id, field=label, source=sources[0], actual="", expect=NonEmptyExpect(), rule_quote=quote)))
-            elif sources and tokens and sources[0].kind == "structure" and sources[0].file_version_id == read.doc.file_version_id:
+            if not _c(fields[name].raw) and isinstance(source.locator, ExcelCell) and not source.excerpt.strip():
+                defects.append(Violated(defect=TargetDefect(point_id=point_id, field=label, source=source, actual="", expect=NonEmptyExpect(), rule_quote=quote)))
+            elif tokens and source.kind == "structure" and source.file_version_id == read.doc.file_version_id:
                 try:
                     expect = NonEmptyExpect(blank_tokens=tuple(tokens))
-                    defects.append(Violated(defect=TargetDefect(point_id=point_id, field=label, source=sources[0], actual=sources[0].excerpt.strip(), expect=expect, rule_quote=quote)))
+                    defects.append(Violated(defect=TargetDefect(point_id=point_id, field=label, source=source, actual=source.excerpt.strip(), expect=expect, rule_quote=quote)))
                 except ValueError:
-                    defects.append(observed_defect(point_id, requirement, observation or text, quote, sources))
+                    defects.append(observed_defect(point_id, requirement, observation or text, quote, (source,)))
             else:
-                defects.append(observed_defect(point_id, requirement, observation or text, quote, sources))
+                defects.append(observed_defect(point_id, requirement, observation or text, quote, (source,)))
 
-        if "序号" in row.values and not row.values["序号"]:
+        if "序号" in fields and not _c(fields["序号"].raw):
             record_field("序号", f"{where}序号/NO为空", quote=PLAN_SERIAL)
         for name in _CORE:
-            if name not in row.values:
+            if name not in fields:
                 continue
-            value = _c(row.values[name])
+            value = _c(fields[name].raw)
             label = _CORE_LABEL[name]
             if not value:
                 record_field(name, f"{where}{label}为空")
             elif name == "计划分析类型":
                 if value in _PLACEHOLDERS or value in _DECLARED_NA:
-                    record_field(name, f"{where}计划分析类型填的是占位词“{row.values[name]}”", f"填的是占位词“{row.values[name]}”", sorted(_PLACEHOLDERS | _DECLARED_NA), PLAN_ANALYSIS)
+                    record_field(name, f"{where}计划分析类型填的是占位词“{fields[name].raw}”", f"填的是占位词“{fields[name].raw}”", sorted(_PLACEHOLDERS | _DECLARED_NA), PLAN_ANALYSIS)
                 elif not any(term in value for term in _ANALYSIS):
-                    record_field(name, f"{where}计划分析类型“{row.values[name]}”未写明GR&R、Kappa、Cgk、稳定性、偏倚、线性中的任一种", f"写的是“{row.values[name]}”，没写明分析类型", (), PLAN_ANALYSIS)
+                    record_field(name, f"{where}计划分析类型“{fields[name].raw}”未写明GR&R、Kappa、Cgk、稳定性、偏倚、线性中的任一种", f"写的是“{fields[name].raw}”，没写明分析类型", (), PLAN_ANALYSIS)
             elif value in _PLACEHOLDERS and value not in _DECLARED_NA:
-                record_field(name, f"{where}{label}填的是占位词“{row.values[name]}”", f"填的是占位词“{row.values[name]}”", sorted(_PLACEHOLDERS - _DECLARED_NA))
+                record_field(name, f"{where}{label}填的是占位词“{fields[name].raw}”", f"填的是占位词“{fields[name].raw}”", sorted(_PLACEHOLDERS - _DECLARED_NA))
         if row.values.get("_extra"):
             notes.append(f"{where}{row.values['_extra']}为空")
     plans = read.batch_files(_CP)
@@ -523,11 +538,12 @@ def clause_1(read: MsaFacts) -> ClauseProof:
             for text, place in values:
                 techniques.setdefault(text, []).append(place)
                 plan_names[id(place)] = original_name(plan)
-        planned = {gauge_family(row.gauge) or _c(row.gauge) for row in rows}
+        # An unlisted instrument requires a closed search on the plan side.
+        complete = not limitation and len(gauges) == len(rows)
+        planned = {gauge_family(fact.raw) or _c(fact.raw) for fact in gauges}
         missing_gauges: list[str] = []
         skipped = []
-        written = {_c(row.gauge) for row in rows} - {""}
-        undecided: list[str] = []
+        written = {_c(fact.raw) for fact in gauges} - {""}
         undecided_at: dict[str, list] = {}
         # The control plan's cells that use each gauge family, so a missing plan row points to where the gauge is used.
         uses: dict[str, list] = {}
@@ -554,10 +570,9 @@ def clause_1(read: MsaFacts) -> ClauseProof:
                 skipped.append(technique)
             elif not any(words in name or name in words for name in written):
                 # Neither a gauge this checker knows nor a planned row: whether it is in scope is engineering's call.
-                undecided.append(technique)
                 undecided_at.setdefault(technique, []).extend(used_at)
-        if undecided:
-            named = "、".join(f"“{item}”" for item in dict.fromkeys(undecided[:8]))
+        if complete and undecided_at:
+            named = "、".join(f"“{item}”" for item in undecided_at)
             gaps.append(
                 _gap(
                     "control-plan-coverage",
@@ -568,7 +583,7 @@ def clause_1(read: MsaFacts) -> ClauseProof:
             )
             # What the SQE settles, in plain words; the suite's plan is one, so the question is about the batch.
             # The question sits in this file (one place); where the control plan writes each of them is said in it.
-            at = [place for item in dict.fromkeys(undecided[:8]) for place in undecided_at.get(item, ()) if place.cell is not None]
+            at = [place for item in undecided_at for place in undecided_at.get(item, ()) if place.cell is not None]
             sheets = {(plan_names.get(id(place), ""), place.cell[0].title) for place in at}
             where = f"《{next(iter(sheets))[0]}》工作表「{next(iter(sheets))[1]}」" if len(sheets) == 1 and next(iter(sheets))[0] else ""
 
@@ -576,11 +591,11 @@ def clause_1(read: MsaFacts) -> ClauseProof:
                 found = list(dict.fromkeys(ref(place.cell[1], place.cell[2]) for place in undecided_at.get(item, ()) if place.cell is not None))
                 return f"（{'、'.join(found[:4])}{'等' if len(found) > 4 else ''}）" if where and found else ""
 
-            listed = "、".join(f"“{item}”{cells(item)}" for item in dict.fromkeys(undecided[:8]))
+            listed = "、".join(f"“{item}”{cells(item)}" for item in undecided_at)
             ask = f"控制计划{where}的测量技术写了{listed}，计划表里没有同名的行：其中哪些是量具，要在测量系统分析计划表里设行？"
             # At the plan table's heading row, where such rows are added (the control plan's cells are another file's).
             questions.append(read.question("control-plan-gauges", ask, *tables[0].gauge_headings, span=True, merge_scope="batch"))
-        if missing_gauges:
+        if complete and missing_gauges:
             problems.append(f"控制计划“测量技术/评价方法”列使用的{'、'.join(missing_gauges)}在测量系统分析计划表中没有对应行")
             said = "".join(f"“{words}”" for words in dict.fromkeys(words for gauge in missing_gauges for words in written_as.get(gauge, (gauge,))))
             defects.append(
@@ -589,7 +604,11 @@ def clause_1(read: MsaFacts) -> ClauseProof:
                     f"计划表为控制计划测量技术写的{said}设计划行",
                     f"控制计划测量技术写了{said}，计划表中没有这些量具的行",
                     PLAN_COVERAGE,
-                    (*tables[0].heading.searched_sources, *read.place_sources(place for gauge in missing_gauges for place in uses.get(gauge, ()))),
+                    (
+                        *(site for table in tables for site in table.gauge_headings),
+                        *(gauge.source for gauge in gauges),
+                        *read.place_sources(place for gauge in missing_gauges for place in uses[gauge]),
+                    ),
                 )
             )
     # Reviewer notes follow the conclusion as their own sentences, never glued on after its full stop.
@@ -622,7 +641,7 @@ def clause_1(read: MsaFacts) -> ClauseProof:
         summary = "；".join(problems[:6]) + ("等" if len(problems) > 6 else "")
         return _proof(read, [*identified, *defects, *gaps], (summary, *asides), questions)
     if gaps:
-        return _proof(read, gaps, ("计划表的核心字段已核对，但还不能确认控制计划量具覆盖，需人工复核", *asides), questions)
+        return _proof(read, gaps, ("计划表字段或控制计划量具覆盖尚未核实，需人工复核", *asides), questions)
     return _met(read, f"测量系统分析计划表全部{len(rows)}个有效行的序号及五类核心字段均已填写，计划分析类型明确，控制计划中的量具均有对应行。", asides)
 
 

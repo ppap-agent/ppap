@@ -27,6 +27,7 @@ def verified(result, path):
     [
         ({}, "PASS", "供需双方均签字"),
         ({"contract": True, "controlled": False}, "PASS", "合同章已核实"),
+        ({"unreadable_imprint": None}, "UNABLE", "印迹"),
         ({"controlled": None}, "UNABLE", "印迹尚未核实"),
         ({"controlled": False}, "NG", "未见受控章"),
         ({"blank": True, "controlled": None}, "NG", "空白未签"),
@@ -67,8 +68,11 @@ def test_office_order_checks_each_responsible_party(tmp_path, monkeypatch, facts
         assert ids == {"signature:customer"}
 
 
-@pytest.mark.parametrize(("clipped", "extra_page", "status"), [(False, False, "PASS"), (True, False, "UNABLE"), (False, True, "UNABLE")])
-def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path, monkeypatch, clipped, extra_page, status):
+@pytest.mark.parametrize(
+    ("clipped", "extra_page", "stamp", "status"),
+    [(False, False, "受控", "PASS"), (True, False, "受控", "UNABLE"), (False, True, "受控", "UNABLE"), (False, False, "非受控", "UNABLE"), (False, False, "UNCONTROLLED", "UNABLE")],
+)
+def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path, monkeypatch, clipped, extra_page, stamp, status):
     path = tmp_path / "订货规范.pdf"
     with fitz.open() as doc:
         page = doc.new_page()
@@ -78,8 +82,8 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
             doc.new_page()
         doc.save(path)
 
-    def transcribe(images, prompt, schema, *, name="transcription"):
-        if name == "order_fields":
+    def transcribe(*, images, prompt, response_schema):
+        if response_schema["name"] == "order_fields":
             return {
                 "pages": [
                     {
@@ -89,19 +93,21 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
                         "objects": [
                             {"kind": "supplier_slot", "label": "supplier signature", "state": "signed", "bbox": [0.07, 0.03, 0.30, 0.07]},
                             {"kind": "customer_slot", "label": "customer signature", "state": "signed", "bbox": [0.07, 0.21, 0.30, 0.25]},
-                            {"kind": "controlled_stamp", "label": "受控", "state": "visible", "bbox": [0.07, 0.39, 0.30, 0.43]},
+                            {"kind": "controlled_stamp", "label": stamp, "state": "visible", "bbox": [0.07, 0.39, 0.30, 0.43]},
                         ],
                     }
                 ]
             }
         return {"visible": not (clipped and "需方" in prompt)}
 
-    monkeypatch.setattr("audit.checker_lib.uaes.order_spec.transcribe", transcribe)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", transcribe)
     result = clause_1(path)
     assert result.status == status
     sources = result.evidence.sources
     confirmed = {source.excerpt for source in sources if getattr(source.locator, "region", None)}
-    expected = {"supplier signature：signed", "受控：visible"}
+    expected = {"supplier signature：signed"}
+    if stamp == "受控":
+        expected.add("受控：visible")
     if not clipped:
         expected.add("customer signature：signed")
     assert confirmed == expected
@@ -114,7 +120,8 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
         assert not proof.scope.is_complete and all(isinstance(point, UnreadGap) for point in proof.proof_points())
 
 
-def test_blank_slot_found_before_later_pages_are_read_does_not_claim_a_full_list(tmp_path, monkeypatch):
+@pytest.mark.parametrize("seals_complete", [True, False])
+def test_a_blank_slot_does_not_hide_another_on_a_later_page(tmp_path, monkeypatch, seals_complete):
     path = tmp_path / "订货规范.pdf"
     with fitz.open() as doc:
         page = doc.new_page()
@@ -123,8 +130,8 @@ def test_blank_slot_found_before_later_pages_are_read_does_not_claim_a_full_list
         doc.new_page().insert_text((50, 50), "supplier signature")
         doc.save(path)
 
-    def transcribe(images, prompt, schema, *, name="transcription"):
-        if name == "order_fields":
+    def transcribe(*, images, prompt, response_schema):
+        if response_schema["name"] == "order_fields":
             slot = {"kind": "supplier_slot", "label": "supplier signature", "state": "blank", "bbox": [0.07, 0.03, 0.30, 0.07]}
             return {
                 "pages": [
@@ -139,20 +146,19 @@ def test_blank_slot_found_before_later_pages_are_read_does_not_claim_a_full_list
                             {"kind": "customer_slot", "label": "customer signature", "state": "blank", "bbox": [0.07, 0.57, 0.30, 0.61]},
                         ],
                     },
-                    {"page": 2, "party_slots": "present", "seals_complete": True, "objects": [slot]},
+                    {"page": 2, "party_slots": "present", "seals_complete": seals_complete, "objects": [slot]},
                 ]
             }
         return {"visible": True}
 
-    monkeypatch.setattr("audit.checker_lib.uaes.order_spec.transcribe", transcribe)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", transcribe)
     result = clause_1(path)
     assert result.status == "NG"
     points = verified(result, path).proof_points()
     assert [point.point_id for point in points if isinstance(point, ScopeDefect)] == ["blank-slot"]
-    # Page 2 was never inventoried after the first blank slot, so the listed blanks are not the full set.
-    (gap,) = [point for point in points if isinstance(point, UnreadGap)]
-    assert gap.point_id == "uninventoried-pages" and "第2页未能看过" in gap.reason and gap.sources
-    assert not result.proof.scope.is_complete
+    assert result.proof.scope.is_complete == seals_complete
+    assert {source.locator.page for source in points[0].sources} == {1, 2}
+    assert "第1页" in points[0].observation and "第2页" in points[0].observation
 
 
 def _unsigned_order_spec(path, pages):
@@ -192,10 +198,12 @@ def test_unset_responsibility_slots_are_proved_only_by_consistent_absent_answers
             return {"page": n, "party_slots": "absent", "seals_complete": True, "objects": [*objects, pseudo]}
         return {"page": n, "party_slots": answer, "seals_complete": True, "objects": objects}
 
-    def transcribe(images, prompt, schema, *, name="transcription"):
-        return {"pages": [page(n) for n in range(1, 7)]} if name == "order_fields" else {"visible": True}
+    numbers = iter(range(1, 7))
 
-    monkeypatch.setattr("audit.checker_lib.uaes.order_spec.transcribe", transcribe)
+    def transcribe(*, images, prompt, response_schema):
+        return {"pages": [page(next(numbers)) for _ in images]} if response_schema["name"] == "order_fields" else {"visible": True}
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", transcribe)
     result = clause_1(path)
     assert result.status == status, result.suggestions
     for phrase in phrases:
@@ -204,52 +212,32 @@ def test_unset_responsibility_slots_are_proved_only_by_consistent_absent_answers
     assert {point.point_id for point in proof.proof_points() if isinstance(point, ScopeDefect)} == ({"signature:customer", "signature:supplier"} if status == "NG" else set())
 
 
-@pytest.mark.parametrize(
-    ("imprint", "inventory_complete", "marks_known", "status", "reason"),
-    [
-        (False, False, False, "NG", ("独立印迹证据",)),
-        (False, True, True, "NG", ("独立印迹证据", "独立责任签署证据")),
-        (True, False, True, "NG", ("独立责任签署证据",)),
-        (None, False, True, "ERR", ("后续识读失败",)),
-        (None, True, True, "NG", ("独立责任签署证据",)),
-        (True, True, False, "ERR", ("后续识读失败",)),
-    ],
-)
-def test_read_error_cannot_hide_an_independently_proved_signing_defect(tmp_path, monkeypatch, imprint, inventory_complete, marks_known, status, reason):
-    from audit.checker_lib.uaes.evidence import OriginalReads
-    from audit.checker_lib.uaes.order_spec import MarkInventory
+@pytest.mark.parametrize("blank", [True, False])
+def test_later_page_failure_keeps_only_locally_verified_defects(tmp_path, monkeypatch, blank):
+    path = tmp_path / "order.pdf"
+    with fitz.open() as doc:
+        for _ in range(5):
+            doc.new_page().insert_text((50, 50), "supplier signature")
+        doc.save(path)
 
-    path = tmp_path / "order.xlsx"
+    def transcribe(*, images, prompt, response_schema):
+        if response_schema["name"] != "order_fields":
+            return {"visible": True}
+        if len(images) == 1:
+            raise RuntimeError("page read failed")
+        slot = {"kind": "supplier_slot", "label": "supplier signature", "state": "blank" if blank else "signed", "bbox": [0.07, 0.03, 0.30, 0.07]}
+        return {"pages": [{"page": n, "party_slots": "present", "seals_complete": True, "objects": [slot]} for n in range(1, 5)]}
 
-    def read(doc, item):
-        reads = OriginalReads(doc)
-        source = reads.record({"kind": "xlsx_cell", "sheet": "签署", "cell": "A1"}, "独立签署记录", visual=True)
-        return (
-            MarkInventory(
-                {"controlled": imprint, "contract": False, "supplier": True, "customer": False if marks_known else None},
-                False,
-                "独立印迹证据",
-                "独立责任签署证据",
-                "签署栏尚未看全",
-                all_roles_inventoried=inventory_complete,
-                failure="后续识读失败",
-                witnesses={role: (source,) for role in ("controlled", "contract", "customer")},
-            ),
-            reads.evidence,
-        )
-
-    monkeypatch.setattr("audit.checkers.uaes.U14.checker.read_signatures", read)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", transcribe)
     result = clause_1(path)
-    assert (result.status, result.checks_performed) == (status, 1)
-    assert all(phrase in result.suggestions for phrase in reason)
-    assert result.evidence.sources[0].excerpt == "独立签署记录"
-    if status == "ERR":
-        # A read error without a proved defect is a technical failure, not a proof.
-        assert result.suggestions == "后续识读失败" and result.proof is None
-    else:
-        proof = verified(result, path)
-        # The failed later read stays visible as an open gap beside the independently proved defect.
-        assert any(isinstance(point, UnreadGap) and point.point_id == "read-error" for point in proof.proof_points())
+    if not blank:
+        assert result.status == "ERR" and result.proof is None
+        return
+    assert result.status == "NG"
+    proof = verified(result, path)
+    assert not proof.scope.is_complete
+    assert [point.point_id for point in proof.proof_points() if isinstance(point, ScopeDefect)] == ["blank-slot"]
+    assert any(isinstance(point, UnreadGap) and point.point_id == "read-error" for point in proof.proof_points())
 
 
 @pytest.mark.parametrize(("controlled", "contract", "expected"), [(False, False, "NG"), (False, None, "UNABLE"), (False, True, "PASS")])

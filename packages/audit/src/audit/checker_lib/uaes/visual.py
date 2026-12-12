@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Collection
 from decimal import Decimal, InvalidOperation
@@ -30,6 +31,14 @@ def read_visual_fields(item: AuditInput, fields: dict[str, str], *, native: bool
         reading = VisualReading(dict.fromkeys(fields), frozenset(), exc.sources)
         return reading, read_failure(cause, native=native)
     return reading, unread_field(reading.unavailable_reason) if reading.unavailable_reason is not None else None
+
+
+def controlled_label(text: str) -> bool:
+    label = unicodedata.normalize("NFKC", text).casefold().replace("-", "")
+    compact = "".join(label.split())
+    if any(t in compact for t in ("非受控", "不受控", "未受控", "uncontrolled", "notcontrolled", "noncontrolled")):
+        return False
+    return "受控" in compact or "encontrol" in compact or bool(re.search(r"\bcontrolled\b", label))
 
 
 def controlled_stamp(doc: Original, item: AuditInput, reads: OriginalReads) -> tuple[Presence, str]:

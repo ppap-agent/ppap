@@ -64,7 +64,8 @@ def test_coverage_of_each_obligation(tmp_path, monkeypatch, slots, seals, status
         doc.new_page().insert_text((40, 40), "terms")
         doc.save(path)
     monkeypatch.setattr(
-        "audit.checker_lib.uaes.order_spec.transcribe", lambda *a, **k: {"pages": [{"page": 1, "party_slots": "absent" if slots else "unclear", "seals_complete": seals, "objects": []}]}
+        "audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts",
+        lambda *a, **k: {"pages": [{"page": 1, "party_slots": "absent" if slots else "unclear", "seals_complete": seals, "objects": []}]},
     )
     result = order(path)
     assert result.status == status, result.suggestions
