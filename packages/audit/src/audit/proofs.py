@@ -1165,6 +1165,11 @@ class Marked:
 
 
 @dataclass(frozen=True)
+class ContainsDigit:
+    """Any decimal digit in the original text, with or without a unit."""
+
+
+@dataclass(frozen=True)
 class DelimitedPair:
     separator: str
     left: str
@@ -1235,11 +1240,11 @@ class EachCriterion:
 
     customer: str
     subjects: tuple[str, ...]
-    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect | DecimalPlaces | Marked | DelimitedPair
+    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect | DecimalPlaces | Marked | ContainsDigit | DelimitedPair
     field: str | None = None
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
-        if isinstance(self.predicate, (DecimalPlaces, Marked, DelimitedPair)):
+        if isinstance(self.predicate, (DecimalPlaces, Marked, ContainsDigit, DelimitedPair)):
             return {}
         return dict.fromkeys(self.fields, self.predicate)
 
@@ -1288,6 +1293,38 @@ class EachRow:
         if not isinstance(self.predicate, (DecimalPlaces, ExactlyOne)):
             declarations.update(dict.fromkeys(self.fields, ConditionalCriterion(self.predicate) if self.when else self.predicate))
         return declarations
+
+
+@dataclass(frozen=True)
+class FilledRow:
+    """Every selected column is required once any one of them has a value."""
+
+    customer: str
+    columns: tuple[str, ...]
+    written: NonEmptyExpect
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return dict.fromkeys(self.columns, self.written)
+
+
+@dataclass(frozen=True)
+class RowChoice:
+    """Use the observed discriminator on this row to select one of two frozen predicates."""
+
+    customer: str
+    key: str
+    target: str
+    written: NonEmptyExpect
+    matches: InSetExpect
+    then: tuple[InSetExpect, str]
+    otherwise: tuple[InSetExpect, str]
+
+    @property
+    def columns(self) -> tuple[str, str]:
+        return self.key, self.target
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {self.target: (ConditionalCriterion(*self.then), ConditionalCriterion(*self.otherwise))}
 
 
 @dataclass(frozen=True)
@@ -1351,7 +1388,8 @@ class RowFields:
         return {role: ConditionalCriterion(value) for role, value in self.fields.items()}
 
 
-TableCriterion = EachCriterion | EachRow | RowFields | RowDateOrder | RowPresence | FilledGrid | FormFields | TriggeredColumn
+RowCriterion = EachRow | RowFields | RowDateOrder | RowPresence | FilledRow | RowChoice
+TableCriterion = EachCriterion | RowCriterion | FilledGrid | FormFields | TriggeredColumn
 
 
 @dataclass(frozen=True)
@@ -1364,7 +1402,10 @@ class BoundEach:
 
     def covers(self, doc: Original, rule: str, proof: ClauseProof) -> bool:
         expected = self.select(doc, rule, self.criterion)
-        if proof.target_checks != expected.target_checks or proof.relation_checks or proof.composition or proof.fact_questions or proof.fact_evaluation or proof.scope != expected.scope:
+        if proof.target_checks != expected.target_checks or proof.relation_checks or proof.composition or proof.fact_questions or proof.fact_evaluation:
+            return False
+        # HeaderGap and IncompleteTable guide extraction. Both are UnreadGap on the proof wire.
+        if (proof.scope and proof.scope.model_dump()) != (expected.scope and expected.scope.model_dump()):
             return False
         # Review can supply a newly legible cell. Its checkpoint stays frozen.
         # Structural findings, including unread row keys, cannot be dropped or invented.

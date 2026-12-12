@@ -8,7 +8,6 @@ carriers. Nothing here opens a document format itself except the PSW-only reader
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -19,21 +18,17 @@ from documents.original import Original
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.checker_lib.report_headers import ANNUAL_ANCHORS, absent_header
-from audit.clauses import PreparedProof, clause_rule_text, quote_clause
+from audit.clauses import PreparedProof, clause_rule_text
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.proofs import (
     ClauseProof,
-    ConditionalCriterion,
-    InSetExpect,
     Met,
     PointOutcome,
     ReadScope,
-    ScalarExpect,
-    TargetCheckpoint,
     is_blank_token,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     RequiredTable,
@@ -71,7 +66,6 @@ class Draft:
     rule_text: str
     quotes: tuple[str, ...] = ()
     outcomes: list[PointOutcome] = field(default_factory=list)
-    target_checks: list[TargetCheckpoint] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)
     witnesses: list[EvidenceSource] = field(default_factory=list)
 
@@ -127,12 +121,6 @@ class Draft:
             )
         )
 
-    def require_scalar(self, base: str, field: str, fact: RawFact[Any], criterion: ScalarExpect, *quotes: str) -> bool:
-        proof = check_scalar(fact, criterion, point_id=self.pid(base), field=field, rule_quote=quote_clause(self.rule_text, *quotes, *self.quotes))
-        self.outcomes.extend(proof.outcomes)
-        self.target_checks.extend(proof.target_checks)
-        return proof.status == "PASS"
-
     def filled(
         self,
         base: str,
@@ -163,7 +151,7 @@ class Draft:
             outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary, scope=scope))
         if not outcomes:
             outcomes.append(undetermined_unread(self.carrier, point_id=self.pid("unread"), scope_label="检查范围", reason="未取得可判断的原件内容"))
-        return finish_carrier(self.carrier, outcomes, scope=scope, notes=notes, target_checks=self.target_checks)
+        return finish_carrier(self.carrier, outcomes, scope=scope, notes=notes)
 
 
 @contextmanager
@@ -478,113 +466,9 @@ def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
 
 # ── N16 零部件年度试验要求 ────────────────────────────────────────────────────────────────────────
 
-_ANNUAL = PpapDocumentType.ANNUAL_TEST_REQUIREMENTS
-BIENNIAL_ITEMS = InSetExpect(allowed=("ELV试验", "禁限用", "EMC试验"))
-BIENNIAL_FREQUENCY = InSetExpect(allowed=("每两年",)), "对应行的“测试频率”列内容必须为“每两年”"
-OTHER_FREQUENCY = InSetExpect(allowed=("每年", "每半年")), "对应行的“测试频率”列内容必须为“每年”或“每半年”"
-FREQUENCY_CRITERIA = tuple(ConditionalCriterion(*branch) for branch in (BIENNIAL_FREQUENCY, OTHER_FREQUENCY))
-
 
 def annual_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
     assert carrier.workbook is not None
     named = tuple(sheet for sheet in carrier.workbook.worksheets if compact(sheet.title) == "表格")
     sheets, scope = carrier.select_sheets(content_anchors=ANNUAL_ANCHORS)
     return named or sheets, scope
-
-
-@contextmanager
-def annual(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str) -> Iterator[tuple[Draft | None, tuple[Worksheet, ...], Proof | None, ReadScope | None]]:
-    with opened(doc, batch, clause_id, _ANNUAL, "年度试验要求表格") as (carrier, rule_text, early):
-        draft = Draft(carrier, rule_text, quotes)
-        if early is not None:
-            yield None, (), early, None
-            return
-        found, scope = annual_sheets(carrier)
-        if not found:
-            draft.fail("no-sheet", "原件须含年度试验要求表格", "原件没有名称为“表格”的工作表，也没有含年度试验要求表头的工作表", scope.searched_sources, scope=scope)
-            yield None, (), draft.finish(), scope
-            return
-        yield draft, found, None, scope
-
-
-def annual_columns(
-    doc: Original,
-    batch: GroupContextInput,
-    clause_id: str,
-    columns: dict[str, ColumnBindSpec],
-    row_check: Callable[[Draft, Worksheet, DetailRow, ReadScope], None],
-    *,
-    empty: str,
-    quotes: Sequence[str] = (),
-    stop: Sequence[str] = (),
-    stop_after_empty: int | None = None,
-) -> Proof:
-    with annual(doc, batch, clause_id, *quotes) as (draft, sheets, early, _):
-        if early is not None:
-            return early
-        assert draft is not None
-        scopes: list[ReadScope] = []
-        for sheet in sheets:
-            table = draft.carrier.required_table(
-                sheet,
-                columns,
-                tuple(columns),
-                stop_tokens=stop,
-                stop_after_empty=stop_after_empty,
-                row_filter=lambda fields: any(not isinstance(fact, Read) or not is_blank(fact.raw, ISSUE_BLANK) for fact in fields.values()),
-            )
-            scopes.append(table.scope)
-            if header_failure(draft, table, sheet, f"年度试验要求表格须含{'、'.join(columns)}列", quotes=quotes):
-                continue
-            if not table.rows and not table.scope.unread:
-                draft.fail(f"{sheet.title}!数据行", f"年度试验要求表格须有{empty}", f"{sheet_ref(sheet)}没有{empty}", table.scope.searched_sources, quotes=quotes, scope=table.scope)
-            for row in table.rows:
-                row_check(draft, sheet, row, table.scope)
-        return draft.finish(ReadScope.combine(*scopes), summary="各行符合要求")
-
-
-def check_frequency(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadScope) -> None:
-    base = f"{sheet.title}!R{row.row_index}"
-    item, frequency = row.fields["试验项目"], row.fields["测试频率"]
-    if isinstance(item, Unread):
-        row_gaps(draft, sheet, row, ("试验项目", "测试频率"))
-        return
-    if not draft.filled(f"{base}:试验项目", "试验项目", item, ISSUE_BLANK, scope=scope):
-        if isinstance(frequency, Unread):
-            row_gaps(draft, sheet, row, ("测试频率",))
-        return
-    original_item = draft.carrier.translate_fact(item)
-    if isinstance(original_item, Unread):
-        draft.gap(f"{base}:试验项目", "试验项目", original_item.reason, (original_item.source,))
-        return
-    assert isinstance(original_item, Read)
-    draft.outcomes.append(Met(witnesses=(original_item.source,), summary=f"试验项目为“{original_item.raw}”"))
-    criterion, quote = OTHER_FREQUENCY if BIENNIAL_ITEMS.is_violated_by(str(original_item.raw)) else BIENNIAL_FREQUENCY
-    draft.require_scalar(f"{base}:测试频率", "测试频率", frequency, criterion, quote)
-
-
-def check_sample_count(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadScope) -> None:
-    if row_gaps(draft, sheet, row, ("样本数量",)):
-        return
-    fact = row.fields["样本数量"]
-    assert isinstance(fact, Read)
-    if re.search(r"\d", "".join(str(fact.raw).split())):
-        draft.witness(fact.source)
-    else:
-        draft.fail(
-            f"{sheet.title}!R{row.row_index}:样本数量",
-            "“样本数量”须包含阿拉伯数字",
-            f"“样本数量”为“{fact.raw}”，不含阿拉伯数字",
-            [fact.source],
-            quotes=("每个填写的单元格都须包含阿拉伯数字",),
-        )
-
-
-def check_requirement_columns(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadScope) -> None:
-    for role in ("试验项目", "试验要求", "试验标准/方法"):
-        draft.filled(f"{sheet.title}!R{row.row_index}:{role}", role, row.fields[role], ISSUE_BLANK, quotes=("这三列下的内容均须不为空",))
-
-
-ANNUAL_FREQUENCY = {"试验项目": _spec("试验项目"), "测试频率": _spec("测试频率")}
-ANNUAL_REQUIREMENTS = {"试验项目": _spec("试验项目"), "试验要求": _spec("试验要求"), "试验标准/方法": _spec("试验标准/方法", "试验标准方法")}
-ANNUAL_SAMPLES = {"样本数量": ColumnBindSpec(("样本数量",))}

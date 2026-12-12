@@ -50,6 +50,7 @@ from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
     ClauseProof,
+    ContainsDigit,
     DeadlineCriterion,
     DecimalPlaces,
     DelimitedPair,
@@ -58,6 +59,7 @@ from audit.proofs import (
     EqualsExpect,
     ExactlyOne,
     FilledGrid,
+    FilledRow,
     FormFields,
     Marked,
     MergeScope,
@@ -66,6 +68,8 @@ from audit.proofs import (
     PointOutcome,
     ReadScope,
     RelationCheckpoint,
+    RowChoice,
+    RowCriterion,
     RowDateOrder,
     RowFields,
     RowPresence,
@@ -78,6 +82,7 @@ from audit.proofs import (
     UnreadGap,
     Violated,
     is_blank_token,
+    proof_all,
     proof_any,
 )
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_each, check_scalar
@@ -290,6 +295,7 @@ class RequiredTable:
 class SelectedFields:
     entries: tuple[tuple[str, RawFact[Any]], ...]
     layout: tuple[PointOutcome, ...] = ()
+    scope: ReadScope | None = None
 
 
 @dataclass(frozen=True)
@@ -405,7 +411,23 @@ def _exactly_one(carrier: CarrierWorkbook, rule: str, point: str, facts: Sequenc
     return violated_scope(carrier, point_id=point, requirement=f"{choice.role}列必须且仅能勾选一列", observation=f"{choice.role}勾选了 {len(selected)} 列", rule_text=rule, sources=selected or sources)
 
 
-def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowFields | RowDateOrder | RowPresence, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
+def _populated_row(carrier: CarrierWorkbook, rule: str, point: str, row: DetailRow, each: FilledRow | RowChoice) -> ClauseProof:
+    facts = {role: row.fields[role] for role in each.columns}
+    active = any(isinstance(value, Read) and not is_blank_token(value.raw, blank_tokens=each.written.blank_tokens) for value in facts.values())
+    if not active:
+        # A row containing only unread and blank cells might be a spacer. Blank neighbours are not defects yet.
+        return proof_all(*(check_scalar(value, each.written, point_id=f"{point}/{role}", field=role, rule_quote=rule) for role, value in facts.items() if not isinstance(value, Read)))
+    if isinstance(each, FilledRow):
+        return proof_all(*(check_scalar(value, each.written, point_id=f"{point}/{role}", field=role, rule_quote=rule) for role, value in facts.items()))
+    key = facts[each.key]
+    if not isinstance(key, Read) or is_blank_token(key.raw, blank_tokens=each.written.blank_tokens):
+        return check_scalar(key, each.written, point_id=f"{point}/{each.key}", field=each.key, rule_quote=rule)
+    predicate, quote = each.otherwise if each.matches.is_violated_by(str(key.raw)) else each.then
+    target = check_scalar(facts[each.target], predicate, point_id=f"{point}/{each.target}", field=each.target, rule_quote=quote)
+    return ClauseProof(outcomes=(Met(witnesses=(key.source,)), *target.outcomes), target_checks=target.target_checks)
+
+
+def prove_rows(carrier: CarrierWorkbook, rule: str, each: RowCriterion, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.columns))
     selection = select(carrier, rule, each.columns)
@@ -416,6 +438,11 @@ def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowFields | 
         raise ClauseReadError("未取得应查行或范围证据。", None)
     checks: list[TargetCheckpoint] = []
     for point, row in selection.rows:
+        if isinstance(each, (FilledRow, RowChoice)):
+            proof = _populated_row(carrier, rule, point, row, each)
+            outcomes.extend(proof.outcomes)
+            checks.extend(proof.target_checks)
+            continue
         if isinstance(each, RowPresence):
             outcomes.append(_row_presence(carrier, rule, point, row, each))
             continue
@@ -648,9 +675,15 @@ def prove_grid(carrier: CarrierWorkbook, rule: str, grid: FilledGrid, select: Ca
     return ClauseProof(outcomes=(*selection.layout, *(item for branch in alternatives for item in branch.outcomes)))
 
 
-def _mark(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact: RawFact[Any], predicate: Marked) -> PointOutcome:
+def _characters(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact: RawFact[Any], predicate: Marked | ContainsDigit) -> PointOutcome:
     if isinstance(fact, Unread):
         return undetermined_unread(carrier, point_id=point, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ())
+    if isinstance(predicate, ContainsDigit):
+        if isinstance(fact, MissingSlot):
+            return violated_scope(carrier, point_id=point, requirement=f"填写{role}", observation=f"缺少{role}", rule_text=rule, scope=fact.searched)
+        if any(char.isdecimal() for char in str(fact.raw)):
+            return Met(point_id=point, witnesses=(fact.source,))
+        return violated_scope(carrier, point_id=point, requirement=f"{role}须包含阿拉伯数字", observation=f"{role}不含阿拉伯数字", rule_text=rule, sources=(fact.source,))
     if isinstance(fact, MissingSlot):
         return violated_scope(carrier, point_id=point, requirement=f"应勾选{role}", observation="选项左侧没有勾选位置", rule_text=rule, scope=fact.searched)
     sources = (fact.source, fact.label_source) if fact.label_source else (fact.source,)
@@ -664,8 +697,10 @@ def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.fields))
     outcomes: list[PointOutcome] = []
     checks: list[TargetCheckpoint] = []
+    scopes = []
     for subject, role in zip(each.subjects, each.fields, strict=True):
         selected = select(carrier, rule, subject)
+        scopes.append(selected.scope)
         if not selected.entries:
             if not any(isinstance(item, (Violated, Undetermined)) for item in selected.layout):
                 raise ClauseReadError("未取得应查字段或范围证据。", None)
@@ -674,9 +709,9 @@ def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select:
                 proof = _form_value(carrier, rule, point, role, fact, each.predicate)
                 outcomes.extend(proof.outcomes)
                 checks.extend(proof.target_checks)
-        elif isinstance(each.predicate, Marked):
+        elif isinstance(each.predicate, (Marked, ContainsDigit)):
             for point, fact in selected.entries:
-                outcomes.append(_mark(carrier, rule, point, role, fact, each.predicate))
+                outcomes.append(_characters(carrier, rule, point, role, fact, each.predicate))
         elif isinstance(each.predicate, DecimalPlaces):
             for point, fact in selected.entries:
                 outcomes.append(_precision(carrier, rule, point, role, fact, each.predicate))
@@ -685,7 +720,7 @@ def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select:
             outcomes.extend(proof.outcomes)
             checks.extend(proof.target_checks)
         outcomes.extend(selected.layout)
-    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
+    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks), scope=ReadScope.combine(*scopes))
 
 
 @dataclass
