@@ -3862,6 +3862,24 @@ def test_a_waiting_submission_of_a_work_item_that_ended_meanwhile_is_not_accepte
         assert space.submission(waited)[:2] == ("blocked", "work_item_ended") and space.charged() == (0, [])
 
 
+def test_return_waits_for_readable_attachment_feedback_before_notifying_once(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        host.definitions.append({"field_key": "feedback", "field_alias": "ppap_fix_field_files", "field_type_key": "multi_text", "field_name": "整改意见"})
+        space.handed_round(unable=1)
+        [item] = space.review().json()["items"]
+        host.locked.add("feedback")
+        before = len(host.comments)
+        decision = space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "补充公差"}])
+        assert decision.json()["review"]["state"] == "returned"
+        assert len(host.comments) == before
+        calls = len(host.node_calls)
+        host.locked.remove("feedback")
+        space.write_all()
+        assert "补充公差" in host.values["feedback"]
+        assert len(host.comments) == before + 1 and len(host.node_calls) == calls
+
+
 def test_only_supplier_words_reach_the_field_selected_for_an_sqe_return(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         host = space.host

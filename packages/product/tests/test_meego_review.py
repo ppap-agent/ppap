@@ -340,7 +340,7 @@ def test_every_stance_is_written_to_the_checks_record_under_marks_both_the_round
     )
 
 
-def test_a_checks_record_too_long_is_cut_from_the_end_and_says_how_many_items_it_does_not_list():
+def test_long_review_keeps_each_stance_and_the_reviewers_own_words():
     items = [
         {
             "key": f"2-S{index}",
@@ -356,13 +356,12 @@ def test_a_checks_record_too_long_is_cut_from_the_end_and_says_how_many_items_it
         }
         for index in range(1, 31)
     ]
-    whole, short = checks_markdown(2, items), checks_markdown(2, items, 800)
-    assert len(short) <= 800 < len(whole) and "未在这里列出" not in whole
-    listed = [line.split("）", 1)[0] for line in short.splitlines() if line.startswith("2-S")]
-    unlisted = int(short.rsplit("另有 ", 1)[1].split(" 项未在这里列出。", 1)[0])
-    assert listed == [f"2-S{index}" for index in range(1, len(listed) + 1)] and len(listed) + unlisted == 30 and 0 < len(listed) < 30
-    # The count and the decision speak for all of them, and the note on what is cut is the record's last line.
-    assert short.startswith("**第 2 轮评审结果：完全认可**\n\n第 2 轮有 30 项，SQE 的表态如下。\n\n") and short.endswith(f"\n\n另有 {unlisted} 项未在这里列出。\n")
+    for item in items:
+        item["words"] = item["number"] + "的原话" * 400
+    whole = checks_markdown(2, items)
+    for item in items:
+        assert item["words"] in whole
+    assert whole.count("【认可】") == len(items)
 
 
 def test_the_condition_list_holds_exactly_the_conditionally_approved_items_and_the_same_review_gives_the_same_bytes():
@@ -401,4 +400,5 @@ def test_native_return_keeps_each_target_and_never_truncates_or_activates_user_m
     text = returned_markdown(2, returned)
     assert text and "附件 · A_v1.pdf：更换" in text and "附件 · B.pdf：" in text and "请重新提交" in text
     assert "@" not in text and "https://" not in text and "None" not in text
-    assert returned_markdown(2, returned, limit=len(text) - 1) is None
+    long = [{"words": "整改" * 18000}, {"words": "请补齐最后一项"}]
+    assert all(item["words"] in returned_markdown(2, long) for item in long)

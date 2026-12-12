@@ -26,9 +26,7 @@ finding), once, in the first file; the same goes for the SQE's checks, never on 
 group's 「另见」 are read as one line.
 
 The ``Sheet`` is kept with the round's result writeback the first time it is computed, and everything after reads that
-copy: 「PPAP 审核意见」 (the supplier's record), 「PPAP 核对项」 (the SQE's) and the node control. Only the records are
-cut to what Feishu Project takes; every item stays numbered as kept (INV-01), and the record says how many it does not
-list.
+copy: 「PPAP 审核意见」 (the supplier's record), 「PPAP 核对项」 (the SQE's) and the node control. Keep every item and its original number in both records.
 """
 
 from __future__ import annotations
@@ -53,16 +51,11 @@ INCOMPLETE_NOTE = "本条还有其他要求，改好后会一并重新判定。"
 # What the supplier does with the list, and where to say an item looks wrong (#389 roles: 认为判错就在评论里 @SQE).
 LEAD = "以下各项都改好、补齐后，在对应的栏里换上新文件，再点「提交」。认为哪一项判得不对，在评论里写编号并 @SQE 说明。"
 MISSING_GROUP = "缺少的文件"
-# A record cut short says where every item stays listed: the control in the hand-in node.
-CUT_SUPPLIER = "另有 {count} 处未在这里列出，逐条见递交节点里的「PPAP 预审」控件。"
-CUT_CHECKS = "另有 {count} 项未在这里列出。"
 # Where an item sits in its file, as a key that sorts: the whole file first, a place nobody can find last.
 WHOLE = (0, 0, 0, 0, 0)
 NOWHERE = (9, 0, 0, 0, 0)
 # What an SQE checks when a whole file could not be audited.
 SQE_CHECKS = "核对这份文件"
-# Feishu Project documents no length for rich text but refuses a value too long (50006, /b/helpcenter/1p8d7djs/3e73r2k5).
-MARKDOWN_LIMIT = 30_000
 # Characters no text may carry (the same set spreadsheet XML refuses).
 _CONTROL = re.compile(r"[\000-\010\013\014\016-\037]")
 
@@ -872,7 +865,7 @@ def _title(number: int, fixes: int, missing: int) -> str:
     return f"PPAP 第 {number} 轮意见 · 需修改 {fixes + missing} 处{split}"
 
 
-def _record(title: str, sheet: Sheet, groups: list[tuple[Group, list[Row | SeeAlso]]], unlisted: int) -> str:
+def render(sheet: Sheet, title: str) -> str:
     """Feishu Project rich text. Every line starts with PPAP's own words; numbers are plain text, one paragraph per item,
     since Feishu Project restarts every Markdown ordered list at 1."""
     lines = [f"**{title}**"]
@@ -880,38 +873,15 @@ def _record(title: str, sheet: Sheet, groups: list[tuple[Group, list[Row | SeeAl
         lines += ["", tally]
     if any(group.count for group in sheet.groups):
         lines += ["", LEAD]
-    for group, rows in groups:
-        if rows:
+    for group in sheet.groups:
+        if rows := group.rows:
             lines += ["", _group_title(group)]
             lines += [line for row in rows if isinstance(row, Row) for line in ("", _supplier_line(row))]
             if seen := [row for row in rows if isinstance(row, SeeAlso)]:
                 lines += ["", see_also_line(seen)]
-    if unlisted:
-        lines += ["", CUT_SUPPLIER.format(count=unlisted)]
     if sheet.checks:
         lines += ["", f"另有 {len(sheet.checks)} 项由 SQE 在评审节点逐项确认。"]
     return "\n".join(lines) + "\n"
-
-
-def render(sheet: Sheet, title: str, limit: int = MARKDOWN_LIMIT) -> str:
-    """「PPAP 审核意见」: the supplier's record of the round. Whole, else without the last items of the longest group
-    one at a time (and the 「另见」 that point to them, and a group left empty), saying how many are not listed. Numbers,
-    counts and the groups' tally stay as kept."""
-    groups = [(group, list(group.rows)) for group in sheet.groups]
-    unlisted = 0
-    text = _record(title, sheet, groups, unlisted)
-    while len(text) > limit:
-        rows = max((rows for _group, rows in groups), key=lambda rows: sum(isinstance(row, Row) for row in rows), default=[])
-        cut = next((row for row in reversed(rows) if isinstance(row, Row)), None)
-        if cut is None:
-            break
-        rows.remove(cut)
-        for _group, others in groups:
-            others[:] = [row for row in others if not (isinstance(row, SeeAlso) and row.number == cut.number)]
-        unlisted += 1
-        # Measured again each time: a group left empty loses its title too, and the sentence on what is cut is added.
-        text = _record(title, sheet, groups, unlisted)
-    return text
 
 
 def checks_title(number: int, count: int) -> str:
@@ -920,23 +890,11 @@ def checks_title(number: int, count: int) -> str:
     return f"第 {number} 轮有 {count} 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。" if count else f"第 {number} 轮没有要 SQE 核对的项。"
 
 
-def _checks_record(number: int, sheet: Sheet, checks: Sequence[Check], unlisted: int) -> str:
+def render_checks(number: int, sheet: Sheet) -> str:
     lines = [f"**{checks_title(number, len(sheet.checks))}**"]
-    for check in checks:
+    for check in sheet.checks:
         lines += ["", _check_line(check)]
-    if unlisted:
-        lines += ["", CUT_CHECKS.format(count=unlisted)]
     return "\n".join(lines) + "\n"
-
-
-def render_checks(number: int, sheet: Sheet, limit: int = MARKDOWN_LIMIT) -> str:
-    """「PPAP 核对项」: what the SQE checks at approval in round ``number``, cut from the end when too long."""
-    checks = list(sheet.checks)
-    text = _checks_record(number, sheet, checks, 0)
-    while len(text) > limit and checks:
-        checks.pop()
-        text = _checks_record(number, sheet, checks, len(sheet.checks) - len(checks))
-    return text
 
 
 def incomplete_title(number: int) -> str:
@@ -957,7 +915,6 @@ def build_opinion(
     round_inputs: Sequence[dict],
     customer: str,
     execution: str = "completed",
-    limit: int = MARKDOWN_LIMIT,
 ) -> Opinion:
     """The opinion of round ``number`` of a work item.
 
@@ -981,4 +938,4 @@ def build_opinion(
     sheet = _sheet(round, number, supplier, [*customer_items, *technical])
     conclusion = "NG" if supplier else "UNKNOWN" if customer_items or technical else "PASS"
     title = _title(number, len(supplier) - missing, missing)
-    return Opinion(conclusion, title, render(sheet, title, limit), render_checks(number, sheet, limit), counts, sheet)
+    return Opinion(conclusion, title, render(sheet, title), render_checks(number, sheet), counts, sheet)

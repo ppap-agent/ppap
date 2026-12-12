@@ -50,7 +50,6 @@ from product.meego_writeback import (
     RELEASE_LABEL,
     Steps,
     changed_since,
-    checks_marks,
     comment_marks,
     comment_text,
     handed_marks,
@@ -59,9 +58,7 @@ from product.meego_writeback import (
     held_text,
     mention,
     node_refusal_text,
-    open_mark,
     open_text,
-    opinion_marks,
     refusal_of,
     refused_reason,
     returned_marks,
@@ -1393,7 +1390,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return steps.upload(user_key, chosen["list_field_key"], meego_review.list_name(number), meego_review.list_workbook(number, items))
 
         def write_stances() -> dict:
-            return steps.text(user_key, meego_review.checks_markdown(number, items), meego_review.review_marks(number), CHECKS, "checks")
+            receipt = steps.text(user_key, meego_review.checks_markdown(number, items), number, CHECKS, "checks", rejecting=decision == "rejected")
+            if items and receipt["state"] not in {"written", "unchanged"}:
+                return {"state": "unknown"}
+            return receipt
 
         def refused_text(name: str, exc: MeegoError) -> str:
             if exc.refusal == "permission":
@@ -1452,7 +1452,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 ("comment", notify_return),
             ]
             for name, step in rest:
-                if receipts.get(name, {}).get("state") in DONE | {"refused"}:
+                if name == "comment" and receipts.get("opinion", {}).get("state") not in {"written", "unchanged"}:
+                    break
+                # A return can unlock the attachment before its feedback becomes writable.
+                delivered = {"written", "unchanged"} if name == "opinion" else DONE | {"refused"}
+                if receipts.get(name, {}).get("state") in delivered:
                     continue
                 try:
                     keep(name, {**step(), "by": user_key})
@@ -1574,8 +1578,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         return run(
             [
                 ("clear", lambda user_key: steps.clear(user_key, remember)),
-                ("opinion", lambda user_key: steps.text(user_key, open_text(number), [open_mark(number)])),
-                ("checks", lambda user_key: steps.text(user_key, open_text(number), [open_mark(number)], CHECKS, "checks")),
+                ("opinion", lambda user_key: steps.text(user_key, open_text(number), number)),
+                ("checks", lambda user_key: steps.text(user_key, open_text(number), number, CHECKS, "checks")),
             ],
             plan["writers"],
             receipts,
@@ -1674,11 +1678,17 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # A result that found the files changed already told the submitter so: that comment is the one.
             return steps.comment(user_key, void_comment(number, who, cause), (*void_marks(number), f"第 {number} 轮：文件在审核期间改过", f"第 {number} 轮：资料在审核期间改过"), "void")
 
+        def remember_notice(step: str, digest: str) -> str:
+            key = f"{step}_digest"
+            if key not in job:
+                meego_writebacks.note(store, job, {key: digest})
+            return job[key]
+
         done = run(
             [
                 ("release", lambda user_key: steps.release(user_key, seen)),
-                ("notice", lambda user_key: steps.notice(user_key, number, seen, cause=cause)),
-                ("checks_notice", lambda user_key: steps.notice(user_key, number, seen, CHECKS, "checks_notice", cause)),
+                ("notice", lambda user_key: steps.notice(user_key, number, seen, cause=cause, remember=remember_notice)),
+                ("checks_notice", lambda user_key: steps.notice(user_key, number, seen, CHECKS, "checks_notice", cause, remember=remember_notice)),
                 # A round still being audited says so in the comment its result ends with.
                 *([("comment", comment)] if state["finished"] else []),
             ],
@@ -1767,13 +1777,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         def opinion_text(user_key: str) -> dict:
             text = (f"**{void_text(number, meego_writebacks.MATERIALS)}**\n\n" if changed() else "") + markdown
             notes = attachment_notes(number, plan["materials"], sheet=sheet) if not changed() else {}
-            return steps.text(user_key, text, opinion_marks(number), notes=notes)
+            return steps.text(user_key, text, number, notes=notes)
 
         def checks_text(user_key: str) -> dict:
             # A work item without 「PPAP 核对项」 (「补齐字段」 adds it) gets nothing here: the step counts as done and
             # 「PPAP 审核意见」 stays the supplier's record.
             text = (f"**{void_text(number, meego_writebacks.MATERIALS)}**\n\n" if changed() else "") + checks
-            return steps.text(user_key, text, checks_marks(number), CHECKS, "checks")
+            return steps.text(user_key, text, number, CHECKS, "checks")
 
         def conclude(user_key: str) -> dict:
             # A conclusion speaks for the files the round read, and only once it ran to its end.

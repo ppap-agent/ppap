@@ -672,12 +672,9 @@ class MeegoClient:
         return str(value.get("doc_text") or "") if isinstance(value, dict) else value if isinstance(value, str) else ""
 
     def field_text(self, user_key: str, item: WorkItemRef, field_key: str) -> str:
-        """What a rich-text field reads now, as plain text and as Markdown together; empty when it holds nothing."""
-        field = self._field_value(user_key, item, field_key, markdown=True) or {}
-        value = field.get("field_value")
-        written = field.get("field_value_markdown")
-        texts = [value.get("doc_text") if isinstance(value, dict) else value if isinstance(value, str) else None, written.get("markdown") if isinstance(written, dict) else None]
-        return "\n".join(str(text) for text in texts if text)
+        """Plain text visible in a rich-text field, without a second copy of the Markdown."""
+        value = self.field_values(user_key, item, [field_key])[field_key]
+        return str(value.get("doc_text") or "") if isinstance(value, dict) else value if isinstance(value, str) else ""
 
     def set_markdown(self, user_key: str, item: WorkItemRef, field_key: str, markdown: str, idempotency: str) -> None:
         """Replace a rich-text field with Markdown: /b/helpcenter/1p8d7djs/3e73r2k5 (field_value_markdown)."""
