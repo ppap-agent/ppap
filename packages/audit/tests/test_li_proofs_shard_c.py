@@ -585,3 +585,47 @@ def test_an_empty_severity_cell_has_its_own_frozen_presence_requirement(tmp_path
     (defect,) = proof.proof_points()
     assert proof.status == "NG" and defect.actual == "" and defect.expect == pfmea.RATING_REQUIRED
     assert defect.source.locator.cell == "E10" and proof.target_checks[0].locator == defect.source.locator
+
+
+@pytest.mark.parametrize("clause", [2, 3, 4])
+def test_full_width_section_is_not_an_operation(tmp_path, clause):
+    book = flow_book()
+    sheet = book.active
+    sheet.delete_rows(10)
+    sheet["A10"] = "下道工序"
+    sheet.merge_cells("A10:M10")
+    proof = verify(tmp_path, f"L11:{clause}", book)
+    assert proof.status == "NG"
+
+
+def test_vertical_operation_merge_still_checks_the_last_classified_row(tmp_path):
+    book = flow_book()
+    sheet = book.active
+    sheet.merge_cells("B10:B11")
+    sheet["G11"] = "X"
+    assert verify(tmp_path, "L11:3", book).status == "NG"
+
+
+def test_category_cannot_shift_into_an_adjacent_column_after_a_merge(tmp_path):
+    book = flow_book()
+    sheet = book.active
+    sheet.merge_cells("F10:G10")
+    sheet["H10"] = "G"
+    assert verify(tmp_path, "L11:3", book).status == "UNABLE"
+
+
+@pytest.mark.parametrize("first", [None, "备注", "#DIV/0!"])
+def test_category_requires_a_separate_first_header(tmp_path, first):
+    book = flow_book()
+    book.active["E9"] = first
+    proof = verify(tmp_path, "L11:3", book)
+    assert proof.status == ("UNABLE" if first == "#DIV/0!" else "NG")
+
+
+def test_flow_checks_late_operations_until_the_notes_row(tmp_path):
+    book = flow_book()
+    sheet = book.active
+    sheet["B93"], sheet["G93"] = "包装", "X"
+    assert verify(tmp_path, "L11:3", book).status == "NG"
+    sheet["A92"] = "说明"
+    assert verify(tmp_path, "L11:3", book).status == "PASS"

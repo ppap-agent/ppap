@@ -468,7 +468,7 @@ def detail(
     min_hits: int = 2,
     band: int = 2,
     stops: Sequence[str] = (),
-    blank_streak: int = 80,
+    blank_streak: int | None = None,
     blank: Sequence[str] = DEFAULT_BLANK,
     expand: bool = True,
     section_headers: bool = False,
@@ -516,7 +516,7 @@ def detail(
         active = any(isinstance(fact, Unread) or filled(raw(fact), blank) for fact in anchor_facts)
         if not active:
             blank_count += bool(rows)
-            if blank_count >= blank_streak:
+            if blank_streak is not None and blank_count >= blank_streak:
                 break
             row += 1
             continue
@@ -693,6 +693,7 @@ def flow_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, definiti
         max_cols=80,
         stops=("说明",),
         expand=not definitions,
+        section_headers=True,
         compact_match=False,
     )
 
@@ -1091,26 +1092,44 @@ def _category_sources(proof: Proof, *facts: RawFact[Any]) -> Iterator[EvidenceSo
         yield source
 
 
+def process_category(proof: Proof, table: Detail, field: str) -> int | None:
+    sheet = table.sheet
+    row, col = table.headers[field]
+    right = sheet.right_of(row, col)
+    second = sheet.cell(row, right)
+    if not proof.observe("特性类别", second):
+        return None
+    if "特性类别" not in compact(raw(second)):
+        proof.fail("特性类别", "在过程特殊特性列右侧紧邻设置特性类别列", "未找到过程特殊特性对应的类别列", *fact_sources(second))
+        return None
+    preceding = [sheet.cell(row, index) for index in range(1, col)]
+    first = next((fact for fact in preceding if "特性类别" in compact(raw(fact))), None)
+    if first is None:
+        if proof.observe("特性类别", *preceding):
+            proof.fail("特性类别", "提供两个特性类别列", "过程特殊特性之前缺少第一个特性类别表头", sheet.region(row, row, right))
+        return None
+    proof.met(*fact_sources(first, second))
+    return right
+
+
 def flow_content(proof: Proof, table: Detail, field: str, *, category: bool = False) -> None:
     if not require_rows(proof, table, "工序名称"):
         return
     sheet = table.sheet
-    category_header = None
-    if category:
-        header_row, col = table.headers[field]
-        category_header = sheet.cell(header_row, sheet.right_of(header_row, col))
-        if not proof.observe("特性类别", category_header):
-            return
-        if "特性类别" not in compact(raw(category_header)):
-            proof.fail("特性类别", "在过程特殊特性列右侧紧邻设置特性类别列", "未找到过程特殊特性对应的类别列", *fact_sources(category_header))
-            return
+    category_col = process_category(proof, table, field) if category else None
+    if category and category_col is None:
+        return
     records = []
     for row in table.rows:
         name, fact = table.fact(row, "工序名称"), table.fact(row, field)
         if not proof.observe("工序名称", name):
             continue
-        if category:
-            marker = sheet.cell(row, sheet.right_of(row, table.column(field)))
+        if category_col is not None:
+            marker = sheet.cell(row, category_col)
+            merged = sheet.merge(row, category_col)
+            if merged is not None and merged.min_col < category_col:
+                proof.gap("特性类别", "特性类别与左侧字段合并，无法独立核实本行类别", *fact_sources(marker))
+                continue
             if not proof.observe("特性类别", marker):
                 continue
             if compact(raw(marker)).lower() not in FLOW_GZX:
