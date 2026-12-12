@@ -3316,7 +3316,7 @@ def test_a_round_whose_materials_changed_meanwhile_writes_no_conclusion_and_says
 
         # The supplier replaces a file while the round is audited.
         host.files[0] = {**host.files[0], "uid": "replaced-file"}
-        round_id = space.finish_round()
+        round_id = space.finish_round(ng=1)
         space.write_all()
         opinion = host.values["field_opinion"]
         assert host.values["field_ppap"] is None and opinion.splitlines()[0] == f"**{void_text(1, 'materials')}**" and "**PPAP 第 1 轮意见" in opinion
@@ -3332,6 +3332,14 @@ def test_a_round_whose_materials_changed_meanwhile_writes_no_conclusion_and_says
         assert client.post(EVENTS, json=materials_event("late")).status_code == 200
         space.write_all()
         assert len(host.comments) == 1 and host.values["field_ppap"] is None
+        # After the server verifies the replacement, the supplier can submit the same filename again.
+        current = space.written_round(unable=1)
+        listed = space.items()
+        assert listed["round"] == {"id": current, "number": 2}
+        shown = space.summary()
+        assert shown["items_round"] == current and shown["round"]["check_items"] == 1
+        assert listed["groups"] == []
+        assert "没有写检验频次" not in host.values["field_opinion"]
 
 
 def test_the_approval_plan_lists_writebacks_that_wait_or_were_refused_and_a_refused_request_is_sent_as_nobody_else(auth_store_factory, monkeypatch):
