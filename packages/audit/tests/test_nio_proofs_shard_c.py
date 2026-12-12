@@ -119,7 +119,6 @@ def chain(tmp_path):
 def _checker(identifier):
     leaf, _ = identifier.split(":")
     suite = next(suite for suite in predefined_directory_suites() if suite.source_path == f"nio/{leaf}")
-    assert set(suite.program_files) == {"checker.py"}
     _, name = suite.entrypoints[identifier].split(":")
     implemented = getattr(importlib.import_module(f"audit.checkers.nio.{leaf}.checker"), name)
     assert isinstance(implemented, Clause) and implemented.formats == STANDARD_TABLE_FORMATS

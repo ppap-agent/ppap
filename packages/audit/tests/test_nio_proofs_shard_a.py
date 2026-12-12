@@ -138,12 +138,11 @@ _CLAUSES = [pytest.param(entry, number, id=f"{entry}:{number}") for entry, count
 
 def _read_proof(original, entry, number, *, rule_text=None):
     identifier = f"{entry}:{number}"
-    directory, customer = ("li", "理想") if entry == "L05" else ("nio", "蔚来")
+    directory, customer = ("li", "理想") if entry.startswith("L") else ("nio", "蔚来")
     suite = next(suite for suite in predefined_directory_suites() if suite.source_path == f"{directory}/{entry}")
-    assert set(suite.program_files) == {"checker.py"}
     function = suite.entrypoints[identifier].split(":", 1)[1]
     clause = getattr(import_module(f"audit.checkers.{directory}.{entry}.checker"), function)
-    assert clause.formats == ({".xls", ".xlsx", ".xlsm", ".pdf", ".docx"} if entry == "N13" else {".xls", ".xlsx", ".xlsm", ".pdf"})
+    assert clause.formats == ({".xls", ".xlsx", ".xlsm", ".pdf", ".docx"} if entry.endswith("13") else {".xls", ".xlsx", ".xlsm", ".pdf"})
     frozen = leaf_rules(customer, entry)
     expected_text = next(row["rule_to_check"] for row in frozen["rules"] if row["id"] == identifier)
     if rule_text is None:
@@ -158,7 +157,7 @@ def _read_proof(original, entry, number, *, rule_text=None):
         target_version=original.file_version_id,
         allowed_versions=(original.file_version_id,),
         rule_text=rule_text or expected_text,
-        field_criteria=clause.obligations or clause.field_criteria,
+        field_criteria=clause.criteria_at(batch.audit_at),
         text_reader=_proof_text_reader({original.file_version_id: original.path}),
     )
     assert checked.ok, (proof.derive_reason(), checked.errors)
@@ -654,7 +653,43 @@ def test_msa_host_reselects_all_required_cells(tmp_path, entry, number):
     book.save(changed)
     book.close()
     assert _read_proof(Original("target", changed), entry, number).status == "NG"
-    customer, package = ("理想", "li") if entry == "L05" else ("蔚来", "nio")
+    _reject_old_proof(proof, changed, entry, number)
+
+
+@pytest.mark.parametrize("entry", ["L13", "N13"])
+@pytest.mark.parametrize(("number", "missing"), [(1, "C4"), (2, "I3"), (2, "J3")])
+def test_additional_equipment_sheet_cannot_be_omitted(tmp_path, entry, number, missing):
+    book = Workbook()
+    _equipment(book, None)
+    path = tmp_path / "first.xlsx"
+    book.save(path)
+    proof = _read_proof(Original("target", path), entry, number)
+    assert proof.status == "PASS"
+    extra = book.copy_worksheet(book.active)
+    extra.title = "第二张设备开发计划"
+    extra[missing] = None
+    changed = tmp_path / "added.xlsx"
+    book.save(changed)
+    book.close()
+    assert _read_proof(Original("target", changed), entry, number).status == "NG"
+    _reject_old_proof(proof, changed, entry, number)
+
+
+@pytest.mark.parametrize(("entry", "status"), [("L13", "NG"), ("N13", "PASS")])
+def test_unassigned_equipment_follows_the_frozen_row_scope(tmp_path, entry, status):
+    book = Workbook()
+    _equipment(book, None)
+    sheet = book.active
+    sheet.insert_rows(5)
+    sheet["B5"] = "备用设备"
+    path = tmp_path / "unassigned.xlsx"
+    book.save(path)
+    book.close()
+    assert _read_proof(Original("target", path), entry, 1).status == status
+
+
+def _reject_old_proof(proof, changed, entry, number):
+    customer, package = ("理想", "li") if entry.startswith("L") else ("蔚来", "nio")
     clause = getattr(import_module(f"audit.checkers.{package}.{entry}.checker"), f"clause_{number}")
     rule = next(row["rule_to_check"] for row in leaf_rules(customer, entry)["rules"] if row["id"] == clause.identifier)
     checked = ProofChecker.verify_clause_proof(

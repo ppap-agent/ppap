@@ -1,35 +1,22 @@
 """设备开发与验收清单。"""
 
-from audit.checker_lib.nio.proof_shard_a import (
-    EQUIPMENT_ACCEPTANCE,
-    EQUIPMENT_ALIASES,
-    EQUIPMENT_BLANKS,
-    EQUIPMENT_DEVELOPMENT,
-    EQUIPMENT_EXCLUDE,
-    EQUIPMENT_SHEETS,
-    WORKBOOK_BLANKS,
-    ClauseEvidence,
-    aliases_match,
-    check_workbook,
-    label_cells,
-    read_table,
-    same_row_header,
-    text,
-)
-from audit.clauses import PreparedProof, clause
-from audit.contracts import GroupContextInput
+from functools import partial
+
+from audit.checker_lib.equipment import EQUIPMENT_ALIASES, EQUIPMENT_EXCLUDE, EQUIPMENT_SHEETS, acceptance, development
+from audit.checker_lib.nio.proof_shard_a import WORKBOOK_BLANKS, ClauseEvidence, aliases_match, label_cells, read_table, same_row_header
+from audit.clauses import clause
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource
-from audit.proofs import ClauseProof, is_blank_token
+from audit.proofs import is_blank_token
 from audit.tools.audit_ir import Read, Unread
-from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS, EQUIPMENT_DOCX_CONTRACT
-from documents.original import Original
+from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS, EQUIPMENT_DOCX_CONTRACT, CarrierWorkbook, SelectedRows, open_carrier_workbook
+from audit.tools.layout_extractors import DetailRow
+
+_TABLE = partial(open_carrier_workbook, doc_type=PpapDocumentType.EQUIPMENT_LIST, docx_contract=EQUIPMENT_DOCX_CONTRACT)
 
 
-def _equipment(evidence: ClauseEvidence, *, development: bool) -> None:
-    carrier = evidence.carrier
-    group = "设备开发" if development else "设备验收"
-    required = ("产线/工序", *(EQUIPMENT_DEVELOPMENT if development else EQUIPMENT_ACCEPTANCE))
+def _equipment(carrier: CarrierWorkbook, rule: str, required: tuple[str, ...], group: str) -> SelectedRows:
+    evidence = ClauseEvidence(carrier, rule)
     # Group headers can span several children. Locate their labels separately
     # so the individual data columns retain their own coordinates.
     columns = {role: aliases for role, aliases in EQUIPMENT_ALIASES.items() if role not in {"设备开发", "设备验收"}}
@@ -40,9 +27,9 @@ def _equipment(evidence: ClauseEvidence, *, development: bool) -> None:
         sheets = same_row_header(eligible, anchors, min_hits=2, max_rows=120, max_cols=120)
     if not sheets:
         evidence.missing("设备开发/验收清单", "未找到设备开发或验收清单表", scope.searched_sources, labels=(*EQUIPMENT_SHEETS, "产线/工序"))
-        return
+        return SelectedRows((), tuple(evidence.outcomes))
 
-    seen_line = False
+    rows = []
     unconfirmed_line = False
     searched: list[EvidenceSource] = []
     for sheet in sheets:
@@ -74,25 +61,18 @@ def _equipment(evidence: ClauseEvidence, *, development: bool) -> None:
                 unconfirmed_line = True
             if not isinstance(line, Read) or is_blank_token(line.raw, blank_tokens=WORKBOOK_BLANKS):
                 continue
-            seen_line = True
-            if development:
-                for field in EQUIPMENT_DEVELOPMENT:
-                    evidence.require(field, row.fields[field], EQUIPMENT_BLANKS)
-            else:
-                result = row.fields["验收结果"]
-                evidence.require("验收结果", result, EQUIPMENT_BLANKS)
-                if isinstance(result, Read) and text(result.raw) in {"不通过", "条件通过"}:
-                    for field in ("整改措施", "整改计划"):
-                        evidence.require(field, row.fields[field], EQUIPMENT_BLANKS)
-    if not seen_line and not unconfirmed_line:
+            facts = {role: carrier.translate_fact(row.fields[role]) for role in required}
+            rows.append((f"{sheet.title}!R{row.row_index}", DetailRow(row.row_index, facts, {})))
+    if not rows and not unconfirmed_line:
         evidence.missing("产线/工序数据行", "未识别到任何有效的“产线/工序”数据行", searched, labels=("产线/工序",))
+    return SelectedRows(tuple(rows), tuple(evidence.outcomes))
 
 
-@clause("N13:1", formats=DOCX_TABLE_FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    return check_workbook(doc, batch, "N13:1", PpapDocumentType.EQUIPMENT_LIST, lambda evidence: _equipment(evidence, development=True), docx_contract=EQUIPMENT_DOCX_CONTRACT)
+@clause("N13:1", formats=DOCX_TABLE_FORMATS, read=_TABLE, obligations=development("蔚来"))
+def clause_1(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _equipment(carrier, rule, columns, "设备开发")
 
 
-@clause("N13:2", formats=DOCX_TABLE_FORMATS)
-def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    return check_workbook(doc, batch, "N13:2", PpapDocumentType.EQUIPMENT_LIST, lambda evidence: _equipment(evidence, development=False), docx_contract=EQUIPMENT_DOCX_CONTRACT)
+@clause("N13:2", formats=DOCX_TABLE_FORMATS, read=_TABLE, obligations=acceptance("蔚来"))
+def clause_2(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _equipment(carrier, rule, columns, "设备验收")

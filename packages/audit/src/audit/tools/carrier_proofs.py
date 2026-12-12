@@ -368,11 +368,14 @@ def _row_witness(row: DetailRow, each: EachRow | RowDateOrder, point: str) -> tu
         witnesses.append(key.source)
         if not isinstance(each, EachRow) or not each.when:
             return Met(witnesses=tuple(witnesses)), True
-        for name in each.guards:
+        for name in each.when.fields:
             field = row.fields[name]
-            if isinstance(field, Read) and not each.when[1].is_violated_by("" if field.raw is None else str(field.raw)):
+            if isinstance(field, Read) and not each.when.matches.is_violated_by("" if field.raw is None else str(field.raw)):
                 return Met(witnesses=(key.source, field.source)), True
-        names = each.guards
+        # A compulsory condition has its own checkpoint per field, including unread fields.
+        if each.when.required:
+            return Met(witnesses=(key.source,)), False
+        names = each.when.fields
     else:
         names = (each.key,)
     for name in names:
@@ -411,6 +414,12 @@ def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder
             continue
         evidence, applies = _row_witness(row, each, point)
         outcomes.append(evidence)
+        if isinstance(each, EachRow) and each.when and each.when.required and isinstance(row.fields[each.key], Read):
+            for role in each.when.fields:
+                fact = row.fields[role]
+                proof = check_scalar(fact, each.when.required, point_id=f"{point}/{role}", field=role, rule_quote=rule)
+                outcomes.extend(proof.outcomes)
+                checks.extend(proof.target_checks)
         if not applies:
             continue
         if isinstance(each, RowDateOrder):

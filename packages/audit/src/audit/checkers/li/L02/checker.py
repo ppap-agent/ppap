@@ -13,7 +13,7 @@ from audit.checker_lib.li.proof_shard_b import (
 from audit.clauses import clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
-from audit.proofs import EachRow, NonEmptyExpect, RowDateOrder
+from audit.proofs import EachRow, NonEmptyExpect, RowCondition, RowDateOrder
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, open_carrier_workbook
 from documents.original import Original
 
@@ -30,7 +30,13 @@ def clause_2(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> S
     return dvp_selected(carrier, rule, columns)
 
 
-@clause("L02:3", title="试验类型为PV的行状态为硬模件", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("理想", "序号", ("状态",), DVP_HARD_TOOLING, when=("试验类型", DVP_PV)))
+@clause(
+    "L02:3",
+    title="试验类型为PV的行状态为硬模件",
+    formats=STANDARD_TABLE_FORMATS,
+    read=_TABLE,
+    obligations=EachRow("理想", "序号", ("状态",), DVP_HARD_TOOLING, when=RowCondition(("试验类型",), DVP_PV)),
+)
 def clause_3(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
     return dvp_selected(carrier, rule, columns)
 

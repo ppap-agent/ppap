@@ -1236,6 +1236,15 @@ class ExactlyOne:
 
 
 @dataclass(frozen=True)
+class RowCondition:
+    """Any matching field activates the row. The fields may themselves be mandatory."""
+
+    fields: tuple[str, ...]
+    matches: InSetExpect | NonEmptyExpect
+    required: NonEmptyExpect | None = None
+
+
+@dataclass(frozen=True)
 class EachRow:
     """Check every selected row, optionally when any of its guard fields matches."""
 
@@ -1243,27 +1252,23 @@ class EachRow:
     key: str
     fields: tuple[str, ...]
     predicate: InSetExpect | NonEmptyExpect | BoundsCriterion | DecimalPlaces | ExactlyOne
-    when: tuple[str | tuple[str, ...], InSetExpect | NonEmptyExpect] | None = None
+    when: RowCondition | None = None
 
     def __post_init__(self) -> None:
-        if not self.fields or (self.when and not self.when[0]) or len(set(self.columns)) != len(self.columns):
+        if not self.fields or (self.when and not self.when.fields) or len(set(self.columns)) != len(self.columns):
             raise ValueError("distinct_row_operands_required")
 
     @property
-    def guards(self) -> tuple[str, ...]:
-        if self.when is None:
-            return ()
-        keys = self.when[0]
-        return (keys,) if isinstance(keys, str) else keys
-
-    @property
     def columns(self) -> tuple[str, ...]:
-        return self.key, *self.guards, *self.fields
+        return self.key, *(self.when.fields if self.when else ()), *self.fields
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
-        if isinstance(self.predicate, (DecimalPlaces, ExactlyOne)):
-            return {}
-        return dict.fromkeys(self.fields, ConditionalCriterion(self.predicate) if self.when else self.predicate)
+        declarations: dict[str, FieldCriterion] = {}
+        if self.when and self.when.required:
+            declarations.update(dict.fromkeys(self.when.fields, self.when.required))
+        if not isinstance(self.predicate, (DecimalPlaces, ExactlyOne)):
+            declarations.update(dict.fromkeys(self.fields, ConditionalCriterion(self.predicate) if self.when else self.predicate))
+        return declarations
 
 
 @dataclass(frozen=True)

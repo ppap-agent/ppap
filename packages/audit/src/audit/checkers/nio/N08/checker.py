@@ -17,7 +17,7 @@ from audit.checker_lib.nio.proof_shard_a import (
 )
 from audit.clauses import clause
 from audit.kinds import PpapDocumentType
-from audit.proofs import DecimalPlaces, EachRow, ExactlyOne, InSetExpect, NonEmptyExpect, is_blank_token
+from audit.proofs import DecimalPlaces, EachRow, ExactlyOne, InSetExpect, NonEmptyExpect, RowCondition, is_blank_token
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, open_carrier_workbook
 from audit.tools.layout_extractors import DetailRow
@@ -85,6 +85,6 @@ def clause_3(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> S
     return _supplier_rows(carrier, rule, columns)
 
 
-@clause("N08:4", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("蔚来", "零件号", ("完成PPAP",), _APPROVED, when=(("外协-国产", "外协-进口"), NonEmptyExpect())))
+@clause("N08:4", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("蔚来", "零件号", ("完成PPAP",), _APPROVED, when=RowCondition(("外协-国产", "外协-进口"), NonEmptyExpect())))
 def clause_4(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
     return _supplier_rows(carrier, rule, columns)

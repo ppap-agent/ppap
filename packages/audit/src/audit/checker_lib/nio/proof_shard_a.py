@@ -37,7 +37,6 @@ from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, IncompleteT
 
 WORKBOOK_BLANKS = ("none", "nan")
 MEASUREMENT_BLANKS = ("none", "null")
-EQUIPMENT_BLANKS = (*WORKBOOK_BLANKS, "na")
 
 MEASUREMENT_SHEETS = ("主表", "主数据页", "尺寸检验报告", "pointlist", "datum", "gap&flush", "hole&slot", "surface", "trim", "subdatum", "mothersheet", "测量报告")
 MEASUREMENT_EXCLUDE = ("说明", "dashboard", "cover", "cmm", "history", "macro", "更新记录", "封面页")
@@ -60,11 +59,6 @@ MSA_PLAN_SHEETS = ("测量系统分析计划", "msa")
 MSA_SUMMARY_SHEETS = ("汇总页", "summary", "任务状态汇总")
 CAPACITY_SHEET = ("产品过程CCSC特性管理清单",)
 CAPACITY_CHARTS = ("I-MR单值移动控制图", "Xbar-R控制图", "Xbar-S控制图")
-EQUIPMENT_SHEETS = ("验收清单", "开发计划")
-EQUIPMENT_EXCLUDE = ("变更", "更新", "指南")
-EQUIPMENT_DEVELOPMENT = ("设备", "供应商", "设备型号", "利旧设备数量", "新采购设备数量", "设备通用情况", "计划到位时间")
-EQUIPMENT_ACCEPTANCE = ("验收结果", "整改措施", "整改计划")
-
 MEASUREMENT_ALIASES = {
     "测点号": ("测点号", "pointno", "point no", "mp name", "mpname"),
     "类型": ("类型", "type"),
@@ -120,22 +114,6 @@ CAPACITY_ALIASES = {
     "工序流程编号": ("工序/流程编号", "工序流程编号"),
     "P阶段Cpk结果": ("P阶段Cpk结果", "P阶段CPK结果", "P阶段\nCpk结果", "P阶段\nCPK结果"),
     "P阶段结果判定": ("P阶段结果判定", "P阶段\n结果判定"),
-}
-
-EQUIPMENT_ALIASES = {
-    "产线/工序": ("产线/工序",),
-    "设备开发": ("设备开发",),
-    "设备": ("设备",),
-    "供应商": ("供应商",),
-    "设备型号": ("设备型号",),
-    "利旧设备数量": ("利旧设备数量",),
-    "新采购设备数量": ("新采购设备数量",),
-    "设备通用情况": ("设备通用情况",),
-    "计划到位时间": ("计划到位时间",),
-    "设备验收": ("设备验收",),
-    "验收结果": ("验收结果",),
-    "整改措施": ("整改措施",),
-    "整改计划": ("整改计划",),
 }
 
 Fact = RawFact[object]

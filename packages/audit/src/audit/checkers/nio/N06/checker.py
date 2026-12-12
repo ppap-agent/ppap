@@ -6,7 +6,7 @@ from audit.checker_lib.nio.proof_shard_b import DVPR_HARD_TOOLING, DVPR_PLAN_ROL
 from audit.clauses import clause, clause_rule_text
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
-from audit.proofs import EachRow, InSetExpect, NonEmptyExpect, RowDateOrder
+from audit.proofs import EachRow, InSetExpect, NonEmptyExpect, RowCondition, RowDateOrder
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, open_carrier_workbook
 from documents.original import Original
 
@@ -29,7 +29,7 @@ def clause_2(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> S
     title="PV试验样本状态一致性审核",
     formats=STANDARD_TABLE_FORMATS,
     read=_TABLE,
-    obligations=EachRow("蔚来", "序号", ("状态",), DVPR_HARD_TOOLING, when=("试验类型", InSetExpect(allowed=("PV",), case_insensitive=True))),
+    obligations=EachRow("蔚来", "序号", ("状态",), DVPR_HARD_TOOLING, when=RowCondition(("试验类型",), InSetExpect(allowed=("PV",), case_insensitive=True))),
 )
 def clause_3(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
     return selected_test_rows(carrier, rule, columns, DVPR_SPEC, "N06:3")

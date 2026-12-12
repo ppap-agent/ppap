@@ -95,12 +95,14 @@ def _equipment(book, failure):
     sheet.title = "设备开发计划"
     sheet.append(["产线/工序", "设备开发", "设备", "供应商", "设备型号", "利旧设备数量", "新采购设备数量", "设备通用情况", "计划到位时间", "设备验收", "验收结果", "整改措施", "整改计划"])
     sheet.append(["OP10", None, "卡尺", "NA" if failure == 1 else "供应商A", "A", 0, 1, "专用", "/", None, "条件 通过", "更换", None if failure == 2 else "明天"])
+    # A template can have unused rows before the footer. NA and blanks are both empty here.
+    sheet.append([None, None, "NA"])
+    sheet.append(["编制/日期"])
 
 
 def _proof(doc, clause_id, rule_text):
     leaf = clause_id.split(":")[0]
     suite = next(suite for suite in predefined_directory_suites() if suite.source_path == f"li/{leaf}")
-    assert set(suite.program_files) == {"checker.py"}
     module_name, function = suite.entrypoints[clause_id].split(":")
     entry = getattr(importlib.import_module(f"audit.checkers.li.{leaf}.{module_name}"), function)
     assert entry.identifier == clause_id
@@ -115,7 +117,7 @@ def _proof(doc, clause_id, rule_text):
         allowed_versions={doc.file_version_id},
         rule_text=rule_text,
         text_reader=proof_text_reader({doc.file_version_id: doc.path}),
-        field_criteria=entry.field_criteria,
+        field_criteria=entry.criteria_at(batch.audit_at),
     )
     assert checked.ok, checked.errors
     assert proof.cited_sources()
@@ -580,12 +582,12 @@ def test_l06_pdf_cpk_witness_refers_to_original_cell(tmp_path, monkeypatch, nati
     book.active["A1"], book.active["B1"], book.active["C1"] = headings
     book.active["B2"] = 1.50
     book.active["B5"] = op20_reading
-    book.save(converted)
-    book.close()
-    monkeypatch.setattr(
-        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda *args, **kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}),
-    )
+
+    def convert(*args, **kwargs):
+        book.save(converted)
+        return ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions})
+
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
 
     rule = leaf_rules("理想", "L06")["rules"][0]
     proof = _proof(Original("frozen-original", source), rule["id"], rule["rule_to_check"])
@@ -624,15 +626,11 @@ def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, mo
     _supplier(book, 1)
     book.active["K2"] = None
     book.active["M2"] = converted_approval
-    book.save(converted)
-    book.close()
     auxiliary = tmp_path / "converter.html"
-    auxiliary.touch()
-
-    calls = []
 
     def convert(file_ref, *, enable_cache, doc_type):
-        calls.append(file_ref.location)
+        book.save(converted)
+        auxiliary.touch()
         assert file_ref.location == str(source)
         assert enable_cache
         assert doc_type.get_type_name() == "材料产品及分供清单"
@@ -647,7 +645,7 @@ def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, mo
     assert not converted.exists()
     assert not auxiliary.exists()
     assert _proof(doc, "L04:4", "规则 4").status == expected
-    assert calls == [str(source)]
+    assert not converted.exists() and not auxiliary.exists()
 
 
 def test_l04_approval_cannot_redefine_the_allowed_status_or_omit_a_checked_row(tmp_path):

@@ -127,12 +127,6 @@ CAPACITY_COLUMNS = {
 }
 CAPACITY_CHARTS = ("I-MR单值移动控制图", "Xbar-R控制图", "Xbar-S控制图")
 
-EQUIPMENT_PROCESS = "产线/工序"
-EQUIPMENT_DEVELOPMENT = ("设备", "供应商", "设备型号", "利旧设备数量", "新采购设备数量", "设备通用情况", "计划到位时间")
-EQUIPMENT_ACCEPTANCE = ("验收结果", "整改措施", "整改计划")
-EQUIPMENT_BLANKS = (*FORM_BLANKS, "na")
-EQUIPMENT_HEADERS = (EQUIPMENT_PROCESS, "设备开发", "设备验收", *EQUIPMENT_DEVELOPMENT, *EQUIPMENT_ACCEPTANCE)
-
 
 def text(value: object) -> str:
     return "" if value is None else str(value).strip()
@@ -211,16 +205,6 @@ SUPPLIER = TableLayout(
 )
 MSA_PLAN = TableLayout(("测量系统分析计划", "msa"), (), MSA_PLAN_COLUMNS, ("序号",), 1, 80, 80, 2, False)
 CAPACITY_TITLE = "产品过程CCSC特性管理清单"
-EQUIPMENT = TableLayout(
-    ("验收清单", "开发计划"),
-    ("变更", "更新", "指南"),
-    {name: (name,) for name in EQUIPMENT_HEADERS},
-    (EQUIPMENT_PROCESS, "设备开发", "设备验收", *EQUIPMENT_ACCEPTANCE),
-    2,
-    120,
-    120,
-    3,
-)
 
 
 @dataclass
