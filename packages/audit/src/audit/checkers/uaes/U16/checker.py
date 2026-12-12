@@ -28,7 +28,6 @@ from audit.checker_lib.uaes.process_flow import (
     TABLES,
     Chart,
     DefinitionRegion,
-    DrawingRead,
     _text,
 )
 from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
@@ -40,7 +39,7 @@ from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.kinds import PpapDocumentType
 from audit.models import FileSpan
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RuleGap, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, ClosedSearch, DiagramPage, Met, PointOutcome, ReadScope, RuleGap, ScopeDefect, SearchCriterion, SearchFacts, SearchHit, Undetermined, UnreadGap, Violated
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import original_name
 from audit.tools.compare import all_of, compact, same_unique
@@ -886,7 +885,7 @@ def _node_region(doc: Original, sheet: Sheet, rows: int, cols: int) -> EvidenceS
     return native_range_site(doc, sheet.title, 1, 1, rows, cols)
 
 
-def _node_statements(read: Chart, witnessed: dict[str, str]) -> tuple[bool, list[EvidenceSource]]:
+def _node_statements(read: Chart, witnessed: dict[str, SearchHit]) -> tuple[bool, list[EvidenceSource]]:
     """Locate declarations in submitted notes. An unclassified or unread original may still hold one."""
     known_types = {name for kind in PpapDocumentType if kind != PpapDocumentType.UNKNOWN for name in kind.value}
     classified = {item.audit_id for kind, items in read.batch.by_doc_type.items() if kind in known_types for item in items}
@@ -914,7 +913,7 @@ def _node_statements(read: Chart, witnessed: dict[str, str]) -> tuple[bool, list
                                 continue
                             source = read.facts.cite(sheet, cell.row_index, cell.col_index, read_original_text=True)
                             if compact(phrase) in compact(source.excerpt):
-                                witnessed[node] = f"{node}按提交说明（{name}，{sheet.title}第{cell.row_index}行）“{phrase[:90]}”"
+                                witnessed[node] = SearchHit(source, f"{node}按提交说明（{name}，{sheet.title}第{cell.row_index}行）“{phrase[:90]}”")
                     if len(witnessed) == len(NODES):
                         return False, []
                 doc, _ = read.facts.originals[ctx.version_for_worksheet(ws)]
@@ -926,8 +925,8 @@ def _node_statements(read: Chart, witnessed: dict[str, str]) -> tuple[bool, list
     return pending, regions
 
 
-@clause("PFD:4", title="四类核心控制节点", formats=FORMATS, read=TABLES)
-def cover_groups(read: Chart) -> ClauseProof:
+@clause("PFD:4", title="四类核心控制节点", formats=FORMATS, read=TABLES, obligations=SearchCriterion("node", _NODE_RULE, NODE_REQUIREMENTS))
+def cover_groups(read: Chart, observations: tuple[DiagramPage, ...] | None) -> SearchFacts:
     ctx = read.scope
     pdf = str(read.doc.path).lower().endswith(".pdf")
     unread_pages = read.unread_pages() if pdf else []
@@ -981,18 +980,18 @@ def cover_groups(read: Chart) -> ClauseProof:
     for loc, annotation, source, explicit_node in read.node_annotations(ctx):
         cells_at[loc] = source
         places.append((loc, annotation, explicit_node))
-    witnessed: dict[str, str] = {}
+    witnessed: dict[str, SearchHit] = {}
     for node in NODES:
         for loc, raw, operation in places:
             for phrase in re.split(r"[；;。]", raw):
                 if not (how := _naming(read, node, phrase, operation)):
                     continue
                 via = "按书面说明" if how == "written" else ""
-                witnessed[node] = f"{node}{via}（{loc}）“{phrase[:90]}”"
                 if loc in cells_at:
-                    read.cite(*cells_at[loc])
-                elif loc in lines_at:
-                    read.facts.reads.record(*lines_at[loc])
+                    source = read.facts.cite(*cells_at[loc])
+                else:
+                    source = read.facts.reads.record(*lines_at[loc])
+                witnessed[node] = SearchHit(source, f"{node}{via}（{loc}）“{phrase[:90]}”")
                 break
             if node in witnessed:
                 break
@@ -1000,26 +999,26 @@ def cover_groups(read: Chart) -> ClauseProof:
     pending_statement, statement_regions = _node_statements(read, witnessed) if len(witnessed) < len(NODES) else (False, [])
     missing = [node for node in NODES if node not in witnessed]
     if missing and unread_pages:
-        return _unread_pages(read, unread_pages, "控制节点或书面说明", "流程图含扫描页，未从扫描页核取控制节点或书面说明；请人工复核。")
+        pages = "、".join(map(str, unread_pages))
+        return SearchFacts(witnessed, (_gap("unread-pages", "控制节点或书面说明", f"流程图含扫描页，请人工复核。未读页：{pages}。"),))
     if missing and not places:
-        return _proof(read, _gap("flow-text", "控制节点", "过程流程图未能读出任何工序或文字，需人工复核。"))
-    drawings = read.inspect_drawings(ctx, locate_arrow=missing == ["异常处理"]) if missing else DrawingRead()
+        return SearchFacts(witnessed, (_gap("flow-text", "控制节点", "过程流程图未能读出任何工序或文字，需人工复核。"),))
+    if not missing:
+        return SearchFacts(witnessed)
+    drawings = read.inspect_drawings(ctx, locate_arrow=missing == ["异常处理"], observations=observations)
     if missing == ["异常处理"] and drawings.witness:
-        witnessed["异常处理"] = "异常处理" + drawings.witness
-        missing.clear()
+        witnessed["异常处理"] = SearchHit(drawings.witness, "异常处理" + drawings.witness.excerpt)
+        return SearchFacts(witnessed, diagram_pages=drawings.pages)
     leads = [f"{loc}“{raw[:65]}”" for loc, raw, _ in sorted(places, key=lambda entry: not entry[0].startswith("第")) if re.search(r"分选|sorting", raw, re.I)]
     clue = f"；原件有{leads[0]}，未从该表述确认异常去向" if "异常处理" in missing and leads else ""
-    seen = "；".join(witnessed.values())
-    if not missing:
-        return _proof(read, _met(_sources(read), "四类节点分别有下列工序、标注或书面说明：" + seen + "。"))
     if not located and any(_naming(read, node, phrase, True) == "node" for node in missing for _, text, _ in places for phrase in re.split(r"[；;。]", text)):
-        return _proof(read, _gap("unlocated-operations", "工序行", "原件中有可能对应缺失节点的文字，但未定位到工序或标注，需核实。"))
+        return SearchFacts(witnessed, (_gap("unlocated-operations", "工序行", "原件中有可能对应缺失节点的文字，但未定位到工序或标注，需核实。"),))
     if unlocated:
         reason = f"工作表{'、'.join(unlocated)}未定位到工序表，无法确认{'、'.join(missing)}是否缺失"
-        return _proof(read, _gap("unlocated-operations", "工序行", reason))
+        return SearchFacts(witnessed, (_gap("unlocated-operations", "工序行", reason),))
     if not drawings.reviewed_scope:
         reason = f"尚未取得{'、'.join(missing)}的对应工序、标注或书面说明{clue}。请工程复核。"
-        return _proof(read, _gap("node-coverage", "控制节点", f"{seen}；{reason}" if seen else reason))
+        return SearchFacts(witnessed, (_gap("node-coverage", "控制节点", reason),))
 
     gaps: list[Undetermined] = []
     if skipped:
@@ -1047,14 +1046,10 @@ def cover_groups(read: Chart) -> ClauseProof:
     if not regions and not gaps:
         gaps.append(_gap("node-region", "控制节点查找范围", "未能在原件定位完整的节点查找范围。"))
     if gaps:
-        return _proof(read, *gaps, notes=(seen,) if seen else ())
+        return SearchFacts(witnessed, tuple(gaps))
 
-    regions.extend(statement_regions)
-    defects = []
-    for node in missing:
-        observation = f"流程图没有{NODE_ABSENT[node]}" if located else f"流程图里找不到列有工序号的工序表，文字中也没有{_WRITTEN[node]}"
-        defects.append(_violation(read, f"node:{node}", _NODE_RULE, NODE_REQUIREMENTS[node], observation, *regions, fixed_id=True))
-    return _proof(read, *defects, notes=(drawings.reviewed_scope,))
+    absent = {node: f"流程图没有{NODE_ABSENT[node]}" if located else f"流程图里找不到列有工序号的工序表，文字中也没有{_WRITTEN[node]}" for node in missing}
+    return SearchFacts(witnessed, ClosedSearch((*regions, *statement_regions), absent, drawings.reviewed_scope), drawings.pages)
 
 
 def visual_requirements(read: Chart, fields: dict[str, str], description: str) -> ClauseProof:

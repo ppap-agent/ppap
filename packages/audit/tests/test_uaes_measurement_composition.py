@@ -246,7 +246,7 @@ def test_ndc_uses_all_readings_and_attributes_the_waiver_to_its_own_study(tmp_pa
     waiver_text = "本次壁厚研究已获公差带豁免 WS-13"
     if waiver:
         rows.append(["公差带豁免说明", waiver_text])
-    monkeypatch.setattr(msa, "read_facts", lambda _task, *, sources, **kwargs: {key: {"quote": value, "state": "documented"} for key, value in sources.items()})
+    monkeypatch.setattr(msa, "read_facts", lambda _task, *, sources, result, **kwargs: result.model_validate({key: {"quote": value, "state": "documented"} for key, value in sources.items()}))
     study = source(tmp_path, "study", [("研究", rows), ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "卡尺", "S1", "GR&R"]])])
     report = clause_2(study)
     assert report.status == expected, report.suggestions

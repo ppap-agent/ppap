@@ -23,12 +23,13 @@ from audit.proofs import (
     BlockedGap,
     BooleanFactEvaluation,
     BoundsCriterion,
+    BoundSearch,
+    ClauseCriteria,
     ClauseProof,
     ColumnCriterion,
     ConditionalCriterion,
     ConflictDefect,
     EqualsExpect,
-    FieldCriterion,
     FutureDatesExpect,
     InBoundsExpect,
     InSetExpect,
@@ -813,7 +814,7 @@ class ProofChecker:
         rule_text: str,
         text_reader: Callable[[str, Locator], str | None] | None = None,
         review_of: ClauseProof | None = None,
-        field_criteria: Mapping[str, FieldCriterion] | None = None,
+        field_criteria: ClauseCriteria | None = None,
         _whole_clause: bool = True,
     ) -> ProofCheckResult:
         # model_copy can bypass Pydantic validators. Revalidate all nested
@@ -961,6 +962,16 @@ class ProofChecker:
                     errors.append("measurement_formula_operand_mismatch")
                 if text_reader is not None and operands.bounds(originals_by_source) != (check.expect.lower, check.expect.upper):
                     errors.append("measurement_formula_bounds_mismatch")
+        if isinstance(field_criteria, BoundSearch):
+            search = field_criteria.criterion
+            if not search.covers(proof) or search.rule_quote not in rule_text:
+                errors.append("search_obligation_mismatch")
+            elif proof.status != "UNABLE" and (load := getattr(text_reader, "search_inputs", None)):
+                doc, batch = load(target_version)
+                facts = field_criteria.select(doc, batch, proof.diagram_pages)
+                if search.prove(facts) != proof:
+                    errors.append("search_evidence_mismatch")
+            field_criteria = None
         if field_criteria is not None:
             declarations = {field: value if isinstance(value, tuple) else (value,) for field, value in field_criteria.items()}
             # Re-select native rows from the installed declaration, independently of submitted
@@ -1162,7 +1173,7 @@ def _validate_proof_result(
     target: FrozenTarget,
     originals: Mapping[str, FrozenInput],
     rule_text: str,
-    field_criteria: Mapping[str, FieldCriterion] | None,
+    field_criteria: ClauseCriteria | None,
     text_reader: Callable[[str, Locator], str | None] | None,
 ) -> list[str]:
     references = {target.file_version_id}
@@ -1209,7 +1220,7 @@ def validate_results(
     target: FrozenTarget,
     inputs: Sequence[FrozenInput],
     text_reader: Callable[[str, Locator], str | None] | None = None,
-    clause_field_criteria: Mapping[str, Mapping[str, FieldCriterion]] | None = None,
+    clause_field_criteria: Mapping[str, ClauseCriteria] | None = None,
 ) -> dict:
     """Results are attributed by explicit clause ID and verified via ProofChecker."""
     originals = {item.file_version_id: item for item in inputs}

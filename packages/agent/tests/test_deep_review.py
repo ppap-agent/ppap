@@ -1678,25 +1678,109 @@ def test_one_invalid_correction_does_not_reject_its_valid_sibling(tmp_path, monk
     assert found["file-a", "B"].locator["semantic"]["deep_review"]["decision"] == "rejected"
 
 
-def n10_rows():
-    from audit.standard_suites import predefined_directory_suites
+def frozen_sheet(leaf, clause, title, rows):
     from openpyxl import Workbook
 
     book = Workbook()
     sheet = book.active
-    sheet.title = "产品过程CCSC特性管理清单"
-    sheet.append(["工序流程编号", "P阶段Cpk结果"])
-    for i in range(13):
-        sheet.append([f"OP{i}", 1.5])
+    sheet.title = title
+    for row in rows:
+        sheet.append(row)
     data = io.BytesIO()
     book.save(data)
-    snapshot, sources, *_ = build(data.getvalue())
-    suite = next(s for s in predefined_directory_suites() if s.source_path == "nio/N10")
+    return frozen_original(leaf, clause, data.getvalue(), "sheet.xlsx")
+
+
+def frozen_original(leaf, clause, data, filename):
+    from audit.standard_suites import predefined_directory_suites
+
+    snapshot, sources, *_ = build(data, filename)
+    suite = next(s for s in predefined_directory_suites() if s.source_path == leaf)
     digest = checker_digest(suite.program_files)
     target = FrozenTarget(
-        "file-a", suite.revision_digest, suite.suite_key, suite.revision_digest, json.loads(suite.files["rules.json"]), RuleBinding(suite.suite_key, digest, {"N10:1": suite.entrypoints["N10:1"]})
+        "file-a", suite.revision_digest, suite.suite_key, suite.revision_digest, json.loads(suite.files["rules.json"]), RuleBinding(suite.suite_key, digest, {clause: suite.entrypoints[clause]})
     )
     return replace(snapshot, targets=(target,), inputs=snapshot.inputs[:1]), {"file-a": sources["file-a"]}, {digest: suite.program_files}
+
+
+def n10_rows():
+    return frozen_sheet("nio/N10", "N10:1", "产品过程CCSC特性管理清单", [["工序流程编号", "P阶段Cpk结果"], *[[f"OP{i}", 1.5] for i in range(13)]])
+
+
+@pytest.mark.parametrize("tamper", ["unrelated", "omit", "repeat", "swap", "missing_defect", "invent_defect", "same_cell"])
+def test_host_checks_control_nodes_against_the_original(tmp_path, tamper):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+
+    notes = ["来料免检", "发运免检", "单件试制无成品仓储", "不设独立异常处理工序"]
+    if tamper == "same_cell":
+        notes = ["；".join(notes)]
+    absent = tamper in {"unrelated", "missing_defect"}
+    rows = [["零件号 ABC"]] if absent else [[note] for note in notes]
+    snapshot, sources, programs = frozen_sheet("uaes/U16", "PFD:4", "提交说明", rows)
+    result = run_audit(snapshot, sources, programs)
+    (finding,) = result["findings"]
+    assert finding["status"] == ("NG" if absent else "PASS")
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    criteria = _host_criteria(snapshot, programs, datetime.now())
+
+    def validated():
+        return _validate_output(snapshot, result, reader=reader, criteria=criteria)["findings"][0]["status"]
+
+    assert validated() == finding["status"]
+    outcomes = finding["proof"]["outcomes"]
+    if tamper == "unrelated":
+        finding["proof"] = {"outcomes": [met(cell_source("A1", "零件号 ABC", "提交说明"))]}
+        finding["status"] = "PASS"
+    elif tamper in {"omit", "missing_defect"}:
+        outcomes.pop()
+    elif tamper == "repeat":
+        outcomes[-1] = outcomes[0]
+    elif tamper == "swap":
+        outcomes[-1]["witnesses"] = outcomes[0]["witnesses"]
+    elif tamper == "invent_defect":
+        other, inputs, bindings = frozen_sheet("uaes/U16", "PFD:4", "提交说明", [["零件号 ABC"]])
+        finding["proof"] = run_audit(other, inputs, bindings)["findings"][0]["proof"]
+        finding["status"] = "NG"
+    else:
+        assert len(outcomes) == len({o["point_id"] for o in outcomes}) == 4
+        return
+    assert validated() == "ERR"
+
+
+@pytest.mark.parametrize("tamper", ["destination", "wrong_page", "no_observation", "wrong_origin", "missing_negative"])
+def test_control_nodes_use_the_observed_arrow_not_the_display_text(tmp_path, monkeypatch, tamper):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+    from audit.checker_lib.uaes.process_flow import Chart
+
+    snapshot, sources, programs = frozen_original("uaes/U16", "PFD:4", pdf("不设来料检验\n不设发运控制\n无独立成品仓储段"), "flow.pdf")
+    negative = tamper == "missing_negative"
+    reads = iter([{"box": None}] if negative else [{"box": [100, 100, 250, 250]}, {"condition": "NG", "destination": "隔离", "arrow": True}])
+    monkeypatch.setattr(Chart, "transcribe", staticmethod(lambda *_: next(reads)))
+    result = run_audit(snapshot, sources, programs)
+    (finding,) = result["findings"]
+    expected = "NG" if negative else "PASS"
+    assert finding["status"] == expected, finding["suggestions"]
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    criteria = _host_criteria(snapshot, programs, datetime.now())
+
+    def validated():
+        return _validate_output(snapshot, result, reader=reader, criteria=criteria)["findings"][0]["status"]
+
+    assert validated() == expected
+    pages = finding["proof"]["diagram_pages"]
+    if tamper in {"no_observation", "missing_negative"}:
+        pages.clear()
+    elif tamper == "wrong_page":
+        pages[0]["page"] = 2
+    elif tamper == "wrong_origin":
+        pages[0]["link"]["origin"] = "合格"
+    else:
+        pages[0]["link"]["destination"] = "发货"
+    assert validated() == "ERR"
 
 
 def test_review_only_supplies_the_thirteenth_n10_reading(tmp_path, monkeypatch):

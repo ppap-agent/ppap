@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import struct
@@ -40,7 +39,6 @@ from audit.checker_lib.uaes.resources.warrant import (
     ORDER,
     OTHER,
     PARTS,
-    PICTURE_SCHEMA,
     REASON,
     REASON_OTHER,
     RESULT_AREA_NAMES,
@@ -66,7 +64,7 @@ from audit.checker_lib.uaes.tables import cell_text, filled_cells, open_tables, 
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.clauses import CheckResult, Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, ReadAbort, Sheet
+from audit.engine.rule_engine import ReadAbort, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import any_of, compact
@@ -293,7 +291,7 @@ class _ScanFacts:
         if index not in self.parts:
             prompt, schema = part_request(PARTS[index])
             try:
-                self.parts[index] = self.agent.transcribe(self.image, prompt, schema, "零件提交保证书")
+                self.parts[index] = transcribe_field(self.image, prompt, schema, "零件提交保证书")
             except ReadAbort as stop:
                 self.parts[index] = stop
         if isinstance(self.parts[index], ReadAbort):
@@ -433,7 +431,7 @@ class DocumentPage(_ScanFacts):
                 "逐字转写本页自己的文档标题（含“续页”、附件编号等），不是正文中引用的标题。"
                 "bbox 仅圈出该标题（坐标范围0–1000）；pagination 只逐字抄如 Page 1 of 2 的页码。无法辨识填 null；不要推测文件类型。"
             )
-            observation = agent.transcribe(self.render(), prompt, _TITLE_SCHEMA, f"第{self.number}页标题")
+            observation = transcribe_field(self.render(), prompt, _TITLE_SCHEMA, f"第{self.number}页标题")
             title = observation.get("heading")
             box_n = self.normalized_box(observation.get("bbox"))
             if box_n and isinstance(title, str) and (kind := page_kind(title)):
@@ -477,7 +475,7 @@ class DocumentPage(_ScanFacts):
                 "每个存在的字段用 bbox 圈出它在本页的标签和对应值或整组选项（0–1000坐标），无法定位写null。没有字段时 present=false 仅表示在本页完整核实没有。"
             )
             try:
-                self.parts[idx] = self.agent.transcribe(self.render(), prompt, schema, f"保证书正文第{self.number}页")
+                self.parts[idx] = transcribe_field(self.render(), prompt, schema, f"保证书正文第{self.number}页")
             except ReadAbort as exc:
                 self.parts[idx] = exc
         if isinstance(self.parts[idx], ReadAbort):
@@ -591,7 +589,7 @@ class WarrantDocument(_ScanFacts):
             crops: dict[tuple[int, int, int, int], dict] = {}
             cleared = True
             for panel in ((0, 0, w, (h * 55 + 99) // 100), (0, h * 45 // 100, w, h)):
-                result = agent.transcribe(_local_image(image, panel), _STAMP_FIND, _STAMP_SEARCH, "印章全页分区定位")
+                result = transcribe_field(_local_image(image, panel), _STAMP_FIND, _STAMP_SEARCH, "印章全页分区定位")
                 boxes = result.get("candidates")
                 if not isinstance(boxes, list):
                     cleared = False
@@ -612,7 +610,7 @@ class WarrantDocument(_ScanFacts):
                         if len(crops) >= _STAMP_CROPS:
                             looked = False
                             continue
-                        crops[box] = agent.transcribe(_local_image(image, box), _STAMP_READ, _STAMP_LOCAL, "疑似印迹的原件局部")
+                        crops[box] = transcribe_field(_local_image(image, box), _STAMP_READ, _STAMP_LOCAL, "疑似印迹的原件局部")
                     local = crops[box]
                     kind, detail = local.get("kind"), local.get("detail")
                     if not isinstance(detail, str) or not detail.strip():
@@ -832,7 +830,7 @@ class WarrantFacts:
             box = _subbox(field.get("field_box"), (0, 0, *image.size))
             if box is None:
                 return field
-            local = self.transcribe(_local_image(image, box), _SIGN_READ, _SIGN_LOCAL, "供方签署栏局部")
+            local = transcribe_field(_local_image(image, box), _SIGN_READ, _SIGN_LOCAL, "供方签署栏局部")
             label = compact(local.get("label"))
             bound = re.search(r"(?:供方|供应商|供應商).*(?:签字|签名|簽名|簽字)|(?:supplier|organization).{0,32}signature", label)
             detail = local.get("detail")
@@ -941,7 +939,7 @@ class WarrantFacts:
             except (ValueError, OSError):
                 cache[shape] = unknown
                 return unknown
-            local = self.transcribe(output.getvalue(), EMBEDDED_READ, EMBEDDED_FACTS, "零件提交保证书上的图片", output_correction=_EMBEDDED_CORRECTION)
+            local = transcribe_field(output.getvalue(), EMBEDDED_READ, EMBEDDED_FACTS, "零件提交保证书上的图片", output_correction=_EMBEDDED_CORRECTION)
             seal, legend, written, detail = (local.get(key) for key in ("seal", "seal_text", "handwriting", "detail"))
             legend = legend.strip() if isinstance(legend, str) else ""
             cache[shape] = unknown
@@ -954,31 +952,6 @@ class WarrantFacts:
                     "detail": f"印文“{legend}”；{detail.strip()}" if found else detail.strip(),
                 }
         return cache[shape]
-
-    def transcribe(self, image: bytes, prompt: str, schema: dict[str, Any], subject: str, *, output_correction: str | None = None) -> dict[str, Any]:
-        if schema is PICTURE_SCHEMA:
-            output_correction = "仅输出 JSON 对象，包含 kind 和 detail 两个字段。kind 必须是允许的字符串；无法判断时 kind 写 uncertain，detail 写 null。不加解释或代码块。"
-        # The picture, signature and seal prompts all have string choices. The strict structured reader
-        # requires the primitive type alongside the enum, even though enum alone is valid JSON Schema.
-        fields = schema["properties"]
-        if any("enum" in value and "type" not in value for value in fields.values()):
-            schema = {**schema, "properties": {key: {"type": "string", **value} if "enum" in value else value for key, value in fields.items()}}
-        # Cache immutable bytes, not the reader or its evidence. Each user of a cached answer locates
-        # and cites its own original again. There is no sharing across files, batches or runs.
-        schema_key = json.dumps(schema, sort_keys=True, separators=(",", ":"))
-        key = ("warrant-transcription", hashlib.sha256(image).digest(), hashlib.sha256(json.dumps([prompt, schema_key, output_correction, subject]).encode()).digest())
-        cache = self.original.read_cache
-        if key not in cache:
-            try:
-                raw = transcribe_field(image, prompt, schema, subject, output_correction=output_correction)
-            except ReadAbort as exc:
-                cache[key] = json.dumps([exc.status, exc.message]).encode()
-                raise
-            cache[key] = json.dumps(raw, ensure_ascii=False).encode()
-        response = json.loads(cache[key])
-        if isinstance(response, list):
-            raise ReadAbort(Decision(response[0]), response[1])
-        return response
 
     def read_reference(self, value: str) -> ReferenceIssue | LocatedText:
         """Follow a literal reference within the frozen batch. No filename search and no inferred attachment."""

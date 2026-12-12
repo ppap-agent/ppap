@@ -366,7 +366,11 @@ def declared_clause_entrypoints(tree: ast.Module) -> dict[str, str]:
         for decorator in function.decorator_list:
             if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Name) or decorator.func.id != "clause":
                 continue
-            if any(arg.arg not in {"title", "formats", "read", "field_criteria"} for arg in decorator.keywords) or len(decorator.args) != 1 or not isinstance(decorator.args[0], ast.Constant):
+            if (
+                any(arg.arg not in {"title", "formats", "read", "field_criteria", "obligations"} for arg in decorator.keywords)
+                or len(decorator.args) != 1
+                or not isinstance(decorator.args[0], ast.Constant)
+            ):
                 raise ValueError("predefined_invalid_binding")
             identifier = decorator.args[0].value
             if not isinstance(identifier, str) or identifier in binding or names.count(function.name) != 1 or len(function.decorator_list) != 1:

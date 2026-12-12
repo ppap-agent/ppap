@@ -351,3 +351,33 @@ def test_deadline_disagreement_uses_the_written_date_format(tmp_path, monkeypatc
     assert point.point_id == "deadline-agreement"
     sources = (point.left_source, point.right_source) if isinstance(point, ConflictDefect) else point.sources
     assert cover_date in sources[0].excerpt and list_date in sources[1].excerpt
+
+
+@pytest.mark.parametrize("change", ["quote", "omit", "extra", "type", "valid"])
+def test_text_reading_cannot_override_the_source_or_return_a_verdict(monkeypatch, change):
+    from types import SimpleNamespace
+
+    from audit.checker_lib.uaes.engineering_approval import _read
+    from audit.engine.rule_engine import Decision, ReadAbort
+    from audit.engine.runtime import bind_runtime
+
+    first = {"kind": "full_approval", "scope": "current_approval", "assertion": "negated", "quote": "未完全认可"}
+    second = {"kind": "conditional_approval", "scope": "current_approval", "assertion": "affirmed", "quote": "本次条件认可"}
+    reply = {"coverage": "complete", "facts": [first, second]}
+    if change == "quote":
+        first["quote"] = "完全认可"
+    elif change == "omit":
+        reply["facts"].pop()
+    elif change == "extra":
+        reply["verdict"] = "PASS"
+    elif change == "type":
+        first["assertion"] = True
+    monkeypatch.setattr("documents.ai.run_json", lambda *args, **kwargs: SimpleNamespace(output=reply))
+    text = "未完全认可。本次条件认可。"
+    with bind_runtime(SimpleNamespace(allow_model_tools=True)):
+        if change == "valid":
+            assert [fact.quote for fact in _read(text)] == ["未完全认可", "本次条件认可"]
+        else:
+            with pytest.raises(ReadAbort) as failure:
+                _read(text)
+            assert failure.value.decision == Decision.UNABLE

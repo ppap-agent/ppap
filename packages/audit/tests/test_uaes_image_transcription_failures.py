@@ -31,27 +31,36 @@ def test_other_read_failure_stays_an_unreadable_original():
     assert "原件读取失败" in stop.value.message
 
 
-def test_warrant_recovers_the_embedded_picture_observation(monkeypatch, tmp_path) -> None:
-    from audit.checker_lib.uaes.resources.warrant import PICTURE_SCHEMA
-    from audit.checker_lib.uaes.warrant import WarrantFacts
-    from audit.contracts import AuditInput, GroupContextInput
-    from documents.original import Original
+def test_warrant_recovers_the_embedded_picture_observation(monkeypatch) -> None:
+    from audit.checker_lib.uaes.resources.warrant import _EMBEDDED_CORRECTION, EMBEDDED_FACTS, EMBEDDED_READ
 
     prompts: list[str] = []
+    actual = {"seal": True, "seal_text": "生产专用章", "handwriting": False, "detail": "圆形盖章印迹"}
 
     def provider(*, images, prompt, response_schema):
         assert images == [b"embedded picture"]
-        assert response_schema["schema"]["properties"]["kind"]["type"] == "string"
+        assert response_schema["schema"] == EMBEDDED_FACTS
         prompts.append(prompt)
-        if len(prompts) == 1:
-            raise AIError("invalid_output")
-        return {"kind": "imprint", "detail": "圆形盖章印迹"}
+        return {**actual, "seal": "false"} if len(prompts) == 1 else actual
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", provider)
-    original = Original("test-file", tmp_path / "embedded.xls")
-    item = AuditInput(audit_id=original.file_version_id, file_url=str(original.path))
-    warrant = WarrantFacts(original, GroupContextInput(by_audit_id={item.audit_id: item}))
-    result = warrant.transcribe(b"embedded picture", "读取这张嵌入图片", PICTURE_SCHEMA, "嵌入图片")
+    result = transcribe_field(b"embedded picture", EMBEDDED_READ, EMBEDDED_FACTS, "零件提交保证书上的图片", output_correction=_EMBEDDED_CORRECTION)
+    assert result == actual
+    assert prompts == [EMBEDDED_READ, EMBEDDED_READ + "\n" + _EMBEDDED_CORRECTION]
 
-    assert result == {"kind": "imprint", "detail": "圆形盖章印迹"}
-    assert len(prompts) == 2 and "仅输出 JSON 对象" in prompts[1]
+
+@pytest.mark.parametrize("change", ["wrong_value", "verdict", "omitted"])
+def test_untrusted_ocr_cannot_replace_the_requested_facts(monkeypatch, change):
+    from audit.checker_lib.uaes.resources.warrant import EMBEDDED_FACTS, EMBEDDED_READ
+
+    answer = {"seal": False, "seal_text": None, "handwriting": False, "detail": "未见盖章"}
+    if change == "verdict":
+        answer["verdict"] = "PASS"
+    elif change == "wrong_value":
+        answer["seal"] = "false"
+    else:
+        del answer["handwriting"]
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: answer)
+    with pytest.raises(ReadAbort) as stop:
+        transcribe_field(b"picture", EMBEDDED_READ, EMBEDDED_FACTS, "保证书")
+    assert stop.value.decision == Decision.ERR

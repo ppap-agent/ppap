@@ -19,7 +19,7 @@ from xml.etree import ElementTree
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.table.reader import EvidenceBudget, TableReader
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
 from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, sites
 from audit.checker_lib.uaes.evidence import Place
@@ -27,7 +27,6 @@ from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts
 from audit.checker_lib.uaes.materials import DRAWING_TITLE, drawing_identity, drawing_pages
 from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart
 from audit.checker_lib.uaes.resources import control_plan as resources
-from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
@@ -41,6 +40,7 @@ from audit.proofs import ClauseProof, ReadScope, RelationCheckpoint, RelationCri
 from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, original_name, related_files, version_of
 from audit.tools.compare import compact, same_unique
+from audit.tools.text import read_facts
 
 _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分析", "E12"
 
@@ -505,22 +505,21 @@ def _read_rows(task, rows, instruction, model):
     fields = {key: text for key, (_, _, text) in keys.items()}
     output = [[] for _ in unique]
     try:
-        raw = read_facts(
+        read = read_facts(
             task,
             sources=fields,
             instructions=instruction + "R编号代表独立的原行，禁止跨编号补义。source填完整的输入键；quote逐字抄该字段全文，含否定和例外。read_rows逐个列出已读完的R编号；完整读完所有行才标complete。",
-            schema=model.model_json_schema(),
+            result=model,
         )
-        read = model.model_validate(raw)
-        if not read.complete or set(read.read_rows) != {f"R{i}" for i in range(len(unique))}:
+        if not read.complete or len(read.read_rows) != len(unique) or set(read.read_rows) != {f"R{i}" for i in range(len(unique))}:
             raise unable("未能完整读取表格范围。")
         for f in read.facts:
             if not f.quote.strip() or fields.get(f.source) != f.quote:
                 raise unable("不能把读取的事实对应到指定原行的完整文字。")
             i, k, _ = keys[f.source]
             output[i].append(f.model_copy(update={"source": k}))
-    except (ValidationError, ReadAbort) as exc:
-        if isinstance(exc, ReadAbort) and exc.decision != Decision.UNABLE:
+    except ReadAbort as exc:
+        if exc.decision != Decision.UNABLE:
             raise
         return [None] * len(rows)
     return [output[indices[tuple(row.items())]] for row in rows]

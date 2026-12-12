@@ -7,6 +7,7 @@ dependencies = [
     "pydantic-settings>=2.12.0",
     "pydantic>=2.10.6",
     "documents",
+    "jsonschema>=4.18",
     "openai",
     "openpyxl",
     "Pillow>=10.2.0",

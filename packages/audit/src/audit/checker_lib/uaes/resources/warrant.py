@@ -201,7 +201,7 @@ _STAMP_FIND = (
 )
 
 
-_STAMP_LOCAL = _object(kind={"enum": ["imprint", "printed_logo", "handwriting", "digital_signature", "printed_text", "checkbox", "uncertain"]}, detail=_TEXT)
+_STAMP_LOCAL = _object(kind={"type": "string", "enum": ["imprint", "printed_logo", "handwriting", "digital_signature", "printed_text", "checkbox", "uncertain"]}, detail=_TEXT)
 
 
 _STAMP_READ = (
@@ -211,7 +211,7 @@ _STAMP_READ = (
 )
 
 
-_SIGN_LOCAL = _object(label=_TEXT, entire_field=_MARK, mark={"enum": ["handwriting", "digital_signature", "printed_text", "blank", "uncertain"]}, detail=_TEXT)
+_SIGN_LOCAL = _object(label=_TEXT, entire_field=_MARK, mark={"type": "string", "enum": ["handwriting", "digital_signature", "printed_text", "blank", "uncertain"]}, detail=_TEXT)
 
 
 _SIGN_READ = (
@@ -219,12 +219,6 @@ _SIGN_READ = (
     "mark 只描述该栏的填写内容：手写笔迹、数字签署、印刷体、空白或不确定，detail 写明看见的笔迹/字样或实际空白线。"
     "不得把邻栏、打印姓名或公司标志算到该栏。"
 )
-
-_EMBEDDED_FORM = {"enum": ["imprint", "handwriting", "imprint_and_handwriting", "printed_logo", "digital_signature", "printed_text", "blank", "uncertain"]}
-
-
-PICTURE_SCHEMA = _object(kind=_EMBEDDED_FORM, detail=_TEXT)
-
 
 # The F-PU-206 Excel warrant: each field is found by the words of its printed label (all of them, in one cell).
 # "right": the value is written right of the label on its row, up to the next label; "above": in the cell above.

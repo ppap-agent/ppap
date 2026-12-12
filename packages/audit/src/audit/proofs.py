@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
 from pydantic import Field, field_validator, model_serializer, model_validator
@@ -23,6 +24,7 @@ from audit.tools.quantity_ir import same_spec_text
 if TYPE_CHECKING:
     from documents.original import Original
 
+    from audit.contracts import GroupContextInput
     from audit.tools.audit_ir import Read
 
 
@@ -436,9 +438,6 @@ class RelationCriterion:
         return check
 
 
-FieldCriterion = ScalarCriterion | RelationCriterion | tuple[ScalarCriterion | RelationCriterion, ...]
-
-
 class RelationCheckpoint(Artifact):
     """A clause-bound comparison of two identified operands in the frozen originals."""
 
@@ -627,6 +626,7 @@ FactEvaluation = BooleanFactEvaluation | AllOf | AnyOf
 
 class Met(Artifact):
     kind: Literal["met"] = "met"
+    point_id: _Text | None = Field(default=None, exclude_if=lambda value: value is None)
     witnesses: tuple[EvidenceSource, ...] = Field(min_length=1)
     summary: str = ""
 
@@ -737,7 +737,31 @@ def _outcome_reason(outcome: PointOutcome) -> str:
     return f"{defect.field}实际为{actual}，{required}"
 
 
+class DiagramLink(Artifact):
+    """A traced arrow on a rendered page, with verbatim labels at both ends."""
+
+    origin: _Text
+    destination: _Text
+    box: tuple[int, int, int, int]
+
+    @model_validator(mode="after")
+    def in_image(self) -> Self:
+        left, top, right, bottom = self.box
+        if not (0 <= left < right <= 1000 and 0 <= top < bottom <= 1000):
+            raise ValueError("invalid_diagram_box")
+        return self
+
+
+class DiagramPage(Artifact):
+    """An observed page. A missing page and a page searched without a link are distinct."""
+
+    sheet: str | None
+    page: int = Field(ge=1)
+    link: DiagramLink | None
+
+
 class ClauseProof(Artifact):
+    diagram_pages: tuple[DiagramPage, ...] = Field(default=(), exclude_if=lambda pages: not pages)
     relation_checks: tuple[RelationCheckpoint, ...] = ()
     target_checks: tuple[TargetCheckpoint, ...] = ()
     outcomes: tuple[PointOutcome, ...]
@@ -1023,3 +1047,103 @@ def _select_alternative(alternatives: tuple[ClauseProof, ...], point_id: str, re
         sources=sources,
     )
     return ClauseProof(outcomes=(Violated(defect=defect),), scope=merged)
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    source: EvidenceSource
+    description: str
+
+
+@dataclass(frozen=True)
+class ClosedSearch:
+    """A failed existential needs the actual regions searched and a description of what was absent."""
+
+    regions: tuple[EvidenceSource, ...]
+    absent: Mapping[str, str]
+    description: str
+
+    def __post_init__(self) -> None:
+        if not self.regions:
+            raise ValueError("missing_search_regions")
+
+
+@dataclass(frozen=True)
+class SearchFacts:
+    hits: Mapping[str, SearchHit]
+    remainder: ClosedSearch | tuple[Undetermined, ...] = ()
+    diagram_pages: tuple[DiagramPage, ...] = ()
+
+
+@dataclass(frozen=True)
+class SearchCriterion:
+    """Each named requirement needs one match. One original site may establish several requirements."""
+
+    prefix: str
+    rule_quote: str
+    requirements: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        if not self.requirements:
+            raise ValueError("empty_search_requirements")
+        object.__setattr__(self, "requirements", MappingProxyType(dict(self.requirements)))
+
+    def prove(self, facts: SearchFacts) -> ClauseProof:
+        if facts.hits.keys() - self.requirements.keys():
+            raise ValueError("invalid_search_requirement")
+        missing = [name for name in self.requirements if name not in facts.hits]
+        remainder = facts.remainder
+        outcomes: list[PointOutcome] = []
+        notes: tuple[str, ...] = ()
+        if isinstance(remainder, ClosedSearch):
+            if set(missing) != remainder.absent.keys():
+                raise ValueError("inconsistent_search_result")
+            scope = ReadScope(total=len(remainder.regions), checked=len(remainder.regions), searched_sources=remainder.regions)
+            for name in missing:
+                outcomes.append(
+                    Violated(
+                        defect=ScopeDefect(
+                            point_id=f"{self.prefix}:{name}",
+                            rule_quote=self.rule_quote,
+                            requirement=self.requirements[name],
+                            observation=remainder.absent[name],
+                            sources=remainder.regions,
+                            scope=scope,
+                        )
+                    )
+                )
+            notes = (remainder.description,)
+        elif bool(missing) != bool(remainder):
+            raise ValueError("unaccounted_search_requirement")
+        else:
+            outcomes.extend(remainder)
+        for name in self.requirements:
+            if hit := facts.hits.get(name):
+                outcomes.append(Met(point_id=f"{self.prefix}:{name}", witnesses=(hit.source,), summary=hit.description))
+        return ClauseProof(outcomes=tuple(outcomes), notes=notes, diagram_pages=facts.diagram_pages)
+
+    def covers(self, proof: ClauseProof) -> bool:
+        if proof.fact_questions or proof.fact_evaluation or proof.composition or proof.target_checks or proof.relation_checks:
+            return False
+        remaining = {f"{self.prefix}:{name}": requirement for name, requirement in self.requirements.items()}
+        for outcome in proof.outcomes:
+            if isinstance(outcome, Met) and outcome.point_id and len(outcome.witnesses) == 1:
+                if remaining.pop(outcome.point_id, None) is None:
+                    return False
+            elif isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect):
+                defect = outcome.defect
+                if remaining.pop(defect.point_id, None) != defect.requirement or defect.rule_quote != self.rule_quote:
+                    return False
+            elif not isinstance(outcome, Undetermined):
+                return False
+        return bool(remaining) == (proof.status == "UNABLE")
+
+
+@dataclass(frozen=True)
+class BoundSearch:
+    criterion: SearchCriterion
+    select: Callable[[Original, GroupContextInput, tuple[DiagramPage, ...]], SearchFacts]
+
+
+FieldCriterion = ScalarCriterion | RelationCriterion | tuple[ScalarCriterion | RelationCriterion, ...]
+ClauseCriteria = Mapping[str, FieldCriterion] | BoundSearch

@@ -15,13 +15,13 @@ from documents.excel import ExcelLoadError
 from documents.files.text_rows import pdf_page_text, scanned_pages
 from documents.table.address import col_number, ref
 from fitz import FileDataError
+from pydantic import BaseModel, ConfigDict, create_model
 
 from audit.checker_lib.uaes.control_plan import PlanFacts, operation_owners
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import pair_identity, parts_in
 from audit.checker_lib.uaes.resources import capability, combine, control_plan, pgqp1
 from audit.checker_lib.uaes.resources import msa as resources
-from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.checker_lib.uaes.special_characteristics import number_label
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
@@ -36,6 +36,7 @@ from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
 from audit.tools.read import evidence_source
 from audit.tools.row_fields import header_rows, split_unit_header
 from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, page_span
+from audit.tools.text import read_facts
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
 
@@ -429,7 +430,17 @@ _SUPPORT = {compact(k): v for k, v in _SUPPORT.items()}
 _RESULT = {"结论", "conclusion", "conclude", "判定", "judgement", "judgment"}
 
 
-_RATINGS = {"accept", "reject", "marginal"}
+class _Statement(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    quote: str
+
+
+class _Conclusion(_Statement):
+    state: Literal["accept", "reject", "marginal", "unknown"]
+
+
+class _Support(_Statement):
+    state: Literal["documented", "absent", "unknown"]
 
 
 # The labels of an "MSA—Attribute Report" form, in rows of three above their values.
@@ -493,20 +504,13 @@ def read_statements(reports: list[Report], *, approved_grr: BoundsCriterion, rej
         return {}
     source_ids = {f"{role}:{i}": (role, value) for i, (role, value) in enumerate(candidates)}
     sources = {key: value for key, (_role, value) in source_ids.items()}
-    properties = {}
-    for key, (role, _v) in source_ids.items():
-        states = _RATINGS if role == "conclusion" else {"documented", "absent"}
-        properties[key] = {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["state", "quote"],
-            "properties": {"state": {"type": "string", "enum": sorted(states | {"unknown"})}, "quote": {"type": "string"}},
-        }
+    fields: dict[str, Any] = {key: (_Conclusion if role == "conclusion" else _Support, ...) for key, (role, _) in source_ids.items()}
+    response = create_model("StudyStatements", __config__=ConfigDict(extra="forbid"), **fields)
     try:
         facts = read_facts(
             "uaes_msa_statements",
             sources=sources,
-            schema={"type": "object", "additionalProperties": False, "required": list(sources), "properties": properties},
+            result=response,
             instructions="各字段独立，不串用。conclusion 只读本次研究结论栏的最终表态：accept 无条件可接受，reject 明确不接受，marginal 明确临界或有条件接受。"
             "前次结果、示例、假设或待批不代表当前表态。注意否定的对象，冲突或无法区分时 unknown。approval 指客户确已批准，correction 指有具体整改说明（不要求已完成），"
             "waiver 指明确写明的公差带豁免。documented 表示本次该材料明确载明；absent 表示明确没有；只有申请、条件、历史信息或不确定则 unknown。"
@@ -516,14 +520,11 @@ def read_statements(reports: list[Report], *, approved_grr: BoundsCriterion, rej
         if exc.decision != Decision.UNABLE:
             raise
         return {}
-    if not isinstance(facts, dict) or set(facts) != set(sources):
-        return {}
     result = {}
     for key, (role, text) in source_ids.items():
-        fact = facts[key]
-        allowed = _RATINGS if role == "conclusion" else {"documented", "absent"}
-        if isinstance(fact, dict) and set(fact) == {"quote", "state"} and fact["quote"] == text and isinstance(fact["state"], str) and fact["state"] in allowed:
-            result[role, text] = fact["state"]
+        fact = getattr(facts, key)
+        if fact.quote == text and fact.state != "unknown":
+            result[role, text] = fact.state
     return result
 
 

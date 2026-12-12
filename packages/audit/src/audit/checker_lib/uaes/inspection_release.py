@@ -6,12 +6,12 @@ import re
 from typing import Literal
 
 from documents.files.text_rows import scanned_pages
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
-from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.engine.checkers.text_evidence import _fragments, _source
 from audit.engine.rule_engine import ReadAbort
 from audit.tools.batch import version_of
+from audit.tools.text import read_facts
 
 
 class _Field(BaseModel):
@@ -68,13 +68,10 @@ def read_releases(witness, items, *, item_role="尺寸项号"):
     if not sources:
         return {}
     try:
-        data = read_facts("uaes_ir_release", sources=sources, instructions=instructions, schema=_Decisions.model_json_schema())
-        result = _Decisions.model_validate(data)
+        result = read_facts("uaes_ir_release", sources=sources, instructions=instructions, result=_Decisions)
     except ReadAbort as e:
         if e.status != "UNABLE":
             raise
-        return {}
-    except ValidationError:
         return {}
     if result.coverage != "complete":
         return {}

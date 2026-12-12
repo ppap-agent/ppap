@@ -2,11 +2,11 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
 from audit.checker_lib.uaes.fmea import placeholder
-from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.engine.rule_engine import ReadAbort
+from audit.tools.text import read_facts
 
 EFFECT, PREVENT, DETECT = "失效后果", "预防控制", "探测控制"
 
@@ -64,24 +64,20 @@ def _read_descriptions(texts):
     chunk = pending[:32]
     keys = {f"{field}:{i}": (field, text) for i, (field, text) in enumerate(chunk)}
     try:
-        reading = Readings.model_validate(
-            read_facts(
-                "pfmea_score_cell_facts",
-                sources={k: v[1] for k, v in keys.items()},
-                instructions=(
-                    "每个id独立读取该格明确写出的本行事实。quote逐字保留整格。失效后果只区分实际安全/法规后果safety、仅轻微外观minor_only、其他。"
-                    "预防控制只区分已实施的物理防错physical、仅写全自动锁死auto_lock、只用人工指导书instruction_only、明确无措施absent、其他。"
-                    "探测控制只区分实际人工抽检manual_spot、自动防错automatic_poka、明确无措施absent、其他。"
-                    "否定、假设、曾用的方法不能充当实际方法。明确是另一类才用other，混有多种方法且不能唯一归类、含混或相互矛盾则unknown。"
-                ),
-                schema=Readings.model_json_schema(),
-            )
+        reading = read_facts(
+            "pfmea_score_cell_facts",
+            sources={k: v[1] for k, v in keys.items()},
+            instructions=(
+                "每个id独立读取该格明确写出的本行事实。quote逐字保留整格。失效后果只区分实际安全/法规后果safety、仅轻微外观minor_only、其他。"
+                "预防控制只区分已实施的物理防错physical、仅写全自动锁死auto_lock、只用人工指导书instruction_only、明确无措施absent、其他。"
+                "探测控制只区分实际人工抽检manual_spot、自动防错automatic_poka、明确无措施absent、其他。"
+                "否定、假设、曾用的方法不能充当实际方法。明确是另一类才用other，混有多种方法且不能唯一归类、含混或相互矛盾则unknown。"
+            ),
+            result=Readings,
         )
     except ReadAbort as exc:
         if exc.status != "UNABLE":
             raise
-        return
-    except ValidationError:
         return
     if len(reading.cells) != len(keys) or {v.id for v in reading.cells} != keys.keys():
         return

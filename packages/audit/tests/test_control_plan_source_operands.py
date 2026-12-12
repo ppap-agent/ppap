@@ -482,9 +482,10 @@ def test_product_audit_rows_settled_by_their_own_words_are_not_read(tmp_path, mo
 @pytest.mark.parametrize(("left", "timeout"), [(None, 90), (60, 55), (20, None)])
 def test_a_reading_is_sized_to_the_clause_time_left(monkeypatch, left, timeout):
     import documents.ai as ai
-    from audit.checker_lib.uaes.scoped_text import read_facts
     from audit.engine.rule_engine import Decision, ReadAbort
     from audit.engine.runtime import bind_clause_deadline, bind_runtime
+    from audit.models import Artifact
+    from audit.tools.text import read_facts
 
     sent = []
     monkeypatch.setattr(ai, "run_json", lambda task, **kwargs: sent.append(kwargs["timeout"]) or SimpleNamespace(output={}))
@@ -492,10 +493,10 @@ def test_a_reading_is_sized_to_the_clause_time_left(monkeypatch, left, timeout):
         if timeout is None:
             # Not started: the clause fails as a technical error before the request, not at its limit with the outcome unknown.
             with pytest.raises(ReadAbort) as stop:
-                read_facts("t", sources={"a": "b"}, instructions="", schema={})
+                read_facts("t", sources={"a": "b"}, instructions="", result=Artifact)
             assert stop.value.decision == Decision.ERR and not sent
         else:
-            read_facts("t", sources={"a": "b"}, instructions="", schema={})
+            read_facts("t", sources={"a": "b"}, instructions="", result=Artifact)
             assert len(sent) == 1 and timeout - 1 < sent[0] <= timeout
 
 

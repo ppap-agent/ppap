@@ -324,7 +324,7 @@ class CoreRuntime:
             if (analysis_mode == "standard") != (raw_deep is None):
                 raise DeepError("deep_output_invalid")
             # The program result is validated exactly as in a standard audit, then checked corrections apply.
-            reader = OriginalReader(snapshot, sources, root)
+            reader = OriginalReader(snapshot, sources, root, audit_at=audit_at)
             criteria = _host_criteria(snapshot, programs, audit_at)
             validated = _validate_output(snapshot, result, reader=reader, criteria=criteria, unavailable_sources=context.unavailable_sources)
             if raw_deep is None:

@@ -26,6 +26,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, RuleContext, Sheet, Table
+from audit.proofs import DiagramLink, DiagramPage
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source
 
@@ -124,9 +125,6 @@ _PAGE_READS = 6  # Maximum rendered flow-chart pages read for a disposition bran
 _UNREAD = (OSError, ValueError, KeyError, BadZipFile, ParseError, RuntimeError)
 
 
-_UNCONFIRMED = object()  # A branch the page reading located but its local reading did not confirm.
-
-
 _DISPOSITION = re.compile(r"(?:(?:不合格|不良)(?:品|件))?(?:隔离|返工(?:返修)?|返修|报废|偏差(?:处理|放行))|不(?:合格|良)(?:品|件)(?:处理|处置)|rework|scrap|quarantine", re.I)
 
 
@@ -147,22 +145,19 @@ _BRANCH_SCHEMA = {
 }
 
 
-def disposition_text(observation: dict) -> str | None:
-    condition, destination = observation.get("condition"), observation.get("destination")
-    if not isinstance(condition, str) or not isinstance(destination, str) or observation.get("arrow") is not True:
+def disposition_text(link: DiagramLink) -> str | None:
+    if len(link.origin) > 80 or len(link.destination) > 80 or not _FAILED_BRANCH.fullmatch(compact(link.origin)) or not _DISPOSITION.fullmatch(compact(link.destination)):
         return None
-    if len(condition) > 80 or len(destination) > 80 or not _FAILED_BRANCH.fullmatch(compact(condition)) or not _DISPOSITION.fullmatch(compact(destination)):
-        return None
-    return f"“{condition}” → “{destination}”"
+    return f"“{link.origin}” → “{link.destination}”"
 
 
 @dataclass(frozen=True)
 class DrawingRead:
     """Located arrow, or scope actually reviewed. No coverage is inferred from an empty detection."""
 
-    witness: str | None = None
+    witness: EvidenceSource | None = None
     reviewed_scope: str | None = None
-    visual: bool = False
+    pages: tuple[DiagramPage, ...] = ()
     examined: tuple[EvidenceSource, ...] = ()
     # Drawings outside the inspected sheets or text without a cell anchor remain unread.
     partial: bool = False
@@ -560,14 +555,14 @@ class Chart(TableRead):
             self.__dict__["_drawings_unread"] = True
         yield from found
 
-    def inspect_drawings(self, ctx: RuleContext, *, locate_arrow: bool) -> DrawingRead:
+    def inspect_drawings(self, ctx: RuleContext, *, locate_arrow: bool, observations: tuple[DiagramPage, ...] | None = None) -> DrawingRead:
         """An explicit legible branch proves presence. Absence is recorded as read completely only when the drawing layer was
         read and every rendered page with graphics was looked at for a branch (or the chart has no graphics, its text then
         being all of it). A branch the page reading located but its local reading did not confirm keeps the chart open."""
         path = Path(str(self.doc.path))
         suffix = path.suffix.lower()
         if suffix == ".pdf":
-            return self.inspect_page_drawings(path) if locate_arrow else DrawingRead()
+            return self.inspect_page_drawings(path, observations) if locate_arrow else DrawingRead()
         if suffix not in {".xlsx", ".xlsm", ".xls"} or self.__dict__.get("_drawings_unread"):
             return DrawingRead()
         import fitz
@@ -592,25 +587,27 @@ class Chart(TableRead):
         if pages and not locate_arrow:
             return DrawingRead()
         version = self.version()
+        seen: list[DiagramPage] = []
         for title, page_number, image in pages:
-            found = self.read_disposition(image)
-            if found is _UNCONFIRMED:
+            page_read = self.diagram_page(image, title, page_number, observations)
+            if page_read is None:
                 return DrawingRead()
-            if found:
-                trace, box = found
-                self.facts.reads.record(
+            seen.append(page_read)
+            if link := page_read.link:
+                trace, box = disposition_text(link), list(link.box)
+                witness = self.facts.reads.record(
                     {"kind": "workbook_render_region", "sheet": title, "page": page_number, "bbox": box, "coordinate_system": "render_image_0_to_1000", "engine": "ocr_llm"},
-                    trace,
+                    f"（{title}第{page_number}页原图局部）{trace}",
                     version,
                     visual=True,
                 )
-                return DrawingRead(witness=f"（{title}第{page_number}页原图局部）{trace}", visual=True)
+                return DrawingRead(witness=witness, pages=tuple(seen))
         examined = []
         for title, page_number, _image in pages:
             examined.append(
                 self.facts.reads.record(
                     {"kind": "workbook_render_region", "sheet": title, "page": page_number, "bbox": [0, 0, 1000, 1000], "coordinate_system": "render_image_0_to_1000", "engine": "ocr_llm"},
-                    "整页看过，未见不合格分支到异常处置的箭头",
+                    f"第{page_number}页整页看过，未见不合格分支到异常处置的箭头",
                     version,
                     visual=True,
                 )
@@ -621,10 +618,10 @@ class Chart(TableRead):
         cells = ("已读完各工作表单元格" if partial else "已读完流程图单元格") if whole else "已读" + READ_EXTENT
         if pages:
             layer = "" if partial else "与绘图层标注"
-            return DrawingRead(reviewed_scope=f"{cells}{layer}，并逐页查看流程图原图中的不合格分支箭头（共{len(pages)}页）", visual=True, examined=tuple(examined), partial=partial)
+            return DrawingRead(reviewed_scope=f"{cells}{layer}，并逐页查看流程图原图中的不合格分支箭头（共{len(pages)}页）", pages=tuple(seen), examined=tuple(examined), partial=partial)
         return DrawingRead(reviewed_scope=cells + ("" if partial else "与绘图层（流程图页没有图形）"), partial=partial)
 
-    def inspect_page_drawings(self, path: Path) -> DrawingRead:
+    def inspect_page_drawings(self, path: Path, observations: tuple[DiagramPage, ...] | None) -> DrawingRead:
         """Every page of a PDF flow chart looked at for a disposition branch. Its text layer and tables were already read
         (scanned pages stop the clause before this). The page images are read for a branch only, so only a missing
         disposition class can be completed here; its location is given in the page's own unrotated PDF points."""
@@ -638,20 +635,22 @@ class Chart(TableRead):
                 dpi = min(180, max(36, int(2400 * 72 / max(page.rect.width, page.rect.height))))
                 pages.append((page.number + 1, page.get_pixmap(dpi=dpi).tobytes("png"), fitz.Rect(page.rect), fitz.Matrix(page.derotation_matrix)))
         version = self.version()
+        seen: list[DiagramPage] = []
         for number, image, rect, derotate in pages:
-            found = self.read_disposition(image)
-            if found is _UNCONFIRMED:
+            page_read = self.diagram_page(image, None, number, observations)
+            if page_read is None:
                 return DrawingRead()
-            if found:
-                trace, box = found
+            seen.append(page_read)
+            if link := page_read.link:
+                trace, box = disposition_text(link), link.box
                 area = fitz.Rect(*(origin + value * size / 1000 for origin, value, size in zip((rect.x0, rect.y0) * 2, box, (rect.width, rect.height) * 2))) * derotate
-                self.facts.reads.record(
+                witness = self.facts.reads.record(
                     {"kind": "pdf_region", "page": number, "bbox": [round(v, 2) for v in area], "coordinate_system": "pdf_points_unrotated", "engine": "ocr_llm", "fact": "disposition_branch"},
-                    trace,
+                    f"（第{number}页原图局部）{trace}",
                     version,
                     visual=True,
                 )
-                return DrawingRead(witness=f"（第{number}页原图局部）{trace}", visual=True)
+                return DrawingRead(witness=witness, pages=tuple(seen))
         examined = []
         for number, _image, rect, derotate in pages:
             examined.append(
@@ -670,16 +669,20 @@ class Chart(TableRead):
                 )
             )
         scope = f"已读原件各页的表格与文字行（含流程符号或作业指导引用的文字行未计入），并逐页查看原图中的不合格分支箭头（共{len(pages)}页）"
-        return DrawingRead(reviewed_scope=scope, visual=True, examined=tuple(examined))
+        return DrawingRead(reviewed_scope=scope, pages=tuple(seen), examined=tuple(examined))
 
     def version(self) -> str:
         return str((self.target.file_metadata or {}).get("file_version_id") or self.target.audit_id)
 
-    def read_disposition(self, image: bytes):
-        """(branch, its 0–1000 box on the image) when the image shows a confirmed failed branch into a disposition; None when
-        the reading located none, or the arrow it located reads locally as an ordinary step (its condition is no failure);
-        _UNCONFIRMED when it located one it could not place, or a failed or unreadable condition whose destination is not
-        confirmed as a disposition."""
+    def diagram_page(self, image: bytes, sheet: str | None, page: int, observations: tuple[DiagramPage, ...] | None) -> DiagramPage | None:
+        """Read a branch once. The host checks the same page and operands without a second model call."""
+        if observations is not None:
+            observed = next((p for p in observations if (p.sheet, p.page) == (sheet, page)), None)
+            if observed and observed.link:
+                left, top, right, bottom = observed.link.box
+                if (right - left) * (bottom - top) > 600_000 or not disposition_text(observed.link):
+                    return None
+            return observed
         from PIL import Image
 
         found = self.transcribe(
@@ -689,13 +692,15 @@ class Chart(TableRead):
             "异常分支原图定位",
         )
         box = found.get("box")
-        if box is None:
+        if "box" not in found:
             return None
+        if box is None:
+            return DiagramPage(sheet=sheet, page=page, link=None)
         if not isinstance(box, list) or len(box) != 4 or any(type(v) is not int or not 0 <= v <= 1000 for v in box):
-            return _UNCONFIRMED
+            return None
         left, top, right, bottom = box
         if left >= right or top >= bottom or (right - left) * (bottom - top) > 600_000:
-            return _UNCONFIRMED
+            return None
         img = Image.open(BytesIO(image))
         selected = img.crop((left * img.width // 1000, top * img.height // 1000, (right * img.width + 999) // 1000, (bottom * img.height + 999) // 1000))
         out = BytesIO()
@@ -706,12 +711,15 @@ class Chart(TableRead):
             _BRANCH_SCHEMA,
             "异常分支局部核读",
         )
-        if trace := disposition_text(read):
-            return trace, box
-        condition = read.get("condition")
-        if isinstance(condition, str) and compact(condition) and not _FAILED_BRANCH.fullmatch(compact(condition)):
-            return None
-        return _UNCONFIRMED
+        condition, destination = read.get("condition"), read.get("destination")
+        if isinstance(condition, str) and compact(condition):
+            if not _FAILED_BRANCH.fullmatch(compact(condition)):
+                return DiagramPage(sheet=sheet, page=page, link=None)
+            if read.get("arrow") is True and isinstance(destination, str) and destination.strip():
+                link = DiagramLink(origin=condition, destination=destination, box=tuple(box))
+                if disposition_text(link):
+                    return DiagramPage(sheet=sheet, page=page, link=link)
+        return None
 
 
 FORMATS = Chart.SUPPORTED_EXTENSIONS

@@ -20,13 +20,18 @@ from audit.engine.rule_engine.contracts import Decision
 from audit.presets import preset_clause_text
 from audit.proofs import (
     BoundsCriterion,
+    BoundSearch,
+    ClauseCriteria,
     ClauseProof,
     ConditionalCriterion,
     DeadlineCriterion,
+    DiagramPage,
     FieldCriterion,
     RelationCheckpoint,
     RelationCriterion,
     ScalarCriterion,
+    SearchCriterion,
+    SearchFacts,
     SupplyDefect,
     Undetermined,
     UnreadGap,
@@ -134,12 +139,13 @@ class Clause:
     formats: frozenset[str] | None
     check: Check
     field_criteria: Mapping[str, FieldCriterion] | None = None
+    obligations: BoundSearch | None = None
 
-    def criteria_at(self, audit_at: datetime) -> dict[str, FieldCriterion]:
+    def criteria_at(self, audit_at: datetime) -> ClauseCriteria | None:
         """Resolve execution-time operands from the same clock the host gives the checker."""
-        return {
-            field: tuple(_bind_criterion(item, audit_at) for item in value) if isinstance(value, tuple) else _bind_criterion(value, audit_at) for field, value in (self.field_criteria or {}).items()
-        }
+        if self.field_criteria is None:
+            return self.obligations
+        return {field: tuple(_bind_criterion(item, audit_at) for item in value) if isinstance(value, tuple) else _bind_criterion(value, audit_at) for field, value in self.field_criteria.items()}
 
     def _proof_result(
         self,
@@ -281,14 +287,39 @@ def clause(
 ) -> Callable[[Callable[[_F], CheckResult]], Clause]: ...
 
 
-def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, field_criteria: Mapping[str, FieldCriterion] | None = None, read=None):
+@overload
+def clause(
+    identifier: str,
+    *,
+    title: str | None = None,
+    formats: frozenset[str] | None = None,
+    obligations: SearchCriterion,
+    read: Callable[[Original, GroupContextInput], AbstractContextManager[tuple[_F, Finish]]],
+) -> Callable[[Callable[[_F, tuple[DiagramPage, ...] | None], SearchFacts]], Clause]: ...
+
+
+def clause(
+    identifier: str,
+    *,
+    title: str | None = None,
+    formats: frozenset[str] | None = None,
+    field_criteria: Mapping[str, FieldCriterion] | None = None,
+    obligations: SearchCriterion | None = None,
+    read=None,
+):
     """Name a decision. A reader owns the facts and evidence, or returns an early source availability result."""
 
+    if obligations is not None and (field_criteria is not None or read is None):
+        raise ValueError("ambiguous_clause_criteria")
     declared = MappingProxyType(dict(field_criteria)) if field_criteria is not None else None
 
     def declare(check):
         if read is None:
             return Clause(identifier, title, formats, check, declared)
+
+        def select(doc: Original, batch: GroupContextInput, pages: tuple[DiagramPage, ...]) -> SearchFacts:
+            with read(doc, batch) as (facts, _):
+                return check(facts, pages)
 
         def check_original(doc: Original, batch: GroupContextInput) -> CheckResult:
             from documents.ai import AIError
@@ -303,7 +334,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
                     return reading
                 facts, finish = reading
                 try:
-                    decision = check(facts)
+                    decision = obligations.prove(check(facts, None)) if obligations else check(facts)
                 except (ReadAbort, VisualFactsUnavailable, FormInputError, FileDataError, UnavailableSourceError, AIError, ModelUnavailable) as exc:
                     failure = read_failure(exc)
                     if failure.status == "ERR":
@@ -319,7 +350,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
                     raise
                 return finish(decision)
 
-        return Clause(identifier, title, formats, check_original, declared)
+        return Clause(identifier, title, formats, check_original, declared, BoundSearch(obligations, select) if obligations else None)
 
     return declare
 

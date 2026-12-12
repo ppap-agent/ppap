@@ -22,10 +22,11 @@
 | 读取 | `audit.tools.read` | `has_unread_content(data, unread_visual=False)` | 标出仍有图片、未完成的页面或未知单元格的读取范围。 |
 | 读取 | `audit.tools.read` | `evidence_source(doc.file_version_id, locator, value)` | 带文件版本、原件位置和摘录的一条依据。 |
 | 读取 | `audit.tools.read` | `retain_source(sources, receipt)` | 去重并保留每份被引原件的位置。超过预算时优先移除同一原件较早的位置。 |
+| 读取 | `audit.tools.text` | `read_facts(task, sources=rows, instructions=prompt, result=Reading)` | 用声明的 Pydantic 类型读取原文。只发送所需的原文范围，按调用方保存的行标识和完整原文核对返回的引用。 |
 | 目视 | `audit.tools.visual` | `observe(item, fields, operation="uaes_original_visual_facts")` | 字段值、无法辨识的字段、读取失败原因和实际查看的位置。只有明确的 `False` 才表示确认不存在。 |
 | 目视 | `audit.tools.visual` | `reading.state("issuer_seal")` | `present`、`absent`、`unreadable`、`unknown`。最后两项分别表示原件无法辨识和事实尚未核实。 |
 | 目视 | `audit.tools.visual` | `is_present(state, unreadable=False)` | 原件确认存在或缺失时返回真或假。条款用 `False` 或 `None` 指定看不清的处理方式。尚未读取始终返回 `None`。 |
-| 目视 | `audit.tools.visual` | `transcribe([image], prompt, schema)` | 按调用方提供的字段转写原件图像。调用方保留实际转写区域的位置。 |
+| 目视 | `audit.tools.visual` | `transcribe([image], prompt, schema)` | 按声明的 JSON Schema 转写并校验原件图像。调用方保留转写区域的位置，用原件坐标绑定事实。 |
 | 同批 | `audit.tools.batch` | `related_files(batch, doc.file_version_id, ("图纸",), customer="UAES")` | 按提交顺序列出符合类型的其他原件。 |
 | 同批 | `audit.tools.batch` | `has_unavailable_counterpart(batch, ("图纸",), customer="UAES")` | 检查已提交却无法读取的资料中是否可能有本次比对件。 |
 | 同批 | `audit.tools.batch` | `original_name(item)` | 原上传文件名。缺少上传元数据时使用原件路径的文件名。 |

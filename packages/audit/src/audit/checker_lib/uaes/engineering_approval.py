@@ -18,7 +18,7 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 from documents.table.address import ref
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from audit.checker_lib.uaes.resources.engineering_approval import CATEGORIES, FORMATS, LABEL_WORDS, PART_NAME, PART_NUMBER, REMARK, ROLES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, sheet_extent
@@ -28,12 +28,12 @@ from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
-from audit.engine.runtime import get_runtime
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, table_view
+from audit.tools.text import read_facts
 from audit.tools.visual import Presence, transcribe
 
 _DATE = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
@@ -118,12 +118,9 @@ def promises(remarks: str) -> list[Promise]:
     return sorted(found, key=lambda promise: promise.start)
 
 
-_PROMISE_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["reading"],
-    "properties": {"reading": {"type": "string", "enum": ["current_commitment", "other", "unclear"]}},
-}
+class PromiseReading(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    reading: Literal["current_commitment", "other", "unclear"]
 
 
 _PROMISE_INSTRUCTIONS = (
@@ -134,25 +131,14 @@ _PROMISE_INSTRUCTIONS = (
 
 def promise_reading(remarks: str, promise: Promise) -> str:
     """The model reads one promised date in its remark: current_commitment, other, unclear, or unread (no model)."""
-    from documents.ai import AIError, run_json
-    from documents.model_access import ModelUnavailable
-
     plain = _plain(remarks)[0]
     prompt = f"备注：{plain[: promise.start]}【{promise.text}】{plain[promise.end :]}\n标出日期所在分句：{promise.clause}"
-    if not getattr(get_runtime(), "allow_model_tools", False):
-        return "unread"
     try:
-        answer = run_json("cea_promised_date", prompt=prompt, instructions=_PROMISE_INSTRUCTIONS, schema=_PROMISE_SCHEMA, max_tokens=300, timeout=60)
-    except ModelUnavailable as exc:
-        if exc.code in ModelUnavailable.UNGRANTED:
-            return "unread"
-        raise ReadAbort(Decision.ERR, "封面备注承诺期限的模型请求失败，未取得业务结论。") from None
-    except AIError as exc:
-        if exc.code == "invalid_output":
-            return "unclear"
-        raise ReadAbort(Decision.ERR, "封面备注承诺期限的模型请求失败，未取得业务结论。") from None
-    reading = answer.output.get("reading") if isinstance(answer.output, dict) else None
-    return reading if reading in {"current_commitment", "other", "unclear"} else "unclear"
+        return read_facts("cea_promised_date", sources=prompt, instructions=_PROMISE_INSTRUCTIONS, result=PromiseReading, max_tokens=300, seconds=60).reading
+    except ReadAbort as exc:
+        if exc.decision != Decision.UNABLE:
+            raise
+        return "unread"
 
 
 def read_promises(remarks: str) -> list[tuple[Promise, str]]:
@@ -239,26 +225,9 @@ def _original(quote: str, remarks: str) -> str | None:
 
 
 def _read(remarks: str) -> list[RemarkFact]:
-    from documents.ai import AIError, run_json
-    from documents.model_access import ModelUnavailable
-
     if not remarks or len(remarks) > 4000:
         raise unable("封面备注为空或超出本次完整读取范围，需复核原件。")
-    try:
-        if not getattr(get_runtime(), "allow_model_tools", False):
-            raise unable("本次执行未启用文本模型，封面备注尚未核实。")
-        answer = run_json("cea_remark_facts", prompt=remarks, instructions=_INSTRUCTIONS, schema=RemarkReading.model_json_schema(), max_tokens=3000, timeout=90)
-        reading = RemarkReading.model_validate(answer.output)
-    except ModelUnavailable as exc:
-        if exc.code in ModelUnavailable.UNGRANTED:
-            raise unable("没有可用的文本模型，封面备注尚未读清。") from None
-        raise ReadAbort(Decision.ERR, "封面备注的模型请求失败，未取得业务结论。") from None
-    except AIError as exc:
-        if exc.code == "invalid_output":
-            raise unable("封面备注未取得可核对的逐句读取结果。") from None
-        raise ReadAbort(Decision.ERR, "封面备注的模型请求失败，未取得业务结论。") from None
-    except ValidationError:
-        raise unable("封面备注未取得可核对的事实。") from None
+    reading = read_facts("cea_remark_facts", sources=remarks, instructions=_INSTRUCTIONS, result=RemarkReading)
 
     # Each quote is checked against, and then replaced by, the original wording: later steps read the remark itself.
     source, covered, facts = _sentences(remarks), set(), []

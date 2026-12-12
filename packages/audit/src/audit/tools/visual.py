@@ -71,13 +71,23 @@ def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "t
     request = getattr(runtime, "read_ocr_visual_facts", None) if runtime is not None else request_ocr_visual_facts
     if not callable(request):
         raise VisualFactsUnavailable("当前运行环境不能读取原件图像。")
+    from jsonschema import Draft202012Validator
+
+    validator = Draft202012Validator(schema)
     response_schema = {"name": name, "schema": schema}
+
+    def observe_image(instructions: str) -> dict:
+        answer = request(images=images, prompt=instructions, response_schema=response_schema)
+        if not isinstance(answer, dict) or not validator.is_valid(answer):
+            raise AIError("invalid_output")
+        return answer
+
     try:
-        return request(images=images, prompt=prompt, response_schema=response_schema)
+        return observe_image(prompt)
     except AIError as exc:
         if exc.code != "invalid_output" or output_correction is None:
             raise
-    return request(images=images, prompt=prompt + "\n" + output_correction, response_schema=response_schema)
+    return observe_image(prompt + "\n" + output_correction)
 
 
 class VisualReadError(RuntimeError):

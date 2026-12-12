@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,8 +24,8 @@ from audit.checker_core import ExecutionSnapshot, FrozenTarget, ProofChecker, pr
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, Locator, coerce_locator, public_locator
 from audit.proofs import (
     BlockedGap,
+    ClauseCriteria,
     ClauseProof,
-    FieldCriterion,
     Met,
     NotApplicable,
     PointOutcome,
@@ -129,8 +130,9 @@ def _suffix(filename: str) -> str:
 class OriginalReader:
     """Reads frozen originals for excerpt checks. Each original is parsed at most once, also for files reviewed side by side."""
 
-    def __init__(self, snapshot: ExecutionSnapshot, sources: Mapping[str, bytes], directory: Path) -> None:
+    def __init__(self, snapshot: ExecutionSnapshot, sources: Mapping[str, bytes], directory: Path, *, audit_at: datetime | None = None) -> None:
         self.snapshot = snapshot
+        self._audit_at = audit_at or datetime.now()
         self.inputs = {item.file_version_id: item for item in snapshot.inputs}
         self._sources, self._directory = sources, directory
         self._paths: dict[str, Path] = {}
@@ -142,6 +144,14 @@ class OriginalReader:
             path = self._directory / f"{len(self._paths)}-original.{_suffix(self.inputs[version].filename) or 'bin'}"
             path.write_bytes(self._sources[version])
             self._paths[version] = path
+
+    def search_inputs(self, version: str):
+        from agent.execution.audit_runtime import original_group
+
+        with self._lock:
+            for identity in self.inputs:
+                self._stage(identity)
+            return Original(version, self._paths[version]), original_group(self.snapshot, self._paths, self._audit_at)
 
     def native_workbook(self, version: str) -> Original | None:
         with self._lock:
@@ -814,7 +824,7 @@ def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[st
 
 
 def merge_reviews(
-    snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object, reader: OriginalReader, *, criteria: Mapping[str, Mapping[str, Mapping[str, FieldCriterion]]] | None = None
+    snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object, reader: OriginalReader, *, criteria: Mapping[str, Mapping[str, ClauseCriteria]] | None = None
 ) -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, Any]]]:
     """Apply checked corrections to the validated program result.
 

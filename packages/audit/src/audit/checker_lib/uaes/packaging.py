@@ -7,14 +7,14 @@ from typing import Literal
 
 from documents.original import Original
 from openpyxl.utils.cell import coordinate_to_tuple
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.materials import revision_head, sign_key
-from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.engine.rule_engine import ReadAbort
 from audit.tools.compare import compact
 from audit.tools.read import FormText
+from audit.tools.text import read_facts
 
 BLOCKS = ("零件基础信息", "供应商基础信息", "包装设计的基本要求", "针对该零件包装的特殊要求", "包装方案信息", "包装材料清单")
 
@@ -160,24 +160,20 @@ def read_body_blocks(reads: OriginalReads, records, missing):
     if not sources:
         return set(), True
     try:
-        result = _BodyReading.model_validate(
-            read_facts(
-                "uaes_packaging_body_facts",
-                sources=sources,
-                schema=_BodyReading.model_json_schema(),
-                instructions=(
-                    "只从这些正文记录提取实际填写或实际规定的内容，按字段含义标识事实；每项单独给出所在记录的source和原文中完整的具体取值或要求句。"
-                    "不从目录、填表说明、示例、模板提示、标题、空栏推测。不得跨行拼接；多个格或段落在同一编号内以 | 分隔。"
-                    "basic_requirements是包装通用要求，part_specific_protection必须是针对该零件的特定包装约束而不是通用建议，"
-                    "packing_configuration是实际包装方案，packaging_materials是实际包材明细。只需提取以下种类：" + ", ".join(_KINDS[i] for i in sorted(missing))
-                ),
-            )
+        result = read_facts(
+            "uaes_packaging_body_facts",
+            sources=sources,
+            result=_BodyReading,
+            instructions=(
+                "只从这些正文记录提取实际填写或实际规定的内容，按字段含义标识事实；每项单独给出所在记录的source和原文中完整的具体取值或要求句。"
+                "不从目录、填表说明、示例、模板提示、标题、空栏推测。不得跨行拼接；多个格或段落在同一编号内以 | 分隔。"
+                "basic_requirements是包装通用要求，part_specific_protection必须是针对该零件的特定包装约束而不是通用建议，"
+                "packing_configuration是实际包装方案，packaging_materials是实际包材明细。只需提取以下种类：" + ", ".join(_KINDS[i] for i in sorted(missing))
+            ),
         )
     except ReadAbort as exc:
         if exc.status != "UNABLE":
             raise
-        return set(), False
-    except ValidationError:
         return set(), False
     if result.coverage != "complete":
         return set(), False

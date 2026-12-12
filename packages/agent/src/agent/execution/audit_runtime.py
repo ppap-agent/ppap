@@ -29,7 +29,7 @@ from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, ExecutionDiagnostic, GroupContextInput, RuleInput, UnavailableSourceError, proof_result_fields
 from audit.engine.runtime import bind_clause_deadline, bind_runtime
 from audit.models import Locator, PdfBlock, PdfCell, PdfPage
-from audit.proofs import ClauseProof, FieldCriterion, Undetermined, UnreadGap
+from audit.proofs import ClauseCriteria, ClauseProof, Undetermined, UnreadGap
 from documents.original import Original
 
 from agent.execution.checker_runtime import CheckerRuntime
@@ -143,6 +143,39 @@ def _evidence_references(result: AuditResultItem, target_id: str, locator_exists
     return {**result.model_dump(mode="json"), "evidence_file_version_ids": sorted(versions)}
 
 
+def original_group(snapshot: ExecutionSnapshot, paths: Mapping[str, Path], audit_at: datetime) -> GroupContextInput:
+    """Give extraction and independent selection the same roles, original names and unavailable references."""
+    audits: dict[str, AuditInput] = {}
+    # A target's Suite revision replaces the rule its input carried.
+    frozen = [(source.file_version_id, source.rule_revision_id, source.to_dict()) for source in snapshot.inputs if source.rules is not None]
+    frozen += [(target.file_version_id, target.suite_revision_id, target.to_dict()) for target in snapshot.targets]
+    rules = {file_id: RuleInput.of(data["rules"], rule_id=revision_id, appendix=data["appendix"]) for file_id, revision_id, data in frozen}
+    for source in snapshot.inputs:
+        if (path := paths.get(source.file_version_id)) is None:
+            continue
+        audits[source.file_version_id] = AuditInput(
+            audit_id=source.file_version_id,
+            file_url=str(path),
+            project_id=source.project_id,
+            customer=source.customer,
+            model=source.model,
+            part=source.part,
+            file_metadata={"file_version_id": source.file_version_id, "sha256": source.sha256, "role": source.role, "original_filename": source.filename},
+        )
+    by_type: dict[str, list[AuditInput]] = {}
+    for source in snapshot.inputs:
+        if source.document_type and source.file_version_id in audits:
+            by_type.setdefault(source.document_type, []).append(audits[source.file_version_id])
+    return GroupContextInput(
+        audit_at=audit_at,
+        task_group_id=snapshot.round_id,
+        by_audit_id=audits,
+        by_doc_type=by_type,
+        rules_by_id=rules,
+        unavailable_files={source.file_version_id: source.document_type for source in snapshot.inputs if source.file_version_id not in paths},
+    )
+
+
 def run_audit(
     snapshot: ExecutionSnapshot,
     sources: Mapping[str, bytes],
@@ -176,11 +209,6 @@ def run_audit(
     with tempfile.TemporaryDirectory(prefix="ppap-audit-guest-") as work:
         root = Path(work)
         paths: dict[str, Path] = {}
-        audits: dict[str, AuditInput] = {}
-        # A target's Suite revision replaces the rule its input carried.
-        frozen = [(source.file_version_id, source.rule_revision_id, source.to_dict()) for source in snapshot.inputs if source.rules is not None]
-        frozen += [(target.file_version_id, target.suite_revision_id, target.to_dict()) for target in snapshot.targets]
-        rules = {file_id: RuleInput.of(data["rules"], rule_id=revision_id, appendix=data["appendix"]) for file_id, revision_id, data in frozen}
         for index, source in enumerate(snapshot.inputs):
             if source.file_version_id in unavailable_sources:
                 continue
@@ -189,28 +217,8 @@ def run_audit(
             path.write_bytes(sources[source.file_version_id])
             path.chmod(0o400)
             paths[source.file_version_id] = path
-            audits[source.file_version_id] = AuditInput(
-                audit_id=source.file_version_id,
-                file_url=str(path),
-                project_id=source.project_id,
-                customer=source.customer,
-                model=source.model,
-                part=source.part,
-                file_metadata={"file_version_id": source.file_version_id, "sha256": source.sha256, "role": source.role, "original_filename": source.filename},
-            )
         text_reader = proof_text_reader(paths)
-        by_type: dict[str, list[AuditInput]] = {}
-        for source in snapshot.inputs:
-            if source.document_type and source.file_version_id in audits:
-                by_type.setdefault(source.document_type, []).append(audits[source.file_version_id])
-        group = GroupContextInput(
-            audit_at=audit_at,
-            task_group_id=snapshot.round_id,
-            by_audit_id=audits,
-            by_doc_type=by_type,
-            rules_by_id=rules,
-            unavailable_files={source.file_version_id: source.document_type for source in snapshot.inputs if source.file_version_id in unavailable_sources},
-        )
+        group = original_group(snapshot, paths, audit_at)
         try:
             from audit.usage import get_token_tracker, track_model_usage
             from documents.model_access import ModelUnavailable, model_access_scope, model_access_scoped
@@ -294,7 +302,7 @@ def run_audit(
                                 data = _evidence_references(_error(clause, "ERR", "checker_result_clause_mismatch"), target.file_version_id)
                             # Unknown clauses/references still reject the whole contract.
                             results.append(data)
-                        field_criteria = {check.identifier: check.criteria_at(audit_at) for check in entrypoints.values() if check.field_criteria is not None}
+                        field_criteria = {check.identifier: bound for check in entrypoints.values() if (bound := check.criteria_at(audit_at)) is not None}
                         validated = validate_results(results, target=target, inputs=snapshot.inputs, text_reader=text_reader, clause_field_criteria=field_criteria)
                         findings.extend(validated["findings"])
                         coverage.extend(validated["coverage"])
@@ -318,7 +326,7 @@ def run_audit(
             runtime.close()
 
 
-def _host_criteria(snapshot: ExecutionSnapshot, programs: Mapping[str, Mapping[str, bytes]], audit_at: datetime) -> dict[str, dict[str, dict[str, FieldCriterion]]]:
+def _host_criteria(snapshot: ExecutionSnapshot, programs: Mapping[str, Mapping[str, bytes]], audit_at: datetime) -> dict[str, dict[str, ClauseCriteria]]:
     """Resolve declarations from installed leaves only. Never import submitted Python on the host."""
     from audit.standard_suites import predefined_directory_suites
 
@@ -341,8 +349,8 @@ def _host_criteria(snapshot: ExecutionSnapshot, programs: Mapping[str, Mapping[s
             if suite.entrypoints.get(clause) != name:
                 raise AuditRunError("checker_clause_binding_mismatch")
             check = getattr(module, name.split(":")[1])
-            if check.field_criteria is not None:
-                fields[clause] = check.criteria_at(audit_at)
+            if (bound := check.criteria_at(audit_at)) is not None:
+                fields[clause] = bound
         criteria[target.file_version_id] = fields
     return criteria
 
@@ -352,7 +360,7 @@ def _validate_output(
     result: dict[str, Any],
     *,
     reader: Callable[[str, Locator], str | None],
-    criteria: Mapping[str, Mapping[str, Mapping[str, FieldCriterion]]],
+    criteria: Mapping[str, Mapping[str, ClauseCriteria]],
     unavailable_sources: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     if result.get("input_digest") != snapshot.input_digest:
@@ -456,7 +464,7 @@ def run_audit_process(
             return _validate_output(
                 snapshot,
                 json.loads(output.read_bytes()),
-                reader=OriginalReader(snapshot, sources, root),
+                reader=OriginalReader(snapshot, sources, root, audit_at=audit_at),
                 criteria=_host_criteria(snapshot, programs, audit_at),
                 unavailable_sources=unavailable_sources,
             )
