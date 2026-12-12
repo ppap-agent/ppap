@@ -47,10 +47,8 @@ function ReturnedList({ items }: { items: Returned[] }) {
   const title = `退回的 ${items.length} 项`;
   return <div className="ppap-returned" role="group" aria-label={title}>
     <List size="small" split header={<Text strong>{title}</Text>} dataSource={items} renderItem={(item: Returned) => <List.Item main={<div className="ppap-item">
-      {(item.field_name || item.file) && <span>
-        <Text strong>{item.field_name || item.file}</Text>
-        {item.field_name && item.file && <Text type="tertiary">{'\u00a0'}· {item.file}</Text>}
-      </span>}
+      {item.file && <Text strong>{item.file}</Text>}
+      {item.field_name && <Text strong={!item.file} type={item.file ? 'secondary' : undefined}>{item.field_name}</Text>}
       <Paragraph style={{ margin: 0 }}>{item.words}</Paragraph>
     </div>} />} />
   </div>;

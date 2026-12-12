@@ -41,6 +41,11 @@
 .ppap-item { display: flex; flex-direction: column; gap: 2px; }
 
 /* What SQE sent back: a short list above the round's items; a long one scrolls in its own box. */
+.ppap-return-note { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.ppap-return-note > :first-child { flex: none; }
+.ppap-return-note > :last-child { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ppap-web .ppap-return-note > :last-child { max-height: 240px; overflow-y: auto; }
+.ppap-returned .ppap-item { min-width: 0; overflow-wrap: anywhere; }
 .ppap-returned { border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); padding: 0 12px; }
 .ppap-web .ppap-returned { max-height: 240px; overflow: hidden auto; overscroll-behavior: contain; }
 .ppap-returned .semi-list-header, .ppap-returned .semi-list-item { padding-left: 0; padding-right: 0; }

@@ -1459,15 +1459,41 @@ def test_a_round_that_passed_with_the_node_not_completed_says_why_and_submit_onl
         page.close()
 
 
-@pytest.mark.parametrize("width", [1280, 390])
+@pytest.mark.parametrize("width", [1440, 900, 390])
+def test_one_whole_return_keeps_the_reviewers_own_words_beside_the_price(browser, dist, width):
+    page = host_page(browser, width)
+    try:
+        case = Host(page, dist)
+        note = "递交后文件有改动，请重新提交"
+        case.summary.update(round=completed_round(supplier_items=0, check_items=1), field_conclusion=None, field_conclusion_color=None, audit_points=1000)
+        case.summary.update(voided={"cause": "returned"}, returned={"items": [{"field_name": None, "file": None, "words": note}]})
+        case.open()
+        card = control(page)
+        expect(card.get_by_text("SQE 退回", exact=True)).to_be_visible()
+        expect(card.get_by_text(note, exact=True)).to_have_count(1)
+        expect(card.get_by_role("status")).to_contain_text(note)
+        expect(card.get_by_text("受理时最多计 1000 点。", exact=True)).to_be_visible()
+        expect(card).not_to_contain_text("退回的 1 项")
+        expect(card).not_to_contain_text("改好后")
+        expect(actions(card)).to_have_text(["提交"])
+        assert not case.posts
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [1440, 900, 390])
 def test_what_sqe_sent_back_is_listed_by_field_with_the_words_written_to_the_supplier(browser, dist, width):
     page = host_page(browser, width)
     try:
         page.clock.install()
         case = Host(page, dist)
+        prefix = "TRACE-供应商零件追溯说明-" + "P123456789" * 7
+        first, second = prefix + "-01.pdf", prefix + "-02.pdf"
         sent_back = [
-            {"field_name": "17.5 供应商零件追溯说明", "file": "TRACE-review.pdf", "words": "请在交付追溯一栏补上文字说明后重新提交"},
-            {"field_name": "17.5 供应商零件追溯说明", "file": "TRACE-other.pdf", "words": "请补充交付日期"},
+            {"field_name": "17.5 供应商零件追溯说明", "file": first, "words": "请在交付追溯一栏补上文字说明后重新提交"},
+            {"field_name": "17.5 供应商零件追溯说明", "file": second, "words": "请补充交付日期"},
             {"field_name": None, "file": "有文件无栏.pdf", "words": "请补充说明"},
             # SQE's own item may name a field without a file; one about the files as a whole names neither.
             {"field_name": "7. 控制计划", "file": None, "words": "反应计划补上责任人"},
@@ -1488,13 +1514,21 @@ def test_what_sqe_sent_back_is_listed_by_field_with_the_words_written_to_the_sup
         rows = box.locator(".semi-list-item")
         expect(rows).to_have_text(
             [
-                "17.5 供应商零件追溯说明\u00a0· TRACE-review.pdf请在交付追溯一栏补上文字说明后重新提交",
-                "17.5 供应商零件追溯说明\u00a0· TRACE-other.pdf请补充交付日期",
+                first + "17.5 供应商零件追溯说明请在交付追溯一栏补上文字说明后重新提交",
+                second + "17.5 供应商零件追溯说明请补充交付日期",
                 "有文件无栏.pdf请补充说明",
                 "7. 控制计划反应计划补上责任人",
                 "递交后文件有改动，请重新提交",
             ]
         )
+        # Same prefix, different suffix. Neither filename may be clipped or share a row with its neighbour.
+        names = [box.get_by_text(name, exact=True) for name in (first, second)]
+        for name in names:
+            expect(name).to_be_visible()
+            assert name.evaluate("el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight")
+        one, two = (name.bounding_box() for name in names)
+        assert two["y"] >= one["y"] + one["height"]
+        case.fits()
         assert case.count("GET", ITEM + "/items") == 0
         # The supplier submits again from here; nothing lets the round through.
         expect(actions(card)).to_have_text(["提交"])

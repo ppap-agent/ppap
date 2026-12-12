@@ -139,6 +139,8 @@ export type View = {
   completesNode?: true;
   spinning: boolean;
   items: Items;
+  /** A single note about the whole submission replaces the repeated count and list. */
+  returnNote?: string;
   /** What SQE sent back is listed under the line. */
   returned: boolean;
   /** The review node's owner is offered 「放行」 here. */
@@ -370,7 +372,15 @@ export function view(summary: Summary, { unconfirmed = false, reason }: { unconf
   const shown = standing(summary, reason);
   if (!unconfirmed) {
     if (shown.action && !shown.action.disabled && !shown.action.reload && !shown.completesNode && summary.audit_points) {
-      return { ...shown, text: `${shown.text}受理时最多计 ${summary.audit_points} 点。` };
+      const cost = `受理时最多计 ${summary.audit_points} 点。`;
+      const items = summary.returned?.items;
+      if (shown.returned && summary.submission?.state !== 'blocked' && items?.length === 1) {
+        const [note] = items;
+        if (!note.field_name && !note.file && note.words.trim()) {
+          return { ...shown, returned: false, returnNote: note.words, text: cost, tone: 'muted' };
+        }
+      }
+      return { ...shown, text: shown.text + cost };
     }
     return shown;
   }

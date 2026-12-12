@@ -37,13 +37,17 @@ export function Frame({ at, children, action = null }: { at: Layout; children: R
 }
 
 /** One line like a field value: the value of 「PPAP 审核结论」, where things stand, and what follows it on the line. */
-export function Head({ shown, behind, children = null }: { shown: Pick<View, 'tag' | 'text' | 'tone' | 'spinning'>; behind: boolean; children?: ReactNode }) {
+export function Head({ shown, behind, children = null }: { shown: Pick<View, 'tag' | 'text' | 'tone' | 'spinning' | 'returnNote'>; behind: boolean; children?: ReactNode }) {
   const { tag } = shown;
   const conclusion = tag && <Tag color={tag.color as TagColor} type={tag.solid ? 'solid' : 'light'}>{tag.text}</Tag>;
   return <div className="ppap-submit">
     {!tag?.afterReview && conclusion}
     {shown.spinning && <Spin size="small" />}
-    <Text className="ppap-submit-text" type={toneType[shown.tone]} role="status">
+    {shown.returnNote && <div className="ppap-submit-text ppap-return-note" role="status">
+      <Text strong>SQE 退回</Text>
+      <Text>{shown.returnNote}</Text>
+    </div>}
+    <Text className={shown.returnNote ? undefined : 'ppap-submit-text'} type={toneType[shown.tone]} role={shown.returnNote ? undefined : "status"}>
       {shown.text}
       {behind && <Text type="quaternary"> · 暂未刷新</Text>}
     </Text>
