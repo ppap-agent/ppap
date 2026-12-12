@@ -1890,7 +1890,7 @@ def test_a_refused_completion_is_not_retried_and_submitting_again_only_completes
         assert result.endswith(" 第 1 轮：无需修改，详见「PPAP 审核意见」")
         # The submitter is told which field is empty, and what to do once it is filled.
         assert f'"id": "{space.supplier_key}"' in held and space.sqe_key not in held
-        assert held.endswith(" 第 1 轮预审已通过，节点还没完成：必填栏「测试必填」还没填。处理好后再点「提交」，不会重新审核")
+        assert held.endswith(" 第 1 轮预审已通过，节点还没完成：必填栏「测试必填」还没填。处理好后可完成递交，不会重新审核")
         assert space.job(round_id, "result")[0] == "succeeded"
         # A refusal is an answer: taken up again, the writeback asks nothing more of the node.
         space.again(round_id)
@@ -1935,7 +1935,7 @@ def test_a_node_refusal_answered_with_http_500_is_a_refusal_not_an_unknown_outco
         round_id = space.handed_round(passed=True)
         status, payload, result = space.job(round_id, "result")
         assert (status, result["state"], payload["steps"]["handin"]["state"], payload["steps"]["handin"]["reason"]) == ("succeeded", "written", "refused", "conditions")
-        assert len(host.node_calls) == 1 and host.comments[1].endswith(" 第 1 轮预审已通过，节点还没完成：节点的流转条件还没满足。处理好后再点「提交」，不会重新审核")
+        assert len(host.node_calls) == 1 and host.comments[1].endswith(" 第 1 轮预审已通过，节点还没完成：节点的流转条件还没满足。处理好后可完成递交，不会重新审核")
         shown = space.summary("node_handin")
         assert shown["handin"] == {"state": "refused", "reason": {"code": "conditions", "message": "节点的流转条件还没满足。"}, "node": HANDIN_NODE} and shown["can_complete"] is True
 

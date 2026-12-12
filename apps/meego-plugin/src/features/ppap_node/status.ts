@@ -124,6 +124,7 @@ export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
 /** `reload`: the button reads the standing again instead of submitting. */
 export type Action = { label: string; primary: boolean; disabled: boolean; reload?: boolean };
 export const SUBMIT = '提交';
+const COMPLETE_NODE = '完成递交';
 export const REFRESH = '刷新';
 /** The whole round's result as the customer's 「认可状态」 names it. */
 export const DECISIONS: Record<Decision, string> = { approved: '完全认可', conditional: '条件认可', rejected: '不认可' };
@@ -227,10 +228,10 @@ const NOT_COMPLETED: Record<string, string> = {
 function held(summary: Summary, reason: Reason): string {
   const passed = summary.field_conclusion === '人工放行' ? '已放行' : '预审已通过';
   const why = summary.handin?.state === 'refused' ? summary.handin.reason : null;
-  if (!why) return `${passed}，本节点还没完成。点「提交」完成本节点，不会重新审核。`;
+  if (!why) return `${passed}，本节点还没完成。点「完成递交」，不会重新审核。`;
   const said = sentence(reason(why.code, why.message) || NOT_COMPLETED[why.code] || '飞书项目没有让本节点完成');
   // Someone without the permission cannot help it by clicking again.
-  const next = why.code === 'permission' ? '请本节点的负责人点「提交」，不会重新审核。' : '补好后再点「提交」，只完成本节点，不会重新审核。';
+  const next = why.code === 'permission' ? '请本节点的负责人点「完成递交」，不会重新审核。' : '补好后点「完成递交」，不会重新审核。';
   return `${passed}，但本节点还没完成：${said}${next}`;
 }
 
@@ -318,8 +319,8 @@ function standing(summary: Summary, reason: Reason): View {
     // PPAP will not ask again by itself here: the person may, and the click only completes the node.
     if (summary.can_complete) {
       const passed = conclusion === '人工放行' ? '已放行' : '预审已通过';
-      return line(`${passed}，没有确认本节点是否已完成。可以再点一次「提交」，只完成本节点，不会重新审核。`,
-        { tag, tone: 'warning', completesNode: true, action: { label: SUBMIT, primary: true, disabled: false } });
+      return line(`${passed}，没有确认本节点是否已完成。可以再点「完成递交」，不会重新审核。`,
+        { tag, tone: 'warning', completesNode: true, action: { label: COMPLETE_NODE, primary: true, disabled: false } });
     }
     return line('预审已通过，正在完成本节点。', { tag, tone: 'muted', spinning: true });
   }
@@ -341,7 +342,7 @@ function standing(summary: Summary, reason: Reason): View {
   if (conclusion && SETTLED.has(conclusion)) {
     const released = conclusion === '人工放行' && (round?.supplier_items ?? 0) > 0;
     const drawn = released ? earlier() : 'hidden';
-    if (summary.can_complete) return line(held(summary, reason), { tag, completesNode: true, action: { label: SUBMIT, primary: true, disabled: false }, items: drawn });
+    if (summary.can_complete) return line(held(summary, reason), { tag, completesNode: true, action: { label: COMPLETE_NODE, primary: true, disabled: false }, items: drawn });
     const pending = waiting(summary);
     return line(`${conclusion === '人工放行' ? '已放行' : '预审已通过'}，可以完成本节点。${pending > 0 ? `有 ${pending} 项待 SQE 判断。` : ''}`, { tag, items: drawn });
   }

@@ -767,7 +767,7 @@ def test_the_comments_about_handing_in_say_who_does_what_next_in_plain_words():
     assert handed_text(2, "@评审甲 @评审乙", 3) == "@评审甲 @评审乙 第 2 轮资料已递交，有 3 项待 SQE 判断，请在评审节点的「PPAP 预审」控件里确认"
     # Nobody to mention, nothing to take a stance on: the round is still confirmed by a person.
     assert handed_text(2, "", 0) == "第 2 轮资料已递交，没有待 SQE 判断的项，请在评审节点的「PPAP 预审」控件里确认"
-    assert held_text(2, "@甲", "required", ["2.1 工程更改附件", "3. 备注"]) == "@甲 第 2 轮预审已通过，节点还没完成：必填栏「2.1 工程更改附件」「3. 备注」还没填。处理好后再点「提交」，不会重新审核"
+    assert held_text(2, "@甲", "required", ["2.1 工程更改附件", "3. 备注"]) == "@甲 第 2 轮预审已通过，节点还没完成：必填栏「2.1 工程更改附件」「3. 备注」还没填。处理好后可完成递交，不会重新审核"
     assert held_text(2, "@甲", "permission") == "@甲 第 2 轮预审已通过，节点还没完成：没有完成这个节点的权限。请节点负责人点「完成」"
     assert returned_text(2, "@甲", 1) == "@甲 第 2 轮资料被退回，退回的 1 项见递交节点里的「PPAP 预审」控件，改好后重新提交"
     assert mention("u1", "", "", "评审人").startswith("@评审人<!-- mention:")

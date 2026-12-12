@@ -24,6 +24,7 @@ const returned = { items: [{ field_name: '17.5 供应商零件追溯说明', fil
 
 test('each state is one sentence with at most one action, first match wins', () => {
   const primary = (disabled = false) => ({ label: '提交', primary: true, disabled });
+  const complete = { label: '完成递交', primary: true, disabled: false };
   const secondary = (disabled = false) => ({ label: '提交', primary: false, disabled });
   const cases = [
     ['node done without a round', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '符合' }), '本节点已完成。', null, '符合'],
@@ -68,15 +69,15 @@ test('each state is one sentence with at most one action, first match wins', () 
     // Reopened by the customer's own switch or by hand: no items, only that it must be submitted again.
     ['reopened by other means', summary({ round, voided: { cause: 'reopened' }, returned: null, handin: handin('done') }), REOPENED, primary(), null],
     ['not met', summary({ round, field_conclusion: '不符合' }), NOT_MET, secondary(), '不符合'],
-    ['passed, the node still to complete', summary({ round, field_conclusion: '符合', can_complete: true }), '预审已通过，本节点还没完成。点「提交」完成本节点，不会重新审核。', primary(), '符合'],
+    ['passed, the node still to complete', summary({ round, field_conclusion: '符合', can_complete: true }), '预审已通过，本节点还没完成。点「完成递交」，不会重新审核。', complete, '符合'],
     ['passed, a required field empty', summary({ round, field_conclusion: '待审核', can_complete: true, handin: handin('refused', { code: 'required', message: '必填的「2.1 工程更改附件」还没填' }) }),
-      '预审已通过，但本节点还没完成：必填的「2.1 工程更改附件」还没填。补好后再点「提交」，只完成本节点，不会重新审核。', primary(), '待审核'],
+      '预审已通过，但本节点还没完成：必填的「2.1 工程更改附件」还没填。补好后点「完成递交」，不会重新审核。', complete, '待审核'],
     ['passed, no permission to complete', summary({ round, field_conclusion: '符合', can_complete: true, handin: handin('refused', { code: 'permission', message: null }) }),
-      '预审已通过，但本节点还没完成：你没有完成本节点的权限。请本节点的负责人点「提交」，不会重新审核。', primary(), '符合'],
+      '预审已通过，但本节点还没完成：你没有完成本节点的权限。请本节点的负责人点「完成递交」，不会重新审核。', complete, '符合'],
     // 「提交」 then only completes the node, whatever else holds a new submission up.
-    ['passed, completing is not submitting', summary({ round, field_conclusion: '符合', can_complete: true, can_submit: false }), '预审已通过，本节点还没完成。点「提交」完成本节点，不会重新审核。', primary(), '符合'],
+    ['passed, completing is not submitting', summary({ round, field_conclusion: '符合', can_complete: true, can_submit: false }), '预审已通过，本节点还没完成。点「完成递交」，不会重新审核。', complete, '符合'],
     ['released, the node still to complete', summary({ round, field_conclusion: '人工放行', can_complete: true, handin: handin('refused', { code: 'required', message: '「2. 工程更改」还没填。' }) }),
-      '已放行，但本节点还没完成：「2. 工程更改」还没填。补好后再点「提交」，只完成本节点，不会重新审核。', primary(), '人工放行'],
+      '已放行，但本节点还没完成：「2. 工程更改」还没填。补好后点「完成递交」，不会重新审核。', complete, '人工放行'],
     ['passed, completing the node', summary({ round, field_conclusion: '符合', handin: handin('unknown') }), '预审已通过，正在完成本节点。', null, '符合'],
     ['passed, nothing known of the node', summary({ round, field_conclusion: '符合' }), '预审已通过，可以完成本节点。', null, '符合'],
     ['for SQE, nothing known of the node', summary({ round: { ...round, check_items: 2 }, field_conclusion: '待审核' }), '预审已通过，可以完成本节点。有 2 项待 SQE 判断。', null, '待审核'],
@@ -171,7 +172,7 @@ test('an unknown receipt asks to click again and keeps the action', () => {
   assert.equal(shown.tag.text, '不符合');
   assert.deepEqual(show(summary({}), { unconfirmed: true }).action, { label: '提交', primary: true, disabled: false });
   // A lost receipt of a click that only completes the node keeps that click.
-  assert.deepEqual(show(summary({ round, field_conclusion: '符合', can_complete: true }), { unconfirmed: true }).action, { label: '提交', primary: true, disabled: false });
+  assert.deepEqual(show(summary({ round, field_conclusion: '符合', can_complete: true }), { unconfirmed: true }).action, { label: '完成递交', primary: true, disabled: false });
 });
 
 test('the tag takes the option colour Feishu Project keeps', () => {
@@ -298,11 +299,11 @@ test('a round to fix says both of its numbers: what to change, and how much wait
   assert.ok(owner.text.includes('需修改 3 处') && owner.text.includes('另有 2 项待 SQE 判断') && owner.release);
 });
 
-test('a completion whose fate is unknown keeps 「提交」 when the person may complete the node, and never spins on', () => {
+test('a completion whose fate is unknown keeps 「完成递交」 when the person may complete the node, and never spins on', () => {
   const unknown = extra => summary({ field_conclusion: '符合', round, handin: handin('unknown'), ...extra });
   const offered = show(unknown({ can_complete: true, can_submit: false }));
-  assert.equal(offered.text, '预审已通过，没有确认本节点是否已完成。可以再点一次「提交」，只完成本节点，不会重新审核。');
-  assert.deepEqual(offered.action, { label: '提交', primary: true, disabled: false });
+  assert.equal(offered.text, '预审已通过，没有确认本节点是否已完成。可以再点「完成递交」，不会重新审核。');
+  assert.deepEqual(offered.action, { label: '完成递交', primary: true, disabled: false });
   assert.equal(offered.spinning, false);
   assert.equal(show(unknown({ can_complete: true, field_conclusion: '人工放行' })).text.startsWith('已放行，没有确认本节点是否已完成。'), true);
   // PPAP is still at it: nothing to click, read again shortly.

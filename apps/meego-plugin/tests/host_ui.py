@@ -328,7 +328,7 @@ def submit_button(card):
 
 def actions(card):
     """The control's own actions; a long item's 展开 is not one."""
-    return card.get_by_role("button", name=re.compile(r"^(提交|放行|确认|再试一次|补一项|重试|刷新|查看详情)$"))
+    return card.get_by_role("button", name=re.compile(r"^(提交|完成递交|放行|确认|再试一次|补一项|重试|刷新|查看详情)$"))
 
 
 def no_old_words(card):
@@ -387,8 +387,8 @@ def test_the_field_is_the_only_conclusion_and_focus_rereads_it(browser, dist):
         page.clock.run_for(1000)
         expect(card.locator(".semi-tag")).to_have_text("人工放行")
         expect(card.locator(".semi-tag")).to_have_class(re.compile(r"semi-tag-blue-solid"))
-        expect(card.get_by_role("status")).to_have_text("已放行，本节点还没完成。点「提交」完成本节点，不会重新审核。")
-        expect(actions(card)).to_have_text(["提交"])
+        expect(card.get_by_role("status")).to_have_text("已放行，本节点还没完成。点「完成递交」，不会重新审核。")
+        expect(actions(card)).to_have_text(["完成递交"])
         assert case.count("GET", ITEM + "/summary") == 2
         case.checked()
     finally:
@@ -984,7 +984,7 @@ def test_items_of_an_earlier_moment_are_shown_closed_under_the_round_they_came_f
             case.summary.update(field_conclusion="人工放行", field_conclusion_color="blue-1", can_complete=True)
         case.open()
         card = control(page)
-        text = {"node_done": HANDED_IN, "waiting": WAITING, "changed": CHANGED, "released": "已放行，本节点还没完成。点「提交」完成本节点，不会重新审核。"}[state]
+        text = {"node_done": HANDED_IN, "waiting": WAITING, "changed": CHANGED, "released": "已放行，本节点还没完成。点「完成递交」，不会重新审核。"}[state]
         expect(card.get_by_role("status")).to_have_text(text)
         expect(card.get_by_text("以下是第 2 轮的意见")).to_be_visible()
         box = items_box(card)
@@ -1318,7 +1318,7 @@ def test_the_phone_page_lists_the_items_by_file_and_submits_at_the_bottom(browse
 # --- After the audit: the hand-in, what SQE sent back, letting a round through --------------------------------
 
 REFUSED = {"code": "required", "message": "必填的「2.1 工程更改附件」还没填"}
-HELD = "预审已通过，但本节点还没完成：必填的「2.1 工程更改附件」还没填。补好后再点「提交」，只完成本节点，不会重新审核。"
+HELD = "预审已通过，但本节点还没完成：必填的「2.1 工程更改附件」还没填。补好后点「完成递交」，不会重新审核。"
 
 
 def refused_handin(reason=REFUSED):
@@ -1347,16 +1347,16 @@ def test_a_round_that_passed_with_the_node_not_completed_says_why_and_submit_onl
         case.summary.update(round=completed_round(supplier_items=0), items_round=None, field_conclusion="符合", field_conclusion_color="green-1", can_complete=True, handin=refused_handin())
         case.open()
         card = control(page)
-        # The pre-audit passed; the form still lacks a required field. The action is still 「提交」.
+        # The pre-audit passed; the form still lacks a required field. The action completes the node.
         expect(card.locator(".semi-tag")).to_have_text("符合")
         expect(card.get_by_role("status")).to_have_text(HELD)
-        expect(actions(card)).to_have_text(["提交"])
+        expect(actions(card)).to_have_text(["完成递交"])
         # Still not filled in: Feishu Project refuses again, and says so again.
-        submit_button(card).click()
+        card.get_by_role("button", name="完成递交", exact=True).click()
         eventually(page, lambda: case.toasts() == [("error", "必填的「2.1 工程更改附件」还没填")])
         expect(card.get_by_role("status")).to_have_text(HELD)
         # Filled in: the click only completes the node. No submission is made, so none is followed or read back.
-        submit_button(card).click()
+        card.get_by_role("button", name="完成递交", exact=True).click()
         expect(card.get_by_role("status")).to_have_text(HANDED_IN)
         expect(actions(card)).to_have_count(0)
         assert case.toasts()[-1] == ("success", "本节点已完成，资料已递交")
@@ -1460,8 +1460,8 @@ def test_the_review_nodes_owner_lets_a_round_through_only_after_confirming(brows
             expect(actions(card)).to_have_count(0)
             assert case.toasts() == [("success", "已放行，资料已递交")]
         else:
-            expect(card.get_by_role("status")).to_have_text("已放行，但本节点还没完成：你没有完成本节点的权限。请本节点的负责人点「提交」，不会重新审核。")
-            expect(actions(card)).to_have_text(["提交"])
+            expect(card.get_by_role("status")).to_have_text("已放行，但本节点还没完成：你没有完成本节点的权限。请本节点的负责人点「完成递交」，不会重新审核。")
+            expect(actions(card)).to_have_text(["完成递交"])
             assert case.toasts() == [("error", "你没有完成本节点的权限")]
         assert not case.posts and len(case.confirms()) == 2
         case.checked()
@@ -1521,11 +1521,11 @@ def test_a_completion_of_unknown_fate_keeps_submit_for_whoever_may_complete_the_
         case.open()
         card = control(page)
         # Not a spinner without end: the person is told, and may ask again.
-        expect(card.get_by_role("status")).to_have_text("预审已通过，没有确认本节点是否已完成。可以再点一次「提交」，只完成本节点，不会重新审核。")
+        expect(card.get_by_role("status")).to_have_text("预审已通过，没有确认本节点是否已完成。可以再点「完成递交」，不会重新审核。")
         expect(card.locator(".semi-spin")).to_have_count(0)
-        expect(actions(card)).to_have_text(["提交"])
-        expect(submit_button(card)).to_be_enabled()
-        submit_button(card).click()
+        expect(actions(card)).to_have_text(["完成递交"])
+        expect(card.get_by_role("button", name="完成递交", exact=True)).to_be_enabled()
+        card.get_by_role("button", name="完成递交", exact=True).click()
         expect(card.get_by_role("status")).to_have_text(HANDED_IN)
         assert len(case.posts) == 1 and case.posts[0]["intent"] == "complete_node" and case.posts[0]["expected_basis"] == "shown-selection"
         assert not any(path.startswith(ITEM + "/submissions/") for _method, path in case.calls)
@@ -1556,14 +1556,14 @@ def test_a_lost_receipt_of_completing_the_node_gives_way_to_the_reason_feishu_re
         case.summary.update(round=completed_round(supplier_items=0), items_round=None, field_conclusion="符合", field_conclusion_color="green-1", can_complete=True)
         case.open()
         card = control(page)
-        expect(card.get_by_role("status")).to_have_text("预审已通过，本节点还没完成。点「提交」完成本节点，不会重新审核。")
-        submit_button(card).click()
+        expect(card.get_by_role("status")).to_have_text("预审已通过，本节点还没完成。点「完成递交」，不会重新审核。")
+        card.get_by_role("button", name="完成递交", exact=True).click()
         # What the summary now says answers the click: the real reason, not a doubt about the receipt.
         expect(card.get_by_role("status")).to_have_text(HELD)
         expect(card).not_to_contain_text("没有确认 PPAP 收到这次提交")
         assert case.count("GET", ITEM + "/submissions/" + case.posts[0]["request_id"]) == 1
         # The next click is a new request, sent without reading the lost one back first.
-        submit_button(card).click()
+        card.get_by_role("button", name="完成递交", exact=True).click()
         expect(card.get_by_role("status")).to_have_text(HANDED_IN)
         assert len(case.posts) == 2 and case.posts[0]["request_id"] != case.posts[1]["request_id"]
         assert sum(path.startswith(ITEM + "/submissions/") for _method, path in case.calls) == 1

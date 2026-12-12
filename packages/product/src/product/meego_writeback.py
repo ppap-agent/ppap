@@ -252,7 +252,7 @@ def held_text(number: int, who: str, code: str | None, fields: Sequence[str] = (
     """The comment once round ``number`` passed and its node could not be completed, mentioning the submitter: which
     required field is empty, or that they may not complete the node, and what to do. Submitting again then only
     completes the node."""
-    then = "请节点负责人点「完成」" if code == "permission" else "处理好后再点「提交」，不会重新审核"
+    then = "请节点负责人点「完成」" if code == "permission" else "处理好后可完成递交，不会重新审核"
     return " ".join(part for part in (who, f"第 {number} 轮预审已通过，节点还没完成：{node_refusal_text(code, fields)}。{then}") if part)
 
 
