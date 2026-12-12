@@ -23,10 +23,10 @@ from audit.proofs import (
     ScopeDefect,
     TargetCheckpoint,
     TargetDefect,
-    TargetExpect,
     Undetermined,
     Violated,
     bound_value,
+    proof_all,
 )
 from audit.proofs import (
     ReadScope as ReadScope,
@@ -173,43 +173,6 @@ def _bound_check(
     return (check,)
 
 
-def _check_read(
-    fact: Read[Any],
-    expect: TargetExpect,
-    *,
-    point_id: str,
-    field: str,
-    rule_quote: str,
-    merge_scope: Literal["clause", "file", "batch"] = "clause",
-) -> ClauseProof:
-    actual = _text_value(fact)
-    witnesses = (fact.source, fact.label_source) if fact.label_source else (fact.source,)
-    criterion = BoundsCriterion.model_validate(expect.model_dump(exclude={"value"})) if isinstance(expect, InBoundsExpect) else expect
-    checks = _bound_check(fact, criterion, point_id, field, rule_quote, merge_scope)
-    if not expect.is_violated_by(actual):
-        authority = (expect.authority_source,) if isinstance(expect, EqualsExpect) else ()
-        return ClauseProof(target_checks=checks, outcomes=(Met(witnesses=(*witnesses, *authority), summary=f"{field}符合条款要求"),))
-    unit_sources = (fact.label_source,) if isinstance(expect, InBoundsExpect) and fact.label_source else ()
-    return ClauseProof(
-        target_checks=checks,
-        outcomes=(
-            Violated(
-                defect=TargetDefect(
-                    point_id=point_id,
-                    field=field,
-                    source=fact.source,
-                    actual=actual,
-                    inline_label=fact.inline_label,
-                    expect=expect,
-                    rule_quote=rule_quote,
-                    merge_scope=merge_scope,
-                    unit_sources=unit_sources,
-                )
-            ),
-        ),
-    )
-
-
 def check_non_empty(
     fact: RawFact[Any],
     *,
@@ -240,23 +203,54 @@ def check_in_set(
 
 def check_scalar(
     fact: RawFact[Any],
-    expect: ScalarExpect,
+    expect: ScalarExpect | BoundsCriterion,
     *,
     point_id: str,
     field: str,
     rule_quote: str,
     merge_scope: Literal["clause", "file", "batch"] = "clause",
 ) -> ClauseProof:
-    if not isinstance(fact, Read):
+    """Bind an original once. Only a rule predicate can turn it into a verdict."""
+    if isinstance(fact, MissingSlot):
+        return _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote, merge_scope=merge_scope)
+    checks = _bound_check(fact, expect, point_id, field, rule_quote, merge_scope)
+    if isinstance(fact, Unread):
         proof = _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote, merge_scope=merge_scope)
-        if isinstance(fact, Unread):
-            return proof.model_copy(update={"target_checks": _bound_check(fact, expect, point_id, field, rule_quote, merge_scope)})
-        return proof
+        return proof.model_copy(update={"target_checks": checks})
     actual = _text_value(fact)
     if isinstance(expect, InSetExpect) and expect.exempts(actual):
         outcome = NotApplicable(basis=f"{field}的原件值「{actual}」属于本条豁免范围", witnesses=(fact.source,))
-        return ClauseProof(outcomes=(outcome,), target_checks=_bound_check(fact, expect, point_id, field, rule_quote, merge_scope))
-    return _check_read(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote, merge_scope=merge_scope)
+        return ClauseProof(outcomes=(outcome,), target_checks=checks)
+    satisfied = expect.evaluate(actual) if isinstance(expect, BoundsCriterion) else not expect.is_violated_by(actual)
+    if satisfied is None:
+        gap = UnreadGap(point_id=point_id, scope_label=field, reason="无法从原件读取可比较的数值", sources=(fact.source,), merge_scope=merge_scope)
+        return ClauseProof(outcomes=(Undetermined(gap=gap),), target_checks=checks)
+    if satisfied:
+        witnesses = (fact.source, fact.label_source) if fact.label_source else (fact.source,)
+        authority = (expect.authority_source,) if isinstance(expect, EqualsExpect) else ()
+        return ClauseProof(target_checks=checks, outcomes=(Met(witnesses=(*witnesses, *authority), summary=f"{field}符合条款要求"),))
+    violation = InBoundsExpect(value=bound_value(actual, expect.unit), **expect.model_dump()) if isinstance(expect, BoundsCriterion) else expect
+    defect = TargetDefect(
+        point_id=point_id,
+        field=field,
+        source=fact.source,
+        actual=actual,
+        inline_label=fact.inline_label,
+        expect=violation,
+        rule_quote=rule_quote,
+        merge_scope=merge_scope,
+        unit_sources=checks[0].unit_sources,
+    )
+    return ClauseProof(target_checks=checks, outcomes=(Violated(defect=defect),))
+
+
+def check_each(selected: Sequence[tuple[str, RawFact[Any]]], expect: ScalarExpect | BoundsCriterion, *, field: str, rule_quote: str) -> ClauseProof:
+    """One original per selected point, in source order. An empty selection cannot establish PASS."""
+    required = [(key, fact.source.location_key) for key, fact in selected if not isinstance(fact, MissingSlot) and fact.source is not None]
+    proof = proof_all(*(check_scalar(fact, expect, point_id=key, field=field, rule_quote=rule_quote) for key, fact in selected))
+    if required != [(point.point_id, point.location_key) for point in proof.target_checks]:
+        raise ValueError("selected_field_mismatch")
+    return proof
 
 
 def check_in_bounds(
@@ -282,26 +276,7 @@ def check_in_bounds(
         allowed_tokens=tuple(allowed_tokens),
         require_number=require_number,
     )
-    return check_bounds(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
-
-
-def check_bounds(fact: RawFact[Any], criterion: BoundsCriterion, *, point_id: str, field: str, rule_quote: str) -> ClauseProof:
-    if isinstance(fact, MissingSlot):
-        return _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote)
-    checks = _bound_check(fact, criterion, point_id, field, rule_quote)
-    if isinstance(fact, Read):
-        actual = _text_value(fact)
-        decision = criterion.evaluate(actual)
-        if decision is True:
-            witnesses = (fact.source, fact.label_source) if fact.label_source else (fact.source,)
-            outcome = Met(witnesses=witnesses, summary=f"{field}符合条款要求")
-            return ClauseProof(target_checks=checks, outcomes=(outcome,))
-        if decision is False:
-            expect = InBoundsExpect(value=bound_value(actual, criterion.unit), **criterion.model_dump())
-            return _check_read(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)
-        fact = Unread(reason="无法从原件读取可比较的数值", source=fact.source)
-    proof = _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote)
-    return proof.model_copy(update={"target_checks": checks})
+    return check_scalar(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
 
 
 def check_pfmea_score(fact: Read[Any], operands: ScoreOperands, *, point_id: str, field: str, rule_quote: str) -> ClauseProof:
@@ -310,7 +285,7 @@ def check_pfmea_score(fact: Read[Any], operands: ScoreOperands, *, point_id: str
         return ClauseProof(outcomes=(Undetermined(gap=gap),))
     expected = Decimal(operands.formula.expected(operands.scores))
     criterion = BoundsCriterion(unit="原值", lower=expected, upper=expected, require_number=True, operands=operands)
-    return check_bounds(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
+    return check_scalar(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
 
 
 def check_equals(

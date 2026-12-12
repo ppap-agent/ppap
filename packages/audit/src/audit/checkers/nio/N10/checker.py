@@ -18,9 +18,9 @@ from audit.checker_lib.nio.proof_shard_a import (
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
-from audit.proofs import BoundsCriterion, ClauseProof, InSetExpect, is_blank_token
-from audit.tools.audit_ir import Unread, check_bounds
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.proofs import BoundsCriterion, ClauseProof, ColumnCriterion, InSetExpect, is_blank_token
+from audit.tools.audit_ir import Unread, check_scalar
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, SelectedColumn, open_carrier_workbook
 from documents.original import Original
 
 _CPK = BoundsCriterion(unit="无量纲", lower=Decimal("1.33"), lower_inclusive=False, require_number=True)
@@ -29,12 +29,12 @@ _STAGE_DECISION = InSetExpect(allowed=("达标",))
 
 
 def _cpk(evidence: ClauseEvidence, field: str, fact: Fact, *, point_id: str, criterion: BoundsCriterion) -> None:
-    proof = check_bounds(evidence.carrier.translate_fact(fact), criterion, point_id=point_id, field=field, rule_quote=evidence.rule_text)
+    proof = check_scalar(evidence.carrier.translate_fact(fact), criterion, point_id=point_id, field=field, rule_quote=evidence.rule_text)
     evidence.outcomes.extend(proof.outcomes)
     evidence.target_checks.extend(proof.target_checks)
 
 
-def _stage(evidence: ClauseEvidence, field: str) -> None:
+def _select(evidence: ClauseEvidence, field: str) -> SelectedColumn | None:
     carrier = evidence.carrier
     sheets, scope = carrier.select_sheets(include=CAPACITY_SHEET, exclude=("模板",), max_anchor_rows=80, max_anchor_cols=80)
     if not sheets:
@@ -42,30 +42,43 @@ def _stage(evidence: ClauseEvidence, field: str) -> None:
         sheets = same_row_header(eligible, CAPACITY_ALIASES, min_hits=1, max_rows=80, max_cols=80)
     if not sheets:
         evidence.missing("产品过程CCSC特性管理清单", "未找到CCSC清单表", scope.searched_sources, labels=(*CAPACITY_SHEET, "工序流程编号"))
-        return
+        return None
     if len(sheets) != 1:
         evidence.fail("CCSC清单主表", "应只有一张产品过程CCSC特性管理清单", "有多张工作表符合CCSC清单结构", scope.searched_sources)
-        return
+        return None
 
     required = ("工序流程编号", field)
     table = read_table(carrier, sheets[0], CAPACITY_ALIASES, required, max_header_row=80, exact=required, header_only=True)
     if not evidence.table_ready(table, required, CAPACITY_ALIASES):
-        return
-    proof = carrier.check_column_rows(
+        return None
+    selection = carrier.select_column_rows(
         table.sheet,
         first_row=table.data_start,
         key_col=table.column("工序流程编号"),
         value_col=table.column(field),
         field=field,
-        criterion=_STAGE_CPK if field == "P阶段Cpk结果" else _STAGE_DECISION,
-        rule_quote=evidence.rule_text,
         stop_at_empty_key=True,
     )
-    if proof is not None:
-        evidence.outcomes.extend(proof.outcomes)
-        evidence.target_checks.extend(proof.target_checks)
-    else:
+    if not selection.entries and not selection.gaps:
         evidence.missing("工序流程编号数据行", "CCSC数据区没有有效的工序流程编号数据行", table.scope.searched_sources, labels=CAPACITY_ALIASES["工序流程编号"])
+    return selection
+
+
+def _sites(doc: Original, field: str, rule: str):
+    with open_carrier_workbook(doc) as carrier:
+        if carrier.issue:
+            return None
+        selection = _select(ClauseEvidence(carrier, rule), field)
+        return selection.sites() if selection and not selection.gaps else None
+
+
+def _stage(evidence: ClauseEvidence, field: str) -> None:
+    selection = _select(evidence, field)
+    if selection is not None:
+        proof = selection.evaluate(_STAGE_CPK if field == "P阶段Cpk结果" else _STAGE_DECISION, evidence.rule_text)
+        if proof is not None:
+            evidence.outcomes.extend(proof.outcomes)
+            evidence.target_checks.extend(proof.target_checks)
 
 
 def _charts(evidence: ClauseEvidence) -> None:
@@ -121,12 +134,12 @@ def _charts(evidence: ClauseEvidence) -> None:
             _cpk(evidence, f"{chart} Cpk", fact, point_id=f"{chart}/Cpk", criterion=_CPK)
 
 
-@clause("N10:1", formats=STANDARD_TABLE_FORMATS, field_criteria={"P阶段Cpk结果": _STAGE_CPK})
+@clause("N10:1", formats=STANDARD_TABLE_FORMATS, field_criteria={"P阶段Cpk结果": ColumnCriterion(_STAGE_CPK, _sites)})
 def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return check_workbook(doc, batch, "N10:1", PpapDocumentType.INITIAL_PROCESS_CAPACITY_STUDY, lambda evidence: _stage(evidence, "P阶段Cpk结果"))
 
 
-@clause("N10:2", formats=STANDARD_TABLE_FORMATS, field_criteria={"P阶段结果判定": _STAGE_DECISION})
+@clause("N10:2", formats=STANDARD_TABLE_FORMATS, field_criteria={"P阶段结果判定": ColumnCriterion(_STAGE_DECISION, _sites)})
 def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return check_workbook(doc, batch, "N10:2", PpapDocumentType.INITIAL_PROCESS_CAPACITY_STUDY, lambda evidence: _stage(evidence, "P阶段结果判定"))
 

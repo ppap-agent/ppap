@@ -16,7 +16,7 @@ from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap
-from audit.tools.audit_ir import Read, check_bounds
+from audit.tools.audit_ir import Read, check_scalar
 from documents.original import Original
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill
@@ -616,7 +616,7 @@ def test_review_can_prove_a_low_ppk_and_keep_the_other_study_unread(tmp_path, mo
     assert checkpoint.point_id == first.point_id and checkpoint.locator.cell == "B7"
     (witness,) = first.sources
     assert witness.excerpt == "1.34"
-    measured = check_bounds(Read(witness.excerpt, witness), checkpoint.expect, point_id=checkpoint.point_id, field=checkpoint.field, rule_quote=checkpoint.rule_quote)
+    measured = check_scalar(Read(witness.excerpt, witness), checkpoint.expect, point_id=checkpoint.point_id, field=checkpoint.field, rule_quote=checkpoint.rule_quote)
     assert measured.status == "NG"
     (violation,) = measured.outcomes
     assert not _review_ppk(path, baseline, violation).ok

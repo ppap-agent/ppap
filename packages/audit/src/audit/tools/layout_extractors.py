@@ -248,16 +248,21 @@ def bind_fields(
     known = frozenset(key for keys in wanted.values() for key in keys) | frozenset(key for spec in specs.values() for label in spec.stop_labels if (key := compact(label)))
     searched = grid.region(1, 1, rows, cols)
 
+    uncertain: Unread | None = None
     found: dict[str, list[Read[Any] | Unread]] = {role: [] for role in specs}
     for row in range(1, rows + 1):
         for col in range(1, cols + 1):
             bounds = grid.bounds(row, col)
             if (row, col) != bounds[:2]:
                 continue
-            text = grid.text(row, col)
+            candidate = grid.read(row, col)
+            if isinstance(candidate, Unread):
+                uncertain = uncertain or candidate
+                continue
+            text = _text(candidate.raw)
             if not text.strip():
                 continue
-            label_source = grid.source(row, col, text)
+            label_source = candidate.source
             whole = compact(text)
             for role, spec in specs.items():
                 directed = any(direction != "inline" for direction in spec.directions)
@@ -286,6 +291,8 @@ def bind_fields(
         label = f"字段“{role}”"
         if found[role]:
             fact, sources = _single(found[role], f"字段“{role}”在工作表“{sheet.title}”出现多处且取值不一致")
+        elif uncertain is not None:
+            fact, sources = uncertain, ()
         elif truncated:
             fact, sources = Unread(f"工作表“{sheet.title}”超出头部字段扫描范围，未能确认“{role}”是否存在", searched), ()
         else:
@@ -342,7 +349,15 @@ def _header_match(grid: WorksheetFacts, labels: Sequence[tuple[int, int, str]], 
     return False, None
 
 
-class MissingTableHeader(UnreadGap):
+class HeaderGap(UnreadGap):
+    """No unique binding of the requested columns in this layout."""
+
+
+def header_failure(scope: ReadScope) -> HeaderGap | None:
+    return next((gap for gap in scope.unread if isinstance(gap, HeaderGap)), None)
+
+
+class MissingTableHeader(HeaderGap):
     """Rows cannot bind because the complete header search proved that a required column is absent."""
 
 
@@ -350,7 +365,7 @@ def _failure(
     grid: WorksheetFacts, reason: str, searched: EvidenceSource, headers: dict[str, EvidenceSource], *, ambiguous: bool = False
 ) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
     sources = (searched,)
-    kind = UnreadGap
+    kind = HeaderGap
     if not ambiguous:
         loc = searched.locator
         assert isinstance(loc, ExcelRange)
@@ -384,6 +399,7 @@ def scan_detail_rows(
     skip_pattern: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
     stop_tokens: Collection[str] = (),
     stop_before_field: str | None = None,
+    stop_after_empty: int | None = None,
     empty_basis: str | None = None,
     uncomputed: Callable[[Worksheet, int, int], bool] | None = None,
 ) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
@@ -394,6 +410,7 @@ def scan_detail_rows(
     ``Read("/")`` for the caller to interpret. A cell under a vertical merge that begins in the data area carries its
     group's value only for roles in ``inherit_merged`` (cited at the merge's top-left cell); for other roles the covered
     cell is its own blank. A horizontally merged row (a section subheader) reads as its one text in every column.
+    When stop_after_empty is set, the row filter defines which rows count as empty. Unread rows must stay in scope.
     A detail row with any ``Unread`` field is a gap in the returned scope.
     """
     grid = WorksheetFacts(sheet, file_version_id, uncomputed)
@@ -475,6 +492,8 @@ def scan_detail_rows(
     checked = 0
     scanned = data_start - 1
     for row in range(data_start, last_row + 1):
+        if stop_after_empty is not None and row - (detail[-1].row_index if detail else data_start - 1) > stop_after_empty:
+            break
         scanned = row
         if stops and stops_here(row):
             scanned = row - 1
@@ -498,7 +517,7 @@ def scan_detail_rows(
             continue
         if anchor_columns and all(isinstance(fact := fields.get(role), Read) and isinstance(fact.raw, str) and not fact.raw.strip() for role in anchor_columns):
             continue
-        if row_filter is not None and not row_filter(fields):
+        if row_filter is not None and not row_filter(fields) and not (stop_after_empty is not None and any(isinstance(f, Unread) for f in fields.values())):
             continue
         detail.append(DetailRow(row, fields, units))
         unread = [fact for fact in fields.values() if isinstance(fact, Unread)]
@@ -508,7 +527,7 @@ def scan_detail_rows(
             checked += 1
 
     table = grid.region(start, 1, max(scanned, data_start - 1), last_col)
-    if grid.max_row > max_rows:
+    if grid.max_row > max_rows and scanned == max_rows:
         beyond = grid.region(max_rows + 1, 1, grid.max_row, last_col)
         gaps.append(_gap(f"{title}!行数", "明细表行数", f"工作表“{title}”共{grid.max_row}行，超出明细行扫描上限{max_rows}行，其后各行未读取", (beyond,)))
     scope = ReadScope(total=len(detail), checked=checked, unread=tuple(gaps), empty_basis=empty_basis if not detail and not gaps else None, searched_sources=(table,))

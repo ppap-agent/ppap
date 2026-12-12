@@ -412,7 +412,7 @@ def test_a_converted_pdf_cell_cannot_borrow_words_from_another_record(tmp_path, 
 
 
 @pytest.mark.parametrize("customer", ["li", "nio"])
-@pytest.mark.parametrize("fault", [None, "drop_outcomes", "repeat_cell"])
+@pytest.mark.parametrize("fault", [None, "drop_outcomes", "repeat_cell", "repeat_instead_of_last"])
 def test_physical_process_rows_determine_the_stage_check(tmp_path, monkeypatch, customer, fault):
     from dataclasses import replace
 
@@ -432,13 +432,16 @@ def test_physical_process_rows_determine_the_stage_check(tmp_path, monkeypatch, 
     book.close()
 
     entry = li_stage if customer == "li" else nio_stage
-    if fault == "drop_outcomes":
+    if fault in {"drop_outcomes", "repeat_instead_of_last"}:
         check = entry.check
 
         def only_first_passing(doc, batch):
             result = check(doc, batch)
             proof = result.proof if isinstance(result, PreparedProof) else result
             passing = next(outcome for outcome in proof.outcomes if isinstance(outcome, Met))
+            if fault == "repeat_instead_of_last":
+                checks = (*proof.target_checks[:-1], proof.target_checks[0].model_copy(update={"point_id": proof.target_checks[-1].point_id}))
+                return proof.model_copy(update={"outcomes": (*proof.outcomes[:-1], passing), "target_checks": checks})
             return proof.model_copy(update={"outcomes": (passing,), "target_checks": proof.target_checks[:1]})
 
         entry = replace(entry, check=only_first_passing)
@@ -457,3 +460,44 @@ def test_physical_process_rows_determine_the_stage_check(tmp_path, monkeypatch, 
     expected = ["B2", "B3", "B4"] + (["B6"] if customer == "li" else [])
     assert [check.locator.cell for check in result.proof.target_checks] == expected
     assert [point.source.locator.cell for point in result.proof.proof_points()] == expected[2:]
+
+
+@pytest.mark.parametrize("customer", ["li", "nio"])
+def test_fixing_a_requirement_preserves_the_other_row(tmp_path, customer):
+    from audit.checkers.li.L06.checker import clause_1 as li_stage
+    from audit.checkers.nio.N10.checker import clause_1 as nio_stage
+
+    entry = li_stage if customer == "li" else nio_stage
+    for a, b, expected in ((1.33, 1.2, ["B2", "B3"]), (1.5, 1.2, ["B3"]), (1.5, 1.6, [])):
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "产品过程CCSC特性管理清单"
+        sheet.append(["工序/流程编号", "P阶段Cpk结果"])
+        sheet.append(["OP10", a])
+        sheet.append(["OP20", b])
+        path = tmp_path / "ccsc.xlsx"
+        book.save(path)
+        book.close()
+        item = entry(path)
+        assert item.status == ("NG" if expected else "PASS")
+        assert [point.source.locator.cell for point in item.proof.proof_points()] == expected
+        assert [c.locator.cell for c in item.proof.target_checks] == ["B2", "B3"]
+
+
+def test_an_unread_search_range_cannot_be_replaced_by_its_first_cell(tmp_path):
+    from audit.models import EvidenceSource, ExcelRange
+    from audit.proofs import Undetermined
+    from audit.tools.carrier_proofs import violated_scope
+
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["说明", "=1/0"])
+    path = tmp_path / "header.xlsx"
+    book.save(path)
+    book.close()
+    area = EvidenceSource(file_version_id="target", kind="structure", locator=ExcelRange(sheet=sheet.title, start="A1", end="B1"))
+    with open_carrier_workbook(Original("target", path)) as carrier:
+        assert carrier.translate_source(area) == area
+        outcome = violated_scope(carrier, point_id="header", requirement="有版本列", observation="未找到", rule_text="有版本列", sources=[area])
+        assert isinstance(outcome, Undetermined)
+        assert outcome.gap.sources == (area,)

@@ -22,7 +22,7 @@ from audit.checker_lib.nio.cross_file_extractors import (
 from audit.clauses import PreparedProof, clause_rule_text
 from audit.contracts import GroupContextInput
 from audit.engine.checkers.control_plan_section_headers import detail_section_header_merge, detail_table_bounds, has_business_text
-from audit.evidence import read_cell, resolve
+from audit.evidence import read_cell
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
 from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RelationCheckpoint, TargetCheckpoint
@@ -39,7 +39,7 @@ from audit.tools.carrier_proofs import (
     violated_scope,
 )
 from audit.tools.compare import normalized_text_key
-from audit.tools.layout_extractors import ColumnBindSpec, DetailRow
+from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, MissingTableHeader, header_failure
 from audit.tools.read import ref
 from audit.tools.scan_transcription import UNREADABLE
 
@@ -164,7 +164,7 @@ def span(carrier: CarrierWorkbook, sheet: Worksheet, start: int = 1, end: int | 
         kind="structure",
         locator=ExcelRange(sheet=sheet.title, start=ref(start, left), end=ref(end or sheet.max_row, right or sheet.max_column)),
     )
-    return safe_excel_source(carrier, carrier.translate_source(source))
+    return carrier.translate_source(source)
 
 
 def cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int) -> Cell:
@@ -407,10 +407,9 @@ def table_rows(
     rows, headers, scope = scan(1)
     if sheet.max_row > 1 and not set(required) <= headers.keys():
         recovered_rows, recovered_headers, recovered_scope = scan(2)
-        if set(required) <= recovered_headers.keys():
+        if set(required) <= recovered_headers.keys() or isinstance(header_failure(scope), MissingTableHeader) and not isinstance(header_failure(recovered_scope), MissingTableHeader):
             rows, headers, scope = recovered_rows, recovered_headers, recovered_scope
-    locations = tuple(dict.fromkeys(safe_excel_source(carrier, source) for source in scope.searched_sources))
-    return rows, headers, scope.model_copy(update={"searched_sources": locations})
+    return rows, headers, scope
 
 
 def part_identity(
@@ -754,8 +753,8 @@ def flow_legend_cell(carrier: CarrierWorkbook, fact: Any, row: int) -> Cell | No
 
 
 def header_problem(proof: Proof, scope: ReadScope, observation: str) -> None:
-    if scope.unread and any("出现多处" in item.reason for item in scope.unread):
-        proof.gap(scope.unread[0].reason, *scope.searched_sources)
+    if failure := next((item for item in scope.unread if not isinstance(item, MissingTableHeader)), None):
+        proof.gap(failure.reason, *failure.sources)
     else:
         proof.miss(observation, *scope.searched_sources)
 
@@ -1405,52 +1404,28 @@ def is_cp_operation_header(row: LocatedRow) -> bool:
     }
 
 
-def _step_text_matches(needle: str, haystack: str) -> bool:
+def _step_text_matches(needle: str, haystack: str, *, either: bool) -> bool:
     n = normalize_key(needle)
     h = normalize_key(haystack)
     if not n or not h:
         return False
+    if either and len(n) > len(h):
+        n, h = h, n
     prefix = r"(?<![0-9])" if n[0].isdigit() else ""
     suffix = r"(?![0-9])" if n[-1].isdigit() else ""
     return re.search(prefix + re.escape(n) + suffix, h) is not None
 
 
 def matching_cp_steps(rows: Sequence[LocatedRow], step: str, *, measures: bool) -> list[LocatedRow]:
-    matched = [row for row in rows if _step_text_matches(step.replace("|", ""), row.value("operation_name") if measures else operation_label(row))]
+    matched = [row for row in rows if _step_text_matches(step.replace("|", ""), row.value("operation_name") if measures else operation_label(row), either=measures)]
     if matched:
         return matched
     number = re.match(r"(\d+(?:[.\-]\d+)?)" if measures else r"(\d+(?:\.\d+)?)", step)
     if number is None:
         return []
     if measures:
-        return [row for row in rows if _step_text_matches(number[1], row.value("operation_no"))]
+        return [row for row in rows if _step_text_matches(number[1], row.value("operation_no"), either=True)]
     return [row for row in rows if normalize_key(number[1]) == normalize_key(row.value("operation_no"))]
-
-
-def safe_excel_source(carrier: CarrierWorkbook, source: EvidenceSource) -> EvidenceSource:
-    """Cite a readable witness when a range is too large or overlaps a drawing."""
-    locator = source.locator
-    if not isinstance(locator, ExcelRange) or source.kind != "structure":
-        return source
-    snapshot = carrier.doc.snapshot
-    try:
-        if resolve(snapshot, locator).known:
-            return source
-    except ValueError:
-        pass
-    start_row, start_col = coordinate_to_tuple(locator.start)
-    end_row, end_col = coordinate_to_tuple(locator.end)
-    table: dict[str, Any] = next((item for item in snapshot.get("tables", ()) if item["id"] == locator.sheet), {})
-    for address, item in table.get("cells", {}).items():
-        row, col = coordinate_to_tuple(address)
-        if start_row <= row <= end_row and start_col <= col <= end_col and item.get("state") == "known" and item.get("value") is not None:
-            return EvidenceSource(
-                file_version_id=carrier.file_version_id,
-                kind="structure",
-                locator=ExcelCell(sheet=locator.sheet, cell=address),
-                excerpt=str(item["value"])[:500],
-            )
-    return EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=FileSpan())
 
 
 def file_source(carrier: CarrierWorkbook) -> EvidenceSource:

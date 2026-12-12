@@ -98,7 +98,26 @@ def _questions(findings, versions, *, results=None, answers=()):
             if clause not in entry["clause_ids"]:
                 entry["clause_ids"].append(clause)
             entry["item_keys"].append(finding["item_key"])
-    return [{**entry, "fingerprint": fingerprint(entry)} for key, entry in questions.items() if key not in ambiguous]
+    visible = []
+    batches = {}
+    for key, entry in questions.items():
+        if key in ambiguous:
+            continue
+        # Only a batch text answer can speak for several files. Boolean proofs require their own original.
+        if entry["merge_scope"] == "batch" and entry["answer_type"] == "text":
+            identity = entry["field"], entry["prompt"], frozenset(entry["clause_ids"])
+            batches.setdefault(identity, []).append(entry)
+        else:
+            visible.append(entry)
+    for group in batches.values():
+        answered = [q for q in group if (q["file_version_id"], q["field"]) in recorded]
+        if len(answered) > 1:
+            # An older round may already have distinct receipts on several originals. Keep each one.
+            visible.extend(answered)
+            continue
+        owner = answered[0] if answered else min(group, key=lambda q: q["file_version_id"])
+        visible.append({**owner, "item_keys": sorted(key for q in group for key in q["item_keys"])})
+    return [{**entry, "fingerprint": fingerprint(entry)} for entry in visible]
 
 
 def _records(conn, round_id):

@@ -266,7 +266,7 @@ def _problems(source: dict, levels: set) -> list:
 
 
 def _report_supplies(source: dict) -> dict[tuple[str, ...], str]:
-    return {identity: action for _number, check in _failed(source["audit"]) for action, identity, _location in _ng_actions(source, check) if identity[0] == "document"}
+    return {tuple(row["obligation_key"]): row["instruction"] for _number, check in _failed(source["audit"]) for row, _location in _ng_actions(source, check) if row["action_kind"] == "supply"}
 
 
 def _register(source: dict) -> list:
@@ -282,9 +282,9 @@ def _register(source: dict) -> list:
     return blocks
 
 
-def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...], str]]:
+def _ng_actions(source: dict, check: dict) -> list[tuple[dict, str]]:
     """Render only verified actions; never infer an edit from an old finding or from prose."""
-    actions: list[tuple[str, tuple[str, ...], str]] = []
+    actions: list[tuple[dict, str]] = []
     for row in check.get("diagnostic_actions", ()):
         if row["action_kind"] not in {"complete_field", "verify", "supply"}:
             continue
@@ -292,7 +292,7 @@ def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...], s
         position = "；".join(dict.fromkeys(locations))
         if row["action_kind"] == "verify":
             position = f"需核对的原件：{position}"
-        actions.append((row["instruction"], tuple(row["obligation_key"]), position or "本次提交的文件集"))
+        actions.append((row, position or "本次提交的文件集"))
     return actions
 
 
@@ -321,11 +321,9 @@ def _remediation_items(source: dict) -> list[dict]:
         label = f"第 {number} 项 · 审核项 {rule['id']}（{rule['category']}）"
         semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic") or {}
         legacy_places = None if semantic.get("diagnostic_schema_version") == "2" else tuple(_located_evidence(source, check))
-        for action, identity, location in _ng_actions(source, check):
-            self_check = f"已写明{identity[2]}" if identity[0] == "missing_required_field" else label + "已满足"
-            if identity[0] == "diagnostic":
-                self_check = "已核对原件和条文要求；结论以复验为准"
-            add(_level(check), location, action, label, self_check, identity, (location,) if legacy_places is None else legacy_places)
+        for row, location in _ng_actions(source, check):
+            self_check = {"complete_field": "已对照原件补齐并复核该项", "supply": label + "已满足", "verify": "已核对原件和条文要求，结论以复验为准"}[row["action_kind"]]
+            add(_level(check), location, row["instruction"], label, self_check, tuple(row["obligation_key"]), (location,) if legacy_places is None else legacy_places)
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
         # For precheck, the upstream warning owns the action. Its problem

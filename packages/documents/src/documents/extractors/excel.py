@@ -5,7 +5,7 @@ import os
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Dict, Optional, Set, Union
+from typing import Any, Optional, Set, Union
 from xml.etree.ElementTree import Element
 from xml.sax.saxutils import escape, quoteattr
 
@@ -202,66 +202,3 @@ class ExcelExtractor(BaseExtractor):
             raise ExtractionError(f"Excel文件加载失败: {str(e)}", file_type="Excel", original_error=e)
         except Exception as e:
             raise ExtractionError(f"Excel文本提取失败: {str(e)}", file_type="Excel", original_error=e)
-
-    def extract_metadata(self, file_content: bytes, file_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
-        """提取Excel文档的元数据
-
-        Args:
-            file_content: Excel文件的二进制内容
-            file_path: 可选的文件路径
-
-        Returns:
-            Dict[str, Any]: 包含Excel元数据的字典
-        """
-        try:
-            metadata = {"file_size": len(file_content), "format": "Excel"}
-
-            # 创建临时文件
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as temp_file:
-                temp_file.write(file_content)
-                temp_file_path = temp_file.name
-
-            try:
-                # 使用ExcelLoader加载工作簿
-                workbook = ExcelLoader.load_workbook(temp_file_path, ExcelLoadOptions(read_only=True))
-                try:
-                    # 提取工作表信息
-                    sheet_names = [sheet.title for sheet in workbook.worksheets]
-                    metadata["sheet_names"] = sheet_names
-                    metadata["sheet_count"] = len(sheet_names)
-
-                    # 只使用实际有值的单元格计算边界，忽略不可信的 worksheet dimension。
-                    sheets_info = []
-                    for sheet in workbook.worksheets:
-                        try:
-                            max_row = 0
-                            max_column = 0
-                            for _, cells in self._iter_populated_rows(sheet):
-                                row_max_row = max(int(cell["row"]) for cell in cells)
-                                row_max_column = max(int(cell["column"]) for cell in cells)
-                                max_row = max(max_row, row_max_row)
-                                max_column = max(max_column, row_max_column)
-                            sheets_info.append(
-                                {
-                                    "name": sheet.title,
-                                    "max_row": max_row,
-                                    "max_column": max_column,
-                                }
-                            )
-                        except Exception as e:
-                            logger.warning(f"无法获取工作表 {sheet.title} 的信息: {str(e)}")
-
-                    metadata["sheets_info"] = sheets_info
-                finally:
-                    workbook.close()
-
-            finally:
-                # 清理临时文件
-                if os.path.exists(temp_file_path):
-                    os.unlink(temp_file_path)
-
-            return metadata
-
-        except Exception as e:
-            logger.error(f"Excel元数据提取失败: {str(e)}")
-            return {"format": "Excel", "file_size": len(file_content), "error": str(e)}

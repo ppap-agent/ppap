@@ -749,8 +749,11 @@ class PlanFacts(TableRead):
         groups: dict[tuple, list[int]] = {}
         for row in rows:
             cols = [row.columns[role] for role in roles if role in row.columns]
-            if cols and row.sheet is not None:
-                groups.setdefault((row.sheet, min(cols), max(cols)), []).append(row.row)
+            if row.sheet is None:
+                continue
+            # Intervening unrelated cells are not part of a negative search.
+            for col in sorted(set(cols)):
+                groups.setdefault((row.sheet, col, col), []).append(row.row)
 
         def window(sheet, start, left, end, right):
             if require_readable:

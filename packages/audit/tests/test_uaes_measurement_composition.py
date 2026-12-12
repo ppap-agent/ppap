@@ -1271,7 +1271,7 @@ def test_grr_percentage_points_require_one_percent_sign(tmp_path, raw, status):
     from audit.checker_core import proof_text_reader
     from audit.models import EvidenceSource, ExcelCell
     from audit.proofs import ClauseProof, Met
-    from audit.tools.audit_ir import Read, check_bounds
+    from audit.tools.audit_ir import Read, check_scalar
 
     plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "R-9", "步距", "卡尺", "Y1", "GR&R"]]
     report = [["重复性与再现性"], ["零件号", "R-9"], ["量具名称", "卡尺"], ["测量参数", "步距"], ["结论", "合格"], ["%GRR", raw], ["ndc", 5], ["客户批准", "批准单:CN-7"]]
@@ -1280,7 +1280,7 @@ def test_grr_percentage_points_require_one_percent_sign(tmp_path, raw, status):
 
     observed = EvidenceSource(file_version_id="study", kind="structure", locator=ExcelCell(sheet="测量结果", cell="B6"), excerpt=raw)
     limit = clause_2.field_criteria["%GRR"]
-    baseline = check_bounds(Read(raw, observed), limit.criterion, point_id="GRR", field="%GRR", rule_quote=limit.rule_quote)
+    baseline = check_scalar(Read(raw, observed), limit.criterion, point_id="GRR", field="%GRR", rule_quote=limit.rule_quote)
     claimed = ClauseProof(outcomes=(Met(witnesses=(observed,)),), target_checks=baseline.target_checks)
     text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == clause_2.identifier)
     checked = ProofChecker.verify_clause_proof(
@@ -1325,3 +1325,14 @@ def test_a_conflicting_cgk_requirement_line_is_a_rule_gap_for_the_customer(tmp_p
     assert [(src.locator.cell, src.excerpt) for src in gap.sources] == [("A3", "要求：Cg 和 Cgk ≥ 2")]
     assert result.proof.target_checks == ()
     assert gap.mode == "review" and not result.clarifications
+
+
+def test_msa_uncertain_feature_list_asks_once_at_the_unresolved_point(tmp_path):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    target = source(tmp_path, "msa", [("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "PART-A1", "尺寸", "卡尺", "Gauge-X", "GR&R"]])])
+    listings = [source(tmp_path, str(i), [("特殊特性清单", [["零件号", "特殊特性"], ["PART-A1", "尺寸"]])]) for i in range(2)]
+    result = clause_6(target, group(("测量系统分析评价", [target]), ("过程特殊特性清单", listings)))
+    (question,) = result.proof.fact_questions
+    (gap,) = [o.gap for o in result.proof.outcomes if o.kind == "undetermined" and o.gap.point_id == question.field]
+    assert gap.sources[0].locator == question.locator

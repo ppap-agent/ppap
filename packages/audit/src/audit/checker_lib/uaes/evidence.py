@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any, cast
 
 from documents.original import Original
 
 from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
+from audit.proofs import PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from audit.tools.read import evidence_source, retain_source
 from audit.tools.visual import VisualObservation, VisualReading
 
@@ -83,3 +84,20 @@ class Place(str):
         place = cls(text)
         place.source = source
         return place
+
+
+def pending_outcomes(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...]:
+    items = tuple(outcomes)
+    return tuple(item for item in items if isinstance(item, (Violated, Undetermined))) or items
+
+
+def unread_point(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = ()) -> Undetermined:
+    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
+
+
+def observed_defect(point_id: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...], read: tuple[EvidenceSource, ...] = ()) -> Violated | Undetermined:
+    sources = sources or read
+    if not sources:
+        return unread_point(point_id, requirement, observation + "，缺少可定位的原件依据")
+    scope = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
+    return Violated(defect=ScopeDefect(point_id=point_id, requirement=requirement, observation=observation, rule_quote=quote, scope=scope, sources=sources))

@@ -680,3 +680,13 @@ def test_checkbox_single_cell_mixed_bare_and_marked_options_respects_proximity_o
     assert isinstance(ambiguous["量产"], Unread)
     assert isinstance(ambiguous["试生产"], Unread)
     assert len(amb_scope.unread) == 2
+
+
+@pytest.mark.parametrize("value", [None, "#DIV/0!"])
+def test_unknown_header_cannot_prove_absence(value):
+    sheet = Workbook().active
+    sheet.append(["车型", "X", value, "P-1"])
+    facts, scope = bind_fields(sheet, {"part": PART}, file_version_id=FV, uncomputed=lambda ws, r, c: c == 3)
+    assert isinstance(facts["part"], Unread)
+    assert facts["part"].source.locator == cell(sheet, "C1")
+    assert scope.checked == 0 and scope.unread

@@ -100,19 +100,6 @@ class NativeFacts:
                 return True
         return False
 
-    def require_title(self, text: str):
-        for value, locator in self.observations():
-            kind = locator.get("kind")
-            address = str(locator.get("cell", ""))
-            eligible = kind in {"xlsx_cell", "xls_cell"} and bool(re.search(r"[1-5]$", address)) and int(re.sub(r"^[A-Z]+", "", address) or "0") <= 5
-            eligible = eligible or kind == "docx_paragraph" and locator.get("paragraph", 99) <= 3
-            eligible = eligible or kind == "docx_cell" and int(locator.get("row", 99)) <= 3
-            eligible = eligible or kind == "pdf_block" and locator.get("page") == 1 and locator.get("block", 99) <= 3
-            if eligible and key(text) in key(value):
-                self.witness(locator, value, self.version)
-                return
-        raise UnknownFact("尚不能从原件标题位置确认“" + text + "”，正文提及不能代替文件标题。")
-
     def require_text(self, text: str):
         if self.contains(text):
             return

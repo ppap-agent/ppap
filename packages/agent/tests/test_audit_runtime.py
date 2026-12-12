@@ -8,7 +8,7 @@ import signal
 import pytest
 from agent.execution.audit_runtime import AuditRunError, run_audit, run_audit_process
 from agent.execution.checker_runtime import CheckerRuntime
-from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
+from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest, proof_text_reader
 
 PROGRAM = b"""import os
 from audit.clauses import clause
@@ -545,7 +545,7 @@ def test_host_rejects_guest_fabrication_for_unavailable_sources(mutation):
     else:
         result["findings"][-1]["evidence_file_version_ids"] = ["target-1", "target-0"]
     with pytest.raises(AuditRunError, match="audit_output_(availability_mismatch|unavailable_source)"):
-        _validate_output(snapshot, result, unavailable_sources=unavailable)
+        _validate_output(snapshot, result, reader=None, criteria={}, unavailable_sources=unavailable)
 
 
 def run_uaes_clause(group, suffix, data):
@@ -728,8 +728,8 @@ def test_a_pdf_region_on_an_existing_page_is_published_by_its_page(tmp_path):
     paths = {"target": _one_page_pdf(tmp_path)}
     located = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "coordinate_system": "pdf_points_unrotated", "fact": "x", "file_version_id": "target"}
     unrotated = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "engine": "ocr_llm"}
-    first = _evidence_references(_region_result(located), "target", paths, {})["evidence"]["sources"][0]["locator"]
-    second = _evidence_references(_region_result(unrotated), "target", paths, {})["evidence"]["sources"][0]["locator"]
+    first = _evidence_references(_region_result(located), "target", proof_text_reader(paths).locator_exists)["evidence"]["sources"][0]["locator"]
+    second = _evidence_references(_region_result(unrotated), "target", proof_text_reader(paths).locator_exists)["evidence"]["sources"][0]["locator"]
     assert first == {"kind": "pdf_page", "page": 1, "region": [1, 2, 30, 40]}
     assert second == {"kind": "pdf_page", "page": 1}
     assert public_locator({k: v for k, v in first.items() if k != "file_version_id"}) is not None
@@ -741,7 +741,7 @@ def test_a_pdf_region_the_frozen_original_cannot_place_stays_unpublishable(tmp_p
 
     paths = {"target": _one_page_pdf(tmp_path)}
     locator = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "coordinate_system": "pdf_points_unrotated", "file_version_id": "target", **change}
-    result = _evidence_references(_region_result(locator), "target", paths, {})
+    result = _evidence_references(_region_result(locator), "target", proof_text_reader(paths).locator_exists)
     assert result["status"] == "UNABLE"
     assert result["evidence"]["sources"] == []
     assert result["evidence"]["diagnostics"][-1]["blocks_pass"] is True

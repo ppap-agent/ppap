@@ -944,6 +944,54 @@ def proof_source(fid, ref, excerpt=""):
     return {**cell(fid, ref, excerpt), "kind": "structure"}
 
 
+def test_msa_batch_list_selection_is_asked_once_beside_an_independent_reread(tmp_path):
+    from audit.checkers.uaes.U05.checker import clause_6
+    from audit.contracts import AuditInput, GroupContextInput
+    from audit.customer_leaves import leaf_rules
+    from audit.models import EvidenceSource, ExcelCell
+    from audit.proofs import ClauseProof, Undetermined, UnreadGap, proof_all
+    from documents.original import Original
+    from openpyxl import Workbook
+
+    def workbook(fid, title, labels, values):
+        book = Workbook()
+        book.active.title = title
+        book.active.append(labels)
+        book.active.append(values)
+        path = tmp_path / f"{fid}.xlsx"
+        book.save(path)
+        book.close()
+        return AuditInput(audit_id=fid, file_url=str(path))
+
+    kind = "测量系统分析评价"
+    plans = [workbook(fid, "计划", ["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "PART-A1", "尺寸", "卡尺", "Gauge-X", "GR&R"]) for fid in ("msa1", "msa2")]
+    lists = [workbook(fid, "特殊特性清单", ["零件号", "特殊特性"], ["PART-A1", "尺寸"]) for fid in ("scl1", "scl2")]
+    batch = GroupContextInput(by_doc_type={kind: plans, "过程特殊特性清单": lists}, by_audit_id={doc.audit_id: doc for doc in plans + lists})
+    proofs = {doc.audit_id: clause_6(Original(doc.audit_id, tmp_path / f"{doc.audit_id}.xlsx"), batch).proof for doc in plans}
+    source = EvidenceSource(file_version_id="msa1", kind="structure", locator=ExcelCell(sheet="计划", cell="E2"))
+    independent = UnreadGap(point_id="gauge", scope_label="量具编号", reason="量具编号无法核对", sources=(source,))
+    proofs["msa1"] = proof_all(proofs["msa1"], ClauseProof(outcomes=(Undetermined(gap=independent),)))
+    rule = next(row["rule_to_check"] for row in leaf_rules("UAES", "U05")["rules"] if row["id"] == "MSA:6")
+    round = proved(
+        frozen(
+            [target(fid, kind, [("MSA:6", rule)]) for fid in proofs],
+            [
+                result(fid, "MSA:6", proof.status, sources=[s.model_dump(mode="json") for s in proof.cited_sources()], points=[p.model_dump(mode="json") for p in proof.proof_points()])
+                for fid, proof in proofs.items()
+            ],
+        )
+    )
+    for finding in round["findings"]:
+        locator = finding["locator"]
+        locator["semantic"]["clause_proof"] = proofs[locator["file_version_id"]].model_dump(mode="json")
+    sheet = opinion(round, [file_row(fid, f"{fid}.xlsx", kind) for fid in proofs])
+    selection, reread = sheet.sheet.checks
+    assert selection.check == proofs["msa1"].fact_questions[0].prompt
+    assert selection.location.count("B2") == 2 and "msa2.xlsx" in selection.location
+    assert "量具编号" in reread.check and reread.location == "工作表「计划」E2"
+    assert not items(sheet)
+
+
 def test_a_proved_defect_reaches_the_opinion_in_the_projections_words_and_a_gap_in_its_instruction():
     blank, unclear = proof_source("plan", "B2"), proof_source("plan", "C3", "颜色")
     defect = {

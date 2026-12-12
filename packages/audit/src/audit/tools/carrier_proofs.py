@@ -67,7 +67,7 @@ from audit.proofs import (
     Violated,
     proof_all,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_bounds, check_scalar
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_each, check_scalar
 from audit.tools.batch import registered_counterparts, unidentified_files, version_of
 from audit.tools.compare import compact, inline_field_value
 from audit.tools.layout_extractors import (
@@ -77,6 +77,7 @@ from audit.tools.layout_extractors import (
     MissingTableHeader,
     WorksheetFacts,
     bind_fields,
+    header_failure,
     observe_checkbox,
     scan_detail_rows,
     select_sheets,
@@ -261,6 +262,22 @@ class RequiredTable:
         return self.header_failure is None
 
 
+@dataclass(frozen=True)
+class SelectedColumn:
+    field: str
+    entries: tuple[tuple[str, RawFact[Any]], ...]
+    gaps: tuple[Undetermined, ...]
+
+    def evaluate(self, criterion: BoundsCriterion | InSetExpect, rule_quote: str) -> ClauseProof | None:
+        if not self.entries:
+            return ClauseProof(outcomes=self.gaps) if self.gaps else None
+        proof = check_each(self.entries, criterion, field=self.field, rule_quote=rule_quote)
+        return proof_all(proof, ClauseProof(outcomes=self.gaps)) if self.gaps else proof
+
+    def sites(self) -> tuple[tuple[str, Locator], ...]:
+        return tuple((key, fact.source.locator) for key, fact in self.entries if not isinstance(fact, MissingSlot) and fact.source is not None)
+
+
 @dataclass
 class CarrierWorkbook:
     """A prepared openpyxl Workbook paired with its frozen Original and ProofChecker-safe coordinate translator."""
@@ -416,20 +433,8 @@ class CarrierWorkbook:
                 cr2, cc2 = min(max(1, r2), max_r), min(max(1, c2), max_c)
                 cr1, cc1 = min(max(1, r1), cr2), min(max(1, c1), cc2)
                 clamped = ExcelRange(sheet=loc.sheet, start=ref(cr1, cc1), end=ref(cr2, cc2))
-                if (cr2 - cr1 + 1) * (cc2 - cc1 + 1) <= 4096:
-                    try:
-                        range_obs = resolve(snap, clamped)
-                    except ValueError:
-                        range_obs = None
-                    if range_obs is None or not range_obs.known:
-                        start_cell = ExcelCell(sheet=loc.sheet, cell=clamped.start)
-                        try:
-                            head = resolve(snap, start_cell)
-                        except ValueError:
-                            head = None
-                        if head is not None and head.known:
-                            return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=start_cell, excerpt="\n".join(head.values)[:500])
-                        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan())
+                # A search receipt must keep its entire area. A readable corner proves nothing
+                # about the rest of the rectangle.
                 return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=clamped, excerpt="")
             if isinstance(loc, ExcelCell):
                 if table is None:
@@ -617,7 +622,7 @@ class CarrierWorkbook:
                     continue
             yield row, measure, score
 
-    def check_column_rows(
+    def select_column_rows(
         self,
         sheet: Worksheet,
         *,
@@ -625,18 +630,17 @@ class CarrierWorkbook:
         key_col: int,
         value_col: int,
         field: str,
-        criterion: BoundsCriterion | InSetExpect,
-        rule_quote: str,
         stop_at_empty_key: bool,
         skip_keys: Collection[str] = (),
         last_row: int | None = None,
         point_ids: set[str] | None = None,
-    ) -> ClauseProof | None:
-        """Apply one field predicate at each eligible physical row of this original table."""
+    ) -> SelectedColumn:
+        """Select the applicable original cells before evaluating any predicate."""
         grid = WorksheetFacts(sheet, self.file_version_id, self.uncomputed)
         skipped = {compact(token) for token in skip_keys}
         seen = point_ids if point_ids is not None else set()
-        parts: list[ClauseProof] = []
+        gaps: list[Undetermined] = []
+        selected: list[tuple[str, RawFact[Any]]] = []
 
         def read_at(row: int, col: int) -> RawFact[Any]:
             fact = grid.read(row, col)
@@ -648,7 +652,7 @@ class CarrierWorkbook:
         for row in range(first_row, (grid.max_row if last_row is None else min(last_row, grid.max_row)) + 1):
             key = read_at(row, key_col)
             if isinstance(key, Unread):
-                parts.append(ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=f"{field}/row-{row}", scope_label="行标识", reason=key.reason, sources=(key.source,) if key.source else ())),)))
+                gaps.append(Undetermined(gap=UnreadGap(point_id=f"{field}/row-{row}", scope_label="行标识", reason=key.reason, sources=(key.source,) if key.source else ())))
                 if stop_at_empty_key:
                     break
                 continue
@@ -658,14 +662,8 @@ class CarrierWorkbook:
                 break
             if not subject or compact(subject) in skipped:
                 continue
-            point_id = unique_point_id(seen, f"{subject} {field}")
-            fact = read_at(row, value_col)
-            if isinstance(criterion, BoundsCriterion):
-                result = check_bounds(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
-            else:
-                result = check_scalar(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
-            parts.append(result)
-        return proof_all(*parts) if parts else None
+            selected.append((unique_point_id(seen, f"{subject} {field}"), read_at(row, value_col)))
+        return SelectedColumn(field, tuple(selected), tuple(gaps))
 
     def scan_detail_rows(
         self,
@@ -683,6 +681,7 @@ class CarrierWorkbook:
         skip_pattern: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
         stop_tokens: Collection[str] = (),
         stop_before_field: str | None = None,
+        stop_after_empty: int | None = None,
         empty_basis: str | None = None,
     ) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
         rows, headers, scope = scan_detail_rows(
@@ -700,6 +699,7 @@ class CarrierWorkbook:
             skip_pattern=skip_pattern,
             stop_tokens=stop_tokens,
             stop_before_field=stop_before_field,
+            stop_after_empty=stop_after_empty,
             empty_basis=empty_basis,
             uncomputed=self.uncomputed,
         )
@@ -731,11 +731,13 @@ class CarrierWorkbook:
             translated_scope = translated_scope.model_copy(update={"checked": max(0, translated_scope.checked - len(row_gaps)), "unread": (*translated_scope.unread, *row_gaps)})
         return tuple(translated_rows_list), translated_headers, translated_scope
 
-    def _readable_header_region(self, source: EvidenceSource) -> bool:
+    def readable_region(self, source: EvidenceSource) -> bool:
         locator = source.locator
         if not isinstance(locator, ExcelRange):
             return False
-        table = next(t for t in self.doc.snapshot["tables"] if t["id"] == locator.sheet)
+        table = next((t for t in self.doc.snapshot["tables"] if t["id"] == locator.sheet), None)
+        if table is None:
+            return False
         first_row, first_col = _coord_to_row_col(locator.start)
         last_row, last_col = _coord_to_row_col(locator.end)
         try:
@@ -757,6 +759,7 @@ class CarrierWorkbook:
         row_filter: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
         stop_tokens: Collection[str] = (),
         stop_before_field: str | None = None,
+        stop_after_empty: int | None = None,
         empty_basis: str | None = None,
     ) -> RequiredTable:
         """Bind one of the permitted header layouts. A missing column needs a readable original search in every candidate layout."""
@@ -775,14 +778,15 @@ class CarrierWorkbook:
                 row_filter=row_filter,
                 stop_tokens=stop_tokens,
                 stop_before_field=stop_before_field,
+                stop_after_empty=stop_after_empty,
                 empty_basis=empty_basis,
             )
-            gap = next((gap for gap in scope.unread if gap.point_id.endswith("!表头")), None)
+            gap = header_failure(scope)
             if gap is None:
                 return RequiredTable(rows, scope)
             reason = gap.reason
             if isinstance(gap, MissingTableHeader):
-                if all(self._readable_header_region(s) for s in gap.sources):
+                if all(self.readable_region(s) for s in gap.sources):
                     searched.extend(gap.sources)
                     continue
                 reason += "；查找范围未能完整定位到原件，无法确认原件缺列"
@@ -1208,8 +1212,11 @@ def violated_scope(
         unread_sources = tuple(source for gap in scope.unread for source in gap.sources)
         reason = "；".join(dict.fromkeys(gap.reason for gap in scope.unread)) or f"仅核查 {scope.checked}/{scope.total} 项"
         return undetermined_unread(carrier, point_id=point_id, merge_scope=merge_scope, scope_label=requirement, reason=reason, sources=unread_sources or translated)
+    unread = tuple(s for s in translated if s.file_version_id == carrier.file_version_id and isinstance(s.locator, ExcelRange) and not carrier.readable_region(s))
+    if unread:
+        return undetermined_unread(carrier, point_id=point_id, merge_scope=merge_scope, scope_label=requirement, reason="搜索区域含未读内容，无法确认缺项", sources=unread)
     if scope is None:
-        scope = ReadScope(total=1, checked=1, searched_sources=translated)
+        scope = ReadScope(total=len(translated), checked=len(translated), searched_sources=translated)
     elif not scope.searched_sources:
         scope = scope.model_copy(update={"searched_sources": translated})
     return Violated(

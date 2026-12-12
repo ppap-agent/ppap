@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from audit.checker_lib.source_facts import UnknownFact
-from audit.checker_lib.uaes.evidence import OriginalReads
+from audit.checker_lib.uaes.evidence import OriginalReads, observed_defect, unread_point
 from audit.checker_lib.uaes.resources.trial import (
     AREAS,
     BASELINE_KINDS,
@@ -24,7 +24,7 @@ from audit.checker_lib.uaes.trial import FormMarks, labelled_identifiers, part_k
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, clause
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.proofs import BooleanFactEvaluation, ClauseProof, ConflictDefect, EqualsExpect, FactQuestion, Met, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import BooleanFactEvaluation, ClauseProof, ConflictDefect, EqualsExpect, FactQuestion, Met, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Violated
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.compare import compact, missing, same_unique
@@ -40,29 +40,10 @@ _PART_NUMBER = "所载试装零件号与本次提交的零件号一致"
 _SLOTS = "UAES侧工艺、质量、项目工程师三方中至少两方的签字栏用手写签名或电子签章签署；模板设全部三栏的，三栏都签"
 
 
-def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = ()) -> Undetermined:
-    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
-
-
-def _defect(point_id: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...]) -> PointOutcome:
-    if not sources:
-        return _gap(point_id, requirement, observation + "，缺少可定位的原件依据")
-    return Violated(
-        defect=ScopeDefect(
-            point_id=point_id,
-            requirement=requirement,
-            observation=observation,
-            rule_quote=quote,
-            scope=ReadScope(total=len(sources), checked=len(sources)),
-            sources=sources,
-        )
-    )
-
-
 def _part_defect(actual: str, expected: str, basis_role: str, target_sources: list[EvidenceSource], peer_sources: list[EvidenceSource], detail: str) -> PointOutcome:
     sources = (*target_sources, *peer_sources)
     if not target_sources or not peer_sources:
-        return _gap("part-number", "零件号一致性", detail + "；两侧取值尚无完整的原件定位", sources)
+        return unread_point("part-number", "零件号一致性", detail + "；两侧取值尚无完整的原件定位", sources)
     target, peer = target_sources[0], peer_sources[0]
     distinct = (target.file_version_id, target.locator) != (peer.file_version_id, peer.locator)
     authority_located = "".join(expected.split()) in "".join(peer.excerpt.split())
@@ -93,7 +74,7 @@ def _part_defect(actual: str, expected: str, basis_role: str, target_sources: li
                 extra_sources=(*target_sources[1:], *peer_sources[1:]),
             )
         )
-    return _defect("part-number", _PART_NUMBER, detail + "；零件号不一致", _PART_NUMBER, sources)
+    return observed_defect("part-number", _PART_NUMBER, detail + "；零件号不一致", _PART_NUMBER, sources)
 
 
 @clause("TA:1", title="试装单区域、流程、结论勾选、UAES签字与试装零件号", formats=FORMATS)
@@ -131,12 +112,12 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
 
     def absent(point_id: str, description: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...] = ()) -> PointOutcome:
         if text.unread:
-            return _gap(point_id, description, "原件仍有未读内容，尚未核实" + description, sources)
+            return unread_point(point_id, description, "原件仍有未读内容，尚未核实" + description, sources)
         scope = sources or tuple(reads.record(area, "") for area, _ in text.search_areas)
-        return _defect(point_id, requirement, observation, quote, scope)
+        return observed_defect(point_id, requirement, observation, quote, scope)
 
     def met(label: str, reason: str, sources: tuple[EvidenceSource, ...]) -> PointOutcome:
-        return Met(witnesses=sources, summary=reason) if sources else _gap(label, label, "缺少可定位的原件依据")
+        return Met(witnesses=sources, summary=reason) if sources else unread_point(label, label, "缺少可定位的原件依据")
 
     for required, observed, label, quote in ((AREAS, form.areas, "试装单", _AREAS), (FLOW, form.flow, "流转记录", _FLOW)):
         if label == "流转记录" and ROUTING_AREA not in form.areas:
@@ -156,9 +137,9 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         point_id = f"selection:{label}"
         quote = f"{label}勾选“{positive}”，未勾选或勾选“{negative}”均不通过"
         if len(marks) > 1 or (True, True) in marks:
-            findings.append(_gap(point_id, label, f"“{label}”的勾选不唯一，需人工复核", sources))
+            findings.append(unread_point(point_id, label, f"“{label}”的勾选不唯一，需人工复核", sources))
         elif (False, True) in marks:
-            findings.append(_defect(point_id, f"{label}勾选“{positive}”", f"{label}勾选的是“{negative}”", quote, sources))
+            findings.append(observed_defect(point_id, f"{label}勾选“{positive}”", f"{label}勾选的是“{negative}”", quote, sources))
         elif (True, False) in marks:
             findings.append(met(label, f"{label}勾选“{positive}”", sources))
         else:
@@ -179,16 +160,16 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         if error and error.status == "ERR":
             raise ClauseReadError(error.message, reads.evidence, checks_performed=len(reads.sources))
         if error and error.status == "NG":
-            findings.append(_defect("signatures", _SLOTS, error.message, _SIGNATURE, reading.sources))
+            findings.append(observed_defect("signatures", _SLOTS, error.message, _SIGNATURE, reading.sources))
         elif error or not reading.sources:
-            findings.append(_gap("signatures", "UAES签署", error.message if error else "尚无可定位的UAES签署依据", reading.sources))
+            findings.append(unread_point("signatures", "UAES签署", error.message if error else "尚无可定位的UAES签署依据", reading.sources))
         else:
             states = {role: is_present(reading.state(role), unreadable=None) for role in present}
             for role, state in states.items():
                 point_id = f"signature:{role}"
                 if state is False:
                     findings.append(
-                        _defect(
+                        observed_defect(
                             point_id,
                             f"UAES侧{role}栏有手写签名或电子签章",
                             f"UAES侧{role}栏未签",
@@ -198,7 +179,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
                     )
                 elif state is None:
                     sites = visual_witnesses(reading, role, None)
-                    findings.append(_gap(point_id, f"{role}栏的签署", "需从原件复核", sites or reading.sources))
+                    findings.append(unread_point(point_id, f"{role}栏的签署", "需从原件复核", sites or reading.sources))
                     if len(sites) == 1:
                         requirement = f"UAES侧{role}栏有手写签名或电子签章"
                         absent_mark = ScopeDefect(
@@ -217,9 +198,9 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
                 elif witnesses := visual_witnesses(reading, role, True):
                     findings.append(Met(witnesses=witnesses, summary=f"UAES侧{role}栏已签署"))
                 else:
-                    findings.append(_gap(point_id, f"{role}栏的签署", "缺少该职能签字栏的定位", reading.sources))
+                    findings.append(unread_point(point_id, f"{role}栏的签署", "缺少该职能签字栏的定位", reading.sources))
             if len(present) < 2 or len(present) != len(ROLES) and text.unread:
-                findings.append(_gap("signature-slots", "UAES侧全部适用的签字栏及其签署", "原件仍有未读内容", reading.sources))
+                findings.append(unread_point("signature-slots", "UAES侧全部适用的签字栏及其签署", "原件仍有未读内容", reading.sources))
 
     if any(isinstance(finding, Violated) for finding in findings):
         return finish(remaining=1)
@@ -248,7 +229,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     basis_role = "送审件号基准" if primary else "PSW客户零件号"
     unavailable = primary_gap if primary else primary_gap or has_unavailable_counterpart(batch, COUNTERPART_KINDS, customer="UAES")
     if not peers:
-        findings.append(_gap("part-number", "送审件号基准", "同批件号基准已提交但无法读取，尚不能完成比对" if unavailable else "没有读到可比对的送审件号基准或同批 PSW 客户零件号"))
+        findings.append(unread_point("part-number", "送审件号基准", "同批件号基准已提交但无法读取，尚不能完成比对" if unavailable else "没有读到可比对的送审件号基准或同批 PSW 客户零件号"))
     else:
         try:
             own = labelled_identifiers(doc, PART_LABELS, reads)
@@ -261,7 +242,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
                 for value, bound_sources in values.items():
                     basis.setdefault(value, []).extend(bound_sources)
         except UnknownFact as exc:
-            findings.append(_gap("part-number", "零件号一致性", str(exc)))
+            findings.append(unread_point("part-number", "零件号一致性", str(exc)))
         except UnreadableOriginal as exc:
             if exc.evidence:
                 reads.include(exc.evidence.sources)
@@ -280,6 +261,6 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
                 notes.append(detail + "；零件号不一致")
             else:
                 missing_basis = "还有已提交但无法读取的件号基准，" if unavailable else ""
-                findings.append(_gap("part-number", "零件号一致性", f"{detail}；{missing_basis}尚不能确定唯一的对比对象"))
+                findings.append(unread_point("part-number", "零件号一致性", f"{detail}；{missing_basis}尚不能确定唯一的对比对象"))
 
     return finish()

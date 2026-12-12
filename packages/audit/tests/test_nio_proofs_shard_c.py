@@ -753,3 +753,10 @@ def test_flow_characteristic_values_cannot_be_the_document_part_number(chain, he
     proof = _verify("N05:9", chain, expected)
     facts = [s for outcome in proof.outcomes for s in getattr(outcome, "witnesses", ())]
     assert all(not (s.file_version_id == "frozen-N05" and getattr(s.locator, "cell", None) == "E8") for s in facts)
+
+
+@pytest.mark.parametrize(("step", "operation", "status"), [("注塑成型", "注塑", "NG"), ("注塑", "注塑成型", "NG"), ("折弯", "注塑", "PASS")])
+def test_pfmea_measure_compares_either_name_containment(chain, step, operation, status):
+    _change(chain, "N02", {"A11": step})
+    _change(chain, "N03", {"B11": operation, "H11": "卡尺"})
+    _verify("N03:9", chain, status)

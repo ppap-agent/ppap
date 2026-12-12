@@ -777,14 +777,15 @@ def test_blocked_clause_is_an_impact_not_another_supplier_action_or_a_promise_of
         assert "写明计划件号" in remediation and "MSA:6" not in remediation
 
 
-def test_a_schema_2_proof_point_reaches_the_pdf_through_the_same_projection():
+@pytest.mark.parametrize("scope", ["clause", "file", "batch"])
+def test_a_schema_2_proof_point_reaches_the_pdf_through_the_same_projection(scope):
     source = report_source()
     check = source["audit"]["checks"][0]
     evidence = check["evidence"][0]
     point = {
         "kind": "target_defect",
         "point_id": "part",
-        "merge_scope": "clause",
+        "merge_scope": scope,
         "field": "计划件号",
         "source": {**evidence, "kind": "structure"},
         "actual": "",
@@ -796,6 +797,7 @@ def test_a_schema_2_proof_point_reaches_the_pdf_through_the_same_projection():
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         remediation = _chapter("".join(_pages(document)), "七、整改建议汇总")
         assert "写明计划件号" in remediation and "工作表「检验」A2" in remediation
+        assert evidence["file_version_id"] not in remediation
         assert "补齐审核项" not in remediation
 
 

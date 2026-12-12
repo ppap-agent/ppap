@@ -31,7 +31,7 @@ from audit.checker_lib.uaes.capability import (
     solid_fill,
     target_table_rows,
 )
-from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.evidence import Place, pending_outcomes
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts
 from audit.checker_lib.uaes.materials import drawing_identity as drawing_identity_of
 from audit.checker_lib.uaes.materials import layout_id, untyped_drawings
@@ -53,10 +53,11 @@ from audit.proofs import (
     Undetermined,
     UnreadGap,
     Violated,
+    distinct_points,
     proof_all,
 )
 from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
-from audit.tools.audit_ir import Read, Unread, check_bounds
+from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.batch import original_name, related_files
 from audit.tools.compare import all_of, any_of, compact, inline_field_value, missing
 from audit.tools.quantity_ir import TextAt, format_amount, parse_spec
@@ -109,27 +110,6 @@ def _gap(point_id: str, label: str, reason: str, sources: Iterable[EvidenceSourc
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=tuple(dict.fromkeys(source for source in sources if source is not None))))
 
 
-def _distinct(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...]:
-    """One proof point per id; repeated obligations on the same place keep their own entries."""
-    seen: Counter[str] = Counter()
-    result: list[PointOutcome] = []
-    for outcome in outcomes:
-        point = outcome.defect if isinstance(outcome, Violated) else outcome.gap if isinstance(outcome, Undetermined) else None
-        if point is not None:
-            seen[point.point_id] += 1
-            if seen[point.point_id] > 1:
-                point = point.model_copy(update={"point_id": f"{point.point_id}#{seen[point.point_id]}"})
-                outcome = Violated(defect=point) if isinstance(outcome, Violated) else Undetermined(gap=point)  # type: ignore[arg-type]
-        result.append(outcome)
-    return tuple(result)
-
-
-def _pending(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...]:
-    """What still needs attention: proven defects and open questions. A clause with neither keeps its passes."""
-    items = tuple(outcomes)
-    return tuple(item for item in items if isinstance(item, (Violated, Undetermined))) or items
-
-
 def _read_sources(read: ReportTableReads) -> tuple[EvidenceSource, ...]:
     """What this read cited, with the page receipts of every table conversion it relied on (its own file and each related one)."""
     receipts = (read.facts.conversion, *(coverage.conversion for coverage in read.facts.related_reads))
@@ -138,7 +118,7 @@ def _read_sources(read: ReportTableReads) -> tuple[EvidenceSource, ...]:
 
 def _proof(read: ReportTableReads, outcomes: Iterable[PointOutcome], notes: Iterable[str] = ()) -> ClauseProof:
     """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
-    chosen = _distinct(_pending(outcomes)) or (_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。"),)
+    chosen = distinct_points(pending_outcomes(outcomes)) or (_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。"),)
     sources = _read_sources(read)
     count = max(1, len(sources))
     gaps = tuple(outcome.gap for outcome in chosen if isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap))
@@ -275,7 +255,7 @@ def _metric_proof(read: ReportTableReads, report: Report, field: str, criterion:
         reason = report.gaps.get(field, f"{field}未能定位到原件中可核验的数值。")
         fact = Unread(read.named(_placed(f"{report.where}：{reason}", reason, report.where)), source)
         point_id += "/unread"
-    return check_bounds(fact, criterion, point_id=point_id, field=field, rule_quote=quote)
+    return check_scalar(fact, criterion, point_id=point_id, field=field, rule_quote=quote)
 
 
 def _report_proof(read: ReportTableReads, parts: list[ClauseProof], notes: Iterable[str] = ()) -> ClauseProof:

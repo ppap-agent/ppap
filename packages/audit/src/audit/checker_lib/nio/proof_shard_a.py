@@ -33,7 +33,7 @@ from audit.tools.carrier_proofs import (
     violated_scope,
 )
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, scan_detail_rows
+from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, MissingTableHeader, header_failure, scan_detail_rows
 
 WORKBOOK_BLANKS = ("none", "nan")
 MEASUREMENT_BLANKS = ("none", "null")
@@ -276,7 +276,7 @@ def read_table(
             uncomputed=carrier.uncomputed,
         )
         candidates.append(ScannedTable(sheet, rows, headers, scope, band))
-    return max(candidates, key=lambda table: (table.present(required), len(table.headers)))
+    return max(candidates, key=lambda table: (table.present(required), not isinstance(header_failure(table.scope), MissingTableHeader), len(table.headers)))
 
 
 def same_row_header(sheets: Sequence[Worksheet], aliases: Mapping[str, tuple[str, ...]], *, min_hits: int, max_rows: int, max_cols: int) -> tuple[Worksheet, ...]:
@@ -335,12 +335,12 @@ class ClauseEvidence:
                     self.gap(gap.scope_label, gap.reason, gap.sources)
             return True
         missing = [role for role in required if role not in table.headers]
-        finding = table.scope.unread[0].reason
-        if "出现多处" in finding:
-            self.gap("明细表表头", finding, table.scope.searched_sources)
+        failure = table.scope.unread[0]
+        if not isinstance(failure, MissingTableHeader):
+            self.gap("明细表表头", failure.reason, failure.sources)
         else:
             labels = tuple(alias for role in missing for alias in aliases[role])
-            self.missing("“" + "、".join(missing) + "”列", finding, table.scope.searched_sources, labels=labels)
+            self.missing("“" + "、".join(missing) + "”列", failure.reason, table.scope.searched_sources, labels=labels)
         return False
 
     def met(self, *sources: EvidenceSource, summary: str = "") -> None:

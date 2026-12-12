@@ -6,7 +6,7 @@ from functools import partial
 from pathlib import Path
 
 from audit.checker_lib.uaes.diagnostic_sites import occurrence
-from audit.checker_lib.uaes.evidence import OriginalReads, add_sources
+from audit.checker_lib.uaes.evidence import OriginalReads, add_sources, observed_defect, unread_point
 from audit.checker_lib.uaes.lab_qualification import read_deadline
 from audit.checker_lib.uaes.resources.lab_certificate import (
     COVERAGE_EXCLUDED,
@@ -30,7 +30,7 @@ from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.evidence import resolve
 from audit.models import ExcelCell
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, Violated
 from audit.tools.audit_diagnostics import visual_field_defect, visual_field_met, visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, version_of
 from audit.tools.compare import any_of, compact, same_unique
@@ -48,25 +48,6 @@ _VISUAL_RULES = {
     "issuer_seal": "证书载有发证机关印章",
     "lab_name": "被认可机构名称可读",
 }
-
-
-def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = ()) -> Undetermined:
-    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
-
-
-def _defect(point_id: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...]) -> PointOutcome:
-    if not sources:
-        return _gap(point_id, requirement, observation + "，缺少可定位的原件依据")
-    return Violated(
-        defect=ScopeDefect(
-            point_id=point_id,
-            requirement=requirement,
-            observation=observation,
-            rule_quote=quote,
-            scope=ReadScope(total=len(sources), checked=len(sources)),
-            sources=sources,
-        )
-    )
 
 
 def _certificate_source(doc: Original, source: EvidenceSource) -> EvidenceSource:
@@ -97,9 +78,9 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         if failures and not any(isinstance(outcome, Violated) for outcome in outcomes):
             raise ClauseReadError("；".join(failures), add_sources(evidence, reads.sources) if evidence else reads.evidence)
         if failures:
-            outcomes.append(_gap("certificate-report-read", "证书与同批报告原件", "；".join(failures)))
+            outcomes.append(unread_point("certificate-report-read", "证书与同批报告原件", "；".join(failures)))
         if has_unavailable_counterpart(batch, LAB_REPORT_NAMES, customer="UAES"):
-            outcomes.append(_gap("unavailable-reports", "同批试验报告", "本批有未能读取的资料，尚不能完成试验报告与证书的核对"))
+            outcomes.append(unread_point("unavailable-reports", "同批试验报告", "本批有未能读取的资料，尚不能完成试验报告与证书的核对"))
         proof = ClauseProof(
             outcomes=tuple(dict.fromkeys(outcomes)),
             notes=tuple(notes),
@@ -112,18 +93,18 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     deadline_sources = tuple(_certificate_source(doc, source) for source in certificate.deadline_sources)
     if deadline is None:
         if certificate.absent:
-            outcomes.append(_defect("certificate-validity", "证书写明晚于审核基准日的截止日期", certificate.reason, _VALIDITY, certificate_sources))
+            outcomes.append(observed_defect("certificate-validity", "证书写明晚于审核基准日的截止日期", certificate.reason, _VALIDITY, certificate_sources))
         else:
-            outcomes.append(_gap("certificate-validity", "证书截止日期", certificate.reason, certificate_sources))
+            outcomes.append(unread_point("certificate-validity", "证书截止日期", certificate.reason, certificate_sources))
         if not certificate.field_observed:
             return finish()
     elif deadline <= today:
-        outcomes.append(_defect("certificate-validity", "证书截止日期晚于审核日期", f"证书截止日期为{deadline}，不晚于审核日期{today}，资质已到期", _VALIDITY, deadline_sources))
+        outcomes.append(observed_defect("certificate-validity", "证书截止日期晚于审核日期", f"证书截止日期为{deadline}，不晚于审核日期{today}，资质已到期", _VALIDITY, deadline_sources))
         return finish()
     elif deadline_sources:
         outcomes.append(Met(witnesses=deadline_sources, summary=f"实验室资质证书截止日期{deadline}晚于审核日期"))
     else:
-        outcomes.append(_gap("certificate-validity", "证书截止日期", f"读到截止日期{deadline}，缺少可定位的原件依据"))
+        outcomes.append(unread_point("certificate-validity", "证书截止日期", f"读到截止日期{deadline}，缺少可定位的原件依据"))
 
     holder = None
     certificate_form = None
@@ -187,7 +168,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         quote = _VISUAL_RULES[key]
         if state is None:
             reason = visual_error.message if visual_error else "尚未能从原件核实，需人工复核"
-            outcomes.append(_gap(key, quote, reason, reading.sources))
+            outcomes.append(unread_point(key, quote, reason, reading.sources))
         elif state is True:
             field = recognized_mark if key == "accreditation" else key
             assert field is not None
@@ -204,7 +185,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
 
     for title, version, issuers, issuer_sources, issued_on, report_date_sources in reports:
         if holder is None:
-            outcomes.append(_gap(f"lab-match:{version}", "报告出具实验室", f"同批报告{title}的出具实验室需与证书人工比对（证书上的实验室名称未能读出）", issuer_sources))
+            outcomes.append(unread_point(f"lab-match:{version}", "报告出具实验室", f"同批报告{title}的出具实验室需与证书人工比对（证书上的实验室名称未能读出）", issuer_sources))
         elif same_unique(issuers, (holder,), key=compact) is not True:
             issuer = next(iter(issuers)) if len(issuers) == 1 else None
             exclusions: list[EvidenceSource] = []
@@ -225,7 +206,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             if covered is False:
                 pair = (*issuer_sources, *exclusions) if issuer_sources and exclusions else ()
                 outcomes.append(
-                    _defect(
+                    observed_defect(
                         occurrence("excluded-lab", pair) if pair else f"excluded-lab:{version}",
                         "证书上的被认可实验室名称与出具试验报告的实验室名称一致",
                         f"证书明确排除同批报告《{title}》的出具实验室“{issuer}”，不覆盖该报告",
@@ -235,7 +216,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
                 )
             elif covered is None:
                 outcomes.append(
-                    _gap(
+                    unread_point(
                         f"lab-match:{version}",
                         "报告与证书的实验室名称一致性",
                         f"同批报告{title}中未读到唯一对应的实验室名称“{holder}”，是否为同一实验室（含子公司、事业部对应）需人工比对",
@@ -243,11 +224,11 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
                     )
                 )
         if issued_on is None:
-            outcomes.append(_gap(f"report-date:{version}", "报告签发日期", f"同批报告{title}签发日期尚未核实", report_date_sources))
+            outcomes.append(unread_point(f"report-date:{version}", "报告签发日期", f"同批报告{title}签发日期尚未核实", report_date_sources))
         elif deadline is not None and issued_on > deadline:
             dates_evidence = (*deadline_sources, *report_date_sources) if deadline_sources and report_date_sources else ()
             outcomes.append(
-                _defect(
+                observed_defect(
                     occurrence("report-within-validity", dates_evidence) if dates_evidence else f"report-within-validity:{version}:{issued_on}",
                     "报告签发日期不晚于证书截止日期",
                     f"同批报告{title}签发日期{issued_on}晚于证书截止日期{deadline}，证书失效",
@@ -257,7 +238,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             )
 
     if certificate.conversion_gap:
-        outcomes.append(_gap("certificate-conversion", "证书原件表格", certificate.conversion_gap))
+        outcomes.append(unread_point("certificate-conversion", "证书原件表格", certificate.conversion_gap))
     if peers:
         notes.append("同批有试验或验证报告，请比对测试机构。")
     return finish()

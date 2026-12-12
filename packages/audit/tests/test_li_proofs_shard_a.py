@@ -723,3 +723,16 @@ def test_review_cannot_reopen_two_verified_l06_processes_without_a_frozen_obliga
         proposed, target_version="target", allowed_versions={"target"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"target": path}), review_of=baseline
     )
     assert not checked.ok
+
+
+@pytest.mark.parametrize(("value", "status"), [("ok / 合格,OK", "PASS"), ("OK(目视)", "NG"), ("O K", "NG"), ("合格/PASS", "NG")])
+def test_non_dimension_each_cell_has_a_frozen_token_check(tmp_path, value, status):
+    book = Workbook()
+    _dimension(book, 0)
+    book.active["E8"] = value
+    path = tmp_path / "values.xlsx"
+    book.save(path)
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:6")
+    proof = _proof(Original("target", path), "L01:6", rule["rule_to_check"])
+    assert proof.status == status
+    assert {check.locator.cell for check in proof.target_checks} == {"E8", "F8"}

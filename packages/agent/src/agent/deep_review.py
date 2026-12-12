@@ -20,10 +20,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, ProofChecker, proof_text_reader
-from audit.models import ExcelCell, ExcelRange, Locator, coerce_locator, public_locator
+from audit.models import EvidenceSource, ExcelCell, ExcelRange, Locator, coerce_locator, public_locator
 from audit.proofs import (
     BlockedGap,
     ClauseProof,
+    FieldCriterion,
+    Met,
+    NotApplicable,
     PointOutcome,
     ReadScope,
     RuleGap,
@@ -31,7 +34,8 @@ from audit.proofs import (
     Undetermined,
     Violated,
 )
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from documents.original import Original
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +45,8 @@ DEGRADE_REASONS = frozenset({"deep_timeout", "deep_review_failed", "deep_review_
 REVIEW_ATTEMPTS = 2
 MAX_EVIDENCE = 12
 _IMAGES = frozenset({"png", "jpg", "jpeg", "webp"})
-# The public locators the original reader can open here; a pdf_page region is not one.
-_REVIEW_LOCATOR_KINDS = frozenset({"xlsx_cell", "xlsx_range", "pdf_page", "docx_paragraph", "docx_cell"})
+# Review structural citations use the same original coordinates as the program.
+_REVIEW_LOCATOR_KINDS = frozenset({"xlsx_cell", "xlsx_range", "pdf_page", "pdf_cell", "docx_paragraph", "docx_cell"})
 
 
 class CitedEvidence(BaseModel):
@@ -85,6 +89,22 @@ class DeepReview(BaseModel):
     file_version_id: str = Field(min_length=1, max_length=128)
     reviews: list[ClauseReview] = Field(max_length=512)
 
+    @field_validator("reviews", mode="before")
+    @classmethod
+    def isolate_invalid_proofs(cls, rows: Any) -> Any:
+        if not isinstance(rows, list):
+            return rows
+        parsed = []
+        for row in rows:
+            try:
+                parsed.append(ClauseReview.model_validate(row))
+            except ValidationError:
+                if not isinstance(row, dict) or not isinstance(row.get("clause_id"), str) or row.get("decision") not in {"corrected", "amend_evidence"}:
+                    raise
+                # Keep the clause identity. An empty proposal is rejected, never interpreted as agreement.
+                parsed.append(ClauseReview(clause_id=row["clause_id"], decision="corrected", reason="条款证明格式无效"))
+        return parsed
+
 
 # ---------------------------------------------------------------- guest side
 
@@ -123,6 +143,12 @@ class OriginalReader:
             path.write_bytes(self._sources[version])
             self._paths[version] = path
 
+    def native_workbook(self, version: str) -> Original | None:
+        with self._lock:
+            self._stage(version)
+            path = self._paths.get(version)
+            return Original(version, path) if path and path.suffix.lower() in {".xlsx", ".xlsm"} else None
+
     def excel_error(self, version: str, locator: Locator) -> str | None:
         with self._lock:
             self._stage(version)
@@ -134,12 +160,6 @@ class OriginalReader:
             return self._read.locator_exists(version, locator)
 
     def __call__(self, version: str, locator: Locator) -> str | None:
-        if isinstance(locator, ExcelRange):
-            from openpyxl.utils.cell import range_boundaries
-
-            left, top, right, bottom = range_boundaries(f"{locator.start}:{locator.end}")
-            if (right - left + 1) * (bottom - top + 1) > 4000:
-                return None
         with self._lock:
             self._stage(version)
             try:
@@ -162,7 +182,9 @@ class OriginalReader:
 
 def _typed_locator(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     kind = raw.get("kind")
-    if not isinstance(kind, str) or kind not in _REVIEW_LOCATOR_KINDS or "region" in raw:
+    if not isinstance(kind, str) or kind not in _REVIEW_LOCATOR_KINDS:
+        return None
+    if raw.get("region") is not None and (not isinstance(raw["region"], (list, tuple)) or None in raw["region"]):
         return None
     return public_locator(dict(raw))
 
@@ -419,11 +441,11 @@ def _protected_reason(finding: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_versions: frozenset[str]) -> str | None:
+def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_versions: frozenset[str], *, retained: tuple[EvidenceSource, ...] = ()) -> str | None:
     cited = proof.cited_sources()
     if not cited:
         return "evidence_missing"
-    if len(cited) > MAX_EVIDENCE:
+    if len(set(cited).difference(retained)) > MAX_EVIDENCE:
         return "too_many_sources"
     unread_locations = proof.unread_locations()
     placeholders = proof.placeholder_counterexamples()
@@ -473,6 +495,7 @@ def check_review(
     program: Mapping[str, Mapping[str, Any]],
     reader: OriginalReader,
     unavailable: frozenset[str],
+    send_delta: bool = False,
 ) -> list[dict[str, Any]]:
     """One record per program clause. Raises ValueError when the clause set differs."""
     by_clause = {item.clause_id: item for item in review.reviews}
@@ -541,7 +564,20 @@ def check_review(
                 # A saved correction includes the program's original search receipt. Only new citations are review evidence.
                 fresh = tuple(s for s in proof.scope.searched_sources if s not in baseline.scope.searched_sources)
                 submitted = proof.model_copy(update={"scope": proof.scope.model_copy(update={"searched_sources": fresh})})
-            problem = _check_proof_sources(submitted, reader, allowed_versions)
+            # A reviewer only supplies the changed cells. Reuse successful witnesses of other
+            # frozen checks, then verify the entire set again against the same originals.
+            slots = {c.location_key for c in baseline.target_checks}
+            retained = tuple(s for o in baseline.outcomes if isinstance(o, (Met, NotApplicable)) for s in o.witnesses if s.location_key in slots)
+            problem = _check_proof_sources(submitted, reader, allowed_versions, retained=retained)
+            if problem is None and retained and proof.status == "PASS":
+                supplied = {s.location_key for s in submitted.cited_sources()}
+                outcomes = list(proof.outcomes)
+                for prior in baseline.outcomes:
+                    if isinstance(prior, (Met, NotApplicable)):
+                        kept = tuple(s for s in prior.witnesses if s in retained and s.location_key not in supplied)
+                        if kept:
+                            outcomes.append(prior.model_copy(update={"witnesses": kept}))
+                proof = proof.model_copy(update={"outcomes": tuple(outcomes)})
             if problem is None:
                 checked = ProofChecker.verify_clause_proof(
                     proof,
@@ -552,7 +588,8 @@ def check_review(
                     review_of=baseline,
                 )
                 if checked.ok and checked.proof is not None:
-                    records.append({**record, "decision": "corrected", "status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")})
+                    effective = submitted if send_delta else checked.proof
+                    records.append({**record, "decision": "corrected", "status": checked.proof.status, "proof": effective.model_dump(mode="json")})
                     continue
                 else:
                     problem = checked.errors[0]
@@ -700,7 +737,7 @@ def _review_target(
         prompt = stage_review(stage, snapshot, sources, target, program, unavailable, feedback)
         try:
             review = runner.run(stage, prompt, DeepReview, deadline)
-            state = {"state": "completed", "reviews": check_review(review, target=target, program=program, reader=reader, unavailable=unavailable)}
+            state = {"state": "completed", "reviews": check_review(review, target=target, program=program, reader=reader, unavailable=unavailable, send_delta=True)}
             break
         except (ValidationError, ValueError) as exc:
             # ModelProtocolError is a ValueError; a schema or clause-set problem gets one more try.
@@ -751,8 +788,6 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
 
     review = DeepReview(file_version_id=target.file_version_id, reviews=[proposal])
     (verified,) = check_review(review, target=target, program={proposal.clause_id: finding}, reader=reader, unavailable=unavailable)
-    if verified["decision"] != decision:
-        raise ValueError(verified.get("rejection", "record"))
     return verified
 
 
@@ -769,7 +804,9 @@ def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[st
     }
 
 
-def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object, reader: OriginalReader) -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, Any]]]:
+def merge_reviews(
+    snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object, reader: OriginalReader, *, criteria: Mapping[str, Mapping[str, Mapping[str, FieldCriterion]]] | None = None
+) -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, Any]]]:
     """Apply checked corrections to the validated program result.
 
     Returns the merged result, applicable deep states and per-clause review records.
@@ -807,12 +844,25 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
             if not isinstance(state, dict) or state.get("state") != "completed" or not isinstance(state.get("reviews"), list):
                 raise ValueError("state")
             by_clause = {str(item["clause_id"]): item for item in program}
-            checked = [_host_record(item, by_clause.get(str(item.get("clause_id")) if isinstance(item, dict) else "") or {}, target, reader, unavailable) for item in state["reviews"]]
-            if sorted(item["clause_id"] for item in checked) != sorted(by_clause):
+            reviews = state["reviews"]
+            if any(not isinstance(item, dict) for item in reviews) or sorted(item["clause_id"] for item in reviews) != sorted(by_clause):
                 raise ValueError("clauses")
             merged = []
-            for record in checked:
-                finding = by_clause[record["clause_id"]]
+            for item in reviews:
+                finding = by_clause[item["clause_id"]]
+                try:
+                    record = _host_record(item, finding, target, reader, unavailable)
+                except (ValueError, KeyError, TypeError):
+                    if item.get("decision") not in {"corrected", "amended"} or item.get("program_status") != finding["status"]:
+                        raise
+                    record = {
+                        "clause_id": item["clause_id"],
+                        "program_status": finding["status"],
+                        "decision": "rejected",
+                        "proposed_status": None,
+                        "reason": "订正未通过核验",
+                        "rejection": "invalid_proof",
+                    }
                 if record["decision"] == "corrected":
                     if _evidence_format(filenames[version]) is None:
                         record = {key: record[key] for key in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record["status"], "rejection": "evidence_format"}
@@ -824,7 +874,14 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
                     finding = _amended_item(finding, record)
                 merged.append(finding)
                 records[(version, record["clause_id"])] = {key: value for key, value in record.items() if key != "proof"}
-            findings.extend(validate_results(merged, target=target, inputs=snapshot.inputs)["findings"])
+            validated = validate_results(merged, target=target, inputs=snapshot.inputs, text_reader=reader, clause_field_criteria=criteria.get(version) if criteria else None)
+            for row in validated["findings"]:
+                key = (version, row["clause_id"])
+                receipt = records[key]
+                if receipt["decision"] in {"corrected", "amended"} and row["status"] != receipt.get("status", receipt["program_status"]):
+                    records[key] = {k: receipt[k] for k in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": receipt.get("status"), "rejection": "invalid_proof"}
+                    row = by_clause[row["clause_id"]]
+                findings.append(row)
             states[version] = {"state": "completed"}
         except (ValueError, KeyError, TypeError) as exc:
             logger.warning("deep_review_invalid %s: %s", version, str(exc)[:200])

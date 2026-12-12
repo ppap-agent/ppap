@@ -4,6 +4,8 @@
 def location_label(locator: dict) -> str:
     """A public original location as a sentence, e.g. 工作表「控制计划」B12, 第 2 页, 第 1 个表格第 3 行第 2 列."""
     kind = locator.get("kind")
+    if kind == "xlsx_sheet":
+        return f"工作表「{locator['sheet']}」"
     if kind == "xlsx_cell":
         return f"工作表「{locator['sheet']}」{locator['cell']}"
     if kind == "xlsx_range":

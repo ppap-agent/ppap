@@ -51,10 +51,10 @@
 
 ## 证据与校验
 
-整条订正引用 1 到 12 个不同的来源。每个来源填写 `file_version_id`、`kind`（`structure` 或 `visual`）、`locator` 和 `excerpt`。
+每次订正引用 1 到 12 个不同的来源。逐行检查中只需提交有变化的格子，宿主会重新核验未变的检查点。每个来源填写 `file_version_id`、`kind`（`structure` 或 `visual`）、`locator` 和 `excerpt`。
 
 - Excel 单元格：`{"kind":"xlsx_cell","sheet":"工作表名","cell":"B7"}`；区域：`{"kind":"xlsx_range","sheet":"工作表名","start":"A5","end":"F5"}`。
-- PDF 页：`{"kind":"pdf_page","page":3}`，摘录取自该页文字层。
+- PDF 页：`{"kind":"pdf_page","page":3}`，摘录取自该页文字层。原检查点绑定页内区域时保留其 `region` 四个坐标。表格单元格使用 `{"kind":"pdf_cell","page":3,"row":1,"column":2}`。
 - Word：`{"kind":"docx_paragraph","paragraph":12}` 或 `{"kind":"docx_cell","table":1,"row":3,"column":2}`，均从 1 开始。
 - 图片文件：`kind` 为 `visual`，`locator` 为 `{"kind":"pdf_page","page":1}`，摘录写你看到的内容。有文字层的 PDF 页上的签章等视觉事实：`kind` 为 `visual`，`locator` 为该页。
 

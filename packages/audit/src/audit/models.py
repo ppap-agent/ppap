@@ -13,6 +13,11 @@ class Artifact(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class ExcelSheet(Artifact):
+    kind: Literal["xlsx_sheet"] = "xlsx_sheet"
+    sheet: str = Field(min_length=1)
+
+
 class ExcelCell(Artifact):
     kind: Literal["xlsx_cell"] = "xlsx_cell"
     sheet: str = Field(min_length=1)
@@ -87,7 +92,7 @@ class FileSpan(Artifact):
         return {key: value for key, value in handler(self).items() if value is not None}
 
 
-Locator = Annotated[ExcelCell | ExcelRange | WordParagraph | WordCell | PdfPage | PdfBlock | PdfCell | FileSpan, Field(discriminator="kind")]
+Locator = Annotated[ExcelSheet | ExcelCell | ExcelRange | WordParagraph | WordCell | PdfPage | PdfBlock | PdfCell | FileSpan, Field(discriminator="kind")]
 
 
 class EvidenceSource(Artifact):
@@ -170,13 +175,13 @@ def coerce_locator(raw: Locator | Mapping[str, Any]) -> Locator:
         return ExcelCell(sheet=raw["sheet"], cell=raw["cell"])
     if kind == "xlsx_field":
         if not (address := raw.get("cell_range")):
-            return ExcelCell(sheet=raw["sheet"], cell="A1") if raw.get("sheet") else FileSpan()
+            return ExcelSheet(sheet=raw["sheet"]) if raw.get("sheet") else FileSpan()
         if ":" in address:
             start, end = address.split(":", 1)
             return ExcelRange(sheet=raw["sheet"], start=start, end=end)
         return ExcelCell(sheet=raw["sheet"], cell=address)
     if kind == "workbook_render_region":
-        return ExcelCell(sheet=raw["sheet"], cell="A1") if raw.get("sheet") else FileSpan()
+        return ExcelSheet(sheet=raw["sheet"]) if raw.get("sheet") else FileSpan()
     if kind in ("pdf_region", "pdf_table_row"):
         bbox = raw.get("bbox")
         if (

@@ -1,7 +1,6 @@
 """UAES materials and sub-suppliers. Verify list contents, sign-off, drawing identity and two-way material traceability."""
 
 import re
-from collections import Counter
 from functools import partial
 from typing import Any
 
@@ -49,7 +48,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import clause
 from audit.engine.rule_engine import Decision, ReadAbort
 from audit.models import EvidenceSource, ExcelCell, FileSpan
-from audit.proofs import ClauseProof, ConflictDefect, Met, NonEmptyExpect, NotApplicable, ReadScope, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, ConflictDefect, Met, NonEmptyExpect, NotApplicable, ReadScope, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, Violated, distinct_points
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
 from audit.tools.compare import all_of, compact, match_by_keys, missing
@@ -130,26 +129,11 @@ def examined(form: MaterialList, sheet, top: int, left: int, bottom: int, right:
     return sites(examined_range(form.tables, sheet, top, left, bottom, right)) or sites(fallback)
 
 
-def distinct(outcomes):
-    """One proof point per id; repeated obligations on the same place keep their own entries."""
-    seen: Counter[str] = Counter()
-    result = []
-    for outcome in outcomes:
-        point = outcome.defect if isinstance(outcome, Violated) else outcome.gap if isinstance(outcome, Undetermined) else None
-        if point is not None:
-            seen[point.point_id] += 1
-            if seen[point.point_id] > 1:
-                point = point.model_copy(update={"point_id": f"{point.point_id}#{seen[point.point_id]}"})
-                outcome = Violated(defect=point) if isinstance(outcome, Violated) else Undetermined(gap=point)
-        result.append(outcome)
-    return tuple(result)
-
-
 def proof(form: MaterialList, outcomes, notes=()) -> ClauseProof:
     """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
     sources = tuple(form.tables.reads.sources)
     count = max(1, len(sources))
-    return ClauseProof(outcomes=distinct(outcomes), notes=tuple(note for note in notes if note), scope=ReadScope(total=count, checked=count, searched_sources=sources))
+    return ClauseProof(outcomes=distinct_points(outcomes), notes=tuple(note for note in notes if note), scope=ReadScope(total=count, checked=count, searched_sources=sources))
 
 
 def met(form: MaterialList, summary: str, notes=(), extra: tuple[EvidenceSource, ...] = ()) -> ClauseProof:

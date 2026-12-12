@@ -1,7 +1,7 @@
 """UAES component traceability. Inspect the areas and separately establish supplier sign-off."""
 
 from audit.checker_lib.uaes.diagnostic_sites import occurrence
-from audit.checker_lib.uaes.evidence import OriginalReads
+from audit.checker_lib.uaes.evidence import OriginalReads, observed_defect, unread_point
 from audit.checker_lib.uaes.resources.traceability import (
     ANYWHERE,
     SIGN_FIELDS,
@@ -9,8 +9,8 @@ from audit.checker_lib.uaes.resources.traceability import (
 )
 from audit.checker_lib.uaes.traceability import LocateIssue, observe_marks, read_regions
 from audit.clauses import ClauseReadError, PreparedProof, clause
-from audit.contracts import EvidenceSource, GroupContextInput
-from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.contracts import GroupContextInput
+from audit.proofs import ClauseProof, Met, ReadScope, Undetermined, UnreadGap, Violated
 from audit.tools.read import read_form_text
 from documents.original import Original
 
@@ -22,22 +22,6 @@ _SIGN_TARGETS = {
     "供应商有效印章": "代表供应商的签署栏盖供应商有效印章；只盖“质量部专用章”“生产部专用章”这类部门专用章的不算",
 }
 _CONTENT_PASSED = "供应商零件追溯表五个区域均有实质内容，无内部整行或整列空洞及占位词"
-
-
-def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...]) -> Undetermined:
-    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
-
-
-def _defect(point_id: str, requirement: str, observation: str, quote: str, witnesses: tuple[EvidenceSource, ...], read: tuple[EvidenceSource, ...]) -> Violated | Undetermined:
-    """The witnesses of the failed fact when located; otherwise the read that observed it."""
-    sources = witnesses or read
-    if not sources:
-        return _gap(point_id, requirement, observation + "，但缺少可定位的原件依据，需人工复核", ())
-    return Violated(
-        defect=ScopeDefect(
-            point_id=point_id, requirement=requirement, observation=observation, rule_quote=quote, scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources), sources=sources
-        )
-    )
 
 
 @clause("TRACE:1", title="供应商零件追溯表五个区域实质内容与供应商签章", formats=frozenset({".pdf", ".xls", ".xlsm", ".xlsx", ".docx"}))
@@ -63,7 +47,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
             content_failed = True
             scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas)
             outcomes.append(
-                _defect(
+                observed_defect(
                     "trace-table",
                     "文件包含“供应商零件追溯”表，表内“基本信息”“分供方追溯”“生产过程追溯”“交付追溯”“追溯状态总结”五个区域都有实质内容",
                     regions.reason,
@@ -73,7 +57,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
                 )
             )
         else:
-            outcomes.append(_gap("trace-table", "“供应商零件追溯”表", regions.reason, tuple(reads.sources)))
+            outcomes.append(unread_point("trace-table", "“供应商零件追溯”表", regions.reason, tuple(reads.sources)))
     else:
         problems = []
         # The clause counts whole-area gaps and holes; a placeholder entry may cite several places, so it is not counted.
@@ -103,15 +87,15 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
                     while point_id in used:
                         point_id += "+"
                     used.add(point_id)
-                    outcomes.append(_defect(point_id, targets[kind].format(area), observed or entry, _AREA_QUOTE, sources, tuple(reads.sources)))
+                    outcomes.append(observed_defect(point_id, targets[kind].format(area), observed or entry, _AREA_QUOTE, sources, tuple(reads.sources)))
             notes.extend(problems)
         if regions.unread:
-            outcomes.append(_gap("trace-unread", "追溯表区域内容", "；".join(regions.unread), tuple(reads.sources)))
+            outcomes.append(unread_point("trace-unread", "追溯表区域内容", "；".join(regions.unread), tuple(reads.sources)))
         content_passed = not defective and not regions.unread
 
     if content_failed:
         # A proved content failure ends the clause; record the remaining unchecked requirement as a gap so completeness stays False.
-        outcomes.append(_gap("remaining-requirements", "本条其余要求", "追溯表内容存在缺项，其余要求待内容补齐后复验", tuple(reads.sources)))
+        outcomes.append(unread_point("remaining-requirements", "本条其余要求", "追溯表内容存在缺项，其余要求待内容补齐后复验", tuple(reads.sources)))
         return finish()
 
     # First locate marks in the whole original, then establish that each belongs to the required role.
@@ -124,19 +108,19 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     )
     read = tuple(reads.sources)
     if absent:
-        outcomes.extend(_defect(f"supplier:{field}", _SIGN_TARGETS[field], "代表供应商的签署栏没有" + field, _SIGN_QUOTE, sign_sources.get(field, ()), read) for field in absent)
+        outcomes.extend(observed_defect(f"supplier:{field}", _SIGN_TARGETS[field], "代表供应商的签署栏没有" + field, _SIGN_QUOTE, sign_sources.get(field, ()), read) for field in absent)
         if failure:
-            outcomes.append(_gap("signature-read-error", "供应商签署栏", "签署区读取失败：" + failure.message, read))
+            outcomes.append(unread_point("signature-read-error", "供应商签署栏", "签署区读取失败：" + failure.message, read))
         elif unknown:
-            outcomes.append(_gap("supplier-unverified", "供应商签署栏", "尚未核实" + "、".join(unknown), read))
+            outcomes.append(unread_point("supplier-unverified", "供应商签署栏", "尚未核实" + "、".join(unknown), read))
     elif failure:
         reason = "供应商签署栏的签字和印章未能读取：" + failure.message
         if failure.status == "ERR" and not any(isinstance(outcome, Violated) for outcome in outcomes):
             raise ClauseReadError(f"{_CONTENT_PASSED}；{reason}" if content_passed else reason, reads.evidence, checks_performed=len(reads.sources))
-        outcomes.append(_gap("signature-read", "供应商签署栏的签字和印章", reason, read))
+        outcomes.append(unread_point("signature-read", "供应商签署栏的签字和印章", reason, read))
     elif unknown:
-        outcomes.append(_gap("supplier-unverified", "供应商签署栏", "尚未核实" + "、".join(unknown), read))
+        outcomes.append(unread_point("supplier-unverified", "供应商签署栏", "尚未核实" + "、".join(unknown), read))
     if not outcomes:
         passed = f"{_CONTENT_PASSED}；代表供应商的签署栏有手写签字和供应商印章"
-        outcomes.append(Met(witnesses=read, summary=passed) if read else _gap("original-facts", "原件事实", "未取得可追溯的原件事实，不能判为通过", ()))
+        outcomes.append(Met(witnesses=read, summary=passed) if read else unread_point("original-facts", "原件事实", "未取得可追溯的原件事实，不能判为通过", ()))
     return finish()

@@ -42,6 +42,34 @@ def test_inflight_historical_round_uses_its_frozen_question_and_formula():
     assert _recompute(archived, {"file_version_id": "original", "item_keys": [old_result["item_key"]]}, []) == []
 
 
+def test_batch_text_question_uses_one_original_and_preserves_earlier_answers():
+    def finding(fid, cell, *, prompt="按哪份清单核对？", clause="MSA:6", field="feature-list", scope="batch", kind="text"):
+        question = FactQuestion(file_version_id=fid, field=field, prompt=prompt, answer_type=kind, merge_scope=scope, locator={"kind": "xlsx_cell", "sheet": "计划", "cell": cell})
+        semantic = {"diagnostic_schema_version": "2", "fact_questions": [question.model_dump(mode="json")]}
+        row = {"item_key": f"{fid}:{clause}", "status": "UNABLE", "locator": {"file_version_id": fid, "rule_item_id": clause, "semantic": semantic}}
+        freeze_questions(row)
+        return row
+
+    versions = {"a", "b"}
+    a, b = finding("a", "B2"), finding("b", "C3")
+    (question,) = _questions([b, a], versions)
+    assert question["file_version_id"] == "a" and question["locator"]["cell"] == "B2"
+    assert question["item_keys"] == ["a:MSA:6", "b:MSA:6"]
+    assert _questions([a, b], versions) == [question]
+    answer = {**question, "value": "清单二"}
+    assert _questions([a, b], versions, answers=[answer]) == [question]
+    assert _recompute([a, b], question, [answer]) == []
+
+    # A previous release could have accepted the same batch question on either original or both.
+    earlier = {**_questions([b], versions)[0], "value": "清单一"}
+    (answered,) = _questions([a, b], versions, answers=[earlier])
+    assert answered["file_version_id"] == "b" and answered["locator"]["cell"] == "C3"
+    assert {q["file_version_id"] for q in _questions([a, b], versions, answers=[earlier, answer])} == versions
+    for change in [{"scope": "file"}, {"field": "part"}, {"clause": "MSA:1"}, {"prompt": "按哪个零件号核对？"}]:
+        assert len(_questions([a, finding("b", "C3", **change)], versions)) == 2
+    assert len(_questions([finding(fid, "B2", kind="boolean") for fid in versions], versions)) == 2
+
+
 def test_one_answer_only_recomputes_its_dependent_result():
     findings = machine()
     semantic = findings[0]["locator"]["semantic"]

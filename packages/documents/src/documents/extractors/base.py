@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Optional, Union
 
 
 class BaseExtractor(ABC):
@@ -26,29 +26,6 @@ class BaseExtractor(ABC):
         Raises:
             ExtractionError: 当提取失败时抛出
         """
-
-    def extract_metadata(self, file_content: bytes, file_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
-        """提取文件的元数据（可选实现）
-
-        Args:
-            file_content: 文件的二进制内容
-            file_path: 可选的文件路径
-
-        Returns:
-            Dict[str, Any]: 包含文件元数据的字典
-        """
-        return {}
-
-    def is_supported(self, file_extension: str) -> bool:
-        """检查是否支持指定的文件扩展名
-
-        Args:
-            file_extension: 文件扩展名（包含点号，如'.pdf'）
-
-        Returns:
-            bool: 是否支持该文件类型
-        """
-        return file_extension.lower() in self.supported_extensions
 
     @property
     @abstractmethod

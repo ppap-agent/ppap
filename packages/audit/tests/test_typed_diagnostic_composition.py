@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 from audit.contracts import EvidenceSource, MismatchPoint, OutOfRangePoint
-from audit.models import ExcelCell, FileSpan, PdfPage, coerce_locator, public_locator
+from audit.models import ExcelCell, ExcelSheet, FileSpan, PdfPage, coerce_locator, public_locator
 from pydantic import ValidationError
 
 
@@ -63,7 +63,7 @@ def test_pdf_page_rejects_malformed_coordinates(region):
 
 
 def test_whole_sheet_xlsx_field_preserves_worksheet_identity():
-    assert coerce_locator({"kind": "xlsx_field", "sheet": "签署页", "cell_range": None}) == ExcelCell(sheet="签署页", cell="A1")
+    assert coerce_locator({"kind": "xlsx_field", "sheet": "签署页", "cell_range": None}) == ExcelSheet(sheet="签署页")
     assert coerce_locator({"kind": "xlsx_field", "cell_range": None}) == FileSpan()
 
 

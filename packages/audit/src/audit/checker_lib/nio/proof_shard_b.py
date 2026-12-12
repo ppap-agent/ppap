@@ -52,7 +52,7 @@ from audit.tools.carrier_proofs import (
     violated_scope,
 )
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
+from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec, MissingTableHeader, header_failure
 from audit.tools.layout_extractors import scan_detail_rows as raw_scan_detail_rows
 from audit.tools.scan_transcription import UNREADABLE
 
@@ -615,11 +615,11 @@ def read_table(
             stop_tokens=tuple(stop_tokens),
             uncomputed=carrier.uncomputed,
         )
-        failure = next((gap for gap in scope.unread if gap.point_id.endswith("!表头")), None)
+        failure = header_failure(scope)
         attempts.append((rows, headers, scope, failure))
         if failure is None:
             break
-    rows, headers, scope, failure = attempts[-1] if attempts[-1][3] is None else attempts[0]
+    rows, headers, scope, failure = min(attempts, key=lambda attempt: (attempt[3] is not None, isinstance(attempt[3], MissingTableHeader)))
     geometry, header_row = _geometry(headers)
     translated_headers = {role: carrier.translate_source(source) for role, source in headers.items()}
     if failure is not None:
@@ -629,7 +629,7 @@ def read_table(
             headers=translated_headers,
             columns=geometry,
             header_row=header_row,
-            problem="ambiguous" if "出现多处" in failure.reason else "missing",
+            problem="missing" if isinstance(failure, MissingTableHeader) else "unread",
             reason=failure.reason,
             search=search,
         )
@@ -660,7 +660,7 @@ def table_problem(found: Findings, table: TableRead, spec: TableSpec) -> bool:
     """Record a header that could not be established. True when the table cannot be read."""
     title = table.sheet.title
     source = table.search or SheetView(found.carrier, table.sheet).head()
-    if table.problem == "ambiguous":
+    if table.problem == "unread":
         found.gap(f"{title}!header", f"工作表“{title}”表头", table.reason, (source,))
         return True
     if table.problem is not None:

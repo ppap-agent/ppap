@@ -43,7 +43,7 @@ from audit.tools.carrier_proofs import (
     violated_scope,
 )
 from audit.tools.compare import FieldLabel, FollowingLine, compact, inline_field_value
-from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
+from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec, MissingTableHeader, header_failure
 from audit.tools.scan_transcription import UNREADABLE
 
 SLASH_NA = ("/", "NA", "none", "nan")
@@ -108,14 +108,6 @@ def _serial_date(serial: float) -> date | None:
     return (_EXCEL_EPOCH + timedelta(days=serial)).date()
 
 
-# ── Scopes ────────────────────────────────────────────────────────────────────────────────────────
-
-
-def header_failure(scope: ReadScope) -> UnreadGap | None:
-    """The gap ``scan_detail_rows`` leaves when the table's header cannot be bound; every row-level gap is something else."""
-    return next((gap for gap in scope.unread if gap.point_id.endswith("!表头")), None)
-
-
 # ── Proof builder ─────────────────────────────────────────────────────────────────────────────────
 
 
@@ -148,6 +140,13 @@ class Builder:
         """Rows and cells the reader could not observe stay open gaps on this clause."""
         for item in scope.unread:
             self.outcomes.append(undetermined_unread(self.carrier, point_id=self.pid(item.point_id), scope_label=item.scope_label, reason=item.reason, sources=item.sources))
+
+    def header_failure(self, failure: UnreadGap | None, base: str, requirement: str, quotes: Sequence[str]) -> None:
+        assert failure is not None
+        if isinstance(failure, MissingTableHeader):
+            self.violation(base, requirement, failure.reason, failure.sources, quotes=quotes, scope=ReadScope(total=1, checked=1, searched_sources=failure.sources))
+        else:
+            self.gap(base, requirement, failure.reason, failure.sources)
 
     def violation(self, base: str, requirement: str, observation: str, sources: Sequence[EvidenceSource] = (), *, quotes: Sequence[str] = (), scope: ReadScope | None = None) -> None:
         self.outcomes.append(
@@ -200,8 +199,6 @@ class Builder:
             witnesses = tuple(dict.fromkeys(self.witnesses))[:_WITNESS_LIMIT]
             outcomes.append(met_outcome(self.carrier, *witnesses, summary="" if self.outcomes else summary))
         joined = ReadScope.combine(*self.scopes, scope)
-        if joined is not None and joined.total == 0 and not joined.empty_basis:
-            joined = ReadScope(total=1, checked=1, searched_sources=joined.searched_sources)
         return finish_carrier(self.carrier, outcomes, scope=joined, target_checks=self.target_checks)
 
 
@@ -268,7 +265,8 @@ def scan_table(
         table = Table(sheet, rows, headers, scope, header_failure(scope))
         if table.failure is None:
             return table
-        first = first or table
+        if first is None or isinstance(first.failure, MissingTableHeader) and not isinstance(table.failure, MissingTableHeader):
+            first = table
     assert first is not None
     return first
 
@@ -333,7 +331,8 @@ def dvp_table(carrier: CarrierWorkbook, roles: Sequence[str]) -> tuple[Table | N
         table = scan_table(carrier, sheet, columns, roles, header_band=(2, 1), inherit=roles, anchor=("序号",), row_filter=_dvp_row_filter, stop_tokens=("职责说明",))
         if table.failure is None:
             return table, sheet_scope
-        first = first or table
+        if first is None or isinstance(first.failure, MissingTableHeader) and not isinstance(table.failure, MissingTableHeader):
+            first = table
     return first, sheet_scope
 
 
@@ -342,15 +341,7 @@ def _no_table(builder: Builder, table: Table | None, sheet_scope: ReadScope, wha
     if table is None:
         builder.violation("dvp-sheet", f"须有{what}", "原件中没有DVP&R工作表", (carrier.fallback_source(),), quotes=quotes, scope=sheet_scope)
         return
-    assert table.failure is not None
-    builder.violation(
-        f"dvp-header:{table.sheet.title if table.sheet is not None else ''}",
-        f"须有{what}",
-        table.failure.reason,
-        table.failure.sources or (carrier.fallback_source(),),
-        quotes=quotes,
-        scope=ReadScope(total=1, checked=1, searched_sources=table.failure.sources),
-    )
+    builder.header_failure(table.failure, f"dvp-header:{table.sheet.title if table.sheet is not None else ''}", f"须有{what}", quotes)
 
 
 def _no_rows(builder: Builder, table: Table, quotes: Sequence[str]) -> None:
@@ -928,14 +919,7 @@ def _fixture_list_rows(carrier: CarrierWorkbook, sheet: Worksheet) -> Table:
 def _check_fixture_list(builder: Builder, sheet: Worksheet, quotes: Sequence[str]) -> None:
     table = _fixture_list_rows(builder.carrier, sheet)
     if table.failure is not None:
-        builder.violation(
-            f"list-header:{sheet.title}",
-            "“检具清单”须有序号、零件号、零件名称、检具号、检具名称、检具数量列",
-            table.failure.reason,
-            table.failure.sources or (builder.carrier.fallback_source(),),
-            quotes=quotes,
-            scope=ReadScope(total=1, checked=1, searched_sources=table.failure.sources),
-        )
+        builder.header_failure(table.failure, f"list-header:{sheet.title}", "“检具清单”须有序号、零件号、零件名称、检具号、检具名称、检具数量列", quotes)
         return
     builder.add_scope(table.scope)
     builder.scope_gaps(table.scope)

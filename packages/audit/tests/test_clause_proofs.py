@@ -169,7 +169,7 @@ def test_a_and_b_or_c_and_scope_coverage():
 @pytest.mark.parametrize(("a", "b", "expected"), [("1.50", "1.20", "PASS"), ("1.20", "1.50", "PASS"), ("1.20", "1.25", "NG")])
 def test_declared_disjunction_accounts_for_the_two_alternatives_and_keeps_the_decisive_predicate(tmp_path, a, b, expected):
     from audit.proofs import BoundsCriterion
-    from audit.tools.audit_ir import check_bounds
+    from audit.tools.audit_ir import check_scalar
     from documents.original import Original
 
     limit = BoundsCriterion(unit="无量纲", lower=Decimal("1.33"), lower_inclusive=False)
@@ -178,8 +178,8 @@ def test_declared_disjunction_accounts_for_the_two_alternatives_and_keeps_the_de
 
     @clause("choice", field_criteria={"Cpk": limit})
     def choice(doc, batch):
-        left = check_bounds(Read(a, cell(a)), limit, point_id="OP10", field="Cpk", rule_quote=RULE)
-        right = check_bounds(Read(b, cell(b, address="B1")), limit, point_id="OP20", field="Cpk", rule_quote=RULE)
+        left = check_scalar(Read(a, cell(a)), limit, point_id="OP10", field="Cpk", rule_quote=RULE)
+        right = check_scalar(Read(b, cell(b, address="B1")), limit, point_id="OP20", field="Cpk", rule_quote=RULE)
         return proof_all(proof_any(left, right, **args), ClauseProof(outcomes=(Met(witnesses=(cell("记录", address="C1"),)),)))
 
     result = choice(original)
@@ -193,7 +193,7 @@ def test_declared_disjunction_accounts_for_the_two_alternatives_and_keeps_the_de
         winner = "OP10" if a == "1.50" else "OP20"
         assert [c.point_id for c in proof.target_checks] == [winner]
         loser_address = "B1" if winner == "OP10" else "A1"
-        replacement = check_bounds(
+        replacement = check_scalar(
             Read(actual[loser_address], cell(actual[loser_address], address=loser_address)), limit, point_id="OP20" if winner == "OP10" else "OP10", field="Cpk", rule_quote=RULE
         )
         revised = ProofChecker.verify_clause_proof(replacement, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=lambda _, loc: actual[loc.cell], review_of=proof)
@@ -207,15 +207,15 @@ def test_declared_disjunction_accounts_for_the_two_alternatives_and_keeps_the_de
 
 def test_discarded_disjunction_cannot_excuse_a_missing_required_process(tmp_path):
     from audit.proofs import BoundsCriterion
-    from audit.tools.audit_ir import check_bounds
+    from audit.tools.audit_ir import check_scalar
     from documents.original import Original
 
     limit = BoundsCriterion(unit="无量纲", lower=Decimal("1.33"), lower_inclusive=False)
 
     @clause("both", field_criteria={"Cpk": limit})
     def audit(doc, batch):
-        op10 = check_bounds(Read("1.50", cell("1.50")), limit, point_id="OP10", field="Cpk", rule_quote=RULE)
-        op20 = check_bounds(Read("1.20", cell("1.20", address="B1")), limit, point_id="OP20", field="Cpk", rule_quote=RULE)
+        op10 = check_scalar(Read("1.50", cell("1.50")), limit, point_id="OP10", field="Cpk", rule_quote=RULE)
+        op20 = check_scalar(Read("1.20", cell("1.20", address="B1")), limit, point_id="OP20", field="Cpk", rule_quote=RULE)
         proof_any(op10, op20, point_id="either", requirement=RULE, rule_quote=RULE)
         return op10
 
@@ -437,6 +437,10 @@ def test_supply_and_conflict_require_frozen_evidence_and_source_identity(tmp_pat
     assert result.proof.proof_points()[0].checked_versions == ("reference", "target")
     assert result.assertions_performed == 1 and result.evidence.sources == (ref,)
     assert check_proof(result.proof).ok
+    for original in ("图纸件号 P-020", "图纸件号 P-02-A", "图纸件号 XP-02"):
+        assert "wrong_part_source_mismatch" in check_proof(result.proof, lambda *_: original).errors
+    assert wrong_part.identifies_part("图号 DWG No.：P- 02")
+    assert not wrong_part.identifies_part("参考图号 DWG No.：P- 02")
     wrong_identity = wrong_part.model_copy(update={"checked_versions": ("target", "reference"), "sources": (cell("图纸件号 P-02"),)})
     assert check_proof(violated(wrong_identity)).errors == ("wrong_part_source_mismatch",)
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+import re
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -13,12 +15,14 @@ from pydantic import Field, field_validator, model_serializer, model_validator
 
 from audit.clause_execution import record_checkpoint
 from audit.engine.checkers.date_utils import deadline_values, normalize_excel_date
-from audit.models import Artifact, EvidenceSource, Locator, _Text
-from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width
+from audit.models import Artifact, EvidenceSource, ExcelRange, Locator, _Text
+from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width, split_tokens
 from audit.tools.measurement_formula import BoundFormula, BoundOperands
 from audit.tools.quantity_ir import same_spec_text
 
 if TYPE_CHECKING:
+    from documents.original import Original
+
     from audit.tools.audit_ir import Read
 
 
@@ -95,6 +99,8 @@ class InSetExpect(Artifact):
     case_insensitive: bool = False
     compact_match: bool = True
 
+    each_token: bool = False
+
     def _matches(self, actual: str, choices: tuple[str, ...]) -> bool:
         if is_blank_token(actual, blank_tokens=self.blank_tokens):
             return False
@@ -105,7 +111,10 @@ class InSetExpect(Artifact):
         return self._matches(actual, self.exempt_tokens)
 
     def is_violated_by(self, actual: str) -> bool:
-        return not self._matches(actual, self.allowed) and not self.exempts(actual)
+        if self.exempts(actual):
+            return False
+        tokens = split_tokens(actual) if self.each_token else (actual,)
+        return not tokens or any(not self._matches(token, self.allowed) for token in tokens)
 
 
 def bound_value(actual: str, unit: str) -> Decimal | None:
@@ -198,7 +207,15 @@ class ConditionalCriterion:
     rule_quote: str | None = None
 
 
-ScalarCriterion = DeadlineCriterion | FutureDatesExpect | NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | BoundFormula
+@dataclass(frozen=True)
+class ColumnCriterion:
+    """A repeated predicate whose native original determines the mandatory sites."""
+
+    criterion: BoundsCriterion | InSetExpect
+    select: Callable[[Original, str, str], tuple[tuple[str, Locator], ...] | None]
+
+
+ScalarCriterion = ColumnCriterion | DeadlineCriterion | FutureDatesExpect | NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | BoundFormula
 
 
 class InBoundsExpect(BoundsCriterion):
@@ -266,6 +283,17 @@ class SupplyDefect(Artifact):
     found_part_number: _Text | None = None
     checked_versions: tuple[_Text, ...] = ()
     sources: tuple[EvidenceSource, ...] = ()
+
+    def identifies_part(self, original: str) -> bool:
+        """Match a complete field, including bilingual title blocks. Layout spaces are insignificant."""
+        if not self.found_part_number:
+            return False
+        wanted = "".join(self.found_part_number.split())
+        for cell in original.split("\0"):
+            written = re.sub(r"^(?:(?:图纸件号|客户零件号|产品件号|零件号|件号|物料编号|图号|图纸编号)\s*)?(?:(?:part|dwg|drawing)\s*(?:no\.?|number))?[:：\s]+", "", cell.strip(), flags=re.IGNORECASE)
+            if wanted == "".join(written.split()):
+                return True
+        return False
 
     @model_validator(mode="after")
     def valid_supply(self) -> Self:
@@ -622,6 +650,21 @@ class Undetermined(Artifact):
 PointOutcome = Annotated[Met | NotApplicable | Violated | Undetermined, Field(discriminator="kind")]
 
 
+def distinct_points(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...]:
+    """Name independent observations of the same obligation before binding review edits."""
+    seen: Counter[str] = Counter()
+    result = []
+    for outcome in outcomes:
+        if isinstance(outcome, (Violated, Undetermined)):
+            key = outcome.defect.point_id if isinstance(outcome, Violated) else outcome.gap.point_id
+            seen[key] += 1
+            if seen[key] > 1:
+                rename = {"point_id": f"{key}#{seen[key]}"}
+                outcome = Violated(defect=outcome.defect.model_copy(update=rename)) if isinstance(outcome, Violated) else Undetermined(gap=outcome.gap.model_copy(update=rename))
+        result.append(outcome)
+    return tuple(result)
+
+
 def _scope_sources(scope: ReadScope | None) -> tuple[EvidenceSource, ...]:
     if scope is None:
         return ()
@@ -841,15 +884,17 @@ class ClauseProof(Artifact):
         return placeholders - other
 
     def unread_locations(self) -> set[EvidenceSource]:
-        """These references locate unread facts without asserting a value at that position."""
+        """An unread fact or a search window locates an area without asserting its contents."""
         unresolved = {s for p in self.proof_points() if isinstance(p, UnreadGap) for s in p.sources if not s.excerpt.strip()}
+        if self.scope is not None:
+            # Finding a witness inside a search window does not require reading unrelated cells.
+            # A range also used as a witness or a counterexample must still be readable.
+            unresolved.update(s for s in self.scope.searched_sources if isinstance(s.locator, ExcelRange) and not s.excerpt.strip())
         if unresolved:
             for outcome in self.outcomes:
                 if not (isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap)):
                     unresolved.difference_update(outcome_sources(outcome))
             unresolved.difference_update(self._comparison_sources())
-            if self.scope is not None:
-                unresolved.difference_update(self.scope.searched_sources)
         return unresolved
 
     def proof_points(self) -> tuple[ProofPoint, ...]:

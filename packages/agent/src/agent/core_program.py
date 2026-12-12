@@ -11,6 +11,7 @@ import itertools
 import json
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -91,6 +92,7 @@ def write_audit_manifest(
     sources: dict[str, bytes],
     programs: dict[str, dict[str, bytes]],
     *,
+    audit_at: datetime | None = None,
     analysis_mode: AnalysisMode = "standard",
     allow_model_calls: bool = True,
     unavailable_sources: frozenset[str] = frozenset(),
@@ -129,7 +131,15 @@ def write_audit_manifest(
 
     job = AuditJobSpec.from_snapshot(snapshot, allow_model_calls, unavailable_sources, analysis_mode, review_concurrency=budget.REVIEW_CONCURRENCY)
     raw = json.dumps(
-        {"operation": "execute-audit", "spec": job.model_dump(mode="json"), "snapshot": snapshot.to_dict(), "source_paths": source_paths, "program_paths": program_paths}, ensure_ascii=False
+        {
+            "operation": "execute-audit",
+            "audit_at": (audit_at or datetime.now()).isoformat(),
+            "spec": job.model_dump(mode="json"),
+            "snapshot": snapshot.to_dict(),
+            "source_paths": source_paths,
+            "program_paths": program_paths,
+        },
+        ensure_ascii=False,
     ).encode()
     if len(raw) > MAX_MANIFEST:
         raise ValueError("audit_manifest_limit")
@@ -152,7 +162,7 @@ def run_audit_manifest(inputs: Path, work: Path, credentials: Path) -> None:
     from agent.execution.guest_model import ModelGrant
 
     manifest = read_json(inputs, ("manifest.json",), MAX_MANIFEST)
-    if set(manifest) != {"operation", "spec", "snapshot", "source_paths", "program_paths"} or manifest["operation"] != "execute-audit":
+    if set(manifest) != {"operation", "audit_at", "spec", "snapshot", "source_paths", "program_paths"} or manifest["operation"] != "execute-audit":
         raise ValueError("audit_manifest_invalid")
     snapshot = ExecutionSnapshot.from_dict(manifest["snapshot"])
     job = AuditJobSpec.model_validate(manifest["spec"])
@@ -197,6 +207,7 @@ def run_audit_manifest(inputs: Path, work: Path, credentials: Path) -> None:
             snapshot,
             sources,
             programs,
+            audit_at=datetime.fromisoformat(manifest["audit_at"]),
             runtime=CheckerRuntime(allow_model_tools=job.allow_model_calls),
             unavailable_sources=unavailable,
             target_seconds=CHECK_SECONDS,
@@ -279,14 +290,18 @@ class CoreRuntime:
         allow_model_calls: bool = True,
     ) -> tuple[dict, dict[str, dict[str, str]] | None, dict[tuple[str, str], dict]]:
         """One guest run. Returns the validated (and, in deep mode, reviewed) result, per-target deep states and clause review records."""
-        from agent.execution.audit_runtime import _validate_output
+        from agent.deep_review import OriginalReader, merge_reviews
+        from agent.execution.audit_runtime import _host_criteria, _validate_output
 
         context.raise_if_cancelled()
         with tempfile.TemporaryDirectory(prefix="ppap-core-host-") as root_name:
             root = Path(root_name)
             work, inputs = root / "work", root / "inputs"
             work.mkdir()
-            job = write_audit_manifest(inputs, snapshot, sources, programs, analysis_mode=analysis_mode, allow_model_calls=allow_model_calls, unavailable_sources=context.unavailable_sources)
+            audit_at = datetime.now()
+            job = write_audit_manifest(
+                inputs, snapshot, sources, programs, audit_at=audit_at, analysis_mode=analysis_mode, allow_model_calls=allow_model_calls, unavailable_sources=context.unavailable_sources
+            )
             # Each task the guest reports is forwarded, so the Worker sees the round moving.
             live: dict[str, Any] = {"on_progress": lambda progress: context.progress(progress.model_dump(include={"phase", "completed_count", "total_count", "stage", "target"}, exclude_none=True))}
             if analysis_mode == "deep":
@@ -309,13 +324,13 @@ class CoreRuntime:
             if (analysis_mode == "standard") != (raw_deep is None):
                 raise DeepError("deep_output_invalid")
             # The program result is validated exactly as in a standard audit, then checked corrections apply.
-            validated = _validate_output(snapshot, result, unavailable_sources=context.unavailable_sources)
+            reader = OriginalReader(snapshot, sources, root)
+            criteria = _host_criteria(snapshot, programs, audit_at)
+            validated = _validate_output(snapshot, result, reader=reader, criteria=criteria, unavailable_sources=context.unavailable_sources)
             if raw_deep is None:
                 return validated, None, {}
-            from agent.deep_review import OriginalReader, merge_reviews
-
             try:
-                return merge_reviews(snapshot, validated, raw_deep, OriginalReader(snapshot, sources, root))
+                return merge_reviews(snapshot, validated, raw_deep, reader, criteria=criteria)
             except ValueError as exc:
                 raise DeepError("deep_output_invalid") from exc
 

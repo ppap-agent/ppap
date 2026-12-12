@@ -26,10 +26,10 @@ from uuid import uuid4
 
 from audit.checker_core import ExecutionSnapshot, checker_digest, proof_text_reader, validate_results
 from audit.clauses import Clause
-from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, EvidenceSource, ExecutionDiagnostic, GroupContextInput, RuleInput, UnavailableSourceError, proof_result_fields
+from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, ExecutionDiagnostic, GroupContextInput, RuleInput, UnavailableSourceError, proof_result_fields
 from audit.engine.runtime import bind_clause_deadline, bind_runtime
-from audit.models import PdfBlock, PdfCell, PdfPage
-from audit.proofs import ClauseProof, Undetermined, UnreadGap
+from audit.models import Locator, PdfBlock, PdfCell, PdfPage
+from audit.proofs import ClauseProof, FieldCriterion, Undetermined, UnreadGap
 from documents.original import Original
 
 from agent.execution.checker_runtime import CheckerRuntime
@@ -122,37 +122,7 @@ def _unable_item(clause_id: str, source_format: str, point_id: str, scope_label:
     )
 
 
-def _page_locator(source: EvidenceSource, paths: Mapping[str, Path], pages: dict[str, list[tuple[float, float]]]) -> bool:
-    """Verify a cited PDF page and any explicit bounds against the frozen file."""
-    import fitz
-
-    locator = source.locator
-    if not isinstance(locator, (PdfPage, PdfBlock, PdfCell)):
-        return True
-    version = source.file_version_id
-    path = paths.get(version)
-    if path is None or path.suffix.lower() != ".pdf":
-        return False
-    if version not in pages:
-        sizes: list[tuple[float, float]] = []
-        try:
-            with fitz.open(path) as document:
-                for each in document:
-                    each.set_rotation(0)
-                    sizes.append((each.rect.width, each.rect.height))
-        except Exception:
-            sizes = []
-        pages[version] = sizes
-    if not 1 <= locator.page <= len(pages[version]):
-        return False
-    if not isinstance(locator, PdfPage) or locator.region is None:
-        return True
-    width, height = pages[version][locator.page - 1]
-    left, top, right, bottom = locator.region
-    return 0 <= (0 if left is None else left) < (width if right is None else right) <= width and 0 <= (0 if top is None else top) < (height if bottom is None else bottom) <= height
-
-
-def _evidence_references(result: AuditResultItem, target_id: str, paths: Mapping[str, Path] | None = None, pages: dict[str, list[tuple[float, float]]] | None = None) -> dict[str, Any]:
+def _evidence_references(result: AuditResultItem, target_id: str, locator_exists: Callable[[str, Locator], bool] | None = None) -> dict[str, Any]:
     if result.proof is not None:
         # The proof verifier derives all evidence references from the proof.
         return result.model_dump(mode="json")
@@ -161,9 +131,8 @@ def _evidence_references(result: AuditResultItem, target_id: str, paths: Mapping
         versions.update(getattr(point, "checked_versions", ()))
     evidence = result.evidence
     if evidence is not None:
-        if paths is not None:
-            page_sizes = pages if pages is not None else {}
-            sources = tuple(source for source in evidence.sources if _page_locator(source, paths, page_sizes))
+        if locator_exists is not None:
+            sources = tuple(source for source in evidence.sources if not isinstance(source.locator, (PdfPage, PdfBlock, PdfCell)) or locator_exists(source.file_version_id, source.locator))
             if len(sources) != len(evidence.sources):
                 diagnostic = EvidenceDiagnostic(code="unlocated_pdf_observation", stage="structure", severity="error", message="PDF 读取未能定位到原件位置。", blocks_pass=True)
                 evidence = evidence.model_copy(update={"sources": sources, "diagnostics": (*evidence.diagnostics, diagnostic)})
@@ -180,6 +149,7 @@ def run_audit(
     programs: Mapping[str, Mapping[str, bytes]],
     *,
     runtime: CheckerRuntime | None = None,
+    audit_at: datetime | None = None,
     clause_timeout: float = 120,
     unavailable_sources: frozenset[str] = frozenset(),
     target_seconds: float | None = None,
@@ -193,14 +163,13 @@ def run_audit(
     """
     if not math.isfinite(clause_timeout) or clause_timeout <= 0:
         raise ValueError("invalid_clause_timeout")
-    audit_at = datetime.now()
+    audit_at = audit_at or datetime.now()
     snapshot.validate_sources(sources, unavailable=unavailable_sources)
     expected = {target.binding.checker_digest for target in snapshot.targets}
     if set(programs) != expected or any(checker_digest(files) != digest for digest, files in programs.items()):
         raise AuditRunError("checker_program_digest_mismatch")
     runtime = runtime or CheckerRuntime(allow_model_tools=True)
     loaded_programs: dict[str, dict[str, ModuleType]] = {}
-    page_sizes: dict[str, list[tuple[float, float]]] = {}
     findings: list[dict[str, Any]] = []
     coverage: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
@@ -317,7 +286,7 @@ def run_audit(
                             except Exception as exc:
                                 # Exception messages may contain originals or credentials.
                                 item = _error(clause, "ERR", f"checker_failure:{type(exc).__name__}")
-                            data = _evidence_references(item, target.file_version_id, paths, page_sizes)
+                            data = _evidence_references(item, target.file_version_id, text_reader.locator_exists)
                             returned_clause = data.get("clause_id")
                             if isinstance(returned_clause, str) and returned_clause != clause and returned_clause in target.binding.entrypoints:
                                 # A known clause is still not authority for this call.
@@ -349,7 +318,43 @@ def run_audit(
             runtime.close()
 
 
-def _validate_output(snapshot: ExecutionSnapshot, result: dict[str, Any], *, unavailable_sources: frozenset[str] = frozenset()) -> dict[str, Any]:
+def _host_criteria(snapshot: ExecutionSnapshot, programs: Mapping[str, Mapping[str, bytes]], audit_at: datetime) -> dict[str, dict[str, dict[str, FieldCriterion]]]:
+    """Resolve declarations from installed leaves only. Never import submitted Python on the host."""
+    from audit.standard_suites import predefined_directory_suites
+
+    suites = {suite.suite_key: suite for suite in predefined_directory_suites()}
+    criteria = {}
+    for target in snapshot.targets:
+        binding = target.binding
+        suite = suites.get(binding.suite_key)
+        if not binding.entrypoints:
+            continue
+        if suite is None or not (binding.entrypoints.keys() & suite.entrypoints.keys()):
+            if target.rules.get("checker_binding"):
+                raise AuditRunError("checker_clause_binding_mismatch")
+            continue
+        if suite.program_files != programs[binding.checker_digest]:
+            raise AuditRunError("checker_declaration_revision_mismatch")
+        module = importlib.import_module(f"audit.checkers.{suite.source_path.replace('/', '.')}.checker")
+        fields = {}
+        for clause, name in binding.entrypoints.items():
+            if suite.entrypoints.get(clause) != name:
+                raise AuditRunError("checker_clause_binding_mismatch")
+            check = getattr(module, name.split(":")[1])
+            if check.field_criteria is not None:
+                fields[clause] = check.criteria_at(audit_at)
+        criteria[target.file_version_id] = fields
+    return criteria
+
+
+def _validate_output(
+    snapshot: ExecutionSnapshot,
+    result: dict[str, Any],
+    *,
+    reader: Callable[[str, Locator], str | None],
+    criteria: Mapping[str, Mapping[str, Mapping[str, FieldCriterion]]],
+    unavailable_sources: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     if result.get("input_digest") != snapshot.input_digest:
         raise AuditRunError("audit_output_identity_mismatch")
     if result.get("unavailable_sources", []) != sorted(unavailable_sources):
@@ -364,7 +369,7 @@ def _validate_output(snapshot: ExecutionSnapshot, result: dict[str, Any], *, una
             isinstance(item.get("evidence_file_version_ids"), (list, tuple)) and set(item["evidence_file_version_ids"]) & unavailable_sources for item in target_items
         ):
             raise AuditRunError("audit_output_unavailable_source")
-        checked = validate_results(target_items, target=target, inputs=snapshot.inputs)
+        checked = validate_results(target_items, target=target, inputs=snapshot.inputs, text_reader=reader, clause_field_criteria=criteria.get(target.file_version_id))
         if target.file_version_id in unavailable_sources and any(row["status"] != "ERR" or row["suggestions"] != "checker_input_unavailable" or row.get("evidence") for row in checked["findings"]):
             raise AuditRunError("audit_output_unavailable_source")
         if target.file_version_id not in unavailable_sources and any(set(row["evidence_file_version_ids"]) & unavailable_sources for row in checked["findings"]):
@@ -405,7 +410,9 @@ def run_audit_process(
             raise AuditRunError("audit_model_identity_mismatch")
     with tempfile.TemporaryDirectory(prefix="ppap-audit-run-") as work:
         root = Path(work)
+        audit_at = datetime.now()
         payload = {
+            "audit_at": audit_at.isoformat(),
             "snapshot": snapshot.to_dict(),
             "sources": {key: base64.b64encode(value).decode() for key, value in sources.items()},
             "programs": {key: {name: base64.b64encode(data).decode() for name, data in files.items()} for key, files in programs.items()},
@@ -444,7 +451,15 @@ def run_audit_process(
                 raise AuditRunError("audit_result_too_large")
             if cancelled():
                 raise AuditRunError("audit_cancelled")
-            return _validate_output(snapshot, json.loads(output.read_bytes()), unavailable_sources=unavailable_sources)
+            from agent.deep_review import OriginalReader
+
+            return _validate_output(
+                snapshot,
+                json.loads(output.read_bytes()),
+                reader=OriginalReader(snapshot, sources, root),
+                criteria=_host_criteria(snapshot, programs, audit_at),
+                unavailable_sources=unavailable_sources,
+            )
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -478,6 +493,7 @@ def _main() -> None:
             snapshot,
             {key: base64.b64decode(value, validate=True) for key, value in payload["sources"].items()},
             {key: {name: base64.b64decode(data, validate=True) for name, data in files.items()} for key, files in payload["programs"].items()},
+            audit_at=datetime.fromisoformat(payload["audit_at"]),
             clause_timeout=payload["clause_timeout"],
             runtime=CheckerRuntime(allow_model_tools=payload.get("allow_model_tools", True)),
             unavailable_sources=frozenset(payload.get("unavailable_sources", ())),

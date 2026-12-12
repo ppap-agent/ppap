@@ -312,6 +312,7 @@ def annual(
     start = 5
     for offset, value in enumerate(samples if samples is not None else ["3pcs", "NA", "3件/次"]):
         sheet.cell(start + 1 + offset, 3, value)
+    sheet.cell(14, 1, "签署栏")
     sheet.cell(15, 1, "试验要求栏")
     sheet.append([])
     sheet.append(["试验项目", "试验要求", "试验标准/方法"])
@@ -851,3 +852,34 @@ def test_independent_blanks_in_a_known_row_survive_another_unread_field(tmp_path
         assert result.status == "NG"
         assert result.proof.scope.unread
         assert any(outcome.kind == "violated" and outcome.defect.kind == "target_defect" for outcome in result.proof.outcomes)
+
+
+@pytest.mark.parametrize("label", ['="零件编号"', "#DIV/0!"])
+def test_n15_unreadable_label_is_not_a_missing_part_number(tmp_path, label):
+    from openpyxl import load_workbook
+
+    path = issues(tmp_path)
+    book = load_workbook(path)
+    book.active["E1"] = label
+    book.save(path)
+    book.close()
+    item = run(n15.header_fields_filled, path)
+    assert item.status == "UNABLE", item.suggestions
+    assert any(source.locator.cell == "E1" for gap in item.proof.scope.unread for source in gap.sources)
+
+
+def test_sample_count_stops_at_signature_not_six_blank_rows(tmp_path):
+    path = annual(tmp_path, samples=["3", *([None] * 6), "若干"])
+    assert run(n16.sample_quantity_has_a_digit, path).status == "NG"
+    book = load_workbook(path)
+    book.active["A12"] = "签署栏"
+    assert run(n16.sample_quantity_has_a_digit, save(tmp_path, book)).status == "PASS"
+
+
+@pytest.mark.parametrize(("skip", "value", "expected"), [(5, "NA", "NG"), (6, "NA", "PASS"), (6, "=1+1", "PASS"), (5, "=1+1", "UNABLE")])
+def test_requirement_region_stops_only_after_six_known_empty_rows(tmp_path, skip, value, expected):
+    book = load_workbook(annual(tmp_path))
+    book.active.cell(20 + skip, 1, "盐雾")
+    book.active.cell(20 + skip, 2, value)
+    book.active.cell(20 + skip, 3, "/")
+    assert run(n16.test_requirement_columns_filled, save(tmp_path, book)).status == expected

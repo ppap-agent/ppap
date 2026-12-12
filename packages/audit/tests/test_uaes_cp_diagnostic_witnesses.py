@@ -101,7 +101,7 @@ def test_only_outgoing_scope_proves_the_gap_and_each_repair_removes_just_that_it
     assert len(defects(first)) == 2 and all(isinstance(point, ScopeDefect) for point in defects(first))
     for index, point in enumerate(defects(first), 3):
         assert spans(point, "purchased-plan") == [(f"A{index}", f"A{index}"), (f"B{index}", f"B{index}")]
-        assert spans(point, target.name) == [("A5", "D5")]
+        assert spans(point, target.name) == [("A5", "A5"), ("C5", "C5"), ("D5", "D5")]  # B5 is the gauge, outside the search.
         assert all(source in first.evidence.sources for source in point.sources)
     second = run(("厚度", "12±0.2"))
     assert [p.point_id for p in defects(second)] == [defects(first)[1].point_id]

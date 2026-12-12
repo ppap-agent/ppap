@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
@@ -60,7 +59,7 @@ from audit.checker_lib.uaes.visual import controlled_stamp
 from audit.clauses import ClauseReadError, UnreadableOriginal, clause, read_failure
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
-from audit.proofs import ClauseProof, Met, NotApplicable, PointOutcome, ReadScope, RelationCheckpoint, RuleGap, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, Met, NotApplicable, PointOutcome, ReadScope, RelationCheckpoint, RuleGap, ScopeDefect, Undetermined, UnreadGap, Violated, distinct_points
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import candidate_files, original_name
 from audit.tools.compare import all_of, any_of, compact, same_unique
@@ -156,21 +155,6 @@ def _unseen(where: str, name: str, spec: str) -> str:
     return f"{where}没有特性名为“{_said(name)}”、公差与“{_said(spec)}”相同的行"
 
 
-def _distinct(outcomes) -> tuple[PointOutcome, ...]:
-    """One proof point per id; repeated obligations on the same place keep their own entries."""
-    seen: Counter[str] = Counter()
-    result = []
-    for outcome in outcomes:
-        if isinstance(outcome, (Violated, Undetermined)):
-            point = outcome.defect if isinstance(outcome, Violated) else outcome.gap
-            seen[point.point_id] += 1
-            if seen[point.point_id] > 1:
-                renamed = {"point_id": f"{point.point_id}#{seen[point.point_id]}"}
-                outcome = outcome.model_copy(update={"defect": outcome.defect.model_copy(update=renamed)} if isinstance(outcome, Violated) else {"gap": outcome.gap.model_copy(update=renamed)})
-        result.append(outcome)
-    return tuple(result)
-
-
 def _record_cell_reads(read: PlanFacts) -> None:
     """The native cells this clause compared are evidence even where it cited none by hand."""
     facts = read.facts
@@ -189,7 +173,7 @@ def _proof(read: PlanFacts, outcomes, notes=()) -> ClauseProof:
     sources = tuple(dict.fromkeys((*read.facts.reads.sources, *conversion)))
     count = max(1, len(sources))
     return ClauseProof(
-        outcomes=_distinct(outcomes),
+        outcomes=distinct_points(outcomes),
         relation_checks=tuple(point for point in read.peer_checks if isinstance(point, RelationCheckpoint)),
         notes=tuple(dict.fromkeys(note.strip() for note in notes if note and note.strip())),
         scope=ReadScope(total=count, checked=count, searched_sources=sources),
@@ -212,15 +196,11 @@ def _undecided(read: PlanFacts, reason: str, *, key: str = "unresolved", label: 
     return _proof(read, [*outcomes, _gap(key, label, reason, sources)], notes)
 
 
-def _has_part(source: EvidenceSource, part: str | None) -> bool:
-    return bool(part) and "".join(str(part).split()) in "".join(source.excerpt.split())
-
-
 def _peers(read: PlanFacts) -> list[PointOutcome]:
     """The peer files this clause found missing or written for another part, as the defects of the supplier's batch."""
     found: list[PointOutcome] = [Violated(defect=p.violation()) if isinstance(p, RelationCheckpoint) else p for p in read.peer_checks]
     for defect in read.supply_defects:
-        if defect.mode == "wrong_part" and not any(source.file_version_id != read.doc.file_version_id and _has_part(source, defect.found_part_number) for source in defect.sources):
+        if defect.mode == "wrong_part" and not any(source.file_version_id != read.doc.file_version_id and defect.identifies_part(source.excerpt) for source in defect.sources):
             found.append(_gap(defect.point_id, "零件号", f"《{defect.document}》中的零件号未能定位，需核实原件。", defect.sources))
         else:
             found.append(Violated(defect=defect))
@@ -1191,7 +1171,10 @@ def _check_6(read: PlanFacts) -> ClauseProof:
         notes.append("；".join(header_problems) + f"（严重程度：{severity}）")
     if history_point:
         notes.append(history_reason)
-    return _proof(read, outcomes, notes)
+    proof = _proof(read, outcomes, notes)
+    if header_complete and len(missing) < 3 and history_state is not False:
+        return proof.model_copy(update={"severity": "B", "severity_reason": "；".join(header_problems)[:500]})
+    return proof
 
 
 @contextmanager
@@ -1291,27 +1274,19 @@ def _check_7(read: PlanFacts) -> ClauseProof:
         (_PFD, "过程流程图", flowchart_counterpart, "U08流程图", "U08流程区", "U08过程描述"),
         (_PFMEA, "PFMEA", pfmea_counterpart, "U08PFMEA", "U08PFMEA区", "U08PFMEA工序"),
     )
-    # A missing file or an operation proved missing ends the reading: the later counterparts are not opened.
-    unopened: set[str] = set()
-
-    def proved(kind: str) -> bool:
-        if missing or (gaps and not read.facts.limitation):
-            unopened.add(kind)
-        return kind in unopened
-
     for kind, label, layout, sheet_name, section_name, role in counterpart_roles:
-        if kind not in found or proved(kind):
+        if kind not in found:
             continue
         with observe_independently(opened), read.reading(found[kind], layout.PDF_SPECS, tuple(sheet.canonical_name for sheet in layout.DOCUMENT[0])):
             for sheet in read.counterpart_sheets(scope, sheet_name, label):
                 for step, place in steps(sheet, read.section(sheet, section_name), role):
                     check(label, step, place)
-    if _PGQP1 in found and not proved(_PGQP1):
+    if _PGQP1 in found:
         with observe_independently(opened), read.reading(found[_PGQP1], pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
             for sheet in Table(scope).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 for row in read.section(sheet, "U08关键工序区").rows("U08PGQP1工艺"):
                     check("PGQP1工艺", str(row.value("U08PGQP1工艺") or "").strip(), Place.of(f"{sheet.title}:{row.row_index}", sheet, row.row_index, row.columns["U08PGQP1工艺"].header_col))
-    opened.extend(gap for kind, item in found.items() if kind not in unopened and (gap := read.facts.coverage_gap(item)))
+    opened.extend(gap for item in found.values() if (gap := read.facts.coverage_gap(item)))
     if read.facts.limitation and gaps:
         opened.append(read.facts.limitation)
         gaps.clear()
@@ -1354,18 +1329,9 @@ def _check_8(read: PlanFacts) -> ClauseProof:
     found, missing, notes, opened = read.sources_by_identity(
         COUNTERPARTS, required=(_PFD, _PFMEA, _PGQP1), tables={_PGQP1: "PGQP1"}, table_quote="交了采购件质量计划、但其中没有 PGQP1 表的，本条同样判不通过"
     )
-    if missing:
-        extra = "；另" + "；".join(opened) + "，需人工复核" if opened else ""
-        table = "（采购件质量计划须含PGQP1表）" if any("采购件质量计划" in text for text in missing) else ""
-        return _failed(
-            read,
-            "；".join(missing) + f"，请补充缺项文件{table}后复审" + extra + "。",
-            [],
-            complete=not opened,
-            key="peer-files",
-            requirement="同批次提交同零件号的过程流程图、PFMEA、采购件质量计划三类独立文件",
-        )
-    if opened and not found:
+    if not found:
+        if missing:
+            return _failed(read, "；".join(missing), [], complete=not opened, key="peer-files", requirement="同批次提交同零件号的过程流程图、PFMEA、采购件质量计划三类独立文件")
         return _undecided(read, "；".join(opened) + "，需人工复核。", key="counterparts", label="过程流程图、PFMEA与PGQP1")
     rows = read.plan(scope)
     gaps, differ = [], []
@@ -1381,7 +1347,7 @@ def _check_8(read: PlanFacts) -> ClauseProof:
             return
         gaps.append(note)
         if target_area is None:
-            target_area = read.windows(rows, *CHARACTERISTIC_FIELDS, "工序名称")
+            target_area = read.windows(rows, *CHARACTERISTIC_FIELDS, "工序名称", require_readable=True)
         kind = "重要特性" if source == "PGQP1" else "标识的特性"
         requirement = f"在控制计划“产品”“过程”或“产品/过程规格/公差”列写明{source}{kind}“{written}”并分析" + (f"（{basis}）" if basis else "")
         gap_points.append(_observed(CP8_UNPAIRED_QUOTE, occurrence(f"pair:{name}", witnesses), requirement, observation, witnesses, target_area))
@@ -1409,7 +1375,7 @@ def _check_8(read: PlanFacts) -> ClauseProof:
         if not folded:
             # A marked row whose characteristic cell is empty was not compared: the diagnosis does not cover it.
             if mark or spec:
-                skipped.append(where)
+                opened.append(f"{source}{where}未读到被标识的特性名，无法配对")
             return
         if folded.rstrip(".") in {"编号no", "no", "序号"}:
             return
@@ -1525,23 +1491,11 @@ def _check_8(read: PlanFacts) -> ClauseProof:
         else:
             opened.append(f"过程流程图{where}“{' '.join(name.split())}”的图形符号（{meaning}）与控制计划标识“{matched[0].cells.get('CP特殊特性')}”是否一致，检查程序不能比较图形，需人工核对")
 
-    # A pair proved missing or differently marked ends the reading: the later counterparts are not opened.
-    unopened: set[str] = set()
-    # Marked rows that named no characteristic to compare: they leave the verdict as it is but the diagnosis incomplete.
-    skipped: list[str] = []
-
-    def proved(kind: str) -> bool:
-        if differ or (gaps and not read.facts.limitation):
-            unopened.add(kind)
-        return kind in unopened
-
     if _PFD in found:
         flow = found[_PFD]
         flow_pdf = str(flow.file_url).lower().endswith(".pdf")
         with observe_independently(opened), read.reading(flow, flowchart_counterpart.PDF_SPECS, tuple(sheet.canonical_name for sheet in flowchart_counterpart.DOCUMENT[0])):
             for sheet in read.counterpart_sheets(scope, "U08流程图", "过程流程图"):
-                if proved(_PFD):
-                    break
                 section = read.section(sheet, "U08流程区")
                 if scope.optional_column(section.resolved, "U08流程特殊特性") is None:
                     symbols = read.symbol_marks(flow, sheet, section)
@@ -1590,7 +1544,7 @@ def _check_8(read: PlanFacts) -> ClauseProof:
                     if flow_pdf and (len(mark) > 8 or re.search(r"[一-鿿]{3,}", mark)):
                         continue
                     if not any(_without_documents(str(row.value(name) or "").strip()) for name in names):
-                        skipped.append(f"第{row.row_index}行")
+                        opened.append(f"过程流程图第{row.row_index}行未读到被标识的特性名，无法配对")
                     for name in names:
                         value = _without_documents(str(row.value(name) or "").strip())
                         if value:
@@ -1611,13 +1565,11 @@ def _check_8(read: PlanFacts) -> ClauseProof:
         key = _key(name)
         return bool(key) and any(key == operation or (len(key) >= 4 and (key in operation or operation in key)) for operation in operations)
 
-    if _PFMEA in found and not proved(_PFMEA):
+    if _PFMEA in found:
         fmea = found[_PFMEA]
         fmea_pdf = str(fmea.file_url).lower().endswith(".pdf")
         with observe_independently(opened), read.reading(fmea, pfmea_counterpart.PDF_SPECS, tuple(sheet.canonical_name for sheet in pfmea_counterpart.DOCUMENT[0])):
             for sheet in read.counterpart_sheets(scope, "U08PFMEA", "PFMEA"):
-                if proved(_PFMEA):
-                    break
                 section = read.section(sheet, "U08PFMEA区")
                 column = section.column("U08PFMEA工序")
                 _height, width = sheet_extent(sheet)
@@ -1653,25 +1605,25 @@ def _check_8(read: PlanFacts) -> ClauseProof:
                         mark,
                         witnesses=read.window(sheet, row.row_index, min(column.header_col, classes), row.row_index, max(column.header_col + int(bool(right)), classes)),
                     )
-    if _PGQP1 in found and not proved(_PGQP1):
+    if _PGQP1 in found:
         with observe_independently(opened):
             for name, spec, where, op, grade, keys in read.important(scope, found[_PGQP1]):
                 pair("PGQP1", read.facts.named(where), name, spec, grade or None, op, witnesses=_anchors(read, (where, *keys)))
-    opened.extend(gap for kind, item in found.items() if kind not in unopened and (gap := read.facts.coverage_gap(item)))
+    opened.extend(gap for item in found.values() if (gap := read.facts.coverage_gap(item)))
     if read.facts.limitation and gaps:
         opened.append(read.facts.limitation)
         gaps.clear()
         gap_points.clear()
     note = f"（{'；'.join(notes)}）" if notes else ""
-    if gaps or differ:
-        parts = []
+    if missing or gaps or differ:
+        parts = list(missing)
         if gaps:
             parts.append(f"以下特性按“特性名＋公差值”在控制计划产品、过程、规格/公差列中配对不上：{'、'.join(gaps[:15])}{'等' if len(gaps) > 15 else ''}")
         if differ:
             parts.append(f"以下特性配对成功但特殊特性标识不一致：{'、'.join(differ[:10])}{'等' if len(differ) > 10 else ''}")
         if opened:
             parts.append("另" + "；".join(dict.fromkeys(opened)) + "，需人工复核")
-        complete = not opened and not unopened and not skipped and len(gap_points) == len(gaps) and len(mismatch_points) == len(differ)
+        complete = not opened and len(gap_points) == len(gaps) and len(mismatch_points) == len(differ)
         return _failed(
             read,
             "；".join(parts) + note + "。",
@@ -2037,13 +1989,9 @@ def _check_11(read: PlanFacts) -> ClauseProof:
     for index, feature in enumerate(listed):
         label = f"{feature.place}“{feature.name} {feature.specification}”"
         requirement = _fold(feature.cpk)
-        if (
-            requirement in NO_CPK
-            or requirement.startswith(("无", "不", "免", "非", "no"))
-            or any(word in requirement for word in ("不要求", "无需", "不需要", "不作", "不做", "无cpk", "免cpk", "notrequired", "none"))
-        ):
+        if requirement in NO_CPK or re.fullmatch(r"(?:无|免|不作|不做|不需要|无需|不要求|no)cpk(?:检验)?(?:要求)?|cpk(?:不要求|无需|免检|notrequired)", requirement):
             continue
-        if requirement not in {"是", "yes", "要求", "required", "√", "✓"} and "cpk" not in requirement and not re.fullmatch(r"[≥>]=?\d+(?:\.\d+)?", requirement):
+        if requirement not in {"是", "yes", "要求", "required", "√", "✓", "cpk", "要求cpk"} and not re.fullmatch(r"(?:cpk)?(?:不低于|不小于|至少|[≥>]=?)\d+(?:\.\d+)?", requirement):
             unopened.append(f"{label}的CPK检验要求“{feature.cpk}”无法确认")
             continue
         examined += 1

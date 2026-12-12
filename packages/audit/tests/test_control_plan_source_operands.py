@@ -767,25 +767,28 @@ def _opened_after_selection(monkeypatch):
     return seen
 
 
-def test_an_operation_proved_missing_opens_no_later_counterpart(tmp_path, monkeypatch):
+def test_missing_operation_checks_all_independent_counterparts(tmp_path, monkeypatch):
     seen = _opened_after_selection(monkeypatch)
     p = plan(tmp_path, PART, (OP, MEASURE), ("车削", "量规"), ("粗磨",))
     item = cp.clause_7(p, related(tmp_path, "粗磨", []))
     proof = verified(item, p)
     assert item.status == "NG" and not complete(proof), item.suggestions
-    assert seen == ["flow"]
-    (point,) = [point for point in defects(proof) if point.point_id.startswith("operation:")]
-    assert point.observation.startswith("控制计划" + cp.PLAN_ROWS_READ + "中")
+    assert set(seen) == {"flow", "risk", "notes"}
+    points = [point for point in defects(proof) if point.point_id.startswith("operation:")]
+    assert len(points) >= 2
+    assert all(point.observation.startswith("控制计划" + cp.PLAN_ROWS_READ + "中") for point in points)
 
 
-def test_a_characteristic_proved_unpaired_opens_no_later_counterpart(tmp_path, monkeypatch):
+def test_an_unpaired_characteristic_does_not_hide_later_counterparts(tmp_path, monkeypatch):
     seen = _opened_after_selection(monkeypatch)
     p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "5±0.1", "SC"))
     group = related(tmp_path, "粗磨", [("孔径", "10±0.2", "量规")])
     book(tmp_path / "flow.xlsx", "流程图", [PART, ("过程描述", "产品特性", "特殊特性"), ("粗磨", "孔径 10±0.2", "SC")])
     item = cp.clause_8(p, group)
-    assert item.status == "NG" and not complete(verified(item, p)), item.suggestions
-    assert seen == ["flow"]
+    assert item.status == "NG"
+    proof = verified(item, p, group)
+    assert len([point for point in defects(proof) if point.point_id.startswith("pair:")]) >= 2
+    assert seen[0] == "flow" and len(set(seen)) >= 2
 
 
 def test_a_test_item_proved_absent_sends_no_frequency_to_the_reader(tmp_path, monkeypatch):
@@ -880,3 +883,45 @@ def test_an_empty_machine_column_is_said_without_the_other_headings_looked_for(t
     assert outcome.status == "NG", outcome.suggestions
     (point,) = defects(verified(outcome, p))
     assert "表头没有标为" not in point.observation and "空着" in point.observation
+
+
+@pytest.mark.parametrize(("phrase", "status"), [("不低于 1.33", "NG"), ("CPK不小于1.33", "NG"), ("不明确", "UNABLE"), ("不要求", "PASS")])
+def test_cpk_scope_controls_whether_spc_is_checked(tmp_path, phrase, status):
+    p = plan(tmp_path, PART, ("项目", "ZA"), [OP, MEASURE, "产品特性", "频率", "规格/描述"], ["车削", "量规", "外径", "每班抽检", "12±0.2"])
+    d = book(tmp_path / "drawing.xlsx", "图纸全部特殊特性", [PART, ("项目", "ZA"), ("特性名称", "图纸规格", "CPK要求"), ("外径", "12±0.2", phrase)])
+    item = cp.clause_11(p, batch(图纸=d))
+    assert item.status == status, item.suggestions
+
+
+def test_missing_purchase_and_mismatched_flow_are_independent(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "5±0.1", "SC"))
+    group = related(tmp_path, "粗磨", [])
+    group.by_doc_type.pop("E12")
+    book(tmp_path / "flow.xlsx", "流程图", [PART, ("过程描述", "产品特性", "特殊特性"), ("粗磨", "孔径 10±0.2", "SC")])
+    proof = verified(cp.clause_8(p, group), p, group)
+    assert any(point.point_id.startswith("pair:") for point in defects(proof))
+    assert any(isinstance(point, SupplyDefect) for point in defects(proof))
+
+
+@pytest.mark.parametrize(("count", "level"), [(1, "B"), (2, "B"), (3, "A")])
+def test_plan_missing_header_count_sets_the_structured_level(tmp_path, count, level):
+    from openpyxl import load_workbook
+
+    target = _header_and_history_plan(tmp_path)
+    with contextlib.closing(load_workbook(target)) as workbook:
+        for row in range(2, 2 + count):
+            workbook.active[f"A{row}"] = None
+        workbook.save(target)
+    item = cp.clause_6(target)
+    assert item.status == "NG"
+    assert (item.proof.severity or "A") == level
+    if level == "B":
+        assert item.proof.severity_reason
+
+
+def test_a_marked_characteristic_without_a_name_cannot_prove_all_pairs(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "5±0.1", "SC"))
+    group = related(tmp_path, "粗磨", [])
+    book(tmp_path / "flow.xlsx", "流程图", [PART, ("过程描述", "产品特性", "特殊特性"), ("粗磨", None, "SC")])
+    item = cp.clause_8(p, group)
+    assert item.status == "UNABLE", item.suggestions

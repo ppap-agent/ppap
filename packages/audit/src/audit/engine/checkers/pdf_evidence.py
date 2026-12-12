@@ -9,15 +9,6 @@ from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
 from audit.models import FileSpan, PdfPage
 
 
-class PdfSourceError(RuntimeError):
-    """The PDF did not become a usable workbook. This must not be PASS."""
-
-    def __init__(self, artifact: ConversionArtifact) -> None:
-        self.artifact = artifact
-        diagnostics = artifact.diagnostics or {}
-        super().__init__(str(diagnostics.get("error") or "PDF conversion failed"))
-
-
 def _pdf_diagnostics(artifact: ConversionArtifact) -> dict:
     diagnostics = artifact.diagnostics or {}
     nested = diagnostics.get("pdf_v2_diagnostics")

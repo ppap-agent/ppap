@@ -6,20 +6,12 @@ import re
 from decimal import Decimal
 from typing import Any, Literal
 
-from audit.proofs import BoundsCriterion
+from audit.proofs import BoundsCriterion, InSetExpect
+from audit.tools.compare import split_tokens
 
-STRICT_OK_TOKENS = {"ok", "合格"}
+STRICT_OK = InSetExpect(allowed=("OK", "合格"), case_insensitive=True, compact_match=False, each_token=True)
 GEOMETRIC_STANDARD_PREFIXES = ("位置度", "同轴度", "圆柱度", "平面度", "垂直度", "平行度")
 PURE_NOMINAL_STANDARD_RE = re.compile(r"(?:\d+\s*[xX×]\s*)?[Φφ]?-?\d+(?:\.\d+)?")
-
-
-def split_tokens(value: Any) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    text = str(value).replace("\n", " ").replace("\r", " ").strip().lower()
-    if not text:
-        return ()
-    return tuple(token for token in re.split(r"[/,，;；\s]+", text) if token)
 
 
 def normalize_quality_standard_text(value: Any) -> str:
@@ -97,14 +89,11 @@ def parse_quality_standard_range(value: Any) -> BoundsCriterion | None:
 
 
 def is_strict_ok_text(value: Any) -> bool:
-    tokens = split_tokens(value)
-    if not tokens:
-        return False
-    return all(token in STRICT_OK_TOKENS for token in tokens)
+    return not STRICT_OK.is_violated_by(str(value))
 
 
 def contains_strict_ok_token(value: Any) -> bool:
-    return any(token in STRICT_OK_TOKENS for token in split_tokens(value))
+    return any(is_strict_ok_text(token) for token in split_tokens(value))
 
 
 def classify_quality_standard(value: Any) -> tuple[str, BoundsCriterion | None]:

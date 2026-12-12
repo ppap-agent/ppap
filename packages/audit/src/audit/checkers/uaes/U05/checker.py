@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 from audit.checker_lib.uaes.control_plan import _independent_name
+from audit.checker_lib.uaes.evidence import pending_outcomes
 from audit.checker_lib.uaes.identity import labelled_number, parts_in
 from audit.checker_lib.uaes.msa import (
     _ANALYSIS,
@@ -65,9 +66,10 @@ from audit.proofs import (
     UnreadGap,
     Violated,
     bound_value,
+    distinct_points,
     proof_all,
 )
-from audit.tools.audit_ir import Read, Unread, check_bounds
+from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import all_of, any_of, inline_field_value, missing
 from audit.tools.read import decimal_value
@@ -134,27 +136,6 @@ def _gap(point_id: str, label: str, reason: str, sources: Iterable[EvidenceSourc
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=tuple(dict.fromkeys(sources))))
 
 
-def _distinct(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...]:
-    """One proof point per id; repeated obligations on the same place keep their own entries."""
-    seen: Counter[str] = Counter()
-    result: list[PointOutcome] = []
-    for outcome in outcomes:
-        point = outcome.defect if isinstance(outcome, Violated) else outcome.gap if isinstance(outcome, Undetermined) else None
-        if point is not None:
-            seen[point.point_id] += 1
-            if seen[point.point_id] > 1:
-                point = point.model_copy(update={"point_id": f"{point.point_id}#{seen[point.point_id]}"})
-                outcome = Violated(defect=point) if isinstance(outcome, Violated) else Undetermined(gap=point)  # type: ignore[arg-type]
-        result.append(outcome)
-    return tuple(result)
-
-
-def _pending(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...]:
-    """What still needs attention: proven defects and open questions. A clause with neither keeps its passes."""
-    items = tuple(outcomes)
-    return tuple(item for item in items if isinstance(item, (Violated, Undetermined))) or items
-
-
 def _read_sources(read: MsaFacts) -> tuple[EvidenceSource, ...]:
     """What this read cited, with the page receipts of every table conversion it relied on (its own file and each related one)."""
     receipts = (read.facts.conversion, *(coverage.conversion for coverage in read.facts.related_reads))
@@ -163,7 +144,7 @@ def _read_sources(read: MsaFacts) -> tuple[EvidenceSource, ...]:
 
 def _proof(read: MsaFacts, outcomes: Iterable[PointOutcome], notes: Iterable[str] = (), questions: Iterable[FactQuestion | None] = ()) -> ClauseProof:
     """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
-    chosen = _distinct(_pending(outcomes)) or (_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。"),)
+    chosen = distinct_points(pending_outcomes(outcomes)) or (_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。"),)
     sources = _read_sources(read)
     count = max(1, len(sources))
     gaps = tuple(outcome.gap for outcome in chosen if isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap))
@@ -197,7 +178,7 @@ def _supplied(read: MsaFacts, outcomes: Iterable[PointOutcome], notes: Iterable[
 
 def _why(proof: ClauseProof) -> str:
     """The reason of the open and failed parts of a combined requirement, without its passing parts."""
-    return ClauseProof(outcomes=_pending(proof.outcomes), notes=proof.notes).derive_reason().rstrip("。")
+    return ClauseProof(outcomes=pending_outcomes(proof.outcomes), notes=proof.notes).derive_reason().rstrip("。")
 
 
 def _conflict_or_scope(
@@ -358,7 +339,7 @@ def conditions(report: Report, facts: dict, read: MsaFacts | None = None, *, quo
                 fact = Read(raw, source, inline_label=label if inline is not None else None)
             else:
                 fact = Unread(f"原件未定位到可核验的{field}数值", source)
-            parts.append(check_bounds(fact, bound, point_id=f"{report.where}/{field}/{len(parts) + 1}", field=name, rule_quote=quote))
+            parts.append(check_scalar(fact, bound, point_id=f"{report.where}/{field}/{len(parts) + 1}", field=name, rule_quote=quote))
         return proof_all(*parts)
 
     ratings = [(value, literal_rating(value) or facts.get(("conclusion", value), "unknown")) for value in report.conclusions]
@@ -776,7 +757,7 @@ def _report_plan_match(read: MsaFacts, plan: list[PlanRow], main: Any, scanned: 
             passed.append(checked(report))
         else:
             # What the study shows to be wrong or still unread, with the sentences the supplier is shown.
-            outcomes.extend(_pending(result.outcomes))
+            outcomes.extend(pending_outcomes(result.outcomes))
             said_here.extend(result.notes)
             (failures if result.status == "NG" else opens).append(_why(result))
     if without := [report for report in own if report.kind == "Kappa" and not report.overall and len(report.kappas) > 1]:
@@ -1419,7 +1400,7 @@ def clause_5(read: MsaFacts) -> ClauseProof:
                 if source is None:
                     outcomes.append(_gap(f"{where}/{label}", label, f"{where}未能定位{label}实测值"))
                 else:
-                    checks.append(check_bounds(Read(value, source), _CG_MINIMUM, point_id=f"{where}/{label}", field=label, rule_quote=CG_LIMIT))
+                    checks.append(check_scalar(Read(value, source), _CG_MINIMUM, point_id=f"{where}/{label}", field=label, rule_quote=CG_LIMIT))
     acceptable = not outcomes and all(check.status == "PASS" for check in checks)
     if not other and judged is not None and judged != acceptable:
         notes.append(f"登记冲突：文件“测量系统是否合适”栏标“{'是' if judged else '否'}”，与实测值{'不' if judged else ''}达标矛盾，以实测值为准")
@@ -1558,7 +1539,8 @@ def clause_6(read: MsaFacts) -> ClauseProof:
             part_cells = [place.cell for row in own_rows if (place := row.fields.get("零件号")) is not None and place.cell is not None]
             at: list[Any] = list(part_cells or next((table["heading"] for table in own_tables if table["heading"]), []))
             asked = read.question("feature-list", ask, *at, span=True, merge_scope="batch")
-            return _open(read, "feature-list-choice", "特殊特性清单", f"同批次未提交PGQP1，回退的特殊特性清单有{len(lists)}份，尚不能确定按哪一份核对，需人工复核。", (), (asked,))
+            sites = (EvidenceSource(file_version_id=asked.file_version_id, kind="structure", locator=asked.locator),) if asked else ()
+            return _open(read, "feature-list", "特殊特性清单", f"同批次未提交PGQP1，回退的特殊特性清单有{len(lists)}份，尚不能确定按哪一份核对，需人工复核。", sites, (asked,))
         found = read.list_rows(ctx, lists[0])
         name = original_name(lists[0])
         header_parts: set[str] = set()

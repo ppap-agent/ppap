@@ -1,7 +1,6 @@
 """UAES sample inspection reports. Read the required items and each item's own acceptance evidence."""
 
 import re
-from collections import Counter
 from functools import partial
 from pathlib import Path
 
@@ -43,6 +42,7 @@ from audit.proofs import (
     UnreadGap,
     ValueComparison,
     Violated,
+    distinct_points,
 )
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
@@ -106,26 +106,11 @@ def unread_gaps(inspection: InspectionReports, places, label: str = "测量记�
     return gaps
 
 
-def distinct(outcomes):
-    """One proof point per id; repeated obligations on the same place keep their own entries."""
-    seen: Counter[str] = Counter()
-    result = []
-    for outcome in outcomes:
-        point = outcome.defect if isinstance(outcome, Violated) else outcome.gap if isinstance(outcome, Undetermined) else None
-        if point is not None:
-            seen[point.point_id] += 1
-            if seen[point.point_id] > 1:
-                point = point.model_copy(update={"point_id": f"{point.point_id}#{seen[point.point_id]}"})
-                outcome = Violated(defect=point) if isinstance(outcome, Violated) else Undetermined(gap=point)
-        result.append(outcome)
-    return tuple(result)
-
-
 def proof(inspection: InspectionReports, outcomes, notes=()) -> ClauseProof:
     """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
     sources = tuple(inspection.tables.reads.sources)
     count = max(1, len(sources))
-    return ClauseProof(outcomes=distinct(outcomes), notes=tuple(note for note in notes if note), scope=ReadScope(total=count, checked=count, searched_sources=sources))
+    return ClauseProof(outcomes=distinct_points(outcomes), notes=tuple(note for note in notes if note), scope=ReadScope(total=count, checked=count, searched_sources=sources))
 
 
 def met(inspection: InspectionReports, summary: str, notes=()) -> ClauseProof:

@@ -21,7 +21,6 @@ from agent.run import Controller
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest, freeze_published_finding
 from audit.proofs import ClauseProof
 from audit.protocol import ControllerFault
-from pydantic import ValidationError
 
 CODE = b"""from audit.clauses import clause
 from audit.proofs import ClauseProof, Undetermined, UnreadGap
@@ -59,10 +58,10 @@ def pdf(text: str | None) -> bytes:
     return document.tobytes()
 
 
-def build(target_bytes: bytes | None = None, target_name: str = "cp.xlsx", checker_code: bytes = CODE, rule_a: str = "A"):
+def build(target_bytes: bytes | None = None, target_name: str = "cp.xlsx", checker_code: bytes = CODE, rule_a: str = "A", reference="签字：张三"):
     programs = {"checker.py": checker_code}
     digest = checker_digest(programs)
-    sources = {"file-a": target_bytes or workbook(), "file-b": b"b", "reference": pdf("签字：张三")}
+    sources = {"file-a": target_bytes or workbook(), "file-b": b"b", "reference": pdf(reference)}
     names = {"file-a": target_name, "file-b": "b.txt", "reference": "ref.pdf"}
     inputs = tuple(FrozenInput(key, hashlib.sha256(raw).hexdigest(), "reference" if key == "reference" else "target", names[key]) for key, raw in sources.items())
     rules = {"type": "控制计划", "rules": [{"id": "A", "rule_to_check": rule_a}, {"id": "B", "rule_to_check": "B"}]}
@@ -333,7 +332,7 @@ def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(tmp
         ([met(cell_source("B2", "☆"))], False, "PASS", "excerpt_mismatch"),
         ([met(cell_source("B2", "★", sheet="缺失"))], False, "PASS", "locator_not_in_original"),
         ([met(pdf_source("签字：张三", version="foreign"))], False, "PASS", "file_not_in_round"),
-        ([met(pdf_source("签字：张三") | {"locator": {"kind": "pdf_page", "page": 1, "region": [1, 2, 3, 4]}})], False, "PASS", "locator_invalid"),
+        ([met(pdf_source("签字：张三") | {"locator": {"kind": "pdf_page", "page": 1, "region": [1, 2, 3, 4]}})], False, "PASS", "scanned_page"),
         ([met(pdf_source("签字：张三") | {"source_sha256": "0" * 64})], False, "PASS", "source_digest_mismatch"),
         ([met(pdf_source("签字：张三", version="file-a"))], True, "PASS", "scanned_page"),
         ([{"kind": "violated", "defect": target_defect("工序", cell_source("A2", "OP10"), "OP10", {"kind": "in_set", "allowed": ["OP20"]}, "伪造要求")}], False, "NG", "rule_quote_not_in_clause"),
@@ -680,7 +679,7 @@ def cpk_round(*, criterion="limit", result="proof", check_second=False, reading=
 from audit.clauses import clause, clause_rule_text
 from audit.models import EvidenceSource, ExcelCell
 from audit.proofs import BoundsCriterion, ClauseProof, ReadScope, Undetermined, UnreadGap
-from audit.tools.audit_ir import Read, check_bounds
+from audit.tools.audit_ir import Read, check_scalar
 
 limit = BoundsCriterion(unit="Cpk", lower=Decimal("1.33"), lower_inclusive=False)
 
@@ -688,10 +687,10 @@ def check(doc, batch):
     if doc.file_version_id != "file-a":
         return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
     source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B2"), excerpt={reading!r})
-    proof = check_bounds(Read({reading!r}, source), {criterion}, point_id="observation", field="Cpk", rule_quote=clause_rule_text(doc,batch))
+    proof = check_scalar(Read({reading!r}, source), {criterion}, point_id="observation", field="Cpk", rule_quote=clause_rule_text(doc,batch))
     if {check_second}:
         second = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B3"), excerpt="1")
-        second_proof = check_bounds(Read("1", second), limit, point_id="second", field="Cpk", rule_quote=clause_rule_text(doc,batch))
+        second_proof = check_scalar(Read("1", second), limit, point_id="second", field="Cpk", rule_quote=clause_rule_text(doc,batch))
     return {result}
 
 check_a = clause("A", field_criteria={{"Cpk": limit}})(check)
@@ -839,12 +838,11 @@ def test_a_predicate_that_is_satisfied_cannot_change_the_program_verdict(tmp_pat
     snapshot, sources, spec, suite = build(rule_a=rule)
     defect = target_defect("尺寸", cell_source("C2", "12"), "12", {"kind": "in_bounds", "value": "12", "unit": "mm", "upper": "20"}, rule)
     write = correct_first([{"kind": "violated", "defect": defect}])
-    with pytest.raises(ValidationError, match="target_expect_not_violated"):
-        DeepReview.model_validate({"file_version_id": "file-a", "reviews": write("file-a", [{"clause_id": "A"}], None)})
     controlled_pi(monkeypatch, write)
     result = run(tmp_path, snapshot, sources, spec, suite)
     assert by_clause(result)[("file-a", "A")].status == "UNABLE"
-    assert result.coverage.checker_execution["targets"][0]["deep_review"] == {"state": "degraded", "reason": "deep_review_invalid"}
+    assert result.coverage.checker_execution["targets"][0]["deep_review"] == {"state": "completed"}
+    assert by_clause(result)[("file-a", "B")].locator["semantic"]["deep_review"]["decision"] == "confirmed"
 
 
 @pytest.mark.parametrize("tamper", ["legacy_evidence", "status", "rule_quote", "source_digest", "blank_at_nonempty_cell"])
@@ -878,8 +876,9 @@ def test_host_rejects_tampered_corrections_and_keeps_program_verdicts(tmp_path, 
     result = run(tmp_path, snapshot, sources, spec, suite, TamperingGuest(tmp_path))
     kept = by_clause(result)[("file-a", "A")]
     assert kept.status == "UNABLE" and "No evidence" in kept.suggestions
-    assert "deep_review" not in kept.locator["semantic"]
-    assert result.coverage.checker_execution["targets"][0]["deep_review"] == {"state": "degraded", "reason": "deep_review_invalid"}
+    assert kept.locator["semantic"]["deep_review"]["decision"] == "rejected"
+    assert result.coverage.checker_execution["targets"][0]["deep_review"] == {"state": "completed"}
+    assert by_clause(result)[("file-a", "B")].locator["semantic"]["deep_review"]["decision"] == "confirmed"
 
 
 def test_a_target_whose_review_fails_or_differs_keeps_its_program_result_and_says_so(tmp_path, monkeypatch):
@@ -1238,8 +1237,10 @@ def test_same_verdict_edits_one_frozen_point_only(tmp_path, action):
     # A replay from another frozen round must never change the effective view.
     different_round = replace(snapshot, round_id="later")
     rerun, states, audit = merge_reviews(different_round, result, raw, OriginalReader(different_round, sources, tmp_path))
-    assert states["file-a"] == {"state": "degraded", "reason": "deep_review_invalid"}
-    assert rerun["findings"][0] == result["findings"][0] and ("file-a", "A") not in audit
+    assert states["file-a"] == {"state": "completed"}
+    assert rerun["findings"][0] == result["findings"][0]
+    assert audit["file-a", "A"]["rejection"] == "stale_baseline"
+    assert audit["file-a", "B"]["decision"] == "confirmed"
 
 
 @pytest.mark.parametrize(
@@ -1367,9 +1368,9 @@ def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_
             field="零件号",
             left_role="参考文件",
             right_role="控制计划",
-            left_value="签字：张三",
+            left_value="件号：P-REF",
             right_value="P-WRONG",
-            left_source=EvidenceSource(file_version_id="reference", kind="structure", locator=PdfPage(page=1), excerpt="签字：张三"),
+            left_source=EvidenceSource(file_version_id="reference", kind="structure", locator=PdfPage(page=1), excerpt="件号：P-REF"),
             right_source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelRange(sheet="CP", start="A2", end="B2"), excerpt="P-WRONG\\nOP10"),
         )"""
         if part_kind == "conflict_defect"
@@ -1378,9 +1379,9 @@ def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_
             mode="wrong_part",
             document="参考图纸",
             part_number="P-WRONG",
-            found_part_number="张三",
+            found_part_number="P-REF",
             checked_versions=(doc.file_version_id, "reference"),
-            sources=(EvidenceSource(file_version_id="reference", kind="structure", locator=PdfPage(page=1), excerpt="张三"),),
+            sources=(EvidenceSource(file_version_id="reference", kind="structure", locator=PdfPage(page=1), excerpt="P-REF"),),
         )"""
     )
     code = f"""from audit.clauses import clause
@@ -1419,7 +1420,7 @@ def check_a(doc, batch):
 check_b = clause("B")(check_a)
 """.encode()
 
-    snapshot, sources, spec, suite = build(target_bytes=_part_and_date_workbook(), checker_code=code, rule_a=rule)
+    snapshot, sources, spec, suite = build(target_bytes=_part_and_date_workbook(), checker_code=code, rule_a=rule, reference="件号：P-REF")
 
     # 1. If Deep Review checks only the part number and attempts a whole-clause override, it is blocked and missing date stays.
     controlled_pi(monkeypatch, correct_first([met(cell_source("B2", "OP10"))], "仅核对了零件号"))
@@ -1436,7 +1437,7 @@ check_b = clause("B")(check_a)
     patches = (
         [{"point_id": "part", "source_index": 1, "action": "narrow_to_cell", "cell": "A2", "excerpt": "P-WRONG"}]
         if part_kind == "conflict_defect"
-        else [{"point_id": "part", "source_index": 0, "action": "replace_excerpt", "excerpt": "签字：张三"}]
+        else [{"point_id": "part", "source_index": 0, "action": "replace_excerpt", "excerpt": "件号：P-REF"}]
     )
 
     def amend_part_only(target, rows, stage):
@@ -1460,8 +1461,8 @@ check_b = clause("B")(check_a)
         assert pub_sem["proof_points"][0]["right_source"]["locator"] == {"kind": "xlsx_cell", "sheet": "CP", "cell": "A2"}
         assert all(src["locator"] != {"kind": "xlsx_range", "sheet": "CP", "start": "A2", "end": "B2"} for src in pub_sem["sources"])
     else:
-        assert pub_sem["proof_points"][0]["sources"][0]["excerpt"] == "签字：张三"
-        assert [src["excerpt"] for src in pub_sem["sources"] if src["file_version_id"] == "reference"] == ["签字：张三"]
+        assert pub_sem["proof_points"][0]["sources"][0]["excerpt"] == "件号：P-REF"
+        assert [src["excerpt"] for src in pub_sem["sources"] if src["file_version_id"] == "reference"] == ["件号：P-REF"]
 
 
 def test_value_from_another_operation_cannot_overturn_a_target_defect(tmp_path, monkeypatch):
@@ -1661,3 +1662,132 @@ check_b = clause("B")(check_a)
     unrelated_finding = by_clause(run(tmp_path, snapshot3, dict(sources3), spec3, suite3))[("file-a", "A")].model_dump()
     assert unrelated_finding["status"] == "NG"
     assert unrelated_finding["locator"]["semantic"]["deep_review"]["rejection"] == "checkpoint_not_satisfied"
+
+
+def test_one_invalid_correction_does_not_reject_its_valid_sibling(tmp_path, monkeypatch):
+    def write(target, rows, stage):
+        reviews = correct_first([met(cell_source("E2", "张三"), pdf_source("签字：张三"))])(target, rows, stage)
+        if target == "file-a":
+            reviews[1].update(decision="corrected", outcomes=[{"kind": "violated", "defect": {}}])
+        return reviews
+
+    controlled_pi(monkeypatch, write)
+    found = by_clause(run(tmp_path, *signer_round(agree=True)))
+    assert found["file-a", "A"].status == "PASS"
+    assert found["file-a", "B"].status == "UNABLE"
+    assert found["file-a", "B"].locator["semantic"]["deep_review"]["decision"] == "rejected"
+
+
+def n10_rows():
+    from audit.standard_suites import predefined_directory_suites
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "产品过程CCSC特性管理清单"
+    sheet.append(["工序流程编号", "P阶段Cpk结果"])
+    for i in range(13):
+        sheet.append([f"OP{i}", 1.5])
+    data = io.BytesIO()
+    book.save(data)
+    snapshot, sources, *_ = build(data.getvalue())
+    suite = next(s for s in predefined_directory_suites() if s.source_path == "nio/N10")
+    digest = checker_digest(suite.program_files)
+    target = FrozenTarget(
+        "file-a", suite.revision_digest, suite.suite_key, suite.revision_digest, json.loads(suite.files["rules.json"]), RuleBinding(suite.suite_key, digest, {"N10:1": suite.entrypoints["N10:1"]})
+    )
+    return replace(snapshot, targets=(target,), inputs=snapshot.inputs[:1]), {"file-a": sources["file-a"]}, {digest: suite.program_files}
+
+
+def test_review_only_supplies_the_thirteenth_n10_reading(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from agent.deep_review import check_review, merge_reviews
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+    from audit.tools.audit_ir import Unread
+    from audit.tools.layout_extractors import WorksheetFacts
+
+    read = WorksheetFacts.read
+
+    def partial(self, row, col, **kwargs):
+        fact = read(self, row, col, **kwargs)
+        return Unread("读取中断", self.source(row, col)) if (row, col) == (14, 2) else fact
+
+    snapshot, sources, programs = n10_rows()
+    with monkeypatch.context() as patch:
+        patch.setattr(WorksheetFacts, "read", partial)
+        result = run_audit(snapshot, sources, programs)
+    (finding,) = result["findings"]
+    assert finding["status"] == "UNABLE"
+    assert len(finding["proof"]["target_checks"]) == 13
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    for address, status in (("B13", "UNABLE"), ("B14", "PASS")):
+        row = {"clause_id": "N10:1", "decision": "corrected", "reason": "核实末行", "outcomes": [met(cell_source(address, "1.5", "产品过程CCSC特性管理清单"))]}
+        review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [row]})
+        records = check_review(review, target=snapshot.targets[0], program={"N10:1": finding}, reader=reader, unavailable=frozenset(), send_delta=True)
+        raw = {"file-a": {"state": "completed", "reviews": records}}
+        merged, states, receipts = merge_reviews(snapshot, result, raw, reader, criteria=_host_criteria(snapshot, programs, datetime.now()))
+        assert states["file-a"]["state"] == "completed"
+        assert merged["findings"][0]["status"] == status, receipts
+        if status == "PASS":
+            assert len(records[0]["proof"]["outcomes"]) == 1
+            assert len(merged["findings"][0]["proof"]["target_checks"]) == 13
+
+
+@pytest.mark.parametrize("tamper", ["threshold", "excerpt", "substitute_row", "omit_row"])
+def test_host_rechecks_the_installed_criterion_and_original(tmp_path, tamper):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+
+    snapshot, sources, programs = n10_rows()
+    result = run_audit(snapshot, sources, programs)
+    (finding,) = result["findings"]
+    assert finding["status"] == "PASS"
+    proof = finding["proof"]
+    if tamper == "substitute_row":
+        proof["target_checks"][-1]["locator"] = proof["target_checks"][0]["locator"]
+        proof["outcomes"][-1] = proof["outcomes"][0]
+    elif tamper == "omit_row":
+        proof["target_checks"].pop()
+        proof["outcomes"].pop()
+    elif tamper == "threshold":
+        proof["target_checks"][0]["expect"]["lower"] = "1.20"
+    else:
+        proof["outcomes"][0]["witnesses"][0]["excerpt"] = "9.99"
+    checked = _validate_output(snapshot, result, reader=OriginalReader(snapshot, sources, tmp_path), criteria=_host_criteria(snapshot, programs, datetime.now()))
+    assert checked["findings"][0]["status"] == "ERR"
+
+
+@pytest.mark.parametrize("kind", ["pdf_cell", "pdf_page"])
+def test_review_accepts_only_the_frozen_pdf_cell_or_region(tmp_path, kind):
+    import fitz
+    from agent.deep_review import check_review
+    from audit.models import EvidenceSource, coerce_locator
+    from audit.tools.audit_ir import Unread, check_in_set
+
+    with fitz.open() as document:
+        page = document.new_page()
+        for x in (50, 140, 230):
+            page.draw_line((x, 50), (x, 140))
+        for y in (50, 80, 110, 140):
+            page.draw_line((50, y), (230, y))
+        for i, labels in enumerate((("OP", "Result"), ("A", "OK"), ("B", "OK"))):
+            for j, text in enumerate(labels):
+                page.insert_text((55 + 90 * j, 65 + 30 * i), text, fontsize=10)
+        snapshot, sources, *_ = build(document.tobytes(), "result.pdf")
+    reader = OriginalReader(snapshot, sources, tmp_path)
+
+    def site(row):
+        if kind == "pdf_cell":
+            return {"kind": kind, "page": 1, "row": row, "column": 2}
+        return {"kind": kind, "page": 1, "region": [140, 20 + 30 * row, 230, 50 + 30 * row]}
+
+    evidence = EvidenceSource(file_version_id="file-a", kind="structure", locator=coerce_locator(site(2)))
+    baseline = check_in_set(Unread("待核", evidence), allowed=("OK",), point_id="result", field="Result", rule_quote="A")
+    program = {"A": {"proof": baseline.model_dump(mode="json"), "status": "UNABLE"}}
+    for row, expected in ((2, "corrected"), (3, "rejected"), (99, "rejected")):
+        correction = {"clause_id": "A", "decision": "corrected", "reason": "核实 A 行", "outcomes": [met(source(site(row), "OK"))]}
+        review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [correction]})
+        (record,) = check_review(review, target=snapshot.targets[0], program=program, reader=reader, unavailable=frozenset())
+        assert record["decision"] == expected, record

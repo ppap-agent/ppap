@@ -16,7 +16,7 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from audit.contracts import AuditResultItem, EvidenceSource, proof_result_fields, reviewed_finding_reason
-from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfBlock, PdfCell, PdfPage, WordCell, WordParagraph, public_locator
+from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfBlock, PdfCell, PdfPage, WordCell, WordParagraph, public_locator
 from audit.proofs import (
     AllOf,
     AnyOf,
@@ -24,6 +24,7 @@ from audit.proofs import (
     BooleanFactEvaluation,
     BoundsCriterion,
     ClauseProof,
+    ColumnCriterion,
     ConditionalCriterion,
     ConflictDefect,
     EqualsExpect,
@@ -536,12 +537,14 @@ class _ProofTextReader:
                 return True
             except ValueError:
                 return False
-        if isinstance(locator, (ExcelCell, ExcelRange)):
+        if isinstance(locator, (ExcelSheet, ExcelCell, ExcelRange)):
             if fmt not in {".xlsx", ".xlsm", ".xls"}:
                 return False
             tables = [table for table in original.get("tables", ()) if table["id"] == locator.sheet]
             if len(tables) != 1:
                 return False
+            if isinstance(locator, ExcelSheet):
+                return True
             table = tables[0]
             max_rows, max_cols = max(1, int(table["rows"])), max(1, int(table["cols"]))
             if isinstance(locator, ExcelCell):
@@ -876,7 +879,10 @@ class ProofChecker:
             if text_reader is None or isinstance(locator, FileSpan):
                 continue
             try:
-                if source.kind != "structure":
+                if isinstance(locator, ExcelSheet) and source.kind == "structure" and source.excerpt:
+                    errors.append("sheet_has_no_scalar_value")
+                    continue
+                if source.kind != "structure" or isinstance(locator, ExcelSheet):
                     exists = exists_fn(version, locator) if callable(exists_fn) else text_reader(version, locator) is not None
                     if not exists:
                         errors.append("locator_not_in_original")
@@ -945,6 +951,19 @@ class ProofChecker:
                     errors.append("measurement_formula_bounds_mismatch")
         if field_criteria is not None:
             declarations = {field: value if isinstance(value, tuple) else (value,) for field, value in field_criteria.items()}
+            # Re-select native rows from the installed declaration, independently of submitted
+            # counts, point ids and excerpts. Converted files retain their original mapped sites.
+            for field, items in declarations.items():
+                for item in items:
+                    if not isinstance(item, ColumnCriterion) or not _whole_clause:
+                        continue
+                    load = getattr(text_reader, "native_workbook", None)
+                    if load is not None and (doc := load(target_version)) is not None:
+                        selected = item.select(doc, field, rule_text)
+                        observed_sites = tuple((c.point_id, c.locator) for c in checks if c.field == field)
+                        if (selected and selected != observed_sites) or (not selected and proof.status in {"PASS", "NA"}):
+                            errors.append("selected_field_mismatch")
+            declarations = {field: tuple(item.criterion if isinstance(item, ColumnCriterion) else item for item in items) for field, items in declarations.items()}
             if any(isinstance(item, RelationCriterion) for values in declarations.values() for item in values):
                 for relation in proof.relation_checks:
                     if not any(isinstance(item, RelationCriterion) and item.accepts(relation, target_version) for item in declarations.get(relation.left_role, ())):
@@ -1038,7 +1057,10 @@ class ProofChecker:
                 if point.mode == "wrong_part":
                     assert point.found_part_number is not None
                     if not any(
-                        source.file_version_id != target_version and source.file_version_id in versions and "".join(point.found_part_number.split()) in "".join(source.excerpt.split())
+                        source.file_version_id != target_version
+                        and source.file_version_id in versions
+                        and point.identifies_part(source.excerpt)
+                        and point.identifies_part(originals_by_source.get(source, source.excerpt))
                         for source in point.sources
                     ):
                         errors.append("wrong_part_source_mismatch")

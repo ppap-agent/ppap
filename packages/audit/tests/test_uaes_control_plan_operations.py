@@ -333,8 +333,8 @@ def test_cross_document_gaps_survive_unreadable_independent_peer(tmp_path, fault
     for check, expected_value in ((clause_7, "抛丸"), (clause_8, "孔径 30±0.1")):
         item = check(plan, batch)
         assert item.status == ("UNABLE" if covered else "NG"), item.suggestions
-        # A gap proved in the flow chart ends the reading: a PFMEA whose table is unreadable is then never opened.
-        assert ("PFMEA" in item.suggestions and "需人工复核" in item.suggestions) == (covered or fault == "unreadable-identity")
+        # A proved flow defect must not hide an independent PFMEA gap.
+        assert "PFMEA" in item.suggestions and "需人工复核" in item.suggestions
         if not covered:
             assert not complete(item.proof)
             assert expected_value in item.suggestions

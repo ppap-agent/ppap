@@ -30,6 +30,7 @@ from audit.checker_lib.li.proof_shard_a import (
 from audit.clauses import PreparedProof, UnreadableOriginal, clause, quote_clause
 from audit.contracts import GroupContextInput
 from audit.engine.checkers.dimension_measurement_policy import (
+    STRICT_OK,
     classify_quality_standard,
     comparable_unit,
     contains_strict_ok_token,
@@ -37,13 +38,13 @@ from audit.engine.checkers.dimension_measurement_policy import (
     is_strict_ok_text,
     measurement_quantities,
     quantity_unit,
-    split_tokens,
 )
 from audit.kinds import PpapDocumentType
 from audit.models import PdfPage
 from audit.proofs import ClauseProof, Met, NonEmptyExpect, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.audit_ir import Read, Unread, check_scalar
+from audit.tools.audit_ir import Read, Unread, check_each, check_scalar
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, issue_proof
+from audit.tools.compare import split_tokens
 from documents.original import Original
 
 _DOC_TYPE = PpapDocumentType.DIMENSION_MEASUREMENT_REPORT
@@ -89,7 +90,7 @@ def clause_5(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     return _check_rows(doc, batch, 5)
 
 
-@clause("L01:6", formats=STANDARD_TABLE_FORMATS)
+@clause("L01:6", formats=STANDARD_TABLE_FORMATS, field_criteria={_DATA: STRICT_OK})
 def clause_6(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check_rows(doc, batch, 6)
 
@@ -233,10 +234,8 @@ def _check_rows(doc: Original, batch: GroupContextInput, number: int) -> ClauseP
                     _check_duplicates(findings, cells)
                 elif number == 6:
                     checked = True
-                    for cell in cells:
-                        fact = findings.read(_DATA, cell)
-                        if fact is not None and not is_strict_ok_text(fact.raw):
-                            findings.defect(_DATA, "非尺寸检查数据只应填写 OK 或合格", f"非尺寸数据不合规: {fact.raw}", fact.source)
+                    selected = [(findings.point(_DATA), carrier.translate_fact(cell)) for cell in cells]
+                    findings.add_proof(check_each(selected, STRICT_OK, field=_DATA, rule_quote=rule))
         if not checked and not findings.outcomes and number in {3, 4, 6}:
             observation = {3: "未识别到可校验的尺寸区检查数据", 4: "未找到供方检查方法/检查工具列的可检查内容", 6: "未识别到非尺寸区域数据"}[number]
             findings.defect(_DATA, "至少应有一条可检查的记录", observation, *findings.searched)

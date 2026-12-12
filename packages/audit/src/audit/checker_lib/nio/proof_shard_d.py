@@ -173,9 +173,6 @@ class Draft:
         return True
 
     def finish(self, scope: ReadScope | None = None, *, notes: Sequence[str] = (), summary: str = "") -> Proof:
-        if scope is not None and scope.unread:
-            # A region that holds an unreadable cell cannot itself be cited as read text.
-            scope = scope.model_copy(update={"searched_sources": ()})
         outcomes = list(self.outcomes)
         if self.clean and (self.witnesses or not outcomes):
             outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary))
@@ -229,16 +226,6 @@ def read_of(row: DetailRow, role: str) -> Read[Any] | None:
 def text_of(row: DetailRow, role: str) -> str:
     fact = read_of(row, role)
     return "" if fact is None or fact.raw is None else str(fact.raw)
-
-
-def after_blank_run(rows: Sequence[DetailRow], run: int = 6) -> tuple[DetailRow, ...]:
-    """Rows up to the first stretch of ``run`` skipped (blank) rows: the table ends there."""
-    kept: list[DetailRow] = []
-    for row in rows:
-        if kept and row.row_index - kept[-1].row_index - 1 >= run:
-            break
-        kept.append(row)
-    return tuple(kept)
 
 
 def sheet_ref(sheet: Worksheet) -> str:
@@ -723,7 +710,7 @@ def annual_columns(
     empty: str,
     quotes: Sequence[str] = (),
     stop: Sequence[str] = (),
-    keep: Callable[[DetailRow], bool] | None = None,
+    stop_after_empty: int | None = None,
 ) -> Proof:
     with annual(doc, batch, clause_id, *quotes) as (draft, sheets, early, _):
         if early is not None:
@@ -731,28 +718,22 @@ def annual_columns(
         assert draft is not None
         scopes: list[ReadScope] = []
         for sheet in sheets:
-            table = draft.carrier.required_table(sheet, columns, tuple(columns), stop_tokens=stop)
+            table = draft.carrier.required_table(
+                sheet,
+                columns,
+                tuple(columns),
+                stop_tokens=stop,
+                stop_after_empty=stop_after_empty,
+                row_filter=lambda fields: any(not isinstance(fact, Read) or not is_blank(fact.raw, ISSUE_BLANK) for fact in fields.values()),
+            )
             scopes.append(table.scope)
             if header_failure(draft, table, sheet, f"年度试验要求表格须含{'、'.join(columns)}列", quotes=quotes):
                 continue
-            rows = after_blank_run(tuple(row for row in table.rows if keep is None or keep(row)))
-            if not rows:
-                if table.scope.unread:
-                    for row in table.rows:
-                        row_gaps(draft, sheet, row, tuple(columns))
-                else:
-                    draft.fail(f"{sheet.title}!数据行", f"年度试验要求表格须有{empty}", f"{sheet_ref(sheet)}没有{empty}", table.scope.searched_sources, quotes=quotes, scope=table.scope)
-                continue
-            for row in rows:
+            if not table.rows and not table.scope.unread:
+                draft.fail(f"{sheet.title}!数据行", f"年度试验要求表格须有{empty}", f"{sheet_ref(sheet)}没有{empty}", table.scope.searched_sources, quotes=quotes, scope=table.scope)
+            for row in table.rows:
                 row_check(draft, sheet, row, table.scope)
         return draft.finish(ReadScope.combine(*scopes), summary="各行符合要求")
-
-
-def filled_either(*roles: str) -> Callable[[DetailRow], bool]:
-    def keep(row: DetailRow) -> bool:
-        return any((fact := read_of(row, role)) is not None and not is_blank(fact.raw, ISSUE_BLANK) for role in roles)
-
-    return keep
 
 
 def check_frequency(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadScope) -> None:
@@ -776,10 +757,10 @@ def check_frequency(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadS
 
 
 def check_sample_count(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadScope) -> None:
-    fact = read_of(row, "样本数量")
-    assert fact is not None
-    if is_blank(fact.raw, ISSUE_BLANK):
+    if row_gaps(draft, sheet, row, ("样本数量",)):
         return
+    fact = row.fields["样本数量"]
+    assert isinstance(fact, Read)
     if re.search(r"\d", "".join(str(fact.raw).split())):
         draft.witness(fact.source)
     else:

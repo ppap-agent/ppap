@@ -50,7 +50,7 @@ from audit.engine.rule_engine.context import unable as incomplete
 from audit.kinds import PpapDocumentType
 from audit.models import FileSpan
 from audit.proofs import BoundsCriterion, ClauseProof, Defect, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.audit_ir import Read, check_bounds
+from audit.tools.audit_ir import Read, check_scalar
 from audit.tools.batch import original_name, registered_counterparts
 from audit.tools.compare import any_of, same_unique
 from audit.tools.relations import matching_rows
@@ -392,7 +392,7 @@ def _compare_row_values(read: Rows) -> ClauseProof:
     all_scored = True
 
     def check_score(source: EvidenceSource, label: str, where: str, quote: str) -> bool:
-        check = check_bounds(Read(source.excerpt, source), _INITIAL_SCORE, point_id=f"{where}/score-{label}", field=f"初始{label}", rule_quote=quote)
+        check = check_scalar(Read(source.excerpt, source), _INITIAL_SCORE, point_id=f"{where}/score-{label}", field=f"初始{label}", rule_quote=quote)
         score_proofs.append(check)
         points.extend(outcome.defect for outcome in check.outcomes if isinstance(outcome, Violated))
         return check.status == "PASS"

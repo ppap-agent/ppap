@@ -30,7 +30,7 @@ from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource
 from audit.proofs import BoundsCriterion, ClauseProof, ConditionalCriterion, InSetExpect, bound_value, is_blank_token
-from audit.tools.audit_ir import RawFact, Read, Unread, check_bounds
+from audit.tools.audit_ir import RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, unique_point_id
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import DetailRow
@@ -341,7 +341,7 @@ def _compare_formula(
         evidence.gap(field, "缺少可逐格重算的同一测点原件数值和位置", fact_sources(*translated))
         return
     criterion = BoundsCriterion(unit="原值", lower=bounds[0], upper=bounds[1], operands=operands, require_number=True)
-    proof = check_bounds(actual, criterion, point_id=unique_point_id(evidence._ids, field), field=field, rule_quote=evidence.rule_text)
+    proof = check_scalar(actual, criterion, point_id=unique_point_id(evidence._ids, field), field=field, rule_quote=evidence.rule_text)
     evidence.outcomes.extend(proof.outcomes)
     evidence.target_checks.extend(proof.target_checks)
 
@@ -397,7 +397,7 @@ def _calculation(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow, 
 
 def _threshold(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow, *, metric: str) -> None:
     fact = evidence.carrier.translate_fact(row.fields[metric])
-    proof = check_bounds(fact, _METRIC_BOUND, point_id=f"{table.sheet.title}/{row.row_index}/{metric}", field=metric, rule_quote=evidence.rule_text)
+    proof = check_scalar(fact, _METRIC_BOUND, point_id=f"{table.sheet.title}/{row.row_index}/{metric}", field=metric, rule_quote=evidence.rule_text)
     evidence.outcomes.extend(proof.outcomes)
     evidence.target_checks.extend(proof.target_checks)
     if isinstance(fact, Read) and (value := bound_value(str(fact.raw), _METRIC_BOUND.unit)) is not None and Decimal("0.33") < abs(value) <= _METRIC_LIMIT:

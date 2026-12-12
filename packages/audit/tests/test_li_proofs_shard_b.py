@@ -1386,3 +1386,10 @@ def test_an_unlabelled_row_with_content_is_checked_and_the_signature_row_ends_th
 
     assert check(tmp_path, tooling(rows), "L10", 6).status == "NG"
     assert check(tmp_path, tooling([tooling_row()]), "L10", 6, name="ok.xlsx").status == "PASS"
+
+
+def test_dvp_ambiguous_result_column_is_not_missing(tmp_path):
+    workbook = dvp()
+    workbook.active["Q7"] = "试验结果"
+    workbook.active.merge_cells("Q7:Q8")
+    assert check(tmp_path, workbook, "L02", 6).status == "UNABLE"
