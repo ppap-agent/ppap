@@ -3301,6 +3301,36 @@ def test_a_round_submitted_before_its_attachments_were_kept_is_never_taken_for_c
         assert space.summary()["voided"] is None and len(host.comments) == 1
 
 
+def test_resubmission_charges_only_the_current_files_and_keeps_each_rounds_inputs(auth_store_factory, monkeypatch):
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        space.submit_round()
+        space.approve()
+        space.write_all()
+        first = space.finish_round(ng=1)
+        space.write_all()
+        original = dict(space.host.files[0])
+        extra = {**original, "uid": "another-control-plan", "name": "另一份控制计划.xlsx"}
+        space.contents[extra["uid"]] = workbook_bytes("另一零件的控制计划")
+        rounds = [(first, {original["uid"]})]
+        total_files = 1
+        for files in ([original, extra], [extra], [extra]):
+            space.host.files[:] = files
+            space.summary()
+            space.write_all()
+            assert space.summary()["can_submit"]
+            current = space.written_round(ng=1)
+            rounds.append((current, {file["uid"] for file in files}))
+            total_files += len(files)
+            count, usage = space.charged()
+            assert count == len(rounds) and sorted(row[1] for row in usage) == [500] * total_files
+            listed = space.items()
+            assert listed["round"] == {"id": current, "number": count}
+            assert {group["file"] for group in listed["groups"]} == {file["name"] for file in files}
+        with space.seed._conn() as conn:
+            kept = conn.execute("SELECT round_id, materials FROM product.meego_submissions WHERE state = 'accepted'").fetchall()
+        assert {str(rid): {file["uid"] for file in materials} for rid, materials in kept} == dict(rounds)
+
+
 def test_a_round_whose_materials_changed_meanwhile_writes_no_conclusion_and_says_why(auth_store_factory, monkeypatch):
     from product.meego_writeback import void_text
     from product.store import meego_writebacks
