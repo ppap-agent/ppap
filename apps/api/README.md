@@ -6,6 +6,7 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 - 职责：身份/会话、租户与对象授权、文件版本、任务受理与幂等、上传准备草稿、结果与历史读取、人工复核、用量与飞书适配；共享产品编排归 `product`，持久化归 `product.store`。
 - 不负责：OCR、LibreOffice 转换、长模型/审核执行和 Worker 租约，这些在 Worker。
 - 生产 JSON 日志带 `request_id` / `tenant_id` / `round_id`，响应带 `X-Request-ID`；不记录 token 或客户内容。
+- 已启用的飞书项目接口在 `http_request` 中记录 `meego_api_calls`。这是本次前台请求向配置的飞书项目 OpenAPI 发起的 HTTP 请求次数，含取凭证和未获成功回执的尝试。按同一 `request_id` 对应入口、HTTP 结果与耗时 `ms`。独立后台作业另计，套餐额度以飞书账单为准。
 - MCP 服务合同见下文「MCP」；测试见 [tests/README](../../tests/README.md)。
 
 ## 授权与签字

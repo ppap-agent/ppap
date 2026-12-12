@@ -8,6 +8,8 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import escape
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -105,6 +107,23 @@ from api.usage_search import register_usage_search_route
 Probe = Callable[[Settings], dict[str, str]]
 
 
+@dataclass
+class _MeegoTraffic:
+    prefix: str
+    calls: int = 0
+
+
+# Sync FastAPI handlers inherit the inbound request's context in their thread. Only that request's
+# counter is shared with its HTTPX hook. Independent worker threads have no foreground request.
+_meego_traffic: ContextVar[_MeegoTraffic | None] = ContextVar("meego_traffic", default=None)
+
+
+def _count_meego_call(outgoing: httpx.Request) -> None:
+    traffic = _meego_traffic.get()
+    if traffic is not None and str(outgoing.url).startswith(traffic.prefix):
+        traffic.calls += 1
+
+
 def _cookie_kwargs(settings: Settings) -> dict:
     return {
         "httponly": True,
@@ -171,6 +190,10 @@ def create_app(
     store = auth_store or build_product_store(settings)
     meego_store = MeegoStore(store)
     http = http or httpx.Client()
+    request_hooks = getattr(http, "event_hooks", {}).get("request") if settings.meego_enabled() else None
+    meego_api_prefix = str(httpx.URL(settings.meego_base_url.rstrip("/") + "/open_api/")) if request_hooks is not None else ""
+    if request_hooks is not None and _count_meego_call not in request_hooks:
+        request_hooks.append(_count_meego_call)
     mcp_server = None
 
     @asynccontextmanager
@@ -322,6 +345,8 @@ def create_app(
                 request.state.action_params = actions.parameters(await request.body(), content_type)
             elif content_type:
                 request.state.action_params = {"content_type": content_type.split(";")[0], "bytes": int(request.headers.get("content-length") or 0)}
+        traffic = _MeegoTraffic(meego_api_prefix) if meego_api_prefix and path.startswith("/integrations/meego/") else None
+        traffic_token = _meego_traffic.set(traffic)
         try:
             try:
                 response = await call_next(request)
@@ -347,10 +372,12 @@ def create_app(
                     path=path,
                     status=response.status_code,
                     ms=int((time.perf_counter() - started) * 1000),
+                    meego_api_calls=traffic.calls if traffic is not None else None,
                 )
             response.headers["x-request-id"] = request_id
             return response
         finally:
+            _meego_traffic.reset(traffic_token)
             reset(tokens)
 
     def require_file(request: Request, file_id: str, *, modify: bool = False):

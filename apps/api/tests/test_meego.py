@@ -601,6 +601,40 @@ def form_fields(host: FieldDefinitionHost) -> None:
     review_fields(host)
 
 
+def test_meego_request_log_counts_only_its_own_platform_calls(auth_store_factory, monkeypatch):
+    from product.logs import REQUEST_ID
+
+    host = FieldDefinitionHost()
+    store = auth_store_factory(registered(host), reset=False, role="api")
+    together = Barrier(2)
+    arrived = []
+    reported = {}
+
+    def route(req):
+        if req.url.host == "other.invalid":
+            return httpx.Response(200)
+        arrived.append(REQUEST_ID.get())
+        if req.url.path.endswith("/all-types"):
+            together.wait(timeout=10)
+            http.get("https://other.invalid/open_api/example")
+        return host(req)
+
+    def logged(event, **fields):
+        if event == "http_request":
+            reported[REQUEST_ID.get()] = fields["meego_api_calls"]
+
+    monkeypatch.setattr("api.emit", logged)
+    with httpx.Client(transport=httpx.MockTransport(route)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        path = "/integrations/meego/configuration"
+        body = {"code": "good-code", "project_key": "A"}
+        index = pool.submit(client.post, path, json=body, headers={"x-request-id": "test-index-read"})
+        selected = pool.submit(client.post, path, json={**body, "work_item_type_key": "story"}, headers={"x-request-id": "test-selected-read"})
+        assert index.result().status_code == selected.result().status_code == 200
+        assert client.post(path, json={}, headers={"x-request-id": "test-empty-read"}).status_code == 400
+    assert reported == {key: arrived.count(key) for key in ("test-index-read", "test-selected-read", "test-empty-read")}
+    assert reported["test-selected-read"] > 0 and reported["test-index-read"] > 0 and reported["test-empty-read"] == 0
+
+
 def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type(auth_store_factory):
     host = FieldDefinitionHost()
     form_fields(host)
