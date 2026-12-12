@@ -22,11 +22,11 @@ from audit.proofs import (
     AnyOf,
     BlockedGap,
     BooleanFactEvaluation,
+    BoundEach,
     BoundsCriterion,
     BoundSearch,
     ClauseCriteria,
     ClauseProof,
-    ColumnCriterion,
     ConditionalCriterion,
     ConflictDefect,
     EqualsExpect,
@@ -519,6 +519,12 @@ class _ProofTextReader:
         original = self._structure(version)
         return original is not None and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"} and inspect_text_window(original, area) is not TextWindow.UNREAD
 
+    def native_workbook(self, version: str):
+        from documents.original import Original
+
+        path = self._paths.get(version)
+        return Original(version, path) if path and path.suffix.lower() in {".xlsx", ".xlsm"} else None
+
     def locator_exists(self, version: str, locator: Locator) -> bool:
         path = self._paths.get(version)
         if path is None:
@@ -972,21 +978,14 @@ class ProofChecker:
                 if search.prove(facts) != proof:
                     errors.append("search_evidence_mismatch")
             field_criteria = None
+        if isinstance(field_criteria, BoundEach):
+            load = getattr(text_reader, "native_workbook", None)
+            if _whole_clause and load is not None and (doc := load(target_version)) is not None and not field_criteria.covers(doc, rule_text, proof):
+                errors.append("selected_field_mismatch")
+            each = field_criteria.criterion
+            field_criteria = dict.fromkeys(each.fields, each.predicate)
         if field_criteria is not None:
             declarations = {field: value if isinstance(value, tuple) else (value,) for field, value in field_criteria.items()}
-            # Re-select native rows from the installed declaration, independently of submitted
-            # counts, point ids and excerpts. Converted files retain their original mapped sites.
-            for field, items in declarations.items():
-                for item in items:
-                    if not isinstance(item, ColumnCriterion) or not _whole_clause:
-                        continue
-                    load = getattr(text_reader, "native_workbook", None)
-                    if load is not None and (doc := load(target_version)) is not None:
-                        selected = item.select(doc, field, rule_text)
-                        observed_sites = tuple((c.point_id, c.locator) for c in checks if c.field == field)
-                        if (selected and selected != observed_sites) or (not selected and proof.status in {"PASS", "NA"}):
-                            errors.append("selected_field_mismatch")
-            declarations = {field: tuple(item.criterion if isinstance(item, ColumnCriterion) else item for item in items) for field, items in declarations.items()}
             if any(isinstance(item, RelationCriterion) for values in declarations.values() for item in values):
                 for relation in proof.relation_checks:
                     if not any(isinstance(item, RelationCriterion) and item.accepts(relation, target_version) for item in declarations.get(relation.left_role, ())):

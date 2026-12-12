@@ -1758,7 +1758,7 @@ def test_control_nodes_use_the_observed_arrow_not_the_display_text(tmp_path, mon
 
     snapshot, sources, programs = frozen_original("uaes/U16", "PFD:4", pdf("不设来料检验\n不设发运控制\n无独立成品仓储段"), "flow.pdf")
     negative = tamper == "missing_negative"
-    reads = iter([{"box": None}] if negative else [{"box": [100, 100, 250, 250]}, {"condition": "NG", "destination": "隔离", "arrow": True}])
+    reads = iter([{"box": None, "fully_examined": True}] if negative else [{"box": [100, 100, 250, 250], "fully_examined": False}, {"condition": "NG", "destination": "隔离", "arrow": True}])
     monkeypatch.setattr(Chart, "transcribe", staticmethod(lambda *_: next(reads)))
     result = run_audit(snapshot, sources, programs)
     (finding,) = result["findings"]
@@ -1889,3 +1889,97 @@ def test_review_accepts_only_the_frozen_pdf_cell_or_region(tmp_path, kind):
         review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [correction]})
         (record,) = check_review(review, target=snapshot.targets[0], program=program, reader=reader, unavailable=frozenset())
         assert record["decision"] == expected, record
+
+
+@pytest.mark.parametrize("leaf", ["li/L06", "nio/N10"])
+@pytest.mark.parametrize("tamper", ["omit_chart", "borrow_chart", "long_term", "omit_missing", "omit_header"])
+def test_host_requires_the_selected_chart_and_layout(tmp_path, leaf, tamper):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.remove(book.active)
+    charts = ("I-MR单值移动控制图", "Xbar-R控制图", "Xbar-S控制图")
+    header = tamper == "omit_header"
+    if header:
+        book.create_sheet("其他")["A1"] = "零件号"
+    else:
+        for chart in charts[:1] if tamper == "omit_missing" else charts:
+            sheet = book.create_sheet(chart)
+            sheet.append(["长期过程能力"])
+            sheet.append(["Cpk", 1.5])
+            sheet.append(["短期过程能力"])
+            sheet.append(["Cpk", 1.5])
+    data = io.BytesIO()
+    book.save(data)
+    clause = leaf.split("/")[1] + (":1" if header else ":3")
+    snapshot, sources, programs = frozen_original(leaf, clause, data.getvalue(), "chart.xlsx")
+    result = run_audit(snapshot, sources, programs)
+    (finding,) = result["findings"]
+    expected = "NG" if header or tamper == "omit_missing" else "PASS"
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    criteria = _host_criteria(snapshot, programs, datetime.now())
+
+    def validated():
+        return _validate_output(snapshot, result, reader=reader, criteria=criteria)["findings"][0]["status"]
+
+    assert validated() == expected
+    proof = finding["proof"]
+    if header:
+        proof["outcomes"][0]["defect"]["requirement"] = "与条文无关的缺项"
+    elif tamper == "omit_missing":
+        proof["outcomes"].remove(next(o for o in proof["outcomes"] if "defect" in o))
+    elif tamper == "omit_chart":
+        proof["target_checks"].pop()
+        proof["outcomes"] = [o for o in proof["outcomes"] if o["witnesses"][0]["locator"]["sheet"] != charts[-1]]
+    else:
+        for loc in [proof["target_checks"][-1]["locator"], *(s["locator"] for o in proof["outcomes"] for s in o["witnesses"])]:
+            if loc["sheet"] == charts[-1] and loc["cell"] == "B4":
+                if tamper == "long_term":
+                    loc["cell"] = "B2"
+                else:
+                    loc["sheet"] = charts[0]
+    assert validated() == "ERR"
+
+
+def test_deep_fills_only_one_chart_value_and_retains_all_short_term_labels(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from agent.deep_review import check_review, merge_reviews
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+    from audit.checker_lib import excel
+    from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
+    from audit.tools.audit_ir import Unread
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.remove(book.active)
+    for chart in CAPACITY_CHARTS:
+        sheet = book.create_sheet(chart)
+        sheet.append(["短期过程能力"])
+        sheet.append(["Cpk", 1.5])
+    data = io.BytesIO()
+    book.save(data)
+    snapshot, sources, programs = frozen_original("nio/N10", "N10:3", data.getvalue(), "chart.xlsx")
+    read = excel.read_cell
+
+    def partial(carrier, sheet, row, col, **kwargs):
+        fact = read(carrier, sheet, row, col, **kwargs)
+        return Unread("读取中断", fact.source) if sheet.title == CAPACITY_CHARTS[-1] and (row, col) == (2, 2) else fact
+
+    with monkeypatch.context() as patch:
+        patch.setattr(excel, "read_cell", partial)
+        result = run_audit(snapshot, sources, programs)
+    (finding,) = result["findings"]
+    assert finding["status"] == "UNABLE"
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    row = {"clause_id": "N10:3", "decision": "corrected", "reason": "核实短期读数", "outcomes": [met(cell_source("B2", "1.5", CAPACITY_CHARTS[-1]))]}
+    review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [row]})
+    records = check_review(review, target=snapshot.targets[0], program={"N10:3": finding}, reader=reader, unavailable=frozenset(), send_delta=True)
+    raw = {"file-a": {"state": "completed", "reviews": records}}
+    merged, _, receipts = merge_reviews(snapshot, result, raw, reader, criteria=_host_criteria(snapshot, programs, datetime.now()))
+    (final,) = merged["findings"]
+    assert final["status"] == "PASS", receipts
+    assert {s["locator"]["cell"] for o in final["proof"]["outcomes"] for s in o["witnesses"]} == {"A1", "A2", "B2"}

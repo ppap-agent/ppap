@@ -48,10 +48,9 @@ from audit.evidence import TextWindow, inspect_text_window, native_pdf_cells, re
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
-    BoundsCriterion,
     ClauseProof,
+    EachCriterion,
     EqualsExpect,
-    InSetExpect,
     MergeScope,
     Met,
     NonEmptyExpect,
@@ -65,7 +64,6 @@ from audit.proofs import (
     Undetermined,
     UnreadGap,
     Violated,
-    proof_all,
 )
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_each, check_scalar
 from audit.tools.batch import registered_counterparts, unidentified_files, version_of
@@ -263,19 +261,26 @@ class RequiredTable:
 
 
 @dataclass(frozen=True)
-class SelectedColumn:
-    field: str
+class SelectedFields:
     entries: tuple[tuple[str, RawFact[Any]], ...]
-    gaps: tuple[Undetermined, ...]
+    layout: tuple[PointOutcome, ...] = ()
 
-    def evaluate(self, criterion: BoundsCriterion | InSetExpect, rule_quote: str) -> ClauseProof | None:
-        if not self.entries:
-            return ClauseProof(outcomes=self.gaps) if self.gaps else None
-        proof = check_each(self.entries, criterion, field=self.field, rule_quote=rule_quote)
-        return proof_all(proof, ClauseProof(outcomes=self.gaps)) if self.gaps else proof
 
-    def sites(self) -> tuple[tuple[str, Locator], ...]:
-        return tuple((key, fact.source.locator) for key, fact in self.entries if not isinstance(fact, MissingSlot) and fact.source is not None)
+def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select: Callable[[CarrierWorkbook, str, str], SelectedFields]) -> ClauseProof:
+    if carrier.issue:
+        return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.fields))
+    outcomes: list[PointOutcome] = []
+    checks: list[TargetCheckpoint] = []
+    for subject, role in zip(each.subjects, each.fields, strict=True):
+        selected = select(carrier, rule, subject)
+        if selected.entries:
+            proof = check_each(selected.entries, each.predicate, field=role, rule_quote=rule)
+            outcomes.extend(proof.outcomes)
+            checks.extend(proof.target_checks)
+        elif not any(isinstance(item, (Violated, Undetermined)) for item in selected.layout):
+            raise ClauseReadError("未取得应查字段或范围证据。", None)
+        outcomes.extend(selected.layout)
+    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
 
 
 @dataclass
@@ -635,7 +640,7 @@ class CarrierWorkbook:
         skip_keys: Collection[str] = (),
         last_row: int | None = None,
         point_ids: set[str] | None = None,
-    ) -> SelectedColumn:
+    ) -> SelectedFields:
         """Select the applicable original cells before evaluating any predicate."""
         grid = WorksheetFacts(sheet, self.file_version_id, self.uncomputed)
         skipped = {compact(token) for token in skip_keys}
@@ -664,7 +669,7 @@ class CarrierWorkbook:
             if not subject or compact(subject) in skipped:
                 continue
             selected.append((unique_point_id(seen, f"{subject} {field}"), read_at(row, value_col)))
-        return SelectedColumn(field, tuple(selected), tuple(gaps))
+        return SelectedFields(tuple(selected), tuple(gaps))
 
     def scan_detail_rows(
         self,

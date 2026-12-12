@@ -85,3 +85,21 @@ def test_every_implementation_file_stays_inside_its_company():
             problems[str(path.relative_to(LIBRARY))] = found
         checked += 1
     assert checked and problems == {}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from documents.ai import run_json as ask",
+        "from documents.ai import AIError, run_json_async",
+        "import documents.ai as provider",
+        "from documents import ai",
+        "from audit.engine.checkers.ocr_visual_facts import request_ocr_visual_facts",
+        "from audit.engine.checkers import ocr_visual_facts",
+        "import_module('documents.ai')",
+    ],
+)
+def test_model_transport_belongs_to_typed_readers(source):
+    tree = ast.parse(source)
+    assert import_violations(tree, reader_company="uaes")
+    assert company_import_violations(tree, "audit.checker_lib.uaes")

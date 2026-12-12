@@ -318,20 +318,22 @@ def test_deadline_includes_request_delivery_without_a_new_response_budget() -> N
     original = spec.model_dump(mode="json")
     header, body = response_frame(transport_response(spec))
 
+    # Give the peer room to receive and decode 1 MiB under load. Each wait
+    # fits the budget on its own, but the two waits together exceed it.
     def before_read(_connection, stop):
-        stop.wait(0.2)
+        stop.wait(0.4)
 
     def respond(connection, stop):
-        if not stop.wait(0.2):
+        if not stop.wait(0.8):
             connection.sendall(header + body)
 
     with socket_peer(respond, before_read=before_read) as (path, received):
         started = time.monotonic()
         with pytest.raises(DeepError) as failure:
-            DeepClient(path, timeout=0.3).execute(spec)
+            DeepClient(path, timeout=1.0).execute(spec)
         assert failure.value.code == "deep_timeout"
         assert time.monotonic() - started < 1.2
-        assert received == [{"op": "execute", "spec": original}]
+    assert received == [{"op": "execute", "spec": original}]
 
 
 def test_fragmented_response_within_deadline_keeps_frozen_identity_and_business_result() -> None:

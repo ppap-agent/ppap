@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from decimal import Decimal
-from typing import Any
+from functools import partial
 
 from audit.checker_lib.li.proof_shard_a import (
     CAPACITY_CHARTS,
@@ -12,16 +12,13 @@ from audit.checker_lib.li.proof_shard_a import (
     capacity_tables,
     grids,
     open_report,
-    rule_text,
     short_term_cpk,
 )
-from audit.clauses import PreparedProof, clause
-from audit.contracts import GroupContextInput
+from audit.clauses import clause
 from audit.kinds import PpapDocumentType
-from audit.proofs import BoundsCriterion, ClauseProof, ColumnCriterion, InSetExpect
-from audit.tools.audit_ir import RawFact, Read, Unread, check_scalar
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, SelectedColumn, issue_proof
-from documents.original import Original
+from audit.proofs import BoundsCriterion, EachCriterion, InSetExpect
+from audit.tools.audit_ir import Read, Unread
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields
 
 _DOC_TYPE = PpapDocumentType.INITIAL_PROCESS_CAPACITY_STUDY
 _PROCESS = "工序流程编号"
@@ -32,11 +29,7 @@ _PHASE_CPK = _CHART_CPK.model_copy(update={"allowed_tokens": ("NA",)})
 _PHASE_DECISION = InSetExpect(allowed=("达标",))
 
 
-def _cpk(findings: Findings, role: str, fact: RawFact[Any], subject: str, criterion: BoundsCriterion) -> None:
-    findings.add_proof(check_scalar(findings.carrier.translate_fact(fact), criterion, point_id=findings.point(f"{subject} {role}"), field=role, rule_quote=findings.rule))
-
-
-def _select(findings: Findings, role: str) -> Iterator[SelectedColumn]:
+def _select(findings: Findings, role: str) -> Iterator[SelectedFields]:
     carrier = findings.carrier
     candidates, scope = capacity_tables(carrier)
     findings.add_scope(scope)
@@ -75,57 +68,35 @@ def _select(findings: Findings, role: str) -> Iterator[SelectedColumn]:
             )
 
 
-def _sites(doc: Original, field: str, rule: str):
-    with open_report(doc, doc_type=_DOC_TYPE) as carrier:
-        if carrier.issue:
-            return None
-        findings = Findings(carrier, rule)
-        columns = list(_select(findings, field))
-        if findings.outcomes or any(column.gaps for column in columns):
-            return None
-        return tuple(site for column in columns for site in column.sites())
+def _stage(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    findings = Findings(carrier, rule)
+    columns = tuple(_select(findings, role))
+    if not findings.outcomes and not any(c.entries or c.layout for c in columns):
+        findings.defect(_PROCESS, "CCSC数据区应有有效工序流程编号", "未识别到有效的工序流程编号数据行", *findings.searched)
+    return SelectedFields(tuple(entry for c in columns for entry in c.entries), (*findings.outcomes, *(gap for c in columns for gap in c.layout)))
 
 
-def _phase(doc: Original, batch: GroupContextInput, *, cpk: bool) -> ClauseProof | PreparedProof:
-    role = "P阶段Cpk结果" if cpk else "P阶段结果判定"
-    rule = rule_text(doc, batch, "L06:1" if cpk else "L06:2")
-    with open_report(doc, doc_type=_DOC_TYPE) as carrier:
-        if carrier.issue:
-            return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的产品过程CCSC特性管理清单")
-        findings = Findings(carrier, rule)
-        for selection in _select(findings, role):
-            proof = selection.evaluate(_PHASE_CPK if cpk else _PHASE_DECISION, rule)
-            if proof is not None:
-                findings.add_proof(proof)
-        if not findings.outcomes:
-            findings.defect(_PROCESS, "CCSC数据区应有有效工序流程编号", "未识别到有效的工序流程编号数据行", *findings.searched)
-        return findings.finish()
+_TABLE = partial(open_report, doc_type=_DOC_TYPE)
 
 
-@clause("L06:1", formats=STANDARD_TABLE_FORMATS, field_criteria={"P阶段Cpk结果": ColumnCriterion(_PHASE_CPK, _sites)})
-def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    return _phase(doc, batch, cpk=True)
+@clause("L06:1", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("理想", ("P阶段Cpk结果",), _PHASE_CPK))
+def clause_1(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    return _stage(carrier, rule, role)
 
 
-@clause("L06:2", formats=STANDARD_TABLE_FORMATS, field_criteria={"P阶段结果判定": ColumnCriterion(_PHASE_DECISION, _sites)})
-def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    return _phase(doc, batch, cpk=False)
+@clause("L06:2", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("理想", ("P阶段结果判定",), _PHASE_DECISION))
+def clause_2(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    return _stage(carrier, rule, role)
 
 
-@clause("L06:3", formats=STANDARD_TABLE_FORMATS, field_criteria={"Cpk": _CHART_CPK})
-def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    rule = rule_text(doc, batch, "L06:3")
-    with open_report(doc, doc_type=_DOC_TYPE) as carrier:
-        if carrier.issue:
-            return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的控制图")
-        findings = Findings(carrier, rule)
-        for chart in CAPACITY_CHARTS:
-            candidates, scope = grids(carrier, titles=(chart,))
-            findings.add_scope(scope)
-            if not candidates:
-                findings.missing(chart, f"未找到“{chart}”", scope.searched_sources, (chart,))
-                continue
-            fact = short_term_cpk(findings, candidates, chart)
-            if fact is not None:
-                _cpk(findings, "Cpk", fact, chart, _CHART_CPK)
-        return findings.finish()
+@clause("L06:3", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("理想", CAPACITY_CHARTS, _CHART_CPK, "Cpk"))
+def clause_3(carrier: CarrierWorkbook, rule: str, chart: str) -> SelectedFields:
+    findings = Findings(carrier, rule)
+    candidates, scope = grids(carrier, titles=(chart,))
+    if not candidates:
+        findings.missing(chart, f"未找到“{chart}”", scope.searched_sources, (chart,))
+        return SelectedFields((), tuple(findings.outcomes))
+    fact = short_term_cpk(findings, candidates, chart)
+    if fact is None:
+        return SelectedFields((), tuple(findings.outcomes))
+    return SelectedFields(((findings.point(f"{chart} Cpk"), carrier.translate_fact(fact)),))

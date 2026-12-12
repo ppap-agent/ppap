@@ -6,22 +6,20 @@ import re
 from typing import Literal
 
 from documents.files.text_rows import scanned_pages
-from pydantic import BaseModel, ConfigDict
 
 from audit.engine.checkers.text_evidence import _fragments, _source
 from audit.engine.rule_engine import ReadAbort
+from audit.models import ModelObservation
 from audit.tools.batch import version_of
 from audit.tools.text import read_facts
 
 
-class _Field(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _Field(ModelObservation):
     source: str
     value: str
 
 
-class _Decision(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _Decision(ModelObservation):
     issuer: _Field
     part: _Field
     supplier: _Field | None
@@ -31,8 +29,7 @@ class _Decision(BaseModel):
     action: Literal["accepted", "refused", "unclear"]
 
 
-class _Decisions(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _Decisions(ModelObservation):
     coverage: Literal["complete", "uncertain"]
     decisions: list[_Decision]
 

@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from documents.original import Original
 
@@ -19,6 +19,7 @@ from audit.engine.rule_engine.context import ReadAbort, unable
 from audit.engine.rule_engine.contracts import Decision
 from audit.presets import preset_clause_text
 from audit.proofs import (
+    BoundEach,
     BoundsCriterion,
     BoundSearch,
     ClauseCriteria,
@@ -26,6 +27,7 @@ from audit.proofs import (
     ConditionalCriterion,
     DeadlineCriterion,
     DiagramPage,
+    EachCriterion,
     FieldCriterion,
     RelationCheckpoint,
     RelationCriterion,
@@ -37,6 +39,9 @@ from audit.proofs import (
     UnreadGap,
     Violated,
 )
+
+if TYPE_CHECKING:
+    from audit.tools.carrier_proofs import CarrierWorkbook, SelectedFields
 
 logger = logging.getLogger(__name__)
 
@@ -139,12 +144,14 @@ class Clause:
     formats: frozenset[str] | None
     check: Check
     field_criteria: Mapping[str, FieldCriterion] | None = None
-    obligations: BoundSearch | None = None
+    obligations: BoundSearch | BoundEach | None = None
 
     def criteria_at(self, audit_at: datetime) -> ClauseCriteria | None:
         """Resolve execution-time operands from the same clock the host gives the checker."""
-        if self.field_criteria is None:
+        if self.obligations is not None:
             return self.obligations
+        if self.field_criteria is None:
+            return None
         return {field: tuple(_bind_criterion(item, audit_at) for item in value) if isinstance(value, tuple) else _bind_criterion(value, audit_at) for field, value in self.field_criteria.items()}
 
     def _proof_result(
@@ -298,13 +305,24 @@ def clause(
 ) -> Callable[[Callable[[_F, tuple[DiagramPage, ...] | None], SearchFacts]], Clause]: ...
 
 
+@overload
+def clause(
+    identifier: str,
+    *,
+    title: str | None = None,
+    formats: frozenset[str] | None = None,
+    obligations: EachCriterion,
+    read: Callable[[Original], AbstractContextManager[CarrierWorkbook]],
+) -> Callable[[Callable[[CarrierWorkbook, str, str], SelectedFields]], Clause]: ...
+
+
 def clause(
     identifier: str,
     *,
     title: str | None = None,
     formats: frozenset[str] | None = None,
     field_criteria: Mapping[str, FieldCriterion] | None = None,
-    obligations: SearchCriterion | None = None,
+    obligations: SearchCriterion | EachCriterion | None = None,
     read=None,
 ):
     """Name a decision. A reader owns the facts and evidence, or returns an early source availability result."""
@@ -316,6 +334,23 @@ def clause(
     def declare(check):
         if read is None:
             return Clause(identifier, title, formats, check, declared)
+
+        if isinstance(obligations, EachCriterion):
+            from audit.tools.carrier_proofs import finish_carrier, prove_each
+
+            each = obligations
+
+            def reselect(doc: Original, rule: str) -> ClauseProof:
+                with read(doc) as carrier:
+                    return prove_each(carrier, rule, each, check)
+
+            def check_table(doc: Original, batch: GroupContextInput) -> CheckResult:
+                rule = clause_rule_text(doc, batch, customer=each.customer, clause_id=identifier)
+                with read(doc) as carrier:
+                    proof = prove_each(carrier, rule, each, check)
+                    return finish_carrier(carrier, proof.outcomes, target_checks=proof.target_checks, scope=proof.scope)
+
+            return Clause(identifier, title, formats, check_table, dict.fromkeys(each.fields, each.predicate), BoundEach(each, reselect))
 
         def select(doc: Original, batch: GroupContextInput, pages: tuple[DiagramPage, ...]) -> SearchFacts:
             with read(doc, batch) as (facts, _):

@@ -9,6 +9,12 @@ from typing import Annotated, Any, Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, field_validator, model_serializer, model_validator
 
 
+class ModelObservation(BaseModel):
+    """Only the fields requested by the reader, without value coercion."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
 class Artifact(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 

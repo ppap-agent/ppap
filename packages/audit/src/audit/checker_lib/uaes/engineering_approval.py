@@ -18,7 +18,7 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 from documents.table.address import ref
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
 from audit.checker_lib.uaes.resources.engineering_approval import CATEGORIES, FORMATS, LABEL_WORDS, PART_NAME, PART_NUMBER, REMARK, ROLES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, sheet_extent
@@ -28,6 +28,7 @@ from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
+from audit.models import ModelObservation
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
@@ -118,8 +119,7 @@ def promises(remarks: str) -> list[Promise]:
     return sorted(found, key=lambda promise: promise.start)
 
 
-class PromiseReading(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class PromiseReading(ModelObservation):
     reading: Literal["current_commitment", "other", "unclear"]
 
 
@@ -172,16 +172,14 @@ def _parse(text: Any) -> date | None:
     return found if isinstance(found, date) else None
 
 
-class RemarkFact(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class RemarkFact(ModelObservation):
     kind: Literal["full_approval", "conditional_approval", "refusal", "deviation", "out_of_tolerance", "rectification_commitment", "no_decision"]
     assertion: Literal["affirmed", "negated", "mentioned", "unclear"]
     scope: Literal["current_approval", "other", "unclear"]
     quote: str = Field(min_length=1)
 
 
-class RemarkReading(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class RemarkReading(ModelObservation):
     coverage: Literal["complete", "uncertain"]
     facts: list[RemarkFact]
 

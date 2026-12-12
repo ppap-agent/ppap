@@ -819,7 +819,7 @@ def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_pa
             return document.tobytes()
 
     monkeypatch.setattr("documents.excel.visual.render_xlsx_pdf", page)
-    monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: {"box": None}))
+    monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: {"box": None, "fully_examined": True}))
     result = cover_groups(path)
     assert result.status == "UNABLE" and not any(isinstance(p, ScopeDefect) for p in result.proof.proof_points())
     assert [point.point_id for point in gaps(result)] == ["node-annotations"]

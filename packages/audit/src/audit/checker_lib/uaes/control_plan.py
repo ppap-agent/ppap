@@ -19,7 +19,6 @@ from xml.etree import ElementTree
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.table.reader import EvidenceBudget, TableReader
-from pydantic import BaseModel, ConfigDict
 
 from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, sites
 from audit.checker_lib.uaes.evidence import Place
@@ -35,7 +34,7 @@ from audit.clauses import Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
-from audit.models import PdfCell, PdfPage
+from audit.models import ModelObservation, PdfCell, PdfPage
 from audit.proofs import ClauseProof, ReadScope, RelationCheckpoint, RelationCriterion, ScopeDefect, Undetermined, UnreadGap, ValueComparison, Violated
 from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, original_name, related_files, version_of
@@ -456,14 +455,12 @@ def _resource() -> Any:
 RESOURCE = _resource()
 
 
-class Reading(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class Reading(ModelObservation):
     complete: bool
     read_rows: list[str]
 
 
-class Statement(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class Statement(ModelObservation):
     source: str
     quote: str
 

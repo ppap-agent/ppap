@@ -20,18 +20,24 @@ def test_shared_transcription_never_shares_clause_evidence(monkeypatch, can_read
         data = pdf.tobytes()
     calls = []
 
-    def observe(image, prompt, schema, subject, **kwargs):
-        calls.append(subject)
+    def observe(*, images, prompt, response_schema):
+        (image,) = images
+        schema = response_schema["schema"]
+        calls.append(image)
         assert image.startswith(b"\x89PNG")
         assert {"reason_for_submission", "requested_submission_level"} <= set(schema["properties"])
         if not can_read:
             raise unable("原件勾选区域看不清。")
         return {
+            "reason_other_text": {"present": False, "bbox": None, "value": None},
+            "results_area": {"present": False, "bbox": None},
+            "meets_requirements": {"present": False, "bbox": None, "options": []},
+            **{name: {"present": False, "bbox": None, "checked": None, "value": None} for name in ("dimensional", "material", "appearance", "statistical")},
             "reason_for_submission": {"present": True, "bbox": [100, 100, 500, 200], "options": [{"label": "Initial submission", "checked": True}]},
             "requested_submission_level": {"present": True, "bbox": [100, 300, 500, 400], "options": [{"label": "Level 2", "checked": False}]},
         }
 
-    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", observe)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
     suite = next(s for s in predefined_directory_suites() if s.source_path == "uaes/U17")
     digest = checker_digest(suite.program_files)
     rules = json.loads(suite.files["rules.json"])

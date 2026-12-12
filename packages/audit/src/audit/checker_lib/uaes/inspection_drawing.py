@@ -10,26 +10,23 @@ import fitz
 from documents.ai import AIError
 from documents.excel.visual import has_region_graphics, render_xlsx_pdf
 from documents.files.text_rows import scanned_pages
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ValidationError
 
 from audit.checker_lib.uaes.identity import drawing_parts
 from audit.contracts import EvidenceSource
+from audit.models import ModelObservation
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.read import evidence_source
 from audit.tools.visual import VisualFactsUnavailable, transcribe
 
 
-class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class _Entry(_Strict):
+class _Entry(ModelObservation):
     index: str
     requirement: str | None
     bbox: list[int]
 
 
-class _Page(_Strict):
+class _Page(ModelObservation):
     part: str | None
     drawing_number: str | None
     name: str | None

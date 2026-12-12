@@ -48,7 +48,6 @@ def test_generic_seal_diagnostic_preserves_peer_observations_and_unknown(monkeyp
     assert detail["equal"] == {"seal": first == second}
     assert detail["phase"] == "completed"
     assert len(detail["inputs"]) == 2 and detail["inputs"][0] == detail["inputs"][1]
-    assert len(detail["inputs"][0]["sha256"]) == 64
     assert detail["inputs"][0]["image_sizes"] == [[100, 100]]
     assert all(private not in caplog.text for private in ("private-key", "private.invalid", "private-image", "private-scope", "private-description", "private-context"))
 

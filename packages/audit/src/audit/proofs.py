@@ -209,15 +209,7 @@ class ConditionalCriterion:
     rule_quote: str | None = None
 
 
-@dataclass(frozen=True)
-class ColumnCriterion:
-    """A repeated predicate whose native original determines the mandatory sites."""
-
-    criterion: BoundsCriterion | InSetExpect
-    select: Callable[[Original, str, str], tuple[tuple[str, Locator], ...] | None]
-
-
-ScalarCriterion = ColumnCriterion | DeadlineCriterion | FutureDatesExpect | NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | BoundFormula
+ScalarCriterion = DeadlineCriterion | FutureDatesExpect | NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | BoundFormula
 
 
 class InBoundsExpect(BoundsCriterion):
@@ -1146,4 +1138,44 @@ class BoundSearch:
 
 
 FieldCriterion = ScalarCriterion | RelationCriterion | tuple[ScalarCriterion | RelationCriterion, ...]
-ClauseCriteria = Mapping[str, FieldCriterion] | BoundSearch
+
+
+@dataclass(frozen=True)
+class EachCriterion:
+    """Apply one frozen predicate to every occurrence selected from a table."""
+
+    customer: str
+    subjects: tuple[str, ...]
+    predicate: BoundsCriterion | InSetExpect
+    field: str | None = None
+
+    @property
+    def fields(self) -> tuple[str, ...]:
+        return tuple(f"{name} {self.field}" for name in self.subjects) if self.field else self.subjects
+
+
+@dataclass(frozen=True)
+class BoundEach:
+    criterion: EachCriterion
+    select: Callable[[Original, str], ClauseProof]
+
+    def covers(self, doc: Original, rule: str, proof: ClauseProof) -> bool:
+        expected = self.select(doc, rule)
+        if proof.target_checks != expected.target_checks or proof.relation_checks or proof.composition or proof.fact_questions or proof.fact_evaluation or proof.scope != expected.scope:
+            return False
+        # Review can supply a newly legible cell. Its checkpoint stays frozen.
+        # Structural findings, including unread row keys, cannot be dropped or invented.
+        cells = {c.location_key for c in expected.target_checks}
+        ids = {c.point_id for c in expected.target_checks}
+
+        def structural(outcome: PointOutcome) -> bool:
+            if isinstance(outcome, Met):
+                return not any(w.location_key in cells for w in outcome.witnesses)
+            if isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap):
+                return outcome.gap.point_id not in ids
+            return not (isinstance(outcome, Violated) and isinstance(outcome.defect, TargetDefect) and outcome.defect.point_id in ids)
+
+        return Counter(filter(structural, proof.outcomes)) == Counter(filter(structural, expected.outcomes))
+
+
+ClauseCriteria = Mapping[str, FieldCriterion] | BoundSearch | BoundEach

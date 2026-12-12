@@ -300,14 +300,17 @@ def test_known_fact_schema_requires_sources_including_absence():
         assert unknown["properties"]["sources"].get("minItems", 0) == 0
 
 
-def test_negative_with_empty_sources_from_recorded_provider_response_remains_error(monkeypatch):
+@pytest.mark.parametrize("extra_scope,reason", [(True, "does not match the request schema"), (False, "no original source")])
+def test_negative_with_empty_sources_from_recorded_provider_response_remains_error(monkeypatch, extra_scope, reason):
     # Recorded failure shape: two complete original pages, no cited region.
     frames = images() + [OcrImage(b"second-page", {"scope": "pdf:5", "page": 5, "bbox": [0, 0, 100, 200], "context": True}, 100, 200)]
-    raw = {"psw_stamp_present": response(False) + response(False, scope="pdf:5", index=1)}
+    raw = {"psw_stamp_present": response(False)}
+    if extra_scope:
+        raw["psw_stamp_present"] += response(False, scope="pdf:5", index=1)
     for observation in raw["psw_stamp_present"]:
         observation["sources"] = []
     install(monkeypatch, raw)
-    with invalid_output("no original source"):
+    with invalid_output(reason):
         observe_ocr_images(frames, {"psw_stamp_present": "实际印章"}, Mock())
 
 
@@ -493,8 +496,9 @@ def test_the_psw_company_instruction_is_sent_only_with_that_fact(monkeypatch, lo
     assert "『公司』结束" in asked_company
 
 
-def test_an_unrequested_key_is_dropped_without_a_correction(monkeypatch):
-    calls = install(monkeypatch, {"checked": True, "psw_stamp_ends_with_company": {"value": None, "reason": "无印章"}})
+@pytest.mark.parametrize("extra", [{"psw_stamp_ends_with_company": {"value": None, "reason": "无印章"}}, {"verdict": "NG"}])
+def test_an_unrequested_key_is_dropped_without_a_correction(monkeypatch, extra):
+    calls = install(monkeypatch, {"checked": True, **extra})
     assert observe_ocr_images(located(), {"checked": "此区域实际勾选"}, Mock()) == {"checked": True}
     assert len(calls) == 1
 

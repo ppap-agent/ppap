@@ -15,7 +15,7 @@ from documents.excel import ExcelLoadError
 from documents.files.text_rows import pdf_page_text, scanned_pages
 from documents.table.address import col_number, ref
 from fitz import FileDataError
-from pydantic import BaseModel, ConfigDict, create_model
+from pydantic import create_model
 
 from audit.checker_lib.uaes.control_plan import PlanFacts, operation_owners
 from audit.checker_lib.uaes.evidence import Place
@@ -28,7 +28,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT, FactQuestion
-from audit.models import ExcelCell, ExcelRange, FileSpan, Locator
+from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, ModelObservation
 from audit.proofs import BoundsCriterion
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -430,8 +430,7 @@ _SUPPORT = {compact(k): v for k, v in _SUPPORT.items()}
 _RESULT = {"结论", "conclusion", "conclude", "判定", "judgement", "judgment"}
 
 
-class _Statement(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _Statement(ModelObservation):
     quote: str
 
 
@@ -505,7 +504,7 @@ def read_statements(reports: list[Report], *, approved_grr: BoundsCriterion, rej
     source_ids = {f"{role}:{i}": (role, value) for i, (role, value) in enumerate(candidates)}
     sources = {key: value for key, (_role, value) in source_ids.items()}
     fields: dict[str, Any] = {key: (_Conclusion if role == "conclusion" else _Support, ...) for key, (role, _) in source_ids.items()}
-    response = create_model("StudyStatements", __config__=ConfigDict(extra="forbid"), **fields)
+    response = create_model("StudyStatements", __base__=ModelObservation, **fields)
     try:
         facts = read_facts(
             "uaes_msa_statements",

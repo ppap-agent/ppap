@@ -2,10 +2,9 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
-
 from audit.checker_lib.uaes.fmea import placeholder
 from audit.engine.rule_engine import ReadAbort
+from audit.models import ModelObservation
 from audit.tools.text import read_facts
 
 EFFECT, PREVENT, DETECT = "失效后果", "预防控制", "探测控制"
@@ -21,15 +20,13 @@ _LABELS = {
 _ALLOWED = {role: set(terms.values()) | {"other", "unknown"} for role, terms in _LABELS.items()}
 
 
-class CellReading(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class CellReading(ModelObservation):
     id: str
     kind: Literal["safety", "minor_only", "physical", "auto_lock", "instruction_only", "absent", "manual_spot", "automatic_poka", "other", "unknown"]
     quote: str
 
 
-class Readings(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class Readings(ModelObservation):
     cells: list[CellReading]
 
 

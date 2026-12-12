@@ -15,10 +15,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Literal
 
 from documents.ocr.observation import current_ocr_observation, ocr_observation_scope
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import Field, ValidationError
 
 from audit.engine.checkers.psw_checkbox_evidence import OPTION_MARK_FIELDS, OPTION_MARKS
 from audit.engine.runtime import get_runtime
+from audit.models import ModelObservation
 
 from .psw_evidence_trace import psw_fact_summary
 
@@ -127,14 +128,12 @@ def _failure_code(error: Exception) -> dict[str, object]:
     return failure
 
 
-class _Region(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+class _Region(ModelObservation):
     image_index: int
     bbox: list[float] = Field(min_length=4, max_length=4)
 
 
-class _Observation(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _Observation(ModelObservation):
     scope: str
     value: str | bool | None
     coverage: Literal["complete", "partial", "unreadable"]
@@ -143,11 +142,11 @@ class _Observation(BaseModel):
     excerpt: str = Field(max_length=160)
 
 
-def _observations(answer: object, fields: dict[str, str], selected: dict[str, list[str]], images: list[OcrImage], located: bool) -> dict[str, list[_Observation]] | None:
+def _observations(answer: object, fields: dict[str, str], scope: str, images: list[OcrImage], located: bool) -> dict[str, _Observation] | None:
     """Bind the requested fields before any witness is emitted. A located field gets its scope from the reader."""
     if not isinstance(answer, dict) or not fields.keys() <= answer.keys():
         return None
-    result: dict[str, list[_Observation]] = {}
+    result: dict[str, _Observation] = {}
     try:
         for field in fields:
             supplied = answer[field]
@@ -158,27 +157,27 @@ def _observations(answer: object, fields: dict[str, str], selected: dict[str, li
                     value, detail = supplied["value"], supplied["reason"]
                 else:
                     value, detail = supplied, str(supplied) if supplied is not None else ""
-                result[field] = [
-                    _Observation(
-                        scope=selected[field][0],
-                        value=value,
-                        excerpt=detail,
-                        sources=[_Region(image_index=i, bbox=[0, 0, 1, 1]) for i, image in enumerate(images) if image.locator.get("context") is True] if value is not None else [],
-                        covered_image_indices=list(range(len(images))) if value is not None else [],
-                        coverage="complete" if value is not None else "unreadable",
-                    )
-                ]
+                result[field] = _Observation(
+                    scope=scope,
+                    value=value,
+                    excerpt=detail,
+                    sources=[_Region(image_index=i, bbox=[0, 0, 1, 1]) for i, image in enumerate(images) if image.locator.get("context") is True] if value is not None else [],
+                    covered_image_indices=list(range(len(images))) if value is not None else [],
+                    coverage="complete" if value is not None else "unreadable",
+                )
                 continue
-            if not isinstance(supplied, list):
+            if not isinstance(supplied, list) or len(supplied) != 1:
                 return None
-            result[field] = []
-            for item in supplied:
-                if field == _COMPANY_FACT:
-                    if not isinstance(item, dict) or "excerpt" in item or "reason" not in item:
-                        return None
-                    item = dict(item)
-                    item["excerpt"] = item.pop("reason")
-                result[field].append(_Observation.model_validate(item))
+            item = supplied[0]
+            if field == _COMPANY_FACT:
+                if not isinstance(item, dict) or "excerpt" in item or "reason" not in item:
+                    return None
+                item = dict(item)
+                item["excerpt"] = item.pop("reason")
+            observation = _Observation.model_validate(item)
+            if observation.scope != scope:
+                return None
+            result[field] = observation
     except ValidationError:
         return None
     return result
@@ -305,7 +304,7 @@ def observe_ocr_scopes(
                             subset,
                             lambda *args, **kwargs: reading_sources.append((args, kwargs)),
                             context=local_context,
-                            field_scopes={field: [scope] for field in subset},
+                            scope=scope,
                             native_by_scope=local_native,
                             request_info=request_info,
                             unreadable=unread[-1],
@@ -403,22 +402,14 @@ def _observe_ocr_scope(
     fields: dict[str, str],
     witness: Callable[..., None],
     *,
-    context: str = "",
-    field_scopes: dict[str, list[str]] | None = None,
-    any_fields: frozenset[str] = frozenset(),
-    native_by_scope: dict[str, dict[str, object]] | None = None,
+    scope: str,
+    context: str,
+    native_by_scope: dict[str, dict[str, object]],
     request_info: dict[str, object],
-    unreadable: set[str] | None = None,
+    unreadable: set[str],
 ) -> dict[str, object]:
-    """Validate one fact per applicable source scope; never choose a winner.
-
-    The caller declares page scope. Each business page has its own observation.
-    Explicit document-existence facts use ANY; other conflicting values and
-    unknown scopes remain unknown. A valid JSON response alone proves nothing.
-    """
+    """Read one business scope. The caller combines results across scopes."""
     result: dict[str, object] = dict.fromkeys(fields)
-    if not images or not fields:
-        return result
     from documents.model_access import ModelUnavailable, current_model_access
 
     try:
@@ -427,12 +418,9 @@ def _observe_ocr_scope(
         configured = False
     if not configured:
         return result
-    scopes: dict[str, list[int]] = {}
-    for index, image in enumerate(images):
-        scopes.setdefault(str(image.locator.get("scope", "document")), []).append(index)
-    selected_scopes = field_scopes or {field: list(scopes) for field in fields}
-    if set(selected_scopes) != set(fields) or any(not names or not set(names).issubset(scopes) for names in selected_scopes.values()):
-        raise ValueError("A visual fact needs an explicit applicable scope")
+    indices = range(len(images))
+    contexts = {i for i in indices if images[i].locator.get("context") is True}
+    selected_scopes = {name: [scope] for name in fields}
     frames = "\n".join(f"图 {index}: {_shown_locator(image.locator)}" for index, image in enumerate(images))
     company = _COMPANY_FACT in fields
     sample_field = next(iter(fields))
@@ -440,7 +428,7 @@ def _observe_ocr_scope(
     example: dict[str, Any] = {
         sample_field: [
             {
-                "scope": selected_scopes[sample_field][0],
+                "scope": scope,
                 "value": None,
                 "sources": [],
                 "covered_image_indices": [],
@@ -527,16 +515,13 @@ def _observe_ocr_scope(
             + "\n区域中的原生文字：\n"
             + context[:16000]
         )
-    # Prove which visual inputs were prepared without logging their content.
-    identity = {"images": [hashlib.sha256(image.data).hexdigest() for image in images], "prompt": prompt, "schema": response_schema}
     request_info.update(
-        sha256=hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         image_sizes=[[value if type(value) is int and 1 <= value <= 1_000_000 else None for value in (image.width, image.height)] for image in images],
     )
 
-    def ask(text: str) -> dict[str, list[_Observation]] | None:
+    def ask(text: str) -> dict[str, _Observation] | None:
         raw = request(images=[image.data for image in images], prompt=text, response_schema=response_schema)
-        return _observations(raw, fields, selected_scopes, images, located)
+        return _observations(raw, fields, scope, images, located)
 
     try:
         answer = ask(prompt)
@@ -551,8 +536,8 @@ def _observe_ocr_scope(
     if answer is None:
         raise _invalid("OCR visual fact answer does not match the request schema")
 
-    def unconfirmed_company(scope: str, reason: str, reported: object, coverage: str) -> None:
-        for index in scopes[scope]:
+    def unconfirmed_company(reason: str, reported: object, coverage: str) -> None:
+        for index in indices:
             # The input frame locates this explanation. It is not a fabricated
             # model citation or a confirmed negative fact.
             locator = dict(images[index].locator)
@@ -567,80 +552,66 @@ def _observe_ocr_scope(
             )
             witness(locator, reason, visual=True)
 
-    for field, observations in answer.items():
-        by_scope: dict[str, object] = {}
-        for observation in observations:
-            scope = observation.scope
-            if scope not in selected_scopes[field] or scope in by_scope:
-                raise _invalid("OCR visual fact scope is invalid")
-            by_scope[scope] = None
-            known = (native_by_scope or {}).get(field, {}).get(scope)
-            if known is not None:
-                by_scope[scope] = known
-                continue
-            value = observation.value
+    for field, observation in answer.items():
+        known = native_by_scope.get(field, {}).get(scope)
+        if known is not None:
+            result[field] = known
+            continue
+        value = observation.value
+        if field == _COMPANY_FACT:
+            reason = observation.excerpt
+            if not reason.strip():
+                raise _invalid("OCR company reason is invalid")
+            if value is not None and type(value) is not bool:
+                raise _invalid("OCR company value must be boolean or null")
+            if observation.coverage not in ({"partial", "unreadable"} if value is None else {"complete"}):
+                raise _invalid("OCR company coverage is invalid")
+        if value is None or observation.coverage != "complete":
+            if value is None and observation.coverage in {"partial", "unreadable"}:
+                # The model looked at this scope and reported the fact cannot be made out on the original.
+                unreadable.add(field)
             if field == _COMPANY_FACT:
-                reason = observation.excerpt
-                if not reason.strip():
-                    raise _invalid("OCR company reason is invalid")
-                if value is not None and type(value) is not bool:
-                    raise _invalid("OCR company value must be boolean or null")
-                if observation.coverage not in ({"partial", "unreadable"} if value is None else {"complete"}):
-                    raise _invalid("OCR company coverage is invalid")
-            if value is None or observation.coverage != "complete":
-                if value is None and observation.coverage in {"partial", "unreadable"} and unreadable is not None:
-                    # The model looked at this scope and reported the fact cannot be made out on the original.
-                    unreadable.add(field)
-                if field == _COMPANY_FACT:
-                    unconfirmed_company(scope, reason, value, observation.coverage)
-                continue
-            if isinstance(value, str) != (field in _TEXT_FIELDS):
-                raise _invalid("OCR visual fact value has an invalid type")
-            if isinstance(value, str):
-                if field in OPTION_MARK_FIELDS and value not in OPTION_MARKS:
-                    raise _invalid("OCR checkbox mark must identify its visible shape")
-                if field == "approval_date" and len(value) > 160:
-                    raise _invalid("OCR approval date field exceeds the observation length")
-                if field == "psw_stamp_ending_text" and (len(value) > 6 or len(value) == 1):
-                    raise _invalid("OCR seal ending must contain two to six original characters")
-            covered = observation.covered_image_indices
-            if any(index not in scopes[scope] for index in covered):
-                raise _invalid("OCR visual coverage is invalid")
-            contexts = {index for index in scopes[scope] if images[index].locator.get("context") is True}
-            if not contexts or not contexts.issubset(covered):
-                if field == _COMPANY_FACT:
-                    unconfirmed_company(scope, reason, value, "partial")
-                continue
-            if not observation.sources:
-                raise _invalid("OCR visual fact has no original source")
-            observed_sources = []
-            for location in observation.sources:
-                index, bounds = location.image_index, location.bbox
-                if index not in covered:
-                    raise _invalid("OCR visual fact source is invalid")
-                if not 0 <= bounds[0] < bounds[2] <= 1 or not 0 <= bounds[1] < bounds[3] <= 1:
-                    raise _invalid("OCR visual fact region is invalid")
-                image = images[index]
-                locator = dict(image.locator)
-                frame = locator.get("bbox", [0, 0, image.width, image.height])
-                locator["bbox"] = [
-                    frame[0] + bounds[0] * (frame[2] - frame[0]),
-                    frame[1] + bounds[1] * (frame[3] - frame[1]),
-                    frame[0] + bounds[2] * (frame[2] - frame[0]),
-                    frame[1] + bounds[3] * (frame[3] - frame[1]),
-                ]
-                locator.update(engine="ocr_llm", fact=field, image_index=index, coverage="complete", observed_value=value)
-                if field == _COMPANY_FACT:
-                    locator["observation"] = current_ocr_observation()
-                observed_sources.append(locator)
-            for locator in observed_sources:
-                witness(locator, observation.excerpt, visual=True)
-            by_scope[scope] = value
-        if set(by_scope) != set(selected_scopes[field]):
-            raise _invalid("OCR omitted an applicable business scope")
-        values = list(by_scope.values())
-        if field in any_fields and any(value is True for value in values):
-            result[field] = True
-        elif all(value is not None for value in values) and len(set(values)) == 1:
-            result[field] = values[0]
+                unconfirmed_company(reason, value, observation.coverage)
+            continue
+        if isinstance(value, str) != (field in _TEXT_FIELDS):
+            raise _invalid("OCR visual fact value has an invalid type")
+        if isinstance(value, str):
+            if field in OPTION_MARK_FIELDS and value not in OPTION_MARKS:
+                raise _invalid("OCR checkbox mark must identify its visible shape")
+            if field == "approval_date" and len(value) > 160:
+                raise _invalid("OCR approval date field exceeds the observation length")
+            if field == "psw_stamp_ending_text" and (len(value) > 6 or len(value) == 1):
+                raise _invalid("OCR seal ending must contain two to six original characters")
+        covered = observation.covered_image_indices
+        if any(index not in indices for index in covered):
+            raise _invalid("OCR visual coverage is invalid")
+        if not contexts or not contexts.issubset(covered):
+            if field == _COMPANY_FACT:
+                unconfirmed_company(reason, value, "partial")
+            continue
+        if not observation.sources:
+            raise _invalid("OCR visual fact has no original source")
+        observed_sources = []
+        for location in observation.sources:
+            index, bounds = location.image_index, location.bbox
+            if index not in covered:
+                raise _invalid("OCR visual fact source is invalid")
+            if not 0 <= bounds[0] < bounds[2] <= 1 or not 0 <= bounds[1] < bounds[3] <= 1:
+                raise _invalid("OCR visual fact region is invalid")
+            image = images[index]
+            locator = dict(image.locator)
+            frame = locator.get("bbox", [0, 0, image.width, image.height])
+            locator["bbox"] = [
+                frame[0] + bounds[0] * (frame[2] - frame[0]),
+                frame[1] + bounds[1] * (frame[3] - frame[1]),
+                frame[0] + bounds[2] * (frame[2] - frame[0]),
+                frame[1] + bounds[3] * (frame[3] - frame[1]),
+            ]
+            locator.update(engine="ocr_llm", fact=field, image_index=index, coverage="complete", observed_value=value)
+            if field == _COMPANY_FACT:
+                locator["observation"] = current_ocr_observation()
+            observed_sources.append(locator)
+        for locator in observed_sources:
+            witness(locator, observation.excerpt, visual=True)
+        result[field] = value
     return result

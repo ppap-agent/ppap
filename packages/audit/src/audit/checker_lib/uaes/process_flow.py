@@ -14,7 +14,7 @@ from zipfile import BadZipFile
 
 from documents.files.text_rows import scanned_pages
 from openpyxl.utils.cell import get_column_letter
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
+from pydantic import Field, PrivateAttr, ValidationError
 
 from audit.checker_lib.uaes.diagnostic_sites import native_pdf_locator
 from audit.checker_lib.uaes.flowchart import placed_drawings
@@ -26,6 +26,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, RuleContext, Sheet, Table
+from audit.models import ModelObservation
 from audit.proofs import DiagramLink, DiagramPage
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source
@@ -131,18 +132,15 @@ _DISPOSITION = re.compile(r"(?:(?:不合格|不良)(?:品|件))?(?:隔离|返工
 _FAILED_BRANCH = re.compile(r"(?:(?:检测|检验|测试|判定)(?:结果)?[:：]?)?(?:不合格|不良|未通过)(?:品|件)?|(?:(?:test|inspection)(?:result)?[:：]?)?(?:ng|nok|fail(?:ed)?)", re.I)
 
 
-_BOX = {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}
+class BranchSearch(ModelObservation):
+    box: list[int] | None = Field(description="可辨识的完整分支及箭头两端，四个0到1000的坐标")
+    fully_examined: bool
 
 
-_LOCATE = {"type": "object", "properties": {"box": {"anyOf": [_BOX, {"type": "null"}]}}, "required": ["box"], "additionalProperties": False}
-
-
-_BRANCH_SCHEMA = {
-    "type": "object",
-    "properties": {"condition": {"type": "string"}, "destination": {"type": "string"}, "arrow": {"type": "boolean"}},
-    "required": ["condition", "destination", "arrow"],
-    "additionalProperties": False,
-}
+class ArrowReading(ModelObservation):
+    condition: str
+    destination: str
+    arrow: bool
 
 
 def disposition_text(link: DiagramLink) -> str | None:
@@ -167,9 +165,8 @@ class DrawingRead:
 READ_EXTENT = f"各工作表前{WHOLE_SHEET_ROWS}行、前{WHOLE_SHEET_COLS}列的单元格"
 
 
-class SymbolRegion(BaseModel):
+class SymbolRegion(ModelObservation):
     _site: EvidenceSource | None = PrivateAttr(default=None)
-    model_config = ConfigDict(extra="forbid", strict=True)
     bbox: list[int] = Field(min_length=4, max_length=4)
     quote: str = Field(min_length=1)
 
@@ -189,8 +186,7 @@ class DefinitionRegion(SymbolRegion):
     activity: str = Field(min_length=1)
 
 
-class SymbolPage(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class SymbolPage(ModelObservation):
     operations_fully_examined: bool
     legend_fully_examined: bool
     operations: list[OperationRegion]
@@ -685,18 +681,19 @@ class Chart(TableRead):
             return observed
         from PIL import Image
 
-        found = self.transcribe(
-            image,
-            "只定位实际工艺路线中清晰可见的不合格分支到异常处置动作的箭头，忽略图例、示例和说明性插图。用0至1000坐标圈住分支条件、箭头全长、目标文字；没有读到就返回null。只读图，不做审核。",
-            _LOCATE,
-            "异常分支原图定位",
+        found = BranchSearch.model_validate(
+            self.transcribe(
+                image,
+                "只定位实际工艺路线中清晰可见的不合格分支到异常处置动作的箭头，忽略图例、示例和说明性插图。用0至1000坐标圈住分支条件、箭头全长、目标文字；没有读到就返回null。"
+                "只有整页所有分支和标注均已看清并核对才填fully_examined=true。局部模糊、可能漏读或无法确定箭头去向时填false。只读图，不做审核。",
+                BranchSearch.model_json_schema(),
+                "异常分支原图定位",
+            )
         )
-        box = found.get("box")
-        if "box" not in found:
-            return None
+        box = found.box
         if box is None:
-            return DiagramPage(sheet=sheet, page=page, link=None)
-        if not isinstance(box, list) or len(box) != 4 or any(type(v) is not int or not 0 <= v <= 1000 for v in box):
+            return DiagramPage(sheet=sheet, page=page, link=None) if found.fully_examined else None
+        if len(box) != 4 or any(not 0 <= v <= 1000 for v in box):
             return None
         left, top, right, bottom = box
         if left >= right or top >= bottom or (right - left) * (bottom - top) > 600_000:
@@ -705,21 +702,19 @@ class Chart(TableRead):
         selected = img.crop((left * img.width // 1000, top * img.height // 1000, (right * img.width + 999) // 1000, (bottom * img.height + 999) // 1000))
         out = BytesIO()
         selected.save(out, format="PNG")
-        read = self.transcribe(
-            out.getvalue(),
-            "只抄此图中同一完整箭头的起点条件和所指目标文字，两个字段逐字写。arrow只在从条件到目标的箭头可完整跟踪时为true。空白或不可读写空字符串。不解释、不判定。",
-            _BRANCH_SCHEMA,
-            "异常分支局部核读",
+        read = ArrowReading.model_validate(
+            self.transcribe(
+                out.getvalue(),
+                "只抄此图中同一完整箭头的起点条件和所指目标文字，两个字段逐字写。arrow只在从条件到目标的箭头可完整跟踪时为true。空白或不可读写空字符串。不解释、不判定。",
+                ArrowReading.model_json_schema(),
+                "异常分支局部核读",
+            )
         )
-        condition, destination = read.get("condition"), read.get("destination")
-        if isinstance(condition, str) and compact(condition):
-            if not _FAILED_BRANCH.fullmatch(compact(condition)):
-                return DiagramPage(sheet=sheet, page=page, link=None)
-            if read.get("arrow") is True and isinstance(destination, str) and destination.strip():
-                link = DiagramLink(origin=condition, destination=destination, box=tuple(box))
-                if disposition_text(link):
-                    return DiagramPage(sheet=sheet, page=page, link=link)
-        return None
+        # A rejected crop cannot establish absence on the rest of the page.
+        if not read.arrow or not read.condition.strip() or not read.destination.strip():
+            return None
+        link = DiagramLink(origin=read.condition, destination=read.destination, box=(left, top, right, bottom))
+        return DiagramPage(sheet=sheet, page=page, link=link) if disposition_text(link) else None
 
 
 FORMATS = Chart.SUPPORTED_EXTENSIONS

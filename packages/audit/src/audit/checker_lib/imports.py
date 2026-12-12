@@ -9,6 +9,23 @@ from audit.standard_suites import CUSTOMER_DIRECTORIES
 _DYNAMIC = frozenset({"import_module", "__import__"})
 _LEGACY_FACADES = frozenset({"audit.engine"})
 _LIBRARY = "audit.checker_lib"
+# A reader may consume typed observations and report provider errors. Only
+# the framework owns transport, runtime permissions and response decoding.
+_MODEL_IMPORTS = {
+    "documents.ai": {"AIError"},
+    "audit.engine.checkers.ocr_visual_facts": {"OcrImage", "observe_ocr_images", "observe_ocr_scopes", "unreadable_facts"},
+}
+
+
+def _transport(node: ast.AST) -> str | None:
+    if isinstance(node, ast.ImportFrom):
+        module = node.module or ""
+        if module in _MODEL_IMPORTS:
+            return next((f"{module}.{item.name}" for item in node.names if item.name not in _MODEL_IMPORTS[module]), None)
+        return next((f"{module}.{item.name}" for item in node.names if f"{module}.{item.name}" in _MODEL_IMPORTS), None)
+    if isinstance(node, ast.Import):
+        return next((item.name for item in node.names if item.name in _MODEL_IMPORTS), None)
+    return None
 
 
 # A declared clause leaf may import its own company's readers, never another company's or audit.engine.
@@ -37,6 +54,8 @@ def import_violations(tree: ast.AST, *, reader_company: str | None = None) -> tu
     """
     found: list[str] = []
     for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and (transport := _transport(node)):
+            found.append(f"{node.lineno}: {transport}")
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if _forbidden(alias.name, reader_company):
@@ -52,7 +71,7 @@ def import_violations(tree: ast.AST, *, reader_company: str | None = None) -> tu
         elif isinstance(node, ast.Call) and _call_name(node) in _DYNAMIC:
             if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
                 found.append(f"{node.lineno}: non_literal_import")
-            elif _forbidden(node.args[0].value):
+            elif node.args[0].value in _MODEL_IMPORTS or _forbidden(node.args[0].value):
                 found.append(f"{node.lineno}: {node.args[0].value}")
     return tuple(found)
 
@@ -88,6 +107,8 @@ def company_import_violations(tree: ast.AST, package: str) -> tuple[str, ...]:
             found.append(f"{lineno}: {module}")
 
     for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and (transport := _transport(node)):
+            found.append(f"{node.lineno}: {transport}")
         if isinstance(node, ast.Import):
             for alias in node.names:
                 judge(node.lineno, alias.name)
@@ -98,5 +119,8 @@ def company_import_violations(tree: ast.AST, package: str) -> tuple[str, ...]:
                 for alias in node.names:
                     judge(node.lineno, f"{module}.{alias.name}")
         elif isinstance(node, ast.Call) and _call_name(node) in _DYNAMIC and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-            judge(node.lineno, node.args[0].value)
+            if node.args[0].value in _MODEL_IMPORTS:
+                found.append(f"{node.lineno}: {node.args[0].value}")
+            else:
+                judge(node.lineno, node.args[0].value)
     return tuple(found)

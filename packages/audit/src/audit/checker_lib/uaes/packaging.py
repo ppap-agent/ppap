@@ -7,11 +7,11 @@ from typing import Literal
 
 from documents.original import Original
 from openpyxl.utils.cell import coordinate_to_tuple
-from pydantic import BaseModel, ConfigDict
 
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.materials import revision_head, sign_key
 from audit.engine.rule_engine import ReadAbort
+from audit.models import ModelObservation
 from audit.tools.compare import compact
 from audit.tools.read import FormText
 from audit.tools.text import read_facts
@@ -141,15 +141,13 @@ def block_indices(label, index):
 _KINDS = ("part_identity", "supplier_identity", "basic_requirements", "part_specific_protection", "packing_configuration", "packaging_materials")
 
 
-class _BodyFact(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _BodyFact(ModelObservation):
     kind: Literal["part_identity", "supplier_identity", "basic_requirements", "part_specific_protection", "packing_configuration", "packaging_materials"]
     source: str
     value: str
 
 
-class _BodyReading(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _BodyReading(ModelObservation):
     coverage: Literal["complete", "uncertain"]
     facts: list[_BodyFact]
 

@@ -17,7 +17,15 @@ def test_four_written_explanations_have_four_distinct_native_page_locations(tmp_
     assert {(s.locator.page, s.excerpt) for s in result.evidence.sources if getattr(s.locator, "region", None)} == set(enumerate(lines, 1))
 
 
-def test_unobserved_drawings_do_not_prove_absence(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "reads",
+    [
+        [{"box": None, "fully_examined": False}],
+        [{"box": [10, 10, 200, 150], "fully_examined": True}, {"condition": "", "destination": "", "arrow": False}],
+        [{"box": [10, 10, 200, 150], "fully_examined": True}, {"condition": "OK", "destination": "包装", "arrow": True}],
+    ],
+)
+def test_unobserved_drawings_do_not_prove_absence(tmp_path, monkeypatch, reads):
     path = tmp_path / "flow.pdf"
     lines = ("不设来料检验", "不设发运控制", "无独立成品仓储段")
     with fitz.open() as doc:
@@ -25,7 +33,7 @@ def test_unobserved_drawings_do_not_prove_absence(tmp_path, monkeypatch):
         for i, text in enumerate(lines):
             page.insert_text((45, 72 + i * 20), text, fontname="china-s")
         doc.save(path)
-    observed = iter(({"box": [10, 10, 200, 150]}, {"condition": "", "destination": "", "arrow": False}))
+    observed = iter(reads)
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: next(observed)))
     result = cover_groups(path)
     assert result.status == "UNABLE"

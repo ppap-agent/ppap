@@ -156,8 +156,7 @@ class OriginalReader:
     def native_workbook(self, version: str) -> Original | None:
         with self._lock:
             self._stage(version)
-            path = self._paths.get(version)
-            return Original(version, path) if path and path.suffix.lower() in {".xlsx", ".xlsm"} else None
+            return self._read.native_workbook(version)
 
     def excel_error(self, version: str, locator: Locator) -> str | None:
         with self._lock:
@@ -588,12 +587,13 @@ def check_review(
             slots = {c.location_key for c in baseline.target_checks}
             retained = tuple(s for o in baseline.outcomes if isinstance(o, (Met, NotApplicable)) for s in o.witnesses if s.location_key in slots)
             problem = _check_proof_sources(submitted, reader, allowed_versions, retained=retained)
-            if problem is None and retained and proof.status == "PASS":
+            if problem is None and baseline.target_checks and proof.status == "PASS":
                 supplied = {s.location_key for s in submitted.cited_sources()}
                 outcomes = list(proof.outcomes)
                 for prior in baseline.outcomes:
                     if isinstance(prior, (Met, NotApplicable)):
-                        kept = tuple(s for s in prior.witnesses if s in retained and s.location_key not in supplied)
+                        # Keep the original headings and unit labels as well as unchanged cell values.
+                        kept = tuple(s for s in prior.witnesses if s.location_key not in supplied)
                         if kept:
                             outcomes.append(prior.model_copy(update={"witnesses": kept}))
                 proof = proof.model_copy(update={"outcomes": tuple(outcomes)})

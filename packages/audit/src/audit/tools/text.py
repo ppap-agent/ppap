@@ -3,10 +3,11 @@
 import json
 from typing import TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from audit.engine.rule_engine import Decision, ReadAbort
 from audit.engine.runtime import clause_seconds_left, get_runtime
+from audit.models import ModelObservation
 
 # One read waits at most this long. Inside a time-limited clause it also leaves the clause time to finish, and a read
 # that would have less than the minimum is not started: a clause making several reads then fails as a technical error
@@ -16,7 +17,7 @@ AFTER_READ_SECONDS = 5
 MIN_READ_SECONDS = 30
 
 
-_T = TypeVar("_T", bound=BaseModel)
+_T = TypeVar("_T", bound=ModelObservation)
 
 
 def read_facts(task: str, *, sources: dict[str, str] | str, instructions: str, result: type[_T], max_tokens: int = 3000, seconds: int = READ_SECONDS) -> _T:
@@ -44,7 +45,7 @@ def read_facts(task: str, *, sources: dict[str, str] | str, instructions: str, r
             max_tokens=max_tokens,
             timeout=timeout,
         ).output
-        return result.model_validate(response, strict=True)
+        return result.model_validate(response)
     except ValidationError:
         raise ReadAbort(Decision.UNABLE, "原文读取结果未满足约定，未核实证据。") from None
     except ModelUnavailable as exc:

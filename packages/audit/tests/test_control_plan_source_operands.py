@@ -484,7 +484,7 @@ def test_a_reading_is_sized_to_the_clause_time_left(monkeypatch, left, timeout):
     import documents.ai as ai
     from audit.engine.rule_engine import Decision, ReadAbort
     from audit.engine.runtime import bind_clause_deadline, bind_runtime
-    from audit.models import Artifact
+    from audit.models import ModelObservation
     from audit.tools.text import read_facts
 
     sent = []
@@ -493,10 +493,10 @@ def test_a_reading_is_sized_to_the_clause_time_left(monkeypatch, left, timeout):
         if timeout is None:
             # Not started: the clause fails as a technical error before the request, not at its limit with the outcome unknown.
             with pytest.raises(ReadAbort) as stop:
-                read_facts("t", sources={"a": "b"}, instructions="", result=Artifact)
+                read_facts("t", sources={"a": "b"}, instructions="", result=ModelObservation)
             assert stop.value.decision == Decision.ERR and not sent
         else:
-            read_facts("t", sources={"a": "b"}, instructions="", result=Artifact)
+            read_facts("t", sources={"a": "b"}, instructions="", result=ModelObservation)
             assert len(sent) == 1 and timeout - 1 < sent[0] <= timeout
 
 
