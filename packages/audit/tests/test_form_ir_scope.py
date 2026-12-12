@@ -332,7 +332,7 @@ def test_read_original_bubble_entries_in_both_directions(tmp_path, monkeypatch, 
         book.save(pdf)
     attachment = AuditInput(audit_id="drawing", file_url=str(pdf))
 
-    def read(images, prompt, schema, **kwargs):
+    def read(**kwargs):
         return {
             "part": "A1",
             "drawing_number": None,
@@ -343,7 +343,7 @@ def test_read_original_bubble_entries_in_both_directions(tmp_path, monkeypatch, 
             "entries": [{"index": index, "requirement": value, "bbox": [50, 230, 900, 500]} for index, value in items],
         }
 
-    monkeypatch.setattr("audit.checker_lib.uaes.inspection_drawing.transcribe", read)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", read)
     result = inspection.clause_4(path, GroupContextInput(by_audit_id={"drawing": attachment}))
     assert result.status == status, result.suggestions
     assert any(s.file_version_id == "drawing" for s in result.evidence.sources)

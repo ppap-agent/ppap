@@ -3,21 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from hashlib import sha256
-from pathlib import Path
 
 import fitz
-from documents.ai import AIError
 from documents.excel.visual import has_region_graphics, render_xlsx_pdf
-from documents.files.text_rows import scanned_pages
-from pydantic import ValidationError
+from documents.original import Original
 
 from audit.checker_lib.uaes.identity import drawing_parts
 from audit.contracts import EvidenceSource
 from audit.models import ModelObservation
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.read import evidence_source
-from audit.tools.visual import VisualFactsUnavailable, transcribe
+from audit.tools.visual import transcribe
 
 
 class _Entry(ModelObservation):
@@ -58,14 +54,12 @@ def _box(value):
     return value is not None and len(value) == 4 and 0 <= value[0] < value[2] <= 1000 and 0 <= value[1] < value[3] <= 1000
 
 
-def numbered_drawing(path: Path, sheet: str | None, version: str, record, *, expected_digest: str | None = None) -> Drawing | None:
-    """One model read per rendered page, at most four pages of one candidate; no offline substitute or truncated inventory."""
-    if not sheet and (path.suffix.lower() != ".pdf" or scanned_pages(str(path))):
+def numbered_drawing(original: Original, sheet: str | None, record) -> Drawing | None:
+    """Read each rendered page of one frozen drawing, including image-only PDF pages."""
+    path, version = original.path, original.file_version_id
+    if not sheet and path.suffix.lower() != ".pdf":
         return None
-    content = path.read_bytes()
-    digest = sha256(content).hexdigest()
-    if expected_digest and expected_digest != digest:
-        return None
+    content = original.content
     if sheet:
         if path.suffix.lower() not in {".xlsx", ".xlsm"} or not has_region_graphics(content, sheet_name=sheet, cell_range=None):
             return None
@@ -74,24 +68,14 @@ def numbered_drawing(path: Path, sheet: str | None, version: str, record, *, exp
         except (RuntimeError, OSError, ValueError):
             return None
     with fitz.open(stream=content, filetype="pdf") as pages:
-        if not 1 <= len(pages) <= 4:
-            return None
         parts, names = set(), set()
         subjects, pages_read = [], []
         entries: dict[str, Read[str] | Unread] = {}
-        entry_count = 0
         for page in pages:
             dpi = min(180, max(36, int(2400 * 72 / max(page.rect.width, page.rect.height))))
             image = page.get_pixmap(dpi=dpi).tobytes("png")
-            try:
-                facts = _Page.model_validate(transcribe([image], _PROMPT, _Page.model_json_schema(), name="numbered_drawing"))
-            except (ValidationError, VisualFactsUnavailable):
-                return None
-            except AIError as exc:
-                if exc.code == "invalid_output":
-                    return None
-                raise
-            loc = {"kind": "workbook_render_region" if sheet else "pdf_region", "page": page.number + 1, "engine": "ocr_llm", "source_sha256": digest}
+            facts = transcribe([image], _PROMPT, _Page, name="numbered_drawing")
+            loc = {"kind": "workbook_render_region" if sheet else "pdf_region", "page": page.number + 1, "engine": "ocr_llm"}
             if sheet:
                 loc["sheet"] = sheet
 
@@ -116,15 +100,14 @@ def numbered_drawing(path: Path, sheet: str | None, version: str, record, *, exp
             subjects.append(subject)
             parts.add(own.pop())
             names.add(facts.name.strip())
-            entry_count += len(facts.entries)
             for entry in facts.entries:
                 index = entry.index.strip()
-                if not _box(entry.bbox) or not index or not (source := witness(entry.bbox, f"{entry.index}：{entry.requirement or '不清'}")):
+                if not _box(entry.bbox) or not index or index in entries or not (source := witness(entry.bbox, f"{entry.index}：{entry.requirement or '不清'}")):
                     return None
                 entries[index] = Read(entry.requirement, source, inline_label=index) if entry.requirement else Unread("气泡标注的尺寸要求未能完整读出", source)
             if not (page_read := witness([0, 0, 1000, 1000], f"已读完整图页；有{len(facts.entries)}个编号")):
                 return None
             pages_read.append(page_read)
-        if len(parts) != 1 or len(names) != 1 or not entries or len(entries) != entry_count:
+        if len(parts) != 1 or len(names) != 1 or not entries:
             return None
         return Drawing(parts.pop(), names.pop(), entries, tuple(subjects), tuple(pages_read))

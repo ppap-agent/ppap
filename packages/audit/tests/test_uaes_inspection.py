@@ -255,7 +255,7 @@ def drawing_comparison(tmp_path, monkeypatch, inscription, report, *additional):
         pdf.new_page().insert_text((50, 100), "Drawing no. 1 nominal tolerance.")
         pdf.save(pdf_path)
     monkeypatch.setattr(
-        "audit.checker_lib.uaes.inspection_drawing.transcribe",
+        "audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts",
         lambda *_a, **_kw: {
             "part": "A1",
             "drawing_number": None,
@@ -331,7 +331,7 @@ def test_a_title_block_for_another_part_is_a_conflict_between_the_two_originals(
         pdf.new_page().insert_text((50, 100), "Drawing no. 1 nominal tolerance.")
         pdf.save(pdf_path)
     monkeypatch.setattr(
-        "audit.checker_lib.uaes.inspection_drawing.transcribe",
+        "audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts",
         lambda *_a, **_kw: {
             "part": "B2",
             "drawing_number": None,
@@ -402,3 +402,61 @@ def test_drawing_number_inventory_keeps_the_conflict_and_unread_tolerance_of_sha
         proof, target_version=report.name, allowed_versions=paths, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(paths), field_criteria=clause_4.field_criteria
     )
     assert checked.ok, checked.errors
+
+
+@pytest.mark.parametrize(("last", "status"), [("5", "PASS"), ("6", "NG"), ("1", "UNABLE")])
+def test_bubble_inventory_includes_final_scanned_page(tmp_path, monkeypatch, last, status):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    sheet = book["尺寸报告"]
+    sheet.insert_rows(4, 4)
+    for index in range(2, 6):
+        for col, value in enumerate([index, "10±0.2", 10, 10.1, 9.9, "OK"], 1):
+            sheet.cell(index + 2, col, value)
+    book.save(report)
+    book.close()
+    pdf_path = tmp_path / "气泡图.pdf"
+    numbers = ["1", "2", "3", "4", last]
+    with fitz.open() as pdf:
+        for number in numbers:
+            page = pdf.new_page()
+            page.insert_text((50, 100), f"Drawing A1, item {number}, 10 +/- 0.2")
+        scan = page.get_pixmap().tobytes("png")
+        pdf.delete_page(-1)
+        page = pdf.new_page()
+        page.insert_image(page.rect, stream=scan)
+        pdf.save(pdf_path)
+    observed = iter(numbers)
+
+    def observe(**kwargs):
+        return {
+            "part": "A1",
+            "drawing_number": None,
+            "name": "壳体",
+            "subject_bbox": [50, 40, 240, 130],
+            "drawing": True,
+            "fully_examined": True,
+            "entries": [{"index": next(observed), "requirement": "10±0.2", "bbox": [40, 70, 500, 150]}],
+        }
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
+    peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))
+    result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
+    assert result.status == status, result.suggestions
+    proof = sound(result, report)
+    if status == "PASS":
+        assert {check.left_source.locator.page for check in proof.relation_checks} == {1, 2, 3, 4, 5}
+    if status == "NG":
+        assert any(source.locator.page == 5 for point in proof.proof_points() if isinstance(point, ScopeDefect) for source in point.sources if source.file_version_id == "drawing")
+
+
+def test_drawing_response_cannot_supply_a_verdict(tmp_path, monkeypatch):
+    report = original(tmp_path)
+    drawing = tmp_path / "气泡图.pdf"
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((50, 100), "Drawing A1")
+        pdf.save(drawing)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **kwargs: {"status": "PASS"})
+    peer = AuditInput(audit_id="drawing", file_url=str(drawing))
+    result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
+    assert result.status == "ERR" and result.proof is None
