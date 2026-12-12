@@ -342,6 +342,8 @@ def test_pdf_flow_table_is_identified_from_its_printed_title(tmp_path, monkeypat
         book.active.append(row)
     converted = save(book, tmp_path / "converted.xlsx")
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *args, **kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}))
+    # This test covers the native decision when a visual observation is unavailable.
+    monkeypatch.setattr("audit.checker_lib.li.proof_shard_c.read_original_pdf_visual_facts", lambda *args, **kwargs: {})
     proof = verify(tmp_path, "L07:5", pfmea_book(), related=path)
     (point,) = proof.proof_points()
     assert isinstance(point, kind)
@@ -349,6 +351,93 @@ def test_pdf_flow_table_is_identified_from_its_printed_title(tmp_path, monkeypat
         assert {source.excerpt for source in point.sources if source.file_version_id == "reference"} == {title, "工序号", "工序名称", "特性类别"}
     elif isinstance(point, ScopeDefect):
         assert any(source.file_version_id == "reference" and source.locator.kind == "pdf_page" for source in point.sources)
+
+
+@pytest.mark.parametrize(
+    ("readings", "column", "expected"),
+    [
+        ((False, False), None, ScopeDefect),
+        ((False, True), None, UnreadGap),
+        ((None, None), None, UnreadGap),
+        ((True, True), True, RuleGap),
+        ((True, True), False, ScopeDefect),
+        ((True, True), None, UnreadGap),
+    ],
+)
+def test_flow_title_on_scanned_page_requires_complete_located_observations(tmp_path, monkeypatch, native_table_pdf, readings, column, expected):
+    from documents.ocr.observation import current_ocr_observation
+
+    scanned = tmp_path / "scanned.pdf"
+    title = "Operation flow V2" if readings == (True, True) else "Record"
+    rows = [(title, "", ""), ("工序号", "工序名称", "特性类别" if column else "备注"), ("OP10", "装配", "G")]
+    native_table_pdf(tmp_path / "form.pdf", rows)
+    with fitz.open(tmp_path / "form.pdf") as original, fitz.open() as combined:
+        combined.new_page().insert_text((50, 50), "Cover")
+        scan = combined.new_page()
+        scan.insert_image(scan.rect, stream=original[0].get_pixmap().tobytes("png"))
+        combined.save(scanned)
+    converted = save(Workbook(), tmp_path / "untranscribed.xlsx")
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *a, **kw: ConversionArtifact(success=True, xlsx_path=str(converted)))
+    monkeypatch.setenv("PPAP_MODEL_VISION_MODEL", "controlled-ocr")
+    monkeypatch.setenv("PPAP_MODEL_VISION_API_KEY", "controlled-noncredential")
+    monkeypatch.setenv("PPAP_MODEL_VISION_BASE_URL", "https://ocr.invalid/v1")
+    calls = []
+
+    async def read(images, prompt, *, response_schema, **kwargs):
+        observations = {}
+        for field in response_schema["schema"]["properties"]:
+            number = current_ocr_observation()
+            calls.append((field, number))
+            observations[field] = readings[number - 1] if field == "flow_table_title" else column if field == "特性类别" else True
+        return observations
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.read_visual_facts", read)
+    (point,) = verify(tmp_path, "L07:5", pfmea_book(), related=scanned).proof_points()
+    assert isinstance(point, expected)
+    assert [n for field, n in calls if field == "flow_table_title"] == [1, 2]
+    assert {s.locator.page for s in point.sources if s.file_version_id == "reference" and s.kind == "visual"} == ({2} if readings in {(False, False), (True, True)} else set())
+    if readings == (False, False):
+        assert point.scope.checked == point.scope.total == 3  # Target workbook and both reference pages.
+    elif readings == (True, True):
+        assert {s.file_version_id for s in point.sources} == ({"reference", "target"} if column else {"reference"})
+        if not column:
+            assert point.point_id == "特性类别"
+    else:
+        assert {s.locator.page for s in point.sources} == {2}
+
+
+def test_mixed_pdf_title_search_zooms_every_unread_graphic(tmp_path, monkeypatch, native_table_pdf):
+    original = tmp_path / "reference.pdf"
+    rows = [("Record", "", ""), ("工序号", "工序名称", "特性类别")]
+    regions = native_table_pdf(original, rows)
+    with fitz.open(original) as pdf:
+        page = pdf[0]
+        image = fitz.Pixmap(fitz.csRGB, (0, 0, 16, 8), 0)
+        image.clear_with(0)
+        page.insert_image(fitz.Rect(30, 30, 46, 38), pixmap=image)
+        page.draw_circle((300, 110), 5)
+        pdf.saveIncr()
+    book = Workbook()
+    for row in rows:
+        book.active.append(row)
+    converted = save(book, tmp_path / "converted.xlsx")
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *a, **kw: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}))
+    monkeypatch.setenv("PPAP_MODEL_VISION_MODEL", "controlled-ocr")
+    monkeypatch.setenv("PPAP_MODEL_VISION_API_KEY", "controlled-noncredential")
+    monkeypatch.setenv("PPAP_MODEL_VISION_BASE_URL", "https://ocr.invalid/v1")
+
+    async def observe(images, prompt, **kwargs):
+        assert len(images) == 2
+        return {"flow_table_title": False}
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.read_visual_facts", observe)
+    (defect,) = verify(tmp_path, "L07:3", pfmea_book(), related=original).proof_points()
+    assert isinstance(defect, ScopeDefect)
+    assert defect.scope.checked == defect.scope.total == 2
+    full, detail = [fitz.Rect(source.locator.region) for source in defect.sources if source.kind == "visual"]
+    assert full == fitz.Rect(0, 0, 595, 842)
+    assert full.contains(detail) and detail != full
+    assert detail.contains(fitz.Rect(30, 30, 46, 38)) and detail.contains(fitz.Rect(295, 105, 305, 115))
 
 
 @pytest.mark.parametrize("printed", [False, True])
