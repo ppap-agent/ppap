@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any
 
@@ -28,7 +28,7 @@ from audit.engine.checkers.psw_visual_evidence import PswPolicy
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, PdfCell
-from audit.proofs import ClauseProof, ConditionalCriterion, InSetExpect, Met, PointOutcome, ReadScope, TargetCheckpoint, Undetermined, Violated
+from audit.proofs import ClauseProof, ConditionalCriterion, DeadlineCriterion, FutureDatesExpect, InSetExpect, Met, PointOutcome, ReadScope, ScalarExpect, TargetCheckpoint, Undetermined, Violated
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     PSW_DOCX_CONTRACT,
@@ -162,7 +162,7 @@ class Ledger:
             )
         )
 
-    def require_choice(self, base: str, field: str, fact: RawFact[Any], criterion: InSetExpect, *quotes: str) -> None:
+    def require_scalar(self, base: str, field: str, fact: RawFact[Any], criterion: ScalarExpect, *quotes: str) -> None:
         proof = check_scalar(self.carrier.translate_fact(fact), criterion, point_id=self.point(base), field=field, rule_quote=quote_clause(self.rule_text, *quotes))
         self.outcomes.extend(proof.outcomes)
         self.target_checks.extend(proof.target_checks)
@@ -752,19 +752,7 @@ def issue_columns(*roles: str) -> dict[str, ColumnBindSpec]:
     return {role: table[role] for role in roles}
 
 
-def parse_deadline_dates(raw: object) -> tuple[datetime, ...]:
-    if isinstance(raw, datetime):
-        return (raw,)
-    if isinstance(raw, date):
-        return (datetime.combine(raw, datetime.min.time()),)
-    text = "" if raw is None else str(raw)
-    dates = []
-    for year, month, day in re.findall(r"(\d{4})\s*(?:[/.-]|年)\s*(\d{1,2})\s*(?:[/.-]|月)\s*(\d{1,2})", text):
-        try:
-            dates.append(datetime(int(year), int(month), int(day)))
-        except ValueError:
-            continue
-    return tuple(dates)
+ISSUE_DEADLINE = DeadlineCriterion(precision="day", chinese_dates=True)
 
 
 def _issue_open(doc: Original) -> Any:
@@ -850,9 +838,8 @@ def issue_rule_2(doc: Original, rule_text: str) -> Proof:
         return ledger.finish("存在“No”时，“问题描述”列下有内容不为空的行")
 
 
-def issue_rule_3(doc: Original, rule_text: str, *, today: date | None = None) -> Proof:
+def issue_rule_3(doc: Original, rule_text: str, deadline: FutureDatesExpect) -> Proof:
     quotes = ("“对应措施”、“时间节点”、“负责人”均不为空", "“时间节点”下的内容比当前时间晚")
-    now = today or datetime.now().date()
     roles = ("问题描述", "对应措施", "时间节点", "负责人")
     with _issue_open(doc) as carrier:
         if carrier.issue is not None:
@@ -867,33 +854,13 @@ def issue_rule_3(doc: Original, rule_text: str, *, today: date | None = None) ->
         if table is None:
             return ledger.finish("")
         for row in _described(table):
-            for role in roles[1:]:
+            for role in ("对应措施", "负责人"):
                 fact = row.fields[role]
                 if isinstance(fact, Unread):
                     ledger.unread(f"r{row.row_index}:{role}", f"第{row.row_index}行“{role}”", fact)
                 elif isinstance(fact, Read) and not present(fact.raw):
                     ledger.blank(f"r{row.row_index}:{role}", role, fact.source, quotes=quotes, blank_tokens=_NA, scope=table.scope)
-            deadline = row.fields["时间节点"]
-            if isinstance(deadline, Read) and present(deadline.raw):
-                dates = parse_deadline_dates(deadline.raw)
-                if not dates:
-                    ledger.violate(
-                        f"r{row.row_index}:date",
-                        "“时间节点”须为可识别的日期",
-                        f"第{row.row_index}行“时间节点”为“{text_of(deadline)}”，无法识别为日期",
-                        deadline.source,
-                        quotes=quotes,
-                    )
-                elif any(item.date() <= now for item in dates):
-                    ledger.violate(
-                        f"r{row.row_index}:late",
-                        "“时间节点”须晚于当前时间",
-                        f"第{row.row_index}行“时间节点”为“{text_of(deadline)}”，不晚于{now.isoformat()}",
-                        deadline.source,
-                        quotes=quotes,
-                    )
-                else:
-                    ledger.witness(deadline.source)
+            ledger.require_scalar(f"r{row.row_index}:时间节点", "时间节点", row.fields["时间节点"], deadline, "“比当前时间晚”指晚于审核当天")
         return ledger.finish("“问题描述”不为空的各行，对应措施、时间节点、负责人均已填写且时间节点晚于当前时间", empty_basis="没有“问题描述”不为空的行")
 
 
@@ -914,7 +881,7 @@ def issue_rule_4(doc: Original, rule_text: str) -> Proof:
             return ledger.finish("")
         for row in _described(table):
             fact = row.fields["风险评估"]
-            ledger.require_choice(f"r{row.row_index}:risk", RISK_FIELD, fact, RISK_CHOICE, *quotes)
+            ledger.require_scalar(f"r{row.row_index}:risk", RISK_FIELD, fact, RISK_CHOICE, *quotes)
         return ledger.finish("“问题描述”不为空的各行，风险评估列均为“Yes”或“No”", empty_basis="没有“问题描述”不为空的行")
 
 
@@ -960,7 +927,7 @@ def annual_rule_1(doc: Original, rule_text: str) -> Proof:
     def body(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet) -> None:
         fact, scope = _below(carrier, sheet, "质量等级", ("质量等级",), reach=3)
         ledger.scope(scope)
-        ledger.require_choice(f"{sheet.title}:level", "质量等级", fact, QUALITY_LEVEL, *quotes)
+        ledger.require_scalar(f"{sheet.title}:level", "质量等级", fact, QUALITY_LEVEL, *quotes)
 
     return _each_annual_sheet(doc, rule_text, body, "“质量等级”为“关键件”“重要件”“一般件”之一")
 
@@ -1034,7 +1001,7 @@ def annual_rule_2(doc: Original, rule_text: str) -> Proof:
             assert isinstance(original_item, Read)
             ledger.add(Met(witnesses=(original_item.source,), summary=f"试验项目为“{original_item.raw}”"))
             criterion, quote = OTHER_FREQUENCY if BIENNIAL_ITEMS.is_violated_by(str(original_item.raw)) else BIENNIAL_FREQUENCY
-            ledger.require_choice(f"{sheet.title}:r{row.row_index}:freq", "测试频率", freq, criterion, quote)
+            ledger.require_scalar(f"{sheet.title}:r{row.row_index}:freq", "测试频率", freq, criterion, quote)
         if not counted:
             ledger.violate(f"{sheet.title}:rows", "须有试验频率数据行", "一张表中没有任何试验频率数据行", *table.scope.searched_sources, quotes=quotes, scope=table.scope)
 
@@ -1129,7 +1096,6 @@ __all__ = [
     "issue_rule_2",
     "issue_rule_3",
     "issue_rule_4",
-    "parse_deadline_dates",
     "present",
     "text_of",
 ]

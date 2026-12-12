@@ -59,6 +59,21 @@ def checked_round(status="NG"):
 
 
 class TaskRoundViewTests(unittest.TestCase):
+    def test_correction_history_in_a_partial_view_only_quotes_the_current_visible_original(self):
+        from audit.models import EvidenceSource, ExcelCell
+        from audit.proofs import ClauseProof, Met
+        from product.store.task_view import public_finding
+
+        cell = EvidenceSource(file_version_id="current", kind="structure", locator=ExcelCell(sheet="Sheet", cell="C1"), excerpt="P-1")
+        proof = ClauseProof(outcomes=(Met(witnesses=(cell,), summary="原件零件号为 P-1"),))
+        review = {"decision": "corrected", "status": "PASS", "program_status": "UNABLE", "program_reason": "原程序引用旧参照", "reason": "复核记录引用旧参照"}
+        semantic = {"clause_proof": proof.model_dump(mode="json"), "diagnostic_schema_version": "2", "sources": [cell.model_dump(mode="json")], "deep_review": review}
+        finding = {"status": "PASS", "suggestions": "深度复核订正（程序原结论 无法判断：原程序引用旧参照）：原件零件号为 P-1。", "locator": {"semantic": semantic}}
+        partial = public_finding(finding, {"current"}, full_round=False)
+        self.assertNotIn("旧参照", str(partial))
+        self.assertEqual(partial["suggestions"], "深度复核订正（程序原结论 无法判断）：" + proof.derive_reason())
+        self.assertEqual(public_finding(finding, {"current", "ref"})["suggestions"], finding["suggestions"])
+
     def test_actions_bind_to_this_frozen_rule_and_only_reveal_visible_operands(self):
         data = checked_round()
         data["inputs"].append({"file_version_id": "version-ref", "role": "reference", "rule": None})

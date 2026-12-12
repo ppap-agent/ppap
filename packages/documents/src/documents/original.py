@@ -118,7 +118,7 @@ def snapshot(path: str | Path, *, limits: ReadLimits | None = None) -> dict[str,
                                 item["formula"] = formula
                             if value is None:
                                 item["state"] = "unknown_formula_cache"
-                        if cell.data_type == "e":
+                        if sheet[cell.coordinate].data_type == "e":
                             item["state"] = "unknown_excel_error"
                         table["cells"][cell.coordinate] = item
                 table["merges"] = [[m.min_row, m.min_col, m.max_row, m.max_col] for m in sheet.merged_cells.ranges]

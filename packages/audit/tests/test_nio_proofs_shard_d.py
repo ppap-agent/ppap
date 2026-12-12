@@ -15,7 +15,7 @@ from audit.checkers.nio.N15 import checker as n15
 from audit.checkers.nio.N16 import checker as n16
 from audit.checkers.nio.N17 import checker as n17
 from audit.clauses import Clause
-from audit.contracts import AuditResultItem
+from audit.contracts import AuditResultItem, GroupContextInput
 from audit.presets import preset_clause_text
 from documents.contracts import ConversionArtifact
 from documents.original import Original
@@ -24,8 +24,9 @@ from openpyxl import Workbook, load_workbook
 VERSION = "target"
 
 
-def run(clause: Clause, path: Path, *, verify: bool = True) -> AuditResultItem:
-    item = clause(Original(VERSION, path))
+def run(clause: Clause, path: Path, *, verify: bool = True, audit_at: datetime | None = None) -> AuditResultItem:
+    batch = GroupContextInput(audit_at=audit_at) if audit_at is not None else GroupContextInput()
+    item = clause(Original(VERSION, path), batch)
     assert item.proof is not None, item.suggestions
     if verify:
         checked = ProofChecker.verify_clause_proof(
@@ -34,7 +35,7 @@ def run(clause: Clause, path: Path, *, verify: bool = True) -> AuditResultItem:
             allowed_versions={VERSION},
             rule_text=preset_clause_text("蔚来", clause.identifier),
             text_reader=_proof_text_reader({VERSION: path}),
-            field_criteria=clause.field_criteria,
+            field_criteria=clause.criteria_at(batch.audit_at),
         )
         assert checked.ok, (clause.identifier, checked.errors)
     return item
@@ -241,6 +242,47 @@ def test_n15_complete_issue_list_passes(tmp_path, clause):
 )
 def test_n15_clauses_decide_from_cells(tmp_path, clause, build, expected):
     assert run(clause, issues(tmp_path, **build)).status == expected
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("整改 2031.6.16\n验证 2031/6/17", "PASS"),
+        ("2031-6-16\n2031/2/30", "NG"),
+        ("12031/6/16", "NG"),
+        ("2031/6/160", "NG"),
+        ("2031年6月16日", "NG"),
+        ("2031/6/15", "NG"),
+        (datetime(2031, 6, 15, 14, 30), "NG"),
+        (datetime(2031, 6, 15, 14, 30, 1), "PASS"),
+        ("=1+1", "UNABLE"),
+    ],
+)
+def test_issue_deadline_uses_every_date_in_the_cell_and_the_frozen_audit_instant(tmp_path, written, expected):
+    audit_at = datetime(2031, 6, 15, 14, 30)
+    item = run(n15.corrective_actions_complete_and_current, issues(tmp_path, rows=[["异响", "更换", written, "张三", "Yes"]]), audit_at=audit_at)
+    assert item.status == expected
+    (check,) = item.proof.target_checks
+    assert check.field == "时间节点" and check.locator.cell == "C6"
+    assert check.expect.as_of == audit_at and check.expect.policy.precision == "instant"
+
+
+def test_an_earlier_audit_time_cannot_turn_the_same_deadline_into_a_pass(tmp_path):
+    audit_at = datetime(2031, 6, 15, 14, 30)
+    path = issues(tmp_path, rows=[["异响", "更换", audit_at, "张三", "Yes"]])
+    clause = n15.corrective_actions_complete_and_current
+    assert run(clause, path, audit_at=audit_at).status == "NG"
+    earlier = run(clause, path, audit_at=audit_at - timedelta(seconds=1))
+    assert earlier.status == "PASS"
+    checked = ProofChecker.verify_clause_proof(
+        earlier.proof,
+        target_version=VERSION,
+        allowed_versions={VERSION},
+        rule_text=preset_clause_text("蔚来", clause.identifier),
+        text_reader=_proof_text_reader({VERSION: path}),
+        field_criteria=clause.criteria_at(audit_at),
+    )
+    assert "field_criterion_mismatch" in checked.errors
 
 
 def test_n15_a_workbook_without_the_summary_sheet_fails_every_clause(tmp_path):

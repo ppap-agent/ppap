@@ -9,6 +9,20 @@ from typing import Any
 from documents.table.address import ref
 
 
+def displayed_excel_error(cell: dict[str, Any]) -> str | None:
+    """A displayed spreadsheet error is observable even though the computed value is unknown."""
+    if cell.get("state") != "unknown_excel_error":
+        return None
+    from xlrd.biffh import error_text_from_code
+
+    value = cell.get("value")
+    if isinstance(value, str):
+        return value if value in error_text_from_code.values() else None
+    if type(value) is int:
+        return error_text_from_code.get(value)
+    return None
+
+
 class EvidenceLimitError(ValueError):
     """Host work limit; changing a model's evidence claims cannot repair it."""
 

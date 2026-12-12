@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from audit.contracts import AuditResultItem, EvidenceSource, proof_result_fields
+from audit.contracts import AuditResultItem, EvidenceSource, proof_result_fields, reviewed_finding_reason
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfBlock, PdfCell, PdfPage, WordCell, WordParagraph, public_locator
 from audit.proofs import (
     AllOf,
@@ -28,6 +28,7 @@ from audit.proofs import (
     ConflictDefect,
     EqualsExpect,
     FieldCriterion,
+    FutureDatesExpect,
     InBoundsExpect,
     InSetExpect,
     Met,
@@ -322,7 +323,7 @@ def _graded(checked: dict, rule: Mapping[str, Any]) -> dict:
     return checked
 
 
-def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen_rules: Mapping[str, tuple[str, Mapping[str, str]]]) -> dict:
+def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen_rules: Mapping[str, tuple[str, Mapping[str, str]]], deep: bool = False) -> dict:
     """Verify product-shaped points using the same rules as the executor, against persisted round inputs."""
     raw = finding.get("locator")
     locator = dict(raw) if isinstance(raw, dict) else {}
@@ -367,6 +368,8 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
         except ValidationError:
             checked_proof = None
         if checked_proof is not None:
+            if not deep:
+                semantic.pop("deep_review", None)
             for key_name in ("supply", "supply_needs", "field_findings", "diagnostic_points", "diagnostic_complete", "fact_questions", "fact_evaluation"):
                 semantic.pop(key_name, None)
             projection = proof_result_fields(checked_proof, source_format=Path(str(locator.get("filename") or "")).suffix.lower().lstrip("."))
@@ -384,7 +387,8 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
                 clause_proof=checked_proof.model_dump(mode="json"),
                 proof_points=[point.model_dump(mode="json") for point in checked_proof.proof_points()],
             )
-            return {**finding, "locator": {**locator, "semantic": semantic}}
+            reason = reviewed_finding_reason(projection["suggestions"], checked_proof.status, semantic.get("deep_review"))
+            return {**finding, "suggestions": reason, "locator": {**locator, "semantic": semantic}}
 
     # Historical v1 findings are already stored. Only new audit executions enter here.
     failed_semantic = {
@@ -488,6 +492,12 @@ class _ProofTextReader:
             if rect.is_empty or not page.rect.contains(rect):
                 return None
             return str(page.get_text(clip=rect))
+
+    def excel_error(self, version: str, locator: Locator) -> str | None:
+        from audit.evidence import resolve
+
+        original = self._structure(version)
+        return resolve(original, locator).excel_error if original is not None and isinstance(locator, ExcelCell) else None
 
     def locator_exists(self, version: str, locator: Locator) -> bool:
         path = self._paths.get(version)
@@ -630,21 +640,21 @@ def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
     return False
 
 
-def _reopen_witnesses(proof: ClauseProof, unread: Mapping[tuple[str, str, Locator], tuple[UnreadGap, str | None]], witness_slots: set[tuple[str, str, Locator]]) -> ClauseProof:
-    """Recompute the existing composition with only the cited witnesses marked unread."""
+def _reopen_witnesses(proof: ClauseProof, questioned: Mapping[tuple[str, str, Locator], tuple[UnreadGap | RuleGap, str | None]], witness_slots: set[tuple[str, str, Locator]]) -> ClauseProof:
+    """Recompute the frozen composition with the cited witnesses in question."""
     if operator := proof.branch_proof():
         branches = []
         for child in operator.branches:
             if isinstance(operator, AnyOf) and proof.status == "PASS" and child.status != "PASS":
                 branches.append(child)
             else:
-                branches.append(_reopen_witnesses(child, unread, witness_slots))
+                branches.append(_reopen_witnesses(child, questioned, witness_slots))
         return operator.compose(tuple(branches))
     sources = [s for outcome in proof.outcomes for s in outcome_sources(outcome)]
     witness_slots.update(s.location_key for s in sources)
     if proof.status == "PASS":
         for source in sources:
-            if entry := unread.get(source.location_key):
+            if entry := questioned.get(source.location_key):
                 gap, original = entry
                 if not source.excerpt.strip() or source.excerpt.strip() != original:
                     return ClauseProof(outcomes=(Undetermined(gap=gap),))
@@ -674,17 +684,19 @@ def _review_gap_errors(
     frozen_points = baseline.proof_points()
     checkpoint_slots = set(target_slots.values()).union(*(set(fields) for fields in inputs.values()))
     other_slots = {s.location_key for s in baseline.cited_sources()} - checkpoint_slots
-    unread = [gap for gap in gaps if isinstance(gap, UnreadGap) and gap not in frozen_points]
+    # A clarification may question what a readable value means. In a composition
+    # it reopens only the branches whose evidence the question cites.
+    clarifications = [gap for gap in gaps if isinstance(gap, RuleGap) and gap.mode == "clarify" and baseline.branch_proof()]
+    locations: dict[tuple[str, str, Locator], tuple[UnreadGap | RuleGap, str | None]] = {
+        s.location_key: (gap, originals.get(s, "").strip() if s.location_key not in checkpoint_slots and s.kind == "structure" and _scalar_location(s.locator) else None)
+        for gap in gaps
+        if isinstance(gap, UnreadGap) and gap not in frozen_points
+        for s in gap.sources
+    }
+    locations.update((s.location_key, (gap, None)) for gap in clarifications for s in gap.sources)
     witness_slots: set[tuple[str, str, Locator]] = set()
     remaining_pass = False
-    if unread:
-        # A native scalar is still a witness when its original value reads back in full.
-        # Typed operands have their own value test below. A visual region has no scalar.
-        locations = {
-            s.location_key: (gap, originals.get(s, "").strip() if s.location_key not in checkpoint_slots and s.kind == "structure" and _scalar_location(s.locator) else None)
-            for gap in unread
-            for s in gap.sources
-        }
+    if locations:
         remaining_pass = baseline.status == "PASS" and _reopen_witnesses(baseline, locations, witness_slots).status == "PASS"
         if baseline.status != "PASS":
             witness_slots.update(other_slots)
@@ -731,7 +743,7 @@ def _review_gap_errors(
                     break
         else:
             errors.append("checkpoint_readable")
-    if not errors and remaining_pass and proof.status == "UNABLE" and all(isinstance(gap, UnreadGap) for gap in gaps):
+    if not errors and remaining_pass and proof.status == "UNABLE" and all(isinstance(gap, UnreadGap) or gap in clarifications for gap in gaps):
         errors.append("review_witness_still_valid")
     return errors
 
@@ -846,7 +858,9 @@ class ProofChecker:
         supporting = tuple(source for check in checks for source in check.supporting_sources())
         comparisons = dict.fromkeys([c.expect for c in checks if isinstance(c.expect, EqualsExpect)] + [p.expect for p in points if isinstance(p, TargetDefect) and isinstance(p.expect, EqualsExpect)])
         location_only = proof.unread_locations().difference(conditional_sources, supporting)
+        placeholders = proof.placeholder_counterexamples().difference(conditional_sources, supporting)
         exists_fn = getattr(text_reader, "locator_exists", None)
+        error_fn = getattr(text_reader, "excel_error", None)
         for source in dict.fromkeys((*proof.cited_sources(), *conditional_sources, *supporting)):
             version, locator = source.file_version_id, source.locator
             if version not in allowed_versions:
@@ -865,6 +879,8 @@ class ProofChecker:
                     continue
                 original = text_reader(version, locator)
                 if original is None:
+                    if source in placeholders and callable(error_fn) and error_fn(version, locator) == source.excerpt:
+                        continue
                     if source not in location_only or not callable(exists_fn) or not exists_fn(version, locator):
                         errors.append("locator_not_in_original")
                     continue
@@ -929,7 +945,7 @@ class ProofChecker:
                 for relation in proof.relation_checks:
                     if not any(isinstance(item, RelationCriterion) and item.accepts(relation, target_version) for item in declarations.get(relation.left_role, ())):
                         errors.append("relation_comparison_mismatch")
-            declared_checks = [check for check in checks if check.field in declarations or isinstance(check.expect, BoundsCriterion)]
+            declared_checks = [check for check in checks if check.field in declarations or isinstance(check.expect, (BoundsCriterion, FutureDatesExpect))]
             for check in declared_checks:
                 available = (
                     item.criterion if isinstance(item, ConditionalCriterion) else item
@@ -940,7 +956,7 @@ class ProofChecker:
                 if not any(observed == criterion for criterion in available):
                     errors.append("field_criterion_mismatch")
             # Conditional checks and formulas apply only to the rows selected by the frozen clause.
-            required = {(field, item) for field, items in declarations.items() for item in items if isinstance(item, (NonEmptyExpect, InSetExpect, BoundsCriterion))}
+            required = {(field, item) for field, items in declarations.items() for item in items if isinstance(item, (NonEmptyExpect, InSetExpect, BoundsCriterion, FutureDatesExpect))}
             if _whole_clause and proof.status == "PASS" and required - {(c.field, c.expect) for c in declared_checks}:
                 errors.append("missing_field_checkpoint")
         if frozen_target_checks is not None and proof.target_checks and proof.target_checks != tuple(frozen_target_checks):
@@ -993,7 +1009,7 @@ class ProofChecker:
                 errors.append("rule_quote_not_in_clause")
             if isinstance(point, TargetDefect):
                 registered = by_id.get(point.point_id)
-                declared = field_criteria is not None and (point.field in field_criteria or isinstance(point.expect, InBoundsExpect))
+                declared = field_criteria is not None and (point.field in field_criteria or isinstance(point.expect, (InBoundsExpect, FutureDatesExpect)))
                 if (declared or frozen_target_checks is not None or registered is not None) and registered != TargetCheckpoint.from_defect(point):
                     errors.append("target_checkpoint_mismatch")
                 original = originals_by_source.get(point.source)

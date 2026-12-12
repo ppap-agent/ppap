@@ -106,27 +106,26 @@ def test_submission_visual_fallback_keeps_only_verified_original_locations(tmp_p
 @pytest.mark.parametrize(("company", "leaf"), [("li", "L17"), ("nio", "N17")])
 @pytest.mark.parametrize("extension", ["xlsx", "pdf"])
 def test_one_execution_uses_one_audit_day_for_identical_registered_warrants(tmp_path, monkeypatch, company, leaf, extension):
-    from datetime import date, timedelta
+    from datetime import date, datetime, timedelta
 
     from agent.execution import audit_runtime
     from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
     from audit.customer_leaves import leaf_rules
-    from audit.engine.checkers import psw_scope, psw_visual_evidence
+    from audit.engine.checkers import psw_scope
     from documents.original import digest
 
     approved = date(2026, 9, 11)
     start_day = approved + timedelta(days=92)
     calls = []
 
-    class Midnight(date):
+    class Midnight(datetime):
         @classmethod
-        def today(cls):
+        def now(cls):
             day = start_day if not calls else start_day + timedelta(days=1)
             calls.append(day)
-            return day
+            return datetime.combine(day, datetime.min.time())
 
-    monkeypatch.setattr(audit_runtime, "date", Midnight)
-    monkeypatch.setattr(psw_visual_evidence, "date", Midnight)
+    monkeypatch.setattr(audit_runtime, "datetime", Midnight)
     path = tmp_path / f"psw.{extension}"
     if extension == "xlsx":
         workbook = Workbook()

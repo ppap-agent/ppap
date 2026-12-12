@@ -35,13 +35,6 @@ def verified(result, target, **peers):
 @pytest.fixture
 def check(tmp_path, monkeypatch):
     def run(deadline, *, as_of, marks, issuers=(), issued_on=None):
-        class FixedDate(date):
-            @classmethod
-            def today(cls):
-                return as_of
-
-        monkeypatch.setattr("audit.checkers.uaes.U03.checker.date", FixedDate)
-
         def visual(item, fields, witness, **kwargs):
             from audit.engine.checkers.ocr_visual_facts import note_unreadable
 
@@ -55,7 +48,7 @@ def check(tmp_path, monkeypatch):
         monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
         certificate = tmp_path / "资格证书.xlsx"
         write_certificate(certificate, deadline.isoformat())
-        batch = GroupContextInput()
+        batch = GroupContextInput(audit_date=as_of)
         if issuers:
             path = tmp_path / "试验报告.xlsx"
             book = Workbook()
@@ -65,7 +58,7 @@ def check(tmp_path, monkeypatch):
             book.save(path)
             book.close()
             item = AuditInput(audit_id="reference", file_url=str(path))
-            batch = GroupContextInput(by_doc_type={"试验报告": [item]}, by_audit_id={item.audit_id: item})
+            batch = GroupContextInput(audit_date=as_of, by_doc_type={"试验报告": [item]}, by_audit_id={item.audit_id: item})
         result = clause_1(certificate, batch)
         verified(result, certificate, **({"reference": path} if issuers else {}))
         return result

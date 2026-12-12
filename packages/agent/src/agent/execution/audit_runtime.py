@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -193,7 +193,7 @@ def run_audit(
     """
     if not math.isfinite(clause_timeout) or clause_timeout <= 0:
         raise ValueError("invalid_clause_timeout")
-    audit_date = date.today()
+    audit_at = datetime.now()
     snapshot.validate_sources(sources, unavailable=unavailable_sources)
     expected = {target.binding.checker_digest for target in snapshot.targets}
     if set(programs) != expected or any(checker_digest(files) != digest for digest, files in programs.items()):
@@ -235,7 +235,7 @@ def run_audit(
             if source.document_type and source.file_version_id in audits:
                 by_type.setdefault(source.document_type, []).append(audits[source.file_version_id])
         group = GroupContextInput(
-            audit_date=audit_date,
+            audit_at=audit_at,
             task_group_id=snapshot.round_id,
             by_audit_id=audits,
             by_doc_type=by_type,
@@ -325,7 +325,7 @@ def run_audit(
                                 data = _evidence_references(_error(clause, "ERR", "checker_result_clause_mismatch"), target.file_version_id)
                             # Unknown clauses/references still reject the whole contract.
                             results.append(data)
-                        field_criteria = {check.identifier: check.field_criteria for check in entrypoints.values() if check.field_criteria is not None}
+                        field_criteria = {check.identifier: check.criteria_at(audit_at) for check in entrypoints.values() if check.field_criteria is not None}
                         validated = validate_results(results, target=target, inputs=snapshot.inputs, text_reader=text_reader, clause_field_criteria=field_criteria)
                         findings.extend(validated["findings"])
                         coverage.extend(validated["coverage"])

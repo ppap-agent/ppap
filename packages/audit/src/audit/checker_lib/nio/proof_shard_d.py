@@ -12,7 +12,6 @@ import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, Literal
 
@@ -27,7 +26,20 @@ from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.checkers.psw_visual_evidence import PswPolicy
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange
-from audit.proofs import ClauseProof, ConditionalCriterion, InSetExpect, Met, NonEmptyExpect, PointOutcome, ReadScope, TargetCheckpoint, Undetermined, is_blank_token
+from audit.proofs import (
+    ClauseProof,
+    ConditionalCriterion,
+    DeadlineCriterion,
+    InSetExpect,
+    Met,
+    NonEmptyExpect,
+    PointOutcome,
+    ReadScope,
+    ScalarExpect,
+    TargetCheckpoint,
+    Undetermined,
+    is_blank_token,
+)
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     DOCX_TABLE_FORMATS,
@@ -144,7 +156,7 @@ class Draft:
             )
         )
 
-    def require_scalar(self, base: str, field: str, fact: RawFact[Any], criterion: InSetExpect | NonEmptyExpect, *quotes: str) -> bool:
+    def require_scalar(self, base: str, field: str, fact: RawFact[Any], criterion: ScalarExpect, *quotes: str) -> bool:
         proof = check_scalar(fact, criterion, point_id=self.pid(base), field=field, rule_quote=quote_clause(self.rule_text, *quotes, *self.quotes))
         self.outcomes.extend(proof.outcomes)
         self.target_checks.extend(proof.target_checks)
@@ -530,23 +542,7 @@ ISSUE_COLUMNS: dict[str, ColumnBindSpec] = {
 ISSUE_STOP = ("理想PTC工程师", "PPAP通过条件")
 
 
-def now() -> datetime:
-    return datetime.now()
-
-
-def deadline_dates(raw: object) -> tuple[datetime, ...]:
-    if isinstance(raw, datetime):
-        return (raw,)
-    if isinstance(raw, date):
-        return (datetime.combine(raw, datetime.min.time()),)
-    text = "" if raw is None else str(raw)
-    found: list[datetime] = []
-    for year, month, day in re.findall(r"(?<!\d)(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})(?!\d)", text):
-        try:
-            found.append(datetime(int(year), int(month), int(day)))
-        except ValueError:
-            continue
-    return tuple(found)
+ISSUE_DEADLINE = DeadlineCriterion(precision="instant")
 
 
 @contextmanager
@@ -637,30 +633,14 @@ def issue_actions(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
         table = issue_rows(draft, sheet, roles, "没有“问题描述”不为空的行", ("缺少“问题描述”“对应措施”“时间节点”“负责人”任一列时不通过",))
         if table is None:
             return draft.finish()
-        current = now()
+        deadline = ISSUE_DEADLINE.bind(batch.audit_at)
         for row in table.rows:
             if row_gaps(draft, sheet, row, ("问题描述",)):
                 continue
-            description = read_of(row, "问题描述")
-            assert description is not None
             base = f"{sheet.title}!R{row.row_index}"
             for role in ("对应措施", "负责人"):
                 draft.filled(f"{base}:{role}", role, row.fields[role], ISSUE_BLANK)
-            stamp = row.fields["时间节点"]
-            if not draft.filled(f"{base}:时间节点", "时间节点", stamp, ISSUE_BLANK):
-                continue
-            assert isinstance(stamp, Read)
-            dates = deadline_dates(stamp.raw)
-            if not dates:
-                draft.fail(f"{base}:时间节点", "“时间节点”须为日期", f"第{row.row_index}行“时间节点”不是有效日期", [description.source, stamp.source])
-            elif not all(item > current for item in dates):
-                draft.fail(
-                    f"{base}:时间节点",
-                    "“时间节点”须晚于当前时间",
-                    f"第{row.row_index}行“时间节点”不晚于当前时间",
-                    [description.source, stamp.source],
-                    quotes=("“时间节点”下的内容须比当前时间（审核执行时刻）晚",),
-                )
+            draft.require_scalar(f"{base}:时间节点", "时间节点", row.fields["时间节点"], deadline, "“时间节点”下的内容须比当前时间（审核执行时刻）晚")
         return draft.finish(table.scope, summary="有问题描述的各行措施、时间节点、负责人齐全且时间节点未过期")
 
 

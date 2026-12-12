@@ -2369,11 +2369,14 @@ def test_a_committed_deep_result_adds_no_charge(matched_task, deep_offered, stat
         http.close()
 
 
-def test_leased_proof_controls_published_scope_and_counts(matched_task):
+@pytest.mark.parametrize("deep", [False, True], ids=["standard", "deep"])
+def test_leased_proof_controls_published_scope_and_counts(matched_task, deep_offered, deep):
     from audit.models import EvidenceSource, ExcelCell
     from audit.proofs import ClauseProof, Met, ReadScope
 
     client, worker, path, _body, rule = matched_task
+    if deep:
+        choose_deep(client, path)
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0))
     assert accepted.status_code == 201, accepted.text
     version = accepted.json()["files"][0]["file"]["id"]
@@ -2395,6 +2398,7 @@ def test_leased_proof_controls_published_scope_and_counts(matched_task):
         "assertions_performed": 99,
         "scope": {"total": 10, "checked": 0, "unknown": 10},
         "empty_scope_basis": "本文件不需要核对零件号",
+        "deep_review": {"decision": "corrected", "status": "PASS", "program_status": "UNABLE", "program_reason": "原件字段待核实", "reason": "复核了原件字段"},
     }
     finding = {
         "item_key": f"{version}:rule:1",
@@ -2402,7 +2406,7 @@ def test_leased_proof_controls_published_scope_and_counts(matched_task):
         "item": "必须填写零件号",
         "priority": "P0",
         "status": "PASS",
-        "suggestions": proof.derive_reason(),
+        "suggestions": "原件没有零件号，请供应商补填。",
         "locator": {"file_version_id": version, "rule_item_id": "1", "semantic": semantic},
     }
     coverage = {"rule_items": [{"item_key": finding["item_key"], "file_version_id": version, "id": "1", "status": "PASS", "coverage": "executed"}]}
@@ -2412,6 +2416,9 @@ def test_leased_proof_controls_published_scope_and_counts(matched_task):
     assert (saved["checks_performed"], saved["assertions_performed"]) == (2, 2) and "empty_scope_basis" not in saved
     check = client.get(path).json()["files"][0]["audit"]["checks"][0]
     assert check["finding"]["status"] == "PASS" and check["scope"] == {"total": 1, "checked": 1, "unknown": 0}
+    expected = "深度复核订正（程序原结论 无法判断：原件字段待核实）：" if deep else ""
+    assert check["finding"]["suggestions"] == expected + proof.derive_reason()
+    assert ("deep_review" in check["finding"]["locator"]["semantic"]) == deep
     assert check["scope_notice"] is None
 
 

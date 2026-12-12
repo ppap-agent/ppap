@@ -15,8 +15,9 @@ from typing import Any, Iterator
 
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
+from documents.table.reader import displayed_excel_error
 
-from audit.checker_lib.uaes.diagnostic_sites import native_range_site
+from audit.checker_lib.uaes.diagnostic_sites import native_range_site, native_text_table
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED
 from audit.checker_lib.uaes.resources.sample_history import RESOURCE
@@ -24,7 +25,9 @@ from audit.checker_lib.uaes.tables import HOLLOW, cell_text, cited_cell, filled_
 from audit.clauses import PreparedProof, UnreadableOriginal
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine import RuleContext, Sheet
-from audit.proofs import ClauseProof, Undetermined, UnreadGap
+from audit.models import ExcelCell
+from audit.proofs import ClauseProof, NonEmptyExpect, Undetermined, UnreadGap
+from audit.tools.audit_ir import Unread
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, table_view, worksheets
 
@@ -66,11 +69,12 @@ class HistoryHeader:
 @dataclass
 class DeliveryRecords:
     count: int = 0
+    filled: list[Place] = field(default_factory=list)
     blank: list[Place] = field(default_factory=list)
     placeholder: list[Place] = field(default_factory=list)
     future: list[Place] = field(default_factory=list)
     latest: tuple[date, Place] | None = None
-    invalid_date: tuple[int, str] | None = None
+    unread: dict[tuple[int, int, str], Unread] = field(default_factory=dict)
     unclear_boundary: int | None = None
 
 
@@ -162,37 +166,52 @@ class HistoryTables:
                     headers.append(HistoryHeader(sheet, start or 1, {}, rows.get(start, []), end))
         return headers
 
-    def records(self, header: HistoryHeader, *, date_field: str, count_field: str, text_field: str, batch_field: str, placeholders: set[str], today: date) -> DeliveryRecords:
+    def records(self, header: HistoryHeader, *, date_field: str, count_field: str, text_field: str, batch_field: str, required: NonEmptyExpect, today: date) -> DeliveryRecords:
         """Read only delivery records, ending at a signature block or an uncertain boundary."""
         sheet, mapped = header.sheet, header.columns
         records = DeliveryRecords()
+        original = native_text_table(self.doc, sheet.title)
         for index in range(header.row + 1, header.end_row + 1):
             sign_off = self.sign_off_row(sheet, index, mapped, date_field=date_field, count_field=count_field, text_field=text_field)
             if sign_off is not False:
                 if sign_off is None:
                     records.unclear_boundary = index
                 break
-            entries = [(name, column, sheet.cell(index, column)) for name, columns in mapped.items() for column, _text in columns]
-            if not any(cell.has_data() for _name, _column, cell in entries):
-                continue
+            entries: list[tuple[str, int, Any, EvidenceSource | None]] = []
+            for name, columns in mapped.items():
+                for column, _label in columns:
+                    native = original.cell(index, column) if original else None
+                    if native is None or native["state"] == "known":
+                        entries.append((name, column, sheet.cell(index, column).value(), None))
+                    else:
+                        locator = ExcelCell(sheet=sheet.title, cell=native["anchor"])
+                        error = displayed_excel_error(native)
+                        if error and error in required.blank_tokens:
+                            entries.append((name, column, error, EvidenceSource(file_version_id=self.doc.file_version_id, kind="structure", locator=locator, excerpt=error)))
+                        else:
+                            records.unread[index, column, name] = Unread("原件单元格没有可核对的值", EvidenceSource(file_version_id=self.doc.file_version_id, kind="structure", locator=locator))
             # A row with only its batch number and every other column empty is not a record (SSH:2).
-            if all(name == batch_field for name, _column, cell in entries if cell.has_data()):
+            if not any(name != batch_field and self.scope.ops.is_filled(value) for name, _column, value, _source in entries):
                 continue
             records.count += 1
-            for name, column, cell in entries:
-                self.cite(sheet, index, column)
-                value = cell.value()
+            for name, column, value, source in entries:
+                if source is None:
+                    self.cite(sheet, index, column)
                 text = unicodedata.normalize("NFKC", "" if value is None else str(value)).strip()
                 if not text or text in HOLLOW:
                     records.blank.append(Place.of(f"第{index}行{name}", sheet, index, column))
-                elif compact(text) in placeholders:
-                    records.placeholder.append(Place.of(f"第{index}行{name}“{text}”", sheet, index, column))
-                elif name == date_field:
+                elif required.is_violated_by(text):
+                    place = Place.of(f"第{index}行{name}“{text}”", sheet, index, column)
+                    place.source = source
+                    records.placeholder.append(place)
+                else:
+                    records.filled.append(Place.of(text, sheet, index, column))
+                    if name != date_field:
+                        continue
                     day = sample_date(value)
                     if day is None:
-                        self.cite(sheet, index, column)
-                        if records.invalid_date is None:
-                            records.invalid_date = (index, text)
+                        witnesses = self.witness(Place.of(str(value), sheet, index, column))
+                        records.unread[index, column, name] = Unread(f"“{value}”未能读为日期", next(iter(witnesses), None))
                         continue
                     if day > today:
                         records.future.append(Place.of(f"第{index}行{name}{day.isoformat()}晚于审核基准日（审核当天）{today.isoformat()}", sheet, index, column))

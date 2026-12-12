@@ -1,6 +1,6 @@
 """NIO N15 项目问题清单: each clause reads the 项目问题清单汇总 sheet and returns a proof over located cells."""
 
-from audit.checker_lib.nio.proof_shard_d import RISK_CHOICE, RISK_FIELD, issue_actions, issue_closure, issue_header, issue_risk
+from audit.checker_lib.nio.proof_shard_d import ISSUE_DEADLINE, RISK_CHOICE, RISK_FIELD, issue_actions, issue_closure, issue_header, issue_risk
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.proofs import ClauseProof, ConditionalCriterion
@@ -20,7 +20,7 @@ def open_status_has_issue_description(doc: Original, batch: GroupContextInput) -
     return issue_closure(doc, batch, "N15:2")
 
 
-@clause("N15:3", formats=STANDARD_TABLE_FORMATS)
+@clause("N15:3", formats=STANDARD_TABLE_FORMATS, field_criteria={"时间节点": ConditionalCriterion(ISSUE_DEADLINE)})
 def corrective_actions_complete_and_current(doc: Original, batch: GroupContextInput) -> Result:
     return issue_actions(doc, batch, "N15:3")
 

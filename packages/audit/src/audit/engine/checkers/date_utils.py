@@ -52,3 +52,27 @@ def _date_from_excel_serial(serial: float) -> date | None:
         return (_EXCEL_SERIAL_EPOCH + timedelta(days=serial)).date()
     except Exception:
         return None
+
+
+# Capture whole numeric components before checking their widths: 01-0117 must not become January 1.
+_DEADLINE = re.compile(
+    r"(?P<year>\d+)\s*(?P<first>[/.-]|年)\s*(?P<month>\d+)\s*(?P<second>[/.-]|月)\s*(?P<day>\d+)(?P<suffix>日?)"
+    r"(?:[T ](?P<time>\d{1,2}:\d+(?::\d+(?:\.\d+)?)?))?"
+)
+
+
+def deadline_values(text: str, *, chinese_dates: bool) -> tuple[datetime, ...]:
+    """Read every written deadline. One invalid date invalidates the cell."""
+    values = []
+    for token in _DEADLINE.finditer(text):
+        year, month, day = token.group("year", "month", "day")
+        first, second, suffix = token.group("first", "second", "suffix")
+        chinese = (first, second, suffix) == ("年", "月", "日")
+        if len(year) != 4 or len(month) > 2 or len(day) > 2 or not ((first == second and not suffix) or (chinese and chinese_dates)):
+            return ()
+        try:
+            stamp = f"{year}-{month.zfill(2)}-{day.zfill(2)}T{token.group('time') or '00:00'}"
+            values.append(datetime.fromisoformat(stamp))
+        except ValueError:
+            return ()
+    return tuple(values)

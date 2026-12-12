@@ -6,13 +6,14 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
 from pydantic import Field, field_validator, model_serializer, model_validator
 
-from audit.engine.checkers.date_utils import normalize_excel_date
+from audit.engine.checkers.date_utils import deadline_values, normalize_excel_date
 from audit.models import Artifact, EvidenceSource, Locator, _Text
 from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width
 from audit.tools.measurement_formula import MeasurementFormula, MeasurementOperands, ScoreOperands
@@ -121,6 +122,34 @@ def bound_value(actual: str, unit: str) -> Decimal | None:
     return decimal_value(value)
 
 
+class DeadlineCriterion(Artifact):
+    precision: Literal["day", "instant"]
+    chinese_dates: bool = False
+
+    def bind(self, audit_at: datetime) -> FutureDatesExpect:
+        return FutureDatesExpect(policy=self, as_of=audit_at)
+
+
+class FutureDatesExpect(Artifact):
+    kind: Literal["future_dates"] = "future_dates"
+    policy: DeadlineCriterion
+    as_of: datetime
+
+    def violation(self, actual: str) -> str | None:
+        dates = deadline_values(actual, chinese_dates=self.policy.chinese_dates)
+        if not dates:
+            return "至少一个时间节点无法识别为日期"
+        if self.policy.precision == "day":
+            if any(value.date() <= self.as_of.date() for value in dates):
+                return f"至少一个时间节点不晚于审核日 {self.as_of.date()}"
+        elif any(value.replace(tzinfo=self.as_of.tzinfo) <= self.as_of for value in dates):
+            return f"至少一个时间节点不晚于审核时刻 {self.as_of.isoformat(sep=' ')}"
+        return None
+
+    def is_violated_by(self, actual: str) -> bool:
+        return self.violation(actual) is not None
+
+
 class BoundsCriterion(Artifact):
     kind: Literal["in_bounds"] = "in_bounds"
     unit: _Text
@@ -167,11 +196,11 @@ class BoundsCriterion(Artifact):
 class ConditionalCriterion:
     """The frozen clause selects which rows are subject to this criterion."""
 
-    criterion: NonEmptyExpect | InSetExpect | BoundsCriterion
+    criterion: NonEmptyExpect | InSetExpect | BoundsCriterion | DeadlineCriterion | FutureDatesExpect
     rule_quote: str | None = None
 
 
-ScalarCriterion = NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | MeasurementFormula | PfmeaScoreFormula
+ScalarCriterion = DeadlineCriterion | FutureDatesExpect | NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | MeasurementFormula | PfmeaScoreFormula
 
 
 class InBoundsExpect(BoundsCriterion):
@@ -225,7 +254,8 @@ class EqualsExpect(Artifact):
         )
 
 
-TargetExpect = Annotated[NonEmptyExpect | InSetExpect | InBoundsExpect | EqualsExpect, Field(discriminator="kind")]
+ScalarExpect = NonEmptyExpect | InSetExpect | EqualsExpect | FutureDatesExpect
+TargetExpect = Annotated[ScalarExpect | InBoundsExpect, Field(discriminator="kind")]
 
 
 class SupplyDefect(Artifact):
@@ -282,7 +312,7 @@ class TargetCheckpoint(Artifact):
     inline_label: FieldLabel | None = None
     source_kind: Literal["structure", "visual"]
     rule_quote: _Text
-    expect: Annotated[NonEmptyExpect | InSetExpect | BoundsCriterion | EqualsExpect, Field(discriminator="kind")]
+    expect: Annotated[ScalarExpect | BoundsCriterion, Field(discriminator="kind")]
     merge_scope: MergeScope = "clause"
     unit_sources: tuple[EvidenceSource, ...] = ()
 
@@ -663,6 +693,8 @@ def _outcome_reason(outcome: PointOutcome) -> str:
         required = "允许值为" + "、".join(expect.allowed)
         if expect.exempt_tokens:
             required += "，原值为" + "、".join(expect.exempt_tokens) + "时豁免"
+    elif isinstance(expect, FutureDatesExpect):
+        required = expect.violation(defect.actual) or ""
     elif isinstance(expect, EqualsExpect):
         required = f"应与{expect.authority_role}的值「{expect.authority_value}」一致"
     elif isinstance(expect.operands, ScoreOperands):
@@ -813,6 +845,19 @@ class ClauseProof(Artifact):
         sources = (source for outcome in self.outcomes for source in outcome_sources(outcome))
         return tuple(dict.fromkeys((*sources, *self._comparison_sources(), *_scope_sources(self.scope))))
 
+    def placeholder_counterexamples(self) -> set[EvidenceSource]:
+        """Only these sources can show a displayed error without also attesting a regular value."""
+        placeholders: set[EvidenceSource] = set()
+        other = set((*self._comparison_sources(), *_scope_sources(self.scope)))
+        for outcome in self.outcomes:
+            if isinstance(outcome, Violated) and isinstance(point := outcome.defect, TargetDefect) and isinstance(point.expect, NonEmptyExpect):
+                if point.inline_label is None and point.actual == point.source.excerpt and point.actual in point.expect.blank_tokens:
+                    placeholders.add(point.source)
+                    other.update(point.unit_sources)
+                    continue
+            other.update(outcome_sources(outcome))
+        return placeholders - other
+
     def unread_locations(self) -> set[EvidenceSource]:
         """These references locate unread facts without asserting a value at that position."""
         unresolved = {s for p in self.proof_points() if isinstance(p, UnreadGap) for s in p.sources if not s.excerpt.strip()}
@@ -885,8 +930,8 @@ def proof_all(*proofs: ClauseProof, scope: ReadScope | None = None, notes: tuple
 
 def proof_any(*alternatives: ClauseProof, point_id: str, requirement: str, rule_quote: str, scope: ReadScope | None = None) -> ClauseProof:
     result = _select_alternative(alternatives, point_id, requirement, rule_quote, scope)
-    # A second passing alternative remains a witness if a review reopens the first.
-    keep_branches = sum(branch.status == "PASS" for branch in alternatives) > 1 or any(branch.target_checks or branch.relation_checks or branch.branch_proof() for branch in alternatives)
+    # A review that questions a different alternative leaves the winning branch intact.
+    keep_branches = result.status == "PASS" or any(branch.target_checks or branch.relation_checks or branch.branch_proof() for branch in alternatives)
     if len(alternatives) > 1 and result.fact_evaluation is None and keep_branches:
         choice = AnyOf(branches=alternatives, point_id=point_id, requirement=requirement, rule_quote=rule_quote, scope=scope)
         return result.model_copy(update={"composition": choice})

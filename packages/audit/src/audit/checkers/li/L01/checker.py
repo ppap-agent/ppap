@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterator
+from decimal import Decimal
 
 from audit.checker_lib.li.proof_shard_a import (
     DIMENSION,
@@ -13,6 +14,7 @@ from audit.checker_lib.li.proof_shard_a import (
     Table,
     compact,
     dimension_groups,
+    footer_value,
     importance_visual,
     match_native,
     measurement_cells,
@@ -27,11 +29,20 @@ from audit.checker_lib.li.proof_shard_a import (
 )
 from audit.clauses import PreparedProof, UnreadableOriginal, clause, quote_clause
 from audit.contracts import GroupContextInput
-from audit.engine.checkers.dimension_measurement_policy import check_duplicates, check_qualitative_method, check_tolerance, is_strict_ok_text, split_tokens
+from audit.engine.checkers.dimension_measurement_policy import (
+    classify_quality_standard,
+    comparable_unit,
+    contains_strict_ok_token,
+    in_unit,
+    is_strict_ok_text,
+    measurement_quantities,
+    quantity_unit,
+    split_tokens,
+)
 from audit.kinds import PpapDocumentType
 from audit.models import PdfPage
-from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.audit_ir import Read
+from audit.proofs import ClauseProof, Met, NonEmptyExpect, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, issue_proof
 from documents.original import Original
 
@@ -44,6 +55,7 @@ _RESULT = "判定结果"
 _DATA = "检查数据"
 _ITEM = "检查项目"
 _SERIAL = "序号"
+_FOOTER_VALUE = NonEmptyExpect()
 _REJECTED_METHODS = {"/", "-", "—", "－", "na", "n/a", "none", "null", "／", "ok", "合格", "pass", "正确"}
 
 
@@ -87,7 +99,7 @@ def clause_7(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     return _check_rows(doc, batch, 7)
 
 
-@clause("L01:8", formats=STANDARD_TABLE_FORMATS)
+@clause("L01:8", formats=STANDARD_TABLE_FORMATS, field_criteria={role: _FOOTER_VALUE for role in DIMENSION_FOOTER})
 def clause_8(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check_form(doc, batch, 8)
 
@@ -135,11 +147,10 @@ def _check_form(doc: Original, batch: GroupContextInput, number: int) -> ClauseP
                     findings.defect(_IMPORTANCE, "重要度区分应恰好勾选一个选项", f"重要度标记不规范（“{marks.raw}”）", marks.source)
         else:
             for role in DIMENSION_FOOTER:
-                found = required_label(findings, candidates, role, (role,), rows=400, cols=40)
+                found = required_label(findings, candidates, role, (role,))
                 if found is not None:
                     grid, label = found
-                    value = grid.right_value(label, width=8, stop_labels=tuple(name for name in DIMENSION_FOOTER if name != role))
-                    findings.nonempty(role, value, TEXT_BLANKS)
+                    findings.add_proof(check_scalar(footer_value(grid, label), _FOOTER_VALUE, point_id=role, field=role, rule_quote=quote_clause(rule, role)))
         return findings.finish()
 
 
@@ -188,7 +199,7 @@ def _check_rows(doc: Original, batch: GroupContextInput, number: int) -> ClauseP
         4: (_METHOD,),
         5: (_DATA, _RESULT),
         6: (_DATA, _RESULT),
-        7: (_DATA, _RESULT, _METHOD),
+        7: (_DATA, _RESULT),
     }[number]
     with open_report(doc, doc_type=_DOC_TYPE) as carrier:
         if carrier.issue:
@@ -213,33 +224,55 @@ def _check_rows(doc: Original, batch: GroupContextInput, number: int) -> ClauseP
                     continue
                 if section != ("非尺寸" if number == 6 else "尺寸"):
                     continue
-                reads = tuple(findings.read(_DATA, cell) for cell in cells)
-                known = tuple(fact for fact in reads if fact is not None)
-                values = tuple(fact.raw for fact in known)
-                if number == 6:
-                    checked = True
-                    for fact in known:
-                        if not is_strict_ok_text(fact.raw):
-                            findings.defect(_DATA, "非尺寸检查数据只应填写 OK 或合格", f"非尺寸数据不合规: {fact.raw}", fact.source)
-                    continue
-                if len(known) != len(cells):
+                if number == 7:
+                    _qualitative_method(findings, table, row, cells)
                     continue
                 if number == 3:
-                    checked |= _check_tolerance_row(findings, table, row, serial, known, originals)
+                    checked |= _check_tolerance_row(findings, table, row, serial, cells, originals)
                 elif number == 5:
-                    decision = check_duplicates(values)
-                    if decision.status == "NG":
-                        findings.defect(_DATA, "同行的数值检查数据不得重复", decision.reason, *(fact.source for fact in known))
-                elif number == 7:
-                    method = findings.read(_METHOD, table.cell(row, _METHOD))
-                    if method is not None:
-                        decision = check_qualitative_method(values, method.raw)
-                        if decision.status == "NG":
-                            findings.defect(_METHOD, "尺寸检查数据全为 OK 或合格时应使用通止规、菲林尺或卡板", decision.reason, method.source, *(fact.source for fact in known))
+                    _check_duplicates(findings, cells)
+                elif number == 6:
+                    checked = True
+                    for cell in cells:
+                        fact = findings.read(_DATA, cell)
+                        if fact is not None and not is_strict_ok_text(fact.raw):
+                            findings.defect(_DATA, "非尺寸检查数据只应填写 OK 或合格", f"非尺寸数据不合规: {fact.raw}", fact.source)
         if not checked and not findings.outcomes and number in {3, 4, 6}:
             observation = {3: "未识别到可校验的尺寸区检查数据", 4: "未找到供方检查方法/检查工具列的可检查内容", 6: "未识别到非尺寸区域数据"}[number]
             findings.defect(_DATA, "至少应有一条可检查的记录", observation, *findings.searched)
         return findings.finish()
+
+
+def _qualitative_method(findings: Findings, table: Table, row: int, cells: tuple[CellFact, ...]) -> None:
+    known = []
+    for cell in cells:
+        fact = findings.carrier.translate_fact(cell)
+        if isinstance(fact, Read):
+            known.append(fact)
+        elif isinstance(fact, Unread):
+            findings.gap(_DATA, fact.reason, *((fact.source,) if fact.source else ()))
+    trigger = next((fact for fact in known if contains_strict_ok_token(fact.raw)), None)
+    if trigger is None:
+        if known and len(known) == len(cells):
+            findings.outcomes.append(Met(witnesses=tuple(fact.source for fact in known), summary="本行没有 OK 或合格项，无需核对工具"))
+        return
+
+    for fact in known:
+        if not is_strict_ok_text(fact.raw):
+            findings.defect(_DATA, "出现 OK 或合格的行须全部为 OK 或合格", f"该行混有其他检查数据：{fact.raw}", trigger.source, fact.source)
+        else:
+            findings.outcomes.append(Met(witnesses=(fact.source,), summary="本格各项均为 OK 或合格"))
+    if _METHOD not in table.columns:
+        findings.missing(_METHOD, "有定性检查数据的行缺少工具列", (table.grid.region(table.header),), DIMENSION.aliases[_METHOD])
+        return
+    method = findings.carrier.translate_fact(table.cell(row, _METHOD))
+    if isinstance(method, Unread):
+        findings.gap(_METHOD, method.reason, *((method.source,) if method.source else ()))
+    elif isinstance(method, Read):
+        if any(name in compact(method.raw) for name in ("通止规", "菲林尺", "卡板")):
+            findings.outcomes.append(Met(witnesses=(trigger.source, method.source), summary="该行填写了条款允许的定性检查工具"))
+        else:
+            findings.defect(_METHOD, "定性检查工具须包含通止规、菲林尺或卡板", f"该行所填工具为“{method.raw}”", trigger.source, method.source)
 
 
 def _check_method(findings: Findings, fact: CellFact) -> bool:
@@ -256,22 +289,112 @@ def _check_method(findings: Findings, fact: CellFact) -> bool:
     return True
 
 
-def _check_tolerance_row(findings: Findings, table: Table, row: int, serial: object, cells: tuple[Read, ...], originals: dict) -> bool:
-    standard = findings.read(_STANDARD, table.cell(row, _STANDARD))
-    result = findings.read(_RESULT, table.cell(row, _RESULT))
-    method = findings.read(_METHOD, table.cell(row, _METHOD)) if _METHOD in table.columns else None
-    unit = findings.read("单位", table.cell(row, "单位")) if "单位" in table.columns else None
-    if standard is None or result is None or (_METHOD in table.columns and method is None) or ("单位" in table.columns and unit is None):
+def _check_duplicates(findings: Findings, cells: tuple[CellFact, ...]) -> None:
+    numbers: list[Decimal] = []
+    for cell in cells:
+        if isinstance(cell, Read):
+            quantities = measurement_quantities(cell.raw)
+            if quantities is None:
+                findings.searched.append(cell.source)
+                return  # Only wholly numeric rows are applicable.
+            numbers.extend(number for number, _ in quantities)
+    known = [findings.read(_DATA, cell) for cell in cells]
+    if any(cell is None for cell in known):
+        return
+    sources = tuple(cell.source for cell in cells if isinstance(cell, Read))
+    if len(set(numbers)) < len(numbers):
+        findings.defect(_DATA, "同行的数值检查数据不得重复", "同行检查数据存在重复值", *sources)
+    else:
+        findings.searched.extend(sources)
+
+
+def _check_tolerance_row(findings: Findings, table: Table, row: int, serial: object, cells: tuple[CellFact, ...], originals: dict) -> bool:
+    standard = table.cell(row, _STANDARD)
+    result = table.cell(row, _RESULT)
+    native = match_native(originals, serial, standard.raw, result.raw) if isinstance(standard, Read) and isinstance(result, Read) else None
+    if native is not None:
+        cells = tuple(Read(value, native.source) for value in native.values if value.strip())
+    known = [fact for cell in cells if (fact := findings.read(_DATA, cell)) is not None]
+    if not known:
         return False
-    native = match_native(originals, serial, standard.raw, result.raw)
-    values = native.values if native is not None else tuple(cell.raw for cell in cells)
-    decision = check_tolerance(standard.raw, values, result.raw, method.raw if method else "", unit=text(unit.raw) if unit else "")
-    sources = (standard.source, result.source, *(cell.source for cell in cells), *((method.source,) if method else ()), *((unit.source,) if unit else ()))
-    if decision.status == "NG":
-        if native is not None and isinstance(native.source.locator, PdfPage):
-            native_measurement_defect(findings, native.source, f"原PDF第{native.source.locator.page}页序号{compact(serial)}{decision.reason}")
+
+    result_read = findings.read(_RESULT, result)
+    if result_read is not None:
+        if not is_strict_ok_text(result_read.raw):
+            findings.defect(_RESULT, "判定结果须为 OK 或合格", f"判定结果不规范: {text(result_read.raw)}", result_read.source)
+        findings.searched.append(result_read.source)
+
+    ok = [fact for fact in known if is_strict_ok_text(fact.raw)]
+    if ok:
+        if others := [fact for fact in known if not is_strict_ok_text(fact.raw)]:
+            findings.defect(_DATA, "定性检查数据须全为 OK 或合格", "同行混有 OK 或合格与其他检查数据", ok[0].source, *(fact.source for fact in others))
+            return False
+        if len(known) != len(cells):
+            return False
+        if _METHOD not in table.columns:
+            findings.missing(_METHOD, "定性检查数据所在行缺少工具列", (table.grid.region(table.header),), DIMENSION.aliases[_METHOD])
         else:
-            findings.defect(_DATA, "尺寸检查数据及判定结果应符合判定标准", decision.reason, *sources)
-    elif decision.status == "UNABLE":
-        findings.gap(_DATA, decision.reason, *sources)
-    return decision.status == "PASS"
+            method = findings.read(_METHOD, table.cell(row, _METHOD))
+            if method is not None:
+                if not text(method.raw):
+                    findings.defect(_METHOD, "定性检查数据须填写检查方法或工具", "检查数据为OK/合格但缺少检查方法", ok[0].source, method.source)
+                findings.searched.append(method.source)
+        findings.searched.extend(fact.source for fact in ok)
+        return True
+
+    groups = []
+    for cell in known:
+        quantities = measurement_quantities(cell.raw)
+        if quantities is None:
+            findings.defect(_DATA, "尺寸检查数据应为数值或全为 OK 或合格", f"检查数据非数值或占位符: {cell.raw}", cell.source)
+        else:
+            groups.append((cell, quantities))
+    if not groups:
+        return False
+
+    standard_read = findings.read(_STANDARD, standard)
+    if standard_read is None:
+        return False
+    standard_value, standard_unit = quantity_unit(text(standard_read.raw), threshold=True)
+    kind, bounds = classify_quality_standard(standard_value)
+    if kind == "recognized_non_range":
+        findings.searched.append(standard_read.source)
+        return False
+    if bounds is None:
+        findings.gap(_STANDARD, f"判定标准无法解析: {standard_read.raw}", standard_read.source)
+        return False
+
+    unit = findings.read("单位", table.cell(row, "单位")) if "单位" in table.columns else None
+    if "单位" in table.columns and unit is None:
+        return False
+    row_unit = text(unit.raw).lower().replace("µ", "μ") if unit else ""
+    sources = (standard_read.source, *((unit.source,) if unit else ()))
+    data_sources = tuple(cell.source for cell, _ in groups)
+    sample_units = {suffix for _, quantities in groups for _, suffix in quantities}
+    fixed_unit = bool(standard_unit or row_unit)
+    for cell, quantities in groups:
+        by_unit: dict[str, list[Decimal]] = {}
+        for number, suffix in quantities:
+            by_unit.setdefault(suffix, []).append(number)
+        for suffix, numbers in by_unit.items():
+            target, issue = comparable_unit(standard_unit, row_unit, {suffix} if fixed_unit else sample_units)
+            if issue:
+                affected = (cell.source,) if fixed_unit else data_sources
+                if issue == "incompatible":
+                    findings.defect(_DATA, "检查数据须与判定标准的单位维度一致", "检查数据与判定标准的单位维度不一致", *sources, *affected)
+                else:
+                    reason = "数值单位无法可靠解析" if issue == "unknown" else "判定标准缺少单位，无法确认不同单位数值的比较基准"
+                    findings.gap("单位", reason, *sources, *affected)
+                if not fixed_unit:
+                    return False
+                continue
+            values = (in_unit(number, suffix or row_unit, target) for number in numbers)
+            measured = next((v for v in values if not bounds[0] <= v <= bounds[1]), None)
+            if measured is not None:
+                observation = f"检查数据{measured}超出公差范围{bounds}"
+                if native is not None and isinstance(native.source.locator, PdfPage):
+                    native_measurement_defect(findings, native.source, f"原PDF第{native.source.locator.page}页序号{compact(serial)}{observation}")
+                else:
+                    findings.defect(_DATA, "尺寸检查数据应在判定标准的公差范围内", observation, *sources, cell.source)
+    findings.searched.extend((*sources, *data_sources))
+    return True

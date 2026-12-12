@@ -42,7 +42,7 @@ def _check_sop_checkbox(doc: Original, batch: GroupContextInput) -> ClauseProof:
     return ClauseProof(outcomes=(Undetermined(gap=gap),), fact_questions=(question,), fact_evaluation=evaluation)
 
 
-def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch):
+def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch, *, note=False):
     settings = Settings(feishu_app_id="fact-answer-tests", usage_charge_enabled=False)
     store = auth_store_factory(settings)
     alice = store.upsert_feishu_identity("fact-enterprise", "alice", "Alice")
@@ -65,7 +65,10 @@ def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch):
     doc = Original(version["id"], path)
     batch = GroupContextInput(by_audit_id={version["id"]: AuditInput(audit_id=version["id"], file_url=str(path))})
     machine = _check_sop_checkbox(doc, batch)
-    rid, rule_id = str(uuid4()), str(uuid4())
+    if note:
+        original_question = machine.proof.fact_questions[0]
+        note_question = original_question.model_copy(update={"field": "note", "prompt": "此处的原件备注是什么？", "answer_type": "text", "when_false": None})
+        machine.proof = machine.proof.model_copy(update={"fact_questions": (original_question, note_question)})
     rules = {
         "kind": "engine",
         "type": "控制计划",
@@ -78,11 +81,20 @@ def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch):
             {"id": "R2", "category": "Original", "rule_to_check": "已核实的独立条款", "type_of_rule": "table", "priority": "P0"},
         ],
     }
+    rid = _save_machine_round(store, alice, version, path, rules, machine)
+    api = build_product_store(settings, objects=store.objects, role="api")
+    return store, api, alice, rid, version, observed
+
+
+def _save_machine_round(store, alice, version, path, rules, machine):
+    rid, rule_id = str(uuid4()), str(uuid4())
+    clause_id = machine.clause_id
+    clause_text = next(row["rule_to_check"] for row in rules["rules"] if row["id"] == clause_id)
     locator = {
         "file_version_id": version["id"],
-        "filename": "original.pdf",
-        "rule_item_id": "R1",
-        "semantic": {"diagnostic_schema_version": "2", "rule_text": "SOP阶段已勾选", "clause_proof": machine.proof.model_dump(mode="json")},
+        "filename": path.name,
+        "rule_item_id": clause_id,
+        "semantic": {"diagnostic_schema_version": "2", "rule_version_id": rule_id, "rule_text": clause_text, "clause_proof": machine.proof.model_dump(mode="json")},
     }
     with store._conn() as conn:
         conn.execute("INSERT INTO product.resources(id,tenant_id,kind) VALUES(%s,%s,'audit_round')", (rid, alice.tenant_id))
@@ -98,11 +110,16 @@ def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch):
         )
         conn.execute(
             """INSERT INTO product.findings(id,round_id,item_key,classification,item,status,suggestions,locator)
-                        VALUES(%s,%s,'R1','SOP','SOP','UNABLE',%s,%s),(%s,%s,'R2','Original','Original','PASS','Known',%s)""",
-            (str(uuid4()), rid, machine.suggestions, Jsonb(locator), str(uuid4()), rid, Jsonb({"file_version_id": version["id"], "rule_item_id": "R2"})),
+                        VALUES(%s,%s,%s,'检查项',%s,%s,%s,%s)""",
+            (str(uuid4()), rid, clause_id, clause_text, machine.status, machine.suggestions, Jsonb(locator)),
         )
-    api = build_product_store(settings, objects=store.objects, role="api")
-    return store, api, alice, rid, version, observed
+        if any(row["id"] == "R2" for row in rules["rules"]):
+            conn.execute(
+                """INSERT INTO product.findings(id,round_id,item_key,classification,item,status,suggestions,locator)
+                            VALUES(%s,%s,'R2','Original','Original','PASS','Known',%s)""",
+                (str(uuid4()), rid, Jsonb({"file_version_id": version["id"], "rule_item_id": "R2"})),
+            )
+    return rid
 
 
 def test_original_answer_persists_without_new_round_or_model_call(auth_store_factory, tmp_path, monkeypatch):
@@ -160,9 +177,9 @@ def test_original_answer_persists_without_new_round_or_model_call(auth_store_fac
         assert conn.execute("SELECT count(*) FROM engine.jobs").fetchone()[0] == 0
 
 
-def answer_request(api, alice, rid, value=True):
+def answer_request(api, alice, rid, value=True, *, field=None):
     view = api.read_fact_answers(alice, rid)
-    question = next(item for item in view["questions"] if not item["answered"])
+    question = next(item for item in view["questions"] if not item["answered"] and (field is None or item["field"] == field))
     return {
         "operation_id": str(uuid4()),
         "expected_revision": view["revision"],
@@ -171,6 +188,58 @@ def answer_request(api, alice, rid, value=True):
         "expected_question_fingerprint": question["fingerprint"],
         "value": value,
     }
+
+
+def test_uaes_feature_list_text_answer_is_recorded_and_exported_without_a_recomputed_verdict(auth_store_factory, tmp_path):
+    from audit.checkers.uaes.U12.checker import required_record_fields
+    from audit.customer_leaves import leaf_rules
+    from documents.fact_confirmation_pdf import render_fact_confirmation_pdf
+    from openpyxl import Workbook
+
+    store = auth_store_factory(Settings(feishu_app_id="fact-answer-tests", usage_charge_enabled=False))
+    alice = store.upsert_feishu_identity("fact-enterprise", "alice", "Alice")
+    path = tmp_path / "features.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Ax-特殊特性清单"
+    for row in (("作业版本 R2",), ("零件号", "编号", "特性名称", "规格/公差", "分类"), ("A", "1", "行程", "25±0.3", "CC"), ("B", None, "长度", "11±1", None)):
+        sheet.append(row)
+    book.save(path)
+    book.close()
+    data = path.read_bytes()
+    staged = store.create_staging(alice, path.name, "application/octet-stream", len(data))
+    version = store.finalize_version(store.put_blob(staged, data)).public()
+    machine = required_record_fields(Original(version["id"], path), GroupContextInput(by_audit_id={version["id"]: AuditInput(audit_id=version["id"], file_url=str(path))}))
+    assert machine.clause_id == "SCL:2" and machine.status == "UNABLE" and machine.proof.fact_evaluation is None
+    rid = _save_machine_round(store, alice, version, path, leaf_rules("UAES", "U12"), machine)
+    api = build_product_store(store.settings, objects=store.objects, role="api")
+    request = answer_request(api, alice, rid, "送审件号是 A")
+    receipt = api.apply_fact_answer(alice, rid, request)
+    assert receipt["answer"]["value"] == request["value"] and receipt["results"] == []
+    assert api.read_fact_answer_operation(alice, rid, request["operation_id"]) == receipt
+    exported = api.export_fact_answers(alice, rid)
+    assert exported["machine_findings"][0]["status"] == "UNABLE" and exported["results"] == []
+    with fitz.open(stream=render_fact_confirmation_pdf(exported), filetype="pdf") as document:
+        shown = "".join("".join(page.get_text() for page in document).split())
+    assert "送审件号是A" in shown and "此回答仅记录原件事实" in shown and "A3:E4" in shown
+    assert "人工确认：UNABLE" not in shown
+
+
+@pytest.mark.parametrize("note_first", [True, False])
+def test_only_the_answer_used_by_the_frozen_condition_owns_the_result(auth_store_factory, tmp_path, monkeypatch, note_first):
+    from product.store.fact_answers import confirmed_results
+
+    store, api, alice, rid, _, _ = prepare_fact_round(auth_store_factory, tmp_path, monkeypatch, note=True)
+    fields = [("note", "见原件备注"), ("visual.sop", True)]
+    receipts = {field: api.apply_fact_answer(alice, rid, answer_request(api, alice, rid, value, field=field)) for field, value in (fields if note_first else reversed(fields))}
+    assert receipts["note"]["results"] == []
+    (result,) = receipts["visual.sop"]["results"]
+    assert result["answer_ids"] == [receipts["visual.sop"]["operation_id"]]
+    assert result["confirmed_at"] == receipts["visual.sop"]["answer"]["answered_at"]
+    assert [source["field"] for source in result["sources"]] == ["visual.sop"]
+    with store._conn() as conn:
+        assert confirmed_results(conn, rid, answers=1) == ({} if note_first else {"R1": result})
+        assert confirmed_results(conn, rid) == {"R1": result}
 
 
 @pytest.mark.parametrize(
@@ -235,7 +304,7 @@ def test_unknown_and_answered_field_cannot_be_overwritten(auth_store_factory, tm
     store, api, alice, rid, version, observed = prepare_fact_round(auth_store_factory, tmp_path, monkeypatch)
     request = answer_request(api, alice, rid, None)
     receipt = api.apply_fact_answer(alice, rid, request)
-    assert receipt["results"][0]["status"] == "UNABLE"
+    assert receipt["answer"]["value"] is None and receipt["results"] == []
     assert api.apply_fact_answer(alice, rid, request) == receipt
     with pytest.raises(ValueError, match="fact_answer_conflict"):
         api.apply_fact_answer(alice, rid, {**request, "operation_id": str(uuid4()), "expected_revision": 1, "value": True})

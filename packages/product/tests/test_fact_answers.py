@@ -276,7 +276,8 @@ def test_v2_fact_answers_require_verified_proof_for_pass_and_ng_and_keep_sibling
     independent["locator"]["semantic"].pop("fact_evaluation")
     freeze_questions(independent)
     seal_present = {**ans_seal_false, "value": True}
-    forward = _recompute([independent], qs[1], [ans_sig_false, seal_present], allowed_versions={"original"})[0]
+    forward = _recompute([independent], qs[0], [ans_sig_false], allowed_versions={"original"})[0]
+    assert _recompute([independent], qs[1], [ans_sig_false, seal_present], allowed_versions={"original"}) == []
     reverse = _recompute([independent], qs[0], [seal_present, ans_sig_false], allowed_versions={"original"})[0]
     assert forward["status"] == reverse["status"] == "NG"
     assert forward["clause_proof"] == reverse["clause_proof"]
@@ -298,8 +299,7 @@ def test_v2_fact_answers_require_verified_proof_for_pass_and_ng_and_keep_sibling
     unbound_finding["locator"]["semantic"]["fact_evaluation"] = unbound_eval.model_dump(mode="json")
     freeze_questions(unbound_finding)
     unbound_qs = _questions([unbound_finding], {"original"})
-    still_unable = _recompute([unbound_finding], unbound_qs[0], [ans_sig_false], allowed_versions={"original"})[0]
-    assert still_unable["status"] == "UNABLE"
+    assert _recompute([unbound_finding], unbound_qs[0], [ans_sig_false], allowed_versions={"original"}) == []
 
 
 def test_answer_resolves_only_the_named_point_of_the_frozen_clause():

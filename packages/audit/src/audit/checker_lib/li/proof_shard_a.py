@@ -12,9 +12,11 @@ from typing import Any
 import fitz
 from documents.contracts import ConversionArtifact
 from documents.original import Original
+from documents.pdf.observations import graphic_inside
 from documents.table.address import ref
 from openpyxl import load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
+from pymupdf.table import DEFAULT_SNAP_TOLERANCE
 
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import AuditInput, GroupContextInput
@@ -307,9 +309,6 @@ class Grid:
             }
         return Table(self, header, columns)
 
-    def label(self, aliases: tuple[str, ...], *, rows: int, cols: int) -> tuple[int, int] | None:
-        return resolver.find_field_label(self.ops, self.sheet, aliases=aliases, max_row=rows, max_col=cols)
-
     def right_value(self, label: tuple[int, int], *, width: int = 1, stop_labels: tuple[str, ...] = (), blanks: tuple[str, ...] = TEXT_BLANKS) -> CellFact:
         row, col = label
         merged = self.ops.get_detailed_merge_info(self.sheet, row, col)
@@ -466,23 +465,89 @@ def required_label(
     role: str,
     aliases: tuple[str, ...],
     *,
-    rows: int,
-    cols: int,
+    rows: int | None = None,
+    cols: int | None = None,
 ) -> tuple[Grid, tuple[int, int]] | None:
     searched = []
+    names = {compact(alias).lower().rstrip(":：") for alias in aliases}
     for grid in candidates:
-        region = grid.region(end=min(rows, grid.sheet.max_row), last_col=min(cols, grid.sheet.max_column))
+        last_row = min(rows or grid.sheet.max_row, grid.sheet.max_row)
+        last_col = min(cols or grid.sheet.max_column, grid.sheet.max_column)
+        region = grid.region(end=last_row, last_col=last_col)
         searched.append(region)
-        label = grid.label(aliases, rows=rows, cols=cols)
-        if label is not None:
-            findings.searched.append(grid.source(*label, text(grid.sheet.cell(*label).value)))
-            return grid, label
-        for cell_row in grid.sheet.iter_rows(max_row=min(rows, grid.sheet.max_row), max_col=min(cols, grid.sheet.max_column)):
-            if any(cell.data_type == "e" for cell in cell_row):
-                findings.gap(role, f"“{role}”的搜索区域含不可读单元格。", region)
-                return None
+        error = False
+        for row, col in grid.ops.iter_filled_cell_positions(grid.sheet, row_min=1, row_max=last_row, col_min=1, col_max=last_col):
+            cell = grid.sheet.cell(row, col)
+            if compact(cell.value).lower().rstrip(":：") in names:
+                findings.searched.append(grid.source(row, col, text(cell.value)))
+                return grid, (row, col)
+            error |= cell.data_type == "e"
+        if error:
+            findings.gap(role, f"“{role}”的搜索区域含不可读单元格。", region)
+            return None
     findings.missing(role, f"缺少“{role}”字段", searched, aliases)
     return None
+
+
+def footer_value(grid: Grid, label: tuple[int, int]) -> RawFact[object]:
+    row, col = label
+    heading = grid.carrier.translate_fact(grid.cell(row, col))
+    if not isinstance(heading, Read):
+        return heading
+    artifact = grid.carrier.conversion_artifact
+    if grid.carrier.source_format == "pdf" and artifact is not None:
+        sheet = grid.sheet.parent.index(grid.sheet)
+        where = artifact.cell_regions.get(sheet, {}).get(grid.sheet.cell(*label).coordinate)
+        if where:
+            with fitz.open(grid.carrier.doc.path) as pdf:
+                page = pdf[where[0] - 1]
+                page.set_rotation(0)
+                row_cells = _original_footer_row(page, fitz.Rect(where[1]), str(heading.raw))
+                if row_cells is not None:
+                    return _first_footer_value(heading, (_pdf_footer_cell(page, box, grid) for box in row_cells))
+    merged = grid.ops.get_detailed_merge_info(grid.sheet, row, col)
+    first = merged.max_col + 1 if merged else col + 1
+    return _first_footer_value(heading, (grid.carrier.translate_fact(grid.cell(row, c)) for c in range(first, grid.sheet.max_column + 1)))
+
+
+def _first_footer_value(heading: Read, values: Iterable[RawFact]) -> RawFact[object]:
+    blank = None
+    bounds = [heading.source]
+    for fact in values:
+        if not isinstance(fact, Read):
+            return fact
+        if compact(fact.raw).rstrip(":：") in DIMENSION_FOOTER:
+            bounds.append(fact.source)
+            break
+        value = Read(fact.raw, fact.source, heading.source)
+        if text(fact.raw):
+            return value
+        blank = blank or value
+    return blank or MissingSlot(ReadScope(total=1, checked=1, searched_sources=tuple(bounds)))
+
+
+def _original_footer_row(page: fitz.Page, label_box: fitz.Rect, label: str) -> list[tuple[float, float, float, float]] | None:
+    """Recover a row split by an original rule that the converted workbook lost."""
+    center = (label_box.tl + label_box.br) / 2
+    matches = []
+    for table in page.find_tables().tables:
+        for row in table.rows:
+            for index, box in enumerate(row.cells):
+                if box and center in fitz.Rect(box) and compact(page.get_textbox(box)) == compact(label):
+                    cells = [cell for cell in row.cells[index + 1 :] if cell]
+                    # The right-hand row must be continuous. A merged field from the row above is not this label's value.
+                    if cells and cells[-1][2] == table.bbox[2] and all(left[2] == right[0] and right[1] == box[1] and right[3] == box[3] for left, right in zip([box, *cells], cells)):
+                        matches.append(cells)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _pdf_footer_cell(page: fitz.Page, box: tuple[float, float, float, float], grid: Grid) -> Read[str] | Unread:
+    value = page.get_textbox(fitz.Rect(box)).strip()
+    source = EvidenceSource(file_version_id=grid.carrier.file_version_id, kind="structure", locator=PdfPage(page=page.number + 1, region=box), excerpt=value[:500])
+    # Use the tolerance of the native grid that supplied this cell's four boundaries.
+    if not value and graphic_inside(str(grid.carrier.doc.path), page.number + 1, list(box), DEFAULT_SNAP_TOLERANCE):
+        return Unread("原件值格中有尚未辨认的图形。", source)
+    return Read(value, source)
 
 
 def short_term_cpk(findings: Findings, candidates: Sequence[Grid], chart: str) -> RawFact[Any] | None:
@@ -601,6 +666,6 @@ def measurement_cells(table: Table, row: int) -> tuple[CellFact, ...]:
             continue
         seen.add(anchor)
         fact = table.grid.cell(*anchor)
-        if isinstance(fact, Unread) or present(fact, TEXT_BLANKS):
+        if isinstance(fact, Unread) or text(fact.raw):
             facts.append(fact)
     return tuple(facts)
