@@ -185,6 +185,6 @@ Fact-answer and checker-workspace journeys under `tests/integration/product/` do
 
 CI、语料回归和模拟宿主证明的是前提；用户在现网真的拿到结果，由 Story 的现网验收证明。
 
-- **Story**：写在各产品自己的说明里（例如[飞书项目插件说明](../apps/meego-plugin/README.md)的「验收」），一个用户结果一个 Story：角色和目标、真实路径、Given/When/Then、不算完成的中间状态、证明不了什么、证明计划（前提、操作次数和点数上限、留哪些不泄密的证据）。Story 里只留一行「最近证明于：版本、时间」，执行经过写进 Issue 或 PR。
+- **Story**：写在各产品自己的说明里（例如[飞书项目插件说明](../apps/meego-plugin/README.md)的「验收」），一个用户结果一个 Story：角色和目标、真实路径、Given/When/Then、不算完成的中间状态、证明不了什么、证明计划（前提、操作次数和点数上限、留哪些不泄密的证据）。每次验收的版本、时间、结果和脱敏证据只写入对应 Issue 或 PR。
 - **验收脚本**：放在 `tests/live/<产品>/`，不进 CI，只在部署后、按 Story 的预算、经负责人对这一次运行（含点数）批准后手动运行。脚本先过 live-gate-review 再写，最终版本在去现网跑之前再审一次。
 - **结果**：只有「证明了」和「没证明」两种。没证明时另判原因（我们这边、外部环境、说不清），不自动重跑；查原因是另一件事。
