@@ -90,6 +90,9 @@ class WorkItem:
         self.writes.append((user_key, what))
         return what in self.lose
 
+    def field_catalog(self, user_key, project_key, type_key):
+        return self.definitions
+
     def standard_field(self, user_key, item, standard):
         return standard.resolve(self.definitions)[0]
 
@@ -809,3 +812,90 @@ def test_a_return_updates_only_the_matching_native_record_and_recovers_a_lost_re
     assert steps.returned_opinion("sqe", 2, words)["state"] == "unchanged"
     assert host.writes == [("sqe", "opinion")]
     assert Steps(WorkItem([]), ITEM, ROUND, "review").returned_opinion("sqe", 2, words)["state"] == "not_configured"
+
+
+def test_attachment_notes_match_only_unique_originals_and_resolve_cross_file_numbers():
+    from product.meego_feedback import attachment_notes
+    from product.opinion_sheet import Check, Group, Row, SeeAlso, Sheet
+
+    files = [{"field_key": "plan", "name": "cp.xlsx"}, {"field_key": "flow", "name": "pf.xlsx"}, {"field_key": "plan", "name": "other.pdf"}]
+    row = Row("2-1", "行 18", "未注明尺寸", "补足直径", "依据甲")
+    second = Row("2-2", "第七页", "未注明来源", "补足名称", "依据乙")
+    sheet = Sheet(
+        (
+            Group("first", "file", "控制计划", "cp.xlsx", (row,), 1),
+            Group("also", "file", "流程图", "pf.xlsx", (SeeAlso("2-1", "first", "控制计划"),), 0),
+            Group("other", "file", "补充文件", "other.pdf", (second,), 1),
+        ),
+        (Check("2-S1", None, None, "", "内部问题"),),
+    )
+    notes = attachment_notes(2, files, sheet=sheet)
+    assert set(notes) == {"plan", "flow"}
+    for note in notes.values():
+        assert all(text in note for text in (row.number, row.location, row.problem, row.fix, row.basis))
+        assert "内部问题" not in note
+    assert "另见 2-1" in notes["flow"] and "2-2" not in notes["flow"]
+    assert notes["plan"].index("cp.xlsx") < notes["plan"].index("2-1") < notes["plan"].index("other.pdf") < notes["plan"].index("2-2")
+    for duplicate in ("plan", "other"):
+        ambiguous = attachment_notes(2, [*files, {"field_key": duplicate, "name": "cp.xlsx"}], sheet=sheet)
+        assert "cp.xlsx" not in ambiguous["plan"] and "2-1" not in ambiguous["plan"]
+    assert not attachment_notes(2, None, sheet=sheet)
+
+
+def test_attachment_notes_never_present_a_prefix_as_a_complete_instructions_list():
+    from product.meego_feedback import attachment_notes, note_fields
+    from product.opinion_sheet import MARKDOWN_LIMIT
+
+    files = [{"field_key": "plan", "name": "copy.pdf"}]
+    items = [{"file": "copy.pdf", "words": "甲" * MARKDOWN_LIMIT}, {"file": "copy.pdf", "words": "尾条"}]
+    notes = attachment_notes(2, files, returned=items)
+    assert "PPAP 预审" in notes["plan"] and "甲" not in notes["plan"]
+    assert items[-1]["words"] == "尾条"
+    slot = {"field_key": "feedback", "field_alias": "ppap_fix_f_plan", "field_type_key": "multi_text"}
+    assert note_fields(DEFINITIONS + [slot]) == {"f_plan": "feedback"}
+    assert not note_fields(DEFINITIONS + [slot, dict(slot, field_key="second")])
+    for change in ({"field_type_key": "multi_file"}, {"is_obsoleted": True}, {"field_alias": "ppap_fix_f_unknown"}):
+        assert not note_fields(DEFINITIONS + [slot | change])
+
+
+def test_lost_feedback_receipt_checks_the_whole_note_and_repairs_only_missing_fields():
+    class Native(WorkItem):
+        def set_rich_fields(self, user_key, item, values, idempotency):
+            self._write(user_key, "fields", idempotency)
+            self.sent = values
+            self.values.update(values)
+            raise MeegoError("meego_unavailable", unknown=True)
+
+    host = Native(DEFINITIONS + [{"field_key": "feedback", "field_alias": "ppap_fix_f_plan", "field_type_key": "multi_text"}])
+    steps = Steps(host, ITEM, ROUND, "result")
+
+    def write():
+        return steps.text("writer", "PPAP 第 2 轮意见", opinion_marks(2), notes={"f_plan": "第 2 轮\n\n末条"})
+
+    assert write()["state"] == "written"
+    assert write()["state"] == "unchanged" and len(host.writes) == 2
+    host.values["feedback"] = "第 2 轮"
+    assert write()["attachments"] == "written" and host.sent == {"feedback": "第 2 轮\n\n末条"}
+    assert len(host.writes) == 3
+    assert steps.notice("writer", 2, "changed")["attachments"] == "written"
+    assert host.values["feedback"] == ""
+    assert steps.returned_opinion("writer", 2, None, notes={"f_plan": "一条可定位的退回"})["attachments"] == "written"
+    assert "全部退回意见" in host.values["f_opinion"] and host.values["feedback"] == "一条可定位的退回"
+
+
+def test_locked_adjacent_field_does_not_stop_feedback_or_the_next_step():
+    class Locked(WorkItem):
+        def set_rich_fields(self, user_key, item, values, idempotency):
+            raise MeegoError("meego_access_denied", refusal="permission")
+
+    host = Locked(DEFINITIONS + [{"field_key": "feedback", "field_alias": "ppap_fix_f_plan", "field_type_key": "multi_text"}])
+    steps = Steps(host, ITEM, ROUND, "result")
+    receipts = {}
+    result = run(
+        [("opinion", lambda user: steps.text(user, "PPAP 第 2 轮意见", opinion_marks(2), notes={"f_plan": "内容"})), ("comment", lambda user: steps.comment(user, "第 2 轮意见", ["第 2 轮意见"]))],
+        ["writer"],
+        receipts,
+        lambda _done: None,
+    )
+    assert result["state"] == "written" and receipts["opinion"]["attachments"] == "refused"
+    assert host.values["f_opinion"] and host.comments

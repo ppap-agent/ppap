@@ -197,6 +197,7 @@ def test_the_sqe_s_own_items_follow_the_rounds_and_may_name_a_bound_field():
     assert review["items"][2] == {
         "key": "added-1",
         "source": "added",
+        "field_key": "f_cp",
         "number": None,
         "document": None,
         "file": None,

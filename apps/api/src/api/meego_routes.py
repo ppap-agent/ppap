@@ -43,6 +43,7 @@ from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, personal_signature, same_node_visit, successors, work_item
 from product.meego import node as flow_node
 from product.meego_configuration import REFERENCE_KINDS, REVIEW_FIELDS, MeegoConfiguration, catalog, suggest
+from product.meego_feedback import attachment_notes
 from product.meego_fields import CHECKS, CONCLUSION, LEGACY_UNKNOWN_OPTION, active_options, option_color
 from product.meego_writeback import (
     DONE,
@@ -1435,7 +1436,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # turned down is not asked again.
             if row["state"] != "returned":
                 row = close("returned")
-            returned = meego_review.returned_items(items)
+            returned = meego_review.returned_items(items, include_target=True)
 
             def notify_return() -> dict:
                 native = receipts["opinion"]["state"] in {"written", "unchanged"}
@@ -1447,7 +1448,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 # After the rollback, on its own: the node's form may lock it, and that must not undo the return.
                 ("fields", write_result_fields),
                 ("checks", write_stances),
-                ("opinion", lambda: steps.returned_opinion(user_key, number, meego_review.returned_markdown(number, returned))),
+                ("opinion", lambda: steps.returned_opinion(user_key, number, meego_review.returned_markdown(number, returned), notes=attachment_notes(number, handed["materials"], returned=returned))),
                 ("comment", notify_return),
             ]
             for name, step in rest:
@@ -1704,6 +1705,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         round_id, tenant_id, number = job["round_id"], job["tenant_id"], state["number"]
         opened = meego_writebacks.close_open(store, round_id)
         kept = job.get("opinion")
+        sheet = None
         conclusion, markdown, checks, counts = "INCOMPLETE", incomplete_markdown(number), incomplete_markdown(number), {}
         if kept and isinstance(job.get("sheet"), dict) and not kept.get("unavailable"):
             sheet = sheet_from_json(job["sheet"])
@@ -1712,6 +1714,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # First computed here, or kept before its items were (then computed again from the kept facts).
             try:
                 opinion, facts = meego_writebacks.round_opinion(store, tenant_id, round_id, plan, number, kept)
+                sheet = opinion.sheet
                 conclusion, markdown, checks, counts = opinion.conclusion, opinion.markdown, opinion.checks_markdown, opinion.counts
             except psycopg.Error:
                 raise
@@ -1763,7 +1766,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
         def opinion_text(user_key: str) -> dict:
             text = (f"**{void_text(number, meego_writebacks.MATERIALS)}**\n\n" if changed() else "") + markdown
-            return steps.text(user_key, text, opinion_marks(number))
+            notes = attachment_notes(number, plan["materials"], sheet=sheet) if not changed() else {}
+            return steps.text(user_key, text, opinion_marks(number), notes=notes)
 
         def checks_text(user_key: str) -> dict:
             # A work item without 「PPAP 核对项」 (「补齐字段」 adds it) gets nothing here: the step counts as done and

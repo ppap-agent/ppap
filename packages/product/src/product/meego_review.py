@@ -211,6 +211,7 @@ def validate(request: object, items: Sequence[Mapping], form: Mapping, stale: bo
                 "document": None,
                 "file": None,
                 "field_name": fields.get(field_key),
+                **({"field_key": field_key} if field_key else {}),
                 "location": "",
                 "text": text,
                 "stance": stance,
@@ -264,11 +265,19 @@ def rollback_reason(items: Iterable[Mapping], limit: int = ROLLBACK_REASON_LIMIT
     return text[: max(0, limit - len(tail))] + tail
 
 
-def returned_items(items: Iterable[Mapping]) -> list[dict]:
+def returned_items(items: Iterable[Mapping], *, include_target: bool = False) -> list[dict]:
     """What the supplier is shown of a review that returned the round: for each rejected item, the field it sits in,
     its file and the SQE's words. Never the item's own text, which is written for the SQE. A stale round's one
     sentence names no field and no file."""
-    return [{"field_name": item.get("field_name"), "file": item.get("file"), "words": item["words"]} for item in _rejected(items)]
+    return [
+        {
+            "field_name": item.get("field_name"),
+            "file": item.get("file"),
+            "words": item["words"],
+            **({"field_key": item["field_key"]} if include_target and item.get("source") == "added" and item.get("field_key") else {}),
+        }
+        for item in _rejected(items)
+    ]
 
 
 def returned_markdown(number: int, returned: Sequence[Mapping], limit: int = MARKDOWN_LIMIT) -> str | None:

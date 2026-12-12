@@ -328,7 +328,7 @@ class FieldDefinitionHost(FakeMeego):
                 fields.append({"field_key": key, "field_type_key": kind, "field_value": {"label": "?", "value": self.values[key]}})
             elif kind == "multi_text" and self.values.get(key):
                 text = self.values[key]
-                fields.append({"field_key": key, "field_type_key": kind, "field_value": {"doc_text": text}, **({"field_value_markdown": {"markdown": text}} if markdown else {})})
+                fields.append({"field_key": key, "field_type_key": kind, "field_value": {"doc_text": text.replace("**", "")}, **({"field_value_markdown": {"markdown": text}} if markdown else {})})
             elif kind in {"date", "text"} and self.values.get(key) is not None:
                 fields.append({"field_key": key, "field_type_key": kind, "field_value": self.values[key]})
         return fields
@@ -3860,6 +3860,39 @@ def test_a_waiting_submission_of_a_work_item_that_ended_meanwhile_is_not_accepte
         approved = client.post(APPROVALS, json={"scope": "space"}, headers=admin)
         assert approved.status_code == 201 and approved.json()["settled"] == {"accepted": 0, "waiting": 0, "not_accepted": 1}
         assert space.submission(waited)[:2] == ("blocked", "work_item_ended") and space.charged() == (0, [])
+
+
+def test_only_supplier_words_reach_the_field_selected_for_an_sqe_return(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        host.definitions.append({"field_key": "feedback", "field_alias": "ppap_fix_field_files", "field_type_key": "multi_text", "field_name": "整改意见"})
+        space.handed_round(unable=1)
+        first = space.review().json()["items"][0]
+        decision = space.confirm(
+            items=[{"key": first["key"], "stance": "rejected", "words": "更正版本"}],
+            added=[{"text": "内部原因", "stance": "rejected", "words": "补批次号", "field_key": "field_files"}],
+        )
+        assert decision.status_code == 200
+        note = host.values["feedback"]
+        assert "控制计划.xlsx" in note and "更正版本" in note and "补批次号" in note
+        assert first["text"] not in note and "内部原因" not in note
+
+
+def test_native_feedback_follows_the_original_upload_and_is_cleared_on_resubmission(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        host.definitions.append({"field_key": "feedback", "field_alias": "ppap_fix_field_files", "field_type_key": "multi_text", "field_name": "整改意见"})
+        space.handed_round(ng=1, unable=1)
+        group = space.items()["groups"][0]
+        note = host.values["feedback"]
+        assert group["file"] in note
+        for row in group["rows"]:
+            for key in ("number", "location", "problem", "fix", "basis"):
+                assert row[key] in note
+        assert "需要核对签字是否齐全" not in note
+        space.submit_round("node_handin")
+        space.write_all()
+        assert not host.values["feedback"]
 
 
 def test_the_control_lists_the_items_of_the_latest_round_as_its_records_were_written_from_them(auth_store_factory, monkeypatch):
