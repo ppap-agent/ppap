@@ -848,10 +848,6 @@ def items_box(card, number=2):
     return card.get_by_role("group", name=f"第 {number} 轮要改的地方")
 
 
-def group_row(box, title):
-    return box.get_by_role("row").filter(has_text=title)
-
-
 @pytest.mark.parametrize("width", [1440, 900])
 def test_a_round_to_fix_lists_its_items_by_file_in_the_node_form(browser, dist, width):
     page = host_page(browser, width)
@@ -3141,11 +3137,11 @@ def test_configuration_supplements_fields_and_saves_customer_attachments_and_rev
         # Guessed from the fields' names and said so; the type nothing was guessed for is named.
         expect(page.get_by_text(PREFILLED)).to_be_visible()
         expect(mapping).to_contain_text("2 种已有栏")
-        expect(group_row(mapping, "零件提交保证书")).to_contain_text("预填")
-        expect(group_row(mapping, "控制计划")).to_contain_text("还没有栏")
+        expect(mapping.get_by_role("group", name="零件提交保证书")).to_contain_text("预填")
+        expect(mapping.get_by_role("group", name="控制计划")).to_contain_text("还没有栏")
         expect(chosen(page, "零件提交保证书的栏")).to_contain_text("18. 零件提交保证书")
         expect(chosen(page, "过程流程图的栏")).to_contain_text("5. 过程流程图")
-        expect(chosen(page, "控制计划的栏")).to_contain_text("选附件栏；留空则不审这类文件")
+        expect(chosen(page, "控制计划的栏")).to_contain_text("不送审")
         expect(chosen(page, "图纸（只用来比对）的栏")).to_contain_text("1. 设计记录")
         for name, value in (("认可状态栏", "认可状态"), ("完全认可的选项", "完全认可"), ("条件认可的选项", "条件认可"), ("不认可的选项", "不认可")):
             expect(chosen(page, name)).to_contain_text(value)
@@ -3164,8 +3160,8 @@ def test_configuration_supplements_fields_and_saves_customer_attachments_and_rev
         pick(page, "控制计划的栏", "7. 控制计划")
         expect(local_problems(page)).to_have_count(0)
         expect(mapping).to_contain_text("3 种已有栏")
-        expect(group_row(mapping, "控制计划")).not_to_contain_text("预填")
-        expect(group_row(mapping, "控制计划")).not_to_contain_text("还没有栏")
+        expect(mapping.get_by_role("group", name="控制计划")).not_to_contain_text("预填")
+        expect(mapping.get_by_role("group", name="控制计划")).not_to_contain_text("还没有栏")
         expect(mapping).to_contain_text("其余 1 个附件栏不读：2.1 工程更改附件")
         mapping.get_by_role("button", name="保存").click()
         eventually(page, lambda: case.toasts()[-1:] == [("success", "已保存")])

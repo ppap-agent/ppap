@@ -7,7 +7,7 @@ import { toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { PpapError, refused, replyError, say } from '../../shared/ppap';
 import { audited, problems, REVIEW_KEYS, same, tabled, unavailableTypes, uses, type Settings } from './settings';
-import { Tables, type Sources } from './Tables';
+import { Mappings, type Sources } from './Mappings';
 import './style.css';
 
 const { Title, Text } = Typography;
@@ -245,7 +245,7 @@ function Configuration() {
         ? !open && savedSummary(plan, saved)
         : '选择审核标准，核对每类文件放在哪个栏、评审结果写到哪，然后保存。'),
       action: !open && <Button disabled={busy !== null} onClick={() => setEditing(true)}>修改</Button>,
-      body: open && <Tables key={plan.work_item_type_key} sources={plan} busy={busy !== null} refusal={refusal} onEdit={() => setRefusal('')}
+      body: open && <Mappings key={plan.work_item_type_key} sources={plan} busy={busy !== null} refusal={refusal} onEdit={() => setRefusal('')}
         onSave={settings => void run(plan.work_item_type_key, { settings })}
         onCancel={saved ? () => { setEditing(false); setRefusal(''); } : undefined} />,
     },

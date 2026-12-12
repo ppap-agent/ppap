@@ -12,6 +12,14 @@
 .configuration-empty { margin-top: 40px; }
 .configuration-item, .configuration-lines { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .configuration-form { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; min-width: 0; }
+.configuration-mapping {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  align-items: center;
+  gap: 6px 16px;
+  border-top: 1px solid var(--semi-color-border);
+  padding-top: 12px;
+}
 .configuration-form .semi-banner { margin-top: 0; }
 .configuration-form .semi-typography { margin: 0; }
 /* A choice and what is wrong about it, one under the other. */
@@ -21,6 +29,7 @@
 /* Phones: an item's action goes below its text. */
 @container configuration (max-width: 520px) {
   .ppap-configuration .semi-list-item { flex-wrap: wrap; gap: 8px; }
+  .ppap-configuration .semi-list-item-body-main { width: 100%; }
   .ppap-configuration .semi-list-item-extra { flex: 1 1 100%; margin-left: 0; }
   /* The tables need the whole width: an item's tag goes above its text. */
   .ppap-configuration .semi-list-item-body { flex-direction: column; gap: 4px; flex: 1 1 100%; }

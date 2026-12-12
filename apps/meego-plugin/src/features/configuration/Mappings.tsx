@@ -1,6 +1,5 @@
-import { Banner, Button, Select, Table, Tag, Typography } from '@douyinfe/semi-ui';
+import { Banner, Button, Select, Tag, Typography } from '@douyinfe/semi-ui';
 import { useId, useState, type ReactNode } from 'react';
-import { labeled } from '../../shared/column';
 import {
   audited, canRepresentResults, forStandard, halves, problems, RESULTS, review, REVIEW_FIELD_TYPES, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
   type CatalogField, type Customer, type Draft, type Named, type ReviewKey, type Saved, type Seed, type Settings, type Suggested, type Use,
@@ -61,12 +60,15 @@ function Choice({ label, value, multiple, options, placeholder, none, disabled, 
   </div>;
 }
 
-const columns = (first: string, second: string) => [
-  { title: first, dataIndex: 'name', width: '42%' },
-  { ...labeled(second), dataIndex: 'cell' },
-];
+function Mapping({ row }: { row: Row }) {
+  const id = useId();
+  return <div className="configuration-mapping" role="group" aria-labelledby={id}>
+    <div id={id}>{row.name}</div>
+    {row.cell}
+  </div>;
+}
 
-export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
+export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
   sources: Sources; busy: boolean; refusal: string;
   onEdit: () => void; onSave: (settings: Settings) => void; onCancel?: () => void;
 }) {
@@ -107,7 +109,7 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       name: <span className="ppap-row">{type.name}
         {draft.bound[type.code] ? mark(seed.bound[type.code] === draft.bound[type.code]) : <Tag color="orange" type="light" size="small">还没有栏</Tag>}
       </span>,
-      cell: <Choice label={`${type.name}的栏`} value={draft.bound[type.code]} options={free(`type:${type.code}`)} placeholder="选附件栏；留空则不审这类文件" none="不选（不审这类文件）"
+      cell: <Choice label={`${type.name}的栏`} value={draft.bound[type.code]} options={free(`type:${type.code}`)} placeholder="不送审" none="不选（不审这类文件）"
         disabled={busy} errors={wrong.get(`type:${type.code}`)}
         onChange={([field]) => { const { [type.code]: _, ...rest } = draft.bound; change({ bound: field ? { ...rest, [type.code]: field } : rest }); }} />,
     })),
@@ -116,7 +118,7 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       name: <span className="ppap-row">{kind.name}<Tag color="grey" type="light" size="small">只用来比对</Tag>
         {mark(seed.refs[kind.code]?.length && alike(seed.refs[kind.code], draft.refs[kind.code]))}
       </span>,
-      cell: <Choice multiple label={`${kind.name}（只用来比对）的栏`} value={draft.refs[kind.code]} options={free(`ref:${kind.code}`)} placeholder="选附件栏，可以选几个；没有就留空"
+      cell: <Choice multiple label={`${kind.name}（只用来比对）的栏`} value={draft.refs[kind.code]} options={free(`ref:${kind.code}`)} placeholder="可选多个附件栏"
         disabled={busy} errors={wrong.get(`ref:${kind.code}`)}
         onChange={chosen => { const { [kind.code]: _, ...rest } = draft.refs; change({ refs: chosen.length ? { ...rest, [kind.code]: chosen } : rest }); }} />,
     })),
@@ -167,14 +169,14 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
           return next?.length ? `${name}（改为${next.map(use => use.label).join('、')}）` : `${name}（不读取）`;
         }).join('、')}。`} />}
       {guessed && <Banner type="info" fullMode={false} closeIcon={null} description="按栏名预填，保存后生效。请逐行核对，改掉不对的再保存。" />}
-      <Table className="ppap-reflow" size="small" pagination={false} rowKey="key" columns={columns('文件', '附件栏')} dataSource={fileRows}
-        title={title('文件放在哪个栏', '一类文件放一个栏，一个栏只放一类。只用来比对的资料不单独出结论、不计点，审别的文件时拿来对照。',
-          <>{types.length} 种文件里 {types.length - without.length} 种已有栏{without.length > 0 && <>，其余 {without.length} 种不送审</>}。</>)} />
+      {title('文件放在哪个栏', '每个附件栏只放一类文件。未选栏的文件不送审。只用来比对的资料不单独出结论、不计点。',
+          <>{types.length} 种文件里 {types.length - without.length} 种已有栏{without.length > 0 && <>，其余 {without.length} 种不送审</>}。</>)}
+      {fileRows.map(row => <Mapping key={row.key} row={row} />)}
       {unread.length > 0 && <Paragraph type="tertiary" size="small" ellipsis={{ rows: 2, expandable: true, collapsible: true }}>
         其余 {unread.length} 个附件栏不读：{unread.map(field => field.name).join('、')}
       </Paragraph>}
-      <Table className="ppap-reflow" size="small" pagination={false} rowKey="key" columns={columns('评审结果', '写到哪个栏')} dataSource={reviewRows}
-        title={title('评审结果写到哪', '签字后写入所选栏。认可状态只列出至少有三个选项的单选栏，三种结果须分别对应不同选项。')} />
+      {title('评审结果写到哪', '签字后写入所选栏。认可状态只列出至少有三个选项的单选栏，三种结果须分别对应不同选项。')}
+      {reviewRows.map(row => <Mapping key={row.key} row={row} />)}
     </>}
     {messages.length > 0 && <div className="configuration-lines" role="alert">
       {messages.map(text => <Text key={text} type="danger">{text}</Text>)}
