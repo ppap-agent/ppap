@@ -1365,6 +1365,23 @@ def test_a_submission_the_points_do_not_cover_is_blocked_and_charges_nothing(aut
         assert approved.json()["approvals"] == [] and client.get(APPROVALS, headers=admin).json()["approvals"] == []
 
 
+def test_an_incomplete_attachment_list_stops_a_click_until_feishu_returns_the_whole_list(auth_store_factory, monkeypatch):
+    with NativeSpace(auth_store_factory, monkeypatch) as space:
+        space.configure()
+        supplier = space.enter(space.supplier_key)
+        command = space.submit_command(supplier)
+        space.host.files.append({"name": "附件未读全.xlsx"})
+        for response in (
+            space.client.get(ITEM + "/summary", headers=supplier),
+            space.client.post(ITEM + "/submissions", json=command, headers=supplier),
+        ):
+            assert (response.status_code, response.json()) == (502, {"error": "meego_work_item_failed"})
+        assert space.submission(command["request_id"]) is None and space.charged() == (0, [])
+        space.host.files.pop()
+        assert space.client.get(ITEM + "/summary", headers=supplier).json()["can_submit"]
+        assert space.client.post(ITEM + "/submissions", json=command, headers=supplier).status_code == 202
+
+
 @pytest.mark.parametrize("when_missing", ["before_submit", "before_prepare", "before_accept"])
 def test_an_unavailable_audited_field_stops_partial_audits_without_charging(auth_store_factory, monkeypatch, when_missing):
     with NativeSpace(auth_store_factory, monkeypatch) as space:

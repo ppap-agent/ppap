@@ -471,8 +471,20 @@ class MeegoClient:
         definitions = {f["field_key"]: f for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key) if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted")}
         held: dict[str, list[dict]] = {}
         for field in row["fields"]:
-            if isinstance(field, dict) and field.get("field_key") in definitions and isinstance(field.get("field_value"), list):
-                held[field["field_key"]] = [value for value in field["field_value"] if isinstance(value, dict) and value.get("uid") and value.get("name")]
+            if not isinstance(field, dict) or field.get("field_key") not in definitions:
+                continue
+            key, values = field["field_key"], field.get("field_value")
+            if values is None:
+                continue
+            if not isinstance(values, list):
+                if key in bound:
+                    raise MeegoError("meego_work_item_failed")
+                continue
+            files = [value for value in values if isinstance(value, dict) and value.get("uid") and value.get("name")]
+            if key in bound and len(files) != len(values):
+                # A partial response cannot establish the submission scope or invalidate an earlier round.
+                raise MeegoError("meego_work_item_failed")
+            held[key] = files
         present = [key for key in bound if key in definitions]
         files = [
             {

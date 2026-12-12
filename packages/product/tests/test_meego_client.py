@@ -183,6 +183,14 @@ def attachment(key: str, name: str, **more) -> dict:
     return {"field_key": key, "field_name": name, "field_type_key": "multi_file", "field_alias": "", **more}
 
 
+@pytest.mark.parametrize("invalid", [[file("u1", "CP.xlsx"), {"name": "第二份.xlsx"}], [{"uid": "u2"}], {"uid": "u1"}])
+def test_an_incomplete_bound_attachment_response_cannot_stand_for_a_smaller_submission(invalid):
+    adapter, _ = client(work_item_answers({"field_cp": invalid}, [attachment("field_cp", "控制计划")]))
+    with pytest.raises(MeegoError) as raised:
+        adapter.work_item_files(OWNER, ITEM, {"field_cp": {"type_code": "T11", "reference": False}})
+    assert raised.value.code == "meego_work_item_failed"
+
+
 def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_others_are_counted():
     definitions = [
         attachment("field_cp", "7. 控制计划  (版本确认）"),
@@ -196,7 +204,7 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         {"field_key": "field_note", "field_name": "备注", "field_type_key": "text"},
     ]
     values = {
-        "field_cp": [file("u1", "CP-A.xlsx"), file("u2", "CP-B.xlsx"), {"name": "no uid"}],
+        "field_cp": [file("u1", "CP-A.xlsx"), file("u2", "CP-B.xlsx")],
         "field_design": [file("u3", "drawing.pdf")],
         "field_pfd": None,
         "field_tests": [file("u4", "tests.pdf")],
