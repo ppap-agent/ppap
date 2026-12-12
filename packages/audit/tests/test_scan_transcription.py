@@ -251,3 +251,37 @@ def test_only_a_defect_depending_on_an_unreadable_scan_becomes_a_gap(transcribed
     gaps = [p for p in proof.proof_points() if p.kind == "unread_gap"]
     assert [(g.point_id, g.sources) for g in gaps] == ([("wrong-shop", (unclear,))] if unclear_defect else [])
     assert ProofChecker.verify_clause_proof(proof, target_version="v1", allowed_versions={"v1"}, rule_text="量具清单和使用地点").ok
+
+
+def test_repeated_ragged_rows_cannot_confirm_a_table(tmp_path):
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    malformed = copy.deepcopy(READING)
+    malformed["tables"][0]["rows"][1].pop()
+    manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=reader(source, readings=dict.fromkeys(st.READING_DPIS, malformed)))
+    assert not manifest.transcribed
+    assert len(manifest.failed) == 1
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        [("编制", "乙"), ("复核", "甲")],
+        [("编制", "甲乙"), ("复核", "乙")],
+        [("编制", ""), ("复核", "乙"), ("其他", "甲")],
+    ],
+)
+def test_header_confirmation_cannot_borrow_a_value_from_a_different_label(second):
+    def reading(pairs):
+        return st._Reading.of({**READING, "header": [dict(label=k, value=v) for k, v in pairs]})
+
+    page, gaps = st.compare(reading([("编制", "甲"), ("复核", "乙")]), reading(second))
+    assert gaps
+    assert ("编制", st.UNREADABLE) in page.header
+
+
+def test_reordered_complete_header_pairs_are_accepted():
+    fields = [dict(label="编制", value="甲"), dict(label="复核", value="乙")]
+    first, second = (st._Reading.of({**READING, "header": rows}) for rows in (fields, fields[::-1]))
+    page, gaps = st.compare(first, second)
+    assert not gaps
+    assert page.header == (("编制", "甲"), ("复核", "乙"))

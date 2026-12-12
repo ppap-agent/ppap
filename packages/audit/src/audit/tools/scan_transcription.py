@@ -18,11 +18,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import fitz
+from pydantic import ValidationError, model_validator
 
 from audit.engine.runtime import get_runtime
+from audit.models import ModelObservation
 from audit.tools.compare import compact
 
 UNREADABLE = "〔看不清〕"
@@ -57,28 +59,52 @@ TRANSCRIPTION_PROMPT = (
     "columns 是列头，多行表头用“/”连接上下层；rows 是每一数据行，按 columns 的顺序给每一格的原文，"
     "每行的格数与 columns 相同；空格写空字符串，看不清的格写 null；合并格的值只写在它的第一格，其余格写空字符串。只返回 JSON。"
 )
-_TEXT = {"type": ["string", "null"]}
-TRANSCRIPTION_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["title", "header", "tables"],
-    "properties": {
-        "title": _TEXT,
-        "header": {
-            "type": "array",
-            "items": {"type": "object", "additionalProperties": False, "required": ["label", "value"], "properties": {"label": _TEXT, "value": _TEXT}},
-        },
-        "tables": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["title", "columns", "rows"],
-                "properties": {"title": _TEXT, "columns": {"type": "array", "items": _TEXT}, "rows": {"type": "array", "items": {"type": "array", "items": _TEXT}}},
-            },
-        },
-    },
-}
+
+
+class _Header(ModelObservation):
+    label: str | None
+    value: str | None
+
+
+class _Table(ModelObservation):
+    title: str | None
+    columns: list[str | None]
+    rows: list[list[str | None]]
+
+    @model_validator(mode="after")
+    def rectangular(self) -> Self:
+        if not self.columns or any(len(row) != len(self.columns) for row in self.rows):
+            raise ValueError("table_shape_mismatch")
+        return self
+
+
+class _Reading(ModelObservation):
+    title: str | None
+    header: list[_Header]
+    tables: list[_Table]
+
+    @classmethod
+    def of(cls, answer: object) -> Self | None:
+        try:
+            return cls.model_validate(answer)
+        except ValidationError:
+            return None
+
+    @property
+    def shape(self) -> tuple:
+        return tuple((len(table.columns), len(table.rows)) for table in self.tables)
+
+    @property
+    def empty(self) -> bool:
+        texts = [
+            self.title,
+            *(text for pair in self.header for text in (pair.label, pair.value)),
+            *(text for table in self.tables for text in (*table.columns, *(cell for row in table.rows for cell in row))),
+        ]
+        return not any(text and text.strip() for text in texts)
+
+
+TRANSCRIPTION_SCHEMA = _Reading.model_json_schema()
 
 
 @dataclass(frozen=True)
@@ -183,41 +209,6 @@ def _vote(answer: Any, order: tuple[int, ...]) -> int | None:
     return None
 
 
-def _cells(value: Any) -> list[str | None]:
-    return [item if isinstance(item, str) else None for item in value] if isinstance(value, list) else []
-
-
-@dataclass(frozen=True)
-class _Reading:
-    title: str | None
-    header: tuple[tuple[str | None, str | None], ...]
-    tables: tuple[tuple[str | None, tuple[str | None, ...], tuple[tuple[str | None, ...], ...]], ...]
-
-    @classmethod
-    def of(cls, answer: Any) -> _Reading | None:
-        if not isinstance(answer, dict) or not isinstance(answer.get("tables"), list) or not isinstance(answer.get("header"), list):
-            return None
-        header = tuple((item.get("label"), item.get("value")) for item in answer["header"] if isinstance(item, dict))
-        tables = []
-        for table in answer["tables"]:
-            if not isinstance(table, dict):
-                return None
-            columns = tuple(_cells(table.get("columns")))
-            rows = tuple(tuple(_cells(row)) for row in table.get("rows") or () if isinstance(row, list))
-            tables.append((table.get("title") if isinstance(table.get("title"), str) else None, columns, rows))
-        title = answer.get("title") if isinstance(answer.get("title"), str) else None
-        return cls(title, tuple((label if isinstance(label, str) else None, value if isinstance(value, str) else None) for label, value in header), tuple(tables))
-
-    @property
-    def shape(self) -> tuple:
-        return tuple((len(columns), tuple(len(row) for row in rows)) for _title, columns, rows in self.tables)
-
-    @property
-    def empty(self) -> bool:
-        texts = [self.title, *(text for pair in self.header for text in pair), *(text for _t, columns, rows in self.tables for text in (*columns, *(cell for row in rows for cell in row)))]
-        return not any(isinstance(text, str) and text.strip() for text in texts)
-
-
 _CJK = r"㐀-䶿一-鿿豈-﫿"
 # A bilingual cell may join its two languages with a space, a slash or a bar: 塞规 Pin Gauge, 塞规/Pin Gauge.
 _LANGUAGE_JOINT = re.compile(rf"(?<=[{_CJK}])[/|\\]+(?=[A-Za-z0-9])|(?<=[A-Za-z0-9.])[/|\\]+(?=[{_CJK}])")
@@ -254,53 +245,22 @@ class _Page:
     tables: tuple[tuple[str, tuple[str, ...], tuple[tuple[str, ...], ...]], ...]
 
 
-def _outside_key(text: str) -> str:
-    """Text outside the tables, compared as one run: labels may be split, joined or punctuated differently by each reading."""
-    folded = "".join(unicodedata.normalize("NFKC", text).split()).replace(":", "").translate(_QUOTES)
-    return _LANGUAGE_JOINT.sub("", folded).translate(_BRACKETS).casefold()
-
-
 def _outside(first: _Reading, second: _Reading, unreadable: list[str]) -> tuple[str, tuple[tuple[str, str], ...]]:
-    """The first reading's title and labelled text, each line kept only where the other reading also wrote it.
-
-    The two readings often split a bilingual label or order the page's loose text differently, so a line is
-    confirmed by finding it anywhere in the other reading's text outside the tables, not by its position.
-    """
-
-    def stream(reading: _Reading) -> str:
-        return "".join(_outside_key(text or "") for text in (reading.title, *(text for pair in reading.header for text in pair)))
-
-    other, own = stream(second), stream(first)
-
-    def confirmed(text: str | None, where: str) -> str:
-        if text is None:
-            unreadable.append(where)
-            return UNREADABLE
-        lines = []
-        for line in text.split("\n"):
-            # A line one reading wrote as two (or joined) still counts when each of its words is in the other reading.
-            if _outside_key(line) and _outside_key(line) not in other and not all(_outside_key(word) in other for word in line.split()):
-                unreadable.append(where)
-                line = UNREADABLE
-            lines.append(line)
-        return "\n".join(lines)
-
-    title = first.title if first.title is not None else second.title
-    title = confirmed(title, "标题") if title else ""
+    """Confirm complete label/value pairs. Ordering may change, but a value cannot migrate between labels."""
+    title = _agreed(first.title, second.title, "标题", unreadable) if first.title or second.title else ""
+    remaining = list(second.header)
     header = []
-    for label, value in first.header:
-        name = (label or "").split("\n")[0] or "无标签的文字"
-        shown = confirmed(label, f"“{name}”")
-        if value is not None and not value.strip():
-            # A value only the other reading saw under this label is not known to be empty.
-            key = _outside_key(label or "")
-            seen = [other_value for other_label, other_value in second.header if key and other_label and (key in _outside_key(other_label) or _outside_key(other_label) in key)]
-            if any(other_value is None or (_outside_key(other_value) and _outside_key(other_value) not in own) for other_value in seen):
-                unreadable.append(f"“{name}”")
-                value = UNREADABLE
-        header.append((shown, confirmed(value, f"“{name}”") if value is None or value.strip() else value))
-    # Text only the other reading saw: something is written there that neither reading confirms.
-    if any(_outside_key(text) and _outside_key(text) not in own for pair in second.header for text in pair if text):
+    for field in first.header:
+        label = field.label
+        candidates = [other for other in remaining if same_text(label, other.label)]
+        match = next((other for other in candidates if same_text(field.value, other.value)), None)
+        if match:
+            remaining.remove(match)
+            header.append((label or "", field.value or ""))
+        else:
+            unreadable.append(f"“{label or '无标签的文字'}”")
+            header.append((label if candidates and label else UNREADABLE, UNREADABLE))
+    if remaining:
         unreadable.append("表格以外的文字")
         header.append((UNREADABLE, ""))
     return title, tuple(header)
@@ -311,11 +271,11 @@ def compare(first: _Reading, second: _Reading) -> tuple[_Page, list[str]]:
     unreadable: list[str] = []
     title, header = _outside(first, second, unreadable)
     tables = []
-    for number, ((title_a, columns_a, rows_a), (title_b, columns_b, rows_b)) in enumerate(zip(first.tables, second.tables, strict=True), 1):
-        table_title = _agreed(title_a, title_b, f"表{number}标题", unreadable) if (title_a or title_b) else ""
-        columns = tuple(_agreed(a, b, f"表{number}列头第{index}列", unreadable) for index, (a, b) in enumerate(zip(columns_a, columns_b, strict=True), 1))
+    for number, (a_table, b_table) in enumerate(zip(first.tables, second.tables, strict=True), 1):
+        table_title = _agreed(a_table.title, b_table.title, f"表{number}标题", unreadable) if (a_table.title or b_table.title) else ""
+        columns = tuple(_agreed(a, b, f"表{number}列头第{index}列", unreadable) for index, (a, b) in enumerate(zip(a_table.columns, b_table.columns, strict=True), 1))
         rows = []
-        for row_number, (row_a, row_b) in enumerate(zip(rows_a, rows_b, strict=True), 1):
+        for row_number, (row_a, row_b) in enumerate(zip(a_table.rows, b_table.rows, strict=True), 1):
             named = lambda index: columns[index - 1] if index <= len(columns) and columns[index - 1] not in ("", UNREADABLE) else f"第{index}列"  # noqa: E731
             rows.append(tuple(_agreed(a, b, f"表{number}第{row_number}行“{named(index)}”", unreadable) for index, (a, b) in enumerate(zip(row_a, row_b, strict=True), 1)))
         tables.append((table_title, columns, tuple(rows)))

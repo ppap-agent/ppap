@@ -202,16 +202,38 @@ def _intersects(a: Any, b: Any) -> bool:
     return max(a[0], b[0]) < min(a[2], b[2]) and max(a[1], b[1]) < min(a[3], b[3])
 
 
-def _line_inside(start: Any, end: Any, cell: list[float], tolerance: float) -> bool:
+_Corners = frozenset[tuple[float, float]]
+
+
+def _stroke_corners(drawings: list[dict[str, Any]]) -> _Corners:
+    """Endpoints shared by horizontal and vertical strokes in the original drawing."""
+    horizontal: set[tuple[float, float]] = set()
+    vertical: set[tuple[float, float]] = set()
+    for path in drawings:
+        for item in path["items"]:
+            if item[0] != "l":
+                continue
+            start, end = item[1], item[2]
+            if start == end:
+                continue
+            if start.y == end.y:
+                horizontal.update((tuple(start), tuple(end)))
+            elif start.x == end.x:
+                vertical.update((tuple(start), tuple(end)))
+    return frozenset(horizontal & vertical)
+
+
+def _line_inside(start: Any, end: Any, cell: list[float], tolerance: float, corners: _Corners = frozenset()) -> bool:
     """Intersect a segment with the open cell, excluding grid-boundary strokes."""
     for axis in (0, 1):
+        if start[axis] != end[axis] or not any(abs(start[axis] - cell[edge]) <= tolerance for edge in (axis, axis + 2)):
+            continue
         along = 1 - axis
-        if (
-            start[axis] == end[axis]
-            and any(abs(start[axis] - cell[edge]) <= tolerance for edge in (axis, axis + 2))
-            and min(start[along], end[along]) <= cell[along]
-            and max(start[along], end[along]) >= cell[along + 2]
-        ):
+        first, last = sorted((start, end), key=lambda p: p[along])
+        # Only an actual corner can explain a shortfall at a reconstructed outer edge.
+        left = tolerance if tuple(first) in corners else 0
+        right = tolerance if tuple(last) in corners else 0
+        if first[along] <= cell[along] + left and last[along] >= cell[along + 2] - right:
             return False
     low, high = 0.0, 1.0
     for axis in (0, 1):
@@ -277,7 +299,7 @@ def _line_rectangles(items: list[Any]) -> list[list[float]] | None:
     return rectangles
 
 
-def _vector_inside(path: dict[str, Any], cell: list[float], tolerance: float) -> bool:
+def _vector_inside(path: dict[str, Any], cell: list[float], tolerance: float, corners: _Corners) -> bool:
     """Keep unexplained path geometry; never infer a graphic's business meaning."""
     items, filled = path["items"], path.get("fill") is not None
     # Exported grids fill their rules as one path of thin rectangles drawn with lines: judge each as a rectangle.
@@ -295,7 +317,7 @@ def _vector_inside(path: dict[str, Any], cell: list[float], tolerance: float) ->
             if _rectangle_inside(item[1], cell, tolerance, filled=filled, stroked=path.get("color") is not None):
                 return True
         elif kind == "l":
-            if _line_inside(item[1], item[2], cell, tolerance):
+            if _line_inside(item[1], item[2], cell, tolerance, corners):
                 return True
             if last != item[1]:
                 first = item[1]
@@ -358,17 +380,18 @@ def workbook_cell_sources(path: str, spec, workbook) -> tuple[dict[tuple[int, in
 
 def graphic_inside(path: str, page_number: int, bbox: list[float], tolerance: float) -> bool:
     """Whether an image or a non-border stroke lies inside one cell of a PDF page."""
-    drawings, images = _page_graphics(path, page_number)
-    return any(_intersects(bbox, image) for image in images) or any(_vector_inside(drawing, bbox, tolerance) for drawing in drawings)
+    drawings, images, corners = _page_graphics(path, page_number)
+    return any(_intersects(bbox, image) for image in images) or any(_vector_inside(drawing, bbox, tolerance, corners) for drawing in drawings)
 
 
 @functools.lru_cache(maxsize=32)
-def _page_graphics(path: str, page_number: int) -> tuple[list[dict[str, Any]], list[list[float]]]:
+def _page_graphics(path: str, page_number: int) -> tuple[list[dict[str, Any]], list[list[float]], _Corners]:
     import fitz
 
     with fitz.open(path) as document:
         page = document[page_number - 1]
-        return page.get_drawings(), [list(image["bbox"]) for image in page.get_image_info()]
+        drawings = page.get_drawings()
+        return drawings, [list(image["bbox"]) for image in page.get_image_info()], _stroke_corners(drawings)
 
 
 def _path_bounds(path: dict[str, Any]) -> tuple[float, float, float, float]:
@@ -399,6 +422,7 @@ def _table(grid: Any, page: Any, limits: ReadLimits, geometry_tolerance: float) 
     images = [image["bbox"] for image in page.get_image_info()]
     drawings = page.get_drawings()
 
+    corners = _stroke_corners(drawings)
     # Index paths by grid row band. A path can only reach a cell its bounds overlap,
     # so this narrows the candidates without changing any per-cell decision.
     bounds = [_path_bounds(drawing) for drawing in drawings]
@@ -411,7 +435,7 @@ def _table(grid: Any, page: Any, limits: ReadLimits, geometry_tolerance: float) 
         bbox = [grid.cols[column], grid.rows[row], grid.cols[last_column + 1], grid.rows[last_row + 1]]
         overlap = any(_intersects(bbox, image) for image in images)
         candidates = sorted({index for band in range(row, last_row + 1) for index in bands[band] if bounds[index][0] <= bbox[2] and bounds[index][2] >= bbox[0]})
-        vector_paths = [index + 1 for index in candidates if _vector_inside(drawings[index], bbox, geometry_tolerance)]
+        vector_paths = [index + 1 for index in candidates if _vector_inside(drawings[index], bbox, geometry_tolerance, corners)]
         if not valid_pdf_bbox(bbox, page.rect.width, page.rect.height):
             state = "unknown_geometry"
         elif not reconstructed:

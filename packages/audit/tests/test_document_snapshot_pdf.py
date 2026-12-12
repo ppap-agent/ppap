@@ -157,13 +157,13 @@ def test_partial_bar_crossing_grid_corner_is_not_a_full_edge_rule(tmp_path):
     assert [2, 1, 2, 2] in table["merges"]
 
 
-@pytest.mark.xfail(strict=True, reason="Known parser-boundary false positive: expanded background shifts grid bounds beyond original rule endpoints")
 def test_expanded_outer_grid_backgrounds_should_preserve_known_blank(tmp_path):
-    # Background edges move the reconstructed outer bounds by 0.1 pt. The
-    # original rules no longer span those full bounds. These are known false
-    # positives. Keep the correct known-blank expectation open rather than
-    # treating the current conservative result as successful interpretation.
-    table = checked(vector_pdf(tmp_path, "expanded_backgrounds"))["tables"][0]
+    from documents.pdf.observations import graphic_inside
+
+    # Backgrounds expand the reconstructed outer bounds by 0.1 pt. The original strokes still meet at the corners.
+    path = vector_pdf(tmp_path, "expanded_backgrounds")
+    table = checked(path)["tables"][0]
+    assert not graphic_inside(str(path), 1, table["cells"]["A1"]["source"]["bbox"], table["vector_boundary_tolerance"])
     assert table["cells"]["A1"]["source"]["bbox"] == [19.9, 19.9, 140.0, 60.0]
     assert all(cell["state"] == "known" and not cell["value"] and not cell.get("visual_overlap") for cell in table["cells"].values())
 

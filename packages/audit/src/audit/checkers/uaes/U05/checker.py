@@ -111,25 +111,22 @@ def _site(read: MsaFacts) -> EvidenceSource:
     return EvidenceSource(file_version_id=read.doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
 
 
-def _located(read: MsaFacts, *sources: EvidenceSource | None) -> tuple[EvidenceSource, ...]:
-    """A defect always points somewhere: the named operands, else what this read cited, else the whole file."""
-    found = tuple(dict.fromkeys(source for source in sources if source is not None))
-    return found or tuple(read.facts.reads.sources[:5]) or (_site(read),)
-
-
 def _scope_defect(sources: tuple[EvidenceSource, ...], point_id: str, requirement: str, observation: str, quote: str) -> ScopeDefect:
     return ScopeDefect(
         point_id=point_id,
         requirement=requirement,
         observation=observation,
         rule_quote=quote,
-        scope=ReadScope(total=max(1, len(sources)), checked=max(1, len(sources))),
+        scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources),
         sources=sources,
     )
 
 
-def _defect(read: MsaFacts, point_id: str, requirement: str, observation: str, quote: str, sources: Iterable[EvidenceSource | None] = ()) -> Violated:
-    return Violated(defect=_scope_defect(_located(read, *sources), point_id, requirement, observation, quote))
+def _defect(point_id: str, requirement: str, observation: str, quote: str, sources: Iterable[EvidenceSource | None]) -> Violated | Undetermined:
+    located = tuple(dict.fromkeys(source for source in sources if source is not None))
+    if not located:
+        return _gap(point_id, requirement, "未能定位本项所需的原件证据。")
+    return Violated(defect=_scope_defect(located, point_id, requirement, observation, quote))
 
 
 def _gap(point_id: str, label: str, reason: str, sources: Iterable[EvidenceSource] = ()) -> Undetermined:
@@ -182,7 +179,6 @@ def _why(proof: ClauseProof) -> str:
 
 
 def _conflict_or_scope(
-    read: MsaFacts,
     point_id: str,
     field: str,
     quote: str,
@@ -191,7 +187,7 @@ def _conflict_or_scope(
     left: tuple[str, str, EvidenceSource | None],
     right: tuple[str, str, EvidenceSource | None],
     extra: tuple[EvidenceSource, ...] = (),
-) -> Violated:
+) -> Violated | Undetermined:
     """Two written values that disagree are a conflict only when each cell shows its own value; otherwise a scope defect on both."""
     (left_role, left_value, left_source), (right_role, right_value, right_source) = left, right
 
@@ -227,7 +223,7 @@ def _conflict_or_scope(
                 extra_sources=extra,
             )
         )
-    return _defect(read, point_id, requirement, observation, quote, (left_source, right_source, *extra))
+    return _defect(point_id, requirement, observation, quote, (left_source, right_source, *extra))
 
 
 _GRR_WITHOUT_APPROVAL = BoundsCriterion(unit="%", upper=Decimal(10))
@@ -298,13 +294,13 @@ def conditions(report: Report, facts: dict, read: MsaFacts | None = None, *, quo
         supports: tuple[str, ...] = (),
     ) -> ClauseProof:
         values = tuple(dict.fromkeys(values))
-        found: list[Violated] = []
+        found: list[Violated | Undetermined] = []
         if read is None:
             found.append(Violated(defect=_scope_defect((anchor,), f"{report.where}/{role}", requirement, observation, rule)))
         else:
             measurements = read.cited_observations(report, role, values)
             documents = [read.cited_observations(report, name, report.supports.get(name, ())) for name in supports]
-            found.append(_defect(read, f"{report.where}/{role}", requirement, observation, rule, (*measurements, *(source for group in documents for source in group))))
+            found.append(_defect(f"{report.where}/{role}", requirement, observation, rule, (*measurements, *(source for group in documents for source in group))))
         return ClauseProof(outcomes=tuple(found), notes=(note,))
 
     def observed(role: str, values: Iterable) -> tuple[EvidenceSource, ...]:
@@ -473,32 +469,43 @@ def clause_1(read: MsaFacts) -> ClauseProof:
                 read, "plan-table-headings", "测量系统分析计划表", f"{'、'.join(places)}量具表的列头有看不清的格（扫描页机器两次转写不一致），尚不能确认它是不是测量系统分析计划表，需对照原件。"
             )
         return _not_applicable(read, "本文件不含测量系统分析计划表（没有同时含量具名称类与测量项目/测量参数/测量特性类列头的清单表），本条判定对象不在本文件。")
-    problems, notes, read_as = [], [], []
+    problems, notes = [], []
+    read_as: list[str] = []
     gaps: list[Undetermined] = []
     # One proven defect for each problem; the part-number problems share the plan-identity point below.
-    defects: list[Violated] = []
-    identity_texts: list[str] = []
+    defects: list[PointOutcome] = []
+    identity_issues: list[tuple[str, tuple[EvidenceSource, ...]]] = []
     for table in tables:
         # A header part number counts as the 零件号/适用范围 of every row of a table without that column.
-        missing_labels = [_CORE_LABEL[name] for name in missing(_CORE_LABEL, table["roles"])]
+        missing_labels = [_CORE_LABEL[name] for name in missing(_CORE_LABEL, table.roles)]
+        for place in table.places:
+            read.named(place)
+        read_as.extend(table.notes)
+        if (missing_labels or "序号" not in table.roles) and not table.heading.is_complete:
+            gaps.extend(Undetermined(gap=gap) for gap in table.heading.unread)
+            continue
+        if table.header_labelled and _CORE_LABEL["零件号"] in missing_labels:
+            missing_labels.remove(_CORE_LABEL["零件号"])
+            gaps.append(_gap(f"{table.where}/part-header", "零件号/适用范围", "表头存在零件号标签，但尚未读到可核实的值。", table.heading.searched_sources))
         if missing_labels:
-            text = f"计划表{table['where']}没有{'、'.join(missing_labels)}列（每一行都没有这一项）"
+            text = f"计划表{table.where}没有{'、'.join(missing_labels)}列（每一行都没有这一项）"
             problems.append(text)
             # 零件号/适用范围 is the plan-identity point's; the other missing columns are added at the read heading.
             columns = [label for label in missing_labels if label != _CORE_LABEL["零件号"]]
             if columns:
                 said = "、".join(f"“{label}”" for label in columns)
-                defects.append(_defect(read, f"{table['where']}/columns", f"计划表设{said}列，每行填写", f"计划表没有{said}列", PLAN_FIELDS, table["heading"]))
-            else:
-                identity_texts.append(text)
-        if "序号" not in table["roles"]:
-            problems.append(f"计划表{table['where']}没有序号/NO列")
-            defects.append(_defect(read, f"{table['where']}/serial-column", "计划表设“序号/NO”列，每行填写", "计划表没有序号/NO列", PLAN_SERIAL, table["heading"]))
-        for place in table["places"]:
-            read.named(place)
-        read_as.extend(table["notes"])
+                defects.append(_defect(f"{table.where}/columns", f"计划表设{said}列，每行填写", f"计划表没有{said}列", PLAN_FIELDS, table.heading.searched_sources))
+            if _CORE_LABEL["零件号"] in missing_labels:
+                identity_issues.append((text, table.heading.searched_sources))
+        if "序号" not in table.roles:
+            problems.append(f"计划表{table.where}没有序号/NO列")
+            defects.append(_defect(f"{table.where}/serial-column", "计划表设“序号/NO”列，每行填写", "计划表没有序号/NO列", PLAN_SERIAL, table.heading.searched_sources))
     if not rows:
-        return _proof(read, [_defect(read, "plan-rows", "计划表有实际使用的有效行", "测量系统分析计划表没有任何有效行。", PLAN_ROWS, [source for table in tables for source in table["heading"]])])
+        if gaps:
+            return _proof(read, [*defects, *gaps])
+        return _proof(
+            read, [_defect("plan-rows", "计划表有实际使用的有效行", "测量系统分析计划表没有任何有效行。", PLAN_ROWS, [source for table in tables for source in table.heading.searched_sources])]
+        )
     for row in rows:
         for name in ("序号", *_CORE):
             if name in row.fields:
@@ -508,7 +515,7 @@ def clause_1(read: MsaFacts) -> ClauseProof:
         def record_field(name: str, text: str, observation: str = "", tokens: Iterable[str] = (), quote: str = PLAN_FIELDS) -> None:
             problems.append(text)
             if name == "零件号":
-                identity_texts.append(text)  # All-row absence is the independently linkable plan-identity obligation.
+                identity_issues.append((text, read.located_fields(row, name)))
                 return
             label = _CORE_LABEL.get(name, name)
             point_id, requirement = f"{where}/{name}", _PLAN_VALUE.get(name, f"填写{label}")
@@ -522,7 +529,7 @@ def clause_1(read: MsaFacts) -> ClauseProof:
                     or read.uncomputed(Sheet(ctx, place.cell[0]), place.cell[1], place.cell[2])
                     or sources[0].excerpt.strip()
                 ):
-                    defects.append(_defect(read, point_id, requirement, text, quote, sources))
+                    defects.append(_defect(point_id, requirement, text, quote, sources))
                 else:
                     defects.append(Violated(defect=TargetDefect(point_id=point_id, field=label, source=sources[0], actual="", expect=NonEmptyExpect(), rule_quote=quote)))
             elif sources and tokens and sources[0].kind == "structure" and sources[0].file_version_id == read.doc.file_version_id:
@@ -530,9 +537,9 @@ def clause_1(read: MsaFacts) -> ClauseProof:
                     expect = NonEmptyExpect(blank_tokens=tuple(tokens))
                     defects.append(Violated(defect=TargetDefect(point_id=point_id, field=label, source=sources[0], actual=sources[0].excerpt.strip(), expect=expect, rule_quote=quote)))
                 except ValueError:
-                    defects.append(_defect(read, point_id, requirement, observation or text, quote, sources))
+                    defects.append(_defect(point_id, requirement, observation or text, quote, sources))
             else:
-                defects.append(_defect(read, point_id, requirement, observation or text, quote, sources))
+                defects.append(_defect(point_id, requirement, observation or text, quote, sources))
 
         if "序号" in row.values and not row.values["序号"]:
             record_field("序号", f"{where}序号/NO为空", quote=PLAN_SERIAL)
@@ -640,18 +647,17 @@ def clause_1(read: MsaFacts) -> ClauseProof:
             listed = "、".join(f"“{item}”{cells(item)}" for item in dict.fromkeys(undecided[:8]))
             ask = f"控制计划{where}的测量技术写了{listed}，计划表里没有同名的行：其中哪些是量具，要在测量系统分析计划表里设行？"
             # At the plan table's heading row, where such rows are added (the control plan's cells are another file's).
-            questions.append(read.question("control-plan-gauges", ask, *tables[0]["heading"], span=True, merge_scope="batch"))
+            questions.append(read.question("control-plan-gauges", ask, *tables[0].heading.searched_sources, span=True, merge_scope="batch"))
         if missing_gauges:
             problems.append(f"控制计划“测量技术/评价方法”列使用的{'、'.join(missing_gauges)}在测量系统分析计划表中没有对应行")
             said = "".join(f"“{words}”" for words in dict.fromkeys(words for gauge in missing_gauges for words in written_as.get(gauge, (gauge,))))
             defects.append(
                 _defect(
-                    read,
                     "control-plan-gauges",
                     f"计划表为控制计划测量技术写的{said}设计划行",
                     f"控制计划测量技术写了{said}，计划表中没有这些量具的行",
                     PLAN_COVERAGE,
-                    (*tables[0]["heading"], *read.place_sources(place for gauge in missing_gauges for place in uses.get(gauge, ()))),
+                    (*tables[0].heading.searched_sources, *read.place_sources(place for gauge in missing_gauges for place in uses.get(gauge, ()))),
                 )
             )
     # Reviewer notes follow the conclusion as their own sentences, never glued on after its full stop.
@@ -663,14 +669,13 @@ def clause_1(read: MsaFacts) -> ClauseProof:
     if problems:
         identity = read.absent_plan_identity(rows, tables)
         # No 零件号/适用范围 column is a column to add, not a cell to fill: said so, at the heading read.
-        lacking = [table["where"] for table in tables if "零件号" not in table["roles"]]
+        lacking = [table.where for table in tables if "零件号" not in table.roles]
         label = _CORE_LABEL["零件号"]
-        identified: list[Violated] = []
+        identified: list[PointOutcome] = []
         if identity and lacking:
             where_lacking = "、".join(lacking) if len(lacking) < len(tables) else ""
             identified = [
                 _defect(
-                    read,
                     "plan-identity",
                     f"计划表设“{label}”列，每行填写",
                     f"计划表{where_lacking}没有“{label}”列" + ("，其余计划表这一栏空着" if len(lacking) < len(tables) else ""),
@@ -679,9 +684,9 @@ def clause_1(read: MsaFacts) -> ClauseProof:
                 )
             ]
         elif identity:
-            identified = [_defect(read, "plan-identity", f"计划表每行填写“{label}”", f"计划表有行没有填写“{label}”", PLAN_FIELDS, identity)]
+            identified = [_defect("plan-identity", f"计划表每行填写“{label}”", f"计划表有行没有填写“{label}”", PLAN_FIELDS, identity)]
         else:
-            identified = [_defect(read, "plan-identity-unlocated", f"计划表每行填写“{label}”", text, PLAN_FIELDS) for text in identity_texts]
+            identified = [_defect(f"plan-identity/{index}", f"计划表每行填写“{label}”", text, PLAN_FIELDS, sites) for index, (text, sites) in enumerate(identity_issues)]
         summary = "；".join(problems[:6]) + ("等" if len(problems) > 6 else "")
         return _proof(read, [*identified, *defects, *gaps], (summary, *asides), questions)
     if gaps:
@@ -747,7 +752,7 @@ def _report_plan_match(read: MsaFacts, plan: list[PlanRow], main: Any, scanned: 
 
     def fail(text: str, point_id: str, requirement: str, quote: str, sources: Iterable[EvidenceSource | None] = (), *, observation: str = "") -> None:
         failures.append(text)
-        outcomes.append(_defect(read, point_id, requirement, observation or text, quote, sources))
+        outcomes.append(_defect(point_id, requirement, observation or text, quote, sources))
         if observation:
             said_here.append(text)
 
@@ -834,7 +839,7 @@ def _report_plan_match(read: MsaFacts, plan: list[PlanRow], main: Any, scanned: 
                 failures.append(mismatch)
                 said_here.append(mismatch)
                 expected = {part for part, others, _ in plan_matches if part and not others}
-                paired: Violated | None = None
+                paired: Violated | Undetermined | None = None
                 if len(expected) == 1 and not headed:
                     wanted_part = next(iter(expected))
                     required = [
@@ -848,7 +853,6 @@ def _report_plan_match(read: MsaFacts, plan: list[PlanRow], main: Any, scanned: 
                     # One exact pair suffices only when this is the only expected identity for the gauge.
                     if required and actual and required[0].locator != actual[0].locator:
                         paired = _conflict_or_scope(
-                            read,
                             f"{report.where}/part",
                             "同量具的零件号",
                             MATCH_KEY,
@@ -857,7 +861,7 @@ def _report_plan_match(read: MsaFacts, plan: list[PlanRow], main: Any, scanned: 
                             ("测量系统计划", wanted_part, required[0]),
                             ("本报告", code, actual[0]),
                         )
-                outcomes.append(paired or _defect(read, f"{report.where}/part", "报告的零件号与计划中同量具的零件号一致", mismatch, MATCH_KEY, read.report_sources(report)))
+                outcomes.append(paired or _defect(f"{report.where}/part", "报告的零件号与计划中同量具的零件号一致", mismatch, MATCH_KEY, read.report_sources(report)))
             elif code and (listed := next((others for _part, others, _ in plan_matches if code in others), ())):
                 hold(f"{report.label}所写零件号{code}是计划表头所写{'、'.join(listed)}之一，计划的零件号定不下来，不能确认它对应的计划行")
             else:
@@ -951,7 +955,7 @@ def _report_plan_match(read: MsaFacts, plan: list[PlanRow], main: Any, scanned: 
             if defect:
                 failures.append(defect)
                 operands = tuple(src for row in rows for src in read.located_fields(row, "零件号", "量具名称", "特性名称", "量具编号"))
-                found_here: list[Violated] = []
+                found_here: list[Violated | Undetermined] = []
                 # A plan alone cannot prove the absence or number of other people's studies.
                 # Attach only a failed pairing whose two sides can actually be shown.
                 for index, (candidate, matches_feature) in enumerate(readings):
@@ -960,7 +964,6 @@ def _report_plan_match(read: MsaFacts, plan: list[PlanRow], main: Any, scanned: 
                     if not matched and matches_feature is False and operands and refs and part_refs:
                         found_here.append(
                             _defect(
-                                read,
                                 f"{key}/{part}/{feature}/{where}/{index}",
                                 f"有零件号、量具名称与计划行相同，且写明所判特性“{feature}”的{label}",
                                 f"计划行特性为“{feature}”，同零件号同量具的{_studied('所判特性', candidate.studied)}",
@@ -1042,13 +1045,12 @@ def _report_plan_match(read: MsaFacts, plan: list[PlanRow], main: Any, scanned: 
                         ),
                     )
                 if plain:
-                    found_here.append(_defect(read, f"{key}/{part}/{plain[0]}", plain[1], plain[2], REPORT_COUNT if shortfall else EVERY_GAUGE, plain[3]))
+                    found_here.append(_defect(f"{key}/{part}/{plain[0]}", plain[1], plain[2], REPORT_COUNT if shortfall else EVERY_GAUGE, plain[3]))
                 if found_here:
                     said_here.append(defect)
                 else:
                     found_here.append(
                         _defect(
-                            read,
                             f"{'shortfall' if shortfall else 'unmatched'}/{key}/{part}/{where}",
                             f"计划表{where}“{gauge}”的{label}份数不少于计划列出的台数" if shortfall else f"计划表{where}“{gauge}”有匹配的{label}",
                             defect,
@@ -1116,7 +1118,7 @@ def clause_3(read: MsaFacts) -> ClauseProof:
         if plan_gap:
             return _open(read, "pgqp1-table", "PGQP1表", f"尚不能确认是否包含PGQP1表：{plan_gap}")
         site = EvidenceSource(file_version_id=version_of(plans[0]), kind="structure", locator=FileSpan(), excerpt="")
-        return _proof(read, [_defect(read, "pgqp1-table", "同批次《采购件质量计划》包含PGQP1表", "同批次《采购件质量计划》中没有PGQP1表。", PGQP1_PLAN, (site,))])
+        return _proof(read, [_defect("pgqp1-table", "同批次《采购件质量计划》包含PGQP1表", "同批次《采购件质量计划》中没有PGQP1表。", PGQP1_PLAN, (site,))])
     counting, mixed = [], []
     for row, name, special, gauge in rows:
         kind = gauge_kind(gauge)
@@ -1139,7 +1141,7 @@ def clause_3(read: MsaFacts) -> ClauseProof:
     same = [report for report in kappas if report.subject_codes == {part}]
     uncertain = [r for r in kappas if not r.subject_codes or len(r.subject_codes) > 1 and part in r.subject_codes]
     missing = []
-    found_defects: list[Violated] = []
+    found_defects: list[PointOutcome] = []
     study_gaps = [f"PGQP1的计数型量具范围尚未核实：{plan_gap.rstrip('。')}"] if plan_gap else []
     report_gap = any(read.unread_pages(item) for item in read.suite())
     for row, name, special, gauge in counting:
@@ -1164,14 +1166,13 @@ def clause_3(read: MsaFacts) -> ClauseProof:
         # Each negative comparison needs both operands. An unlocated/missing study is
         # still a supply obligation, not a per-cell defect or authority to disclose a filename.
         shown = "或".join(f"“{v}”" for v in dict.fromkeys((name, special)) if _c(v) in terms)
-        compared_with: list[Violated] = []
+        compared_with: list[Violated | Undetermined] = []
         for index, candidate in enumerate(same):
             compared = read.cited_observations(candidate, "feature", candidate.studied)
             candidate_part = read.cited_observations(candidate, "part", (part,))
             if sources and compared and candidate_part and shown:
                 compared_with.append(
                     _defect(
-                        read,
                         f"{part}/{row}/{name}/{gauge}/candidate/{index}",
                         f"有零件号为{part}、载明所判特性{shown}的Kappa独立文件（以评价者为对象）",
                         f"{shown}用“{gauge}”判定，零件号为{part}的Kappa{_studied('所判特性', candidate.studied)}",
@@ -1180,8 +1181,7 @@ def clause_3(read: MsaFacts) -> ClauseProof:
                     )
                 )
         found_defects.extend(
-            compared_with
-            or [_defect(read, f"{part}/{row}/{name}/{gauge}", f"有零件号为{part}、载明所判特性{shown or '“' + name + '”'}的Kappa独立文件（以评价者为对象）", observation, KAPPA_FILE, sources)]
+            compared_with or [_defect(f"{part}/{row}/{name}/{gauge}", f"有零件号为{part}、载明所判特性{shown or '“' + name + '”'}的Kappa独立文件（以评价者为对象）", observation, KAPPA_FILE, sources)]
         )
     if mixed:
         study_gaps.append("PGQP1" + "；".join(mixed[:2]) + "写法看不出是否属计数型，需人工判断")
@@ -1306,7 +1306,6 @@ def clause_4(read: MsaFacts) -> ClauseProof:
             every = [source for key in missing_rows for source in witnesses[key]]
             outcomes.append(
                 _defect(
-                    read,
                     f"{plan.audit_id}/missing-kappa",
                     f"有零件号为{part}、量具名称相同或为综合检具、或能对应到该工序检验人员的Kappa独立文件",
                     f"{prefix}{_located_rows(missing_rows)}：同批次没有这样的文件",
@@ -1322,7 +1321,6 @@ def clause_4(read: MsaFacts) -> ClauseProof:
                     if witnesses[key] and gauge_refs and part_refs:
                         outcomes.append(
                             _defect(
-                                read,
                                 f"{plan.audit_id}/{sheet}/{op}/{method}/candidate/{index}",
                                 f"有零件号为{part}、量具名称为“{method}”或“综合检具”，或以“{op}”检验人员为分析对象的Kappa独立文件",
                                 f"“{op}”用“{method}”检测，零件号为{part}的Kappa{_studied('量具名称', candidate.names)}",
@@ -1367,7 +1365,7 @@ def clause_5(read: MsaFacts) -> ClauseProof:
             return _open(read, "cgk-pages-unread", "Cg/Cgk评定区", f"原件第{'、'.join(map(str, pages))}页没有文字层，尚不能读出Cg/Cgk评定区，需人工复核。")
         if any(re.search(r"cgk?(?![a-z])", text) for text in written):
             return _open(read, "cgk-block-unread", "Cg/Cgk评定区", f"《{name}》写有Cg/Cgk，但检查程序未能按“Cg/Cgk 标签＋实测值”读出评定区，需人工复核。")
-        return _proof(read, [_defect(read, "cgk-block", "文件内有Cg与Cgk评定区", f"《{name}》属Cg/Cgk测量能力报告，但文件中没有Cg与Cgk评定区。", CG_PAIR)])
+        return _proof(read, [_defect("cgk-block", "文件内有Cg与Cgk评定区", f"《{name}》属Cg/Cgk测量能力报告，但文件中没有Cg与Cgk评定区。", CG_PAIR, (_site(read),))])
     other = [(value, source) for value, source in requirement if value != _CG_MINIMUM.lower]
     outcomes: list[PointOutcome] = []
     checks: list[ClauseProof] = []
@@ -1385,7 +1383,6 @@ def clause_5(read: MsaFacts) -> ClauseProof:
             # The required pair is incomplete under either threshold.
             outcomes.append(
                 _defect(
-                    read,
                     f"{where}/values",
                     "Cg与Cgk两个指数都写出实测值",
                     f"{where}缺少{'、'.join(absent)}的实测值（空白、只有标签或公式未算出）",
@@ -1507,7 +1504,7 @@ def clause_6(read: MsaFacts) -> ClauseProof:
             site = EvidenceSource(file_version_id=version_of(plans[0]), kind="structure", locator=FileSpan(), excerpt="")
             return _proof(
                 read,
-                [_defect(read, "pgqp1-table", "同批次《采购件质量计划》包含PGQP1表", "同批次《采购件质量计划》中没有PGQP1表，无法取得特殊特性。", SC_SOURCE, (site,))],
+                [_defect("pgqp1-table", "同批次《采购件质量计划》包含PGQP1表", "同批次《采购件质量计划》中没有PGQP1表，无法取得特殊特性。", SC_SOURCE, (site,))],
             )
         if len(parts) != 1:
             return _open(read, "pgqp1-part", "PGQP1的零件号", f"采购件质量计划PGQP1的零件号未能唯一读取（读到：{'、'.join(sorted(parts)) or '无'}），尚不能按零件号匹配报告，需人工复核。")
@@ -1537,7 +1534,7 @@ def clause_6(read: MsaFacts) -> ClauseProof:
                 own_rows, own_tables = [], []  # Only where the question sits: an unreadable plan leaves it at the whole file.
             # At the plan's part-number cells the question is about; the heading only without them.
             part_cells = [place.cell for row in own_rows if (place := row.fields.get("零件号")) is not None and place.cell is not None]
-            at: list[Any] = list(part_cells or next((table["heading"] for table in own_tables if table["heading"]), []))
+            at: list[Any] = list(part_cells) or list(next((table.heading.searched_sources for table in own_tables if table.heading.is_complete), ()))
             asked = read.question("feature-list", ask, *at, span=True, merge_scope="batch")
             sites = (EvidenceSource(file_version_id=asked.file_version_id, kind="structure", locator=asked.locator),) if asked else ()
             return _open(read, "feature-list", "特殊特性清单", f"同批次未提交PGQP1，回退的特殊特性清单有{len(lists)}份，尚不能确定按哪一份核对，需人工复核。", sites, (asked,))
@@ -1676,7 +1673,7 @@ def clause_6(read: MsaFacts) -> ClauseProof:
     everything = read.all_reports(ctx)
     scanned = any(read.unread_pages(i) for i in read.suite())
     # (proven defect, the file it belongs to, the defects of the original that show it)
-    defects: list[tuple[str, Any, list[Violated]]] = []
+    defects: list[tuple[str, Any, list[Violated | Undetermined]]] = []
     # (open finding, the file it belongs to; None when it concerns the whole suite)
     unresolved: list[tuple[str, Any]] = [(f"PGQP1的特殊特性范围尚未核实：{plan_gap.rstrip('。')}", None)] if plan_gap else []
     unresolved += [(text, main) for text in plan_open]
@@ -1695,12 +1692,11 @@ def clause_6(read: MsaFacts) -> ClauseProof:
     for (where, name, requirement, gauge, _part), (part, family) in zip(items, keys):
         desc = f"{where}“{f'{name}（{requirement}）' if name and requirement else name or requirement}”{origins.get((where, gauge), '')}"
         if not _c(gauge) or _c(gauge) in _PLACEHOLDERS:
-            shown_here: list[Violated] = []
+            shown_here: list[Violated | Undetermined] = []
             if read.mine(main):
                 refs = read.feature_witness(where, name, requirement, gauge) if plans else read.cite_feature(where)
                 shown_here.append(
                     _defect(
-                        read,
                         f"{part}/{where}/gauge",
                         f"写明特殊特性“{name or requirement}”所用的测量设备／量具",
                         f"测量设备／量具填的是占位词“{gauge}”" if _c(gauge) else "没有写测量设备／量具",
@@ -1763,7 +1759,6 @@ def clause_6(read: MsaFacts) -> ClauseProof:
                     if match_state is False and refs and observed_features and compared_part:
                         shown_here.append(
                             _defect(
-                                read,
                                 f"{part}/{where}/{family}/study/{index}",
                                 f"有零件号为{part}、量具为“{gauge}”、写明所测特性“{name or requirement}”的{'GR&R报告' if kinds == ('GRR',) else '分析报告'}",
                                 f"特性为“{name or requirement}”，零件号为{part}的同量具{_studied('所判特性', candidate.studied)}",
@@ -1783,7 +1778,7 @@ def clause_6(read: MsaFacts) -> ClauseProof:
             # The conclusion is checked against the report's data: "可以接受" with %GRR 35% is not a qualified report.
             result = assessed(r, kind == "counting")
             if result.status == "NG":
-                shown_by = [outcome for outcome in result.outcomes if isinstance(outcome, Violated)] if read.mine(r.item) else []
+                shown_by: list[Violated | Undetermined] = [outcome for outcome in result.outcomes if isinstance(outcome, Violated)] if read.mine(r.item) else []
                 reasons = "；".join(result.notes)
                 defects.append((f"{desc}对应的报告不合格" + (f"：{reasons}" if reasons else ""), r.item, shown_by))
             elif result.status != "PASS":
@@ -1802,7 +1797,7 @@ def clause_6(read: MsaFacts) -> ClauseProof:
                 proven.extend(outcome for outcome in by if outcome not in proven)
                 sentences.append(text)
             else:
-                proven.append(_defect(read, "coverage-defect", "特殊特性所用的量具有对应的分析报告且报告结论合格", text, SC_COVERAGE))
+                proven.append(_gap("coverage-open", "特殊特性量具的报告覆盖", "尚未取得该项覆盖缺陷的原件证据。"))
         result = _proof(read, [*proven, *gaps], (*sentences, tail.lstrip("；")))
     elif pending:
         result = _proof(read, gaps, (tail.lstrip("；"),))

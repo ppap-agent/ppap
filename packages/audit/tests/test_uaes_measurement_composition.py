@@ -240,13 +240,13 @@ def test_study_thresholds_and_approval_are_distinct_requirements(tmp_path, grr, 
 
 @pytest.mark.parametrize(("waiver", "expected"), [(False, "NG"), (True, "PASS")])
 def test_ndc_uses_all_readings_and_attributes_the_waiver_to_its_own_study(tmp_path, monkeypatch, waiver, expected):
-    from audit.checker_lib.uaes import msa
-
     rows = [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", "合格"], ["%GRR", 20], ["ndc", 3], ["ndc", 6], ["客户批准", "批准单:CN-7"]]
     waiver_text = "本次壁厚研究已获公差带豁免 WS-13"
     if waiver:
         rows.append(["公差带豁免说明", waiver_text])
-    monkeypatch.setattr(msa, "read_facts", lambda _task, *, sources, result, **kwargs: result.model_validate({key: {"quote": value, "state": "documented"} for key, value in sources.items()}))
+    monkeypatch.setattr(
+        "audit.tools.text.read_facts", lambda _task, *, sources, result, **kwargs: result.model_validate({key: {"quote": value, "state": "documented"} for key, value in sources.items()})
+    )
     study = source(tmp_path, "study", [("研究", rows), ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "卡尺", "S1", "GR&R"]])])
     report = clause_2(study)
     assert report.status == expected, report.suggestions
@@ -343,7 +343,6 @@ def test_cgk_missing_measurement_survives_independent_threshold_conflict(tmp_pat
 
 @pytest.mark.parametrize(("grr", "expected", "requests"), [(45, "NG", 0), (4.5, "ERR", 1)])
 def test_no_statement_model_call_when_original_metric_already_proves_failure(tmp_path, monkeypatch, grr, expected, requests):
-    from audit.checker_lib.uaes import msa
     from audit.engine.rule_engine import Decision, ReadAbort
 
     requested = []
@@ -352,7 +351,7 @@ def test_no_statement_model_call_when_original_metric_already_proves_failure(tmp
         requested.append(task)
         raise ReadAbort(Decision.ERR, "原文读取请求失败。")
 
-    monkeypatch.setattr(msa, "read_facts", fail_read)
+    monkeypatch.setattr("audit.tools.text.read_facts", fail_read)
     target = source(
         tmp_path,
         "measurement",
@@ -1022,7 +1021,8 @@ def test_existing_header_with_unread_value_is_not_a_proven_missing_identity_fiel
     listing = source(tmp_path, "list", [("清单", [["零件号", "特殊特性名称", "特性值", "测量设备"], ["AB-4", "壁厚", "2", "卡尺"], ["AB-5", "长度", "3", "卡尺"]])])
     batch = group(("测量系统分析评价", [plan]), ("过程特殊特性清单", [listing]))
     root, dependent = clause_1(plan, batch), clause_6(plan, batch)
-    assert (root.status, dependent.status) == ("NG", "UNABLE")
+    assert (root.status, dependent.status) == ("UNABLE", "UNABLE")
+    assert any(p.point_id.endswith("/part-header") for p in root.proof.proof_points())
     assert not [p for p in found(root) if p.point_id == "plan-identity"] and not found(dependent, BlockedGap)
 
 
@@ -1336,3 +1336,21 @@ def test_msa_uncertain_feature_list_asks_once_at_the_unresolved_point(tmp_path):
     (question,) = result.proof.fact_questions
     (gap,) = [o.gap for o in result.proof.outcomes if o.kind == "undetermined" and o.gap.point_id == question.field]
     assert gap.sources[0].locator == question.locator
+
+
+@pytest.mark.parametrize(("heading", "gauge", "expected"), [("〔看不清〕", "G-1", "UNABLE"), ("〔看不清〕", None, "NG"), ("其他", "G-1", "NG")])
+def test_unread_plan_heading_cannot_prove_absence_of_a_required_column(tmp_path, heading, gauge, expected):
+    from audit.proofs import ScopeDefect, TargetDefect, UnreadGap
+
+    target = source(tmp_path, "msa", [("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", heading], [1, "PART-A1", "长度", "卡尺", gauge, "GR&R"]])])
+    plan = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价测量技术"], ["机加", "卡尺"]])])
+    result = clause_1(target, group(("控制计划", [plan])))
+    assert result.status == expected
+    points = result.proof.proof_points()
+    if heading == "其他":
+        assert any(isinstance(p, ScopeDefect) and "计划分析类型" in p.requirement for p in points)
+    else:
+        assert not any(isinstance(p, ScopeDefect) and "计划分析类型" in p.requirement for p in points)
+        assert any(isinstance(p, UnreadGap) and any(getattr(s.locator, "cell", None) == "F1" for s in p.sources) for p in points)
+        if gauge is None:
+            assert any(isinstance(p, TargetDefect) and p.source.locator.cell == "E2" for p in points)

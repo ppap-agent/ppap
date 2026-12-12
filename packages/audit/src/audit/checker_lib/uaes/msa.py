@@ -28,7 +28,7 @@ from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT, FactQuestion
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator
-from audit.proofs import BoundsCriterion
+from audit.proofs import BoundsCriterion, ReadScope, UnreadGap
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
@@ -285,6 +285,17 @@ class LocatedMethod:
     owner_places: tuple[Place, ...]
     row: int
     sheet: str
+
+
+@dataclass(frozen=True)
+class PlanTable:
+    item: Any
+    where: str
+    roles: frozenset[str]
+    heading: ReadScope
+    header_labelled: bool
+    notes: tuple[str, ...]
+    places: tuple[Place, ...]
 
 
 @dataclass
@@ -1153,15 +1164,15 @@ class MsaFacts(TableRead):
                 out.append(PlanMethod(name, place, line, feature, _independent_name(feature, spec), spec_tokens(spec), technique, tuple(cells)))
         return out, part
 
-    def plans(self, ctx: RuleContext, item: Any) -> tuple[list[PlanRow], list[dict]]:
+    def plans(self, ctx: RuleContext, item: Any) -> tuple[list[PlanRow], list[PlanTable]]:
         """(rows, tables) of every MSA plan table in `item`: a list whose heading row names a gauge and a characteristic.
 
-        Product owner, 2026-12-04: two gauge lists of one file whose rows agree one by one on 序号 and 量具编号 are
+        Two gauge lists of one file whose rows agree one by one on 序号 and 量具编号 are
         one plan table (a gauge list with the characteristics, an MSA plan with the analysis types): a core field one
         has no column for is taken from the other's same row, and each plan row is read once. A row that does not
         agree keeps the two apart; each is read as before and its table says why."""
         rows: list[PlanRow] = []
-        tables: list[dict] = []
+        tables: list[PlanTable] = []
         # An MSA original can be a native-PDF study or note without any optional plan table.
         with self.workbook_of(ctx, item, allow_empty_pdf=True):
             lists = self._gauge_lists(ctx, item)
@@ -1375,7 +1386,7 @@ class MsaFacts(TableRead):
         pairs: list[tuple[tuple[_Segment, int], tuple[_Segment, int]]],
         unreadable: list[str],
         apart: list[str],
-    ) -> tuple[list[PlanRow], dict]:
+    ) -> tuple[list[PlanRow], PlanTable]:
         """The rows and the table of one plan list, merged with its partner list when they were paired."""
         segments = [*plan, *(partner or ())]
         sources: list[tuple[tuple[_Segment, int], ...]] = [tuple(pair) for pair in pairs] if partner else [((segment, row),) for segment in plan for row in segment.rows]
@@ -1390,8 +1401,6 @@ class MsaFacts(TableRead):
         scope_headings = [_c(segment.headings.get(segment.columns["零件号"], "")) for segment in segments if "零件号" in segment.columns]
         in_table = any(id_columns.values()) or any(word in heading for heading in scope_headings for word in _PART_NUMBER_HEADING)
         header_parts, header_places, header_labelled = ([], [], False) if in_table else self._header_parts(item, segments)
-        first = plan[0]
-        heading_sources = tuple(self.facts.cite(first.ws, first.header, first.columns[role]) for role in ("量具名称", "特性名称"))
         # A list continued over pages repeats its heading: a heading cell one page's transcription could not read is
         # spelled by the same column on another page of that list.
         spelled: dict[int, dict[int, str]] = {}
@@ -1453,23 +1462,19 @@ class MsaFacts(TableRead):
             notes.insert(0, note)
         if header_parts:
             notes.append(f"零件号/适用范围取表头所写{'、'.join(header_parts)}" + ("，表头写了不止一个零件号，计划的零件号定不下来" if len(header_parts) > 1 else ""))
-        table = {
-            "sheet": first.ws.title,
-            "where": self._list_where(plan) + (f"与{self._list_where(partner)}" if partner else ""),
-            "header": first.header,
-            # Without a part/scope column, the inspected heading is the place to add one.
-            "identity_header": heading_sources if not header_labelled and "零件号" not in roles and not any(UNREADABLE in h for s in segments for h in s.headings.values()) else (),
-            # The read heading, where a missing column or a missing gauge row is added; nothing when a heading is unreadable.
-            "heading": heading_sources if not any(UNREADABLE in h for s in segments for h in s.headings.values()) else (),
-            "columns": {role: next(s.columns[role] for s in segments if role in s.columns) for role in roles},
-            "roles": {*roles, *(("零件号",) if header_parts else ())},
-            "item": item,
-            "notes": notes,
-            "places": header_places,
-        }
-        return found, table
+        where = self._list_where(plan) + (f"与{self._list_where(partner)}" if partner else "")
+        anchors = tuple(self.facts.cite(segment.ws, segment.header, segment.columns[role]) for segment in plan for role in ("量具名称", "特性名称") if role in segment.columns)
+        unread = tuple(
+            self.facts.cite(segment.ws, segment.header, column) for segment in segments for column, text in segment.headings.items() if UNREADABLE in text and column not in spelled[id(segment)]
+        )
+        gaps = (UnreadGap(point_id=f"{where}/header", scope_label="计划表列头", reason="有列头未读清，尚不能确认计划表缺少哪一列。", sources=unread),) if unread else ()
+        count = sum(len(segment.headings) for segment in segments)
+        heading = ReadScope(total=count, checked=count - len(unread), unread=gaps, searched_sources=anchors)
+        if header_parts and "零件号" not in roles:
+            roles.append("零件号")
+        return found, PlanTable(item, where, frozenset(roles), heading, header_labelled, tuple(notes), tuple(header_places))
 
-    def absent_plan_identity(self, rows: list[PlanRow], tables: list[dict]) -> tuple[EvidenceSource, ...]:
+    def absent_plan_identity(self, rows: list[PlanRow], tables: list[PlanTable]) -> tuple[EvidenceSource, ...]:
         """Repair locations only if every active row actually lacks the required part/scope field.
 
         A valid project name can satisfy MSA:1 without determining a part for MSA:6. A missing
@@ -1477,17 +1482,17 @@ class MsaFacts(TableRead):
         """
         if not rows or not tables or any(row.part_number or row.part_candidates or _c(row.values.get("零件号")) for row in rows):
             return ()
-        item = tables[0]["item"]
+        item = tables[0].item
         if self.facts.coverage_gap(item):
             return ()
         # Reuse the reader's exact citations. Diagnostics must not manufacture a new check or
         # turn a legacy NG/UNABLE into a conversion error merely to produce a more precise message.
         sources: list[EvidenceSource] = []
         for table in tables:
-            if "零件号" not in table["roles"]:
-                if not table["identity_header"]:
+            if "零件号" not in table.roles:
+                if table.header_labelled or not table.heading.is_complete:
                     return ()
-                sources.extend(table["identity_header"])
+                sources.extend(table.heading.searched_sources)
         try:
             if self.unread_pages(item):
                 return ()
