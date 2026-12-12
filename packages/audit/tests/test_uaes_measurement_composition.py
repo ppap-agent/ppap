@@ -1400,3 +1400,27 @@ def test_exclusion_requires_an_identified_incompatible_study(tmp_path, gauge, ex
     if expected == "NG":
         (missing,) = found(result, ScopeDefect)
         assert any(s.file_version_id == "b" and s.excerpt == "Kappa" for s in missing.sources)
+
+
+@pytest.mark.parametrize(("second", "expected"), [("〔看不清〕", "UNABLE"), ("千分尺", "PASS"), ("塞规", "NG")])
+def test_plan_coverage_needs_every_gauge_site_before_declaring_a_missing_row(tmp_path, second, expected):
+    header = ["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型"]
+    target = source(tmp_path, "msa", [(sheet, [header, [1, "PX-A", gauge, number, "步距", "GR&R"]]) for sheet, gauge, number in [("甲", "卡尺", "G1"), ("乙", second, "G2")]])
+    plan = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], ["成型", "千分尺"]])])
+    result = clause_1(target, group(("控制计划", [plan])))
+    assert result.status == expected
+    missing = [point for point in found(result) if point.point_id == "control-plan-gauges"]
+    if expected == "NG":
+        (defect,) = missing
+        assert {(s.locator.sheet, s.locator.cell) for s in defect.sources} >= {("甲", "C2"), ("乙", "C2"), ("控制计划", "B2")}
+    else:
+        assert not missing
+
+
+def test_question_names_each_unclassified_control_plan_technique(tmp_path):
+    target = source(tmp_path, "msa", [("计划", [["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "PX-A", "卡尺", "Q9", "步距", "GR&R"]])])
+    names = [f"应变装置{i}" for i in range(1, 10)]
+    plan = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], *[["成型", name] for name in names]])])
+    result = clause_1(target, group(("控制计划", [plan])))
+    (question,) = result.fact_questions
+    assert all(name in question.prompt for name in names)
