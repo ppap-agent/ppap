@@ -1377,6 +1377,8 @@ def test_what_sqe_sent_back_is_listed_by_field_with_the_words_written_to_the_sup
         case = Host(page, dist)
         sent_back = [
             {"field_name": "17.5 供应商零件追溯说明", "file": "TRACE-review.pdf", "words": "请在交付追溯一栏补上文字说明后重新提交"},
+            {"field_name": "17.5 供应商零件追溯说明", "file": "TRACE-other.pdf", "words": "请补充交付日期"},
+            {"field_name": None, "file": "有文件无栏.pdf", "words": "请补充说明"},
             # SQE's own item may name a field without a file; one about the files as a whole names neither.
             {"field_name": "7. 控制计划", "file": None, "words": "反应计划补上责任人"},
             {"field_name": None, "file": None, "words": "递交后文件有改动，请重新提交"},
@@ -1385,11 +1387,19 @@ def test_what_sqe_sent_back_is_listed_by_field_with_the_words_written_to_the_sup
         case.summary.update(voided={"cause": "returned"}, returned={"items": sent_back}, review={"pending": 1, "decision": "rejected", "state": "returned"})
         case.open()
         card = control(page)
-        expect(card.get_by_role("status")).to_have_text("SQE 退回了 3 项，改好后再点「提交」。")
+        expect(card.get_by_role("status")).to_have_text("SQE 退回了 5 项，改好后再点「提交」。")
         expect(card.locator(".semi-tag")).to_have_count(0)
-        box = card.get_by_role("group", name="退回的 3 项")
+        box = card.get_by_role("group", name="退回的 5 项")
         rows = box.locator(".semi-list-item")
-        expect(rows).to_have_text(["17.5 供应商零件追溯说明\u00a0· TRACE-review.pdf请在交付追溯一栏补上文字说明后重新提交", "7. 控制计划反应计划补上责任人", "递交后文件有改动，请重新提交"])
+        expect(rows).to_have_text(
+            [
+                "17.5 供应商零件追溯说明\u00a0· TRACE-review.pdf请在交付追溯一栏补上文字说明后重新提交",
+                "17.5 供应商零件追溯说明\u00a0· TRACE-other.pdf请补充交付日期",
+                "有文件无栏.pdf请补充说明",
+                "7. 控制计划反应计划补上责任人",
+                "递交后文件有改动，请重新提交",
+            ]
+        )
         assert case.count("GET", ITEM + "/items") == 0
         # The supplier submits again from here; nothing lets the round through.
         expect(actions(card)).to_have_text(["提交"])
@@ -1914,7 +1924,7 @@ def test_a_conditional_approval_asks_for_category_and_deadline_takes_an_added_it
         expect(result).to_contain_text("每一项都表态后显示")
         stance(card, "2-S2", "认可")
         expect(result).to_contain_text("这一次的整体结果：条件认可")
-        expect(result).to_contain_text("确认后写入评审结果和条件认可清单，并完成本节点。")
+        expect(result).to_contain_text("确认后写入评审结果和条件认可清单，并以你的身份提交本次评审。节点按飞书的审批规则流转。")
         # The customer's fields the space set up are asked for, only now.
         expect(result).to_contain_text("请选条件认可的分类。")
         expect(confirm_button(card)).to_be_disabled()
@@ -2011,7 +2021,7 @@ def test_a_round_with_nothing_to_judge_is_still_confirmed_by_a_person_as_a_full_
         expect(card.get_by_role("group", name="待你表态的项")).to_have_count(0)
         result = result_box(card)
         expect(result).to_contain_text("这一次的整体结果：完全认可")
-        expect(result).to_contain_text("确认后写入评审结果，并完成本节点。")
+        expect(result).to_contain_text("确认后写入评审结果，并以你的身份提交本次评审。节点按飞书的审批规则流转。")
         # Nothing is done until the person clicks.
         expect(confirm_button(card)).to_be_enabled()
         assert not case.confirmations

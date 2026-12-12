@@ -108,8 +108,9 @@ test('the request carries every stance, words only with a reservation or a rejec
 });
 
 test('what 「确认」 will do is said before the click', () => {
-  assert.match(forecast('approved', customer), /完成本节点/);
-  assert.match(forecast('conditional', customer), /条件认可清单.*完成本节点/);
+  assert.match(forecast('approved', customer), /以你的身份提交本次评审/);
+  assert.doesNotMatch(forecast('approved', customer), /并完成本节点/);
+  assert.match(forecast('conditional', customer), /条件认可清单.*以你的身份提交本次评审/);
   assert.doesNotMatch(forecast('conditional', plain), /清单/);
   assert.match(forecast('rejected', customer), /退回给供应商/);
   assert.match(forecast('rejected', customer, true), /退回给供应商.*这句话/);

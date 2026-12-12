@@ -119,8 +119,8 @@ export function payload(keys: string[], draft: Draft, form: Form, stale = false)
 export function forecast(decision: Stance | null, form: Form, stale = false): string {
   if (stale) return '确认后资料退回给供应商：他在递交节点看到你写的这句话，要重新提交。';
   if (decision === 'rejected') return '确认后资料退回给供应商：他在递交节点看到所在的栏和你写的话，改好后重新提交。';
-  if (decision === 'conditional') return `确认后写入评审结果${form.list ? '和条件认可清单' : ''}，并完成本节点。`;
-  if (decision === 'approved') return '确认后写入评审结果，并完成本节点。';
+  if (decision === 'conditional') return `确认后写入评审结果${form.list ? '和条件认可清单' : ''}，并以你的身份提交本次评审。节点按飞书的审批规则流转。`;
+  if (decision === 'approved') return '确认后写入评审结果，并以你的身份提交本次评审。节点按飞书的审批规则流转。';
   return '';
 }
 
