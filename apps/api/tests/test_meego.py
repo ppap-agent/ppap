@@ -3678,6 +3678,12 @@ def test_the_control_reads_its_node_and_the_work_item_and_takes_no_submission_on
     with WrittenSpace(auth_store_factory, monkeypatch) as space:
         client, host = space.client, space.host
         space.acting(space.supplier_key)
+        # An ongoing node without a verifiable start cannot accept even an otherwise valid first submission.
+        incomplete = space.submit_command(space.supplier, node_id="node_ppap")
+        refused = client.post(ITEM + "/submissions", json=incomplete, headers=space.supplier)
+        assert (refused.status_code, refused.json()["error"]) == (502, "meego_unreadable")
+        assert space.submission(incomplete["request_id"]) is None
+        host.nodes[0]["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
         # The node the control sits in, matched by its id or its state key, as the supplier may see it.
         for node_id in ("node_ppap", "ppap_review"):
             shown = client.get(ITEM + "/summary", params={"node_id": node_id}, headers=space.supplier).json()
