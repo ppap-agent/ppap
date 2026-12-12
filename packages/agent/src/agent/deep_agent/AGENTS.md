@@ -36,7 +36,7 @@
 - `{"kind":"met","witnesses":[…]}` 给出证明要求已满足的原件证据。跨文件要求引用比较所需的每份文件。
 - `{"kind":"not_applicable","basis":"不适用的依据","witnesses":[…]}` 给出不适用的条款依据和原件见证。
 - `{"kind":"violated","defect":{…}}` 给出已证实的缺陷。每个 `defect` 带唯一的 `point_id`，以及以下一种 `kind`。
-  - `target_defect` 给出目标文件中的 `field`、`source`、`actual`、`expect` 和 `rule_quote`。`expect.kind` 可为 `non_empty`（可附 `blank_tokens`）、`in_set`（`allowed`）、`in_bounds`（`value`、`unit` 和 `lower` 或 `upper`，可用 `lower_inclusive`、`upper_inclusive` 指明是否含边界）、`equals`（`authority_value`、`authority_source`、`authority_role`）。用单元格确为空白证明未填时，`actual` 和来源的 `excerpt` 都填空字符串。
+  - `target_defect` 给出目标文件中的 `field`、`source`、`actual`、`expect` 和 `rule_quote`。`expect.kind` 可为 `non_empty`（可附 `blank_tokens`）、`in_set`（`allowed`）、`in_bounds`（`value`、`unit` 和 `lower` 或 `upper`，可用 `lower_inclusive`、`upper_inclusive` 指明是否含边界）、`future_dates`（沿用该检查点的日期格式、比较精度和本轮审核时刻）、`equals`（`authority_value`、`authority_source`、`authority_role`）。用单元格确为空白证明未填时，`actual` 和来源的 `excerpt` 都填空字符串。
   - `conflict_defect` 给出 `field`、`left_role`、`right_role`、`left_value`、`right_value`、`left_source` 和 `right_source`。从本轮程序的 `proof.relation_checks` 取同一检查点的两端、值和比较方式（`comparison`）。两边必须是不同位置，按该方式比较确实冲突。
   - `scope_defect` 给出 `requirement`、`observation`、`rule_quote`、完整的 `scope` 和 `sources`。用于区域级缺陷。
   - `supply_defect` 给出 `mode`（`missing` 或 `wrong_part`）、`document`、`checked_versions` 和 `sources`。`checked_versions` 包含目标和本轮实际检查的文件版本。错件还须给出应交的 `part_number`、实交的 `found_part_number` 和能定位实交件号的证据。

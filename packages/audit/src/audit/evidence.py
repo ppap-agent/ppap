@@ -8,7 +8,7 @@ from typing import Any
 
 from documents.pdf.observations import valid_pdf_bbox
 from documents.table.address import col_number, ref
-from documents.table.reader import EvidenceBudget, TableReader, effective
+from documents.table.reader import EvidenceBudget, TableReader, displayed_excel_error, effective
 
 from .models import ExcelCell, ExcelRange, Locator, PdfBlock, PdfCell, WordCell, WordParagraph
 
@@ -18,6 +18,7 @@ class Observation:
     locator: str
     values: tuple[str, ...]
     known: bool = True
+    excel_error: str | None = None
 
 
 def _address(address: str) -> tuple[int, int]:
@@ -105,7 +106,8 @@ def resolve(snapshot: dict[str, Any], locator: Locator, budget: EvidenceBudget |
         observations = [read_cell(table, row, column, reader=reader) for row in range(r1, r2 + 1) for column in range(c1, c2 + 1)]
         cells = [("" if item.get("value") is None else str(item["value"]), item.get("state") == "known") for item in observations]
         address = start if start == end else f"{start}:{end}"
-        return Observation(f"{locator.sheet}!{address}", tuple(cell[0] for cell in cells), all(cell[1] for cell in cells))
+        error = displayed_excel_error(observations[0]) if isinstance(locator, ExcelCell) else None
+        return Observation(f"{locator.sheet}!{address}", tuple(cell[0] for cell in cells), all(cell[1] for cell in cells), error)
     if isinstance(locator, WordParagraph):
         if file_format != ".docx" or locator.paragraph > len(snapshot.get("paragraphs", [])):
             raise ValueError("Evidence paragraph unavailable")

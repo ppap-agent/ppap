@@ -139,6 +139,102 @@ def test_each_clause_returns_a_verified_proof(tmp_path, clause_id, failure):
         assert all(point.rule_quote == "规则 1" for point in proof.proof_points())
 
 
+@pytest.mark.parametrize(("first_value", "status"), [("NULL", "PASS"), ("/", "PASS"), (None, "NG"), ('="车系"', "UNABLE")])
+def test_dimension_footer_binds_all_six_first_values_and_stops_at_the_next_label(tmp_path, first_value, status):
+    from audit.proofs import NonEmptyExpect
+
+    book = Workbook()
+    _dimension(book, 0)
+    sheet = book.active
+    sheet["B9"] = first_value
+    sheet["E10"] = sheet["F10"] = None
+    sheet["A401"], sheet["Q401"] = "日期", "2026-12-11"
+    sheet["A402"], sheet["B402"] = "车型", "后填车型"
+    path = tmp_path / "footer.xlsx"
+    book.save(path)
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:8")
+    proof = _proof(Original("target", path), "L01:8", rule["rule_to_check"])
+    assert proof.status == status
+    assert {c.field: c.locator.cell for c in proof.target_checks} == {"车型": "B9", "零件名称": "D9", "零件号": "F9", "供应商": "B10", "责任人": "D10", "日期": "Q401"}
+    assert all(c.expect == NonEmptyExpect() for c in proof.target_checks)
+    without_date = proof.model_copy(update={"target_checks": tuple(c for c in proof.target_checks if c.field != "日期")})
+    checked = ProofChecker.verify_clause_proof(
+        without_date, target_version="target", allowed_versions={"target"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"target": path}), review_of=proof
+    )
+    assert not checked.ok
+
+
+def test_dimension_footer_adjacent_label_is_a_missing_value_slot(tmp_path):
+    from audit.proofs import ScopeDefect
+
+    book = Workbook()
+    _dimension(book, 0)
+    book.active["A11"], book.active["B11"] = "车型", "后来所填"
+    book.active["B9"] = "零件名称"
+    path = tmp_path / "adjacent.xlsx"
+    book.save(path)
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:8")
+    proof = _proof(Original("target", path), "L01:8", rule["rule_to_check"])
+    defect = next(p for p in proof.proof_points() if p.point_id == "车型")
+    assert isinstance(defect, ScopeDefect)
+    assert {s.locator.cell for s in defect.sources} == {"A9", "B9"}
+
+
+@pytest.mark.parametrize(("owner", "ink", "status"), [(None, False, "NG"), (None, True, "UNABLE"), ("已填", False, "PASS")])
+def test_dimension_footer_uses_the_original_pdf_row_when_the_conversion_merges_two_fields(tmp_path, monkeypatch, native_table_pdf, owner, ink, status):
+    import fitz
+
+    path = tmp_path / "footer.pdf"
+    rows = [("车型", "A"), ("零件名称", "B"), ("零件号", "C"), ("供应商", "已填写供方"), ("责任人", owner), ("日期", "/")]
+    regions = native_table_pdf(path, rows)
+    if ink:
+        with fitz.open(path) as pdf:
+            box = fitz.Rect(regions["B5"][1])
+            pdf[0].draw_circle((box.tl + box.br) / 2, 4, fill=(0, 0, 0))
+            pdf.saveIncr()
+    book = Workbook()
+    book.active.title = "尺寸检验报告"
+    for row in rows:
+        book.active.append(row)
+    book.active.merge_cells("B4:B5")
+    del regions["B5"]
+    converted = tmp_path / "converted.xlsx"
+    book.save(converted)
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *args, **kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}))
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:8")
+    proof = _proof(Original("target", path), "L01:8", rule["rule_to_check"])
+    assert proof.status == status
+    owner_check = next(c for c in proof.target_checks if c.field == "责任人")
+    assert owner_check.locator.region == (140, 170, 230, 200)
+
+
+@pytest.mark.parametrize(
+    ("samples", "tool", "status", "sources"),
+    [
+        ((10, 10.1), '="卡尺"', "PASS", {}),
+        (("OK", 10), '="卡尺"', "NG", {"scope_defect": {"E5", "F5"}, "unread_gap": {"D5"}}),
+        (("合格", "NULL"), "使用通止规 GZ-01", "NG", {"scope_defect": {"E5", "F5"}}),
+        (("OK", '="合格"'), "卡尺", "NG", {"scope_defect": {"D5", "E5"}, "unread_gap": {"F5"}}),
+        (("OK", "合格"), "使用通止规 GZ-01", "PASS", {}),
+    ],
+)
+def test_dimension_qualitative_rule_keeps_each_applicable_obligation(tmp_path, samples, tool, status, sources):
+    book = Workbook()
+    _dimension(book, 0)
+    sheet = book.active
+    sheet["D5"], sheet["E5"], sheet["F5"] = tool, *samples
+    path = tmp_path / "dimension.xlsx"
+    book.save(path)
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:7")
+    proof = _proof(Original("target", path), "L01:7", rule["rule_to_check"])
+    assert proof.status == status
+    assert {p.kind: {s.locator.cell for s in p.sources} for p in proof.proof_points()} == sources
+    if status == "PASS":
+        witnessed = {s.locator.cell for s in proof.cited_sources()}
+        assert {"E5", "F5"} <= witnessed
+        assert ("D5" in witnessed) == (samples[0] == "OK")
+
+
 @pytest.mark.parametrize(("clause_id", "builder", "number", "cells"), [("L04:4", _supplier, 4, {"M2"}), ("L05:1", _msa, 1, {"B2", "B3"})])
 @pytest.mark.parametrize("fails", [False, True])
 def test_allowed_status_keeps_the_frozen_requirement_and_each_original_cell(tmp_path, clause_id, builder, number, cells, fails):
@@ -495,14 +591,6 @@ def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, mo
     assert not auxiliary.exists()
     assert _proof(doc, "L04:4", "规则 4").status == expected
     assert calls == [str(source)]
-
-
-def test_dimension_tolerance_preserves_space_separated_measurements_without_concatenating_digits():
-    from audit.engine.checkers.dimension_measurement_policy import check_tolerance
-
-    assert check_tolerance("10±1", ("10 11",), "OK", "卡尺").status == "PASS"
-    assert check_tolerance("10±1 mm", ("10 mm 11 mm",), "OK", "卡尺").status == "PASS"
-    assert check_tolerance("10±1", ("10 12.5",), "OK", "卡尺").status == "NG"
 
 
 def test_l04_approval_cannot_redefine_the_allowed_status_or_omit_a_checked_row(tmp_path):

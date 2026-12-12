@@ -200,6 +200,16 @@ def test_v2_in_set_in_bounds_and_equals_target_defects():
     assert same["problem"] == "件号为「A-2」，与权威来源图纸「A-1」不一致" and same["fix"] == "参照图纸核对并将件号改为「A-1」。" and same["sources"] == [cell_a, rule_cell]
 
 
+def test_deadline_action_shows_the_record_and_this_executions_cutoff():
+    cell = src("a", "C2", "2030/2/30")
+    expect = {"kind": "future_dates", "policy": {"precision": "day", "chinese_dates": True}, "as_of": "2030-02-01T15:30:00"}
+    point = target_point(cell, expect, actual="2030/2/30", field="时间节点")
+    (action,) = project_v2(proof_check(point, sources=[cell]))
+    assert action["action_kind"] == "verify"
+    assert "2030/2/30" in action["problem"] and "审核日 2030-02-01" in action["problem"]
+    assert action["sources"] == [cell]
+
+
 def test_calculation_action_requires_each_original_used_to_recompute_its_bound():
     target, upper, lower, nominal = [src("a", cell, value) for cell, value in (("J2", "2"), ("F2", "1"), ("G2", "-1"), ("E2", "0"))]
     bounds = {

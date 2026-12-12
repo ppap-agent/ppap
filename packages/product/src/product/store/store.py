@@ -3584,7 +3584,7 @@ class AuthStore:
                         for version, revision, body in inputs
                         if revision and isinstance(body, dict)
                     }
-                    findings = [freeze_published_finding(row, references=versions, frozen_rules=rules) for row in findings]
+                    findings = [freeze_published_finding(row, references=versions, frozen_rules=rules, deep=claimed.payload.get("analysis_mode") == "deep") for row in findings]
                     failed = {row["item_key"] for row in findings if row["status"] == "ERR"}
                     if failed and coverage.get("rule_items"):
                         coverage = {

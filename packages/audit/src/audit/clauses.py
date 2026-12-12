@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, TypeVar, overload
@@ -17,7 +18,21 @@ from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, Executio
 from audit.engine.rule_engine.context import ReadAbort, unable
 from audit.engine.rule_engine.contracts import Decision
 from audit.presets import preset_clause_text
-from audit.proofs import BoundsCriterion, ClauseProof, FieldCriterion, RelationCheckpoint, SupplyDefect, Undetermined, UnreadGap, Violated, capture_checkpoints
+from audit.proofs import (
+    BoundsCriterion,
+    ClauseProof,
+    ConditionalCriterion,
+    DeadlineCriterion,
+    FieldCriterion,
+    RelationCheckpoint,
+    RelationCriterion,
+    ScalarCriterion,
+    SupplyDefect,
+    Undetermined,
+    UnreadGap,
+    Violated,
+    capture_checkpoints,
+)
 
 logger = logging.getLogger(__name__)
 _ACTIVE_CLAUSE_ID: ContextVar[str | None] = ContextVar("ppap_active_clause_id", default=None)
@@ -107,6 +122,12 @@ CheckResult = ClauseProof | PreparedProof
 Check = Callable[[Original, GroupContextInput], CheckResult]
 
 
+def _bind_criterion(value: ScalarCriterion | RelationCriterion, audit_at: datetime) -> ScalarCriterion | RelationCriterion:
+    if isinstance(value, ConditionalCriterion) and isinstance(value.criterion, DeadlineCriterion):
+        return replace(value, criterion=value.criterion.bind(audit_at))
+    return value.bind(audit_at) if isinstance(value, DeadlineCriterion) else value
+
+
 @dataclass(frozen=True)
 class Clause:
     identifier: str
@@ -114,6 +135,12 @@ class Clause:
     formats: frozenset[str] | None
     check: Check
     field_criteria: Mapping[str, FieldCriterion] | None = None
+
+    def criteria_at(self, audit_at: datetime) -> dict[str, FieldCriterion]:
+        """Resolve execution-time operands from the same clock the host gives the checker."""
+        return {
+            field: tuple(_bind_criterion(item, audit_at) for item in value) if isinstance(value, tuple) else _bind_criterion(value, audit_at) for field, value in (self.field_criteria or {}).items()
+        }
 
     def _proof_result(
         self,

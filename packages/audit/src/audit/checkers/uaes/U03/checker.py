@@ -85,7 +85,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     evidence = certificate.evidence
     certificate_sources = tuple(_certificate_source(doc, source) for source in evidence.sources) if evidence else ()
     deadline = certificate.deadline
-    today = date.today()
+    today = batch.audit_date
     peers = named_files(batch, doc.file_version_id, LAB_REPORT_NAMES) if deadline is not None else []
     reads = OriginalReads(doc)
     outcomes: list[PointOutcome] = []

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from audit.contracts import reviewed_finding_reason
 from audit.models import public_locator
 from audit.proofs import ClauseProof
 from documents.diagnostic_actions import project_diagnostic_actions, resolve_diagnostic_dependencies
@@ -82,6 +83,13 @@ def public_finding(finding: dict, visible_file_ids: set[str], *, full_round: boo
     if isinstance(public.get("sources"), list):
         public["sources"] = [src for src in public["sources"] if isinstance(src, dict) and src.get("file_version_id") in visible_file_ids]
     result = {**finding, "locator": {**locator, "semantic": public}}
+    if isinstance(review, dict) and review.get("decision") == "corrected" and "program_reason" in review:
+        public["deep_review"] = {key: value for key, value in review.items() if key != "program_reason"}
+        if not full_round:
+            # The superseded explanation may quote an original outside this view.
+            public["deep_review"]["reason"] = "已复核原件证据并订正判定。"
+            proof = ClauseProof.model_validate(semantic["clause_proof"])
+            result["suggestions"] = reviewed_finding_reason(proof.derive_reason(), proof.status, public["deep_review"])
     if semantic.get("diagnostic_schema_version") == "2" and has_hidden_source:
         result["suggestions"] = "本条判定引用了当前视图未包含的关联原件，仅保留判定结论。"
     return result

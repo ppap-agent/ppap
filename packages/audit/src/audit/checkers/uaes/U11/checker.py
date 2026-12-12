@@ -2,16 +2,16 @@
 
 import unicodedata
 from collections.abc import Iterable
-from datetime import date
 
 from audit.checker_lib.uaes.resources.sample_history import CHANGE, DELIVERY, DIMENSIONS, FIELDS
 from audit.checker_lib.uaes.sample_history import HistoryTables, read_history, sample_date
-from audit.checker_lib.uaes.tables import PLACEHOLDERS
+from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDER_WORDS
 from audit.clauses import PreparedProof, clause
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort
 from audit.models import ExcelCell
-from audit.proofs import ClauseProof, Met, NonEmptyExpect, NotApplicable, PointOutcome, ReadScope, RuleGap, ScopeDefect, TargetDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, ConditionalCriterion, Met, NonEmptyExpect, NotApplicable, PointOutcome, ReadScope, RuleGap, ScopeDefect, TargetCheckpoint, Undetermined, UnreadGap, Violated
+from audit.tools.audit_ir import Read, check_scalar
 from audit.tools.compare import compact
 from audit.tools.records import missing_fields
 from documents.original import Original, scalar
@@ -51,6 +51,7 @@ _CHANGE_RULE = "缺表或缺任何一类字段即不通过。"
 _AMBIGUOUS_COLUMN = "表头存在疑似同义、但归一化后既不能确认等价也不能确认缺失的列名（如“变更履历”“其他”“备注”），交人工裁定并写明原列名，不判不通过。"
 _DIMENSION_RULE = "样品阶段履历须包含五类维度列，且每一有效行均须填写"
 _VALUE_RULE = "有列但有效行内留空或填占位词的，按该行缺项判不通过。"
+_REQUIRED_VALUE = NonEmptyExpect(blank_tokens=(*PLACEHOLDER_WORDS, *sorted(HOLLOW)))
 _FUTURE_RULE = "任一送样日期晚于审核基准日（审核当天）的，按“未来日期”判不通过"
 
 
@@ -91,12 +92,12 @@ def _native_sources(history: HistoryTables, sources: Iterable[EvidenceSource]) -
     return tuple(witnesses)
 
 
-def _finish(history: HistoryTables, outcomes: list[PointOutcome], *, notes: tuple[str, ...] = ()) -> PreparedProof:
+def _finish(history: HistoryTables, outcomes: list[PointOutcome], *, notes: tuple[str, ...] = (), checks: tuple[TargetCheckpoint, ...] = ()) -> PreparedProof:
     sources = tuple(dict.fromkeys((*_native_sources(history, history.citations), *_conversion_sources(history))))
     if history.limitation and all(isinstance(outcome, Met) for outcome in outcomes):
         outcomes.append(_gap("history-conversion", "原件表格", history.limitation, sources))
     return PreparedProof(
-        ClauseProof(outcomes=tuple(outcomes), notes=notes, scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)),
+        ClauseProof(outcomes=tuple(outcomes), notes=notes, scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources), target_checks=checks),
         evidence=history.conversion,
         priority="P1",
     )
@@ -142,7 +143,7 @@ def required_columns(doc: Original, batch: GroupContextInput) -> PreparedProof:
         return _finish(history, outcomes)
 
 
-@clause("SSH:2", title="送样五维度齐全有效与时间轴", formats=_FORMATS)
+@clause("SSH:2", title="送样五维度齐全有效与时间轴", formats=_FORMATS, field_criteria={field: ConditionalCriterion(_REQUIRED_VALUE, _VALUE_RULE) for field in DIMENSIONS})
 def required_values_and_dates(doc: Original, batch: GroupContextInput) -> PreparedProof:
     with read_history(doc, DELIVERY) as history:
         if isinstance(history, PreparedProof):
@@ -163,6 +164,7 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Prepar
 
         outcomes: list[PointOutcome] = []
         notes: list[str] = []
+        checks: list[TargetCheckpoint] = []
         for header in headers:
             start = len(outcomes)
             where = header.description(carrier)
@@ -174,61 +176,65 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Prepar
                 outcomes.extend(_defect(f"{prefix}:column:{name}", _DELIVERY_COLUMNS[name], f"表头没有“{name}”列", _DIMENSION_RULE, header_scope) for name in missing)
                 continue
             try:
-                records = history.records(header, date_field="送样日期", count_field="数量", text_field="交付目的", batch_field="批次", placeholders=PLACEHOLDERS, today=date.today())
+                records = history.records(header, date_field="送样日期", count_field="数量", text_field="交付目的", batch_field="批次", required=_REQUIRED_VALUE, today=batch.audit_date)
             except ReadAbort as stop:
                 if stop.status != Decision.UNABLE:
                     raise
                 outcomes.append(_gap(f"{prefix}:delivery-read", "送样履历记录", stop.message, sources))
                 continue
-            if not records.count and records.unclear_boundary is None:
+            if not records.count and not records.unread and records.unclear_boundary is None:
                 region = history.inspected(header.sheet, header.row, header.end_row) or _conversion_sources(history)
                 outcomes.append(_defect(f"{prefix}:delivery-records", _RECORDS, "只有表头，没有有效的送样记录", _DIMENSION_RULE, region))
                 continue
 
-            for kind, places in (("blank", records.blank), ("placeholder", records.placeholder), ("future", records.future)):
+            filled: list[EvidenceSource] = []
+            for kind, places in (("filled", records.filled), ("blank", records.blank), ("placeholder", records.placeholder), ("future", records.future)):
                 for place in places:
                     assert place.cell is not None
                     sheet, row, column = place.cell
                     field = next(name for name, cols in header.columns.items() if any(col == column for col, _ in cols))
-                    witnesses = _native_sources(history, history.witness(place))
+                    witnesses = (place.source,) if place.source else _native_sources(history, history.witness(place))
                     point_id = f"{header.sheet.title}:{row}:{column}:{kind}"
-                    raw = sheet.cell(row, column).value()
+                    raw = place.source.excerpt if place.source else sheet.cell(row, column).value()
                     shown = unicodedata.normalize("NFKC", "" if raw is None else str(raw)).strip()
                     if kind == "blank":
                         observation = f"第{row}行{field}单元格空白" if not shown else f"第{row}行{field}只有“{shown}”，没有填写内容"
                     elif kind == "placeholder":
                         observation = f"第{row}行{field}填占位词“{shown}”"
-                    else:
+                    elif kind == "future":
                         day = sample_date(raw)
                         observation = f"第{row}行{field}为未来日期{day.isoformat() if day else shown}，晚于审核当天"
-                    if (
-                        witnesses
-                        and isinstance(witnesses[0].locator, ExcelCell)
-                        and witnesses[0].file_version_id == doc.file_version_id
-                        and (kind == "blank" and witnesses[0].excerpt == "" or kind == "placeholder" and witnesses[0].excerpt.strip() == shown)
-                    ):
-                        actual = witnesses[0].excerpt.strip()
-                        expect = NonEmptyExpect(blank_tokens=(actual,) if kind == "placeholder" else ())
-                        outcomes.append(Violated(defect=TargetDefect(point_id=point_id, field=field, source=witnesses[0], actual=actual, expect=expect, rule_quote=_VALUE_RULE)))
-                        notes.append(observation)
-                    else:
-                        requirement, quote = (_PAST_DATE, _FUTURE_RULE) if kind == "future" else (_DELIVERY_VALUES[field], _VALUE_RULE)
-                        outcomes.append(_defect(point_id, requirement, observation, quote, witnesses or _conversion_sources(history)))
+                    if kind != "future" and witnesses and isinstance(witnesses[0].locator, ExcelCell):
+                        source = witnesses[0]
+                        point = check_scalar(Read(source.excerpt, source), _REQUIRED_VALUE, point_id=f"{sheet.title}:{row}:{column}:value", field=field, rule_quote=_VALUE_RULE)
+                        checks.extend(point.target_checks)
+                        if point.status == "PASS":
+                            filled.append(source)
+                        else:
+                            outcomes.extend(point.outcomes)
+                            if kind in {"placeholder", "blank"}:
+                                notes.append(observation)
+                        continue
+                    if kind == "filled":
+                        continue
+                    requirement, quote = (_PAST_DATE, _FUTURE_RULE) if kind == "future" else (_DELIVERY_VALUES[field], _VALUE_RULE)
+                    outcomes.append(_defect(point_id, requirement, observation, quote, witnesses or _conversion_sources(history)))
 
-            if records.invalid_date is not None:
-                row, written = records.invalid_date
-                region = history.inspected(header.sheet, row, row) or _conversion_sources(history)
-                outcomes.append(_gap(f"{header.sheet.title}:{row}:date-read", "送样日期", f"{carrier}第{row}行送样日期“{written}”未能读为日期，需人工复核", region))
+            for (row, column, field), unread in records.unread.items():
+                witnesses = (unread.source,) if unread.source is not None else _conversion_sources(history)
+                outcomes.append(_gap(f"{header.sheet.title}:{row}:{column}:read", field, f"{carrier}第{row}行{field}：{unread.reason}，需人工复核", witnesses))
             if records.unclear_boundary is not None:
                 row = records.unclear_boundary
                 region = history.inspected(header.sheet, row, row) or _conversion_sources(history)
                 outcomes.append(_gap(f"{header.sheet.title}:{row}:boundary", "履历记录边界", f"{carrier}第{row}行不能确认是履历记录还是签署区起点，不能确认全部有效行已核完，需人工复核", region))
             if len(outcomes) == start:
                 if sources:
-                    outcomes.append(Met(witnesses=sources, summary=f"{where}五类维度列齐全，{records.count}个有效行均已填写，送样日期均不晚于审核基准日"))
+                    outcomes.append(Met(witnesses=(*sources, *filled), summary=f"{where}五类维度列齐全，{records.count}个有效行均已填写，送样日期均不晚于审核基准日"))
                 else:
                     outcomes.append(_gap(f"{prefix}:delivery-records", "送样履历", "检查结果缺少可定位的原件证据"))
+            elif filled:
+                outcomes.append(Met(witnesses=tuple(filled), summary="已核对其余已填写的送样字段"))
             own = history.own_date(header)
             if own is not None and records.latest is not None and records.latest[0] > own[0]:
                 notes.append(f"提醒：送样日期（{history.named(records.latest[1])}）晚于这份文件自身的日期（{history.named(own[1])}），请核对日期是否填写正确")
-        return _finish(history, outcomes, notes=tuple(notes))
+        return _finish(history, outcomes, notes=tuple(notes), checks=tuple(checks))

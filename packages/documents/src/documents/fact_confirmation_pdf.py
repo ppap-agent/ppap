@@ -4,6 +4,7 @@ What it shows is what the user knows: file names, places in the file, the questi
 Round, file-version and user identifiers stay out of the text and the document properties.
 """
 
+from collections import defaultdict
 from io import BytesIO
 
 import pymupdf
@@ -24,7 +25,7 @@ def render_fact_confirmation_pdf(source: dict) -> bytes:
     """``source`` is ``export_fact_answers``: ``originals`` names each file version, ``answerers`` each answering member."""
     originals, answerers = source["originals"], source["answerers"]
     results = {result["item_key"]: result for result in source["results"]}
-    prompts = {(answer["file_version_id"], answer["field"]): answer["prompt"] for answer in source["answers"]}
+    used_by = defaultdict(list)
     parts = [
         f'<html lang="zh"><body><h1>{TITLE}</h1>',
         f"<p>回答修订：{source['revision']}</p>",
@@ -44,10 +45,15 @@ def render_fact_confirmation_pdf(source: dict) -> bytes:
         result = results[finding["item_key"]]
         parts.append(f"<p><b>人工确认：{text(result['status'])}</b> · {text(result['suggestions'])}</p>")
         for answer in result["sources"]:
-            location = location_label(answer["locator"])
-            question = prompts.get((answer["file_version_id"], answer["field"])) or "—"
-            parts.append(f"<p>依据：{text(originals.get(answer['file_version_id']) or '—')} · {text(location)} · {text(question)} · 回答：{text(_value(answer['value']))}</p>")
-            parts.append(f"<p>回答人：{text(answerers.get(answer['answered_by']) or '—')}；时间：{text(answer['answered_at'])}</p>")
+            used_by[answer["file_version_id"], answer["field"]].append(str(locator.get("rule_item_id") or "—"))
+    if source["answers"]:
+        parts.append("<h2>原件事实回答</h2>")
+    for answer in source["answers"]:
+        location = location_label(answer["locator"])
+        parts.append(f"<p>{text(originals.get(answer['file_version_id']) or '—')} · {text(location)} · {text(answer['prompt'])} · 回答：{text(_value(answer['value']))}</p>")
+        parts.append(f"<p>回答人：{text(answerers.get(answer['answered_by']) or '—')}；时间：{text(answer['answered_at'])}</p>")
+        clauses = used_by[answer["file_version_id"], answer["field"]]
+        parts.append(f"<p>用于复算条款：{text('、'.join(clauses))}</p>" if clauses else "<p>此回答仅记录原件事实。</p>")
     parts.append("</body></html>")
     html = "".join(parts)
     if len(html) > 4_000_000:

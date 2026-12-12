@@ -40,9 +40,6 @@ Decision = Literal["confirmed", "corrected", "amend_evidence"]
 DEGRADE_REASONS = frozenset({"deep_timeout", "deep_review_failed", "deep_review_invalid", "deep_input_missing"})
 REVIEW_ATTEMPTS = 2
 MAX_EVIDENCE = 12
-CORRECTED_PREFIX = "深度复核订正"
-# One vocabulary with the web app (apps/web/src/audit/status-labels.ts).
-PROGRAM_STATUS_LABEL = {"PASS": "符合", "NG": "不符合", "UNABLE": "无法判断", "ERR": "技术错误", "NA": "不适用"}
 _IMAGES = frozenset({"png", "jpg", "jpeg", "webp"})
 # The public locators the original reader can open here; a pdf_page region is not one.
 _REVIEW_LOCATOR_KINDS = frozenset({"xlsx_cell", "xlsx_range", "pdf_page", "docx_paragraph", "docx_cell"})
@@ -125,6 +122,11 @@ class OriginalReader:
             path = self._directory / f"{len(self._paths)}-original.{_suffix(self.inputs[version].filename) or 'bin'}"
             path.write_bytes(self._sources[version])
             self._paths[version] = path
+
+    def excel_error(self, version: str, locator: Locator) -> str | None:
+        with self._lock:
+            self._stage(version)
+            return self._read.excel_error(version, locator)
 
     def locator_exists(self, version: str, locator: Locator) -> bool:
         with self._lock:
@@ -424,6 +426,7 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
     if len(cited) > MAX_EVIDENCE:
         return "too_many_sources"
     unread_locations = proof.unread_locations()
+    placeholders = proof.placeholder_counterexamples()
     blank_sources = {point.source for point in proof.proof_points() if isinstance(point, TargetDefect) and not point.source.excerpt.strip()}
     for source in cited:
         version = source.file_version_id
@@ -453,6 +456,8 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
         except Exception:
             return "original_unreadable"
         if original is None:
+            if source in placeholders and reader.excel_error(version, source.locator) == source.excerpt:
+                continue
             return "locator_not_in_original"
         if locator["kind"] == "pdf_page" and not _normalize(original):
             return "scanned_page"
@@ -764,13 +769,6 @@ def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[st
     }
 
 
-def _correction_note(finding: Mapping[str, Any], proof_reason: str) -> str:
-    """Label a verified correction with the program's original business conclusion."""
-    status = str(finding["status"])
-    program = "" if status == "ERR" else str(finding.get("suggestions") or "").strip()
-    return f"{CORRECTED_PREFIX}（程序原结论 {PROGRAM_STATUS_LABEL.get(status, status)}{'：' + program[:300] if program else ''}）：{proof_reason}"
-
-
 def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object, reader: OriginalReader) -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, Any]]]:
     """Apply checked corrections to the validated program result.
 
@@ -819,15 +817,14 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
                     if _evidence_format(filenames[version]) is None:
                         record = {key: record[key] for key in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record["status"], "rejection": "evidence_format"}
                     else:
+                        if finding["status"] != "ERR":
+                            record["program_reason"] = finding["suggestions"]
                         finding = {key: finding[key] for key in ("clause_id", "classification", "item", "priority")} | {"proof": record["proof"]}
                 elif record["decision"] == "amended":
                     finding = _amended_item(finding, record)
                 merged.append(finding)
                 records[(version, record["clause_id"])] = {key: value for key, value in record.items() if key != "proof"}
-            for item in validate_results(merged, target=target, inputs=snapshot.inputs)["findings"]:
-                if records[(version, item["clause_id"])]["decision"] == "corrected":
-                    item["suggestions"] = _correction_note(by_clause[item["clause_id"]], item["suggestions"])
-                findings.append(item)
+            findings.extend(validate_results(merged, target=target, inputs=snapshot.inputs)["findings"])
             states[version] = {"state": "completed"}
         except (ValueError, KeyError, TypeError) as exc:
             logger.warning("deep_review_invalid %s: %s", version, str(exc)[:200])

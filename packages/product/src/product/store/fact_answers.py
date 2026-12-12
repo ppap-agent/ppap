@@ -150,6 +150,8 @@ def read_operation(store, principal, round_id, operation_id):
 
 
 def _recompute(findings, question, answers, *, allowed_versions: set[str] | None = None):
+    if not answers or not isinstance(answers[-1]["value"], bool):
+        return []
     results = []
     version = question["file_version_id"]
     for finding in findings:
@@ -158,7 +160,7 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
         semantic = finding["locator"]["semantic"]
         baseline = ClauseProof.model_validate(saved)
         shown = [q.model_dump(mode="json") for q in baseline.fact_questions if q.file_version_id == version]
-        used = [answer for answer in answers if any(_same_fact(answer, fact) for fact in shown)]
+        used = [answer for answer in answers if isinstance(answer["value"], bool) and any(_same_fact(answer, fact) for fact in shown)]
         if not used:
             continue
         verified = verify_fact_answer_proof(
@@ -169,6 +171,11 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
             rule_text=str(semantic.get("rule_text") or ""),
         )
         proof = verified.proof
+        if proof is not None:
+            pending = {q.field for q in proof.fact_questions if q.file_version_id == version}
+            used = [answer for answer in used if answer["field"] not in pending]
+            if answers[-1] not in used:
+                continue
         status, message = (proof.status, proof.derive_reason()) if proof is not None else ("ERR", "人工确认后的证明未通过宿主核验。")
         entry: dict = {
             "item_key": finding["item_key"],

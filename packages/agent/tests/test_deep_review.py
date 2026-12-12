@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 from agent.client import DeepError
 from agent.core_program import CoreRuntime, run_audit_manifest
-from agent.deep_review import CORRECTED_PREFIX, CitedEvidence, DeepReview, OriginalReader, check_evidence
+from agent.deep_review import CitedEvidence, DeepReview, OriginalReader, check_evidence
 from agent.protocol import ExecuteRequest, FrozenFile
 from agent.run import Controller
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest, freeze_published_finding
@@ -306,9 +306,9 @@ def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(tmp
     assert sorted(seen) == [("file-a", ["UNABLE", "UNABLE"]), ("file-b", ["UNABLE", "UNABLE"])]
     found = by_clause(result)
     corrected = found[("file-a", "A")]
-    assert corrected.status == "PASS" and corrected.suggestions.startswith(CORRECTED_PREFIX + "（程序原结论 无法判断：尚未核实签字人，签字比对待复核。）")
+    assert corrected.status == "PASS" and corrected.suggestions.startswith("深度复核订正（程序原结论 无法判断：尚未核实签字人，签字比对待复核。）")
     semantic = corrected.locator["semantic"]
-    assert semantic["deep_review"] == {"decision": "corrected", "program_status": "UNABLE", "status": "PASS", "reason": reason}
+    assert semantic["deep_review"] == {"decision": "corrected", "program_status": "UNABLE", "program_reason": "尚未核实签字人，签字比对待复核。", "status": "PASS", "reason": reason}
     assert semantic["diagnostic_schema_version"] == "2"
     proof = ClauseProof.model_validate(semantic["clause_proof"])
     assert proof.status == "PASS" and proof.scope is not None and proof.scope.is_complete
@@ -434,7 +434,10 @@ def test_ng_corrections_publish_verified_proof_points(tmp_path, monkeypatch, pro
     proof = ClauseProof.model_validate(semantic["clause_proof"])
     assert proof.proof_points()[0].kind == defect["kind"]
     assert semantic["proof_points"] == [point.model_dump(mode="json") for point in proof.proof_points()]
-    published = freeze_published_finding(corrected.model_dump(), references=list(sources), frozen_rules={"file-a": (semantic["rule_version_id"], {"A": rule})})
+    published = freeze_published_finding(
+        {**corrected.model_dump(), "suggestions": "在外层手填另一结论"}, references=list(sources), frozen_rules={"file-a": (semantic["rule_version_id"], {"A": rule})}, deep=True
+    )
+    assert published["suggestions"] == corrected.suggestions
     assert published["locator"]["semantic"]["proof_points"] == semantic["proof_points"]
 
 
@@ -553,17 +556,20 @@ def test_rule_gap_can_reopen_a_pass_but_an_unrelated_gap_cannot_remove_a_defect(
 
 
 @pytest.mark.parametrize(
-    ("gap_kind", "sites", "second_witness", "rejection"),
+    ("gap_kind", "sites", "reason_fields", "rejection"),
     [
-        ("unread_gap", ("Z70",), False, "unbound_review_obligation"),
-        ("unread_gap", ("A22", "Z70"), False, "unbound_review_obligation"),
-        ("unread_gap", ("A22",), False, "review_witness_still_valid"),
-        ("unread_gap", ("A22",), True, "review_witness_still_valid"),
-        ("blocked_gap", ("A22",), False, "unbound_review_obligation"),
-        ("rule_gap", ("A22",), False, None),
+        ("unread_gap", ("Z70",), "checkbox", "unbound_review_obligation"),
+        ("unread_gap", ("A22", "Z70"), "checkbox", "unbound_review_obligation"),
+        ("unread_gap", ("A22",), "checkbox", "review_witness_still_valid"),
+        ("unread_gap", ("A22",), "both", "review_witness_still_valid"),
+        ("blocked_gap", ("A22",), "checkbox", "unbound_review_obligation"),
+        ("rule_gap", ("A22",), "checkbox", None),
+        ("rule_gap", ("A22",), "both", "review_witness_still_valid"),
+        ("rule_gap", ("A22",), "description", "review_witness_still_valid"),
+        ("rule_gap", ("A22", "A23"), "both", None),
     ],
 )
-def test_nio_submission_reason_review_uses_its_own_original_witnesses(tmp_path, gap_kind, sites, second_witness, rejection):
+def test_nio_submission_reason_review_uses_its_own_original_witnesses(tmp_path, gap_kind, sites, reason_fields, rejection):
     from agent.deep_review import check_review
     from audit.checkers.nio.N17.checker import submission_reason_selected
     from audit.presets import preset_clause_text
@@ -576,8 +582,10 @@ def test_nio_submission_reason_review_uses_its_own_original_witnesses(tmp_path, 
     sheet.title = "零件提交保证书"
     sheet["A1"], sheet["A21"], sheet["A25"] = "零件提交保证书 PSW", "提交原因", "认可情况"
     sheet["A22"] = "☒ 为选中示例" if gap_kind == "rule_gap" else "☒ 首次提交"
-    if second_witness:
-        sheet["A23"] = "其他-请在下方说明：设计更改"
+    if reason_fields == "description":
+        sheet["A22"] = "□ 印刷示例"
+    if reason_fields in ("both", "description"):
+        sheet["A23"] = "其他-请在下方说明：示例更改" if "A23" in sites else "其他-请在下方说明：设计更改"
     sheet["Z70"] = "=1+1"
     book.save(path)
     book.close()
@@ -586,9 +594,9 @@ def test_nio_submission_reason_review_uses_its_own_original_witnesses(tmp_path, 
     rule = preset_clause_text("蔚来", clause_id)
     baseline = submission_reason_selected(Original("file-a", path))
     assert baseline.status == "PASS"
-    if second_witness:
-        branches = baseline.proof.branch_proof().branches
-        assert [b.cited_sources()[0].locator.cell for b in branches if b.status == "PASS"] == ["A22", "A23"]
+    branches = baseline.proof.branch_proof().branches
+    expected_sites = {"checkbox": ["A22"], "description": ["A23"], "both": ["A22", "A23"]}
+    assert [b.cited_sources()[0].locator.cell for b in branches if b.status == "PASS"] == expected_sites[reason_fields]
     snapshot, sources, *_ = build(path.read_bytes(), path.name)
     target = replace(
         snapshot.targets[0], binding=replace(snapshot.targets[0].binding, entrypoints={clause_id: "checker:submission_reason_selected"}), rules={"rules": [{"id": clause_id, "rule_to_check": rule}]}
@@ -604,7 +612,14 @@ def test_nio_submission_reason_review_uses_its_own_original_witnesses(tmp_path, 
             "sources": [cell_source("A22", sheet["A22"].value, sheet.title)],
         }
     else:
-        gap = {"kind": gap_kind, "point_id": "selection", "rule_quote": "区域内文字带", "question": "选项旁的印刷示例能否作为勾选？", "sources": [cell_source("A22", sheet["A22"].value, sheet.title)]}
+        both = "A23" in sites
+        gap = {
+            "kind": gap_kind,
+            "point_id": "selection",
+            "rule_quote": "提交原因" if both else "区域内文字带",
+            "question": "两处预印示例能否证明本次提交原因？" if both else "选项旁的印刷示例能否作为勾选？",
+            "sources": [cell_source(site, sheet[site].value, sheet.title) for site in sites],
+        }
     proposal = DeepReview.model_validate(
         {"file_version_id": "file-a", "reviews": [{"clause_id": clause_id, "decision": "corrected", "reason": "核对提交原因原件", "outcomes": [{"kind": "undetermined", "gap": gap}]}]}
     )
@@ -769,6 +784,29 @@ def test_review_closes_the_named_unread_row_at_its_own_source(tmp_path, monkeypa
     item = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
     assert item.status == "PASS"
     assert item.locator["semantic"]["scope"] == {"total": 1, "checked": 1, "unknown": 0}
+
+
+@pytest.mark.parametrize(("claimed", "status"), [("#N/A", "NG"), ("#REF!", "UNABLE")])
+def test_review_only_uses_the_frozen_cells_displayed_error_as_a_placeholder(tmp_path, monkeypatch, claimed, status):
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.active.title = "CP"
+    book.active["C2"] = "#N/A"
+    binary = io.BytesIO()
+    book.save(binary)
+    book.close()
+    rule = "数量须填写，#N/A 和 #REF! 是占位词"
+    checker = pending_scalar_checker("数量", "C2", "check_non_empty(original, blank_tokens=('#N/A', '#REF!'), **arguments)")
+    snapshot, sources, spec, suite = build(target_bytes=binary.getvalue(), checker_code=checker, rule_a=rule)
+    point = target_defect("数量", cell_source("C2", claimed), claimed, {"kind": "non_empty", "blank_tokens": ["#N/A", "#REF!"]}, rule)
+    controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": point}]))
+    item = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert item.status == status
+    if status == "NG":
+        assert "#N/A" in item.suggestions
+    else:
+        assert item.locator["semantic"]["deep_review"]["rejection"] == "locator_not_in_original"
 
 
 def test_two_matching_signers_cannot_report_two_hundred_checked_items(tmp_path, monkeypatch):
@@ -1064,10 +1102,10 @@ def test_a_whole_clause_correction_preserves_an_unanswered_independent_question(
 
 
 def test_a_corrected_technical_failure_shows_no_diagnostic_text():
-    from agent.deep_review import _correction_note
+    from audit.contracts import reviewed_finding_reason
 
-    finding = {"status": "ERR", "suggestions": "原件读取失败（SubprocessError），尚未取得业务结论。"}
-    assert _correction_note(finding, "原件 A2 为 OP10") == CORRECTED_PREFIX + "（程序原结论 技术错误）：原件 A2 为 OP10"
+    receipt = {"decision": "corrected", "status": "PASS", "program_status": "ERR", "program_reason": "原件读取失败（SubprocessError），尚未取得业务结论。"}
+    assert reviewed_finding_reason("原件 A2 为 OP10", "PASS", receipt) == "深度复核订正（程序原结论 技术错误）：原件 A2 为 OP10"
 
 
 def test_the_host_review_time_reaches_the_guest_through_the_job_spec(monkeypatch):
@@ -1396,7 +1434,7 @@ check_b = clause("B")(check_a)
     amended_sem = amended_finding["locator"]["semantic"]
     assert amended_finding["status"] == "NG"
     assert amended_sem["deep_review"]["decision"] == "amended"
-    published = freeze_published_finding(amended_finding, references=list(sources), frozen_rules={"file-a": (amended_sem["rule_version_id"], {"A": rule})})
+    published = freeze_published_finding(amended_finding, references=list(sources), frozen_rules={"file-a": (amended_sem["rule_version_id"], {"A": rule})}, deep=True)
     pub_sem = published["locator"]["semantic"]
     actions = project_diagnostic_actions({"finding": published, "evidence": pub_sem["sources"]}, visible_file_ids=set(sources), target_file_version_id="file-a")
     assert [action["point_id"] for action in actions] == ["part", "date"]

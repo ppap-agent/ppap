@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from audit.fact_questions import FactQuestion
 from audit.kinds import PpapDocumentType, unidentified_type
@@ -67,12 +67,16 @@ class GroupContextInput(BaseModel):
     """Engine-side group context."""
 
     task_group_id: Optional[str] = None
-    audit_date: date | None = None
+    audit_at: datetime = Field(default_factory=datetime.now, validation_alias=AliasChoices("audit_at", "audit_date"))
     by_doc_type: Dict[str, List[AuditInput]] = Field(default_factory=dict)
     by_audit_id: Dict[str, AuditInput] = Field(default_factory=dict)
     rules_by_id: Dict[str, RuleInput] = Field(default_factory=dict)
     # Frozen input ID -> document type; None means the failed input type is unknown.
     unavailable_files: Dict[str, Optional[str]] = Field(default_factory=dict)
+
+    @property
+    def audit_date(self) -> date:
+        return self.audit_at.date()
 
     @staticmethod
     def _doc_type_key(doc_type: PpapDocumentType | str) -> str:
@@ -299,6 +303,19 @@ class AuditResultItem(BaseModel):
 
 
 _EVIDENCE_FORMATS = frozenset({"xlsx", "xls", "xlsm", "pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "txt", "md"})
+
+
+def reviewed_finding_reason(reason: str, status: str, review: object) -> str:
+    """Present the verified current reason with the original program verdict when a deep correction was accepted."""
+    if not isinstance(review, dict) or review.get("decision") != "corrected" or review.get("status") != status:
+        return reason
+    labels = {"PASS": "符合", "NG": "不符合", "UNABLE": "无法判断", "ERR": "技术错误", "NA": "不适用"}
+    previous = review.get("program_status")
+    if not isinstance(previous, str) or previous not in labels or previous == status:
+        return reason
+    original = review.get("program_reason")
+    detail = f"：{original[:300]}" if previous != "ERR" and isinstance(original, str) and original else ""
+    return f"深度复核订正（程序原结论 {labels[previous]}{detail}）：{reason}"
 
 
 def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: str | None = None) -> dict[str, Any]:

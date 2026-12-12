@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -18,15 +18,15 @@ from openpyxl import Workbook
 # ── Harness ──────────────────────────────────────────────────────────────────────────────────────
 
 
-def run(leaf: str, number: int, workbook: Workbook, tmp_path: Path, *, name: str = "target.xlsx") -> AuditResultItem:
+def run(leaf: str, number: int, workbook: Workbook, tmp_path: Path, *, name: str = "target.xlsx", audit_at: datetime | None = None) -> AuditResultItem:
     """Run one declared clause over a saved workbook with the frozen clause text, and verify its proof."""
     path = tmp_path / name
     workbook.save(path)
     workbook.close()
-    return run_file(leaf, number, path)
+    return run_file(leaf, number, path, audit_at=audit_at)
 
 
-def run_file(leaf: str, number: int, path: Path) -> AuditResultItem:
+def run_file(leaf: str, number: int, path: Path, *, audit_at: datetime | None = None) -> AuditResultItem:
     rules = leaf_rules("理想", leaf)
     module = importlib.import_module(f"audit.checkers.li.{leaf}.checker")
     clause = getattr(module, f"clause_{number}")
@@ -35,11 +35,17 @@ def run_file(leaf: str, number: int, path: Path) -> AuditResultItem:
     batch = GroupContextInput(
         by_audit_id={"target": AuditInput(audit_id="target", file_url=str(path))},
         rules_by_id={"target": RuleInput(rule_id="frozen", type=rules["type"], rules=rules["rules"])},
+        **({"audit_at": audit_at} if audit_at is not None else {}),
     )
     item = clause(Original("target", path), batch)
     if item.proof is not None:
         checked = ProofChecker.verify_clause_proof(
-            item.proof, target_version="target", allowed_versions={"target"}, rule_text=row["rule_to_check"], text_reader=_proof_text_reader({"target": path}), field_criteria=clause.field_criteria
+            item.proof,
+            target_version="target",
+            allowed_versions={"target"},
+            rule_text=row["rule_to_check"],
+            text_reader=_proof_text_reader({"target": path}),
+            field_criteria=clause.criteria_at(batch.audit_at),
         )
         assert checked.ok, (item.status, item.suggestions, checked.errors)
     return item
@@ -236,11 +242,27 @@ def test_issue_risk_answer_is_exactly_yes_or_no(tmp_path, header, answer, expect
     assert item.status == expected, item.suggestions
 
 
-def test_issue_deadline_dates_follow_the_stated_formats():
-    from audit.checker_lib.li.proof_shard_d import parse_deadline_dates
-
-    counts = {text: len(parse_deadline_dates(text)) for text in ("2099/12/31", "2099-1-5", "2099.01.05", "2099年1月5日", "2099/13/40", "XXXX/XX/XX")}
-    assert counts == {"2099/12/31": 1, "2099-1-5": 1, "2099.01.05": 1, "2099年1月5日": 1, "2099/13/40": 0, "XXXX/XX/XX": 0}
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("2031/6/16\n2031-6-17\n2031.06.18\n2031年6月19日", "PASS"),
+        ("2031年6月16日\n2031年2月30日", "NG"),
+        ("12031/6/16", "NG"),
+        ("2031/6/160", "NG"),
+        ("2031/6/16\n2031/6/15", "NG"),
+        (datetime(2031, 6, 15, 23, 59), "NG"),
+        (date(2031, 6, 16), "PASS"),
+        ("NA", "NG"),
+        ("=1+1", "UNABLE"),
+    ],
+)
+def test_issue_deadline_uses_every_date_in_the_cell_and_the_frozen_audit_day(tmp_path, written, expected):
+    audit_at = datetime(2031, 6, 15, 14, 30)
+    item = run("L15", 3, issues(rows=(("异响", "更换", written, "张三", "Yes"),)), tmp_path, audit_at=audit_at)
+    assert item.status == expected
+    (check,) = item.proof.target_checks
+    assert check.field == "时间节点" and check.locator.cell == "G8"
+    assert check.expect.as_of == audit_at and check.expect.policy.precision == "day"
 
 
 @pytest.mark.parametrize(("value", "expected"), [("Yes:", "NG"), ("Ｙｅｓ", "NG"), (" y E S ", "PASS")])

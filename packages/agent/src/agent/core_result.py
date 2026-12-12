@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from audit.checker_core import ExecutionSnapshot
+from audit.contracts import reviewed_finding_reason
 
 from agent.mapping import checker_response
 from agent.protocol import ExecuteRequest, ExecuteResponse
@@ -37,6 +38,7 @@ def core_response(
             if record is not None and isinstance(finding.locator.get("semantic"), dict):
                 # Kept apart from human review; evidence of a correction is already the finding's sources.
                 finding.locator["semantic"]["deep_review"] = {key: value for key, value in record.items() if key not in {"clause_id", "evidence"}}
+                finding.suggestions = reviewed_finding_reason(finding.suggestions, finding.status, record)
     for row in response.coverage.rule_items:
         target = targets[row["file_version_id"]]
         row["suite_revision_id"] = target.suite_revision_id

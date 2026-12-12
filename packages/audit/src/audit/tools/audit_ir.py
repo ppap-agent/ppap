@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Generic, Literal, TypeAlias, TypeVar
 
+from documents.original import scalar
+
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine.fluent import Row, Sheet
 from audit.proofs import (
@@ -16,6 +18,7 @@ from audit.proofs import (
     Met,
     NonEmptyExpect,
     NotApplicable,
+    ScalarExpect,
     ScopeDefect,
     TargetCheckpoint,
     TargetDefect,
@@ -131,12 +134,12 @@ def _non_read(
 
 
 def _text_value(fact: Read[Any]) -> str:
-    return "" if fact.raw is None else str(fact.raw)
+    return "" if fact.raw is None else str(scalar(fact.raw))
 
 
 def _bound_check(
     fact: Read[Any] | Unread,
-    expect: NonEmptyExpect | InSetExpect | BoundsCriterion | EqualsExpect,
+    expect: ScalarExpect | BoundsCriterion,
     point_id: str,
     field: str,
     rule_quote: str,
@@ -227,7 +230,7 @@ def check_in_set(
 
 def check_scalar(
     fact: RawFact[Any],
-    expect: NonEmptyExpect | InSetExpect | EqualsExpect,
+    expect: ScalarExpect,
     *,
     point_id: str,
     field: str,

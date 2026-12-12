@@ -159,7 +159,7 @@ def _approval_outcomes(report: ApprovalReport) -> tuple[list[PointOutcome], tupl
 def _deviation_outcomes(report: ApprovalReport, sheet: Sheet, remarks: str, remark_source: EvidenceSource) -> tuple[list[PointOutcome], tuple[str, ...]]:
     notes = (f"封面备注“{remarks}”按偏差／条件认可路径判定",)
     ctx = report.tables.scope
-    today = date.today()
+    today = report.batch.audit_date
     points: list[PointOutcome] = []
     readings = read_promises(remarks)
     current = [promise.day for promise, reading in readings if reading == "current_commitment" and promise.day]

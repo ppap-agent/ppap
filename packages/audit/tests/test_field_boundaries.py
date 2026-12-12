@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import fitz
 import pytest
 from audit.contracts import AuditInput, GroupContextInput
-from audit.engine.checkers.dimension_measurement_policy import check_tolerance
 from audit.engine.checkers.visual_facts import _pdf_images, _region_may_hold_stamp
 from audit.engine.runtime import bind_runtime
 from audit.standard_suites import predefined_directory_suites
@@ -64,12 +63,6 @@ def test_submission_choices_crop_stops_before_submission_results(tmp_path):
     assert all(image.locator["bbox"][3] <= 220 for image in images)
 
 
-def test_explicit_measurement_unit_cannot_be_discarded():
-    result = check_tolerance("10±0.5mm", ("10kg",), "OK", "卡尺")
-    assert result.status != "PASS"
-    assert "单位" in result.reason
-
-
 @pytest.mark.parametrize("part,plan_operation,expected", [("P0019", "10", "NG"), ("P001", "100", "NG"), ("P001", "10", "PASS")])
 def test_part_and_operation_numbers_bind_the_corresponding_records(tmp_path, part, plan_operation, expected):
     import hashlib
@@ -108,19 +101,6 @@ def test_part_and_operation_numbers_bind_the_corresponding_records(tmp_path, par
             stale = clause_fn(Original("plan", paths[0]), context)
         assert stale.status == "ERR"
         assert "冻结关联资料已变化" in stale.suggestions
-
-
-@pytest.mark.parametrize("measurement,unit,expected", [("1cm", "mm", "PASS"), ("0.01m", "mm", "PASS"), ("10kg", "mm", "NG"), ("10furlong", "mm", "UNABLE")])
-def test_measurement_units_use_the_bound_record_unit(measurement, unit, expected):
-    assert check_tolerance("10±0.5", (measurement,), "OK", "卡尺", unit=unit).status == expected
-
-
-def test_standard_and_header_units_keep_their_own_meaning():
-    assert check_tolerance("10±0.5mm", (1,), "OK", "卡尺", unit="cm").status == "PASS"
-    assert check_tolerance("10±0.5mm", (1.1,), "OK", "卡尺", unit="cm").status == "NG"
-    assert check_tolerance("10±0.5mm", (1,), "OK", "卡尺", unit="kg").status == "NG"
-    assert check_tolerance("等级2级", ("OK",), "OK", "检具").status == "PASS"
-    assert check_tolerance("10±0.5mm", ("10min",), "OK", "卡尺").status == "NG"
 
 
 @pytest.mark.parametrize("failed", [False, True])

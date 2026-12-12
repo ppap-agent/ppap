@@ -258,6 +258,13 @@ def _target(point: dict, evidence: list[dict], target: str) -> tuple[dict, list[
                 problem += f"，也不属于豁免值（{exemptions}）"
                 fix = f"核对原件并填写实际{field}，原值为{exemptions}时豁免。"
             return _words("complete_field", problem, fix, f"{problem}。{fix}", [main, *rest]), []
+        case "future_dates":
+            day_only = expect["policy"]["precision"] == "day"
+            cutoff = expect["as_of"].split("T")[0] if day_only else expect["as_of"].replace("T", " ")
+            basis = "审核日" if day_only else "审核时刻"
+            problem = f"{field}为{shown}，每个日期都须有效且晚于{basis} {cutoff}"
+            fix = "请核对该行的实际整改计划，填写每个措施的有效截止日期。"
+            return _words("verify", problem, fix, f"{problem}。{fix}", [main, *rest]), []
         case "in_bounds":
             if operands := expect.get("operands"):
                 raw_inputs = [operands["upper"], operands["lower"], *([operands["nominal"]] if operands.get("nominal") else []), *operands.get("measurements", ())]
