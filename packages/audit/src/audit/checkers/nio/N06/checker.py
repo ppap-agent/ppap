@@ -1,11 +1,16 @@
 """NIO N06 零部件设计验证计划和报告（DVP&R）: each clause reads the original and returns a proof of its verdict."""
 
-from audit.checker_lib.nio.proof_shard_b import DVPR_HARD_TOOLING, DVPR_VALID_RESULTS, n06_1, n06_2, n06_3, n06_4, n06_5, n06_6, n06_7
+from functools import partial
+
+from audit.checker_lib.nio.proof_shard_b import DVPR_HARD_TOOLING, DVPR_PLAN_ROLES, DVPR_SPEC, DVPR_VALID_RESULTS, n06_1, selected_test_rows
 from audit.clauses import clause, clause_rule_text
 from audit.contracts import GroupContextInput
-from audit.proofs import ConditionalCriterion
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.kinds import PpapDocumentType
+from audit.proofs import EachRow, InSetExpect, NonEmptyExpect, RowDateOrder
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, open_carrier_workbook
 from documents.original import Original
+
+_TABLE = partial(open_carrier_workbook, doc_type=PpapDocumentType.DVP_R)
 
 
 @clause("N06:1", title="基础信息字段完整性审核", formats=STANDARD_TABLE_FORMATS)
@@ -14,37 +19,37 @@ def clause_1(doc: Original, batch: GroupContextInput):
     return n06_1(doc, rule_text)
 
 
-@clause("N06:2", title="试验计划列完整性审核", formats=STANDARD_TABLE_FORMATS)
-def clause_2(doc: Original, batch: GroupContextInput):
-    rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id="N06:2")
-    return n06_2(doc, rule_text)
+@clause("N06:2", title="试验计划列完整性审核", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("蔚来", "序号", DVPR_PLAN_ROLES, NonEmptyExpect(blank_tokens=())))
+def clause_2(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return selected_test_rows(carrier, rule, columns, DVPR_SPEC, "N06:2")
 
 
-@clause("N06:3", title="PV试验样本状态一致性审核", formats=STANDARD_TABLE_FORMATS, field_criteria={"状态": ConditionalCriterion(DVPR_HARD_TOOLING)})
-def clause_3(doc: Original, batch: GroupContextInput):
-    rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id="N06:3")
-    return n06_3(doc, rule_text)
+@clause(
+    "N06:3",
+    title="PV试验样本状态一致性审核",
+    formats=STANDARD_TABLE_FORMATS,
+    read=_TABLE,
+    obligations=EachRow("蔚来", "序号", ("状态",), DVPR_HARD_TOOLING, when=("试验类型", InSetExpect(allowed=("PV",), case_insensitive=True))),
+)
+def clause_3(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return selected_test_rows(carrier, rule, columns, DVPR_SPEC, "N06:3")
 
 
-@clause("N06:4", title="计划时间逻辑审核", formats=STANDARD_TABLE_FORMATS)
-def clause_4(doc: Original, batch: GroupContextInput):
-    rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id="N06:4")
-    return n06_4(doc, rule_text)
+@clause("N06:4", title="计划时间逻辑审核", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=RowDateOrder("蔚来", "序号", "计划开始", "计划结束", allow_same_day=False))
+def clause_4(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return selected_test_rows(carrier, rule, columns, DVPR_SPEC, "N06:4")
 
 
-@clause("N06:5", title="实际试验时间逻辑审核", formats=STANDARD_TABLE_FORMATS)
-def clause_5(doc: Original, batch: GroupContextInput):
-    rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id="N06:5")
-    return n06_5(doc, rule_text)
+@clause("N06:5", title="实际试验时间逻辑审核", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=RowDateOrder("蔚来", "序号", "试验实际开始日期", "试验实际结束日期", allow_same_day=False))
+def clause_5(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return selected_test_rows(carrier, rule, columns, DVPR_SPEC, "N06:5")
 
 
-@clause("N06:6", title="试验结果有效性审核", formats=STANDARD_TABLE_FORMATS, field_criteria={"实际试验结果": DVPR_VALID_RESULTS})
-def clause_6(doc: Original, batch: GroupContextInput):
-    rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id="N06:6")
-    return n06_6(doc, rule_text)
+@clause("N06:6", title="试验结果有效性审核", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("蔚来", "序号", ("实际试验结果",), DVPR_VALID_RESULTS))
+def clause_6(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return selected_test_rows(carrier, rule, columns, DVPR_SPEC, "N06:6")
 
 
-@clause("N06:7", title="试验报告编号完整性审核", formats=STANDARD_TABLE_FORMATS)
-def clause_7(doc: Original, batch: GroupContextInput):
-    rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id="N06:7")
-    return n06_7(doc, rule_text)
+@clause("N06:7", title="试验报告编号完整性审核", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("蔚来", "序号", ("试验报告编号",), NonEmptyExpect(blank_tokens=("/", "NA"))))
+def clause_7(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return selected_test_rows(carrier, rule, columns, DVPR_SPEC, "N06:7")

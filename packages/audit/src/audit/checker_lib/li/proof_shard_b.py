@@ -11,9 +11,7 @@ import base64
 import re
 import struct
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +31,7 @@ from audit.proofs import ClauseProof, InSetExpect, Met, PointOutcome, ReadScope,
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
+    SelectedRows,
     finish_carrier,
     issue_proof,
     met_outcome,
@@ -57,12 +56,6 @@ def rule_text_of(doc: Original, batch: GroupContextInput, clause_id: str) -> str
     return clause_rule_text(doc, batch, customer="理想", clause_id=clause_id)
 
 
-# ── Text and date helpers ─────────────────────────────────────────────────────────────────────────
-
-_EXCEL_SERIAL_RANGE = (20_000, 80_000)
-_EXCEL_EPOCH = datetime(1899, 12, 30)
-
-
 def written(value: object) -> str:
     return "" if value is None else str(value).strip()
 
@@ -70,42 +63,6 @@ def written(value: object) -> str:
 def is_blank(value: object, tokens: Sequence[str] = ()) -> bool:
     text = written(value)
     return not text or compact(text) in {compact(token) for token in tokens if token.strip()}
-
-
-def parse_date(value: object) -> date | None:
-    """Excel date, serial number, or 2024-01-31 / 2024/1/31 / 2024.1.31 / 2024年1月31日 (and a time suffix)."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    if isinstance(value, (int, float)):
-        return _serial_date(float(value))
-    text = str(value).strip()
-    if not text or "xxxx" in text.lower() or compact(text) in {"/", "na", "none", "nan"}:
-        return None
-    if re.fullmatch(r"\d+(?:\.0+)?", text):
-        parsed = _serial_date(float(text))
-        if parsed is not None:
-            return parsed
-    flattened = re.sub(r"\s+", " ", text.replace("年", "-").replace("月", "-").replace("日", "")).strip()
-    flattened = re.sub(r"^(\d{4}[./-]\d{1,2}[./-]\d{1,2})\s+.*$", r"\1", flattened)
-    for pattern in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
-        try:
-            return datetime.strptime(flattened, pattern).date()
-        except ValueError:
-            continue
-    try:
-        return datetime.fromisoformat(flattened).date()
-    except ValueError:
-        return None
-
-
-def _serial_date(serial: float) -> date | None:
-    if not _EXCEL_SERIAL_RANGE[0] <= serial <= _EXCEL_SERIAL_RANGE[1]:
-        return None
-    return (_EXCEL_EPOCH + timedelta(days=serial)).date()
 
 
 # ── Proof builder ─────────────────────────────────────────────────────────────────────────────────
@@ -200,12 +157,6 @@ class Builder:
             outcomes.append(met_outcome(self.carrier, *witnesses, summary="" if self.outcomes else summary))
         joined = ReadScope.combine(*self.scopes, scope)
         return finish_carrier(self.carrier, outcomes, scope=joined, target_checks=self.target_checks)
-
-
-@contextmanager
-def open_for(doc: Original, doc_type: PpapDocumentType) -> Iterator[CarrierWorkbook]:
-    with open_carrier_workbook(doc, doc_type=doc_type) as carrier:
-        yield carrier
 
 
 def unconfirmed(carrier: CarrierWorkbook, rule_text: str, requirement: str, quotes: Sequence[str] = ()) -> ClauseProof:
@@ -307,7 +258,7 @@ DVP_COLUMNS: dict[str, ColumnBindSpec] = {
     "试验报告编号": ColumnBindSpec(("试验报告编号", "报告编号", "文件编号"), exact=True),
 }
 
-DVP_PLAN_COLUMNS = ("序号", "试验项目", "试验要求", "试验标准/方法", "试验类型", "完成节点", "试验地点", "数量", "状态", "外观属性", "计划开始", "计划结束")
+DVP_PLAN_COLUMNS = ("试验项目", "试验要求", "试验标准/方法", "试验类型", "完成节点", "试验地点", "数量", "状态", "外观属性", "计划开始", "计划结束")
 DVP_PV = InSetExpect(allowed=("PV",), case_insensitive=True)
 DVP_HARD_TOOLING = InSetExpect(allowed=("硬模件",))
 DVP_RESULTS = InSetExpect(allowed=("合格", "视同", "偏差认可"))
@@ -358,7 +309,7 @@ def _no_rows(builder: Builder, table: Table, quotes: Sequence[str]) -> None:
 def dvp_header_clause(doc: Original, batch: GroupContextInput, clause_id: str) -> ClauseProof | PreparedProof:
     rule_text = rule_text_of(doc, batch, clause_id)
     quotes = ("任一字段找不到即不通过", "内容为“/”“NA”视为空")
-    with open_for(doc, PpapDocumentType.DVP_R) as carrier:
+    with open_carrier_workbook(doc, doc_type=PpapDocumentType.DVP_R) as carrier:
         if carrier.issue is not None:
             return unconfirmed(carrier, rule_text, "DVP&R头部字段", quotes)
         builder = Builder(carrier, rule_text)
@@ -374,127 +325,24 @@ def dvp_header_clause(doc: Original, batch: GroupContextInput, clause_id: str) -
         return builder.finish("DVP&R头部七个字段均已填写")
 
 
-def _dvp_rows_clause(
-    doc: Original, batch: GroupContextInput, clause_id: str, roles: Sequence[str], quotes: Sequence[str], check: Callable[[Builder, DetailRow, ReadScope], None], summary: str
-) -> ClauseProof | PreparedProof:
-    rule_text = rule_text_of(doc, batch, clause_id)
-    with open_for(doc, PpapDocumentType.DVP_R) as carrier:
-        if carrier.issue is not None:
-            return unconfirmed(carrier, rule_text, "DVP&R试验项目表", quotes)
-        builder = Builder(carrier, rule_text)
-        table, sheet_scope = dvp_table(carrier, roles)
-        if table is None or table.failure is not None:
-            _no_table(builder, table, sheet_scope, "所需列", quotes)
-            return builder.finish("")
-        builder.add_scope(table.scope)
-        builder.scope_gaps(table.scope)
-        if not table.rows:
-            _no_rows(builder, table, quotes)
-            return builder.finish("")
-        row_scope = ReadScope(total=1, checked=1, searched_sources=table.scope.searched_sources)
-        for row in table.rows:
-            check(builder, row, row_scope)
-        return builder.finish(summary)
+def _dvp_table_read(builder: Builder, roles: Sequence[str], quotes: Sequence[str]) -> Table | None:
+    table, sheet_scope = dvp_table(builder.carrier, roles)
+    if table is None or table.failure is not None:
+        _no_table(builder, table, sheet_scope, "所需列", quotes)
+        return None
+    builder.add_scope(table.scope)
+    builder.scope_gaps(table.scope)
+    if not table.rows:
+        _no_rows(builder, table, quotes)
+        return None
+    return table
 
 
-def _label(row: DetailRow, role: str) -> str:
-    return f"{role}（第{row.row_index}行）"
-
-
-def dvp_plan_complete(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    def check(builder: Builder, row: DetailRow, scope: ReadScope) -> None:
-        for role in DVP_PLAN_COLUMNS:
-            if role == "序号":
-                continue
-            builder.filled(f"r{row.row_index}:{role}", _label(row, role), row.fields[role], quotes=("均不为空则通过", "只有空白算空"), scope=scope)
-
-    return _dvp_rows_clause(doc, batch, "L02:2", DVP_PLAN_COLUMNS, ("缺少任一列即不通过", "没有任何序号为数字的行时不通过"), check, "每个编号行的计划栏各列均有内容")
-
-
-def dvp_pv_hard_tooling(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    def check(builder: Builder, row: DetailRow, scope: ReadScope) -> None:
-        kind, state = row.fields["试验类型"], row.fields["状态"]
-        if isinstance(kind, Unread):
-            builder.gap(f"r{row.row_index}:试验类型", _label(row, "试验类型"), kind.reason, (kind.source,))
-            return
-        if isinstance(kind, Read):
-            builder.witness(kind.source)
-            if not DVP_PV.is_violated_by(written(kind.raw)):
-                builder.in_set(f"r{row.row_index}:状态", "状态", state, DVP_HARD_TOOLING, ("“状态”列去除空格后须与“硬模件”完全一致",))
-
-    return _dvp_rows_clause(doc, batch, "L02:3", ("序号", "试验类型", "状态"), ("缺少“试验类型”或“状态”列即不通过", "没有任何序号为数字的行时不通过"), check, "试验类型为PV的行状态均为硬模件")
-
-
-def _date_pair_check(builder: Builder, row: DetailRow, scope: ReadScope, start_role: str, end_role: str, quotes: Sequence[str]) -> None:
-    facts = {role: row.fields[role] for role in (start_role, end_role)}
-    parsed: dict[str, date] = {}
-    for role, fact in facts.items():
-        if isinstance(fact, Unread):
-            builder.gap(f"r{row.row_index}:{role}", _label(row, role), fact.reason, (fact.source,))
-            continue
-        assert isinstance(fact, Read)
-        if is_blank(fact.raw, SLASH_NA):
-            builder.filled(f"r{row.row_index}:{role}", _label(row, role), fact, tokens=SLASH_NA, quotes=quotes, scope=scope)
-            continue
-        value = parse_date(fact.raw)
-        if value is None:
-            builder.violation(f"r{row.row_index}:{role}", f"“{role}”须写成可识别的日期", f"{_label(row, role)}为“{written(fact.raw)}”，不是可识别的日期", (fact.source,), quotes=quotes)
-            continue
-        builder.witness(fact.source)
-        parsed[role] = value
-    if len(parsed) == 2 and parsed[start_role] > parsed[end_role]:
-        builder.violation(
-            f"r{row.row_index}:{start_role}>{end_role}",
-            f"“{start_role}”须早于或等于同行的“{end_role}”",
-            f"第{row.row_index}行“{start_role}”{parsed[start_role]:%Y-%m-%d}晚于“{end_role}”{parsed[end_role]:%Y-%m-%d}",
-            tuple(fact.source for fact in facts.values() if isinstance(fact, Read)),
-            quotes=quotes,
-            scope=scope,
-        )
-
-
-def dvp_planned_dates(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    quotes = ("计划结束与计划开始为同一天也算通过", "任一日期为空、为“/”“NA”或不是可识别的日期")
-    return _dvp_rows_clause(
-        doc,
-        batch,
-        "L02:4",
-        ("序号", "计划开始", "计划结束"),
-        ("缺少任一列即不通过", "没有任何序号为数字的行时不通过"),
-        lambda builder, row, scope: _date_pair_check(builder, row, scope, "计划开始", "计划结束", quotes),
-        "每个编号行计划开始不晚于计划结束",
-    )
-
-
-def dvp_actual_dates(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    quotes = ("结束日期与开始日期为同一天也算通过", "任一日期为空（包括试验尚未进行）")
-    return _dvp_rows_clause(
-        doc,
-        batch,
-        "L02:5",
-        ("序号", "试验实际开始日期", "试验实际结束日期"),
-        ("缺少任一列即不通过", "没有任何序号为数字的行时不通过"),
-        lambda builder, row, scope: _date_pair_check(builder, row, scope, "试验实际开始日期", "试验实际结束日期", quotes),
-        "每个编号行实际开始不晚于实际结束",
-    )
-
-
-def dvp_actual_result(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    quotes = ("内容去除空格后须与“合格”“视同”“偏差认可”之一完全一致",)
-
-    def check(builder: Builder, row: DetailRow, scope: ReadScope) -> None:
-        builder.in_set(f"r{row.row_index}:实际试验结果", "实际试验结果", row.fields["实际试验结果"], DVP_RESULTS, quotes)
-
-    return _dvp_rows_clause(doc, batch, "L02:6", ("序号", "实际试验结果"), ("缺列即不通过", "没有任何序号为数字的行时不通过"), check, "每个编号行实际试验结果均为合格、视同或偏差认可")
-
-
-def dvp_report_number(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    quotes = ("内容为“/”“NA”视为空", "“试验报告编号”列的内容不为空则通过")
-
-    def check(builder: Builder, row: DetailRow, scope: ReadScope) -> None:
-        builder.filled(f"r{row.row_index}:试验报告编号", _label(row, "试验报告编号"), row.fields["试验报告编号"], tokens=SLASH_NA, quotes=quotes, scope=scope)
-
-    return _dvp_rows_clause(doc, batch, "L02:7", ("序号", "试验报告编号"), ("缺列即不通过", "没有任何序号为数字的行时不通过"), check, "每个编号行均有试验报告编号")
+def dvp_selected(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    builder = Builder(carrier, rule)
+    table = _dvp_table_read(builder, columns, ("缺少任一列即不通过", "缺列即不通过", "没有任何序号为数字的行时不通过"))
+    rows = tuple((f"r{row.row_index}", row) for row in table.rows) if table else ()
+    return SelectedRows(rows, tuple(builder.outcomes))
 
 
 # ── Reading cells one by one (labels, merged blocks, free-form areas) ─────────────────────────────
@@ -844,7 +692,7 @@ def _responsible_ok(grid: Cells) -> tuple[bool, EvidenceSource | None]:
 def fixture_completeness(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     rule_text = rule_text_of(doc, batch, "L09:1")
     quotes = ("缺任一份则该项判定为NG", "“/”视为已填写")
-    with open_for(doc, PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT) as carrier:
+    with open_carrier_workbook(doc, doc_type=PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT) as carrier:
         if carrier.issue is not None:
             return fixture_visual_proof(doc, batch, carrier, rule_text, attachments=False, requirement="检具清单及检具认可报告填写完整")
         builder = Builder(carrier, rule_text)
@@ -945,7 +793,7 @@ def _check_fixture_list(builder: Builder, sheet: Worksheet, quotes: Sequence[str
 def fixture_prefix(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     rule_text = rule_text_of(doc, batch, "L09:2")
     quotes = ("车型代号指1至5个英文字母后接1至4位数字", "标题须写出“项目检具清单”")
-    with open_for(doc, PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT) as carrier:
+    with open_carrier_workbook(doc, doc_type=PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT) as carrier:
         if carrier.issue is not None:
             return unconfirmed(carrier, rule_text, "检具清单标题前缀", quotes)
         builder = Builder(carrier, rule_text)
@@ -974,7 +822,7 @@ def fixture_prefix(doc: Original, batch: GroupContextInput) -> ClauseProof | Pre
 def fixture_conclusion_link(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     rule_text = rule_text_of(doc, batch, "L09:3")
     quotes = ("“结论”取“结论”字段右侧或下一行的内容", "则“结论”区域内容必须不能为空")
-    with open_for(doc, PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT) as carrier:
+    with open_carrier_workbook(doc, doc_type=PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT) as carrier:
         if carrier.issue is not None:
             return fixture_visual_proof(doc, batch, carrier, rule_text, attachments=True, requirement="不合格或未完成的附件须有对应结论")
         builder = Builder(carrier, rule_text)
@@ -1236,7 +1084,7 @@ def _tooling_report(
     doc: Original, batch: GroupContextInput, clause_id: str, quotes: Sequence[str], requirement: str, check: Callable[[Builder, Worksheet, Cells], None], summary: str
 ) -> ClauseProof | PreparedProof:
     rule_text = rule_text_of(doc, batch, clause_id)
-    with open_for(doc, PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
+    with open_carrier_workbook(doc, doc_type=PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
         if carrier.issue is not None:
             return unconfirmed(carrier, rule_text, requirement, quotes)
         builder = Builder(carrier, rule_text)
@@ -1269,7 +1117,7 @@ def _no_process_rows(builder: Builder, sheet: Worksheet, grid: Cells, header: To
 def tooling_header_fields(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     quotes = ("字段内容取字段名右侧几格内第一个有内容的单元格", "填写“/”或“NA”视为不为空")
     rule_text = rule_text_of(doc, batch, "L10:1")
-    with open_for(doc, PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
+    with open_carrier_workbook(doc, doc_type=PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
         if carrier.issue is not None:
             return unconfirmed(carrier, rule_text, "模具验收报告头部字段", quotes)
         builder = Builder(carrier, rule_text)
@@ -1561,7 +1409,7 @@ def _placeholder_signature(text: str) -> bool:
 def tooling_signatures(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     quotes = ("不包含，则不通过", "只写有“管理部门负责人签名”等模板提示文字视为空", "字段名右侧放有签名图片的也视为不为空")
     rule_text = rule_text_of(doc, batch, "L10:5")
-    with open_for(doc, PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
+    with open_carrier_workbook(doc, doc_type=PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
         if carrier.issue is not None:
             return unconfirmed(carrier, rule_text, "编制与审核签名", quotes)
         builder = Builder(carrier, rule_text)
@@ -2134,7 +1982,7 @@ def dpvr_rows(report: Dpvr, roles: Sequence[str]) -> tuple[list[tuple[Worksheet,
 
 def _dpvr_report(doc: Original, batch: GroupContextInput, clause_id: str, quotes: Sequence[str], requirement: str, build: Callable[[Builder, Dpvr], None]) -> ClauseProof | PreparedProof:
     rule_text = rule_text_of(doc, batch, clause_id)
-    with open_for(doc, PpapDocumentType.DPVR) as carrier:
+    with open_carrier_workbook(doc, doc_type=PpapDocumentType.DPVR) as carrier:
         if carrier.issue is not None:
             return unconfirmed(carrier, rule_text, requirement, quotes)
         builder = Builder(carrier, rule_text)
@@ -2324,7 +2172,7 @@ def dpvr_seal(doc: Original, batch: GroupContextInput) -> ClauseProof | Prepared
             return ClauseProof(outcomes=(Violated(defect=defect),), scope=scope)
         gap = UnreadGap(point_id="seal", scope_label="原PDF印章", reason="原PDF印章尚不能确认，请核对原件", sources=cited)
         return ClauseProof(outcomes=(Undetermined(gap=gap),), scope=scope)
-    with open_for(doc, PpapDocumentType.DPVR) as carrier:
+    with open_carrier_workbook(doc, doc_type=PpapDocumentType.DPVR) as carrier:
         if carrier.issue is not None:
             return unconfirmed(carrier, rule_text, "报告印章", quotes)
         builder = Builder(carrier, rule_text)

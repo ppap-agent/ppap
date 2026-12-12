@@ -153,10 +153,10 @@ class OriginalReader:
                 self._stage(identity)
             return Original(version, self._paths[version]), original_group(self.snapshot, self._paths, self._audit_at)
 
-    def native_workbook(self, version: str) -> Original | None:
+    def table_original(self, version: str) -> Original | None:
         with self._lock:
             self._stage(version)
-            return self._read.native_workbook(version)
+            return self._read.table_original(version)
 
     def excel_error(self, version: str, locator: Locator) -> str | None:
         with self._lock:

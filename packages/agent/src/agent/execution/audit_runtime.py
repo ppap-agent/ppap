@@ -30,7 +30,6 @@ from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, Exe
 from audit.engine.runtime import bind_clause_deadline, bind_runtime
 from audit.models import Locator, PdfBlock, PdfCell, PdfPage
 from audit.proofs import ClauseCriteria, ClauseProof, Undetermined, UnreadGap
-from documents.original import Original
 
 from agent.execution.checker_runtime import CheckerRuntime
 
@@ -265,7 +264,7 @@ def run_audit(
                             entrypoints[entrypoint] = resolved
                         results = []
                         # Share immutable reads across sibling clauses, but release the document at the target boundary.
-                        original = Original(target.file_version_id, paths[target.file_version_id])
+                        original = text_reader.original(target.file_version_id)
                         source_format = paths[target.file_version_id].suffix.lower().lstrip(".")
                         for rule_row in target.rules["rules"]:
                             clause = rule_row["id"]

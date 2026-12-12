@@ -8,7 +8,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -457,18 +457,23 @@ class _ProofTextReader:
     def __init__(self, paths: Mapping[str, Path]) -> None:
         self._paths = paths
 
+        from documents.original import Original
+
+        @lru_cache(maxsize=1)
+        def original(version: str) -> Original:
+            return Original(version, paths[version])
+
         @cache
         def structure(version: str) -> dict[str, Any] | None:
             path = paths.get(version)
             if path is not None and path.suffix.lower() not in _IMAGE_SUFFIXES:
                 try:
-                    from documents.original import Original
-
-                    return Original(version, path).snapshot
+                    return original(version).snapshot
                 except Exception:
                     return None
             return None
 
+        self.original = original
         self._structure = structure
 
     @staticmethod
@@ -519,11 +524,11 @@ class _ProofTextReader:
         original = self._structure(version)
         return original is not None and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"} and inspect_text_window(original, area) is not TextWindow.UNREAD
 
-    def native_workbook(self, version: str):
-        from documents.original import Original
+    def table_original(self, version: str):
+        from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 
         path = self._paths.get(version)
-        return Original(version, path) if path and path.suffix.lower() in {".xlsx", ".xlsm"} else None
+        return self.original(version) if path and path.suffix.lower() in STANDARD_TABLE_FORMATS else None
 
     def locator_exists(self, version: str, locator: Locator) -> bool:
         path = self._paths.get(version)
@@ -979,11 +984,15 @@ class ProofChecker:
                     errors.append("search_evidence_mismatch")
             field_criteria = None
         if isinstance(field_criteria, BoundEach):
-            load = getattr(text_reader, "native_workbook", None)
-            if _whole_clause and load is not None and (doc := load(target_version)) is not None and not field_criteria.covers(doc, rule_text, proof):
-                errors.append("selected_field_mismatch")
-            each = field_criteria.criterion
-            field_criteria = dict.fromkeys(each.fields, each.predicate)
+            if _whole_clause:
+                load = getattr(text_reader, "table_original", None)
+                doc = load(target_version) if load else None
+                if doc is None:
+                    if proof.status != "UNABLE":
+                        errors.append("table_original_required")
+                elif not field_criteria.covers(doc, rule_text, proof):
+                    errors.append("selected_field_mismatch")
+            field_criteria = field_criteria.criterion.declarations()
         if field_criteria is not None:
             declarations = {field: value if isinstance(value, tuple) else (value,) for field, value in field_criteria.items()}
             if any(isinstance(item, RelationCriterion) for values in declarations.values() for item in values):

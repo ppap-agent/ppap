@@ -28,9 +28,11 @@ from audit.proofs import (
     DeadlineCriterion,
     DiagramPage,
     EachCriterion,
+    EachRow,
     FieldCriterion,
     RelationCheckpoint,
     RelationCriterion,
+    RowDateOrder,
     ScalarCriterion,
     SearchCriterion,
     SearchFacts,
@@ -41,7 +43,7 @@ from audit.proofs import (
 )
 
 if TYPE_CHECKING:
-    from audit.tools.carrier_proofs import CarrierWorkbook, SelectedFields
+    from audit.tools.carrier_proofs import CarrierWorkbook, SelectedFields, SelectedRows
 
 logger = logging.getLogger(__name__)
 
@@ -316,13 +318,24 @@ def clause(
 ) -> Callable[[Callable[[CarrierWorkbook, str, str], SelectedFields]], Clause]: ...
 
 
+@overload
+def clause(
+    identifier: str,
+    *,
+    title: str | None = None,
+    formats: frozenset[str] | None = None,
+    obligations: EachRow | RowDateOrder,
+    read: Callable[[Original], AbstractContextManager[CarrierWorkbook]],
+) -> Callable[[Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]], Clause]: ...
+
+
 def clause(
     identifier: str,
     *,
     title: str | None = None,
     formats: frozenset[str] | None = None,
     field_criteria: Mapping[str, FieldCriterion] | None = None,
-    obligations: SearchCriterion | EachCriterion | None = None,
+    obligations: SearchCriterion | EachCriterion | EachRow | RowDateOrder | None = None,
     read=None,
 ):
     """Name a decision. A reader owns the facts and evidence, or returns an early source availability result."""
@@ -335,22 +348,29 @@ def clause(
         if read is None:
             return Clause(identifier, title, formats, check, declared)
 
-        if isinstance(obligations, EachCriterion):
-            from audit.tools.carrier_proofs import finish_carrier, prove_each
+        if isinstance(obligations, (EachCriterion, EachRow, RowDateOrder)):
+            from audit.tools.carrier_proofs import finish_carrier, prove_each, prove_rows
 
             each = obligations
 
+            def derive(carrier: CarrierWorkbook, rule: str) -> ClauseProof:
+                if isinstance(each, (EachRow, RowDateOrder)):
+                    return prove_rows(carrier, rule, each, check)
+                return prove_each(carrier, rule, each, check)
+
             def reselect(doc: Original, rule: str) -> ClauseProof:
                 with read(doc) as carrier:
-                    return prove_each(carrier, rule, each, check)
+                    return derive(carrier, rule)
 
             def check_table(doc: Original, batch: GroupContextInput) -> CheckResult:
                 rule = clause_rule_text(doc, batch, customer=each.customer, clause_id=identifier)
                 with read(doc) as carrier:
-                    proof = prove_each(carrier, rule, each, check)
+                    proof = derive(carrier, rule)
                     return finish_carrier(carrier, proof.outcomes, target_checks=proof.target_checks, scope=proof.scope)
 
-            return Clause(identifier, title, formats, check_table, dict.fromkeys(each.fields, each.predicate), BoundEach(each, reselect))
+            return Clause(identifier, title, formats, check_table, each.declarations(), BoundEach(each, reselect))
+
+        search = obligations
 
         def select(doc: Original, batch: GroupContextInput, pages: tuple[DiagramPage, ...]) -> SearchFacts:
             with read(doc, batch) as (facts, _):
@@ -369,7 +389,7 @@ def clause(
                     return reading
                 facts, finish = reading
                 try:
-                    decision = obligations.prove(check(facts, None)) if obligations else check(facts)
+                    decision = search.prove(check(facts, None)) if search else check(facts)
                 except (ReadAbort, VisualFactsUnavailable, FormInputError, FileDataError, UnavailableSourceError, AIError, ModelUnavailable) as exc:
                     failure = read_failure(exc)
                     if failure.status == "ERR":
@@ -385,7 +405,7 @@ def clause(
                     raise
                 return finish(decision)
 
-        return Clause(identifier, title, formats, check_original, declared, BoundSearch(obligations, select) if obligations else None)
+        return Clause(identifier, title, formats, check_original, declared, BoundSearch(search, select) if search else None)
 
     return declare
 

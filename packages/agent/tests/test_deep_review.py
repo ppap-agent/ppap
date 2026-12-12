@@ -1983,3 +1983,126 @@ def test_deep_fills_only_one_chart_value_and_retains_all_short_term_labels(tmp_p
     (final,) = merged["findings"]
     assert final["status"] == "PASS", receipts
     assert {s["locator"]["cell"] for o in final["proof"]["outcomes"] for s in o["witnesses"]} == {"A1", "A2", "B2"}
+
+
+def _row_audit(tmp_path, leaf, number, table):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+
+    title = "试验报告" if leaf == "nio/N07" else "DVP&R"
+    snapshot, sources, programs = frozen_sheet(leaf, f"{leaf.split('/')[1]}:{number}", title, table)
+    result = run_audit(snapshot, sources, programs)
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    criteria = _host_criteria(snapshot, programs, datetime.now())
+
+    def validated():
+        return _validate_output(snapshot, result, reader=reader, criteria=criteria)["findings"][0]["status"]
+
+    return result, validated
+
+
+@pytest.mark.parametrize("leaf", ["li/L02", "nio/N06"])
+@pytest.mark.parametrize("number", [3, 6, 7])
+def test_host_requires_every_applicable_numbered_test_row(tmp_path, leaf, number):
+    table = [
+        ["序号", "试验类型", "状态", "实际试验结果", "试验报告编号"],
+        [1, "PV", "硬模件", "合格", "A"],
+        [2, "DV", "软模件", "合格", "B"],
+        [3, "p v", "硬模件", "合格", "C"],
+        ["职责说明", "PV", "软模件", "不合格", None],
+    ]
+    result, validated = _row_audit(tmp_path, leaf, number, table)
+
+    assert validated() == "PASS"
+    proof = result["findings"][0]["proof"]
+    expected = {3: ["C2", "C4"], 6: ["D2", "D3", "D4"], 7: ["E2", "E3", "E4"]}
+    assert [point["locator"]["cell"] for point in proof["target_checks"]] == expected[number]
+    dropped = proof["target_checks"].pop()
+    proof["outcomes"] = [o for o in proof["outcomes"] if all(w["locator"] != dropped["locator"] for w in o["witnesses"])]
+    assert validated() == "ERR"
+
+
+@pytest.mark.parametrize("leaf,number", [("li/L02", 2), ("nio/N06", 2), ("nio/N07", 2), ("nio/N07", 3)])
+def test_host_requires_all_plan_fields_and_report_rows(tmp_path, leaf, number):
+    report = leaf == "nio/N07"
+    columns = ["序号", "试验类型", "结论"] if report else ["序号", "试验项目", "试验要求", "试验标准/方法", "试验类型", "完成节点", "试验地点", "数量", "状态", "外观属性", "计划开始", "计划结束"]
+    values = ["PV", "pass"] if report else ["NA", "/"] + ["A"] * 9
+    table = [columns, [1, *values], [2, *values]]
+    result, validated = _row_audit(tmp_path, leaf, number, table)
+
+    assert validated() == "PASS"
+    proof = result["findings"][0]["proof"]
+    assert len(proof["target_checks"]) == (2 if report else 22)
+    dropped = proof["target_checks"].pop()
+    proof["outcomes"] = [o for o in proof["outcomes"] if all(w["locator"] != dropped["locator"] for w in o["witnesses"])]
+    assert validated() == "ERR"
+
+
+@pytest.mark.parametrize("leaf", ["li/L02", "nio/N06"])
+@pytest.mark.parametrize("serial,phase,expected", [(1, "DV", "PASS"), ("=1/0", "DV", "UNABLE"), (1, "=1/0", "UNABLE")])
+def test_row_condition_requires_readable_key_and_evidence_of_exclusion(tmp_path, leaf, serial, phase, expected):
+    table = [["序号", "试验类型", "状态"], [serial, phase, "软模件"]]
+    result, validated = _row_audit(tmp_path, leaf, 3, table)
+
+    assert validated() == expected
+    if expected == "PASS":
+        result["findings"][0]["proof"]["outcomes"][0]["witnesses"].pop()
+        assert validated() == "ERR"
+
+
+@pytest.mark.parametrize("leaf", ["li/L02", "nio/N06"])
+@pytest.mark.parametrize("number", [4, 5])
+def test_date_order_is_frozen_per_row_including_equality(tmp_path, leaf, number):
+    dates = ["计划开始", "计划结束"] if number == 4 else ["试验实际开始日期", "试验实际结束日期"]
+    columns = ["序号", *dates]
+    good = [1, "2025-01-03", "2025-01-04"]
+    equal = [2, "2025-01-05", "2025年1月5日"]
+    result, validated = _row_audit(tmp_path, leaf, number, [columns, good, equal])
+    assert validated() == ("PASS" if leaf == "li/L02" else "NG")
+    short, _ = _row_audit(tmp_path, leaf, number, [columns, good])
+    result["findings"] = short["findings"]
+    assert result["findings"][0]["status"] == "PASS"
+    assert validated() == "ERR"
+
+
+def test_converted_pdf_reselects_the_whole_table_once(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    import fitz
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+    from audit.tools import carrier_proofs
+
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=600, height=320)
+        for i in range(5):
+            page.draw_line((20, 20 + 50 * i), (560, 20 + 50 * i))
+        for j in range(4):
+            page.draw_line((20 + 180 * j, 20), (20 + 180 * j, 220))
+        for i, row in enumerate([("序号", "试验类型", "实际试验结果"), ("1", "PV", "合格"), ("2", "DV", "合格"), ("3", "PV", "合格")]):
+            for j, word in enumerate(row):
+                page.insert_text((40 + 180 * j, 50 + 50 * i), word, fontname="china-s", fontsize=11)
+        data = pdf.tobytes()
+    snapshot, sources, programs = frozen_original("li/L02", "L02:6", data, "test.pdf")
+    result = run_audit(snapshot, sources, programs)
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    criteria = _host_criteria(snapshot, programs, datetime.now())
+    convert = carrier_proofs._convert_pdf_file
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return convert(*args, **kwargs)
+
+    monkeypatch.setattr(carrier_proofs, "_convert_pdf_file", counted)
+
+    def validated():
+        return _validate_output(snapshot, result, reader=reader, criteria=criteria)["findings"][0]["status"]
+
+    assert validated() == "PASS"
+    proof = result["findings"][0]["proof"]
+    assert len(proof["target_checks"]) == 3
+    dropped = proof["target_checks"].pop()
+    proof["outcomes"] = [o for o in proof["outcomes"] if all(w["locator"] != dropped["locator"] for w in o["witnesses"])]
+    assert validated() == "ERR"
+    assert len(calls) == 1

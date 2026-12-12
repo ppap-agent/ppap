@@ -50,6 +50,7 @@ from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, P
 from audit.proofs import (
     ClauseProof,
     EachCriterion,
+    EachRow,
     EqualsExpect,
     MergeScope,
     Met,
@@ -57,6 +58,7 @@ from audit.proofs import (
     PointOutcome,
     ReadScope,
     RelationCheckpoint,
+    RowDateOrder,
     ScopeDefect,
     SupplyDefect,
     TargetCheckpoint,
@@ -264,6 +266,91 @@ class RequiredTable:
 class SelectedFields:
     entries: tuple[tuple[str, RawFact[Any]], ...]
     layout: tuple[PointOutcome, ...] = ()
+
+
+@dataclass(frozen=True)
+class SelectedRows:
+    """Rows selected by the layout. The rule owns the applicability test."""
+
+    rows: tuple[tuple[str, DetailRow], ...]
+    layout: tuple[PointOutcome, ...] = ()
+
+
+def _date_order(carrier: CarrierWorkbook, rule: str, point: str, row: DetailRow, order: RowDateOrder) -> Iterator[PointOutcome]:
+    days = []
+    sources = []
+    for role in (order.start, order.end):
+        fact = row.fields[role]
+        if not isinstance(fact, Read):
+            reason = fact.reason if isinstance(fact, Unread) else "未取得日期"
+            evidence = (fact.source,) if isinstance(fact, Unread) and fact.source else ()
+            yield Undetermined(gap=UnreadGap(point_id=f"{point}/{role}", scope_label=role, reason=reason, sources=evidence))
+        elif (day := normalize_excel_date(fact.raw)) is None:
+            actual = str(fact.raw) if fact.raw is not None else ""
+            yield violated_scope(
+                carrier,
+                point_id=f"{point}/{role}",
+                requirement=f"{role}须为可识别的日期",
+                observation=f"第{row.row_index}行{role}为「{actual}」，不是有效日期",
+                rule_text=rule,
+                sources=(fact.source,),
+            )
+        else:
+            days.append(day)
+            sources.append(fact.source)
+    if len(days) < 2:
+        if sources:
+            yield Met(witnesses=tuple(sources))
+        return
+    start, end = days
+    if start < end or (order.allow_same_day and start == end):
+        yield Met(witnesses=tuple(sources))
+    else:
+        relation = "不晚于" if order.allow_same_day else "早于"
+        yield violated_scope(
+            carrier,
+            point_id=f"{point}/order",
+            requirement=f"{order.start}须{relation}同行的{order.end}",
+            observation=f"第{row.row_index}行{order.start}为{start}，{order.end}为{end}",
+            rule_text=rule,
+            sources=sources,
+        )
+
+
+def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
+    if carrier.issue:
+        return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.columns))
+    selection = select(carrier, rule, each.columns)
+    outcomes = list(selection.layout)
+    if not selection.rows and not any(isinstance(item, (Violated, Undetermined)) for item in outcomes):
+        raise ClauseReadError("未取得应查行或范围证据。", None)
+    checks: list[TargetCheckpoint] = []
+    when = each.when if isinstance(each, EachRow) else None
+    for point, row in selection.rows:
+        witnesses = []
+        applies = True
+        for name in (each.key, when[0]) if when else (each.key,):
+            fact = row.fields[name]
+            if not isinstance(fact, Read):
+                reason = fact.reason if isinstance(fact, Unread) else "未取得适用条件"
+                sources = (fact.source,) if isinstance(fact, Unread) and fact.source else ()
+                outcomes.append(Undetermined(gap=UnreadGap(point_id=f"{point}/{name}", scope_label=name, reason=reason, sources=sources)))
+                break
+            witnesses.append(fact.source)
+            if when and name == when[0]:
+                applies = not when[1].is_violated_by(str(fact.raw))
+        else:
+            outcomes.append(Met(witnesses=tuple(witnesses)))
+            if not applies:
+                continue
+            if isinstance(each, RowDateOrder):
+                outcomes.extend(_date_order(carrier, rule, point, row, each))
+                continue
+            for role in each.fields:
+                proof = check_scalar(row.fields[role], each.predicate, point_id=f"{point}/{role}", field=role, rule_quote=rule)
+                outcomes.extend(proof.outcomes)
+                checks.extend(proof.target_checks)
+    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
 
 
 def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select: Callable[[CarrierWorkbook, str, str], SelectedFields]) -> ClauseProof:

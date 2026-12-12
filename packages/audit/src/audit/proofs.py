@@ -932,7 +932,8 @@ class ClauseProof(Artifact):
             else:
                 statements = [f"原件仅核查 {self.scope.checked}/{self.scope.total} 项，尚不能判为通过", *self.notes]
             return "。".join(dict.fromkeys(statement.rstrip("。") for statement in statements)) + "。"
-        statements = [*(_outcome_reason(outcome) for outcome in self.outcomes), *self.notes]
+        unresolved = [outcome for outcome in self.outcomes if isinstance(outcome, (Violated, Undetermined))]
+        statements = [*(_outcome_reason(outcome) for outcome in unresolved or self.outcomes), *self.notes]
         return "。".join(dict.fromkeys(statement.rstrip("。") for statement in statements)) + "。"
 
 
@@ -1146,8 +1147,11 @@ class EachCriterion:
 
     customer: str
     subjects: tuple[str, ...]
-    predicate: BoundsCriterion | InSetExpect
+    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect
     field: str | None = None
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return dict.fromkeys(self.fields, self.predicate)
 
     @property
     def fields(self) -> tuple[str, ...]:
@@ -1155,8 +1159,43 @@ class EachCriterion:
 
 
 @dataclass(frozen=True)
+class EachRow:
+    """Read the identity and condition once, then check every required field of each applicable row."""
+
+    customer: str
+    key: str
+    fields: tuple[str, ...]
+    predicate: InSetExpect | NonEmptyExpect | BoundsCriterion
+    when: tuple[str, InSetExpect] | None = None
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return (self.key, self.when[0], *self.fields) if self.when else (self.key, *self.fields)
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return dict.fromkeys(self.fields, ConditionalCriterion(self.predicate) if self.when else self.predicate)
+
+
+@dataclass(frozen=True)
+class RowDateOrder:
+    customer: str
+    key: str
+    start: str
+    end: str
+    allow_same_day: bool
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return self.key, self.start, self.end
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        # A pair is checked together, never as independent scalar targets.
+        return {}
+
+
+@dataclass(frozen=True)
 class BoundEach:
-    criterion: EachCriterion
+    criterion: EachCriterion | EachRow | RowDateOrder
     select: Callable[[Original, str], ClauseProof]
 
     def covers(self, doc: Original, rule: str, proof: ClauseProof) -> bool:

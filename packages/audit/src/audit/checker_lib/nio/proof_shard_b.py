@@ -13,7 +13,6 @@ import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
 from typing import Any
 
 from documents.original import Original
@@ -42,6 +41,7 @@ from audit.proofs import (
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
+    SelectedRows,
     finish_carrier,
     issue_proof,
     met_outcome,
@@ -230,45 +230,6 @@ def row_tag(row: DetailRow) -> str:
     if isinstance(fact, Read):
         return f"序号{text_of(fact.raw).strip()}"
     return f"第{row.row_index}行"
-
-
-_EXCEL_SERIAL_RANGE = (20_000, 80_000)
-_EXCEL_SERIAL_EPOCH = datetime(1899, 12, 30)
-
-
-def parse_date(raw: object) -> date | None:
-    """A written date: an Excel date or serial, or 2024-01-05, 2024/1/5, 2024.1.5, 2024年1月5日. Anything else is not a date."""
-    if raw is None:
-        return None
-    if isinstance(raw, datetime):
-        return raw.date()
-    if isinstance(raw, date):
-        return raw
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return _from_serial(float(raw))
-    text = str(raw).strip()
-    if not text or "xxxx" in text.lower():
-        return None
-    if re.fullmatch(r"\d+(?:\.0+)?", text) and (serial := _from_serial(float(text))) is not None:
-        return serial
-    written = text.replace("年", "-").replace("月", "-").replace("日", "")
-    written = re.sub(r"\s+", " ", written).strip()
-    written = re.sub(r"^(\d{4}[./-]\d{1,2}[./-]\d{1,2})\s+.*$", r"\1", written)
-    for pattern in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
-        try:
-            return datetime.strptime(written, pattern).date()
-        except ValueError:
-            continue
-    try:
-        return datetime.fromisoformat(written).date()
-    except ValueError:
-        return None
-
-
-def _from_serial(serial: float) -> date | None:
-    if not _EXCEL_SERIAL_RANGE[0] <= serial <= _EXCEL_SERIAL_RANGE[1]:
-        return None
-    return (_EXCEL_SERIAL_EPOCH + timedelta(days=serial)).date()
 
 
 class Cell:
@@ -705,6 +666,26 @@ def check_tables(
         found.defect("rows", f"须有{spec.clause_label}试验项", f"所有{spec.kind}工作表中都没有“序号”为数字的可检查行", *scope.searched_sources, kind="rows")
 
 
+def _select_table_rows(
+    found: Findings,
+    spec: TableSpec,
+    required: Sequence[str],
+    row_check: Callable[[Findings, TableRead, DetailRow], None],
+    *,
+    each_sheet_needs_rows: bool = False,
+    optional: Sequence[str] = (),
+    sheet_check: Callable[[Findings, TableRead], bool] | None = None,
+) -> None:
+    carrier = found.carrier
+    sheets, scope = spec.select(carrier)
+    if not sheets:
+        found.defect("sheet", f"须有{spec.kind}工作表", f"未找到{spec.kind}工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
+        return
+    columns = {role: bind for role, bind in spec.columns.items() if role in required or role in optional}
+    tables = [read_table(carrier, sheet, columns, required, stop_tokens=spec.stop_tokens) for sheet in sheets]
+    check_tables(found, tables, spec, scope, row_check, required=required, each_sheet_needs_rows=each_sheet_needs_rows, sheet_check=sheet_check)
+
+
 def run_table(
     doc: Original,
     rule_text: str,
@@ -723,13 +704,7 @@ def run_table(
         if carrier.issue is not None:
             return issue_proof(carrier, rule_text=rule_text, requirement=f"{spec.kind}表格读取", preferred_quotes=quotes.rule)
         found = Findings(carrier, rule_text, quotes)
-        sheets, scope = spec.select(carrier)
-        if not sheets:
-            found.defect("sheet", f"须有{spec.kind}工作表", f"未找到{spec.kind}工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
-            return found.finish(summary)
-        columns = {role: bind for role, bind in spec.columns.items() if role in required or role in optional}
-        tables = [read_table(carrier, sheet, columns, required, stop_tokens=spec.stop_tokens) for sheet in sheets]
-        check_tables(found, tables, spec, scope, row_check, required=required, each_sheet_needs_rows=each_sheet_needs_rows, sheet_check=sheet_check)
+        _select_table_rows(found, spec, required, row_check, each_sheet_needs_rows=each_sheet_needs_rows, optional=optional, sheet_check=sheet_check)
         return found.finish(summary)
 
 
@@ -830,99 +805,15 @@ def n06_1(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
         return found.finish("DVP&R表头区的各字段均已填写。")
 
 
-def n06_2(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_table(
-        doc,
-        rule_text,
-        DVPR_SPEC,
-        QUOTES["N06:2"],
-        ("序号", *DVPR_PLAN_ROLES),
-        filled_check(DVPR_PLAN_ROLES, tokens=()),
-        summary="DVP&R各试验项的试验计划列均已填写。",
-    )
+def selected_test_rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], spec: TableSpec, clause: str) -> SelectedRows:
+    found = Findings(carrier, rule, QUOTES[clause])
+    rows: list[tuple[str, DetailRow]] = []
 
+    def collect(_found: Findings, table: TableRead, row: DetailRow) -> None:
+        rows.append((f"{table.sheet.title}!R{row.row_index}", row))
 
-def _pv_requires_hard_tooling(found: Findings, table: TableRead, row: DetailRow) -> None:
-    kind = found.fact(table, row, "试验类型")
-    if kind is None or "".join(text_of(kind.raw).split()).casefold() != "pv":
-        return
-    found.witness(kind.source)
-    found.in_set(f"{table.sheet.title}!R{row.row_index}!状态", "状态", row.fields["状态"], DVPR_HARD_TOOLING)
-
-
-def n06_3(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_table(doc, rule_text, DVPR_SPEC, QUOTES["N06:3"], ("序号", "试验类型", "状态"), _pv_requires_hard_tooling, summary="试验类型为PV的试验项，状态均为“硬模件”（没有PV试验项时亦通过）。")
-
-
-def date_order_check(start_role: str, end_role: str) -> Callable[[Findings, TableRead, DetailRow], None]:
-    """Both dates are recognisable dates and the start is strictly earlier than the end (the same day is not earlier)."""
-
-    def check(found: Findings, table: TableRead, row: DetailRow) -> None:
-        dates: dict[str, Any] = {}
-        facts: dict[str, Read[Any]] = {}
-        for role in (start_role, end_role):
-            fact = found.fact(table, row, role)
-            if fact is None:
-                continue
-            base, label = f"{table.sheet.title}!R{row.row_index}!{role}", f"{row_tag(row)}“{role}”"
-            if is_blank_token(fact.raw, blank_tokens=_BLANK_PLACEHOLDERS):
-                found.blank(base, label, fact.source, tokens=_BLANK_PLACEHOLDERS)
-                continue
-            parsed = parse_date(fact.raw)
-            if parsed is None:
-                found.defect(base, f"“{role}”须为可识别的日期", f"{label}为“{text_of(fact.raw).strip()}”，不是可识别的日期", fact.source)
-                continue
-            dates[role] = parsed
-            facts[role] = fact
-        if len(dates) == 2 and not dates[start_role] < dates[end_role]:
-            found.defect(
-                f"{table.sheet.title}!R{row.row_index}!order",
-                f"“{start_role}”须早于同行的“{end_role}”",
-                f"{row_tag(row)}“{start_role}”为{dates[start_role]}，“{end_role}”为{dates[end_role]}，前者不早于后者",
-                facts[start_role].source,
-                facts[end_role].source,
-            )
-
-    return check
-
-
-def n06_4(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_table(doc, rule_text, DVPR_SPEC, QUOTES["N06:4"], ("序号", "计划开始", "计划结束"), date_order_check("计划开始", "计划结束"), summary="各试验项的计划开始日期均早于计划结束日期。")
-
-
-def n06_5(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_table(
-        doc,
-        rule_text,
-        DVPR_SPEC,
-        QUOTES["N06:5"],
-        ("序号", "试验实际开始日期", "试验实际结束日期"),
-        date_order_check("试验实际开始日期", "试验实际结束日期"),
-        summary="各试验项的试验实际开始日期均早于试验实际结束日期。",
-    )
-
-
-def one_of_check(role: str, criterion: InSetExpect) -> Callable[[Findings, TableRead, DetailRow], None]:
-    def check(found: Findings, table: TableRead, row: DetailRow) -> None:
-        found.in_set(f"{table.sheet.title}!R{row.row_index}!{role}", role, row.fields[role], criterion)
-
-    return check
-
-
-def n06_6(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_table(
-        doc,
-        rule_text,
-        DVPR_SPEC,
-        QUOTES["N06:6"],
-        ("序号", "实际试验结果"),
-        one_of_check("实际试验结果", DVPR_VALID_RESULTS),
-        summary="各试验项的实际试验结果均为“合格”“视同”或“偏差认可”。",
-    )
-
-
-def n06_7(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_table(doc, rule_text, DVPR_SPEC, QUOTES["N06:7"], ("序号", "试验报告编号"), filled_check(("试验报告编号",)), summary="各试验项的试验报告编号均已填写。")
+    _select_table_rows(found, spec, columns, collect)
+    return SelectedRows(tuple(rows), tuple(found.outcomes))
 
 
 # ── N07 零部件设计验证报告（DV报告 / PV报告 / 试验报告） ──────────────────────────────────────────
@@ -1008,30 +899,6 @@ def n07_1(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
         tokens = (*_BLANK_PLACEHOLDERS, *DPVR_NUMBER_LABELS)
         check_tables(found, tables, DPVR_SPEC, scope, filled_check(("试验报告编号",), tokens=tokens), required=required)
         return found.finish("各试验项的报告编号均已填写。")
-
-
-def n07_2(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_table(
-        doc,
-        rule_text,
-        DPVR_SPEC,
-        QUOTES["N07:2"],
-        ("序号", "实际试验结果"),
-        one_of_check("实际试验结果", DPVR_PASS_CONCLUSIONS),
-        summary="各试验项的判定或结论均为“符合”“通过”“合格”“P”或“pass”。",
-    )
-
-
-def n07_3(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_table(
-        doc,
-        rule_text,
-        DPVR_SPEC,
-        QUOTES["N07:3"],
-        ("序号", "试验类型"),
-        one_of_check("试验类型", DPVR_TEST_TYPES),
-        summary="各试验项的试验类型均为DV或PV。",
-    )
 
 
 def _image_data(image: Any) -> bytes | None:
