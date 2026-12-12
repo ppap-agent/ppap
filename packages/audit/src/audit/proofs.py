@@ -1176,6 +1176,21 @@ class DelimitedPair:
 
 
 @dataclass(frozen=True)
+class TriggeredColumn:
+    """Read every declared status. A matching value requires an existential witness in the detail column."""
+
+    customer: str
+    statuses: tuple[str, ...]
+    trigger: InSetExpect
+    column: str
+    written: NonEmptyExpect
+    require_each: bool
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
+
+
+@dataclass(frozen=True)
 class FormFields:
     """One fact per declared role. The reader cannot shrink the set of fields."""
 
@@ -1332,7 +1347,7 @@ class RowFields:
         return {role: ConditionalCriterion(value) for role, value in self.fields.items()}
 
 
-TableCriterion = EachCriterion | EachRow | RowFields | RowDateOrder | RowPresence | FilledGrid | FormFields
+TableCriterion = EachCriterion | EachRow | RowFields | RowDateOrder | RowPresence | FilledGrid | FormFields | TriggeredColumn
 
 
 @dataclass(frozen=True)

@@ -712,3 +712,49 @@ def test_issue_proof_must_cover_later_described_rows(tmp_path, customer, number)
         field_criteria=check.criteria_at(batch.audit_at),
     )
     assert not checked.ok
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+def test_issue_closure_requires_the_trigger_and_the_description_from_the_same_sheet(tmp_path, customer):
+    from audit.checkers.li.L15.checker import clause_2
+    from audit.checkers.nio.N15.checker import open_status_has_issue_description
+    from audit.presets import preset_clause_text
+    from audit.proofs import ClauseProof, Met
+
+    check = clause_2 if customer == "理想" else open_status_has_issue_description
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "项目问题清单汇总"
+    sheet.append(["过程审核问题是否完全关闭？", "检验体系审核问题是否完全关闭？", "供应商追溯体系评审问题是否完全关闭？", "其他专项问题"])
+    sheet.append(["Yes", "Yes", "Yes", "No"])
+    sheet.append(["问题描述"])
+    sheet.append(["划痕"])
+    path = tmp_path / "issues.xlsx"
+    batch = GroupContextInput(audit_at=datetime(2031, 6, 15))
+    book.save(path)
+    result = check(Original("target", path), batch)
+    assert result.status == "PASS"
+
+    def verify(proof):
+        return ProofChecker.verify_clause_proof(
+            proof,
+            target_version="target",
+            allowed_versions={"target"},
+            rule_text=preset_clause_text(customer, check.identifier),
+            text_reader=_proof_text_reader({"target": path}),
+            field_criteria=check.criteria_at(batch.audit_at),
+        )
+
+    assert verify(result.proof).ok
+    description = next(s for s in result.proof.cited_sources() if s.excerpt == "划痕")
+    assert not verify(ClauseProof(outcomes=(Met(witnesses=(description,)),))).ok
+    sheet["A4"] = "#DIV/0!"
+    book.save(path)
+    assert check(Original("target", path), batch).status == "UNABLE"
+    sheet["A4"] = "NA"
+    book.save(path)
+    assert check(Original("target", path), batch).status == "NG"
+    sheet["D2"] = "No:"
+    book.save(path)
+    book.close()
+    assert check(Original("target", path), batch).status == "PASS"

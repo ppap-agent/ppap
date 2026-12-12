@@ -18,7 +18,6 @@ from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableRead
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.checker_lib.issue_rows import issue_table
 from audit.checker_lib.report_headers import absent_header
 from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import EvidenceDiagnostic, EvidenceSource
@@ -671,71 +670,12 @@ def capacity_rule_6(doc: Original, rule_text: str) -> Proof:
 
 # ── L15 项目问题清单 ───────────────────────────────────────────────────────────────────────────────
 
-ISSUE_TYPE = PpapDocumentType.XIR_ASSEMBLY_ISSUE_REPORT
 _ISSUE_SHEET: dict[str, Any] = {"include": ("项目问题清单汇总",), "content_anchors": ("APQP项目问题清单", "项目问题清单"), "fallback_all": True, "exclude": ("指南",)}
-ISSUE_STATUS = {
-    "过程审核问题是否完全关闭？": ("过程审核问题是否完全关闭？", "过程审核问题是否完全关闭"),
-    "检验体系审核问题是否完全关闭？": ("检验体系审核问题是否完全关闭？", "检验体系审核问题是否完全关闭"),
-    "供应商追溯体系评审问题是否完全关闭？": ("供应商追溯体系评审问题是否完全关闭？", "供应商追溯体系评审问题是否完全关闭"),
-    "其他专项问题": ("其他专项问题",),
-}
 
 
 def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
     sheets, scope = carrier.select_sheets(**_ISSUE_SHEET)
     return (sheets[0] if sheets else None), scope
-
-
-def _issue_open(doc: Original) -> Any:
-    return open_carrier_workbook(doc, doc_type=ISSUE_TYPE)
-
-
-def issue_rule_2(doc: Original, rule_text: str) -> Proof:
-    quotes = ("存在任一字段下内容为“No”时", "“问题描述”列下是否存在内容不为空的行")
-    with _issue_open(doc) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="项目问题清单读取")
-        ledger = Ledger(carrier, rule_text)
-        sheet, sheet_scope = issue_sheet(carrier)
-        ledger.scope(sheet_scope)
-        if sheet is None:
-            _no_sheet(ledger, sheet_scope, "须有项目问题清单", quotes)
-            return ledger.finish("")
-        specs = {role: FieldBindSpec(aliases, directions=("below",), max_offset=1) for role, aliases in ISSUE_STATUS.items()}
-        facts, scope = carrier.bind_fields(sheet, specs, max_rows=160, max_cols=80)
-        ledger.scope(scope)
-        values: list[tuple[str, Read[Any]]] = []
-        for role, fact in facts.items():
-            if isinstance(fact, Unread):
-                ledger.unread(f"field:{role}", f"字段“{role}”", fact)
-            elif isinstance(fact, MissingSlot):
-                sources = tuple(fact.searched.searched_sources)
-                ledger.violate(f"field:{role}", f"表中须有“{role}”字段", f"未找到“{role}”字段", *sources, quotes=("四个字段", "“其他专项问题”"), scope=fact.searched)
-            else:
-                values.append((role, fact))
-        if ledger.open:
-            return ledger.finish("")
-        for _role, fact in values:
-            ledger.witness(fact.source)
-        if all(not present(fact.raw) for _role, fact in values):
-            ledger.violate("status", "四个专项审核问题关闭情况字段须填写", "四个字段均未填写", *(fact.source for _role, fact in values), quotes=("四个字段", quotes[0]), scope=scope)
-            return ledger.finish("")
-        closed_no = [fact for _role, fact in values if compact(fact.raw) == "no"]
-        if not closed_no:
-            return ledger.finish("四个专项审核字段均不为“No”，无需核对“问题描述”")
-        table = issue_table(carrier, sheet, ("问题描述",), header_rows=260)
-        ledger.scope(table.scope)
-        if not table.found:
-            header_defect(ledger, table, "table:header", "表中须有“问题描述”列", quotes=quotes)
-            return ledger.finish("")
-        described = [row for row in table.rows if isinstance(row.fields["问题描述"], Read)]
-        if not described:
-            ledger.violate(
-                "issues", "存在“No”时，“问题描述”列下须有内容不为空的行", "“问题描述”列下没有内容不为空的行", closed_no[0].source, *table.scope.searched_sources, quotes=quotes, scope=table.scope
-            )
-            return ledger.finish("")
-        ledger.witness(*(fact.source for row in described if isinstance(fact := row.fields["问题描述"], Read)))
-        return ledger.finish("存在“No”时，“问题描述”列下有内容不为空的行")
 
 
 # ── L16 零部件年度试验要求 ─────────────────────────────────────────────────────────────────────────
@@ -945,7 +885,6 @@ __all__ = [
     "decimal_of",
     "display_tolerance",
     "issue_sheet",
-    "issue_rule_2",
     "present",
     "text_of",
 ]

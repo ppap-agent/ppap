@@ -42,14 +42,15 @@ from audit.proofs import (
     SearchFacts,
     SupplyDefect,
     TableCriterion,
+    TriggeredColumn,
     Undetermined,
     UnreadGap,
     Violated,
 )
 
 if TYPE_CHECKING:
-    from audit.tools.audit_ir import RawFact
-    from audit.tools.carrier_proofs import CarrierWorkbook, SelectedFields, SelectedRows, SelectedSheets
+    from audit.tools.audit_ir import MissingSlot, RawFact
+    from audit.tools.carrier_proofs import CarrierWorkbook, FormColumn, SelectedFields, SelectedRows, SelectedSheets
 
 logger = logging.getLogger(__name__)
 
@@ -295,6 +296,17 @@ def clause(
     *,
     title: str | None = None,
     formats: frozenset[str] | None = None,
+    obligations: TriggeredColumn,
+    read: Callable[[Original], AbstractContextManager[CarrierWorkbook]],
+) -> Callable[[Callable[[CarrierWorkbook, tuple[str, ...]], FormColumn | MissingSlot]], Clause]: ...
+
+
+@overload
+def clause(
+    identifier: str,
+    *,
+    title: str | None = None,
+    formats: frozenset[str] | None = None,
     obligations: FormFields,
     read: Callable[[Original], AbstractContextManager[CarrierWorkbook]],
 ) -> Callable[[Callable[[CarrierWorkbook, tuple[str, ...]], Mapping[str, RawFact[Any]]]], Clause]: ...
@@ -379,9 +391,11 @@ def clause(
             return Clause(identifier, title, formats, check, declared)
 
         if isinstance(obligations, TableCriterion):
-            from audit.tools.carrier_proofs import finish_carrier, prove_each, prove_form, prove_grid, prove_rows
+            from audit.tools.carrier_proofs import finish_carrier, prove_each, prove_form, prove_grid, prove_rows, prove_trigger
 
             def derive(carrier: CarrierWorkbook, rule: str, each: TableCriterion) -> ClauseProof:
+                if isinstance(each, TriggeredColumn):
+                    return prove_trigger(carrier, rule, each, check)
                 if isinstance(each, FormFields):
                     return prove_form(carrier, rule, each, check)
                 if isinstance(each, FilledGrid):

@@ -2,15 +2,13 @@
 
 from typing import Any
 
-from audit.checker_lib.issue_rows import actions, risk, select_issues
-from audit.checker_lib.li.proof_shard_d import issue_rule_2, issue_sheet
+from audit.checker_lib.issue_rows import actions, closure, risk, select_issues, status_fields
+from audit.checker_lib.li.proof_shard_d import issue_sheet
 from audit.checker_lib.report_headers import ISSUE_FIELDS, ISSUE_REPORT, issue_fields, required
-from audit.clauses import clause, clause_rule_text
-from audit.contracts import GroupContextInput
+from audit.clauses import clause
 from audit.proofs import DeadlineCriterion, NonEmptyExpect
-from audit.tools.audit_ir import RawFact
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows
-from documents.original import Original
+from audit.tools.audit_ir import MissingSlot, RawFact
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, FormColumn, SelectedRows
 
 
 @clause("L15:1", formats=STANDARD_TABLE_FORMATS, read=ISSUE_REPORT, obligations=required("理想", ISSUE_FIELDS, ("NA",)))
@@ -18,9 +16,9 @@ def clause_1(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawF
     return issue_fields(carrier, roles, *issue_sheet(carrier))
 
 
-@clause("L15:2", formats=STANDARD_TABLE_FORMATS)
-def clause_2(doc: Original, batch: GroupContextInput):
-    return issue_rule_2(doc, clause_rule_text(doc, batch, customer="理想"))
+@clause("L15:2", formats=STANDARD_TABLE_FORMATS, read=ISSUE_REPORT, obligations=closure("理想", require_each=False))
+def clause_2(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> FormColumn | MissingSlot:
+    return status_fields(carrier, roles, *issue_sheet(carrier), adjacent=True, header_rows=260)
 
 
 def _issues(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:

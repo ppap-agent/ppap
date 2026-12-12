@@ -73,9 +73,11 @@ from audit.proofs import (
     SupplyDefect,
     TargetCheckpoint,
     TargetDefect,
+    TriggeredColumn,
     Undetermined,
     UnreadGap,
     Violated,
+    is_blank_token,
     proof_any,
 )
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_each, check_scalar
@@ -512,6 +514,60 @@ def _precision(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact:
 class SelectedSheets:
     sheets: tuple[Worksheet, ...]
     layout: tuple[PointOutcome, ...] = ()
+
+
+@dataclass(frozen=True)
+class FormColumn:
+    statuses: Mapping[str, RawFact[Any]]
+    detail: Callable[[str], RequiredTable]
+
+
+def prove_trigger(carrier: CarrierWorkbook, rule: str, when: TriggeredColumn, select: Callable[[CarrierWorkbook, tuple[str, ...]], FormColumn | MissingSlot]) -> ClauseProof:
+    requirement = "、".join(when.statuses)
+    if carrier.issue:
+        return issue_proof(carrier, rule_text=rule, requirement=requirement)
+    form = select(carrier, when.statuses)
+    if isinstance(form, MissingSlot):
+        return ClauseProof(outcomes=(violated_scope(carrier, point_id="sheet", requirement=requirement, observation="未找到所需工作表", rule_text=rule, scope=form.searched),))
+    outcomes: list[PointOutcome] = []
+    values: list[Read[Any]] = []
+    for role in when.statuses:
+        fact = form.statuses[role]
+        if isinstance(fact, MissingSlot):
+            outcomes.append(violated_scope(carrier, point_id=role, requirement=f"须有{role}字段", observation=f"缺少{role}", rule_text=rule, scope=fact.searched))
+        elif isinstance(fact, Unread):
+            outcomes.append(undetermined_unread(carrier, point_id=role, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ()))
+        else:
+            values.append(fact)
+            if when.require_each and is_blank_token(fact.raw):
+                outcomes.append(violated_scope(carrier, point_id=role, requirement=f"填写{role}", observation=f"{role}为空", rule_text=rule, sources=(fact.source,)))
+    sites = tuple(fact.source for fact in values)
+    if not outcomes and all(is_blank_token(fact.raw) for fact in values):
+        outcomes.append(violated_scope(carrier, point_id="status", requirement=f"{requirement}至少填写一项", observation="所有状态均为空", rule_text=rule, sources=sites))
+    triggers = tuple(fact.source for fact in values if not when.trigger.is_violated_by(str(fact.raw)))
+    if not triggers:
+        return ClauseProof(outcomes=tuple(outcomes) or (met_outcome(carrier, *sites, summary=f"未触发{when.column}要求"),))
+
+    table = form.detail(when.column)
+    cells = [row.fields[when.column] for row in table.rows]
+    witness = next((cell.source for cell in cells if isinstance(cell, Read) and not is_blank_token(cell.raw, blank_tokens=when.written.blank_tokens)), None)
+    if witness:
+        outcomes.append(met_outcome(carrier, *sites, witness, summary=f"已找到非空{when.column}"))
+    elif unread := [cell for cell in cells if isinstance(cell, Unread)]:
+        outcomes.append(undetermined_unread(carrier, point_id=when.column, scope_label=when.column, reason=unread[0].reason, sources=tuple(cell.source for cell in unread if cell.source)))
+    else:
+        outcomes.append(
+            violated_scope(
+                carrier,
+                point_id=when.column,
+                requirement=f"存在“{'、'.join(when.trigger.allowed)}”时须填写{when.column}",
+                observation=table.header_failure or f"未找到非空{when.column}",
+                rule_text=rule,
+                sources=(*triggers, *table.scope.searched_sources),
+                scope=table.scope,
+            )
+        )
+    return ClauseProof(outcomes=tuple(outcomes))
 
 
 def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields, select: Callable[[CarrierWorkbook, tuple[str, ...]], Mapping[str, RawFact[Any]]]) -> ClauseProof:

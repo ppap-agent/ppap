@@ -2,10 +2,10 @@
 
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.proofs import DeadlineCriterion, InSetExpect, NonEmptyExpect, ReadScope, RowFields
-from audit.tools.audit_ir import rows_with_value
-from audit.tools.carrier_proofs import CarrierWorkbook, RequiredTable, SelectedRows, violated_scope
-from audit.tools.layout_extractors import ColumnBindSpec
+from audit.proofs import DeadlineCriterion, InSetExpect, NonEmptyExpect, ReadScope, RowFields, TriggeredColumn
+from audit.tools.audit_ir import MissingSlot, rows_with_value
+from audit.tools.carrier_proofs import CarrierWorkbook, FormColumn, RequiredTable, SelectedRows, violated_scope
+from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec
 
 DESCRIPTION = "问题描述"
 RISK = "整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险"
@@ -46,3 +46,21 @@ def select_issues(carrier: CarrierWorkbook, rule: str, roles: tuple[str, ...], s
         )
         return SelectedRows((), (failure,))
     return SelectedRows(tuple((f"{sheet.title}!R{row.row_index}", row) for row in table.rows), scope=table.scope)
+
+
+STATUSES = ("过程审核问题是否完全关闭？", "检验体系审核问题是否完全关闭？", "供应商追溯体系评审问题是否完全关闭？", "其他专项问题")
+
+
+def closure(customer: str, *, require_each: bool) -> TriggeredColumn:
+    return TriggeredColumn(customer, STATUSES, InSetExpect(allowed=("No",), case_insensitive=True), DESCRIPTION, WRITTEN, require_each)
+
+
+def status_fields(carrier: CarrierWorkbook, roles: tuple[str, ...], sheet: Worksheet | None, scope: ReadScope, *, adjacent: bool, header_rows: int) -> FormColumn | MissingSlot:
+    if sheet is None:
+        return MissingSlot(scope)
+    specs = {
+        role: FieldBindSpec((role, role.rstrip("？")), directions=("below",), max_offset=1 if adjacent else sheet.max_row or 1, stop_labels=(DESCRIPTION, "对应措施", "时间节点", "负责人", RISK))
+        for role in roles
+    }
+    facts, _ = carrier.bind_fields(sheet, specs, max_rows=sheet.max_row or 1, max_cols=sheet.max_column or 1)
+    return FormColumn(facts, lambda column: issue_table(carrier, sheet, (column,), header_rows=header_rows))

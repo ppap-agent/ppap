@@ -18,7 +18,6 @@ from typing import Any, Literal
 from documents.original import Original
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.checker_lib.issue_rows import issue_table
 from audit.checker_lib.report_headers import absent_header
 from audit.clauses import PreparedProof, clause_rule_text, quote_clause
 from audit.contracts import EvidenceSource, GroupContextInput
@@ -469,75 +468,12 @@ def monthly_problem(values: dict[str, str]) -> tuple[str, str] | None:
 
 # ── N15 项目问题清单 ──────────────────────────────────────────────────────────────────────────────
 
-_ISSUES = PpapDocumentType.XIR_ASSEMBLY_ISSUE_REPORT
 ISSUE_SHEET = "项目问题清单汇总"
-ISSUE_STATUS = {
-    "过程审核问题是否完全关闭？": field_spec("过程审核问题是否完全关闭？", "过程审核问题是否完全关闭?", "过程审核问题是否完全关闭", directions=("below",), max_offset=6),
-    "检验体系审核问题是否完全关闭？": field_spec("检验体系审核问题是否完全关闭？", "检验体系审核问题是否完全关闭?", "检验体系审核问题是否完全关闭", directions=("below",), max_offset=6),
-    "供应商追溯体系评审问题是否完全关闭？": field_spec(
-        "供应商追溯体系评审问题是否完全关闭？", "供应商追溯体系评审问题是否完全关闭?", "供应商追溯体系评审问题是否完全关闭", directions=("below",), max_offset=6
-    ),
-    "其他专项问题": field_spec("其他专项问题", directions=("below",), max_offset=6),
-}
 
 
 def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
     sheets, scope = carrier.select_sheets(include=(ISSUE_SHEET,), content_anchors=(ISSUE_SHEET,), fallback_all=carrier.source_format == "pdf")
     return (sheets[0] if sheets else None), scope
-
-
-@contextmanager
-def issues(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str) -> Iterator[tuple[Draft | None, Worksheet | None, Proof | None]]:
-    with opened(doc, batch, clause_id, _ISSUES, "项目问题清单汇总表") as (carrier, rule_text, early):
-        draft = Draft(carrier, rule_text, quotes)
-        if early is not None:
-            yield None, None, early
-            return
-        sheet, scope = issue_sheet(carrier)
-        if sheet is None:
-            draft.fail("no-sheet", "原件须含“项目问题清单汇总”表", "原件没有“项目问题清单汇总”工作表", scope.searched_sources, scope=scope)
-            yield None, None, draft.finish()
-            return
-        yield draft, sheet, None
-
-
-def issue_closure(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof:
-    with issues(doc, batch, clause_id, "识别“问题描述”列下是否存在内容不为空的行") as (draft, sheet, early):
-        if early is not None:
-            return early
-        assert draft is not None and sheet is not None
-        facts, scope = draft.carrier.bind_fields(sheet, ISSUE_STATUS, max_rows=260, max_cols=80)
-        for role in ISSUE_STATUS:
-            fact = facts[role]
-            draft.filled(f"{sheet.title}!{role}", role, fact, (), absent=f"“项目问题清单汇总”表须含“{role}”字段", scope=scope)
-        if not draft.clean:
-            return draft.finish(scope)
-        statuses = {role: fact for role, fact in facts.items() if isinstance(fact, Read)}
-        opened_roles = [role for role, fact in statuses.items() if compact(fact.raw).lower() == "no"]
-        if not opened_roles:
-            draft.witness(*(fact.source for fact in statuses.values()))
-            return draft.finish(scope, summary="四个关闭状态字段均不为“No”，无需问题描述")
-        table = issue_table(draft.carrier, sheet, ("问题描述",), header_rows=40)
-        if header_failure(draft, table, sheet, "问题跟踪区须含“问题描述”列"):
-            return draft.finish(scope)
-        described = [row for row in table.rows if read_of(row, "问题描述") is not None]
-        unread = [row for row in table.rows if isinstance(row.fields["问题描述"], Unread)]
-        if described:
-            draft.witness(*(cell.source for row in described[:3] if (cell := read_of(row, "问题描述")) is not None), *(statuses[role].source for role in opened_roles))
-            return draft.finish(scope, summary="关闭状态为“No”且已找到非空问题描述")
-        if unread:
-            for row in unread:
-                row_gaps(draft, sheet, row, ("问题描述",))
-        else:
-            names = "、".join(opened_roles)
-            draft.fail(
-                f"{sheet.title}!问题描述",
-                "关闭状态为“No”时，“问题描述”列下须有内容不为空的行",
-                f"{names}为“No”，但“问题描述”列下没有内容不为空的行",
-                [statuses[role].source for role in opened_roles],
-                scope=table.scope,
-            )
-        return draft.finish(ReadScope.combine(scope, table.scope), summary="关闭状态为“No”时问题描述列下有内容")
 
 
 # ── N16 零部件年度试验要求 ────────────────────────────────────────────────────────────────────────
