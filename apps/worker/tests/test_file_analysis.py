@@ -584,3 +584,18 @@ def test_a_declared_file_to_audit_whose_cover_facts_the_model_did_not_give_fails
     result = analyze_file("保证书.xlsx", workbook_bytes(("零件号", "P-204")), [rule("uaes-psw", ["UAES"], "零件提交保证书", rule_profile="v4")], ai=ai, customer_preference="UAES", declared_type="T17")
 
     assert (result["matching_status"], result["matched_rule_id"], result["document_type"], result["notices"]) == ("failed", None, "零件提交保证书", ["metadata_extraction_failed"])
+
+
+def test_malformed_part_list_cannot_freeze_only_the_readable_number() -> None:
+    result = analyze_file(
+        "附件.xlsx",
+        workbook_bytes(("零件号", "P1"), ("零件号", "P2")),
+        [rule("customer-rule", ["甲客户"])],
+        ai=MetadataAI({"part_number": ["P1", {"value": "P2"}]}),
+        declared_type="检验报告",
+        customer_preference="甲客户",
+    )
+    assert result["matching_status"] == "failed"
+    assert result["metadata"]["part_number"] is None
+    assert result["matched_rule_id"] is None
+    assert result["notices"] == ["metadata_extraction_failed"]

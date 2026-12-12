@@ -12,8 +12,10 @@ from pathlib import Path
 
 import documents.ai
 from audit.kinds import PpapDocumentType
+from audit.models import ModelObservation
 from product.customers import COUNTERPART_CONTENTS, COUNTERPARTS
 from product.rules import document_types
+from pydantic import Field
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +24,26 @@ _ANSWER_TOKENS = 4000
 # Every sheet head of a long table takes the model longer than classification.
 _METADATA_TIMEOUT = 240
 _CLASSIFICATION_TIMEOUT = 120
-_METADATA_FIELDS = ("customer", "model", "project", "part", "part_number")
+
+
+_WrittenValues = str | list[str] | None
+
+
+class _Cover(ModelObservation):
+    customer: _WrittenValues = None
+    model: _WrittenValues = None
+    project: _WrittenValues = None
+    part: _WrittenValues = None
+    part_number: _WrittenValues = None
+    blank: list[str] = Field(default_factory=list)
+
+
+class _Classification(ModelObservation):
+    document_type: str
+
+
+_METADATA_FIELDS = tuple(field for field in _Cover.model_fields if field != "blank")
+
 # The metadata model reads the head of every sheet (its first rows that hold values), not one sheet's empty cells.
 _SHEET_HEAD_ROWS = 40
 _METADATA_EXCERPT = 12000
@@ -58,6 +79,22 @@ _MSA_FORM = re.compile(
     r"gage\s+r\s*&\s*r[_ :–-]*hypothesis test analyses\b)",
     re.IGNORECASE,
 )
+
+
+def _classification_prompt(content: str, ppap_types_str: str) -> str:
+    """Classify a submitted PPAP document, not a rule document."""
+    return f"""判断下面这份提交审核的 PPAP 文件本身属于哪一类，从下列候选中选择。每项冒号后是该类文件审核规则的要点，说明这类文件包含什么。
+文件里引用、列举或提到其他文件的名称（如封面清单、参考文件、缩写），不代表本文件就是那一类。
+
+候选类型：
+{ppap_types_str}
+
+只返回冒号前的类型名称；没有一项符合时返回 "未知"。
+
+文件内容：
+'''
+{content[:4000]}
+'''"""
 
 
 def _sheet_heads(text: str) -> Iterator[tuple[str, list[list[tuple[str, str]]]]]:
@@ -133,12 +170,11 @@ def analyze_file(
     only candidate (or none, for a ``reference_only`` file). Its cover facts are still read; its type is not inferred.
     """
     ai = ai or documents.ai.run_json
-    from audit.engine.checkers.prompts import PromptManager
     from documents.extractors import get_extractor
 
     if validation_scope is not None:
         result = {
-            "metadata": {"customer": None, "model": None, "project": None, "part": None, "part_number": None},
+            "metadata": dict.fromkeys(_METADATA_FIELDS),
             "document_type": None,
             "matched_rule_id": None,
             "matching_status": "failed",
@@ -180,22 +216,25 @@ def analyze_file(
         started = time.monotonic()
         try:
             # The file name is no source of these fields (裁定 R-06, R-13): the model reads the content only.
-            parsed = ai(
+            response = ai(
                 "document_metadata_extraction",
-                instructions=PromptManager.get_system_prompt("document_analyst"),
+                instructions="你是一个专业的文档分析师，擅长从技术文档中提取关键信息。",
+                schema=_Cover.model_json_schema(),
                 prompt=_METADATA_PROMPT + metadata_text,
                 max_tokens=_ANSWER_TOKENS,
                 timeout=_METADATA_TIMEOUT,
             ).output
-            blank_fields = {field for field in parsed.get("blank") or [] if isinstance(field, str) and field in metadata} if isinstance(parsed.get("blank"), list) else set()
-            for field in metadata:
-                value = parsed.get(field)
+            cover = _Cover.model_validate(response)
+            blank_fields = set(cover.blank)
+            for field, value in cover.model_dump(exclude={"blank"}).items():
                 if isinstance(value, list):
                     # 裁定 R-09: several values written side by side are all kept, never narrowed to one.
-                    value = "\n".join(dict.fromkeys(item.strip() for item in value if isinstance(item, str) and item.strip()))
-                if isinstance(value, str) and _placeholder(value):
+                    value = "\n".join(dict.fromkeys(item.strip() for item in value if item.strip()))
+                if value is None:
+                    continue
+                if _placeholder(value):
                     blank_fields.add(field)
-                elif isinstance(value, str):
+                else:
                     metadata[field] = value.strip()[:500] or None
             notices.extend(f"metadata_blank_{field}" for field in _METADATA_FIELDS if field in blank_fields)
         except Exception as exc:
@@ -272,10 +311,11 @@ def analyze_file(
             inferred = PpapDocumentType.UNKNOWN
             started = time.monotonic()
             try:
-                classified = ai(
+                response = ai(
                     "document_classification",
-                    instructions=PromptManager.get_system_prompt("ppap_expert"),
-                    prompt=PromptManager.get_submitted_document_classification_prompt(
+                    instructions="只从本次提供的候选类型中识别提交的 PPAP 文件。无法判断时返回未知。",
+                    schema=_Classification.model_json_schema(),
+                    prompt=_classification_prompt(
                         _compact(sheets, 4000)[0] if sheets else text,  # the classification prompt admits 4000 characters
                         "\n".join(
                             f"{option}：{described[kind]}" if kind in described else option
@@ -285,13 +325,14 @@ def analyze_file(
                     + '\n只返回 JSON：{"document_type": "上面列表中的一项类型名称，无法判断时为 未知"}',
                     max_tokens=_ANSWER_TOKENS,
                     timeout=_CLASSIFICATION_TIMEOUT,
-                ).output.get("document_type")
-                if not isinstance(classified, str) or not classified.strip():
+                ).output
+                classified = _Classification.model_validate(response).document_type.strip()
+                if not classified:
                     raise ValueError("invalid_document_classification")
-                classified_source = [code for code, title in source_types.items() if classified.strip() in {code, title, f"{code} {title}"}]
+                classified_source = [code for code, title in source_types.items() if classified in {code, title, f"{code} {title}"}]
                 source_type = classified_source[0] if len(classified_source) == 1 else None
                 inferred = PpapDocumentType.from_string(classified)
-                if not source_type and inferred == PpapDocumentType.UNKNOWN and classified.strip().casefold() not in {"未知", "unknown"}:
+                if not source_type and inferred == PpapDocumentType.UNKNOWN and classified.casefold() not in {"未知", "unknown"}:
                     raise ValueError("invalid_document_classification")
             except Exception as exc:
                 _log_failure("document_classification", exc, started, _CLASSIFICATION_TIMEOUT)
