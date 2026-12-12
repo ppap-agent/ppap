@@ -23,7 +23,7 @@ type Plan = Sources & {
   fields: FieldRow[];
 };
 type Change = { apply?: true; settings?: Settings };
-type Status = 'done' | 'todo';
+type Status = 'done' | 'todo' | 'configured' | 'editing';
 
 const READY = new Set(['ready', 'created']);
 const FIXABLE = new Set(['missing', 'options_missing']);
@@ -33,6 +33,8 @@ const allowanceText: Record<Allowance, string> = {
   exhausted: '整空间批准的点数已用完。可在「PPAP 批准计划」查看单项批准或调整上限。',
 };
 const statusTag: Record<Status, ReactNode> = {
+  configured: <Tag color="green" type="light">已配置</Tag>,
+  editing: <Tag color="blue" type="light">编辑中</Tag>,
   done: <Tag color="green" type="light">已完成</Tag>,
   todo: <Tag color="orange" type="light">待处理</Tag>,
 };
@@ -97,17 +99,20 @@ function mappingProblem(plan: Plan, saved: Settings): string {
   return '';
 }
 
-function savedLines(plan: Plan, saved: Settings): string[] {
+function savedSummary(plan: Plan, saved: Settings) {
   const customer = plan.customers.find(row => row.code === saved.customer);
   const types = audited(customer, plan.reference_kinds ?? []);
   const without = types.filter(type => !saved.type_fields.some(row => !row.reference && row.type_code === type.code));
   const references = saved.type_fields.filter(row => row.reference).length;
   const written = REVIEW_KEYS.filter(key => key.endsWith('_field_key') && saved.review_fields?.[key]).length;
-  return [
-    `${customer?.name ?? '审核标准已不能选，请重新选'} · ${types.length} 种文件里 ${types.length - without.length} 种已有栏${references ? ` · ${references} 个栏只用来比对` : ''}`,
-    ...(without.length ? [`还没有栏：${without.map(type => type.name).join('、')}`] : []),
-    written ? `评审结果写到 ${written} 个栏` : '评审结果不写进栏，确认时只完成或退回节点',
-  ];
+  return <div className="configuration-lines">
+    <Text>{customer?.name} · {types.length} 种文件里 {types.length - without.length} 种已有栏{references > 0 && ` · ${references} 个栏只用来比对`}</Text>
+    {without.length > 0 && <details>
+      <summary>查看未送审的 {without.length} 种资料</summary>
+      <Text type="secondary">{without.map(type => type.name).join('、')}</Text>
+    </details>}
+    <Text type="secondary">{written ? `评审结果写到 ${written} 个栏` : '评审结果不写进栏，确认时只完成或退回节点'}</Text>
+  </div>;
 }
 
 /** The fields item: ready, what is missing (PPAP adds it), or one sentence per field PPAP cannot fix. */
@@ -233,9 +238,9 @@ function Configuration() {
     },
     {
       title: '审核标准与字段',
-      status: saved && !issue ? 'done' : 'todo',
+      status: editing ? 'editing' : saved && !issue ? 'configured' : 'todo',
       text: issue || (saved
-        ? <span className="configuration-lines">{savedLines(plan, saved).map(line => <Text key={line} type="tertiary">{line}</Text>)}</span>
+        ? !open && savedSummary(plan, saved)
         : '选择审核标准，核对每类文件放在哪个栏、评审结果写到哪，然后保存。'),
       action: !open && <Button disabled={busy !== null} onClick={() => setEditing(true)}>修改</Button>,
       body: open && <Tables key={plan.work_item_type_key} sources={plan} busy={busy !== null} refusal={refusal} onEdit={() => setRefusal('')}

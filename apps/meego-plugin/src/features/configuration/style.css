@@ -27,4 +27,4 @@
 }
 
 .configuration-native, .configuration-native-step { display: grid; gap: 4px; margin-top: 12px; }
-.configuration-native summary { cursor: pointer; color: var(--semi-color-primary); width: fit-content; padding: 6px 0; }
+.ppap-configuration summary { cursor: pointer; color: var(--semi-color-primary); width: fit-content; padding: 6px 0; }

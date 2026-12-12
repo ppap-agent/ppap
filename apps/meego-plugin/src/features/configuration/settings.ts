@@ -97,6 +97,9 @@ export const RESULTS: { key: ReviewKey; name: string }[] = [
   { key: 'rejected_option', name: '不认可' },
 ];
 
+export const canRepresentResults = (field: CatalogField): boolean =>
+  field.type === 'select' && new Set(field.options?.map(option => option.value).filter(Boolean)).size >= RESULTS.length;
+
 /** Check the saved choices and the editable choices against the same current field catalogue. */
 export function problems(settings: Settings, used: Map<string, Use[]>, catalog: CatalogField[]): Map<string, string[]> {
   const found = new Map<string, string[]>();
@@ -126,8 +129,10 @@ export function problems(settings: Settings, used: Map<string, Use[]>, catalog: 
     else if (!allowed.includes(field.type)) add(`review:${key}`, `「${field.name}」的字段类型不适用，请重新选或清空。`);
   }
   const approval = known.get(fields.approval_field_key ?? '');
-  if (approval?.type === 'select' && new Set(approval.options?.map(option => option.value)).size < RESULTS.length)
+  if (approval?.type === 'select' && !canRepresentResults(approval)) {
     add('review:approval_field_key', '这个栏无法区分三种评审结果。请选择有三个不同选项的原生栏。');
+    return found;
+  }
   for (const result of RESULTS) {
     const value = fields[result.key];
     if (!value) {

@@ -2,7 +2,7 @@ import { Banner, Button, Select, Table, Tag, Typography } from '@douyinfe/semi-u
 import { useId, useState, type ReactNode } from 'react';
 import { labeled } from '../../shared/column';
 import {
-  audited, forStandard, halves, problems, RESULTS, review, REVIEW_FIELD_TYPES, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
+  audited, canRepresentResults, forStandard, halves, problems, RESULTS, review, REVIEW_FIELD_TYPES, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
   type CatalogField, type Customer, type Draft, type Named, type ReviewKey, type Saved, type Seed, type Settings, type Suggested, type Use,
 } from './settings';
 
@@ -131,17 +131,24 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       errors={wrong.get(`review:${key}`)} onChange={([value]) => set(value ?? null)} />,
   });
   const reviewRows: Row[] = [
-    reviewRow('approval_field_key', '认可状态', '认可状态栏', named(fields(...REVIEW_FIELD_TYPES.approval_field_key)), '选单选栏；留空则不写', false, value => {
+    reviewRow('approval_field_key', '认可状态', '认可状态栏', named(catalog.filter(field => field === approval || canRepresentResults(field))), '选单选栏；留空则不写', false, value => {
       // The three options belong to the field: the guessed field keeps its guess; another takes the options named
       // like the results, as PPAP's guess does, and nothing where none is.
       const back: Seed['review'] = value && value === seed.review.approval_field_key ? seed.review : {};
       const options = catalog.find(field => field.field_key === value)?.options ?? [];
-      const named = (name: string) => options.find(option => option.label.trim() === name)?.value ?? null;
+      const named = (name: string) => {
+        const matches = options.filter(option => option.label.trim() === name);
+        return matches.length === 1 ? matches[0].value : null;
+      };
       change({ review: { ...draft.review, approval_field_key: value, ...Object.fromEntries(RESULTS.map(result => [result.key, back[result.key] || named(result.name)])) } });
     }),
     ...RESULTS.map(result => reviewRow(result.key,
       <span className="configuration-sub">{result.name}<Text type="tertiary" size="small">对应的选项</Text></span>, `${result.name}的选项`,
-      (approval?.options ?? []).map(option => ({ value: option.value, label: option.label })), approval ? '选这个栏里的选项' : '先选认可状态栏',
+      (approval?.options ?? []).map(option => ({
+        value: option.value,
+        label: approval?.options?.some(other => other.value !== option.value && other.label.trim() === option.label.trim())
+          ? `${option.label}（${option.value}）` : option.label,
+      })), approval ? '选这个栏里的选项' : '先选认可状态栏',
       !approval && !draft.review[result.key])),
     reviewRow('category_field_key', '条件认可分类', '条件认可分类栏', named(fields(...REVIEW_FIELD_TYPES.category_field_key)), '选单选栏或文本栏；留空则不写'),
     reviewRow('deadline_field_key', '条件认可截止日期', '条件认可截止日期栏', named(fields(...REVIEW_FIELD_TYPES.deadline_field_key)), '选日期栏；留空则不写'),
@@ -161,12 +168,12 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       {guessed && <Banner type="info" fullMode={false} closeIcon={null} description="按栏名预填，保存后生效。请逐行核对，改掉不对的再保存。" />}
       <Table className="ppap-reflow" size="small" pagination={false} rowKey="key" columns={columns('文件', '附件栏')} dataSource={fileRows}
         title={title('文件放在哪个栏', '一类文件放一个栏，一个栏只放一类。只用来比对的资料不单独出结论、不计点，审别的文件时拿来对照。',
-          <>{types.length} 种文件里 {types.length - without.length} 种已有栏{without.length > 0 && <>，还没有栏的 {without.length} 种：{without.map(type => type.name).join('、')}</>}。</>)} />
+          <>{types.length} 种文件里 {types.length - without.length} 种已有栏{without.length > 0 && <>，其余 {without.length} 种不送审</>}。</>)} />
       {unread.length > 0 && <Paragraph type="tertiary" size="small" ellipsis={{ rows: 2, expandable: true, collapsible: true }}>
         其余 {unread.length} 个附件栏不读：{unread.map(field => field.name).join('、')}
       </Paragraph>}
       <Table className="ppap-reflow" size="small" pagination={false} rowKey="key" columns={columns('评审结果', '写到哪个栏')} dataSource={reviewRows}
-        title={title('评审结果写到哪', '签字后写入所选栏。选择认可状态栏时，三种结果须分别对应不同选项。')} />
+        title={title('评审结果写到哪', '签字后写入所选栏。认可状态只列出至少有三个选项的单选栏，三种结果须分别对应不同选项。')} />
     </>}
     {messages.length > 0 && <div className="configuration-lines" role="alert">
       {messages.map(text => <Text key={text} type="danger">{text}</Text>)}

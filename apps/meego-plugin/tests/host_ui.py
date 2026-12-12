@@ -3140,7 +3140,7 @@ def test_configuration_supplements_fields_and_saves_customer_attachments_and_rev
 
         # Guessed from the fields' names and said so; the type nothing was guessed for is named.
         expect(page.get_by_text(PREFILLED)).to_be_visible()
-        expect(mapping).to_contain_text("3 种文件里 2 种已有栏，还没有栏的 1 种：控制计划。")
+        expect(mapping).to_contain_text("2 种已有栏")
         expect(group_row(mapping, "零件提交保证书")).to_contain_text("预填")
         expect(group_row(mapping, "控制计划")).to_contain_text("还没有栏")
         expect(chosen(page, "零件提交保证书的栏")).to_contain_text("18. 零件提交保证书")
@@ -3163,7 +3163,7 @@ def test_configuration_supplements_fields_and_saves_customer_attachments_and_rev
         assert not endpoint.saves()
         pick(page, "控制计划的栏", "7. 控制计划")
         expect(local_problems(page)).to_have_count(0)
-        expect(mapping).to_contain_text("3 种文件里 3 种已有栏。")
+        expect(mapping).to_contain_text("3 种已有栏")
         expect(group_row(mapping, "控制计划")).not_to_contain_text("预填")
         expect(group_row(mapping, "控制计划")).not_to_contain_text("还没有栏")
         expect(mapping).to_contain_text("其余 1 个附件栏不读：2.1 工程更改附件")
@@ -3174,7 +3174,7 @@ def test_configuration_supplements_fields_and_saves_customer_attachments_and_rev
         assert endpoint.requests[-1]["work_item_type_key"] == "parts"
         # Saved: closed, with what is saved in a few words.
         check_mapping_access(page, editing=False)
-        expect(mapping.get_by_text("已完成", exact=True)).to_be_visible()
+        expect(mapping.get_by_text("已配置", exact=True)).to_be_visible()
         for fact in ("联合汽车电子", "3 种文件", "3 种已有栏", "1 个栏只用来比对"):
             expect(mapping).to_contain_text(fact)
         expect(mapping).to_contain_text("评审结果写到 4 个栏")
@@ -3244,9 +3244,10 @@ def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_d
         check_mapping_access(page, editing=False)
         for fact in ("蔚来", "2 种文件", "1 种已有栏", "1 个栏只用来比对"):
             expect(mapping).to_contain_text(fact)
-        expect(mapping).to_contain_text("还没有栏：零件提交保证书")
+        mapping.get_by_text(re.compile("查看未送审")).click()
+        expect(mapping.get_by_text("零件提交保证书", exact=True)).to_be_visible()
         expect(mapping).to_contain_text("不写进栏")
-        expect(mapping.get_by_text("已完成", exact=True)).to_be_visible()
+        expect(mapping.get_by_text("已配置", exact=True)).to_be_visible()
         expect(item(page, "字段").get_by_text("已完成", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="补齐字段")).to_have_count(0)
         guide = page.get_by_text("查看原生配置说明", exact=True)
@@ -3322,9 +3323,9 @@ def test_configuration_keeps_unavailable_mappings_until_the_admin_corrects_them(
         pick(page, "条件认可截止日期栏", "条件认可截止日期")
         mapping.get_by_role("button", name="保存").click()
         expect(mapping.get_by_role("button", name="修改")).to_be_visible()
-        expect(mapping.get_by_text("已完成", exact=True)).to_be_visible()
+        expect(mapping.get_by_text("已配置", exact=True)).to_be_visible()
         case.open("configuration")
-        expect(mapping.get_by_text("已完成", exact=True)).to_be_visible()
+        expect(mapping.get_by_text("已配置", exact=True)).to_be_visible()
         assert endpoint.saves() == [UAES_SETTINGS]
         case.fits()
         case.checked()
