@@ -156,3 +156,27 @@ def test_supplier_alias_executes_the_existing_checker_on_actual_workbook_values(
     assert results[0].status == expected
     if expected == "NG":
         assert "单件重量必须是四位小数格式" in results[0].suggestions
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_table_view_releases_declared_temps_even_when_loading_fails(tmp_path, monkeypatch, broken):
+    from contextlib import nullcontext
+
+    from audit.tools.read import FormInputError, table_view
+    from audit.tools.scan_transcription import Manifest
+    from documents.original import Original
+    from documents.pdf import PdfSpec
+
+    source = tmp_path / "source.pdf"
+    converted = tmp_path / "converted.xlsx"
+    if broken:
+        converted.write_bytes(b"not a workbook")
+    else:
+        Workbook().save(converted)
+    artifact = ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted)])
+    monkeypatch.setattr("audit.tools.read.readable_pdf", lambda path: (str(path), Manifest()))
+    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *args, **kwargs: artifact)
+    with pytest.raises(FormInputError) if broken else nullcontext():
+        with table_view(Original("target", source), PdfSpec()) as (book, _, _):
+            assert book.active is not None
+    assert not converted.exists()

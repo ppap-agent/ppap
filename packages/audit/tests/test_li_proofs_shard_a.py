@@ -201,12 +201,8 @@ def test_dimension_footer_uses_the_original_pdf_row_when_the_conversion_merges_t
     book.active.merge_cells("B4:B5")
     del regions["B5"]
     converted = tmp_path / "converted.xlsx"
-
-    def convert(*args, **kwargs):
-        book.save(converted)
-        return ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions})
-
-    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
+    book.save(converted)
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *args, **kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}))
     rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:8")
     proof = _proof(Original("target", path), "L01:8", rule["rule_to_check"])
     assert proof.status == status

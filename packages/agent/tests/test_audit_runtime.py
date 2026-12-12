@@ -745,3 +745,46 @@ def test_a_pdf_region_the_frozen_original_cannot_place_stays_unpublishable(tmp_p
     assert result["status"] == "UNABLE"
     assert result["evidence"]["sources"] == []
     assert result["evidence"]["diagnostics"][-1]["blocks_pass"] is True
+
+
+def test_pdf_runtime_shares_only_its_own_conversion_and_leaves_borrowed_files(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from audit.engine.runtime import bind_runtime
+    from audit.tools.carrier_proofs import open_carrier_workbook
+    from documents.contracts import ConversionArtifact
+    from documents.original import Original
+    from openpyxl import Workbook
+
+    paths = [tmp_path / name / "same.pdf" for name in ("a", "b")]
+    for path in paths:
+        path.parent.mkdir()
+        path.touch()
+    shared = tmp_path / "shared.xlsx"
+    owned = tmp_path / "owned.xlsx"
+    calls = []
+
+    def convert(ref, **kwargs):
+        source = Path(ref.location)
+        calls.append(source)
+        dest = shared if source == paths[0] else owned
+        book = Workbook()
+        book.active["A1"] = source.parent.name
+        book.save(dest)
+        book.close()
+        return ConversionArtifact(success=True, xlsx_path=str(dest), temp_files=[str(owned)] if dest == owned else [])
+
+    monkeypatch.setattr("agent.execution.checker_runtime.convert_pdf_to_excel_auto", convert)
+    runtime = CheckerRuntime(allow_model_tools=True)
+    try:
+        with bind_runtime(runtime), open_carrier_workbook(Original("a", paths[0])) as a:
+            with open_carrier_workbook(Original("b", paths[1])) as b:
+                assert b.workbook.active["A1"].value == "b"
+            assert owned.exists()
+            with open_carrier_workbook(Original("a", paths[0])) as reread:
+                assert a.workbook.active["A1"].value == reread.workbook.active["A1"].value == "a"
+            assert calls == paths
+    finally:
+        runtime.close()
+    assert not owned.exists()
+    assert shared.exists()

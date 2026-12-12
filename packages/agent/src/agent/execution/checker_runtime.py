@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import shutil
 import tempfile
 import time
@@ -65,11 +64,13 @@ class CheckerRuntime:
             raise ReadAbort(Decision.UNABLE, "PDF 必须提供本次文件的 PdfSpec")
         spec_key = spec.model_dump_json() if hasattr(spec, "model_dump_json") else repr(spec)
         key = ("pdf_conversion", str(Path(file_ref.location).resolve()), enable_cache, spec_key, str(doc_type))
-        is_new = key not in self._cache
-        artifact = self._once(key, lambda: convert_pdf_to_excel_auto(file_ref, enable_cache=enable_cache, spec=spec, doc_type=doc_type))
-        if is_new:
-            self._closeables.append(_ArtifactTempCleanup(artifact))
-        return artifact
+
+        def prepare() -> ConversionArtifact:
+            artifact = convert_pdf_to_excel_auto(file_ref, enable_cache=enable_cache, spec=spec, doc_type=doc_type)
+            self._closeables.append(artifact)
+            return artifact.model_copy(update={"temp_files": []})
+
+        return self._once(key, prepare)
 
     def render_pdf_images(self, file_url: str, *, render_all_pages: bool = True) -> list[str]:
         from documents.images.image import extract_images_from_bytes
@@ -130,16 +131,3 @@ class CheckerRuntime:
         if self._scratch is not None:
             shutil.rmtree(self._scratch, ignore_errors=True)
             self._scratch = None
-
-
-class _ArtifactTempCleanup:
-    def __init__(self, artifact: ConversionArtifact) -> None:
-        self._paths = tuple(dict.fromkeys([*(artifact.temp_files or ()), *([artifact.xlsx_path] if artifact.xlsx_path else [])]))
-
-    def close(self) -> None:
-        for temp_path in self._paths:
-            try:
-                if temp_path and os.path.exists(temp_path):
-                    os.remove(temp_path)
-            except OSError:
-                pass

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
@@ -21,7 +23,7 @@ PdfCellRegions = dict[int, dict[str, tuple[int, tuple[float, float, float, float
 
 
 class ConversionArtifact(BaseModel):
-    """PDF to Excel conversion artifact."""
+    """xlsx_path is readable. Only paths in temp_files are owned by this result."""
 
     success: bool
     xlsx_path: Optional[str] = None
@@ -29,3 +31,11 @@ class ConversionArtifact(BaseModel):
     cell_regions: PdfCellRegions = Field(default_factory=dict)
     diagnostics: Dict[str, Any] = Field(default_factory=dict)
     temp_files: List[str] = Field(default_factory=list)
+
+    def close(self) -> None:
+        while self.temp_files:
+            path = self.temp_files.pop()
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).debug("Failed to remove temporary conversion file")

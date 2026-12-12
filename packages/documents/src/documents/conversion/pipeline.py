@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 import tempfile
@@ -51,8 +50,6 @@ from documents.pdf import (
 from documents.pdf import convert_pdf_to_excel as docops_convert_pdf_to_excel
 from documents.pdf.observations import converted_cell_sources
 from documents.table.address import ref as cell_address
-
-logger = logging.getLogger(__name__)
 
 BACKEND_MANUAL_LINEGRID = "manual_linegrid"
 
@@ -121,17 +118,6 @@ def _is_pdf(file_ref: FileRef) -> bool:
     return path.lower().endswith(".pdf")
 
 
-def _cleanup(paths: list[str]) -> None:
-    for path in paths:
-        if not path:
-            continue
-        try:
-            if os.path.exists(path):
-                os.unlink(path)
-        except OSError:
-            logger.debug("failed to cleanup temp file: %s", path)
-
-
 def _failure(
     *,
     strategy_used: str,
@@ -139,15 +125,15 @@ def _failure(
     temp_files: list[str],
     cleanup: bool = True,
 ) -> ConversionArtifact:
-    if cleanup:
-        _cleanup(temp_files)
-        temp_files = []
-    return ConversionArtifact(
+    artifact = ConversionArtifact(
         success=False,
         strategy_used=strategy_used,
         diagnostics=diagnostics,
         temp_files=temp_files,
     )
+    if cleanup:
+        artifact.close()
+    return artifact
 
 
 def _attempt_manual_linegrid(
@@ -436,11 +422,10 @@ def load_workbook_auto(
         ref,
         enable_cache=enable_cache,
     )
-    if not artifact.success or not artifact.xlsx_path:
-        raise RuntimeError(f"PDF->Excel conversion failed: {artifact.diagnostics}")
-
     try:
+        if not artifact.success or not artifact.xlsx_path:
+            raise RuntimeError(f"PDF->Excel conversion failed: {artifact.diagnostics}")
         return load_excel_workbook(artifact.xlsx_path)
     finally:
         if cleanup:
-            _cleanup(artifact.temp_files)
+            artifact.close()

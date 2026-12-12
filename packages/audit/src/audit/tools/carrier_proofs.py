@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import inspect
 import io
-import os
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -1381,18 +1380,6 @@ def _convert_pdf_file(path: Path, *, doc_type: PpapDocumentType | None = None) -
     return fn(file_ref, enable_cache=True)
 
 
-def _cleanup_conversion_temps(artifact: ConversionArtifact) -> None:
-    candidates = list(artifact.temp_files or ())
-    if artifact.xlsx_path and artifact.xlsx_path not in candidates:
-        candidates.append(artifact.xlsx_path)
-    for temp_path in candidates:
-        try:
-            if temp_path and os.path.exists(temp_path):
-                os.remove(temp_path)
-        except OSError:
-            pass
-
-
 @contextmanager
 def open_carrier_workbook(
     doc: Original,
@@ -1438,15 +1425,13 @@ def open_carrier_workbook(
                 yield carrier
                 return
 
-            runtime_owns_temps = hasattr(get_runtime(), "_closeables")
             try:
                 artifact = _convert_pdf_file(doc.path, doc_type=doc_type)
             except Exception as exc:
                 raise UnreadableOriginal("PDF 转换失败，尚未取得业务结论。", None) from exc
             if not artifact.success or not artifact.xlsx_path:
                 code = str((artifact.diagnostics or {}).get("error_code") or "")
-                if not runtime_owns_temps:
-                    _cleanup_conversion_temps(artifact)
+                artifact.close()
                 if code in _UNCONFIRMED_PDF_CODES:
                     carrier = CarrierWorkbook(
                         doc=doc,
@@ -1462,11 +1447,9 @@ def open_carrier_workbook(
                 xlsx_bytes = Path(artifact.xlsx_path).read_bytes()
                 wb = load_excel_workbook(artifact.xlsx_path)
             except Exception as exc:
-                if not runtime_owns_temps:
-                    _cleanup_conversion_temps(artifact)
                 raise UnreadableOriginal("转换后的工作簿无法读取，尚未取得业务结论。", None) from exc
-            if not runtime_owns_temps:
-                _cleanup_conversion_temps(artifact)
+            finally:
+                artifact.close()
             sanitized_artifact = artifact.model_copy(update={"xlsx_path": None, "temp_files": []})
             doc.read_cache[cache_key] = xlsx_bytes
             doc.read_cache[receipt_key] = sanitized_artifact.model_dump_json().encode()
