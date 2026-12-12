@@ -2918,20 +2918,13 @@ def test_configuration_supplements_fields_and_saves_the_customer_and_the_two_tab
         expect(body).not_to_contain_text("意见表")
         expect(body).not_to_contain_text("轮次")
         fields.get_by_role("button", name="补齐字段").click()
-        if lose_apply:
-            expect(page.get_by_text("不确定字段是否已补齐，已重新读取，请核对。")).to_be_visible()
         # No field of PPAP's own holds the files: they stay in the form's fields.
         expect(fields).to_contain_text("「PPAP 审核结论」「PPAP 审核意见」「PPAP 核对项」已就绪。")
         expect(fields.locator(".semi-tag")).to_have_text("已完成")
         expect(page.get_by_role("button", name="补齐字段")).to_have_count(0)
         assert [bool(r.get("apply")) for r in endpoint.requests] == [False, False, True] + ([False] if lose_apply else [])
-        assert case.toasts() == ([] if lose_apply else [("success", "字段已补齐")])
-        if lose_apply:
-            # Coming back to the page reads again; the note asking to check stays until the next write.
-            page.wait_for_timeout(5100)
-            page.evaluate("window.dispatchEvent(new Event('focus'))")
-            eventually(page, lambda: len(endpoint.requests) == 5)
-            expect(page.get_by_text("不确定字段是否已补齐，已重新读取，请核对。")).to_be_visible()
+        assert case.toasts() == [("success", "字段已补齐")]
+        expect(page.get_by_text("不确定字段是否已补齐，已重新读取，请核对。")).to_have_count(0)
 
         # Nothing saved for the type: the tables are the thing to do, open at once, starting with the customer alone.
         tables = item(page, "客户与对照表")
@@ -3001,6 +2994,31 @@ def test_configuration_supplements_fields_and_saves_the_customer_and_the_two_tab
         assert all(r["project_key"] == "space" and r["plugin_id"] == "MII_DEMO" for r in endpoint.requests)
         assert not case.sessions
         case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_configuration_reads_back_partial_field_setup_after_an_unknown_write(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        endpoint = Configuration([{"key": "parts", "name": "零件送审"}], lose_apply=True)
+
+        def partial(method, path, body):
+            reply = endpoint(method, path, body)
+            if reply and body.get("apply"):
+                endpoint.fields[-1].update(state="missing")
+            return reply
+
+        case.handlers.append(partial)
+        case.open("configuration")
+        fields = item(page, "字段")
+        fields.get_by_role("button", name="补齐字段").click()
+        expect(fields).to_contain_text("缺少「PPAP 核对项」。")
+        expect(fields.locator(".semi-tag")).to_have_text("待处理")
+        assert case.toasts() == [("warning", "有字段没有补齐，原因见「字段」一项")]
+        assert [bool(request.get("apply")) for request in endpoint.requests] == [False, False, True, False]
         case.checked()
     finally:
         page.close()

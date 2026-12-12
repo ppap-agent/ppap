@@ -172,9 +172,11 @@ function Configuration() {
         if (!writes || refused(error)) throw error;
         // The write may have gone through. Read what is there now; never send it again.
         result = await request(spaceId, type);
-        // What is there now settles a save: the same tables mean it went in.
-        confirmed = Boolean(change.settings) && same(result.settings, change.settings);
-        if (latest.current === id && !confirmed) setNotice(change.apply ? '不确定字段是否已补齐，已重新读取，请核对。' : '没有确认保存成功：重新读取到的还不是刚才的内容，请再保存一次。');
+        // Field readiness comes from the current catalog. A saved mapping must match the requested tables.
+        if (change.settings) {
+          confirmed = same(result.settings, change.settings);
+          if (latest.current === id && !confirmed) setNotice('没有确认保存成功：重新读取到的还不是刚才的内容，请再保存一次。');
+        }
       }
       if (latest.current !== id) return;
       // Without a choice yet: the type already set up, else the first.
