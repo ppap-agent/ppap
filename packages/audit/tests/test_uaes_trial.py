@@ -241,3 +241,18 @@ def test_one_matching_psw_cannot_hide_conflicting_same_role_in_another(form, mon
     result = clause_1(form("本轮试装单", rows()), batch)
     assert result.status == "UNABLE" and "不能确定唯一" in result.suggestions
     assert {"basis-0", "basis-1"} <= {source.file_version_id for source in result.evidence.sources}
+
+
+@pytest.mark.parametrize(("number", "status"), [("AB-1", "PASS"), ("AB-2", "NG")])
+def test_psw_pdf_part_uses_its_native_value_cell(form, monkeypatch, tmp_path, native_table_pdf, number, status):
+    from audit.models import PdfCell
+
+    signs(monkeypatch, {})
+    psw = tmp_path / "PSW.pdf"
+    native_table_pdf(psw, [["PSW", ""], ["客户零件号", number]])
+    batch = GroupContextInput(by_doc_type={"PSW": [AuditInput(audit_id="psw-version", file_url=str(psw))]})
+    target = form("试装单", rows())
+    result = clause_1(target, batch)
+    assert result.status == status
+    proof = verified(result, target, **{"psw-version": psw})
+    assert any(s.file_version_id == "psw-version" and s.excerpt == number and s.locator == PdfCell(page=1, row=2, column=2) for s in proof.cited_sources())

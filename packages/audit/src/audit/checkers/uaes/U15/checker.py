@@ -28,7 +28,7 @@ from audit.proofs import BooleanFactEvaluation, ClauseProof, ConflictDefect, Equ
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.compare import compact, missing, same_unique
-from audit.tools.label_binding import bound_title
+from audit.tools.locate import source_title_location
 from audit.tools.read import read_form_text
 from audit.tools.visual import is_present
 from documents.original import Original
@@ -218,7 +218,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
             continue
         try:
             original = Original(version_of(item), Path(item.file_url))
-            title = bound_title(original.snapshot, BASELINE_KINDS)
+            title = source_title_location(original.snapshot, BASELINE_KINDS)
             if title:
                 primary.append(item)
                 reads.record(*title, version_of(item))

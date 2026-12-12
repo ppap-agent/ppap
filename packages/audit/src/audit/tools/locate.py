@@ -17,6 +17,7 @@ from documents.table.reader import effective
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.evidence import cell_locator
+from audit.models import ExcelSheet, Locator, PdfBlock, WordParagraph
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, has_unread_content, located_text, table_view
 
@@ -26,7 +27,7 @@ def title_key(value: object) -> str:
     return re.sub(r"[\s:：()（）\[\]【】_.。-]", "", normalized)
 
 
-def source_title_location(data: dict[str, Any], titles: Iterable[str]) -> dict[str, Any] | None:
+def source_title_location(data: dict[str, Any], titles: Iterable[str]) -> tuple[Locator, str] | None:
     """Find a complete native title; body references and row data are not titles."""
     normalized_titles = {title_key(title) for title in titles} - {""}
     if not normalized_titles:
@@ -51,7 +52,7 @@ def source_title_location(data: dict[str, Any], titles: Iterable[str]) -> dict[s
 
     for table in data.get("tables", []):
         if matches(table["id"]):
-            return {"table": table["id"]}
+            return ExcelSheet(sheet=table["id"]), ""
         own_context = True
         for row in range(1, min(5, table["rows"]) + 1):
             cells: dict[str, tuple[int, dict]] = {}
@@ -65,7 +66,7 @@ def source_title_location(data: dict[str, Any], titles: Iterable[str]) -> dict[s
                 previous = effective(table, row, column - 1) if column > 1 else {}
                 own_title = previous.get("state") == "known" and title_key(previous.get("value")) in own_title_labels
                 if (len(cells) == 1 and own_context or own_title) and observed["state"] == "known" and matches(observed.get("value")):
-                    return {"table": table["id"], "row": row, "column": column}
+                    return cell_locator(data["source"]["format"], table["id"], row, column), str(observed["value"])
             if len(cells) == 1:
                 _, observed = next(iter(cells.values()))
                 own_context = observed["state"] == "known" and heading_context(str(observed.get("value") or ""), own_context)
@@ -76,14 +77,14 @@ def source_title_location(data: dict[str, Any], titles: Iterable[str]) -> dict[s
     for index, paragraph in enumerate(data.get("paragraphs", [])[:3], 1):
         text = paragraph.get("text", "")
         if matches(text) and own_context:
-            return {"kind": "docx_paragraph", "paragraph": index}
+            return WordParagraph(paragraph=index), text
         own_context = heading_context(text, own_context)
     for page in data.get("pages", [])[:1]:
         own_context = True
         for index, block in enumerate(page.get("blocks", [])[:3], 1):
             text = block.get("text", "")
             if matches(text) and own_context:
-                return {"kind": "pdf_block", "page": page.get("page", 1), "block": index}
+                return PdfBlock(page=page["page"], block=index), text
             own_context = heading_context(text, own_context)
     return None
 

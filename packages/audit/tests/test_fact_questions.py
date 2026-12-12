@@ -92,10 +92,10 @@ def test_native_field_question_points_to_original_value_cell(tmp_path):
     observed = []
     original = NativeFacts(str(path), "source-version", lambda locator, value, version: observed.append((locator, value, version)))
     with pytest.raises(UnknownFact) as stopped:
-        original.field(("零件号",))
+        original.field(("零件号",), field="part-number")
     (question,) = stopped.value.questions
-    assert question.answer_type == "text" and question.file_version_id == "source-version"
+    assert question.field == "part-number" and question.answer_type == "text" and question.file_version_id == "source-version"
     assert question.locator.model_dump(mode="json") == {"kind": "xlsx_cell", "sheet": "原件", "cell": "B1"}
     assert "零件号" in question.prompt
-    assert any(location == question.locator.model_dump(mode="json") and version == question.file_version_id for location, _value, version in observed)
+    assert any(location == question.locator and version == question.file_version_id for location, _value, version in observed)
     assert stopped.value.evaluation is None

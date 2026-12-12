@@ -70,9 +70,7 @@ def labelled_identifiers(doc: Original, aliases: tuple[str, ...], reads: Origina
 
     def observed(table, row, column):
         fact = read_cell(table, row, column)
-        location = cell_locator(data["source"]["format"], table["id"], row, column).model_dump(mode="json")
-        if bbox := fact.get("source", {}).get("bbox"):
-            location["bbox"] = bbox
+        location = cell_locator(data["source"]["format"], table["id"], row, column)
         source = reads.record(location, fact.get("value"), doc.file_version_id)
         if fact.get("state") != "known":
             raise UnknownFact("原件单元格含未算出的公式、图像或读取不确定性。")

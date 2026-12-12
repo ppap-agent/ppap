@@ -46,7 +46,7 @@ def _word_deadline(doc: Original, aliases: tuple[str, ...]) -> CertificateDeadli
         retain_source(sources, source)
 
     try:
-        value = NativeFacts(str(doc.path), doc.file_version_id, witness).field(aliases)
+        value = NativeFacts(str(doc.path), doc.file_version_id, witness).field(aliases, field="lab.deadline")
     except UnknownFact as exc:
         return CertificateDeadline(None, original_evidence("docx", sources), reason=str(exc), questions=tuple(exc.questions), evaluation=exc.evaluation)
     except MissingFact as exc:

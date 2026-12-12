@@ -4,7 +4,7 @@
 
 | 用途 | 模块 | 最小用例 | 返回值 |
 |---|---|---|---|
-| 定位 | `audit.tools.locate` | `source_title_location(data, ("控制计划",))` | 文档自身标题的原件位置。找不到时返回 `None`。 |
+| 定位 | `audit.tools.locate` | `source_title_location(data, ("控制计划",))` | 返回标题的原件位置和原文。表名由 ExcelSheet 自身表达，摘录留空。找不到时返回 `None`。 |
 | 定位 | `audit.tools.locate` | `form_labels(doc, "测量比较报告", signers, layout=layout, rows=10000, columns=10000)` | 标题及签署栏的位置、缺失标签和未能读取的内容。 |
 | 定位 | `audit.tools.locate` | `title_key("控制计划（V2）")` | 用于完整标题匹配的规范文本。 |
 | 定位 | `audit.tools.table_layout` | `strict_section(sheet, section_name, *required, optional=..., unit_roles=...)` | 用声明的角色确定同一行列位置；仅对明确允许的量值列解析表头单位，保留原表头。重叠、重复或冲突保留待确认。 |

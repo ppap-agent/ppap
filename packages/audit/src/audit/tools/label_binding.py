@@ -5,10 +5,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 
 from audit.engine.rule_engine.fluent import Cell, Sheet
-from audit.evidence import cell_locator
 from audit.tools.compare import compact
-from audit.tools.locate import source_title_location
-from audit.tools.read import located_text
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,18 +38,6 @@ def bind_label(raw: object, aliases: Collection[str]) -> LabelBinding | None:
         if len(parts) == 2 and parts[1].strip():
             values.add(parts[1].strip())
     return LabelBinding(next(iter(values), None)) if text and len(values) <= 1 else None
-
-
-def bound_title(data: dict, titles: Collection[str]) -> tuple[dict, str] | None:
-    """Resolve the document's own heading and preserve its literal written content for the caller."""
-    location = source_title_location(data, titles)
-    if location is None:
-        return None
-    if "table" in location:
-        if "row" not in location:
-            return {"kind": "xlsx_cell", "sheet": location["table"], "cell": "A1"}, str(location["table"])
-        location = cell_locator(data["source"]["format"], location["table"], location["row"], location["column"]).model_dump(mode="json")
-    return next(((loc, text) for text, loc in located_text(data) if loc == location), None)
 
 
 def named_membership(

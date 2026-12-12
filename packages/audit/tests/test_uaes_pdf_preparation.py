@@ -85,7 +85,14 @@ def test_pages_repeating_one_header_row_continue_one_table_after_a_different_for
                     if text:
                         page.insert_text((40 + 180 * column, 45 + 40 * row), text, fontname="china-s", fontsize=11)
         document.save(path)
-    cover, plan = NativeFacts(str(path), "v", lambda *args, **kwargs: None).data["tables"]
+    from audit.checker_lib.uaes.evidence import OriginalReads
+    from audit.models import PdfCell
+
+    reads = OriginalReads(Original("v", path))
+    facts = NativeFacts(str(path), "v", reads.record)
+    cover, plan = facts.data["tables"]
+    assert facts.cell(plan, 3, 2) == "设备2"
+    assert reads.sources[0].locator == PdfCell(page=3, row=2, column=2)
     assert {address: cell["source"]["page"] for address, cell in cover["cells"].items()} == dict.fromkeys(("A1", "A2", "B1", "B2"), 1)
     assert [(plan["cells"][f"A{row}"]["value"], plan["cells"][f"B{row}"]["value"], plan["cells"][f"B{row}"]["source"]["page"]) for row in (2, 3)] == [("工序1", "设备1", 2), ("工序2", "设备2", 3)]
 

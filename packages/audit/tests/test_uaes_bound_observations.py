@@ -196,6 +196,16 @@ def test_same_part_comparison_does_not_truncate_or_require_vendor_prefix(tmp_pat
     assert f"PGQP1 {count}份" in result.suggestions or (count == 0 and "零件号不一致" in result.suggestions), result.suggestions
 
 
+def test_a_sheet_title_is_not_the_value_of_a1(tmp_path):
+    from audit.models import ExcelSheet
+    from audit.tools.locate import source_title_location
+    from documents.original import Original
+
+    path = write(tmp_path / "attachment.xlsx", [["零件号", "AB-2"]], "送审件号基准")
+    title = source_title_location(Original("version", path).snapshot, ("送审件号基准",))
+    assert title == (ExcelSheet(sheet="送审件号基准"), "")
+
+
 @pytest.mark.parametrize(("title", "status"), [("送审件号基准", "NG"), ("来料检验报告", "PASS")])
 def test_unclassified_original_requires_its_own_authoritative_title(tmp_path, marks, title, status):
     own = write(

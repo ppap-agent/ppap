@@ -6,10 +6,8 @@ customer rule description, generate checks, or choose a customer/engine route.
 
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
-from collections.abc import Mapping
 from typing import Any
 
 from documents.files.text_rows import has_word_headers_or_media
@@ -17,16 +15,16 @@ from documents.original import snapshot
 from documents.read_limits import ReadLimits
 from documents.table.address import ref
 from documents.table.reader import EvidenceBudget, TableReader
-from openpyxl.utils.cell import coordinate_to_tuple
 
 from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.evidence import cell_locator
 from audit.fact_questions import FactQuestion
+from audit.models import Locator, PdfCell
 from audit.tools.compare import label_key as key
 from audit.tools.read import blank, has_unread_content, located_text
 
 
-def header(value: Any, aliases: tuple[str, ...], *, exact: bool = False) -> bool:
+def header(value: Any, aliases: tuple[str, ...]) -> bool:
     actual = key(value)
     for alias in aliases:
         wanted = key(alias)
@@ -36,8 +34,7 @@ def header(value: Any, aliases: tuple[str, ...], *, exact: bool = False) -> bool
         wanted_chinese = "".join(re.findall(r"[\u4e00-\u9fff]", wanted))
         if wanted_chinese and not re.search(r"[a-z]", wanted) and actual_chinese == wanted_chinese:
             return True
-        # An exact label keeps "Number of readings per subgroup" apart from "Number of readings".
-        if not exact and actual.startswith(wanted) and re.fullmatch(r"[a-z0-9/()_.:—-]+", actual[len(wanted) :]):
+        if actual.startswith(wanted) and re.fullmatch(r"[a-z0-9/()_.:—-]+", actual[len(wanted) :]):
             return True
         # A bilingual label ("データ数 Number of readings") names the same field as its English words, in any order.
         if re.fullmatch(r"[a-z0-9/()_.:—-]+", wanted) and re.search(r"[^\x00-\x7f]", actual):
@@ -52,7 +49,7 @@ def header(value: Any, aliases: tuple[str, ...], *, exact: bool = False) -> bool
 class NativeFacts:
     def __init__(self, path: str, version: str, witness):
         self.data = snapshot(path, limits=ReadLimits())
-        self.path, self.version, self.witness = path, version, witness
+        self.version, self.witness = version, witness
         self.format = self.data["source"]["format"]
         if self.format == ".pdf" and len(self.data["tables"]) > 1 and not self.data.get("coverage", {}).get("unresolved_pages"):
             from audit.pdf_tables import prepare_pdf_workbook
@@ -63,21 +60,13 @@ class NativeFacts:
             self._unread_visual = has_word_headers_or_media(path)
         self.readers = {table["id"]: TableReader(table, EvidenceBudget()) for table in self.data.get("tables", [])}
 
-    def cell_location(self, table, row, column, fact):
+    def cell_location(self, table, row, column, fact) -> Locator:
         if self.data.get("prepared_format") == "xlsx":
             source = fact.get("source", {})
             if not all(source.get(field) for field in ("page", "row", "column", "bbox")):
                 raise UnknownFact("转换单元格尚无可核对的原 PDF 位置。")
-            locator = cell_locator(".pdf", f"page-{source['page']}", source["row"], source["column"]).model_dump(mode="json")
-            return {
-                **locator,
-                "bbox": source["bbox"],
-                "source_sha256": self.data["source"]["sha256"],
-                "prepared_sheet": table["id"],
-                "prepared_cell": ref(row, column),
-                "prepared_sha256": self.data["prepared_sha256"],
-            }
-        return cell_locator(self.format, table["id"], row, column).model_dump(mode="json")
+            return PdfCell(page=source["page"], row=source["row"], column=source["column"])
+        return cell_locator(self.format, table["id"], row, column)
 
     def cell(self, table, row, column):
         fact = self.readers[table["id"]].cell(row, column)
@@ -87,51 +76,10 @@ class NativeFacts:
             raise UnknownFact("原件单元格含未算出的公式、图像或读取不确定性。")
         return fact.get("value")
 
-    def observations(self):
-        return located_text(self.data, self.cell_location)
+    def tables(self):
+        return [table for table in self.data.get("tables", []) if not any(word in key(table["id"]) for word in ("填写指南", "填表说明", "填写说明", "评分", "準則", "准则", "数据库"))]
 
-    def has_unread_content(self):
-        return has_unread_content(self.data, unread_visual=self._unread_visual)
-
-    def contains(self, text: str) -> bool:
-        for value, locator in self.observations():
-            if key(text) in key(value):
-                self.witness(locator, value, self.version)
-                return True
-        return False
-
-    def require_text(self, text: str):
-        if self.contains(text):
-            return
-        if self.has_unread_content():
-            raise UnknownFact(f"未能从可读取原件确认“{text}”，图像或未知内容仍需核对。")
-        raise MissingFact(f"原件缺少“{text}”。")
-
-    def tables(self, title: tuple[str, ...] = ()):
-        available = [table for table in self.data.get("tables", []) if not any(word in key(table["id"]) for word in ("填写指南", "填表说明", "填写说明", "评分", "準則", "准则", "数据库"))]
-        if not title:
-            return available
-        matched = []
-        for table in available:
-            first_rows = " ".join(str(item.get("value") or "") for address, item in table["cells"].items() if int(re.sub(r"^[A-Z]+", "", address)) <= 5 and item.get("state") == "known")
-            if any(key(word) in key(table["id"]) or key(word) in key(first_rows) for word in title):
-                matched.append(table)
-        if not matched and len(available) == 1 and any(self.contains(word) for word in title):
-            return available
-        return matched
-
-    def table(self, title: tuple[str, ...] = ()):
-        tables = self.tables(title)
-        if len(tables) != 1:
-            raise UnknownFact("没有唯一可确认的业务表；缺失或多份候选需人工确认。")
-        return tables[0]
-
-    def columns(self, table, aliases: dict[str, tuple[str, ...]], *, ignore_under=()):
-        """`ignore_under` names group headers whose sub-columns repeat the wanted labels, such as post-action scores."""
-
-        def grouped(row, column):
-            return any(any(key(word) in key(self.readers[table["id"]].cell(above, column).get("value")) for word in ignore_under) for above in range(max(1, row - 3), row))
-
+    def columns(self, table, aliases: dict[str, tuple[str, ...]]):
         matches = []
         best = 0
         for row in range(1, min(table["rows"], 60) + 1):
@@ -139,8 +87,6 @@ class NativeFacts:
             for column in range(1, min(table["cols"], 120) + 1):
                 item = self.readers[table["id"]].cell(row, column)
                 if item.get("state") != "known":
-                    continue
-                if ignore_under and grouped(row, column):
                     continue
                 for name, names in aliases.items():
                     if header(item.get("value"), names):
@@ -160,7 +106,7 @@ class NativeFacts:
         if len(layouts) > 1:
             raise UnknownFact("业务表中有多套不同表头，尚不能确定数据范围。")
         if best != len(aliases):
-            if self.has_unread_content():
+            if has_unread_content(self.data, unread_visual=self._unread_visual):
                 raise UnknownFact("所需列未能全部读取，未知区域需核对。")
             missing = sorted(set(aliases) - set(matches[0][1] if matches else ()))
             raise MissingFact("缺少列：" + "、".join(missing))
@@ -169,168 +115,49 @@ class NativeFacts:
             self.cell(table, start, column)
         return start, columns
 
-    def _has_columns(self, table, aliases, ignore_under=()):
-        try:
-            self.columns(table, aliases, ignore_under=ignore_under)
-        except (MissingFact, UnknownFact):
-            return False
-        return True
-
-    def rows(self, aliases, *, title=(), anchor=(), defer_unknown=False, table=None, ignore_under=(), continuation=False, footer=None):
-        """Business rows of one table.
-
-        With `continuation`, forms leave "same as above" anchor cells empty: each
-        known-blank anchor reads the nearest filled one above, and a row whose
-        anchors are all blank is kept as a continuation. Other blank cells stay blank.
-        `footer(table, row)` may confirm that an unreadable anchor row begins
-        the area after the business rows; only a confirmed True ends them.
-        """
-        if table is None:
-            titled = self.tables(title)
-            # Several titled tables (a cover page and its stitched body): the one with every column is the business table.
-            fitting = [candidate for candidate in titled if self._has_columns(candidate, aliases, ignore_under)] if len(titled) > 1 else []
-            table = fitting[0] if len(fitting) == 1 else self.table(title)
-        start, columns = self.columns(table, aliases, ignore_under=ignore_under)
-        records = []
-        filled: dict[str, int] = {}
-        for row in range(start + 1, table["rows"] + 1):
-            raw = {name: self.readers[table["id"]].cell(row, column) for name, column in columns.items()}
-            if all(blank(item.get("value")) and item.get("state") == "known" for item in raw.values()):
-                continue
-            if (
-                all(item.get("state") == "known" for item in raw.values())
-                and any(not blank(item.get("value")) for item in raw.values())
-                and all(header(item.get("value"), aliases[name]) for name, item in raw.items() if not blank(item.get("value")))
-            ):
-                continue
-            if footer is not None and records and not defer_unknown and any(raw[name].get("state") != "known" for name in anchor) and footer(table, row) is True:
-                break
-            for name in anchor:
-                if raw[name].get("state") != "known" and not defer_unknown:
-                    # An unreadable scope anchor cannot establish that the row
-                    # is outside the business range, even when resources exist.
-                    self.cell(table, row, columns[name])
-            empty = {name for name in anchor if raw[name].get("state") == "known" and blank(raw[name].get("value"))}
-            if anchor and len(empty) == len(anchor) and not (continuation and filled):
-                continue
-            if any(key(raw[name].get("value")).startswith(marker) for name in anchor for marker in ("编制/日期", "审核/日期", "编制人", "批准人")):
-                break
-            inherited = {name: filled[name] for name in empty if name in filled} if continuation else {}
-            filled.update({name: row for name in anchor if name not in empty})
-            records.append(NativeRow(self, table, row, columns, inherited=inherited))
-        if not records:
-            raise UnknownFact("没有有效业务数据行，不能按空范围通过。")
-        return records
-
-    def field(self, aliases: tuple[str, ...], *, title=(), required=True, numeric=False, table=None, exact=False, accept=None, inline=False):
-        """`accept` tells a plausible value; a label whose right value fails it is read under the label, as in a header band.
-
-        With `inline`, a label whose right side is empty may carry its value in its own cell, after the label line.
-        """
+    def field(self, aliases: tuple[str, ...], *, field: str) -> str:
+        """Read a unique header value or an explicitly labelled line on the original."""
         values = set()
         candidates = []
-        unknown = rejected = None
-        whole_sheet = table is not None
-        for table in [table] if whole_sheet else self.tables(title):
-            # A named report sheet places labelled results anywhere; a document field sits in its header band.
-            if whole_sheet:
-                cells = [coordinate_to_tuple(address) for address in table["cells"]]
-            else:
-                cells = [(row, column) for row in range(1, min(table["rows"], 40) + 1) for column in range(1, min(table["cols"], 80) + 1)]
-            for row, column in cells:
-                item = self.readers[table["id"]].cell(row, column)
-                label = str(item.get("value") or "").strip().split("\n", 1)[0] if inline else item.get("value")
-                if item.get("state") != "known" or not header(label, aliases, exact=exact):
-                    continue
-                self.cell(table, row, column)
-                merged = next((span for span in table.get("merges", []) if span[0] <= row <= span[2] and span[1] <= column <= span[3]), None)
-                next_column = merged[3] + 1 if merged else column + 1
-                if next_column <= table["cols"] and (numeric or re.search(r"[:：]\s*$", str(label))):
-                    # A report form may leave spacer columns between a label and its number or a "label:" value.
-                    reader = self.readers[table["id"]]
-                    while next_column < min(table["cols"], column + 8) and reader.cell(row, next_column).get("state") == "known" and blank(reader.cell(row, next_column).get("value")):
-                        next_column += 1
-                    if re.search(r"[:：]\s*$", str(reader.cell(row, next_column).get("value") or "")):
-                        next_column = merged[3] + 1 if merged else column + 1  # The next label starts; this value is blank.
-                if next_column <= table["cols"]:
-                    position = (row, next_column)
-                    reader = self.readers[table["id"]]
-                    if accept is not None and not accept(reader.cell(*position).get("value")):
-                        below = ((merged[2] if merged else row) + 1, merged[1] if merged else column)
-                        if below[0] <= table["rows"] and accept(reader.cell(*below).get("value")):
-                            position = below
-                    fact = reader.cell(*position)
-                    locator = self.cell_location(table, *position, fact)
-                    candidates.append(locator)
+        unknown = None
+        for table in self.tables():
+            reader = self.readers[table["id"]]
+            for row in range(1, min(table["rows"], 40) + 1):
+                for column in range(1, min(table["cols"], 80) + 1):
+                    item = reader.cell(row, column)
+                    if item.get("state") != "known" or item.get("anchor") != ref(row, column) or not header(item.get("value"), aliases):
+                        continue
+                    label = self.cell(table, row, column)
+                    merged = next((span for span in table.get("merges", []) if span[0] == row and span[1] == column), None)
+                    start = merged[3] + 1 if merged else column + 1
+                    if start > table["cols"]:
+                        continue
+                    col = start
+                    if re.search(r"[:：]\s*$", str(label)):
+                        while col < min(table["cols"], column + 8) and reader.cell(row, col).get("state") == "known" and blank(reader.cell(row, col).get("value")):
+                            col += 1
+                        if re.search(r"[:：]\s*$", str(reader.cell(row, col).get("value") or "")):
+                            col = start
+                    candidates.append(self.cell_location(table, row, col, reader.cell(row, col)))
                     try:
-                        value = self.cell(table, *position)
+                        value = self.cell(table, row, col)
                     except UnknownFact as exc:
                         unknown = exc
                         continue
                     if not blank(value):
-                        if accept is not None and not accept(value):
-                            # A label beside something else ("Part number: 节气门") does not state this field.
-                            rejected = value
-                            continue
                         values.add(str(value).strip())
-                        continue
-                if inline:
-                    remainder = str(item.get("value")).strip().split("\n", 1)[1:]
-                    if remainder and remainder[0].strip():
-                        values.add(remainder[0].strip())
-        # Explicit colon-separated paragraph/block fields preserve their own
-        # value scope; no free text search or arbitrary next line borrowing.
-        if not title and not whole_sheet and self.format in {".docx", ".pdf"}:
-            for text, locator in self.observations():
+        if self.format in {".docx", ".pdf"}:
+            for text, locator in located_text(self.data, lambda *args: self.cell_location(*args).model_dump(mode="json")):
                 for line in text.splitlines():
                     parts = re.split(r"[:：]", line, maxsplit=1)
                     if len(parts) == 2 and header(parts[0], aliases) and parts[1].strip():
                         self.witness(locator, line, self.version)
                         values.add(parts[1].strip())
-        question = None
-        if len(candidates) == 1 and (unknown is not None or not values):
-            import hashlib
-
-            from audit.models import coerce_locator, public_locator
-
-            locator = candidates[0]
-            # Strip internal extraction provenance; retain the original location.
-            locator = {name: value for name, value in locator.items() if name not in {"bbox", "source_sha256", "prepared_sheet", "prepared_cell", "prepared_sha256"}}
-            if public_locator(locator) is not None:
-                identity = json.dumps({"aliases": aliases, "title": title, "locator": locator}, ensure_ascii=False, sort_keys=True)
-                question = FactQuestion(
-                    file_version_id=self.version,
-                    field="field." + hashlib.sha256(identity.encode()).hexdigest()[:24],
-                    prompt="原件此处“" + aliases[0] + "”填写的内容是什么？",
-                    answer_type="text",
-                    locator=coerce_locator(locator),
-                )
-        if unknown is not None:
-            raise UnknownFact(str(unknown), questions=[question] if question else [])
+        if unknown is not None or not values:
+            questions = []
+            if len(candidates) == 1:
+                questions.append(FactQuestion(file_version_id=self.version, field=field, prompt=f"原件此处“{aliases[0]}”填写的内容是什么？", answer_type="text", locator=candidates[0]))
+            raise UnknownFact(str(unknown) if unknown is not None else f"未能唯一读取字段“{aliases[0]}”的对应值。", questions=questions)
         if len(values) > 1:
             raise UnknownFact("身份或字段有多个不同取值，不能任取第一个。")
-        if values:
-            return next(iter(values))
-        if rejected is not None:
-            raise UnknownFact(f"“{aliases[0]}”旁的内容不像该字段的值：{rejected}")
-        if required:
-            raise UnknownFact("未能唯一读取字段“" + aliases[0] + "”的对应值。", questions=[question] if question else [])
-        return ""
-
-
-# Identities a cross-file clause can name, with the labels that state them.
-# A part number carries digits; a label beside it does not.
-class NativeRow(Mapping[str, Any]):
-    def __init__(self, native, table, row, columns, inherited=None):
-        self.native, self.table, self.row, self.columns = native, table, row, columns
-        # Continuation rows read these fields from the anchored row above.
-        self.inherited = inherited or {}
-
-    def __getitem__(self, name):
-        return self.native.cell(self.table, self.inherited.get(name, self.row), self.columns[name])
-
-    def __iter__(self):
-        return iter(self.columns)
-
-    def __len__(self):
-        return len(self.columns)
+        return values.pop()

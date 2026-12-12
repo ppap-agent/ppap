@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
 from documents.original import Original
 
 from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
+from audit.models import Locator
 from audit.proofs import PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from audit.tools.read import evidence_source, retain_source
 from audit.tools.visual import VisualObservation, VisualReading
@@ -45,7 +46,7 @@ class OriginalReads:
         self.sources: list[EvidenceSource] = []
         self.visual_observations: list[VisualObservation] = []
 
-    def record(self, locator: dict, value: object, version: str | None = None, *, visual: bool = False) -> EvidenceSource:
+    def record(self, locator: Locator | Mapping[str, Any], value: object, version: str | None = None, *, visual: bool = False) -> EvidenceSource:
         source = evidence_source(version or self.doc.file_version_id, locator, value, visual=visual)
         retain_source(self.sources, source)
         return source
