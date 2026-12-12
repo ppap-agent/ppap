@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from product.meego_fields import StandardField, own
-from product.settings import Settings
+from product.settings import MeegoReviewPath, Settings
 
 TIMEOUT = httpx.Timeout(20.0)
 DOWNLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
@@ -245,6 +245,22 @@ def successors(flow: Mapping | None, key: str) -> list[str] | None:
     if not flow or flow.get("connections") is None:
         return None
     return list(dict.fromkeys(target for source, target in flow["connections"] if source == key))
+
+
+def review_target(flow: Mapping | None, handin: str | None, *, active: bool = True) -> dict | None:
+    """Only the registered review node on the actual graph. Release precedes arrival, so checks the path without requiring arrival."""
+    if not flow or not (path := flow.get("review_path")) or path.handin != handin:
+        return None
+    keys = [path.handin, *([path.precheck] if path.precheck else []), path.review]
+    for index, key in enumerate(keys):
+        current = node(flow, key)
+        if current is None or current["key"] != key:
+            return None
+        if index and key not in (successors(flow, keys[index - 1]) or ()):
+            return None
+        if active and current["state"] != ("ongoing" if key == path.review else "done"):
+            return None
+    return node(flow, path.review)
 
 
 def _safe_segment(value: str) -> bool:
@@ -512,6 +528,16 @@ class MeegoClient:
             "ended": _ended(row.get("work_item_status")),
         }
 
+    def review_paths(self, item: WorkItemRef) -> list[MeegoReviewPath]:
+        """Installed responsibilities are independent of whether the current workflow read succeeds."""
+        return [
+            path
+            for space in self.settings.meego_configuration_installations.get(self.plugin_id, ())
+            if space.project_key == item.project_key
+            for path in space.review_paths
+            if path.work_item_type_key == item.work_item_type_key
+        ]
+
     def workflow(self, user_key: str, item: WorkItemRef) -> dict | None:
         """Where the nodes of a node-flow work item stand for this person, and how they connect.
 
@@ -522,13 +548,24 @@ class MeegoClient:
         ``began_at`` / ``finished_at`` (aware times, None when it has none). A node with individual signatures includes
         ``sub_status`` with each visible owner's status and native timestamp. ``connections`` are (source key, target
         key) pairs, or None when the answer carries none that read. None altogether whenever the flow cannot be told: no
-        rights, the interface not answering or answering otherwise. Nothing is held up by that.
+        rights, the interface not answering or answering otherwise. A missing workflow cannot authorize a handover.
         """
         try:
             payload = self._post(f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/workflow/query", {"flow_type": 0}, user_key, "workflow")
         except MeegoError:
             return None
-        return _flow(payload.get("data"))
+        data = payload.get("data")
+        flow = _flow(data)
+        if flow is None or not isinstance(data, dict):
+            return None
+        # The client is scoped to the installation. Never accept a role or path from a control's request.
+        if paths := self.review_paths(item):
+            template, version = data.get("template_id"), data.get("version")
+            matches = [path for path in paths if type(template) is int and template == path.template_id and type(version) is int and version in path.versions]
+            flow["review_path"] = matches[0] if len(matches) == 1 else None
+            if path := flow["review_path"]:
+                flow["review_binding"] = [template, version, path.handin, path.precheck, path.review]
+        return flow
 
     def operate_node(self, user_key: str, item: WorkItemRef, node_key: str, action: str, *, reason: str | None = None, fields: Sequence[Mapping] | None = None, idempotency: str) -> dict:
         """Complete ("confirm") or roll back ("rollback") one node as this person: /b/helpcenter/1p8d7djs/48ft4i1k.

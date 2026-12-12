@@ -71,6 +71,7 @@ REASONS = {
     "node_done": "本节点已完成，资料已递交。",
     "work_item_ended": "工作项已结束，不能再提交。",
     "node_not_started": "本节点还没开始，现在上传的文件不会保存。等节点开始后再上传文件、提交。",
+    "release_unverified": "原放行记录与当前流程无法对应，已暂停递交。请由资料评审负责人核实放行。",
     "meego_unreadable": "暂时读不到飞书项目，请稍后再点。",
     "node_not_recognized": "认不出这个控件所在的节点，这次没有提交，请刷新页面后再点。",
     "points_insufficient": "企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。",
@@ -697,7 +698,8 @@ def handoff(conn, tenant_id: str, object_ref: str) -> dict | None:
         "round_id": str(latest["id"]),
         "node_key": row.get("node_key"),
         "handin": row.get("handin"),
-        "handin_reason": {"code": str(reason.get("code") or "other"), "fields": [str(name) for name in reason.get("fields") or ()]} if isinstance(reason, dict) else None,
+        "handin_reason": {"code": str(reason.get("code") or "other"), "fields": [str(name) for name in reason.get("fields") or ()]} if isinstance(reason, dict) and reason.get("code") else None,
+        "release": reason.get("release") if isinstance(reason, dict) and isinstance(reason.get("release"), dict) else None,
         "handin_by": row.get("handin_by"),
         "handed_at": row.get("handed_at"),
         "voided": row.get("void_cause"),
@@ -729,14 +731,18 @@ def handin_shown(handed: Mapping | None, flow: Mapping | None) -> dict | None:
     }
 
 
-def mark_handin(conn, round_id: str, state: str, *, reason: Mapping | None = None, by: str | None = None, at: datetime | None = None) -> bool:
+def mark_handin(conn, round_id: str, state: str, *, reason: Mapping | None = None, by: str | None = None, at: datetime | None = None, release: Mapping | None = None) -> bool:
     """Record what became of completing the round's hand-in node: "done" (``at``: when Feishu Project says it finished,
     now when that could not be read), "refused" (``reason``: ``meego_writeback.refusal_of``'s ``{"code", "fields"}``)
     or "unknown". ``by`` is the user key it was tried as. A round handed in stays handed in: False then, and for a
     round no accepted submission stands behind."""
     if state not in HANDIN_STATES:
         raise ValueError("invalid_handin_state")
-    kept = json.dumps({"code": str(reason.get("code") or "other"), "fields": [str(name) for name in reason.get("fields") or ()]}, ensure_ascii=False) if reason and state == "refused" else None
+    # An SQE may release the files and a supplier may retry delivery. The two actions have different authors.
+    details: dict = {"code": str(reason.get("code") or "other"), "fields": [str(name) for name in reason.get("fields") or ()]} if reason and state == "refused" else {}
+    if release:
+        details["release"] = release
+    kept = json.dumps(details, ensure_ascii=False) if details else None
     return bool(
         conn.execute(
             """UPDATE product.meego_submissions SET handin = %s, handin_reason = %s, handin_by = %s, handed_at = CASE WHEN %s THEN COALESCE(%s, now()) END

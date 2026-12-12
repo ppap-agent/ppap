@@ -24,6 +24,7 @@ from product.meego_review import (
     validate,
 )
 from product.opinion_sheet import Check, Group, Row, SeeAlso, Sheet, sheet_json
+from product.settings import MeegoReviewPath
 
 
 def node(key, state, owners=(), *, id=None):
@@ -31,7 +32,11 @@ def node(key, state, owners=(), *, id=None):
 
 
 def flow(*nodes, connections=(("handin", "review"), ("handin", "plan"), ("review", "board"))):
-    return {"nodes": list(nodes), "connections": list(connections)}
+    return {
+        "nodes": list(nodes),
+        "connections": list(connections),
+        "review_path": MeegoReviewPath(work_item_type_key="story", template_id=1, versions=frozenset({1}), handin="handin", review="review"),
+    }
 
 
 def handed(**changes):
@@ -41,10 +46,10 @@ def handed(**changes):
 REVIEWING = flow(node("handin", "done", ["supplier"]), node("review", "ongoing", ["sqe"], id="id-review"), node("plan", "ongoing", ["planner"]), node("board", "unreached", ["chair"]))
 
 
-def test_the_node_a_round_was_submitted_from_submits_and_so_does_any_node_until_a_round_names_one():
-    # No round yet, or a round from before the hand-in node was kept: every node submits, whatever the workflow says.
+def test_only_the_registered_handin_node_submits_before_the_first_round():
     for handoff in (None, handed(node_key=None)):
-        assert mode(REVIEWING, "review", "sqe", handoff) == mode(None, "review", "sqe", handoff) == mode(REVIEWING, None, "sqe", handoff) == "submit"
+        assert mode(REVIEWING, "review", "sqe", handoff) == mode(REVIEWING, None, "sqe", handoff) == "readonly"
+        assert mode(REVIEWING, "handin", "supplier", handoff) == "submit"
     # The hand-in node, by its key or its id, and by its key when the workflow cannot be read.
     again = flow(node("handin", "ongoing", ["supplier"], id="id-handin"), node("review", "unreached", ["sqe"]))
     assert mode(again, "handin", "supplier", handed(handin="refused")) == mode(again, "id-handin", "anyone", handed()) == mode(None, "handin", "supplier", handed()) == "submit"
@@ -53,12 +58,31 @@ def test_the_node_a_round_was_submitted_from_submits_and_so_does_any_node_until_
 def test_the_owner_of_the_node_after_the_hand_in_node_confirms_while_it_is_under_way_and_the_round_is_handed_in():
     # By the node's key or its id.
     assert mode(REVIEWING, "review", "sqe", handed()) == mode(REVIEWING, "id-review", "sqe", handed()) == "confirm"
-    # Every node that directly follows the hand-in node is a reviewing node for its own owner.
-    assert mode(REVIEWING, "plan", "planner", handed()) == "confirm"
+    assert mode(REVIEWING, "plan", "planner", handed()) == "readonly"
     # A review that is being carried out, or whose rollback was refused, is still the reviewer's to finish.
     assert {mode(REVIEWING, "review", "sqe", handed(review_state=state)) for state in ("writing", "node_pending", "failed")} == {"confirm"}
     # Files changed after the hand-in: the reviewer still confirms, and can only reject (``validate``).
     assert mode(REVIEWING, "review", "sqe", handed(voided="materials")) == "confirm"
+
+
+def test_precheck_is_not_a_review_and_reopening_it_blocks_the_review():
+    graph = flow(
+        node("handin", "done"),
+        node("pre", "ongoing", ["operator"]),
+        node("review", "ongoing", ["sqe"]),
+        node("plan", "ongoing", ["other"]),
+        connections=(("handin", "pre"), ("pre", "review"), ("handin", "plan")),
+    )
+    graph["review_path"] = graph["review_path"].model_copy(update={"precheck": "pre"})
+    assert mode(graph, "pre", "operator", handed()) == "readonly"
+    assert mode(graph, "review", "sqe", handed()) == "readonly"
+    graph["nodes"][1]["state"] = "done"
+    assert mode(graph, "review", "sqe", handed()) == "confirm"
+    assert mode(graph, "plan", "other", handed()) == "readonly"
+    graph["connections"].remove(("pre", "review"))
+    assert mode(graph, "review", "sqe", handed()) == "readonly"
+    graph["connections"].append(("handin", "review"))
+    assert mode(graph, "review", "sqe", handed()) == "readonly"
 
 
 def test_everyone_else_and_every_other_state_only_reads():

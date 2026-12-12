@@ -24,7 +24,25 @@ def _held_production_secret(value: str) -> bool:
     return bool(value.strip()) and value != ISOLATED_DEV_SECRET
 
 
+class MeegoReviewPath(BaseModel, extra="forbid"):
+    """Node responsibilities verified for the listed versions of one installed template."""
+
+    work_item_type_key: str = Field(min_length=1)
+    template_id: int = Field(strict=True, gt=0)
+    versions: frozenset[Annotated[int, Field(strict=True, gt=0)]] = Field(min_length=1)
+    handin: str = Field(min_length=1)
+    precheck: str | None = Field(default=None, min_length=1)
+    review: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def distinct_nodes(self) -> Self:
+        if len({self.handin, self.precheck, self.review}) != 3:
+            raise ValueError("Submission, precheck and review must use distinct nodes")
+        return self
+
+
 class MeegoConfigurationInstallation(BaseModel):
+    review_paths: list[MeegoReviewPath] = Field(default_factory=list)
     meego_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     project_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     ppap_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]

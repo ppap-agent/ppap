@@ -7,7 +7,7 @@ metadata:
     k8s-app: ppap-current
 data:
   PPAP_PROFILE: production
-  PPAP_BUILD_SHA: 302d7800abfb6f170c7cc64af43b2fa687abbd25
+  PPAP_BUILD_SHA: c4a778f4405d36ea6992a29c567e59826170b11b
   PPAP_WEB_URL: https://ppap.icoastline.com
   PPAP_PUBLIC_API_URL: https://ppap.icoastline.com/ppap
   PPAP_ONLYOFFICE_URL: https://ppap.icoastline.com/office
@@ -49,7 +49,7 @@ data:
   # Registered installations, plugin -> its spaces: the UAES enterprise plugin in its vendor UAT space,
   # and our own plugin in our two demo spaces, which spend Meego大厂's PPAP points (#388). A registered plugin works
   # only in its listed spaces.
-  PPAP_MEEGO_CONFIGURATION_INSTALLATIONS: '{"MII_6B16571583C0CD0B":[{"meego_tenant_key":"saas_c80605d7-5212-4794-af0d-b5dc4d627562","project_key":"6a1d4e43174ec8f181ea8c0c","ppap_tenant_key":"11c1ad08115b175e","allow_initialized_tab":true}],"MII_6AFA8A48B3C04D11":[{"meego_tenant_key":"saas_6e9c856b-8700-4ab3-b722-0c71ea9b3380","project_key":"6afa8c695111c30e59b3bd22","ppap_tenant_key":"135d2ce1c08fd75e","allow_initialized_tab":true},{"meego_tenant_key":"saas_6e9c856b-8700-4ab3-b722-0c71ea9b3380","project_key":"6afa750a25e5f475d94d142a","ppap_tenant_key":"135d2ce1c08fd75e","allow_initialized_tab":true}]}'
+  PPAP_MEEGO_CONFIGURATION_INSTALLATIONS: '{"MII_6B16571583C0CD0B":[{"meego_tenant_key":"saas_c80605d7-5212-4794-af0d-b5dc4d627562","project_key":"6a1d4e43174ec8f181ea8c0c","ppap_tenant_key":"11c1ad08115b175e","allow_initialized_tab":true}],"MII_6AFA8A48B3C04D11":[{"meego_tenant_key":"saas_6e9c856b-8700-4ab3-b722-0c71ea9b3380","project_key":"6afa8c695111c30e59b3bd22","ppap_tenant_key":"135d2ce1c08fd75e","allow_initialized_tab":true,"review_paths":[{"work_item_type_key":"6b1ba32895c05ff04e347be4","template_id":11633961,"versions":[14,16,17],"handin":"state_12","review":"state_35"},{"work_item_type_key":"6b1c37f0ef4d5c21e5c9134f","template_id":11646488,"versions":[5],"handin":"9a1a21d036eac80519bd4f1e0c5355a7","precheck":"231795aee60edbcfb60df06f4b2eb474","review":"b07be7827bb9f853806e08eb749a1434"}]},{"meego_tenant_key":"saas_6e9c856b-8700-4ab3-b722-0c71ea9b3380","project_key":"6afa750a25e5f475d94d142a","ppap_tenant_key":"135d2ce1c08fd75e","allow_initialized_tab":true}]}'
   PPAP_USAGE_CHARGE_ENABLED: "true"
   # Feishu's usage reconciliation query also answers legacy UAC's records until legacy retires.
   PPAP_LEGACY_USAGE_SEARCH_URL: http://uac/feishu/partner_ai/ai_item_uses/search
@@ -433,7 +433,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: api
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:58bad3c629b0bf277c2f10983b0ede666ce06f6c4a45f62e0171da42fe045f6f
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:993655374cbec4d4ff462173d0d5b50c6684bd762a88c44d80c3d5f383f4c48c
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
@@ -598,7 +598,7 @@ spec:
           emptyDir: {}
       containers:
         - name: deep
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-deep@sha256:00ef7d60ba69f9ed609c44cd5e0e131fc7711de9b19e241bf0a4f909d42419f9
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-deep@sha256:cbc501e0136491ad205756c664a3dc84b916a2845321d9119fac34004f9b6352
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
@@ -675,7 +675,7 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
         - name: worker
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:58bad3c629b0bf277c2f10983b0ede666ce06f6c4a45f62e0171da42fe045f6f
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:993655374cbec4d4ff462173d0d5b50c6684bd762a88c44d80c3d5f383f4c48c
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
@@ -778,7 +778,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: web
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-web@sha256:769e419f949dac662f0277aa9fb96a6ed2ec077b54edb7b611b080597adad5e5
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-web@sha256:8e015c86a2bede5c36da92eff81db9fd5a92d2468825444f3dccd4aff03cb15d
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 4173
@@ -835,7 +835,7 @@ spec:
           restartPolicy: Never
           containers:
             - name: sync
-              image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:58bad3c629b0bf277c2f10983b0ede666ce06f6c4a45f62e0171da42fe045f6f
+              image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:993655374cbec4d4ff462173d0d5b50c6684bd762a88c44d80c3d5f383f4c48c
               imagePullPolicy: IfNotPresent
               command: ["python", "/sync/legacy-ticket-sync.py"]
               envFrom:
@@ -924,7 +924,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: seed-suites
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:58bad3c629b0bf277c2f10983b0ede666ce06f6c4a45f62e0171da42fe045f6f
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:993655374cbec4d4ff462173d0d5b50c6684bd762a88c44d80c3d5f383f4c48c
           imagePullPolicy: IfNotPresent
           command: ["python", "-m", "product.seed_standard_suites", "--apply", "--verify-release"]
           envFrom:

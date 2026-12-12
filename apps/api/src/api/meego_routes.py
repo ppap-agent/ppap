@@ -9,7 +9,7 @@ the server prepares and confirms the submission, and a space administrator's app
 PPAP points, decides whether it is accepted. Nothing is submitted while that node has not started, once it is done or
 once the work item has ended. Each round's opinion, conclusion (none for a round that did not run to its end), what
 the SQE takes a stance on and one comment are written back to the work item; a round that passed has its node
-completed in its submitter's name, and one that did not can be released by an owner of a node that follows. The owner
+completed in its submitter's name, and one that did not can be released by an owner of the designated review node. The owner
 of that node then confirms the round once, item by item, in the same control: approved or conditionally approved
 completes their node, rejected rolls the hand-in node back. Every node is moved and every review field written as the
 person who clicked, never as someone else.
@@ -40,7 +40,7 @@ from product import meego_review
 from product.feishu_usage import AUDIT_COST_PER_FILE
 from product.identity import Principal, Session
 from product.logs import emit
-from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, personal_signature, same_node_visit, successors, work_item
+from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, personal_signature, review_target, same_node_visit, work_item
 from product.meego import node as flow_node
 from product.meego_configuration import REFERENCE_KINDS, REVIEW_FIELDS, MeegoConfiguration, catalog, suggest
 from product.meego_feedback import attachment_notes
@@ -120,7 +120,7 @@ SAID = {
     "review_items_changed": "要表态的项有变化，请刷新后重新表态。",
     "review_words_required": "不认可的项要写一句给供应商的话。",
     "review_materials_changed": "递交之后文件改过，这一轮只能不认可，请写一句话退回给供应商。",
-    "release_not_allowed": "只有递交节点下一个节点的负责人可以人工放行。",
+    "release_not_allowed": "只有指定的资料评审负责人可以人工放行。",
     "handin_reopened": "递交节点已重新开始，上一轮结论已失效。请重新提交资料。",
     "release_changed": "无法确认当前递交节点和资料与放行前一致。这次没有放行，请重新打开节点后再决定。",
     "release_not_open": "这一轮现在不能人工放行，请刷新后看最新状态。",
@@ -552,15 +552,17 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         return mention(user_key, person["name"] or name or fallback, person["email"], fallback)
 
     def reviewers_of(client: MeegoClient, readers: tuple[str, ...], item: WorkItemRef, node_key: str) -> str:
-        """Mentions of the owners of the nodes that directly follow ``node_key``, read as the first of ``readers`` the
-        workflow answers to; empty when nobody can tell who they are."""
+        """Mention only owners of the active review. An unresolved handover cannot be announced."""
         for reader in dict.fromkeys(readers):
             flow = client.workflow(reader, item)
-            after = successors(flow, node_key)
-            if after is not None:
-                owners = dict.fromkeys(owner for key in after for owner in (flow_node(flow, key) or {}).get("owners", ()))
-                return " ".join(named(client, owner, None, "评审人") for owner in list(owners)[:MAX_MENTIONS])
-        return ""
+            if flow is None:
+                continue
+            review = review_target(flow, node_key)
+            if not review or not review["owners"]:
+                break
+            owners = dict.fromkeys(review["owners"])
+            return " ".join(named(client, owner, None, "评审人") for owner in list(owners)[:MAX_MENTIONS])
+        raise MeegoError("meego_unreadable")
 
     def to_sqe(counts: Mapping | None, released: bool) -> int:
         """How many items a round leaves to its reviewer: what it could not decide, and for one released by hand what
@@ -613,17 +615,28 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             opinion = meego_writebacks.stored_opinion(conn, round["id"]) if round else None
             reviewing = meego_reviews.read(conn, tenant_id, handed["round_id"]) if handed is not None and handed["review_state"] in meego_reviews.IN_HAND else None
             checking_materials = False
+            release_valid = False
             if handed is not None and rounds_match:
                 hand_in = flow_node(flow, handed["node_key"]) if handed["node_key"] else None
+                authorized = review_target(flow, handed["node_key"], active=False)
+                release = handed.get("release") or {}
+                release_valid = label != RELEASE_LABEL or (
+                    authorized is not None
+                    and release.get("by") in authorized["owners"]
+                    and release.get("binding") == (flow or {}).get("review_binding")
+                    and same_node_visit(hand_in, release.get("began_at"))
+                )
                 if (
                     facts["sources_visible"]
                     and handed["handin"] != "done"
                     and hand_in is not None
                     and hand_in["state"] == "done"
+                    and release_valid
+                    and review_target(flow, handed["node_key"]) is not None
                     and submissions.conclusion_stands(handed, round, listed["files"], label, covered)
                 ):
                     # Completed in Feishu Project itself (by the node's owner, say) while the conclusion let it be: handed in.
-                    if submissions.mark_handin(conn, handed["round_id"], "done", at=hand_in["finished_at"]):
+                    if submissions.mark_handin(conn, handed["round_id"], "done", at=hand_in["finished_at"], release=release):
                         handed.update(handin="done", handin_reason=None, handed_at=hand_in["finished_at"] or datetime.now(timezone.utc))
                 if before is not None and (before["round_id"], before["handin"]) == (handed["round_id"], handed["handin"]):
                     # Only a workflow read after this round was handed in can say its node began again; otherwise
@@ -632,6 +645,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 if (
                     item_locked
                     and reviewing
+                    and (review_target(flow, handed["node_key"], active=False) or {}).get("key") == reviewing["node_key"]
                     and before
                     and before["round_id"] == handed["round_id"]
                     and hand_in
@@ -661,7 +675,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                             ).fetchone()
                             is not None
                         )
-        mode = meego_review.mode(flow, node_id, user_key, handed)
+        missing_flow = flow is None and bool(client.review_paths(item))
+        mode = "readonly" if missing_flow else meego_review.mode(flow, node_id, user_key, handed)
         if reviewing and not review_state and ((reviewing["steps"] or {}).get("personal_confirmation") or {}).get("state") == "observed":
             # A read that could not reconcile the current signature still cannot ask for the recorded signature again.
             review_state = "signature_unverified"
@@ -678,7 +693,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if reviewing is not None and mode != "submit":
             # A partial review belongs to the person who decided, in the node where they decided. The original
             # reviewer can recover a rejection even after its first step marked the round returned.
-            resume = me is not None and me["key"] == reviewing["node_key"] and user_key == reviewing["reviewer_key"] and user_key in me["owners"]
+            resume = (
+                me is not None
+                and handed is not None
+                and review_target(flow, handed["node_key"]) is me
+                and me["key"] == reviewing["node_key"]
+                and user_key == reviewing["reviewer_key"]
+                and user_key in me["owners"]
+            )
             mode = "confirm" if resume and not review_state else "readonly"
         limited = not facts["sources_visible"]
         # A change the server already verified can still be returned by its assigned SQE without disclosing the old evidence.
@@ -710,7 +732,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # Feishu Project did not answer just now, and the answer decides between completing the node and a new
             # round: neither is done. Nor from a node the control names that the workflow does not tell.
             (waiting and not concluded, "meego_unreadable"),
-            (missing_visit or (node_id is not None and flow is None), "meego_unreadable"),
+            (missing_flow or missing_visit or (node_id is not None and flow is None), "meego_unreadable"),
+            (waiting and not release_valid, "release_unverified"),
             (node_id is not None and me is None, "node_not_recognized"),
             ((submission or {}).get("state") == "preparing", "submission_preparing"),
         ]
@@ -719,17 +742,18 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         # The round passed (or was released) and still speaks for these files, yet its node is not handed in:
         # submitting again only completes the node.
         can_complete = (
-            not limited
+            mode == "submit"
+            and not limited
             and here
             and listed["audit_fields_available"]
             and handed is not None
             and handed["handin"] != "done"
+            and rounds_match
+            and release_valid
             and submissions.conclusion_stands(handed, round, listed["files"], label, covered)
         )
-        # Whoever owns a node that directly follows the node the control sits in may let a round handed in from it
-        # through though it did not pass. Read from the workflow now: unreadable, nobody may.
-        after = successors(flow, me["key"]) if me is not None else None
-        releaser = bool(after) and any(user_key in (flow_node(flow, follower) or {}).get("owners", ()) for follower in after or ())
+        target = review_target(flow, me["key"], active=False) if me else None
+        releaser = target is not None and user_key in target["owners"] and mode == "submit"
         releasable = bool(
             here
             and not limited
@@ -775,6 +799,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             seen.user_key,
             node_id,
             (found["me"] or {}).get("key"),
+            (found.get("flow") or {}).get("review_binding"),
             began.astimezone(timezone.utc).isoformat() if began else None,
             (seen.settings or {}).get("customer"),
             (found["round"] or {}).get("id"),
@@ -920,7 +945,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             else:
                 yield refuse("work_item_busy", 409, SAID["work_item_busy"])
 
-    def record_handin(tenant_id: str, object_ref: str, round_id: str, receipt: dict, by: str) -> dict | None:
+    def record_handin(tenant_id: str, object_ref: str, round_id: str, receipt: dict, by: str, release: Mapping | None = None) -> dict | None:
         """Keep what became of completing the round's hand-in node (``Steps.node``'s receipt, tried as ``by``); the
         work item's latest round as it then stands is returned (``handoff``)."""
         with store._conn() as conn, conn.transaction():
@@ -929,12 +954,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 if submissions.void(conn, round_id, meego_writebacks.REOPENED):
                     meego_writebacks.queue_void(conn, tenant_id, round_id, meego_writebacks.REOPENED)
             elif receipt["state"] in {"written", "unchanged"}:
-                submissions.mark_handin(conn, round_id, "done", by=by, at=datetime.fromisoformat(receipt["at"]) if receipt.get("at") else None)
+                submissions.mark_handin(conn, round_id, "done", by=by, release=release, at=datetime.fromisoformat(receipt["at"]) if receipt.get("at") else None)
             elif receipt["state"] == "refused":
                 # Told as it is; nothing is sent again for it until a person asks.
-                submissions.mark_handin(conn, round_id, "refused", reason=refusal_of(receipt), by=by)
+                submissions.mark_handin(conn, round_id, "refused", reason=refusal_of(receipt), by=by, release=release)
             else:
-                submissions.mark_handin(conn, round_id, "unknown", by=by)
+                submissions.mark_handin(conn, round_id, "unknown", by=by, release=release)
             return submissions.handoff(conn, tenant_id, object_ref)
 
     def tell_reviewers(seen: Seen, found: dict) -> None:
@@ -951,12 +976,21 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def hand_in(seen: Seen, found: dict, request_id: str) -> JSONResponse:
         """Complete the latest round's hand-in node as the person who clicked, and answer what became of it."""
         handed = found["handed"]
+        release = handed.get("release") if found["label"] == RELEASE_LABEL else None
         try:
             # Each click is its own attempt: one refused before is not taken for this one.
-            receipt = Steps(seen.client, seen.item, handed["round_id"], HANDIN).node(seen.user_key, handed["node_key"], "confirm", attempt=request_id, handin_visit=found["me"]["began_at"])
+            receipt = Steps(seen.client, seen.item, handed["round_id"], HANDIN).node(
+                seen.user_key,
+                handed["node_key"],
+                "confirm",
+                attempt=request_id,
+                handin_visit=found["me"]["began_at"],
+                released_by=release["by"] if release else None,
+                expected_binding=found["flow"].get("review_binding"),
+            )
         except MeegoError as exc:
             return meego_failure(exc)
-        now = record_handin(seen.principal.tenant_id, seen.item.object_ref(), handed["round_id"], receipt, seen.user_key)
+        now = record_handin(seen.principal.tenant_id, seen.item.object_ref(), handed["round_id"], receipt, seen.user_key, release)
         if receipt["state"] == "reopened":
             return refuse("handin_reopened", 409, SAID["handin_reopened"])
         if receipt["state"] in {"written", "unchanged"}:
@@ -1046,8 +1080,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     @app.post(item_base + "/release", include_in_schema=False)
     def meego_release(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
-        """Let a round that did not pass through (人工放行), from the hand-in node's control (``node_id``): an owner of a
-        node that directly follows it takes on what the round found, and takes a stance on each item when confirming.
+        """Let a round that did not pass through (人工放行), from the hand-in node's control (``node_id``): an owner of the
+        designated review node takes on what the round found, and takes a stance on each item when confirming.
 
         As the person who clicked, 「PPAP 审核结论」 is set to 人工放行 and the hand-in node is completed. When Feishu
         Project does not complete it, the conclusion stays 人工放行 and the answer says why; submitting then only
@@ -1075,14 +1109,19 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 written = steps.fields(seen.user_key, [{"field_key": str(field["field_key"]), "field_value": {"label": RELEASE_LABEL, "value": option}}], "conclusion")
                 if written["state"] == "unknown":
                     return refuse("meego_field_update_failed", 502)
-                receipt = steps.node(seen.user_key, handed["node_key"], "confirm", attempt=request_id, handin_visit=found["me"]["began_at"])
+                receipt = steps.node(seen.user_key, handed["node_key"], "confirm", attempt=request_id, handin_visit=found["me"]["began_at"], expected_binding=found["flow"]["review_binding"])
             except MeegoError as exc:
+                if exc.code in {"release_not_allowed", "meego_unreadable"}:
+                    return refuse("release_changed", 409, "放行字段已写入，评审流程或权限无法核实，PPAP 没有执行递交。")
                 if exc.refusal == "permission":
                     return refuse("release_not_allowed", 403, "你不能修改「PPAP 审核结论」，这一轮没有放行。")
                 return meego_failure(exc)
-            now = record_handin(seen.principal.tenant_id, seen.item.object_ref(), handed["round_id"], receipt, seen.user_key)
+            release = {"by": seen.user_key, "binding": found["flow"]["review_binding"], "began_at": found["me"]["began_at"].isoformat()}
+            now = record_handin(seen.principal.tenant_id, seen.item.object_ref(), handed["round_id"], receipt, seen.user_key, release)
             if receipt["state"] == "reopened":
                 return refuse("handin_reopened", 409, SAID["handin_reopened"])
+            if receipt["state"] in {"written", "unchanged"}:
+                tell_reviewers(seen, found)
         return JSONResponse({"handin": submissions.handin_shown(now, found["flow"])}, headers={"Cache-Control": "no-store"})
 
     # The review: the owner of the node that follows confirms a round once (ADR 0003) --------------------
@@ -1143,6 +1182,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     if found["facts"]["sources_visible"]
                     else []
                 )
+        if handed and review_target(found["flow"], handed["node_key"], active=False) is not me:
+            return refuse("review_not_open", 409, SAID["review_not_open"])
         mine = row is not None and row["node_key"] == me["key"] and row["reviewer_key"] == user_key
         if not found["facts"]["sources_visible"] and not (found["return_only"] and row is None):
             return refuse("meego_evidence_unavailable", 403, submissions.reason_for("meego_evidence_unavailable"))
@@ -1193,9 +1234,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return meego_failure(exc)
         if isinstance(view, JSONResponse):
             return view
-        began = view["found"]["me"]["began_at"]
+        me = view["found"]["me"]
+        began = me["began_at"]
         visit = began.isoformat() if began else None
-        if view["found"]["return_only"]:
+        # A signer may still read the outcome of their decision without reopening the previous review.
+        receipt_only = review_target(view["found"]["flow"], view["handed"]["node_key"]) is not me or view["found"]["review_state"] == "review_reopened"
+        if view["found"]["return_only"] or receipt_only:
             return JSONResponse(
                 {
                     "round": {"id": view["handed"]["round_id"]},
@@ -1204,7 +1248,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     "previous_rejected": [],
                     "unaudited_fields": [],
                     "form": {"category": {"type": None, "options": []}, "deadline": False, "list": False, "fields": []},
-                    "review": None,
+                    "review": review_shown(view["row"], view["found"]["review_state"]) if receipt_only else None,
                     "stale": True,
                 },
                 headers={"Cache-Control": "private, no-store"},
@@ -1282,7 +1326,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             visit = ((row["steps"] or {}).get("node") or {}).get("began_at")
             if handed["voided"] or view["found"]["facts"]["changed"] or not seen.listed["audit_fields_available"]:
                 return refuse("review_not_open", 409, "原决定对应的资料已变化或无法核对。这次没有继续执行，请刷新查看本轮状态。")
-            if me["state"] != "ongoing" or not same_node_visit(me, visit):
+            if review_target(view["found"]["flow"], handed["node_key"]) is not me or not same_node_visit(me, visit):
                 return refuse("review_not_open", 409, "无法核对原决定对应的这次节点。这次没有继续执行，请刷新查看节点状态。")
             if view["found"]["review_state"] in {"awaiting_node", "signature_unverified", "command_unverified"}:
                 return answer(row, view["found"]["review_state"])
@@ -1416,6 +1460,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                         fields=cleared,
                         attempt=None if observe_rollback else row["id"],
                         rollback_from=(row["node_key"], receipts.get("node", {}).get("began_at")),
+                        expected_binding=view["found"]["flow"]["review_binding"],
                     )
                 except MeegoError as exc:
                     # A connection failure leaves the saved decision pending. Only an explicit native refusal releases it.
@@ -1495,7 +1540,17 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         def sending() -> None:
             keep("node", {"state": "attempting", "began_at": visit, "by": user_key, "attempt_id": attempt})
 
-        receipt = steps.node(user_key, row["node_key"], "confirm", attempt=attempt, review_visit=(visit, row["created_at"]), signature=receipts.get("personal_confirmation"), before_send=sending)
+        receipt = steps.node(
+            user_key,
+            row["node_key"],
+            "confirm",
+            attempt=attempt,
+            review_visit=(visit, row["created_at"]),
+            review_from=handed["node_key"],
+            expected_binding=view["found"]["flow"]["review_binding"],
+            signature=receipts.get("personal_confirmation"),
+            before_send=sending,
+        )
         if signed := receipt.pop("signature", None):
             if signed != receipts.get("personal_confirmation"):
                 keep("personal_confirmation", signed)
@@ -1609,11 +1664,15 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         reviewer = row["reviewer_key"]
         space = Space(tenant_id, plan["plugin_id"], plan["meego_tenant_key"], item.project_key)
         try:
+            flow = client.workflow(reviewer, item)
+            target = review_target(flow, handed["node_key"], active=False)
+            if not flow or not target or target["key"] != row["node_key"] or reviewer not in target["owners"]:
+                return {"state": "unavailable", "reason": "meego_unreadable", "step": "review"}
             setup = review_setup(client, reviewer, item, submissions.space_settings(store, space, item.work_item_type_key))
             field, _label, _color, concluded = conclusion_of(client, reviewer, item)
             if not concluded:
                 return {"state": "unavailable", "reason": "meego_field_failed", "step": "review"}
-            view = {"handed": handed, "number": state["number"], "fields": setup["fields"], "chosen": setup["chosen"], "form": setup, "found": {"field": field}}
+            view = {"handed": handed, "number": state["number"], "fields": setup["fields"], "chosen": setup["chosen"], "form": setup, "found": {"field": field, "flow": flow}}
             row, _unknown = carry_review(tenant_id, client, reviewer, item, view, row, row["id"], observe_rollback=observe_rollback, on_unknown_rollback=count_unknown)
         except MeegoError as exc:
             return {"state": "unknown" if exc.unknown else "unavailable", "reason": exc.code, "step": "review"}
@@ -1830,7 +1889,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                         return {"state": "unknown", "reason": "meego_writeback_unknown", "step": "handin"}
                 # These two comments have their own keys: Feishu Project takes one comment per key.
                 told = Steps(client, item, round_id, HANDIN)
-                if handed["handin"] == "done":
+                if handed["handin"] == "done" and handed["review_state"] not in {"done", "returned"}:
 
                     def handed_over(user_key: str) -> dict:
                         who = reviewers_of(client, (plan["submitter_key"], user_key), item, plan["node_key"])
