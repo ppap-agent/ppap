@@ -277,7 +277,7 @@ function standing(summary: Summary, reason: Reason): View {
   if (summary.evidence_limited) {
     const notice = '当前账号无法核对历史意见所依据的全部资料。';
     const available = summary.can_submit && submission?.state !== 'preparing' && !(submission?.state === 'waiting' && !materials?.submission_changed);
-    if (available) return line(`${notice}可以提交当前的 ${count} 份文件重新审核。`, { action: submit(true) });
+    if (available) return line('无法核对原件的历史意见已隐藏。', { action: submit(true) });
     if (submission?.state === 'waiting') return line(`${notice}已提交的资料正在等待批准。`);
     if (submission?.state === 'preparing') return line(`${notice}已提交的资料正在准备审核。`);
     return line(notice, { action: again });

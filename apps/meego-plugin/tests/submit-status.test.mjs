@@ -376,6 +376,8 @@ test('only an outstanding source check keeps a restricted completed round pollin
     assert.equal(shown.action, null);
   }
   const ready = { ...limited, can_submit: true, audit_points: 1500 };
+  assert.equal(show(ready).text.match(/3 份文件/g)?.length, 1);
+  assert.match(show(ready).text, /1500 点/);
   assert.equal(show(ready).action.label, '提交');
   assert.equal(show(ready).action.disabled, false);
 });

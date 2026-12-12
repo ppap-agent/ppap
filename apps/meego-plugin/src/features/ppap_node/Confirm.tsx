@@ -288,13 +288,15 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
 
   const groups = byFile(got.items, got.input_files);
   const { audited } = got.overview;
-  const pending = keys.length;
+  const pending = keys.filter(key => !draft.choices[key]?.stance).length;
   const first = `第 ${got.round.number} 轮${got.round.released ? '经人工放行递交，' : ''}已审 ${audited} 份文件，`;
   const head: Line = {
     tag, tone: 'normal', spinning: false,
-    text: pending > 0
-      ? `${first}${got.round.released ? '预审没过的和待判断的共' : '有'} ${pending} 项待你判断。`
-      : `${first}没有要你判断的项。`,
+    text: pending < keys.length
+      ? `${first}已表态 ${keys.length - pending} / ${keys.length} 项。`
+      : pending > 0
+        ? `${first}${got.round.released ? '预审没过的和待判断的共' : '有'} ${pending} 项待你判断。`
+        : `${first}没有要你判断的项。`,
   };
 
   const unaudited = got.unaudited_fields.length > 0 && <div className="ppap-review-note" role="group" aria-label="系统没审的栏">
