@@ -10,7 +10,7 @@ import zipfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import fitz
 from documents.original import Original
@@ -20,8 +20,9 @@ from openpyxl.utils.units import pixels_to_EMU, points_to_pixels
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
-from audit.contracts import GroupContextInput
+from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.checkers.control_plan_section_headers import detail_section_header_merge, detail_table_bounds
+from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
 from audit.engine.rule_engine import resolver
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.evidence import resolve
@@ -44,7 +45,9 @@ from audit.tools.carrier_proofs import (
 )
 from audit.tools.measurement_formula import ScoreOperands
 from audit.tools.pfmea_scores import PfmeaScoreFormula
+from audit.tools.read import evidence_source
 from audit.tools.scan_transcription import UNREADABLE
+from audit.tools.visual import VisualFactsUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -1139,19 +1142,71 @@ def product_special(proof: Proof, table: Detail) -> None:
 _FLOW_REVIEW = "找到过程流程图表时，两表内容的比对目前不能自动完成，判为无法判断，转人工"
 
 
-def _pdf_absence(carrier: CarrierWorkbook, terms: Sequence[str]) -> tuple[list[EvidenceSource], list[EvidenceSource]]:
+def _pdf_absence(carrier: CarrierWorkbook, terms: Sequence[str], *, unread_graphics: dict[int, fitz.Rect] | None = None) -> tuple[list[EvidenceSource], list[EvidenceSource]]:
     """Only a fully read native page without any of the labels can exclude that label."""
     checked: list[EvidenceSource] = []
     pending: list[EvidenceSource] = []
     with fitz.open(carrier.doc.path) as original:
         for page in original:
             source = EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=PdfPage(page=page.number + 1))
-            text = native_form_text(page, printed_labels=True)
-            if text is None or any(label_key(term) in label_key(text) for term in terms):
+            regions: list[fitz.Rect] = []
+            text = native_form_text(page, printed_labels=True, unread_regions=regions if unread_graphics is not None else None)
+            if text is not None and not any(label_key(term) in label_key(text) for term in terms) and regions and unread_graphics is not None:
+                # All searchable original text excludes these terms. Zoom the union of *all* remaining graphics, in page context.
+                bounds = fitz.Rect(regions[0])
+                for region in regions[1:]:
+                    bounds |= region
+                crop = (bounds + (-6, -6, 6, 6)) & page.rect
+                if not crop.is_empty and crop.get_area() < page.rect.get_area() / 2:
+                    unread_graphics[page.number + 1] = crop
+            if text is None or regions or any(label_key(term) in label_key(text) for term in terms):
                 pending.append(source)
             else:
                 checked.append(source)
     return checked, pending
+
+
+_FLOW_TITLE = "flow_table_title"
+_FLOW_TITLE_DESCRIPTION = (
+    "本页是否有一张表的实际印刷表名含“流程图”或“flow”（英文忽略大小写）。"
+    "正文提到流程图、目录条目、工序列名均不是表名。仅在整页的表名及可能含表名的图像都可辨认时才可答否。"
+    "发现这样的表名才答是；有疑问返回null。"
+)
+
+
+def _flow_page_facts(
+    carrier: CarrierWorkbook, batch: GroupContextInput, page: int, fields: dict[str, str], *, detail_region: fitz.Rect | None = None
+) -> dict[str, tuple[bool, tuple[EvidenceSource, ...]]]:
+    original = batch.by_audit_id.get(carrier.file_version_id)
+    audit = original.model_copy(update={"file_url": str(carrier.doc.path)}) if original else AuditInput(audit_id=carrier.file_version_id, file_url=str(carrier.doc.path))
+    cache = cast(dict[Any, Any], carrier.doc.read_cache).setdefault("li-flow-table-page-facts", {})
+    witnesses: dict[tuple[str, bool], list[EvidenceSource]] = {}
+
+    def witness(locator: Mapping[str, Any], excerpt: str, *, visual: bool = False) -> None:
+        field, value = locator.get("fact"), locator.get("observed_value")
+        if visual and field in fields and type(value) is bool and locator.get("page") == page and locator.get("coverage") == "complete":
+            label = "表名含“流程图”或“flow”" if field == _FLOW_TITLE else f"流程图表有“{field}”列"
+            witnesses.setdefault((field, value), []).append(evidence_source(carrier.file_version_id, locator, f"{label}：{'是' if value else '否'}", visual=True))
+
+    try:
+        facts = read_original_pdf_visual_facts(audit, fields, witness, source_pages=[page], cache=cache, operation="flow_table_page", detail_region=detail_region)
+    except VisualFactsUnavailable:
+        return {}
+    return {field: (value, tuple(dict.fromkeys(sources))) for (field, value), sources in witnesses.items() if facts.get(field) is value}
+
+
+def _visual_flow_headers(proof: Proof, carrier: CarrierWorkbook, batch: GroupContextInput, page: int, required: Sequence[str], title: tuple[EvidenceSource, ...]) -> tuple[EvidenceSource, ...]:
+    fields = {field: f"本页流程图表的列标题是否有“{field}”？只看实际表名含流程图或flow的该表。若无法确定唯一流程图表或无法看全其表头（含横向分页），返回null。" for field in required}
+    observed = _flow_page_facts(carrier, batch, page, fields)
+    headers: list[EvidenceSource] = []
+    for field in required:
+        if field not in observed:
+            proof.gap(field, f"流程图表的“{field}”列尚未读清。", *title)
+        elif observed[field][0]:
+            headers.extend(observed[field][1])
+        else:
+            proof.fail(field, f"流程图表设置“{field}”列", f"流程图表头缺少“{field}”列", *title, *observed[field][1])
+    return tuple(headers) if all(field in observed and observed[field][0] for field in required) else ()
 
 
 def _flow_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Sheet, tuple[EvidenceSource, ...]], ...]:
@@ -1225,21 +1280,16 @@ def flow_comparison(proof: Proof, batch: GroupContextInput, *, special: bool) ->
         "请按工序名称找到 PFMEA 中对应的过程步骤，核对流程图特性类别为【G】或【Z】的各行与 PFMEA 的特殊特性标记是否一致。" if special else "请核对过程流程图中的工序名称与 PFMEA 中的过程步骤是否一致。"
     )
 
+    def compare(title_sources: tuple[EvidenceSource, ...], headers: tuple[EvidenceSource, ...]) -> None:
+        if target_headers and headers:
+            proof.outcomes.append(
+                Undetermined(gap=RuleGap(point_id=proof.point("PFMEA与过程流程图比对"), mode="review", rule_quote=_FLOW_REVIEW, question=question, sources=(*target_headers, *title_sources, *headers)))
+            )
+
     def review(sheets: Sequence[tuple[Sheet, tuple[EvidenceSource, ...]]]) -> None:
         for flow, title_sources in sheets:
             headers = _comparison_headers(proof, flow, {**FLOW_COLUMNS, "特性类别": ("特性类别",)}, flow_fields)
-            if target_headers and headers:
-                proof.outcomes.append(
-                    Undetermined(
-                        gap=RuleGap(
-                            point_id=proof.point("PFMEA与过程流程图比对"),
-                            mode="review",
-                            rule_quote=_FLOW_REVIEW,
-                            question=question,
-                            sources=(*target_headers, *title_sources, *headers),
-                        )
-                    )
-                )
+            compare(title_sources, headers)
 
     if inline := _flow_sheets(proof.carrier):
         review(inline)
@@ -1261,19 +1311,45 @@ def flow_comparison(proof: Proof, batch: GroupContextInput, *, special: bool) ->
             carriers = (proof.carrier, *references)
             checked: list[EvidenceSource] = []
             pending: list[EvidenceSource] = []
+            found_title = False
+            checked_count = 0
             for carrier in carriers:
                 if carrier.source_format == "pdf":
-                    excluded, remaining = _pdf_absence(carrier, ("流程图", "flow"))
+                    graphics: dict[int, fitz.Rect] = {}
+                    excluded, remaining = _pdf_absence(carrier, ("流程图", "flow"), unread_graphics=graphics)
                     checked.extend(excluded)
-                    pending.extend(remaining)
+                    checked_count += len(excluded)
+                    for source in remaining:
+                        assert isinstance(source.locator, PdfPage)
+                        page = source.locator.page
+                        detail = graphics.get(page)
+                        description = _FLOW_TITLE_DESCRIPTION
+                        if detail is not None:
+                            description = (
+                                "程序已查完本页原生文字层，其中没有“流程图”或“flow”。第一幅是整页。第二幅放大显示本页所有其余可能含文字的图形区域。"
+                                "这些图形中是否印有含“流程图”或“flow”的表格名称？只看放大图中的图形，可用整页确认位置。"
+                                "如果其余图形只含品牌标记、表格底色、线框或数据符号，且没有该表名，答false；看不清时答null。"
+                            )
+                        title = _flow_page_facts(carrier, batch, page, {_FLOW_TITLE: description}, detail_region=detail).get(_FLOW_TITLE)
+                        if title is None:
+                            pending.append(source)
+                        elif not title[0]:
+                            checked.extend(title[1])
+                            checked_count += 1
+                        else:
+                            found_title = True
+                            compare(title[1], _visual_flow_headers(proof, carrier, batch, page, flow_fields, title[1]))
                 else:
                     source = EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=FileSpan())
                     if carrier.source_format in {"xlsx", "xlsm", "xls"} and carrier.issue is None:
                         checked.append(source)
+                        checked_count += 1
                     else:
                         pending.append(source)
+            if found_title:
+                return
             if pending:
                 proof.gap("过程流程图表", "原件中仍有区域未能确认表格名称，需人工核实是否有过程流程图表。", *pending)
             else:
-                scope = ReadScope(total=len(checked), checked=len(checked), searched_sources=tuple(checked))
+                scope = ReadScope(total=checked_count, checked=checked_count, searched_sources=tuple(checked))
                 proof.fail("过程流程图表", "提供名称含“流程图”或“flow”的可见过程流程图表", "已核对原件的可见工作表或全部原页，未找到过程流程图表", *checked, scope=scope)

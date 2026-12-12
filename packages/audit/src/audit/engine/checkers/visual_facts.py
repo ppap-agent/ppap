@@ -108,7 +108,7 @@ def _region_may_hold_stamp(page, region):
     return any(not _is_neutral(fitz.sRGB_to_pdf(span["color"])) for span in spans)
 
 
-def _pdf_images(audit, pages: Sequence[int], digest: str, fields=None):
+def _pdf_images(audit, pages: Sequence[int], digest: str, fields=None, *, detail_region: fitz.Rect | None = None):
     from audit.engine.checkers.ocr_visual_facts import OcrImage
 
     images = []
@@ -191,13 +191,17 @@ def _pdf_images(audit, pages: Sequence[int], digest: str, fields=None):
             if primary != page.rect and requested.issubset({"submission_any_checked", "submission_other_present"}):
                 option_views = _submission_option_regions(page, primary)[:_MAX_SUBMISSION_OPTIONS]
                 page_regions = [*page_regions, *((region, False) for region in option_views)]
+            if detail_region is not None:
+                if len(pages) != 1 or detail_region.is_empty or not page.rect.contains(detail_region):
+                    raise VisualFactsUnavailable("原页局部图超出已定位的范围。")
+                page_regions = [(page.rect, True), (detail_region, True)]
             pixel_budget = min(12_000_000, 32_000_000 / len(pages) / len(page_regions))
             for bounds, complete in page_regions:
                 area = bounds.width * bounds.height
                 if not math.isfinite(area) or area <= 0:
                     raise VisualFactsUnavailable("原页区域尺寸无效。")
                 local_scale = 8 if requested and requested.issubset(_SEAL_FIELDS) else 12 if bounds in option_views else 4
-                base_scale = 1.5 if complete and primary == page.rect else local_scale
+                base_scale = 12 if detail_region is not None and bounds == detail_region else 1.5 if complete and primary == page.rect else local_scale
                 scale = min(base_scale, math.sqrt(pixel_budget / area), 4096 / max(bounds.width, bounds.height))
 
                 def render(page=page, scale=scale, bounds=bounds):
@@ -240,7 +244,7 @@ def _source_identity(audit, cache):
     return digest
 
 
-def _ocr_pdf_facts(audit, fields, witness, *, pages, cache):
+def _ocr_pdf_facts(audit, fields, witness, *, pages, cache, detail_region=None):
     from documents.ocr.env import ocr_policy_identity
 
     from audit.engine.checkers.ocr_visual_facts import observe_ocr_images
@@ -252,11 +256,11 @@ def _ocr_pdf_facts(audit, fields, witness, *, pages, cache):
     if identity_key in cache and cache[identity_key] != policy:
         raise ValueError("OCR configuration changed during the audit")
     cache[identity_key] = policy
-    key = ("ocr_visual", digest, tuple(pages), tuple(sorted(fields.items())))
+    key = ("ocr_visual", digest, tuple(pages), tuple(sorted(fields.items())), tuple(detail_region) if detail_region is not None else None)
     if key not in cache:
         observations = []
         try:
-            images, context = _pdf_images(audit, pages, digest, fields)
+            images, context = _pdf_images(audit, pages, digest, fields, detail_region=detail_region)
             facts = observe_ocr_images(
                 images,
                 fields,
@@ -344,6 +348,7 @@ def read_original_pdf_visual_facts(
     operation="v4_original_visual_facts",
     cache: dict[Any, Any] | None = None,
     source_pages: Sequence[int] | None = None,
+    detail_region: fitz.Rect | None = None,
 ) -> dict[str, Any]:
     """Native facts first, then dedicated OCR observations.
 
@@ -389,6 +394,6 @@ def read_original_pdf_visual_facts(
     if not unresolved:
         return result
     # Seals, signatures, checkboxes, photos and graphic semantics go to the dedicated OCR model.
-    observed = _ocr_pdf_facts(audit, unresolved, witness, pages=pages, cache=cache)
+    observed = _ocr_pdf_facts(audit, unresolved, witness, pages=pages, cache=cache, detail_region=detail_region)
     result.update({field: value if type(value) is bool else None for field, value in observed.items()})
     return result

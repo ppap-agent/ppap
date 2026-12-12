@@ -43,8 +43,8 @@ def _axis_aligned(start: Any, end: Any) -> bool:
     return short <= max(_RULING_AXIS_TOLERANCE, _RULING_AXIS_SLOPE * long)
 
 
-def native_form_text(page: Any, *, printed_labels: bool = False) -> str | None:
-    """Read a native form. A printed-label search can also account for grid-aligned backgrounds and empty ruled pages."""
+def native_form_text(page: Any, *, printed_labels: bool = False, unread_regions: list[Any] | None = None) -> str | None:
+    """Read native form text. When requested, collect all graphic regions a printed-label search still needs to inspect."""
     import fitz
     from pymupdf.table import DEFAULT_SNAP_TOLERANCE
 
@@ -52,10 +52,15 @@ def native_form_text(page: Any, *, printed_labels: bool = False) -> str | None:
     empty = not text.strip()
     if (empty and not printed_labels) or any(unicodedata.category(c) in {"Co", "Cn"} or c == "�" for c in text):
         return None
-    if page.rotation or page.cropbox_position != fitz.Point(0, 0) or page.get_image_info() or page.first_annot or page.first_widget:
+    if page.rotation or page.cropbox_position != fitz.Point(0, 0) or page.first_annot or page.first_widget:
         return None
     if any(kind == "fill-shade" or (empty and kind in {"fill-text", "stroke-text"}) for kind, _ in page.get_bboxlog()):
         return None
+    images = page.get_image_info()
+    if images:
+        if unread_regions is None:
+            return None
+        unread_regions.extend(fitz.Rect(image["bbox"]) for image in images)
     paths = page.get_drawings()
     if not paths:
         return text
@@ -72,9 +77,13 @@ def native_form_text(page: Any, *, printed_labels: bool = False) -> str | None:
         cells = [cell for table in page.find_tables(paths=paths).tables for cell in table.cells if cell]
     backgrounds: list[fitz.Rect] = []
     for path in paths:
-        if not path["items"] or not is_table_ruling(path):
-            return None
         box = path["rect"]
+        if not path["items"] or not is_table_ruling(path):
+            if unread_regions is None:
+                return None
+            margin = max(1, path.get("width") or 0)
+            unread_regions.append(box + (-margin, -margin, margin, margin))
+            continue
         white_rectangle = len(path["items"]) == 1 and path["items"][0][0] == "re" and all(color is None or min(color) == 1 for color in (path["color"], path["fill"]))
         # White marks on a previously painted cell background can be lettering.
         if white_rectangle and not any(_intersects(box, background) for background in backgrounds):
@@ -83,16 +92,17 @@ def native_form_text(page: Any, *, printed_labels: bool = False) -> str | None:
             if not white_rectangle:
                 backgrounds.append(box)
             continue
-        if not cells or max(min(box.width, box.height), path.get("width") or 0) > DEFAULT_SNAP_TOLERANCE:
+        if cells and max(min(box.width, box.height), path.get("width") or 0) <= DEFAULT_SNAP_TOLERANCE and max(box.width, box.height) > DEFAULT_SNAP_TOLERANCE:
+            if printed_labels and _covered_by_grid_edges(box, cells, DEFAULT_SNAP_TOLERANCE):
+                continue
+            if not printed_labels and (
+                box.height <= box.width or any(min(abs(x - (box.x0 + box.x1) / 2) for x in (cell[0], cell[2])) <= DEFAULT_SNAP_TOLERANCE and cell[1] <= box.y1 and cell[3] >= box.y0 for cell in cells)
+            ):
+                continue
+        if unread_regions is None:
             return None
-        if box.width <= DEFAULT_SNAP_TOLERANCE and box.height <= DEFAULT_SNAP_TOLERANCE:
-            return None
-        if printed_labels:
-            if not _covered_by_grid_edges(box, cells, DEFAULT_SNAP_TOLERANCE):
-                return None
-        elif box.height > box.width:
-            if not any(min(abs(x - (box.x0 + box.x1) / 2) for x in (cell[0], cell[2])) <= DEFAULT_SNAP_TOLERANCE and cell[1] <= box.y1 and cell[3] >= box.y0 for cell in cells):
-                return None
+        margin = max(1, path.get("width") or 0)
+        unread_regions.append(box + (-margin, -margin, margin, margin))
     return text
 
 
