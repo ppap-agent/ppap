@@ -7,11 +7,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias, TypeVar, overload
 
 from documents.original import Original
 
 from audit.contracts import AuditInput, EvidenceSource
+from audit.models import ModelObservation
 from audit.tools.read import evidence_source, retain_source
 
 Presence: TypeAlias = Literal["present", "absent", "unreadable", "unknown"]
@@ -60,7 +61,18 @@ class VisualFactsUnavailable(ValueError):
     """The original or the selected runtime cannot supply the requested visual facts."""
 
 
-def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "transcription", output_correction: str | None = None) -> dict:
+_Reading = TypeVar("_Reading", bound=ModelObservation)
+
+
+@overload
+def transcribe(images: list[bytes], prompt: str, schema: type[_Reading], *, name: str = "transcription", output_correction: str | None = None) -> _Reading: ...
+
+
+@overload
+def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "transcription", output_correction: str | None = None) -> dict: ...
+
+
+def transcribe(images: list[bytes], prompt: str, schema: dict | type[_Reading], *, name: str = "transcription", output_correction: str | None = None) -> dict | _Reading:
     """Transcribe the supplied original images. Only an invalid answer can trigger a supplied correction."""
     from documents.ai import AIError
 
@@ -72,13 +84,19 @@ def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "t
     if not callable(request):
         raise VisualFactsUnavailable("当前运行环境不能读取原件图像。")
     from jsonschema import Draft202012Validator
+    from pydantic import ValidationError
 
-    validator = Draft202012Validator(schema)
-    response_schema = {"name": name, "schema": schema}
+    # Variable field inventories have a runtime schema. Fixed operations use the declared output type.
+    response_schema = {"name": name, "schema": schema if isinstance(schema, dict) else schema.model_json_schema()}
 
-    def observe_image(instructions: str) -> dict:
+    def observe_image(instructions: str) -> dict | _Reading:
         answer = request(images=images, prompt=instructions, response_schema=response_schema)
-        if not isinstance(answer, dict) or not validator.is_valid(answer):
+        if not isinstance(schema, dict):
+            try:
+                return schema.model_validate(answer)
+            except ValidationError:
+                raise AIError("invalid_output") from None
+        if not isinstance(answer, dict) or not Draft202012Validator(schema).is_valid(answer):
             raise AIError("invalid_output")
         return answer
 

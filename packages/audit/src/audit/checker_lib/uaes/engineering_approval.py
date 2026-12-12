@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import unicodedata
 from collections.abc import Iterator
@@ -29,7 +28,6 @@ from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Ta
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import ModelObservation
-from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -50,10 +48,17 @@ _APPROVAL_KINDS = ("E11", "顾客工程批准")
 _LIST_KIND = "E11A"
 
 
-_MARK_SCHEMA = {"type": ["boolean", "null"]}
+@dataclass(frozen=True)
+class Veto:
+    state: Presence
+    sources: tuple[EvidenceSource, ...]
 
 
-REJECT_SCHEMA = {"type": "object", "additionalProperties": False, "required": list(CATEGORIES), "properties": {name: _MARK_SCHEMA for name in CATEGORIES}}
+class RejectMarks(ModelObservation):
+    dimensions: bool | None = Field(alias="尺寸")
+    material: bool | None = Field(alias="材料")
+    performance: bool | None = Field(alias="性能")
+    trial: bool | None = Field(alias="试装")
 
 
 REJECT_PROMPT = (
@@ -62,10 +67,15 @@ REJECT_PROMPT = (
 )
 
 
-_ROLE = {"type": "object", "additionalProperties": False, "required": ["signed", "date"], "properties": {"signed": _MARK_SCHEMA, "date": {"type": ["string", "null"]}}}
+class SignOff(ModelObservation):
+    signed: bool | None
+    date: str | None
 
 
-SIGN_SCHEMA = {"type": "object", "additionalProperties": False, "required": list(ROLES), "properties": {role: _ROLE for role in ROLES}}
+class Signatures(ModelObservation):
+    leader: SignOff = Field(alias="组长")
+    checked: SignOff = Field(alias="审核")
+    approved: SignOff = Field(alias="批准")
 
 
 SIGN_PROMPT = (
@@ -267,7 +277,6 @@ class ApprovalReport:
     opened: ExitStack
     layouts: tuple[PdfSpec, ...]
     books: dict[str, Any] = field(default_factory=dict)
-    mark_sources: dict[str, list[EvidenceSource]] = field(default_factory=dict)
     signature_sources: dict[str, tuple[EvidenceSource, ...]] = field(default_factory=dict)
 
     def load_list(self, item: AuditInput):
@@ -322,8 +331,8 @@ class ApprovalReport:
             raise unable(f"检查程序{'未能定位' if not found else f'定位到{len(found)}处'}封面“报告内容/批准/带条件批准/否决”表格，需人工复核。")
         return found[0]
 
-    def rejected(self, sheet: Sheet, section: Any) -> str | None:
-        """The category whose 否决 cell carries a mark; "" when none does; None when a drawn mark cannot be excluded."""
+    def rejected(self, sheet: Sheet, section: Any) -> dict[str, Veto] | None:
+        """A single rejection suffices. Excluding rejection requires every category."""
         rows: dict[str, list] = {}
         for row in section.rows("报告内容"):
             name = str(row.value("报告内容") or "")
@@ -331,7 +340,7 @@ class ApprovalReport:
             if category:
                 rows.setdefault(category, []).append(row)
         column = section.column("否决").header_col
-        marked = []
+        marked: dict[str, list[EvidenceSource]] = {}
         needs_visual = False
         other_text = False
         for category, entries in rows.items():
@@ -339,15 +348,13 @@ class ApprovalReport:
                 cell = sheet.ws.cell(row.row_index, column)
                 mark = str(sheet.cell(row.row_index, column).value() or "").strip()
                 if _MARK.fullmatch(mark):
-                    self.mark_sources.setdefault(category, []).append(self.tables.cite(sheet, row.row_index, column))
-                    if category not in marked:
-                        marked.append(category)
+                    marked.setdefault(category, []).append(self.tables.cite(sheet, row.row_index, column))
                 elif mark:
                     other_text = True
                 elif cell.fill.fill_type or any(cell.coordinate in rule.sqref for rule in sheet.ws.conditional_formatting):
                     needs_visual = True
         if marked:
-            return "、".join(marked)
+            return {name: Veto("present", tuple(sources)) for name, sources in marked.items()}
         if set(rows) != set(CATEGORIES):
             missing = "、".join(item for item in CATEGORIES if item not in rows)
             raise unable(f"封面“报告内容”下未能读取{missing}行，检查程序未能确认否决列，需人工复核。")
@@ -361,12 +368,10 @@ class ApprovalReport:
         area = f"{ref(min(addresses), column)}:{ref(max(addresses), column)}"
         if has_region_graphics(self.doc.content, sheet_name=sheet.title, cell_range=area):
             return None
-        for row_index in addresses:
-            self.tables.cite(sheet, row_index, column)
-        return ""
+        return {name: Veto("absent", (self.tables.cite(sheet, entries[0].row_index, column),)) for name, entries in rows.items()}
 
-    def drawn_reject(self) -> str | None:
-        """Strokes, pictures or words inside the 否决 column cells of the PDF cover; "" when it is clean."""
+    def drawn_reject(self) -> dict[str, Veto] | None:
+        """Native geometry can establish a mark in the column without locating its row."""
         import fitz
 
         with fitz.open(str(self.doc.path)) as document:
@@ -399,11 +404,10 @@ class ApprovalReport:
         ]
         anchor = self.pdf_witness(1, cells, f"封面否决列：{len(marks) + len(filled)}处图形标记")
         if marks or filled:
-            self.mark_sources["否决列"] = [anchor]
-            return "否决列"
+            return {"否决列": Veto("present", (anchor,))}
         if any(rect.intersects(cells) for rect in images) or any(rect.intersects(cells) for rect, _text in words):
             return None
-        return ""
+        return dict.fromkeys(CATEGORIES, Veto("absent", (anchor,)))
 
     def identity(self, ctx: RuleContext, sheet: Sheet) -> tuple[str, str]:
         values = []
@@ -420,11 +424,10 @@ class ApprovalReport:
             values.append(str(sheet.cell(labels[0].row_index, col).value() or "").strip())
         return values[0], values[1]
 
-    def read_marks(self, sheet: Sheet, section) -> tuple[dict[str, Presence], ReadAbort | None]:
+    def read_marks(self, sheet: Sheet, section) -> tuple[dict[str, Veto], ReadAbort | None]:
         native = self.rejected(sheet, section)
         if native is not None:
-            # Native PDF geometry occasionally establishes a mark in the column, but not its row name.
-            return ({name: "present" for name in native.split("、")} if native else dict.fromkeys(CATEGORIES, "absent")), None
+            return native, None
         if not self.pdf():
             fields = {name: f"顾客工程批准封面中“{name}”行的“否决/Reject”列有否决标记（勾选、图形或表示否决的填充）；表头底色和其他列的勾选不算。" for name in CATEGORIES}
             read, failure = read_visual_fields(self.batch.by_audit_id[self.doc.file_version_id], fields, native=False)
@@ -433,25 +436,32 @@ class ApprovalReport:
                 return {}, failure
             if not read.sources:
                 raise unable("封面否决列的图像读取缺少原件位置，需人工复核。")
+            result = {}
             for name in CATEGORIES:
-                self.mark_sources[name] = list(visual_witnesses(read, name, read.values.get(name)))
-            return {name: read.state(name) for name in CATEGORIES}, None
-        marks = transcribe([self.page_image()], REJECT_PROMPT, REJECT_SCHEMA)
-        source = self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "reject"}, "、".join(f"{name}:{marks.get(name)}" for name in CATEGORIES), visual=True)
-        self.mark_sources = {name: [source] for name in CATEGORIES}
-        return {name: "present" if marks.get(name) is True else ("unreadable" if marks.get(name) is None else "absent") for name in CATEGORIES}, None
+                sources = read.witnesses(name, read.values.get(name))
+                result[name] = Veto(read.state(name) if sources else "unknown", sources)
+            return result, None
+        marks = transcribe([self.page_image()], REJECT_PROMPT, RejectMarks)
+        result = {}
+        for name, value in marks.model_dump(by_alias=True).items():
+            source = self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": name}, f"{name}否决栏：{value}", visual=True)
+            result[name] = Veto("unreadable" if value is None else "present" if value else "absent", (source,))
+        return result, None
 
     def signed_dates(self, sheet: Sheet) -> dict[str, tuple[str, date | None]]:
         signed = self.cover_signatures() if self.pdf() else self.table_signatures(sheet)
         if signed is None:
             if not self.pdf():
                 raise unable("封面完全认可；检查程序尚未能从表格原件读取组长、审核、批准的签名与日期，需人工复核。")
-            read = transcribe([self.page_image()], SIGN_PROMPT, SIGN_SCHEMA)
-            source = self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "sign_off"}, json.dumps(read, ensure_ascii=False), visual=True)
-            self.signature_sources = dict.fromkeys(ROLES, (source,))
-            if any((read.get(role) or {}).get("signed") is None or (read.get(role) or {}).get("date") is None for role in ROLES):
-                raise unable("封面完全认可；组长、审核、批准的签名或日期未能从原件图像辨识，需人工复核。")
-            signed = {role: ("签名" if read[role]["signed"] else "", _parse(read[role]["date"])) for role in ROLES}
+            read = transcribe([self.page_image()], SIGN_PROMPT, Signatures)
+            signed = {}
+            for key, entry in read:
+                role = Signatures.model_fields[key].alias or key
+                source = self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": role}, f"{role}签名：{entry.signed}，日期：{entry.date}", visual=True)
+                self.signature_sources[role] = (source,)
+                if entry.signed is None or entry.date is None:
+                    raise unable(f"封面完全认可；{role}的签名或日期未能从原件图像辨识，需人工复核。")
+                signed[role] = ("签名" if entry.signed else "", _parse(entry.date))
         return signed
 
     def deviation_lists(self, ctx: RuleContext, part: str, name: str) -> tuple[list[tuple[AuditInput | None, Sheet]], list[str]]:

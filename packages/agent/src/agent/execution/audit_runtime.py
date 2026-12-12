@@ -216,8 +216,8 @@ def run_audit(
             path.write_bytes(sources[source.file_version_id])
             path.chmod(0o400)
             paths[source.file_version_id] = path
-        text_reader = proof_text_reader(paths)
         group = original_group(snapshot, paths, audit_at)
+        text_reader = proof_text_reader(paths, group=group)
         try:
             from audit.usage import get_token_tracker, track_model_usage
             from documents.model_access import ModelUnavailable, model_access_scope, model_access_scoped

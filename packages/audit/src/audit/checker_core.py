@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from audit.contracts import AuditResultItem, EvidenceSource, proof_result_fields, reviewed_finding_reason
+from audit.contracts import AuditResultItem, EvidenceSource, GroupContextInput, proof_result_fields, reviewed_finding_reason
 from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfBlock, PdfCell, PdfPage, WordCell, WordParagraph, public_locator
 from audit.proofs import (
     AllOf,
@@ -454,8 +454,9 @@ def _contains_excerpt(excerpt: str, original: str) -> bool:
 class _ProofTextReader:
     """Bounded reader verifying both structural excerpts and visual/structural coordinate existence."""
 
-    def __init__(self, paths: Mapping[str, Path]) -> None:
+    def __init__(self, paths: Mapping[str, Path], group: GroupContextInput | None) -> None:
         self._paths = paths
+        self._group = group
 
         from documents.original import Original
 
@@ -523,6 +524,9 @@ class _ProofTextReader:
 
         original = self._structure(version)
         return original is not None and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"} and inspect_text_window(original, area) is not TextWindow.UNREAD
+
+    def search_inputs(self, version: str):
+        return (self.original(version), self._group) if self._group is not None and version in self._paths else None
 
     def table_original(self, version: str):
         from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS
@@ -612,8 +616,8 @@ class _ProofTextReader:
         return separator.join(observed.values)
 
 
-def proof_text_reader(paths: Mapping[str, Path]) -> _ProofTextReader:
-    return _ProofTextReader(paths)
+def proof_text_reader(paths: Mapping[str, Path], *, group: GroupContextInput | None = None) -> _ProofTextReader:
+    return _ProofTextReader(paths, group)
 
 
 def _scalar_location(locator: Locator) -> bool:
@@ -977,11 +981,16 @@ class ProofChecker:
             search = field_criteria.criterion
             if not search.covers(proof) or search.rule_quote not in rule_text:
                 errors.append("search_obligation_mismatch")
-            elif proof.status != "UNABLE" and (load := getattr(text_reader, "search_inputs", None)):
-                doc, batch = load(target_version)
-                facts = field_criteria.select(doc, batch, proof.diagram_pages)
-                if search.prove(facts) != proof:
-                    errors.append("search_evidence_mismatch")
+            elif proof.status != "UNABLE":
+                load = getattr(text_reader, "search_inputs", None)
+                inputs = load(target_version) if load else None
+                if inputs is None:
+                    errors.append("search_original_required")
+                else:
+                    doc, batch = inputs
+                    facts = field_criteria.select(doc, batch, proof.diagram_pages)
+                    if search.prove(facts) != proof:
+                        errors.append("search_evidence_mismatch")
             field_criteria = None
         if isinstance(field_criteria, BoundEach):
             if _whole_clause:

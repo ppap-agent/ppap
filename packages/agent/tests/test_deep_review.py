@@ -1749,6 +1749,36 @@ def test_host_checks_control_nodes_against_the_original(tmp_path, tamper):
     assert validated() == "ERR"
 
 
+@pytest.mark.parametrize(("batch", "error"), [(True, "search_evidence_mismatch"), (False, "search_original_required")])
+def test_control_node_check_cannot_use_an_excerpt_reader_as_a_search(tmp_path, batch, error):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, original_group, run_audit
+    from audit.checker_core import ProofChecker, proof_text_reader
+
+    rows = [["来料免检"], ["发运免检"], ["单件试制无成品仓储"], ["不设独立异常处理工序"]]
+    snapshot, sources, programs = frozen_sheet("uaes/U16", "PFD:4", "提交说明", rows)
+    (finding,) = run_audit(snapshot, sources, programs)["findings"]
+    assert finding["status"] == "PASS"
+    first, second, *_ = finding["proof"]["outcomes"]
+    first["witnesses"] = second["witnesses"]
+    target = snapshot.targets[0]
+    path = tmp_path / "source.xlsx"
+    path.write_bytes(sources[target.file_version_id])
+    paths = {target.file_version_id: path}
+    now = datetime.now()
+    rule = next(row["rule_to_check"] for row in target.rules["rules"] if row["id"] == "PFD:4")
+    result = ProofChecker.verify_clause_proof(
+        ClauseProof.model_validate(finding["proof"]),
+        target_version=target.file_version_id,
+        allowed_versions=sources.keys(),
+        rule_text=rule,
+        text_reader=proof_text_reader(paths, group=original_group(snapshot, paths, now) if batch else None),
+        field_criteria=_host_criteria(snapshot, programs, now)[target.file_version_id]["PFD:4"],
+    )
+    assert not result.ok and error in result.errors
+
+
 @pytest.mark.parametrize("tamper", ["destination", "wrong_page", "no_observation", "wrong_origin", "missing_negative"])
 def test_control_nodes_use_the_observed_arrow_not_the_display_text(tmp_path, monkeypatch, tamper):
     from datetime import datetime

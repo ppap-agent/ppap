@@ -16,6 +16,7 @@ from documents.table.address import ref
 
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.contracts import AuditInput, EvidenceSource
+from audit.models import ModelObservation
 from audit.tools.batch import version_of
 from audit.tools.compare import compact, fold_ascii_width
 from audit.tools.records import single
@@ -31,12 +32,8 @@ ISIR = ("初始样品检验报告", "ISIR", "材料报告", "检验报告")
 MATERIAL_LABELS = ("材料牌号", "材料", "材质", "Material", "MATERIAL")
 
 
-MATERIAL_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["material"],
-    "properties": {"material": {"type": ["string", "null"]}},
-}
+class TitleBlock(ModelObservation):
+    material: str | None
 
 
 MATERIAL_PROMPT = (
@@ -165,7 +162,7 @@ def drawing_title_material(item: AuditInput, reads: OriginalReads) -> tuple[list
         image, bbox = drawing_title_image(page)
         if page.rotation:
             bbox = list(fitz.Rect(bbox) * page.derotation_matrix)
-    material = transcribe([image], MATERIAL_PROMPT, MATERIAL_SCHEMA).get("material")
+    material = transcribe([image], MATERIAL_PROMPT, TitleBlock).material
     anchor = reads.record({"kind": "pdf_region", "page": 1, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}, material, version_of(item), visual=True)
     return ([material], (anchor,)) if material else ([], ())
 

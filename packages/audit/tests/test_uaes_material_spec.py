@@ -147,7 +147,7 @@ def test_drawing_title_cites_the_rendered_region(specification, tmp_path, monkey
 
     def transcribe(images, prompt, schema):
         assert len(images) == 1 and images[0].startswith(b"\x89PNG")
-        return {"material": field}
+        return schema(material=field)
 
     monkeypatch.setattr("audit.checker_lib.uaes.material_spec.transcribe", transcribe)
     result, [(loc, text)] = check(specification, path)

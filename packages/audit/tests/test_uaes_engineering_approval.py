@@ -422,3 +422,34 @@ def test_promise_observation_cannot_borrow_a_date_or_drop_its_context(monkeypatc
 
     monkeypatch.setattr(approval, "read_facts", read)
     assert approval.promise_reading(remarks, promises(remarks)[1]) == expected
+
+
+def test_pdf_cover_transcription_binds_each_field_to_its_own_observation(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from audit.checker_lib.uaes.evidence import OriginalReads
+    from audit.engine.runtime import bind_runtime
+
+    original = Original("target", tmp_path / "cover.pdf")
+    marks = {"尺寸": False, "材料": True, "性能": None, "试装": False}
+    roles = {role: {"signed": True, "date": f"2025-03-0{i}"} for i, role in enumerate(ROLES, 1)}
+    model = Mock(side_effect=[marks, roles])
+    with ExitStack() as opened, bind_runtime(SimpleNamespace(read_ocr_visual_facts=model)):
+        report = ApprovalReport(original, GroupContextInput(), SimpleNamespace(reads=OriginalReads(original)), opened, ())
+        monkeypatch.setattr(report, "rejected", lambda *_: None)
+        monkeypatch.setattr(report, "cover_signatures", lambda *_: None)
+        monkeypatch.setattr(report, "page_image", lambda: b"original")
+        results, failure = report.read_marks(None, None)
+        assert not failure
+        assert {k: v.state for k, v in results.items()} == {"尺寸": "absent", "材料": "present", "性能": "unreadable", "试装": "absent"}
+        for k, v in results.items():
+            (source,) = v.sources
+            assert k in source.excerpt and source.locator.page == 1
+            assert not any(other in source.excerpt for other in marks if other != k)
+        signatures = report.signed_dates(None)
+        for i, role in enumerate(ROLES, 1):
+            (source,) = report.signature_sources[role]
+            assert role in source.excerpt and source.locator.page == 1
+            assert signatures[role][1] == date(2025, 3, i)

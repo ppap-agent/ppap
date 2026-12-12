@@ -9,7 +9,7 @@ from audit.checker_lib.uaes.diagnostic_sites import occurrence
 from audit.checker_lib.uaes.engineering_approval import ApprovalReport, current_assertions, read_approval, read_promises
 from audit.checker_lib.uaes.evidence import unread_point
 from audit.checker_lib.uaes.resources import combine
-from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLES
+from audit.checker_lib.uaes.resources.engineering_approval import CATEGORIES, COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLES
 from audit.clauses import ClauseReadError, PreparedProof, clause
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
@@ -60,17 +60,16 @@ def _approval_outcomes(report: ApprovalReport) -> tuple[list[PointOutcome], tupl
         if failure.status == "NG":
             return [observed_defect("veto-read", _VETO, failure.message, _VETO_VISUAL, sources)], ()
         return [unread_point("veto-read", "封面否决栏", failure.message, sources)], ()
-    marked = [name for name, mark in marks.items() if mark == "present"]
-    unreadable = [name for name, mark in marks.items() if mark == "unreadable"]
+    marked = [name for name, mark in marks.items() if mark.state == "present"]
+    unreadable = [name for name, mark in marks.items() if mark.state == "unreadable"]
     if marked or unreadable:
-        visual_sources = tuple(source for source in report.tables.reads.sources if source.kind == "visual")
         points: list[PointOutcome] = [
             observed_defect(
                 f"veto:{name}",
                 _VETO,
                 f"封面否决列{name}有否决标记",
                 _VETO,
-                tuple(report.mark_sources.get(name, ())) or visual_sources,
+                marks[name].sources,
             )
             for name in marked
         ]
@@ -80,12 +79,12 @@ def _approval_outcomes(report: ApprovalReport) -> tuple[list[PointOutcome], tupl
                 "封面否决栏标记可辨认",
                 f"{name}否决栏勾选经视觉取证后仍无法读出，请人工复核",
                 _VETO_VISUAL,
-                tuple(report.mark_sources.get(name, ())) or visual_sources,
+                marks[name].sources,
             )
             for name in unreadable
         )
         return points, ()
-    if not marks or any(mark != "absent" for mark in marks.values()):
+    if marks.keys() != set(CATEGORIES) or any(mark.state != "absent" for mark in marks.values()):
         return [unread_point("veto-read", "封面否决栏", "未能从原件核实四项否决栏，需人工复核", tuple(report.tables.reads.sources))], ()
 
     remarks, remark_source = report.remark(sheet)
