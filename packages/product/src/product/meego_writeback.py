@@ -337,6 +337,7 @@ class Steps:
         reason: str | None = None,
         fields: Sequence[Mapping] | None = None,
         attempt: str | None = "",
+        handin_visit: datetime | None = None,
         review_visit: tuple[str | None, datetime] | None = None,
         rollback_from: tuple[str, str | None] | None = None,
         signature: Mapping | None = None,
@@ -371,6 +372,12 @@ class Steps:
             return flow_node(self.client.workflow(user_key, self.item), node_key)
 
         def observed(row: dict | None, state: str, *, sent: bool) -> dict | None:
+            # A release writes the field before requesting completion. Rollback can reuse this key in between.
+            if handin_visit is not None:
+                if not row or not row.get("began_at") or row.get("state") not in {"ongoing", "done"}:
+                    return {"state": "unknown"}
+                if row["began_at"] != handin_visit:
+                    return {"state": "reopened"}
             signed = None
             if review_visit:
                 began = (row or {}).get("began_at")

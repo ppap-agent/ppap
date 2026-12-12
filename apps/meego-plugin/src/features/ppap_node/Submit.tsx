@@ -194,7 +194,7 @@ export default function Submit({ at, item, node, summary, behind, reload, before
       });
       if (!agreed) return;
       try {
-        const body = { request_id: newId(), expected_round_id: summary.round?.id, ...(node ? { node_id: node } : {}) };
+        const body = { request_id: newId(), expected_round_id: summary.round?.id, expected_basis: summary.submission_basis, ...(node ? { node_id: node } : {}) };
         const { handin } = await call<{ handin?: Handin }>(`${where}/release`, { method: 'POST', body, beforeWrite });
         completed(handin, '已放行，资料已递交');
       } catch (error) {

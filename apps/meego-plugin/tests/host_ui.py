@@ -1558,6 +1558,7 @@ def test_the_review_nodes_owner_lets_a_round_through_only_after_confirming(brows
         page.evaluate("window.confirmAnswer = true")
         card.get_by_role("button", name="放行").click()
         eventually(page, lambda: len(case.releases) == 1)
+        assert case.releases[0]["expected_basis"] == "shown-selection"
         assert case.releases[0]["expected_round_id"] == "round-2" and UUID.match(case.releases[0]["request_id"]) and case.releases[0]["node_id"] == "node_supply"
         expect(card.locator(".semi-tag")).to_have_text("人工放行")
         if completed:

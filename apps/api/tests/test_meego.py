@@ -1849,10 +1849,9 @@ class HandoverSpace(WrittenSpace):
         return self.client.post(ITEM + "/review", json={**payload, **body}, headers=self.sqe)
 
     def release(self, headers: dict, who: str, **body):
-        self.acting(who)
-        return self.client.post(
-            ITEM + "/release", json={"request_id": str(uuid.uuid4()), "node_id": "node_handin", "expected_round_id": (self.handed() or {}).get("round_id"), **body}, headers=headers
-        )
+        shown = self.summary("node_handin", who=who, headers=headers)
+        payload = {"request_id": str(uuid.uuid4()), "node_id": "node_handin", "expected_round_id": (self.handed() or {}).get("round_id"), "expected_basis": shown["submission_basis"]}
+        return self.client.post(ITEM + "/release", json={**payload, **body}, headers=headers)
 
     def stored_review(self, round_id: str) -> dict | None:
         from product.store import meego_reviews
@@ -2047,6 +2046,66 @@ def test_stale_submission_keeps_its_intent_round_and_attachment_selection(auth_s
         assert (response.status_code, response.json()["error"]) == (409, "submission_changed")
         assert space.charged() == charged and space.host.node_calls == calls
         assert space.submission(audit["request_id"]) is None and space.submission(completion["request_id"]) is None
+
+
+def test_reopened_handin_invalidates_old_audit_and_free_completion(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        node = host.node("handin")
+        for intent in ("audit", "complete_node"):
+            if intent == "complete_node":
+                host.node_refusals[("handin", "confirm")] = (400, 20038, "Param missing", "测试必填(field_7zllh1) required")
+                space.handed_round(passed=True)
+                host.node_refusals.clear()
+            space.acting(space.supplier_key)
+            old = space.submit_command(space.supplier, node_id="node_handin")
+            assert old["intent"] == intent
+            charged, calls = space.charged(), list(host.node_calls)
+            node["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
+            refused = space.client.post(ITEM + "/submissions", json=old, headers=space.supplier)
+            assert (refused.status_code, refused.json()["error"]) == (409, "submission_changed")
+            assert space.submission(old["request_id"]) is None and space.charged() == charged and host.node_calls == calls
+            assert space.submit_command(space.supplier, node_id="node_handin")["intent"] == intent
+        node["actual_begin_time"] = ""
+        shown = space.summary("node_handin")
+        assert not shown["can_complete"] and not shown["can_submit"] and shown["block"]["code"] == "meego_unreadable"
+
+
+def test_reopened_handin_invalidates_old_release_even_for_the_same_round(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        space.handed_round(ng=1)
+        old = space.summary("node_handin", who=space.sqe_key, headers=space.sqe)
+        assert old["can_release"]
+        writes, calls = list(host.item_writes), list(host.node_calls)
+        host.node("handin")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
+        for stale in (old["submission_basis"], None, space.summary("node_handin")["submission_basis"]):
+            refused = space.release(space.sqe, space.sqe_key, expected_basis=stale)
+            assert (refused.status_code, refused.json()["error"]) == (409, "release_changed")
+        host.node("handin")["actual_begin_time"] = ""
+        assert not space.summary("node_handin", who=space.sqe_key, headers=space.sqe)["can_release"]
+        assert space.release(space.sqe, space.sqe_key).status_code == 409
+        assert host.item_writes == writes and host.node_calls == calls and host.values["field_ppap"] == "702"
+
+
+def test_reopening_handin_during_release_stops_the_completion(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        space.handed_round(ng=1)
+        calls, write = list(host.node_calls), host.write
+
+        def reopen(request, what):
+            result = write(request, what)
+            host.node("handin")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
+            return result
+
+        monkeypatch.setattr(host, "write", reopen)
+        result = space.release(space.sqe, space.sqe_key)
+        assert (result.status_code, result.json()["error"]) == (409, "handin_reopened")
+        assert host.node_calls == calls and host.node("handin")["status"] == 2
+        assert space.handed()["voided"] == "reopened" and not space.summary("node_handin")["can_complete"]
+        space.write_all()
+        assert host.values["field_ppap"] is None
 
 
 def test_material_selection_is_kept_from_display_through_preparation(auth_store_factory, monkeypatch):
@@ -2328,7 +2387,7 @@ def test_the_control_is_in_submit_confirm_or_read_only_mode_by_node_and_owner(au
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         client, host = space.client, space.host
         # Beside the review node runs another one of the SQE's that the hand-in node does not lead to.
-        host.nodes.append({"id": "node_side", "state_key": "side", "name": "并行节点", "status": 2, "owners": [space.sqe_key]})
+        host.nodes.append({"id": "node_side", "state_key": "side", "name": "并行节点", "status": 2, "owners": [space.sqe_key], "actual_begin_time": host.node("handin")["actual_begin_time"]})
 
         def mode(node_id: str | None, who: str, headers: dict) -> tuple:
             shown = space.summary(node_id, who=who, headers=headers)
