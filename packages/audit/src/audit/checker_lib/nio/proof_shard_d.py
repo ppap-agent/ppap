@@ -18,7 +18,7 @@ from typing import Any, Literal
 from documents.original import Original
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.checker_lib.report_headers import absent_header
+from audit.checker_lib.report_headers import ANNUAL_ANCHORS, absent_header
 from audit.clauses import PreparedProof, clause_rule_text, quote_clause
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.kinds import PpapDocumentType
@@ -479,13 +479,17 @@ def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
 # ── N16 零部件年度试验要求 ────────────────────────────────────────────────────────────────────────
 
 _ANNUAL = PpapDocumentType.ANNUAL_TEST_REQUIREMENTS
-ANNUAL_ANCHORS = ("质量等级", "试验项目", "测试频率", "供应商代码-全称", "供应商名称", "样本数量", "车型")
-ANNUAL_LABELS = (*ANNUAL_ANCHORS, "试验要求", "试验标准/方法", "试验要求栏", "签署栏")
-QUALITY_LEVEL = InSetExpect(allowed=("关键件", "重要件", "一般件"))
 BIENNIAL_ITEMS = InSetExpect(allowed=("ELV试验", "禁限用", "EMC试验"))
 BIENNIAL_FREQUENCY = InSetExpect(allowed=("每两年",)), "对应行的“测试频率”列内容必须为“每两年”"
 OTHER_FREQUENCY = InSetExpect(allowed=("每年", "每半年")), "对应行的“测试频率”列内容必须为“每年”或“每半年”"
 FREQUENCY_CRITERIA = tuple(ConditionalCriterion(*branch) for branch in (BIENNIAL_FREQUENCY, OTHER_FREQUENCY))
+
+
+def annual_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
+    assert carrier.workbook is not None
+    named = tuple(sheet for sheet in carrier.workbook.worksheets if compact(sheet.title) == "表格")
+    sheets, scope = carrier.select_sheets(content_anchors=ANNUAL_ANCHORS)
+    return named or sheets, scope
 
 
 @contextmanager
@@ -495,54 +499,12 @@ def annual(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str
         if early is not None:
             yield None, (), early, None
             return
-        assert carrier.workbook is not None
-        named = tuple(sheet for sheet in carrier.workbook.worksheets if compact(sheet.title) == "表格")
-        sheets, scope = carrier.select_sheets(content_anchors=ANNUAL_ANCHORS)
-        found = named or sheets
+        found, scope = annual_sheets(carrier)
         if not found:
             draft.fail("no-sheet", "原件须含年度试验要求表格", "原件没有名称为“表格”的工作表，也没有含年度试验要求表头的工作表", scope.searched_sources, scope=scope)
             yield None, (), draft.finish(), scope
             return
         yield draft, found, None, scope
-
-
-def annual_field(
-    doc: Original, batch: GroupContextInput, clause_id: str, role: str, aliases: Sequence[str], check: Callable[[Draft, Worksheet, Read[Any], ReadScope], None] | InSetExpect, absent: str, *quotes: str
-) -> Proof:
-    with annual(doc, batch, clause_id, *quotes) as (draft, sheets, early, _):
-        if early is not None:
-            return early
-        assert draft is not None
-        scopes: list[ReadScope] = []
-        for sheet in sheets:
-            spec = field_spec(*aliases, directions=("below",), max_offset=12, stop_labels=ANNUAL_LABELS)
-            facts, scope = draft.carrier.bind_fields(sheet, {role: spec}, max_rows=200, max_cols=60)
-            scopes.append(scope)
-            fact = facts[role]
-            if isinstance(check, InSetExpect):
-                draft.require_scalar(f"{sheet.title}!{role}", role, fact, check)
-            elif draft.filled(f"{sheet.title}!{role}", role, fact, ISSUE_BLANK, absent=absent, scope=scope):
-                assert isinstance(fact, Read)
-                check(draft, sheet, fact, scope)
-        return draft.finish(ReadScope.combine(*scopes), summary=f"{role}符合要求")
-
-
-def check_supplier_format(draft: Draft, sheet: Worksheet, fact: Read[Any], scope: ReadScope) -> None:
-    text = "".join(str(fact.raw).split())
-    if re.fullmatch(r"[A-Za-z0-9]+-.+", text):
-        draft.witness(fact.source)
-    else:
-        draft.fail(
-            f"{sheet.title}!供应商名称",
-            "供应商名称须为“供应商代码-供应商全称”",
-            f"供应商名称“{text}”不符合“供应商代码-供应商全称”格式",
-            [fact.source],
-            quotes=("且填写格式必须是：供应商代码-供应商全称",),
-        )
-
-
-def check_vehicle_filled(draft: Draft, sheet: Worksheet, fact: Read[Any], scope: ReadScope) -> None:
-    draft.witness(fact.source)
 
 
 def annual_columns(

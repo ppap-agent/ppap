@@ -570,6 +570,24 @@ def prove_trigger(carrier: CarrierWorkbook, rule: str, when: TriggeredColumn, se
     return ClauseProof(outcomes=tuple(outcomes))
 
 
+def _form_value(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact: RawFact[Any], expected: NonEmptyExpect | DelimitedPair) -> ClauseProof:
+    if isinstance(expected, NonEmptyExpect):
+        return check_scalar(fact, expected, point_id=point, field=role, rule_quote=rule)
+    outcome: PointOutcome
+    if isinstance(fact, MissingSlot):
+        outcome = violated_scope(carrier, point_id=point, requirement=f"填写{role}", observation=f"{role}缺失或为空", rule_text=rule, scope=fact.searched)
+    elif isinstance(fact, Unread):
+        outcome = undetermined_unread(carrier, point_id=point, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ())
+    elif is_blank_token(fact.raw):
+        return check_scalar(fact, NonEmptyExpect(), point_id=point, field=role, rule_quote=rule)
+    elif expected.accepts(str(fact.raw)):
+        outcome = Met(point_id=point, witnesses=(fact.source,))
+    else:
+        requirement = f"{role}须为“{expected.left}{expected.separator}{expected.right}”格式"
+        outcome = violated_scope(carrier, point_id=point, requirement=requirement, observation=f"{role}格式错误", rule_text=rule, sources=(fact.source,))
+    return ClauseProof(outcomes=(outcome,))
+
+
 def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields, select: Callable[[CarrierWorkbook, tuple[str, ...]], Mapping[str, RawFact[Any]]]) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(form.fields))
@@ -577,23 +595,7 @@ def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields, select: Ca
     outcomes: list[PointOutcome] = []
     checks: list[TargetCheckpoint] = []
     for role, expected in form.fields.items():
-        fact = facts[role]
-        if isinstance(expected, DelimitedPair):
-            if isinstance(fact, MissingSlot):
-                outcomes.append(violated_scope(carrier, point_id=role, requirement=f"填写{role}", observation=f"{role}缺失或为空", rule_text=rule, scope=fact.searched))
-                continue
-            if isinstance(fact, Unread):
-                outcomes.append(undetermined_unread(carrier, point_id=role, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ()))
-                continue
-            if isinstance(fact, Read) and fact.raw is not None and str(fact.raw).strip():
-                if expected.accepts(str(fact.raw)):
-                    outcomes.append(Met(point_id=role, witnesses=(fact.source,)))
-                else:
-                    requirement = f"{role}须为“{expected.left}{expected.separator}{expected.right}”格式"
-                    outcomes.append(violated_scope(carrier, point_id=role, requirement=requirement, observation=f"{role}格式错误", rule_text=rule, sources=(fact.source,)))
-                continue
-            expected = NonEmptyExpect()
-        proof = check_scalar(fact, expected, point_id=role, field=role, rule_quote=rule)
+        proof = _form_value(carrier, rule, role, role, facts[role], expected)
         outcomes.extend(proof.outcomes)
         checks.extend(proof.target_checks)
     gaps = tuple(item.gap for item in outcomes if isinstance(item, Undetermined) and isinstance(item.gap, UnreadGap))
@@ -667,6 +669,11 @@ def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select:
         if not selected.entries:
             if not any(isinstance(item, (Violated, Undetermined)) for item in selected.layout):
                 raise ClauseReadError("未取得应查字段或范围证据。", None)
+        elif isinstance(each.predicate, DelimitedPair):
+            for point, fact in selected.entries:
+                proof = _form_value(carrier, rule, point, role, fact, each.predicate)
+                outcomes.extend(proof.outcomes)
+                checks.extend(proof.target_checks)
         elif isinstance(each.predicate, Marked):
             for point, fact in selected.entries:
                 outcomes.append(_mark(carrier, rule, point, role, fact, each.predicate))

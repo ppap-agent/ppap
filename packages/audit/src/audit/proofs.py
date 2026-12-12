@@ -1169,8 +1169,12 @@ class DelimitedPair:
     separator: str
     left: str
     right: str
+    code_prefix: bool = False
 
     def accepts(self, value: str) -> bool:
+        if self.code_prefix:
+            code, _, name = "".join(value.split()).partition(self.separator)
+            return code.isascii() and code.isalnum() and bool(name)
         parts = value.split(self.separator)
         return len(parts) == 2 and all(part.strip() for part in parts)
 
@@ -1231,11 +1235,11 @@ class EachCriterion:
 
     customer: str
     subjects: tuple[str, ...]
-    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect | DecimalPlaces | Marked
+    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect | DecimalPlaces | Marked | DelimitedPair
     field: str | None = None
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
-        if isinstance(self.predicate, (DecimalPlaces, Marked)):
+        if isinstance(self.predicate, (DecimalPlaces, Marked, DelimitedPair)):
             return {}
         return dict.fromkeys(self.fields, self.predicate)
 

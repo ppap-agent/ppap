@@ -758,3 +758,50 @@ def test_issue_closure_requires_the_trigger_and_the_description_from_the_same_sh
     book.save(path)
     book.close()
     assert check(Original("target", path), batch).status == "PASS"
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+@pytest.mark.parametrize("number", [1, 3, 6])
+def test_annual_fields_apply_to_each_selected_sheet(tmp_path, customer, number):
+    from audit.checkers.li.L16 import checker as li
+    from audit.checkers.nio.N16 import checker as nio
+    from audit.presets import preset_clause_text
+
+    check = (
+        {1: li.clause_1, 3: li.clause_3, 6: li.clause_6}[number]
+        if customer == "理想"
+        else {
+            1: nio.quality_level_is_a_listed_level,
+            3: nio.supplier_name_is_code_dash_full_name,
+            6: nio.vehicle_model_is_filled,
+        }[number]
+    )
+    book = Workbook()
+    first = book.active
+    first.title = "年度试验甲"
+    first.append(["质量等级", "供应商名称", "车型"])
+    first.append(["一般件", "A9-测试-工厂", "A1"])
+    path = tmp_path / "annual.xlsx"
+    batch = GroupContextInput(audit_at=datetime(2031, 6, 15))
+    book.save(path)
+    original = check(Original("target", path), batch)
+    assert original.status == "PASS"
+    second = book.copy_worksheet(first)
+    second.title = "年度试验乙"
+    second["A2"], second["B2"], second["C2"] = "其他", "无代码", "NA"
+    book.save(path)
+    assert check(Original("target", path), batch).status == "NG"
+    verified = ProofChecker.verify_clause_proof(
+        original.proof,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=preset_clause_text(customer, check.identifier),
+        text_reader=_proof_text_reader({"target": path}),
+        field_criteria=check.criteria_at(batch.audit_at),
+    )
+    assert not verified.ok
+    second["A2"], second["B2"] = None, None
+    second["A16"], second["B16"], second["C16"] = "重要件", "A8-测试", "A2"
+    book.save(path)
+    book.close()
+    assert check(Original("target", path), batch).status == "PASS"

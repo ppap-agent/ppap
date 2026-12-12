@@ -682,7 +682,6 @@ def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
 
 ANNUAL_TYPE = PpapDocumentType.ANNUAL_TEST_REQUIREMENTS
 _ANNUAL_SHEET: dict[str, Any] = {"include": ("表格",), "content_anchors": ("零部件年度试验要求", "试验要求栏"), "fallback_all": True}
-QUALITY_LEVEL = InSetExpect(allowed=("关键件", "重要件", "一般件"))
 BIENNIAL_ITEMS = InSetExpect(allowed=("ELV试验", "禁限用", "EMC试验"))
 BIENNIAL_FREQUENCY = InSetExpect(allowed=("每两年",)), "对应行的“测试频率”列内容必须为“每两年”"
 OTHER_FREQUENCY = InSetExpect(allowed=("每年", "每半年")), "对应行的“测试频率”列内容必须为“每年”或“每半年”"
@@ -707,52 +706,6 @@ def _each_annual_sheet(doc: Original, rule_text: str, body: Callable[[Ledger, Ca
         for sheet in sheets:
             body(ledger, carrier, sheet)
         return ledger.finish(summary)
-
-
-def _below(carrier: CarrierWorkbook, sheet: Worksheet, role: str, aliases: Sequence[str], *, reach: int = 3, stops: Sequence[str] = ()) -> tuple[RawFact[Any], ReadScope]:
-    facts, scope = carrier.bind_fields(sheet, {role: FieldBindSpec(tuple(aliases), directions=("below",), max_offset=reach, stop_labels=tuple(stops))}, max_rows=220, max_cols=80)
-    return facts[role], scope
-
-
-def annual_rule_1(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“关键件”、“重要件”、“一般件”之一", "质量等级")
-
-    def body(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet) -> None:
-        fact, scope = _below(carrier, sheet, "质量等级", ("质量等级",), reach=3)
-        ledger.scope(scope)
-        ledger.require_scalar(f"{sheet.title}:level", "质量等级", fact, QUALITY_LEVEL, *quotes)
-
-    return _each_annual_sheet(doc, rule_text, body, "“质量等级”为“关键件”“重要件”“一般件”之一")
-
-
-def annual_rule_3(doc: Original, rule_text: str) -> Proof:
-    quotes = ("供应商代码-供应商全称", "供应商名称内容必填")
-
-    def body(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet) -> None:
-        fact, scope = _below(carrier, sheet, "供应商名称", ("供应商代码-全称", "供应商名称"), reach=3)
-        ledger.scope(scope)
-        if check_filled(ledger, "供应商名称", fact, base=f"{sheet.title}:supplier", na_blank=True, quotes=quotes, scope=scope) and isinstance(fact, Read):
-            if re.fullmatch(r"[A-Za-z0-9]+-.+", "".join(str(fact.raw).split())) is None:
-                ledger.violate(
-                    f"{sheet.title}:supplier-format",
-                    "供应商名称须为“供应商代码-供应商全称”格式",
-                    f"供应商名称“{text_of(fact)}”不是“供应商代码-供应商全称”格式",
-                    fact.source,
-                    quotes=quotes,
-                )
-
-    return _each_annual_sheet(doc, rule_text, body, "供应商名称已填写且为“供应商代码-供应商全称”格式")
-
-
-def annual_rule_6(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“车型”字段对应的内容不为空", "车型")
-
-    def body(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet) -> None:
-        fact, scope = _below(carrier, sheet, "车型", ("车型",), reach=8, stops=("试验要求栏", "签署栏"))
-        ledger.scope(scope)
-        check_filled(ledger, "车型", fact, base=f"{sheet.title}:model", na_blank=True, quotes=quotes, scope=scope)
-
-    return _each_annual_sheet(doc, rule_text, body, "“车型”已填写")
 
 
 def _annual_table(
@@ -870,12 +823,9 @@ __all__ = [
     "Ledger",
     "Proof",
     "UnreadableOriginal",
-    "annual_rule_1",
     "annual_rule_2",
-    "annual_rule_3",
     "annual_rule_4",
     "annual_rule_5",
-    "annual_rule_6",
     "capacity_fields",
     "capacity_rule_2",
     "capacity_rule_3",
