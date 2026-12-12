@@ -133,7 +133,30 @@ def pytest_runtest_makereport(item, call):
 
 
 @pytest.fixture
-def core_system(monkeypatch, tmp_path):
+def install_workflow_checker(monkeypatch):
+    """Install the test's own checker in the release catalog and the matching executor image."""
+    from types import ModuleType
+
+    from product.store.suites import repository_leaves
+
+    catalog = repository_leaves().copy()
+    executor = catalog.copy()
+
+    def install(leaf, *, update_executor=True):
+        catalog[leaf.suite_key] = leaf
+        monkeypatch.setattr("product.store.suites.repository_leaves", lambda: catalog.copy())
+        if update_executor:
+            executor[leaf.suite_key] = leaf
+            monkeypatch.setattr("audit.standard_suites.predefined_directory_suites", lambda: tuple(executor.values()))
+            module = ModuleType(f"audit.checkers.{leaf.source_path.replace('/', '.')}.checker")
+            monkeypatch.setitem(sys.modules, module.__name__, module)
+            exec(leaf.files["checker.py"], module.__dict__)
+
+    return install
+
+
+@pytest.fixture
+def core_system(monkeypatch, tmp_path, install_workflow_checker):
     """Explicit product/Core fixture, substituting RPC and guest OS boundaries only.
 
     Admission, immutable Suite bytes, original lookup, Controller authorization,
@@ -288,8 +311,7 @@ def core_system(monkeypatch, tmp_path):
             from product.store.suites import repository_leaves
 
             principal = store.principal_for_fixture(subject)
-            leaves = repository_leaves()
-            leaf = leaves["理想:L08"]
+            leaf = repository_leaves()["理想:L08"]
             current = presets.customer_presets()
             clause = presets.PresetClause("1", "1", "资料", "原件资料已经就绪", "原件:A1")
             entries = tuple(replace(preset, clauses=preset_clauses or (clause,)) if preset.entry_id == leaf.source_entry else preset for preset in current)
@@ -322,7 +344,7 @@ def check(doc, batch):
             code += "".join(f"\ncheck_{index} = clause({item.id!r}, title={item.text!r})(check)\n" for index, item in enumerate(preset_clauses or (clause,)))
             files = {"checker.py": code.encode(), "rules.json": json.dumps(rules, ensure_ascii=False).encode()}
             shipped = replace(leaf, files=files, entrypoints=rules["checker_binding"])
-            monkeypatch.setattr("product.store.suites.repository_leaves", lambda: {**leaves, leaf.suite_key: shipped})
+            install_workflow_checker(shipped)
             suites = SuiteStore(store.settings, store.objects, role="migrator")
             install_official_sources(suites, [shipped])
             with suites._conn() as conn:

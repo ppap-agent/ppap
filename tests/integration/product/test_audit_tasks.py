@@ -379,7 +379,7 @@ def check(doc, batch):
 
 
 @pytest.fixture
-def publish_control_plan_release(task_system, monkeypatch):
+def publish_control_plan_release(task_system, monkeypatch, install_workflow_checker):
     """Use a small repository release for workflow tests; don't publish through tenant heads."""
     from audit import presets
     from product.rules import install_customer_presets
@@ -389,17 +389,15 @@ def publish_control_plan_release(task_system, monkeypatch):
     client, worker = task_system
     leaves = repository_leaves()
     current = {preset.entry_id: preset for preset in presets.customer_presets()}
-    release_leaves = dict(leaves)
 
-    def release(title="客户控制计划", requirement="必须填写零件号", *, group="L08", checker_source=PART_NUMBER_CHECKER):
+    def release(title="客户控制计划", requirement="必须填写零件号", *, group="L08", checker_source=PART_NUMBER_CHECKER, update_executor=True):
         commercial = leaves[f"理想:{group}"]
         clause = presets.PresetClause("1", "1", "身份", requirement, "原件:C1")
         current[group] = replace(current[group], title=title, clauses=(clause,))
         monkeypatch.setattr(presets, "customer_presets", lambda: tuple(current.values()))
         rules = {**json.loads(commercial.files["rules.json"]), **presets.preset_rule_body("理想", group), "checker_binding": {"1": "checker:check"}}
         checker = replace(commercial, files={"checker.py": checker_source.encode(), "rules.json": json.dumps(rules, ensure_ascii=False).encode()}, entrypoints=rules["checker_binding"])
-        release_leaves[checker.suite_key] = checker
-        monkeypatch.setattr("product.store.suites.repository_leaves", lambda: dict(release_leaves))
+        install_workflow_checker(checker, update_executor=update_executor)
         suites = SuiteStore(worker.settings, worker.objects, role="migrator")
         install_official_sources(suites, [checker])
         with suites._conn() as conn:
@@ -2005,7 +2003,8 @@ def test_confirmation_freezes_three_matched_targets_once_and_restores_the_same_r
     assert {row["file_version_id"]: row["rule_version_id"] for row in round["inputs"]} == {file["file_version_id"]: rule["id"] for file, rule in zip(files, rules)}
     assert all(row["role"] == "target" for row in round["inputs"])
     assert all(row["audit"]["round_id"] == accepted["round_id"] for row in accepted["files"])
-    publish_control_plan_release(group="L07", checker_source=PART_NUMBER_CHECKER + "\n# New immutable program after admission\n")
+    # The admitted round still runs on the executor built for its original release.
+    publish_control_plan_release(group="L07", update_executor=False, checker_source=PART_NUMBER_CHECKER + "\n# New immutable program after admission\n")
     assert client.post(path + "/confirm", json=command).json() == accepted
     client.cookies.clear()
     assert client.post("/isolated-dev/sessions", json={"subject": "alice"}).status_code == 200

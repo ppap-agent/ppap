@@ -24,7 +24,7 @@ from worker import process_claimed
 
 
 @pytest.mark.parametrize("fault", ["native", "uninstalled", "no-reader", "corrupt-source"])
-def test_u08_api_worker_keeps_selected_source_under_failures(auth_store_factory, core_system, v4_objects, monkeypatch, audit_round, fault):
+def test_u08_api_worker_keeps_selected_source_under_failures(auth_store_factory, core_system, v4_objects, monkeypatch, audit_round, install_workflow_checker, fault):
     settings = Settings(usage_charge_enabled=False, feishu_notifications_enabled=False, feishu_app_id="u08-source-boundary", git_sha="a" * 40, platform_operators="u08-source-boundary:operator")
     admin = auth_store_factory(settings, objects=v4_objects)
     principal = admin.upsert_feishu_identity("u08-source-boundary", "operator")
@@ -56,7 +56,7 @@ def test_u08_api_worker_keeps_selected_source_under_failures(auth_store_factory,
         formats.value = ast.parse("frozenset()", mode="eval").body
         selected_source = replace(selected_source, files={**selected_source.files, "checker.py": (ast.unparse(program) + "\n").encode()})
         available["UAES:U08"] = selected_source
-        monkeypatch.setattr("product.store.suites.repository_leaves", lambda: available)
+        install_workflow_checker(selected_source)
     install_keys = [key for key in order if not (key == "UAES:U08" and fault == "uninstalled")]
     installed = install_official_sources(suites, [available[key] for key in install_keys])
     revisions = {row["suite_key"]: row["revision_id"] for row in installed}
