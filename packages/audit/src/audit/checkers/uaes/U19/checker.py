@@ -12,7 +12,7 @@ from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATI
 from audit.clauses import ClauseReadError, PreparedProof, clause
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
-from audit.models import Locator, PdfPage
+from audit.models import Locator
 from audit.proofs import ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
 from audit.tools.batch import version_of
 
@@ -71,12 +71,6 @@ def clause_1(report: ApprovalReport) -> PreparedProof:
 def _approval_outcomes(report: ApprovalReport) -> tuple[list[PointOutcome], tuple[str, ...]]:
     sheet, section = report.cover()
     marks, failure = report.read_marks(sheet, section)
-    # Native PDF geometry describes marks in a region. The count is an observation of
-    # drawn shapes, so the text layer cannot verify the observation as an excerpt.
-    geometry = {source: source.model_copy(update={"kind": "visual"}) for source in report.tables.reads.sources if isinstance(source.locator, PdfPage) and source.excerpt.startswith("封面否决列：")}
-    if geometry:
-        report.tables.reads.sources[:] = [geometry.get(source, source) for source in report.tables.reads.sources]
-        report.mark_sources.update({name: [geometry.get(source, source) for source in sources] for name, sources in report.mark_sources.items()})
     if failure:
         sources = tuple(report.tables.reads.sources)
         if failure.status == "ERR":

@@ -134,7 +134,7 @@ class ReportBlocksTests(unittest.TestCase):
             with self.assertRaises(FeishuWritebackError):
                 report_blocks(body)
 
-    def test_pdf_cell_report_preserves_original_page_and_table_coordinates(self):
+    def test_pdf_cell_report_shows_original_page_and_excerpt(self):
         body = self.body()
         body["inputs"][0]["original_filename"] = "audit.pdf"
         locator = {"kind": "pdf_cell", "page": 3, "row": 12, "column": 4}
@@ -146,7 +146,7 @@ class ReportBlocksTests(unittest.TestCase):
         blocks = report_blocks(body)
         text = "\n".join(part["text_run"]["content"] for block in blocks for value in block.values() if isinstance(value, dict) for part in value["elements"])
         self.assertIn("audit.pdf（待审）", text)
-        self.assertIn("位置：第 3 页表格第 12 行第 4 列", text)
+        self.assertIn("位置：第 3 页；原文摘录", text)
         self.assertIn("原文摘录：缺少签字", text)
         self.assertNotIn("Sheet", text)
         self.assertEqual(body["findings"][0]["status"], "NG")
@@ -221,7 +221,7 @@ class ReportBlocksTests(unittest.TestCase):
             "UNABLE · R1 · 条款",
             "修订后的频次要求",
             "flow.pdf（参考）",
-            "位置：第 3 页第 2 段",
+            "位置：第 3 页；原文摘录",
             "原文摘录：流程记录",
             "无法判断原因：unresolved_relation",
         ):
@@ -303,7 +303,7 @@ class ReportBlocksTests(unittest.TestCase):
             "R3 · 特殊要求：无对应内置检查，需人工核对",
             "工作表「控制计划」B2",
             "工作表「控制计划」C3:D8",
-            "第 4 页第 7 段",
+            "位置：第 4 页；原文摘录",
             "第 9 段",
             "第 2 个表格第 3 行第 4 列",
             "flow.pdf（参考）",

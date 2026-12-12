@@ -333,9 +333,16 @@ class ApprovalReport:
     def pdf(self) -> bool:
         return str(self.doc.path).lower().endswith(".pdf")
 
-    def pdf_witness(self, page: int, bounds: Any, text: str) -> EvidenceSource:
-        locator = {"kind": "pdf_region", "page": page, "bbox": [round(float(value), 2) for value in bounds], "coordinate_system": "pdf_points_unrotated"}
-        source = evidence_source(self.doc.file_version_id, locator, text)
+    def pdf_witness(self, page: int, bounds: Any, visual_observation: str | None = None) -> EvidenceSource:
+        import fitz
+
+        locator = {"kind": "pdf_region", "page": page, "bbox": list(bounds), "coordinate_system": "pdf_points_unrotated"}
+        if visual_observation is None:
+            with fitz.open(self.doc.path) as original:
+                excerpt = original[page - 1].get_text(clip=bounds)
+        else:
+            excerpt = visual_observation
+        source = evidence_source(self.doc.file_version_id, locator, excerpt, visual=visual_observation is not None)
         self.tables.reads.include((source,))
         return source
 
@@ -581,7 +588,7 @@ class ApprovalReport:
                 ]
             if len(matches) != 1:
                 raise unable("封面备注未能唯一对应到 PDF 原页的备注栏，需复核原件。")
-            return remarks, self.pdf_witness(1, matches[0], remarks)
+            return remarks, self.pdf_witness(1, matches[0])
         return remarks, self.tables.cite(sheet, cell.row_index, cell.col_index)
 
     def table_signatures(self, sheet: Sheet) -> dict[str, tuple[str, date | None]] | None:
@@ -653,7 +660,7 @@ class ApprovalReport:
                 area = fitz.Rect(label)
                 for rect, _text in entry:
                     area |= rect
-                self.signature_sources[role] = (self.pdf_witness(1, area, f"{role}：{name} {day or ''}".strip()),)
+                self.signature_sources[role] = (self.pdf_witness(1, area),)
             signed[role] = (name, day)
         # A blank in the extracted text need not be a blank on the cover (e.g. vector ink).
         # Use the existing visual sign-off read before reporting a missing name or date.

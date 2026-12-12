@@ -6,6 +6,8 @@ import re
 from decimal import Decimal
 from typing import Any, Literal
 
+from audit.proofs import BoundsCriterion
+
 STRICT_OK_TOKENS = {"ok", "合格"}
 GEOMETRIC_STANDARD_PREFIXES = ("位置度", "同轴度", "圆柱度", "平面度", "垂直度", "平行度")
 PURE_NOMINAL_STANDARD_RE = re.compile(r"(?:\d+\s*[xX×]\s*)?[Φφ]?-?\d+(?:\.\d+)?")
@@ -39,57 +41,57 @@ def normalize_quality_standard_text(value: Any) -> str:
     return normalized
 
 
-def parse_quality_standard_range(value: Any) -> tuple[float, float] | None:
+def parse_quality_standard_range(value: Any) -> BoundsCriterion | None:
     normalized = normalize_quality_standard_text(value)
     s = re.sub(r"^\d+\s*[xX×]\s*", "", normalized)
     s = re.sub(r"^[Φφ]", "", s)
 
     match = re.fullmatch(r"[rR]?\s*(\d+\.?\d*)\s*max", s, flags=re.IGNORECASE)
     if match:
-        return (0.0, float(match.group(1)))
+        return BoundsCriterion(unit="原值", lower=Decimal(0), upper=Decimal(match.group(1)))
 
     match = re.fullmatch(r"(-?\d+\.?\d*)\s*min", s, flags=re.IGNORECASE)
     if match:
-        return (float(match.group(1)), float("inf"))
+        return BoundsCriterion(unit="原值", lower=Decimal(match.group(1)))
 
     match = re.fullmatch(r"(-?\d+\.?\d*)\s*±\s*(\d+\.?\d*)(?:\s*[a-zA-Z]*)?", s)
     if match:
-        base, tolerance = map(float, match.groups())
-        return (base - tolerance, base + tolerance)
+        base, tolerance = map(Decimal, match.groups())
+        return BoundsCriterion(unit="原值", lower=base - tolerance, upper=base + tolerance)
 
     match = re.fullmatch(r"(-?\d+\.?\d*)\s*\+\s*(\d+\.?\d*)\s*/\s*-\s*(\d+\.?\d*)", s)
     if match:
-        base, upper_tol, lower_tol = map(float, match.groups())
-        return (base - lower_tol, base + upper_tol)
+        base, upper_tol, lower_tol = map(Decimal, match.groups())
+        return BoundsCriterion(unit="原值", lower=base - lower_tol, upper=base + upper_tol)
 
     match = re.fullmatch(r"(-?\d+\.?\d*)\s*\(\s*\+?(\d+\.?\d*)\s*[,/]\s*(-?\d+\.?\d*)\s*\)", s)
     if match:
-        base = float(match.group(1))
-        upper_tol = float(match.group(2))
-        lower_tol = float(match.group(3))
-        return (base + min(lower_tol, upper_tol), base + max(lower_tol, upper_tol))
+        base = Decimal(match.group(1))
+        upper_tol = Decimal(match.group(2))
+        lower_tol = Decimal(match.group(3))
+        return BoundsCriterion(unit="原值", lower=base + min(lower_tol, upper_tol), upper=base + max(lower_tol, upper_tol))
 
     match = re.fullmatch(r"(-?\d+\.?\d*)\s*\+\s*(\d+\.?\d*)", s)
     if match:
-        base, upper_tol = map(float, match.groups())
-        return (base, base + upper_tol)
+        base, upper_tol = map(Decimal, match.groups())
+        return BoundsCriterion(unit="原值", lower=base, upper=base + upper_tol)
 
     match = re.fullmatch(r"(-?\d+\.?\d*)\s*/\s*-\s*(\d+\.?\d*)", s)
     if match:
-        base, lower_tol = map(float, match.groups())
-        return (base - lower_tol, base)
+        base, lower_tol = map(Decimal, match.groups())
+        return BoundsCriterion(unit="原值", lower=base - lower_tol, upper=base)
 
     match = re.fullmatch(r"(?:≤|<=)\s*(-?\d+\.?\d*)", s)
     if match:
-        return (0.0, float(match.group(1)))
+        return BoundsCriterion(unit="原值", upper=Decimal(match.group(1)))
 
     match = re.fullmatch(r"(?:<|＜)\s*(-?\d+\.?\d*)", s)
     if match:
-        return (0.0, float(match.group(1)))
+        return BoundsCriterion(unit="原值", upper=Decimal(match.group(1)), upper_inclusive=False)
 
     match = re.fullmatch(r"[rR][aA]?\s*(\d+\.?\d*)", s)
     if match:
-        return (0.0, float(match.group(1)))
+        return BoundsCriterion(unit="原值", lower=Decimal(0), upper=Decimal(match.group(1)))
 
     return None
 
@@ -105,7 +107,7 @@ def contains_strict_ok_token(value: Any) -> bool:
     return any(token in STRICT_OK_TOKENS for token in split_tokens(value))
 
 
-def classify_quality_standard(value: Any) -> tuple[str, tuple[float, float] | None]:
+def classify_quality_standard(value: Any) -> tuple[str, BoundsCriterion | None]:
     numeric_range = parse_quality_standard_range(value)
     if numeric_range is not None:
         return "numeric_range", numeric_range
@@ -118,7 +120,7 @@ def classify_quality_standard(value: Any) -> tuple[str, tuple[float, float] | No
     if matched_prefix is not None:
         suffix = normalized.removeprefix(matched_prefix)
         if suffix and re.fullmatch(r"-?\d+(?:\.\d+)?", suffix):
-            return "numeric_range", (0.0, float(suffix))
+            return "numeric_range", BoundsCriterion(unit="原值", lower=Decimal(0), upper=Decimal(suffix))
 
     if PURE_NOMINAL_STANDARD_RE.fullmatch(normalized):
         return "recognized_non_range", None
@@ -193,7 +195,7 @@ def comparable_unit(standard_unit: str, row_unit: str, sample_units: set[str]) -
     return standard_unit or row_unit or next(iter(explicit), ""), None
 
 
-def in_unit(number: Decimal, unit: str, target: str) -> float:
+def in_unit(number: Decimal, unit: str, target: str) -> Decimal:
     if not unit or unit == target:
-        return float(number)
-    return float(number * Decimal(_UNITS[unit][1]) / Decimal(_UNITS[target][1]))
+        return number
+    return number * Decimal(_UNITS[unit][1]) / Decimal(_UNITS[target][1])

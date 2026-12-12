@@ -4,20 +4,21 @@ from decimal import Decimal
 from typing import Any
 
 from audit.checker_lib.li.proof_shard_a import (
-    CAPACITY,
     CAPACITY_CHARTS,
+    CAPACITY_COLUMNS,
+    CAPACITY_TITLE,
     Findings,
+    capacity_tables,
     grids,
     open_report,
     rule_text,
     short_term_cpk,
-    table_grids,
 )
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.proofs import BoundsCriterion, ClauseProof, InSetExpect
-from audit.tools.audit_ir import RawFact, check_bounds
+from audit.tools.audit_ir import RawFact, Read, Unread, check_bounds
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, issue_proof
 from documents.original import Original
 
@@ -41,30 +42,47 @@ def _phase(doc: Original, batch: GroupContextInput, *, cpk: bool) -> ClauseProof
         if carrier.issue:
             return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的产品过程CCSC特性管理清单")
         findings = Findings(carrier, rule)
-        candidates, scope = table_grids(carrier, CAPACITY)
+        candidates, scope = capacity_tables(carrier)
         findings.add_scope(scope)
         if not candidates:
-            findings.missing("CCSC主表", "未找到产品过程CCSC特性管理清单", scope.searched_sources, CAPACITY.titles)
+            findings.missing("CCSC主表", "未找到产品过程CCSC特性管理清单", scope.searched_sources, (CAPACITY_TITLE,))
         elif len(candidates) > 1:
             findings.defect("CCSC主表", "应有唯一的产品过程CCSC特性管理清单", "匹配到多张CCSC主表", *scope.searched_sources)
         else:
-            table = findings.require_table(candidates[0], CAPACITY, (_PROCESS, role))
-            if table is not None:
+            grid, tables = candidates[0]
+            if not tables:
+                findings.missing("明细表头", f"未找到“{_PROCESS}、{role}”对应的表头", (grid.region(),), (*CAPACITY_COLUMNS[_PROCESS], *CAPACITY_COLUMNS[role]))
+            for index, table in enumerate(tables):
+                headings = []
+                for name in (_PROCESS, role):
+                    if name not in table.columns:
+                        findings.missing(name, f"本段表头缺少“{name}”列", (grid.region(table.header, table.header),), CAPACITY_COLUMNS[name])
+                        continue
+                    heading = carrier.translate_fact(grid.cell(*table.columns[name]))
+                    if isinstance(heading, Read):
+                        headings.append(heading.source)
+                    elif isinstance(heading, Unread):
+                        findings.gap(name, heading.reason, *((heading.source,) if heading.source else ()))
+                if len(headings) != 2:
+                    continue
+                last_row = tables[index + 1].header - 1 if index + 1 < len(tables) else grid.sheet.max_row
                 proof = carrier.check_column_rows(
-                    table.grid.sheet,
-                    first_row=table.data_start(_PROCESS),
+                    grid.sheet,
+                    first_row=max(table.data_start(_PROCESS), table.data_start(role)),
+                    last_row=last_row,
                     key_col=table.columns[_PROCESS][1],
                     value_col=table.columns[role][1],
                     field=role,
                     criterion=_PHASE_CPK if cpk else _PHASE_DECISION,
                     rule_quote=rule,
                     stop_at_empty_key=False,
-                    skip_keys=("NA", *CAPACITY.aliases[_PROCESS]),
+                    skip_keys=("NA",),
+                    point_ids=findings.seen,
                 )
                 if proof is not None:
                     findings.add_proof(proof)
-                else:
-                    findings.defect(_PROCESS, "CCSC数据区应有有效工序流程编号", "未识别到有效的工序流程编号数据行", table.grid.region(table.header))
+            if not findings.outcomes:
+                findings.defect(_PROCESS, "CCSC数据区应有有效工序流程编号", "未识别到有效的工序流程编号数据行", *(grid.region(table.header) for table in tables))
         return findings.finish()
 
 

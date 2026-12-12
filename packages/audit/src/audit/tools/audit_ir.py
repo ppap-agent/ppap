@@ -1,12 +1,13 @@
 """Source-bound operands for composing audit checks. These types do not make business decisions."""
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Generic, Literal, TypeAlias, TypeVar
 
 from documents.original import scalar
 
+from audit.clause_execution import record_checkpoint
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine.fluent import Row, Sheet
 from audit.proofs import (
@@ -26,7 +27,6 @@ from audit.proofs import (
     Undetermined,
     Violated,
     bound_value,
-    record_checkpoint,
 )
 from audit.proofs import (
     ReadScope as ReadScope,
@@ -135,6 +135,16 @@ def _non_read(
 
 def _text_value(fact: Read[Any]) -> str:
     return "" if fact.raw is None else str(scalar(fact.raw))
+
+
+def rows_with_value(field: str, required: NonEmptyExpect) -> Callable[[Mapping[str, RawFact[Any]]], bool]:
+    """Exclude a row only when its bound discriminator was read and the clause considers it blank."""
+
+    def include(fields: Mapping[str, RawFact[Any]]) -> bool:
+        value = fields[field]
+        return not isinstance(value, Read) or not required.is_violated_by(_text_value(value))
+
+    return include
 
 
 def _bound_check(

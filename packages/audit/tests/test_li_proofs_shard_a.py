@@ -389,6 +389,58 @@ def _characteristics():
     return book
 
 
+@pytest.mark.parametrize(("index", "role", "other", "bad", "good"), [(0, "P阶段Cpk结果", "P阶段结果判定", 1.20, 1.60), (1, "P阶段结果判定", "P阶段Cpk结果", "未达标", "达标")])
+@pytest.mark.parametrize("reordered", [False, True])
+def test_l06_each_printed_header_binds_its_own_rows(tmp_path, index, role, other, bad, good, reordered):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "产品过程CCSC特性管理清单"
+    sheet.append(["工序流程编号", role, "备注"])
+    sheet.append(["OP10", bad, "孔径"])
+    sheet.append(['="OP30"', good])
+    sheet.append(["OP10", good, f"本列不是{other}"])
+    sheet.append([other, "工序流程编号", role] if reordered else ["工序流程编号", role, other])
+    sheet.append(["说明", "OP10", good] if reordered else ["OP10", good, "说明"])
+    sheet.append(["说明", "OP20", good] if reordered else ["OP20", good, "说明"])
+    path = tmp_path / "continued.xlsx"
+    book.save(path)
+    rule = leaf_rules("理想", "L06")["rules"][index]
+    proof = _proof(Original("target", path), rule["id"], rule["rule_to_check"])
+    assert proof.status == "NG"
+    last = "C" if reordered else "B"
+    assert [c.locator.cell for c in proof.target_checks] == ["B2", "B4", f"{last}6", f"{last}7"]
+    assert len({c.point_id for c in proof.target_checks}) == 4
+    defect, gap = proof.proof_points()
+    assert defect.source.locator.cell == "B2"
+    assert gap.sources[0].locator.cell == "A3"
+    omitted = proof.model_copy(update={"target_checks": proof.target_checks[2:]})
+    assert not ProofChecker.verify_clause_proof(
+        omitted, target_version="target", allowed_versions={"target"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"target": path}), review_of=proof
+    ).ok
+
+
+@pytest.mark.parametrize("extra_table", [False, True])
+def test_l06_excludes_prose_and_finds_a_physical_header_beyond_the_preface(tmp_path, extra_table):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "过程能力"
+    sheet.append(["说明：请填写工序流程编号", "说明：请填写P阶段Cpk结果"])
+    sheet.append(["OP-示例", 1.60])
+    sheet["E81"], sheet["F81"] = "工序流程编号", "P阶段Cpk结果"
+    sheet["E82"], sheet["F82"] = "OP10", 1.20
+    other = book.create_sheet("填写说明")
+    other.append(["P阶段Cpk结果应填写实测值"])
+    if extra_table:
+        other.append(["工序流程编号", "P阶段Cpk结果"])
+    path = tmp_path / "preface.xlsx"
+    book.save(path)
+    rule = leaf_rules("理想", "L06")["rules"][0]
+    proof = _proof(Original("target", path), rule["id"], rule["rule_to_check"])
+    assert proof.status == "NG"
+    assert [c.locator.cell for c in proof.target_checks] == ([] if extra_table else ["F82"])
+    assert proof.proof_points()[0].kind == ("scope_defect" if extra_table else "target_defect")
+
+
 @pytest.mark.parametrize("key_layout", ["repeated", "merged", "empty", "NA"])
 @pytest.mark.parametrize(("clause_index", "column"), [(0, "C"), (1, "D")])
 def test_l06_checks_each_characteristic_row_with_its_written_process(tmp_path, key_layout, clause_index, column):
@@ -520,10 +572,12 @@ def test_l06_one_proved_failure_cannot_hide_another_row(tmp_path):
 @pytest.mark.parametrize(("op20_reading", "expected"), [(1.34, "PASS"), (1.50, "UNABLE")])
 def test_l06_pdf_cpk_witness_refers_to_original_cell(tmp_path, monkeypatch, native_table_pdf, op20_reading, expected):
     source = tmp_path / "process.pdf"
-    regions = native_table_pdf(source, [("Step", "P Cpk", "Decision"), ("OP10", "1.50", "Y"), ("NA", "0", "N"), ("", "", ""), ("OP20", "1.34", "Y")])
+    headings = ("工序/流程编号", "P阶段CPK结果", "P阶段结果判定")
+    regions = native_table_pdf(source, [headings, ("OP10", "1.50", "Y"), ("NA", "0", "N"), ("", "", ""), ("OP20", "1.34", "Y")])
     converted = tmp_path / "converted.xlsx"
     book = Workbook()
     _capacity(book, 0)
+    book.active["A1"], book.active["B1"], book.active["C1"] = headings
     book.active["B2"] = 1.50
     book.active["B5"] = op20_reading
     book.save(converted)

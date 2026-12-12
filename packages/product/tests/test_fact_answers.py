@@ -31,9 +31,12 @@ def freeze_questions(finding):
     semantic["clause_proof"] = ClauseProof(outcomes=gaps, fact_questions=questions, fact_evaluation=formula).model_dump(mode="json")
 
 
-def test_historical_receipts_are_readable_without_reopening_a_clause_for_recomputation():
+def test_inflight_historical_round_uses_its_frozen_question_and_formula():
     archived = machine()
-    assert not _questions(archived, {"original"})
+    (question,) = _questions(archived, {"original"})
+    answer = {**question, "value": False, "answered_by": "sqe", "answered_at": "2026-01-01", "operation_id": "answer"}
+    assert _recompute(archived, question, [answer])[0]["status"] == "NG"
+    assert _recompute(archived, question, [{**answer, "value": True}])[0]["status"] == "PASS"
     old_result = {"item_key": archived[0]["item_key"], "status": "PASS"}
     assert _results([{"results": [old_result]}]) == [old_result]
     assert _recompute(archived, {"file_version_id": "original", "item_keys": [old_result["item_key"]]}, []) == []

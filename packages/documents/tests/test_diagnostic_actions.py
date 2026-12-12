@@ -400,3 +400,12 @@ def test_schema_v2_completeness_derives_directly_from_proof_points_and_questions
     assert not diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect], "clause_proof": partial}}}})
     assert not diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect], **partial}})
     assert not diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect], "fact_questions": [{"field": "seal"}]}})
+
+
+def test_score_bound_action_retains_the_visible_source_of_its_limit():
+    score, explanation = src("a", "E10", "4"), src("a", "D10", "6")
+    expect = {"kind": "in_bounds", "value": "4", "unit": "原值", "lower": "6", "upper": "6", "operands": {"formula": {"kind": "pfmea_score"}, "description": explanation, "scores": [6]}}
+    point = target_point(score, expect, field="严重度", actual="4")
+    assert project_v2(proof_check(point, sources=[score])) == []
+    (action,) = project_v2(proof_check(point, sources=[score, explanation]))
+    assert action["sources"] == [score, explanation]

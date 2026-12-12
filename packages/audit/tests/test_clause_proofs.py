@@ -848,3 +848,60 @@ def test_two_predicates_at_one_cell_cannot_close_two_unread_sites():
     proposed = ClauseProof(outcomes=(Met(witnesses=(cell("OK", address="A2"),)),))
     checked = ProofChecker.verify_clause_proof(proposed, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=lambda version, locator: "OK", review_of=frozen)
     assert "review_scope_mismatch" in checked.errors
+
+
+def test_pdf_page_proof_reads_only_the_cited_page(tmp_path, monkeypatch):
+    import pymupdf
+    from audit.checker_core import proof_text_reader
+    from audit.models import PdfPage
+    from documents.original import Original
+
+    path = tmp_path / "report.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((30, 40), "first")
+        pdf.new_page().insert_text((30, 40), "second")
+        pdf.save(path)
+
+    def forbid_table_conversion(_):
+        pytest.fail("a page citation must not require table reconstruction")
+
+    monkeypatch.setattr(Original, "snapshot", property(forbid_table_conversion))
+    reader = proof_text_reader({"target": path})
+    assert reader.locator_exists("target", PdfPage(page=2))
+    assert not reader.locator_exists("target", PdfPage(page=3))
+    assert reader("target", PdfPage(page=2)).strip() == "second"
+
+    damaged = tmp_path / "damaged.pdf"
+    damaged.write_bytes(b"damaged")
+    reader = proof_text_reader({"target": damaged})
+    assert not reader.locator_exists("target", PdfPage(page=1))
+    assert reader("target", PdfPage(page=1)) is None
+
+
+@pytest.mark.parametrize(("region", "accepted"), [((None, None, 200.01, None), True), ((9000, 9000, 9500, 9500), False), ((0, 0, 201, 200), False), ((200, 0, 200.25, 200), False)])
+def test_visual_and_structural_proofs_share_pdf_page_bounds(tmp_path, region, accepted):
+    import pymupdf
+    from audit.checker_core import proof_text_reader
+    from audit.models import PdfPage
+
+    path = tmp_path / "page.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page(width=200, height=200).insert_text((30, 40), "checked")
+        pdf.save(path)
+    reader = proof_text_reader({"target": path})
+    for kind in ("structure", "visual"):
+        source = EvidenceSource(file_version_id="target", kind=kind, locator=PdfPage(page=1, region=region), excerpt="checked")
+        result = check_proof(ClauseProof(outcomes=(Met(witnesses=(source,)),)), reader)
+        assert result.ok == accepted, result.errors
+        if not accepted:
+            assert "locator_not_in_original" in result.errors
+
+
+def test_numeric_violation_cannot_supply_a_different_display_string():
+    from audit.checker_core import _actual_matches_source
+
+    limit = InBoundsExpect(unit="mm", lower=Decimal("3"), value=Decimal("2"))
+    point = target_defect(limit, "2")
+    assert _actual_matches_source(point, "2")
+    changed = point.model_copy(update={"actual": "2.0000mm"})
+    assert not _actual_matches_source(changed, "2")

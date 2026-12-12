@@ -629,11 +629,13 @@ class CarrierWorkbook:
         rule_quote: str,
         stop_at_empty_key: bool,
         skip_keys: Collection[str] = (),
+        last_row: int | None = None,
+        point_ids: set[str] | None = None,
     ) -> ClauseProof | None:
         """Apply one field predicate at each eligible physical row of this original table."""
         grid = WorksheetFacts(sheet, self.file_version_id, self.uncomputed)
         skipped = {compact(token) for token in skip_keys}
-        seen: set[str] = set()
+        seen = point_ids if point_ids is not None else set()
         parts: list[ClauseProof] = []
 
         def read_at(row: int, col: int) -> RawFact[Any]:
@@ -643,7 +645,7 @@ class CarrierWorkbook:
                 raise ClauseReadError("读取到的字段位置与本行的原件位置不一致。", None)
             return self.translate_fact(fact)
 
-        for row in range(first_row, grid.max_row + 1):
+        for row in range(first_row, (grid.max_row if last_row is None else min(last_row, grid.max_row)) + 1):
             key = read_at(row, key_col)
             if isinstance(key, Unread):
                 parts.append(ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=f"{field}/row-{row}", scope_label="行标识", reason=key.reason, sources=(key.source,) if key.source else ())),)))
@@ -680,6 +682,7 @@ class CarrierWorkbook:
         row_filter: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
         skip_pattern: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
         stop_tokens: Collection[str] = (),
+        stop_before_field: str | None = None,
         empty_basis: str | None = None,
     ) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
         rows, headers, scope = scan_detail_rows(
@@ -696,6 +699,7 @@ class CarrierWorkbook:
             row_filter=row_filter,
             skip_pattern=skip_pattern,
             stop_tokens=stop_tokens,
+            stop_before_field=stop_before_field,
             empty_basis=empty_basis,
             uncomputed=self.uncomputed,
         )
@@ -752,6 +756,7 @@ class CarrierWorkbook:
         anchor_columns: Collection[str] = (),
         row_filter: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
         stop_tokens: Collection[str] = (),
+        stop_before_field: str | None = None,
         empty_basis: str | None = None,
     ) -> RequiredTable:
         """Bind one of the permitted header layouts. A missing column needs a readable original search in every candidate layout."""
@@ -769,6 +774,7 @@ class CarrierWorkbook:
                 anchor_columns=anchor_columns,
                 row_filter=row_filter,
                 stop_tokens=stop_tokens,
+                stop_before_field=stop_before_field,
                 empty_basis=empty_basis,
             )
             gap = next((gap for gap in scope.unread if gap.point_id.endswith("!表头")), None)

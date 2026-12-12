@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +13,7 @@ from typing import Any, TypeVar, overload
 
 from documents.original import Original
 
+from audit.clause_execution import ClauseExecution, active_clause
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, ExecutionDiagnostic, GroupContextInput, UnavailableSourceError, proof_result_fields
 from audit.engine.rule_engine.context import ReadAbort, unable
 from audit.engine.rule_engine.contracts import Decision
@@ -31,16 +31,15 @@ from audit.proofs import (
     Undetermined,
     UnreadGap,
     Violated,
-    capture_checkpoints,
 )
 
 logger = logging.getLogger(__name__)
-_ACTIVE_CLAUSE_ID: ContextVar[str | None] = ContextVar("ppap_active_clause_id", default=None)
 
 
 def clause_rule_text(doc: Original, batch: GroupContextInput, default: str = "", *, clause_id: str | None = None, customer: str | None = None) -> str:
     """Read the active clause in this round. A standalone checker can use its packaged preset."""
-    active = _ACTIVE_CLAUSE_ID.get() or clause_id
+    run = active_clause.get()
+    active = run.identifier if run is not None else clause_id
     if active and batch.rules_by_id:
         rule_input = batch.rules_by_id.get(doc.file_version_id)
         rows = rule_input.rules if rule_input is not None else ()
@@ -193,19 +192,20 @@ class Clause:
         if self.formats is not None and doc.path.suffix.lower() not in self.formats:
             gap = UnreadGap(point_id="unsupported-format", scope_label="原件格式", reason="该检查程序尚不支持此条款或原件格式")
             return self._proof_result(ClauseProof(outcomes=(Undetermined(gap=gap),)), doc=doc, category=category, priority=priority, checked_versions=checked_versions)
-        token = _ACTIVE_CLAUSE_ID.set(self.identifier)
+        run = ClauseExecution(self.identifier, set() if self.field_criteria is not None else None)
+        token = active_clause.set(run)
         try:
-            with rendering_original(doc), capture_checkpoints(self.field_criteria is not None) as bound:
+            with rendering_original(doc):
                 verdict = self.check(doc, batch)
-                if bound is not None:
+                if run.checkpoints is not None:
                     proof = verdict.proof if isinstance(verdict, PreparedProof) else verdict
                     if isinstance(proof, ClauseProof):
                         fields = self.field_criteria or {}
                         if any(
                             point.left_role in fields if isinstance(point, RelationCheckpoint) else point.field in fields or isinstance(point.expect, BoundsCriterion)
-                            for point in bound.symmetric_difference(proof.evaluated_checkpoints())
+                            for point in run.checkpoints.symmetric_difference(proof.evaluated_checkpoints())
                         ):
-                            verdict = ClauseProof(outcomes=())
+                            raise ClauseReadError("条款证明中的检查点与本次执行的检查点不一致。", None)
         except UnreadableOriginal as exc:
             return AuditResultItem(
                 clause_id=self.identifier,
@@ -238,7 +238,7 @@ class Clause:
                 diagnostic_points=(ExecutionDiagnostic(kind="execution_failed", point_id="execution"),),
             )
         finally:
-            _ACTIVE_CLAUSE_ID.reset(token)
+            active_clause.reset(token)
         if isinstance(verdict, PreparedProof):
             return self._proof_result(
                 verdict.proof,

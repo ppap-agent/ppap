@@ -260,8 +260,8 @@ def test_issue_deadline_uses_every_date_in_the_cell_and_the_frozen_audit_day(tmp
     audit_at = datetime(2031, 6, 15, 14, 30)
     item = run("L15", 3, issues(rows=(("异响", "更换", written, "张三", "Yes"),)), tmp_path, audit_at=audit_at)
     assert item.status == expected
-    (check,) = item.proof.target_checks
-    assert check.field == "时间节点" and check.locator.cell == "G8"
+    (check,) = (checkpoint for checkpoint in item.proof.target_checks if checkpoint.field == "时间节点")
+    assert check.locator.cell == "G8"
     assert check.expect.as_of == audit_at and check.expect.policy.precision == "day"
 
 

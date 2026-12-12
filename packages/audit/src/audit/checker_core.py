@@ -34,6 +34,7 @@ from audit.proofs import (
     Met,
     NonEmptyExpect,
     NotApplicable,
+    PointOutcome,
     ReadScope,
     RelationCheckpoint,
     RelationCriterion,
@@ -476,22 +477,33 @@ class _ProofTextReader:
         digits = address[len(letters) :]
         return int(digits), col_number(letters)
 
-    def _pdf_region_text(self, version: str, locator: PdfPage) -> str | None:
+    def _read_pdf_page(self, version: str, locator: PdfPage, *, read_text: bool) -> str | None:
+        """Return None for an invalid citation; an existence check never extracts text."""
         import fitz
 
         path = self._paths.get(version)
-        if path is None or locator.region is None:
+        if path is None or path.suffix.lower() != ".pdf":
             return None
-        with fitz.open(path) as document:
-            if not 1 <= locator.page <= len(document):
-                return None
-            page = document[locator.page - 1]
-            page.set_rotation(0)
-            left, top, right, bottom = locator.region
-            rect = fitz.Rect(0 if left is None else left, 0 if top is None else top, page.rect.width if right is None else right, page.rect.height if bottom is None else bottom)
-            if rect.is_empty or not page.rect.contains(rect):
-                return None
-            return str(page.get_text(clip=rect))
+        try:
+            with fitz.open(path) as document:
+                if document.needs_pass or locator.page > document.page_count:
+                    return None
+                if locator.region is None and not read_text:
+                    return ""
+                page = document[locator.page - 1]
+                page.set_rotation(0)
+                clip = page.rect
+                if locator.region is not None:
+                    rect = fitz.Rect(*(edge if coord is None else coord for coord, edge in zip(locator.region, page.rect, strict=True)))
+                    # Producers can round a page edge to the nearest whole PDF point.
+                    if not (page.rect + (-0.5, -0.5, 0.5, 0.5)).contains(rect):
+                        return None
+                    clip = page.rect & rect
+                    if clip.is_empty:
+                        return None
+                return str(page.get_text(clip=clip)) if read_text else ""
+        except (OSError, fitz.FileDataError):
+            return None
 
     def excel_error(self, version: str, locator: Locator) -> str | None:
         from audit.evidence import resolve
@@ -507,15 +519,12 @@ class _ProofTextReader:
             return True
         if path.suffix.lower() in _IMAGE_SUFFIXES:
             return isinstance(locator, PdfPage) and locator.page == 1 and locator.region is None
+        if isinstance(locator, PdfPage):
+            return self._read_pdf_page(version, locator, read_text=False) is not None
         original = self._structure(version)
         if original is None:
             return False
         fmt = original["source"]["format"]
-        if isinstance(locator, PdfPage):
-            pages = original.get("pages", ())
-            if fmt != ".pdf" or not 1 <= locator.page <= len(pages):
-                return False
-            return True if locator.region is None else self._pdf_region_text(version, locator) is not None
         if isinstance(locator, PdfBlock):
             pages = original.get("pages", ())
             return fmt == ".pdf" and 1 <= locator.page <= len(pages) and 1 <= locator.block <= len(pages[locator.page - 1].get("blocks", ()))
@@ -553,16 +562,11 @@ class _ProofTextReader:
     def __call__(self, version: str, locator: Locator) -> str | None:
         from audit.evidence import resolve
 
+        if isinstance(locator, PdfPage):
+            return self._read_pdf_page(version, locator, read_text=True)
         original = self._structure(version)
         if original is None:
             return None
-        if isinstance(locator, PdfPage):
-            pages = original.get("pages", [])
-            if original["source"]["format"] != ".pdf" or locator.page > len(pages):
-                return None
-            if locator.region is None:
-                return str(pages[locator.page - 1]["text"])
-            return self._pdf_region_text(version, locator)
         if isinstance(locator, (ExcelCell, ExcelRange)) and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"}:
             tables = [table for table in original.get("tables", []) if table["id"] == locator.sheet]
             if len(tables) != 1:
@@ -618,7 +622,7 @@ def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
     if actual == excerpt:
         return True
     if isinstance(point.expect, InBoundsExpect) and point.expect.value is not None and point.expect.is_violated_by(excerpt):
-        return True
+        return point.expect.is_violated_by(actual) and actual == str(point.expect.value)
     witness_text = original if original is not None and original not in ("\0", _OVERSIZED_RANGE_SENTINEL) else point.source.excerpt
     lines = witness_text.splitlines()
     if actual:
@@ -972,6 +976,7 @@ class ProofChecker:
         # and require a satisfying witness before retiring that defect.
         if review_of is not None and proof.status == "UNABLE":
             reported_points.difference_update(p.point_id for p in baseline_points if isinstance(p, TargetDefect))
+        exemption_bases: dict[EvidenceSource, list[str]] = {}
         positive_checks = [c for c in checks if positive or c.point_id not in reported_points]
         if positive_checks or relations and proof.status == "PASS":
             witnesses_by_slot: dict[tuple[str, str, Locator], list[tuple[EvidenceSource, bool]]] = {}
@@ -997,7 +1002,10 @@ class ProofChecker:
                     if value is None or review_of is not None and not scalar:
                         continue
                     if exempt:
-                        satisfied |= isinstance(check.expect, InSetExpect) and check.expect.exempts(value)
+                        if isinstance(check.expect, InSetExpect) and check.expect.exempts(value):
+                            satisfied = True
+                            if review_of is not None:
+                                exemption_bases.setdefault(witness, []).append(f"{check.field}的原件值「{value}」属于本条豁免范围")
                     elif check.accepts(value):
                         satisfied = any_met = True
                 if not satisfied:
@@ -1046,7 +1054,19 @@ class ProofChecker:
             scope, covered = _review_coverage(review_of, proof, by_id, relation_by_id)
             if not covered:
                 errors.append("unresolved_review_obligation")
-            checked_proof = proof.model_copy(update={"scope": scope, "target_checks": tuple(checks), "relation_checks": tuple(relations)})
+            # A reviewer supplies witnesses. The current finding describes what the host verified.
+            outcomes: list[PointOutcome] = []
+            for outcome in proof.outcomes:
+                if isinstance(outcome, Met):
+                    outcome = Met(witnesses=outcome.witnesses, summary="" if proof.status == "PASS" else "已核对所引原件")
+                elif isinstance(outcome, NotApplicable):
+                    bases = dict.fromkeys(basis for witness in outcome.witnesses for basis in exemption_bases.get(witness, ()))
+                    if bases:
+                        outcome = NotApplicable(witnesses=outcome.witnesses, basis="；".join(bases))
+                    elif outcome not in review_of.outcomes:
+                        errors.append("unbound_exemption_witness")
+                outcomes.append(outcome)
+            checked_proof = proof.model_copy(update={"outcomes": tuple(outcomes), "notes": (), "scope": scope, "target_checks": tuple(checks), "relation_checks": tuple(relations)})
             claimed = proof.scope
             if checked_proof.status != proof.status or claimed is not None and scope is not None and (claimed.total, claimed.checked) != (scope.total, scope.checked):
                 errors.append("review_scope_mismatch")
