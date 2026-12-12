@@ -34,7 +34,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 
 from product.logs import emit
-from product.meego import MeegoError, WorkItemRef, personal_signature, same_node_visit
+from product.meego import MeegoError, WorkItemRef, personal_signature, review_target, same_node_visit
 from product.meego import node as flow_node
 from product.meego_feedback import note_fields
 from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, OPINION, StandardField, active_options
@@ -346,6 +346,9 @@ class Steps:
         attempt: str | None = "",
         handin_visit: datetime | None = None,
         review_visit: tuple[str | None, datetime] | None = None,
+        review_from: str | None = None,
+        released_by: str | None = None,
+        expected_binding: Sequence | None = None,
         rollback_from: tuple[str, str | None] | None = None,
         signature: Mapping | None = None,
         before_send: Callable[[], None] | None = None,
@@ -413,9 +416,26 @@ class Steps:
             signature = {"state": "pending"}
         if found := observed(before, "unchanged", sent=False):
             return found
+        if expected_binding is not None and (flow or {}).get("review_binding") != expected_binding:
+            if review_visit or rollback_from:
+                return {"state": "command_unverified"}
+            raise MeegoError("meego_unreadable")
+        if action == "confirm" and not review_visit:
+            target_node = review_target(flow, node_key, active=False)
+            authorizer = user_key if self.phase == "release" else released_by
+            if not target_node or not flow or flow["review_path"].precheck or not before or before["state"] != "ongoing":
+                raise MeegoError("meego_unreadable")
+            if authorizer is not None and authorizer not in target_node["owners"]:
+                raise MeegoError("release_not_allowed", refusal="permission")
+        if review_visit:
+            assigned = review_target(flow, review_from)
+            if not assigned or assigned["key"] != node_key or user_key not in assigned["owners"]:
+                return {"state": "command_unverified"}
         if rollback_from:
-            review = flow_node(flow, rollback_from[0])
-            if before is None or before["state"] != "done" or review is None or review["state"] != "ongoing" or user_key not in review["owners"] or not same_node_visit(review, rollback_from[1]):
+            review = review_target(flow, node_key)
+            if not review or review["key"] != rollback_from[0]:
+                return {"state": "command_unverified"}
+            if before is None or before["state"] != "done" or user_key not in review["owners"] or not same_node_visit(review, rollback_from[1]):
                 return {"state": "command_unverified"}
         if attempt is None:
             # An older ambiguous receipt did not keep the command id. Only a native read can settle it.

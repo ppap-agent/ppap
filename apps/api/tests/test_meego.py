@@ -286,6 +286,7 @@ class FieldDefinitionHost(FakeMeego):
         self.lose_comment_ack = False
         # Work item 42's status (获取工作项详情 work_item_status) and its node flow (获取工作流详情 workflow_nodes).
         self.status: dict = {"state_key": "started", "is_archived_state": False}
+        self.template = {"template_id": 700, "version": 1}
         self.nodes: list[dict] = [{"id": "node_ppap", "state_key": "ppap_review", "status": 2}]
         # How its nodes connect; None when the answer carries no connections.
         self.connections: list[dict] | None = []
@@ -438,7 +439,7 @@ class FieldDefinitionHost(FakeMeego):
             # Read as the person, for node flows (/b/helpcenter/1p8d7djs/5hcmcl04).
             assert request.headers["X-User-Key"] in {self.user_key, *self.others} and body == {"flow_type": 0}
             self.workflow_reads.append(request.headers["X-User-Key"])
-            answer = httpx.Response(200, json={"err_code": 0, "data": {"workflow_nodes": self.nodes, **({} if self.connections is None else {"connections": self.connections})}})
+            answer = httpx.Response(200, json={"err_code": 0, "data": {**self.template, "workflow_nodes": self.nodes, **({} if self.connections is None else {"connections": self.connections})}})
             if hook := self.after_workflow_read:
                 self.after_workflow_read = None
                 hook()
@@ -531,7 +532,11 @@ class FieldDefinitionHost(FakeMeego):
 def registered(host: FakeMeego, plugin: str = PLUGIN, project: str = "A", **extra) -> Settings:
     """Settings with ``plugin`` registered in the host's space ``project``, paid for by the host's enterprise."""
     secrets = {"meego_plugins": {CUSTOMER_PLUGIN: "customer-secret"}} if plugin == CUSTOMER_PLUGIN else {}
-    return settings_for(meego_configuration_installations={plugin: [{"meego_tenant_key": host.tenant, "project_key": project, "ppap_tenant_key": host.enterprise}]}, **secrets, **extra)
+    return settings_for(
+        meego_configuration_installations={plugin: [{"review_paths": extra.pop("review_paths", []), "meego_tenant_key": host.tenant, "project_key": project, "ppap_tenant_key": host.enterprise}]},
+        **secrets,
+        **extra,
+    )
 
 
 def test_enterprise_plugin_configuration_uses_only_its_registered_installation(auth_store_factory):
@@ -1814,6 +1819,7 @@ class HandoverSpace(WrittenSpace):
     customer's own fields for a review's outcome chosen, and every submission approved from PPAP points."""
 
     def __init__(self, auth_store_factory, monkeypatch, **extra):
+        extra.setdefault("review_paths", [{"work_item_type_key": "story", "template_id": 700, "versions": [1], "handin": "handin", "review": "sqe_review"}])
         super().__init__(auth_store_factory, monkeypatch, **extra)
         host = self.host
         self.sqe_key = str(uuid.uuid4().int)[:19]
@@ -2086,6 +2092,27 @@ def test_reopened_handin_invalidates_old_release_even_for_the_same_round(auth_st
         assert not space.summary("node_handin", who=space.sqe_key, headers=space.sqe)["can_release"]
         assert space.release(space.sqe, space.sqe_key).status_code == 409
         assert host.item_writes == writes and host.node_calls == calls and host.values["field_ppap"] == "702"
+
+
+@pytest.mark.parametrize("change", ["owner", "connection"])
+def test_release_stops_if_responsibility_changes_between_the_field_and_node(auth_store_factory, monkeypatch, change):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        space.handed_round(ng=1)
+        write = host.write
+
+        def change_path(request, what):
+            result = write(request, what)
+            if change == "owner":
+                host.node("sqe_review")["owners"] = [space.admin_key]
+            else:
+                host.connections = []
+            return result
+
+        monkeypatch.setattr(host, "write", change_path)
+        assert space.release(space.sqe, space.sqe_key).status_code == 409
+        assert not host.node_calls and not space.summary("node_handin")["can_complete"]
+        assert not any("资料已递交" in c for c in host.comments)
 
 
 def test_reopening_handin_during_release_stops_the_completion(auth_store_factory, monkeypatch):
@@ -2383,6 +2410,51 @@ def test_what_is_left_of_a_rejection_is_carried_on_by_the_server_as_the_reviewer
         assert space.job(second, meego_writebacks.REVIEW)[0] == "succeeded"
 
 
+def test_a_registered_flow_cannot_fall_back_to_a_paid_submission_without_node_context(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        space.unreachable.add("/workflow/query")
+        shown = space.summary()
+        assert not shown["can_submit"] and not shown["can_complete"] and not shown["can_release"]
+        charged = space.charged()
+        request_id = str(uuid.uuid4())
+        assert space.submit(space.supplier, request_id).status_code == 502
+        assert space.submission(request_id) is None and space.charged() == charged
+
+
+def test_a_failed_supplier_retry_preserves_the_release_and_never_authorizes_another_visit(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        space.handed_round(ng=1)
+        host = space.host
+        host.node_refusals[("handin", "confirm")] = (400, 20038, "Param missing", "测试必填(field_example) required")
+        charged = space.charged()
+        assert space.release(space.sqe, space.sqe_key).json()["handin"]["state"] == "refused"
+        assert space.submit(space.supplier, str(uuid.uuid4()), node_id="node_handin").json()["handin"]["state"] == "refused"
+        assert space.summary("node_handin")["can_complete"] and space.charged() == charged
+        host.node("handin")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
+        shown = space.summary("node_handin")
+        assert not shown["can_complete"] and not shown["can_submit"]
+        assert space.submit(space.supplier, str(uuid.uuid4()), node_id="node_handin").status_code == 409
+        assert space.charged() == charged and len(host.node_calls) == 2
+
+
+def test_only_the_registered_review_can_receive_or_decide_even_when_node_titles_match(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        host.nodes.append({**host.node("sqe_review"), "id": "node_other", "state_key": "other", "owners": [space.admin_key]})
+        host.connections.insert(0, {"source_state_key": "handin", "target_state_key": "other"})
+        round_id = space.handed_round(unable=1)
+        assert space.sqe_key in host.comments[-1] and space.admin_key not in host.comments[-1]
+        assert space.review("node_other", who=space.admin_key, headers=space.admin).status_code == 409
+        host.node("sqe_review")["name"] = "资料评审"
+        [item] = space.review().json()["items"]
+        calls, writes = len(host.node_calls), len(host.item_writes)
+        for shape in ({"template_id": 700, "version": 2}, {"template_id": 701, "version": 1}, {}):
+            host.template = shape
+            assert space.review().status_code == 409
+            assert space.confirm(items=[{"key": item["key"], "stance": "approved"}]).status_code == 409
+        assert space.stored_review(round_id) is None and (len(host.node_calls), len(host.item_writes)) == (calls, writes)
+
+
 def test_the_control_is_in_submit_confirm_or_read_only_mode_by_node_and_owner(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         client, host = space.client, space.host
@@ -2393,9 +2465,9 @@ def test_the_control_is_in_submit_confirm_or_read_only_mode_by_node_and_owner(au
             shown = space.summary(node_id, who=who, headers=headers)
             return shown["mode"], shown["can_submit"]
 
-        # Nobody says which node hands the files in: until a round names one, every node's control submits.
+        # The registered submission node is known before the first round.
         assert mode("node_handin", space.supplier_key, space.supplier) == ("submit", True)
-        assert mode("node_side", space.sqe_key, space.sqe) == ("submit", True)
+        assert mode("node_side", space.sqe_key, space.sqe) == ("readonly", False)
         round_id = space.handed_round(unable=1)
 
         # Handed in. The node it was submitted from stays the one that submits, whoever looks.
@@ -2445,7 +2517,7 @@ def test_every_summary_and_review_read_writes_one_log_line_naming_only_the_work_
         assert len(space.reads()) == before + 3
 
 
-def test_manual_release_is_the_next_nodes_owner_click_which_sets_the_conclusion_and_completes_the_handin_node(auth_store_factory, monkeypatch):
+def test_manual_release_requires_the_designated_review_owner_and_completes_the_handin_node(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         client, host = space.client, space.host
         # The node's form has a required field left empty, whoever asks to complete it.
@@ -2458,7 +2530,7 @@ def test_manual_release_is_the_next_nodes_owner_click_which_sets_the_conclusion_
         refused = space.release(space.sqe, space.sqe_key)
         assert (refused.status_code, refused.json()["error"]) == (409, "release_not_open")
         refused = space.release(space.supplier, space.supplier_key)
-        assert (refused.status_code, refused.json()["error"], refused.json()["message"]) == (403, "release_not_allowed", "只有递交节点下一个节点的负责人可以人工放行。")
+        assert (refused.status_code, refused.json()["error"]) == (403, "release_not_allowed")
         space.acting(space.sqe_key)
         assert client.post(ITEM + "/release", json={"request_id": str(uuid.uuid4())}, headers=space.sqe).json() == {"error": "invalid_release_request"}
 
@@ -2482,7 +2554,9 @@ def test_manual_release_is_the_next_nodes_owner_click_which_sets_the_conclusion_
         refused = space.release(space.sqe, space.sqe_key, expected_round_id=earlier)
         assert (refused.status_code, refused.json()["error"]) == (409, "decision_round_changed")
         assert host.values["field_ppap"] == "702" and len(host.node_calls) == calls
-        # Only an owner of a node that directly follows may release, and only from the hand-in node's control.
+        # A parallel owner cannot release even if the parallel node has the same title.
+        host.nodes.append({**host.node("sqe_review"), "id": "node_side", "state_key": "side", "owners": [space.admin_key]})
+        host.connections.append({"source_state_key": "handin", "target_state_key": "side"})
         assert can_release(space.sqe_key, space.sqe) and not can_release(space.admin_key, space.admin) and not can_release(space.sqe_key, space.sqe, "node_review")
         for headers, who in ((space.supplier, space.supplier_key), (space.admin, space.admin_key)):
             refused = space.release(headers, who)
@@ -2510,11 +2584,12 @@ def test_manual_release_is_the_next_nodes_owner_click_which_sets_the_conclusion_
         writes = len(host.item_writes)
         done = space.release(space.sqe, space.sqe_key)
         assert (done.status_code, done.json()) == (200, {"handin": {"state": "done", "reason": None, "node": HANDIN_NODE}})
-        assert host.values["field_ppap"] == "704" and host.item_writes[writes:] == []
+        assert host.values["field_ppap"] == "704" and host.item_writes[writes:] == [(space.sqe_key, "comment")]
         assert (host.node("handin")["status"], host.node("sqe_review")["status"]) == (3, 2)
         handed = space.handed()
         assert (handed["handin"], handed["handin_by"], handed["round_id"]) == ("done", space.sqe_key, round_id)
         # No new round, nothing charged, and nothing more to release.
+        assert space.sqe_key in host.comments[-1] and space.admin_key not in host.comments[-1]
         assert space.charged() == charged and not can_release(space.sqe_key, space.sqe)
         assert space.release(space.sqe, space.sqe_key).status_code == 409
 
@@ -2842,7 +2917,9 @@ def test_reading_a_native_completion_settles_only_the_saved_review_on_its_origin
         assert space.stored_review(round_id)["steps"] == before_reopen
         node.update(status=3, actual_finish_time=finished, actual_begin_time=finished)
         assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
-        assert space.review().json()["review"]["state"] == "completion_unverified"
+        receipt = space.review().json()
+        assert receipt["review"]["state"] == "completion_unverified"
+        assert not receipt["items"] and not receipt["previous_rejected"] and "input_files" not in receipt
         assert space.confirm().status_code == 409
         assert space.stored_review(round_id)["state"] == "node_pending"
 
@@ -3098,7 +3175,7 @@ def test_a_late_rollback_is_observed_without_a_new_decision_or_another_automatic
         assert space.summary("node_handin")["returned"]["items"][0]["words"] == "签字不全"
 
 
-@pytest.mark.parametrize("changed", ["owner", "visit"])
+@pytest.mark.parametrize("changed", ["owner", "visit", "disconnected", "template"])
 def test_pending_rollback_cannot_move_a_reassigned_or_reopened_review(auth_store_factory, monkeypatch, changed):
     from product.store import meego_writebacks
 
@@ -3109,7 +3186,11 @@ def test_pending_rollback_cannot_move_a_reassigned_or_reopened_review(auth_store
         host.node_refusals[("handin", "rollback")] = (502, 0, "", "")
         assert space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "签字不全"}]).json()["review"]["state"] == "unknown"
         del host.node_refusals[("handin", "rollback")]
-        if changed == "owner":
+        if changed == "disconnected":
+            host.connections = []
+        elif changed == "template":
+            host.template["version"] += 1
+        elif changed == "owner":
             host.node("sqe_review")["owners"] = [space.admin_key]
         else:
             host.node("sqe_review")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
@@ -3429,7 +3510,7 @@ def test_supplier_sees_no_guessed_field_when_two_sources_have_the_same_filename(
     with FormSpace(auth_store_factory, monkeypatch) as space:
         filename = space.host.files[0]["name"]
         space.host.attachments["field_drawing"][0]["name"] = filename
-        space.written_round(ng=1)
+        space.handed_round(ng=1)
         groups = [group for group in space.items()["groups"] if group["file"] == filename]
         assert groups and all("field_name" not in group for group in groups)
         space.host.hidden[space.supplier_key] = {"field_drawing"}

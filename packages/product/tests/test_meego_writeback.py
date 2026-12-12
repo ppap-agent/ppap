@@ -116,7 +116,16 @@ class WorkItem:
     def workflow(self, user_key, item):
         if self.unreadable:
             return None
-        return {"nodes": [{"id": "id-" + key, "key": key, "name": key, "owners": [], "began_at": None, "finished_at": None, **row} for key, row in self.nodes.items()], "connections": None}
+        from product.settings import MeegoReviewPath
+
+        nodes = [{"id": "id-" + key, "key": key, "name": key, "owners": [], "began_at": None, "finished_at": None, **row} for key, row in self.nodes.items()]
+        if "review" not in self.nodes:
+            nodes.append({"id": "id-review", "key": "review", "state": "unreached", "owners": ["sqe"]})
+        return {
+            "nodes": nodes,
+            "connections": [("handin", "review")],
+            "review_path": MeegoReviewPath(work_item_type_key="story", template_id=1, versions=frozenset({1}), handin="handin", review="review"),
+        }
 
     def operate_node(self, user_key, item, node_key, action, *, reason=None, fields=None, idempotency):
         self.keys.setdefault("node", set()).add(idempotency)
@@ -624,12 +633,13 @@ def test_a_node_already_where_it_should_be_is_not_asked_again_and_a_completed_on
 
 def test_review_completion_needs_the_original_visit_before_and_after_the_operation(monkeypatch):
     host = WorkItem()
+
     original = datetime(2026, 12, 11, 9, tzinfo=timezone.utc)
     later = original.replace(hour=10)
     visit = (original.isoformat(), original.replace(minute=10))
-    host.nodes = {"review": {"state": "ongoing", "began_at": later}}
+    host.nodes = {"handin": {"state": "done"}, "review": {"state": "ongoing", "began_at": later, "owners": ["sqe"]}}
     steps = Steps(host, ITEM, ROUND, "review")
-    receipt = steps.node("sqe", "review", "confirm", review_visit=visit)
+    receipt = steps.node("sqe", "review", "confirm", review_visit=visit, review_from="handin")
     assert receipt == {"state": "unverified", "command_sent": False, "observed_begin": later.isoformat(), "observed_state": "ongoing"}
     assert not host.writes
 
@@ -642,7 +652,7 @@ def test_review_completion_needs_the_original_visit_before_and_after_the_operati
         return original_read(*args)
 
     monkeypatch.setattr(host, "workflow", latest)
-    receipt = steps.node("sqe", "review", "confirm", review_visit=visit)
+    receipt = steps.node("sqe", "review", "confirm", review_visit=visit, review_from="handin")
     assert receipt == {"state": "unverified", "command_sent": True, "observed_begin": later.isoformat(), "observed_state": "done"}
     assert host.writes == [("sqe", "confirm:review")]
 
@@ -674,8 +684,10 @@ def test_a_refused_node_is_told_with_its_reason_and_never_sent_again_or_as_someo
     host.unreadable = True
     host.nodes["handin"]["state"] = "done"
     host.node_answer = MeegoError("meego_node_failed", refusal="node_state", platform=20017)
-    # The workflow cannot be read before or after: the refusal stands as answered.
-    assert steps.node("sup", "handin", "confirm", attempt="y")["state"] == "refused"
+    attempts = set(host.keys["node"])
+    with pytest.raises(MeegoError):
+        steps.node("sup", "handin", "confirm", attempt="y")
+    assert host.keys["node"] == attempts
     # Feishu Project not reached at all is no answer: raised, to be tried again later.
     host.unreadable, host.nodes["handin"]["state"], host.node_answer = False, "ongoing", MeegoError("meego_unavailable")
     with pytest.raises(MeegoError):
@@ -705,16 +717,14 @@ def test_a_node_operation_whose_outcome_is_unknown_is_read_back_and_never_sent_b
     assert steps.node("sup", "handin", "confirm", attempt="inert") == {"state": "unknown"}
     host.node_answer = None
     assert steps.node("sup", "handin", "confirm", attempt="inert")["state"] == "written"
-    # Refused for its state, with the workflow unreadable before: the read after it finds the node done, which counts.
-    host.node_answer = MeegoError("meego_node_failed", refusal="node_state", platform=20017)
-    read, reads = host.workflow, []
-
-    def unreadable_at_first(user_key, item):
-        reads.append(user_key)
-        return None if len(reads) == 1 else read(user_key, item)
-
-    host.workflow = unreadable_at_first
-    assert steps.node("sup", "handin", "confirm", attempt="z") == {"state": "unchanged", "at": "2026-12-11T09:30:00+00:00"} and len(reads) == 2
+    # Loss of access cannot authorize another command. A later read can still settle a completed one.
+    attempts = set(host.keys["node"])
+    host.unreadable = True
+    with pytest.raises(MeegoError):
+        steps.node("sup", "handin", "confirm", attempt="z")
+    host.unreadable = False
+    assert steps.node("sup", "handin", "confirm", attempt="z") == {"state": "unchanged", "at": "2026-12-11T09:30:00+00:00"}
+    assert host.keys["node"] == attempts
 
 
 def test_fields_that_already_hold_their_value_are_not_written():

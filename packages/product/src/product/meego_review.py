@@ -27,7 +27,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.writer.excel import ExcelWriter
 
-from product.meego import node, successors
+from product.meego import node, review_target
 from product.opinion_sheet import Row, Sheet, _clean, _join, inert, sheet_from_json
 
 # Mildest first: a review's decision is the last of these any of its items takes.
@@ -69,26 +69,27 @@ def mode(flow: Mapping | None, node_id: str | None, user_key: str, handoff: Mapp
     "refused", "unknown" or None)``, "voided"`` (None, or why its conclusion no longer stands: "materials",
     "reopened", "returned")``, "review_state"`` (None without a review, else the review's state)``}``.
 
-    Nobody says which node is the hand-in node: it is the one the latest round was submitted from. There, and while
-    no round names one, the control submits. In another node it confirms for that node's owner, while the node is
-    under way and the round is handed in and not reviewed to its end, and only in a node that directly follows the
-    hand-in node, so the owner of a node running beside it is not asked; when the workflow's connections cannot be
-    read, nobody is.
-    A round whose hand-in node was reopened is no longer handed in. Everything else only reads.
+    A registered template identifies its submission node even before the first round. Only the assigned
+    reviewer can decide, once the path is active. No path is inferred from names, order or adjacent owners.
     """
+    me = node(flow, node_id)
+    if flow and "review_path" in flow:
+        path = flow["review_path"]
+        if not path or not review_target(flow, path.handin, active=False):
+            return "readonly"
+        if not handoff or not handoff.get("node_key"):
+            return "submit" if me and me["key"] == path.handin and not path.precheck else "readonly"
+        if handoff["node_key"] != path.handin or (me and me["key"] == path.handin and path.precheck):
+            return "readonly"
     handin_key = (handoff or {}).get("node_key")
     if handoff is None or not handin_key:
         return "submit"
-    me = node(flow, node_id)
     if (me["key"] if me else node_id) == handin_key:
         return "submit"
     if me is None:
         # Whose node this is and whether it is under way cannot be known: never a confirmation.
         return "readonly"
-    # Whether this node follows the hand-in node is read from the workflow's connections: unreadable, nobody is asked
-    # to confirm (as nobody may release then).
-    after = successors(flow, handin_key)
-    follows = after is not None and me["key"] in after
+    follows = review_target(flow, handin_key) is me
     handed_in = handoff.get("handin") == "done" and handoff.get("voided") in (None, "materials")
     if me.get("state") == "ongoing" and handed_in and handoff.get("review_state") in OPEN_STATES and user_key in (me.get("owners") or ()) and follows:
         return "confirm"
