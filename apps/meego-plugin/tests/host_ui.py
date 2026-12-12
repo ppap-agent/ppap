@@ -341,6 +341,34 @@ def actions(card):
     return card.get_by_role("button", name=re.compile(r"^(提交|完成递交|放行|确认|再试一次|补一项|重试|刷新|查看详情)$"))
 
 
+def test_the_host_can_clip_the_node_without_resizing_its_iframe(browser, dist):
+    page = browser.new_page(viewport={"width": 980, "height": 780})
+    try:
+        case = Host(page, dist)
+        page.set_content(f'<iframe style="width:900px;height:690px;border:0" src="{HOST}/pkg/MII_DEMO/?entry=control"></iframe>')
+        card = control(page.frame_locator("iframe"))
+        action = submit_button(card)
+        expect(action).to_be_in_viewport(ratio=1)
+        expect(items_box(card)).to_be_visible()
+        page.set_viewport_size({"width": 375, "height": 780})
+        expect(action).to_be_in_viewport(ratio=1)
+        expect(card.get_by_text("PFD-A100.pdf", exact=False).first).to_be_in_viewport(ratio=1)
+        page.set_viewport_size({"width": 980, "height": 780})
+        frame = page.frames[-1]
+        frame.wait_for_function(
+            """() => {
+            const panel = document.querySelector('[aria-label="PPAP 预审"]');
+            return panel.getBoundingClientRect().right >= document.documentElement.clientWidth - 1;
+        }""",
+            timeout=3000,
+        )
+        assert case.count("GET", ITEM + "/items") == 1
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("width", [320, 1280])
 def test_first_paint_reads_only_the_session_and_the_summary_of_this_node(browser, dist, width):
     page = host_page(browser, width)

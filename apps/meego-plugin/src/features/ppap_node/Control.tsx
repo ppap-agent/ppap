@@ -34,7 +34,23 @@ export default function Control(props: Props) {
   // A host may reuse the iframe. Mount a fresh form, including a new session and empty inputs.
   const [visit, setVisit] = useState(0);
   const reopen = useCallback(() => setVisit(previous => previous + 1), []);
-  return <NodeForm key={visit} {...props} reopen={reopen} />;
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = panel.current;
+    if (!element || window.top === window || typeof IntersectionObserver === 'undefined') return;
+    // The desktop node can be wider than the pane showing it. Observe the unmodified frame, so resizing
+    // the content cannot hide the fact that the host has given us more room again.
+    const observer = new IntersectionObserver(entries => {
+      const { intersectionRect: visible, boundingClientRect: frame } = entries[entries.length - 1];
+      if (visible.width && visible.height) {
+        element.style.maxWidth = visible.width < frame.width ? `${Math.floor(visible.width)}px` : '';
+      }
+    }, { threshold: Array.from({ length: 501 }, (_, i) => i / 500) });
+    observer.observe(document.documentElement);
+    return () => observer.disconnect();
+  }, [props.layout]);
+  const form = <NodeForm key={visit} {...props} reopen={reopen} />;
+  return props.layout === 'full' ? form : <div ref={panel}>{form}</div>;
 }
 
 async function viewerKey() {
