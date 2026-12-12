@@ -8,6 +8,7 @@ import pytest
 from audit.checker_lib.li.proof_shard_d import psw_key_fields
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput
 from audit.kinds import PpapDocumentType
+from audit.models import ExcelCell
 from corpus_contracts.core_round import bind_suite, leaf_suite
 from corpus_contracts.psw_cross_format_regression import (
     DifferenceKind,
@@ -118,7 +119,7 @@ def test_real_xlsx_pdf_pair_runs_extraction_and_audit_before_comparison(monkeypa
     diff = compare_psw_snapshots(
         reference,
         candidate,
-        allowed_format_rule_differences=frozenset({3, 5, 8, 9, 10}),
+        allowed_format_rule_differences=frozenset({8, 9, 10}),
     )
 
     assert reference.key_fields
@@ -129,8 +130,19 @@ def test_real_xlsx_pdf_pair_runs_extraction_and_audit_before_comparison(monkeypa
         [(index, result.status, result.suggestions) for index, result in enumerate(xlsx_results, 1)],
         [(index, result.status, result.suggestions) for index, result in enumerate(pdf_results, 1)],
     )
-    # An execution error (for example no LibreOffice to render the sheet) carries no evidence, as in the Core.
-    assert all(result.evidence is not None for result in xlsx_results + pdf_results if result.status != "ERR")
+    assert diff.rule_status_mismatches == (8, 9, 10)
+    assert all(result.status != "ERR" and result.evidence is not None for result in xlsx_results + pdf_results)
+    reason = xlsx_results[6]
+    assert reason.status == "PASS" and reason.evidence is not None
+    reason_cells = {(source.kind, source.locator.cell) for source in reason.evidence.sources if isinstance(source.locator, ExcelCell) and source.locator.sheet == "PSW"}
+    assert {("visual", "B34"), ("structure", "D34")} <= reason_cells
+    assert ("structure", "M43") not in reason_cells
+    for index in diff.rule_status_mismatches:
+        xlsx_result = xlsx_results[index - 1]
+        assert xlsx_result.status == "NG" and pdf_results[index - 1].status == "UNABLE"
+        assert xlsx_result.evidence is not None and xlsx_result.evidence.prepared_format == "xlsx"
+        cells = {(source.kind, source.locator.cell) for source in xlsx_result.evidence.sources if isinstance(source.locator, ExcelCell) and source.locator.sheet == "PSW"}
+        assert {("visual", "E75"), ("visual", "I75"), ("visual", "N75"), ("structure", "E76"), ("structure", "I76"), ("structure", "O76")} <= cells
 
 
 def test_psw_xlsx_product_round_keeps_clause_statuses() -> None:

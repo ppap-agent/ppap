@@ -164,6 +164,25 @@ def test_submission_reason_uses_its_labelled_section_after_rows_move(tmp_path, m
     assert result.status == expected
 
 
+@pytest.mark.parametrize(("explanation", "expected"), [("", "NG"), ("新增工装", "PASS")])
+def test_bilingual_submission_labels_need_a_separate_explanation(tmp_path, explanation, expected):
+    path = tmp_path / "other-reason.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "零件提交保证书"
+    sheet["C2"] = "提交原因"
+    sheet["D4"] = "其他-请在下方说明"
+    sheet["D5"] = "Other - please specify below"
+    sheet["E4"] = "首次提交"
+    sheet["D6"] = explanation
+    sheet["C8"] = "提交结果"
+    book.save(path)
+    book.close()
+    with bind_runtime(None):
+        result = _psw_clause("li", 7)(Original("other-reason", path))
+    assert result.status == expected
+
+
 @pytest.mark.parametrize("company", ["li", "nio"])
 def test_unlabelled_disposition_control_cannot_imply_approval(tmp_path, monkeypatch, company):
     from audit.engine.rule_engine.excel_ops import DefaultExcelOps

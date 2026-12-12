@@ -34,7 +34,7 @@ Fact = Read[Any] | Unread
 Facts = dict[str, Fact]
 
 _MARKS = re.compile(r"([☑☒✓✔√■□☐])([^☑☒✓✔√■□☐]*)")
-_OTHER = re.compile(r"其他\s*[-—:：]?\s*请在下方说明|other\s*[-:]?\s*specify\s*below", re.I)
+_OTHER = re.compile(r"其他\s*[-—:：]?\s*请在下方说明|other\s*[-—:]?\s*(?:please\s+)?specify\s*below", re.I)
 _REASON_STOPS = ("提交结果", "submission results", "供方声明", "declaration", "认可情况", "warrant disposition", *_SIGNATURE_LABELS)
 _DISPOSITION = {
     "approved_checked": ("批准", "approved"),
@@ -62,6 +62,7 @@ class Form:
     audit: AuditInput
     carrier: CarrierWorkbook
     sheet: Worksheet
+    rendered_observation: bool = False
 
     def value(self, row: int, col: int, sheet: Worksheet | None = None) -> Fact:
         ws = sheet or self.sheet
@@ -87,6 +88,13 @@ class Form:
         path = str(self.doc.path) if self.carrier.source_format in {"xlsx", "xlsm"} else None
         return DefaultExcelOps().get_checkbox_controls(self.sheet, source_path=path)
 
+    def control_state(self, row: int, col: int, checked: bool) -> Fact:
+        if self.carrier.source_format in {"xlsx", "xlsm"}:
+            # The checkbox owns its state. The cell behind it can be empty or obscured.
+            locator = ExcelCell(sheet=self.sheet.title, cell=f"{get_column_letter(col)}{row}")
+            return Read(checked, EvidenceSource(file_version_id=self.doc.file_version_id, kind="visual", locator=locator, excerpt="复选框已勾选" if checked else "复选框未勾选"))
+        return _as(self.value(row, col), checked)
+
 
 def _as(fact: Fact, value: object) -> Fact:
     return Read(value, fact.source) if isinstance(fact, Read) else fact
@@ -108,6 +116,8 @@ def _observe_region(form: Form, sheet: Worksheet, region: str | None, fields: di
     witnesses: list[tuple[str, Read[Any]]] = []
 
     def witness(locator: dict[str, Any], excerpt: str, *, visual: bool = False) -> None:
+        if visual:
+            form.rendered_observation = True
         source = evidence_source(form.doc.file_version_id, locator, excerpt if visual else "", visual=visual)
         witnesses.append((str(locator.get("fact") or ""), Read(locator.get("observed_value"), source)))
 
@@ -187,6 +197,22 @@ def _stamp_and_signature(form: Form, rule_no: int, typed_signature: bool, rule_t
     return facts
 
 
+def _checked_reason(form: Form, row: int, col: int, left: int, right: int) -> Fact | None:
+    # Some checkboxes start in the margin and extend into the option's column.
+    if col < left:
+        table: dict[str, Any] = next((t for t in form.doc.snapshot.get("tables", ()) if t["id"] == form.sheet.title), {})
+        if not any(box[:2] == [row, col] and box[3] >= left for obj in table.get("visual_evidence", ()) if (box := obj.get("range"))):
+            return None
+    control = form.control_state(row, col, True)
+    for label_col in range(max(left, col), min(right, col + 3) + 1):
+        if not form.sheet.cell(row, label_col).value:
+            continue
+        label = form.value(row, label_col)
+        if isinstance(label, Read) and isinstance(control, Read):
+            return Read(True, control.source, label.source)
+    return control if col >= left else None
+
+
 def _submission_reason(form: Form) -> Facts:
     labels = ("提交原因", "reason for submission")
     region = _field_region(form.sheet, labels, _REASON_STOPS, block=True)
@@ -196,8 +222,10 @@ def _submission_reason(form: Form) -> Facts:
     area = form.region(form.sheet, region)
     facts: Facts = {field: Read(False, area) for field in PSW_RULE_FIELDS[7]}
     for r, c, checked in form.controls():
-        if checked and top <= r <= bottom and left <= c <= right:
-            facts["submission_any_checked"] = _as(form.value(r, c), True)
+        if checked and top <= r <= bottom and c <= right:
+            selected = _checked_reason(form, r, c, left, right)
+            if selected is not None:
+                facts["submission_any_checked"] = selected
     for line in form.sheet[region]:
         for cell in line:
             raw = str(cell.value or "")
@@ -207,14 +235,14 @@ def _submission_reason(form: Form) -> Facts:
                 facts["submission_any_checked"] = _as(form.value(cell.row, cell.column), True)
             label = _OTHER.search(raw)
             if label:
-                _, _, end_row, end_col = _span(form.sheet, cell.row, cell.column)
-                candidates = [(cell.row, cell.column, raw[label.end() :]), (cell.row, end_col + 1, None), (end_row + 1, cell.column, None)]
-                for row, col, inline in candidates:
-                    if row <= bottom and col <= right:
-                        fact = form.value(row, col)
+                _, _, end_row, _ = _span(form.sheet, cell.row, cell.column)
+                candidates = [(cell.row, raw[label.end() :]), (end_row + 1, None)]
+                for row, inline in candidates:
+                    if row <= bottom:
+                        fact = form.value(row, cell.column)
                         if isinstance(fact, Unread):
                             facts["submission_other_present"] = fact
-                        elif str(fact.raw if inline is None else inline).strip(" \r\n:-：—_/□☐"):
+                        elif _OTHER.sub("", str(fact.raw if inline is None else inline)).strip(" \r\n:-：—_/□☐"):
                             facts["submission_other_present"] = Read(True, fact.source)
                             break
     if form.carrier.source_format in {"xlsx", "xls", "xlsm"} and not any(isinstance(f, Read) and f.raw is True for f in facts.values()):
@@ -301,7 +329,7 @@ def _option_cells(form: Form, rows: range, aliases: Mapping[str, tuple[str, ...]
             owners = {key for distance, key in nearby if distance == closest}
             if len(owners) == 1:
                 key = next(iter(owners))
-                value = form.value(row, col)
+                value = form.control_state(row, col, checked) if (row, col) in controls_at else _as(form.value(row, col), checked)
                 if isinstance(value, Read) and len(labels[key]) == 1:
                     label = form.value(*labels[key][0])
                     if isinstance(label, Read):
@@ -309,7 +337,7 @@ def _option_cells(form: Form, rows: range, aliases: Mapping[str, tuple[str, ...]
                     else:
                         states[key].append(label)
                 else:
-                    states[key].append(_as(value, checked))
+                    states[key].append(value)
     # Text alone establishes an unchecked option only when the Word document
     # has no drawings or form controls that could carry its selection.
     plain_word = (
@@ -422,7 +450,11 @@ def prove_carrier(form: Form, rule_no: int, *, rule_text: str, policy: PswPolicy
         return PreparedProof(proof=proof, evidence=evidence.model_copy(update={"required": required_psw_evidence(rule_no)}))
     source = form.carrier.source_format
     return _prepared(
-        proof, rule_no, source=source, prepared="png" if source != "docx" and any(s.kind == "visual" for s in proof.cited_sources()) else source, strategies=("docx_ooxml",) if source == "docx" else ()
+        proof,
+        rule_no,
+        source=source,
+        prepared="png" if form.rendered_observation and any(s.kind == "visual" for s in proof.cited_sources()) else source,
+        strategies=("docx_ooxml",) if source == "docx" else (),
     )
 
 

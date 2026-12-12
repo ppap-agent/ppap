@@ -226,12 +226,15 @@ class DefaultExcelOps:
                     if row_idx is None or col_idx is None:
                         continue
 
-                    checked = False
-                    if target and target in zf.namelist():
-                        ctrl_prop_root = ET.fromstring(zf.read(target))
-                        checked_attr = str(ctrl_prop_root.attrib.get("checked", "")).strip().lower()
-                        val_attr = str(ctrl_prop_root.attrib.get("val", "")).strip().lower()
-                        checked = checked_attr in {"checked", "1", "true"} or val_attr in {"1", "true", "checked"}
+                    if not target or target not in zf.namelist():
+                        continue
+                    properties = ET.fromstring(zf.read(target)).attrib
+                    if properties.get("objectType", "").casefold() != "checkbox":
+                        continue
+                    state = str(properties.get("checked") or properties.get("val") or "0").strip().casefold()
+                    if state not in {"checked", "1", "true", "unchecked", "0", "false"}:
+                        continue
+                    checked = state in {"checked", "1", "true"}
 
                     record = (row_idx, col_idx, checked)
                     if record not in seen:
