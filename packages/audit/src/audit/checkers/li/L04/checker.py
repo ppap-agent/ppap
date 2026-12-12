@@ -12,7 +12,6 @@ from audit.checker_lib.li.proof_shard_a import (
     Grid,
     compact,
     header_search,
-    open_report,
     present,
 )
 from audit.clauses import clause
@@ -20,7 +19,7 @@ from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell
 from audit.proofs import DecimalPlaces, EachRow, ExactlyOne, InSetExpect, NonEmptyExpect, ReadScope, RowCondition
 from audit.tools.audit_ir import Read, Unread
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, met_outcome
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, met_outcome, open_carrier_workbook
 from audit.tools.layout_extractors import DetailRow
 
 _DOC_TYPE = PpapDocumentType.SUB_SUPPLIER_LIST
@@ -44,7 +43,7 @@ def _main_grids(carrier: CarrierWorkbook) -> tuple[list[Grid], ReadScope]:
     return grids, scope if grids else header_search(candidates, SUPPLIER)
 
 
-_TABLE = partial(open_report, doc_type=_DOC_TYPE)
+_TABLE = partial(open_carrier_workbook, doc_type=_DOC_TYPE)
 
 
 def _supplier_rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], *, continuations: bool = False) -> SelectedRows:

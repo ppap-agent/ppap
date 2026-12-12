@@ -9,7 +9,6 @@ from audit.checker_lib.li.proof_shard_a import (
     Findings,
     compact,
     grids,
-    open_report,
     present,
     required_label,
     table_grids,
@@ -19,11 +18,11 @@ from audit.clauses import clause
 from audit.kinds import PpapDocumentType
 from audit.proofs import EachCriterion, EachRow, FilledGrid, NonEmptyExpect
 from audit.tools.audit_ir import Read
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields, SelectedRows, SelectedSheets
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields, SelectedRows, SelectedSheets, open_carrier_workbook
 from audit.tools.layout_extractors import DetailRow
 
 _DOC_TYPE = PpapDocumentType.MSA_REPORT
-_TABLE = partial(open_report, doc_type=_DOC_TYPE)
+_TABLE = partial(open_carrier_workbook, doc_type=_DOC_TYPE)
 
 
 @clause("L05:1", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("理想", tuple(MSA_TASK_FIELDS), TASK_COMPLETE))

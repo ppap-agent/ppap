@@ -28,15 +28,12 @@ from audit.proofs import (
     DeadlineCriterion,
     DiagramPage,
     EachCriterion,
-    EachRow,
     FieldCriterion,
     FilledGrid,
     FormFields,
     RelationCheckpoint,
     RelationCriterion,
-    RowDateOrder,
-    RowFields,
-    RowPresence,
+    RowCriterion,
     ScalarCriterion,
     SearchCriterion,
     SearchFacts,
@@ -366,7 +363,7 @@ def clause(
     *,
     title: str | None = None,
     formats: frozenset[str] | None = None,
-    obligations: EachRow | RowFields | RowDateOrder | RowPresence,
+    obligations: RowCriterion,
     read: Callable[[Original], AbstractContextManager[CarrierWorkbook]],
 ) -> Callable[[Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]], Clause]: ...
 
@@ -400,7 +397,7 @@ def clause(
                     return prove_form(carrier, rule, each, check)
                 if isinstance(each, FilledGrid):
                     return prove_grid(carrier, rule, each, check)
-                if isinstance(each, (EachRow, RowFields, RowDateOrder, RowPresence)):
+                if isinstance(each, RowCriterion):
                     return prove_rows(carrier, rule, each, check)
                 return prove_each(carrier, rule, each, check)
 

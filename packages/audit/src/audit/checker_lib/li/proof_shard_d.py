@@ -7,7 +7,6 @@ workbook, or native DOCX), asks the declarative layout extractors where a field 
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any
@@ -19,24 +18,19 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.checker_lib.report_headers import absent_header
-from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
+from audit.clauses import PreparedProof, UnreadableOriginal
 from audit.contracts import EvidenceDiagnostic, EvidenceSource
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, PdfCell
 from audit.proofs import (
     ClauseProof,
-    ConditionalCriterion,
-    InSetExpect,
-    Met,
     PointOutcome,
     ReadScope,
-    ScalarExpect,
-    TargetCheckpoint,
     Undetermined,
     Violated,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     RequiredTable,
@@ -67,7 +61,6 @@ class Ledger:
         self.carrier = carrier
         self.rule_text = rule_text
         self.outcomes: list[PointOutcome] = []
-        self.target_checks: list[TargetCheckpoint] = []
         self.witnesses: list[EvidenceSource] = []
         self.scopes: list[ReadScope] = []
         self.diagnostics: list[EvidenceDiagnostic] = []
@@ -150,11 +143,6 @@ class Ledger:
             )
         )
 
-    def require_scalar(self, base: str, field: str, fact: RawFact[Any], criterion: ScalarExpect, *quotes: str) -> None:
-        proof = check_scalar(self.carrier.translate_fact(fact), criterion, point_id=self.point(base), field=field, rule_quote=quote_clause(self.rule_text, *quotes))
-        self.outcomes.extend(proof.outcomes)
-        self.target_checks.extend(proof.target_checks)
-
     def finish(self, summary: str, *, empty_basis: str | None = None) -> Proof:
         outcomes: list[PointOutcome] = list(self.outcomes)
         scope = ReadScope.combine(*self.scopes)
@@ -162,7 +150,7 @@ class Ledger:
             scope = scope.model_copy(update={"empty_basis": empty_basis})
         if not outcomes:
             outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary, scope=scope))
-        return finish_carrier(self.carrier, outcomes, scope=scope, notes=self.notes, target_checks=self.target_checks, extra_diagnostics=self.diagnostics)
+        return finish_carrier(self.carrier, outcomes, scope=scope, notes=self.notes, extra_diagnostics=self.diagnostics)
 
 
 def present(raw: object, *, na_blank: bool = True) -> bool:
@@ -680,152 +668,16 @@ def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
 
 # ── L16 零部件年度试验要求 ─────────────────────────────────────────────────────────────────────────
 
-ANNUAL_TYPE = PpapDocumentType.ANNUAL_TEST_REQUIREMENTS
-_ANNUAL_SHEET: dict[str, Any] = {"include": ("表格",), "content_anchors": ("零部件年度试验要求", "试验要求栏"), "fallback_all": True}
-BIENNIAL_ITEMS = InSetExpect(allowed=("ELV试验", "禁限用", "EMC试验"))
-BIENNIAL_FREQUENCY = InSetExpect(allowed=("每两年",)), "对应行的“测试频率”列内容必须为“每两年”"
-OTHER_FREQUENCY = InSetExpect(allowed=("每年", "每半年")), "对应行的“测试频率”列内容必须为“每年”或“每半年”"
-FREQUENCY_CRITERIA = tuple(ConditionalCriterion(*branch) for branch in (BIENNIAL_FREQUENCY, OTHER_FREQUENCY))
-_ANNUAL_STOP = ("签署栏",)
-
 
 def annual_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
-    return carrier.select_sheets(**_ANNUAL_SHEET)
-
-
-def _each_annual_sheet(doc: Original, rule_text: str, body: Callable[[Ledger, CarrierWorkbook, Worksheet], None], summary: str) -> Proof:
-    with open_carrier_workbook(doc, doc_type=ANNUAL_TYPE) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="年度试验要求表读取")
-        ledger = Ledger(carrier, rule_text)
-        sheets, scope = annual_sheets(carrier)
-        ledger.scope(scope)
-        if not sheets:
-            _no_sheet(ledger, scope, "须有零部件年度试验要求表")
-            return ledger.finish("")
-        for sheet in sheets:
-            body(ledger, carrier, sheet)
-        return ledger.finish(summary)
-
-
-def _annual_table(
-    ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet, columns: Mapping[str, ColumnBindSpec], required: Sequence[str], requirement: str, quotes: Sequence[str], *, inherit: Sequence[str] = ()
-) -> RequiredTable | None:
-    table = carrier.required_table(sheet, columns, required, inherit_merged=inherit, stop_tokens=_ANNUAL_STOP, empty_basis="表中没有数据行", header_max_row=220)
-    ledger.scope(table.scope)
-    if not table.found:
-        header_defect(ledger, table, f"{sheet.title}:header", requirement, quotes=quotes)
-        return None
-    return table
-
-
-def annual_rule_2(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“测试频率”列内容必须为“每两年”", "“测试频率”列内容必须为“每年”或“每半年”", "测试频率")
-    columns = {"试验项目": ColumnBindSpec(("试验项目",), exact=True), "测试频率": ColumnBindSpec(("测试频率",), exact=True)}
-
-    def body(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet) -> None:
-        table = _annual_table(ledger, carrier, sheet, columns, tuple(columns), "表中须有“试验项目”和“测试频率”列", quotes)
-        if table is None:
-            return
-        counted = 0
-        for row in table.rows:
-            item, freq = row.fields["试验项目"], row.fields["测试频率"]
-            if isinstance(item, Unread) or isinstance(freq, Unread) and not present(text_of(item)):
-                for role, fact in (("试验项目", item), ("测试频率", freq)):
-                    if isinstance(fact, Unread):
-                        ledger.unread(f"{sheet.title}:r{row.row_index}:{role}", f"第{row.row_index}行“{role}”", fact)
-                continue
-            if not (present(text_of(item)) or present(text_of(freq))):
-                continue
-            counted += 1
-            if not check_filled(ledger, "试验项目", item, base=f"{sheet.title}:r{row.row_index}:试验项目", na_blank=True, quotes=quotes, scope=table.scope):
-                continue
-            original_item = carrier.translate_fact(item)
-            if isinstance(original_item, Unread):
-                ledger.unread(f"{sheet.title}:r{row.row_index}:试验项目", "试验项目", original_item)
-                continue
-            assert isinstance(original_item, Read)
-            ledger.outcomes.append(Met(witnesses=(original_item.source,), summary=f"试验项目为“{original_item.raw}”"))
-            criterion, quote = OTHER_FREQUENCY if BIENNIAL_ITEMS.is_violated_by(str(original_item.raw)) else BIENNIAL_FREQUENCY
-            ledger.require_scalar(f"{sheet.title}:r{row.row_index}:freq", "测试频率", freq, criterion, quote)
-        if not counted:
-            ledger.violate(f"{sheet.title}:rows", "须有试验频率数据行", "一张表中没有任何试验频率数据行", *table.scope.searched_sources, quotes=quotes, scope=table.scope)
-
-    return _each_annual_sheet(doc, rule_text, body, "各试验项目的测试频率符合要求")
-
-
-def annual_rule_4(doc: Original, rule_text: str) -> Proof:
-    quotes = ("该列内容是否包含阿拉伯数字", "样本数量")
-    columns = {"样本数量": ColumnBindSpec(("样本数量",), exact=True)}
-
-    def body(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet) -> None:
-        table = _annual_table(ledger, carrier, sheet, columns, ("样本数量",), "表中须有“样本数量”列", quotes)
-        if table is None:
-            return
-        filled = 0
-        for row in table.rows:
-            fact = row.fields["样本数量"]
-            if isinstance(fact, Unread):
-                ledger.unread(f"{sheet.title}:r{row.row_index}:sample", f"第{row.row_index}行“样本数量”", fact)
-            elif isinstance(fact, Read) and present(fact.raw):
-                filled += 1
-                if re.search(r"\d", compact(fact.raw)):
-                    ledger.witness(fact.source)
-                else:
-                    ledger.violate(
-                        f"{sheet.title}:r{row.row_index}:sample",
-                        "“样本数量”内容须包含阿拉伯数字",
-                        f"第{row.row_index}行“样本数量”为“{text_of(fact)}”，不含阿拉伯数字",
-                        fact.source,
-                        quotes=quotes,
-                    )
-        if not filled and not ledger.open:
-            ledger.violate(f"{sheet.title}:rows", "“样本数量”列须有填写内容", "一张表中该列没有任何填写内容", *table.scope.searched_sources, quotes=quotes, scope=table.scope)
-
-    return _each_annual_sheet(doc, rule_text, body, "“样本数量”列各填写内容均含阿拉伯数字")
-
-
-def annual_rule_5(doc: Original, rule_text: str) -> Proof:
-    quotes = ("这三列下的内容均不为空", "“试验项目”、“试验要求”、“试验标准/方法”三列")
-    roles = ("试验项目", "试验要求", "试验标准/方法")
-    columns = {
-        "试验项目": ColumnBindSpec(("试验项目",), exact=True),
-        "试验要求": ColumnBindSpec(("试验要求",), exact=True),
-        "试验标准/方法": ColumnBindSpec(("试验标准/方法", "试验标准方法"), exact=True),
-    }
-
-    def body(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet) -> None:
-        table = _annual_table(ledger, carrier, sheet, columns, roles, "表中须有“试验项目”“试验要求”“试验标准/方法”三列", quotes, inherit=roles)
-        if table is None:
-            return
-        counted = 0
-        for row in table.rows:
-            facts = {role: row.fields[role] for role in roles}
-            unread = [(role, fact) for role, fact in facts.items() if isinstance(fact, Unread)]
-            for role, gap in unread:
-                ledger.unread(f"{sheet.title}:r{row.row_index}:{role}", f"第{row.row_index}行“{role}”", gap)
-            if unread or not any(present(text_of(fact)) for fact in facts.values()):
-                continue
-            counted += 1
-            for role, fact in facts.items():
-                assert isinstance(fact, Read)
-                if present(fact.raw):
-                    ledger.witness(fact.source)
-                else:
-                    ledger.blank(f"{sheet.title}:r{row.row_index}:{role}", role, fact.source, quotes=quotes, blank_tokens=_NA, scope=table.scope)
-        if not counted and not ledger.open:
-            ledger.violate(f"{sheet.title}:rows", "须有试验要求数据行", "一张表中没有任何试验要求数据行", *table.scope.searched_sources, quotes=quotes, scope=table.scope)
-
-    return _each_annual_sheet(doc, rule_text, body, "试验要求栏各数据行的三列均已填写")
+    return carrier.select_sheets(include=("表格",), content_anchors=("零部件年度试验要求", "试验要求栏"), fallback_all=True)
 
 
 __all__ = [
     "Ledger",
     "Proof",
     "UnreadableOriginal",
-    "annual_rule_2",
-    "annual_rule_4",
-    "annual_rule_5",
+    "annual_sheets",
     "capacity_fields",
     "capacity_rule_2",
     "capacity_rule_3",

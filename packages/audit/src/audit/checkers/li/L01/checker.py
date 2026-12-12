@@ -3,6 +3,7 @@
 import re
 from collections.abc import Iterator
 from decimal import Decimal
+from functools import partial
 
 from audit.checker_lib.li.proof_shard_a import (
     DIMENSION,
@@ -16,17 +17,18 @@ from audit.checker_lib.li.proof_shard_a import (
     dimension_groups,
     footer_value,
     importance_visual,
+    locate_label,
     match_native,
     measurement_cells,
     native_measurement_defect,
     native_measurements,
-    open_report,
     present,
     required_label,
     rule_text,
     table_grids,
     text,
 )
+from audit.checker_lib.report_headers import absent_header, required
 from audit.clauses import PreparedProof, UnreadableOriginal, clause, quote_clause
 from audit.contracts import GroupContextInput
 from audit.engine.checkers.dimension_measurement_policy import (
@@ -41,14 +43,15 @@ from audit.engine.checkers.dimension_measurement_policy import (
 )
 from audit.kinds import PpapDocumentType
 from audit.models import PdfPage
-from audit.proofs import ClauseProof, Met, NonEmptyExpect, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.audit_ir import Read, Unread, check_each, check_scalar
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, issue_proof
+from audit.proofs import ClauseProof, FormFields, InSetExpect, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.tools.audit_ir import RawFact, Read, Unread, check_each
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, issue_proof, open_carrier_workbook
 from audit.tools.compare import split_tokens
 from documents.original import Original
 
 _DOC_TYPE = PpapDocumentType.DIMENSION_MEASUREMENT_REPORT
-_TITLE = "全功能检验报告"
+_REPORT = partial(open_carrier_workbook, doc_type=_DOC_TYPE)
+_TITLE = InSetExpect(allowed=("全功能检验报告",))
 _IMPORTANCE = "重要度区分"
 _METHOD = "供方检查方法/检查工具"
 _STANDARD = "判定标准"
@@ -56,19 +59,24 @@ _RESULT = "判定结果"
 _DATA = "检查数据"
 _ITEM = "检查项目"
 _SERIAL = "序号"
-_FOOTER_VALUE = NonEmptyExpect()
 _REJECTED_METHODS = {"/", "-", "—", "－", "na", "n/a", "none", "null", "／", "ok", "合格", "pass", "正确"}
 
 
-@clause("L01:1", formats=STANDARD_TABLE_FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    return _check_form(doc, batch, 1)
+@clause("L01:1", formats=STANDARD_TABLE_FORMATS, read=_REPORT, obligations=FormFields("理想", {"报告标题": _TITLE}))
+def clause_1(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[object]]:
+    grids, scope = table_grids(carrier, DIMENSION)
+    if not grids:
+        return absent_header(carrier, roles, scope)
+    (role,) = roles
+    label = locate_label(grids, role, _TITLE, above=DIMENSION, rows=20)
+    fact = label[0].cell(*label[1]) if isinstance(label, tuple) else label
+    return {role: carrier.translate_fact(fact)}
 
 
 @clause("L01:2", formats=STANDARD_TABLE_FORMATS)
 def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     try:
-        return _check_form(doc, batch, 2)
+        return _check_importance(doc, batch)
     except UnreadableOriginal:
         if doc.path.suffix.lower() != ".pdf":
             raise
@@ -100,9 +108,16 @@ def clause_7(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     return _check_rows(doc, batch, 7)
 
 
-@clause("L01:8", formats=STANDARD_TABLE_FORMATS, field_criteria={role: _FOOTER_VALUE for role in DIMENSION_FOOTER})
-def clause_8(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    return _check_form(doc, batch, 8)
+@clause("L01:8", formats=STANDARD_TABLE_FORMATS, read=_REPORT, obligations=required("理想", DIMENSION_FOOTER))
+def clause_8(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[object]]:
+    grids, scope = table_grids(carrier, DIMENSION)
+    if not grids:
+        return absent_header(carrier, roles, scope)
+    facts = {}
+    for role in roles:
+        label = locate_label(grids, role, (role,))
+        facts[role] = footer_value(*label) if isinstance(label, tuple) else carrier.translate_fact(label)
+    return facts
 
 
 def _visual_importance(doc: Original, rule: str) -> ClauseProof:
@@ -125,33 +140,23 @@ def _visual_importance(doc: Original, rule: str) -> ClauseProof:
     return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="importance", scope_label=_IMPORTANCE, reason="无法确认原件“重要度区分”的勾选数量。", sources=sources)),))
 
 
-def _check_form(doc: Original, batch: GroupContextInput, number: int) -> ClauseProof | PreparedProof:
-    rule = rule_text(doc, batch, f"L01:{number}")
-    with open_report(doc, doc_type=_DOC_TYPE) as carrier:
+def _check_importance(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
+    rule = rule_text(doc, batch, "L01:2")
+    with _REPORT(doc) as carrier:
         if carrier.issue:
-            if number == 2:
-                return _visual_importance(doc, rule)
-            return issue_proof(carrier, rule_text=rule, requirement="原件应有可读的全功能检验报告")
+            return _visual_importance(doc, rule)
         findings = Findings(carrier, rule)
         candidates, scope = table_grids(carrier, DIMENSION)
         findings.add_scope(scope)
         if not candidates:
             findings.missing("主表", "未找到全功能检验报告主表", scope.searched_sources, DIMENSION.titles)
-        elif number == 1:
-            required_label(findings, candidates, "报告标题", (_TITLE,), rows=20, cols=20)
-        elif number == 2:
+        else:
             marked = required_label(findings, candidates, _IMPORTANCE, (_IMPORTANCE,), rows=40, cols=30)
             if marked is not None:
                 grid, label = marked
                 marks = findings.read(_IMPORTANCE, grid.right_value(label, width=12))
                 if marks is not None and sum(text(marks.raw).count(mark) for mark in IMPORTANCE_CHECKS) != 1:
                     findings.defect(_IMPORTANCE, "重要度区分应恰好勾选一个选项", f"重要度标记不规范（“{marks.raw}”）", marks.source)
-        else:
-            for role in DIMENSION_FOOTER:
-                found = required_label(findings, candidates, role, (role,))
-                if found is not None:
-                    grid, label = found
-                    findings.add_proof(check_scalar(footer_value(grid, label), _FOOTER_VALUE, point_id=role, field=role, rule_quote=quote_clause(rule, role)))
         return findings.finish()
 
 
@@ -202,7 +207,7 @@ def _check_rows(doc: Original, batch: GroupContextInput, number: int) -> ClauseP
         6: (_DATA, _RESULT),
         7: (_DATA, _RESULT),
     }[number]
-    with open_report(doc, doc_type=_DOC_TYPE) as carrier:
+    with _REPORT(doc) as carrier:
         if carrier.issue:
             return issue_proof(carrier, rule_text=rule, requirement="原件应有可读的全功能检验报告主表")
         findings = Findings(carrier, rule)

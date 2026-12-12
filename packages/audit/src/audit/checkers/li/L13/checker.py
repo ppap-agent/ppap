@@ -3,13 +3,13 @@
 from functools import partial
 
 from audit.checker_lib.equipment import EQUIPMENT_ACCEPTANCE, EQUIPMENT_ALIASES, EQUIPMENT_EXCLUDE, EQUIPMENT_PROCESS, EQUIPMENT_SHEETS, EQUIPMENT_VALUE, acceptance, development
-from audit.checker_lib.li.proof_shard_a import FORM_BLANKS, Findings, TableLayout, compact, open_report, present, table_grids
+from audit.checker_lib.li.proof_shard_a import FORM_BLANKS, Findings, TableLayout, compact, present, table_grids
 from audit.clauses import clause
 from audit.kinds import PpapDocumentType
-from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS, EQUIPMENT_DOCX_CONTRACT, CarrierWorkbook, SelectedRows
+from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS, EQUIPMENT_DOCX_CONTRACT, CarrierWorkbook, SelectedRows, open_carrier_workbook
 from audit.tools.layout_extractors import DetailRow
 
-_TABLE = partial(open_report, doc_type=PpapDocumentType.EQUIPMENT_LIST, docx_contract=EQUIPMENT_DOCX_CONTRACT)
+_TABLE = partial(open_carrier_workbook, doc_type=PpapDocumentType.EQUIPMENT_LIST, docx_contract=EQUIPMENT_DOCX_CONTRACT)
 EQUIPMENT = TableLayout(
     EQUIPMENT_SHEETS,
     EQUIPMENT_EXCLUDE,

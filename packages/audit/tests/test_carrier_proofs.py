@@ -805,3 +805,79 @@ def test_annual_fields_apply_to_each_selected_sheet(tmp_path, customer, number):
     book.save(path)
     book.close()
     assert check(Original("target", path), batch).status == "PASS"
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+@pytest.mark.parametrize("number", [2, 4, 5])
+def test_annual_rows_require_the_actual_item_and_all_populated_rows(tmp_path, customer, number):
+    from audit.checkers.li.L16 import checker as li
+    from audit.checkers.nio.N16 import checker as nio
+    from audit.presets import preset_clause_text
+
+    check = (
+        {2: li.clause_2, 4: li.clause_4, 5: li.clause_5}[number]
+        if customer == "理想"
+        else {
+            2: nio.test_frequency_matches_item,
+            4: nio.sample_quantity_has_a_digit,
+            5: nio.test_requirement_columns_filled,
+        }[number]
+    )
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "表格"
+    sheet.append(["试验项目", "测试频率", "样本数量", "试验要求", "试验标准/方法"])
+    sheet.append(["盐雾", "每年", "3件", "24h", "标准"])
+    path = tmp_path / "annual.xlsx"
+    batch = GroupContextInput(audit_at=datetime(2031, 6, 15))
+    book.save(path)
+    original = check(Original("target", path), batch)
+    assert original.status == "PASS"
+    sheet.append(["EMC试验", "每年", "若干", None, "标准"])
+    book.save(path)
+    book.close()
+    assert check(Original("target", path), batch).status == "NG"
+    verified = ProofChecker.verify_clause_proof(
+        original.proof,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=preset_clause_text(customer, check.identifier),
+        text_reader=_proof_text_reader({"target": path}),
+        field_criteria=check.criteria_at(batch.audit_at),
+    )
+    assert not verified.ok
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+def test_annual_frequency_checks_every_row_of_a_merged_item(tmp_path, customer):
+    from audit.checkers.li.L16.checker import clause_2
+    from audit.checkers.nio.N16.checker import test_frequency_matches_item
+    from audit.presets import preset_clause_text
+
+    check = clause_2 if customer == "理想" else test_frequency_matches_item
+    batch = GroupContextInput(audit_at=datetime(2031, 6, 15))
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "表格"
+    sheet.append(["试验项目", "测试频率"])
+    sheet.append(["EMC试验", "每两年"])
+    sheet.append([None, "每两年"])
+    sheet.merge_cells("A2:A3")
+    path = tmp_path / "annual.xlsx"
+    book.save(path)
+    assert check(Original("target", path), batch).status == "PASS"
+
+    sheet["B3"] = "每年"
+    book.save(path)
+    book.close()
+    result = check(Original("target", path), batch)
+    assert result.status == "NG"
+    assert [point.locator.cell for point in result.proof.target_checks] == ["B2", "B3"]
+    assert ProofChecker.verify_clause_proof(
+        result.proof,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=preset_clause_text(customer, check.identifier),
+        text_reader=_proof_text_reader({"target": path}),
+        field_criteria=check.criteria_at(batch.audit_at),
+    ).ok

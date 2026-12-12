@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass, field
-from io import BytesIO
 from typing import Any
 
 import fitz
-from documents.contracts import ConversionArtifact
 from documents.original import Original
 from documents.pdf.observations import graphic_inside
 from documents.table.address import ref
-from openpyxl import load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from pymupdf.table import DEFAULT_SNAP_TOLERANCE
 
@@ -23,16 +19,13 @@ from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.checkers.dimension_measurement_policy import normalize_quality_standard_text
 from audit.engine.rule_engine import resolver
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
-from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, PdfPage
 from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, ScopeDefect, TargetCheckpoint, Violated
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
-    DocxTableContract,
     finish_carrier,
     met_outcome,
-    open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
     violated_non_empty,
@@ -142,32 +135,6 @@ def present(fact: CellFact, blanks: Sequence[str]) -> bool:
 
 def rule_text(doc: Original, batch: GroupContextInput, clause_id: str) -> str:
     return clause_rule_text(doc, batch, customer="理想", clause_id=clause_id)
-
-
-@contextmanager
-def open_report(doc: Original, *, doc_type: PpapDocumentType, docx_contract: DocxTableContract | None = None) -> Iterator[CarrierWorkbook]:
-    """Retain the converted grid for sibling clauses after temporary files are released."""
-    key = ("li-table-conversion", doc_type)
-    artifact_key = (*key, "artifact")
-    if doc.path.suffix.lower() == ".pdf" and key in doc.read_cache:
-        try:
-            workbook = load_workbook(BytesIO(doc.read_cache[key]), data_only=True)
-            artifact = ConversionArtifact.model_validate_json(doc.read_cache[artifact_key])
-        except Exception as exc:
-            raise UnreadableOriginal("转换后的工作簿无法读取，尚未取得业务结论。", None) from exc
-        try:
-            yield CarrierWorkbook(doc=doc, workbook=workbook, source_format="pdf", conversion_artifact=artifact)
-        finally:
-            workbook.close()
-        return
-    with open_carrier_workbook(doc, doc_type=doc_type, docx_contract=docx_contract) as carrier:
-        if carrier.source_format == "pdf" and carrier.workbook is not None and carrier.conversion_artifact is not None:
-            converted = BytesIO()
-            carrier.workbook.save(converted)
-            artifact = carrier.conversion_artifact.model_copy(update={"xlsx_path": None, "temp_files": []})
-            doc.read_cache[artifact_key] = artifact.model_dump_json().encode()
-            doc.read_cache[key] = converted.getvalue()
-        yield carrier
 
 
 @dataclass(frozen=True)
@@ -457,6 +424,39 @@ class Findings:
         return finish_carrier(self.carrier, self.outcomes, notes=notes, target_checks=self.target_checks)
 
 
+def locate_label(
+    candidates: Iterable[Grid],
+    role: str,
+    aliases: tuple[str, ...] | InSetExpect,
+    *,
+    rows: int | None = None,
+    cols: int | None = None,
+    above: TableLayout | None = None,
+) -> tuple[Grid, tuple[int, int]] | MissingSlot | Unread:
+    """Return the first field in reading order. A report title is a whole cell, not a label prefix."""
+    searched = []
+    names = set() if isinstance(aliases, InSetExpect) else {compact(alias).lower().rstrip(":：") for alias in aliases}
+    for grid in candidates:
+        header = grid.header(above) if above else None
+        last_row = header - 1 if header else min(rows or grid.sheet.max_row, grid.sheet.max_row)
+        last_col = min(cols or grid.sheet.max_column, grid.sheet.max_column)
+        region = grid.region(end=max(1, last_row), last_col=last_col)
+        searched.append(region)
+        if last_row < 1:
+            continue
+        error = False
+        for row, col in grid.ops.iter_filled_cell_positions(grid.sheet, row_min=1, row_max=last_row, col_min=1, col_max=last_col):
+            cell = grid.sheet.cell(row, col)
+            value = compact(cell.value)
+            matches = not aliases.is_violated_by(value) if isinstance(aliases, InSetExpect) else value.lower().rstrip(":：") in names
+            if matches:
+                return grid, (row, col)
+            error |= cell.data_type == "e"
+        if error:
+            return Unread(f"“{role}”的搜索区域含不可读单元格。", region)
+    return MissingSlot(ReadScope(total=len(searched), checked=len(searched), searched_sources=tuple(searched)))
+
+
 def required_label(
     findings: Findings,
     candidates: Iterable[Grid],
@@ -466,24 +466,15 @@ def required_label(
     rows: int | None = None,
     cols: int | None = None,
 ) -> tuple[Grid, tuple[int, int]] | None:
-    searched = []
-    names = {compact(alias).lower().rstrip(":：") for alias in aliases}
-    for grid in candidates:
-        last_row = min(rows or grid.sheet.max_row, grid.sheet.max_row)
-        last_col = min(cols or grid.sheet.max_column, grid.sheet.max_column)
-        region = grid.region(end=last_row, last_col=last_col)
-        searched.append(region)
-        error = False
-        for row, col in grid.ops.iter_filled_cell_positions(grid.sheet, row_min=1, row_max=last_row, col_min=1, col_max=last_col):
-            cell = grid.sheet.cell(row, col)
-            if compact(cell.value).lower().rstrip(":：") in names:
-                findings.searched.append(grid.source(row, col, text(cell.value)))
-                return grid, (row, col)
-            error |= cell.data_type == "e"
-        if error:
-            findings.gap(role, f"“{role}”的搜索区域含不可读单元格。", region)
-            return None
-    findings.missing(role, f"缺少“{role}”字段", searched, aliases)
+    found = locate_label(candidates, role, aliases, rows=rows, cols=cols)
+    if isinstance(found, MissingSlot):
+        findings.missing(role, f"缺少“{role}”字段", found.searched.searched_sources, aliases)
+    elif isinstance(found, Unread):
+        findings.read(role, found)
+    else:
+        grid, (row, col) = found
+        findings.searched.append(grid.source(row, col, text(grid.sheet.cell(row, col).value)))
+        return found
     return None
 
 
