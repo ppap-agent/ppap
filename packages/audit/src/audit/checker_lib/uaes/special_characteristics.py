@@ -10,11 +10,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Annotated, Any, NamedTuple
 from zipfile import BadZipFile
 
 from documents.files.text_rows import page_scanned, scanned_pages
+from documents.ocr.observation import ocr_observation_scope
 from documents.original import Original
+from pydantic import Field
 
 from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
@@ -34,6 +36,7 @@ from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetM
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.fact_questions import PROMPT_LIMIT, FactQuestion
 from audit.kinds import PpapDocumentType
+from audit.models import ModelObservation
 from audit.tools.batch import counterpart_kind_matches, original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.label_binding import LabelBinding, bind_label
@@ -236,9 +239,6 @@ class Sight(NamedTuple):
     located: bool
 
 
-_NULL_TXT = {"type": ["string", "null"]}
-
-
 _DRAWING_PROMPT = (
     "转写零件图纸裁片中所有带特性类别小框/旗标的实际尺寸或形位公差，不含图例或标题栏示例。只转写原件，不做审核。"
     "bbox 仅框住该特性旁的类别小框/旗标，frame 只框住与该标记相连的尺寸或形位框，不含标记，切勿借上下相邻框的标识。两框都按本裁片从左上到右下的[x0,y0,x1,y1]千分坐标；两处相同尺寸须分别列出。"
@@ -249,29 +249,21 @@ _DRAWING_PROMPT = (
 )
 
 
-_DRAWING_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["items", "complete"],
-    "properties": {
-        "complete": {"type": "boolean"},
-        "items": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["bbox", "frame", "dimension", "name", "mark", "view"],
-                "properties": {
-                    **{key: {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4} for key in ("bbox", "frame")},
-                    "dimension": _NULL_TXT,
-                    "name": _NULL_TXT,
-                    "mark": _NULL_TXT,
-                    "view": _NULL_TXT,
-                },
-            },
-        },
-    },
-}
+_TileBox = Annotated[list[float], Field(min_length=4, max_length=4)]
+
+
+class DrawingMark(ModelObservation):
+    bbox: _TileBox
+    frame: _TileBox
+    dimension: str | None
+    name: str | None
+    mark: str | None
+    view: str | None
+
+
+class DrawingTile(ModelObservation):
+    complete: bool
+    items: list[DrawingMark]
 
 
 def same_box(a, b):
@@ -283,9 +275,7 @@ def same_box(a, b):
     return w * h / union >= 0.5
 
 
-def page_box(box, coords):
-    if not isinstance(coords, list) or len(coords) != 4 or not all(isinstance(i, (int, float)) for i in coords):
-        return ()
+def page_box(box, coords: _TileBox) -> tuple[float, ...]:
     if not (0 <= coords[0] < coords[2] <= 1000 and 0 <= coords[1] < coords[3] <= 1000):
         return ()
     return tuple(round((box.x0 + v * box.width / 1000) if i % 2 == 0 else (box.y0 + v * box.height / 1000), 2) for i, v in enumerate(coords))
@@ -496,8 +486,6 @@ def _typed_parts(item: AuditInput, batch: GroupContextInput) -> list[tuple[str, 
     """The part numbers a PFMEA or an MSA original writes as its own checker reads them (PFMEA:3 a header written with
     or without its label, MSA:2 the plan rows' 零件号), with their cells. Only to say what a file writes: nothing when it
     cannot be read that way."""
-    from documents.original import Original
-
     from audit.checker_lib.uaes import fmea, msa
 
     def typed(kind: str) -> bool:
@@ -679,33 +667,27 @@ class FeatureList:
                         for k in (1, 2):
                             jobs.append((p, r * nc + c + 1, k, box, image))
 
-        def read(job):
-            p, tile, k, box, image = job
-            try:
-                return self.transcribe(image, _DRAWING_PROMPT, _DRAWING_SCHEMA, f"{docname} p{p}块{tile}读取{k}"), ""
-            except ReadAbort as stop:
-                return None, stop
-
         errors = 0
-        for job in jobs:
-            p, tile, k, box, _image = job
-            result, why = read(job)
-            at = f"{docname} p{p}块{tile}读取{k}"
-            if result is None:
-                errors += why.decision == Decision.ERR
-                pending.append(f"{at}未取得转写：{why.message}")
+        for p, tile, reading, box, image in jobs:
+            at = f"{docname} p{p}块{tile}读取{reading}"
+            try:
+                with ocr_observation_scope(reading):
+                    result = transcribe_field(image, _DRAWING_PROMPT, DrawingTile, at)
+            except ReadAbort as stop:
+                errors += stop.decision == Decision.ERR
+                pending.append(f"{at}未取得转写：{stop.message}")
                 continue
-            if result.get("complete") is not True:
+            if not result.complete:
                 pending.append(f"{at}覆盖未核全")
-            for e in result.get("items") or []:
-                b, frame = (page_box(box, e.get(key)) for key in ("bbox", "frame"))
+            for e in result.items:
+                b, frame = page_box(box, e.bbox), page_box(box, e.frame)
                 if not b:
                     pending.append(f"{at}有未定位标记")
                     continue
                 where = f"{docname} p{p} 框{b}"
-                f = Feature(where, str(e.get("name") or "").strip(), str(e.get("dimension") or "").strip(), str(e.get("mark") or "").strip(), str(e.get("view") or "").strip())
+                f = Feature(where, (e.name or "").strip(), (e.dimension or "").strip(), (e.mark or "").strip(), (e.view or "").strip())
                 # A null/incomplete label/unknown mark at a real location also invalidates other reads there.
-                located = all(e.get(key) is not None for key in ("dimension", "name", "mark")) and valid_mark(f.mark) and attached(b, frame)
+                located = None not in (e.dimension, e.name, e.mark) and valid_mark(f.mark) and attached(b, frame)
                 native = False
                 if located:
                     native_mark, native_spec = native_at(b, words[p]), tolerance_key(native_at(frame, words[p]))
@@ -713,7 +695,7 @@ class FeatureList:
                     if valid_mark(native_mark) and not agrees:
                         located = False
                     native = bool(f.name and f.spec and agrees and native_spec in {tolerance_key(f.spec), tolerance_key(f.name + f.spec)} and characteristic_name(f.name) in native_spec)
-                sights.append(Sight(p, b, tile, k, f, frame, native, located))
+                sights.append(Sight(p, b, tile, reading, f, frame, native, located))
         if jobs and errors == len(jobs):
             raise ReadAbort(Decision.ERR, "图纸原件转写请求均失败，尚未取得业务结论。")
         groups = []
@@ -891,31 +873,12 @@ class FeatureList:
             seen.append(f"图纸“{original_name(item)}”{_basis}{next(iter(numbers))}")
         return listed, peers, seen, unread
 
-    @staticmethod
-    def transcribe(image: bytes, prompt: str, schema: dict[str, Any], subject: str, *, output_correction: str | None = None) -> dict[str, Any]:
-        """Every drawing tile is read twice ("…读取1", "…读取2") and keeps a mark only when both readings agree.
-        The second reading must be a separate observation, not the first answer replayed from this round's cache
-        (product owner, 2026-11-24)."""
-        reading = re.search(r"读取([12])$", subject)
-        if prompt is _DRAWING_PROMPT and reading:
-            from documents.ocr.observation import ocr_observation_scope
-
-            with ocr_observation_scope(int(reading[1])):
-                return transcribe_field(image, prompt, schema, subject, output_correction=output_correction)
-        return transcribe_field(image, prompt, schema, subject, output_correction=output_correction)
-
     def drawing_identity(self, item, typed):
         """A PDF drawing's identity from its first page's title block."""
         path = Path(str(item.file_url))
         if path.suffix.lower() != ".pdf":
-            import hashlib
-
-            metadata = getattr(item, "file_metadata", None) or {}
-            digest = metadata.get("source_sha256") or metadata.get("sha256")
-            if digest and hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise ReadAbort(Decision.ERR, "冻结图纸内容已变化，尚未取得业务结论。")
             return "open", set(), "未读取该格式的图纸"
-        pages = drawing_pages(item, read_image=self.transcribe, witness=self.tables.reads.record, cache=self.drawing_cache, limit=1)
+        pages = drawing_pages(item, read_image=transcribe_field, witness=self.tables.reads.record, cache=self.drawing_cache, limit=1)
         kind, numbers, where, field = drawing_identity(pages)
         if kind == "parts_list":
             return "other", set(), "零件清单，不是零件图"

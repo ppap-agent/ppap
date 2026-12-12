@@ -153,3 +153,33 @@ def test_a_mixed_list_with_no_drawing_or_pgqp1_says_which_file_writes_which_numb
     (question,) = required_record_fields(source, batch).fact_questions
     assert question.field == "part-rows" and question.prompt.startswith("清单按零件号分开读到")
     assert question.prompt.endswith("；没有Valve-90的行（《bom.xlsx》写的零件号）。按本次送审的零件号，这份清单该零件号的行是否都填了编号、特性名称、特性及公差、特性类型？")
+
+
+@pytest.mark.parametrize(("second_mark", "confirmed"), [("3", True), ("5", False), (None, False)])
+def test_drawing_feature_needs_two_independent_observations_of_the_same_mark(tmp_path, monkeypatch, second_mark, confirmed):
+    import fitz
+    from audit.checker_lib.uaes.special_characteristics import read_feature_list
+    from documents.ocr.observation import current_ocr_observation
+    from documents.original import Original
+
+    path = tmp_path / "drawing.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=200, height=200)
+        page.insert_text((10, 20), "Drawing")
+        pdf.save(path)
+    observed = []
+
+    def provider(*, images, prompt, response_schema):
+        observed.append(current_ocr_observation())
+        mark = "3" if len(observed) == 1 else second_mark
+        return {"complete": True, "items": [{"bbox": [100, 400, 200, 500], "frame": [205, 400, 600, 500], "name": "孔径", "dimension": "10±1", "mark": mark, "view": ""}]}
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", provider)
+    source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "3"]])
+    with read_feature_list(Original("list", source), GroupContextInput()) as (form, _):
+        result, pending = form.drawing_marks(AuditInput(audit_id="drawing", file_url=str(path)))
+        assert any(p.file_version_id == "drawing" for p in form.tables.reads.sources)
+    assert observed == [1, 2]
+    assert current_ocr_observation() is None
+    assert bool(result) is confirmed
+    assert bool(pending) is not confirmed
