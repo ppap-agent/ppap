@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 
 import fitz
-from audit.checker_lib.li.proof_shard_d import LI_PSW
+from audit.checker_lib.psw import LI_PSW
 from audit.contracts import AuditInput
 from audit.engine.checkers.pdf_field_region import pdf_field_region
 from audit.engine.checkers.psw_scope import _Objects

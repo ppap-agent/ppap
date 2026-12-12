@@ -692,3 +692,25 @@ def test_l14_a_named_bad_process_survives_an_unread_neighbor(tmp_path):
     defects = [outcome.defect for outcome in item.proof.outcomes if outcome.kind == "violated"]
     assert len(defects) == 1
     assert {s.locator.cell for s in defects[0].sources} == {"A6", "E6", "F6", "G6"}
+
+
+def test_warrant_missing_supplier_caption_cannot_pass_required_fields(tmp_path):
+    book = psw()
+    for row in (16, 17, 18):
+        book["PSW"][f"C{row}"] = None
+    item = run("L17", 6, book, tmp_path)
+    assert item.status == "NG"
+    assert "供应商" in item.suggestions
+
+
+def test_warrant_does_not_skip_unread_supplier_and_take_the_next_value(tmp_path):
+    book = psw(supplier="=Z100")
+    book["PSW"]["C19"] = "Example/A01"
+    assert run("L17", 4, book, tmp_path).status == "UNABLE"
+
+
+@pytest.mark.parametrize("number", [4, 6])
+def test_warrant_supplier_zero_is_not_an_empty_row(tmp_path, number):
+    book = psw(supplier=0)
+    book["PSW"]["C19"] = "Example/A01"
+    assert run("L17", number, book, tmp_path).status == ("NG" if number == 4 else "PASS")

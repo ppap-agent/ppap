@@ -191,11 +191,12 @@ def test_bind_stop_labels_and_a_label_directly_beside_a_label() -> None:
     ws["A1"] = "零件号"
     ws["B1"] = "备注"
     ws["C1"] = "X"
-    part = read(bind_fields(ws, {"part": FieldBindSpec(aliases=("零件号",), stop_labels=("备注",))}, file_version_id=FV)[0]["part"])
-    assert part.raw == "" and part.source.locator == cell(ws, "A1")
+    part = bind_fields(ws, {"part": FieldBindSpec(aliases=("零件号",), stop_labels=("备注",))}, file_version_id=FV)[0]["part"]
+    assert isinstance(part, MissingSlot)
+    assert [s.locator for s in part.searched.searched_sources] == [cell(ws, "A1"), cell(ws, "B1")]
     ws["B1"] = "供应商：S-1"
     facts, _ = bind_fields(ws, {"part": PART, "supplier": SUPPLIER}, file_version_id=FV)
-    assert read(facts["part"]).raw == "" and read(facts["supplier"]).raw == "S-1"
+    assert isinstance(facts["part"], MissingSlot) and read(facts["supplier"]).raw == "S-1"
 
 
 @pytest.mark.parametrize("written", ["", "   ", "/", "／", "NA", "N/A", "0", 0, False, "待定", 0.0])

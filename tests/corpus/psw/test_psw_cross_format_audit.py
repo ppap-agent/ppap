@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 
 import pytest
-from audit.checker_lib.li.proof_shard_d import psw_key_fields
+from audit.checker_lib.psw import open_warrant, warrant_fields
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell
+from audit.tools.audit_ir import Read
 from corpus_contracts.core_round import bind_suite, leaf_suite
 from corpus_contracts.psw_cross_format_regression import (
     DifferenceKind,
@@ -18,7 +19,6 @@ from corpus_contracts.psw_cross_format_regression import (
 from documents.contracts import FileRef
 from documents.conversion import convert_pdf_to_excel_auto
 from documents.original import Original
-from openpyxl import load_workbook
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _PAIR_ROOT = _REPO_ROOT / "assets" / "li" / "samples" / "模拟测试文件V2-01" / "16-零件提交保证书" / "16-零件提交保证书-上海亚大"
@@ -76,30 +76,10 @@ def _controlled_visual_facts(response_schema, image_count, prompt=""):
 
 
 def _key_fields(path: Path) -> dict[str, str]:
-    fields = psw_key_fields(Original("key-fields", path))
-    part_number = ""
-    raw = load_workbook(path, data_only=True)
-    try:
-        for worksheet in raw.worksheets:
-            for row in worksheet.iter_rows():
-                for offset, cell in enumerate(row):
-                    label = str(cell.value or "").replace("\n", "")
-                    if "理想汽车零件号" not in label:
-                        continue
-                    for candidate in row[offset + 1 :]:
-                        value = str(candidate.value or "").strip()
-                        if value:
-                            part_number = value
-                            break
-                    if part_number:
-                        break
-                if part_number:
-                    break
-            if part_number:
-                break
-    finally:
-        raw.close()
-    return {"part_number": part_number, "supplier": fields.get("supplier", ""), "weight": fields.get("weight", "")}
+    roles = {"part_number": "理想汽车零件号", "supplier": "供应商名称/供应商代码", "weight": "重量(kg)"}
+    with open_warrant(Original("key-fields", path)) as carrier:
+        fields = warrant_fields(carrier, tuple(roles.values()))
+        return {key: str(fact.raw).strip() if isinstance(fact := fields[role], Read) else "" for key, role in roles.items()}
 
 
 def test_real_xlsx_pdf_pair_runs_extraction_and_audit_before_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,7 +102,6 @@ def test_real_xlsx_pdf_pair_runs_extraction_and_audit_before_comparison(monkeypa
         allowed_format_rule_differences=frozenset({8, 9, 10}),
     )
 
-    assert reference.key_fields
     assert all(reference.key_fields.values())
     assert diff.key_field_mismatches == ()
     assert diff.kind == DifferenceKind.CORRECT_FORMAT_DIFFERENCE, (

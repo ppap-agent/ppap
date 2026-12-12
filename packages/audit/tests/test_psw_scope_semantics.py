@@ -2,7 +2,7 @@
 
 import fitz
 import pytest
-from audit.checker_lib.li.proof_shard_d import LI_PSW
+from audit.checker_lib.psw import LI_PSW
 from audit.checkers.li.L17.checker import clause_3, clause_5
 from audit.contracts import AuditInput
 from audit.engine.checkers import psw_scope

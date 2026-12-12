@@ -1,7 +1,7 @@
 """Original PSW appendix scope without live model observations."""
 
 import fitz
-from audit.checker_lib.li.proof_shard_d import LI_PSW
+from audit.checker_lib.psw import LI_PSW
 from audit.contracts import AuditInput
 
 

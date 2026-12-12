@@ -76,6 +76,7 @@ PswDatePolicy = Literal["written_ymd", "required_date"]
 
 @dataclass(frozen=True)
 class PswPolicy:
+    customer: str
     typed_signature: bool
     date: PswDatePolicy
     comment_below: bool

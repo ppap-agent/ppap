@@ -9,7 +9,7 @@ from pathlib import Path
 import fitz
 import pytest
 from agent.mapping import _checker_finding
-from audit.checker_lib.li.proof_shard_d import LI_PSW
+from audit.checker_lib.psw import LI_PSW
 from audit.contracts import AuditInput, AuditResultItem, proof_result_fields
 from audit.engine.checkers.psw_pdf_evidence import located_pdf_observations
 from audit.engine.checkers.psw_scope import _Objects

@@ -8,7 +8,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from functools import partial
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from documents.excel.visual import has_region_graphics, renderable_xlsx
 from documents.model_access import ModelUnavailable
@@ -16,8 +16,8 @@ from documents.original import Original
 from openpyxl.utils import get_column_letter, range_boundaries
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.clauses import PreparedProof, UnreadableOriginal
-from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource
+from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text
+from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.checkers.excel_field_evidence import _SIGNATURE_LABELS, _SIGNATURE_STOPS, _STAMP_LABELS, _STAMP_STOPS, _field_region, observe_excel_region
 from audit.engine.checkers.psw_docx_evidence import _no_opaque_docx_graphics, read_psw_word_images
 from audit.engine.checkers.psw_evidence_trace import required_psw_evidence
@@ -25,11 +25,11 @@ from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, DecimalPlaces, EachCriterion, EachRow, NonEmptyExpect, PointOutcome, ReadScope, Undetermined, UnreadGap
-from audit.tools.audit_ir import MissingSlot, Read, Unread
-from audit.tools.carrier_proofs import PSW_DOCX_CONTRACT, CarrierWorkbook, DocxTableContract, SelectedFields, SelectedRows, open_carrier_workbook, violated_scope
+from audit.proofs import ClauseProof, DecimalPlaces, DelimitedPair, EachCriterion, EachRow, FormFields, NonEmptyExpect, PointOutcome, ReadScope, Undetermined, UnreadGap
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.tools.carrier_proofs import PSW_DOCX_CONTRACT, CarrierWorkbook, DocxTableContract, SelectedFields, SelectedRows, issue_proof, open_carrier_workbook, violated_scope
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec, IncompleteTable
+from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec, IncompleteTable, WorksheetFacts
 from audit.tools.read import evidence_source
 from audit.tools.visual import VisualFactsUnavailable
 
@@ -530,14 +530,170 @@ WEIGHT_ALIASES = ("重量(kg):", "重量(kg)", "weight (kg）", "weight (kg)", "
 open_warrant = partial(open_carrier_workbook, doc_type=PpapDocumentType.PSW, docx_contract=PSW_DOCX_CONTRACT)
 
 
+LI_PSW = PswPolicy(customer="理想", typed_signature=True, date="written_ymd", comment_below=False, filled_disposition=False)
+NIO_PSW = PswPolicy(customer="蔚来", typed_signature=False, date="required_date", comment_below=True, filled_disposition=True)
+
+
+def _main_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
+    return carrier.select_sheets(include=("PSW", "零件提交保证书", "Part Submission Warrant"), exclude=("指南", "清单"), fallback_all=True)
+
+
+def visual_warrant(doc: Original, batch: GroupContextInput, policy: PswPolicy, check: Literal[3, 5, 7, 8, 9, 10]) -> ClauseProof | PreparedProof:
+    rule = clause_rule_text(doc, batch, customer=policy.customer)
+    audit = batch.by_audit_id.get(doc.file_version_id) or AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
+
+    def from_form() -> ClauseProof | PreparedProof:
+        with open_warrant(doc) as carrier:
+            if carrier.issue:
+                if carrier.source_format == "docx" and (check in {3, 5} or carrier.issue.kind == "ambiguous_table"):
+                    return unlocated_warrant(carrier, check)
+                return issue_proof(carrier, rule_text=rule, requirement="零件提交保证书读取")
+            sheets, _ = _main_sheets(carrier)
+            if not sheets:
+                return unlocated_warrant(carrier, check)
+            return prove_carrier(Form(doc, audit, carrier, sheets[0]), check, rule_text=rule, policy=policy, today=batch.audit_date)
+
+    if doc.path.suffix.lower() != ".pdf":
+        return from_form()
+    if check == 7:
+        try:
+            structured = from_form()
+        except UnreadableOriginal:
+            pass
+        else:
+            if (structured.proof if isinstance(structured, PreparedProof) else structured).status == "PASS":
+                return structured
+    return prove_pdf(doc, audit, check, rule_text=rule, policy=policy, today=batch.audit_date)
+
+
 def warrant_precision(customer: str) -> EachCriterion:
     return EachCriterion(customer, ("重量",), DecimalPlaces(4, "printed_number"))
 
 
 def warrant_weight(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
-    sheets, scope = carrier.select_sheets(include=("PSW", "零件提交保证书", "Part Submission Warrant"), exclude=("指南", "清单"), fallback_all=True)
+    sheets, scope = _main_sheets(carrier)
     if not sheets:
         return SelectedFields((("weight", MissingSlot(scope)),))
     spec = FieldBindSpec(WEIGHT_ALIASES, directions=("inline", "right"), max_offset=10)
     facts, _ = carrier.bind_fields(sheets[0], {field: spec})
     return SelectedFields((("weight", facts[field]),))
+
+
+_PSW_FIELDS: dict[str, tuple[str, ...]] = {
+    "零件名称": ("零件名称", "product"),
+    "理想汽车零件号": ("理想汽车零件号", "li part number"),
+    "供方料号": ("供方料号", "vendor part number", "vendor par"),
+    "图纸号": ("图纸号", "drawing number", "shown on drawing number"),
+    "模具穴号": ("模具穴号", "tool cavity", "tool cavity #"),
+    "工程更改版本": ("工程更改版本", "工程更改", "改版", "change revision", "engineering change revision"),
+    "版本日期": ("版本日期", "ec dated"),
+    "重量(kg)": WEIGHT_ALIASES,
+    "街道地址": ("街道地址", "street address"),
+    "城市": ("城市", "city"),
+    "省": ("省", "province"),
+    "国家": ("国家", "country"),
+    "顾客名称": ("顾客名称", "customer name", "customer name/customer"),
+    "设计开发": ("设计开发", "dre"),
+    "采购工程": ("采购工程", "pur"),
+    "PTC": ("ptc", "tpm"),
+}
+_PSW_BELOW = frozenset({"顾客名称", "设计开发", "采购工程", "PTC"})
+
+_SUPPLIER_HEADERS = {"organizationnamevendorcode", "organizationnameandvendorcode"}
+
+
+def _label(value: object) -> str:
+    return re.sub(r"[\s:：()（）/_.&-]", "", str(value)).lower()
+
+
+def _supplier_header(grid: WorksheetFacts) -> tuple[int, int, int, int] | None:
+    """Bounds of the supplier caption, including a split name / code pair."""
+    for row in range(1, grid.max_row + 1):
+        name = None
+        for col in range(1, grid.max_col + 1):
+            text = _label(grid.text(row, col))
+            if text in _SUPPLIER_HEADERS or ("供应商名称" in text and "供应商代码" in text):
+                return grid.bounds(row, col)
+            if text == "供应商名称":
+                name = grid.bounds(row, col)
+            if name and text == "供应商代码":
+                _, _, bottom, right = grid.bounds(row, col)
+                return name[0], name[1], max(name[2], bottom), right
+    return None
+
+
+_SUPPLIER_FIELD = "供应商名称/供应商代码"
+
+
+def supplier_value(carrier: CarrierWorkbook, sheet: Worksheet) -> RawFact[Any]:
+    """First written cell in the supplier block, or the located facts from the search."""
+    grid = WorksheetFacts(sheet, carrier.file_version_id, carrier.uncomputed)
+    label = _supplier_header(grid)
+    if label is None:
+        header = grid.region(1, 1, grid.max_row, grid.max_col)
+        return MissingSlot(ReadScope(total=1, checked=1, searched_sources=(carrier.translate_source(header),)))
+    top, col, bottom, right = label
+    first = bottom + 1
+    # In a split caption the English line can start between the name and code labels.
+    if first <= grid.max_row:
+        caption = next((k for k in range(col, right + 1) if grid.is_filled(first, k)), None)
+        if caption is not None and _label(grid.text(first, caption)) in _SUPPLIER_HEADERS:
+            first = grid.bounds(first, caption)[2] + 1
+    blanks: list[Read[Any]] = []
+    boundaries = [carrier.translate_source(grid.region(top, col, bottom, right))]
+    stops = {_label(alias) for aliases in _PSW_FIELDS.values() for alias in aliases} | {"材料报告", "materialsreporting"}
+    for row in range(first, grid.max_row + 1):
+        if grid.anchor(row, col)[0] < row:
+            continue
+        fact = carrier.translate_fact(grid.read(row, col))
+        if isinstance(fact, Unread):
+            return fact
+        assert isinstance(fact, Read)
+        if fact.source.locator.kind == "file_version":
+            return Unread("供应商栏的值格未能定位到原件", fact.source)
+        text = _label(fact.raw)
+        if text in stops:
+            boundaries.append(fact.source)
+            break
+        if fact.raw is not None and (not isinstance(fact.raw, str) or fact.raw.strip()):
+            return fact
+        blanks.append(fact)
+    if len(blanks) == 1:
+        return blanks[0]
+    searched = tuple(fact.source for fact in blanks) or tuple(boundaries)
+    return MissingSlot(ReadScope(total=len(searched), checked=len(searched), searched_sources=searched))
+
+
+def supplier_format(customer: str) -> FormFields:
+    return FormFields(customer, {_SUPPLIER_FIELD: DelimitedPair("/", "总公司名称", "代码")})
+
+
+_WARRANT_LABELS = tuple(dict.fromkeys((*_PSW_FIELDS, _SUPPLIER_FIELD, *(alias for aliases in _PSW_FIELDS.values() for alias in aliases))))
+
+
+def required_warrant(customer: str) -> FormFields:
+    required = NonEmptyExpect(blank_tokens=(*_WARRANT_LABELS, "none", "nan"))
+    return FormFields(customer, dict.fromkeys((*_PSW_FIELDS, _SUPPLIER_FIELD), required))
+
+
+def warrant_fields(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    sheets, scope = _main_sheets(carrier)
+    if not sheets:
+        return dict.fromkeys(roles, MissingSlot(scope))
+    sheet = sheets[0]
+    facts: dict[str, RawFact[Any]] = {}
+    specs = {
+        role: FieldBindSpec(
+            _PSW_FIELDS[role],
+            directions=("inline", "right", "below") if role in _PSW_BELOW else ("inline", "right"),
+            max_offset=2 if role in _PSW_BELOW else 12,
+            stop_labels=(*_WARRANT_LABELS, "经授权的供方代表签字"),
+        )
+        for role in roles
+        if role != _SUPPLIER_FIELD
+    }
+    if specs:
+        facts, _ = carrier.bind_fields(sheet, specs, max_rows=sheet.max_row, max_cols=sheet.max_column)
+    if _SUPPLIER_FIELD in roles:
+        facts[_SUPPLIER_FIELD] = supplier_value(carrier, sheet)
+    return facts

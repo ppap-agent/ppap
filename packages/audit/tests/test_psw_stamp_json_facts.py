@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import fitz
 import pytest
-from audit.checker_lib.li.proof_shard_d import LI_PSW
+from audit.checker_lib.psw import LI_PSW
 from audit.contracts import AuditInput
 from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images
 from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, prove_psw_observation

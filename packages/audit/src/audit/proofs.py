@@ -1165,6 +1165,33 @@ class Marked:
 
 
 @dataclass(frozen=True)
+class DelimitedPair:
+    separator: str
+    left: str
+    right: str
+
+    def accepts(self, value: str) -> bool:
+        parts = value.split(self.separator)
+        return len(parts) == 2 and all(part.strip() for part in parts)
+
+
+@dataclass(frozen=True)
+class FormFields:
+    """One fact per declared role. The reader cannot shrink the set of fields."""
+
+    customer: str
+    fields: Mapping[str, NonEmptyExpect | DelimitedPair]
+
+    def __post_init__(self) -> None:
+        if not self.fields:
+            raise ValueError("empty_form_fields")
+        object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {key: value for key, value in self.fields.items() if isinstance(value, NonEmptyExpect)}
+
+
+@dataclass(frozen=True)
 class FilledGrid:
     """Every coordinate is a distinct observation. Quantification applies to whole sheets."""
 
@@ -1278,7 +1305,7 @@ class RowDateOrder:
 
 @dataclass(frozen=True)
 class BoundEach:
-    criterion: EachCriterion | EachRow | RowDateOrder | RowPresence | FilledGrid
+    criterion: EachCriterion | EachRow | RowDateOrder | RowPresence | FilledGrid | FormFields
     select: Callable[[Original, str], ClauseProof]
 
     def covers(self, doc: Original, rule: str, proof: ClauseProof) -> bool:

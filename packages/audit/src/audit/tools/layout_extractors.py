@@ -191,14 +191,15 @@ def _is_label(text: str, known: frozenset[str]) -> bool:
     return any((split := _prefix(line)) is not None and compact(split[0]) in known for line in text.splitlines())
 
 
-def _bind_value(grid: WorksheetFacts, spec: FieldBindSpec, known: frozenset[str], label: tuple[int, int, int, int], label_source: EvidenceSource) -> Read[Any] | Unread:
+def _bind_value(grid: WorksheetFacts, spec: FieldBindSpec, known: frozenset[str], label: tuple[int, int, int, int], label_source: EvidenceSource) -> RawFact[Any]:
     """The value cell a label points at, never another field's label.
 
     Scanning goes across blank cells only and stops before any known label; when nothing is written before then, the
     value is the written-blank cell right next to the label. A label with no cell of its own beside it (the next cell is
-    already another label) has an empty value, cited at the label.
+    already another label) has no value slot. Both labels delimit that absence.
     """
     first_row, first_col, last_row, last_col = label
+    boundaries = [label_source]
     blank_neighbour: Read[Any] | Unread | None = None
     for direction in spec.directions:
         if direction == "inline":
@@ -209,14 +210,17 @@ def _bind_value(grid: WorksheetFacts, spec: FieldBindSpec, known: frozenset[str]
                 break
             if grid.is_filled(row, col):
                 if _is_label(grid.text(row, col), known):
+                    boundaries.append(grid.source(row, col, grid.text(row, col)))
                     break
                 return grid.read(row, col, label_source=label_source)
             if offset == 1 and blank_neighbour is None:
                 blank_neighbour = grid.read(row, col, label_source=label_source)
-    return blank_neighbour if blank_neighbour is not None else Read("", label_source, label_source)
+    if blank_neighbour is not None:
+        return blank_neighbour
+    return MissingSlot(ReadScope(total=len(boundaries), checked=len(boundaries), searched_sources=tuple(boundaries)))
 
 
-def _single(found: Sequence[Read[Any] | Unread], file_scope: str) -> tuple[RawFact[Any], tuple[EvidenceSource, ...]]:
+def _single(found: Sequence[RawFact[Any]], file_scope: str) -> tuple[RawFact[Any], tuple[EvidenceSource, ...]]:
     """Collapse every place a role was bound into one fact; disagreement is not resolved by picking one."""
     unread = next((fact for fact in found if isinstance(fact, Unread)), None)
     if unread is not None:
@@ -226,7 +230,7 @@ def _single(found: Sequence[Read[Any] | Unread], file_scope: str) -> tuple[RawFa
     if len(values) > 1:
         sources = tuple(fact.source for fact in reads)
         return Unread(file_scope, sources[0]), sources
-    return next((fact for fact in reads if not _blank(fact.raw)), reads[0]), ()
+    return next((fact for fact in reads if not _blank(fact.raw)), reads[0] if reads else found[0]), ()
 
 
 def bind_fields(
@@ -252,7 +256,7 @@ def bind_fields(
     searched = grid.region(1, 1, rows, cols)
 
     uncertain: Unread | None = None
-    found: dict[str, list[Read[Any] | Unread]] = {role: [] for role in specs}
+    found: dict[str, list[RawFact[Any]]] = {role: [] for role in specs}
     for row in range(1, rows + 1):
         for col in range(1, cols + 1):
             bounds = grid.bounds(row, col)

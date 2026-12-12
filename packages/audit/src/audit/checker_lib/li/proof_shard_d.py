@@ -8,10 +8,7 @@ workbook, or native DOCX), asks the declarative layout extractors where a field 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import date
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any
 
@@ -21,10 +18,8 @@ from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableRead
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.checker_lib.psw import WEIGHT_ALIASES, Form, prove_carrier, prove_pdf, unlocated_warrant
 from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
-from audit.contracts import AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
-from audit.engine.checkers.psw_visual_evidence import PswPolicy
+from audit.contracts import EvidenceDiagnostic, EvidenceSource
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, PdfCell
@@ -45,7 +40,6 @@ from audit.proofs import (
 )
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar, rows_with_value
 from audit.tools.carrier_proofs import (
-    PSW_DOCX_CONTRACT,
     CarrierWorkbook,
     RequiredTable,
     finish_carrier,
@@ -59,8 +53,6 @@ from audit.tools.carrier_proofs import (
 )
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec, scan_detail_rows
-
-LI_PSW = PswPolicy(typed_signature=True, date="written_ymd", comment_below=False, filled_disposition=False)
 
 Proof = ClauseProof | PreparedProof
 
@@ -1081,206 +1073,3 @@ __all__ = [
     "present",
     "text_of",
 ]
-
-
-# ── L17 零件提交保证书 ─────────────────────────────────────────────────────────────────────────────
-
-PSW_TYPE = PpapDocumentType.PSW
-_PSW_MAIN: dict[str, Any] = {"include": ("PSW", "零件提交保证书", "Part Submission Warrant"), "exclude": ("指南", "清单"), "fallback_all": True}
-_PSW_EMPTY = frozenset({"", "none", "nan"})
-_PSW_FIELDS: dict[str, tuple[str, ...]] = {
-    "零件名称": ("零件名称", "product"),
-    "理想汽车零件号": ("理想汽车零件号", "li part number"),
-    "供方料号": ("供方料号", "vendor part number", "vendor par"),
-    "图纸号": ("图纸号", "drawing number", "shown on drawing number"),
-    "模具穴号": ("模具穴号", "tool cavity", "tool cavity #"),
-    "工程更改版本": ("工程更改版本", "工程更改", "改版", "change revision", "engineering change revision"),
-    "版本日期": ("版本日期", "ec dated"),
-    "重量(kg)": WEIGHT_ALIASES,
-    "街道地址": ("街道地址", "street address"),
-    "城市": ("城市", "city"),
-    "省": ("省", "province"),
-    "国家": ("国家", "country"),
-    "顾客名称": ("顾客名称", "customer name", "customer name/customer"),
-    "设计开发": ("设计开发", "dre"),
-    "采购工程": ("采购工程", "pur"),
-    "PTC": ("ptc", "tpm"),
-}
-_PSW_BELOW = frozenset({"顾客名称", "设计开发", "采购工程", "PTC"})
-
-
-@dataclass
-class PswView:
-    """The main warrant worksheet selected for this carrier."""
-
-    carrier: CarrierWorkbook
-    sheet: Worksheet | None
-
-    @classmethod
-    def of(cls, carrier: CarrierWorkbook) -> PswView:
-        sheets, _ = carrier.select_sheets(**_PSW_MAIN)
-        return cls(carrier, sheets[0] if sheets else None)
-
-    @property
-    def ws(self) -> Worksheet:
-        assert self.sheet is not None
-        return self.sheet
-
-
-def psw_flat(value: object) -> str:
-    return re.sub(r"\s+", "", str(value or "")).lower()
-
-
-@contextmanager
-def open_psw(doc: Original) -> Iterator[tuple[CarrierWorkbook, PswView]]:
-    contract = PSW_DOCX_CONTRACT if doc.path.suffix.lower() == ".docx" else None
-    with open_carrier_workbook(doc, doc_type=PSW_TYPE, docx_contract=contract) as carrier:
-        yield carrier, (PswView.of(carrier) if carrier.workbook is not None and carrier.issue is None else PswView(carrier, None))
-
-
-def _no_form(ledger: Ledger, requirement: str, quotes: Sequence[str] = ()) -> None:
-    ledger.violate("form", requirement, "未找到零件提交保证书主表", *(ledger.carrier.file_scope(),), quotes=quotes)
-
-
-def _psw_structural(doc: Original, rule_text: str, body: Callable[[Ledger, PswView], None], summary: str) -> Proof:
-    with open_psw(doc) as (carrier, view):
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="零件提交保证书读取")
-        ledger = Ledger(carrier, rule_text)
-        if view.sheet is None:
-            _no_form(ledger, "须有零件提交保证书")
-            return ledger.finish("")
-        body(ledger, view)
-        return ledger.finish(summary)
-
-
-# ── L17:4 / L17:6 供应商名称/供应商代码 ──
-
-
-def _supplier(carrier: CarrierWorkbook, view: PswView) -> tuple[RequiredTable, Read[Any] | None]:
-    columns = {
-        "供应商": ColumnBindSpec(("供应商名称/供应商代码", "organization name&vendor code", "organization name & vendor code")),
-        "顾客": ColumnBindSpec(("顾客名称", "customer name")),
-    }
-    table = carrier.required_table(view.ws, columns, ("供应商",), stop_tokens=("街道地址", "street address", "材料报告", "materials reporting"), bands=(2, 1), empty_basis="没有供应商信息行")
-    value: Read[Any] | None = None
-    for row in table.rows:
-        fact = row.fields["供应商"]
-        text = psw_flat(fact.raw) if isinstance(fact, Read) else ""
-        if not isinstance(fact, Read) or text in _PSW_EMPTY or ("organizationname" in text and "vendorcode" in text):
-            continue
-        value = fact
-        break
-    return table, value
-
-
-def psw_rule_4(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“总公司名称/代码”这种格式", "“供应商名称/供应商代码”")
-
-    def body(ledger: Ledger, view: PswView) -> None:
-        table, value = _supplier(view.carrier, view)
-        ledger.scope(table.scope)
-        if not table.found:
-            header_defect(ledger, table, "table:header", "须有“供应商名称/供应商代码”字段", quotes=quotes)
-            return
-        if value is None:
-            unread = next((fact for row in table.rows for fact in row.fields.values() if isinstance(fact, Unread)), None)
-            if unread is not None:
-                ledger.unread("supplier", "“供应商名称/供应商代码”", unread)
-            else:
-                ledger.violate("supplier", "“供应商名称/供应商代码”须填写", "供应商名称/供应商代码字段为空", *table.scope.searched_sources, quotes=quotes, scope=table.scope)
-            return
-        text = str(value.raw)
-        parts = [part.strip() for part in text.split("/") if part.strip()]
-        if "/" in text and len(parts) == 2:
-            ledger.witness(value.source)
-        else:
-            ledger.violate("supplier", "“供应商名称/供应商代码”须为“总公司名称/代码”格式", f"供应商名称/供应商代码格式错误，识别值={''.join(text.split())}", value.source, quotes=quotes)
-
-    return _psw_structural(doc, rule_text, body, "“供应商名称/供应商代码”为“总公司名称/代码”格式")
-
-
-def psw_rule_6(doc: Original, rule_text: str) -> Proof:
-    quotes = ("的内容均不为空则通过", "“零件名称”、“理想汽车零件号”")
-    specs = {
-        role: FieldBindSpec(aliases, directions=("right", "below") if role in _PSW_BELOW else ("right",), max_offset=2 if role in _PSW_BELOW else 12, stop_labels=("经授权的供方代表签字",))
-        for role, aliases in _PSW_FIELDS.items()
-    }
-
-    def body(ledger: Ledger, view: PswView) -> None:
-        facts, scope = view.carrier.bind_fields(view.ws, specs, max_rows=120, max_cols=45)
-        ledger.scope(scope)
-        for role in _PSW_FIELDS:
-            check_filled(ledger, role, facts[role], base=f"field:{role}", na_blank=False, quotes=(f"“{role}”",) + quotes, scope=scope)
-        table, value = _supplier(view.carrier, view)
-        ledger.scope(table.scope)
-        if table.found and value is None:
-            unread = next((fact for row in table.rows for fact in row.fields.values() if isinstance(fact, Unread)), None)
-            if unread is not None:
-                ledger.unread("supplier", "“供应商名称/供应商代码”", unread)
-            else:
-                ledger.violate("supplier", "“供应商名称/供应商代码”须填写", "供应商名称/供应商代码字段为空", *table.scope.searched_sources, quotes=quotes, scope=table.scope)
-        elif value is not None:
-            ledger.witness(value.source)
-
-    return _psw_structural(doc, rule_text, body, "必填字段内容均不为空")
-
-
-def _visual_or_form(doc: Original, batch: GroupContextInput | None, rule_no: int, rule_text: str, *, today: date | None = None) -> Proof:
-    today = today or (batch.audit_date if batch is not None else None)
-    audit = (batch.by_audit_id.get(doc.file_version_id) if batch is not None else None) or AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
-
-    def from_form() -> Proof:
-        with open_psw(doc) as (carrier, view):
-            if carrier.issue is not None or view.sheet is None:
-                if carrier.issue is None or carrier.source_format == "docx" and (rule_no in {3, 5} or carrier.issue.kind == "ambiguous_table"):
-                    return unlocated_warrant(carrier, rule_no)
-                return issue_proof(carrier, rule_text=rule_text, requirement="零件提交保证书读取")
-            return prove_carrier(Form(doc, audit, carrier, view.sheet), rule_no, rule_text=rule_text, policy=LI_PSW, today=today)
-
-    if doc.path.suffix.lower() != ".pdf":
-        return from_form()
-    if rule_no == 7:
-        try:
-            structured = from_form()
-        except UnreadableOriginal:
-            pass
-        else:
-            if (structured.proof if isinstance(structured, PreparedProof) else structured).status == "PASS":
-                return structured
-    return prove_pdf(doc, audit, rule_no, rule_text=rule_text, policy=LI_PSW, today=today)
-
-
-def psw_rule_3(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    return _visual_or_form(doc, batch, 3, rule_text)
-
-
-def psw_rule_5(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    return _visual_or_form(doc, batch, 5, rule_text)
-
-
-def psw_rule_7(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    return _visual_or_form(doc, batch, 7, rule_text)
-
-
-def psw_rule_8(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    return _visual_or_form(doc, batch, 8, rule_text)
-
-
-def psw_rule_9(doc: Original, batch: GroupContextInput | None, rule_text: str, *, today: date | None = None) -> Proof:
-    return _visual_or_form(doc, batch, 9, rule_text, today=today)
-
-
-def psw_rule_10(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    return _visual_or_form(doc, batch, 10, rule_text)
-
-
-def psw_key_fields(doc: Original) -> dict[str, str]:
-    """The weight and supplier a warrant states, as its first readable workbook or converted PDF writes them."""
-    with open_psw(doc) as (carrier, view):
-        if carrier.issue is not None or view.sheet is None:
-            return {}
-        facts, _scope = carrier.bind_fields(view.ws, {"重量": FieldBindSpec(_PSW_FIELDS["重量(kg)"], directions=("right",), max_offset=10)}, max_rows=60, max_cols=30)
-        weight = facts["重量"]
-        _table, supplier = _supplier(carrier, view)
-        return {"weight": str(weight.raw).strip() if isinstance(weight, Read) else "", "supplier": psw_flat(supplier.raw) if supplier is not None else ""}

@@ -51,11 +51,13 @@ from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, P
 from audit.proofs import (
     ClauseProof,
     DecimalPlaces,
+    DelimitedPair,
     EachCriterion,
     EachRow,
     EqualsExpect,
     ExactlyOne,
     FilledGrid,
+    FormFields,
     Marked,
     MergeScope,
     Met,
@@ -488,6 +490,35 @@ def _precision(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact:
 class SelectedSheets:
     sheets: tuple[Worksheet, ...]
     layout: tuple[PointOutcome, ...] = ()
+
+
+def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields, select: Callable[[CarrierWorkbook, tuple[str, ...]], Mapping[str, RawFact[Any]]]) -> ClauseProof:
+    if carrier.issue:
+        return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(form.fields))
+    facts = select(carrier, tuple(form.fields))
+    outcomes: list[PointOutcome] = []
+    checks: list[TargetCheckpoint] = []
+    for role, expected in form.fields.items():
+        fact = facts[role]
+        if isinstance(expected, DelimitedPair):
+            if isinstance(fact, MissingSlot):
+                outcomes.append(violated_scope(carrier, point_id=role, requirement=f"填写{role}", observation=f"{role}缺失或为空", rule_text=rule, scope=fact.searched))
+                continue
+            if isinstance(fact, Unread):
+                outcomes.append(undetermined_unread(carrier, point_id=role, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ()))
+                continue
+            if isinstance(fact, Read) and fact.raw is not None and str(fact.raw).strip():
+                if expected.accepts(str(fact.raw)):
+                    outcomes.append(Met(point_id=role, witnesses=(fact.source,)))
+                else:
+                    requirement = f"{role}须为“{expected.left}{expected.separator}{expected.right}”格式"
+                    outcomes.append(violated_scope(carrier, point_id=role, requirement=requirement, observation=f"{role}格式错误", rule_text=rule, sources=(fact.source,)))
+                continue
+            expected = NonEmptyExpect()
+        proof = check_scalar(fact, expected, point_id=role, field=role, rule_quote=rule)
+        outcomes.extend(proof.outcomes)
+        checks.extend(proof.target_checks)
+    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
 
 
 def prove_grid(carrier: CarrierWorkbook, rule: str, grid: FilledGrid, select: Callable[[CarrierWorkbook, str], SelectedSheets]) -> ClauseProof:
