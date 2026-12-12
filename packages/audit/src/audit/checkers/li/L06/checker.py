@@ -11,14 +11,13 @@ from audit.checker_lib.li.proof_shard_a import (
     Findings,
     capacity_tables,
     grids,
-    open_report,
     short_term_cpk,
 )
 from audit.clauses import clause
 from audit.kinds import PpapDocumentType
 from audit.proofs import BoundsCriterion, EachCriterion, InSetExpect
 from audit.tools.audit_ir import Read, Unread
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields, open_carrier_workbook
 
 _DOC_TYPE = PpapDocumentType.INITIAL_PROCESS_CAPACITY_STUDY
 _PROCESS = "工序流程编号"
@@ -76,7 +75,7 @@ def _stage(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
     return SelectedFields(tuple(entry for c in columns for entry in c.entries), (*findings.outcomes, *(gap for c in columns for gap in c.layout)))
 
 
-_TABLE = partial(open_report, doc_type=_DOC_TYPE)
+_TABLE = partial(open_carrier_workbook, doc_type=_DOC_TYPE)
 
 
 @clause("L06:1", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("理想", ("P阶段Cpk结果",), _PHASE_CPK))

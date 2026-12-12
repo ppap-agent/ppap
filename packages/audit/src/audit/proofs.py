@@ -1204,7 +1204,7 @@ class FormFields:
     """One fact per declared role. The reader cannot shrink the set of fields."""
 
     customer: str
-    fields: Mapping[str, NonEmptyExpect | DelimitedPair]
+    fields: Mapping[str, NonEmptyExpect | InSetExpect | DelimitedPair]
 
     def __post_init__(self) -> None:
         if not self.fields:
@@ -1212,7 +1212,7 @@ class FormFields:
         object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
-        return {key: value for key, value in self.fields.items() if isinstance(value, NonEmptyExpect)}
+        return {key: value for key, value in self.fields.items() if not isinstance(value, DelimitedPair)}
 
 
 @dataclass(frozen=True)

@@ -201,8 +201,12 @@ def test_dimension_footer_uses_the_original_pdf_row_when_the_conversion_merges_t
     book.active.merge_cells("B4:B5")
     del regions["B5"]
     converted = tmp_path / "converted.xlsx"
-    book.save(converted)
-    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *args, **kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}))
+
+    def convert(*args, **kwargs):
+        book.save(converted)
+        return ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions})
+
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:8")
     proof = _proof(Original("target", path), "L01:8", rule["rule_to_check"])
     assert proof.status == status
@@ -784,3 +788,38 @@ def test_approval_continuation_depends_on_first_part_and_its_own_condition(tmp_p
     assert proof.status == status
     if outsourced:
         assert proof.proof_points()[0].source.locator.cell == "M3"
+
+
+@pytest.mark.parametrize(("cell", "title", "status"), [("A1", "全功能 检验报告", "PASS"), ("A1", "全功能检验报告：", "NG"), ("H5", "全功能检验报告", "NG")])
+def test_dimension_title_matches_only_the_heading_above_the_table(tmp_path, cell, title, status):
+    book = Workbook()
+    _dimension(book, 1)
+    book.active[cell] = title
+    path = tmp_path / "title.xlsx"
+    book.save(path)
+    book.close()
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:1")
+    assert _proof(Original("target", path), "L01:1", rule["rule_to_check"]).status == status
+
+
+def test_dimension_footer_cannot_reuse_a_proof_after_the_first_label_changes(tmp_path):
+    from audit.checkers.li.L01.checker import clause_8
+
+    book = Workbook()
+    _dimension(book, 0)
+    path = tmp_path / "footer.xlsx"
+    book.save(path)
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:8")
+    proof = _proof(Original("target", path), "L01:8", rule["rule_to_check"])
+    book.active["J1"], book.active["K1"] = "车型", None
+    book.save(path)
+    book.close()
+    checked = ProofChecker.verify_clause_proof(
+        proof,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=rule["rule_to_check"],
+        text_reader=proof_text_reader({"target": path}),
+        field_criteria=clause_8.criteria_at(GroupContextInput().audit_at),
+    )
+    assert not checked.ok

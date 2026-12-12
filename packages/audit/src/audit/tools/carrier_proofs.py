@@ -61,6 +61,7 @@ from audit.proofs import (
     FilledGrid,
     FilledRow,
     FormFields,
+    InSetExpect,
     Marked,
     MergeScope,
     Met,
@@ -597,8 +598,8 @@ def prove_trigger(carrier: CarrierWorkbook, rule: str, when: TriggeredColumn, se
     return ClauseProof(outcomes=tuple(outcomes))
 
 
-def _form_value(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact: RawFact[Any], expected: NonEmptyExpect | DelimitedPair) -> ClauseProof:
-    if isinstance(expected, NonEmptyExpect):
+def _form_value(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact: RawFact[Any], expected: NonEmptyExpect | InSetExpect | DelimitedPair) -> ClauseProof:
+    if not isinstance(expected, DelimitedPair):
         return check_scalar(fact, expected, point_id=point, field=role, rule_quote=rule)
     outcome: PointOutcome
     if isinstance(fact, MissingSlot):
