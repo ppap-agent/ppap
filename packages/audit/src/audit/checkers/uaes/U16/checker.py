@@ -980,9 +980,6 @@ def cover_groups(read: Chart, observations: tuple[DiagramPage, ...] | None) -> S
 
     pending_statement, statement_regions = _node_statements(read, witnessed) if len(witnessed) < len(NODES) else (False, [])
     missing = [node for node in NODES if node not in witnessed]
-    if missing and unread_pages:
-        pages = "、".join(map(str, unread_pages))
-        return SearchFacts(witnessed, (_gap("unread-pages", "控制节点或书面说明", f"流程图含扫描页，请人工复核。未读页：{pages}。"),))
     if missing and not places:
         return SearchFacts(witnessed, (_gap("flow-text", "控制节点", "过程流程图未能读出任何工序或文字，需人工复核。"),))
     if not missing:
@@ -991,6 +988,9 @@ def cover_groups(read: Chart, observations: tuple[DiagramPage, ...] | None) -> S
     if missing == ["异常处理"] and drawings.witness:
         witnessed["异常处理"] = SearchHit(drawings.witness, "异常处理" + drawings.witness.excerpt)
         return SearchFacts(witnessed, diagram_pages=drawings.pages)
+    if unread_pages:
+        pages = "、".join(map(str, unread_pages))
+        return SearchFacts(witnessed, (_gap("unread-pages", "控制节点或书面说明", f"流程图含扫描页，请人工复核。未读页：{pages}。"),))
     leads = [f"{loc}“{raw[:65]}”" for loc, raw, _ in sorted(places, key=lambda entry: not entry[0].startswith("第")) if re.search(r"分选|sorting", raw, re.I)]
     clue = f"；原件有{leads[0]}，未从该表述确认异常去向" if "异常处理" in missing and leads else ""
     if not located and any(_naming(read, node, phrase, True) == "node" for node in missing for _, text, _ in places for phrase in re.split(r"[；;。]", text)):

@@ -535,6 +535,7 @@ class Chart(TableRead):
         from documents.excel.visual import has_region_graphics, render_xlsx_pdf
 
         seen: list[DiagramPage] = []
+        incomplete = False
         version = self.version()
         try:
             source = self.printable()
@@ -548,7 +549,8 @@ class Chart(TableRead):
                     for page in document:
                         observed = self.diagram_page(page, sheet.title, observations)
                         if observed is None:
-                            return DrawingRead()
+                            incomplete = True
+                            continue
                         seen.append(observed)
                         if link := observed.link:
                             witness = self.facts.reads.record(
@@ -566,6 +568,8 @@ class Chart(TableRead):
                             )
                             return DrawingRead(witness=witness, pages=tuple(seen))
         except _UNREAD:
+            return DrawingRead()
+        if incomplete:
             return DrawingRead()
         examined = [
             self.facts.reads.record(
@@ -593,6 +597,7 @@ class Chart(TableRead):
 
         version = self.version()
         seen: list[DiagramPage] = []
+        incomplete = False
         areas = []
         with fitz.open(str(path)) as document:
             if document.needs_pass or not len(document):
@@ -600,7 +605,8 @@ class Chart(TableRead):
             for page in document:
                 observed = self.diagram_page(page, None, observations)
                 if observed is None:
-                    return DrawingRead()
+                    incomplete = True
+                    continue
                 seen.append(observed)
                 rect = page.rect
                 if link := observed.link:
@@ -620,6 +626,8 @@ class Chart(TableRead):
                     )
                     return DrawingRead(witness=witness, pages=tuple(seen))
                 areas.append((observed.page, rect * page.derotation_matrix))
+        if incomplete:
+            return DrawingRead()
         examined = []
         for number, area in areas:
             examined.append(
