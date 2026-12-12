@@ -1,4 +1,4 @@
-"""PPAP field roles shared by the installer and the server's writeback (#389, ADR 0003).
+"""PPAP field roles shared by the installer and the server's writeback (ADR 0003).
 
 A space has three standard fields on a work item type: the round's 「PPAP 审核结论」 (a single select PPAP writes 符合 /
 不符合 / 待审核 and an SQE may set to 人工放行), 「PPAP 审核意见」 (rich text holding the latest round's record for the

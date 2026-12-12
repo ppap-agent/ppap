@@ -1,4 +1,4 @@
-"""Submissions from a Feishu Project space, the space settings they follow, and what a work item shows (#389/#388, ADR 0003).
+"""Submissions from a Feishu Project space, the space settings they follow, and what a work item shows (ADR 0003).
 
 A space says, per work item type, whose rules apply (the customer), which attachment field holds which document type
 or is only compared against, and where a review's result is written in the customer's own fields. A supplier only
@@ -197,7 +197,7 @@ def _checked_settings(settings: object, catalog: Sequence[Mapping]) -> tuple[str
     """The customer, bound fields and review fields a configuration request asks to save, or ``SettingsRefused``.
 
     ``catalog`` is the work item type's own fields as the page chose from them (``meego_configuration.catalog``): a
-    field not in it is gone, is PPAP's own or is of a kind the tables do not take."""
+    field not in it is gone, is PPAP's own or is of an unsupported type."""
     if not isinstance(settings, dict) or set(settings) != {"customer", "type_fields", "review_fields"}:
         raise SettingsRefused("invalid_space_settings", _INVALID)
     rows, review = settings["type_fields"], settings["review_fields"]

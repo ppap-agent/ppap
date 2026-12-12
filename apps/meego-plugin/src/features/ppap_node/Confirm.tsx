@@ -2,9 +2,9 @@
 // item that waits for them. They take a stance on each item — nothing is chosen for them — may add items of their own,
 // and click 「确认」 once: PPAP then writes the result into the customer's fields and completes this node, or sends
 // the files back to the supplier, in their name. The form says which of the two before the click.
-import { Button, Collapse, Input, List, Radio, RadioGroup, Select, Spin, Table, Tag, TextArea, Typography } from '@douyinfe/semi-ui';
+import { Button, Collapse, Input, List, Radio, RadioGroup, Spin, Tag, TextArea, Typography } from '@douyinfe/semi-ui';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { labeled } from '../../shared/column';
+import * as Project from '@lark-project/ui-kit-plugin';
 import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
 import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
@@ -24,14 +24,11 @@ type Props = Face & {
 };
 type Screen = { kind: 'reading' } | { kind: 'failed'; text: string } | { kind: 'read'; read: ReviewRead };
 type Group = ReturnType<typeof byFile>[number];
-type Row = ReviewItem & { group: string };
 type Line = Pick<View, 'tag' | 'text' | 'tone' | 'spinning'>;
 
-const NUMBER = 72;
-const STANCE = 300;
 const more = (rows: number) => ({ rows, expandable: true, collapsible: true, expandText: '展开', collapseText: '收起' });
 const STALE = '递交之后文件改过，这一轮的结论已作废。只能不认可，把资料退回给供应商重新提交。';
-const UNSETTLED = '没有确认 PPAP 收到这次确认，请再点一次。';
+const UNSETTLED = '尚未核实签字结果。再次确认只会提交原决定。';
 
 /** One item's three stances, none chosen at first, and the sentence a reservation or a rejection goes with. */
 function StanceInput({ name, choice, disabled, onChange }: { name: string; choice: Choice | undefined; disabled: boolean; onChange: (change: Partial<Choice>) => void }) {
@@ -58,6 +55,13 @@ function GroupTitle({ group }: { group: Group }) {
 
 const named = (item: ReviewItem) => item.number ?? item.key;
 
+function changedContext(previous: ReviewRead, current: ReviewRead) {
+  if (previous.round.id !== current.round.id) return '轮次已变，请查看当前资料后再决定。';
+  if (previous.node_began_at !== current.node_began_at) return '评审节点已变化，请核对当前资料后重新决定。';
+  if (previous.stale !== current.stale) return '资料已变，请查看当前资料后再决定。';
+  return '';
+}
+
 export default function Confirm({ at, item, node, summary, behind, reload, beforeWrite, onNotOwner, onRefused }: Props) {
   const [screen, setScreen] = useState<Screen>({ kind: 'reading' });
   const [draft, setDraft] = useState<Draft>(emptyDraft);
@@ -65,9 +69,15 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   // What the last click answered; until then, what PPAP has of this round's review.
   const [answered, setAnswered] = useState<Outcome | null>(null);
   const [notice, setNotice] = useState('');
-  // One request id per confirmation, kept until PPAP has answered it: a lost receipt is asked again under the same id.
-  const request = useRef('');
+  // A missing receipt can only be retried with the original decision and request id.
+  const [unresolved, setUnresolved] = useState<Record<string, unknown> | null>(null);
+  const locked = busy || Boolean(unresolved);
   const added = useRef(0);
+  const focusAdded = useCallback((row: HTMLDivElement | null) => {
+    if (!row) return;
+    row.querySelector('textarea')?.focus({ preventScroll: true });
+    row.scrollIntoView({ block: 'center' });
+  }, []);
   const leave = useRef({ onNotOwner, onRefused, reload });
   leave.current = { onNotOwner, onRefused, reload };
   const path = `${itemPath(item)}/review`;
@@ -76,15 +86,17 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   const read = useCallback(async (fresh: boolean, expected?: ReviewRead) => {
     try {
       const got = await call<ReviewRead>(path + query);
-      if (expected && (got.round.id !== expected.round.id || got.node_began_at !== expected.node_began_at)) {
-        request.current = '';
-        setNotice(got.round.id !== expected.round.id ? '轮次已变，请查看当前资料后再决定。' : '评审节点已变化，请核对当前资料后重新决定。');
+      const changed = expected && changedContext(expected, got);
+      if (changed) {
+        setUnresolved(null);
+        setNotice(changed);
         setDraft(emptyDraft());
         setAnswered(null);
         setScreen({ kind: 'read', read: got });
         void leave.current.reload();
         return got;
       }
+      if (fresh || got.review) setUnresolved(null);
       if (fresh) {
         setDraft(emptyDraft());
         setAnswered(null);
@@ -132,20 +144,18 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
 
   const got = screen.read;
   const { form, stale } = got;
-  const keys = got.items.map(entry => entry.key);
   const settled = answered ?? got.review;
 
   /** `again`: the review is already PPAP's; only what is left of it — completing the node — is done. */
   async function send(again: boolean) {
     if (busy) return;
-    const id = request.current || (request.current = newId());
-    const body = { request_id: id, expected_round_id: got.round.id, ...(node ? { node_id: node } : {}),
+    const body = unresolved ?? { request_id: newId(), expected_round_id: got.round.id, ...(node ? { node_id: node } : {}),
       ...(again ? {} : { expected_node_began_at: got.node_began_at, ...payload(keys, draft, form, stale) }) };
     setBusy(true);
     setNotice('');
     try {
       const { review } = await call<{ review: Outcome }>(path, { method: 'POST', body, beforeWrite });
-      request.current = '';
+      setUnresolved(null);
       setAnswered(review);
       if (review.state === 'done') toast('success', `已确认：${review.decision ? DECISION_LABELS[review.decision] : '已完成'}`);
       else if (review.state === 'returned') toast('success', '已退回给供应商');
@@ -154,17 +164,15 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
       if (!refused(error)) {
         // PPAP may have it: what it has is read back, and the next click asks under the same id.
         const now = await read(false, got);
-        if (now && (now.round.id !== got.round.id || now.node_began_at !== got.node_began_at)) return;
+        if (now && changedContext(got, now)) return;
         if (!now?.review) {
-          // PPAP answered in its own words and holds no answer of this review: nothing was done, and its sentence
-          // (Feishu Project could not be read just now, say) is what the person needs.
+          setUnresolved(body);
           const said = error instanceof PpapError ? explain(error.code, error.text) : '';
-          if (said) toast('error', said);
-          else setNotice(UNSETTLED);
+          setNotice(said ? `${said} ${UNSETTLED}` : UNSETTLED);
         }
         return;
       }
-      request.current = '';
+      setUnresolved(null);
       const code = error instanceof PpapError ? error.code : '';
       if (code === 'review_not_owner') return leave.current.onNotOwner();
       if (lostAccess(error)) return leave.current.onRefused(say(error), evidenceUnavailable(error));
@@ -208,6 +216,13 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   if (!got.node_began_at) return said({ tag, text: '暂时无法核对这次评审节点的开始时间，请刷新后再确认。', tone: 'warning', spinning: false },
     <Button type="tertiary" onClick={() => void read(true)}>刷新</Button>);
 
+  // A missing decision or two rows sharing a key would change the scope of the signature.
+  const keys = got.items?.map(entry => entry.key);
+  if (!stale && (!keys || got.overview?.pending !== keys.length || keys.some(key => !key) || new Set(keys).size !== keys.length)) {
+    return said({ tag: null, text: '待判断项与本轮资料不一致，请刷新后再评审。', tone: 'warning', spinning: false },
+      <Button type="tertiary" onClick={() => void read(true)}>刷新</Button>);
+  }
+
   const failed = settled?.state === 'failed'
     ? `上一次确认没有做成：${explain(settled.reason?.code, settled.reason?.message) || '飞书项目拒绝了这次操作'}`
     : '';
@@ -224,21 +239,30 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   const confirm = <Button theme="solid" type="primary" block={at === 'full'} disabled={Boolean(lacking) || busy} loading={busy} onClick={() => void send(false)}>确认</Button>;
   const conditional = !stale && decision === 'conditional';
   const category = form.category?.type ?? null;
+  // The web host owns these popups outside the iframe. Mobile resources use the device's pickers.
+  const DatePicker = at === 'web' && Project?.DatePicker;
+  const Select = at === 'web' && Project?.Select;
+  const setDeadline = (deadline: string) => setDraft(previous => ({ ...previous, deadline }));
   const foot = <div className="ppap-review-foot">
     <div className="ppap-review-result" role="group" aria-label="这一次的整体结果">
       <Text strong>{decision ? `这一次的整体结果：${DECISION_LABELS[decision]}` : '这一次的整体结果：每一项都表态后显示'}</Text>
       {decision && <Text type="tertiary">{forecast(decision, form, stale)}</Text>}
       {lacking && <Text type={decision ? 'warning' : 'tertiary'}>{lacking}</Text>}
     </div>
-    {conditional && category === 'select' && <RadioGroup aria-label="条件认可的分类" value={draft.category || undefined} disabled={busy}
+    {conditional && category === 'select' && <RadioGroup aria-label="条件认可的分类" value={draft.category || undefined} disabled={locked}
       onChange={event => setDraft(previous => ({ ...previous, category: String(event.target.value) }))}>
       {(form.category?.options ?? []).map(option => <Radio key={option.value} value={option.value}>{option.label}</Radio>)}
     </RadioGroup>}
-    {conditional && category === 'text' && <Input aria-label="条件认可的分类" placeholder="条件认可的分类" value={draft.category} maxLength={WORDS_LIMIT} disabled={busy}
+    {conditional && category === 'text' && <Input aria-label="条件认可的分类" placeholder="条件认可的分类" value={draft.category} maxLength={WORDS_LIMIT} disabled={locked}
       style={{ width: 220, maxWidth: '100%' }} onChange={value => setDraft(previous => ({ ...previous, category: value }))} />}
-    {/* The browser's own date picker: it opens outside the control's frame, which a drawn one would be cut by. */}
-    {conditional && form.deadline && <Input type="date" aria-label="条件认可的截止日期" prefix="截止日期" value={draft.deadline} disabled={busy}
-      style={{ width: 240, maxWidth: '100%' }} onChange={value => setDraft(previous => ({ ...previous, deadline: value }))} />}
+    {conditional && form.deadline && <label className="ppap-deadline">
+      <Text>截止日期</Text>
+      {DatePicker
+        ? <DatePicker format="yyyy-MM-dd" placeholder="选择日期" disabled={locked} showClear inputReadOnly
+            value={draft.deadline ? new Date(`${draft.deadline}T00:00:00`) : undefined}
+            onChange={(_, date) => setDeadline(date ?? '')} onClear={() => setDeadline('')} />
+        : <input type="date" disabled={locked} value={draft.deadline} onChange={e => setDeadline(e.target.value)} />}
+    </label>}
     {at !== 'full' && confirm}
   </div>;
   // On a phone the result and 「确认」 stay in the bar at the bottom of the screen, whatever the list's length.
@@ -248,7 +272,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     const body = <>
       <Head shown={{ tag: null, text: STALE, tone: 'warning', spinning: false }} behind={behind} />
       {alert}
-      <TextArea autosize rows={2} maxLength={WORDS_LIMIT} aria-label="给供应商的话" placeholder="写一句话，告诉供应商为什么退回" value={draft.note} disabled={busy}
+      <TextArea autosize rows={2} maxLength={WORDS_LIMIT} aria-label="给供应商的话" placeholder="写一句话，告诉供应商为什么退回" value={draft.note} disabled={locked}
         onChange={value => setDraft(previous => ({ ...previous, note: value }))} />
       {at !== 'full' && foot}
     </>;
@@ -256,7 +280,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   }
 
   const groups = byFile(got.items);
-  const { audited, pending } = got.overview;
+  const { audited } = got.overview;
+  const pending = keys.length;
   const first = `第 ${got.round.number} 轮${got.round.released ? '经人工放行递交，' : ''}已审 ${audited} 份文件，`;
   const head: Line = {
     tag, tone: 'normal', spinning: false,
@@ -282,61 +307,54 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     </Collapse.Panel>
   </Collapse>;
 
-  const stanceOf = (entry: ReviewItem) => <StanceInput name={named(entry)} choice={draft.choices[entry.key]} disabled={busy} onChange={change => choose(entry.key, change)} />;
-  let items: ReactNode = null;
-  if (got.items.length && at === 'full') {
-    items = <div className="ppap-item-list" role="group" aria-label="待你表态的项">
-      {groups.map(group => <List key={group.key} size="small" split header={<span><GroupTitle group={group} /></span>} dataSource={group.items}
-        renderItem={(entry: ReviewItem) => <List.Item main={<div className="ppap-item">
-          <Paragraph style={{ margin: 0 }}>{`${named(entry)}）${entry.location ? entry.location + '：' : ''}`}</Paragraph>
-          <Paragraph style={{ margin: 0 }}>{entry.text}</Paragraph>
-          {stanceOf(entry)}
-        </div>} />} />)}
-    </div>;
-  } else if (got.items.length) {
-    const byKey = new Map(groups.map(group => [group.key, group]));
-    const rows: Row[] = groups.flatMap(group => group.items.map(entry => ({ ...entry, group: group.key })));
-    items = <div className="ppap-review-items" role="group" aria-label="待你表态的项">
-      <Table<Row> className="ppap-reflow" size="small" pagination={false} dataSource={rows} rowKey="key"
-        groupBy="group" clickGroupedRowToExpand defaultExpandAllGroupRows
-        renderGroupSection={key => {
-          const group = byKey.get(String(key));
-          return group ? <GroupTitle group={group} /> : null;
-        }}
-        columns={[
-          { title: '编号', dataIndex: 'number', width: NUMBER, render: (_: unknown, row: Row) => <Text className="ppap-nowrap">{row.number ?? ''}</Text> },
-          { ...labeled('位置'), dataIndex: 'location', render: (_: unknown, row: Row) => row.location || null },
-          { ...labeled('内容'), dataIndex: 'text', render: (_: unknown, row: Row) => <Paragraph style={{ margin: 0 }}>{row.text}</Paragraph> },
-          { ...labeled('你的表态'), dataIndex: 'key', width: STANCE, render: (_: unknown, row: Row) => stanceOf(row) },
-        ]} />
-    </div>;
-  }
+  const items = got.items.length > 0 && <div className="ppap-item-list ppap-judgments" role="group" aria-label="待你表态的项">
+    <Collapse defaultActiveKey={groups.map(group => group.key)}>
+      {groups.map(group => <Collapse.Panel key={group.key} itemKey={group.key} header={<GroupTitle group={group} />}>
+        <List size="small" split dataSource={group.items} renderItem={(entry: ReviewItem) =>
+          <List.Item main={<div className="ppap-judgment">
+            <div className="ppap-item">
+              <Text type="secondary">{named(entry)}{entry.location && ` · ${entry.location}`}</Text>
+              <Paragraph style={{ margin: 0 }}>{entry.text}</Paragraph>
+            </div>
+            <StanceInput name={named(entry)} choice={draft.choices[entry.key]} disabled={locked} onChange={change => choose(entry.key, change)} />
+          </div>} />} />
+      </Collapse.Panel>)}
+    </Collapse>
+  </div>;
 
   const fields = form.fields ?? [];
-  const own = draft.added.map((entry, index) => <div key={entry.id} className="ppap-added" role="group" aria-label={`你补的第 ${index + 1} 项`}>
-    <TextArea autosize rows={1} maxLength={WORDS_LIMIT} aria-label="补的内容" placeholder="写下你要补的问题或要求" value={entry.text} disabled={busy}
+  const own = draft.added.map((entry, index) => <div key={entry.id} ref={focusAdded} className="ppap-added" role="group" aria-label={`你补的第 ${index + 1} 项`}>
+    <TextArea autosize rows={1} maxLength={WORDS_LIMIT} aria-label="补的内容" placeholder="写下你要补的问题或要求" value={entry.text} disabled={locked}
       onChange={value => amend(entry.id, { text: value })} />
     <div className="ppap-added-row">
-      {/* Semi's Select takes its name from another element only. */}
-      {fields.length > 0 && <span id={`ppap-field-${entry.id}`} className="ppap-hidden">所在的栏</span>}
-      {fields.length > 0 && <Select aria-labelledby={`ppap-field-${entry.id}`} placeholder="所在的栏（可不选）" showClear maxHeight={200} style={{ width: 240, maxWidth: '100%' }} disabled={busy}
-        value={entry.field_key ?? undefined} optionList={fields.map(field => ({ value: field.field_key, label: field.name }))}
-        onChange={value => amend(entry.id, { field_key: typeof value === 'string' && value ? value : null })} />}
-      <StanceInput name={`你补的第 ${index + 1} 项`} choice={entry} disabled={busy} onChange={change => amend(entry.id, change)} />
-      <Button theme="borderless" type="tertiary" size="small" disabled={busy}
+      {fields.length > 0 && <label className="ppap-field-choice">
+        <Text>所在的栏</Text>
+        {Select
+          ? <Select placeholder="可不选" showClear filter disabled={locked} value={entry.field_key ?? undefined}
+              optionList={fields.map(field => ({ value: field.field_key, label: field.name }))}
+              onClear={() => amend(entry.id, { field_key: null })}
+              onChange={value => amend(entry.id, { field_key: typeof value === 'string' ? value : null })} />
+          : <select disabled={locked} value={entry.field_key ?? ''} onChange={e => amend(entry.id, { field_key: e.target.value || null })}>
+              <option value="">可不选</option>
+              {fields.map(field => <option key={field.field_key} value={field.field_key}>{field.name}</option>)}
+            </select>}
+      </label>}
+      <StanceInput name={`你补的第 ${index + 1} 项`} choice={entry} disabled={locked} onChange={change => amend(entry.id, change)} />
+      <Button theme="borderless" type="tertiary" size="small" disabled={locked}
         onClick={() => setDraft(previous => ({ ...previous, added: previous.added.filter(other => other.id !== entry.id) }))}>删掉</Button>
     </div>
   </div>);
   const add = draft.added.length < ADDED_LIMIT && <div>
-    <Button theme="light" type="tertiary" size="small" disabled={busy}
-      onClick={() => setDraft(previous => ({ ...previous, added: [...previous.added, { id: `own-${++added.current}`, text: '', field_key: null, stance: null, words: '' }] }))}>
+    <Button theme="light" type="tertiary" size="small" disabled={locked}
+      onClick={() => {
+        const entry = { id: `own-${++added.current}`, text: '', field_key: null, stance: null, words: '' };
+        setDraft(previous => ({ ...previous, added: [...previous.added, entry] }));
+      }}>
       补一项
     </Button>
   </div>;
 
-  // While an item is being added on a computer, the control keeps room for the list of fields to open in.
-  const roomy = at !== 'full' && draft.added.length > 0 && fields.length > 0;
-  const body = <div ref={panel} className={`ppap-review-body${roomy ? ' ppap-review-adding' : ''}`}>
+  const body = <div ref={panel} className="ppap-review-body">
     {got.input_files && <Collapse>
       <Collapse.Panel itemKey="inputs" header="本轮文件">
         <div>

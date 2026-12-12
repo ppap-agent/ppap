@@ -25,8 +25,7 @@ export type Draft = { customer: string; bound: Record<string, string>; refs: Rec
 /** The guess a draft started from, kept to mark the rows that still are the guess. */
 export type Seed = { bound: Record<string, string>; refs: Record<string, string[]>; review: Partial<ReviewFields> };
 
-/** Saved settings that already say where files go. A version before the tables kept only the customer: what such
- * settings hold is no answer yet, so the page treats them as not set up and offers its guess. */
+/** A customer alone does not grant access to any attachment field. */
 export const tabled = (saved: Saved | null | undefined): saved is Saved => Boolean(saved && saved.type_fields.length > 0);
 
 export const review = (given?: Partial<ReviewFields> | null): ReviewFields =>
@@ -36,7 +35,7 @@ export const review = (given?: Partial<ReviewFields> | null): ReviewFields =>
 export const audited = (customer: Customer | undefined, kinds: Named[]): Named[] =>
   (customer?.types ?? []).filter(type => !kinds.some(kind => kind.code === type.code));
 
-/** Rows as the two halves of the first table. A row naming a type or kind not on offer is left out. */
+/** Only current audit and reference kinds are eligible. */
 export function halves(rows: TypeField[] | undefined, types: Named[], kinds: Named[]): Pick<Draft, 'bound' | 'refs'> {
   const bound: Record<string, string> = {};
   const refs: Record<string, string[]> = {};

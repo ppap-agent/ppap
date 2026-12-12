@@ -269,7 +269,7 @@ def test_the_catalog_lists_the_types_own_fields_of_the_kinds_the_tables_take():
         {"field_key": "f2", "field_name": "认可状态", "field_type_key": "radio", "options": [*options("完全认可", "条件认可"), {"label": "停用的", "value": "off", "is_disabled": 1}]},
         {"field_key": "f3", "field_name": "条件认可截止日期", "field_type_key": "date"},
         {"field_key": "f4", "field_name": "备注", "field_type_key": "text"},
-        # Not offered: kinds the tables do not take, a field out of use, and PPAP's own fields of this and earlier versions.
+        # Not offered: unsupported field types, a field out of use, and PPAP's own fields of this and earlier versions.
         {"field_key": "f5", "field_name": "说明", "field_type_key": "multi_text"},
         {"field_key": "f6", "field_name": "旧附件", "field_type_key": "multi_file", "is_obsoleted": True},
         {"field_key": "f7", "field_name": "PPAP 审核结论", "field_alias": "ppap_conclusion", "field_type_key": "select", "options": options("符合")},

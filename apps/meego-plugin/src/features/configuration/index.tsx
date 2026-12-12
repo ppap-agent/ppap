@@ -1,6 +1,4 @@
-// The plugin's configuration page: what a space admin has to have in place before suppliers can submit, as a list.
-// PPAP checks and fixes what it can (its own fields; the customer and the two tables of fields, see Tables.tsx); the
-// rest is done in Feishu Project and only described. Every request carries a fresh auth code; no session.
+// Configuration uses a fresh auth code per request and never creates a host session.
 import { Banner, Button, Empty, List, Select, Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { pluginId, PPAP_API_URL } from '../../shared/config';
@@ -37,8 +35,7 @@ const statusTag: Record<Status, ReactNode> = {
   done: <Tag color="green" type="light">已完成</Tag>,
   todo: <Tag color="orange" type="light">待处理</Tag>,
 };
-// What only Feishu Project can do; PPAP cannot check it, only describe it. Each step on a line of its own. The control
-// finds out by itself which node hands the files in and which reviews them, so no node is named to PPAP.
+// Native settings cannot be inferred from the field catalog.
 const MANUAL: { title: string; steps: string[] }[] = [
   { title: '节点表单里的控件', steps: [
     '把「PPAP 预审」控件放进供应商递交资料的节点表单，和 SQE 评审资料的节点表单。',
@@ -76,7 +73,7 @@ function closed(error: unknown): string {
   return '';
 }
 
-// Why PPAP did not save the tables, for the codes that may come without a sentence of their own.
+// Why PPAP did not save the mapping, for the codes that may come without a sentence of their own.
 const NOT_SAVED: Record<string, string> = {
   invalid_space_settings: '这份设置不完整，没有保存。请刷新页面后重新填写。',
   customer_not_offered: '这个客户现在不能选，请重新选客户。',
@@ -106,7 +103,6 @@ function mappingProblem(plan: Plan, saved: Settings): string {
   return '';
 }
 
-/** The saved tables in a few words: enough to see which kinds of file still have no field without opening them. */
 function savedLines(plan: Plan, saved: Settings): string[] {
   const customer = plan.customers.find(row => row.code === saved.customer);
   const types = audited(customer, plan.reference_kinds ?? []);
@@ -157,7 +153,7 @@ function Configuration() {
     setBusy(change.apply ? 'apply' : change.settings ? 'save' : 'read');
     // A note asking to check an unsure write stays through reads, until the next write.
     if (writes) { setNotice(''); setRefusal(''); }
-    // The tables stay open until the save is known to be in, whatever a read in between brings.
+    // Keep the draft until a read confirms the save.
     if (change.settings) setEditing(true);
     try {
       const { spaceId } = await window.JSSDK.configuration.getContext();
@@ -172,7 +168,7 @@ function Configuration() {
         if (!writes || refused(error)) throw error;
         // The write may have gone through. Read what is there now; never send it again.
         result = await request(spaceId, type);
-        // Field readiness comes from the current catalog. A saved mapping must match the requested tables.
+        // Field readiness comes from the current catalog. A saved mapping must match the requested settings.
         if (change.settings) {
           confirmed = same(result.settings, change.settings);
           if (latest.current === id && !confirmed) setNotice('没有确认保存成功：重新读取到的还不是刚才的内容，请再保存一次。');
@@ -232,11 +228,9 @@ function Configuration() {
     return <main className="ppap-page ppap-configuration">{head()}<Empty className="configuration-empty" description="这个空间没有可用的工作项类型。" /></main>;
   }
 
-  // Settings from before the tables (a customer, no fields) are not set up yet.
   const saved = tabled(plan.settings) ? plan.settings : null;
   const fields = fieldsItem(plan.fields);
   const issue = saved ? mappingProblem(plan, saved) : '';
-  // Nothing saved yet: the tables are the thing to do, so they are open. Saved ones open on request.
   const open = editing || !saved;
   const allowance = plan.space.allowance && allowanceText[plan.space.allowance];
   const items: { title: string; status: Status; text: ReactNode; action?: ReactNode; body?: ReactNode }[] = [

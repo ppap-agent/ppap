@@ -63,13 +63,13 @@ class FakeMeego:
         self.code_tokens: list[str | None] = []
         self.deny_work_item = False
         self.plugin_token = "p-token"
-        # People of the space other than the one acting now: PPAP may read a work item as them while they are away (#388).
+        # People of the space other than the one acting now: PPAP may read a work item as them while they are away.
         self.others: set[str] = set()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content or b"{}") if request.method == "POST" and "json" in request.headers.get("content-type", "") else {}
-        # Acting as a person always asks Feishu Project for strict per-person read checks (#388).
+        # Acting as a person always asks Feishu Project for strict per-person read checks.
         assert not request.headers.get("X-User-Key") or request.headers.get("x-auth-mode") == "1"
         if path == "/open_api/authen/plugin_token":
             if body.get("plugin_id") == CUSTOMER_PLUGIN and body.get("plugin_secret") != "customer-secret":
@@ -681,7 +681,7 @@ def test_the_configuration_prefills_both_tables_by_name_and_refuses_a_field_boun
     with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         preview = client.post(path, json={**auth, "work_item_type_key": "story"}).json()
         assert set(preview) == {"space", "work_item_types", "work_item_type_key", "fields", "customers", "reference_kinds", "catalog", "suggested", "settings", "configured_types"}
-        # The page chooses from the type's own fields in use, of the kinds the two tables take.
+        # The page chooses from the type's own fields in use, eligible for mapping.
         assert [(f["field_key"], f["type"]) for f in preview["catalog"]] == [
             ("f_plan", "attachment"),
             ("f_material", "attachment"),
@@ -852,7 +852,7 @@ def test_simultaneous_admins_create_one_copy_of_each_field(auth_store_factory):
         assert len(host.definitions) == 3 and len({r["field_alias"] for r in host.definitions}) == 3
 
 
-# The native flow (#389/#388): a supplier asks for a pre-audit, the server prepares it, a space administrator approves.
+# The native flow: a supplier asks for a pre-audit, the server prepares it, a space administrator approves.
 
 ITEM = "/integrations/meego/work-items/A/story/42"
 APPROVALS = "/integrations/meego/spaces/A/approvals"
@@ -1054,7 +1054,7 @@ class NativeSpace:
         return {"Authorization": "Bearer " + entered.json()["token"]}
 
     def configure(self, type_fields: list[dict] | None = None, review_fields: dict | None = None) -> dict:
-        """The space's two tables: which attachment field holds which type (the control plan's field unless told),
+        """The space's mappings: which attachment field holds which type (the control plan's field unless told),
         and where a review's outcome is written (nowhere unless told)."""
         self.acting(self.admin_key)
         rows = [{"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False}] if type_fields is None else type_fields
@@ -1587,7 +1587,7 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
         [comment] = host.comments
         assert comment.startswith("@飞书项目用户<!-- mention:") and f'"id": "{space.supplier_key}"' in comment and "\n" not in comment
         fixes = stored["counts"]["supplier"]
-        assert comment.endswith(f" 第 1 轮：需修改 {fixes} 处，逐条见递交节点里的「PPAP 预审」控件，全文见「PPAP 审核意见」" if fixes else " 第 1 轮：无需修改，详见「PPAP 审核意见」")
+        assert comment.endswith(f" 第 1 轮：需修改 {fixes} 处，详见「PPAP 审核意见」" if fixes else " 第 1 轮：无需修改，详见「PPAP 审核意见」")
         shown = client.get(ITEM + "/summary", headers=supplier).json()
         assert (shown["round"]["outcome"], shown["writeback"], shown["field_conclusion"]) == ("complete", "done", label)
         assert shown["field_conclusion_color"] == next(option["color"] for option in options if option["label"] == label)
@@ -2355,7 +2355,7 @@ def test_what_is_left_of_a_rejection_is_carried_on_by_the_server_as_the_reviewer
         space.unreachable.clear()
         writes = len(host.item_writes)
         space.write_all()
-        assert len(host.comments) == comments + 1 and host.comments[-1].endswith(" 第 1 轮资料被退回，退回的 1 项见递交节点里的「PPAP 预审」控件，改好后重新提交")
+        assert len(host.comments) == comments + 1 and host.comments[-1].endswith(" 第 1 轮资料被退回，1 项整改意见见「PPAP 审核意见」，改好后重新提交")
         assert host.item_writes[writes:] == [(space.sqe_key, "comment")]
         status, _payload, result = space.job(round_id, meego_writebacks.REVIEW)
         assert (status, result["state"]) == ("succeeded", "written") and space.stored_review(round_id)["steps"]["comment"]["state"] == "written"
@@ -2592,10 +2592,13 @@ def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_
         assert checks.startswith("**第 1 轮评审结果：不认可**") and f"【不认可】控制计划（控制计划.xlsx）：{first['text']}（SQE：{words}）" in checks
         assert f"【认可】控制计划（控制计划.xlsx）：{second['text']}" in checks and "补 1）【不认可】控制计划：缺少追溯批次号（SQE：请补上批次号）" in checks
         assert len(host.comments) == comments + 1 and f'"id": "{space.supplier_key}"' in host.comments[-1]
-        assert host.comments[-1].endswith(" 第 1 轮资料被退回，退回的 2 项见递交节点里的「PPAP 预审」控件，改好后重新提交")
+        assert host.comments[-1].endswith(" 第 1 轮资料被退回，2 项整改意见见「PPAP 审核意见」，改好后重新提交")
         # Every one of them is the SQE's own act in Feishu Project.
         assert {writer for writer, _ in host.item_writes[writes:]} == {space.sqe_key}
-        assert {what for _, what in host.item_writes[writes:]} == {"field_approval", "field_checks", "comment"}
+        opinion = host.values["field_opinion"]
+        assert "控制计划.xlsx" in opinion and words in opinion and "请补上批次号" in opinion
+        assert first["text"] not in opinion and second["text"] not in opinion and "缺少追溯批次号" not in opinion
+        assert {what for _, what in host.item_writes[writes:]} == {"field_approval", "field_checks", "field_opinion", "comment"}
         kept = space.stored_review(round_id)
         assert (kept["id"], kept["state"], kept["decision"], kept["node_key"], kept["reviewer_key"]) == (request_id, "returned", "rejected", "sqe_review", space.sqe_key)
         assert {name: receipt["state"] for name, receipt in kept["steps"].items()} == {
@@ -2604,6 +2607,7 @@ def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_
             "release": "unchanged",
             "fields": "written",
             "checks": "written",
+            "opinion": "written",
             "comment": "written",
         }
         assert [(item["source"], item["stance"]) for item in kept["items"]] == [("system", "rejected"), ("system", "approved"), ("added", "rejected")]
@@ -3055,7 +3059,7 @@ def test_a_round_whose_files_changed_after_it_was_handed_in_can_only_be_rejected
         back = space.summary("node_handin")
         assert (back["returned"], back["voided"], back["can_submit"]) == ({"items": [{"field_name": None, "file": None, "words": note}]}, {"cause": "returned"}, True)
         assert "【不认可】递交之后文件改过（SQE：" + note + "）" in host.values["field_checks"]
-        assert host.comments[-1].endswith(" 第 1 轮资料被退回，退回的 1 项见递交节点里的「PPAP 预审」控件，改好后重新提交")
+        assert host.comments[-1].endswith(" 第 1 轮资料被退回，1 项整改意见见「PPAP 审核意见」，改好后重新提交")
 
 
 def test_a_late_rollback_is_observed_without_a_new_decision_or_another_automatic_send(auth_store_factory, monkeypatch):
@@ -3905,7 +3909,7 @@ def test_the_control_lists_the_items_of_the_latest_round_as_its_records_were_wri
         shown = space.summary()
         assert (shown["items_round"], shown["round"]["check_items"]) == (round_id, counts["customer"] + counts["technical"])
         [comment] = host.comments
-        assert comment.endswith(f" 第 1 轮：需修改 {counts['supplier']} 处，逐条见递交节点里的「PPAP 预审」控件，全文见「PPAP 审核意见」")
+        assert comment.endswith(f" 第 1 轮：需修改 {counts['supplier']} 处，详见「PPAP 审核意见」")
         # Nothing to fetch a file by, and nothing polled reads the items.
         assert not re.search(r'"(uid|url|file_version_id)"', json.dumps(listed)) and host.files[0]["uid"] not in json.dumps(listed)
         with space.seed._conn() as conn:

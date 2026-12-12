@@ -1,4 +1,4 @@
-"""The server's side of 「提交」 in a Feishu Project space (#389, ADR 0003): each submission is prepared as its submitter
+"""The server's side of 「提交」 in a Feishu Project space (ADR 0003): each submission is prepared as its submitter
 and confirmed through the space's approvals.
 
 The API process holds the plugin's credentials, so it does this work: as the submitter it reads the attachment fields
@@ -206,7 +206,7 @@ class SubmissionPreparer:
                 self._end(sid, "meego_material_changed")
             if all(file["reference"] for file in files):
                 self._end(sid, "materials_empty")
-            # Every file read, audited or only compared against: the round's conclusion speaks for exactly these (#388).
+            # Every file read, audited or only compared against: the round's conclusion speaks for exactly these.
             submissions.record(self.store, sid, work_item_name=str(listed.get("name") or "")[:500], materials=files)
         keep = {"files": files}
         # A file to compare against that could not be fetched stays out for good, so every attempt prepares the same task.

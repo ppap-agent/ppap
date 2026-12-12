@@ -1,4 +1,4 @@
-"""Feishu Project (Meego) plugin host routes (#388/#389, ADR 0003).
+"""Feishu Project (Meego) plugin host routes (ADR 0003).
 
 Only spaces registered in `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` use PPAP from Feishu Project. Everyone there acts
 with their own Feishu Project identity: the plugin exchanges a Meego auth code for a short Bearer host session in the
@@ -82,7 +82,7 @@ from product.store.store import _as_uuid
 from api.meego_submit import SubmissionPreparer
 from api.signing import signing
 
-# A Feishu Project host session is good for these routes only (#388).
+# A Feishu Project host session is good for these routes only.
 MEEGO_ROUTES = "/integrations/meego/"
 # Only a frozen or resigned account is refused; "initialized" is a profile state some signed-in external members keep,
 # not a sign-in failure (apps/meego-plugin/README.md).
@@ -111,7 +111,7 @@ REOPEN_LOOKS = 4
 # then given back to its reviewer, with the round standing again.
 REVIEW_TRIES = 24
 # What follows a rejection's rollback, each on its own.
-REJECTION_REST = ("release", "fields", "checks", "comment")
+REJECTION_REST = ("release", "fields", "checks", "opinion", "comment")
 SAID = {
     "submission_intent_required": "当前控件没有提供本次提交的用途和资料范围。请更新插件并重新打开节点。",
     "decision_round_required": "当前控件没有提供资料轮次。这次操作没有执行，请更新插件并重新打开节点。",
@@ -171,7 +171,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def check_tab_identity(binding: dict, enterprise: str) -> frozenset[str]:
         """The registered spaces this person may use: their Feishu Project tenant's spaces registered to this enterprise.
 
-        Being a space administrator is not required (#388): each read and write is checked by Feishu Project against
+        Being a space administrator is not required: each read and write is checked by Feishu Project against
         this person's own rights on the work item. A frozen or resigned account is refused.
         """
         spaces = frozenset(space.project_key for space in registered_spaces(binding["plugin_id"]) if space.meego_tenant_key == binding["meego_tenant_key"] and space.ppap_tenant_key == enterprise)
@@ -292,7 +292,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "fields": result["fields"],
                 "customers": customers,
                 "reference_kinds": [{"code": code, "name": name} for code, name in REFERENCE_KINDS.items()],
-                # The type's own fields the two tables choose from, and what their names suggest for them.
+                # Only eligible fields of this work item type can be suggested.
                 "catalog": result["catalog"],
                 "suggested": suggest(result["catalog"], customers),
                 "settings": saved,
@@ -325,7 +325,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             headers={"Cache-Control": "no-store"},
         )
 
-    # Events (#388) ----------------------------------------------------------------
+    # Events ----------------------------------------------------------------
 
     def signed_by(body: dict) -> str | None:
         """The plugin whose callback token signed this event: sha256(plugin ID + request_time + token), compared in full
@@ -401,7 +401,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         emit("meego_event", event_type=kind, project_key=project, work_items=len(numbers), queued=queued)
         return JSONResponse({})
 
-    # Approvals (#388) -----------------------------------------------------------
+    # Approvals -----------------------------------------------------------
 
     def approval_plan(principal, space: Space) -> dict:
         """What the space's administrators decide on, with the enterprise's PPAP points and what a file costs."""
@@ -1435,13 +1435,20 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # turned down is not asked again.
             if row["state"] != "returned":
                 row = close("returned")
-            count = len(meego_review.returned_items(items))
+            returned = meego_review.returned_items(items)
+
+            def notify_return() -> dict:
+                native = receipts["opinion"]["state"] in {"written", "unchanged"}
+                who = named(client, handed["submitter_key"], None, "提交人")
+                return steps.comment(user_key, returned_text(number, who, len(returned), native=native), returned_marks(number), "returned")
+
             rest = [
                 ("release", lambda: steps.release(user_key, "returned")),
                 # After the rollback, on its own: the node's form may lock it, and that must not undo the return.
                 ("fields", write_result_fields),
                 ("checks", write_stances),
-                ("comment", lambda: steps.comment(user_key, returned_text(number, named(client, handed["submitter_key"], None, "提交人"), count), returned_marks(number), "returned")),
+                ("opinion", lambda: steps.returned_opinion(user_key, number, meego_review.returned_markdown(number, returned))),
+                ("comment", notify_return),
             ]
             for name, step in rest:
                 if receipts.get(name, {}).get("state") in DONE | {"refused"}:
@@ -1507,7 +1514,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return row, "unknown"
         return close("done"), None
 
-    # Writebacks: what the server writes to a work item with nobody there (#389) --------------------------
+    # Writebacks: what the server writes to a work item with nobody there --------------------------
 
     def write_round_back(job: dict) -> dict:
         """The server writes a round to its work item: as it is accepted ("open"), as it ends ("result"), and when
@@ -1751,7 +1758,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
         def comment(user_key: str) -> dict:
             case = "later" if not latest else "changed" if changed() else "incomplete" if conclusion == "INCOMPLETE" else "result"
-            return steps.comment(user_key, comment_text(number, submitter() if case != "later" else "", case, fixes), comment_marks(number))
+            native = (receipts.get("opinion") or {}).get("state") in {"written", "unchanged"}
+            return steps.comment(user_key, comment_text(number, submitter() if case != "later" else "", case, fixes, native=native), comment_marks(number))
 
         def opinion_text(user_key: str) -> dict:
             text = (f"**{void_text(number, meego_writebacks.MATERIALS)}**\n\n" if changed() else "") + markdown

@@ -1,6 +1,6 @@
 """Meego plugin host: identity bindings and Bearer host sessions.
 
-Everyone acts with their Feishu Project identity (#388/#389). A binding ties one Feishu Project person (plugin,
+Everyone acts with their Feishu Project identity. A binding ties one Feishu Project person (plugin,
 Feishu Project tenant, user_key) to their member identity in the enterprise the space is registered to. Host
 sessions are ordinary product.sessions rows with channel 'meego'; they are accepted only as Bearer tokens and stop
 working when the binding is revoked.

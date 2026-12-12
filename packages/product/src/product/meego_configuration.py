@@ -1,7 +1,7 @@
 """Configure standard field definitions and the conclusion field's options, never instance values, layouts, or a PPAP activation record.
 
 Also what the configuration page shows of a work item type's own fields (``catalog``) and which of them it proposes for
-the space's two tables (``suggest``): a proposal is only shown, and nothing takes effect before a person saves it.
+the space's field mappings (``suggest``): a proposal is only shown, and nothing takes effect before a person saves it.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from product.meego_fields import STANDARDS, StandardField, active_options, missi
 REFERENCE_KINDS = {"图纸": "图纸", "E12": "采购件质量计划", "E11A": "偏差认可汇总清单"}
 # Where a review's outcome is written, all optional: a step whose field is not chosen is not written.
 REVIEW_FIELDS = ("approval_field_key", "approved_option", "conditional_option", "rejected_option", "category_field_key", "deadline_field_key", "list_field_key")
-# The kinds of field the two tables choose from, by Feishu Project's field type (/b/helpcenter/1p8d7djs/1tj6ggll): a
+# The kinds of field eligible for mapping, by Feishu Project's field type (/b/helpcenter/1p8d7djs/1tj6ggll): a
 # radio (单选按钮) reads and writes as a single select does.
 _KINDS = {"multi_file": "attachment", "select": "select", "radio": "select", "date": "date", "text": "text"}
 # A form numbers its fields (「17.4.1 样品阶段变更履历」) and adds remarks in brackets, half or full width, even mixed
@@ -35,7 +35,7 @@ _APPROVAL_OPTIONS = {"approved_option": "完全认可", "conditional_option": "�
 def catalog(fields: Sequence[Mapping]) -> list[dict]:
     """A work item type's field definitions (获取字段信息) as the configuration page chooses from them.
 
-    Only fields in use that are not PPAP's own, of the kinds the two tables take: ``{"field_key", "name", "type":
+    Only fields in use that are not PPAP's own, eligible for mapping: ``{"field_key", "name", "type":
     "attachment" | "select" | "date" | "text", "options": [{"label", "value"}]}``, options only for a select and only
     those in use that one label addresses.
     """
@@ -149,7 +149,7 @@ class MeegoConfiguration:
             if apply and row["state"] in {"missing", "options_missing"}:
                 definitions, row = self._apply(standard, type_key, definitions, row)
             result["fields"].append(row)
-        # The type's own fields as last read, for the page's two tables and what it pre-fills in them.
+        # The type's own fields as last read, for validating and suggesting mappings.
         result["catalog"] = catalog(definitions)
         return result
 

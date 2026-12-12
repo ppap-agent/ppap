@@ -18,6 +18,7 @@ from product.meego_review import (
     overall,
     pending_items,
     returned_items,
+    returned_markdown,
     review_marks,
     rollback_reason,
     validate,
@@ -241,6 +242,10 @@ def test_a_request_of_another_shape_is_refused_as_invalid():
 
 def test_stances_on_other_items_than_the_rounds_and_a_rejection_without_words_are_refused():
     good = stances(("approved", None), ("approved", None))
+    # One answer must never cover two different findings with the same reference.
+    duplicate = {**ITEMS[1], "key": ITEMS[0]["key"]}
+    assert refusal({"items": good[:1]}, items=[ITEMS[0], duplicate]) == "review_items_changed"
+    assert refusal({"items": [{"key": "", "stance": "approved"}]}, items=[{**ITEMS[0], "key": ""}]) == "invalid_review_request"
     assert refusal({"items": good[:1]}) == refusal({"items": [*good, {"key": "2-S3", "stance": "approved"}]}) == refusal({}) == "review_items_changed"
     assert refusal({"items": [good[0], {"key": "1-S2", "stance": "approved"}]}) == "review_items_changed"
     assert refusal({"items": stances(("approved", None), ("rejected", None))}) == refusal({"items": stances(("approved", None), ("rejected", " \n "))}) == "review_words_required"
@@ -384,3 +389,15 @@ def test_the_condition_list_holds_exactly_the_conditionally_approved_items_and_t
     empty = load_workbook(BytesIO(list_workbook(2, reviewed(("approved", None), ("approved", None)))))
     assert [tuple(cell.value for cell in row) for row in empty.active.iter_rows()] == [LIST_HEADER]
     assert list_name(2) == "PPAP条件认可清单-第2轮.xlsx" and list_name(2) != list_name(12)
+
+
+def test_native_return_keeps_each_target_and_never_truncates_or_activates_user_markup():
+    returned = [
+        {"field_name": "附件", "file": "A_v1.pdf", "words": "更换 @所有人"},
+        {"field_name": "附件", "file": "B.pdf", "words": "[说明](https://example.com)"},
+        {"field_name": None, "file": None, "words": "请重新提交"},
+    ]
+    text = returned_markdown(2, returned)
+    assert text and "附件 · A_v1.pdf：更换" in text and "附件 · B.pdf：" in text and "请重新提交" in text
+    assert "@" not in text and "https://" not in text and "None" not in text
+    assert returned_markdown(2, returned, limit=len(text) - 1) is None

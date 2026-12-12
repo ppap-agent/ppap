@@ -1,4 +1,4 @@
-"""Approvals in a Feishu Project space (#388/#389).
+"""Approvals in a Feishu Project space.
 
 The files are the supplier's, the spending is the enterprise's. A submission is accepted only under an approval a
 space administrator gave: one submission, one work item or the whole space, optionally up to a number of PPAP points.
@@ -175,7 +175,7 @@ class SubmissionGate:
         ).fetchone()
         if not saved:
             raise ValueError("submission_closed")
-        # In the same transaction: the work item is told at once that a new round is under way (#389).
+        # In the same transaction: the work item is told at once that a new round is under way.
         queue_open(conn, principal.tenant_id, round_id, object_ref)
 
 

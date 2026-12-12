@@ -193,7 +193,7 @@ def validate(request: object, items: Sequence[Mapping], form: Mapping, stale: bo
     stances: dict[str, tuple[str, str]] = {}
     for entry in given:
         taken = _stance(entry)
-        if not isinstance(entry.get("key"), str) or entry["key"] in stances:
+        if not isinstance(entry.get("key"), str) or not entry["key"].strip() or entry["key"] in stances:
             raise Refused(INVALID)
         stances[entry["key"]] = taken
     own = []
@@ -217,7 +217,7 @@ def validate(request: object, items: Sequence[Mapping], form: Mapping, stale: bo
                 "words": words,
             }
         )
-    if set(stances) != {item["key"] for item in items}:
+    if len(stances) != len(items) or stances.keys() != {item["key"] for item in items}:
         raise Refused("review_items_changed")
     reviewed = [{**item, "source": "system", "stance": stances[item["key"]][0], "words": stances[item["key"]][1]} for item in items] + own
     if any(item["stance"] == "rejected" and not item["words"] for item in reviewed):
@@ -269,6 +269,18 @@ def returned_items(items: Iterable[Mapping]) -> list[dict]:
     its file and the SQE's words. Never the item's own text, which is written for the SQE. A stale round's one
     sentence names no field and no file."""
     return [{"field_name": item.get("field_name"), "file": item.get("file"), "words": item["words"]} for item in _rejected(items)]
+
+
+def returned_markdown(number: int, returned: Sequence[Mapping], limit: int = MARKDOWN_LIMIT) -> str | None:
+    """Only the supplier projection. Never publish a partial instruction or the internal review."""
+    lines = [f"**第 {number} 轮资料被退回，共 {len(returned)} 项**"]
+    for index, item in enumerate(returned, 1):
+        target = " · ".join(inert(item[key]) for key in ("field_name", "file") if item.get(key))
+        prefix = f"{target}：" if target else ""
+        lines.append(f"{index}）{prefix}{inert(item['words'])}")
+    lines.append("请在递交节点更新原附件后重新提交。")
+    text = "\n\n".join(lines) + "\n"
+    return text if len(text) <= limit else None
 
 
 def review_marks(number: int) -> tuple[str, ...]:

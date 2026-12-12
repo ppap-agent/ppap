@@ -1,4 +1,4 @@
-"""The server's writebacks to Feishu Project work items, as durable jobs (#389/#388, ADR 0003).
+"""The server's writebacks to Feishu Project work items, as durable jobs (ADR 0003).
 
 Nobody has to open the work item. Accepting a round queues its "open" writeback in the same transaction; the Worker
 that finishes the round queues its "result" writeback in the transaction that finishes it. A round's conclusion stops

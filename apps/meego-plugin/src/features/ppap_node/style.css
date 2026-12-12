@@ -9,27 +9,22 @@
 /* The node form: the line, then what the face shows under it (the round's items, what SQE sent back, the review). */
 .ppap-node { box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; }
 .ppap-node > .ppap-submit { padding: 0; }
-/* Feishu Project grows a web control's frame with its content up to 800px and scrolls the whole frame beyond that, line and action included. In a
-   900px-high window the node form shows only about 690px between the host's bars, so the control stops at 640px: the
-   line stays in view with the table's bottom edge, and only the table's box scrolls, inside
-   its border, with its header kept at the top, a scrollbar that stays visible, and its end not handed on to the page. */
+/* Keep the action visible within the host frame while long feedback scrolls. */
 .ppap-web { max-height: 640px; }
 .ppap-web > *, .ppap-items-area > * { flex-shrink: 0; }
-.ppap-web > .ppap-items-area, .ppap-items-area > .ppap-items { flex-shrink: 1; min-height: 0; }
-.ppap-items { border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); overflow: hidden; margin-top: 6px; }
-.ppap-web .ppap-items { overflow: hidden auto; overscroll-behavior: contain; }
-.ppap-web .ppap-items::-webkit-scrollbar { width: 8px; }
-.ppap-web .ppap-items::-webkit-scrollbar-thumb { border-radius: 4px; background: var(--semi-color-fill-2); }
+.ppap-web > .ppap-items-area { flex-shrink: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
 .ppap-items-area { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
-/* A row reads from its top: number, place and basis stay on the first line of a long text. */
-.ppap-items .semi-table-tbody .semi-table-row-cell { vertical-align: top; }
+.ppap-item-list .semi-list-item-body-main { min-width: 0; flex: 1; }
+.ppap-source { display: flex; align-items: baseline; gap: 8px; }
+.ppap-source > .semi-typography { min-width: 0; margin: 0; }
+.ppap-source > .ppap-nowrap { flex: none; }
 .ppap-nowrap { white-space: nowrap; }
 .ppap-items-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 
 /* The phone's page (the host's 「查看详情」 opens it), in every state: the line, the items by file,
    the action in a bar kept at the bottom of the screen. Tag, group titles, items and the action share one left edge. */
 .ppap-full { padding: 12px 16px 16px; gap: 12px; }
-.ppap-item-list { display: flex; flex-direction: column; gap: 12px; }
+.ppap-item-list { min-width: 0; }
 .ppap-item-list .semi-list-header, .ppap-item-list .semi-list-item { padding-left: 0; padding-right: 0; }
 /* Groups shown closed open from their titles, on the same left edge. */
 .ppap-item-list .semi-collapse-header { margin: 0; padding-left: 0; padding-right: 0; }
@@ -37,14 +32,13 @@
 .ppap-full-action { position: sticky; bottom: 0; margin-top: auto; padding: 8px 0; background: var(--semi-color-bg-0); border-top: 1px solid var(--semi-color-border); }
 .ppap-item { display: flex; flex-direction: column; gap: 2px; }
 
-/* What SQE sent back: a short list above the round's items; a long one scrolls in its own box. */
+/* The SQE return and earlier feedback share the available height. */
 .ppap-return-note { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .ppap-return-note > :first-child { flex: none; }
 .ppap-return-note > :last-child { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.ppap-web .ppap-return-note > :last-child { max-height: 240px; overflow-y: auto; }
+.ppap-web .ppap-return-note > :last-child { max-height: calc(640px - 8em); overflow-y: auto; }
 .ppap-returned .ppap-item { min-width: 0; overflow-wrap: anywhere; }
 .ppap-returned { border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); padding: 0 12px; }
-.ppap-web .ppap-returned { max-height: 240px; overflow: hidden auto; overscroll-behavior: contain; }
 .ppap-returned .semi-list-header, .ppap-returned .semi-list-item { padding-left: 0; padding-right: 0; }
 
 /* The review node's form: the line, what to read and decide (the only part that scrolls), then the result and 「确认」,
@@ -52,12 +46,16 @@
 .ppap-web > .ppap-review-body { flex-shrink: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
 .ppap-review-body { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .ppap-review-body > * { flex-shrink: 0; }
-/* The list of fields an added item may point to opens inside the control's frame: keep room for it. */
-.ppap-web > .ppap-review-adding { min-height: 360px; }
 .ppap-review-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .ppap-review-note .semi-tag { height: auto; max-width: 100%; white-space: normal; }
-.ppap-review-items { border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); overflow: hidden; }
-.ppap-review-items .semi-table-tbody .semi-table-row-cell { vertical-align: top; }
+.ppap-judgments .semi-list-item-body-main { flex: 1; min-width: 0; }
+.ppap-judgment { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 16px; }
+.ppap-judgment > .ppap-item { flex: 3 1 25em; min-width: 0; }
+.ppap-judgment > .ppap-stance { flex: 1 1 16em; }
+.ppap-field-choice, .ppap-deadline { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ppap-field-choice { flex: 1 1 18em; }
+.ppap-field-choice > :first-child, .ppap-deadline > :first-child { flex: none; }
+.ppap-field-choice > :last-child, .ppap-deadline > :last-child { flex: 1; min-width: 0; }
 .ppap-stance { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
 .ppap-stance .semi-input-textarea-wrapper { width: 100%; }
 .ppap-added { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); }

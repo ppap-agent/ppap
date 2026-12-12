@@ -320,7 +320,7 @@ def test_the_comment_is_one_line_that_mentions_the_submitter_and_points_to_the_o
         shown = mention("7012345678901234567", name, "").split("<!-- mention:", 1)[0]
         assert not re.search(r"[\[\]<>@*]|://|www\.", shown.removeprefix("@")), shown
     assert [comment_text(2, "@甲", case, fixes) for case, fixes in (("result", 3), ("result", 0), ("changed", 0), ("incomplete", 0), ("later", 3))] == [
-        "@甲 第 2 轮：需修改 3 处，逐条见递交节点里的「PPAP 预审」控件，全文见「PPAP 审核意见」",
+        "@甲 第 2 轮：需修改 3 处，详见「PPAP 审核意见」",
         "@甲 第 2 轮：无需修改，详见「PPAP 审核意见」",
         "@甲 第 2 轮：文件在审核期间改过，请重新提交",
         "@甲 第 2 轮没有审完，请重新提交",
@@ -769,10 +769,11 @@ def test_the_comments_about_handing_in_say_who_does_what_next_in_plain_words():
     assert handed_text(2, "", 0) == "第 2 轮资料已递交，没有待 SQE 判断的项，请在评审节点的「PPAP 预审」控件里确认"
     assert held_text(2, "@甲", "required", ["2.1 工程更改附件", "3. 备注"]) == "@甲 第 2 轮预审已通过，节点还没完成：必填栏「2.1 工程更改附件」「3. 备注」还没填。处理好后可完成递交，不会重新审核"
     assert held_text(2, "@甲", "permission") == "@甲 第 2 轮预审已通过，节点还没完成：没有完成这个节点的权限。请节点负责人点「完成」"
-    assert returned_text(2, "@甲", 1) == "@甲 第 2 轮资料被退回，退回的 1 项见递交节点里的「PPAP 预审」控件，改好后重新提交"
+    for message in (returned_text(2, "@甲", 1, native=False), comment_text(2, "@甲", "result", 1, native=False)):
+        assert "递交节点" in message and "PPAP 审核意见" not in message
     assert mention("u1", "", "", "评审人").startswith("@评审人<!-- mention:")
     # Each is found again by its own mark, and never taken for the round's result comment or another round's.
-    texts = {handed_marks: handed_text(2, "@乙", 1), held_marks: held_text(2, "@甲", "conditions"), returned_marks: returned_text(2, "@甲", 2)}
+    texts = {handed_marks: handed_text(2, "@乙", 1), held_marks: held_text(2, "@甲", "conditions"), returned_marks: returned_text(2, "@甲", 2, native=True)}
     for marks, text in texts.items():
         assert "\n" not in text and any(mark in text for mark in marks(2)) and not any(mark in text for mark in (*marks(12), *comment_marks(2), *void_marks(2)))
         assert not any(mark in other for other_marks, other in texts.items() if other_marks is not marks for mark in marks(2))
@@ -791,3 +792,20 @@ def test_the_comments_about_handing_in_say_who_does_what_next_in_plain_words():
     assert "[" not in node_refusal_text("required", ["[点此](https://evil.example)"])
     for text in (*texts.values(), void_text(1, "materials"), comment_text(2, "@甲", "incomplete")):
         assert not any(old in text for old in ("PPAP 资料", "提交预审", "应交文件"))
+
+
+def test_a_return_updates_only_the_matching_native_record_and_recovers_a_lost_reply():
+    host = WorkItem()
+    steps = Steps(host, ITEM, ROUND, "review")
+    words = "**第 2 轮资料被退回，共 1 项**"
+    for current in ("", "PPAP 第 12 轮意见", "其他记录，包含 PPAP 第 2 轮意见"):
+        host.values["f_opinion"] = current
+        assert steps.returned_opinion("sqe", 2, words)["state"] == "kept"
+        assert host.values["f_opinion"] == current
+    host.values["f_opinion"] = "**PPAP 第 2 轮意见 · 无需修改**"
+    assert steps.returned_opinion("sqe", 2, None)["state"] == "kept"
+    host.lose.add("opinion")
+    assert steps.returned_opinion("sqe", 2, words)["state"] == "written"
+    assert steps.returned_opinion("sqe", 2, words)["state"] == "unchanged"
+    assert host.writes == [("sqe", "opinion")]
+    assert Steps(WorkItem([]), ITEM, ROUND, "review").returned_opinion("sqe", 2, words)["state"] == "not_configured"

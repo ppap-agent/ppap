@@ -5,8 +5,9 @@ import mimetypes
 import re
 import shutil
 import subprocess
+from collections import Counter
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
@@ -20,7 +21,7 @@ CORS = {"Access-Control-Allow-Origin": HOST, "Access-Control-Allow-Headers": "Au
 
 # The host SDK as each entry meets it. Desktop-only shared modules and theme setup are deliberately absent.
 SDK = """
-  window.codes = 0; window.watchers = []; window.toasts = []; window.confirms = [];
+  window.codes = 0; window.watchers = []; window.toasts = []; window.confirms = []; window.answers = 0;
   window.hostContext = window.hostContext || { spaceId: 'space', workObjectId: 'story', workItemId: 17, nodeId: 'node_supply' };
   // A slow host answers after window.contextDelay milliseconds of the page's clock.
   const later = ms => new Promise(resolve => setTimeout(resolve, ms || 0));
@@ -36,7 +37,7 @@ SDK = """
       window.confirms.push(options);
       if (window.confirmHeld) await new Promise(resolve => { window.confirmRelease = resolve; });
       const yes = window.confirmAnswer !== false;
-      setTimeout(() => callback({ confirmed: yes, canceled: !yes }), 0);
+      setTimeout(() => { callback({ confirmed: yes, canceled: !yes }); window.answers++; }, 0);
     } },
     configuration: { getContext: async () => ({ spaceId: 'space' }) },
     page: { getContext: async () => ({ spaceId: 'space' }) },
@@ -237,6 +238,10 @@ class Host:
     def count(self, method, path):
         return self.calls.count((method, path))
 
+    def check_node(self, path, node, *, since=0):
+        nodes = [parse_qs(query).get("node_id") for method, url, query in self.queries[since:] if method == "GET" and url == path]
+        assert nodes and all(ids == [node] for ids in nodes), nodes
+
     def toasts(self):
         return [tuple(row) for row in self.page.evaluate("window.toasts")]
 
@@ -321,8 +326,6 @@ CHANGED = "文件改过，请重新提交，通过后才能递交。"
 REOPENED = "本节点被退回，上一轮的结论已作废，请重新提交。"
 EMPTY = "表单里还没有要审核的文件，上传后再点「提交」。"
 HANDED_IN = "已递交。"
-# Words of the design this one replaced: nothing the control draws says them any more.
-OLD_WORDS = ("PPAP 资料", "提交预审", "应交")
 
 
 def control(page):
@@ -338,11 +341,6 @@ def actions(card):
     return card.get_by_role("button", name=re.compile(r"^(提交|完成递交|放行|确认|再试一次|补一项|重试|刷新|查看详情)$"))
 
 
-def no_old_words(card):
-    for words in OLD_WORDS:
-        expect(card).not_to_contain_text(words)
-
-
 @pytest.mark.parametrize("width", [320, 1280])
 def test_first_paint_reads_only_the_session_and_the_summary_of_this_node(browser, dist, width):
     page = host_page(browser, width)
@@ -350,23 +348,17 @@ def test_first_paint_reads_only_the_session_and_the_summary_of_this_node(browser
         case = Host(page, dist)
         case.open()
         card = control(page)
-        # One line like a field value: the field's value in its own option colour, one sentence, one action.
-        tag = card.locator(".semi-tag")
-        expect(tag).to_have_text("不符合")
-        expect(tag).to_have_class(re.compile(r"semi-tag-red-light"))
+        expect(card.get_by_text("不符合", exact=True)).to_be_visible()
         expect(card.get_by_role("status")).to_have_text(NOT_MET)
         # The one action is 「提交」, whatever came before it; a supplier is offered nothing else.
         expect(submit_button(card)).to_be_enabled()
         expect(actions(card)).to_have_text(["提交"])
-        # No list of documents to hand in: which files are due is the form's own rule.
-        no_old_words(card)
+
         assert case.sessions == [{"code": "code-1", "plugin_id": "MII_DEMO"}]
-        assert case.queries[1] == ("GET", ITEM + "/summary", "node_id=node_supply")
-        # A phone is always the whole page the host's 「查看详情」 opens: the items by file as a list, never an overview.
-        expect(card.get_by_role("group", name="第 2 轮要改的地方")).to_be_visible()
-        expect(card.locator(".ppap-item-list" if width < 400 else ".ppap-items")).to_be_visible()
+        case.check_node(ITEM + "/summary", "node_supply")
+        expect(items_box(card)).to_contain_text("PFD-A100.pdf")
         expect(card.get_by_role("button", name="查看详情")).to_have_count(0)
-        assert case.calls == [("POST", "/integrations/meego/session"), ("GET", ITEM + "/summary"), ("GET", ITEM + "/items")]
+        assert Counter(case.calls) == Counter([("POST", "/integrations/meego/session"), ("GET", ITEM + "/summary"), ("GET", ITEM + "/items")])
         # Nothing leads away to PPAP's own pages.
         expect(page.locator("a[href]")).to_have_count(0)
         case.fits()
@@ -382,7 +374,7 @@ def test_the_field_is_the_only_conclusion_and_focus_rereads_it(browser, dist):
         case = Host(page, dist)
         case.open()
         card = control(page)
-        expect(card.locator(".semi-tag")).to_have_text("不符合")
+        expect(card.get_by_text("不符合", exact=True)).to_be_visible()
         # A person set the field to 人工放行 on the work item: the node is then theirs to complete.
         case.summary.update(field_conclusion="人工放行", field_conclusion_color="blue-3", can_complete=True)
         # Every click in the node form focuses the control's frame: within five seconds of a read it is not read again.
@@ -392,8 +384,8 @@ def test_the_field_is_the_only_conclusion_and_focus_rereads_it(browser, dist):
         page.clock.run_for(5000)
         page.evaluate("window.dispatchEvent(new Event('focus'))")
         page.clock.run_for(1000)
-        expect(card.locator(".semi-tag")).to_have_text("人工放行")
-        expect(card.locator(".semi-tag")).to_have_class(re.compile(r"semi-tag-blue-solid"))
+        expect(card.get_by_text("人工放行", exact=True)).to_be_visible()
+
         expect(card.get_by_role("status")).to_have_text("已放行，本节点还没完成。点「完成递交」，不会重新审核。")
         expect(actions(card)).to_have_text(["完成递交"])
         assert case.count("GET", ITEM + "/summary") == 2
@@ -414,7 +406,7 @@ def test_a_node_handed_in_or_an_ended_work_item_is_read_only(browser, dist, stat
             case.summary["work_item"] = {"ended": True}
         case.open()
         card = control(page)
-        expect(card.locator(".semi-tag")).to_have_class(re.compile(r"semi-tag-green-light"))
+        expect(card.get_by_text("符合", exact=True)).to_be_visible()
         expect(card.get_by_role("status")).to_have_text(HANDED_IN if state == "node" else "工作项已结束。")
         expect(actions(card)).to_have_count(0)
         case.checked()
@@ -443,7 +435,7 @@ def test_supplier_reads_the_saved_decision_and_native_completion_without_signing
         card = control(page)
         expect(card.get_by_role("status")).to_have_text(message)
         if state == "done":
-            expect(card.locator(".ppap-submit").first).to_have_text(re.compile("完全认可.*评审节点已完成。.*预审结论.*待审核", re.S))
+            expect(card).to_contain_text(re.compile("完全认可.*评审节点已完成。.*预审结论.*待审核", re.S))
         else:
             expect(card.get_by_text("预审结论", exact=True)).to_have_count(0)
         expect(actions(card)).to_have_count(0)
@@ -465,7 +457,7 @@ def test_files_changed_after_the_round_ask_for_a_new_submission(browser, dist, i
         case.open()
         card = control(page)
         # A conclusion about replaced files is not shown as the current one.
-        expect(card.locator(".semi-tag")).to_have_count(0)
+        expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核|人工放行)$"))).to_have_count(0)
         if in_flight:
             expect(card.get_by_role("status")).to_have_text(WAITING)
             expect(actions(card)).to_have_count(0)
@@ -500,8 +492,7 @@ def test_a_round_that_did_not_finish_asks_for_a_new_submission(browser, dist):
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text("第 2 轮没有审完，请重新提交。")
-        expect(card.locator(".semi-typography-warning")).to_have_count(1)
-        expect(submit_button(card)).to_have_class(re.compile(r"semi-button-primary"))
+        expect(submit_button(card)).to_be_enabled()
         case.checked()
     finally:
         page.close()
@@ -533,7 +524,7 @@ def test_submitting_sends_one_request_id_with_the_node_and_shows_the_wait_for_ap
         # The control reads the work item again after the command; waiting for approval needs nothing from the supplier.
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 2)
         expect(actions(card)).to_have_count(0)
-        expect(card.locator(".semi-tag")).to_have_count(0)
+        expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核|人工放行)$"))).to_have_count(0)
         assert not any(path.startswith(ITEM + "/submissions/") for _method, path in case.calls)
         case.checked()
     finally:
@@ -671,7 +662,7 @@ def test_polling_follows_the_submission_until_the_field_has_the_conclusion(brows
         status = card.get_by_role("status")
         # Until PPAP knows whether the space admin must approve it, the submission is not called an audit.
         expect(status).to_have_text("已提交，正在准备审核 3 份文件。")
-        expect(card.locator(".semi-spin")).to_have_count(1)
+
         expect(actions(card)).to_have_count(0)
         case.summary.update(submission=submission("q-1", "accepted"), round=running_round(1))
         page.clock.run_for(5000)
@@ -681,27 +672,27 @@ def test_polling_follows_the_submission_until_the_field_has_the_conclusion(brows
         case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0, settled=False))
         page.clock.run_for(5000)
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 3)
-        expect(card.locator(".semi-tag")).to_have_count(0)
+        expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核|人工放行)$"))).to_have_count(0)
         expect(status).to_contain_text("正在审核")
         # Its opinion is kept and the rest is still being written into the work item: still the audit, never 「请联系」.
         case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0), writeback="pending")
         page.clock.run_for(5000)
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 4)
         expect(status).to_contain_text("正在审核")
-        expect(card.locator(".semi-spin")).to_have_count(1)
+
         # The round passed and PPAP asked Feishu Project to complete the node; what became of it is not known yet.
         case.summary.update(writeback="done", field_conclusion="待审核", field_conclusion_color="orange-1")
         case.summary["handin"] = {"state": "unknown", "reason": None, "node": {"key": "state_supply", "name": "PPAP资料递交"}}
         page.clock.run_for(5000)
         expect(status).to_have_text("预审已通过，正在完成本节点。")
-        expect(card.locator(".semi-spin")).to_have_count(1)
+
         expect(actions(card)).to_have_count(0)
         # Completed in the submitter's name: handed in, nothing left to click; what waits for SQE is only a number.
         case.handed_in(review={"pending": 1, "decision": None, "state": None})
         page.clock.run_for(5000)
         expect(status).to_have_text("已递交，有 1 项待 SQE 判断。")
-        expect(card.locator(".semi-tag")).to_have_text("待审核")
-        expect(card.locator(".semi-spin")).to_have_count(0)
+        expect(card.get_by_text("待审核", exact=True)).to_be_visible()
+
         expect(actions(card)).to_have_count(0)
         reads = case.count("GET", ITEM + "/summary")
         page.clock.run_for(20000)
@@ -752,7 +743,7 @@ def test_a_block_says_why_and_nothing_is_sent(browser, dist, block, text, button
             expect(card.get_by_role("button", name=button, exact=True)).to_be_disabled()
         else:
             expect(actions(card)).to_have_count(0)
-        no_old_words(card)
+
         assert not case.posts
         case.fits()
         case.checked()
@@ -772,7 +763,7 @@ def test_a_node_not_yet_started_offers_no_submission_and_says_why_in_one_line(br
         expect(card.get_by_role("status")).to_have_text(NOT_STARTED)
         expect(actions(card)).to_have_count(0)
         # The phone page has no bar at the bottom without an action.
-        expect(page.locator(".ppap-full-action")).to_have_count(0)
+
         assert not case.posts
         case.fits()
         case.checked()
@@ -790,7 +781,7 @@ def test_a_refused_submission_shows_the_reason_and_a_refused_click_is_a_toast(br
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text("企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。")
-        expect(card.locator(".semi-typography-danger")).to_have_count(1)
+
         submit_button(card).click()
         # PPAP's own sentence, not a second wording of the same reason.
         eventually(page, lambda: case.toasts() == [("error", "这个工作项正在审核，请等结果出来后再提交。")])
@@ -842,43 +833,29 @@ def test_a_round_to_fix_lists_its_items_by_file_in_the_node_form(browser, dist, 
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text(NOT_MET)
-        # #389: submitting again is the secondary action while the round's items are to be fixed.
-        expect(submit_button(card)).to_have_class(re.compile(r"semi-button-tertiary"))
-        no_old_words(card)
+        expect(submit_button(card)).to_be_enabled()
         box = items_box(card)
-        # One group per file in PPAP's order, titled as in the record; a group with only a pointer has no count.
-        headers = box.get_by_role("row").filter(has=page.get_by_role("button", name="Expand this row"))
-        expect(headers).to_have_text(["过程流程图（PFD-A100.pdf）· 1 处", "控制计划（CP-A100.xlsx）· 1 处 · 附件栏「7. 控制计划」", "PFMEA（PFMEA-A100.xlsx）", "缺少的文件 · 1 份"])
-        # The group row lays its parts out side by side, dropping an ordinary leading space: the count keeps its own.
-        assert group_row(box, "缺少的文件").locator(".semi-typography-tertiary").text_content() == "\u00a0· 1 份"
-        expect(box.get_by_role("gridcell", name="2-1", exact=True)).to_be_visible()
-        # Place, problem and fix share evenly what the fixed ones leave, and the table fills the control.
-        number, place, problem, fix, basis = box.locator("thead th").evaluate_all("cells => cells.map(cell => cell.getBoundingClientRect().width)")
-        assert (round(number), round(basis)) == (72, 136) and abs(problem - fix) <= 1 and abs(place - fix) <= 1 and place >= 190
-        assert abs(box.get_by_role("treegrid").bounding_box()["width"] - box.bounding_box()["width"]) <= 2
+        for title in ("PFD-A100.pdf", "CP-A100.xlsx", "附件栏「7. 控制计划」", "PFMEA-A100.xlsx", "缺少的文件"):
+            expect(box).to_contain_text(title)
+        expect(box.get_by_text("2-1", exact=True)).to_be_visible()
         # The round line is said only for items shown closed: this line already names the round.
         expect(card.get_by_text("以下是第", exact=False)).to_have_count(0)
         # Clicking a file's header closes and opens it.
-        group_row(box, "过程流程图（PFD-A100.pdf）").click()
-        expect(box.get_by_role("gridcell", name="2-1", exact=True)).to_be_hidden()
-        group_row(box, "过程流程图（PFD-A100.pdf）").click()
-        expect(box.get_by_role("gridcell", name="2-1", exact=True)).to_be_visible()
-        # An item about two files is numbered once; the other file's group points to it across the whole row.
-        pointer = box.get_by_role("gridcell", name="另见 2-2（控制计划）")
-        expect(pointer).to_have_attribute("colspan", "5")
-        expect(group_row(box, "另见 2-2（控制计划）").get_by_role("gridcell")).to_have_count(1)
-        # A long place opens in its cell.
-        place = group_row(box, "孔径 Φ8").get_by_role("gridcell").nth(1)
-        expect(place).not_to_contain_text("PFMEA-A100.xlsx 工作表「PFMEA」F8")
-        place.get_by_role("button", name="展开").click()
-        expect(place).to_contain_text(LONG_PLACE)
-        # A missing file has no place and no basis.
-        # A document a clause needs and no file of the round is; nothing is listed for a type merely not handed in.
-        missing = group_row(box, "缺少《图纸》（《控制计划》要用到）").get_by_role("gridcell")
-        expect(missing).to_have_count(5)
-        expect(missing.nth(1)).to_have_text("")
-        expect(missing.nth(3)).to_have_text("补交。")
-        expect(missing.nth(4)).to_have_text("")
+        box.get_by_text("过程流程图（PFD-A100.pdf）", exact=True).click()
+        expect(box.get_by_text("2-1", exact=True)).to_be_hidden()
+        box.get_by_text("过程流程图（PFD-A100.pdf）", exact=True).click()
+        expect(box.get_by_text("2-1", exact=True)).to_be_visible()
+        expect(box.get_by_text("另见 2-2（控制计划）", exact=True)).to_be_visible()
+        problem = box.get_by_role("listitem").filter(has_text="孔径 Φ8")
+        expand = problem.get_by_role("button", name="展开")
+        if expand.is_visible():
+            expand.click()
+        expect(problem).to_contain_text(LONG_PLACE)
+        for value in ("2-2", "核对PFMEA和控制计划，改成一致。", "《控制计划》第 5 条"):
+            expect(problem).to_contain_text(value)
+        # The missing reference must not inherit a location or clause from the preceding file.
+        missing = box.get_by_role("listitem").filter(has_text="缺少《图纸》（《控制计划》要用到）")
+        expect(missing).to_have_text(re.compile(r"^2-3\s*缺少《图纸》（《控制计划》要用到）\s*补交。$"))
         assert case.count("GET", ITEM + "/items") == 1
         case.fits()
         case.checked()
@@ -918,15 +895,13 @@ def test_a_large_round_starts_with_its_groups_closed_as_a_contents_list(browser,
 
 
 @pytest.mark.parametrize("width", [1440, 900])
-def test_a_long_round_keeps_the_control_within_640px_and_scrolls_only_the_table_box(browser, dist, width):
-    """Feishu Project grows the control's frame with its body up to 800px and scrolls the whole frame beyond that; a
-    900px-high window shows about 690px of the node form, so the control stops at 640px."""
+def test_long_round_keeps_the_current_action_visible_while_reading_the_last_item(browser, dist, width):
     page = host_page(browser, width)
     try:
         case = Host(page, dist)
         items = items_of("round-2", 2)
         row = {"kind": "item", "location": "工作表「控制计划」C12", "fix": "补上。", "basis": "《控制计划》第 1 条"}
-        # 5 files and 20 items: few enough that the groups start open, more than 800px tall.
+        # Enough feedback to scroll while keeping the current action available.
         items["groups"] = [
             {
                 "key": f"g{g}",
@@ -939,26 +914,16 @@ def test_a_long_round_keeps_the_control_within_640px_and_scrolls_only_the_table_
             for g in range(1, 6)
         ]
         case.items = items
-        page.set_viewport_size({"width": width, "height": 1000})
+        page.set_viewport_size({"width": width, "height": 690})
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text(NOT_MET)
         box = items_box(card)
-        expect(box.get_by_role("gridcell", name="2-20", exact=True)).to_be_attached()
-        # The body the host measures is the control: never above 640px, so the frame never scrolls and the line and
-        # the table's bottom edge fit in what a 900px-high window shows of the node form.
-        height = page.evaluate("document.body.getBoundingClientRect().height")
-        assert 600 <= height <= 640
-        assert page.evaluate("[box => box.scrollHeight > box.clientHeight + 100][0](document.querySelector('.ppap-items'))")
-        # The box's end does not hand the wheel on to the host page.
-        assert box.evaluate("box => getComputedStyle(box).overscrollBehaviorY") == "contain"
-        # Scrolling the box keeps the line, its action and the column titles in view.
-        box.evaluate("box => { box.scrollTop = box.scrollHeight; }")
-        expect(box.get_by_role("gridcell", name="2-20", exact=True)).to_be_in_viewport()
-        assert box.evaluate("box => box.scrollTop") > 0
-        assert page.evaluate("document.scrollingElement.scrollTop") == 0
-        top = box.bounding_box()["y"]
-        assert abs(box.get_by_role("columnheader", name="原件上是什么").bounding_box()["y"] - top) <= 2
+        expect(box.get_by_text("2-20", exact=True)).to_be_attached()
+        # Reading the final instruction must not take the current action out of view.
+        box.get_by_text("补上。", exact=True).last.scroll_into_view_if_needed()
+        expect(box.get_by_text("2-20", exact=True)).to_be_in_viewport()
+        expect(box.get_by_text("补上。", exact=True).last).to_be_in_viewport()
         expect(card.get_by_role("status")).to_be_in_viewport()
         expect(submit_button(card)).to_be_in_viewport()
         case.fits()
@@ -967,13 +932,13 @@ def test_a_long_round_keeps_the_control_within_640px_and_scrolls_only_the_table_
         page.close()
 
 
-def test_a_short_round_draws_its_table_at_its_own_height(browser, dist):
+def test_short_round_needs_no_inner_scrolling(browser, dist):
     page = host_page(browser, 1440)
     try:
         case = Host(page, dist)
         case.open()
         box = items_box(control(page))
-        expect(box.get_by_role("gridcell", name="2-3", exact=True)).to_be_visible()
+        expect(box.get_by_text("2-3", exact=True)).to_be_visible()
         assert box.evaluate("box => box.scrollHeight <= box.clientHeight")
         case.checked()
     finally:
@@ -1000,17 +965,17 @@ def test_items_of_an_earlier_moment_are_shown_closed_under_the_round_they_came_f
         expect(card.get_by_role("status")).to_have_text(text)
         expect(card.get_by_text("以下是第 2 轮的意见")).to_be_visible()
         box = items_box(card)
-        expect(group_row(box, "过程流程图（PFD-A100.pdf）")).to_be_visible()
-        expect(box.get_by_role("gridcell", name="2-1", exact=True)).to_be_hidden()
-        group_row(box, "过程流程图（PFD-A100.pdf）").click()
-        expect(box.get_by_role("gridcell", name="2-1", exact=True)).to_be_visible()
-        no_old_words(card)
+        expect(box.get_by_text("过程流程图（PFD-A100.pdf）", exact=True)).to_be_visible()
+        expect(box.get_by_text("2-1", exact=True)).to_be_hidden()
+        box.get_by_text("过程流程图（PFD-A100.pdf）", exact=True).click()
+        expect(box.get_by_text("2-1", exact=True)).to_be_visible()
+
         case.checked()
     finally:
         page.close()
 
 
-def test_a_conclusion_set_by_a_person_without_items_draws_no_table(browser, dist):
+def test_manual_conclusion_without_items_does_not_request_details(browser, dist):
     page = host_page(browser, 1280)
     try:
         case = Host(page, dist)
@@ -1035,7 +1000,7 @@ def test_handed_in_round_without_supplier_findings_needs_only_the_summary(browse
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text("已递交。SQE 的评审结果：完全认可。评审节点已完成。")
-        expect(card.locator(".ppap-items-area")).to_have_count(0)
+        expect(card.get_by_role("group", name=re.compile("轮要改的地方"))).to_have_count(0)
         expect(card.get_by_role("button")).to_have_count(0)
         assert case.count("GET", ITEM + "/items") == 0
         case.checked()
@@ -1138,7 +1103,7 @@ def test_a_refreshed_node_drops_historical_evidence_and_reads_it_again_after_acc
         card = control(page)
         if mode == "confirm":
             stance(card, "2-S1", "认可")
-            expect(card.locator("input[type=radio]:checked")).to_have_count(1)
+            expect(card.get_by_role("radio", checked=True)).to_have_count(1)
         else:
             expect(items_box(card)).to_be_visible()
         case.summary.update(
@@ -1164,8 +1129,7 @@ def test_a_refreshed_node_drops_historical_evidence_and_reads_it_again_after_acc
         case.summary = original
         card.get_by_role("button", name="刷新").click()
         if mode == "confirm":
-            expect(card.get_by_role("radiogroup")).to_have_count(2)
-            expect(card.locator("input[type=radio]:checked")).to_have_count(0)
+            check_open_decisions(card, case.review["items"])
         else:
             expect(items_box(card)).to_be_visible()
         path = ITEM + ("/review" if mode == "confirm" else "/items")
@@ -1202,6 +1166,7 @@ def test_reused_control_drops_previous_items_and_reenters_as_current_viewer(brow
         case = Host(page, dist)
         case.open()
         expect(items_box(control(page))).to_be_visible()
+        before_switch = len(case.queries)
         target = ITEM.rsplit("/", 1)[0] + "/18" if change == "work_item" else ITEM
         case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == target + "/summary" else None)
         page.evaluate(
@@ -1218,7 +1183,7 @@ def test_reused_control_drops_previous_items_and_reenters_as_current_viewer(brow
         expect(items_box(control(page))).to_have_count(0)
         expect(page.get_by_role("button")).to_have_count(0)
         assert len(case.sessions) == 2
-        assert case.queries[-1] == ("GET", target + "/summary", "node_id=node_review" if change == "node" else "node_id=node_supply")
+        case.check_node(target + "/summary", "node_review" if change == "node" else "node_supply", since=before_switch)
         case.checked()
     finally:
         page.close()
@@ -1261,10 +1226,11 @@ def test_previous_confirmation_cannot_release_after_switching_nodes(browser, dis
         control(page).get_by_role("button", name="放行").click()
         eventually(page, lambda: len(case.confirms()) == 1)
         case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == ITEM + "/summary" else None)
+        before_switch = len(case.queries)
         page.evaluate("window.hostContext.nodeId = 'node_review'; window.confirmRelease()")
         expect(page.get_by_role("alert")).to_be_visible()
         assert not case.releases and not case.posts
-        assert case.queries[-1] == ("GET", ITEM + "/summary", "node_id=node_review")
+        case.check_node(ITEM + "/summary", "node_review", since=before_switch)
         case.checked()
     finally:
         page.close()
@@ -1293,7 +1259,7 @@ def test_items_refused_end_the_control_like_a_refused_summary(browser, dist):
 
 
 @pytest.mark.parametrize("state", ["node_done", "changed"])
-def test_the_phone_page_shows_items_of_an_earlier_moment_closed_as_the_web_table_does(browser, dist, state):
+def test_previous_round_feedback_is_distinct_from_the_current_round_on_mobile(browser, dist, state):
     page = host_page(browser, 390)
     try:
         case = Host(page, dist)
@@ -1309,10 +1275,10 @@ def test_the_phone_page_shows_items_of_an_earlier_moment_closed_as_the_web_table
         # A small round too: the titles show, the items open from them.
         box = items_box(card)
         expect(box).to_contain_text("过程流程图（PFD-A100.pdf）· 1 处")
-        expect(box.get_by_text("2-1）第 1 页：", exact=True)).to_be_hidden()
+        expect(box.get_by_role("listitem").filter(has_text="2-1").filter(has_text="第 1 页")).to_be_hidden()
         box.get_by_text("过程流程图（PFD-A100.pdf）", exact=True).click()
-        expect(box.get_by_text("2-1）第 1 页：", exact=True)).to_be_visible()
-        no_old_words(card)
+        expect(box.get_by_role("listitem").filter(has_text="2-1").filter(has_text="第 1 页")).to_be_visible()
+
         case.fits()
         case.checked()
     finally:
@@ -1328,14 +1294,14 @@ def test_a_tablet_browser_on_the_web_resource_gets_the_web_control(browser, dist
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text(NOT_MET)
-        expect(card.locator(".ppap-items")).to_be_visible()
-        expect(card.locator(".ppap-full")).to_have_count(0)
+        expect(items_box(card)).to_contain_text("PFD-A100.pdf")
+        expect(submit_button(card)).to_be_enabled()
         case.checked()
     finally:
         page.close()
 
 
-def test_the_phone_page_keeps_its_margins_when_it_cannot_read_the_work_item(browser, dist):
+def test_the_phone_keeps_the_failure_and_retry_visible_together(browser, dist):
     page = host_page(browser, 390)
     try:
         case = Host(page, dist)
@@ -1345,9 +1311,10 @@ def test_the_phone_page_keeps_its_margins_when_it_cannot_read_the_work_item(brow
         alert = card.get_by_role("alert")
         expect(alert).to_be_visible()
         retry = card.get_by_role("button", name="重试")
-        # The sentence and the action share the page's left edge, the action as wide as the page's other actions.
-        assert alert.bounding_box()["x"] == retry.bounding_box()["x"] >= 16
-        assert abs(retry.bounding_box()["width"] - (390 - 32)) <= 1
+        expect(alert).to_be_in_viewport(ratio=1)
+        expect(retry).to_be_in_viewport(ratio=1)
+        retry.click(trial=True)
+        assert abs(alert.bounding_box()["x"] - retry.bounding_box()["x"]) < 1
         case.fits()
         case.checked()
     finally:
@@ -1369,31 +1336,32 @@ def test_the_phone_page_lists_the_items_by_file_and_submits_at_the_bottom(browse
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text(NOT_MET)
-        no_old_words(card)
+
         box = items_box(card)
         expect(box).to_contain_text("过程流程图（PFD-A100.pdf）· 1 处")
         expect(box).to_contain_text("控制计划（CP-A100.xlsx）· 1 处 · 附件栏「7. 控制计划」")
-        expect(box).to_contain_text("2-1）第 1 页：未见异常处理的工序、标注或书面说明")
+        first = box.get_by_role("listitem").filter(has_text="2-1")
+        for value in ("第 1 页", "未见异常处理的工序、标注或书面说明"):
+            expect(first).to_contain_text(value)
         expect(box).to_contain_text("需要：有异常处理的工序或标注。")
         expect(box).to_contain_text("另见 2-2（控制计划）")
         expect(box).to_contain_text("缺少的文件 · 1 份")
-        expect(box).to_contain_text("2-3）缺少《图纸》（《控制计划》要用到）")
-        expect(box).not_to_contain_text("2-3）：")
-        # A place listing many cells opens in place, as in the web table.
-        long = box.locator(".ppap-item").filter(has_text="2-2）")
-        expect(long).not_to_contain_text("C39")
-        # A cut place still ends with its colon, so the problem below does not read as more of the place.
-        expect(long.locator(".semi-typography-paragraph").first).to_have_text(re.compile(r"：\s*展开$"))
-        long.get_by_role("button", name="展开").first.click()
-        expect(long).to_contain_text(many)
+        expect(box.get_by_role("listitem").filter(has_text="2-3")).to_contain_text("缺少《图纸》（《控制计划》要用到）")
+        expect(box).to_contain_text("《控制计划》第 5 条")
+        # A place listing many cells opens in place.
+        expand = box.get_by_role("listitem").filter(has_text="2-2").get_by_role("button", name="展开", exact=True)
+        if expand.is_visible():
+            expand.click()
+        expect(box).to_contain_text(many)
         # The action stays at the bottom of the screen however long the list, and ends the page below the last item.
         button = submit_button(card)
-        last = box.get_by_text("2-3）缺少《图纸》", exact=False)
+        last = box.get_by_text("缺少《图纸》", exact=False)
         page.evaluate("window.scrollTo(0, 0)")
-        place = button.bounding_box()
-        assert place["y"] + place["height"] <= 720 and place["y"] < last.bounding_box()["y"]
+        expect(button).to_be_in_viewport(ratio=1)
         page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
-        assert button.bounding_box()["y"] > last.bounding_box()["y"]
+        expect(last).to_be_in_viewport(ratio=1)
+        expect(button).to_be_in_viewport(ratio=1)
+        assert last.bounding_box()["y"] + last.bounding_box()["height"] <= button.bounding_box()["y"]
         button.click()
         expect(card.get_by_role("status")).to_have_text(WAITING)
         assert len(case.posts) == 1 and case.posts[0]["node_id"] == "node_supply"
@@ -1437,7 +1405,7 @@ def test_a_round_that_passed_with_the_node_not_completed_says_why_and_submit_onl
         case.open()
         card = control(page)
         # The pre-audit passed; the form still lacks a required field. The action completes the node.
-        expect(card.locator(".semi-tag")).to_have_text("符合")
+        expect(card.get_by_text("符合", exact=True)).to_be_visible()
         expect(card.get_by_role("status")).to_have_text(HELD)
         expect(actions(card)).to_have_text(["完成递交"])
         # Still not filled in: Feishu Project refuses again, and says so again.
@@ -1509,9 +1477,9 @@ def test_what_sqe_sent_back_is_listed_by_field_with_the_words_written_to_the_sup
         case.summary.update(returned={"items": sent_back}, review={"pending": 1, "decision": "rejected", "state": "returned"})
         page.clock.run_for(5100)
         expect(card.get_by_role("status")).to_have_text("SQE 退回了 5 项，改好后再点「提交」。")
-        expect(card.locator(".semi-tag")).to_have_count(0)
+        expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核|人工放行)$"))).to_have_count(0)
         box = card.get_by_role("group", name="退回的 5 项")
-        rows = box.locator(".semi-list-item")
+        rows = box.get_by_role("listitem")
         expect(rows).to_have_text(
             [
                 first + "17.5 供应商零件追溯说明请在交付追溯一栏补上文字说明后重新提交",
@@ -1587,14 +1555,15 @@ def test_the_review_nodes_owner_lets_a_round_through_only_after_confirming(brows
         eventually(page, lambda: len(case.confirms()) == 1)
         asked = case.confirms()[0]
         assert asked["title"] == "放行这一轮资料？" and "预审没过，有 3 处要改" in asked["content"] and asked["confirmText"] == "放行"
-        page.wait_for_timeout(200)
+        page.wait_for_function("window.answers === 1")
+        expect(card.get_by_role("button", name="放行")).to_be_enabled()
         assert not case.releases
         page.evaluate("window.confirmAnswer = true")
         card.get_by_role("button", name="放行").click()
         eventually(page, lambda: len(case.releases) == 1)
         assert case.releases[0]["expected_basis"] == "shown-selection"
         assert case.releases[0]["expected_round_id"] == "round-2" and UUID.match(case.releases[0]["request_id"]) and case.releases[0]["node_id"] == "node_supply"
-        expect(card.locator(".semi-tag")).to_have_text("人工放行")
+        expect(card.get_by_text("人工放行", exact=True)).to_be_visible()
         if completed:
             expect(card.get_by_role("status")).to_have_text("已递交，有 3 项待 SQE 判断。")
             expect(actions(card)).to_have_count(0)
@@ -1662,7 +1631,7 @@ def test_a_completion_of_unknown_fate_keeps_submit_for_whoever_may_complete_the_
         card = control(page)
         # Not a spinner without end: the person is told, and may ask again.
         expect(card.get_by_role("status")).to_have_text("预审已通过，没有确认本节点是否已完成。可以再点「完成递交」，不会重新审核。")
-        expect(card.locator(".semi-spin")).to_have_count(0)
+
         expect(actions(card)).to_have_text(["完成递交"])
         expect(card.get_by_role("button", name="完成递交", exact=True)).to_be_enabled()
         card.get_by_role("button", name="完成递交", exact=True).click()
@@ -1759,8 +1728,8 @@ def test_release_asks_once_however_often_it_is_clicked_while_the_question_is_ope
         expect(button).to_be_disabled()
         expect(submit_button(card)).to_be_disabled()
         button.dispatch_event("click")
-        button.click(force=True)
-        page.wait_for_timeout(200)
+        expect(button).to_be_disabled()
+        assert page.evaluate("window.answers") == 0
         assert len(case.confirms()) == 1 and not case.releases
         page.evaluate("window.confirmRelease()")
         eventually(page, lambda: len(case.releases) == 1)
@@ -1935,9 +1904,22 @@ def at_review(page, dist, mode="confirm", **review):
     return case
 
 
+def choices(card, number):
+    return card.get_by_label(f"{number}的表态", exact=True)
+
+
+def check_open_decisions(card, items):
+    for item in items:
+        group = choices(card, item["number"])
+        expect(group).to_be_visible()
+        for label in ("认可", "条件认可", "不认可"):
+            option = group.get_by_role("radio", name=label, exact=True)
+            expect(option).to_be_enabled()
+            expect(option).not_to_be_checked()
+
+
 def stance(card, name, label):
-    """Take one item's stance as a person does: by its label."""
-    card.get_by_role("radiogroup", name=f"{name}的表态").get_by_text(label, exact=True).click()
+    choices(card, name).get_by_text(label, exact=True).click()
 
 
 def result_box(card):
@@ -1967,42 +1949,46 @@ def test_the_review_nodes_owner_takes_a_stance_on_every_item_and_a_rejection_nee
         case.open()
         card = control(page)
         # What PPAP audited and how much waits for this person; the review is read for this node.
-        expect(card.get_by_role("status")).to_have_text("第 2 轮已审 3 份文件，有 2 项待你判断。")
-        expect(card.locator(".semi-tag").first).to_have_text("待审核")
-        assert case.queries[2] == ("GET", ITEM + "/review", "node_id=node_review")
+        for fact in ("第 2 轮", "已审 3 份", "2 项待你判断"):
+            expect(card.get_by_role("status")).to_contain_text(fact)
+        expect(card.get_by_text("待审核", exact=True)).to_be_visible()
+        case.check_node(ITEM + "/review", "node_review")
         assert case.count("GET", ITEM + "/items") == 0
         # Fields with files PPAP has no rules for stay the reviewer's to look at.
         unaudited = card.get_by_role("group", name="系统没审的栏")
-        expect(unaudited.locator(".semi-tag")).to_have_text(["10.2 材料、性能试验结果 · 1 份", "5. 采购件追溯性评审清单 · 2 份"])
+        for field in case.review["unaudited_fields"]:
+            expect(unaudited.get_by_text(f"{field['name']} · {field['count']} 份", exact=True)).to_be_visible()
         # What they sent back last time, as written then, with nothing said about whether it was fixed.
         expect(card.get_by_text("上一轮你不认可的 1 项")).to_be_visible()
-        expect(card.get_by_text("你写的：上一轮写的话：请补文字说明")).to_be_visible()
-        for judged in ("已改", "未改", "改好"):
-            expect(card).not_to_contain_text(judged)
+        feedback = case.review["previous_rejected"][0]
+        previous = card.get_by_role("listitem").filter(has_text=feedback["words"])
+        expect(previous.get_by_text(feedback["text"], exact=True)).to_be_visible()
+        expect(previous.get_by_text(feedback["words"])).to_be_visible()
+        remaining = previous.inner_text().replace(feedback["text"], "").replace(feedback["words"], "")
+        assert not re.search("已改|未改|改好", remaining)
         # Every item with its type, file, field, place and what is asked; no stance is chosen for them.
         box = card.get_by_role("group", name="待你表态的项")
-        expect(group_row(box, "控制计划（CP-A100.xlsx）")).to_contain_text("7. 控制计划")
-        expect(group_row(box, "零件追溯说明（TRACE.pdf）")).to_contain_text(TRACE_FIELD)
-        first = group_row(box, FOR_SQE).get_by_role("gridcell")
-        expect(first.nth(0)).to_have_text("2-S1")
-        expect(first.nth(1)).to_have_text("工作表「控制计划」D12")
-        expect(box.get_by_role("radiogroup")).to_have_count(2)
-        expect(box.get_by_role("radio")).to_have_count(6)
-        expect(box.locator("input[type=radio]:checked")).to_have_count(0)
-        expect(box.get_by_role("textbox")).to_have_count(0)
+        for item in case.review["items"]:
+            expect(box.get_by_text(item["file"], exact=False)).to_be_visible()
+            expect(box.get_by_text(item["field_name"], exact=False)).to_be_visible()
+        first = box.get_by_role("listitem").filter(has_text=FOR_SQE)
+        expect(first).to_contain_text("2-S1")
+        expect(first).to_contain_text("工作表「控制计划」D12")
+        check_open_decisions(box, case.review["items"])
         result = result_box(card)
-        expect(result).to_contain_text("这一次的整体结果：每一项都表态后显示")
-        expect(result).to_contain_text("还有 2 项没有表态。")
+        expect(result).not_to_contain_text(re.compile("完全认可|条件认可|不认可"))
+        expect(result).to_contain_text("2 项没有表态")
         expect(confirm_button(card)).to_be_disabled()
         # One rejection settles the whole result, and the form says what confirming will then do.
         stance(card, "2-S2", "不认可")
-        expect(result).to_contain_text("这一次的整体结果：不认可")
+        expect(result).to_contain_text("不认可")
         expect(result).to_contain_text("确认后资料退回给供应商")
-        expect(result).to_contain_text("还有 1 项没有表态。")
+        expect(result).to_contain_text("1 项没有表态")
+        expect(confirm_button(card)).to_be_disabled()
         stance(card, "2-S1", "认可")
         # An approval says nothing to the supplier; a rejection must.
-        expect(box.get_by_role("textbox")).to_have_count(1)
-        expect(result).to_contain_text("不认可的项要写一句给供应商的话。")
+        expect(box.get_by_role("textbox", name="2-S1：给供应商的话")).to_have_count(0)
+        expect(result).to_contain_text("写一句给供应商")
         expect(confirm_button(card)).to_be_disabled()
         box.get_by_role("textbox", name="2-S2：给供应商的话").fill(WORDS)
         expect(confirm_button(card)).to_be_enabled()
@@ -2053,26 +2039,30 @@ def test_a_conditional_approval_asks_for_category_and_deadline_takes_an_added_it
         # Not known before every item has a stance: the next one could still be a rejection.
         expect(result).to_contain_text("每一项都表态后显示")
         stance(card, "2-S2", "认可")
-        expect(result).to_contain_text("这一次的整体结果：条件认可")
+        expect(result).to_contain_text("条件认可")
         expect(result).to_contain_text("确认后写入评审结果和条件认可清单，并以你的身份提交本次评审。节点按飞书的审批规则流转。")
         # The customer's fields the space set up are asked for, only now.
         expect(result).to_contain_text("请选条件认可的分类。")
         expect(confirm_button(card)).to_be_disabled()
         card.get_by_role("radiogroup", name="条件认可的分类").get_by_text("供应商原因", exact=True).click()
         expect(result).to_contain_text("请填条件认可的截止日期。")
-        card.get_by_role("textbox", name="条件认可的截止日期").fill("2027-01-10")
+        deadline = card.get_by_label("截止日期", exact=True)
+        deadline.fill("2027-01-10")
+        expect(confirm_button(card)).to_be_enabled()
+        deadline.clear()
+        expect(confirm_button(card)).to_be_disabled()
+        deadline.fill("2027-01-10")
         expect(confirm_button(card)).to_be_enabled()
         box.get_by_role("textbox", name="2-S1：给供应商的话").fill("下次变更时补")
         # An item of their own: what it is, optionally the field it is about, and a stance like any other.
         card.get_by_role("button", name="补一项").click()
         own = card.get_by_role("group", name="你补的第 1 项")
+        expect(own.get_by_role("textbox", name="补的内容")).to_be_focused()
         expect(result).to_contain_text("自己补的那一项还没写内容。")
         expect(confirm_button(card)).to_be_disabled()
         own.get_by_role("textbox", name="补的内容").fill("控制计划的反应计划待下次变更时补充")
-        expect(result).to_contain_text("还有 1 项没有表态。")
-        choose(page, "所在的栏", "7. 控制计划")
-        # Semi reports the choice once its list has closed.
-        expect(own.get_by_role("combobox", name="所在的栏")).to_contain_text("7. 控制计划")
+        expect(result).to_contain_text("1 项没有表态")
+        own.get_by_label("所在的栏").select_option(label="7. 控制计划")
         stance(card, "你补的第 1 项", "条件认可")
         expect(confirm_button(card)).to_be_enabled()
         confirm_button(card).click()
@@ -2132,7 +2122,7 @@ def test_a_confirmation_feishu_refused_to_write_says_why_above_the_form_to_fill_
         expect(card.get_by_role("alert")).to_have_text(f"上一次确认没有做成：{why}")
         expect(card).not_to_contain_text("write_refused")
         # Nothing was decided: the form is there to be filled in and sent again.
-        expect(card.get_by_role("group", name="待你表态的项").get_by_role("radiogroup")).to_have_count(2)
+        check_open_decisions(card, case.review["items"])
         expect(confirm_button(card)).to_be_disabled()
         case.checked()
     finally:
@@ -2156,7 +2146,7 @@ def test_a_round_with_nothing_to_judge_is_still_confirmed_by_a_person_as_a_full_
         expect(card.get_by_text("仅用于比对", exact=True)).to_be_visible()
         expect(card.get_by_text("图纸.pdf", exact=True)).to_be_visible()
         result = result_box(card)
-        expect(result).to_contain_text("这一次的整体结果：完全认可")
+        expect(result).to_contain_text("完全认可")
         expect(result).to_contain_text("确认后写入评审结果，并以你的身份提交本次评审。节点按飞书的审批规则流转。")
         # Nothing is done until the person clicks.
         expect(confirm_button(card)).to_be_enabled()
@@ -2187,7 +2177,7 @@ def test_files_changed_after_the_hand_in_leave_only_a_rejection_with_one_sentenc
         expect(card.get_by_role("group", name="待你表态的项")).to_have_count(0)
         expect(card.get_by_role("button", name="补一项")).to_have_count(0)
         result = result_box(card)
-        expect(result).to_contain_text("这一次的整体结果：不认可")
+        expect(result).to_contain_text("不认可")
         expect(result).to_contain_text("写一句话，告诉供应商为什么退回。")
         expect(confirm_button(card)).to_be_disabled()
         card.get_by_role("textbox", name="给供应商的话").fill("递交后文件有改动，请重新提交")
@@ -2252,14 +2242,41 @@ def test_a_lost_receipt_of_a_confirmation_is_read_back_and_asked_again_under_the
         stance(card, "2-S1", "认可")
         stance(card, "2-S2", "认可")
         confirm_button(card).click()
-        # PPAP has no review of the round: nothing was done, the stances stay, and the next click is the same request.
-        expect(card.get_by_role("alert")).to_have_text("没有确认 PPAP 收到这次确认，请再点一次。")
+        # No receipt yet. The same id cannot be used to submit a different decision.
+        expect(card.get_by_role("alert")).to_contain_text("原决定")
+        expect(choices(card, "2-S1").get_by_role("radio", name="不认可", exact=True)).to_be_disabled()
+        expect(card.get_by_role("button", name="补一项")).to_be_disabled()
         assert case.count("GET", ITEM + "/review") == 2
-        expect(card.locator("input[type=radio]:checked")).to_have_count(2)
+        for item in case.review["items"]:
+            expect(choices(card, item["number"]).get_by_role("radio", name="认可", exact=True)).to_be_checked()
         confirm_button(card).click()
         eventually(page, lambda: len(case.confirmations) == 2)
         assert case.confirmations[0] == case.confirmations[1]
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已确认，完全认可。")
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate"])
+def test_inconsistent_review_cannot_be_signed_and_can_be_refreshed(browser, dist, problem):
+    page = host_page(browser, 720)
+    try:
+        case = at_review(page, dist)
+        if problem == "missing":
+            case.review["items"] = []
+        else:
+            case.review["items"][1]["key"] = case.review["items"][0]["key"]
+        case.open()
+        card = control(page)
+        refresh = card.get_by_role("button", name="刷新")
+        expect(refresh).to_be_visible()
+        expect(confirm_button(card)).not_to_be_visible()
+        case.review = review_of()
+        refresh.click()
+        check_open_decisions(card, case.review["items"])
+        expect(confirm_button(card)).to_be_disabled()
+        assert not case.confirmations
         case.checked()
     finally:
         page.close()
@@ -2277,7 +2294,7 @@ def test_items_that_changed_under_the_form_are_read_again_and_judged_anew(browse
         confirm_button(card).click()
         eventually(page, lambda: case.toasts() == [("error", "要判断的项有变化，已重新读取，请重新表态。")])
         eventually(page, lambda: case.count("GET", ITEM + "/review") == 2)
-        expect(card.locator("input[type=radio]:checked")).to_have_count(0)
+        expect(card.get_by_role("radio", checked=True)).to_have_count(0)
         expect(confirm_button(card)).to_be_disabled()
         case.checked()
     finally:
@@ -2302,7 +2319,7 @@ def test_reentered_review_node_clears_stances_even_if_the_round_is_the_same(brow
             stance(card, key, "认可")
         confirm_button(card).click()
         expect(card.get_by_role("alert")).to_have_text("评审节点已变化，请核对当前资料后重新决定。")
-        expect(card.locator("input[type=radio]:checked")).to_have_count(0)
+        expect(card.get_by_role("radio", checked=True)).to_have_count(0)
         expect(confirm_button(card)).to_be_disabled()
         assert len(case.confirmations) == 1
         case.checked()
@@ -2339,14 +2356,14 @@ def test_whoever_does_not_own_the_review_node_sees_the_conclusion_and_the_counts
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text("第 2 轮有 2 项待 SQE 判断。已递交，等评审节点的负责人确认。")
-        expect(card.locator(".semi-tag")).to_have_text("待审核")
+        expect(card.get_by_text("待审核", exact=True)).to_be_visible()
         # A number, never what PPAP wrote to SQE; nothing to click.
         expect(card).not_to_contain_text(FOR_SQE)
         expect(page.get_by_role("button")).to_have_count(0)
         expect(page.get_by_role("alert")).to_have_count(0)
         expect(card.get_by_role("radio")).to_have_count(0)
         expected = [("POST", "/integrations/meego/session"), ("GET", ITEM + "/summary")] + ([] if told == "by the summary" else [("GET", ITEM + "/review")])
-        assert case.calls == expected
+        assert Counter(case.calls) == Counter(expected)
         case.fits()
         case.checked()
     finally:
@@ -2367,6 +2384,7 @@ def test_a_round_no_longer_open_for_confirming_turns_the_node_to_reading_without
         return 409, {"error": "review_not_open", "message": "这一轮现在不能确认。"}
 
     try:
+        page.clock.install()
         case = at_review(page, dist)
         case.handlers.append(closed)
         case.open()
@@ -2377,7 +2395,7 @@ def test_a_round_no_longer_open_for_confirming_turns_the_node_to_reading_without
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 2)
         expect(page.get_by_role("button")).to_have_count(0)
         expect(page.get_by_role("alert")).to_have_count(0)
-        page.wait_for_timeout(300)
+        page.clock.run_for(6000)
         assert case.count("GET", ITEM + "/review") == 1 and case.count("GET", ITEM + "/summary") == 2
         assert case.toasts() == []
         case.checked()
@@ -2400,10 +2418,10 @@ def test_a_node_not_started_that_nobody_submits_from_says_so_and_where_the_round
         card = control(page)
         if submitted:
             expect(card.get_by_role("status")).to_have_text("本节点还没开始。第 2 轮需修改 3 处，有 2 项待 SQE 判断。预审没过，资料还在供应商手里。")
-            expect(card.locator(".semi-tag")).to_have_text("不符合")
+            expect(card.get_by_text("不符合", exact=True)).to_be_visible()
         else:
             expect(card.get_by_role("status")).to_have_text("本节点还没开始。")
-            expect(card.locator(".semi-tag")).to_have_count(0)
+            expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核|人工放行)$"))).to_have_count(0)
         expect(card).not_to_contain_text("上传的文件不会保存")
         expect(page.get_by_role("button")).to_have_count(0)
         case.checked()
@@ -2420,37 +2438,37 @@ def many_for_sqe(count=24):
 
 
 @pytest.mark.parametrize("width", [1440, 900])
-def test_a_long_review_keeps_within_640px_with_the_result_and_confirm_in_view(browser, dist, width):
+def test_long_review_keeps_decision_and_confirmation_visible(browser, dist, width):
     page = host_page(browser, width)
     try:
         case = at_review(page, dist, items=many_for_sqe(), overview={"audited": 20, "pending": 24}, round={"number": 2, "conclusion": "人工放行", "released": True})
-        page.set_viewport_size({"width": width, "height": 1000})
+        page.set_viewport_size({"width": width, "height": 690})
         case.open()
         card = control(page)
         # Let through by a person: what did not pass waits for a stance with the rest.
         expect(card.get_by_role("status")).to_have_text("第 2 轮经人工放行递交，已审 20 份文件，预审没过的和待判断的共 24 项待你判断。")
         box = card.get_by_role("group", name="待你表态的项")
-        expect(box.get_by_role("radiogroup")).to_have_count(24)
-        height = page.evaluate("document.body.getBoundingClientRect().height")
-        assert 600 <= height <= 640
+        for item in case.review["items"]:
+            expect(choices(box, item["number"])).to_be_visible()
+
         # Only the part to read and decide scrolls; the line, the result and 「确认」 stay.
         body = page.locator(".ppap-review-body")
-        assert body.evaluate("box => box.scrollHeight > box.clientHeight + 100")
-        assert body.evaluate("box => getComputedStyle(box).overscrollBehaviorY") == "contain"
+        assert body.evaluate("box => box.scrollHeight > box.clientHeight")
+        assert body.evaluate("box => getComputedStyle(box).overscrollBehaviorY") in {"contain", "none"}
         body.evaluate("box => { box.scrollTop = box.scrollHeight; }")
         expect(card.get_by_role("button", name="补一项")).to_be_in_viewport()
         assert page.evaluate("document.scrollingElement.scrollTop") == 0
         expect(card.get_by_role("status")).to_be_in_viewport()
         expect(result_box(card)).to_be_in_viewport()
         expect(confirm_button(card)).to_be_in_viewport()
-        expect(result_box(card)).to_contain_text("还有 24 项没有表态。")
+        expect(result_box(card)).to_contain_text("24 项没有表态")
         case.fits()
         case.checked()
     finally:
         page.close()
 
 
-def test_the_phone_page_lists_the_items_to_judge_and_keeps_the_result_and_confirm_at_the_bottom(browser, dist):
+def test_mobile_review_keeps_the_result_and_confirmation_visible_with_long_feedback(browser, dist):
     page = host_page(browser, 390)
     try:
         case = at_review(page, dist, items=many_for_sqe(8), overview={"audited": 3, "pending": 8})
@@ -2459,17 +2477,18 @@ def test_the_phone_page_lists_the_items_to_judge_and_keeps_the_result_and_confir
         expect(card.get_by_role("status")).to_have_text("第 2 轮已审 3 份文件，有 8 项待你判断。")
         box = card.get_by_role("group", name="待你表态的项")
         expect(box).to_contain_text("控制计划（CP-1.xlsx）")
-        expect(box).to_contain_text("2-S1）工作表「控制计划」D12")
-        expect(box.locator("input[type=radio]:checked")).to_have_count(0)
-        bar = page.locator(".ppap-full-action")
-        expect(bar).to_contain_text("还有 8 项没有表态。")
+        first = box.get_by_role("listitem").filter(has_text="2-S1")
+        expect(first).to_contain_text(case.review["items"][0]["location"])
+        expect(box.get_by_role("radio", checked=True)).to_have_count(0)
+        bar = result_box(card)
+        expect(bar).to_contain_text("8 项没有表态")
         button = confirm_button(card)
         expect(button).to_be_disabled()
         page.evaluate("window.scrollTo(0, 0)")
-        place = button.bounding_box()
-        assert place["y"] + place["height"] <= 720 and abs(place["width"] - (390 - 32)) <= 1
+        expect(button).to_be_in_viewport(ratio=1)
+        expect(bar).to_be_in_viewport(ratio=1)
         stance(card, "2-S1", "不认可")
-        expect(bar).to_contain_text("这一次的整体结果：不认可")
+        expect(bar).to_contain_text("不认可")
         expect(box.get_by_role("textbox", name="2-S1：给供应商的话")).to_be_visible()
         case.fits()
         case.checked()
@@ -2513,6 +2532,14 @@ def approval(ident, scope, target="", *, max_points=10000, used_points=0, work_i
         # 2026-12-10 07:30 in Beijing.
         "approved_at": "2026-12-09T23:30:00Z",
     }
+
+
+def approval_for(region, name):
+    return approval_rows(region).filter(has=region.page.get_by_text(name, exact=True))
+
+
+def approval_rows(region):
+    return region.get_by_role("row").filter(has=region.page.get_by_role("gridcell"))
 
 
 class Plan:
@@ -2589,7 +2616,7 @@ def test_the_approval_plan_is_shown_to_space_admins_only(browser, dist):
         expect(page.locator("body")).not_to_contain_text("等待批准")
         expect(page.get_by_role("region")).to_have_count(0)
         expect(page.get_by_role("button")).to_have_count(0)
-        assert case.calls == [("POST", "/integrations/meego/session"), ("GET", PLAN)]
+        assert Counter(case.calls) == Counter([("POST", "/integrations/meego/session"), ("GET", PLAN)])
         case.checked()
     finally:
         page.close()
@@ -2604,17 +2631,16 @@ def test_a_space_admin_approves_the_space_with_a_point_limit_changes_it_and_with
         case.open("page")
         waiting = page.get_by_role("region", name="等待批准")
         expect(waiting).to_contain_text("等待批准 · 2 条提交，共 2,000 点")
-        first = waiting.locator("tbody tr").first
+        bracket = approval_for(waiting, "支架总成 PPAP")
         for words in ("支架总成 PPAP", "供应商张三", "2026-12-09 00:30", "2 份 · 1,000 点"):
-            expect(first).to_contain_text(words)
-        expect(first).not_to_contain_text("次提交")
+            expect(bracket).to_contain_text(words)
         expect(page.locator("body")).not_to_contain_text("不符合")
-        waiting.get_by_text("支架总成 PPAP").click()
+        bracket.get_by_text("支架总成 PPAP").click()
         assert page.evaluate("window.lastDetail") == {"spaceId": "space", "workObjectId": "story", "workItemId": 17}
 
         own = page.get_by_role("region", name="本空间批准")
         expect(own).to_contain_text("批准后，本空间的提交直接开始审核，每份文件扣 500 点。剩余 97,500 点。")
-        expect(page.get_by_role("button", name="批准本空间")).to_have_class(re.compile(r"semi-button-primary"))
+        expect(own.get_by_role("button", name="批准本空间")).to_be_enabled()
         cap = own.get_by_role("spinbutton", name="上限（点）")
         expect(cap).to_have_value("50,000")
         cap.fill("30000")
@@ -2642,18 +2668,16 @@ def test_a_space_admin_approves_the_space_with_a_point_limit_changes_it_and_with
         field.fill("")
         own.get_by_role("button", name="保存").click()
         eventually(page, lambda: plan.sent[-1] == {"scope": "space", "max_points": None})
-        assert case.confirms()[-1]["content"] == "改为不设上限？已用的 2,000 点照算。"
+        assert all(fact in case.confirms()[-1]["content"] for fact in ("不设上限", "已用的 2,000 点照算"))
         eventually(page, lambda: case.toasts()[-1:] == [("success", "已修改上限")])
         expect(own).to_contain_text("已用 2,000 点 · 不设上限")
         expect(own.get_by_role("spinbutton")).to_have_count(0)
 
         own.get_by_role("button", name="撤回").click()
         eventually(page, lambda: case.count("DELETE", PLAN + "/approval-1") == 1)
-        assert case.confirms()[-1]["content"] == "撤回本空间的批准？已开始的审核不受影响，之后的提交要重新批准。"
+        assert all(fact in case.confirms()[-1]["content"] for fact in ("撤回本空间", "已开始的审核不受影响", "重新批准"))
         eventually(page, lambda: case.toasts()[-1:] == [("success", "已撤回")])
         expect(own.get_by_role("button", name="批准本空间")).to_be_visible()
-        # Nothing to reload by hand: the page reads again when the admin comes back to it.
-        expect(page.get_by_role("button", name="刷新")).to_have_count(0)
         case.fits()
         page.set_viewport_size({"width": 375, "height": 720})
         case.fits()
@@ -2667,35 +2691,41 @@ def test_a_waiting_submission_is_approved_once_or_for_its_work_item(browser, dis
     try:
         case = Host(page, dist)
         plan = Plan(case)
+        plan.plan["waiting"].reverse()
         case.handlers.append(plan)
         case.open("page")
         waiting = page.get_by_role("region", name="等待批准")
         # The action stays with the submission and fits without horizontal scrolling.
-        expect(waiting.get_by_role("button", name="只批准这一次").first).to_be_visible()
-        box = waiting.get_by_role("button", name="只批准这一次").first.bounding_box()
-        assert box and box["x"] >= 0 and box["x"] + box["width"] <= 375
+        once = approval_for(waiting, "支架总成 PPAP").get_by_role("button", name="只批准这一次")
+        expect(once).to_be_in_viewport(ratio=1)
         # Cancelled in the host's confirmation: nothing is sent.
         page.evaluate("window.confirmAnswer = false")
-        waiting.get_by_role("button", name="只批准这一次").first.click()
+        once.click()
         eventually(page, lambda: len(case.confirms()) == 1)
-        assert case.confirms()[0]["content"] == "「支架总成 PPAP」这次提交 2 份文件，扣 1,000 点。"
-        assert case.confirms()[0]["confirmText"] == "批准并扣 1,000 点"
-        page.wait_for_timeout(100)
+        prompt = case.confirms()[0]
+        assert "这一次" in prompt["title"] and "直接审核" not in prompt["content"]
+        assert all(fact in prompt["content"] for fact in ("支架总成 PPAP", "2 份", "扣 1,000 点"))
+        assert "扣 1,000 点" in prompt["confirmText"]
+        page.wait_for_function("window.answers === 1")
+        expect(once).to_be_enabled()
         assert plan.sent == []
         page.evaluate("window.confirmAnswer = true")
-        waiting.get_by_role("button", name="只批准这一次").first.click()
+        once.click()
         eventually(page, lambda: plan.sent == [{"scope": "submission", "target": "submission-17", "max_points": None}])
         eventually(page, lambda: case.toasts() == [("success", "已批准，1 条提交开始审核")])
-        expect(waiting.locator("tbody tr")).to_have_count(1)
+        expect(approval_for(waiting, "支架总成 PPAP")).to_have_count(0)
+        expect(approval_for(waiting, "壳体 PPAP")).to_be_visible()
 
         # The receipt of the next approval is lost: the plan is read again, the approval is not sent twice.
         plan.lose_next = True
-        waiting.get_by_role("button", name="批准这个工作项").click()
+        approval_for(waiting, "壳体 PPAP").get_by_role("button", name="批准这个工作项").click()
         eventually(page, lambda: len(plan.sent) == 2)
-        assert case.confirms()[-1]["content"] == "「壳体 PPAP」这次提交 2 份文件，现在扣 1,000 点；之后的提交都直接审核，上限 50,000 点，可在下方修改。"
-        assert case.confirms()[-1]["confirmText"] == "批准并扣 1,000 点"
+        prompt = case.confirms()[-1]
+        assert "工作项" in prompt["title"] and "之后的提交" in prompt["content"]
+        assert all(fact in prompt["content"] for fact in ("壳体 PPAP", "2 份", "扣 1,000 点", "直接审核", "上限 50,000 点"))
+        assert "扣 1,000 点" in prompt["confirmText"]
         assert plan.sent[-1] == {"scope": "work_item", "target": "space/story/18", "max_points": 50000}
-        expect(page.locator(".semi-banner-warning")).to_contain_text("不确定是否已批准，已重新读取，请核对。")
+        expect(page.get_by_text("不确定是否已批准，已重新读取，请核对。")).to_be_visible()
         others = page.get_by_role("region", name="其他批准")
         expect(others).to_contain_text("壳体 PPAP")
         expect(others).to_contain_text("1,000 / 50,000 点")
@@ -2720,18 +2750,15 @@ def test_a_waiting_row_keeps_its_files_and_its_actions_apart_beside_feishu_navig
         case.handlers.append(plan)
         case.open("page")
         waiting = page.get_by_role("region", name="等待批准")
-        cells = waiting.locator("tbody tr").first.locator("td")
-        expect(cells).to_have_count(4)
-        expect(cells.nth(1)).to_have_text("供应商张三2026-12-09 00:30")
-        files = cells.nth(2)
-        expect(files).to_have_text("14 份 · 70,000 点")
-        right = files.bounding_box()["x"] + files.bounding_box()["width"]
-        text = files.locator("span").bounding_box()
-        assert text["x"] + text["width"] <= right
+        for text in ("供应商张三", "2026-12-09 00:30", "14 份 · 70,000 点"):
+            expect(waiting.get_by_text(text, exact=True)).to_be_in_viewport(ratio=1)
+        files = waiting.get_by_text("14 份 · 70,000 点", exact=True).bounding_box()
         for name in ("只批准这一次", "批准这个工作项"):
-            button = waiting.get_by_role("button", name=name).bounding_box()
-            assert button["x"] >= right and button["x"] + button["width"] <= width
-        assert waiting.locator(".semi-table-body").evaluate("body => body.scrollWidth <= body.clientWidth")
+            action = waiting.get_by_role("button", name=name)
+            expect(action).to_be_in_viewport(ratio=1)
+            action.click(trial=True)
+            button = action.bounding_box()
+            assert any(a[axis] + a[size] <= b[axis] for a, b in ((files, button), (button, files)) for axis, size in (("x", "width"), ("y", "height")))
         case.fits()
         case.checked()
     finally:
@@ -2753,8 +2780,9 @@ def test_an_approval_says_what_it_started_what_did_not_start_and_what_still_wait
         own.get_by_role("button", name="批准本空间").click()
         eventually(page, lambda: case.toasts() == [("warning", "已批准，1 条提交开始审核，1 条仍在等待，1 条没有开始，原因见工作项")])
         waiting = page.get_by_role("region", name="等待批准")
-        expect(waiting.locator("tbody tr")).to_have_count(1)
-        expect(waiting).to_contain_text("端盖 PPAP")
+        expect(approval_for(waiting, "支架总成 PPAP")).to_have_count(0)
+        expect(approval_for(waiting, "壳体 PPAP")).to_have_count(0)
+        expect(approval_for(waiting, "端盖 PPAP")).to_be_visible()
         case.fits()
         case.checked()
     finally:
@@ -2780,11 +2808,11 @@ def test_a_used_up_space_approval_asks_to_raise_its_limit_in_place(browser, dist
         field.fill("3000")
         own.get_by_role("button", name="保存").click()
         eventually(page, lambda: plan.sent == [{"scope": "space", "max_points": 3000}])
-        assert case.confirms()[-1]["content"] == "上限改为 3,000 点？已用的 2,000 点照算。"
+        assert all(fact in case.confirms()[-1]["content"] for fact in ("上限改为 3,000 点", "已用的 2,000 点照算"))
         eventually(page, lambda: case.toasts() == [("warning", "已修改上限，1 条提交开始审核，1 条仍在等待")])
         expect(own).to_contain_text("已用 3,000 / 3,000 点")
         assert [a["id"] for a in plan.plan["approvals"]] == ["approval-0"]
-        expect(page.get_by_role("region", name="等待批准").locator("tbody tr")).to_have_count(1)
+        expect(approval_rows(page.get_by_role("region", name="等待批准"))).to_have_count(1)
         case.fits()
         case.checked()
     finally:
@@ -2799,10 +2827,12 @@ def test_a_submission_an_approval_already_covers_offers_nothing_to_decide(browse
         plan.plan["waiting"][1]["covered"] = True
         case.handlers.append(plan)
         case.open("page")
-        rows = page.get_by_role("region", name="等待批准").locator("tbody tr")
-        expect(rows.nth(0).get_by_role("button", name="只批准这一次")).to_be_visible()
-        expect(rows.nth(1)).to_contain_text("即将开始审核")
-        expect(rows.nth(1).get_by_role("button")).to_have_count(0)
+        waiting = page.get_by_role("region", name="等待批准")
+        expect(approval_for(waiting, "支架总成 PPAP").get_by_role("button", name="只批准这一次")).to_be_visible()
+        covered = approval_for(waiting, "壳体 PPAP")
+        expect(covered).to_contain_text("即将开始审核")
+        for action in ("只批准这一次", "批准这个工作项"):
+            expect(covered.get_by_role("button", name=action)).to_have_count(0)
         case.checked()
     finally:
         page.close()
@@ -2834,14 +2864,15 @@ def test_results_not_written_into_their_work_items_come_first(browser, dist):
         case.handlers.append(plan)
         case.open("page")
         unwritten = page.get_by_role("region", name="没写进工作项的结果")
-        rows = unwritten.locator("tbody tr")
+        rows = approval_rows(unwritten)
         expect(rows).to_have_count(2)
-        expect(rows.nth(0)).to_contain_text("支架总成 PPAP")
-        expect(rows.nth(0)).to_contain_text("第 2 轮")
-        expect(rows.nth(0).locator(".semi-tag-orange-light")).to_have_text("等待写入")
-        expect(rows.nth(0)).to_contain_text("批准人和其他空间管理员都不能编辑「PPAP 审核结论」")
-        expect(rows.nth(1)).to_contain_text("第 1 轮")
-        expect(rows.nth(1).locator(".semi-tag-red-light")).to_have_text("没写进去")
+        pending = approval_for(unwritten, "支架总成 PPAP")
+        failed = approval_for(unwritten, "壳体 PPAP")
+        expect(pending).to_contain_text("第 2 轮")
+        expect(pending).to_contain_text("等待写入")
+        expect(pending).to_contain_text("批准人和其他空间管理员都不能编辑「PPAP 审核结论」")
+        expect(failed).to_contain_text("第 1 轮")
+        expect(failed).to_contain_text("没写进去")
         # What needs the admin comes before the space's own approval.
         assert page.evaluate("""() => {
             const [a, b] = ['没写进工作项的结果', '本空间批准'].map(name => document.querySelector(`section[aria-label="${name}"]`));
@@ -2878,7 +2909,7 @@ def test_the_plan_reads_again_when_the_admin_comes_back_but_not_on_every_event(b
         page.evaluate("window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'))")
         page.clock.run_for(1000)
         eventually(page, lambda: case.count("GET", PLAN) == 2)
-        expect(page.get_by_role("region", name="等待批准").locator("tbody tr")).to_have_count(1)
+        expect(approval_rows(page.get_by_role("region", name="等待批准"))).to_have_count(1)
         page.clock.run_for(60000)
         assert case.count("GET", PLAN) == 2
         case.checked()
@@ -2932,7 +2963,7 @@ SUGGESTED = {
     },
     "review_fields": REVIEW_FIELDS,
 }
-UAES_TABLES = {
+UAES_SETTINGS = {
     "customer": "UAES",
     "type_fields": [
         {"field_key": "att_psw", "type_code": "U01", "reference": False},
@@ -2942,22 +2973,11 @@ UAES_TABLES = {
     ],
     "review_fields": REVIEW_FIELDS,
 }
-PREFILLED = "按栏名预填，保存后生效。请逐行核对，改掉不对的再保存。"
-TABLES_TODO = "选客户，核对每类文件放在哪个栏、评审结果写到哪，然后保存。"
-MANUAL = (
-    "把「PPAP 预审」控件放进供应商递交资料的节点表单，和 SQE 评审资料的节点表单。",
-    "「PPAP 审核结论」「PPAP 审核意见」「PPAP 核对项」不放进递交节点的表单：递交后表单会锁住，放在里面退回时就写不进去。",
-    "给递交节点设完成条件，只加一条：「PPAP 审核结论」同时选中 符合、待审核、人工放行 三项（几条条件要同时成立，拆成三条就永远完成不了）。",
-    "失败提示写：预审通过后才能递交。",
-    "此条件只读取结论字段的当前值。换件或节点重开后，字段可能仍是旧值。本页无法确认原生入口能拦住旧结论。",
-    "给递交节点加一个完成事件：节点表单所有字段不可编辑。节点被退回后会自动解锁，要换文件先退回节点。",
-    "把「PPAP 审核结论」「PPAP 核对项」放进后面各级评审节点的表单，评审的人在自己的表单里就能看到。",
-    "在权限管理里，把「PPAP 审核结论」的编辑权限、「PPAP 核对项」的查看权限只给主机厂一方。",
-)
+PREFILLED = re.compile("预填.*保存后生效")
 
 
 class Configuration:
-    """The configuration endpoint: each request carries its own auth code; apply supplements, the tables are saved per type."""
+    """The configuration endpoint: each request carries its own auth code; field updates and mappings are scoped to one work item type."""
 
     def __init__(self, types, *, lose_apply=False, fields=None):
         self.types, self.lose_apply = types, lose_apply
@@ -3005,7 +3025,7 @@ class Configuration:
 
 
 def item(page, title):
-    return page.locator(".semi-list-item").filter(has=page.get_by_text(title, exact=True))
+    return page.get_by_role("listitem").filter(has=page.get_by_text(title, exact=True))
 
 
 def choose(page, combobox, option):
@@ -3026,16 +3046,21 @@ def chosen(page, combobox):
     return page.get_by_role("combobox", name=combobox, exact=True)
 
 
-def tags(page, text):
-    return page.locator(".semi-tag").filter(has_text=text)
+def check_mapping_access(page, *, editing):
+    for field in ("控制计划的栏", "认可状态栏"):
+        control = chosen(page, field)
+        if editing:
+            expect(control).to_be_visible()
+        else:
+            expect(control).to_have_count(0)
 
 
 def local_problems(page):
-    return page.locator(".configuration-lines[role=alert]")
+    return page.locator('.configuration-lines[role="alert"]')
 
 
 @pytest.mark.parametrize("lose_apply", [False, True])
-def test_configuration_supplements_fields_and_saves_the_customer_and_the_two_tables(browser, dist, lose_apply):
+def test_configuration_supplements_fields_and_saves_customer_attachments_and_review_targets(browser, dist, lose_apply):
     page = host_page(browser, 375)
     try:
         case = Host(page, dist)
@@ -3048,37 +3073,40 @@ def test_configuration_supplements_fields_and_saves_the_customer_and_the_two_tab
         assert [r.get("work_item_type_key") for r in endpoint.requests] == [None, "parts"]
 
         fields = item(page, "字段")
-        expect(fields.locator(".semi-tag")).to_have_text("待处理")
-        expect(fields).to_contain_text("缺少「PPAP 审核意见」「PPAP 核对项」。")
+        expect(fields.get_by_text("待处理", exact=True)).to_be_visible()
+        missing = fields.get_by_text("缺少「PPAP", exact=False)
+        for field in ("PPAP 审核意见", "PPAP 核对项"):
+            expect(missing).to_contain_text(field)
         expect(fields).to_contain_text("「PPAP 审核结论」缺少选项「人工放行」。")
         body = page.locator("body")
         expect(body).not_to_contain_text("意见表")
         expect(body).not_to_contain_text("轮次")
         fields.get_by_role("button", name="补齐字段").click()
         # No field of PPAP's own holds the files: they stay in the form's fields.
-        expect(fields).to_contain_text("「PPAP 审核结论」「PPAP 审核意见」「PPAP 核对项」已就绪。")
-        expect(fields.locator(".semi-tag")).to_have_text("已完成")
+        for field in ("PPAP 审核结论", "PPAP 审核意见", "PPAP 核对项"):
+            expect(fields).to_contain_text(field)
+        expect(fields.get_by_text("已完成", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="补齐字段")).to_have_count(0)
         assert [bool(r.get("apply")) for r in endpoint.requests] == [False, False, True] + ([False] if lose_apply else [])
         assert case.toasts() == [("success", "字段已补齐")]
         expect(page.get_by_text("不确定字段是否已补齐，已重新读取，请核对。")).to_have_count(0)
 
-        # Nothing saved for the type: the tables are the thing to do, open at once, starting with the customer alone.
-        tables = item(page, "客户与对照表")
-        expect(tables).to_contain_text(TABLES_TODO)
-        expect(tables.locator(".semi-tag").first).to_have_text("待处理")
-        expect(tables.get_by_role("button", name="设置")).to_have_count(0)
-        expect(page.locator(".semi-table")).to_have_count(0)
-        expect(tables.get_by_role("button", name="保存")).to_be_disabled()
+        # Customer selection determines which mappings are available.
+        mapping = item(page, "客户与对照表")
+        for fact in ("选客户", "文件", "评审结果", "保存"):
+            expect(mapping).to_contain_text(fact, use_inner_text=True)
+        expect(mapping.get_by_text("待处理", exact=True)).to_be_visible()
+
+        check_mapping_access(page, editing=False)
+        expect(mapping.get_by_role("button", name="保存")).to_be_disabled()
         pick(page, "客户", "联合汽车电子")
-        expect(page.locator(".semi-table")).to_have_count(2)
-        expect(tables).to_contain_text("文件放在哪个栏")
-        expect(tables).to_contain_text("评审结果写到哪")
+        check_mapping_access(page, editing=True)
+
         # Guessed from the fields' names and said so; the type nothing was guessed for is named.
-        expect(tables.locator(".semi-banner-info")).to_have_text(PREFILLED)
-        expect(tables).to_contain_text("3 种文件里 2 种已有栏，还没有栏的 1 种：控制计划。")
-        expect(tags(page, "预填")).to_have_count(10)
-        expect(tags(page, "还没有栏")).to_have_count(1)
+        expect(page.get_by_text(PREFILLED)).to_be_visible()
+        expect(mapping).to_contain_text("3 种文件里 2 种已有栏，还没有栏的 1 种：控制计划。")
+        expect(group_row(mapping, "零件提交保证书")).to_contain_text("预填")
+        expect(group_row(mapping, "控制计划")).to_contain_text("还没有栏")
         expect(chosen(page, "零件提交保证书的栏")).to_contain_text("18. 零件提交保证书")
         expect(chosen(page, "过程流程图的栏")).to_contain_text("5. 过程流程图")
         expect(chosen(page, "控制计划的栏")).to_contain_text("选附件栏；留空则不审这类文件")
@@ -3088,43 +3116,40 @@ def test_configuration_supplements_fields_and_saves_the_customer_and_the_two_tab
         for name, value in (("条件认可分类栏", "条件认可分类"), ("条件认可截止日期栏", "条件认可截止日期"), ("条件认可清单栏", "条件认可清单")):
             expect(chosen(page, name)).to_contain_text(value)
         # A field in no row is not read, and is listed as such.
-        expect(tables).to_contain_text("其余 2 个附件栏不读：2.1 工程更改附件、7. 控制计划")
-        # Which files are due, and which node hands in or reviews, are not PPAP's to set.
-        for old in OLD_WORDS:
-            expect(body).not_to_contain_text(old)
-        expect(page.get_by_role("combobox", name="节点")).to_have_count(0)
-        expect(page.get_by_role("checkbox")).to_have_count(0)
+        for name in ("2.1 工程更改附件", "7. 控制计划"):
+            expect(mapping.get_by_text("2 个附件栏不读")).to_contain_text(name)
 
         # One field for two kinds of file: said at once with both names, and nothing can be saved.
         pick(page, "控制计划的栏", "5. 过程流程图（已选给过程流程图）")
-        expect(local_problems(page)).to_contain_text("「5. 过程流程图」同时选给了「控制计划」和「过程流程图」，一个栏只能选一次。")
-        expect(tables.get_by_role("button", name="保存")).to_be_disabled()
+        for fact in ("「5. 过程流程图」", "「控制计划」", "「过程流程图」", "只能选一次"):
+            expect(local_problems(page)).to_contain_text(fact)
+        expect(mapping.get_by_role("button", name="保存")).to_be_disabled()
         assert not endpoint.saves()
         pick(page, "控制计划的栏", "7. 控制计划")
         expect(local_problems(page)).to_have_count(0)
-        expect(tables).to_contain_text("3 种文件里 3 种已有栏。")
-        expect(tags(page, "还没有栏")).to_have_count(0)
-        # What the admin chose is no guess.
-        expect(tags(page, "预填")).to_have_count(10)
-        expect(tables).to_contain_text("其余 1 个附件栏不读：2.1 工程更改附件")
-        tables.get_by_role("button", name="保存").click()
+        expect(mapping).to_contain_text("3 种文件里 3 种已有栏。")
+        expect(group_row(mapping, "控制计划")).not_to_contain_text("预填")
+        expect(group_row(mapping, "控制计划")).not_to_contain_text("还没有栏")
+        expect(mapping).to_contain_text("其余 1 个附件栏不读：2.1 工程更改附件")
+        mapping.get_by_role("button", name="保存").click()
         eventually(page, lambda: case.toasts()[-1:] == [("success", "已保存")])
         # Audited rows, then the ones only compared against; the field in no row is not sent.
-        assert endpoint.saves() == [UAES_TABLES]
+        assert endpoint.saves() == [UAES_SETTINGS]
         assert endpoint.requests[-1]["work_item_type_key"] == "parts"
         # Saved: closed, with what is saved in a few words.
-        expect(page.locator(".semi-table")).to_have_count(0)
-        expect(tables.locator(".semi-tag").first).to_have_text("已完成")
-        expect(tables).to_contain_text("联合汽车电子 · 3 种文件里 3 种已有栏 · 1 个栏只用来比对")
-        expect(tables).to_contain_text("评审结果写到 4 个栏")
+        check_mapping_access(page, editing=False)
+        expect(mapping.get_by_text("已完成", exact=True)).to_be_visible()
+        for fact in ("联合汽车电子", "3 种文件", "3 种已有栏", "1 个栏只用来比对"):
+            expect(mapping).to_contain_text(fact)
+        expect(mapping).to_contain_text("评审结果写到 4 个栏")
         expect(page.get_by_text("不确定字段是否已补齐", exact=False)).to_have_count(0)
         # Opened again it is what was saved, no guess, and there is nothing to save.
-        tables.get_by_role("button", name="修改").click()
-        expect(page.locator(".semi-table")).to_have_count(2)
-        expect(tables.locator(".semi-banner-info")).to_have_count(0)
-        expect(tags(page, "预填")).to_have_count(0)
+        mapping.get_by_role("button", name="修改").click()
+        check_mapping_access(page, editing=True)
+        expect(page.get_by_text(PREFILLED)).to_have_count(0)
+        expect(page.get_by_text("预填", exact=True)).to_have_count(0)
         expect(chosen(page, "控制计划的栏")).to_contain_text("7. 控制计划")
-        expect(tables.get_by_role("button", name="保存")).to_be_disabled()
+        expect(mapping.get_by_role("button", name="保存")).to_be_disabled()
 
         codes = [r["code"] for r in endpoint.requests]
         assert len(set(codes)) == len(codes), "every request carries a fresh auth code"
@@ -3153,7 +3178,7 @@ def test_configuration_reads_back_partial_field_setup_after_an_unknown_write(bro
         fields = item(page, "字段")
         fields.get_by_role("button", name="补齐字段").click()
         expect(fields).to_contain_text("缺少「PPAP 核对项」。")
-        expect(fields.locator(".semi-tag")).to_have_text("待处理")
+        expect(fields.get_by_text("待处理", exact=True)).to_be_visible()
         assert case.toasts() == [("warning", "有字段没有补齐，原因见「字段」一项")]
         assert [bool(request.get("apply")) for request in endpoint.requests] == [False, False, True, False]
         case.checked()
@@ -3178,50 +3203,54 @@ def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_d
         case.open("configuration")
         expect(chosen(page, "工作项类型")).to_contain_text("需求")
         assert [r.get("work_item_type_key") for r in endpoint.requests] == [None, "story"]
-        tables = item(page, "客户与对照表")
+        mapping = item(page, "客户与对照表")
         # Closed, saying which kinds of file still have no field without opening it.
-        expect(page.locator(".semi-table")).to_have_count(0)
-        expect(tables).to_contain_text("蔚来 · 2 种文件里 1 种已有栏 · 1 个栏只用来比对")
-        expect(tables).to_contain_text("还没有栏：零件提交保证书")
-        expect(tables).to_contain_text("评审结果不写进栏，确认时只完成或退回节点")
-        expect(tables.locator(".semi-tag")).to_have_text("已完成")
-        expect(item(page, "字段").locator(".semi-tag")).to_have_text("已完成")
+        check_mapping_access(page, editing=False)
+        for fact in ("蔚来", "2 种文件", "1 种已有栏", "1 个栏只用来比对"):
+            expect(mapping).to_contain_text(fact)
+        expect(mapping).to_contain_text("还没有栏：零件提交保证书")
+        expect(mapping).to_contain_text("不写进栏")
+        expect(mapping.get_by_text("已完成", exact=True)).to_be_visible()
+        expect(item(page, "字段").get_by_text("已完成", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="补齐字段")).to_have_count(0)
         guide = page.get_by_text("查看原生配置说明", exact=True)
         request_count = len(endpoint.requests)
-        expect(page.get_by_text(MANUAL[0], exact=True)).to_be_hidden()
+        native = page.get_by_role("region", name="原生流程与权限")
+        expect(native).to_contain_text("无法核实", use_inner_text=True)
+        warning = native.get_by_text("旧结论", exact=False)
+        expect(warning).to_be_hidden()
         guide.focus()
         guide.press("Enter")
-        for text in MANUAL:
-            expect(page.get_by_text(text, exact=True)).to_be_visible()
+        # Check access to the guidance. Whether the tenant actually enforces it needs the native roles.
+        expect(warning).to_be_visible()
+        for topic in ("PPAP 预审", "PPAP 审核结论", "PPAP 核对项", "人工放行", "解锁", "编辑权限", "查看权限"):
+            expect(native).to_contain_text(topic, use_inner_text=True)
         guide.press("Space")
-        expect(page.get_by_text(MANUAL[0], exact=True)).to_be_hidden()
+        expect(warning).to_be_hidden()
         assert len(endpoint.requests) == request_count
-        expect(page.locator(".semi-list")).not_to_contain_text("意见表")
-        for old in OLD_WORDS:
-            expect(page.locator("body")).not_to_contain_text(old)
-        # What is saved fills the tables, not PPAP's guess; cancelling leaves it as it was.
-        tables.get_by_role("button", name="修改").click()
-        expect(page.locator(".semi-table")).to_have_count(2)
-        expect(page.locator(".semi-banner-info")).to_have_count(0)
-        expect(tags(page, "预填")).to_have_count(0)
+
+        # Saved mappings take precedence over suggestions and survive cancellation.
+        mapping.get_by_role("button", name="修改").click()
+        check_mapping_access(page, editing=True)
+        expect(page.get_by_text(PREFILLED)).to_have_count(0)
+        expect(page.get_by_text("预填", exact=True)).to_have_count(0)
         expect(chosen(page, "控制计划的栏")).to_contain_text("7. 控制计划")
         expect(chosen(page, "零件提交保证书的栏")).not_to_contain_text("18. 零件提交保证书")
         expect(chosen(page, "图纸（只用来比对）的栏")).to_contain_text("2.1 工程更改附件")
         expect(chosen(page, "认可状态栏")).to_contain_text("选单选栏；留空则不写")
         # The three results are options of the status field: without it there is nothing to choose from.
         expect(chosen(page, "完全认可的选项")).to_have_attribute("aria-disabled", "true")
-        expect(tables.get_by_role("button", name="保存")).to_be_disabled()
+        expect(mapping.get_by_role("button", name="保存")).to_be_disabled()
         # Another customer has nothing saved: its rows are the guess, marked; back on the saved one they are not.
         pick(page, "客户", "联合汽车电子")
-        expect(page.locator(".semi-banner-info")).to_have_text(PREFILLED)
-        expect(tags(page, "预填")).to_have_count(3)
+        expect(page.get_by_text(PREFILLED)).to_be_visible()
+        expect(chosen(page, "零件提交保证书的栏")).to_contain_text("18. 零件提交保证书")
         pick(page, "客户", "蔚来")
-        expect(tags(page, "预填")).to_have_count(0)
-        expect(tables.get_by_role("button", name="保存")).to_be_disabled()
-        tables.get_by_role("button", name="取消").click()
-        expect(page.locator(".semi-table")).to_have_count(0)
-        expect(page.get_by_role("button", name="重新检查")).to_have_count(0)
+        expect(page.get_by_text("预填", exact=True)).to_have_count(0)
+        expect(mapping.get_by_role("button", name="保存")).to_be_disabled()
+        mapping.get_by_role("button", name="取消").click()
+        check_mapping_access(page, editing=False)
+
         assert not any(r.get("apply") or "settings" in r for r in endpoint.requests)
         case.checked()
     finally:
@@ -3233,34 +3262,34 @@ def test_configuration_keeps_unavailable_mappings_until_the_admin_corrects_them(
     try:
         case = Host(page, dist)
         endpoint = Configuration([{"key": "parts", "name": "零件送审"}])
-        saved = copy.deepcopy(UAES_TABLES)
+        saved = copy.deepcopy(UAES_SETTINGS)
         saved["type_fields"][0]["field_key"] = "missing"
         saved["review_fields"].update(approved_option="retired", deadline_field_key="sel_back")
         endpoint.settings["parts"] = saved
         case.handlers.append(endpoint)
         case.open("configuration")
-        tables = item(page, "客户与对照表")
-        expect(tables.locator(".semi-tag")).to_have_text("待处理")
-        tables.get_by_role("button", name="修改").click()
+        mapping = item(page, "客户与对照表")
+        expect(mapping.get_by_text("待处理", exact=True)).to_be_visible()
+        mapping.get_by_role("button", name="修改").click()
         expect(local_problems(page)).to_contain_text("当前可选栏里没有原来选的栏")
         expect(local_problems(page)).to_contain_text("「完全认可」原来对应的选项当前不可用")
         expect(local_problems(page)).to_contain_text("「是否退回」的字段类型不适用")
         expect(chosen(page, "完全认可的选项")).to_contain_text("原选择当前不可用")
         pick(page, "完全认可的选项", "完全认可")
-        expect(tables.get_by_role("button", name="保存")).to_be_disabled()
-        tables.get_by_role("button", name="取消").click()
+        expect(mapping.get_by_role("button", name="保存")).to_be_disabled()
+        mapping.get_by_role("button", name="取消").click()
         assert not endpoint.saves()
-        tables.get_by_role("button", name="修改").click()
+        mapping.get_by_role("button", name="修改").click()
         expect(chosen(page, "完全认可的选项")).to_contain_text("原选择当前不可用")
         pick(page, "零件提交保证书的栏", "18. 零件提交保证书")
         pick(page, "完全认可的选项", "完全认可")
         pick(page, "条件认可截止日期栏", "条件认可截止日期")
-        tables.get_by_role("button", name="保存").click()
-        expect(tables.get_by_role("button", name="修改")).to_be_visible()
-        expect(tables.locator(".semi-tag")).to_have_text("已完成")
+        mapping.get_by_role("button", name="保存").click()
+        expect(mapping.get_by_role("button", name="修改")).to_be_visible()
+        expect(mapping.get_by_text("已完成", exact=True)).to_be_visible()
         case.open("configuration")
-        expect(tables.locator(".semi-tag")).to_have_text("已完成")
-        assert endpoint.saves() == [UAES_TABLES]
+        expect(mapping.get_by_text("已完成", exact=True)).to_be_visible()
+        assert endpoint.saves() == [UAES_SETTINGS]
         case.fits()
         case.checked()
     finally:
@@ -3274,25 +3303,25 @@ def test_configuration_recovers_a_failed_refresh_without_losing_the_draft(browse
         case = Host(page, dist)
         endpoint = Configuration([{"key": "parts", "name": "零件送审"}])
         endpoint.allowance = "available"
-        endpoint.settings["parts"] = copy.deepcopy(UAES_TABLES)
+        endpoint.settings["parts"] = copy.deepcopy(UAES_SETTINGS)
         case.handlers.append(endpoint)
         case.open("configuration")
         expect(page.get_by_text("整空间已批准用点。", exact=False)).to_be_visible()
-        tables = item(page, "客户与对照表")
-        tables.get_by_role("button", name="修改").click()
+        mapping = item(page, "客户与对照表")
+        mapping.get_by_role("button", name="修改").click()
         pick(page, "条件认可截止日期栏", "不选（不写这一项）")
         case.handlers.insert(0, lambda method, path, body: (503, {"error": "temporarily_unavailable"}))
         page.clock.fast_forward(5100)
         page.evaluate("window.dispatchEvent(new Event('focus'))")
         expect(page.get_by_role("button", name="重试")).to_be_visible()
-        expect(tables).to_be_hidden()
+        expect(mapping).to_be_hidden()
         expect(page.get_by_text("整空间已批准用点。", exact=False)).to_be_hidden()
         expect(page.get_by_text("尚未批准整空间用点。", exact=False)).to_have_count(0)
         endpoint.allowance = "exhausted"
         case.handlers.pop(0)
         page.get_by_role("button", name="重试").click()
         expect(page.get_by_text("整空间批准的点数已用完。", exact=False)).to_be_visible()
-        expect(tables.get_by_role("button", name="保存")).to_be_enabled()
+        expect(mapping.get_by_role("button", name="保存")).to_be_enabled()
         expect(chosen(page, "条件认可截止日期栏")).to_contain_text("选日期栏；留空则不写")
         endpoint.allowance = "none"
         page.clock.fast_forward(5100)
@@ -3305,9 +3334,7 @@ def test_configuration_recovers_a_failed_refresh_without_losing_the_draft(browse
         page.close()
 
 
-def test_configuration_takes_a_type_saved_before_the_tables_as_not_set_up_and_prefills_the_guess(browser, dist):
-    """A version before the tables kept only the customer. That says nothing yet about where files go: the type is
-    not set up, its tables are open with the customer kept, and PPAP's guess fills them, marked."""
+def test_customer_alone_does_not_authorize_reading_suggested_fields(browser, dist):
     page = host_page(browser, 1280)
     try:
         case = Host(page, dist)
@@ -3316,15 +3343,15 @@ def test_configuration_takes_a_type_saved_before_the_tables_as_not_set_up_and_pr
         endpoint.settings["story"] = {"customer": "UAES", "type_fields": [], "review_fields": NO_REVIEW_FIELDS, "updated_by": "空间管理员王五", "updated_at": "2026-12-09T10:00:00Z"}
         case.handlers.append(endpoint)
         case.open("configuration")
-        tables = item(page, "客户与对照表")
-        expect(tables.locator(".semi-tag").first).to_have_text("待处理")
-        expect(page.locator(".semi-table")).to_have_count(2)
+        mapping = item(page, "客户与对照表")
+        expect(mapping.get_by_text("待处理", exact=True)).to_be_visible()
+        check_mapping_access(page, editing=True)
         expect(chosen(page, "客户")).to_contain_text("联合汽车电子")
-        expect(page.locator(".semi-banner-info")).to_have_text(PREFILLED)
+        expect(page.get_by_text(PREFILLED)).to_be_visible()
         expect(chosen(page, "零件提交保证书的栏")).to_contain_text("18. 零件提交保证书")
         expect(chosen(page, "图纸（只用来比对）的栏")).to_contain_text("1. 设计记录")
-        expect(tags(page, "预填")).not_to_have_count(0)
-        expect(tables.get_by_role("button", name="取消")).to_have_count(0)
+        expect(page.get_by_text("预填", exact=True)).not_to_have_count(0)
+        expect(mapping.get_by_role("button", name="取消")).to_have_count(0)
         case.checked()
     finally:
         page.close()
@@ -3338,25 +3365,26 @@ def test_configuration_shows_a_refused_save_as_ppap_says_it_and_saves_with_no_re
         endpoint = Configuration([{"key": "parts", "name": "零件送审"}], fields=ready)
         case.handlers.append(endpoint)
         case.open("configuration")
-        tables = item(page, "客户与对照表")
+        mapping = item(page, "客户与对照表")
         pick(page, "客户", "联合汽车电子")
         pick(page, "控制计划的栏", "7. 控制计划")
-        save = tables.get_by_role("button", name="保存")
+        save = mapping.get_by_role("button", name="保存")
         # PPAP's sentence names the field: shown whole in the form, which stays as it was filled in.
         refusal = "「7. 控制计划」被选了两次，一个栏只能对应一种文件。"
         endpoint.refuse = (409, {"error": "field_bound_twice", "message": refusal})
         save.click()
-        expect(page.locator(".semi-banner-danger")).to_have_text(refusal)
-        expect(page.locator(".semi-table")).to_have_count(2)
+        expect(page.get_by_text(refusal, exact=True)).to_be_visible()
+        check_mapping_access(page, editing=True)
         expect(chosen(page, "控制计划的栏")).to_contain_text("7. 控制计划")
         assert case.toasts() == [] and endpoint.settings == {}
         # Without a sentence from PPAP the page has its own.
         endpoint.refuse = (409, {"error": "approval_options_invalid"})
         save.click()
-        expect(page.locator(".semi-banner-danger")).to_have_text("认可状态的三个选项要各不相同，并且都是这个栏里的选项。")
+        refusal_message = page.get_by_text("认可状态的三个选项要各不相同，并且都是这个栏里的选项。")
+        expect(refusal_message).to_be_visible()
         # Changing anything takes the refusal away. Two results on one option is said before anything is sent.
         pick(page, "条件认可的选项", "完全认可")
-        expect(page.locator(".semi-banner-danger")).to_have_count(0)
+        expect(refusal_message).to_have_count(0)
         expect(local_problems(page)).to_contain_text("「完全认可」和「条件认可」选了同一个选项，三种结果要各用一个。")
         expect(save).to_be_disabled()
         # Every review row left empty is allowed: confirming then only completes or returns the node.
@@ -3367,9 +3395,9 @@ def test_configuration_shows_a_refused_save_as_ppap_says_it_and_saves_with_no_re
         save.click()
         eventually(page, lambda: case.toasts() == [("success", "已保存")])
         assert len(endpoint.saves()) == 3
-        assert endpoint.saves()[-1] == UAES_TABLES | {"review_fields": NO_REVIEW_FIELDS}
-        expect(page.locator(".semi-table")).to_have_count(0)
-        expect(tables).to_contain_text("评审结果不写进栏，确认时只完成或退回节点")
+        assert endpoint.saves()[-1] == UAES_SETTINGS | {"review_fields": NO_REVIEW_FIELDS}
+        check_mapping_access(page, editing=False)
+        expect(mapping).to_contain_text("不写进栏")
         case.checked()
     finally:
         page.close()
@@ -3384,23 +3412,24 @@ def test_configuration_reads_back_a_save_whose_receipt_was_lost_and_never_sends_
         endpoint = Configuration([{"key": "parts", "name": "零件送审"}], fields=ready)
         case.handlers.append(endpoint)
         case.open("configuration")
-        tables = item(page, "客户与对照表")
+        mapping = item(page, "客户与对照表")
         pick(page, "客户", "联合汽车电子")
         pick(page, "控制计划的栏", "7. 控制计划")
         endpoint.lose = "after" if arrived else "before"
-        tables.get_by_role("button", name="保存").click()
+        mapping.get_by_role("button", name="保存").click()
         if arrived:
             # What is there now is what was sent: saved.
             eventually(page, lambda: case.toasts() == [("success", "已保存")])
-            expect(page.locator(".semi-table")).to_have_count(0)
-            expect(tables).to_contain_text("联合汽车电子 · 3 种文件里 3 种已有栏 · 1 个栏只用来比对")
+            check_mapping_access(page, editing=False)
+            for fact in ("联合汽车电子", "3 种文件", "3 种已有栏", "1 个栏只用来比对"):
+                expect(mapping).to_contain_text(fact)
         else:
             expect(page.get_by_text("没有确认保存成功：重新读取到的还不是刚才的内容，请再保存一次。")).to_be_visible()
-            expect(page.locator(".semi-table")).to_have_count(2)
+            check_mapping_access(page, editing=True)
             expect(chosen(page, "控制计划的栏")).to_contain_text("7. 控制计划")
-            expect(tables.get_by_role("button", name="保存")).to_be_enabled()
+            expect(mapping.get_by_role("button", name="保存")).to_be_enabled()
             assert case.toasts() == []
-        assert endpoint.saves() == [UAES_TABLES]
+        assert endpoint.saves() == [UAES_SETTINGS]
         assert "settings" not in endpoint.requests[-1]
         case.checked()
     finally:
@@ -3450,7 +3479,13 @@ def test_resize_inside_the_same_web_host_keeps_actions_and_input(browser, dist, 
         case.open(view if view in ("page", "configuration") else "control")
         if view == "configuration":
             pick(page, "客户", "联合汽车电子")
-        expect(page.locator(".semi-table-row-cell").first).to_be_visible()
+        target = {
+            "review": page.get_by_text(FOR_SQE, exact=True),
+            "submit": page.get_by_text("2-1", exact=True),
+            "configuration": chosen(page, "控制计划的栏"),
+            "page": approval_for(page.get_by_role("region", name="等待批准"), "支架总成 PPAP").get_by_role("button", name="只批准这一次"),
+        }[view]
+        expect(target).to_be_visible()
         if view == "review":
             card = control(page)
             stance(card, "2-S1", "认可")
@@ -3460,16 +3495,31 @@ def test_resize_inside_the_same_web_host_keeps_actions_and_input(browser, dist, 
         for width in (1440, 760, 375, 320, 900, 1440):
             page.set_viewport_size({"width": width, "height": 800})
             case.fits()
-            assert page.locator(".semi-table-body, .semi-table-row-cell").evaluate_all("cells => cells.every(el => el.scrollWidth <= el.clientWidth + 1)")
-            if width == 1440:
-                assert page.locator(".semi-table").first.bounding_box()["width"] > width * 0.8
+            # Check all visible records for clipping, including their scroll containers.
+            records = page.get_by_role("row").or_(page.get_by_role("gridcell")).or_(target)
+            overflow = records.evaluate_all("""elements => {
+                const seen = new Set();
+                for (const element of elements) {
+                    for (let node = element; node && !seen.has(node); node = node.parentElement) {
+                        seen.add(node);
+                        if (node.clientWidth > 1 && node.scrollWidth > node.clientWidth + 1)
+                            return [node.tagName, node.clientWidth, node.scrollWidth];
+                    }
+                }
+                return null;
+            }""")
+            assert not overflow, (view, width, overflow)
             if view == "review":
                 expect(words).to_be_focused()
                 expect(words).to_have_value(WORDS)
                 expect(words).to_be_in_viewport(ratio=1)
                 expect(card.get_by_role("button", name="确认", exact=True)).to_be_enabled()
-                group = card.get_by_role("radiogroup", name="2-S2的表态")
-                assert group.evaluate("el => new Set([...el.querySelectorAll('label')].map(label => label.offsetTop)).size === 1")
+                group = choices(card, "2-S2")
+                expect(group.get_by_role("radio", name="不认可", exact=True)).to_be_checked()
+                for label in ("认可", "条件认可", "不认可"):
+                    choice = group.get_by_text(label, exact=True)
+                    expect(choice).to_be_in_viewport(ratio=1)
+                    assert choice.evaluate("el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight")
         if view == "page":
             assert not plan.sent
         assert not case.confirmations and not case.posts

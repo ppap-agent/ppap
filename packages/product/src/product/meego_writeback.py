@@ -1,4 +1,4 @@
-"""What the server writes to a Feishu Project work item for one round, and how each write is settled (#389/#388, ADR 0003).
+"""What the server writes to a Feishu Project work item for one round, and how each write is settled (ADR 0003).
 
 Every round is written twice. When it is accepted ("open"), 「PPAP 审核结论」 is cleared and 「PPAP 审核意见」 and
 「PPAP 核对项」 say the round is under way, so nobody moves the work item on with the previous round's result. When it
@@ -208,7 +208,7 @@ def mention(user_key: str, name: str, email: str, fallback: str = "提交人") -
     return f"@{inert(name) or fallback}<!-- mention:{data} -->"
 
 
-def comment_text(number: int, who: str, case: str, fixes: int = 0) -> str:
+def comment_text(number: int, who: str, case: str, fixes: int = 0, *, native: bool = True) -> str:
     """The round's one comment, one line by how it ended ("result", "changed", "incomplete" or "later"), mentioning the
     submitter (``who``) unless a later round speaks for the work item. Whatever it says, a comment of the round found
     on the work item is the one (``comment_marks``)."""
@@ -218,10 +218,9 @@ def comment_text(number: int, who: str, case: str, fixes: int = 0) -> str:
         return f"{who} 第 {number} 轮：文件在审核期间改过，请重新提交"
     if case == "incomplete":
         return f"{who} 第 {number} 轮没有审完，请重新提交"
-    if fixes:
-        # The node control lists every item; the detail page's group of the same name holds only the record.
-        return f"{who} 第 {number} 轮：需修改 {fixes} 处，逐条见递交节点里的「PPAP 预审」控件，全文见「PPAP 审核意见」"
-    return f"{who} 第 {number} 轮：无需修改，详见「PPAP 审核意见」"
+    where = "「PPAP 审核意见」" if native else "递交节点"
+    result = f"需修改 {fixes} 处" if fixes else "无需修改"
+    return f"{who} 第 {number} 轮：{result}，详见{where}"
 
 
 def comment_marks(number: int) -> tuple[str, ...]:
@@ -260,10 +259,11 @@ def held_marks(number: int) -> tuple[str, ...]:
     return (f"第 {number} 轮预审已通过，节点还没完成",)
 
 
-def returned_text(number: int, who: str, count: int) -> str:
+def returned_text(number: int, who: str, count: int, *, native: bool) -> str:
     """The comment once the reviewer returned round ``number``, mentioning that round's submitter: how many items came
     back, and where to read them."""
-    return " ".join(part for part in (who, f"第 {number} 轮资料被退回，退回的 {count} 项见递交节点里的「PPAP 预审」控件，改好后重新提交") if part)
+    where = "「PPAP 审核意见」" if native else "递交节点"
+    return " ".join(part for part in (who, f"第 {number} 轮资料被退回，{count} 项整改意见见{where}，改好后重新提交") if part)
 
 
 def returned_marks(number: int) -> tuple[str, ...]:
@@ -490,6 +490,27 @@ class Steps:
         if landed():
             return {"state": "unchanged"}
         return {"state": _settle(lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, step)), landed)}
+
+    def returned_opinion(self, user_key: str, number: int, markdown: str | None) -> dict:
+        """Replace only this round's supplier record after a confirmed rollback. Keep foreign or edited headers."""
+        if markdown is None:
+            return {"state": "kept"}
+        field = self.client.standard_field(user_key, self.item, OPINION)
+        if field is None:
+            return {"state": "not_configured"}
+        key = str(field["field_key"])
+
+        def heading() -> str:
+            return self.client.field_text(user_key, self.item, key).lstrip().lstrip("*")
+
+        mark = returned_marks(number)[0]
+        current = heading()
+        if current.startswith(mark):
+            return {"state": "unchanged"}
+        if not current.startswith((*opinion_marks(number)[:2], void_text(number, "materials"), void_text(number, "reopened"))):
+            return {"state": "kept"}
+        state = _settle(lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, "opinion")), lambda: heading().startswith(mark))
+        return {"state": state}
 
     def clear(self, user_key: str, before: Callable[[str | None], str | None]) -> dict:
         """Open: clear 「PPAP 审核结论」, after recording what it held, so the round's result can tell a person's change from it.

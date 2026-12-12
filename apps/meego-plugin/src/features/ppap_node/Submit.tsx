@@ -9,7 +9,7 @@ import { confirm, toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
 import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
-import { ItemList, ItemTable } from './Items';
+import { ItemList } from './Items';
 import { view, type Handin, type Returned, type RoundItems, type Submission, type Summary } from './status';
 
 const { Text, Paragraph } = Typography;
@@ -236,9 +236,7 @@ export default function Submit({ at, item, node, summary, behind, reload, before
     const open = items === 'expanded';
     list = <>
       {!open && <Text type="tertiary" size="small">以下是第 {round.number} 轮的意见</Text>}
-      {at === 'full'
-        ? <ItemList key={`${round.id}:${items}`} groups={groups} round={round.number} open={open} />
-        : <ItemTable key={`${round.id}:${items}`} groups={groups} round={round.number} open={open} />}
+      <ItemList key={`${round.id}:${items}`} groups={groups} round={round.number} open={open} />
     </>;
   }
 
@@ -254,9 +252,6 @@ export default function Submit({ at, item, node, summary, behind, reload, before
   return <Frame at={at}>
     <Head shown={shown} behind={behind}>{button}</Head>
     {letThrough}
-    {returned}
-    {record}
-    {/* One box for the round line, the reading and the table. */}
-    {list && <div className="ppap-items-area">{list}</div>}
+    {(returned || record || list) && <div className="ppap-items-area">{returned}{record}{list}</div>}
   </Frame>;
 }

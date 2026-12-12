@@ -1,6 +1,3 @@
-// The two tables a space admin confirms for one work item type: which field holds which kind of file, and where a
-// review's result is written. A row per kind of file, because those are few and fixed while a type may have a hundred
-// fields: the admin sees at once which kinds have no field yet, and fields nobody chose are simply not read.
 import { Banner, Button, Select, Table, Tag, Typography } from '@douyinfe/semi-ui';
 import { useId, useState, type ReactNode } from 'react';
 import { labeled } from '../../shared/column';
@@ -29,7 +26,6 @@ function withCustomer(sources: Sources, state: State, code: string): State {
 }
 
 function opening(sources: Sources): State {
-  // Settings from before the tables name the customer and nothing else: the customer is kept, the rest is guessed.
   const saved = tabled(sources.settings) ? sources.settings : null;
   const guess = sources.suggested?.review_fields ?? {};
   const blank: State = {
