@@ -117,6 +117,13 @@ test('what 「确认」 will do is said before the click', () => {
   assert.equal(forecast(null, customer), '');
 });
 
+test('a shared filename cannot put distinct originals under a single decision heading', () => {
+  const items = ['3-S1', '3-S2'].map(key => ({ key, file: 'CP.xlsx', document: '控制计划', field_name: null }));
+  const groups = byFile(items, { audited: ['CP.xlsx'], references: ['CP.xlsx'] });
+  assert.deepEqual(groups.map(group => group.items.map(row => row.key)), [['3-S1'], ['3-S2']]);
+  assert.ok(groups.every(group => group.ambiguous));
+});
+
 test('items are grouped by file in the order PPAP lists them; the title names the field all of them sit in', () => {
   const item = (key, document, file, field_name) => ({ key, number: key, document, file, field_name, location: '', text: key });
   const groups = byFile([

@@ -338,7 +338,7 @@ def submit_button(card):
 
 def actions(card):
     """The control's own actions; a long item's 展开 is not one."""
-    return card.get_by_role("button", name=re.compile(r"^(提交|完成递交|放行|确认|再试一次|补一项|重试|刷新|查看详情)$"))
+    return card.get_by_role("button", name=re.compile(r"^(提交|完成递交|放行|确认(?:评审|完全认可|条件认可|退回供应商)|再试一次|补一项|重试|刷新|查看详情)$"))
 
 
 def test_the_host_can_clip_the_node_without_resizing_its_iframe(browser, dist):
@@ -1468,7 +1468,8 @@ def test_one_whole_return_keeps_the_reviewers_own_words_beside_the_price(browser
         expect(card.get_by_text("SQE 退回", exact=True)).to_be_visible()
         expect(card.get_by_text(note, exact=True)).to_have_count(1)
         expect(card.get_by_role("status")).to_contain_text(note)
-        expect(card.get_by_text("受理时最多计 1000 点。", exact=True)).to_be_visible()
+        expect(card).to_contain_text(f"将审核 {case.summary['materials']['count']} 份文件")
+        expect(card).to_contain_text("最多计 1000 点")
         expect(card).not_to_contain_text("退回的 1 项")
         expect(card).not_to_contain_text("改好后")
         expect(actions(card)).to_have_text(["提交"])
@@ -1955,7 +1956,7 @@ def result_box(card):
 
 
 def confirm_button(card):
-    return card.get_by_role("button", name="确认", exact=True)
+    return card.get_by_role("button", name=re.compile(r"^确认(评审|完全认可|条件认可|退回供应商)$"))
 
 
 def sent_back(case):
@@ -1987,7 +1988,9 @@ def test_the_review_nodes_owner_takes_a_stance_on_every_item_and_a_rejection_nee
         for field in case.review["unaudited_fields"]:
             expect(unaudited.get_by_text(f"{field['name']} · {field['count']} 份", exact=True)).to_be_visible()
         # What they sent back last time, as written then, with nothing said about whether it was fixed.
-        expect(card.get_by_text("上一轮你不认可的 1 项")).to_be_visible()
+        history = card.get_by_role("button", name=re.compile("上一轮.*1 项"))
+        expect(history).to_have_attribute("aria-expanded", "false")
+        history.click()
         feedback = case.review["previous_rejected"][0]
         previous = card.get_by_role("listitem").filter(has_text=feedback["words"])
         expect(previous.get_by_text(feedback["text"], exact=True)).to_be_visible()
@@ -2010,7 +2013,8 @@ def test_the_review_nodes_owner_takes_a_stance_on_every_item_and_a_rejection_nee
         # One rejection settles the whole result, and the form says what confirming will then do.
         stance(card, "2-S2", "不认可")
         expect(result).to_contain_text("不认可")
-        expect(result).to_contain_text("确认后资料退回给供应商")
+        expect(confirm_button(card)).to_have_accessible_name("确认退回供应商")
+        expect(result).to_contain_text("退回给供应商")
         expect(result).to_contain_text("1 项没有表态")
         expect(confirm_button(card)).to_be_disabled()
         stance(card, "2-S1", "认可")
@@ -2065,10 +2069,13 @@ def test_a_conditional_approval_asks_for_category_and_deadline_takes_an_added_it
         result = result_box(card)
         stance(card, "2-S1", "条件认可")
         # Not known before every item has a stance: the next one could still be a rejection.
-        expect(result).to_contain_text("每一项都表态后显示")
+        expect(result).not_to_contain_text(re.compile("完全认可|条件认可|不认可"))
+        expect(confirm_button(card)).to_be_disabled()
         stance(card, "2-S2", "认可")
         expect(result).to_contain_text("条件认可")
-        expect(result).to_contain_text("确认后写入评审结果和条件认可清单，并以你的身份提交本次评审。节点按飞书的审批规则流转。")
+        expect(result).to_contain_text("条件认可清单")
+        expect(result).to_contain_text("以你的身份")
+        expect(confirm_button(card)).to_have_accessible_name("确认条件认可")
         # The customer's fields the space set up are asked for, only now.
         expect(result).to_contain_text("请选条件认可的分类。")
         expect(confirm_button(card)).to_be_disabled()
@@ -2175,7 +2182,8 @@ def test_a_round_with_nothing_to_judge_is_still_confirmed_by_a_person_as_a_full_
         expect(card.get_by_text("图纸.pdf", exact=True)).to_be_visible()
         result = result_box(card)
         expect(result).to_contain_text("完全认可")
-        expect(result).to_contain_text("确认后写入评审结果，并以你的身份提交本次评审。节点按飞书的审批规则流转。")
+        expect(result).to_contain_text("以你的身份")
+        expect(confirm_button(card)).to_have_accessible_name("确认完全认可")
         # Nothing is done until the person clicks.
         expect(confirm_button(card)).to_be_enabled()
         assert not case.confirmations
@@ -3541,7 +3549,7 @@ def test_resize_inside_the_same_web_host_keeps_actions_and_input(browser, dist, 
                 expect(words).to_be_focused()
                 expect(words).to_have_value(WORDS)
                 expect(words).to_be_in_viewport(ratio=1)
-                expect(card.get_by_role("button", name="确认", exact=True)).to_be_enabled()
+                expect(card.get_by_role("button", name="确认退回供应商")).to_be_enabled()
                 group = choices(card, "2-S2")
                 expect(group.get_by_role("radio", name="不认可", exact=True)).to_be_checked()
                 for label in ("认可", "条件认可", "不认可"):

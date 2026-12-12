@@ -126,14 +126,21 @@ export function forecast(decision: Stance | null, form: Form, stale = false): st
   return '';
 }
 
-/** Items of one file under one title, in the order PPAP lists them. */
-export function byFile(items: ReviewItem[]): { key: string; document: string | null; file: string | null; field_name: string | null; items: ReviewItem[] }[] {
-  const groups = new Map<string, { key: string; document: string | null; file: string | null; field_name: string | null; items: ReviewItem[] }>();
+type FileGroup = Pick<ReviewItem, 'document' | 'file' | 'field_name'> & { key: string; ambiguous: boolean; items: ReviewItem[] };
+
+/** A filename shared by different frozen inputs is not an original's identity. */
+export function byFile(items: ReviewItem[], inputs?: ReviewRead['input_files']): FileGroup[] {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const name of inputs ? [...inputs.audited, ...inputs.references] : []) {
+    if (seen.has(name)) repeated.add(name);
+    seen.add(name);
+  }
+  const groups = new Map<string, FileGroup>();
   for (const item of items) {
-    const key = `${item.document ?? ''}\n${item.file ?? ''}`;
-    const group = groups.get(key) ?? { key, document: item.document, file: item.file, field_name: item.field_name, items: [] };
-    // One title names the field only when all its items sit in it.
-    if (group.field_name !== item.field_name) group.field_name = null;
+    const ambiguous = item.file !== null && repeated.has(item.file);
+    const key = JSON.stringify([item.document, item.file, item.field_name, ambiguous ? item.key : null]);
+    const group = groups.get(key) ?? { key, ambiguous, document: item.document, file: item.file, field_name: item.field_name, items: [] };
     group.items.push(item);
     groups.set(key, group);
   }

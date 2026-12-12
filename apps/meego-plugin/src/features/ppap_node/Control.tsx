@@ -43,7 +43,9 @@ export default function Control(props: Props) {
     const observer = new IntersectionObserver(entries => {
       const { intersectionRect: visible, boundingClientRect: frame } = entries[entries.length - 1];
       if (visible.width && visible.height) {
-        element.style.maxWidth = visible.width < frame.width ? `${Math.floor(visible.width)}px` : '';
+        const inset = Math.max(0, Math.ceil(visible.left - frame.left));
+        element.style.marginLeft = inset ? `${inset}px` : '';
+        element.style.maxWidth = visible.width < frame.width ? `${Math.floor(visible.right - frame.left) - inset}px` : '';
       }
     }, { threshold: Array.from({ length: 501 }, (_, i) => i / 500) });
     observer.observe(document.documentElement);
