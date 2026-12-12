@@ -22,3 +22,6 @@
   /* The tables need the whole width: an item's tag goes above its text. */
   .ppap-configuration .semi-list-item-body { flex-direction: column; gap: 4px; flex: 1 1 100%; min-width: 0; }
 }
+
+.configuration-native, .configuration-native-step { display: grid; gap: 4px; margin-top: 12px; }
+.configuration-native summary { cursor: pointer; color: var(--semi-color-primary); width: fit-content; padding: 6px 0; }

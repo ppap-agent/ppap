@@ -2,7 +2,7 @@
 // PPAP checks and fixes what it can (its own fields; the customer and the two tables of fields, see Tables.tsx); the
 // rest is done in Feishu Project and only described. Every request carries a fresh auth code; no session.
 import { Banner, Button, Empty, List, Select, Spin, Tag, Typography } from '@douyinfe/semi-ui';
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { pluginId, PPAP_API_URL } from '../../shared/config';
 import { toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
@@ -24,7 +24,7 @@ type Plan = Sources & {
   fields: FieldRow[];
 };
 type Change = { apply?: true; settings?: Settings };
-type Status = 'done' | 'todo' | 'manual';
+type Status = 'done' | 'todo';
 
 const READY = new Set(['ready', 'created']);
 const FIXABLE = new Set(['missing', 'options_missing']);
@@ -36,7 +36,6 @@ const allowanceText: Record<Allowance, string> = {
 const statusTag: Record<Status, ReactNode> = {
   done: <Tag color="green" type="light">已完成</Tag>,
   todo: <Tag color="orange" type="light">待处理</Tag>,
-  manual: <Tag color="grey" type="light">需手动</Tag>,
 };
 // What only Feishu Project can do; PPAP cannot check it, only describe it. Each step on a line of its own. The control
 // finds out by itself which node hands the files in and which reviews them, so no node is named to PPAP.
@@ -48,6 +47,7 @@ const MANUAL: { title: string; steps: string[] }[] = [
   { title: '递交节点的完成条件', steps: [
     '给递交节点设完成条件，只加一条：「PPAP 审核结论」同时选中 符合、待审核、人工放行 三项（几条条件要同时成立，拆成三条就永远完成不了）。',
     '失败提示写：预审通过后才能递交。',
+    '此条件只读取结论字段的当前值。换件或节点重开后，字段可能仍是旧值。本页无法确认原生入口能拦住旧结论。',
   ] },
   { title: '递交后锁住表单', steps: ['给递交节点加一个完成事件：节点表单所有字段不可编辑。节点被退回后会自动解锁，要换文件先退回节点。'] },
   { title: '后面各级评审的表单', steps: ['把「PPAP 审核结论」「PPAP 核对项」放进后面各级评审节点的表单，评审的人在自己的表单里就能看到。'] },
@@ -258,10 +258,6 @@ function Configuration() {
         onSave={settings => void run(plan.work_item_type_key, { settings })}
         onCancel={saved ? () => { setEditing(false); setRefusal(''); } : undefined} />,
     },
-    ...MANUAL.map(({ title, steps }) => ({
-      title, status: 'manual' as Status,
-      text: <Text type="tertiary">{steps.map((step, i) => <Fragment key={i}>{i > 0 && <br />}{step}</Fragment>)}</Text>,
-    })),
   ];
 
   return <main className="ppap-page ppap-configuration">
@@ -273,7 +269,6 @@ function Configuration() {
     <div hidden={Boolean(failure)}>
       <div className="configuration-context">
         <Text>{allowance ?? '整空间用点授权待核对，请查看「PPAP 批准计划」。'}</Text>
-        <Text type="secondary">PPAP 已检查本类型的字段和对照表。五项飞书流程与权限设置需由空间管理员核对是否生效。</Text>
       </div>
       <List aria-label="预审设置清单" dataSource={items} renderItem={item => <List.Item
         header={statusTag[item.status]}
@@ -283,6 +278,17 @@ function Configuration() {
           {item.body}
         </div>}
         extra={item.action || undefined} />} />
+      <section className="configuration-native" aria-label="原生流程与权限">
+        <Text strong>原生流程与权限</Text>
+        <Text type="secondary">本页无法核实节点表单、流转条件和字段权限。首次启用或流程变更后，请供应商核对附件和反馈，请 SQE 核对评审与签字入口。</Text>
+        <details>
+          <summary>查看原生配置说明</summary>
+          {MANUAL.map(({ title, steps }) => <div key={title} className="configuration-native-step">
+            <Text strong>{title}</Text>
+            {steps.map(step => <Text key={step} type="secondary">{step}</Text>)}
+          </div>)}
+        </details>
+      </section>
     </div>
   </main>;
 }

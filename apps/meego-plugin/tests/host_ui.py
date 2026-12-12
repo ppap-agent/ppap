@@ -2825,6 +2825,7 @@ MANUAL = (
     "「PPAP 审核结论」「PPAP 审核意见」「PPAP 核对项」不放进递交节点的表单：递交后表单会锁住，放在里面退回时就写不进去。",
     "给递交节点设完成条件，只加一条：「PPAP 审核结论」同时选中 符合、待审核、人工放行 三项（几条条件要同时成立，拆成三条就永远完成不了）。",
     "失败提示写：预审通过后才能递交。",
+    "此条件只读取结论字段的当前值。换件或节点重开后，字段可能仍是旧值。本页无法确认原生入口能拦住旧结论。",
     "给递交节点加一个完成事件：节点表单所有字段不可编辑。节点被退回后会自动解锁，要换文件先退回节点。",
     "把「PPAP 审核结论」「PPAP 核对项」放进后面各级评审节点的表单，评审的人在自己的表单里就能看到。",
     "在权限管理里，把「PPAP 审核结论」的编辑权限、「PPAP 核对项」的查看权限只给主机厂一方。",
@@ -3062,9 +3063,16 @@ def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_d
         expect(tables.locator(".semi-tag")).to_have_text("已完成")
         expect(item(page, "字段").locator(".semi-tag")).to_have_text("已完成")
         expect(page.get_by_role("button", name="补齐字段")).to_have_count(0)
+        guide = page.get_by_text("查看原生配置说明", exact=True)
+        request_count = len(endpoint.requests)
+        expect(page.get_by_text(MANUAL[0], exact=True)).to_be_hidden()
+        guide.focus()
+        guide.press("Enter")
         for text in MANUAL:
-            expect(page.locator(".semi-list")).to_contain_text(text)
-        expect(tags(page, "需手动")).to_have_count(5)
+            expect(page.get_by_text(text, exact=True)).to_be_visible()
+        guide.press("Space")
+        expect(page.get_by_text(MANUAL[0], exact=True)).to_be_hidden()
+        assert len(endpoint.requests) == request_count
         expect(page.locator(".semi-list")).not_to_contain_text("意见表")
         for old in OLD_WORDS:
             expect(page.locator("body")).not_to_contain_text(old)
@@ -3166,7 +3174,7 @@ def test_configuration_recovers_a_failed_refresh_without_losing_the_draft(browse
         page.clock.fast_forward(5100)
         page.evaluate("window.dispatchEvent(new Event('focus'))")
         expect(page.get_by_text("尚未批准整空间用点。", exact=False)).to_be_visible()
-        expect(page.get_by_text("五项飞书流程与权限设置", exact=False)).to_be_visible()
+        expect(page.get_by_text("本页无法核实节点表单", exact=False)).to_be_visible()
         assert not endpoint.saves()
         case.checked()
     finally:
