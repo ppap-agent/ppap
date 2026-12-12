@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from audit.checker_lib.uaes.resources import control_plan
+from audit.models import ModelObservation
 
 OTHER = ("other", "其它", "其他")
 
@@ -295,7 +296,19 @@ CP_HEADING = ("工序名称", "产品特性", "过程特性", "processname", "ch
 
 CP_LABEL_WORDS = ("更改等级", "联系人", "电话", "小组", "批准", "日期", "编号", "名称", "零件号", "版本", "编制", "date", "number", "name")
 
-EMBEDDED_FACTS = _object(seal=_MARK, seal_text=_TEXT, handwriting=_MARK, detail=_TEXT)
+
+class EmbeddedMarks(ModelObservation):
+    seal: bool | None
+    seal_text: str | None
+    handwriting: bool | None
+    detail: str | None
+
+    @property
+    def seal_present(self) -> bool | None:
+        # A seal face needs its own legible inscription.
+        if self.seal != bool((self.seal_text or "").strip()):
+            return None
+        return self.seal
 
 
 EMBEDDED_READ = (

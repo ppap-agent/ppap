@@ -488,9 +488,9 @@ def clause_3(inspection: InspectionReports) -> ClauseProof:
         facts = [(box, inspection.picture(data)) for box, data in inside]
         for box, fact in facts:
             locator = {"kind": "xlsx_range", "sheet": report.sheet.title, "start": ref(box[0], box[1]), "end": ref(box[2], box[3])}
-            if fact.get("handwritten_signature") or fact.get("ink_seal"):
-                inspection.tables.reads.record(locator, "签署区的签名" if fact.get("handwritten_signature") else "签署区的印章", visual=True)
-        marks = [fact.get("handwritten_signature") for _box, fact in facts]
+            if fact.handwritten_signature or fact.ink_seal:
+                inspection.tables.reads.record(locator, "签署区的签名" if fact.handwritten_signature else "签署区的印章", visual=True)
+        marks = [fact.handwritten_signature for _box, fact in facts]
         sign = any_of(marks)
         if sign is True:
             signed.append(report.sheet.title)
@@ -509,9 +509,9 @@ def clause_3(inspection: InspectionReports) -> ClauseProof:
         supplier = inspection.supplier(report)
         stamps = []
         for box, fact in facts:
-            stamp = fact.get("ink_seal")
+            stamp = fact.ink_seal
             if stamp is True:
-                issuer, kind = fact.get("issuer"), fact.get("seal_type")
+                issuer, kind = fact.issuer, fact.seal_type
                 if not issuer or not supplier or box[3] > right or box[2] > last + 1:
                     stamp = None  # illegible issuer or ambiguous overlap with another area
                 elif issuer.strip() != supplier:

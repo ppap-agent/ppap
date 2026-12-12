@@ -2,7 +2,7 @@
 
 import fitz
 import pytest
-from audit.checker_lib.uaes.control_plan import PlanFacts, read_plan
+from audit.checker_lib.uaes.control_plan import read_plan
 from audit.contracts import AuditInput, GroupContextInput
 from documents.original import Original
 from openpyxl import Workbook
@@ -20,11 +20,11 @@ def test_the_material_number_is_transcribed_only_from_its_own_field(tmp_path, mo
     item = AuditInput(audit_id="drawing", file_url=str(path))
     seen = []
 
-    def transcribe(self, image, prompt, schema, subject):
-        seen.append(subject)
-        return {"part": part, "name": "机加工壳体", "version": "01"}
+    def transcribe(*, images, response_schema, **_):
+        seen.extend(images)
+        return {**dict.fromkeys(response_schema["schema"]["required"]), "part": part, "name": "机加工壳体", "version": "01"}
 
-    monkeypatch.setattr(PlanFacts, "transcribe", transcribe)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", transcribe)
     with read_plan(Original("plan", cp), batch) as (read, _):
         facts = read._drawing_pdf(item)
         assert facts["part"] == ({part} if part else set())

@@ -9,7 +9,6 @@ import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,11 +21,13 @@ from documents.table.address import ref
 from audit.checker_lib.uaes.diagnostic_sites import native_pdf_locator
 from audit.checker_lib.uaes.resources.inspection import CUSTOMER_MARKERS, OK_VALUES, REJECT_VALUES, SIGNATURE_MARKERS
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell_text, filled_cells, open_tables, required_section, sheet_extent
+from audit.checker_lib.uaes.visual import picture_png
 from audit.clauses import Finish
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
+from audit.models import ModelObservation
 from audit.tools.batch import version_of
 from audit.tools.compare import Interval, compact
 from audit.tools.read import evidence_source
@@ -139,21 +140,15 @@ class Report:
     evaluation_gap: str = ""
 
 
-PICTURE_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["handwritten_signature", "ink_seal", "issuer", "seal_type"],
-    "properties": {
-        "handwritten_signature": {"type": ["boolean", "null"]},
-        "ink_seal": {"type": ["boolean", "null"]},
-        "issuer": {"type": ["string", "null"]},
-        "seal_type": {"enum": ["company", "inspection", "other", "unclear", None]},
-    },
-}
+class SignaturePicture(ModelObservation):
+    handwritten_signature: bool | None
+    ink_seal: bool | None
+    issuer: str | None
+    seal_type: Literal["company", "inspection", "other", "unclear"] | None
 
 
 PICTURE_PROMPT = (
-    "这是样品检验报告工作表“供应商负责人”签署区中嵌入的一张图片。请只描述图片本身，不判断是否合格。\n"
+    "这是样品检验报告工作表签署区中嵌入的一张图片。请只描述图片本身，不判断是否合格。\n"
     "handwritten_signature：图片中有手写笔迹的签名为 true；只有印刷体文字、印章、标志或空白为 false；看不清为 null。\n"
     "ink_seal：图片中有公司印章（公章、专用章等的印迹或其图像，电子章图片也算）为 true；品牌标志、表头 logo、签名、文字为 false；看不清为 null。"
     "issuer照录章面的公司全称，seal_type区分仅有公司名称的公章(company)、质量检验专用章(inspection)、其他专用章(other)。无法辨识则填null；不得判断效力。"
@@ -175,7 +170,7 @@ class InspectionReports:
     tables: TableFacts
     report_titles: dict[str, str]
     sheet_pictures: dict = field(default_factory=dict)
-    picture_facts: dict = field(default_factory=dict)
+    picture_facts: dict[bytes | None, SignaturePicture] = field(default_factory=dict)
 
     def matching_sheets(self, terms: tuple[str, ...]):
         book = self.tables.scope.workbook
@@ -478,7 +473,7 @@ class InspectionReports:
             for (top, left, bottom, right), data in pictures:
                 if not (top <= row <= bottom and left <= col <= right):
                     continue
-                if self.picture(data).get("handwritten_signature") is True:
+                if self.picture(data).handwritten_signature is True:
                     self.tables.reads.record({"kind": "xlsx_range", "sheet": report.sheet.title, "start": ref(top, left), "end": ref(bottom, right)}, "顾客工程师栏的签名", visual=True)
                     return "signed"
                 state = "unknown"
@@ -494,17 +489,8 @@ class InspectionReports:
                 return True
         return False
 
-    def picture(self, data: bytes | None) -> dict[str, Any]:
-        cache = self.picture_facts
-        key = hashlib.sha256(data or b"").hexdigest()
-        if key not in cache:
-            if data is None:
-                cache[key] = {"handwritten_signature": None, "ink_seal": None}
-            else:
-                from PIL import Image
-
-                output = BytesIO()
-                with Image.open(BytesIO(data)) as image:
-                    image.convert("RGB").save(output, format="PNG")
-                cache[key] = transcribe([output.getvalue()], PICTURE_PROMPT, PICTURE_SCHEMA)
-        return cache[key]
+    def picture(self, data: bytes | None) -> SignaturePicture:
+        if data not in self.picture_facts:
+            image = picture_png(data)
+            self.picture_facts[data] = transcribe([image], PICTURE_PROMPT, SignaturePicture) if image else SignaturePicture(handwritten_signature=None, ink_seal=None, issuer=None, seal_type=None)
+        return self.picture_facts[data]

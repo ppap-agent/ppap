@@ -32,7 +32,6 @@ from audit.checker_lib.uaes.resources.warrant import (
     _STAMP_SEARCH,
     _TEXT,
     CONTACT,
-    EMBEDDED_FACTS,
     EMBEDDED_READ,
     IDENTITY,
     MEETS,
@@ -57,11 +56,12 @@ from audit.checker_lib.uaes.resources.warrant import (
     XLS_FIELDS,
     XLS_SIGNATURE,
     XLS_TOOLING,
+    EmbeddedMarks,
     _object,
     part_request,
 )
 from audit.checker_lib.uaes.tables import cell_text, filled_cells, open_tables, sheet_extent
-from audit.checker_lib.uaes.visual import transcribe_field
+from audit.checker_lib.uaes.visual import picture_png, transcribe_field
 from audit.clauses import CheckResult, Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import ReadAbort, Sheet
@@ -654,6 +654,7 @@ class WarrantFacts:
     def __init__(self, original: Original, batch: GroupContextInput, audit_file: AuditInput | None = None):
         self.original = original
         self.result_lines: list[str] = []
+        self._pictures: dict[bytes, EmbeddedMarks | None] = {}
         self.audit_file = audit_file or batch.by_audit_id[original.file_version_id]
         self.batch = batch
         self.reads = OriginalReads(original)
@@ -889,7 +890,8 @@ class WarrantFacts:
             top, left, bottom, right = shape.anchor
             if shape.kind in {_CHECKBOX, 0x19} or not (top <= row <= bottom and right > column and left < boundary):
                 continue
-            mark = self._picture(shape)["handwritten_signature"] if shape.kind == _PICTURE else None
+            marks = self._picture(shape)
+            mark = marks.handwriting if marks else None
             if mark is True:
                 self.witness(self._range(shape), "供方签署栏有嵌入的手写签名图片", visual=True)
             values.append(mark)
@@ -910,9 +912,10 @@ class WarrantFacts:
             for shape in shapes:
                 if shape.kind in {_CHECKBOX, 0x19}:  # Form controls and BIFF cell comments are not applied marks.
                     continue
-                mark = self._picture(shape)["ink_seal"] if shape.kind == _PICTURE else None
-                if mark is True:
-                    self.witness(self._range(shape, sheet_name), self._picture(shape)["detail"], visual=True)
+                marks = self._picture(shape)
+                mark = marks.seal_present if marks else None
+                if marks and mark is True:
+                    self.witness(self._range(shape, sheet_name), f"印文“{marks.seal_text}”；{marks.detail}", visual=True)
                     return True
                 if mark is None:
                     complete = False
@@ -923,35 +926,16 @@ class WarrantFacts:
             )
         return False if complete else None
 
-    def _picture(self, shape: _Shape) -> dict[str, Any]:
-        """One embedded picture, read once per file (at most six): whether it shows a seal face and whether handwriting."""
-        cache = self.__dict__.setdefault("_pictures", {})
-        if shape not in cache:
-            unknown = {"handwritten_signature": None, "ink_seal": None, "detail": ""}
-            if shape.picture is None or len(cache) >= 6:
-                return unknown
-            from PIL import Image
-
-            output = BytesIO()
-            try:
-                with Image.open(BytesIO(shape.picture)) as image:
-                    image.convert("RGB").save(output, format="PNG")
-            except (ValueError, OSError):
-                cache[shape] = unknown
-                return unknown
-            local = transcribe_field(output.getvalue(), EMBEDDED_READ, EMBEDDED_FACTS, "零件提交保证书上的图片", output_correction=_EMBEDDED_CORRECTION)
-            seal, legend, written, detail = (local.get(key) for key in ("seal", "seal_text", "handwriting", "detail"))
-            legend = legend.strip() if isinstance(legend, str) else ""
-            cache[shape] = unknown
-            if isinstance(detail, str) and detail.strip():
-                # A seal face is witnessed by its legend: a seal-like figure whose legend cannot be read is not certified.
-                found = (True if legend else None) if seal is True else seal if seal is False else None
-                cache[shape] = {
-                    "handwritten_signature": written if isinstance(written, bool) else None,
-                    "ink_seal": found,
-                    "detail": f"印文“{legend}”；{detail.strip()}" if found else detail.strip(),
-                }
-        return cache[shape]
+    def _picture(self, shape: _Shape) -> EmbeddedMarks | None:
+        """Reuse only the observation. Each placement still owns its evidence."""
+        data = shape.picture
+        if shape.kind != _PICTURE or data is None:
+            return None
+        if data not in self._pictures:
+            image = picture_png(data)
+            marks = transcribe_field(image, EMBEDDED_READ, EmbeddedMarks, "零件提交保证书上的图片", output_correction=_EMBEDDED_CORRECTION) if image else None
+            self._pictures[data] = marks if marks and (marks.detail or "").strip() else None
+        return self._pictures[data]
 
     def read_reference(self, value: str) -> ReferenceIssue | LocatedText:
         """Follow a literal reference within the frozen batch. No filename search and no inferred attachment."""

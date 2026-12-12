@@ -141,11 +141,11 @@ def test_permitted_signature_region_continues_below_label(tmp_path, monkeypatch)
     book.save(path)
     sightings = []
 
-    def image_read(self, data):
-        sightings.append(data)
+    def image_read(*, images, **_):
+        sightings.extend(images)
         return {"handwritten_signature": True, "ink_seal": None, "issuer": None, "seal_type": None}
 
-    monkeypatch.setattr(inspection.InspectionReports, "picture", image_read)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", image_read)
     result = inspection.clause_3(path)
     assert sightings and "没有签字" not in result.suggestions
 

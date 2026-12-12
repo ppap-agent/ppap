@@ -67,7 +67,6 @@ HEADER_PART_NAME = (*PART_NAME, "Part Name", "Part Name/Description")
 HEADER_PART_NUMBER = (*PART_NUMBER, "零件编号", "Part No.", "Part No", "Part Number")
 
 # U08:3 on a PDF original: each picture placed on a page, cut out and described alone.
-PICTURE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["seal"], "properties": {"seal": {"type": ["boolean", "null"]}}}
 PICTURE_PROMPT = (
     "这是从控制计划PDF原件页面上裁出的一张嵌入图片。请只描述图片本身，不判断是否合格。\n"
     "seal：图片中有盖上的印章印迹（受控章、公章、专用章等，或其图像）为 true；图片中只有公司标志、表头logo、手写签名、印刷文字或表格，没有任何印章为 false；看不清为 null。"
