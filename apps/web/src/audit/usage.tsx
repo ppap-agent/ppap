@@ -22,20 +22,15 @@ import type {AuditReportAdapter} from './report-contract'
 import type {AuditSharingAdapter} from './sharing-contract'
 import {sameSnapshot} from './result-projection'
 import {readAuditRoute} from './routes'
-import {readUsageQuery, settlementLabels, settlementStates, writeUsageQuery, usageNotices, validUsagePage, type AuditUsageAdapter, type UsagePage, type UsageMetric, type UsageQuery} from './usage-contract'
+import {readUsageQuery, settlementLabels, settlementStates, settlementTones, usageTime, writeUsageQuery, usageNotices, validUsagePage, type AuditUsageAdapter, type UsagePage, type UsageMetric, type UsageQuery} from './usage-contract'
 import {host} from '../host'
 
 const states = settlementLabels
-const stateTone = {charged: 'success', pending: 'warning', processing: 'info', unknown: 'warning', trial: 'outline'} as const
+const stateTone = settlementTones
 const ranges = [['7d', '最近 7 天'], ['30d', '最近 30 天'], ['90d', '最近 90 天'], ['all', '全部记录']] as const
 const zoneLabel = (zone: string) => ({'Asia/Shanghai': '北京时间'} as Record<string, string>)[zone] || zone
 const metricText = (metric?: UsageMetric) => metric?.value === null || !metric ? '—' : metric.value.toLocaleString('zh-CN')
-/** 2026-11-09 14:32 in the ledger's own time zone. */
-function timeText(value: string, timezone: string) {
-  const parts = new Intl.DateTimeFormat('en', {timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'}).formatToParts(new Date(value))
-  const part = (type: string) => parts.find(row => row.type === type)?.value ?? ''
-  return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}`
-}
+const timeText = usageTime
 const known = (metric?: UsageMetric): metric is UsageMetric & {value: number} => metric?.value !== null && metric?.value !== undefined
 export function AuditUsage({active, adapter, archiveAdapter, reportAdapter, sharingAdapter, renderOriginal, onOpenTask, onSupport, headerActions}: {active: boolean; adapter: AuditUsageAdapter; archiveAdapter: AuditArchiveAdapter; reportAdapter: AuditReportAdapter; sharingAdapter: AuditSharingAdapter; renderOriginal?: OriginalRenderer; onOpenTask: (id: string) => void; onSupport: (notice: string) => void; headerActions?: HTMLElement | null}) {
   const [query, setQuery] = useState(() => readUsageQuery(location.search)), [search, setSearch] = useState(query.search), [page, setPage] = useState<UsagePage | null>(null)

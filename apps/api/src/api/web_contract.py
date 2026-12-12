@@ -1599,6 +1599,102 @@ class AuditUsageEntry(TypedDict):
     document_id: str | None
 
 
+class OpsUsageState(TypedDict):
+    count: int
+    points: int
+
+
+class OpsUsageStates(TypedDict):
+    charged: OpsUsageState
+    pending: OpsUsageState
+    processing: OpsUsageState
+    unknown: OpsUsageState
+    trial: OpsUsageState
+
+
+class OpsUsageChannels(TypedDict):
+    """Points by entrance: a round a Feishu Project submission was accepted as, or any other; they add up to points."""
+
+    meego: int
+    other: int
+
+
+class OpsFreeQuota(TypedDict):
+    total: int
+    used: int
+
+
+class OpsLegacyUsage(TypedDict):
+    """Legacy paid records (None while legacy cannot be read) and the legacy trial points counted as used free points."""
+
+    paid_count: int | None
+    paid_points: int | None
+    trial_points: int
+
+
+class OpsTenantUsage(TypedDict):
+    """One enterprise over all history, each figure as its own usage page states it (#390)."""
+
+    tenant_key: str
+    name: str | None
+    current: bool
+    file_count: int
+    points: int
+    states: OpsUsageStates
+    unattributed_points: int
+    channels: OpsUsageChannels
+    free: OpsFreeQuota | None
+    legacy: OpsLegacyUsage
+
+
+class OpsLegacyAvailability(TypedDict):
+    available: bool
+    unassigned_count: int | None
+
+
+class OpsUsageOverview(TypedDict):
+    as_of: str
+    timezone: str
+    legacy: OpsLegacyAvailability
+    tenants: list[OpsTenantUsage]
+
+
+class OpsInitiatorUsage(TypedDict):
+    name: str
+    file_count: int
+    points: int
+    states: OpsUsageStates
+
+
+class OpsUsageFile(TypedDict):
+    usage_id: str
+    occurred_at: str
+    debited_at: str | None
+    filename: str
+    audit_sequence: int | None
+    initiator: str
+    points: Literal[500]
+    allocation: AuditUsageAllocation
+    orders: list[AuditUsageOrder]
+    order_reason: str | None
+    settlement: AuditUsageSettlement
+    channel: Literal["meego", "other"]
+
+
+class OpsLegacyRecord(TypedDict):
+    occurred_at: str | None
+    points: int | None
+
+
+class OpsTenantUsageDetail(TypedDict):
+    as_of: str
+    timezone: str
+    tenant: OpsTenantUsage
+    initiators: list[OpsInitiatorUsage]
+    files: list[OpsUsageFile]
+    legacy_records: list[OpsLegacyRecord] | None
+
+
 class AuditUsagePage(TypedDict):
     """Read-only projection; date windows use summary.timezone, not browser time."""
 

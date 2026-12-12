@@ -2641,6 +2641,96 @@ class UsageAcceptanceTests(AuditDatabaseCase):
         self.assertIsNone(page["summary"]["consumption_count"]["value"])
         self.assertEqual(self.store.list_usage_events(self.alice)[0]["consumed_points"], 1200)
 
+    def test_operator_overview_states_each_enterprise_as_its_own_usage_page(self):
+        from api.audit_routes import register_audit_routes
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from product.db import connect
+
+        first, second = self.checked_upload("入口核对.xlsx"), self.checked_upload("另一份.pdf")
+        rule_id = self.install_release("L08")["L08"]["id"]
+        accepted = self.accepted({first.id: rule_id, second.id: rule_id})
+        approval, submission = str(uuid.uuid4()), str(uuid.uuid4())
+        with connect(self.settings, "migrator") as conn:
+            conn.execute(
+                """INSERT INTO product.usage_events (id, tenant_id, user_id, ai_item_id, consumed_points, is_free_trial, external_status)
+                VALUES (%s, %s, %s, 'test-item', 1200, false, 'unknown')""",
+                (str(uuid.uuid4()), self.alice.tenant_id, self.alice.user_id),
+            )
+            # The round came in from Feishu Project: a submission was accepted as it.
+            conn.execute(
+                """INSERT INTO product.meego_approvals (id, tenant_id, plugin_id, meego_tenant_key, project_key, scope, approved_by)
+                VALUES (%s, %s, 'plugin', 'meego-tenant', 'space', 'space', %s)""",
+                (approval, self.alice.tenant_id, self.alice.user_id),
+            )
+            conn.execute(
+                """INSERT INTO product.meego_submissions (id, tenant_id, draft_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref,
+                    input_revision, confirmation_basis_digest, target_count, state, approval_id, round_id, closed_at)
+                VALUES (%s, %s, %s, %s, 'plugin', 'meego-tenant', 'user', 'work-item', 1, 'digest', 2, 'accepted', %s, %s, now())""",
+                (submission, self.alice.tenant_id, accepted["source_draft_id"], self.alice.user_id, approval, accepted["id"]),
+            )
+            conn.execute(
+                """INSERT INTO product.trial_cutover_baselines (provider, tenant_key, ai_item_id, consumed_points, source, recorded_at)
+                VALUES ('feishu', 'legacy-trial-only', 'test-item', 300, 'test fixture', now())"""
+            )
+        app = FastAPI()
+        register_audit_routes(app, self.store, lambda request: self.alice, Mock())
+        with TestClient(app) as client:
+            own = client.get("/audit-usage?range=all").json()
+
+        overview = {row["tenant_key"]: row for row in self.store.operator_usage()["tenants"]}
+        self.assertNotIn(self.store.principal_for_fixture("carol").tenant_key, overview)
+        mine = overview[self.alice.tenant_key]
+        self.assertEqual((mine["file_count"], mine["points"], mine["unattributed_points"]), (own["total"], 2200, own["unattributed"]["points"]))
+        self.assertEqual(mine["channels"], {"meego": 1000, "other": 1200})
+        self.assertEqual(mine["free"], {"total": own["summary"]["free_total"]["value"], "used": 700})
+        self.assertEqual({state: value for state, value in mine["states"].items() if value["count"]}, {"trial": {"count": 1, "points": 500}, "pending": {"count": 1, "points": 500}})
+        self.assertEqual(overview["legacy-trial-only"]["free"], {"total": 700, "used": 300})
+        self.assertFalse(overview["legacy-trial-only"]["current"])
+
+        detail = self.store.operator_usage([self.alice.tenant_key], detail=True)["tenants"][0]
+        files = {row["usage_id"]: row for row in detail["files"]}
+        same = ("settlement", "audit_sequence", "initiator", "allocation", "orders")
+        self.assertEqual({key: [row[field] for field in same] for key, row in files.items()}, {row["usage_id"]: [row[field] for field in same] for row in own["entries"]})
+        self.assertEqual({row["channel"] for row in files.values()}, {"meego"})
+        self.assertEqual([(row["name"], row["file_count"], row["points"]) for row in detail["initiators"]], [(own["entries"][0]["initiator"], 2, 1000)])
+
+    def test_operator_states_follow_each_settlement_as_the_usage_page_does(self):
+        from collections import Counter
+
+        from product.db import connect
+
+        self.settings.feishu_free_trial_quota_points = 0
+        self.accepted(self.prepared())
+        event = self.store.list_usage_events(self.alice)[0]
+
+        def same_as_own_page(state):
+            own = self.store.list_audit_usage(self.alice, {"range": "all", "search": "", "page": 1, "page_size": 10})
+            mine = next(row for row in self.store.operator_usage()["tenants"] if row["tenant_key"] == self.alice.tenant_key)
+            self.assertEqual(Counter(row["settlement"]["state"] for row in own["entries"]), Counter({state: 1}))
+            self.assertEqual({key: value for key, value in mine["states"].items() if value["count"]}, {state: {"count": 1, "points": 500}})
+            return mine
+
+        same_as_own_page("pending")
+        self.store.claim_usage_report(self.alice, event["id"])
+        same_as_own_page("processing")
+        with connect(self.settings, "migrator") as conn:
+            conn.execute("UPDATE product.usage_events SET reporting_at = now() - INTERVAL '3 minutes' WHERE id = %s", (event["id"],))
+        same_as_own_page("unknown")
+        with connect(self.settings, "migrator") as conn:
+            conn.execute("UPDATE product.usage_events SET debit_order_id = 'verified-order', debited_at = now() WHERE id = %s", (event["id"],))
+        self.assertEqual(same_as_own_page("charged")["free"], {"total": 0, "used": 0})
+        # Legacy trial points beyond the free points count as all of them, as the usage page's remaining never goes below 0.
+        self.settings.feishu_free_trial_quota_points = 700
+        with connect(self.settings, "migrator") as conn:
+            conn.execute(
+                """INSERT INTO product.trial_cutover_baselines (provider, tenant_key, ai_item_id, consumed_points, source, recorded_at)
+                VALUES ('feishu', %s, 'test-item', 1000, 'test fixture', now())""",
+                (self.alice.tenant_key,),
+            )
+        mine = same_as_own_page("charged")
+        self.assertEqual((mine["free"], mine["legacy_trial_points"]), ({"total": 700, "used": 700}, 1000))
+
     def test_each_target_has_its_own_usage_slices(self):
         first, second = self.checked_upload("first.xlsx"), self.checked_upload("second.xlsx")
         rule_id = self.install_release("L08")["L08"]["id"]

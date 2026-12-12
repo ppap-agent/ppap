@@ -1425,6 +1425,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ops/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Usage */
+        get: operations["ops_usage_ops_usage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/usage/{tenant_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Tenant Usage */
+        get: operations["ops_tenant_usage_ops_usage__tenant_key__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/public-config": {
         parameters: {
             query?: never;
@@ -4144,6 +4178,151 @@ export interface components {
         OpenIntentList: {
             /** Intents */
             intents: components["schemas"]["OpenIntent"][];
+        };
+        /** OpsFreeQuota */
+        OpsFreeQuota: {
+            /** Total */
+            total: number;
+            /** Used */
+            used: number;
+        };
+        /** OpsInitiatorUsage */
+        OpsInitiatorUsage: {
+            /** File Count */
+            file_count: number;
+            /** Name */
+            name: string;
+            /** Points */
+            points: number;
+            states: components["schemas"]["OpsUsageStates"];
+        };
+        /** OpsLegacyAvailability */
+        OpsLegacyAvailability: {
+            /** Available */
+            available: boolean;
+            /** Unassigned Count */
+            unassigned_count: number | null;
+        };
+        /** OpsLegacyRecord */
+        OpsLegacyRecord: {
+            /** Occurred At */
+            occurred_at: string | null;
+            /** Points */
+            points: number | null;
+        };
+        /**
+         * OpsLegacyUsage
+         * @description Legacy paid records (None while legacy cannot be read) and the legacy trial points counted as used free points.
+         */
+        OpsLegacyUsage: {
+            /** Paid Count */
+            paid_count: number | null;
+            /** Paid Points */
+            paid_points: number | null;
+            /** Trial Points */
+            trial_points: number;
+        };
+        /**
+         * OpsTenantUsage
+         * @description One enterprise over all history, each figure as its own usage page states it (#390).
+         */
+        OpsTenantUsage: {
+            channels: components["schemas"]["OpsUsageChannels"];
+            /** Current */
+            current: boolean;
+            /** File Count */
+            file_count: number;
+            free: components["schemas"]["OpsFreeQuota"] | null;
+            legacy: components["schemas"]["OpsLegacyUsage"];
+            /** Name */
+            name: string | null;
+            /** Points */
+            points: number;
+            states: components["schemas"]["OpsUsageStates"];
+            /** Tenant Key */
+            tenant_key: string;
+            /** Unattributed Points */
+            unattributed_points: number;
+        };
+        /** OpsTenantUsageDetail */
+        OpsTenantUsageDetail: {
+            /** As Of */
+            as_of: string;
+            /** Files */
+            files: components["schemas"]["OpsUsageFile"][];
+            /** Initiators */
+            initiators: components["schemas"]["OpsInitiatorUsage"][];
+            /** Legacy Records */
+            legacy_records: components["schemas"]["OpsLegacyRecord"][] | null;
+            tenant: components["schemas"]["OpsTenantUsage"];
+            /** Timezone */
+            timezone: string;
+        };
+        /**
+         * OpsUsageChannels
+         * @description Points by entrance: a round a Feishu Project submission was accepted as, or any other; they add up to points.
+         */
+        OpsUsageChannels: {
+            /** Meego */
+            meego: number;
+            /** Other */
+            other: number;
+        };
+        /** OpsUsageFile */
+        OpsUsageFile: {
+            allocation: components["schemas"]["AuditUsageAllocation"];
+            /** Audit Sequence */
+            audit_sequence: number | null;
+            /**
+             * Channel
+             * @enum {string}
+             */
+            channel: "meego" | "other";
+            /** Debited At */
+            debited_at: string | null;
+            /** Filename */
+            filename: string;
+            /** Initiator */
+            initiator: string;
+            /** Occurred At */
+            occurred_at: string;
+            /** Order Reason */
+            order_reason: string | null;
+            /** Orders */
+            orders: components["schemas"]["AuditUsageOrder"][];
+            /**
+             * Points
+             * @constant
+             */
+            points: 500;
+            settlement: components["schemas"]["AuditUsageSettlement"];
+            /** Usage Id */
+            usage_id: string;
+        };
+        /** OpsUsageOverview */
+        OpsUsageOverview: {
+            /** As Of */
+            as_of: string;
+            legacy: components["schemas"]["OpsLegacyAvailability"];
+            /** Tenants */
+            tenants: components["schemas"]["OpsTenantUsage"][];
+            /** Timezone */
+            timezone: string;
+        };
+        /** OpsUsageState */
+        OpsUsageState: {
+            /** Count */
+            count: number;
+            /** Points */
+            points: number;
+        };
+        /** OpsUsageStates */
+        OpsUsageStates: {
+            charged: components["schemas"]["OpsUsageState"];
+            pending: components["schemas"]["OpsUsageState"];
+            processing: components["schemas"]["OpsUsageState"];
+            trial: components["schemas"]["OpsUsageState"];
+            unknown: components["schemas"]["OpsUsageState"];
         };
         /** PdfBlockLocator */
         PdfBlockLocator: {
@@ -8848,6 +9027,57 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_usage_ops_usage_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsUsageOverview"];
+                };
+            };
+        };
+    };
+    ops_tenant_usage_ops_usage__tenant_key__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsTenantUsageDetail"];
                 };
             };
             /** @description Validation Error */

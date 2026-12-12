@@ -32,7 +32,13 @@ export default defineConfig({
       configureServer(server) {
         server.middlewares.use((req, res, next) => {
           const url = new URL(req.url || '/', 'http://127.0.0.1')
-          if (url.pathname !== '/runtime-config.json' && url.pathname !== '/addon/runtime-config.json') {
+          // The back office is one page at /ops and /ops/<enterprise>, as the production server answers it.
+          if (url.pathname === '/ops' || /^\/ops\/[^/.]+\/?$/.test(url.pathname)) {
+            req.url = '/ops.html' + url.search
+            next()
+            return
+          }
+          if (!['/runtime-config.json', '/addon/runtime-config.json', '/ops/runtime-config.json'].includes(url.pathname)) {
             next()
             return
           }
@@ -47,9 +53,10 @@ export default defineConfig({
   experimental: {
     // The Docs add-on runs in a frame inside Feishu, where no edition cookie is sent, and the
     // production proxy only routes /addon without one. Its page therefore loads everything
-    // from /addon/…; scripts and styles then find their siblings relatively.
+    // from /addon/…; scripts and styles then find their siblings relatively. The back office
+    // (/ops) is reached the same way, whichever edition the operator last used.
     renderBuiltUrl(filename, {hostType, hostId}) {
-      if (hostType === 'html') return (hostId.endsWith('addon.html') ? '/addon/' : '/') + filename
+      if (hostType === 'html') return (hostId.endsWith('addon.html') ? '/addon/' : hostId.endsWith('ops.html') ? '/ops/' : '/') + filename
       return {relative: true}
     },
   },
@@ -59,6 +66,7 @@ export default defineConfig({
       input: {
         app: path.resolve(__dirname, 'index.html'),
         addon: path.resolve(__dirname, 'addon.html'),
+        ops: path.resolve(__dirname, 'ops.html'),
       },
     },
   },

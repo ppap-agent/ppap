@@ -16,6 +16,14 @@ export type AuditUsageAdapter = {
 export const settlementStates = ['charged', 'pending', 'processing', 'unknown', 'trial'] as const
 /** How a charge stands, in the words the usage page, the result page and receipts all use. */
 export const settlementLabels = {charged: '已扣费', pending: '待扣费', processing: '扣费处理中', unknown: '待确认', trial: '免费额度已扣'} as const
+/** The badge each settlement shows with, wherever a charge is listed. */
+export const settlementTones = {charged: 'success', pending: 'warning', processing: 'info', unknown: 'warning', trial: 'outline'} as const
+/** 2026-11-09 14:32 in the ledger's own time zone. */
+export function usageTime(value: string, timezone: string) {
+  const parts = new Intl.DateTimeFormat('en', {timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'}).formatToParts(new Date(value))
+  const part = (type: string) => parts.find(row => row.type === type)?.value ?? ''
+  return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}`
+}
 export const usageNotices = {
   ai_disabled: '飞书AI包开关已关闭，请联系管理员在飞书管理后台启用或联系我们获取免费额度',
   no_package: '提示：试用额度不足，且未采购飞书AI包，请联系管理员在飞书管理后台进行充值或联系我们获取免费额度',

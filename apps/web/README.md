@@ -51,6 +51,8 @@ DocumentServer 仅绑定本机 8082；生产需使用受信任的 DocumentServer
 
 平台运营人员在 `/ops` 查看所有企业的用量和扣费，并维护线上配置。设计、口径、配置项名单和分步见 [#390](https://github.com/ppap-agent/ppap/issues/390)。
 
+它是独立页面（`ops.html`，源码在 `src/ops/`），有自己的顶栏，不进 PPAP 审核的导航。和云文档插件一样，脚本、样式和 `runtime-config.json` 都从 `/ops/` 下加载，入口代理不看版本 Cookie 就把 `/ops` 交给新版；接口与授权见 [API 合同](../api/README.md#授权与签字)。
+
 ### 运营后台验收
 
 写法遵循[现网验收](../../tests/README.md#现网验收)。下面是判定所依据的规格；逐步操作、检测算法、命令和阈值写在 `tests/live/ops/` 的验收脚本里。

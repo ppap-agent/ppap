@@ -1068,6 +1068,9 @@ def create_app(
     register_intent_routes(app, session_of)
     register_receipt_routes(app, store, session_of)
     register_usage_search_route(app, store, settings)
+    from api.ops import register_ops_routes
+
+    register_ops_routes(app, store, settings, session_of, http)
     wc.add_ui_contract(app)
     if settings.mcp_enabled:
         from api.mcp_server import install_mcp

@@ -29,8 +29,9 @@ export let apiUrl = ''
 export let profile = ''
 export let feishuAppId = ''
 export let personalDriveUpload = false
-export async function connect() {
-  const runtime = await fetch('/runtime-config.json').then(r => r.json())
+/** A page served under its own prefix (the back office at /ops) reads its runtime config there too. */
+export async function connect(runtimeConfig = '/runtime-config.json') {
+  const runtime = await fetch(runtimeConfig).then(r => r.json())
   apiUrl = runtime.api_url
   const config = await request<PublicConfig>('/public-config')
   apiUrl = runtime.api_url || config.api_url; profile = config.profile

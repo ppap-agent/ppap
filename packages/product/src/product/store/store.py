@@ -1887,7 +1887,7 @@ class AuthStore:
         ).fetchone()
         return {"request_id": str(row[0]), "state": (row[1] or {}).get("state", "pending"), "reason": (row[1] or {}).get("reason")} if row else None
 
-    def _archive_rows(self, conn, principal: Principal) -> list:
+    def _archive_rows(self, conn, tenant_id: str) -> list:
         return conn.execute(
             """WITH history AS (SELECT d.id, i.file_version_id, s.object_kind, s.object_ref, a.created_at,
                 a.id AS round_id, f.file_id, f.original_filename, matched.metadata,
@@ -1913,7 +1913,7 @@ class AuthStore:
             SELECT id, file_version_id, object_kind, object_ref, created_at, sequence,
                 original_filename, metadata, document_type, display_values, archive_updated_at, round_id FROM history h
             ORDER BY created_at, round_id, file_version_id""",
-            (principal.tenant_id,),
+            (tenant_id,),
         ).fetchall()
 
     @staticmethod
@@ -2029,7 +2029,7 @@ class AuthStore:
 
         with self._conn() as conn, conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            rows = self._archive_rows(conn, principal)
+            rows = self._archive_rows(conn, principal.tenant_id)
             summaries: dict[str, dict] = {}
             for row in rows:
                 document_id = self._archive_document_id(principal, row)
@@ -2058,7 +2058,7 @@ class AuthStore:
     def read_audit_history(self, principal: Principal, document_id: str, reference: dict | None = None) -> dict:
         with self._conn() as conn, conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            rows = [row for row in self._archive_rows(conn, principal) if self._archive_document_id(principal, row) == document_id]
+            rows = [row for row in self._archive_rows(conn, principal.tenant_id) if self._archive_document_id(principal, row) == document_id]
             if reference is not None:
                 rows = [row for row in rows if str(row[0]) == reference.get("task_id") and str(row[1]) == reference.get("file_version_id")]
             record = self._archive_records(conn, principal, rows, details=reference is not None).get(document_id)
@@ -5007,33 +5007,51 @@ class AuthStore:
             tenant = conn.execute("SELECT display_name FROM product.tenants WHERE id = %s", (principal.tenant_id,)).fetchone()
             if tenant is None:
                 raise KeyError("missing")
-            with conn.cursor(row_factory=dict_row) as cur:
-                cur.execute(
-                    """SELECT u.*, a.source_draft_id::text AS task_id, a.result_attempt, a.created_at AS accepted_at,
-                        f.original_filename AS filename, COALESCE(NULLIF(identity.display_name, ''), '发起人信息不可用') AS initiator,
-                        d.task_day, d.task_sequence
-                    FROM product.usage_events u
-                    LEFT JOIN product.audit_rounds a ON a.id = u.round_id AND a.tenant_id = u.tenant_id
-                    LEFT JOIN product.audit_drafts d ON d.id = a.source_draft_id AND d.tenant_id = a.tenant_id
-                    LEFT JOIN product.file_versions f ON f.id = u.file_version_id AND f.tenant_id = u.tenant_id
-                    LEFT JOIN LATERAL (SELECT i.display_name FROM product.identities i
-                        WHERE i.user_id = u.user_id AND i.provider = %s AND i.app_id = %s AND i.tenant_key = %s
-                        ORDER BY i.created_at, i.id LIMIT 1) identity ON true
-                    WHERE u.tenant_id = %s ORDER BY u.created_at, u.id""",
-                    (principal.provider, principal.app_id, principal.tenant_key, principal.tenant_id),
-                )
-                rows = [{**row, **self.usage_event_public(row)} for row in cur.fetchall()]
-            item_id = self.settings.feishu_ai_item_id.strip()
-            if item_id:
-                total = self._trial_quota(conn, principal.tenant_id)
-                free: dict = {
-                    "free_total": {"value": total, "reason": None},
-                    "free_remaining": {"value": remaining_trial_points(total, self._trial_ledger_consumed(conn, principal.tenant_id, item_id)), "reason": None},
-                }
-            else:
-                free = {key: {"value": None, "reason": "尚未确认当前企业的用量项目与免费额度。"} for key in ("free_total", "free_remaining")}
-            archive = {(str(row[0]), str(row[1])): {"document_id": self._archive_document_id(principal, row), "sequence": row[5]} for row in self._archive_rows(conn, principal)}
+            rows = self._usage_ledger(conn, principal.tenant_id, principal.provider, principal.app_id, principal.tenant_key)
+            free = self._usage_free(conn, principal.tenant_id)
+            archive = {(str(row[0]), str(row[1])): {"document_id": self._archive_document_id(principal, row), "sequence": row[5]} for row in self._archive_rows(conn, principal.tenant_id)}
             return usage_page(rows, query, {"id": principal.tenant_id, "name": tenant[0]}, free, archive, _now(), every_entry=every_entry)
+
+    def _usage_ledger(self, conn, tenant_id: str, provider: str, app_id: str | None, tenant_key: str) -> list[dict]:
+        """The tenant's usage slices with what the usage page shows of each: file, initiator (as named under the reader's
+        app, or under any app when none is given), acceptance. The enterprise's own page and the operators' overview
+        read the same rows (#390)."""
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                """SELECT u.*, a.source_draft_id::text AS task_id, a.result_attempt, a.created_at AS accepted_at,
+                    f.original_filename AS filename, COALESCE(NULLIF(identity.display_name, ''), '发起人信息不可用') AS initiator,
+                    d.task_day, d.task_sequence
+                FROM product.usage_events u
+                LEFT JOIN product.audit_rounds a ON a.id = u.round_id AND a.tenant_id = u.tenant_id
+                LEFT JOIN product.audit_drafts d ON d.id = a.source_draft_id AND d.tenant_id = a.tenant_id
+                LEFT JOIN product.file_versions f ON f.id = u.file_version_id AND f.tenant_id = u.tenant_id
+                LEFT JOIN LATERAL (SELECT i.display_name FROM product.identities i
+                    WHERE i.user_id = u.user_id AND i.provider = %s AND (%s::text IS NULL OR i.app_id = %s) AND i.tenant_key = %s
+                    ORDER BY i.created_at, i.id LIMIT 1) identity ON true
+                WHERE u.tenant_id = %s ORDER BY u.created_at, u.id""",
+                (provider, app_id, app_id, tenant_key, tenant_id),
+            )
+            return [{**row, **self.usage_event_public(row)} for row in cur.fetchall()]
+
+    def _usage_free(self, conn, tenant_id: str) -> dict:
+        """The tenant's free trial points as the usage page states them; unknown without the usage item."""
+        item_id = self.settings.feishu_ai_item_id.strip()
+        if not item_id:
+            return {key: {"value": None, "reason": "尚未确认当前企业的用量项目与免费额度。"} for key in ("free_total", "free_remaining")}
+        total = self._trial_quota(conn, tenant_id)
+        return {
+            "free_total": {"value": total, "reason": None},
+            "free_remaining": {"value": remaining_trial_points(total, self._trial_ledger_consumed(conn, tenant_id, item_id)), "reason": None},
+        }
+
+    def operator_usage(self, keys: list[str] | None = None, *, detail: bool = False) -> dict:
+        """Enterprises' usage for platform operators (#390): every listed one, or the named ones (with initiators and
+        files when `detail`). Read-only."""
+        from .operator_usage import operator_usage
+
+        with self._conn() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            return operator_usage(self, conn, keys, _now(), detail=detail)
 
     def _usage_rows(self, conn, principal, limit, offset, since, until):
         with conn.cursor(row_factory=dict_row) as cur:

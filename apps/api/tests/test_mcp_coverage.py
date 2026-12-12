@@ -69,6 +69,8 @@ LEFT_TO_WEB = {
     "/audit-customers/default": "网页记住的默认客户",
     "/audit-usage": "网页费用明细",
     "/audit-usage/export": "网页导出 CSV",
+    "/ops/usage": "运营后台只接受运营人员本人的网页登录",
+    "/ops/usage/": "运营后台只接受运营人员本人的网页登录",
     "/template-library": "模板下载只在网页",
     "/template-library/": "模板下载只在网页",
     "/template-submissions": "网页提交模板需求",
