@@ -760,3 +760,11 @@ def test_pfmea_measure_compares_either_name_containment(chain, step, operation, 
     _change(chain, "N02", {"A11": step})
     _change(chain, "N03", {"B11": operation, "H11": "卡尺"})
     _verify("N03:9", chain, status)
+
+
+def test_a_formula_in_an_unrelated_process_column_cannot_hide_a_header_gap_or_change_a_feature(chain):
+    _change(chain, "N05", {"E1": None, "A6": "#REF!"})
+    _verify("N05:1", chain, "NG")
+    _verify("N05:9", chain, "PASS")
+    _change(chain, "N05", {"E1": "=1/0"})
+    _verify("N05:1", chain, "UNABLE")

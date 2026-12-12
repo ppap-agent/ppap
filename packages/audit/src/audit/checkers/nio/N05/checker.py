@@ -30,6 +30,7 @@ from audit.checker_lib.nio.proof_shard_c import (
     result_cell,
     scl_entries,
     scl_sheet,
+    span,
     split_lines,
     table_rows,
     workbook,
@@ -64,14 +65,22 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         sheets, scope = named_sheets(carrier, include=FLOW_NAMES, visible=False)
         if not sheets:
             proof.miss("未找到过程流程图工作表", *scope.searched_sources)
+        # A detail table begins at the paired process headings. Its rows are not
+        # part of the metadata search, even if a process name happens to say “版本”.
+        windows = []
+        for sheet in sheets:
+            number = find_label(sheet, ("工序号", "工序编号"), exact=True)
+            name = find_label(sheet, ("工序名称",), exact=True)
+            end = name[0] if name and number and name[0] == number[0] else sheet.max_row
+            windows.append((sheet, end, span(carrier, sheet, end=end)))
         for label, aliases in _HEADINGS.items() if sheets else ():
-            for sheet in sheets:
-                pos = find_label(sheet, aliases, rows=80, cols=80, exact=True)
+            for sheet, end, _ in windows:
+                pos = find_label(sheet, aliases, rows=end, cols=sheet.max_column, exact=True)
                 if pos is not None:
                     proof.empty(label, positioned_value(carrier, sheet, *pos, revision=label == "修订日期字段"))
                     break
             else:
-                proof.miss(f"缺少“{label}”", *scope.searched_sources, requirement=f"填写“{label}”")
+                proof.miss(f"缺少“{label}”", *(area for _, _, area in windows), requirement=f"填写“{label}”")
         return proof.finish()
 
 

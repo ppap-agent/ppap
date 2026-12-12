@@ -375,7 +375,10 @@ def cross_rows(carrier: CarrierWorkbook, aliases: dict[str, list[str]], required
         if row_keys and row_keys <= header_keys and not any(item.unread for item in values.values()):
             continue
         rows.append(LocatedRow(number, values))
-    return Rows(tuple(rows), _original_scope(span(carrier, sheet, end=end)), headers, (sheet, first - 1))
+    # The comparison covers the bound columns, including their headings. Other columns
+    # (e.g. a broken process-number formula) are not operands of this comparison.
+    searched = (span(carrier, sheet, start=heading, end=end, left=col, right=col) for col, _, heading in sorted(set(best.values())))
+    return Rows(tuple(rows), _original_scope(*dict.fromkeys(searched)), headers, (sheet, first - 1))
 
 
 def table_rows(
