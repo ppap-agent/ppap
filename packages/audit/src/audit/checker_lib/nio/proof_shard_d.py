@@ -17,15 +17,14 @@ from typing import Any, Literal
 
 from documents.original import Original
 from documents.table.address import ref
-from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.checker_lib.psw import Form, prove_carrier, prove_pdf, unlocated_warrant
+from audit.checker_lib.psw import WEIGHT_ALIASES, Form, prove_carrier, prove_pdf, unlocated_warrant
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.checkers.psw_visual_evidence import PswPolicy
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange
+from audit.models import ExcelRange
 from audit.proofs import (
     ClauseProof,
     ConditionalCriterion,
@@ -56,7 +55,6 @@ from audit.tools.carrier_proofs import (
 )
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec, WorksheetFacts
-from audit.tools.layout_extractors import bind_fields as bind_raw
 
 NIO_PSW = PswPolicy(typed_signature=False, date="required_date", comment_below=True, filled_disposition=True)
 
@@ -788,9 +786,8 @@ ANNUAL_SAMPLES = {"样本数量": ColumnBindSpec(("样本数量",))}
 PSW_TYPE = PpapDocumentType.PSW
 PSW_FORMATS = DOCX_TABLE_FORMATS
 _NOTHING = {"", "none", "nan"}
-_WEIGHT_ALIASES = ("重量(kg):", "重量(kg)", "weight (kg）", "weight (kg)", "weight(kg)", "重量")
 PSW_FIELDS: dict[str, tuple[str, ...]] = {
-    "重量(kg)": _WEIGHT_ALIASES,
+    "重量(kg)": WEIGHT_ALIASES,
     "零件名称": ("零件名称", "product"),
     "理想汽车零件号": ("理想汽车零件号", "lipartnumber"),
     "供方料号": ("供方料号", "vendorpartnumber", "vendorpar"),
@@ -839,7 +836,6 @@ _LABEL_NOISE = (
 )
 _DRAWING_NOISE = frozenset({"模具穴号", "模具穴号:", "模具穴号：", "toolcavity", "tool cavity", "toolcavity:", "tool cavity #", "tool cavity#", "toolcavity#", "shown on drawing number"})
 PSW_REQUIREMENT = {
-    2: "“重量”须为数值且保留小数点后四位",
     3: "保证书印章文字须以“公司”结尾，否则须有盖有公司章的部门章授权声明",
     4: "“供应商名称/供应商代码”须为“总公司名称/代码”格式",
     5: "“经授权的供方代表签字”和“盖章”缺一不可",
@@ -850,7 +846,6 @@ PSW_REQUIREMENT = {
     10: "条件批准须填写补充评论",
 }
 PSW_QUOTES = {
-    2: ("“重量”对应的内容必须为数值",),
     3: ("识别“零件提交保证书”中是否包含印章",),
     4: ("“供应商名称/供应商代码”的内容是否为“总公司名称/代码”这种格式",),
     5: ("“经授权的供方代表签字”和“盖章”缺一不可",),
@@ -887,17 +882,6 @@ def effective_value(value: object, missing: frozenset[str] = frozenset()) -> boo
     if str(value or "").strip().lower() in missing or compacted in missing:
         return False
     return label_token(value) not in _NOISE
-
-
-def displayed_places(number_format: str) -> int | None:
-    """Decimal places Excel shows for a stored number; None when the format does not fix them."""
-    section = str(number_format or "").split(";", 1)[0]
-    section = re.sub(r'"[^"]*"|\\.|\[[^\]]*\]', "", section)
-    if not section or section.lower() == "general" or "%" in section or "e" in section.lower():
-        return None
-    if "." not in section:
-        return 0 if re.search(r"[0#?]", section) else None
-    return len(section.split(".", 1)[1]) - len(section.split(".", 1)[1].lstrip("0#?"))
 
 
 @dataclass
@@ -942,41 +926,6 @@ def psw_gap(p: Psw, base: str, reason: str, *sources: EvidenceSource | None) -> 
 def psw_fail(p: Psw, base: str, observation: str, sources: Sequence[EvidenceSource | None] = (), *, scope: ReadScope | None = None) -> None:
     searched = tuple(source for source in sources if source is not None) or (p.whole(),)
     p.draft.fail(base, PSW_REQUIREMENT[p.rule_no], observation, searched, quotes=PSW_QUOTES[p.rule_no], scope=scope)
-
-
-def bind_weight(p: Psw) -> tuple[RawFact[Any], RawFact[Any], ReadScope]:
-    spec = {"重量": field_spec(*_WEIGHT_ALIASES, max_offset=10)}
-    raw, _ = bind_raw(p.sheet, spec, file_version_id=p.carrier.file_version_id, max_rows=60, max_cols=30, uncomputed=p.carrier.uncomputed)
-    facts, scope = p.carrier.bind_fields(p.sheet, spec, max_rows=60, max_cols=30)
-    return raw["重量"], facts["重量"], scope
-
-
-def psw_weight(p: Psw) -> Proof:
-    raw_fact, fact, scope = bind_weight(p)
-    if not p.draft.filled("weight", "重量", fact, ("none", "nan"), quotes=PSW_QUOTES[2], scope=scope, absent="“零件提交保证书”须含“重量”字段"):
-        return p.draft.finish(scope)
-    assert isinstance(fact, Read) and isinstance(raw_fact, Read)
-    value = raw_fact.raw
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and isinstance(raw_fact.source.locator, ExcelCell):
-        row, col = coordinate_to_tuple(raw_fact.source.locator.cell)
-        places = displayed_places(p.sheet.cell(row, col).number_format)
-        if places is not None:
-            if places == 4:
-                p.draft.witness(fact.source)
-            else:
-                psw_fail(p, "weight", f"重量小数位数应为4位，识别值={value:.{places}f}，小数位={places}", [fact.source])
-            return p.draft.finish(scope, summary="重量为数值且保留小数点后四位")
-    shown = str(value or "").replace("\n", "").replace("\r", "").strip()
-    number = re.search(r"[-+]?\d+(?:\.\d+)?", shown.replace(",", ""))
-    if number is None:
-        psw_fail(p, "weight", f"重量字段非数值，识别值={shown or '空'}", [fact.source])
-    else:
-        digits = number.group(0).split(".", 1)[1] if "." in number.group(0) else ""
-        if len(digits) == 4:
-            p.draft.witness(fact.source)
-        else:
-            psw_fail(p, "weight", f"重量小数位数应为4位，识别值={number.group(0)}，小数位={len(digits)}", [fact.source])
-    return p.draft.finish(scope, summary="重量为数值且保留小数点后四位")
 
 
 def supplier_label(grid: WorksheetFacts) -> tuple[int, int] | None:
@@ -1075,15 +1024,10 @@ def psw_structure(doc: Original, batch: GroupContextInput, clause_id: str, rule_
             if carrier.source_format == "docx" and (rule_no in {3, 5} or rule_no in {7, 8, 9, 10} and carrier.issue and carrier.issue.kind == "ambiguous_table"):
                 return unlocated_warrant(carrier, rule_no)
             return issue_proof(carrier, rule_text=rule_text, requirement=PSW_REQUIREMENT[rule_no], preferred_quotes=PSW_QUOTES[rule_no])
-        if carrier.source_format == "docx" and rule_no not in {3, 5}:
-            try:
-                doc.snapshot  # noqa: B018 - every located cell is cited against this snapshot
-            except Exception as exc:
-                raise UnreadableOriginal("DOCX 原件无法逐格定位，尚未取得业务结论。", None) from exc
         draft = Draft(carrier, rule_text, PSW_QUOTES[rule_no])
         sheet = psw_main_sheet(carrier)
         audit = audit_of(doc, batch)
-        structure = {2: psw_weight, 4: psw_supplier, 6: psw_required}
+        structure = {4: psw_supplier, 6: psw_required}
         if rule_no in structure:
             return structure[rule_no](Psw(carrier, sheet, draft, rule_no))
         return prove_carrier(Form(doc, audit, carrier, sheet), rule_no, rule_text=rule_text, policy=NIO_PSW, today=batch.audit_date)

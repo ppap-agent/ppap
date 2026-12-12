@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Literal
 
 from documents.files.text_rows import scanned_pages
+from documents.original import Original
 
-from audit.engine.checkers.text_evidence import _fragments, _source
+from audit.engine.checkers.text_evidence import native_fragments
 from audit.engine.rule_engine import ReadAbort
-from audit.models import ModelObservation
+from audit.models import ExcelCell, Locator, ModelObservation, PdfBlock, WordCell, WordParagraph
 from audit.tools.batch import version_of
 from audit.tools.text import read_facts
 
@@ -45,50 +47,70 @@ _INSTRUCTIONS = (
 )
 
 
-def read_releases(witness, items, *, item_role="尺寸项号"):
-    """Batch only the pending native releases. An unobserved original cannot prove non-coverage."""
-    instructions = _INSTRUCTIONS if item_role == "尺寸项号" else _INSTRUCTIONS.replace("尺寸超差项", "不合格项目").replace("尺寸项号", item_role).replace("实测偏差", "不合格项目")
-    sources, evidence = {}, {}
-    for doc, item in enumerate(items):
-        path, digest = _source(item, {})
-        if path.suffix.lower() not in {".pdf", ".docx", ".xlsx", ".xlsm", ".xls"} or scanned_pages(str(path)):
-            continue
-        fragments, complete = _fragments(path)
-        if not complete or not fragments or len(fragments) > 120:
-            continue
-        for index, fragment in enumerate(fragments):
-            # Distinct documents cannot lend an issuer or subject to one another.
-            loc = fragment["locator"]
-            key = f"d{doc}:{index}@{loc.get('sheet', loc.get('table', loc.get('page', 'body')))}:{loc.get('cell', loc.get('row', loc.get('paragraph', loc.get('block', index))))}"
-            sources[key] = fragment["text"]
-            evidence[key] = (version_of(item), {**loc, "source_sha256": digest})
-    if not sources:
-        return {}
+def _address(location: Locator) -> str:
+    if isinstance(location, ExcelCell):
+        return f"{location.sheet}:{location.cell}"
+    if isinstance(location, WordCell):
+        return f"{location.table}:{location.row}:{location.column}"
+    if isinstance(location, WordParagraph):
+        return f"p{location.paragraph}"
+    assert isinstance(location, PdfBlock)
+    return f"{location.page}:{location.block}"
+
+
+def _record(location: Locator) -> tuple[str | int, str | int] | None:
+    if isinstance(location, ExcelCell):
+        return location.sheet, location.cell.lstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    if isinstance(location, WordCell):
+        return location.table, location.row
+    return None
+
+
+def _read_release(doc: Original, instructions: str, witness) -> list[_Decision]:
+    fragments = native_fragments(doc)
+    if not fragments:
+        return []
+    locations = {f"{i}@{_address(loc)}": loc for i, loc in enumerate(fragments)}
+    sources = {key: fragments[loc] for key, loc in locations.items()}
     try:
         result = read_facts("uaes_ir_release", sources=sources, instructions=instructions, result=_Decisions)
-    except ReadAbort as e:
-        if e.status != "UNABLE":
+    except ReadAbort as exc:
+        if exc.status != "UNABLE":
             raise
-        return {}
+        return []
     if result.coverage != "complete":
-        return {}
-    grouped = {}
+        return []
+    used: dict[str, None] = {}
     for event in result.decisions:
-        origin = evidence.get(event.statement.source)
-        fields = [f for f in (event.issuer, event.part, event.supplier, event.item, event.specification, event.statement) if f is not None]
-        if not origin or any(f.source not in evidence or evidence[f.source][0] != origin[0] for f in fields):
-            return {}
-        for f in fields:
-            text = sources[f.source]
-            if not f.value.strip() or f.value not in text:
-                return {}
-            # A shorter identifier cannot become a different issuer, subject or item.
-            if f is not event.statement and not re.search(rf"(?<![\w.±/-]){re.escape(f.value)}(?![\w.±/-])", text, re.ASCII):
-                return {}
-            if f is event.statement and text.strip() != f.value.strip():
-                return {}
-        for f in fields:
-            version, locator = evidence[f.source]
-            witness(locator, sources[f.source], version)
-        grouped.setdefault(origin[0], []).append(event)
+        for field in (event.issuer, event.part, event.supplier, event.item, event.specification, event.statement):
+            if field is None:
+                continue
+            text = sources.get(field.source)
+            if not text or not field.value.strip():
+                return []
+            if field is event.statement:
+                if text.strip() != field.value.strip():
+                    return []
+            elif not re.search(rf"(?<![\w.±/-]){re.escape(field.value)}(?![\w.±/-])", text, re.ASCII):
+                return []
+            used[field.source] = None
+        statement = _record(locations[event.statement.source])
+        if statement and any(field and _record(locations[field.source]) != statement for field in (event.item, event.specification)):
+            return []
+    for key in used:
+        witness(locations[key], sources[key], doc.file_version_id)
+    return result.decisions
+
+
+def read_releases(witness, items, *, item_role="尺寸项号"):
+    """Read each original independently and never commit a partially validated release."""
+    instructions = _INSTRUCTIONS if item_role == "尺寸项号" else _INSTRUCTIONS.replace("尺寸超差项", "不合格项目").replace("尺寸项号", item_role).replace("实测偏差", "不合格项目")
+    grouped = {}
+    for item in items:
+        path = Path(item.file_metadata.get("source_pdf_url") or item.file_url)
+        if path.suffix.lower() not in {".pdf", ".docx", ".xlsx", ".xlsm", ".xls"} or scanned_pages(str(path)):
+            continue
+        doc = Original(version_of(item), path)
+        if records := _read_release(doc, instructions, witness):
+            grouped[doc.file_version_id] = records
     return grouped

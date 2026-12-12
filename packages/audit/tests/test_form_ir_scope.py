@@ -415,3 +415,41 @@ def test_a_proved_field_failure_does_not_open_the_explanation_reference(tmp_path
     result = warrant.clause_1(doc)
     assert result.status == "NG" and not opened and result.proof is not None
     assert any(isinstance(point, UnreadGap) for point in result.proof.proof_points())
+
+
+@pytest.mark.parametrize("mode", ["full", "other_row", "bad_second", "long"])
+def test_customer_release_observations_require_the_original_record(tmp_path, monkeypatch, mode):
+    from audit.checker_lib.uaes import inspection_release as release
+    from audit.models import ExcelCell
+
+    path = tmp_path / "release.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["UAES", "PN-1", "D1", "同意放行"])
+    sheet.append(["UAES", "PN-1", "D2", "拒绝放行"])
+    if mode == "long":
+        for i in range(120):
+            sheet.append([str(i)])
+    book.save(path)
+    book.close()
+
+    def read(task, *, sources, result, **kwargs):
+        def field(value):
+            return {"source": next(key for key, text in sources.items() if text == value), "value": value}
+
+        record = dict(issuer=field("UAES"), part=field("PN-1"), supplier=None, item=field("D2" if mode == "other_row" else "D1"), specification=None, statement=field("同意放行"), action="accepted")
+        records = [record]
+        if mode == "bad_second":
+            records.append({**record, "statement": {**field("拒绝放行"), "value": "放行"}})
+        return result.model_validate({"coverage": "complete", "decisions": records})
+
+    monkeypatch.setattr(release, "read_facts", read)
+    seen = []
+    item = AuditInput(audit_id="release", file_url=str(path))
+    result = release.read_releases(lambda *args: seen.append(args), [item])
+    if mode in {"full", "long"}:
+        assert result["release"][0].action == "accepted"
+        assert all(isinstance(loc, ExcelCell) and version == "release" for loc, _, version in seen)
+        assert {loc.cell for loc, _, _ in seen} == {"A1", "B1", "C1", "D1"}
+    else:
+        assert not result and not seen

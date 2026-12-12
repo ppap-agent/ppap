@@ -612,14 +612,17 @@ def test_merged_rr_reading_counts_as_one_sample_cell(tmp_path):
     assert "评价人A缺少 1 个独立读数" in proof.derive_reason()
 
 
-@pytest.mark.parametrize(("signed_approval", "converted_approval", "expected"), [("y", " y ", "PASS"), ("", "y", "UNABLE"), ("", None, "NG")])
-def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, monkeypatch, native_table_pdf, signed_approval, converted_approval, expected):
+@pytest.mark.parametrize(("signed_approval", "converted_approval", "marked", "expected"), [("y", " y ", True, "PASS"), ("", "y", True, "UNABLE"), ("", None, True, "NG"), ("", None, False, "UNABLE")])
+def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, monkeypatch, native_table_pdf, signed_approval, converted_approval, marked, expected):
     source = tmp_path / "supplier.pdf"
-    regions = native_table_pdf(source, [("Part", "Mass", "Approval"), ("A001", "0.123", signed_approval)])
-    regions["M2"] = regions.pop("C2")
+    regions = native_table_pdf(source, [("零件号", "单件重量", "国产", "进口", "完成PPAP"), ("A001", "0.123", "×" if marked else None, None, signed_approval)])
+    for row in (1, 2):
+        for src, dst in zip("CDE", "JKM", strict=True):
+            regions[f"{dst}{row}"] = regions.pop(f"{src}{row}")
     converted = tmp_path / "converted.xlsx"
     book = Workbook()
     _supplier(book, 1)
+    book.active["K2"] = None
     book.active["M2"] = converted_approval
     book.save(converted)
     book.close()
@@ -751,3 +754,35 @@ def test_missing_table_needs_the_actual_header_search_not_only_the_tab_name(tmp_
     proof = _proof(Original("target", path), clause_id, "规则 1")
     assert proof.status == status
     assert any(isinstance(s.locator, ExcelRange) and s.locator.end == "B2" for s in proof.cited_sources())
+
+
+@pytest.mark.parametrize(("number", "cell", "invalid"), [(1, "B3", 0.125), (2, "E3", "-"), (3, "I3", "√")])
+def test_supplier_merged_part_checks_every_subrow(tmp_path, number, cell, invalid):
+    book = Workbook()
+    _supplier(book, 0)
+    sheet = book.active
+    sheet.append([c.value for c in sheet[2]])
+    sheet.merge_cells("A2:A3")
+    sheet[cell] = invalid
+    path = tmp_path / "supplier.xlsx"
+    book.save(path)
+    book.close()
+    assert _proof(Original("target", path), f"L04:{number}", "审核零件清单").status == "NG"
+
+
+@pytest.mark.parametrize(("outsourced", "status"), [(None, "PASS"), ("×", "NG")])
+def test_approval_continuation_depends_on_first_part_and_its_own_condition(tmp_path, outsourced, status):
+    book = Workbook()
+    _supplier(book, 0)
+    sheet = book.active
+    sheet["A3"] = "=Z100"
+    sheet["B3"] = 0.1234
+    sheet["J3"] = outsourced
+    sheet["M3"] = "N"
+    path = tmp_path / "continuation.xlsx"
+    book.save(path)
+    book.close()
+    proof = _proof(Original("target", path), "L04:4", "从首个零件号起检查外协行")
+    assert proof.status == status
+    if outsourced:
+        assert proof.proof_points()[0].source.locator.cell == "M3"

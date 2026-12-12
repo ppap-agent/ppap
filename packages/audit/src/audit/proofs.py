@@ -1152,15 +1152,25 @@ FieldCriterion = ScalarCriterion | RelationCriterion | tuple[ScalarCriterion | R
 
 
 @dataclass(frozen=True)
+class DecimalPlaces:
+    """A printed number may include units. A numeric cell may instead meet the rule by its raw value."""
+
+    places: int
+    basis: Literal["printed_number", "numeric_cell"]
+
+
+@dataclass(frozen=True)
 class EachCriterion:
     """Apply one frozen predicate to every occurrence selected from a table."""
 
     customer: str
     subjects: tuple[str, ...]
-    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect
+    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect | DecimalPlaces
     field: str | None = None
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
+        if isinstance(self.predicate, DecimalPlaces):
+            return {}  # The original display format is part of this check.
         return dict.fromkeys(self.fields, self.predicate)
 
     @property
@@ -1169,20 +1179,39 @@ class EachCriterion:
 
 
 @dataclass(frozen=True)
+class ExactlyOne:
+    role: str
+    selected: NonEmptyExpect
+
+
+@dataclass(frozen=True)
 class EachRow:
-    """Read the identity and condition once, then check every required field of each applicable row."""
+    """Check every selected row, optionally when any of its guard fields matches."""
 
     customer: str
     key: str
     fields: tuple[str, ...]
-    predicate: InSetExpect | NonEmptyExpect | BoundsCriterion
-    when: tuple[str, InSetExpect] | None = None
+    predicate: InSetExpect | NonEmptyExpect | BoundsCriterion | DecimalPlaces | ExactlyOne
+    when: tuple[str | tuple[str, ...], InSetExpect | NonEmptyExpect] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.fields or (self.when and not self.when[0]) or len(set(self.columns)) != len(self.columns):
+            raise ValueError("distinct_row_operands_required")
+
+    @property
+    def guards(self) -> tuple[str, ...]:
+        if self.when is None:
+            return ()
+        keys = self.when[0]
+        return (keys,) if isinstance(keys, str) else keys
 
     @property
     def columns(self) -> tuple[str, ...]:
-        return (self.key, self.when[0], *self.fields) if self.when else (self.key, *self.fields)
+        return self.key, *self.guards, *self.fields
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
+        if isinstance(self.predicate, (DecimalPlaces, ExactlyOne)):
+            return {}
         return dict.fromkeys(self.fields, ConditionalCriterion(self.predicate) if self.when else self.predicate)
 
 

@@ -883,3 +883,39 @@ def test_requirement_region_stops_only_after_six_known_empty_rows(tmp_path, skip
     book.active.cell(20 + skip, 2, value)
     book.active.cell(20 + skip, 3, "/")
     assert run(n16.test_requirement_columns_filled, save(tmp_path, book)).status == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "fmt", "expected"),
+    [
+        (0.12, "0.0###", "NG"),
+        (0.1234, "0.0###", "PASS"),
+        (-0.12, "0.00;[Red](0.0000)", "PASS"),
+        (0, "0.0000;-0.0000;0.0", "NG"),
+        (0.12, '0.00".0000 kg"', "NG"),
+        ("0.12", "0.0000", "NG"),
+        (0.1234, "0.00", "NG"),
+        (0.12, "0.0000%", "NG"),
+    ],
+)
+def test_warrant_weight_uses_the_displayed_number(tmp_path, value, fmt, expected):
+    path = psw(tmp_path, values={"重量(kg)": value}, weight_format=fmt)
+    assert run(n17.weight_has_four_decimals, path).status == expected
+
+
+def test_warrant_weight_proof_does_not_survive_a_format_change(tmp_path):
+    path = psw(tmp_path)
+    clause = n17.weight_has_four_decimals
+    passing = run(clause, path)
+    assert passing.status == "PASS" and passing.proof
+    other = psw(tmp_path, weight_format="0.00")
+    assert run(clause, other).status == "NG"
+    checked = ProofChecker.verify_clause_proof(
+        passing.proof,
+        target_version=VERSION,
+        allowed_versions={VERSION},
+        rule_text=preset_clause_text("蔚来", clause.identifier),
+        text_reader=_proof_text_reader({VERSION: other}),
+        field_criteria=clause.criteria_at(None),
+    )
+    assert not checked.ok

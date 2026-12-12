@@ -206,17 +206,6 @@ def measurement_number(raw: object) -> Decimal | None:
     return decimal_number(partial[0]) if partial else None
 
 
-def weight_decimal_places(raw: object, number_format: str) -> int | None:
-    if (number := decimal_number(raw)) is None:
-        return None
-    # A four-place number format is sufficient. Otherwise check the
-    # stored numeric representation, including trailing zeros in text cells.
-    if ".0000" in number_format and ".00000" not in number_format and "%" not in number_format:
-        return 4
-    exponent = number.as_tuple().exponent
-    return max(0, -exponent) if isinstance(exponent, int) else None
-
-
 def aliases_match(raw: object, aliases: Sequence[str]) -> bool:
     return compact(raw) in {compact(alias) for alias in aliases}
 

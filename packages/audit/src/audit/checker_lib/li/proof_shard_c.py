@@ -261,7 +261,7 @@ class Proof:
         if filled(fact.raw, blank):
             if self.carrier.source_format == "pdf" and isinstance(fact.source.locator, ExcelCell):
                 # Presence is decided on the full printed value. This does not certify scalar equality.
-                printed = self.carrier.printed_cell(fact.source.locator)
+                printed = self.carrier.printed_cell(fact.source.locator, presence_only=True)
                 if printed is None or not filled(printed.excerpt, blank):
                     self.gap(field, "无法在原件核实该字段的填写内容", fact.source)
                     return False

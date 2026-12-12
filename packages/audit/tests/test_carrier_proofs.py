@@ -606,3 +606,29 @@ def test_printed_pdf_value_wins_over_an_empty_grid_cell(tmp_path, monkeypatch):
         assert carrier.try_translate_source(empty.model_copy(update={"excerpt": "ACT"})) is None
         actual = carrier.try_translate_source(empty.model_copy(update={"excerpt": "ACTUAL"}))
         assert actual is not None and actual.locator == PdfPage(page=1, region=where[1])
+
+
+@pytest.mark.parametrize(("other", "inside", "blank"), [("ASSEMBLY", "", True), ("ASSEMBLY", "OK", False), ("UNKNOWN", "", False)])
+def test_pdf_word_overflow_requires_a_complete_neighbor_witness(tmp_path, monkeypatch, other, inside, blank):
+    from audit.models import EvidenceSource, ExcelCell, PdfCell
+
+    path = tmp_path / "overflow.pdf"
+    where = (1, (78, 30, 150, 85))
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 50), "ASSEMBLY")
+        if inside:
+            page.insert_text((98, 75), inside)
+        assert page.get_text(clip=fitz.Rect(where[1])).strip()
+        pdf.save(path)
+    converted = tmp_path / "grid.xlsx"
+    book = Workbook()
+    book.active["A1"] = other
+    book.save(converted)
+    book.close()
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *a, **kw: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: {"B1": where}}))
+    with open_carrier_workbook(Original("target", path)) as carrier:
+        carrier._native_pdf_cells[where] = (PdfCell(page=1, row=1, column=2), "")
+        carrier._native_pdf_cells[1, (30, 30, 78, 85)] = (PdfCell(page=1, row=1, column=1), other)
+        empty = EvidenceSource(file_version_id="target", kind="structure", locator=ExcelCell(sheet="Sheet", cell="B1"))
+        assert (carrier.try_translate_source(empty) is not None) is blank

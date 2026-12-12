@@ -8,14 +8,14 @@ import fitz
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
-from audit.checker_lib.nio.proof_shard_a import weight_decimal_places
 from audit.clauses import UnreadableOriginal
 from audit.contracts import GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, PdfCell, PdfPage
-from audit.proofs import ClauseProof, UnreadGap
+from audit.proofs import ClauseProof, DecimalPlaces, UnreadGap
 from audit.standard_suites import predefined_directory_suites
+from audit.tools.carrier_proofs import decimal_places
 from documents.contracts import ConversionArtifact
 from documents.original import Original
 from openpyxl import Workbook
@@ -376,10 +376,10 @@ def test_n01_proof_uses_bound_rule_text(tmp_path):
     assert proof.proof_points()[0].rule_quote == "封面的项目字段必须填写。"
 
 
-@pytest.mark.parametrize(("weight", "expected"), [(3.1897, "PASS"), (3.189, "NG")])
-def test_n08_pdf_uses_carrier_conversion_and_original_location(tmp_path, monkeypatch, native_table_pdf, weight, expected):
+@pytest.mark.parametrize(("weight", "heading", "expected"), [(3.1897, "单件重量", "PASS"), (3.189, "单件重量", "NG"), (3.1897, "无关字段", "UNABLE")])
+def test_n08_pdf_uses_carrier_conversion_and_original_location(tmp_path, monkeypatch, native_table_pdf, weight, heading, expected):
     source = tmp_path / "original.pdf"
-    regions = native_table_pdf(source, [("Part", "Mass"), ("PART-001", str(weight))])
+    regions = native_table_pdf(source, [("零件号", heading), ("PART-001", str(weight))])
     converted = tmp_path / "table.xlsx"
     auxiliary = tmp_path / "table.html"
     book = Workbook()
@@ -401,7 +401,8 @@ def test_n08_pdf_uses_carrier_conversion_and_original_location(tmp_path, monkeyp
     assert proof.status == expected
     if expected == "NG":
         assert "单件重量必须是四位小数格式" in proof.derive_reason()
-    assert any(witness.locator == PdfCell(page=1, row=2, column=2) and witness.excerpt == str(weight) for witness in proof.cited_sources())
+    if expected != "UNABLE":
+        assert any(witness.locator == PdfCell(page=1, row=2, column=2) and witness.excerpt == str(weight) for witness in proof.cited_sources())
     assert not converted.exists()
     assert not auxiliary.exists()
 
@@ -479,7 +480,7 @@ def test_n13_corrupt_original_is_a_read_error(tmp_path):
     [("0.1200", "General", 4), (0.12, "0.0000", 4), (0.1201, "0.00000", 4), (0.12, "0.00000", 2), ("-", "0.0000", None), (0.12, "0.0000%", 2)],
 )
 def test_n08_weight_precision(value, number_format, places):
-    assert weight_decimal_places(value, number_format) == places
+    assert decimal_places(value, number_format, DecimalPlaces(4, "numeric_cell")) == places
 
 
 @pytest.mark.parametrize(("stage", "expected"), [("P阶段", "PASS"), ("EP阶段", "NG")])
@@ -613,3 +614,15 @@ def test_n01_readable_header_cannot_make_a_bound_centering_value_unread(tmp_path
     rule = next(rule["rule_to_check"] for rule in leaf_rules("蔚来", "N01")["rules"] if rule["id"] == "N01:9")
     checked = ProofChecker.verify_clause_proof(proposed, target_version="target", allowed_versions={"target"}, rule_text=rule, text_reader=proof_text_reader({"target": path}), review_of=baseline)
     assert not checked.ok
+
+
+@pytest.mark.parametrize(("value", "fmt"), [("0.12", "0.0000"), (0.12, '0.00".0000"'), (0.12, "0.00;0.0000")])
+def test_supplier_number_format_cannot_add_digits_to_text_or_other_sections(tmp_path, value, fmt):
+    book = Workbook()
+    _supplier(book, None)
+    book.active["B2"].value = value
+    book.active["B2"].number_format = fmt
+    path = tmp_path / "precision.xlsx"
+    book.save(path)
+    book.close()
+    assert _read_proof(Original("target", path), "N08", 1).status == "NG"

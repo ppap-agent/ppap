@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from typing import Any
 
@@ -76,8 +75,6 @@ IMPORTANCE_CHECKS = "√X☒■þÖ✓✔×▣▇▄█●◉⊗▅▉▋▆▊"
 
 MATERIAL_FIELDS = ("材料执行标准", "材料类型", "材料牌号", "材料规格/尺寸", "材料供应商名称", "通过何种质量管理体系认证")
 SUPPLIER_STATUS = ("自制", "外协-国产", "外协-进口", "领用件")
-SUPPLIER_PART_BLANKS = ("", "/", "-", "—", "－", "none", "nan", "na")
-SUPPLIER_MATERIAL_BLANKS = ("", "-", "—", "－", "none", "null")
 SUPPLIER_SIGNATURE_LABELS = (
     "供应商负责工程师签字",
     "理想汽车材料工程师签字",
@@ -185,18 +182,6 @@ def open_report(doc: Original, *, doc_type: PpapDocumentType, docx_contract: Doc
             doc.read_cache[artifact_key] = artifact.model_dump_json().encode()
             doc.read_cache[key] = converted.getvalue()
         yield carrier
-
-
-def has_four_decimals(value: object, number_format: str) -> bool:
-    try:
-        number = Decimal(text(value))
-    except InvalidOperation:
-        return False
-    if not number.is_finite():
-        return False
-    if ".0000" in number_format and ".00000" not in number_format and "%" not in number_format:
-        return True
-    return number.as_tuple().exponent == -4
 
 
 @dataclass(frozen=True)

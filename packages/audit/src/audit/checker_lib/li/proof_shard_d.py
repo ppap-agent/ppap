@@ -21,7 +21,7 @@ from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableRead
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.checker_lib.psw import Form, prove_carrier, prove_pdf, unlocated_warrant
+from audit.checker_lib.psw import WEIGHT_ALIASES, Form, prove_carrier, prove_pdf, unlocated_warrant
 from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.checkers.psw_visual_evidence import PswPolicy
@@ -47,7 +47,6 @@ from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scala
 from audit.tools.carrier_proofs import (
     PSW_DOCX_CONTRACT,
     CarrierWorkbook,
-    DocxTableContract,
     RequiredTable,
     finish_carrier,
     issue_proof,
@@ -258,28 +257,6 @@ def check_filled(
     return True
 
 
-def _usable_snapshot(doc: Original) -> None:
-    """A Word package the generic snapshot reader rejects (yet the Word reader accepts) still has its own structure.
-
-    Citations then fall back to the document part rather than a cell the snapshot cannot state, so no cell is claimed
-    that cannot be verified.
-    """
-    if doc.path.suffix.lower() != ".docx" or "snapshot" in doc.__dict__:
-        return
-    try:
-        doc.snapshot
-    except Exception:
-        doc.__dict__["snapshot"] = {"source": {"file": doc.path.name, "sha256": "", "format": ".docx"}, "tables": [], "paragraphs": [], "limitations": ["Word 快照不可用，仅按文档部件引用。"]}
-
-
-@contextmanager
-def open_for(doc: Original, doc_type: PpapDocumentType, docx_contract: DocxTableContract | None = None) -> Iterator[CarrierWorkbook]:
-    """Open one prepared carrier for a frozen original; conversion bytes are cached per Original in carrier_proofs."""
-    _usable_snapshot(doc)
-    with open_carrier_workbook(doc, doc_type=doc_type, docx_contract=docx_contract) as carrier:
-        yield carrier
-
-
 # ── L14 生产系统产能评估报告 ───────────────────────────────────────────────────────────────────────
 
 CAPACITY_TYPE = PpapDocumentType.PLANT_CAPACITY_EVALUATION_REPORT
@@ -340,7 +317,7 @@ def capacity_header(carrier: CarrierWorkbook, sheet: Worksheet) -> tuple[dict[st
 
 
 def capacity_rule_1(doc: Original, rule_text: str) -> Proof:
-    with open_for(doc, CAPACITY_TYPE) as carrier:
+    with open_carrier_workbook(doc, doc_type=CAPACITY_TYPE) as carrier:
         if carrier.issue is not None:
             return issue_proof(carrier, rule_text=rule_text, requirement="产能评估表读取")
         ledger = Ledger(carrier, rule_text)
@@ -440,7 +417,7 @@ def _capacity_lines(ledger: Ledger, sheet: Worksheet, columns: Mapping[str, Colu
 
 def capacity_rule_2(doc: Original, rule_text: str) -> Proof:
     quotes = ("所有列均须不为空", "对应行的所有列均须不为空")
-    with open_for(doc, CAPACITY_TYPE) as carrier:
+    with open_carrier_workbook(doc, doc_type=CAPACITY_TYPE) as carrier:
         if carrier.issue is not None:
             return issue_proof(carrier, rule_text=rule_text, requirement="产能评估表读取")
         ledger = Ledger(carrier, rule_text)
@@ -465,7 +442,7 @@ def capacity_rule_3(doc: Original, rule_text: str) -> Proof:
     quotes = ("“产能评估总体结论”对应内容须不为空",)
     follow_quotes = ("“后续措施”对应内容须不为空", "“后续措施”")
     risk_roles = ("SOP+1达成风险", "SOP+2达成风险", "SOP+3达成风险")
-    with open_for(doc, CAPACITY_TYPE) as carrier:
+    with open_carrier_workbook(doc, doc_type=CAPACITY_TYPE) as carrier:
         if carrier.issue is not None:
             return issue_proof(carrier, rule_text=rule_text, requirement="产能评估表读取")
         ledger = Ledger(carrier, rule_text)
@@ -551,7 +528,7 @@ def _arithmetic(
     optional: Sequence[str] = (),
     missing_requirement: str,
 ) -> Proof:
-    with open_for(doc, CAPACITY_TYPE) as carrier:
+    with open_carrier_workbook(doc, doc_type=CAPACITY_TYPE) as carrier:
         if carrier.issue is not None:
             return issue_proof(carrier, rule_text=rule_text, requirement="产能评估表读取")
         ledger = Ledger(carrier, rule_text)
@@ -756,7 +733,7 @@ ISSUE_DEADLINE = DeadlineCriterion(precision="day", chinese_dates=True)
 
 
 def _issue_open(doc: Original) -> Any:
-    return open_for(doc, ISSUE_TYPE)
+    return open_carrier_workbook(doc, doc_type=ISSUE_TYPE)
 
 
 def issue_rule_1(doc: Original, rule_text: str) -> Proof:
@@ -908,7 +885,7 @@ def annual_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], Read
 
 
 def _each_annual_sheet(doc: Original, rule_text: str, body: Callable[[Ledger, CarrierWorkbook, Worksheet], None], summary: str) -> Proof:
-    with open_for(doc, ANNUAL_TYPE) as carrier:
+    with open_carrier_workbook(doc, doc_type=ANNUAL_TYPE) as carrier:
         if carrier.issue is not None:
             return issue_proof(carrier, rule_text=rule_text, requirement="年度试验要求表读取")
         ledger = Ledger(carrier, rule_text)
@@ -1119,7 +1096,7 @@ _PSW_FIELDS: dict[str, tuple[str, ...]] = {
     "模具穴号": ("模具穴号", "tool cavity", "tool cavity #"),
     "工程更改版本": ("工程更改版本", "工程更改", "改版", "change revision", "engineering change revision"),
     "版本日期": ("版本日期", "ec dated"),
-    "重量(kg)": ("重量(kg)", "weight (kg)", "weight(kg)", "重量"),
+    "重量(kg)": WEIGHT_ALIASES,
     "街道地址": ("街道地址", "street address"),
     "城市": ("城市", "city"),
     "省": ("省", "province"),
@@ -1157,7 +1134,7 @@ def psw_flat(value: object) -> str:
 @contextmanager
 def open_psw(doc: Original) -> Iterator[tuple[CarrierWorkbook, PswView]]:
     contract = PSW_DOCX_CONTRACT if doc.path.suffix.lower() == ".docx" else None
-    with open_for(doc, PSW_TYPE, contract) as carrier:
+    with open_carrier_workbook(doc, doc_type=PSW_TYPE, docx_contract=contract) as carrier:
         yield carrier, (PswView.of(carrier) if carrier.workbook is not None and carrier.issue is None else PswView(carrier, None))
 
 
@@ -1175,52 +1152,6 @@ def _psw_structural(doc: Original, rule_text: str, body: Callable[[Ledger, PswVi
             return ledger.finish("")
         body(ledger, view)
         return ledger.finish(summary)
-
-
-# ── L17:2 重量 ──
-
-
-def _displayed_text(view: PswView, fact: Read[Any]) -> str:
-    raw = fact.raw
-    locator = fact.source.locator
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not isinstance(locator, ExcelCell) or view.carrier.source_format not in {"xlsx", "xlsm", "xls"}:
-        return str(raw or "")
-    try:
-        number_format = str(view.ws[locator.cell].number_format).split(";", 1)[0]
-    except Exception:
-        return str(raw)
-    if number_format.lower() in {"", "general", "@"} or "%" in number_format or not re.search(r"[0#?]", number_format):
-        return str(raw)
-    decimals = re.search(r"\.([0#?]+)", number_format)
-    return f"{raw:.{len(decimals.group(1)) if decimals else 0}f}"
-
-
-def psw_rule_2(doc: Original, rule_text: str) -> Proof:
-    quotes = ("数值恰好保留小数点后四位", "“重量”对应的内容须为数值", "“重量”")
-    aliases = _PSW_FIELDS["重量(kg)"]
-
-    def body(ledger: Ledger, view: PswView) -> None:
-        facts, scope = view.carrier.bind_fields(view.ws, {"重量": FieldBindSpec(aliases, directions=("right",), max_offset=10)}, max_rows=60, max_cols=30)
-        ledger.scope(scope)
-        fact = facts["重量"]
-        if isinstance(fact, Unread):
-            ledger.unread("weight", "字段“重量”", fact)
-        elif isinstance(fact, MissingSlot):
-            ledger.violate("weight", "须有“重量”字段", "未找到“重量”字段", *fact.searched.searched_sources, quotes=quotes, scope=fact.searched)
-        else:
-            shown = _displayed_text(view, fact).replace("\n", "").replace("\r", "").strip()
-            hit = re.search(r"[-+]?\d+(?:\.\d+)?", shown.replace(",", ""))
-            if hit is None:
-                ledger.violate("weight", "“重量”须为数值", f"重量字段非数值，识别值={shown or '空'}", fact.source, quotes=quotes)
-            else:
-                number = hit.group(0)
-                places = len(number.split(".", 1)[1]) if "." in number else 0
-                if places == 4:
-                    ledger.witness(fact.source)
-                else:
-                    ledger.violate("weight", "“重量”数值须恰好保留小数点后四位", f"重量小数位数应为4位，识别值={number}，小数位={places}", fact.source, quotes=quotes)
-
-    return _psw_structural(doc, rule_text, body, "“重量”为数值且保留小数点后四位")
 
 
 # ── L17:4 / L17:6 供应商名称/供应商代码 ──

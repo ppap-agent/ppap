@@ -1,7 +1,6 @@
 """Li Auto L17 零件提交保证书: each clause is a declared check proved over the carrier workbook, DOCX or original pages."""
 
 from audit.checker_lib.li.proof_shard_d import (
-    psw_rule_2,
     psw_rule_3,
     psw_rule_4,
     psw_rule_5,
@@ -11,10 +10,10 @@ from audit.checker_lib.li.proof_shard_d import (
     psw_rule_9,
     psw_rule_10,
 )
-from audit.checker_lib.psw import delivery_attachments, delivery_rows, open_delivery
+from audit.checker_lib.psw import delivery_attachments, delivery_rows, open_delivery, open_warrant, warrant_precision, warrant_weight
 from audit.clauses import clause, clause_rule_text
 from audit.contracts import GroupContextInput
-from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS, CarrierWorkbook, SelectedRows
+from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS, CarrierWorkbook, SelectedFields, SelectedRows
 from documents.original import Original
 
 
@@ -23,9 +22,9 @@ def clause_1(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> S
     return delivery_rows(carrier, rule, columns)
 
 
-@clause("L17:2", formats=DOCX_TABLE_FORMATS)
-def clause_2(doc: Original, batch: GroupContextInput):
-    return psw_rule_2(doc, clause_rule_text(doc, batch, customer="理想"))
+@clause("L17:2", formats=DOCX_TABLE_FORMATS, read=open_warrant, obligations=warrant_precision("理想"))
+def clause_2(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
+    return warrant_weight(carrier, rule, field)
 
 
 @clause("L17:3", formats=DOCX_TABLE_FORMATS)

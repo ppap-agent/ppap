@@ -25,11 +25,11 @@ from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, EachRow, NonEmptyExpect, PointOutcome, ReadScope, Undetermined, UnreadGap
-from audit.tools.audit_ir import Read, Unread
-from audit.tools.carrier_proofs import CarrierWorkbook, DocxTableContract, SelectedRows, open_carrier_workbook, violated_scope
+from audit.proofs import ClauseProof, DecimalPlaces, EachCriterion, EachRow, NonEmptyExpect, PointOutcome, ReadScope, Undetermined, UnreadGap
+from audit.tools.audit_ir import MissingSlot, Read, Unread
+from audit.tools.carrier_proofs import PSW_DOCX_CONTRACT, CarrierWorkbook, DocxTableContract, SelectedFields, SelectedRows, open_carrier_workbook, violated_scope
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, IncompleteTable
+from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec, IncompleteTable
 from audit.tools.read import evidence_source
 from audit.tools.visual import VisualFactsUnavailable
 
@@ -157,7 +157,10 @@ def _stamp_and_signature(form: Form, rule_no: int, typed_signature: bool, rule_t
         if rule_no == 5:
             region = _field_region(form.sheet, _SIGNATURE_LABELS, _SIGNATURE_STOPS)
             if region and typed_signature:
-                value = _typed_signature(form, region)
+                try:
+                    value = _typed_signature(form, region)
+                except UnreadableOriginal:
+                    value = Unread("签字单元格未能在 Word 原件中核实")
                 if no_graphics or isinstance(value, Read) and value.raw is True:
                     word_facts["authorized_signature_present"] = value
             elif region and no_graphics:
@@ -521,3 +524,20 @@ def delivery_rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...])
     if not rows and not layout:
         layout.append(missing("delivery!rows", "清单中没有任何需检查的项目行", ReadScope.combine(*scopes) or search))
     return SelectedRows(tuple(rows), tuple(layout))
+
+
+WEIGHT_ALIASES = ("重量(kg):", "重量(kg)", "weight (kg）", "weight (kg)", "weight(kg)", "重量")
+open_warrant = partial(open_carrier_workbook, doc_type=PpapDocumentType.PSW, docx_contract=PSW_DOCX_CONTRACT)
+
+
+def warrant_precision(customer: str) -> EachCriterion:
+    return EachCriterion(customer, ("重量",), DecimalPlaces(4, "printed_number"))
+
+
+def warrant_weight(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
+    sheets, scope = carrier.select_sheets(include=("PSW", "零件提交保证书", "Part Submission Warrant"), exclude=("指南", "清单"), fallback_all=True)
+    if not sheets:
+        return SelectedFields((("weight", MissingSlot(scope)),))
+    spec = FieldBindSpec(WEIGHT_ALIASES, directions=("inline", "right"), max_offset=10)
+    facts, _ = carrier.bind_fields(sheets[0], {field: spec})
+    return SelectedFields((("weight", facts[field]),))

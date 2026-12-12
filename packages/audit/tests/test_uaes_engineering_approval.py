@@ -385,3 +385,40 @@ def test_text_reading_cannot_override_the_source_or_return_a_verdict(monkeypatch
             with pytest.raises(ReadAbort) as failure:
                 _read(text)
             assert failure.value.decision == Decision.UNABLE
+
+
+def test_all_promises_are_read_in_order_even_after_the_sixth(monkeypatch):
+    from audit.checker_lib.uaes import engineering_approval as approval
+
+    remarks = "；".join(f"第{i}项截止2027-01-{i:02}" for i in range(1, 9))
+    seen = []
+
+    def read(text, promise):
+        seen.append(promise.text)
+        return "current_commitment" if promise.day.day == 8 else "other"
+
+    monkeypatch.setattr(approval, "promise_reading", read)
+    answers = approval.read_promises(remarks)
+    assert seen == [promise.text for promise in promises(remarks)]
+    assert answers[-1][1] == "current_commitment"
+
+
+@pytest.mark.parametrize(
+    ("date_text", "quote", "expected"),
+    [
+        ("截止2027-01-01", "本次截止2027-01-01", "current_commitment"),
+        ("截止2027-02-01", "本次截止2027-01-01", "unread"),
+        ("截止2027-01-01", "历史截止2027-01-01", "unread"),
+        ("截止2027-01-01", "截止2027-01-01", "unread"),
+    ],
+)
+def test_promise_observation_cannot_borrow_a_date_or_drop_its_context(monkeypatch, date_text, quote, expected):
+    from audit.checker_lib.uaes import engineering_approval as approval
+
+    remarks = "历史截止2027-01-01；本次截止2027-01-01；其他项目截止2027-02-01"
+
+    def read(task, *, result, **kwargs):
+        return result.model_validate({"reading": "current_commitment", "date_text": date_text, "quote": quote})
+
+    monkeypatch.setattr(approval, "read_facts", read)
+    assert approval.promise_reading(remarks, promises(remarks)[1]) == expected

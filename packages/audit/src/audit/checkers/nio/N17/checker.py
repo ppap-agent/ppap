@@ -1,11 +1,11 @@
 """NIO N17 零件提交保证书: each clause reads the warrant from a spreadsheet, a Word table or PDF pages and returns a proof."""
 
 from audit.checker_lib.nio.proof_shard_d import PSW_FORMATS, psw_clause
-from audit.checker_lib.psw import delivery_attachments, delivery_rows, open_delivery
+from audit.checker_lib.psw import delivery_attachments, delivery_rows, open_delivery, open_warrant, warrant_precision, warrant_weight
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.proofs import ClauseProof
-from audit.tools.carrier_proofs import CarrierWorkbook, SelectedRows
+from audit.tools.carrier_proofs import CarrierWorkbook, SelectedFields, SelectedRows
 from documents.original import Original
 
 Result = ClauseProof | PreparedProof
@@ -16,9 +16,9 @@ def deliverables_have_attachments(carrier: CarrierWorkbook, rule: str, columns: 
     return delivery_rows(carrier, rule, columns)
 
 
-@clause("N17:2", formats=PSW_FORMATS)
-def weight_has_four_decimals(doc: Original, batch: GroupContextInput) -> Result:
-    return psw_clause(doc, batch, "N17:2", 2)
+@clause("N17:2", formats=PSW_FORMATS, read=open_warrant, obligations=warrant_precision("蔚来"))
+def weight_has_four_decimals(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
+    return warrant_weight(carrier, rule, field)
 
 
 @clause("N17:3", formats=PSW_FORMATS)

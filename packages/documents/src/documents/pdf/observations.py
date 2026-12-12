@@ -383,6 +383,20 @@ def graphic_inside(path: str, page_number: int, bbox: list[float], tolerance: fl
     drawings, images, corners = _page_graphics(path, page_number)
     if any(_intersects(bbox, image) for image in images):
         return True
+    # A converted grid can put an edge on the outside of a thick, full-width rule.
+    # Measure from the printed centre only when the rule crosses both sides of this cell.
+    top, bottom = bbox[1], bbox[3]
+    for drawing in drawings:
+        items = drawing["items"]
+        if len(items) != 1 or items[0][0] != "re" or drawing.get("fill") is None:
+            continue
+        x0, y0, x1, y1 = items[0][1]
+        if x0 < bbox[0] and x1 > bbox[2] and tolerance < y1 - y0 <= 2 * tolerance:
+            if y0 <= bbox[1] <= y1:
+                top = (y0 + y1) / 2
+            if y0 <= bbox[3] <= y1:
+                bottom = (y0 + y1) / 2
+    bbox = [bbox[0], top, bbox[2], bottom]
     for drawing in drawings:
         if not _vector_inside(drawing, bbox, tolerance, corners):
             continue

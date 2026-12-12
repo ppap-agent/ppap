@@ -16,7 +16,7 @@ import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -50,9 +50,11 @@ from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
     ClauseProof,
+    DecimalPlaces,
     EachCriterion,
     EachRow,
     EqualsExpect,
+    ExactlyOne,
     MergeScope,
     Met,
     NonEmptyExpect,
@@ -236,6 +238,16 @@ class _DocxLocatorMap:
                 return self.source_locator(cell.source.part, cell.source.path)
         return None
 
+    def cells_in(self, ws: Worksheet, area: ExcelRange) -> Iterator[WordCell]:
+        table = self._table_by_sheet.get(id(ws))
+        if table is None or not (hit := re.fullmatch(r"body/tbl\[(\d+)\]", table.source.path)):
+            return
+        top, left = _coord_to_row_col(area.start)
+        bottom, right = _coord_to_row_col(area.end)
+        for cell in table.cells:
+            if cell.origin and cell.row < bottom and cell.col < right and cell.row + cell.rowspan >= top and cell.col + cell.colspan >= left:
+                yield WordCell(table=int(hit[1]), row=cell.row + 1, column=cell.col + 1)
+
     def checkbox_controls(self, ws: Worksheet, *, include_characters: bool = True) -> list[tuple[int, int, bool]]:
         controls: list[tuple[int, int, bool]] = []
         kinds = {"checkbox_character", "content_control"} if include_characters else {"content_control"}
@@ -344,6 +356,42 @@ def _row_presence(carrier: CarrierWorkbook, rule: str, point: str, row: DetailRo
     return violated_scope(carrier, point_id=point, requirement=requirement, observation=f"应填行的{roles}为空", rule_text=rule, sources=sources)
 
 
+def _row_witness(row: DetailRow, each: EachRow | RowDateOrder, point: str) -> tuple[PointOutcome, bool]:
+    key = row.fields[each.key]
+    witnesses = []
+    if isinstance(key, Read):
+        witnesses.append(key.source)
+        if not isinstance(each, EachRow) or not each.when:
+            return Met(witnesses=tuple(witnesses)), True
+        for name in each.guards:
+            field = row.fields[name]
+            if isinstance(field, Read) and not each.when[1].is_violated_by("" if field.raw is None else str(field.raw)):
+                return Met(witnesses=(key.source, field.source)), True
+        names = each.guards
+    else:
+        names = (each.key,)
+    for name in names:
+        field = row.fields[name]
+        if not isinstance(field, Read):
+            reason = field.reason if isinstance(field, Unread) else "未取得适用条件"
+            sources = (field.source,) if isinstance(field, Unread) and field.source else ()
+            return Undetermined(gap=UnreadGap(point_id=f"{point}/{name}", scope_label=name, reason=reason, sources=sources)), False
+        witnesses.append(field.source)
+    return Met(witnesses=tuple(witnesses)), False
+
+
+def _exactly_one(carrier: CarrierWorkbook, rule: str, point: str, facts: Sequence[RawFact[Any]], choice: ExactlyOne) -> PointOutcome:
+    known = [fact for fact in facts if isinstance(fact, Read)]
+    selected = [fact.source for fact in known if not choice.selected.is_violated_by("" if fact.raw is None else str(fact.raw))]
+    if len(selected) < 2 and len(known) < len(facts):
+        unread = [fact.source for fact in facts if isinstance(fact, Unread) and fact.source]
+        return undetermined_unread(carrier, point_id=point, scope_label=choice.role, reason="候选列未全部读清，无法确认是否只有一列被选中", sources=unread)
+    sources = tuple(fact.source for fact in known)
+    if len(selected) == 1:
+        return Met(point_id=point, witnesses=sources)
+    return violated_scope(carrier, point_id=point, requirement=f"{choice.role}列必须且仅能勾选一列", observation=f"{choice.role}勾选了 {len(selected)} 列", rule_text=rule, sources=selected or sources)
+
+
 def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder | RowPresence, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.columns))
@@ -352,35 +400,85 @@ def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder
     if not selection.rows and not any(isinstance(item, (Violated, Undetermined)) for item in outcomes):
         raise ClauseReadError("未取得应查行或范围证据。", None)
     checks: list[TargetCheckpoint] = []
-    when = each.when if isinstance(each, EachRow) else None
     for point, row in selection.rows:
         if isinstance(each, RowPresence):
             outcomes.append(_row_presence(carrier, rule, point, row, each))
             continue
-        witnesses = []
-        applies = True
-        for name in (each.key, when[0]) if when else (each.key,):
-            fact = row.fields[name]
-            if not isinstance(fact, Read):
-                reason = fact.reason if isinstance(fact, Unread) else "未取得适用条件"
-                sources = (fact.source,) if isinstance(fact, Unread) and fact.source else ()
-                outcomes.append(Undetermined(gap=UnreadGap(point_id=f"{point}/{name}", scope_label=name, reason=reason, sources=sources)))
-                break
-            witnesses.append(fact.source)
-            if when and name == when[0]:
-                applies = not when[1].is_violated_by(str(fact.raw))
-        else:
-            outcomes.append(Met(witnesses=tuple(witnesses)))
-            if not applies:
-                continue
-            if isinstance(each, RowDateOrder):
-                outcomes.extend(_date_order(carrier, rule, point, row, each))
-                continue
-            for role in each.fields:
+        evidence, applies = _row_witness(row, each, point)
+        outcomes.append(evidence)
+        if not applies:
+            continue
+        if isinstance(each, RowDateOrder):
+            outcomes.extend(_date_order(carrier, rule, point, row, each))
+            continue
+        if isinstance(each.predicate, ExactlyOne):
+            outcomes.append(_exactly_one(carrier, rule, point, [row.fields[name] for name in each.fields], each.predicate))
+            continue
+        for role in each.fields:
+            if isinstance(each.predicate, DecimalPlaces):
+                outcomes.append(_precision(carrier, rule, f"{point}/{role}", role, row.fields[role], each.predicate))
+            else:
                 proof = check_scalar(row.fields[role], each.predicate, point_id=f"{point}/{role}", field=role, rule_quote=rule)
                 outcomes.extend(proof.outcomes)
                 checks.extend(proof.target_checks)
     return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
+
+
+def decimal_places(value: object, number_format: str, criterion: DecimalPlaces) -> int | None:
+    """Count displayed digits, distinguishing optional placeholders and literal text."""
+    if not isinstance(value, (int, float, Decimal)) or isinstance(value, bool):
+        text = str(value).strip()
+        number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+        match = re.search(number, text.replace(",", "")) if criterion.basis == "printed_number" else re.fullmatch(number, text)
+        return len(match[0].partition(".")[2]) if match else None
+
+    numeric = Decimal(str(value))
+    raw = len(format(numeric, "f").partition(".")[2])
+    if criterion.basis == "numeric_cell" and raw == criterion.places:
+        return raw
+    sections = re.sub(r'"[^"]*"|\\.|[_*].', "", number_format).split(";")
+    index = 2 if numeric == 0 and len(sections) >= 3 else int(numeric < 0 and len(sections) >= 2)
+    section = sections[index]
+    if section.lower() in {"general", "@"}:
+        return raw
+    if re.search(r"\[[<>=]", number_format):
+        raise ValueError("conditional_number_format")
+    section = re.sub(r"\[[^]]*\]", "", section)
+    if "%" in section or not re.search(r"[0#?]", section):
+        return raw if criterion.basis == "numeric_cell" else None
+    if re.search(r"[Ee][+-]|/|[0#?],+$", section):
+        raise ValueError("scaled_number_format")
+    decimals = re.search(r"\.([0#?]+)", section)
+    digits = decimals[1] if decimals else ""
+    shown = digits.rfind("0") + 1
+    if shown < len(digits):
+        rounded = numeric.quantize(Decimal(1).scaleb(-len(digits)), rounding=ROUND_HALF_UP)
+        shown = max(shown, len(format(rounded, "f").partition(".")[2].rstrip("0")))
+    return raw if criterion.basis == "numeric_cell" and shown != criterion.places else shown
+
+
+def _precision(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact: RawFact[Any], criterion: DecimalPlaces) -> PointOutcome:
+    if isinstance(fact, MissingSlot):
+        return violated_scope(carrier, point_id=point, requirement=f"提供{role}", observation=f"未找到“{role}”字段", rule_text=rule, scope=fact.searched)
+    if isinstance(fact, Unread):
+        return undetermined_unread(carrier, point_id=point, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ())
+    locator = fact.source.locator
+    original = fact.raw
+    fmt = "General"
+    if isinstance(locator, ExcelCell):
+        assert carrier.workbook is not None
+        fmt = carrier.workbook[locator.sheet][locator.cell].number_format
+    elif not fact.inline_label and fact.source.excerpt:
+        original = fact.source.excerpt
+    try:
+        places = decimal_places(original, fmt, criterion)
+    except ValueError:
+        return undetermined_unread(carrier, point_id=point, scope_label=role, reason="无法确认原件数字格式显示的小数位数", sources=(fact.source,))
+    if places == criterion.places:
+        return Met(point_id=point, witnesses=(fact.source,))
+    requirement = f"{role}必须是四位小数格式" if criterion.places == 4 else f"{role}须保留{criterion.places}位小数"
+    observation = f"{role}为空或非数值" if places is None else f"{role}小数位数应为{criterion.places}位，实际为{places}位"
+    return violated_scope(carrier, point_id=point, requirement=requirement, observation=observation, rule_text=rule, sources=(fact.source,))
 
 
 def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select: Callable[[CarrierWorkbook, str, str], SelectedFields]) -> ClauseProof:
@@ -390,12 +488,16 @@ def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select:
     checks: list[TargetCheckpoint] = []
     for subject, role in zip(each.subjects, each.fields, strict=True):
         selected = select(carrier, rule, subject)
-        if selected.entries:
+        if not selected.entries:
+            if not any(isinstance(item, (Violated, Undetermined)) for item in selected.layout):
+                raise ClauseReadError("未取得应查字段或范围证据。", None)
+        elif isinstance(each.predicate, DecimalPlaces):
+            for point, fact in selected.entries:
+                outcomes.append(_precision(carrier, rule, point, role, fact, each.predicate))
+        else:
             proof = check_each(selected.entries, each.predicate, field=role, rule_quote=rule)
             outcomes.extend(proof.outcomes)
             checks.extend(proof.target_checks)
-        elif not any(isinstance(item, (Violated, Undetermined)) for item in selected.layout):
-            raise ClauseReadError("未取得应查字段或范围证据。", None)
         outcomes.extend(selected.layout)
     return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
 
@@ -482,7 +584,7 @@ class CarrierWorkbook:
     def _native_pdf_cells(self) -> dict[tuple[int, tuple[float, ...]], tuple[PdfCell, str]]:
         return native_pdf_cells(self.doc.snapshot)
 
-    def printed_cell(self, loc: ExcelCell, *, letters_only: bool = False) -> EvidenceSource | None:
+    def printed_cell(self, loc: ExcelCell, *, letters_only: bool = False, presence_only: bool = False) -> EvidenceSource | None:
         """Read the complete printed field at a mapped position, independently of the converted value."""
         if self.conversion_artifact is None or self.workbook is None or loc.sheet not in self.workbook.sheetnames:
             return None
@@ -505,7 +607,28 @@ class CarrierWorkbook:
                 page.set_rotation(0)
                 if not valid_pdf_bbox(list(bounds), page.rect.width, page.rect.height):
                     return None
-                original = str(page.get_text(clip=fitz.Rect(bounds))).strip()
+                box = fitz.Rect(bounds)
+                original = str(page.get_text(clip=box)).strip()
+                if native is not None and original:
+                    # A clip can contain only the tail of a word printed in another cell.
+                    # Keep a blank only when every intersecting word belongs to its own original cell.
+                    words = [(fitz.Rect(w[:4]), w[4]) for w in page.get_text("words") if box.intersects(fitz.Rect(w[:4]))]
+                    outside = [(rect, text) for rect, text in words if not box.contains((rect.tl + rect.br) / 2)]
+                    if outside:
+                        if len(outside) != len(words):
+                            return None
+                        for rect, text in outside:
+                            center = (rect.tl + rect.br) / 2
+                            if not any(
+                                number == page_number and value and fitz.Rect(area).contains(center) and text in "".join(value.split()) for (number, area), (_, value) in self._native_pdf_cells.items()
+                            ):
+                                # A word can span several tightly spaced fields. Only presence may use a
+                                # directly matching clip without a complete scalar or an adjacent owner.
+                                if not presence_only or original != str(self.workbook[loc.sheet][loc.cell].value).strip():
+                                    return None
+                                break
+                        else:
+                            original = ""
             # A grid can omit printed text. Bind the exact clip when it contradicts a blank grid cell.
             if native is not None and not original:
                 locator = native[0]
@@ -554,9 +677,8 @@ class CarrierWorkbook:
         if source.file_version_id != self.file_version_id or source.kind != "structure":
             return source
         loc = source.locator
-        snap = self.doc.snapshot
-
         if self.source_format in {"xlsx", "xlsm", "xls"}:
+            snap = self.doc.snapshot
             tables = {str(t["id"]): t for t in snap.get("tables", ())}
             table = tables.get(loc.sheet) if isinstance(loc, (ExcelCell, ExcelRange)) else None
             if isinstance(loc, ExcelRange):
@@ -593,29 +715,29 @@ class CarrierWorkbook:
             return source
 
         if self.source_format == "docx":
-            if self.workbook is not None and self.docx_map is not None and isinstance(loc, (ExcelCell, ExcelRange)):
-                ws = self.workbook[loc.sheet] if loc.sheet in self.workbook.sheetnames else None
-                if ws is not None:
-                    r, c = _coord_to_row_col(loc.cell if isinstance(loc, ExcelCell) else loc.start)
-                    mapped = self.docx_map.cell_locator(ws, r, c)
-                    if mapped is not None:
-                        try:
-                            obs = resolve(snap, mapped)
-                        except ValueError:
-                            obs = None
-                        if obs is not None and obs.known:
-                            excerpt = "" if isinstance(loc, ExcelRange) else "\n".join(obs.values)[:500]
-                            return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=mapped, excerpt=excerpt)
-            if isinstance(loc, (WordCell, WordParagraph)):
-                try:
-                    obs = resolve(snap, loc)
-                except ValueError:
-                    obs = None
-                if obs is not None and obs.known:
-                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=loc, excerpt="\n".join(obs.values)[:500])
             if isinstance(loc, (ExcelRange, FileSpan)) and not source.excerpt.strip():
+                # A rectangle describes a search, never the value of its upper-left cell.
                 return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan(part="word/document.xml"))
-            return None
+            if isinstance(loc, ExcelCell) and self.workbook is not None and self.docx_map is not None:
+                if loc.sheet not in self.workbook.sheetnames:
+                    return None
+                mapped = self.docx_map.cell_locator(self.workbook[loc.sheet], *_coord_to_row_col(loc.cell))
+                if mapped is None:
+                    return None
+                loc = mapped
+            if not isinstance(loc, (WordCell, WordParagraph)):
+                return None
+            try:
+                snapshot = self.doc.snapshot
+            except (KeyError, ValueError, OSError) as exc:
+                raise UnreadableOriginal("DOCX 原件无法逐格定位，尚未取得业务结论。", None) from exc
+            try:
+                obs = resolve(snapshot, loc)
+            except ValueError:
+                return None
+            if not obs.known:
+                return None
+            return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=loc, excerpt="\n".join(obs.values)[:500])
 
         if self.source_format == "pdf":
             if isinstance(loc, ExcelCell):
@@ -650,6 +772,12 @@ class CarrierWorkbook:
     def located_sources(self, sources: Sequence[EvidenceSource]) -> tuple[EvidenceSource, ...]:
         located: list[EvidenceSource] = []
         for source in sources:
+            if self.docx_map and self.workbook and isinstance(source.locator, ExcelRange) and source.file_version_id == self.file_version_id:
+                area = source.locator
+                if area.sheet not in self.workbook.sheetnames or not (cells := tuple(self.docx_map.cells_in(self.workbook[area.sheet], area))):
+                    return ()
+                located.extend(source.model_copy(update={"locator": cell, "excerpt": ""}) for cell in cells)
+                continue
             if self.source_format == "pdf" and source.file_version_id == self.file_version_id and isinstance(source.locator, (ExcelSheet, ExcelRange)):
                 if not (pages := self._pdf_scope(source.locator)):
                     return ()

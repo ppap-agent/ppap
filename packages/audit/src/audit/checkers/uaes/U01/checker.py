@@ -284,7 +284,6 @@ def clause_1(inspection: InspectionReports) -> ClauseProof:
                 unverified_release = True
             else:
                 pending.append(item)
-        # At most one extra text request per audited report, regardless of the number of permits/items.
         observed = read_releases(inspection.tables.reads.record, pending)
         states = []
         countersigned: list[str] = []

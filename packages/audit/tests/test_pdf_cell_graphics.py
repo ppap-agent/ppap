@@ -52,3 +52,16 @@ def test_a_vertical_rule_near_the_corner_cannot_hide_a_letter_stroke(tmp_path):
         pdf.save(path)
     assert not graphic_inside(str(path), 1, [20, 50, 120, 80], 1.0, letters_only=True)
     assert graphic_inside(str(path), 1, [20, 150, 120, 180], 1.0, letters_only=True)
+
+
+def test_full_width_thick_rule_defines_the_row_edge_without_hiding_a_mark(tmp_path):
+    path = tmp_path / "thick.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.draw_rect((10, 50, 180, 51.4), color=None, fill=(0, 0, 0))
+        page.draw_rect((20, 51.4, 120, 80), color=None, fill=(1, 1, 1))
+        page.draw_rect((20, 50.6, 120, 51.4), color=None, fill=(0, 0, 0))
+        page.draw_rect((132, 51.4, 141, 52), color=None, fill=(0, 0, 0))
+        pdf.save(path)
+    assert not graphic_inside(str(path), 1, [20, 50, 120, 80], 1.0)
+    assert graphic_inside(str(path), 1, [120, 50, 160, 80], 1.0)
