@@ -708,6 +708,8 @@ class ContainerBoundaryTests(unittest.TestCase):
             self.assertIn("--reuid=10001", captured["argv"])
             self.assertIn("--no-new-privs", captured["argv"])
             self.assertEqual(captured["env"]["PPAP_GUEST_ISOLATION"], "container-only")
+            self.assertEqual(captured["env"]["MALLOC_ARENA_MAX"], "2")
+            self.assertIn(f"--as={config.memory_mib * 1024 * 1024}", captured["argv"])
 
     def test_guest_traceback_records_bounded_private_failure(self) -> None:
         class FailedProcess:

@@ -245,6 +245,8 @@ class ContainerRuntime:
             # Guest interpreter boundary: PATH excludes the venv, so this
             # process env points only at the installed site-packages.
             "PYTHONPATH": str(self.config.pythonpath),
+            # The address-space limit also counts glibc's unused per-thread heap reservations.
+            "MALLOC_ARENA_MAX": "2",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PPAP_GUEST_ISOLATION": "container-only",
             "PPAP_GUEST_SANDBOX": self.config.sandbox_profile,
