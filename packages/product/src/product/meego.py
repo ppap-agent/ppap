@@ -681,9 +681,14 @@ class MeegoClient:
 
     def set_markdown(self, user_key: str, item: WorkItemRef, field_key: str, markdown: str, idempotency: str) -> None:
         """Replace a rich-text field with Markdown: /b/helpcenter/1p8d7djs/3e73r2k5 (field_value_markdown)."""
+        self.set_rich_fields(user_key, item, {field_key: markdown}, idempotency)
+
+    def set_rich_fields(self, user_key: str, item: WorkItemRef, values: Mapping[str, str], idempotency: str) -> None:
+        """Write a set of rich-text fields. An empty value clears a previous note."""
+        updates = [{"field_key": key, "field_value_markdown": {"markdown": text}} if text else {"field_key": key, "field_value": None} for key, text in values.items()]
         self._put(
             f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}",
-            {"update_fields": [{"field_key": field_key, "field_value_markdown": {"markdown": markdown}}]},
+            {"update_fields": updates},
             user_key,
             "field_update",
             idempotency=idempotency,
