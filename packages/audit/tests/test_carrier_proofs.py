@@ -676,3 +676,39 @@ def test_one_actual_value_cannot_prove_the_whole_header(tmp_path, customer, leaf
     actual = next(s for s in result.proof.cited_sources() if s.excerpt == "支架")
     incomplete = ClauseProof(outcomes=(Met(witnesses=(actual,)),))
     assert "selected_field_mismatch" in verify(incomplete).errors
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+@pytest.mark.parametrize("number", [3, 4])
+def test_issue_proof_must_cover_later_described_rows(tmp_path, customer, number):
+    from importlib import import_module
+
+    from audit.presets import preset_clause_text
+
+    module = import_module("audit.checkers.li.L15.checker" if customer == "理想" else "audit.checkers.nio.N15.checker")
+    entry = f"clause_{number}" if customer == "理想" else {3: "corrective_actions_complete_and_current", 4: "risk_classification_is_yes_or_no"}[number]
+    check = getattr(module, entry)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "项目问题清单汇总"
+    sheet.append(["问题描述", "对应措施", "时间节点", "负责人", "SOP+3产能风险"])
+    sheet.append(["异响", "更换", "2031/06/16", "甲", "Yes"])
+    sheet.append(["NA", None, None, None, None])
+    path = tmp_path / "issues.xlsx"
+    batch = GroupContextInput(audit_at=datetime(2031, 6, 15, 14, 30))
+    book.save(path)
+    initial = check(Original("target", path), batch)
+    assert initial.status == "PASS", initial.suggestions
+    sheet.append(["毛刺", None, None, None, "未评估"])
+    book.save(path)
+    book.close()
+    assert check(Original("target", path), batch).status == "NG"
+    checked = ProofChecker.verify_clause_proof(
+        initial.proof,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=preset_clause_text(customer, check.identifier),
+        text_reader=_proof_text_reader({"target": path}),
+        field_criteria=check.criteria_at(batch.audit_at),
+    )
+    assert not checked.ok

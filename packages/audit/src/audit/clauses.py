@@ -35,11 +35,13 @@ from audit.proofs import (
     RelationCheckpoint,
     RelationCriterion,
     RowDateOrder,
+    RowFields,
     RowPresence,
     ScalarCriterion,
     SearchCriterion,
     SearchFacts,
     SupplyDefect,
+    TableCriterion,
     Undetermined,
     UnreadGap,
     Violated,
@@ -154,6 +156,8 @@ class Clause:
 
     def criteria_at(self, audit_at: datetime) -> ClauseCriteria | None:
         """Resolve execution-time operands from the same clock the host gives the checker."""
+        if isinstance(self.obligations, BoundEach):
+            return self.obligations.at(audit_at)
         if self.obligations is not None:
             return self.obligations
         if self.field_criteria is None:
@@ -350,7 +354,7 @@ def clause(
     *,
     title: str | None = None,
     formats: frozenset[str] | None = None,
-    obligations: EachRow | RowDateOrder | RowPresence,
+    obligations: EachRow | RowFields | RowDateOrder | RowPresence,
     read: Callable[[Original], AbstractContextManager[CarrierWorkbook]],
 ) -> Callable[[Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]], Clause]: ...
 
@@ -361,7 +365,7 @@ def clause(
     title: str | None = None,
     formats: frozenset[str] | None = None,
     field_criteria: Mapping[str, FieldCriterion] | None = None,
-    obligations: SearchCriterion | FilledGrid | FormFields | EachCriterion | EachRow | RowDateOrder | RowPresence | None = None,
+    obligations: SearchCriterion | TableCriterion | None = None,
     read=None,
 ):
     """Name a decision. A reader owns the facts and evidence, or returns an early source availability result."""
@@ -374,31 +378,32 @@ def clause(
         if read is None:
             return Clause(identifier, title, formats, check, declared)
 
-        if isinstance(obligations, (FormFields, FilledGrid, EachCriterion, EachRow, RowDateOrder, RowPresence)):
+        if isinstance(obligations, TableCriterion):
             from audit.tools.carrier_proofs import finish_carrier, prove_each, prove_form, prove_grid, prove_rows
 
-            each = obligations
-
-            def derive(carrier: CarrierWorkbook, rule: str) -> ClauseProof:
+            def derive(carrier: CarrierWorkbook, rule: str, each: TableCriterion) -> ClauseProof:
                 if isinstance(each, FormFields):
                     return prove_form(carrier, rule, each, check)
                 if isinstance(each, FilledGrid):
                     return prove_grid(carrier, rule, each, check)
-                if isinstance(each, (EachRow, RowDateOrder, RowPresence)):
+                if isinstance(each, (EachRow, RowFields, RowDateOrder, RowPresence)):
                     return prove_rows(carrier, rule, each, check)
                 return prove_each(carrier, rule, each, check)
 
-            def reselect(doc: Original, rule: str) -> ClauseProof:
+            def reselect(doc: Original, rule: str, each: TableCriterion) -> ClauseProof:
                 with read(doc) as carrier:
-                    return derive(carrier, rule)
+                    return derive(carrier, rule, each)
+
+            bound = BoundEach(obligations, reselect)
 
             def check_table(doc: Original, batch: GroupContextInput) -> CheckResult:
+                each = bound.at(batch.audit_at).criterion
                 rule = clause_rule_text(doc, batch, customer=each.customer, clause_id=identifier)
                 with read(doc) as carrier:
-                    proof = derive(carrier, rule)
+                    proof = derive(carrier, rule, each)
                     return finish_carrier(carrier, proof.outcomes, target_checks=proof.target_checks, scope=proof.scope)
 
-            return Clause(identifier, title, formats, check_table, each.declarations(), BoundEach(each, reselect))
+            return Clause(identifier, title, formats, check_table, obligations.declarations(), bound)
 
         search = obligations
 

@@ -18,6 +18,7 @@ from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableRead
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_lib.issue_rows import issue_table
 from audit.checker_lib.report_headers import absent_header
 from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import EvidenceDiagnostic, EvidenceSource
@@ -27,11 +28,8 @@ from audit.models import ExcelCell, ExcelRange, PdfCell
 from audit.proofs import (
     ClauseProof,
     ConditionalCriterion,
-    DeadlineCriterion,
-    FutureDatesExpect,
     InSetExpect,
     Met,
-    NonEmptyExpect,
     PointOutcome,
     ReadScope,
     ScalarExpect,
@@ -39,7 +37,7 @@ from audit.proofs import (
     Undetermined,
     Violated,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar, rows_with_value
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     RequiredTable,
@@ -61,10 +59,6 @@ _NA = ("NA",)
 
 
 # ── Shared ledger ─────────────────────────────────────────────────────────────────────────────────
-
-
-RISK_FIELD = "整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险"
-RISK_CHOICE = InSetExpect(allowed=("Yes", "No"), case_insensitive=True)
 
 
 class Ledger:
@@ -685,8 +679,6 @@ ISSUE_STATUS = {
     "供应商追溯体系评审问题是否完全关闭？": ("供应商追溯体系评审问题是否完全关闭？", "供应商追溯体系评审问题是否完全关闭"),
     "其他专项问题": ("其他专项问题",),
 }
-_RISK_ALIASES = (RISK_FIELD, "整车/总成/性能性、SOP+3产能风险、安全性、法律法规风险", "SOP+3产能风险")
-_ISSUE_STOP = ("理想PTC工程师", "PPAP通过条件")
 
 
 def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
@@ -694,47 +686,8 @@ def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
     return (sheets[0] if sheets else None), scope
 
 
-def issue_columns(*roles: str) -> dict[str, ColumnBindSpec]:
-    table = {
-        "问题描述": ColumnBindSpec(("问题描述",)),
-        "对应措施": ColumnBindSpec(("对应措施",)),
-        "时间节点": ColumnBindSpec(("时间节点",)),
-        "负责人": ColumnBindSpec(("负责人",)),
-        "风险评估": ColumnBindSpec(_RISK_ALIASES),
-    }
-    return {role: table[role] for role in roles}
-
-
-ISSUE_REQUIRED = NonEmptyExpect(blank_tokens=_NA)
-ISSUE_DEADLINE = DeadlineCriterion(precision="day", chinese_dates=True)
-
-
 def _issue_open(doc: Original) -> Any:
     return open_carrier_workbook(doc, doc_type=ISSUE_TYPE)
-
-
-def _issue_rows(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet, roles: Sequence[str], requirement: str, quotes: Sequence[str]) -> RequiredTable | None:
-    table = carrier.required_table(
-        sheet,
-        issue_columns(*roles),
-        roles,
-        anchor_columns=("问题描述",),
-        stop_tokens=_ISSUE_STOP,
-        stop_before_field="问题描述",
-        row_filter=rows_with_value("问题描述", ISSUE_REQUIRED),
-        empty_basis="没有“问题描述”不为空的行",
-        header_max_row=260,
-    )
-    ledger.scope(table.scope)
-    if not table.found:
-        header_defect(ledger, table, "table:header", requirement, quotes=quotes)
-        return None
-    return table
-
-
-def _described(table: RequiredTable) -> list[DetailRow]:
-    """Rows whose “问题描述” is written; blank and ``NA`` are empty."""
-    return [row for row in table.rows if isinstance(row.fields["问题描述"], Read)]
 
 
 def issue_rule_2(doc: Original, rule_text: str) -> Proof:
@@ -770,10 +723,12 @@ def issue_rule_2(doc: Original, rule_text: str) -> Proof:
         closed_no = [fact for _role, fact in values if compact(fact.raw) == "no"]
         if not closed_no:
             return ledger.finish("四个专项审核字段均不为“No”，无需核对“问题描述”")
-        table = _issue_rows(ledger, carrier, sheet, ("问题描述",), "表中须有“问题描述”列", quotes)
-        if table is None:
+        table = issue_table(carrier, sheet, ("问题描述",), header_rows=260)
+        ledger.scope(table.scope)
+        if not table.found:
+            header_defect(ledger, table, "table:header", "表中须有“问题描述”列", quotes=quotes)
             return ledger.finish("")
-        described = _described(table)
+        described = [row for row in table.rows if isinstance(row.fields["问题描述"], Read)]
         if not described:
             ledger.violate(
                 "issues", "存在“No”时，“问题描述”列下须有内容不为空的行", "“问题描述”列下没有内容不为空的行", closed_no[0].source, *table.scope.searched_sources, quotes=quotes, scope=table.scope
@@ -781,49 +736,6 @@ def issue_rule_2(doc: Original, rule_text: str) -> Proof:
             return ledger.finish("")
         ledger.witness(*(fact.source for row in described if isinstance(fact := row.fields["问题描述"], Read)))
         return ledger.finish("存在“No”时，“问题描述”列下有内容不为空的行")
-
-
-def issue_rule_3(doc: Original, rule_text: str, deadline: FutureDatesExpect) -> Proof:
-    quotes = ("“对应措施”、“时间节点”、“负责人”均不为空", "“时间节点”下的内容比当前时间晚")
-    roles = ("问题描述", "对应措施", "时间节点", "负责人")
-    with _issue_open(doc) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="项目问题清单读取")
-        ledger = Ledger(carrier, rule_text)
-        sheet, sheet_scope = issue_sheet(carrier)
-        ledger.scope(sheet_scope)
-        if sheet is None:
-            _no_sheet(ledger, sheet_scope, "须有项目问题清单", quotes)
-            return ledger.finish("")
-        table = _issue_rows(ledger, carrier, sheet, roles, "表中须有“问题描述”“对应措施”“时间节点”“负责人”四列", quotes)
-        if table is None:
-            return ledger.finish("")
-        for row in _described(table):
-            for role in ("对应措施", "负责人"):
-                ledger.require_scalar(f"r{row.row_index}:{role}", role, row.fields[role], ISSUE_REQUIRED, *quotes)
-            ledger.require_scalar(f"r{row.row_index}:时间节点", "时间节点", row.fields["时间节点"], deadline, "“比当前时间晚”指晚于审核当天")
-        return ledger.finish("“问题描述”不为空的各行，对应措施、时间节点、负责人均已填写且时间节点晚于当前时间", empty_basis="没有“问题描述”不为空的行")
-
-
-def issue_rule_4(doc: Original, rule_text: str) -> Proof:
-    quotes = ("列下内容是否为“Yes”或“No”", RISK_FIELD)
-    roles = ("问题描述", "风险评估")
-    with _issue_open(doc) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="项目问题清单读取")
-        ledger = Ledger(carrier, rule_text)
-        sheet, sheet_scope = issue_sheet(carrier)
-        ledger.scope(sheet_scope)
-        if sheet is None:
-            _no_sheet(ledger, sheet_scope, "须有项目问题清单", quotes)
-            return ledger.finish("")
-        table = _issue_rows(ledger, carrier, sheet, roles, "表中须有“问题描述”列和“整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险”列", quotes)
-        if table is None:
-            return ledger.finish("")
-        for row in _described(table):
-            fact = row.fields["风险评估"]
-            ledger.require_scalar(f"r{row.row_index}:risk", RISK_FIELD, fact, RISK_CHOICE, *quotes)
-        return ledger.finish("“问题描述”不为空的各行，风险评估列均为“Yes”或“No”", empty_basis="没有“问题描述”不为空的行")
 
 
 # ── L16 零部件年度试验要求 ─────────────────────────────────────────────────────────────────────────
@@ -1034,8 +946,6 @@ __all__ = [
     "display_tolerance",
     "issue_sheet",
     "issue_rule_2",
-    "issue_rule_3",
-    "issue_rule_4",
     "present",
     "text_of",
 ]

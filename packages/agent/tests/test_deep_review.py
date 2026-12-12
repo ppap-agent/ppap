@@ -1784,12 +1784,11 @@ def test_control_nodes_use_the_observed_arrow_not_the_display_text(tmp_path, mon
     from datetime import datetime
 
     from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
-    from audit.checker_lib.uaes.process_flow import Chart
 
     snapshot, sources, programs = frozen_original("uaes/U16", "PFD:4", pdf("不设来料检验\n不设发运控制\n无独立成品仓储段"), "flow.pdf")
     negative = tamper == "missing_negative"
     reads = iter([{"box": None, "fully_examined": True}] if negative else [{"box": [100, 100, 250, 250], "fully_examined": False}, {"condition": "NG", "destination": "隔离", "arrow": True}])
-    monkeypatch.setattr(Chart, "transcribe", staticmethod(lambda *_: next(reads)))
+    monkeypatch.setattr("audit.checker_lib.uaes.process_flow.transcribe_field", lambda image, prompt, schema, subject: schema.model_validate(next(reads)))
     result = run_audit(snapshot, sources, programs)
     (finding,) = result["findings"]
     expected = "NG" if negative else "PASS"

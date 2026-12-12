@@ -1309,12 +1309,42 @@ class RowDateOrder:
 
 
 @dataclass(frozen=True)
+class RowFields:
+    """Per-column requirements on every row with a written key."""
+
+    customer: str
+    key: str
+    fields: Mapping[str, NonEmptyExpect | InSetExpect | DeadlineCriterion | FutureDatesExpect]
+
+    def __post_init__(self) -> None:
+        if not self.fields or self.key in self.fields:
+            raise ValueError("distinct_row_operands_required")
+        object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return self.key, *self.fields
+
+    def bind(self, audit_at: datetime) -> RowFields:
+        return RowFields(self.customer, self.key, {role: value.bind(audit_at) if isinstance(value, DeadlineCriterion) else value for role, value in self.fields.items()})
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {role: ConditionalCriterion(value) for role, value in self.fields.items()}
+
+
+TableCriterion = EachCriterion | EachRow | RowFields | RowDateOrder | RowPresence | FilledGrid | FormFields
+
+
+@dataclass(frozen=True)
 class BoundEach:
-    criterion: EachCriterion | EachRow | RowDateOrder | RowPresence | FilledGrid | FormFields
-    select: Callable[[Original, str], ClauseProof]
+    criterion: TableCriterion
+    select: Callable[[Original, str, TableCriterion], ClauseProof]
+
+    def at(self, audit_at: datetime) -> BoundEach:
+        return BoundEach(self.criterion.bind(audit_at), self.select) if isinstance(self.criterion, RowFields) else self
 
     def covers(self, doc: Original, rule: str, proof: ClauseProof) -> bool:
-        expected = self.select(doc, rule)
+        expected = self.select(doc, rule, self.criterion)
         if proof.target_checks != expected.target_checks or proof.relation_checks or proof.composition or proof.fact_questions or proof.fact_evaluation or proof.scope != expected.scope:
             return False
         # Review can supply a newly legible cell. Its checkpoint stays frozen.

@@ -2,13 +2,14 @@
 
 from typing import Any
 
-from audit.checker_lib.nio.proof_shard_d import ISSUE_BLANK, ISSUE_DEADLINE, ISSUE_REQUIRED, RISK_CHOICE, RISK_FIELD, issue_actions, issue_closure, issue_risk, issue_sheet
+from audit.checker_lib.issue_rows import actions, risk, select_issues
+from audit.checker_lib.nio.proof_shard_d import ISSUE_BLANK, issue_closure, issue_sheet
 from audit.checker_lib.report_headers import ISSUE_FIELDS, ISSUE_REPORT, issue_fields, required
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
-from audit.proofs import ClauseProof, ConditionalCriterion
+from audit.proofs import ClauseProof, DeadlineCriterion, NonEmptyExpect
 from audit.tools.audit_ir import RawFact
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows
 from documents.original import Original
 
 Result = ClauseProof | PreparedProof
@@ -24,11 +25,15 @@ def open_status_has_issue_description(doc: Original, batch: GroupContextInput) -
     return issue_closure(doc, batch, "N15:2")
 
 
-@clause("N15:3", formats=STANDARD_TABLE_FORMATS, field_criteria={"时间节点": ConditionalCriterion(ISSUE_DEADLINE), **dict.fromkeys(("对应措施", "负责人"), ConditionalCriterion(ISSUE_REQUIRED))})
-def corrective_actions_complete_and_current(doc: Original, batch: GroupContextInput) -> Result:
-    return issue_actions(doc, batch, "N15:3")
+def _issues(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return select_issues(carrier, rule, columns, *issue_sheet(carrier), header_rows=40)
 
 
-@clause("N15:4", formats=STANDARD_TABLE_FORMATS, field_criteria={RISK_FIELD: ConditionalCriterion(RISK_CHOICE)})
-def risk_classification_is_yes_or_no(doc: Original, batch: GroupContextInput) -> Result:
-    return issue_risk(doc, batch, "N15:4")
+@clause("N15:3", formats=STANDARD_TABLE_FORMATS, read=ISSUE_REPORT, obligations=actions("蔚来", NonEmptyExpect(), DeadlineCriterion(precision="instant")))
+def corrective_actions_complete_and_current(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _issues(carrier, rule, columns)
+
+
+@clause("N15:4", formats=STANDARD_TABLE_FORMATS, read=ISSUE_REPORT, obligations=risk("蔚来"))
+def risk_classification_is_yes_or_no(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _issues(carrier, rule, columns)

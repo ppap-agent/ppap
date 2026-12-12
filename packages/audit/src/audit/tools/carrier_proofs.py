@@ -50,6 +50,7 @@ from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
     ClauseProof,
+    DeadlineCriterion,
     DecimalPlaces,
     DelimitedPair,
     EachCriterion,
@@ -66,6 +67,7 @@ from audit.proofs import (
     ReadScope,
     RelationCheckpoint,
     RowDateOrder,
+    RowFields,
     RowPresence,
     ScopeDefect,
     SupplyDefect,
@@ -294,6 +296,7 @@ class SelectedRows:
 
     rows: tuple[tuple[str, DetailRow], ...]
     layout: tuple[PointOutcome, ...] = ()
+    scope: ReadScope | None = None
 
 
 def _date_order(carrier: CarrierWorkbook, rule: str, point: str, row: DetailRow, order: RowDateOrder) -> Iterator[PointOutcome]:
@@ -361,7 +364,7 @@ def _row_presence(carrier: CarrierWorkbook, rule: str, point: str, row: DetailRo
     return violated_scope(carrier, point_id=point, requirement=requirement, observation=f"应填行的{roles}为空", rule_text=rule, sources=sources)
 
 
-def _row_witness(row: DetailRow, each: EachRow | RowDateOrder, point: str) -> tuple[PointOutcome, bool]:
+def _row_witness(row: DetailRow, each: EachRow | RowFields | RowDateOrder, point: str) -> tuple[PointOutcome, bool]:
     key = row.fields[each.key]
     witnesses = []
     if isinstance(key, Read):
@@ -400,12 +403,14 @@ def _exactly_one(carrier: CarrierWorkbook, rule: str, point: str, facts: Sequenc
     return violated_scope(carrier, point_id=point, requirement=f"{choice.role}列必须且仅能勾选一列", observation=f"{choice.role}勾选了 {len(selected)} 列", rule_text=rule, sources=selected or sources)
 
 
-def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder | RowPresence, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
+def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowFields | RowDateOrder | RowPresence, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.columns))
     selection = select(carrier, rule, each.columns)
     outcomes = list(selection.layout)
-    if not selection.rows and not any(isinstance(item, (Violated, Undetermined)) for item in outcomes):
+    if not selection.rows and not outcomes and selection.scope and selection.scope.empty_basis and selection.scope.is_complete:
+        outcomes.append(met_outcome(carrier, scope=selection.scope, summary=selection.scope.empty_basis))
+    elif not selection.rows and not any(isinstance(item, (Violated, Undetermined)) for item in outcomes):
         raise ClauseReadError("未取得应查行或范围证据。", None)
     checks: list[TargetCheckpoint] = []
     for point, row in selection.rows:
@@ -425,6 +430,14 @@ def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder
         if isinstance(each, RowDateOrder):
             outcomes.extend(_date_order(carrier, rule, point, row, each))
             continue
+        if isinstance(each, RowFields):
+            for role, expected in each.fields.items():
+                if isinstance(expected, DeadlineCriterion):
+                    raise ClauseReadError("时间条件尚未绑定本轮审核时刻。", None)
+                proof = check_scalar(row.fields[role], expected, point_id=f"{point}/{role}", field=role, rule_quote=rule)
+                outcomes.extend(proof.outcomes)
+                checks.extend(proof.target_checks)
+            continue
         if isinstance(each.predicate, ExactlyOne):
             outcomes.append(_exactly_one(carrier, rule, point, [row.fields[name] for name in each.fields], each.predicate))
             continue
@@ -435,7 +448,7 @@ def prove_rows(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder
                 proof = check_scalar(row.fields[role], each.predicate, point_id=f"{point}/{role}", field=role, rule_quote=rule)
                 outcomes.extend(proof.outcomes)
                 checks.extend(proof.target_checks)
-    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
+    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks), scope=selection.scope)
 
 
 def decimal_places(value: object, number_format: str, criterion: DecimalPlaces) -> int | None:

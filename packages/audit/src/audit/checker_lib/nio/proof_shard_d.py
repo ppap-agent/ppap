@@ -18,6 +18,7 @@ from typing import Any, Literal
 from documents.original import Original
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_lib.issue_rows import issue_table
 from audit.checker_lib.report_headers import absent_header
 from audit.clauses import PreparedProof, clause_rule_text, quote_clause
 from audit.contracts import EvidenceSource, GroupContextInput
@@ -25,17 +26,15 @@ from audit.kinds import PpapDocumentType
 from audit.proofs import (
     ClauseProof,
     ConditionalCriterion,
-    DeadlineCriterion,
     InSetExpect,
     Met,
-    NonEmptyExpect,
     PointOutcome,
     ReadScope,
     ScalarExpect,
     TargetCheckpoint,
     is_blank_token,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar, rows_with_value
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     RequiredTable,
@@ -63,10 +62,6 @@ def rule_text_of(doc: Original, batch: GroupContextInput, clause_id: str) -> str
 
 def is_blank(raw: object, tokens: Sequence[str] = ()) -> bool:
     return is_blank_token(raw, blank_tokens=tokens)
-
-
-RISK_FIELD = "整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险"
-RISK_CHOICE = InSetExpect(allowed=("Yes", "No"), case_insensitive=True)
 
 
 @dataclass
@@ -484,19 +479,6 @@ ISSUE_STATUS = {
     ),
     "其他专项问题": field_spec("其他专项问题", directions=("below",), max_offset=6),
 }
-ISSUE_COLUMNS: dict[str, ColumnBindSpec] = {
-    "问题描述": ColumnBindSpec(("问题描述",)),
-    "对应措施": ColumnBindSpec(("对应措施",)),
-    "时间节点": ColumnBindSpec(("时间节点",)),
-    "负责人": ColumnBindSpec(("负责人",)),
-    "风险评估": ColumnBindSpec((RISK_FIELD, "SOP+3产能风险")),
-}
-ISSUE_STOP = ("理想PTC工程师", "PPAP通过条件")
-
-
-ISSUE_DESCRIPTION = NonEmptyExpect(blank_tokens=("NA",))
-ISSUE_REQUIRED = NonEmptyExpect()
-ISSUE_DEADLINE = DeadlineCriterion(precision="instant")
 
 
 def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
@@ -519,17 +501,6 @@ def issues(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str
         yield draft, sheet, None
 
 
-def issue_rows(draft: Draft, sheet: Worksheet, roles: Sequence[str], basis: str, quotes: Sequence[str] = ()) -> RequiredTable | None:
-    columns = {role: ISSUE_COLUMNS[role] for role in dict.fromkeys(("问题描述", *roles))}
-
-    table = draft.carrier.required_table(
-        sheet, columns, tuple(columns), stop_tokens=ISSUE_STOP, stop_before_field="问题描述", row_filter=rows_with_value("问题描述", ISSUE_DESCRIPTION), empty_basis=basis
-    )
-    if header_failure(draft, table, sheet, f"问题跟踪区须含{'、'.join(columns)}列", quotes=quotes):
-        return None
-    return table
-
-
 def issue_closure(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof:
     with issues(doc, batch, clause_id, "识别“问题描述”列下是否存在内容不为空的行") as (draft, sheet, early):
         if early is not None:
@@ -546,8 +517,7 @@ def issue_closure(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
         if not opened_roles:
             draft.witness(*(fact.source for fact in statuses.values()))
             return draft.finish(scope, summary="四个关闭状态字段均不为“No”，无需问题描述")
-        columns = {"问题描述": ISSUE_COLUMNS["问题描述"]}
-        table = draft.carrier.required_table(sheet, columns, ("问题描述",), stop_tokens=ISSUE_STOP, stop_before_field="问题描述", row_filter=rows_with_value("问题描述", ISSUE_DESCRIPTION))
+        table = issue_table(draft.carrier, sheet, ("问题描述",), header_rows=40)
         if header_failure(draft, table, sheet, "问题跟踪区须含“问题描述”列"):
             return draft.finish(scope)
         described = [row for row in table.rows if read_of(row, "问题描述") is not None]
@@ -568,43 +538,6 @@ def issue_closure(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
                 scope=table.scope,
             )
         return draft.finish(ReadScope.combine(scope, table.scope), summary="关闭状态为“No”时问题描述列下有内容")
-
-
-def issue_actions(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof:
-    roles = ("问题描述", "对应措施", "时间节点", "负责人")
-    with issues(doc, batch, clause_id, "对应行的“对应措施”、“时间节点”、“负责人”均须不为空") as (draft, sheet, early):
-        if early is not None:
-            return early
-        assert draft is not None and sheet is not None
-        table = issue_rows(draft, sheet, roles, "没有“问题描述”不为空的行", ("缺少“问题描述”“对应措施”“时间节点”“负责人”任一列时不通过",))
-        if table is None:
-            return draft.finish()
-        deadline = ISSUE_DEADLINE.bind(batch.audit_at)
-        for row in table.rows:
-            if row_gaps(draft, sheet, row, ("问题描述",)):
-                continue
-            base = f"{sheet.title}!R{row.row_index}"
-            for role in ("对应措施", "负责人"):
-                draft.require_scalar(f"{base}:{role}", role, row.fields[role], ISSUE_REQUIRED)
-            draft.require_scalar(f"{base}:时间节点", "时间节点", row.fields["时间节点"], deadline, "“时间节点”下的内容须比当前时间（审核执行时刻）晚")
-        return draft.finish(table.scope, summary="有问题描述的各行措施、时间节点、负责人齐全且时间节点未过期")
-
-
-def issue_risk(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof:
-    roles = ("问题描述", "风险评估")
-    with issues(doc, batch, clause_id, "下内容是否为“Yes”或“No”") as (draft, sheet, early):
-        if early is not None:
-            return early
-        assert draft is not None and sheet is not None
-        table = issue_rows(draft, sheet, roles, "没有“问题描述”不为空的行", ("缺少“问题描述”列或下述风险列时不通过",))
-        if table is None:
-            return draft.finish()
-        for row in table.rows:
-            if row_gaps(draft, sheet, row, ("问题描述",)):
-                continue
-            fact = row.fields["风险评估"]
-            draft.require_scalar(f"{sheet.title}!R{row.row_index}:风险评估", RISK_FIELD, fact, RISK_CHOICE)
-        return draft.finish(table.scope, summary="有问题描述的各行风险分类均为Yes或No")
 
 
 # ── N16 零部件年度试验要求 ────────────────────────────────────────────────────────────────────────
