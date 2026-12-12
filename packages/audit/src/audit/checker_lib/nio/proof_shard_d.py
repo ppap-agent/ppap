@@ -18,6 +18,7 @@ from typing import Any, Literal
 from documents.original import Original
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_lib.report_headers import absent_header
 from audit.clauses import PreparedProof, clause_rule_text, quote_clause
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.kinds import PpapDocumentType
@@ -303,15 +304,12 @@ def capacity(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: s
         yield draft, sheet, None, scope
 
 
-def capacity_header(doc: Original, batch: GroupContextInput, clause_id: str, roles: Sequence[str], *quotes: str) -> Proof:
-    with capacity(doc, batch, clause_id, *quotes) as (draft, sheet, early, _):
-        if early is not None:
-            return early
-        assert draft is not None and sheet is not None
-        facts, scope = draft.carrier.bind_fields(sheet, {role: CAPACITY_HEADER[role] for role in roles}, max_rows=20, max_cols=40)
-        for role in roles:
-            draft.filled(f"{sheet.title}!{role}", role, facts[role], CAPACITY_BLANK, absent=f"零件产能评估表表头区域须含“{role}”字段", scope=scope)
-        return draft.finish(scope, summary="零件产能评估表表头字段齐全且均有内容")
+def capacity_fields(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    sheet, scope = first_sheet(carrier, ("产能测试及评估",), _CAPACITY_SHEET_EXCLUDE)
+    if sheet is None:
+        return absent_header(carrier, roles, scope)
+    facts, _ = carrier.bind_fields(sheet, CAPACITY_HEADER, max_rows=20, max_cols=40, search_area="header")
+    return {role: facts[role] for role in roles}
 
 
 def capacity_table(draft: Draft, sheet: Worksheet, roles: Sequence[str], *, quotes: Sequence[str] = ()) -> RequiredTable | None:
@@ -358,7 +356,7 @@ def capacity_risk(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
         if early is not None:
             return early
         assert draft is not None and sheet is not None
-        facts, head_scope = draft.carrier.bind_fields(sheet, {role: CAPACITY_HEADER[role] for role in ("产能评估总体结论", "后续措施")}, max_rows=20, max_cols=40)
+        facts, head_scope = draft.carrier.bind_fields(sheet, {role: CAPACITY_HEADER[role] for role in ("产能评估总体结论", "后续措施")}, max_rows=20, max_cols=40, search_area="header")
         for role in ("产能评估总体结论", "后续措施"):
             draft.filled(f"{sheet.title}!{role}", role, facts[role], CAPACITY_BLANK, absent=f"零件产能评估表表头区域须含“{role}”字段", scope=head_scope)
         table = capacity_table(draft, sheet, roles)
@@ -478,12 +476,6 @@ def monthly_problem(values: dict[str, str]) -> tuple[str, str] | None:
 
 _ISSUES = PpapDocumentType.XIR_ASSEMBLY_ISSUE_REPORT
 ISSUE_SHEET = "项目问题清单汇总"
-ISSUE_HEADER = {
-    "车型": field_spec("车型"),
-    "供应商名称": field_spec("供应商名称"),
-    "零件编号": field_spec("零件编号", "零件号"),
-    "零件名称": field_spec("零件名称"),
-}
 ISSUE_STATUS = {
     "过程审核问题是否完全关闭？": field_spec("过程审核问题是否完全关闭？", "过程审核问题是否完全关闭?", "过程审核问题是否完全关闭", directions=("below",), max_offset=6),
     "检验体系审核问题是否完全关闭？": field_spec("检验体系审核问题是否完全关闭？", "检验体系审核问题是否完全关闭?", "检验体系审核问题是否完全关闭", directions=("below",), max_offset=6),
@@ -507,6 +499,11 @@ ISSUE_REQUIRED = NonEmptyExpect()
 ISSUE_DEADLINE = DeadlineCriterion(precision="instant")
 
 
+def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
+    sheets, scope = carrier.select_sheets(include=(ISSUE_SHEET,), content_anchors=(ISSUE_SHEET,), fallback_all=carrier.source_format == "pdf")
+    return (sheets[0] if sheets else None), scope
+
+
 @contextmanager
 def issues(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str) -> Iterator[tuple[Draft | None, Worksheet | None, Proof | None]]:
     with opened(doc, batch, clause_id, _ISSUES, "项目问题清单汇总表") as (carrier, rule_text, early):
@@ -514,23 +511,12 @@ def issues(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str
         if early is not None:
             yield None, None, early
             return
-        sheets, scope = carrier.select_sheets(include=(ISSUE_SHEET,), content_anchors=(ISSUE_SHEET,), fallback_all=carrier.source_format == "pdf")
-        if not sheets:
+        sheet, scope = issue_sheet(carrier)
+        if sheet is None:
             draft.fail("no-sheet", "原件须含“项目问题清单汇总”表", "原件没有“项目问题清单汇总”工作表", scope.searched_sources, scope=scope)
             yield None, None, draft.finish()
             return
-        yield draft, sheets[0], None
-
-
-def issue_header(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof:
-    with issues(doc, batch, clause_id, "字段右侧填写的内容是否均不为空") as (draft, sheet, early):
-        if early is not None:
-            return early
-        assert draft is not None and sheet is not None
-        facts, scope = draft.carrier.bind_fields(sheet, ISSUE_HEADER, max_rows=120, max_cols=50)
-        for role in ISSUE_HEADER:
-            draft.filled(f"{sheet.title}!{role}", role, facts[role], ISSUE_BLANK, absent=f"“项目问题清单汇总”表须含“{role}”字段", scope=scope)
-        return draft.finish(scope, summary="车型、供应商名称、零件编号、零件名称均有内容")
+        yield draft, sheet, None
 
 
 def issue_rows(draft: Draft, sheet: Worksheet, roles: Sequence[str], basis: str, quotes: Sequence[str] = ()) -> RequiredTable | None:

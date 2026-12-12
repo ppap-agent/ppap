@@ -18,6 +18,7 @@ from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableRead
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_lib.report_headers import absent_header
 from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import EvidenceDiagnostic, EvidenceSource
 from audit.evidence import resolve
@@ -253,7 +254,6 @@ def check_filled(
 
 CAPACITY_TYPE = PpapDocumentType.PLANT_CAPACITY_EVALUATION_REPORT
 _CAP_SHEET: dict[str, Any] = {"include": ("产能测试及评估",), "exclude": ("封面", "目录", "变更", "填写指南", "指南"), "fallback_all": True}
-CAPACITY_REQUIRED_HEADER = ("零件名称", "零件号", "供应商名称", "供应商编码", "产能评估总体结论")
 _CAP_HEADER_REACH = {"零件名称": 8, "零件号": 8, "供应商名称": 8, "供应商编码": 8, "产能评估总体结论": 12, "后续措施": 20}
 CAPACITY_ROW_COLUMNS = (
     "线体/工序类别",
@@ -305,24 +305,15 @@ def _no_sheet(ledger: Ledger, scope: ReadScope, requirement: str, quotes: Sequen
 
 def capacity_header(carrier: CarrierWorkbook, sheet: Worksheet) -> tuple[dict[str, RawFact[Any]], ReadScope]:
     specs = {role: FieldBindSpec((role,), directions=("right",), max_offset=reach) for role, reach in _CAP_HEADER_REACH.items()}
-    return carrier.bind_fields(sheet, specs, max_rows=20)
+    return carrier.bind_fields(sheet, specs, max_rows=20, max_cols=sheet.max_column, search_area="header")
 
 
-def capacity_rule_1(doc: Original, rule_text: str) -> Proof:
-    with open_carrier_workbook(doc, doc_type=CAPACITY_TYPE) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="产能评估表读取")
-        ledger = Ledger(carrier, rule_text)
-        sheet, sheet_scope = capacity_sheet(carrier)
-        ledger.scope(sheet_scope)
-        if sheet is None:
-            _no_sheet(ledger, sheet_scope, "须有零件产能评估表")
-            return ledger.finish("")
-        facts, scope = capacity_header(carrier, sheet)
-        ledger.scope(scope)
-        for role in CAPACITY_REQUIRED_HEADER:
-            check_filled(ledger, role, facts[role], base=f"field:{role}", quotes=(f"“{role}”",), scope=scope)
-        return ledger.finish("产能评估表“零件名称”“零件号”“供应商名称”“供应商编码”“产能评估总体结论”字段均已填写")
+def capacity_fields(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    sheet, scope = capacity_sheet(carrier)
+    if sheet is None:
+        return absent_header(carrier, roles, scope)
+    facts, _ = capacity_header(carrier, sheet)
+    return {role: facts[role] for role in roles}
 
 
 CAPACITY_LINE = "线体/工序类别"
@@ -688,12 +679,6 @@ def capacity_rule_6(doc: Original, rule_text: str) -> Proof:
 
 ISSUE_TYPE = PpapDocumentType.XIR_ASSEMBLY_ISSUE_REPORT
 _ISSUE_SHEET: dict[str, Any] = {"include": ("项目问题清单汇总",), "content_anchors": ("APQP项目问题清单", "项目问题清单"), "fallback_all": True, "exclude": ("指南",)}
-ISSUE_HEADER = {
-    "车型": ("车型",),
-    "供应商名称": ("供应商名称",),
-    "零件编号": ("零件编号", "零件号"),
-    "零件名称": ("零件名称",),
-}
 ISSUE_STATUS = {
     "过程审核问题是否完全关闭？": ("过程审核问题是否完全关闭？", "过程审核问题是否完全关闭"),
     "检验体系审核问题是否完全关闭？": ("检验体系审核问题是否完全关闭？", "检验体系审核问题是否完全关闭"),
@@ -726,25 +711,6 @@ ISSUE_DEADLINE = DeadlineCriterion(precision="day", chinese_dates=True)
 
 def _issue_open(doc: Original) -> Any:
     return open_carrier_workbook(doc, doc_type=ISSUE_TYPE)
-
-
-def issue_rule_1(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“车型”、“供应商名称”、“零件编号”、“零件名称”字段", "是否均不为空")
-    with _issue_open(doc) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="项目问题清单读取")
-        ledger = Ledger(carrier, rule_text)
-        sheet, sheet_scope = issue_sheet(carrier)
-        ledger.scope(sheet_scope)
-        if sheet is None:
-            _no_sheet(ledger, sheet_scope, "须有项目问题清单", quotes)
-            return ledger.finish("")
-        specs = {role: FieldBindSpec(aliases, directions=("right",), max_offset=8) for role, aliases in ISSUE_HEADER.items()}
-        facts, scope = carrier.bind_fields(sheet, specs, max_rows=120, max_cols=50)
-        ledger.scope(scope)
-        for role in ISSUE_HEADER:
-            check_filled(ledger, role, facts[role], base=f"field:{role}", na_blank=True, quotes=(f"“{role}”",) + quotes, scope=scope)
-        return ledger.finish("“车型”“供应商名称”“零件编号”“零件名称”字段均已填写")
 
 
 def _issue_rows(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet, roles: Sequence[str], requirement: str, quotes: Sequence[str]) -> RequiredTable | None:
@@ -1058,7 +1024,7 @@ __all__ = [
     "annual_rule_4",
     "annual_rule_5",
     "annual_rule_6",
-    "capacity_rule_1",
+    "capacity_fields",
     "capacity_rule_2",
     "capacity_rule_3",
     "capacity_rule_4",
@@ -1066,7 +1032,7 @@ __all__ = [
     "capacity_rule_6",
     "decimal_of",
     "display_tolerance",
-    "issue_rule_1",
+    "issue_sheet",
     "issue_rule_2",
     "issue_rule_3",
     "issue_rule_4",

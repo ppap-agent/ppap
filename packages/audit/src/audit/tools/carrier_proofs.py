@@ -527,7 +527,9 @@ def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields, select: Ca
         proof = check_scalar(fact, expected, point_id=role, field=role, rule_quote=rule)
         outcomes.extend(proof.outcomes)
         checks.extend(proof.target_checks)
-    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
+    gaps = tuple(item.gap for item in outcomes if isinstance(item, Undetermined) and isinstance(item.gap, UnreadGap))
+    scope = ReadScope(total=len(form.fields), checked=len(form.fields) - len(gaps), unread=gaps)
+    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks), scope=scope)
 
 
 def prove_grid(carrier: CarrierWorkbook, rule: str, grid: FilledGrid, select: Callable[[CarrierWorkbook, str], SelectedSheets]) -> ClauseProof:

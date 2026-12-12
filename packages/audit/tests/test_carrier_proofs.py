@@ -632,3 +632,47 @@ def test_pdf_word_overflow_requires_a_complete_neighbor_witness(tmp_path, monkey
         carrier._native_pdf_cells[1, (30, 30, 78, 85)] = (PdfCell(page=1, row=1, column=1), other)
         empty = EvidenceSource(file_version_id="target", kind="structure", locator=ExcelCell(sheet="Sheet", cell="B1"))
         assert (carrier.try_translate_source(empty) is not None) is blank
+
+
+@pytest.mark.parametrize("customer", ["理想", "蔚来"])
+@pytest.mark.parametrize("leaf", ["14", "15"])
+def test_one_actual_value_cannot_prove_the_whole_header(tmp_path, customer, leaf):
+    from importlib import import_module
+
+    from audit.presets import preset_clause_text
+    from audit.proofs import ClauseProof, Met
+
+    family, prefix, entry = ("li", "L", "clause_1") if customer == "理想" else ("nio", "N", "header_fields_filled")
+    check = getattr(import_module(f"audit.checkers.{family}.{prefix}{leaf}.checker"), entry)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "产能测试及评估" if leaf == "14" else "项目问题清单汇总"
+    sheet.append(["供应商名称", "示例"])
+    sheet.append(["零件名称", "支架"])
+    sheet.append(["零件号", "X1"])
+    if leaf == "14":
+        sheet.append(["供应商编码", "T1"])
+        sheet.append(["产能评估总体结论", "通过"])
+    else:
+        sheet.append(["车型", "M"])
+    path = tmp_path / "header.xlsx"
+    book.save(path)
+    book.close()
+    result = check(Original("target", path))
+    assert result.status == "PASS", result.suggestions
+
+    def verify(proof):
+        return ProofChecker.verify_clause_proof(
+            proof,
+            target_version="target",
+            allowed_versions={"target"},
+            rule_text=preset_clause_text(customer, check.identifier),
+            text_reader=_proof_text_reader({"target": path}),
+            field_criteria=check.criteria_at(None),
+        )
+
+    assert verify(result.proof).ok
+
+    actual = next(s for s in result.proof.cited_sources() if s.excerpt == "支架")
+    incomplete = ClauseProof(outcomes=(Met(witnesses=(actual,)),))
+    assert "selected_field_mismatch" in verify(incomplete).errors

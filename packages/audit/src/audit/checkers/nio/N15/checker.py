@@ -1,18 +1,22 @@
 """NIO N15 项目问题清单: each clause reads the 项目问题清单汇总 sheet and returns a proof over located cells."""
 
-from audit.checker_lib.nio.proof_shard_d import ISSUE_DEADLINE, ISSUE_REQUIRED, RISK_CHOICE, RISK_FIELD, issue_actions, issue_closure, issue_header, issue_risk
+from typing import Any
+
+from audit.checker_lib.nio.proof_shard_d import ISSUE_BLANK, ISSUE_DEADLINE, ISSUE_REQUIRED, RISK_CHOICE, RISK_FIELD, issue_actions, issue_closure, issue_risk, issue_sheet
+from audit.checker_lib.report_headers import ISSUE_FIELDS, ISSUE_REPORT, issue_fields, required
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.proofs import ClauseProof, ConditionalCriterion
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.tools.audit_ir import RawFact
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook
 from documents.original import Original
 
 Result = ClauseProof | PreparedProof
 
 
-@clause("N15:1", formats=STANDARD_TABLE_FORMATS)
-def header_fields_filled(doc: Original, batch: GroupContextInput) -> Result:
-    return issue_header(doc, batch, "N15:1")
+@clause("N15:1", formats=STANDARD_TABLE_FORMATS, read=ISSUE_REPORT, obligations=required("蔚来", ISSUE_FIELDS, ISSUE_BLANK))
+def header_fields_filled(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    return issue_fields(carrier, roles, *issue_sheet(carrier))
 
 
 @clause("N15:2", formats=STANDARD_TABLE_FORMATS)
