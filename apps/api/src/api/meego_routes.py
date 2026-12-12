@@ -1310,8 +1310,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             except KeyError:
                 return refuse("review_not_open", 409, SAID["review_not_open"])
         row, unknown = carry_review(principal.tenant_id, seen.client, seen.user_key, seen.item, view, row, request_id)
-        if review_left(row):
-            # The reviewer may not come back for it: the server carries what is left on as them until it is done.
+        if row["decision"] == "rejected" and row["state"] == "writing":
+            # A rollback without a receipt still needs reconciliation. A known rollback already queued its remaining work.
             with store._conn() as conn, conn.transaction():
                 meego_writebacks.queue_review(conn, principal.tenant_id, round_id)
         return answer(row, unknown)
@@ -1330,6 +1330,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             receipts[name] = receipt
             with store._conn() as conn, conn.transaction():
                 meego_reviews.note(conn, round_id, name, receipt)
+                if name == "rollback" and receipt["state"] in DONE:
+                    meego_writebacks.queue_review(conn, tenant_id, round_id)
 
         def close(state: str, reason: str | None = None, *, unvoid: bool = False) -> dict:
             with store._conn() as conn, conn.transaction():
@@ -1401,7 +1403,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # Returned from here on, whatever becomes of the rest: the supplier reads what came back at once. A step
             # of the rest that Feishu Project did not answer for stays to be carried on (``review_left``); one it
             # turned down is not asked again.
-            row = close("returned")
+            if row["state"] != "returned":
+                row = close("returned")
             count = len(meego_review.returned_items(items))
             rest = [
                 ("release", lambda: steps.release(user_key, "returned")),
@@ -1411,7 +1414,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 ("comment", lambda: steps.comment(user_key, returned_text(number, named(client, handed["submitter_key"], None, "提交人"), count), returned_marks(number), "returned")),
             ]
             for name, step in rest:
-                if receipts.get(name, {}).get("state") in DONE:
+                if receipts.get(name, {}).get("state") in DONE | {"refused"}:
                     continue
                 try:
                     keep(name, {**step(), "by": user_key})

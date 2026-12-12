@@ -2185,6 +2185,31 @@ def test_a_reader_who_sees_fewer_files_voids_nothing_and_a_round_reviewed_to_its
         assert (shown["voided"], shown["mode"], shown["can_submit"], shown["can_complete"]) == ({"cause": "reopened"}, "submit", True, False)
 
 
+def test_a_recorded_rollback_finishes_even_if_the_confirmation_process_stops(auth_store_factory, monkeypatch):
+    from product.store import meego_reviews, meego_writebacks
+
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        round_id = space.handed_round(unable=1)
+        [item] = space.review().json()["items"]
+        before = space.charged()
+        with monkeypatch.context() as interrupted:
+
+            def stopped(*args, **kwargs):
+                raise RuntimeError("simulated interruption after rollback")
+
+            interrupted.setattr(meego_reviews, "close", stopped)
+            with pytest.raises(RuntimeError, match="simulated interruption"):
+                space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "请补充检测记录"}])
+        assert space.stored_review(round_id)["steps"]["rollback"]["state"] == "written"
+        assert space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
+        calls, comments = len(space.host.node_calls), len(space.host.comments)
+        space.write_all()
+        assert space.stored_review(round_id)["state"] == "returned"
+        assert space.host.values["field_approval"] == "803"
+        assert len(space.host.comments) == comments + 1
+        assert len(space.host.node_calls) == calls and space.charged() == before
+
+
 def test_what_is_left_of_a_rejection_is_carried_on_by_the_server_as_the_reviewer(auth_store_factory, monkeypatch):
     """The reviewer rejected and may not come back. A rollback nobody answered for is read back and asked again; once
     the node is back, what follows it is written until it is done, each as the reviewer."""
@@ -2229,13 +2254,25 @@ def test_what_is_left_of_a_rejection_is_carried_on_by_the_server_as_the_reviewer
         space.write_all()
         assert len(host.comments) == comments + 1
 
-        # A step Feishu Project turns down is an answer: it is not asked again, and nothing is queued for it.
+        # The field is refused, but the notification still needs delivery.
         second = space.handed_round(unable=1)
         [item] = space.review().json()["items"]
         host.values["field_approval"], host.locked = None, {"field_approval"}
+        space.unreachable.add("/comment/create")
         assert space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "仍然签字不全"}]).json()["review"]["state"] == "returned"
         kept = space.stored_review(second)
-        assert (kept["steps"]["fields"]["state"], kept["steps"]["comment"]["state"]) == ("refused", "written") and space.job(second, meego_writebacks.REVIEW) is None
+        assert (kept["steps"]["fields"]["state"], kept["steps"]["comment"]["state"]) == ("refused", "unknown")
+        returned_at = kept["closed_at"]
+        before = len(host.comments), len(host.node_calls)
+        host.locked.clear()
+        space.unreachable.clear()
+        space.write_all()
+        kept = space.stored_review(second)
+        assert kept["closed_at"] == returned_at
+        assert host.values["field_approval"] is None
+        assert (kept["steps"]["fields"]["state"], kept["steps"]["comment"]["state"]) == ("refused", "written")
+        assert (len(host.comments), len(host.node_calls)) == (before[0] + 1, before[1])
+        assert space.job(second, meego_writebacks.REVIEW)[0] == "succeeded"
 
 
 def test_the_control_is_in_submit_confirm_or_read_only_mode_by_node_and_owner(auth_store_factory, monkeypatch):
