@@ -878,3 +878,18 @@ def test_a_report_without_a_directory_page_is_a_scope_defect_of_the_directory_cl
         result = entry(source(tmp_path / "report.xlsx", {"研究": report()}), audit_batch(E12=plan))
         (point,) = found(result)
         assert result.status == "NG" and (point.point_id, point.rule_quote) == ("directory-page", "过程能力分析报告必须包含目录页")
+
+
+@pytest.mark.parametrize("entry", [directory_marked_records, directory_and_record_coverage])
+def test_unread_pdf_directory_is_not_a_missing_page_or_an_excuse_to_ignore_missing_pgqp1(tmp_path, entry):
+    original = tmp_path / "study.pdf"
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((30, 60), "Process capability report")
+        pdf.save(original)
+    plan = source(tmp_path / "plan.xlsx", {"PGQP1": [["零件号", "Valve-X"]]})
+    unread = entry(original, audit_batch(E12=plan))
+    assert unread.status == "UNABLE"
+    assert not found(unread, ScopeDefect)
+    missing = entry(original)
+    assert missing.status == "NG"
+    assert [need.part_number for need in found(missing, SupplyDefect)] == [None]

@@ -693,17 +693,15 @@ class ReportTableReads(TableRead):
         # A printed directory title can be the only title-bearing element.
         # Resolve both title carriers without interpreting a summary's mere column similarity as a directory.
         title_words = {compact(title) for title in ctx.resource.sheets["能力目录"].include_keywords}
-        dirs = []
-        for ws in ctx.workbook.worksheets:
-            if ws.sheet_state != "visible":
-                continue
 
-            def is_contents(v):
-                return compact(v) in title_words
+        def is_directory(sheet: Sheet) -> bool:
+            ws = sheet.ws
+            if compact(ws.title) in title_words:
+                return True
+            rows = ws.iter_rows(max_row=min(4, ws.max_row), max_col=min(ws.max_column, 20))
+            return any(compact(cell.value) in title_words for row in rows for cell in row)
 
-            if is_contents(ws.title) or any(is_contents(c.value) for row in ws.iter_rows(max_row=min(4, ws.max_row), max_col=min(ws.max_column, 20)) for c in row):
-                dirs.append(Sheet(ctx, ws))
-        return dirs
+        return [sheet for sheet in self.sheets(ctx) if is_directory(sheet)]
 
     def directory_scope(self, ctx) -> tuple[EvidenceSource, ...]:
         """Bind the checked native directory column and each observed entry, never an absent row."""
