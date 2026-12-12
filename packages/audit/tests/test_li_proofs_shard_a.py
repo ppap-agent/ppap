@@ -736,3 +736,18 @@ def test_non_dimension_each_cell_has_a_frozen_token_check(tmp_path, value, statu
     proof = _proof(Original("target", path), "L01:6", rule["rule_to_check"])
     assert proof.status == status
     assert {check.locator.cell for check in proof.target_checks} == {"E8", "F8"}
+
+
+@pytest.mark.parametrize("clause_id", ["L04:1", "L13:1"])
+@pytest.mark.parametrize(("value", "status"), [("说明", "NG"), ("=1/0", "UNABLE")])
+def test_missing_table_needs_the_actual_header_search_not_only_the_tab_name(tmp_path, clause_id, value, status):
+    from audit.models import ExcelRange
+
+    path = tmp_path / "unnamed.xlsx"
+    book = Workbook()
+    book.active["B2"] = value
+    book.save(path)
+    book.close()
+    proof = _proof(Original("target", path), clause_id, "规则 1")
+    assert proof.status == status
+    assert any(isinstance(s.locator, ExcelRange) and s.locator.end == "B2" for s in proof.cited_sources())

@@ -23,7 +23,7 @@ from openpyxl.worksheet.cell_range import CellRange
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.contracts import EvidenceSource
-from audit.models import ExcelCell, ExcelRange
+from audit.models import ExcelCell, ExcelRange, ExcelSheet
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, ReadScope, Unread, UnreadGap
 from audit.tools.compare import compact
 from audit.tools.row_fields import split_unit_header
@@ -143,7 +143,8 @@ def select_sheets(
     anchors = [key for term in content_anchors if (key := compact(term))]
 
     selected = [sheet for sheet in eligible if any(key in compact(sheet.title) for key in included)] if included else []
-    if not selected and anchors:
+    scan_content = not selected and bool(anchors)
+    if scan_content:
         for sheet in eligible:
             rows = sheet.iter_rows(min_row=1, max_row=min(sheet.max_row or 1, max_anchor_rows), min_col=1, max_col=min(sheet.max_column or 1, max_anchor_cols), values_only=True)
             if any(any(key in compact(value) for key in anchors) for row in rows for value in row if not _blank(value)):
@@ -155,7 +156,9 @@ def select_sheets(
         EvidenceSource(
             file_version_id=file_version_id,
             kind="structure",
-            locator=ExcelRange(sheet=sheet.title, start="A1", end=ref(max(1, min(sheet.max_row or 1, max_anchor_rows)), max(1, min(sheet.max_column or 1, max_anchor_cols)))),
+            locator=ExcelRange(sheet=sheet.title, start="A1", end=ref(max(1, min(sheet.max_row or 1, max_anchor_rows)), max(1, min(sheet.max_column or 1, max_anchor_cols))))
+            if scan_content
+            else ExcelSheet(sheet=sheet.title),
         )
         for sheet in eligible
     )

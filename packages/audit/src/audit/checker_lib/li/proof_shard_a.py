@@ -277,6 +277,9 @@ class Grid:
             return Unread("原件单元格内容未能读清。", self.source(row, col))
         return Read("" if value is None else value, source)
 
+    def header_region(self, layout: TableLayout) -> EvidenceSource:
+        return self.region(end=min(self.sheet.max_row, layout.header_rows), last_col=min(self.sheet.max_column, layout.header_cols))
+
     def header(self, layout: TableLayout) -> int | None:
         return resolver.find_header_row(
             self.ops,
@@ -350,15 +353,22 @@ class Table:
                 yield row
 
 
+def header_search(grids: Sequence[Grid], layout: TableLayout) -> ReadScope:
+    """When no table matched, cite every inspected header band, not just the sheet names."""
+    sources = tuple(grid.header_region(layout) for grid in grids)
+    return ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
+
+
 def grids(carrier: CarrierWorkbook, *, titles: tuple[str, ...], excluded: tuple[str, ...] = (), layout: TableLayout | None = None) -> tuple[tuple[Grid, ...], ReadScope]:
     sheets, scope = carrier.select_sheets(include=titles, exclude=excluded)
     if sheets:
         return tuple(Grid(carrier, sheet) for sheet in sheets), scope
     if layout is None:
         return (), scope
-    fallback, scope = carrier.select_sheets(exclude=excluded, fallback_all=True, max_anchor_rows=layout.header_rows, max_anchor_cols=layout.header_cols)
+    fallback, scope = carrier.select_sheets(exclude=excluded, fallback_all=True)
     candidates = tuple(Grid(carrier, sheet) for sheet in fallback)
-    return tuple(grid for grid in candidates if grid.header(layout) is not None), scope
+    matched = tuple(grid for grid in candidates if grid.header(layout) is not None)
+    return matched, scope if matched else header_search(candidates, layout)
 
 
 def table_grids(carrier: CarrierWorkbook, layout: TableLayout) -> tuple[tuple[Grid, ...], ReadScope]:
@@ -466,7 +476,7 @@ class Findings:
         self.add_proof(check_scalar(self.carrier.translate_fact(fact), criterion, point_id=self.point(role), field=role, rule_quote=quote_clause(self.rule, role)))
 
     def require_table(self, grid: Grid, layout: TableLayout, required: Sequence[str]) -> Table | None:
-        searched = grid.region(1, min(grid.sheet.max_row, layout.header_rows), last_col=min(grid.sheet.max_column, layout.header_cols))
+        searched = grid.header_region(layout)
         table = grid.table(layout)
         if table is None:
             aliases = tuple(alias for role in layout.header_roles for alias in layout.aliases[role])

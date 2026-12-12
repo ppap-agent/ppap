@@ -46,7 +46,7 @@ from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.runtime import get_runtime
 from audit.evidence import TextWindow, inspect_text_window, native_pdf_cells, resolve
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
+from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
     BoundsCriterion,
     ClauseProof,
@@ -484,7 +484,7 @@ class CarrierWorkbook:
         if self.source_format == "pdf":
             if isinstance(loc, ExcelCell):
                 return self._pdf_cell_source(loc, source.excerpt)
-            if isinstance(loc, ExcelRange):
+            if isinstance(loc, (ExcelSheet, ExcelRange)):
                 return self.fallback_source()
             if isinstance(loc, FileSpan) and source.excerpt.strip():
                 for number, text in enumerate(self.page_texts(), 1):

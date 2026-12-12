@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from audit.contracts import EvidenceSource
-from audit.models import ExcelCell, ExcelRange
+from audit.models import ExcelCell, ExcelRange, ExcelSheet
 from audit.tools.layout_extractors import (
     ColumnBindSpec,
     FieldBindSpec,
@@ -70,10 +70,11 @@ SUPPLIER = FieldBindSpec(aliases=("供应商",))
 
 def test_select_sheets_by_title_include_and_exclude() -> None:
     book, (cover, plan, hidden) = sheet_of("封面", "控制计划", "控制计划(旧版)")
-    selected, scope = select_sheets(book, file_version_id=FV, include=["控制 计划"], exclude=["旧版"])
+    plan["K4"] = "=1/0"
+    selected, scope = select_sheets(book, file_version_id=FV, include=["控制 计划"], exclude=["旧版"], content_anchors=["工序"])
     assert selected == (plan,)
     assert scope.total == 2 and scope.checked == 2 and scope.is_complete and scope.empty_basis is None
-    assert [source.locator.sheet for source in scope.searched_sources if isinstance(source.locator, ExcelRange)] == ["封面", "控制计划"]
+    assert [source.locator for source in scope.searched_sources] == [ExcelSheet(sheet="封面"), ExcelSheet(sheet="控制计划")]
     assert cover not in selected and hidden not in selected
 
 

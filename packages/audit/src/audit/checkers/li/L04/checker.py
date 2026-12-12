@@ -13,6 +13,7 @@ from audit.checker_lib.li.proof_shard_a import (
     Table,
     compact,
     has_four_decimals,
+    header_search,
     open_report,
     present,
     rule_text,
@@ -33,18 +34,18 @@ _UNSELECTED = {"", "n", "no", "否", "/", "-", "—", "na", "n/a"}
 
 
 def _main_grids(carrier: CarrierWorkbook) -> tuple[list[Grid], ReadScope]:
-    sheets, scope = carrier.select_sheets(exclude=SUPPLIER.excluded, fallback_all=True, max_anchor_rows=SUPPLIER.header_rows, max_anchor_cols=SUPPLIER.header_cols)
+    sheets, scope = carrier.select_sheets(exclude=SUPPLIER.excluded, fallback_all=True)
     named = {sheet.title for sheet in sheets if any(term in compact(sheet.title).lower() for term in SUPPLIER.titles)}
+    candidates = [Grid(carrier, sheet) for sheet in sheets]
     grids = []
-    for sheet in sheets:
-        grid = Grid(carrier, sheet)
-        if sheet.title in named:
+    for grid in candidates:
+        if grid.sheet.title in named:
             grids.append(grid)
         elif (table := grid.table(SUPPLIER)) is not None:
             # An additional main sheet can use a part name as its tab title. Identify it by the supplier-list fields.
             if not named or _PART in table.columns and (_PPAP in table.columns or {"外协-国产", "外协-进口"} <= table.columns.keys()):
                 grids.append(grid)
-    return grids, scope
+    return grids, scope if grids else header_search(candidates, SUPPLIER)
 
 
 def _check_list(doc: Original, batch: GroupContextInput, number: int) -> ClauseProof | PreparedProof:
