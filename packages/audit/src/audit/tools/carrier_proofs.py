@@ -44,7 +44,7 @@ from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, qu
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.runtime import get_runtime
-from audit.evidence import native_pdf_cells, readable_text_window, resolve
+from audit.evidence import TextWindow, inspect_text_window, native_pdf_cells, resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
@@ -290,7 +290,7 @@ class CarrierWorkbook:
     docx_map: _DocxLocatorMap | None = None
     _formula_book: Workbook | None = field(default=None, init=False, repr=False)
     _owned_books: list[Workbook] = field(default_factory=list, init=False, repr=False)
-    _text_windows: dict[ExcelRange, bool] = field(default_factory=dict, init=False, repr=False)
+    _text_windows: dict[ExcelRange, TextWindow] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def file_version_id(self) -> str:
@@ -732,12 +732,12 @@ class CarrierWorkbook:
             translated_scope = translated_scope.model_copy(update={"checked": max(0, translated_scope.checked - len(row_gaps)), "unread": (*translated_scope.unread, *row_gaps)})
         return tuple(translated_rows_list), translated_headers, translated_scope
 
-    def readable_region(self, source: EvidenceSource) -> bool:
+    def text_window(self, source: EvidenceSource) -> TextWindow:
         area = source.locator
         if not isinstance(area, ExcelRange):
-            return False
+            return TextWindow.UNREAD
         if area not in self._text_windows:
-            self._text_windows[area] = readable_text_window(self.doc.snapshot, area)
+            self._text_windows[area] = inspect_text_window(self.doc.snapshot, area)
         return self._text_windows[area]
 
     def required_table(
@@ -761,7 +761,7 @@ class CarrierWorkbook:
         unknown: RequiredTable | None = None
         reason = ""
         for band in bands:
-            rows, _, scope = self.scan_detail_rows(
+            rows, headers, scope = self.scan_detail_rows(
                 sheet,
                 columns=columns,
                 required_columns=required,
@@ -780,7 +780,9 @@ class CarrierWorkbook:
                 return RequiredTable(rows, scope)
             reason = gap.reason
             if isinstance(gap, MissingTableHeader):
-                if all(self.readable_region(s) for s in gap.sources):
+                # Without any bound label the table itself could be in a picture.
+                allowed = (TextWindow.NATIVE, TextWindow.MIXED) if headers else (TextWindow.NATIVE,)
+                if all(self.text_window(s) in allowed for s in gap.sources):
                     searched.extend(gap.sources)
                     continue
                 reason += "；查找范围未能完整定位到原件，无法确认原件缺列"
@@ -1206,7 +1208,7 @@ def violated_scope(
         unread_sources = tuple(source for gap in scope.unread for source in gap.sources)
         reason = "；".join(dict.fromkeys(gap.reason for gap in scope.unread)) or f"仅核查 {scope.checked}/{scope.total} 项"
         return undetermined_unread(carrier, point_id=point_id, merge_scope=merge_scope, scope_label=requirement, reason=reason, sources=unread_sources or translated)
-    unread = tuple(s for s in translated if s.file_version_id == carrier.file_version_id and isinstance(s.locator, ExcelRange) and not carrier.readable_region(s))
+    unread = tuple(s for s in translated if s.file_version_id == carrier.file_version_id and isinstance(s.locator, ExcelRange) and carrier.text_window(s) is TextWindow.UNREAD)
     if unread:
         return undetermined_unread(carrier, point_id=point_id, merge_scope=merge_scope, scope_label=requirement, reason="搜索区域含未读内容，无法确认缺项", sources=unread)
     if scope is None:

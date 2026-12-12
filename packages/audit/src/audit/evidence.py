@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Any
 
 from documents.pdf.observations import valid_pdf_bbox
@@ -52,12 +53,14 @@ def _table(snapshot: dict[str, Any], name: str) -> dict[str, Any]:
     return dict(matches[0])
 
 
-def readable_text_window(snapshot: dict[str, Any], area: ExcelRange) -> bool:
-    """A search of native labels covers cell text. A floating picture is not a cell value.
+class TextWindow(Enum):
+    NATIVE = auto()
+    MIXED = auto()
+    UNREAD = auto()
 
-    Keep visual uncertainty for individual cells and visual claims. Do not treat
-    an image-only window, a failed formula or a truncated search as a read table.
-    """
+
+def inspect_text_window(snapshot: dict[str, Any], area: ExcelRange) -> TextWindow:
+    """A floating picture never supplies a cell value. Preserve it when assessing search coverage."""
     try:
         table = _table(snapshot, area.sheet)
         r1, c1 = _address(area.start)
@@ -70,12 +73,14 @@ def readable_text_window(snapshot: dict[str, Any], area: ExcelRange) -> bool:
                 if cell["state"] == "unknown_visual_evidence":
                     has_picture = True
                 elif cell["state"] != "known":
-                    return False
+                    return TextWindow.UNREAD
                 elif str(cell.get("value") or "").strip():
                     has_text = True
-        return has_text or not has_picture
+        if not has_picture:
+            return TextWindow.NATIVE
+        return TextWindow.MIXED if has_text else TextWindow.UNREAD
     except (ValueError, EvidenceLimitError):
-        return False
+        return TextWindow.UNREAD
 
 
 def cell_locator(source_format: str, table: str, row: int, column: int) -> ExcelCell | WordCell | PdfCell:

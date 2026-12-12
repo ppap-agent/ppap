@@ -513,10 +513,10 @@ class _ProofTextReader:
         return resolve(original, locator).excel_error if original is not None and isinstance(locator, ExcelCell) else None
 
     def text_window(self, version: str, area: ExcelRange) -> bool:
-        from audit.evidence import readable_text_window
+        from audit.evidence import TextWindow, inspect_text_window
 
         original = self._structure(version)
-        return original is not None and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"} and readable_text_window(original, area)
+        return original is not None and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"} and inspect_text_window(original, area) is not TextWindow.UNREAD
 
     def locator_exists(self, version: str, locator: Locator) -> bool:
         path = self._paths.get(version)
