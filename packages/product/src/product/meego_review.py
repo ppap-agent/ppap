@@ -17,6 +17,8 @@ this one (``checks_markdown``).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime
@@ -102,6 +104,27 @@ def mode(flow: Mapping | None, node_id: str | None, user_key: str, handoff: Mapp
 def overall(stances: Iterable[str]) -> str:
     """The strictest stance: rejected over conditional over approved; approved when there is none."""
     return max(stances, key=STANCES.index, default="approved")
+
+
+def review_scope(listed: Mapping, view: Mapping) -> str:
+    """A replacement in an unaudited field can leave the round, file count and file names unchanged.
+    Bind a new decision to those originals and the actual judgments and destinations, regardless of field order."""
+    chosen = view["chosen"]
+    other = {field["field_key"]: (field["name"], field["count"]) for field in listed["others"] if field["field_key"] != chosen.get("list_field_key")}
+    form = view["form"]
+    category = form["category"]
+    scope = {
+        "unaudited": other,
+        "originals": sorted((key, uid) for key, uid in listed["visible_sources"] if key in other),
+        "released": view["released"],
+        "items": view["items"],
+        "targets": chosen,
+        "fields": sorted((field["field_key"], field["name"]) for field in form["fields"]),
+        "category": (category["type"], sorted((option["value"], option["label"]) for option in category["options"])),
+        "deadline": form["deadline"],
+        "list": form["list"],
+    }
+    return hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _field_names(materials: Sequence[Mapping] | None) -> dict[str, str | None]:

@@ -141,6 +141,17 @@ class WorkItemRef:
         return cls(*parts)
 
 
+def _item_row(payload: dict, item: WorkItemRef) -> dict:
+    """Never use another item's field values as evidence of delivery or permission."""
+    rows = payload.get("data")
+    matches = [r for r in rows if isinstance(r, dict) and str(r.get("id")) == item.work_item_id] if isinstance(rows, list) else []
+    if not matches:
+        raise MeegoError("meego_work_item_not_found", refusal=_UNSEEN)
+    if len(matches) != 1 or not isinstance(matches[0].get("fields"), list):
+        raise MeegoError("meego_work_item_failed")
+    return matches[0]
+
+
 # NodeStatus (/b/helpcenter/1p8d7djs/pue9fm91): 1 unreach, 2 reached, 3 passed.
 _NODE_STATES = {1: "unreached", 2: "ongoing", 3: "done"}
 # 终止 is the work item state "closed" (/b/helpcenter/1p8d7djs/z2ox1bjb: it excludes every other state when queried).
@@ -474,14 +485,7 @@ class MeegoClient:
             user_key,
             "work_item",
         )
-        rows = payload.get("data") or []
-        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
-            raise MeegoError("meego_work_item_not_found", refusal=_UNSEEN)
-        row = next((row for row in rows if isinstance(row, dict) and str(row.get("id")) == item.work_item_id), None)
-        if row is None:
-            raise MeegoError("meego_work_item_not_found", refusal=_UNSEEN)
-        if not isinstance(row.get("fields"), list):
-            raise MeegoError("meego_work_item_failed")
+        row = _item_row(payload, item)
         # Work-item values need not repeat a field's name; the type's definitions give it, and say which fields are
         # attachments and which are PPAP's own.
         definitions = {f["field_key"]: f for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key) if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted")}
@@ -492,12 +496,10 @@ class MeegoClient:
             key, values = field["field_key"], field.get("field_value")
             if values is None:
                 continue
-            if not isinstance(values, list):
-                if key in bound:
-                    raise MeegoError("meego_work_item_failed")
-                continue
+            if not isinstance(values, list) or key in held:
+                raise MeegoError("meego_work_item_failed")
             files = [value for value in values if isinstance(value, dict) and value.get("uid") and value.get("name")]
-            if key in bound and len(files) != len(values):
+            if len(files) != len(values):
                 # A partial response cannot establish the submission scope or invalidate an earlier round.
                 raise MeegoError("meego_work_item_failed")
             held[key] = files
@@ -522,11 +524,57 @@ class MeegoClient:
             "name": str(row.get("name") or ""),
             "files": files,
             "bound_field_keys": present,
+            # A catalogue entry alone does not prove this user can see an empty field.
+            "empty_attachments": {key: definitions[key].get("field_name") for key, files_held in held.items() if not files_held and not own(definitions[key])},
             "visible_sources": {(key, str(file["uid"])) for key, values in held.items() for file in values},
             "audit_fields_available": audit_fields_available,
             "others": others,
             "ended": _ended(row.get("work_item_status")),
         }
+
+    def missing_attachments(self, user_key: str, item: WorkItemRef, handin: Mapping, listed: Mapping, output_key: str | None) -> list[str]:
+        """Only name a visible, empty input that this node explicitly assigns to the caller.
+
+        An empty checklist, a task with no assignee or a parallel node cannot tell us that. The
+        host still enforces all transition conditions on completion (including its own output fields).
+        """
+        empty = listed["empty_attachments"]
+        # The host can omit every empty attachment value. A confirmed missing bound
+        # input still stops submission, but its name must not come from the catalogue alone.
+        candidates = set(listed["bound_field_keys"]) - {file["field_key"] for file in listed["files"]}
+        if not candidates and not empty:
+            return []
+        data = self._post(
+            "/open_api/work_item/transition_required_info/get",
+            {"project_key": item.project_key, "work_item_type_key": item.work_item_type_key, "work_item_id": int(item.work_item_id), "state_key": handin["key"]},
+            user_key,
+            "work_item",
+        ).get("data")
+        if not isinstance(data, dict):
+            raise MeegoError("meego_work_item_failed")
+        named: set[str] = set()
+        missing: list[str] = []
+        for group, identity in (("form_items", "key"), ("node_fields", "field_key")):
+            rows = data.get(group, [])
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise MeegoError("meego_work_item_failed")
+            for row in rows:
+                key, owners = row.get(identity), row.get("not_finished_owner")
+                if (
+                    (group != "form_items" or row.get("class") == "field")
+                    and row.get("finished") is False
+                    and isinstance(key, str)
+                    and key != output_key
+                    and (key in candidates or key in empty)
+                    and (owners in (None, []) or (isinstance(owners, list) and user_key in owners))
+                    and key not in missing
+                ):
+                    if owners and empty.get(key):
+                        named.add(key)
+                        missing.append(key)
+                    elif key in candidates:
+                        missing.append(key)
+        return [empty[key] if key in named else "" for key in missing]
 
     def review_paths(self, item: WorkItemRef) -> list[MeegoReviewPath]:
         """Installed responsibilities are independent of whether the current workflow read succeeds."""
@@ -642,10 +690,8 @@ class MeegoClient:
         if markdown:
             body["expand"] = {"need_rich_text_mark_down": True}
         payload = self._post(f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/query", body, user_key, "work_item")
-        rows = payload.get("data") or []
-        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
-            raise MeegoError("meego_work_item_not_found", refusal=_UNSEEN)
-        return next((field for field in rows[0].get("fields") or [] if isinstance(field, dict) and field.get("field_key") == field_key), None)
+        row = _item_row(payload, item)
+        return next((field for field in row["fields"] if isinstance(field, dict) and field.get("field_key") == field_key), None)
 
     def field_option(self, user_key: str, item: WorkItemRef, field_key: str) -> str | None:
         """The option id a single-select field holds on this work item now, or None when empty."""
@@ -658,10 +704,8 @@ class MeegoClient:
     def field_values(self, user_key: str, item: WorkItemRef, field_keys: Sequence[str]) -> dict[str, object]:
         """What the named fields of this work item hold now, as Feishu Project returns each; None for one that holds nothing."""
         payload = self._post(f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/query", {"work_item_ids": [int(item.work_item_id)], "fields": list(field_keys)}, user_key, "work_item")
-        rows = payload.get("data") or []
-        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
-            raise MeegoError("meego_work_item_not_found", refusal=_UNSEEN)
-        read = {field.get("field_key"): field.get("field_value") for field in rows[0].get("fields") or [] if isinstance(field, dict)}
+        row = _item_row(payload, item)
+        read = {field.get("field_key"): field.get("field_value") for field in row["fields"] if isinstance(field, dict)}
         return {key: read.get(key) for key in field_keys}
 
     def set_fields(self, user_key: str, item: WorkItemRef, values: Sequence[Mapping], idempotency: str) -> None:

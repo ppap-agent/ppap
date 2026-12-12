@@ -19,6 +19,7 @@ type Plan = Sources & {
   work_item_type_key: string | null;
   /** Types whose settings are already saved, when PPAP says so. */
   configured_types?: string[];
+  review_paths?: ('direct' | 'precheck')[];
   fields: FieldRow[];
 };
 type Change = { apply?: true; settings?: Settings };
@@ -35,21 +36,14 @@ const statusTag: Record<Status, ReactNode> = {
   done: <Tag color="green" type="light">已完成</Tag>,
   todo: <Tag color="orange" type="light">待处理</Tag>,
 };
-// Native settings cannot be inferred from the field catalog.
-const MANUAL: { title: string; steps: string[] }[] = [
-  { title: '节点表单里的控件', steps: [
-    '把「PPAP 预审」控件放进供应商递交资料的节点表单，和 SQE 评审资料的节点表单。',
-    '「PPAP 审核结论」「PPAP 审核意见」「PPAP 核对项」不放进递交节点的表单：递交后表单会锁住，放在里面退回时就写不进去。',
-  ] },
-  { title: '递交节点的完成条件', steps: [
-    '给递交节点设完成条件，只加一条：「PPAP 审核结论」同时选中 符合、待审核、人工放行 三项（几条条件要同时成立，拆成三条就永远完成不了）。',
-    '失败提示写：预审通过后才能递交。',
-    '此条件只读取结论字段的当前值。换件或节点重开后，字段可能仍是旧值。本页无法确认原生入口能拦住旧结论。',
-  ] },
-  { title: '递交后锁住表单', steps: ['给递交节点加一个完成事件：节点表单所有字段不可编辑。节点被退回后会自动解锁，要换文件先退回节点。'] },
-  { title: '后面各级评审的表单', steps: ['把「PPAP 审核结论」「PPAP 核对项」放进后面各级评审节点的表单，评审的人在自己的表单里就能看到。'] },
-  { title: '字段权限', steps: ['在权限管理里，把「PPAP 审核结论」的编辑权限、「PPAP 核对项」的查看权限只给主机厂一方。'] },
-];
+function workflowNote(paths: Plan['review_paths']): string {
+  if (!paths) return '未能核对资料评审路径。';
+  if (!paths.length) return '尚未登记资料评审路径。请由接入负责人核对流程模板及递交、评审节点。';
+  if (paths.includes('precheck')) return paths.includes('direct')
+    ? '已登记直连与独立预审流程。请按实际使用的模板分别核对，独立预审尚未启用自动送审。'
+    : '已登记独立预审节点。尚未启用自动送审，请勿增加第二个提交入口。';
+  return '已登记资料递交到评审的直连路径。实际工作项还需匹配已登记的模板版本。';
+}
 
 async function request(space: string, type: string | null, change: Change = {}): Promise<Plan> {
   const { code } = await window.JSSDK.utils.getAuthCode();
@@ -161,20 +155,16 @@ function Configuration() {
       if (space.current && space.current !== spaceId) throw new PpapError('space_switched', 0);
       space.current = spaceId;
       let result: Plan;
-      let confirmed = writes;
       try {
         result = await request(spaceId, type, change);
       } catch (error) {
         if (!writes || refused(error)) throw error;
         // The write may have gone through. Read what is there now; never send it again.
         result = await request(spaceId, type);
-        // Field readiness comes from the current catalog. A saved mapping must match the requested settings.
-        if (change.settings) {
-          confirmed = same(result.settings, change.settings);
-          if (latest.current === id && !confirmed) setNotice('没有确认保存成功：重新读取到的还不是刚才的内容，请再保存一次。');
-        }
       }
       if (latest.current !== id) return;
+      const confirmed = writes && (!change.settings || same(result.settings, change.settings));
+      if (change.settings && !confirmed) setNotice('当前保存的设置与刚才提交的内容不一致。请核对后再保存。');
       // Without a choice yet: the type already set up, else the first.
       if (!type && !result.work_item_type_key && result.work_item_types.length > 0) {
         const known = new Set(result.work_item_types.map(row => row.key));
@@ -185,7 +175,7 @@ function Configuration() {
       setPlan(result); setFailure(null);
       if (confirmed && change.settings) { toast('success', '已保存'); setEditing(false); }
       if (confirmed && change.apply) {
-        if (result.fields.every(field => READY.has(field.state))) toast('success', '字段已补齐');
+        if (result.fields.length && result.fields.every(field => READY.has(field.state))) toast('success', '字段已补齐');
         else toast('warning', '有字段没有补齐，原因见「字段」一项');
       }
     } catch (error) {
@@ -274,13 +264,18 @@ function Configuration() {
         extra={item.action || undefined} />} />
       <section className="configuration-native" aria-label="原生流程与权限">
         <Text strong>原生流程与权限</Text>
-        <Text type="secondary">本页无法核实节点表单、流转条件和字段权限。首次启用或流程变更后，请供应商核对附件和反馈，请 SQE 核对评审与签字入口。</Text>
+        <Text>{workflowNote(plan.review_paths)}</Text>
+        <Text type="secondary">本页无法核实实际表单和权限。首次启用或更改流程后，请供应商和 SQE 分别核对自己的入口。</Text>
         <details>
           <summary>查看原生配置说明</summary>
-          {MANUAL.map(({ title, steps }) => <div key={title} className="configuration-native-step">
-            <Text strong>{title}</Text>
-            {steps.map(step => <Text key={step} type="secondary">{step}</Text>)}
-          </div>)}
+          <div className="configuration-native-step">
+            <Text strong>供应商</Text>
+            <Text type="secondary">在原附件栏提交和整改，能读全「PPAP 审核意见」。退回后附件栏应解锁。使用「PPAP 预审」提交时，核对资料范围和用点，避免重复入口。</Text>
+          </div>
+          <div className="configuration-native-step">
+            <Text strong>评审与流转</Text>
+            <Text type="secondary">限制「PPAP 审核结论」的编辑权限和「PPAP 核对项」的查看权限。只有评审负责人能人工放行，放行后仍需评审签字。换件或节点重开后，旧结论不能通过原生按钮、接口或自动化推动流转。</Text>
+          </div>
         </details>
       </section>
     </div>

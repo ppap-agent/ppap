@@ -22,14 +22,14 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import timedelta
+from datetime import timedelta, timezone
 from typing import NoReturn
 
 from product.customers import find
 from product.files import READY
 from product.logs import emit
-from product.meego import MeegoClient, MeegoError, WorkItemRef
-from product.meego_writeback import changed_since
+from product.meego import MeegoClient, MeegoError, WorkItemRef, node
+from product.meego_review import mode
 from product.precheck_content import ENTRIES
 from product.store import meego_submissions as submissions
 from product.store.meego_approvals import MeegoApprovals, Space, SubmissionGate, close_other_drafts
@@ -57,9 +57,22 @@ def validation_scope(customer_key: str, file: Mapping) -> dict:
     return {"declared_type": file["type_code"]}
 
 
-def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[Mapping] | None, bound: Mapping[str, Mapping]) -> Callable[[str, set[str]], None]:
+def current_visit(flow: Mapping | None, handin: Mapping | None, user_key: str) -> dict | None:
+    if not handin or not handin.get("began_at"):
+        return None
+    return {
+        "node": handin["key"],
+        "began_at": handin["began_at"].astimezone(timezone.utc).isoformat(),
+        "binding": (flow or {}).get("review_binding"),
+        "owner": user_key in handin["owners"],
+    }
+
+
+def materials_unchanged(
+    client: MeegoClient, user_key: str, materials: Sequence[Mapping] | None, settings: Callable[[], dict], node_key: str | None, visit: dict | None
+) -> Callable[[str, set[str]], None]:
     """Before acceptance: the work item has not ended (a submission left waiting meanwhile is not charged for it), and
-    the fields the space binds now (``bound``), read as this person, still hold exactly the files to audit that
+    the fields the space binds now, read as this person, still hold exactly the files to audit that
     preparing read (``materials``), each in its field: the files the round's conclusion will speak for. One added,
     removed or moved is a change, as when the round's result is written (``changed_since``); a file only compared
     against may have changed meanwhile. Every audited file of the round is one of them. A submission prepared before
@@ -68,8 +81,10 @@ def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[
     Feishu Project not answering is raised as it is: nothing is decided, and the acceptance is tried again later."""
 
     def check(target: str, source_refs: set[str]) -> None:
+        chosen = settings()
         try:
-            listed = client.work_item_files(user_key, WorkItemRef.parse(target), bound)
+            item = WorkItemRef.parse(target)
+            listed = client.work_item_files(user_key, item, submissions.bound_fields(chosen))
         except MeegoError as exc:
             if exc.unknown or exc.code not in NO_ACCESS:
                 raise
@@ -81,8 +96,25 @@ def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[
         if not listed["audit_fields_available"]:
             raise ValueError("audit_fields_unavailable")
         held = {f"{target}/{file['uid']}" for file in listed["files"]} | {f"{target}/{file['uid']}" for file in materials or () if file["reference"]}
-        if not source_refs <= held or changed_since(materials, listed["files"], listed["bound_field_keys"]):
+
+        # A role or declared type can change without moving or replacing any file.
+        def audited(files):
+            return submissions.material_selection([file for file in files if not file["reference"]])
+
+        if not source_refs <= held or (materials is not None and audited(materials) != audited(listed["files"])):
             raise ValueError("meego_material_changed")
+        if not node_key:
+            if client.review_paths(item):
+                raise ValueError("submission_changed")
+            return
+        flow = client.workflow(user_key, item)
+        if flow is None:
+            raise MeegoError("meego_unavailable")
+        handin = node(flow, node_key)
+        if not visit or not handin or handin["state"] != "ongoing" or current_visit(flow, handin, user_key) != visit or mode(flow, node_key, user_key, None) != "submit":
+            raise ValueError("submission_changed")
+        if client.missing_attachments(user_key, item, handin, listed, chosen["review_fields"].get("list_field_key")):
+            raise ValueError("required_attachments")
 
     return check
 
@@ -148,14 +180,14 @@ class SubmissionPreparer:
             return
         except MeegoError as exc:
             if exc.code in NO_ACCESS:
-                submissions.block(self.store, sid, "meego_access_denied")
+                submissions.block(self.store, sid, "meego_access_denied", states=(row["state"],))
                 submissions.release(self.store, claimed, done=True)
                 return
-            self._retry(claimed, sid, exc.code)
+            self._retry(claimed, sid, row["state"], exc.code)
             return
         except Exception as exc:  # noqa: BLE001 - one preparation never stops the others
             emit("meego_submission_step_failed", level=logging.WARNING, code=type(exc).__name__)
-            self._retry(claimed, sid, "meego_unavailable")
+            self._retry(claimed, sid, row["state"], "meego_unavailable")
             return
         if payload is None:
             submissions.release(self.store, claimed, done=True)
@@ -163,10 +195,10 @@ class SubmissionPreparer:
             # A step that went through clears the run of failures before it.
             submissions.release(self.store, claimed, delay=WAIT, payload={**payload, "failures": 0})
 
-    def _retry(self, claimed: dict, sid: str, code: str) -> None:
+    def _retry(self, claimed: dict, sid: str, state: str, code: str) -> None:
         failures = int(claimed.get("failures") or 0) + 1
         if failures > RETRIES:
-            submissions.block(self.store, sid, "meego_unavailable")
+            submissions.block(self.store, sid, "meego_unavailable", states=(state,))
             submissions.release(self.store, claimed, done=True)
             return
         submissions.release(self.store, claimed, delay=timedelta(seconds=min(300, 5 * 2**failures)), payload={"failures": failures})
@@ -176,11 +208,14 @@ class SubmissionPreparer:
         submissions.block(self.store, sid, code, reason)
         raise _Ended()
 
-    def _bound(self, row: dict) -> dict[str, dict]:
+    def _settings(self, row: dict) -> dict:
         """The fields the submission's space binds now for its work item type."""
         item = WorkItemRef.parse(row["object_ref"])
         space = Space(str(row["tenant_id"]), row["plugin_id"], row["meego_tenant_key"], item.project_key)
-        return submissions.bound_fields(submissions.space_settings(self.store, space, item.work_item_type_key))
+        chosen = submissions.space_settings(self.store, space, item.work_item_type_key)
+        if not chosen or chosen["customer"] != row["customer"]:
+            raise ValueError("submission_changed")
+        return chosen
 
     def _advance(self, row: dict, who, claimed: dict) -> dict | None:
         """Go as far as the submission can now. None when it ended (waiting, accepted or blocked); else what to keep for next time."""
@@ -193,7 +228,10 @@ class SubmissionPreparer:
         files = claimed.get("files")
         if files is None:
             # Older queued submissions have no saved selection until their first preparation.
-            bound = self._bound(row)
+            try:
+                bound = submissions.bound_fields(self._settings(row))
+            except ValueError as exc:
+                self._end(sid, str(exc))
             if not bound:
                 self._end(sid, "no_bound_fields")
             listed = client.work_item_files(user_key, item, bound)
@@ -357,7 +395,9 @@ class SubmissionPreparer:
             revision,
             expected_confirmation_basis_digest=digest,
             require_confirmation_basis=True,
-            check_meego_materials=materials_unchanged(self.client_of(row["plugin_id"]), row["user_key"], materials, self._bound(row)),
+            check_meego_materials=materials_unchanged(
+                self.client_of(row["plugin_id"]), row["user_key"], materials, lambda: self._settings(row), row["node_key"], submissions.submission_visit(self.store, str(row["id"]))
+            ),
             approval=SubmissionGate(row["plugin_id"], row["meego_tenant_key"], row["user_key"], row["object_ref"]),
         )
 

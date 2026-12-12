@@ -104,6 +104,11 @@ export function problems(settings: Settings, used: Map<string, Use[]>, catalog: 
     }
   }
   const fields = settings.review_fields;
+  if (fields.approval_field_key && fields.approval_field_key === fields.category_field_key) {
+    const message = '认可状态和条件认可分类需要各用一个栏，请另选或清空其中一项。';
+    add('review:approval_field_key', message);
+    add('review:category_field_key', message);
+  }
   for (const [key, allowed] of Object.entries(REVIEW_FIELD_TYPES) as [keyof typeof REVIEW_FIELD_TYPES, CatalogField['type'][]][]) {
     const value = fields[key];
     if (!value) continue;
