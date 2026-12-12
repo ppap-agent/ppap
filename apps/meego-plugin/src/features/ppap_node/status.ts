@@ -358,7 +358,7 @@ export function view(summary: Summary, { unconfirmed = false, reason }: { unconf
   const shown = standing(summary, reason);
   if (!unconfirmed) {
     if (shown.action && !shown.action.disabled && !shown.action.reload && !shown.completesNode && summary.audit_points) {
-      return { ...shown, text: `${shown.text}受理时计 ${summary.audit_points} 点。` };
+      return { ...shown, text: `${shown.text}受理时最多计 ${summary.audit_points} 点。` };
     }
     return shown;
   }

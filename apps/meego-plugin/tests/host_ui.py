@@ -547,7 +547,7 @@ def test_stale_submit_keeps_the_intent_drawn_on_the_button(browser, dist, was_co
         case.handlers.append(stale)
         case.open()
         card = control(page)
-        before, after = ("不会重新审核", "受理时计 500 点") if was_completion else ("受理时计 500 点", "不会重新审核")
+        before, after = ("不会重新审核", "受理时最多计 500 点") if was_completion else ("受理时最多计 500 点", "不会重新审核")
         expect(card.get_by_role("status")).to_contain_text(before)
         card.get_by_role("button", name="完成递交" if was_completion else "提交", exact=True).click()
         expect(card.get_by_role("status")).to_contain_text(after)
