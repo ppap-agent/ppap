@@ -827,6 +827,7 @@ def test_a_round_to_fix_lists_its_items_by_file_in_the_node_form(browser, dist, 
     page = host_page(browser, width)
     try:
         case = Host(page, dist)
+        case.items["groups"][1]["field_name"] = "7. 控制计划"
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text(NOT_MET)
@@ -836,7 +837,7 @@ def test_a_round_to_fix_lists_its_items_by_file_in_the_node_form(browser, dist, 
         box = items_box(card)
         # One group per file in PPAP's order, titled as in the record; a group with only a pointer has no count.
         headers = box.get_by_role("row").filter(has=page.get_by_role("button", name="Expand this row"))
-        expect(headers).to_have_text(["过程流程图（PFD-A100.pdf）· 1 处", "控制计划（CP-A100.xlsx）· 1 处", "PFMEA（PFMEA-A100.xlsx）", "缺少的文件 · 1 份"])
+        expect(headers).to_have_text(["过程流程图（PFD-A100.pdf）· 1 处", "控制计划（CP-A100.xlsx）· 1 处 · 附件栏「7. 控制计划」", "PFMEA（PFMEA-A100.xlsx）", "缺少的文件 · 1 份"])
         # The group row lays its parts out side by side, dropping an ordinary leading space: the count keeps its own.
         assert group_row(box, "缺少的文件").locator(".semi-typography-tertiary").text_content() == "\u00a0· 1 份"
         expect(box.get_by_role("gridcell", name="2-1", exact=True)).to_be_visible()
@@ -1271,6 +1272,7 @@ def test_the_phone_page_lists_the_items_by_file_and_submits_at_the_bottom(browse
     page = host_page(browser, 390)
     try:
         case = Host(page, dist)
+        case.items["groups"][1]["field_name"] = "7. 控制计划"
         # A place can list hundreds of cells.
         many = "、".join(f"工作表「控制计划」C{row}" for row in range(12, 40))
         case.items["groups"][1]["rows"][0]["location"] = many
@@ -1284,6 +1286,7 @@ def test_the_phone_page_lists_the_items_by_file_and_submits_at_the_bottom(browse
         no_old_words(card)
         box = items_box(card)
         expect(box).to_contain_text("过程流程图（PFD-A100.pdf）· 1 处")
+        expect(box).to_contain_text("控制计划（CP-A100.xlsx）· 1 处 · 附件栏「7. 控制计划」")
         expect(box).to_contain_text("2-1）第 1 页：未见异常处理的工序、标注或书面说明")
         expect(box).to_contain_text("需要：有异常处理的工序或标注。")
         expect(box).to_contain_text("另见 2-2（控制计划）")

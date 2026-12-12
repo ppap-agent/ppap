@@ -3362,6 +3362,17 @@ def test_files_found_changed_by_a_read_are_checked_by_the_server_which_voids_the
         assert len(host.comments) == 2
 
 
+def test_supplier_sees_no_guessed_field_when_two_sources_have_the_same_filename(auth_store_factory, monkeypatch):
+    with FormSpace(auth_store_factory, monkeypatch) as space:
+        filename = space.host.files[0]["name"]
+        space.host.attachments["field_drawing"][0]["name"] = filename
+        space.written_round(ng=1)
+        groups = [group for group in space.items()["groups"] if group["file"] == filename]
+        assert groups and all("field_name" not in group for group in groups)
+        space.host.hidden[space.supplier_key] = {"field_drawing"}
+        assert space.items() == {"state": "unavailable", "round": None, "groups": []}
+
+
 def test_a_hidden_reference_withholds_the_round_even_when_its_audited_files_are_visible(auth_store_factory, monkeypatch):
     with FormSpace(auth_store_factory, monkeypatch) as space:
         round_id = space.handed_round(unable=1)
@@ -3469,7 +3480,7 @@ def test_resubmission_charges_only_the_current_files_and_keeps_each_rounds_input
             assert count == len(rounds) and sorted(row[1] for row in usage) == [500] * total_files
             listed = space.items()
             assert listed["round"] == {"id": current, "number": count}
-            assert {group["file"] for group in listed["groups"]} == {file["name"] for file in files}
+            assert {(group["file"], group["field_name"]) for group in listed["groups"]} == {(file["name"], "控制计划") for file in files}
         with space.seed._conn() as conn:
             kept = conn.execute("SELECT round_id, materials FROM product.meego_submissions WHERE state = 'accepted'").fetchall()
         assert {str(rid): {file["uid"] for file in materials} for rid, materials in kept} == dict(rounds)
@@ -3812,7 +3823,11 @@ def test_the_control_lists_the_items_of_the_latest_round_as_its_records_were_wri
         status, payload, _ = space.job(round_id, meego_writebacks.RESULT)
         sheet = sheet_from_json(payload["sheet"])
         listed = space.items()
-        assert listed == {"state": "shown", "round": {"id": round_id, "number": 1}, "groups": payload["sheet"]["groups"]}
+        assert listed == {"state": "shown", "round": {"id": round_id, "number": 1}, "groups": [group | {"field_name": "控制计划"} for group in payload["sheet"]["groups"]]}
+        attachment_field = next(field for field in host.definitions if field["field_key"] == "field_files")
+        attachment_field["field_name"] = "7. 控制计划"
+        assert space.items()["groups"][0] == {**listed["groups"][0], "field_name": "7. 控制计划"}
+        attachment_field["field_name"] = "控制计划"
         # The control and both records come from the same kept items: same numbers, same counts.
         assert host.values["field_opinion"] == render(sheet, payload["opinion"]["summary"]) and host.values["field_checks"] == render_checks(1, sheet)
         # Items come from what the files hold alone: a type nobody handed in adds none.

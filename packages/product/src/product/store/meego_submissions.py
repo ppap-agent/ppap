@@ -28,6 +28,7 @@ from product.meego import node as flow_node
 from product.meego import sources_visible
 from product.meego_configuration import REFERENCE_KINDS, REVIEW_FIELDS
 from product.meego_writeback import changed_since, current_pairs, node_refusal_text
+from product.opinion_sheet import _clean
 from product.store.meego_approvals import Space, close_other_drafts, in_flight, lock_space
 from product.store.meego_writebacks import (
     REOPENED,
@@ -589,7 +590,7 @@ def items_round(conn, round: dict | None) -> str | None:
     return round["id"] if round is not None and round["state"] != "running" and items_kept(conn, round["id"]) else None
 
 
-def round_items(conn, tenant_id: str, object_ref: str, visible: set[tuple[str, str]]) -> dict:
+def round_items(conn, tenant_id: str, object_ref: str, visible: set[tuple[str, str]], files: Sequence[Mapping]) -> dict:
     """The supplier's items of the work item's latest round as the node control lists them, by the same test as
     ``items_round``. Nothing is computed again: they are the copy the round's records were written from. What the SQE
     takes a stance on is not listed: only the owner of the node that follows reads it (``meego_review.pending_items``)."""
@@ -597,10 +598,21 @@ def round_items(conn, tenant_id: str, object_ref: str, visible: set[tuple[str, s
     kept = kept_items(conn, str(row["id"])) if row is not None and row["execution"] in {"completed", "failed"} else None
     if row is None or kept is None:
         return {"state": "none", "round": None, "groups": []}
-    if not sources_visible(kept_materials(conn, str(row["id"])), visible):
+    materials = kept_materials(conn, str(row["id"]))
+    if not sources_visible(materials, visible):
         return {"state": "unavailable", "round": None, "groups": []}
     sheet, number = kept
-    return {"state": "shown", "round": {"id": str(row["id"]), "number": number if number is not None else row["number"]}, "groups": sheet["groups"]}
+    # The frozen file identifies the source field. Only the current viewer's catalog supplies its displayed name.
+    fields_by_file: dict[str, set[str]] = {}
+    for material in materials or ():
+        fields_by_file.setdefault(_clean(material.get("name")) or "未命名文件", set()).add(material["field_key"])
+    field_names = {file["field_key"]: file["field_name"] for file in files}
+    groups = []
+    for group in sheet["groups"]:
+        candidates = fields_by_file.get(group.get("file") or "") if group["kind"] == "file" else None
+        field = field_names.get(next(iter(candidates))) if candidates and len(candidates) == 1 else None
+        groups.append({**group, "field_name": field} if field else group)
+    return {"state": "shown", "round": {"id": str(row["id"]), "number": number if number is not None else row["number"]}, "groups": groups}
 
 
 def writeback_state(conn, round: dict | None) -> str | None:

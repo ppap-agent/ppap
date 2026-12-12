@@ -30,6 +30,7 @@ function Heading({ group }: { group: ItemGroup }) {
   return <>
     <Text strong>{name}</Text>
     {group.count > 0 && <Text type="tertiary" className="ppap-nowrap">{group.file ? '' : '\u00a0'}·{'\u00a0'}{group.count}{'\u00a0'}处</Text>}
+    {group.field_name && <Text type="tertiary">{'\u00a0'}· 附件栏「{group.field_name}」</Text>}
   </>;
 }
 

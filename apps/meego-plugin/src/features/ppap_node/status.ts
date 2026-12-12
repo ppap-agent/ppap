@@ -84,7 +84,7 @@ export type Summary = {
 export type ItemRow =
   | { kind: 'item'; number: string; location: string; problem: string; fix: string; basis: string }
   | { kind: 'see_also'; number: string; target: string; target_document: string };
-export type ItemGroup = { key: string; kind: 'file' | 'missing'; document: string; file: string | null; count: number; rows: ItemRow[] };
+export type ItemGroup = { field_name?: string; key: string; kind: 'file' | 'missing'; document: string; file: string | null; count: number; rows: ItemRow[] };
 type SeeAlso = Extract<ItemRow, { kind: 'see_also' }>;
 /** A group's row as the control draws it: its items, then its 「另见」 as one line. */
 export type ShownRow = Extract<ItemRow, { kind: 'item' }> | { kind: 'see_also'; number: string; line: string };

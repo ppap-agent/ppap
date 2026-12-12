@@ -877,7 +877,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if isinstance(seen, JSONResponse):
             return seen
         with store._conn() as conn:
-            listed = submissions.round_items(conn, seen.principal.tenant_id, seen.item.object_ref(), seen.listed["visible_sources"])
+            listed = submissions.round_items(conn, seen.principal.tenant_id, seen.item.object_ref(), seen.listed["visible_sources"], seen.listed["files"])
         return JSONResponse(listed, headers={"Cache-Control": "private, no-store"})
 
     @contextmanager
