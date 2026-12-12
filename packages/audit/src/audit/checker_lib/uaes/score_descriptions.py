@@ -3,9 +3,7 @@
 from typing import Literal
 
 from audit.checker_lib.uaes.fmea import placeholder
-from audit.engine.rule_engine import ReadAbort
-from audit.models import ModelObservation
-from audit.tools.text import read_facts
+from audit.tools.text import QuotedState, read_cells
 
 EFFECT, PREVENT, DETECT = "失效后果", "预防控制", "探测控制"
 
@@ -17,17 +15,19 @@ _LABELS = {
 }
 
 
-_ALLOWED = {role: set(terms.values()) | {"other", "unknown"} for role, terms in _LABELS.items()}
+class _Effect(QuotedState):
+    state: Literal["safety", "minor_only", "other", "unknown"]
 
 
-class CellReading(ModelObservation):
-    id: str
-    kind: Literal["safety", "minor_only", "physical", "auto_lock", "instruction_only", "absent", "manual_spot", "automatic_poka", "other", "unknown"]
-    quote: str
+class _Prevention(QuotedState):
+    state: Literal["physical", "auto_lock", "instruction_only", "absent", "other", "unknown"]
 
 
-class Readings(ModelObservation):
-    cells: list[CellReading]
+class _Detection(QuotedState):
+    state: Literal["manual_spot", "automatic_poka", "absent", "other", "unknown"]
+
+
+_OBSERVATIONS = {EFFECT: _Effect, PREVENT: _Prevention, DETECT: _Detection}
 
 
 def _sources(reader, item, fields):
@@ -53,35 +53,19 @@ def _sources(reader, item, fields):
 
 
 def _read_descriptions(texts):
-    pending = [k for k, v in texts.items() if v is None]
-    # Batch identical field roles/texts once; never send the numeric ratings or adjacent rows to the model.
-    # One bounded request per file. Never claim coverage of unrequested or unread fields.
-    if not pending:
-        return
-    chunk = pending[:32]
-    keys = {f"{field}:{i}": (field, text) for i, (field, text) in enumerate(chunk)}
-    try:
-        reading = read_facts(
+    pending = {key: _OBSERVATIONS[key[0]] for key, state in texts.items() if state is None}
+    texts.update(
+        read_cells(
             "pfmea_score_cell_facts",
-            sources={k: v[1] for k, v in keys.items()},
+            pending,
             instructions=(
-                "每个id独立读取该格明确写出的本行事实。quote逐字保留整格。失效后果只区分实际安全/法规后果safety、仅轻微外观minor_only、其他。"
+                "失效后果只区分实际安全/法规后果safety、仅轻微外观minor_only、其他。"
                 "预防控制只区分已实施的物理防错physical、仅写全自动锁死auto_lock、只用人工指导书instruction_only、明确无措施absent、其他。"
                 "探测控制只区分实际人工抽检manual_spot、自动防错automatic_poka、明确无措施absent、其他。"
                 "否定、假设、曾用的方法不能充当实际方法。明确是另一类才用other，混有多种方法且不能唯一归类、含混或相互矛盾则unknown。"
             ),
-            result=Readings,
         )
-    except ReadAbort as exc:
-        if exc.status != "UNABLE":
-            raise
-        return
-    if len(reading.cells) != len(keys) or {v.id for v in reading.cells} != keys.keys():
-        return
-    for cell in reading.cells:
-        field, source = keys[cell.id]
-        if cell.quote == source and cell.kind in _ALLOWED[field]:
-            texts[field, source] = cell.kind
+    )
 
 
 def read_categories(reader, rows):

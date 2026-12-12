@@ -15,7 +15,6 @@ from documents.excel import ExcelLoadError
 from documents.files.text_rows import pdf_page_text, scanned_pages
 from documents.table.address import col_number, ref
 from fitz import FileDataError
-from pydantic import create_model
 
 from audit.checker_lib.uaes.control_plan import PlanFacts, operation_owners
 from audit.checker_lib.uaes.evidence import Place
@@ -28,7 +27,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT, FactQuestion
-from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, ModelObservation
+from audit.models import ExcelCell, ExcelRange, FileSpan, Locator
 from audit.proofs import BoundsCriterion
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -36,7 +35,7 @@ from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
 from audit.tools.read import evidence_source
 from audit.tools.row_fields import header_rows, split_unit_header
 from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, page_span
-from audit.tools.text import read_facts
+from audit.tools.text import QuotedState, read_cells
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
 
@@ -430,15 +429,11 @@ _SUPPORT = {compact(k): v for k, v in _SUPPORT.items()}
 _RESULT = {"结论", "conclusion", "conclude", "判定", "judgement", "judgment"}
 
 
-class _Statement(ModelObservation):
-    quote: str
-
-
-class _Conclusion(_Statement):
+class _Conclusion(QuotedState):
     state: Literal["accept", "reject", "marginal", "unknown"]
 
 
-class _Support(_Statement):
+class _Support(QuotedState):
     state: Literal["documented", "absent", "unknown"]
 
 
@@ -481,14 +476,14 @@ def literal_support(role: str, value: str) -> str | None:
 
 
 def read_statements(reports: list[Report], *, approved_grr: BoundsCriterion, reject_grr: BoundsCriterion, minimum_ndc: BoundsCriterion) -> dict[tuple[str, str], str]:
-    """One optional read per audited original, irrespective of its number of studies."""
-    candidates: dict[tuple[str, str], None] = {}
+    """Read each unresolved statement once per role, retaining its original wording."""
+    candidates: dict[tuple[str, str], type[QuotedState]] = {}
     for report in reports:
         if not isinstance(report, Report):
             continue
         for value in report.conclusions:
             if literal_rating(value) is None:
-                candidates["conclusion", value] = None
+                candidates["conclusion", value] = _Conclusion
         roles: list[str] = []
         if report.grr is not None and not approved_grr.accepts(str(report.grr)) and reject_grr.accepts(str(report.grr)):
             roles.extend(("approval", "correction"))
@@ -497,34 +492,14 @@ def read_statements(reports: list[Report], *, approved_grr: BoundsCriterion, rej
         for role in roles:
             for value in report.supports.get(role, []):
                 if literal_support(role, value) is None:
-                    candidates[role, value] = None
-    # Never truncate, split into extra requests, or cite a partial quote.
-    if not candidates or len(candidates) > 24:
-        return {}
-    source_ids = {f"{role}:{i}": (role, value) for i, (role, value) in enumerate(candidates)}
-    sources = {key: value for key, (_role, value) in source_ids.items()}
-    fields: dict[str, Any] = {key: (_Conclusion if role == "conclusion" else _Support, ...) for key, (role, _) in source_ids.items()}
-    response = create_model("StudyStatements", __base__=ModelObservation, **fields)
-    try:
-        facts = read_facts(
-            "uaes_msa_statements",
-            sources=sources,
-            result=response,
-            instructions="各字段独立，不串用。conclusion 只读本次研究结论栏的最终表态：accept 无条件可接受，reject 明确不接受，marginal 明确临界或有条件接受。"
-            "前次结果、示例、假设或待批不代表当前表态。注意否定的对象，冲突或无法区分时 unknown。approval 指客户确已批准，correction 指有具体整改说明（不要求已完成），"
-            "waiver 指明确写明的公差带豁免。documented 表示本次该材料明确载明；absent 表示明确没有；只有申请、条件、历史信息或不确定则 unknown。"
-            "每个 quote 须原样返回该字段的完整值，包括条件和限定，不得摘词。",
-        )
-    except ReadAbort as exc:
-        if exc.decision != Decision.UNABLE:
-            raise
-        return {}
-    result = {}
-    for key, (role, text) in source_ids.items():
-        fact = getattr(facts, key)
-        if fact.quote == text and fact.state != "unknown":
-            result[role, text] = fact.state
-    return result
+                    candidates[role, value] = _Support
+    return read_cells(
+        "uaes_msa_statements",
+        candidates,
+        instructions="各字段独立，不串用。conclusion 只读本次研究结论栏的最终表态：accept 无条件可接受，reject 明确不接受，marginal 明确临界或有条件接受。"
+        "前次结果、示例、假设或待批不代表当前表态。注意否定的对象，冲突或无法区分时 unknown。approval 指客户确已批准，correction 指有具体整改说明（不要求已完成），"
+        "waiver 指明确写明的公差带豁免。documented 表示本次该材料明确载明；absent 表示明确没有；只有申请、条件、历史信息或不确定则 unknown。",
+    )
 
 
 def support(report: Report, facts: dict, *roles: str) -> str:
