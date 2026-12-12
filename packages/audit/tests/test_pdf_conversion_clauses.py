@@ -15,11 +15,9 @@ from openpyxl import Workbook
 
 @pytest.mark.parametrize("leaf", ["li/L04", "nio/N08"])
 @pytest.mark.parametrize(("weight", "expected"), [(3.1897, "PASS"), (3.189, "NG")], ids=["valid-weight", "invalid-weight"])
-def test_pdf_conversion_uses_actual_values_and_releases_temporary_files_before_return(tmp_path, monkeypatch, run_checks, leaf, weight, expected):
+def test_pdf_conversion_uses_actual_values_and_releases_temporary_files_before_return(tmp_path, monkeypatch, run_checks, leaf, weight, expected, native_table_pdf):
     source = tmp_path / "suppliers.pdf"
-    with fitz.open() as document:
-        document.new_page().insert_text((72, 72), "Supplier list")
-        document.save(source)
+    regions = native_table_pdf(source, [["零件号", "单件重量"], ["PART-001", weight]])
     original_bytes = source.read_bytes()
     converted = tmp_path / "converted.xlsx"
     workbook = Workbook()
@@ -34,7 +32,7 @@ def test_pdf_conversion_uses_actual_values_and_releases_temporary_files_before_r
     def convert(file_ref, *, enable_cache=True, doc_type=None):
         assert file_ref.location == str(source)
         assert enable_cache is True
-        return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)])
+        return ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}, temp_files=[str(converted), str(auxiliary)])
 
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     rules = RuleInput(

@@ -8,9 +8,9 @@ from typing import Any, cast
 from documents.original import Original
 
 from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
-from audit.models import Locator
-from audit.proofs import PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.read import evidence_source, retain_source
+from audit.models import ExcelCell, Locator
+from audit.proofs import ConflictDefect, PointOutcome, Undetermined, UnreadGap, Violated, observed_defect
+from audit.tools.read import decimal_value, evidence_source, retain_source
 from audit.tools.visual import VisualObservation, VisualReading
 
 
@@ -96,9 +96,49 @@ def unread_point(point_id: str, label: str, reason: str, sources: tuple[Evidence
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
-def observed_defect(point_id: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...], read: tuple[EvidenceSource, ...] = ()) -> Violated | Undetermined:
-    sources = sources or read
-    if not sources:
-        return unread_point(point_id, requirement, observation + "，缺少可定位的原件依据")
-    scope = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
-    return Violated(defect=ScopeDefect(point_id=point_id, requirement=requirement, observation=observation, rule_quote=quote, scope=scope, sources=sources))
+def observed_conflict(
+    point_id: str,
+    field: str,
+    quote: str,
+    requirement: str,
+    observation: str,
+    left: tuple[str, str, EvidenceSource | None],
+    right: tuple[str, str, EvidenceSource | None],
+    extra: tuple[EvidenceSource, ...] = (),
+) -> Violated | Undetermined:
+    """Two written values that disagree are a conflict only when each cell shows its own value; otherwise a scope defect on both."""
+    (left_role, left_value, left_source), (right_role, right_value, right_source) = left, right
+
+    def shown(value: str, source: EvidenceSource | None) -> bool:
+        """Whether the host will find ``value`` written in the cited cell, as it checks a conflict's two sides."""
+        if source is None or source.kind != "structure" or not value.strip():
+            return False
+        if isinstance(source.locator, ExcelCell):
+            expected, found = decimal_value(value), decimal_value(source.excerpt)
+            if expected is not None and found is not None:
+                return expected == found
+        return "".join(value.split()) in "".join(source.excerpt.split())
+
+    if (
+        left_source
+        and right_source
+        and shown(left_value, left_source)
+        and shown(right_value, right_source)
+        and (left_source.file_version_id, left_source.locator) != (right_source.file_version_id, right_source.locator)
+        and left_role != right_role
+        and left_value != right_value
+    ):
+        return Violated(
+            defect=ConflictDefect(
+                point_id=point_id,
+                field=field,
+                left_role=left_role,
+                right_role=right_role,
+                left_value=left_value,
+                right_value=right_value,
+                left_source=left_source,
+                right_source=right_source,
+                extra_sources=tuple(source for source in extra if source not in (left_source, right_source)),
+            )
+        )
+    return observed_defect(point_id, requirement, observation, quote, (left_source, right_source, *extra))

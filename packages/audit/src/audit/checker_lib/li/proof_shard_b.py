@@ -11,6 +11,7 @@ import base64
 import re
 import struct
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,16 +22,18 @@ from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
+from audit.checker_lib.tooling import confirmation_rows
+from audit.clauses import Finish, PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.checkers.document_visual_checks import fixture_pdf_proof
 from audit.evidence import native_pdf_cells
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange, FileSpan, PdfCell, PdfPage
-from audit.proofs import ClauseProof, InSetExpect, Met, PointOutcome, ReadScope, ScopeDefect, TargetCheckpoint, Undetermined, UnreadGap, Violated
+from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, PdfCell, PdfPage
+from audit.proofs import ClauseProof, ClosedSearch, InSetExpect, Met, PointOutcome, ReadScope, ScopeDefect, SearchFacts, SearchHit, TargetCheckpoint, Undetermined, UnreadGap, Violated
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
+    SelectedFields,
     SelectedRows,
     finish_carrier,
     issue_proof,
@@ -46,7 +49,6 @@ from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSp
 from audit.tools.scan_transcription import UNREADABLE
 
 SLASH_NA = ("/", "NA", "none", "nan")
-_WITNESS_LIMIT = 8
 
 
 # ── Frozen clause text ────────────────────────────────────────────────────────────────────────────
@@ -153,7 +155,7 @@ class Builder:
     def finish(self, summary: str, *, scope: ReadScope | None = None) -> ClauseProof | PreparedProof:
         outcomes = list(self.outcomes)
         if not outcomes or self.witnesses and self.target_checks:
-            witnesses = tuple(dict.fromkeys(self.witnesses))[:_WITNESS_LIMIT]
+            witnesses = tuple(dict.fromkeys(self.witnesses))
             outcomes.append(met_outcome(self.carrier, *witnesses, summary="" if self.outcomes else summary))
         joined = ReadScope.combine(*self.scopes, scope)
         return finish_carrier(self.carrier, outcomes, scope=joined, target_checks=self.target_checks)
@@ -290,7 +292,7 @@ def dvp_table(carrier: CarrierWorkbook, roles: Sequence[str]) -> tuple[Table | N
 def _no_table(builder: Builder, table: Table | None, sheet_scope: ReadScope, what: str, quotes: Sequence[str]) -> None:
     carrier = builder.carrier
     if table is None:
-        builder.violation("dvp-sheet", f"须有{what}", "原件中没有DVP&R工作表", (carrier.fallback_source(),), quotes=quotes, scope=sheet_scope)
+        builder.violation("dvp-sheet", f"须有{what}", "原件中没有DVP&R工作表", (carrier.file_scope(),), quotes=quotes, scope=sheet_scope)
         return
     builder.header_failure(table.failure, f"dvp-header:{table.sheet.title if table.sheet is not None else ''}", f"须有{what}", quotes)
 
@@ -300,7 +302,7 @@ def _no_rows(builder: Builder, table: Table, quotes: Sequence[str]) -> None:
         f"dvp-rows:{table.sheet.title if table.sheet is not None else ''}",
         "DVP&R表中须有“序号”为数字的试验项目行",
         "表中没有任何“序号”为数字的行",
-        tuple(table.scope.searched_sources) or (builder.carrier.fallback_source(),),
+        tuple(table.scope.searched_sources) or (builder.carrier.file_scope(),),
         quotes=quotes,
         scope=ReadScope(total=1, checked=1, searched_sources=table.scope.searched_sources),
     )
@@ -316,7 +318,7 @@ def dvp_header_clause(doc: Original, batch: GroupContextInput, clause_id: str) -
         sheets, sheet_scope = dvp_sheets(carrier)
         builder.add_scope(sheet_scope)
         if not sheets:
-            builder.violation("dvp-sheet", "须有DVP&R工作表", "原件中没有DVP&R工作表", (carrier.fallback_source(),), quotes=quotes, scope=sheet_scope)
+            builder.violation("dvp-sheet", "须有DVP&R工作表", "原件中没有DVP&R工作表", (carrier.file_scope(),), quotes=quotes, scope=sheet_scope)
             return builder.finish("")
         facts, scope = carrier.bind_fields(sheets[0], DVP_HEADER_FIELDS, max_rows=30)
         builder.add_scope(scope)
@@ -418,7 +420,7 @@ class Cells:
     def region(self, first_row: int, first_col: int, last_row: int, last_col: int) -> EvidenceSource:
         last_row, last_col = min(max(1, last_row), self.max_row), min(max(1, last_col), self.max_col)
         locator = ExcelRange(sheet=self.sheet.title, start=ref(max(1, first_row), max(1, first_col)), end=ref(last_row, last_col))
-        return self.carrier.translate_source(EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=locator))
+        return EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=locator)
 
     def labelled(self, aliases: Sequence[str], *, rows: int, cols: int, contains: bool = False, lines: bool = False) -> list[tuple[int, int]]:
         """Anchors of the cells whose text is (or, with ``contains``, includes) one alias, in reading order.
@@ -537,7 +539,7 @@ def _fixture_sheet(builder: Builder, kind: str, found: Sequence[Worksheet], quot
     """The one worksheet of a document part; a missing or repeated part is itself the defect."""
     if len(found) == 1:
         return found[0]
-    where = builder.carrier.fallback_source()
+    where = builder.carrier.file_scope()
     scope = ReadScope(total=1, checked=1, searched_sources=(where,))
     if not found:
         builder.violation(f"missing:{kind}", f"须有“{kind}”工作表", f"原件中没有“{kind}”工作表", (where,), quotes=quotes, scope=scope)
@@ -587,7 +589,9 @@ def _value_right_of(grid: Cells, label: tuple[int, int], width: int, known: froz
             return _read_fact(grid, row, target)
         if grid.unread_reason(row, target) is not None:
             return _read_fact(grid, row, target)
-    return Read("", grid.source(row, beside if beside is not None else col))
+    if beside is None or compact(grid.text(row, beside)) in known:
+        return Unread("标签右侧没有可独立核实的填写位置", grid.source(row, col))
+    return _read_fact(grid, row, beside)
 
 
 def _missing(grid: Cells, rows: int, cols: int) -> MissingSlot:
@@ -916,8 +920,6 @@ TOOLING_HEADER_BAND = 2
 TOOLING_HEADER_HIT = 3
 TOOLING_HEADER_MAX_ROW = 120
 TOOLING_HEADER_MAX_COL = 80
-TOOLING_BLANK_STREAK = 6
-TOOLING_OBJECT_CONFIRM = InSetExpect(allowed=("有", "无"))
 _DIMENSION = re.compile(r"^\d+(\.\d+)?×\d+(\.\d+)?×\d+(\.\d+)?$")
 _BOUNDARY = set(" \t\r\n/\\-_—－:：,，;；()（）[]【】")
 
@@ -1090,7 +1092,7 @@ def _tooling_report(
         builder = Builder(carrier, rule_text)
         sheets = tooling_sheets(carrier)
         if not sheets:
-            where = carrier.fallback_source()
+            where = carrier.file_scope()
             builder.violation("sheet:missing", "须有模具验收报告工作表", "原件中没有模具验收报告工作表", (where,), quotes=quotes, scope=ReadScope(total=1, checked=1, searched_sources=(where,)))
             return builder.finish("")
         for sheet in sheets:
@@ -1123,7 +1125,7 @@ def tooling_header_fields(doc: Original, batch: GroupContextInput) -> ClauseProo
         builder = Builder(carrier, rule_text)
         sheets = tooling_sheets(carrier)
         if not sheets:
-            where = carrier.fallback_source()
+            where = carrier.file_scope()
             builder.violation("sheet:missing", "须有模具验收报告工作表", "原件中没有模具验收报告工作表", (where,), quotes=quotes, scope=ReadScope(total=1, checked=1, searched_sources=(where,)))
             return builder.finish("")
         grid = Cells(carrier, sheets[0])
@@ -1193,40 +1195,23 @@ def tooling_dimensions(doc: Original, batch: GroupContextInput) -> ClauseProof |
     return _tooling_report(doc, batch, "L10:3", quotes, "模具设计尺寸格式", check, "每个工艺类型行的模具设计尺寸均为长×宽×高格式")
 
 
-def tooling_object_confirm(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    quotes = ("内容去掉空格后须恰好为“有”或“无”", "为空也不通过", "遇到“编制”所在行或连续 6 个空行即视为表格结束")
-
-    def check(builder: Builder, sheet: Worksheet, grid: Cells) -> None:
-        header = _tooling_header_defect(builder, sheet, grid, tooling_header(grid), ("工艺类型", "实物确认"), quotes)
+def tooling_confirmations(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
+    builder = Builder(carrier, rule)
+    sheets = tooling_sheets(carrier)
+    entries: list[tuple[str, RawFact[Any]]] = []
+    if not sheets:
+        builder.violation("sheet:missing", "须有模具验收报告工作表", "原件中没有模具验收报告工作表", carrier.select_sheets()[1].searched_sources)
+    for sheet in sheets:
+        grid = Cells(carrier, sheet)
+        header = _tooling_header_defect(builder, sheet, grid, tooling_header(grid), ("工艺类型", field), ())
         if header is None:
-            return
-        process_col, confirm_col = header.columns["工艺类型"], header.columns["实物确认"]
-        low, high = max(1, min(process_col, confirm_col)), min(grid.max_col, max(process_col, confirm_col))
-        stops = [compact(marker) for marker in TOOLING_STOP]
-        checked: list[int] = []
-        blank = 0
-        for row in range(header.row + 1, grid.max_row + 1):
-            texts = [compact(grid.text(row, col)) for col in range(low, high + 1)]
-            if any(stop in text for text in texts if text for stop in stops):
-                break
-            written_cells = sum(1 for text in texts if text)
-            if written_cells == 0:
-                blank += 1
-                if blank >= TOOLING_BLANK_STREAK:
-                    break
-                continue
-            blank = 0
-            process = compact(grid.text(row, process_col))
-            if "请填写" in process or (not process and written_cells < 2):
-                continue
-            checked.append(row)
-        if not checked:
-            _no_process_rows(builder, sheet, grid, header, quotes)
-            return
-        for row in checked:
-            builder.in_set(f"{sheet.title}:r{row}:实物确认", "实物确认", _read_fact(grid, row, confirm_col), TOOLING_OBJECT_CONFIRM, quotes)
-
-    return _tooling_report(doc, batch, "L10:6", quotes, "实物确认列", check, "各检查行的实物确认均为有或无")
+            continue
+        selected = confirmation_rows(carrier, sheet, header.row + 1, header.columns["工艺类型"], header.columns[field])
+        if not selected.entries and not selected.layout:
+            _no_process_rows(builder, sheet, grid, header, ())
+        entries.extend(selected.entries)
+        builder.outcomes.extend(selected.layout)
+    return SelectedFields(tuple(entries), tuple(builder.outcomes))
 
 
 # ── Pictures placed on a tooling report ───────────────────────────────────────────────────────────
@@ -1415,7 +1400,7 @@ def tooling_signatures(doc: Original, batch: GroupContextInput) -> ClauseProof |
         builder = Builder(carrier, rule_text)
         sheets = tooling_sheets(carrier)
         if not sheets:
-            where = carrier.fallback_source()
+            where = carrier.file_scope()
             builder.violation("sheet:missing", "须有模具验收报告工作表", "原件中没有模具验收报告工作表", (where,), quotes=quotes, scope=ReadScope(total=1, checked=1, searched_sources=(where,)))
             return builder.finish("")
         sheet = sheets[0]
@@ -1438,8 +1423,12 @@ def tooling_signatures(doc: Original, batch: GroupContextInput) -> ClauseProof |
             builder.gap("signatures", "编制与审核签名图片", f"{exc}，尚不能确认是否有签名，需人工复核", (grid.source(c_row, c_col), grid.source(r_row, r_col)))
             return builder.finish("")
 
-        def band(row: int, first_col: int, last_col: int) -> bool:
-            return any(top <= row <= bottom and right >= first_col and left <= last_col for top, left, bottom, right in anchors)
+        def band(row: int, first_col: int, last_col: int) -> list[EvidenceSource]:
+            return [
+                EvidenceSource(file_version_id=carrier.file_version_id, kind="visual", locator=ExcelCell(sheet=sheet.title, cell=ref(top, left)))
+                for top, left, bottom, right in anchors
+                if top <= row <= bottom and right >= first_col and left <= last_col
+            ]
 
         bands = {
             "编制": (band(c_row, c_col + 1, r_col - 1), pdf_compiler, (c_row, c_col), 8),
@@ -1447,15 +1436,16 @@ def tooling_signatures(doc: Original, batch: GroupContextInput) -> ClauseProof |
         }
         for name, (picture, pdf_pages, label, width) in bands.items():
             label_source = grid.source(*label)
+            if picture or pdf_pages:
+                builder.witness(label_source, *picture, *(_pdf_page_source(carrier, page) for page in pdf_pages))
+                continue
             inline = grid.inline_value(*label, ("编制Edit", "编制") if name == "编制" else ("审核Check", "审核"))
             fact = Read(inline, label_source) if inline else _value_right_of(grid, label, width, frozenset())
             if isinstance(fact, Unread):
                 builder.gap(f"signature:{name}", f"“{name}”签名", fact.reason, (fact.source,))
                 continue
             text = written(fact.raw)
-            if picture or pdf_pages:
-                builder.witness(label_source, *(_pdf_page_source(carrier, page) for page in pdf_pages[:1]))
-            elif text and not _placeholder_signature(text):
+            if text and not _placeholder_signature(text):
                 builder.witness(fact.source)
             else:
                 shown = f"“{text}”" if text else "空白"
@@ -1519,7 +1509,17 @@ DPVR_FOREIGN_LABELS = (
     "Compiler",
     "Page",
 )
-DPVR_PHASES: tuple[tuple[str, tuple[str, ...]], ...] = (("前", ("试验前", "beforethetest")), ("中", ("试验中", "inprocess")), ("后", ("试验后", "afterthetest", "afterthetes")))
+DPVR_PHASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("前", ("试验前", "beforethetest")),
+    ("中", ("试验中", "inprocess")),
+    (
+        "后",
+        (
+            "试验后",
+            "afterthetest",
+        ),
+    ),
+)
 DPVR_PHASE_NAMES = {"前": "试验前", "中": "试验中", "后": "试验后"}
 DPVR_COLUMNS: dict[str, ColumnBindSpec] = {
     "序号": ColumnBindSpec(("序号", "序列号", "NO", "No."), exact=True),
@@ -1533,7 +1533,6 @@ DPVR_COLUMNS: dict[str, ColumnBindSpec] = {
     "数量": ColumnBindSpec(("数量",), exact=True),
 }
 DPVR_CELL_ROWS, DPVR_CELL_COLS = 180, 80
-DPVR_PHASE_ROWS = 220
 SEAL_DESCRIPTION = (
     "原件中是否存在实际印章。本条仅判断是否存在，不要求完整圆形、完整章名、日期或鉴真。"
     "被页面裁切后仍可见的印章弧线及沿弧排列的文字，足以确认印章存在。"
@@ -1992,7 +1991,7 @@ def _dpvr_report(doc: Original, batch: GroupContextInput, clause_id: str, quotes
 
 
 def _no_report_rows(builder: Builder, report: Dpvr, what: str, quotes: Sequence[str]) -> None:
-    where = report.carrier.fallback_source()
+    where = report.carrier.file_scope()
     builder.violation("report:rows", f"须读到{what}", f"报告中读不到{what}，也没有“序号”为数字的试验项目行", (where,), quotes=quotes, scope=ReadScope(total=1, checked=1, searched_sources=(where,)))
 
 
@@ -2176,7 +2175,7 @@ def dpvr_seal(doc: Original, batch: GroupContextInput) -> ClauseProof | Prepared
         if carrier.issue is not None:
             return unconfirmed(carrier, rule_text, "报告印章", quotes)
         builder = Builder(carrier, rule_text)
-        where = carrier.fallback_source()
+        where = carrier.file_scope()
         scope = ReadScope(total=1, checked=1, searched_sources=(where,))
         report = open_dpvr(carrier)
         if not report.sheets:
@@ -2214,121 +2213,93 @@ def sheet_has_seal(sheet: Worksheet) -> bool:
     return any(detect_seal(picture) for picture in pictures)
 
 
-def pdf_phase_pictures(path: Path) -> dict[str, tuple[bool, int | None]] | None:
-    """Per phase: whether an original PDF page that writes the phase also carries a picture (and which page), None when unreadable."""
-    found: dict[str, tuple[bool, int | None]] = {}
-    try:
-        with fitz.open(path) as document:
-            for number, page in enumerate(document, 1):
-                has_picture = bool(page.get_images())
+@contextmanager
+def phase_report(doc: Original, batch: GroupContextInput) -> Iterator[tuple[Original | CarrierWorkbook, Finish]]:
+    """PDF evidence comes from native pages. A converted spreadsheet cannot establish picture positions."""
+    if doc.path.suffix.lower() == ".pdf":
+        yield doc, lambda proof: proof
+    else:
+        with open_carrier_workbook(doc, doc_type=PpapDocumentType.DPVR) as carrier:
+            yield carrier, lambda proof: PreparedProof(proof, carrier.prepared_evidence(proof))
+
+
+def dpvr_phase_pictures(report: Original | CarrierWorkbook) -> SearchFacts:
+    from documents.files.text_rows import page_scanned
+
+    regions: list[EvidenceSource] = []
+    unread: list[EvidenceSource] = []
+    hits: dict[str, SearchHit] = {}
+    if isinstance(report, Original):
+        with fitz.open(report.path) as pdf:
+            for number, page in enumerate(pdf, 1):
+                source = EvidenceSource(file_version_id=report.file_version_id, kind="structure", locator=PdfPage(page=number))
+                regions.append(source)
+                if not page.get_image_info():
+                    continue
+                if page_scanned(page):
+                    unread.append(source)
+                    continue
                 for phase in phase_keys(page.get_text("text")):
-                    previous = found.get(phase, (False, None))
-                    found[phase] = (previous[0] or has_picture, previous[1] if previous[0] else (number if has_picture else previous[1]))
-    except Exception:
-        return None
-    return found
+                    hits.setdefault(phase, SearchHit(source, f"{DPVR_PHASE_NAMES[phase]}文字和图片在同一页"))
+    else:
+        for sheet in sheet_cells(report):
+            area = EvidenceSource(file_version_id=report.file_version_id, kind="structure", locator=ExcelSheet(sheet=sheet.title))
+            regions.append(area)
+            try:
+                anchors = picture_anchors(report, sheet)
+            except PicturesUnreadable:
+                unread.append(area)
+                continue
+            if not anchors:
+                continue
+            for phase, location in _phase_anchors(report, sheet, anchors, unread, area):
+                source = EvidenceSource(file_version_id=report.file_version_id, kind="visual", locator=location)
+                hits.setdefault(phase, SearchHit(source, f"{DPVR_PHASE_NAMES[phase]}图片位置已核实"))
+
+    missing = {key: f"未找到{name}阶段文字及对应图片" for key, name in DPVR_PHASE_NAMES.items() if key not in hits}
+    if not missing:
+        return SearchFacts(hits)
+    if unread or not regions:
+        gap = UnreadGap(point_id="phase:unread", scope_label="试验阶段图片", reason="无法核实全部阶段文字及图片位置，需人工核对", sources=tuple(unread))
+        return SearchFacts(hits, (Undetermined(gap=gap),))
+    return SearchFacts(hits, ClosedSearch(tuple(regions), missing, "按原页、工作表或试验项目行核对阶段图片"))
 
 
-def dpvr_phase_pictures(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    quotes = ("三个阶段都须有实际图片", "只有阶段文字、没有图片不算", "PDF 原件中无法确认某阶段的页面和图片时无法判断，转人工")
-
-    def build(builder: Builder, report: Dpvr) -> None:
-        carrier = report.carrier
-        hits: dict[str, list[tuple[Worksheet, EvidenceSource]]] = {}
-        for sheet in report.sheets:
-            grid = Cells(carrier, sheet)
-            for row in range(1, min(grid.max_row, DPVR_PHASE_ROWS) + 1):
-                for col in range(1, min(grid.max_col, DPVR_CELL_COLS) + 1):
-                    if grid.anchor(row, col) == (row, col) and grid.filled(row, col):
-                        for phase in phase_keys(grid.text(row, col)):
-                            hits.setdefault(phase, []).append((sheet, grid.source(row, col)))
-        if hits:
-            _phase_pictures_from_labels(builder, report, hits, quotes)
-        else:
-            _phase_pictures_from_columns(builder, report, quotes)
-
-    return _dpvr_report(doc, batch, "L03:5", quotes, "试验前、试验中、试验后均有图片", build)
-
-
-def _phase_pictures_from_labels(builder: Builder, report: Dpvr, hits: Mapping[str, Sequence[tuple[Worksheet, EvidenceSource]]], quotes: Sequence[str]) -> None:
-    carrier = report.carrier
-    where = carrier.fallback_source()
-    scope = ReadScope(total=1, checked=1, searched_sources=(where,))
-    order = ("前", "中", "后")
-    missing = [phase for phase in order if phase not in hits]
-    if missing:
-        names = "、".join(DPVR_PHASE_NAMES[phase] for phase in missing)
-        builder.violation("phase:text", "报告须有试验前、试验中、试验后三个阶段", f"报告中找不到{names}阶段文字", (where,), quotes=quotes, scope=scope)
-        return
-    if report.pdf is not None:
-        pictures = pdf_phase_pictures(report.pdf)
-        if pictures is None or any(phase not in pictures for phase in order):
-            builder.gap("phase:pdf", "原PDF试验阶段图片", "无法在原PDF中定位试验前、中、后阶段图片，需人工核对", tuple(hits[phase][0][1] for phase in order))
-            return
-        without = [phase for phase in order if not pictures[phase][0]]
-        if without:
-            builder.violation(
-                "phase:picture",
-                "三个试验阶段都须有实际图片",
-                f"{'、'.join(DPVR_PHASE_NAMES[phase] for phase in without)}阶段只有文字，未见图片",
-                tuple(hits[phase][0][1] for phase in without),
-                quotes=quotes,
-                scope=scope,
-            )
-            return
-        for phase in order:
-            page = pictures[phase][1]
-            builder.witness(hits[phase][0][1], _pdf_page_source(carrier, page) if page is not None else None)
-        return
-    drawn = {phase: any(getattr(sheet, "_images", None) for sheet, _ in hits[phase]) for phase in order}
-    without = [phase for phase in order if not drawn[phase]]
-    if without:
-        builder.violation(
-            "phase:picture",
-            "三个试验阶段都须有实际图片",
-            f"{'、'.join(DPVR_PHASE_NAMES[phase] for phase in without)}阶段只有文字，未见图片",
-            tuple(hits[phase][0][1] for phase in without),
-            quotes=quotes,
-            scope=scope,
-        )
-        return
-    builder.witness(*(hits[phase][0][1] for phase in order))
-
-
-def _phase_pictures_from_columns(builder: Builder, report: Dpvr, quotes: Sequence[str]) -> None:
-    from openpyxl.utils.cell import coordinate_to_tuple
-
-    carrier = report.carrier
-    where = carrier.fallback_source()
-    scope = ReadScope(total=1, checked=1, searched_sources=(where,))
-    if not report.sheets:
-        builder.violation("phase:sheet", "须有试验报告工作表", "未找到有效工作表", (where,), quotes=quotes, scope=scope)
-        return
+def _phase_anchors(carrier: CarrierWorkbook, sheet: Worksheet, anchors: Sequence[Anchor], unread: list[EvidenceSource], area: EvidenceSource) -> Iterator[tuple[str, ExcelCell]]:
     columns = {role: DPVR_COLUMNS[role] for role in ("序号", "试验前图片", "试验中图片", "试验后图片")}
-    for sheet in report.sheets:
-        table = scan_table(
-            carrier, sheet, columns, ("序号",), header_band=(1, 2), inherit=("序号",), anchor=("序号",), row_filter=_dvp_row_filter, stop_tokens=("职责说明", "备注", "本页结束"), header_max_row=180
-        )
-        if table.failure is not None or not table.rows:
-            builder.violation(f"phase:{sheet.title}", "试验报告须有“序号”为数字的试验项目行", f"工作表“{sheet.title}”未找到有效数据行", (where,), quotes=quotes, scope=scope)
-            continue
-        builder.add_scope(table.scope)
-        anchors = {(start.row + 1, start.col + 1) for image in getattr(sheet, "_images", None) or () if (start := getattr(getattr(image, "anchor", None), "_from", None)) is not None}
-        first, last = min(row.row_index for row in table.rows), max(row.row_index for row in table.rows)
-        missing = []
-        for phase, role in (("前", "试验前图片"), ("中", "试验中图片"), ("后", "试验后图片")):
-            header = table.headers.get(role)
-            column = coordinate_to_tuple(header.locator.cell)[1] if header is not None and isinstance(header.locator, ExcelCell) else None
-            if column is None or not any(col == column and first <= row <= last for row, col in anchors):
-                missing.append(phase)
-        if missing:
-            builder.violation(
-                f"phase:{sheet.title}",
-                "三个试验阶段图片列的数据行范围内都须有图片",
-                f"工作表“{sheet.title}”缺少{'、'.join(DPVR_PHASE_NAMES[phase] for phase in missing)}阶段图片",
-                tuple(source for source in table.headers.values()) or (where,),
-                quotes=quotes,
-                scope=scope,
-            )
-        else:
-            builder.witness(*table.headers.values())
+    table = scan_table(
+        carrier,
+        sheet,
+        columns,
+        ("序号",),
+        header_band=(1, 2),
+        inherit=("序号",),
+        anchor=("序号",),
+        row_filter=_dvp_row_filter,
+        stop_tokens=("职责说明", "备注", "本页结束"),
+        header_max_row=sheet.max_row,
+    )
+    if table.failure is None and any(role in table.headers for role in columns if role != "序号"):
+        rows = {row.row_index for row in table.rows if isinstance(row.fields["序号"], Read)}
+        if len(rows) < len(table.rows):
+            unread.append(area)
+        for phase, name in DPVR_PHASE_NAMES.items():
+            header = table.headers.get(name + "图片")
+            if header is None or not isinstance(header.locator, ExcelCell):
+                continue
+            column = coordinate_to_tuple(header.locator.cell)[1]
+            for row, col, _, _ in anchors:
+                if col == column and row in rows:
+                    yield phase, ExcelCell(sheet=sheet.title, cell=ref(row, col))
+                    break
+        return
+    top, left, _, _ = anchors[0]
+    location = ExcelCell(sheet=sheet.title, cell=ref(top, left))
+    for cells in sheet.iter_rows():
+        for cell in cells:
+            if cell.data_type == "e":
+                if area not in unread:
+                    unread.append(area)
+            elif isinstance(cell.value, str):
+                for phase in phase_keys(cell.value):
+                    yield phase, location

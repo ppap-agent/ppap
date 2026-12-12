@@ -701,7 +701,7 @@ def observe_checkbox(
             state = visual_reading.state(field)
             settled = state in ("present", "absent")
             witnesses = visual_reading.witnesses(field, state == "present") if settled else ()
-            cited = witnesses[0] if witnesses else (visual_reading.sources[0] if visual_reading.sources else None)
+            cited = witnesses[0] if witnesses else None
             used += [source for source in (cited,) if source is not None]
             if settled and cited is not None:
                 fact = Read(state == "present", cited, bare.get(option))

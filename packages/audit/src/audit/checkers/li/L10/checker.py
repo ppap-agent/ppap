@@ -1,17 +1,21 @@
 """Li Auto L10 模具验收报告: the header fields, the process-type rows and the pictures are read from the original and each clause proves its verdict."""
 
+from functools import partial
+
 from audit.checker_lib.li.proof_shard_b import (
-    TOOLING_OBJECT_CONFIRM,
+    tooling_confirmations,
     tooling_dimensions,
     tooling_header_fields,
-    tooling_object_confirm,
     tooling_photos,
     tooling_process_fields,
     tooling_signatures,
 )
+from audit.checker_lib.tooling import TOOLING_CONFIRM
 from audit.clauses import clause
 from audit.contracts import GroupContextInput
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.kinds import PpapDocumentType
+from audit.proofs import EachCriterion
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields, open_carrier_workbook
 from documents.original import Original
 
 
@@ -40,6 +44,12 @@ def clause_5(doc: Original, batch: GroupContextInput):
     return tooling_signatures(doc, batch)
 
 
-@clause("L10:6", title="实物确认", formats=STANDARD_TABLE_FORMATS, field_criteria={"实物确认": TOOLING_OBJECT_CONFIRM})
-def clause_6(doc: Original, batch: GroupContextInput):
-    return tooling_object_confirm(doc, batch)
+@clause(
+    "L10:6",
+    title="实物确认",
+    formats=STANDARD_TABLE_FORMATS,
+    read=partial(open_carrier_workbook, doc_type=PpapDocumentType.TOOLING_APPROVAL_REPORT),
+    obligations=EachCriterion("理想", ("实物确认",), TOOLING_CONFIRM),
+)
+def clause_6(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
+    return tooling_confirmations(carrier, rule, field)

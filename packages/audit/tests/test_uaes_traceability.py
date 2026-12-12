@@ -51,8 +51,10 @@ def signed(monkeypatch):
     def set_fields(**values):
         def read(item, fields, witness, **kwargs):
             location = {"kind": "docx_paragraph", "paragraph": 1} if item.file_url.endswith(".docx") else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}
-            witness(location, "检查原件签署区域", visual=True)
-            return {key: values.get(key, True) for key in fields}
+            observed = {key: values.get(key, True) for key in fields}
+            for key, value in observed.items():
+                witness({**(location), "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"}, "检查原件签署区域", visual=True)
+            return observed
 
         monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", read)
 
@@ -182,8 +184,8 @@ def test_pdf_table_cells_remain_locatable_on_the_original_pages(tmp_path, monkey
                 page.insert_text((40, 55 + 30 * row), text, fontname="china-s", fontsize=10)
         doc.save(path)
 
-    def marked(item, *, witness, **kwargs):
-        witness({"kind": "pdf_page", "page": len(pages)}, "签署区", visual=True)
+    def marked(item, *, field, witness, **kwargs):
+        witness({"kind": "pdf_page", "page": len(pages), "fact": field, "observed_value": True, "coverage": "complete"}, "签署区", visual=True)
         return True
 
     monkeypatch.setattr("audit.engine.checkers.pdf_presence.read_pdf_presence", marked)

@@ -42,11 +42,9 @@ def group(pairs):
 def marks(monkeypatch):
     # Only the signer/imprint observation is controlled. Not a live model/OCR measurement.
     def read(item, fields, witness, **kwargs):
-        if set(fields) == {"工艺", "质量"}:
-            for role, cell in (("工艺", "A5"), ("质量", "A6")):
-                witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": cell, "fact": role, "coverage": "complete", "observed_value": True}, f"{role}栏已签署", visual=True)
-        else:
-            witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}, "受控的视觉读取", visual=True)
+        for role in fields:
+            cell = {"工艺": "A5", "质量": "A6"}.get(role, "A1")
+            witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": cell, "fact": role, "coverage": "complete", "observed_value": True}, f"{role}栏已核实", visual=True)
         return dict.fromkeys(fields, True)
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", read)

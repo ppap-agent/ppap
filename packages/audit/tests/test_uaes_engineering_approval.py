@@ -81,8 +81,12 @@ def test_coloured_reject_cell_requires_located_visual_fact(tmp_path, monkeypatch
     sheet["D5"].fill = PatternFill("solid", fgColor="FF8080")
 
     def marks(item, fields, witness, **kwargs):
-        witness({"kind": "xlsx_cell", "sheet": "封面", "cell": "D5"}, "材料否决栏", visual=True)
-        return {key: answer if key == "材料" else False for key in fields}
+        observed_fields_map = {key: answer if key == "材料" else False for key in fields}
+        for key, value in observed_fields_map.items():
+            witness(
+                {"kind": "xlsx_cell", "sheet": "封面", "cell": "D5", "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"}, "材料否决栏", visual=True
+            )
+        return observed_fields_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", marks)
     result = clause_1(save(book, tmp_path / "认可.xlsx"))

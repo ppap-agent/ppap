@@ -29,3 +29,15 @@ def test_rules_and_spill_are_not_cell_content(tmp_path):
 
 def test_a_mark_inside_the_cell_is_content(tmp_path):
     assert graphic_inside(_page(tmp_path, mark=True), 1, [20, 20, 120, 180], 1.0) is True
+
+
+def test_a_row_divider_is_a_mark_but_not_a_letter(tmp_path):
+    path = tmp_path / "divider.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.draw_rect((10, 70, 180, 70.5), color=None, fill=(0, 0, 0))
+        page.draw_rect((30, 95, 50, 95.5), color=None, fill=(0, 0, 0))
+        pdf.save(path)
+    assert graphic_inside(str(path), 1, [20, 50, 120, 80], 1.0)
+    assert not graphic_inside(str(path), 1, [20, 50, 120, 80], 1.0, letters_only=True)
+    assert graphic_inside(str(path), 1, [20, 50, 120, 100], 1.0, letters_only=True)

@@ -175,7 +175,7 @@ class Draft:
     def finish(self, scope: ReadScope | None = None, *, notes: Sequence[str] = (), summary: str = "") -> Proof:
         outcomes = list(self.outcomes)
         if self.clean and (self.witnesses or not outcomes):
-            outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary))
+            outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary, scope=scope))
         if not outcomes:
             outcomes.append(undetermined_unread(self.carrier, point_id=self.pid("unread"), scope_label="检查范围", reason="未取得可判断的原件内容"))
         return finish_carrier(self.carrier, outcomes, scope=scope, notes=notes, target_checks=self.target_checks)

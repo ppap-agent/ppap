@@ -615,7 +615,7 @@ def test_checkbox_option_never_seen_is_missing_and_unreadable_text_is_unread() -
 
 def reading(values: dict[str, Any], unreadable: frozenset[str] = frozenset(), observations: tuple[VisualObservation, ...] = (), reason: str | None = None) -> VisualReading:
     visual = EvidenceSource(file_version_id=FV, kind="visual", locator=ExcelCell(sheet="S", cell="Z9"), excerpt="图")
-    return VisualReading(values, unreadable, (visual,), reason, observations)
+    return VisualReading(values, unreadable, (visual, *(item.source for item in observations)), reason, observations)
 
 
 def test_checkbox_visual_fallback_present_absent_and_unreadable() -> None:
@@ -628,10 +628,24 @@ def test_checkbox_visual_fallback_present_absent_and_unreadable() -> None:
     mapping = {"量产": "is_mass", "试生产": "is_trial", "样件": "is_sample"}
     facts, scope = observe_checkbox(STAGES, file_version_id=FV, cell_texts=[("量产", src("A1"))], visual_reading=visual, visual_field_map=mapping)
     assert read(facts["量产"]).raw is True and read(facts["量产"]).source == witness and read(facts["量产"]).label_source == src("A1")
-    absent = read(facts["试生产"])
-    assert absent.raw is False and absent.source == visual.sources[0]
+    assert unread(facts["试生产"]).source is None
     assert "看不清" in unread(facts["样件"]).reason
-    assert len(scope.unread) == 1 and scope.checked == 2
+    assert len(scope.unread) == 2 and scope.checked == 1
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_checkbox_requires_matching_visual_observation(value):
+    witness = EvidenceSource(file_version_id=FV, kind="visual", locator=ExcelCell(sheet="S", cell="Y1"), excerpt="勾选区")
+
+    def observed(field, coverage, state):
+        visual = reading({"mark": value}, observations=(VisualObservation(field, coverage, state, witness),))
+        facts, _ = observe_checkbox(["量产"], file_version_id=FV, visual_reading=visual, visual_field_map={"量产": "mark"})
+        return facts["量产"]
+
+    assert read(observed("mark", "complete", value)).raw is value
+    assert isinstance(observed("other", "complete", value), Unread)
+    assert isinstance(observed("mark", "partial", value), Unread)
+    assert isinstance(observed("mark", "complete", not value), Unread)
 
 
 def test_checkbox_visual_unknown_and_unavailable_are_unread() -> None:

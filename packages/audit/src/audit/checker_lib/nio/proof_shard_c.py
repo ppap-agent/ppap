@@ -65,7 +65,7 @@ class Proof:
     notes: list[str] = field(default_factory=list)
 
     def met(self, *sources: EvidenceSource, summary: str = "") -> None:
-        self.outcomes.append(met_outcome(self.carrier, *(sources or (file_source(self.carrier),)), summary=summary))
+        self.outcomes.append(met_outcome(self.carrier, *sources, summary=summary, points=self.points))
 
     def gap(self, reason: str, *sources: EvidenceSource) -> None:
         self.outcomes.append(undetermined_unread(self.carrier, point_id=unique_point_id(self.points, "unread"), scope_label=self.requirement, reason=reason, sources=sources))
@@ -78,7 +78,7 @@ class Proof:
                 requirement=requirement or self.requirement,
                 observation=observation,
                 rule_text=self.rule_text,
-                sources=sources or (file_source(self.carrier),),
+                sources=sources,
                 scope=scope,
             )
         )
@@ -175,7 +175,7 @@ def cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int) -> Cell
     source = EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet.title, cell=ref(row, col)), excerpt=excerpt)
     if carrier.source_format in {"pdf", "docx"} and text.strip():
         mapped = carrier.try_translate_source(source)
-        return Cell(raw.value, mapped if mapped is not None else carrier.fallback_source(), unread or mapped is None, raw.number_format or "")
+        return Cell(raw.value, mapped if mapped is not None else carrier.file_scope(), unread or mapped is None, raw.number_format or "")
     return Cell(raw.value, carrier.translate_source(source, unread=unread or raw.value is None), unread, raw.number_format or "")
 
 
@@ -1434,4 +1434,4 @@ def matching_cp_steps(rows: Sequence[LocatedRow], step: str, *, measures: bool) 
 def file_source(carrier: CarrierWorkbook) -> EvidenceSource:
     if carrier.workbook is not None and carrier.source_format != "pdf" and carrier.workbook.worksheets:
         return span(carrier, carrier.workbook.worksheets[0])
-    return carrier.fallback_source()
+    return carrier.file_scope()

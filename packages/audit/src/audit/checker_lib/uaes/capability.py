@@ -11,7 +11,7 @@ from typing import Any
 
 import fitz
 
-from audit.checker_lib.uaes.diagnostic_sites import examined_range, native_pdf_locator
+from audit.checker_lib.uaes.diagnostic_sites import checked_text_range, examined_range, native_pdf_locator
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, labelled_number
 from audit.checker_lib.uaes.materials import drawing_pages
@@ -364,6 +364,21 @@ class ReportTableReads(TableRead):
             return []
         return [Sheet(ctx, ws) for ws in ctx.workbook.worksheets if ws.sheet_state == "visible"]
 
+    def inventory(self) -> tuple[EvidenceSource, ...]:
+        """Locate the worksheet ranges of a completed native report search."""
+        if self.pdf:
+            return ()
+        ranges = []
+        for sheet in self.sheets():
+            rows, columns = sheet_extent(sheet)
+            if (rows, columns) != (sheet.ws.max_row, sheet.ws.max_column) or sheet.ws._images:
+                return ()
+            area = checked_text_range(self.facts, sheet, 1, 1, rows, columns)
+            if area is None:
+                return ()
+            ranges.append(area)
+        return tuple(ranges)
+
     def reports(self, ctx: RuleContext) -> list[Report]:
         if ctx.workbook is None:
             return []
@@ -411,6 +426,30 @@ class ReportTableReads(TableRead):
                 report.gaps.setdefault(name, f"未找到{name}的统计行")
         return report
 
+    def _pdf_sample_bound(self, sheet: Sheet, header: int, last: int, columns: list[int]) -> tuple[int, EvidenceSource] | None:
+        """A missing reading in the conversion cannot lower the upper bound from the printed grid."""
+        page_number = None
+        bounds = fitz.Rect()
+        for row in range(header, last + 1):
+            for col in columns:
+                region = self.page_region(sheet, row, col)
+                if region is None or page_number is not None and region[0] != page_number:
+                    return None
+                page_number, box = region
+                if row > header:
+                    bounds |= fitz.Rect(box)
+        if page_number is None or bounds.is_empty:
+            return None
+        with fitz.open(self.doc.path) as pdf:
+            page = pdf[page_number - 1]
+            page.set_rotation(0)
+            if not page.rect.contains(bounds) or any(bounds.intersects(image["bbox"]) for image in page.get_image_info()):
+                return None
+            tokens = sum(len(_NUMBER.findall(word[4])) for word in page.get_text("words") if bounds.intersects(word[:4]))
+            if not tokens:
+                return None
+            return tokens, self.record_page(page_number, "")
+
     def grid_reports(self, sheet: Sheet) -> list[Report]:
         """When adjacent report blocks share a sheet, each team/subgroup header starts a new report."""
         rows, columns = sheet_extent(sheet)
@@ -445,8 +484,19 @@ class ReportTableReads(TableRead):
                 report.gaps["读数次数"] = "实测区域有未读清的转换单元格，不能确定原件有读数的单元格上限"
             elif count:
                 # One unresolved native cell can supply at most one further populated sample cell.
+                site = None
+                if self.pdf:
+                    observed = self._pdf_sample_bound(sheet, start, last_sample_row, subgroups)
+                    if observed is None:
+                        report.gaps["读数次数"] = "实测区域未能完整定位到同一原页的可读单元格"
+                        reports.append(report)
+                        continue
+                    printed, site = observed
+                    count = max(count, printed)
+                else:
+                    site = examined_range(self, sheet, start, label_column, last_sample_row, max(subgroups))
                 report.values["读数次数"] = Decimal(count + unknown_cells)
-                if site := examined_range(self, sheet, start, label_column, last_sample_row, max(subgroups)):
+                if site:
                     report.originals["读数次数"] = site
             else:
                 # No number read is a reading gap, never a count of zero.

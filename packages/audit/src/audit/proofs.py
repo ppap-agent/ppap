@@ -642,6 +642,16 @@ class Undetermined(Artifact):
 PointOutcome = Annotated[Met | NotApplicable | Violated | Undetermined, Field(discriminator="kind")]
 
 
+def observed_defect(point_id: str, requirement: str, observation: str, rule_quote: str, sources: Iterable[EvidenceSource | None]) -> Violated | Undetermined:
+    """All named operands are required. Other observations of the file cannot replace them."""
+    operands = tuple(dict.fromkeys(sources))
+    located = tuple(source for source in operands if source is not None)
+    if not located or len(located) != len(operands):
+        return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=requirement, reason="未能定位本项所需的原件证据。", sources=located))
+    scope = ReadScope(total=len(located), checked=len(located), searched_sources=located)
+    return Violated(defect=ScopeDefect(point_id=point_id, requirement=requirement, observation=observation, rule_quote=rule_quote, scope=scope, sources=located))
+
+
 def distinct_points(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...]:
     """Name independent observations of the same obligation before binding review edits."""
     seen: Counter[str] = Counter()

@@ -6,7 +6,7 @@ from functools import partial
 from pathlib import Path
 
 from audit.checker_lib.uaes.diagnostic_sites import occurrence
-from audit.checker_lib.uaes.evidence import OriginalReads, add_sources, observed_defect, unread_point
+from audit.checker_lib.uaes.evidence import OriginalReads, add_sources, unread_point
 from audit.checker_lib.uaes.lab_qualification import read_deadline
 from audit.checker_lib.uaes.resources.lab_certificate import (
     COVERAGE_EXCLUDED,
@@ -30,7 +30,7 @@ from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.evidence import resolve
 from audit.models import ExcelCell
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, Violated
+from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, Violated, observed_defect
 from audit.tools.audit_diagnostics import visual_field_defect, visual_field_met, visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, version_of
 from audit.tools.compare import any_of, compact, same_unique
@@ -163,7 +163,6 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         ("issuer_seal", is_present(marks["issuer_seal"], unreadable=False), "有发证机关印章", "证书上没有发证机关印章", "发证机关印章无法辨识，请人工复核"),
         ("lab_name", is_present(marks["lab_name"], unreadable=False), "被认可机构名称可读", "被认可机构名称不可读，请人工复核", "被认可机构名称不可读，请人工复核"),
     )
-    shared_area = reading.sources if not reading.observations and len(reading.sources) == 1 else ()
     for key, state, met, absent, illegible in visual_checks:
         quote = _VISUAL_RULES[key]
         if state is None:
@@ -172,14 +171,14 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         elif state is True:
             field = recognized_mark if key == "accreditation" else key
             assert field is not None
-            outcomes.append(visual_field_met(point_id=key, scope_label=quote, summary=met, witnesses=visual_witnesses(reading, field, True) or shared_area, fallback=reading.sources))
+            outcomes.append(visual_field_met(point_id=key, scope_label=quote, summary=met, witnesses=visual_witnesses(reading, field, True), fallback=reading.sources))
         else:
             if key == "accreditation":
-                by_mark = [visual_witnesses(reading, field, None if marks[field] == "unreadable" else False) or shared_area for field in MARKS]
+                by_mark = [visual_witnesses(reading, field, None if marks[field] == "unreadable" else False) for field in MARKS]
                 witnesses = tuple(source for sources in by_mark for source in sources) if all(by_mark) else ()
                 observation = mark_failure
             else:
-                witnesses = visual_witnesses(reading, key, None if marks[key] == "unreadable" else False) or shared_area
+                witnesses = visual_witnesses(reading, key, None if marks[key] == "unreadable" else False)
                 observation = illegible if marks[key] == "unreadable" else absent
             outcomes.append(visual_field_defect(point_id=key, requirement=quote, observation=observation, rule_quote=quote, witnesses=witnesses, fallback=reading.sources))
 

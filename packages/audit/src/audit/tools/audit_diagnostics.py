@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from typing import Protocol, runtime_checkable
 
 from audit.contracts import EvidenceSource
-from audit.proofs import Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import Met, Undetermined, UnreadGap, Violated, observed_defect
 from audit.tools.quantity_ir import Quantity, QuantityKey
 from audit.tools.visual import VisualObservation
 
@@ -51,11 +51,9 @@ def visual_field_defect(
     fallback: tuple[EvidenceSource, ...] = (),
 ) -> Violated | Undetermined:
     """Emit a ScopeDefect only when field-specific witnesses exist; otherwise keep an UnreadGap."""
-    unique = _unique(witnesses)
-    if not unique:
+    if not witnesses:
         return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=requirement, reason=observation + "，但缺少可定位的原件依据，需人工复核", sources=_unique(fallback)))
-    scope = ReadScope(total=len(unique), checked=len(unique), searched_sources=unique)
-    return Violated(defect=ScopeDefect(point_id=point_id, requirement=requirement, observation=observation, rule_quote=rule_quote, scope=scope, sources=unique))
+    return observed_defect(point_id, requirement, observation, rule_quote, witnesses)
 
 
 def visual_field_met(

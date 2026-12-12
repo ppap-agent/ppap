@@ -86,8 +86,10 @@ def test_flow_chart_checks_the_actual_imprint(tmp_path, monkeypatch, caption, fr
         observed_fields.extend(fields)
         if unreadable:
             note_unreadable(fields)
-        witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "C3"}, caption, visual=True)
-        return {"controlled_stamp": observed}
+        observed_fields_map = {"controlled_stamp": observed}
+        for key, value in observed_fields_map.items():
+            witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "C3", "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"}, caption, visual=True)
+        return observed_fields_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     result = require_imprint(path)

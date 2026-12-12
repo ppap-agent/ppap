@@ -7,14 +7,14 @@ from functools import partial
 
 from audit.checker_lib.uaes.diagnostic_sites import occurrence
 from audit.checker_lib.uaes.engineering_approval import ApprovalReport, current_assertions, read_approval, read_promises
-from audit.checker_lib.uaes.evidence import observed_defect, unread_point
+from audit.checker_lib.uaes.evidence import unread_point
 from audit.checker_lib.uaes.resources import combine
 from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLES
 from audit.clauses import ClauseReadError, PreparedProof, clause
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
 from audit.models import Locator
-from audit.proofs import ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, SupplyDefect, Undetermined, Violated
+from audit.proofs import ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, SupplyDefect, Undetermined, Violated, observed_defect
 from audit.tools.batch import version_of
 
 READ = partial(read_approval, resource=combine(COVER, DEVIATIONS), layouts=PDF_SPECS)

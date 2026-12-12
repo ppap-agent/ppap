@@ -857,6 +857,11 @@ def test_an_error_value_in_a_capability_cell_is_a_defect_at_that_cell_not_a_numb
     assert point.actual == point.source.excerpt == "#DIV/0!"
 
 
+def test_unread_cells_cannot_prove_a_missing_summary(tmp_path):
+    result = row_targets_or_plan(source(tmp_path / "incomplete.xlsx", {"说明": [["无"]], "计算": [["=A2"]]}))
+    assert result.status == "UNABLE"
+
+
 def test_a_list_missing_from_the_report_and_a_study_missing_for_a_drawing_feature_are_scope_defects(tmp_path):
     listless = row_targets_or_plan(source(tmp_path / "none.xlsx", {"说明": [["无"]]}))
     (absent,) = found(listless)
@@ -869,7 +874,7 @@ def test_a_list_missing_from_the_report_and_a_study_missing_for_a_drawing_featur
     result = complete_key_agreement(study, audit_batch(图纸=drawing))
     (missing,) = found(result)
     assert result.status == "NG" and missing.point_id == "孔深/study" and "没有对应研究页：A4“孔深”" in result.suggestions
-    assert where(missing) == {("drawing", "图纸全部特殊特性", "A4")}
+    assert where(missing) == {("drawing", "图纸全部特殊特性", "A4"), ("study.xlsx", "目录", None), ("study.xlsx", "研究", None)}
 
 
 def test_a_report_without_a_directory_page_is_a_scope_defect_of_the_directory_clauses(tmp_path):
@@ -893,3 +898,36 @@ def test_unread_pdf_directory_is_not_a_missing_page_or_an_excuse_to_ignore_missi
     missing = entry(original)
     assert missing.status == "NG"
     assert [need.part_number for need in found(missing, SupplyDefect)] == [None]
+
+
+@pytest.mark.parametrize(("fault", "expected"), [(None, "NG"), ("missing", "UNABLE"), ("extra", "UNABLE"), ("image", "UNABLE")])
+def test_sample_shortfall_needs_a_complete_native_pdf_grid(tmp_path, monkeypatch, fault, expected):
+    from documents.contracts import ConversionArtifact
+
+    table = source(tmp_path / "converted.xlsx", {"能力认证报告": [["team", "No.1", "No.2"], ["sample1", "1", None]]})
+    boxes = {(0, r, c): (1, [x, y, x + 160, y + 120]) for r, y in ((1, 60), (2, 180)) for c, x in ((1, 30), (2, 190), (3, 350))}
+    if fault == "missing":
+        del boxes[0, 2, 3]
+    original = tmp_path / "samples.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for x, t in ((30, "team"), (190, "No.1"), (350, "No.2")):
+            page.insert_text((x + 4, 120), t)
+        page.insert_text((40, 200), "sample1")
+        page.insert_text((210, 200), "1")
+        if fault == "extra":
+            for y in range(190, 290, 10):
+                page.insert_text((355, y), "1 " * 15, fontsize=6)
+        if fault == "image":
+            pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
+            pix.clear_with(120)
+            page.insert_image(fitz.Rect(360, 200, 410, 250), pixmap=pix)
+        pdf.save(original)
+    receipt = {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}]}}
+    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(table), diagnostics=receipt))
+    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: (boxes, 1.0))
+    result = minimum_count_and_value(original)
+    assert result.status == expected
+    if expected == "NG":
+        (defect,) = found(result, ScopeDefect)
+        assert defect.sources[0].locator.page == 1

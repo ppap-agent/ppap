@@ -36,8 +36,10 @@ def specification(tmp_path, monkeypatch):
     doc.save(path)
 
     def stamp(item, fields, witness, **kwargs):
-        witness({"kind": "docx_paragraph", "paragraph": 1}, "印迹", visual=True)
-        return {"controlled_stamp": True}
+        observed_fields_map = {"controlled_stamp": True}
+        for key, value in observed_fields_map.items():
+            witness({"kind": "docx_paragraph", "paragraph": 1, "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"}, "印迹", visual=True)
+        return observed_fields_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", stamp)
     return path

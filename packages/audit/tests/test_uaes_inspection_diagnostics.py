@@ -114,7 +114,7 @@ def test_signature_and_seal_observations_need_their_own_typed_witness(tmp_path, 
     defects = [point for point in result.proof.proof_points() if isinstance(point, ScopeDefect)]
     gaps = [point for point in result.proof.proof_points() if isinstance(point, UnreadGap)]
     assert {point.point_id for point in defects} == {"sign_0", "supplier_seal"}
-    assert [point.point_id for point in gaps] == ["sign_2"]
+    assert {point.point_id for point in gaps} == {"sign_1", "sign_2", "sign_3"}
     for point in defects:
         assert {source.locator.cell for source in point.sources} == {{"sign_0": "A3", "supplier_seal": "A4"}[point.point_id]}
 
@@ -131,7 +131,8 @@ def test_native_comparison_finds_signer_labels_outside_pdf_search_window(tmp_pat
     book.close()
 
     def visual(_item, fields, witness, **_kwargs):
-        witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": signed_cell, "fact": "sign_0", "observed_value": True, "coverage": "complete"}, "签字", visual=True)
+        for field in fields:
+            witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": signed_cell, "fact": field, "observed_value": True, "coverage": "complete"}, "签字", visual=True)
         return dict.fromkeys(fields, True)
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
@@ -195,3 +196,27 @@ def test_located_deviation_does_not_establish_complete_approval_diagnostics(tmp_
     (point,) = points_with(result, "measurement-outside")
     assert isinstance(point, ScopeDefect)
     assert [source.locator.cell for source in point.sources] == ["B3", "D3"]
+
+
+def test_unclassified_sheet_cannot_prove_missing_report(tmp_path):
+    path = tmp_path / "unknown.xlsx"
+    book = Workbook()
+    book.active.append(["未分类"])
+    book.save(path)
+    book.close()
+    result = inspection.clause_1(path)
+    assert result.status == "UNABLE"
+
+
+def test_unlocated_measurement_cannot_borrow_its_requirement(tmp_path, monkeypatch):
+    path = reports(tmp_path / "report.xlsx")
+    book = load_workbook(path)
+    book.active["D3"] = 28
+    book.save(path)
+    book.close()
+    original = inspection.cell_site
+    monkeypatch.setattr(inspection, "cell_site", lambda tables, sheet, row, column: None if (row, column) == (3, 4) else original(tables, sheet, row, column))
+    result = inspection.clause_2(path)
+    assert result.status == "UNABLE"
+    (gap,) = points_with(result, "measurement-outside")
+    assert isinstance(gap, UnreadGap)

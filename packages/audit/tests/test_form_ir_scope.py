@@ -306,8 +306,14 @@ def test_vertical_role_labels_not_declared_missing(tmp_path, monkeypatch):
     book.save(path)
 
     def marks(item, fields, witness, **kwargs):
-        witness({"kind": "xlsx_cell", "sheet": ws.title, "cell": "B3"}, "供应商所在签署区", visual=True)
-        return dict.fromkeys(fields, True)
+        observed_fields_map = dict.fromkeys(fields, True)
+        for key, value in observed_fields_map.items():
+            witness(
+                {"kind": "xlsx_cell", "sheet": ws.title, "cell": "B3", "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"},
+                "供应商所在签署区",
+                visual=True,
+            )
+        return observed_fields_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", marks)
     result = comparison.clause_1(path)

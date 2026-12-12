@@ -119,15 +119,15 @@ class VisualReading:
     observations: tuple[VisualObservation, ...] = ()
 
     def witnesses(self, field: str, value: object) -> tuple[EvidenceSource, ...]:
-        return tuple(dict.fromkeys(item.source for item in self.observations if item.matches(field, value)))
+        return tuple(dict.fromkeys(item.source for item in self.observations if item.source in self.sources and item.matches(field, value)))
 
     def state(self, field: str) -> Presence:
         """Report what the original establishes about one requested fact."""
         value = self.values.get(field)
-        if value is True:
-            return "present"
-        if value is False:
-            return "absent"
+        if isinstance(value, bool):
+            if not self.witnesses(field, value):
+                return "unknown"
+            return "present" if value else "absent"
         return "unreadable" if field in self.unreadable else "unknown"
 
 

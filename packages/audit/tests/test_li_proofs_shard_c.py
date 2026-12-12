@@ -525,7 +525,7 @@ def test_corrupt_original_is_a_read_error(tmp_path):
         flow.clause_4.check(Original("bad", path), GroupContextInput())
 
 
-def test_adjacent_pdf_clauses_reuse_conversion_with_separate_temp_files(tmp_path):
+def test_adjacent_pdf_clauses_reuse_conversion_with_separate_temp_files(tmp_path, native_table_pdf):
     class Runtime:
         def __init__(self, artifact):
             self.artifact = artifact
@@ -536,11 +536,10 @@ def test_adjacent_pdf_clauses_reuse_conversion_with_separate_temp_files(tmp_path
             return self.artifact
 
     pdf = tmp_path / "process.pdf"
-    with fitz.open() as document:
-        document.new_page().insert_text((50, 50), "Process flow")
-        document.save(pdf)
-    converted = save(flow_book(), tmp_path / "converted.xlsx")
-    runtime = Runtime(ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="native", temp_files=[str(converted)]))
+    book = flow_book()
+    regions = native_table_pdf(pdf, book.active.values)
+    converted = save(book, tmp_path / "converted.xlsx")
+    runtime = Runtime(ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="native", temp_files=[str(converted)], cell_regions={0: regions}))
     doc = Original("target", pdf)
     with bind_runtime(runtime):
         for number in (3, 4):

@@ -653,18 +653,18 @@ def test_n11_2_pdf_whose_table_is_not_confirmed_is_unable(tmp_path, monkeypatch)
     assert item.status == "UNABLE"
 
 
-def test_n11_pdf_converted_workbook_is_read_like_an_excel(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("title", "expected"), [("W04项目检具清单", "PASS"), ("项目检具清单 W04", "UNABLE")])
+def test_n11_pdf_title_must_match_the_original(tmp_path, monkeypatch, native_table_pdf, title, expected):
     converted = tmp_path / "converted.xlsx"
     fixture_workbook().save(converted)
+    path = tmp_path / "fixture.pdf"
+    regions = native_table_pdf(path, [[title]])
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", temp_files=[str(converted)]),
+        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", temp_files=[str(converted)], cell_regions={1: regions}),
     )
-    path = write_pdf(tmp_path / "fixture.pdf", "检具认可报告 所附文件 项目检具清单 W04")
-
     item = run(n11.clause_2, path, tmp_path)
-
-    assert item.status in {"PASS", "NG"}
+    assert item.status == expected
     assert item.proof is not None
 
 

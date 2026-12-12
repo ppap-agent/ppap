@@ -44,8 +44,12 @@ def test_office_order_checks_each_responsible_party(tmp_path, monkeypatch, facts
 
     def observe(item, fields, witness, *, existential_fields, **kwargs):
         assert existential_fields == set(fields)
-        witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}, "签署", visual=True)
-        return {"supplier": True, "customer": True, "blank": False, "unreadable_imprint": False, "controlled": True, "contract": False, **facts}
+        observed = {"supplier": True, "customer": True, "blank": False, "unreadable_imprint": False, "controlled": True, "contract": False, **facts}
+        for key, value in observed.items():
+            witness(
+                {**({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}), "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"}, "签署", visual=True
+            )
+        return observed
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
     result = clause_1(path)
@@ -219,7 +223,7 @@ def test_read_error_cannot_hide_an_independently_proved_signing_defect(tmp_path,
 
     def read(doc, item):
         reads = OriginalReads(doc)
-        reads.record({"kind": "xlsx_cell", "sheet": "签署", "cell": "A1"}, "独立签署记录", visual=True)
+        source = reads.record({"kind": "xlsx_cell", "sheet": "签署", "cell": "A1"}, "独立签署记录", visual=True)
         return (
             MarkInventory(
                 {"controlled": imprint, "contract": False, "supplier": True, "customer": False if marks_known else None},
@@ -229,6 +233,7 @@ def test_read_error_cannot_hide_an_independently_proved_signing_defect(tmp_path,
                 "签署栏尚未看全",
                 all_roles_inventoried=inventory_complete,
                 failure="后续识读失败",
+                witnesses={role: (source,) for role in ("controlled", "contract", "customer")},
             ),
             reads.evidence,
         )
@@ -256,7 +261,14 @@ def test_imprint_alternatives_make_one_obligation_and_require_both_negative_witn
     book.close()
 
     def observe(_item, fields, witness, **_):
-        for cell, field, val in (("A1", "controlled", controlled), ("B1", "contract", contract)):
+        for cell, field, val in (
+            ("A1", "controlled", controlled),
+            ("B1", "contract", contract),
+            ("A1", "customer", True),
+            ("B1", "supplier", True),
+            ("A1", "blank", False),
+            ("B1", "unreadable_imprint", False),
+        ):
             if val is not None:
                 witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": cell, "fact": field, "coverage": "complete", "observed_value": val}, "查验印章", visual=True)
         return {"supplier": True, "customer": True, "blank": False, "unreadable_imprint": False, "controlled": controlled, "contract": contract}

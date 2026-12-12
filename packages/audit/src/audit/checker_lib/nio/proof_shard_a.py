@@ -344,7 +344,7 @@ class ClauseEvidence:
         return False
 
     def met(self, *sources: EvidenceSource, summary: str = "") -> None:
-        self.outcomes.append(met_outcome(self.carrier, *sources, summary=summary))
+        self.outcomes.append(met_outcome(self.carrier, *sources, summary=summary, points=self._ids))
 
     def require(self, field: str, fact: Fact, blanks: Sequence[str] = ()) -> None:
         if isinstance(fact, Read):

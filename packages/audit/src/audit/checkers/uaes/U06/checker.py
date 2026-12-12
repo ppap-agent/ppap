@@ -31,7 +31,7 @@ from audit.checker_lib.uaes.capability import (
     solid_fill,
     target_table_rows,
 )
-from audit.checker_lib.uaes.evidence import Place, pending_outcomes
+from audit.checker_lib.uaes.evidence import Place, observed_conflict, pending_outcomes
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts
 from audit.checker_lib.uaes.materials import drawing_identity as drawing_identity_of
 from audit.checker_lib.uaes.materials import layout_id, untyped_drawings
@@ -40,20 +40,19 @@ from audit.clauses import clause
 from audit.contracts import AuditInput
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
 from audit.engine.rule_engine.context import unable
-from audit.models import EvidenceSource, ExcelCell, FileSpan
+from audit.models import EvidenceSource
 from audit.proofs import (
     BoundsCriterion,
     ClauseProof,
-    ConflictDefect,
     Met,
     NotApplicable,
     PointOutcome,
     ReadScope,
-    ScopeDefect,
     Undetermined,
     UnreadGap,
     Violated,
     distinct_points,
+    observed_defect,
     proof_all,
 )
 from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
@@ -61,7 +60,6 @@ from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.batch import original_name, related_files
 from audit.tools.compare import all_of, any_of, compact, inline_field_value, missing
 from audit.tools.quantity_ir import TextAt, format_amount, parse_spec
-from audit.tools.read import decimal_value
 from audit.tools.records import single
 from audit.tools.table_layout import strict_section
 
@@ -88,22 +86,6 @@ PROCESS_IN_DIRECTORY = "PGQP1 中的全部过程特性，必须出现在过程�
 STUDY_COMPLETE = "目录有记录、报告内无对应研究页或研究页无可读能力值的，按“报告未齐套”判不通过"
 DRAWING_COVERAGE = "均须能在能力研究报告中找到对应研究页；缺失即不通过"
 DRAWING_SPEC = "名义值、上公差、下公差须分别数值相同"
-
-
-def _site(read: ReportTableReads) -> EvidenceSource:
-    return EvidenceSource(file_version_id=read.doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
-
-
-def _located(read: ReportTableReads, *sources: EvidenceSource | None) -> tuple[EvidenceSource, ...]:
-    """A defect always points somewhere: the named operands, else what this read cited, else the whole file."""
-    found = tuple(dict.fromkeys(source for source in sources if source is not None))
-    return found or tuple(read.facts.reads.sources[:5]) or (_site(read),)
-
-
-def _defect(read: ReportTableReads, point_id: str, requirement: str, observation: str, quote: str, sources: Iterable[EvidenceSource | None] = ()) -> Violated:
-    found = _located(read, *sources)
-    scope = ReadScope(total=max(1, len(found)), checked=max(1, len(found)))
-    return Violated(defect=ScopeDefect(point_id=point_id, requirement=requirement, observation=observation, rule_quote=quote, scope=scope, sources=found))
 
 
 def _gap(point_id: str, label: str, reason: str, sources: Iterable[EvidenceSource | None] = ()) -> Undetermined:
@@ -151,7 +133,11 @@ def _supplied(read: ReportTableReads, outcomes: Iterable[PointOutcome], notes: I
 
 def _part(read: ReportTableReads, *outcomes: PointOutcome, summary: str = "", notes: Iterable[str] = ()) -> ClauseProof:
     """One independent requirement of a clause: its defects and open readings, or a passing witness to be kept only if every part passes."""
-    return ClauseProof(outcomes=tuple(outcomes) or (Met(witnesses=(_site(read),), summary=summary or "符合条款要求"),), notes=tuple(notes))
+    if outcomes:
+        return ClauseProof(outcomes=outcomes, notes=tuple(notes))
+    if not summary:
+        return _open(read, "unverified", "审核范围", "未能核实本项要求。")
+    return _met(read, summary, notes)
 
 
 def _combined(read: ReportTableReads, *parts: ClauseProof, passed: str = "") -> ClauseProof:
@@ -162,61 +148,9 @@ def _combined(read: ReportTableReads, *parts: ClauseProof, passed: str = "") -> 
     return _proof(read, joined.outcomes, joined.notes)
 
 
-def _shows(value: str, source: EvidenceSource) -> bool:
-    """Whether the host will find ``value`` written in the cited cell, as it checks a conflict's two sides."""
-    if source.kind != "structure":
-        return True
-    if isinstance(source.locator, ExcelCell):
-        expected, found = decimal_value(value), decimal_value(source.excerpt)
-        if expected is not None and found is not None:
-            return expected == found
-    return "".join(value.split()) in "".join(source.excerpt.split())
-
-
 def _plain(amount: Fraction) -> str:
     """The written magnitude of a normalised amount: the number a cell shows, without its unit."""
     return format((Decimal(amount.numerator) / Decimal(amount.denominator)).normalize(), "f")
-
-
-def _conflict_or_scope(
-    read: ReportTableReads,
-    point_id: str,
-    field: str,
-    quote: str,
-    requirement: str,
-    observation: str,
-    left: tuple[str, str, EvidenceSource | None],
-    right: tuple[str, str, EvidenceSource | None],
-    extra: tuple[EvidenceSource, ...] = (),
-) -> Violated:
-    """Two written values that disagree are a conflict only when each cell shows its own value; otherwise a scope defect on both."""
-    (left_role, left_value, left_source), (right_role, right_value, right_source) = left, right
-    if (
-        left_source
-        and right_source
-        and left_role != right_role
-        and left_value != right_value
-        and (left_source.file_version_id, left_source.locator) != (right_source.file_version_id, right_source.locator)
-        and _shows(left_value, left_source)
-        and _shows(right_value, right_source)
-    ):
-        try:
-            return Violated(
-                defect=ConflictDefect(
-                    point_id=point_id,
-                    field=field,
-                    left_role=left_role,
-                    right_role=right_role,
-                    left_value=left_value,
-                    right_value=right_value,
-                    left_source=left_source,
-                    right_source=right_source,
-                    extra_sources=tuple(source for source in extra if source not in (left_source, right_source)),
-                )
-            )
-        except ValueError:
-            pass
-    return _defect(read, point_id, requirement, observation, quote, (left_source, right_source, *extra))
 
 
 _COUNT_AND_CPK = {"读数次数": BoundsCriterion(unit="次", lower=Decimal(_MIN_READINGS), require_number=True), "Cpk": BoundsCriterion(unit="无量纲", lower=_CPK, require_number=True)}
@@ -234,10 +168,10 @@ def _metric_proof(read: ReportTableReads, report: Report, field: str, criterion:
         # The number of tokens bounds the number of populated cells. It cannot prove sufficiency.
         if not criterion.accepts(str(value)):
             observation = f"{report.where}实测结果区域有读数的单元格最多{value}个，少于{criterion.lower}"
-            return ClauseProof(outcomes=(_defect(read, point_id, f"样本数不少于{criterion.lower}", observation, quote, (source,)),))
+            return ClauseProof(outcomes=(observed_defect(point_id, f"样本数不少于{criterion.lower}", observation, quote, (source,)),))
         return ClauseProof(outcomes=(_gap(point_id, field, "有读数单元格的上限不能证明实测样本数"),))
     if field == "Ppk" and report.only_cpk and value is None:
-        return ClauseProof(outcomes=(_defect(read, point_id + "/missing", "报告给出Ppk实测值", "只列出Cpk，没有给出Ppk值", PPK_MISSING, (report.ppk_scope,)),))
+        return ClauseProof(outcomes=(observed_defect(point_id + "/missing", "报告给出Ppk实测值", "只列出Cpk，没有给出Ppk值", PPK_MISSING, (report.ppk_scope,)),))
 
     fact: Read | Unread
     error = report.errors.get(field)
@@ -433,7 +367,7 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                 # measured Cpk, or present the alternative "reaction plan / explanation" as two missing fields.
                 seen = f"“{raw['name']}”{observation}" if named else observation
                 notes.append(reason + hint)
-                outcomes.append(_defect(read, f"{ws.title}/{r}/results-or-reaction", _ON_TARGET, seen, quote, (*operands, *row_evidence)))
+                outcomes.append(observed_defect(f"{ws.title}/{r}/results-or-reaction", _ON_TARGET, seen, quote, (*operands, *row_evidence)))
 
             # No CPK result is not a result at or above its target, whatever the target: the row is not on target.
             cpk_blank = cpk_absent or ("Cpk" in cols and compact(raw.get("Cpk")) in {"", "/"} and not read.uncomputed(sheet, r, cols["Cpk"]))
@@ -507,13 +441,13 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                     unresolved.append("反应计划或备注")
                 opens.append(f"{at}{'、'.join(unresolved)}目标或结果未能核实")
     if opens:
-        outcomes.extend(_gap("summary-open", "能力汇总的目标或结果", text + "，不能按达标处理") for text in opens[:3])
+        outcomes.extend(_gap("summary-open", "能力汇总的目标或结果", text + "，不能按达标处理") for text in opens)
         return ""
     if not saw_summary:
         if read.unreadable_pdf() or (read.pdf and read.pdf_mentions("汇总")):
             outcomes.append(_gap("summary-pdf", "PDF汇总清单", "PDF汇总清单结构未能完整读取。"))
         else:
-            outcomes.append(_defect(read, "summary-missing", "文件包含能力值汇总清单", "文件中没有能力值汇总清单。", SUMMARY_REQUIRED))
+            outcomes.append(observed_defect("summary-missing", "文件包含能力值汇总清单", "文件中没有能力值汇总清单。", SUMMARY_REQUIRED, read.inventory()))
         return ""
     if not checked:
         outcomes.append(_gap("summary-rows", "能力汇总的特性行", "能力汇总没有可确认的特性行。"))
@@ -552,7 +486,8 @@ def directory_and_record_coverage(read: ReportTableReads) -> ClauseProof:
 
 def check_local_studies(read: ReportTableReads, scoped: DirectorySources) -> ClauseProof:
     expected, local = scoped.expected, scoped.local
-    studies = read.report_studies(read.scope)
+    inventory_gaps: dict[str | None, list[str]] = {}
+    studies = read.report_studies(read.scope, inventory_gaps=inventory_gaps)
     # Only the directories are pooled. A sibling's listing does not prove the study is in this volume.
     other_volumes = (set(expected) & scoped.observed) - set(local)
     check = {name: v for name, v in expected.items() if name in local}
@@ -571,7 +506,7 @@ def check_local_studies(read: ReportTableReads, scoped: DirectorySources) -> Cla
             continue
         found = []
         ambiguous = False
-        wrong_parts: list[Violated] = []
+        wrong_parts: list[Violated | Undetermined] = []
         for sheet, report in studies.get(name, []):
             stated: dict[str, EvidenceSource] = {}
             ids = read.identities(sheet, PART_LABELS, full_sheet=True, operands=stated)
@@ -584,8 +519,7 @@ def check_local_studies(read: ReportTableReads, scoped: DirectorySources) -> Cla
                 other = next(iter(ids))
                 if other in stated:
                     wrong_parts.append(
-                        _conflict_or_scope(
-                            read,
+                        observed_conflict(
                             f"{name}/{sheet.title}/part",
                             f"{name}研究件号",
                             STUDY_COMPLETE,
@@ -596,6 +530,9 @@ def check_local_studies(read: ReportTableReads, scoped: DirectorySources) -> Cla
                         )
                     )
         if ambiguous:
+            continue
+        if inventory_gaps.get(name) or (not found and not wrong_parts and inventory_gaps.get(None)):
+            gaps.append(f"“{name}”对应的研究页尚未核实完整。")
             continue
         # The directory may list one name on several rows, one study page each (776 毛坯: four 2#螺栓孔 rows and
         # pages). As many pages as rows pair one to one; any other several cannot be told apart.
@@ -610,7 +547,7 @@ def check_local_studies(read: ReportTableReads, scoped: DirectorySources) -> Cla
                 missing_studies.append(observation)
                 # The directory specifies the obligation; it does not locate an absent study. A readable
                 # wrong-part candidate *does* establish a narrower conflict, not proof of absence.
-                shown_by: list[Violated] = []
+                shown_by: list[Violated | Undetermined] = []
                 if not found:
                     shown_by.extend(wrong_parts)
                 else:
@@ -620,14 +557,14 @@ def check_local_studies(read: ReportTableReads, scoped: DirectorySources) -> Cla
                         for key in _STATISTICS:
                             err = candidate.errors.get(key)
                             if isinstance(err, Place) and err.cell:
-                                shown_by.append(_defect(read, f"{name}/{study_sheet.title}/{key}", "该特性的能力研究页给出Cpk或Ppk实测值", _bare(err), STUDY_COMPLETE, (read.facts.cite(*err.cell),)))
-                outcomes.extend(shown_by or [_defect(read, f"study/{name}", "该特性的本册研究页给出Cpk或Ppk实测值", observation, STUDY_COMPLETE)])
+                                shown_by.append(observed_defect(f"{name}/{study_sheet.title}/{key}", "该特性的能力研究页给出Cpk或Ppk实测值", _bare(err), STUDY_COMPLETE, (read.facts.cite(*err.cell),)))
+                outcomes.extend(shown_by or [observed_defect(f"study/{name}", "该特性的本册研究页给出Cpk或Ppk实测值", observation, STUDY_COMPLETE, read.inventory())])
         else:
             for _, report in found:
                 for key in _STATISTICS:
                     if ref := report.cells.get(key):
                         read.cite(*ref)
-    outcomes.extend(_gap("study-open", "本册的研究页", text) for text in gaps[:3])
+    outcomes.extend(_gap("study-open", "本册的研究页", text) for text in gaps)
     return _part(
         read,
         *outcomes,
@@ -727,7 +664,7 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
     if not own:
         if read.pdf or read.scope.workbook is None:
             return _open(read, "directory-unread", "过程能力报告的目录", "原件目录未能完整定位，不能确定是否缺页。")
-        return _proof(read, [_defect(read, "directory-page", "过程能力分析报告包含目录页", "过程能力报告没有目录页。", DIRECTORY_PAGE)])
+        return _proof(read, [observed_defect("directory-page", "过程能力分析报告包含目录页", "过程能力报告没有目录页。", DIRECTORY_PAGE, read.inventory())])
     part, family, local = own
     if not part:
         return _open(read, "directory-part", "报告目录的零件号", "报告目录未能唯一确定零件号码。")
@@ -811,13 +748,12 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
                 # The expected item and the checked directory scopes establish a coverage defect.
                 # The PGQP1 source is not the place to edit; there is no existing row to point to.
                 outcomes.append(
-                    _defect(
-                        read,
+                    observed_defect(
                         f"directory/{name}",
                         f"过程能力分析报告目录按PGQP1写的名称列出“{written[name]}”",
                         f"目录没有列出“{written[name]}”",
                         quote,
-                        (required, *scoped.directory_scopes),
+                        (required, *scoped.directory_scopes) if scoped.directory_scopes else (),
                     )
                 )
             listed = "、".join(f"{scoped.expected[name][0]}“{written[name]}”" for name in lacking[:5]) + (f"等{len(lacking)}项" if len(lacking) > 5 else "")
@@ -903,6 +839,7 @@ def complete_key_agreement(read: ReportTableReads) -> ClauseProof:
     part = directories[0] if directories else None
     inventory_gaps: dict[str | None, list[str]] = {}
     studies = read.report_studies(ctx, inventory_gaps=inventory_gaps)
+    inventory = read.inventory()
     with read.reading(drawings[0], REPORT_LAYOUTS):
         sheet = single(read.sheets())
         if sheet is None:
@@ -967,7 +904,7 @@ def complete_key_agreement(read: ReportTableReads) -> ClauseProof:
                 # The drawing row identifies the obligation, not where the missing study would be.
                 # The absence stays in the reason unless the searched report inventory can be cited.
                 named_at = read.facts.cite(sheet, row.row_index, columns["图纸:name"].header_col)
-                outcomes.append(_defect(read, f"{name}/study", "图纸上的定量特殊特性有对应的能力研究页", f"没有对应研究页：{at}", DRAWING_COVERAGE, (named_at,)))
+                outcomes.append(observed_defect(f"{name}/study", "图纸上的定量特殊特性有对应的能力研究页", f"没有对应研究页：{at}", DRAWING_COVERAGE, (named_at, *inventory) if inventory else ()))
                 continue
             if unknown_names or competing[name] > 1:
                 incomplete.append(f"{at}图纸有未核实名称或同名的潜在定量特性，不能唯一匹配研究页")
@@ -1029,8 +966,7 @@ def complete_key_agreement(read: ReportTableReads) -> ClauseProof:
                     if x is not None and y is not None and x != y:
                         left, right = xs[x], ys[y]
                         outcomes.append(
-                            _conflict_or_scope(
-                                read,
+                            observed_conflict(
                                 f"{name}/{role}",
                                 f"{name}：{role}",
                                 DRAWING_SPEC,
@@ -1048,6 +984,6 @@ def complete_key_agreement(read: ReportTableReads) -> ClauseProof:
     )
     if any(isinstance(outcome, Violated) for outcome in outcomes):
         return _proof(read, [*outcomes, *open_items], (*said, "目录记录不代替研究页，不按相同上下限替代逐项比较"))
-    if open_items:
-        return _proof(read, open_items)
+    if outcomes or open_items:
+        return _proof(read, [*outcomes, *open_items])
     return _met(read, f"图纸列明的{count}项定量特殊特性均有独立研究页及实测指数；名义值（去直径符号）、上公差和带符号的下公差逐项相同。")

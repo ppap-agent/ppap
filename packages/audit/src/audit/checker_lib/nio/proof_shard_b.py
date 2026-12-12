@@ -20,7 +20,8 @@ from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
+from audit.checker_lib.tooling import confirmation_rows
+from audit.clauses import PreparedProof, UnreadableOriginal
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.checkers.document_visual_checks import fixture_pdf_proof
 from audit.kinds import PpapDocumentType
@@ -38,9 +39,10 @@ from audit.proofs import (
     Violated,
     is_blank_token,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
+    SelectedFields,
     SelectedRows,
     finish_carrier,
     issue_proof,
@@ -204,7 +206,6 @@ QUOTES: dict[str, Quotes] = {
 
 _SERIAL = re.compile(r"\d+(?:\.\d+)?")
 _BLANK_PLACEHOLDERS = ("/", "NA")
-_MAX_WITNESSES = 24
 _EXCEL_FORMATS = frozenset({"xlsx", "xlsm", "xls"})
 
 
@@ -454,7 +455,7 @@ class Findings:
 
     def witness(self, *sources: EvidenceSource) -> None:
         for source in sources:
-            if len(self.witnesses) < _MAX_WITNESSES and source not in self.witnesses:
+            if source not in self.witnesses:
                 self.witnesses.append(source)
 
     def blank(self, base: str, field_name: str, source: EvidenceSource, *, tokens: Sequence[str] = (), observation: str | None = None, quotes: tuple[str, ...] | None = None) -> None:
@@ -471,11 +472,6 @@ class Findings:
             )
         )
 
-    def in_set(self, base: str, field: str, fact: RawFact[Any], criterion: InSetExpect) -> None:
-        proof = check_scalar(fact, criterion, point_id=self.point(base), field=field, rule_quote=quote_clause(self.rule_text, *self.quotes.rule))
-        self.target_checks.extend(proof.target_checks)
-        self.outcomes.extend(proof.outcomes)
-
     def defect(self, base: str, requirement: str, observation: str, *sources: EvidenceSource, kind: str = "rule") -> None:
         quotes = {"rule": self.quotes.rule, "column": self.quotes.column, "rows": self.quotes.rows, "sheet": self.quotes.sheet}[kind]
         self.outcomes.append(
@@ -486,7 +482,7 @@ class Findings:
                 observation=observation,
                 rule_text=self.rule_text,
                 preferred_quotes=quotes + self.quotes.rule if kind != "rule" else quotes,
-                sources=sources[:20],
+                sources=sources,
             )
         )
 
@@ -495,7 +491,7 @@ class Findings:
 
     def finish(self, summary: str) -> ClauseProof | PreparedProof:
         outcomes = list(self.outcomes)
-        if not self.open:
+        if not outcomes or self.witnesses and not self.open:
             outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary))
         total = max(1, self.checked)
         return finish_carrier(self.carrier, outcomes, scope=ReadScope(total=total, checked=total), target_checks=self.target_checks)
@@ -1470,8 +1466,6 @@ TOOLING_FILLED = (
 )
 TOOLING_REQUIRED = ("工艺类型", *TOOLING_FILLED[:4], *TOOLING_GROUPS, *TOOLING_FILLED[4:])
 TOOLING_DIMENSION = re.compile(r"\d+(\.\d+)?×\d+(\.\d+)?×\d+(\.\d+)?")
-TOOLING_CONFIRM = InSetExpect(allowed=("有", "无"))
-TOOLING_BLANK_STREAK = 6
 
 
 def select_tooling_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
@@ -1764,53 +1758,23 @@ def n12_5(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
         return found.finish("编制、审核均有内容或签名。")
 
 
-def _confirm_rows(found: Findings, layout: ToolingLayout, process_col: int, confirm_col: int) -> int:
-    """Rows from the header down that carry content in the 工艺类型–实物确认 columns; each needs a 有/无 confirmation. Returns the rows checked."""
-    view = layout.view
-    low, high = min(process_col, confirm_col), min(view.max_col, max(process_col, confirm_col))
-    start = layout.start_row(("工艺类型", "实物确认"))
-    checked = 0
-    blank_streak = 0
-    for row in range(start, view.max_row + 1):
-        texts = ["".join(view.text(row, col).split()).lower() for col in range(low, high + 1)]
-        if any("编制" in text for text in texts if text):
-            break
-        non_empty = sum(1 for text in texts if text)
-        if non_empty == 0:
-            blank_streak += 1
-            if blank_streak >= TOOLING_BLANK_STREAK:
-                break
+def tooling_confirmations(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
+    entries: list[tuple[str, RawFact[Any]]] = []
+    found = Findings(carrier, rule, QUOTES["N12:6"])
+    sheets, scope = select_tooling_sheets(carrier)
+    if not sheets:
+        found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
+    for sheet in sheets:
+        view = SheetView(carrier, sheet)
+        roles = ("工艺类型", field)
+        layout = tooling_layout(view, roles)
+        title = sheet.title
+        if layout.missing:
+            found.defect(f"{title}!columns", "模具验收报告须含“工艺类型”和“实物确认”列", f"工作表“{title}”未找到列：{'、'.join(layout.missing)}", view.head(60, 40), kind="column")
             continue
-        blank_streak = 0
-        process = "".join(view.text(row, process_col).split()).lower()
-        if "请填写" in process or (not process and non_empty < 2):
-            continue
-        checked += 1
-        cell = view.cell(row, confirm_col)
-        fact = Unread(cell.unread, cell.source) if cell.unread else Read(cell.value, cell.source)
-        found.in_set(f"{view.ws.title}!R{row}!实物确认", "实物确认", fact, TOOLING_CONFIRM)
-    return checked
-
-
-def n12_6(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    quotes = QUOTES["N12:6"]
-    with open_carrier_workbook(doc, doc_type=PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="模具验收报告表格读取", preferred_quotes=quotes.rule)
-        found = Findings(carrier, rule_text, quotes)
-        sheets, scope = select_tooling_sheets(carrier)
-        if not sheets:
-            found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
-            return found.finish("")
-        for sheet in sheets:
-            view = SheetView(carrier, sheet)
-            layout = tooling_layout(view, ("工艺类型", "实物确认"))
-            title = sheet.title
-            if layout.missing:
-                found.defect(f"{title}!columns", "模具验收报告须含“工艺类型”和“实物确认”列", f"工作表“{title}”未找到列：{'、'.join(layout.missing)}", view.head(60, 40), kind="column")
-                continue
-            checked = _confirm_rows(found, layout, layout.col("工艺类型"), layout.col("实物确认"))
-            if checked == 0:
-                found.defect(f"{title}!rows", f"工作表“{title}”须有需检查的数据行", f"工作表“{title}”未找到任何有效的工艺类型数据行", view.head(60, 40), kind="rows")
-            found.checked += checked
-        return found.finish("“实物确认”列均为“有”或“无”。")
+        selected = confirmation_rows(carrier, sheet, layout.start_row(roles), layout.col("工艺类型"), layout.col(field))
+        if not selected.entries and not selected.layout:
+            found.defect(f"{title}!rows", f"工作表“{title}”须有需检查的数据行", f"工作表“{title}”未找到任何有效的工艺类型数据行", view.head(view.max_row, view.max_col), kind="rows")
+        entries.extend(selected.entries)
+        found.outcomes.extend(selected.layout)
+    return SelectedFields(tuple(entries), tuple(found.outcomes))

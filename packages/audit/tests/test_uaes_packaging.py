@@ -83,8 +83,10 @@ def test_independent_findings_and_unverified_marks(form, monkeypatch, body, mark
         area = {"kind": "docx_paragraph", "paragraph": len(body) + 1} if path.suffix == ".docx" else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": f"A{len(body) + 1}"}
         if path.suffix == ".pdf":
             area = {"kind": "pdf_page", "page": 1}
-        witness(area, "检查供应商签署区", visual=True)
-        return {field: marks.get(field, True) for field in fields}
+        observed = {field: marks.get(field, True) for field in fields}
+        for key, value in observed.items():
+            witness({**(area), "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"}, "检查供应商签署区", visual=True)
+        return observed
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
     monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", observe)
@@ -174,8 +176,19 @@ def test_image_only_pdf_does_not_establish_absence(tmp_path):
 
 def _observe_all_signed(monkeypatch):
     def observe(item, fields, witness, **kwargs):
-        witness({"kind": "pdf_page", "page": 1} if str(item.file_url).endswith(".pdf") else {"kind": "file_version"}, "检查供应商签署区", visual=True)
-        return dict.fromkeys(fields, True)
+        observed = dict.fromkeys(fields, True)
+        for key, value in observed.items():
+            witness(
+                {
+                    **({"kind": "pdf_page", "page": 1} if str(item.file_url).endswith(".pdf") else {"kind": "file_version"}),
+                    "fact": key,
+                    "observed_value": value,
+                    "coverage": "complete" if value is not None else "unreadable",
+                },
+                "检查供应商签署区",
+                visual=True,
+            )
+        return observed
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
     monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", observe)

@@ -47,8 +47,22 @@ from audit.checker_lib.uaes.resources.material_list import (
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import clause
 from audit.engine.rule_engine import Decision, ReadAbort
-from audit.models import EvidenceSource, ExcelCell, FileSpan
-from audit.proofs import ClauseProof, ConflictDefect, Met, NonEmptyExpect, NotApplicable, ReadScope, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, Violated, distinct_points
+from audit.models import EvidenceSource, ExcelCell
+from audit.proofs import (
+    ClauseProof,
+    ConflictDefect,
+    Met,
+    NonEmptyExpect,
+    NotApplicable,
+    ReadScope,
+    SupplyDefect,
+    TargetDefect,
+    Undetermined,
+    UnreadGap,
+    Violated,
+    distinct_points,
+    observed_defect,
+)
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
 from audit.tools.compare import all_of, compact, match_by_keys, missing
@@ -85,28 +99,6 @@ def _rows_text(rows: list[int]) -> str:
         else:
             spans.append([row, row])
     return "第" + "、".join(f"{a}–{b}" if b > a else f"{a}" for a, b in spans) + "行"
-
-
-def file_site(form: MaterialList) -> EvidenceSource:
-    return EvidenceSource(file_version_id=form.doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
-
-
-def located(form: MaterialList, *sources: EvidenceSource | None) -> tuple[EvidenceSource, ...]:
-    """A defect always points somewhere: the named operands, else what this read cited, else the whole file."""
-    found = tuple(dict.fromkeys(source for source in sources if source is not None))
-    return found or tuple(form.tables.reads.sources[:5]) or (file_site(form),)
-
-
-def scope_defect(form: MaterialList, *, point_id: str, requirement: str, observation: str, rule_quote: str, sources: tuple[EvidenceSource | None, ...]) -> ScopeDefect:
-    found = located(form, *sources)
-    return ScopeDefect(
-        point_id=point_id,
-        requirement=requirement,
-        observation=observation,
-        rule_quote=rule_quote,
-        scope=ReadScope(total=max(1, len(found)), checked=max(1, len(found))),
-        sources=found,
-    )
 
 
 def gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = ()) -> Undetermined:
@@ -152,16 +144,16 @@ def stated(value: str, source: EvidenceSource | None) -> bool:
     return source is not None and "".join(value.split()) in "".join(source.excerpt.split())
 
 
-def blank_defect(form: MaterialList, name: str, source: EvidenceSource | None, label: EvidenceSource | None = None) -> ScopeDefect | TargetDefect:
+def blank_defect(form: MaterialList, name: str, source: EvidenceSource | None) -> Violated | Undetermined:
     if source is not None and source.file_version_id == form.doc.file_version_id and not source.excerpt.strip():
-        return TargetDefect(point_id=occurrence(name, (source,)), field=name, source=source, actual="", expect=NonEmptyExpect(), rule_quote=NOT_EMPTY)
-    return scope_defect(form, point_id=occurrence(name, sites(source)), requirement=f"“{name}”填写实际内容", observation=f"“{name}”未填写", rule_quote=NOT_EMPTY, sources=(source, label))
+        return Violated(defect=TargetDefect(point_id=occurrence(name, (source,)), field=name, source=source, actual="", expect=NonEmptyExpect(), rule_quote=NOT_EMPTY))
+    return observed_defect(point_id=occurrence(name, sites(source)), requirement=f"“{name}”填写实际内容", observation=f"“{name}”未填写", rule_quote=NOT_EMPTY, sources=(source,))
 
 
-def filler_defect(form: MaterialList, name: str, source: EvidenceSource | None, filler: str) -> ScopeDefect | TargetDefect:
+def filler_defect(form: MaterialList, name: str, source: EvidenceSource | None, filler: str) -> Violated | Undetermined:
     if source is not None and source.file_version_id == form.doc.file_version_id and source.excerpt.strip() == filler:
-        return TargetDefect(point_id=occurrence(name, (source,)), field=name, source=source, actual=filler, expect=NonEmptyExpect(blank_tokens=(filler,)), rule_quote=NOT_EMPTY)
-    return scope_defect(form, point_id=occurrence(name, sites(source)), requirement=f"“{name}”填写实际内容", observation=f"“{name}”仍是模板占位“{filler}”", rule_quote=NOT_EMPTY, sources=(source,))
+        return Violated(defect=TargetDefect(point_id=occurrence(name, (source,)), field=name, source=source, actual=filler, expect=NonEmptyExpect(blank_tokens=(filler,)), rule_quote=NOT_EMPTY))
+    return observed_defect(point_id=occurrence(name, sites(source)), requirement=f"“{name}”填写实际内容", observation=f"“{name}”仍是模板占位“{filler}”", rule_quote=NOT_EMPTY, sources=(source,))
 
 
 @clause("MSL:1", title="材料产品及分供清单非备注字段不得为空，字段缺失与内容为空分开计", formats=FORMATS, read=READ)
@@ -175,8 +167,8 @@ def clause_1(form: MaterialList) -> ClauseProof:
             unknown.append(f"{section}“{name}”的检索区域未读全，无法确认缺栏")
             return
         absent_fields.append(f"{section}“{name}”")
-        defect = scope_defect(form, point_id=occurrence(name, (area,)), requirement=requirement, observation=f"{section}没有“{name}”栏", rule_quote=FIELD_MISSING, sources=(area,))
-        outcomes.append(Violated(defect=defect))
+        defect = observed_defect(point_id=occurrence(name, (area,)), requirement=requirement, observation=f"{section}没有“{name}”栏", rule_quote=FIELD_MISSING, sources=(area,))
+        outcomes.append(defect)
 
     def required_labels(schema: dict, observed) -> list[str]:
         seen = {name for name, spellings in schema.items() if any(label_contains(text, spellings) for text in observed)}
@@ -238,10 +230,10 @@ def clause_1(form: MaterialList) -> ClauseProof:
                     unknown.append(f"表头{name}的相邻格也是字段标签，未定位填写位置")
                 elif raw is None or not str(raw).strip():
                     empty.append(f"表头{name}")
-                    outcomes.append(Violated(defect=blank_defect(form, name, site, cell_site(form.tables, sheet, label.row_index, label.col_index))))
+                    outcomes.append(blank_defect(form, name, site))
                 elif filler := _template_filler(raw):
                     empty.append(f"表头{name}仍是模板占位“{filler}”")
-                    outcomes.append(Violated(defect=filler_defect(form, name, site, filler)))
+                    outcomes.append(filler_defect(form, name, site, filler))
                 elif joint and len([v for v in re.split(r"[/／;；\n]", str(raw)) if v.strip()]) != 2:
                     unknown.append(f"表头共用栏的名称和代码未能分别定位：{raw}")
             if not seen and name in HEADER_REQUIRED:
@@ -298,22 +290,13 @@ def clause_1(form: MaterialList) -> ClauseProof:
                     blank_cells.setdefault((sheet.title, label, state), []).append(index)
                     site = locations[column]
                     if column in fillers:
-                        outcomes.append(Violated(defect=filler_defect(form, label, site, fillers[column])))
+                        outcomes.append(filler_defect(form, label, site, fillers[column]))
                     elif PICTURE in label:
                         outcomes.append(
-                            Violated(
-                                defect=scope_defect(
-                                    form,
-                                    point_id=occurrence(label, sites(site)),
-                                    requirement=f"“{label}”栏放入零件图片",
-                                    observation=f"“{label}”{state}",
-                                    rule_quote=NOT_EMPTY,
-                                    sources=(site,),
-                                )
-                            )
+                            observed_defect(point_id=occurrence(label, sites(site)), requirement=f"“{label}”栏放入零件图片", observation=f"“{label}”{state}", rule_quote=NOT_EMPTY, sources=(site,))
                         )
                     else:
-                        outcomes.append(Violated(defect=blank_defect(form, label, site)))
+                        outcomes.append(blank_defect(form, label, site))
             for group in sorted(empty_groups):
                 cols = [col for col, (_label, member) in leaves.items() if member == group]
                 if unread.intersection(cols):
@@ -322,15 +305,8 @@ def clause_1(form: MaterialList) -> ClauseProof:
                 blank_cells.setdefault((sheet.title, group, "未选择"), []).append(index)
                 group_cells = sites(*(locations[col] for col in cols))
                 outcomes.append(
-                    Violated(
-                        defect=scope_defect(
-                            form,
-                            point_id=occurrence(group, group_cells),
-                            requirement=f"“{group}”在各选项中填写一项",
-                            observation=f"“{group}”各选项都没有填写",
-                            rule_quote=NOT_EMPTY,
-                            sources=group_cells,
-                        )
+                    observed_defect(
+                        point_id=occurrence(group, group_cells), requirement=f"“{group}”在各选项中填写一项", observation=f"“{group}”各选项都没有填写", rule_quote=NOT_EMPTY, sources=group_cells
                     )
                 )
     places = list(empty)
@@ -389,15 +365,12 @@ def clause_2(form: MaterialList) -> ClauseProof:
                 signer = role.removesuffix("签字")
                 ways = "手写签名、电子签名或系统打印的签署人姓名" if role.startswith("UAES") else "手写签名或电子签名"
                 outcomes.append(
-                    Violated(
-                        defect=scope_defect(
-                            form,
-                            point_id=occurrence(role, area),
-                            requirement=f"“{signer}签字”栏有{ways}",
-                            observation=f"必签三方中{signer}未签字（签字栏右侧没有文字、图片或手写图形）",
-                            rule_quote=MUST_SIGN,
-                            sources=area,
-                        )
+                    observed_defect(
+                        point_id=occurrence(role, area),
+                        requirement=f"“{signer}签字”栏有{ways}",
+                        observation=f"必签三方中{signer}未签字（签字栏右侧没有文字、图片或手写图形）",
+                        rule_quote=MUST_SIGN,
+                        sources=area,
                     )
                 )
                 blank.append(role.replace("签字", ""))
@@ -426,15 +399,12 @@ def clause_2(form: MaterialList) -> ClauseProof:
                 area = examined(form, sheet, _rows[0], cell.col_index, _rows[1], width, label)
                 stamped = "，供应商签署区盖有带供应商公司名称的印章" if name in SUPPLIER_EXTRA else ""
                 outcomes.append(
-                    Violated(
-                        defect=scope_defect(
-                            form,
-                            point_id=occurrence(name, area),
-                            requirement=f"“{name}”栏有手写签字{stamped}",
-                            observation=f"附加签署栏{name}空白，签署不闭环（“{name}”栏空着，没有签字）",
-                            rule_quote=EXTRA_SIGN,
-                            sources=area,
-                        )
+                    observed_defect(
+                        point_id=occurrence(name, area),
+                        requirement=f"“{name}”栏有手写签字{stamped}",
+                        observation=f"附加签署栏{name}空白，签署不闭环（“{name}”栏空着，没有签字）",
+                        rule_quote=EXTRA_SIGN,
+                        sources=area,
                     )
                 )
                 extra_blank.append(name)
@@ -476,7 +446,7 @@ def clause_2(form: MaterialList) -> ClauseProof:
                 quote = SEAL
             labelled = visual_witnesses(observed, key, False) or tuple(source for source in (field_sites.get(key),) if source is not None)
             if labelled:
-                outcomes.append(Violated(defect=scope_defect(form, point_id=key, requirement=requirement, observation=observation, rule_quote=quote, sources=labelled)))
+                outcomes.append(observed_defect(point_id=key, requirement=requirement, observation=observation, rule_quote=quote, sources=labelled))
             else:
                 gaps.append(gap(f"{key}-unlocated", requirement, observation + "，但缺少可定位的原件依据，需人工复核。"))
         gaps += [gap(f"{key}-unread", "签字或印章", f"{key}对应的签字或印章尚未能从原件核实，需人工复核。") for key, value in values.items() if value is None]
@@ -533,22 +503,19 @@ def clause_3(form: MaterialList) -> ClauseProof:
     unknown = [r["where"] for r in records if r["kind"] == "unknown" or r["kind"] == "drawing" and not r["part"]]
     lists = "；已按表头排除零件清单：" + "、".join(r["where"] for r in records if r["kind"] == "parts_list") if any(r["kind"] == "parts_list" for r in records) else ""
 
-    def mismatch(key, field, expected, actual, own, other, quote) -> Violated:
+    def mismatch(key, field, expected, actual, own, other, quote) -> Violated | Undetermined:
         pair = sites(own, other)
         if expected != actual and len(pair) == 2 and (pair[0].file_version_id, pair[0].locator) != (pair[1].file_version_id, pair[1].locator) and stated(expected, pair[0]) and stated(actual, pair[1]):
-            defect: ConflictDefect | ScopeDefect = ConflictDefect(
-                point_id=occurrence(key, pair), field=field, left_role="材料清单", right_role="候选图纸", left_value=expected, right_value=actual, left_source=pair[0], right_source=pair[1]
+            defect: Violated | Undetermined = Violated(
+                defect=ConflictDefect(
+                    point_id=occurrence(key, pair), field=field, left_role="材料清单", right_role="候选图纸", left_value=expected, right_value=actual, left_source=pair[0], right_source=pair[1]
+                )
             )
         else:
-            defect = scope_defect(
-                form,
-                point_id=occurrence(key, pair),
-                requirement=f"清单的{field}与同号图纸一致",
-                observation=f"清单{field}“{expected}”，图纸“{actual}”",
-                rule_quote=quote,
-                sources=(own, other),
+            defect = observed_defect(
+                point_id=occurrence(key, pair), requirement=f"清单的{field}与同号图纸一致", observation=f"清单{field}“{expected}”，图纸“{actual}”", rule_quote=quote, sources=(own, other)
             )
-        return Violated(defect=defect)
+        return defect
 
     same = [r for r in drawings if r["part"] == layout_id(part)]
     if not same:
@@ -569,15 +536,8 @@ def clause_3(form: MaterialList) -> ClauseProof:
                 outcomes.append(Violated(defect=SupplyDefect(point_id=point_id, mode="wrong_part", document="图纸", part_number=part, found_part_number=written, sources=origin)))
             else:
                 outcomes.append(
-                    Violated(
-                        defect=scope_defect(
-                            form,
-                            point_id=point_id,
-                            requirement=f"图纸零件号与清单零件号“{part}”一致",
-                            observation=f"{r['where']}的图纸零件号写“{r['part']}”",
-                            rule_quote=DRAWING_PROJECT,
-                            sources=origin,
-                        )
+                    observed_defect(
+                        point_id=point_id, requirement=f"图纸零件号与清单零件号“{part}”一致", observation=f"{r['where']}的图纸零件号写“{r['part']}”", rule_quote=DRAWING_PROJECT, sources=origin
                     )
                 )
         if not outcomes:
@@ -610,15 +570,12 @@ def clause_3(form: MaterialList) -> ClauseProof:
         for r in eligible:
             area = sites(r.get("sites", {}).get("status"))
             outcomes.append(
-                Violated(
-                    defect=scope_defect(
-                        form,
-                        point_id=occurrence("drawing-current", area),
-                        requirement="同批提交本件在用的图纸",
-                        observation=f"图纸标记为“{r['status']}”",
-                        rule_quote=DRAWING_PROJECT,
-                        sources=area or tuple(r.get("sites", {}).values()),
-                    )
+                observed_defect(
+                    point_id=occurrence("drawing-current", area),
+                    requirement="同批提交本件在用的图纸",
+                    observation=f"图纸标记为“{r['status']}”",
+                    rule_quote=DRAWING_PROJECT,
+                    sources=area or tuple(r.get("sites", {}).values()),
                 )
             )
         return proof(form, outcomes, (f"同项目、同件号“{part}”的图纸均明确标记为非在用",))
@@ -689,15 +646,12 @@ def clause_4(form: MaterialList) -> ClauseProof:
                 missing_items.append(f"{entry.where}“{entry.text}”在清单中无{entry.kind}记录")
                 both = sites(entry.source, *form.list_scopes) if form.list_scopes else ()
                 outcomes.append(
-                    Violated(
-                        defect=scope_defect(
-                            form,
-                            point_id=occurrence(f"coverage:{entry.kind}:{entry.text}", both),
-                            requirement=(f"分供清单中有与流程图原材料“{entry.text}”对应的记录" if entry.kind == "材料" else f"分供清单中有与流程图外协工序“{entry.text}”对应的记录"),
-                            observation=missing_items[-1],
-                            rule_quote=FLOW_COVERAGE,
-                            sources=both or (entry.source, *form.list_scopes),
-                        )
+                    observed_defect(
+                        point_id=occurrence(f"coverage:{entry.kind}:{entry.text}", both),
+                        requirement=(f"分供清单中有与流程图原材料“{entry.text}”对应的记录" if entry.kind == "材料" else f"分供清单中有与流程图外协工序“{entry.text}”对应的记录"),
+                        observation=missing_items[-1],
+                        rule_quote=FLOW_COVERAGE,
+                        sources=both or (entry.source, *form.list_scopes),
                     )
                 )
             else:

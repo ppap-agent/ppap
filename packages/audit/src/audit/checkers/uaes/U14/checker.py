@@ -1,6 +1,6 @@
 """UAES order specification. Verify the imprint and both responsible signatures."""
 
-from audit.checker_lib.uaes.evidence import observed_defect, unread_point
+from audit.checker_lib.uaes.evidence import unread_point
 from audit.checker_lib.uaes.order_spec import read_signatures
 from audit.checker_lib.uaes.resources.order_spec import (
     IMPRINT_ROLES,
@@ -9,7 +9,7 @@ from audit.checker_lib.uaes.resources.order_spec import (
 from audit.clauses import ClauseReadError, PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.engine.rule_engine.context import ReadAbort
-from audit.proofs import ClauseProof, Met, ReadScope, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, Met, ReadScope, Undetermined, UnreadGap, Violated, observed_defect
 from audit.tools.compare import all_of, any_of
 from documents.original import Original
 
@@ -42,7 +42,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     coverage = False
 
     if signed.blank_slot:
-        outcomes.append(observed_defect("blank-slot", "供需双方已设的责任签署栏都由对应负责人签字", signed.blank_slot, _SIGNOFF_QUOTE, signed.witnesses.get("blank", ()), read))
+        outcomes.append(observed_defect("blank-slot", "供需双方已设的责任签署栏都由对应负责人签字", signed.blank_slot, _SIGNOFF_QUOTE, signed.witnesses.get("blank", ())))
         if not signed.all_roles_inventoried:
             # Later pages were not inventoried after the first blank slot, so the listed blanks are not the full set.
             label = "后续页面签署栏" if doc.path.suffix.lower() == ".pdf" else "其余责任签署栏"
@@ -55,14 +55,14 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         keys = ("unreadable_imprint",) if signed.unreadable_imprint else IMPRINT_ROLES
         witnesses = tuple(s for key in keys for s in signed.witnesses[key]) if all(signed.witnesses.get(key) for key in keys) else ()
         outcomes.append(
-            observed_defect("imprint", "盖受控章，或在供方签署栏盖合同章；章内文字和受控标识清晰可辨", signed.unreadable_imprint or signed.seal_basis, _IMPRINT_QUOTE, witnesses, read),
+            observed_defect("imprint", "盖受控章，或在供方签署栏盖合同章；章内文字和受控标识清晰可辨", signed.unreadable_imprint or signed.seal_basis, _IMPRINT_QUOTE, witnesses),
         )
     elif imprint is None:
         outcomes.append(unread_point("imprint", "受控章或供方签署栏合同章", signed.seal_basis, read))
 
     if responsible is False:
         outcomes.extend(
-            observed_defect(f"signature:{key}", f"设{label}责任签署栏，并由{label}负责人签字", f"没有{label}负责人签字。{signed.signature_basis}", _SIGNOFF_QUOTE, signed.witnesses.get(key, ()), read)
+            observed_defect(f"signature:{key}", f"设{label}责任签署栏，并由{label}负责人签字", f"没有{label}负责人签字。{signed.signature_basis}", _SIGNOFF_QUOTE, signed.witnesses.get(key, ()))
             for key, label in (("customer", "需方"), ("supplier", "供方"))
             if signed.marks[key] is False
         )

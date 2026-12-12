@@ -232,7 +232,7 @@ def test_rebind_clause_resolves_custom_rule_text_and_unsupported_format_carries_
         with open_carrier_workbook(doc) as carrier:
             if carrier.issue is not None:
                 return issue_proof(carrier, rule_text=text, requirement="表格读取")
-            src = carrier.fallback_source()
+            src = carrier.file_scope()
             return finish_carrier(
                 carrier,
                 (
@@ -525,3 +525,59 @@ def test_a_caption_search_does_not_read_text_from_a_floating_picture(tmp_path):
     assert not reader.text_window("target", ExcelRange(sheet=sheet.title, start="B1", end="B1"))
     assert not reader.text_window("target", ExcelRange(sheet=sheet.title, start="A1", end="D1"))
     assert reader("target", ExcelCell(sheet=sheet.title, cell="B1")) is None
+
+
+def test_unmapped_operands_cannot_borrow_the_first_cell(tmp_path):
+    from audit.models import EvidenceSource, ExcelCell, ExcelRange
+    from audit.proofs import Undetermined
+    from audit.tools.audit_ir import Unread
+
+    path = tmp_path / "source.xlsx"
+    book = Workbook()
+    book.active["A1"] = "零件号"
+    book.save(path)
+    book.close()
+    with open_carrier_workbook(Original("source", path)) as carrier:
+
+        def located(locator):
+            return EvidenceSource(file_version_id="source", kind="structure", locator=locator)
+
+        actual = located(ExcelCell(sheet="Sheet", cell="A1"))
+        absent = located(ExcelCell(sheet="other", cell="B9"))
+        beyond = located(ExcelRange(sheet="Sheet", start="F5", end="H7"))
+        assert carrier.try_translate_source(beyond) is None
+        assert isinstance(carrier.translate_fact(Read("零件号", actual, absent)), Unread)
+        for sources in [(), (absent,), (actual, absent), (beyond,)]:
+            assert isinstance(met_outcome(carrier, *sources, summary="有签字"), Undetermined)
+            assert isinstance(violated_scope(carrier, point_id="signature", requirement="有签字", observation="无签字", rule_text="有签字", sources=sources), Undetermined)
+        assert isinstance(violated_non_empty(carrier, point_id="signature", field="签字", source=absent, rule_text="有签字"), Undetermined)
+
+
+def test_pdf_range_addresses_every_mapped_page_and_never_a_neighboring_cell(tmp_path, monkeypatch):
+    from audit.models import EvidenceSource, ExcelRange, PdfPage
+
+    pdf = tmp_path / "report.pdf"
+    with fitz.open() as doc:
+        for i in range(3):
+            doc.new_page().insert_text((50, 50), str(i + 1))
+        doc.save(pdf)
+    converted = tmp_path / "converted.xlsx"
+    book = Workbook()
+    for i in range(3):
+        book.active.append([str(i + 1)])
+    book.save(converted)
+    book.close()
+    bounds = {f"A{i}": (i, (40, 30, 80, 60)) for i in range(1, 4)}
+    monkeypatch.setattr(
+        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
+        lambda *args, **kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: bounds}),
+    )
+    with open_carrier_workbook(Original("target", pdf)) as carrier:
+
+        def area(start, end):
+            return EvidenceSource(file_version_id="target", kind="structure", locator=ExcelRange(sheet="Sheet", start=start, end=end))
+
+        block = area("A2", "A3")
+        assert carrier.try_translate_source(block) is None
+        assert [s.locator for s in carrier.located_sources((block,))] == [PdfPage(page=2), PdfPage(page=3)]
+        assert carrier.located_sources((block, area("B1", "B3"))) == ()

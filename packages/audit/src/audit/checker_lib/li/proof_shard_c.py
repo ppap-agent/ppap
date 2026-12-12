@@ -15,6 +15,7 @@ from typing import Any, cast
 import fitz
 from documents.original import Original
 from documents.pdf.observations import native_form_text
+from documents.table.address import ref
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.units import pixels_to_EMU, points_to_pixels
 from openpyxl.worksheet.worksheet import Worksheet
@@ -258,6 +259,14 @@ class Proof:
             return False
         assert isinstance(fact, Read)
         if filled(fact.raw, blank):
+            if self.carrier.source_format == "pdf" and isinstance(fact.source.locator, ExcelCell):
+                # Presence is decided on the full printed value. This does not certify scalar equality.
+                printed = self.carrier.printed_cell(fact.source.locator)
+                if printed is None or not filled(printed.excerpt, blank):
+                    self.gap(field, "无法在原件核实该字段的填写内容", fact.source)
+                    return False
+                self.met(printed)
+                return True
             self.met(fact.source)
             return True
         source = self.carrier.translate_source(fact.source)
@@ -291,26 +300,7 @@ class Sheet:
         self.ops = DefaultExcelOps()
 
     def region(self, start: int = 1, end: int | None = None, width: int | None = None) -> EvidenceSource:
-        end = max(start, end or self.ws.max_row)
-        width = width or self.ws.max_column
-        source = sheet_region(self.carrier, self.ws, start, end, width)
-        translated = self.carrier.translate_source(source)
-        if self.carrier.source_format == "pdf":
-            return translated
-        location = translated.locator
-        if isinstance(location, ExcelRange):
-            try:
-                if resolve(self.carrier.doc.snapshot, location).known:
-                    return translated
-            except ValueError:
-                pass
-        # Unrelated drawings or formula errors can make an entire textual
-        # region unverifiable. Cite a written cell inside the searched region.
-        for row, col in self.ops.iter_filled_cell_positions(self.ws, row_min=start, row_max=end, col_min=1, col_max=width):
-            fact = self.cell(row, col)
-            if isinstance(fact, Read) and fact.source.excerpt:
-                return fact.source
-        return self.carrier.fallback_source()
+        return sheet_region(self.carrier, self.ws, start, end, width)
 
     def merge(self, row: int, col: int) -> Any:
         return self.ops.get_detailed_merge_info(self.ws, row, col)
@@ -958,7 +948,16 @@ def flow_definitions(proof: Proof, table: Detail, *, connections: bool) -> None:
         name = table.fact(row, "工序名称")
         values = tuple(table.fact(row, field) for field in FLOW_TYPES)
         present = {field for field, fact in zip(FLOW_TYPES, values, strict=True) if filled(raw(fact))}
-        witnesses[row] = fact_sources(name, *values)
+        # These two clauses count written marks, never drawings over empty cells.
+        # A positive mark needs its own cell. A negative search needs the complete band.
+        marked = fact_sources(name, *(fact for fact in values if filled(raw(fact))))
+        if present and not connections:
+            witnesses[row] = marked
+        else:
+            columns = [table.column(field) for field in ("工序名称", *FLOW_TYPES)]
+            band = ExcelRange(sheet=table.sheet.ws.title, start=ref(row, min(columns)), end=ref(row, max(columns)))
+            area = EvidenceSource(file_version_id=proof.carrier.file_version_id, kind="structure", locator=band)
+            witnesses[row] = (*marked, area)
         if not proof.observe("工序名称", name):
             rows[row] = None
         elif any(isinstance(fact, Unread) for fact in values) and (not present or connections):
@@ -1056,7 +1055,7 @@ def check_native_flow(proof: Proof, field: str) -> None:
     except (OSError, RuntimeError, ValueError) as exc:
         raise UnreadableOriginal("PDF 原件流程图无法读取", None) from exc
     if not records:
-        proof.gap(field, "无法确认 PDF 原件的流程图行列对应关系", proof.carrier.fallback_source())
+        proof.gap(field, "无法确认 PDF 原件的流程图行列对应关系", proof.carrier.file_scope())
         return
     for row in records:
         category = row["过程特性类别"]
@@ -1079,6 +1078,17 @@ def check_native_flow(proof: Proof, field: str) -> None:
                     )
                 )
             )
+
+
+def _category_sources(proof: Proof, *facts: RawFact[Any]) -> Iterator[EvidenceSource]:
+    """The category condition tests letters. Do not infer an empty field from an absent code."""
+    for source in fact_sources(*facts):
+        if proof.carrier.source_format == "pdf" and isinstance(source.locator, ExcelCell) and not source.excerpt:
+            printed = proof.carrier.printed_cell(source.locator, letters_only=True)
+            if printed is not None and not printed.excerpt:
+                yield printed
+                continue
+        yield source
 
 
 def flow_content(proof: Proof, table: Detail, field: str, *, category: bool = False) -> None:
@@ -1104,7 +1114,7 @@ def flow_content(proof: Proof, table: Detail, field: str, *, category: bool = Fa
             if not proof.observe("特性类别", marker):
                 continue
             if compact(raw(marker)).lower() not in FLOW_GZX:
-                proof.met(*fact_sources(marker))
+                proof.met(*_category_sources(proof, marker))
                 continue
         serials = table.fact(row, "工序号") if "工序号" in table.headers else None
         if serials is not None and not proof.observe("工序号", serials):
@@ -1136,7 +1146,7 @@ def product_special(proof: Proof, table: Detail) -> None:
         if any(compact(raw(fact)).lower() in FLOW_GZ for fact in categories):
             proof.require("产品特殊特性", table.fact(row, "产品特殊特性"))
         elif proof.observe("特性类别", *categories):
-            proof.met(*fact_sources(*categories))
+            proof.met(*_category_sources(proof, *categories))
 
 
 _FLOW_REVIEW = "找到过程流程图表时，两表内容的比对目前不能自动完成，判为无法判断，转人工"
@@ -1274,7 +1284,7 @@ def flow_comparison(proof: Proof, batch: GroupContextInput, *, special: bool) ->
     elif proof.carrier.source_format in {"xlsx", "xlsm", "xls"}:
         proof.fail("PFMEA表", "提供一张可识别的可见PFMEA表", f"找到{len(sheets)}张PFMEA表", *(sheet.region() for sheet in sheets))
     else:
-        proof.gap("PFMEA表", "原件无法确认唯一的可见PFMEA表", proof.carrier.fallback_source())
+        proof.gap("PFMEA表", "原件无法确认唯一的可见PFMEA表", proof.carrier.file_scope())
     flow_fields = ("工序号", "工序名称", "特性类别") if special else ("工序号", "工序名称")
     question = (
         "请按工序名称找到 PFMEA 中对应的过程步骤，核对流程图特性类别为【G】或【Z】的各行与 PFMEA 的特殊特性标记是否一致。" if special else "请核对过程流程图中的工序名称与 PFMEA 中的过程步骤是否一致。"

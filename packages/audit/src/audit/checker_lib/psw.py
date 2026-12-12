@@ -193,7 +193,7 @@ def _stamp_and_signature(form: Form, rule_no: int, typed_signature: bool, rule_t
             facts["authorization_table_present"] = Read(True, form.region(declaration, declaration.dimensions))
             facts.update(read(declaration, _STAMP_LABELS, (), ("authorization_company_stamp_present",)))
         elif not declarations:
-            facts["authorization_table_present"] = Read(False, form.carrier.fallback_source())
+            facts["authorization_table_present"] = Read(False, form.carrier.file_scope())
     return facts
 
 
@@ -423,7 +423,7 @@ def _prepared(proof: ClauseProof, rule_no: int, *, source: str, prepared: str, s
 
 def unlocated_warrant(carrier: CarrierWorkbook, rule_no: int) -> PreparedProof:
     reason = carrier.issue.reason if carrier.issue is not None else "尚未定位本次实际提交的保证书主表"
-    source = carrier.fallback_source()
+    source = carrier.file_scope()
     gap = UnreadGap(point_id=f"psw-{rule_no}", scope_label="零件提交保证书主表", reason=reason, sources=(source,))
     proof = ClauseProof(outcomes=(Undetermined(gap=gap),))
     return PreparedProof(proof=proof, evidence=carrier.prepared_evidence(proof))

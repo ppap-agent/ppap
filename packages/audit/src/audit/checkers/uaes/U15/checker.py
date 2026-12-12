@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from audit.checker_lib.source_facts import UnknownFact
-from audit.checker_lib.uaes.evidence import OriginalReads, observed_defect, unread_point
+from audit.checker_lib.uaes.evidence import OriginalReads, unread_point
 from audit.checker_lib.uaes.resources.trial import (
     AREAS,
     BASELINE_KINDS,
@@ -24,7 +24,7 @@ from audit.checker_lib.uaes.trial import FormMarks, labelled_identifiers, part_k
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, clause
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.proofs import BooleanFactEvaluation, ClauseProof, ConflictDefect, EqualsExpect, FactQuestion, Met, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Violated
+from audit.proofs import BooleanFactEvaluation, ClauseProof, ConflictDefect, EqualsExpect, FactQuestion, Met, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Violated, observed_defect
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.compare import compact, missing, same_unique

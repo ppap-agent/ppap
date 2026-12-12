@@ -51,6 +51,7 @@ from audit.tools.carrier_proofs import (
     RequiredTable,
     finish_carrier,
     issue_proof,
+    met_outcome,
     open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
@@ -175,8 +176,7 @@ class Ledger:
         if scope is not None and scope.total == 0 and not scope.empty_basis and empty_basis:
             scope = scope.model_copy(update={"empty_basis": empty_basis})
         if not outcomes:
-            witnesses = tuple(dict.fromkeys(self.witnesses)) or (self.carrier.fallback_source(),)
-            outcomes.append(Met(witnesses=witnesses, summary=summary))
+            outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary, scope=scope))
         return finish_carrier(self.carrier, outcomes, scope=scope, notes=self.notes, target_checks=self.target_checks, extra_diagnostics=self.diagnostics)
 
 
@@ -330,7 +330,7 @@ def capacity_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScop
 
 
 def _no_sheet(ledger: Ledger, scope: ReadScope, requirement: str, quotes: Sequence[str] = ()) -> None:
-    sources = tuple(scope.searched_sources) or (ledger.carrier.fallback_source(),)
+    sources = tuple(scope.searched_sources) or (ledger.carrier.file_scope(),)
     ledger.violate("sheet", requirement, "未找到该表所在的工作表", *sources, quotes=quotes, scope=ReadScope(total=1, checked=1, searched_sources=sources))
 
 
@@ -1163,7 +1163,7 @@ def open_psw(doc: Original) -> Iterator[tuple[CarrierWorkbook, PswView]]:
 
 
 def _no_form(ledger: Ledger, requirement: str, quotes: Sequence[str] = ()) -> None:
-    ledger.violate("form", requirement, "未找到零件提交保证书主表", *(ledger.carrier.fallback_source(),), quotes=quotes)
+    ledger.violate("form", requirement, "未找到零件提交保证书主表", *(ledger.carrier.file_scope(),), quotes=quotes)
 
 
 def _psw_structural(doc: Original, rule_text: str, body: Callable[[Ledger, PswView], None], summary: str) -> Proof:

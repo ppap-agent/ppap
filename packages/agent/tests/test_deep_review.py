@@ -1985,12 +1985,12 @@ def test_deep_fills_only_one_chart_value_and_retains_all_short_term_labels(tmp_p
     assert {s["locator"]["cell"] for o in final["proof"]["outcomes"] for s in o["witnesses"]} == {"A1", "A2", "B2"}
 
 
-def _row_audit(tmp_path, leaf, number, table):
+def _row_audit(tmp_path, leaf, number, table, *, title=None):
     from datetime import datetime
 
     from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
 
-    title = "试验报告" if leaf == "nio/N07" else "DVP&R"
+    title = title or ("试验报告" if leaf == "nio/N07" else "DVP&R")
     snapshot, sources, programs = frozen_sheet(leaf, f"{leaf.split('/')[1]}:{number}", title, table)
     result = run_audit(snapshot, sources, programs)
     reader = OriginalReader(snapshot, sources, tmp_path)
@@ -2106,3 +2106,65 @@ def test_converted_pdf_reselects_the_whole_table_once(tmp_path, monkeypatch):
     proof["outcomes"] = [o for o in proof["outcomes"] if all(w["locator"] != dropped["locator"] for w in o["witnesses"])]
     assert validated() == "ERR"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("leaf", ["li/L10", "nio/N12"])
+def test_tooling_confirmation_requires_later_rows_without_a_process_type(tmp_path, leaf):
+    rows = [
+        ["工艺类型", "一级分总成零件名称", "模具存放地点", "实物确认"],
+        ["请填写", "模板", None, None],
+        ["冲压", "件", None, "有"],
+        *[[None] * 4] * 5,
+        [None, "件", "仓库", "无"],
+        ["编制", None, None, None],
+        ["其他", "件", None, "错"],
+    ]
+    result, validated = _row_audit(tmp_path, leaf, 6, rows, title="模具验收报告")
+    assert validated() == "PASS"
+    proof = result["findings"][0]["proof"]
+    assert [c["locator"]["cell"] for c in proof["target_checks"]] == ["D3", "D9"]
+    proof["target_checks"].pop()
+    proof["outcomes"] = [o for o in proof["outcomes"] if all(w["locator"].get("cell") != "D9" for w in o["witnesses"])]
+    assert validated() == "ERR"
+
+
+@pytest.mark.parametrize("leaf", ["li/L10", "nio/N12"])
+def test_unread_process_is_not_a_blank_separator(tmp_path, leaf):
+    rows = [
+        ["工艺类型", "一级分总成零件名称", "模具存放地点", "实物确认"],
+        ["冲压", "件", None, "有"],
+        ["=A6", None, None, None],
+    ]
+    _, validated = _row_audit(tmp_path, leaf, 6, rows, title="模具验收报告")
+    assert validated() == "UNABLE"
+
+
+@pytest.mark.parametrize("tamper", ["drop", "borrow", "unchanged"])
+def test_phase_picture_search_is_bound_to_the_actual_page(tmp_path, tamper):
+    from datetime import datetime
+
+    import fitz
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+    from PIL import Image
+
+    photo = io.BytesIO()
+    Image.new("RGB", (20, 20), "gray").save(photo, format="PNG")
+    with fitz.open() as pdf:
+        for label in ("Before the test", "In process", "After the test"):
+            page = pdf.new_page()
+            page.insert_text((20, 20), label)
+            page.insert_image(fitz.Rect(20, 50, 100, 130), stream=photo.getvalue())
+        snapshot, sources, programs = frozen_original("li/L03", "L03:5", pdf.tobytes(), "phase.pdf")
+    result = run_audit(snapshot, sources, programs)
+    finding = result["findings"][0]
+    assert finding["status"] == "PASS"
+    outcomes = finding["proof"]["outcomes"]
+    assert [o["witnesses"][0]["locator"]["page"] for o in outcomes] == [1, 2, 3]
+    if tamper == "drop":
+        outcomes.pop()
+    elif tamper == "borrow":
+        outcomes[-1]["witnesses"] = outcomes[0]["witnesses"]
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    criteria = _host_criteria(snapshot, programs, datetime.now())
+    validated = _validate_output(snapshot, result, reader=reader, criteria=criteria)
+    assert validated["findings"][0]["status"] == ("PASS" if tamper == "unchanged" else "ERR")

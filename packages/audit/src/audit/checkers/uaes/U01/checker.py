@@ -26,7 +26,7 @@ from audit.checker_lib.uaes.resources.inspection import (
 )
 from audit.clauses import clause
 from audit.engine.rule_engine import Row
-from audit.models import EvidenceSource, FileSpan
+from audit.models import EvidenceSource
 from audit.proofs import (
     ClauseProof,
     ConflictDefect,
@@ -35,7 +35,6 @@ from audit.proofs import (
     NotApplicable,
     ReadScope,
     RelationCriterion,
-    ScopeDefect,
     SupplyDefect,
     TargetDefect,
     Undetermined,
@@ -43,6 +42,8 @@ from audit.proofs import (
     ValueComparison,
     Violated,
     distinct_points,
+    observed_defect,
+    outcome_sources,
 )
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
@@ -67,28 +68,6 @@ BUBBLE_IDENTITY = "必须存在与当前物料编号、物料名称均一致的�
 BUBBLE_MISSING_INDEX = "ISIR 中每一个有编号的尺寸项，气泡图上须有同号气泡"
 REPORT_MISSING_INDEX = "气泡图上每一个气泡号，ISIR 中须有对应尺寸项"
 APPROVAL = "顾客工程批准或偏差许可"
-
-
-def file_site(inspection: InspectionReports) -> EvidenceSource:
-    return EvidenceSource(file_version_id=inspection.doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
-
-
-def located(inspection: InspectionReports, *sources: EvidenceSource | None) -> tuple[EvidenceSource, ...]:
-    """A defect always points somewhere: the named operands, else what this read cited, else the whole file."""
-    found = tuple(dict.fromkeys(source for source in sources if source is not None))
-    return found or tuple(inspection.tables.reads.sources[:5]) or (file_site(inspection),)
-
-
-def scope_defect(inspection: InspectionReports, *, point_id: str, requirement: str, observation: str, rule_quote: str, sources: tuple[EvidenceSource | None, ...]) -> ScopeDefect:
-    found = located(inspection, *sources)
-    return ScopeDefect(
-        point_id=point_id,
-        requirement=requirement,
-        observation=observation,
-        rule_quote=rule_quote,
-        scope=ReadScope(total=max(1, len(found)), checked=max(1, len(found))),
-        sources=found,
-    )
 
 
 def gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = ()) -> Undetermined:
@@ -178,16 +157,12 @@ def measured_violations(inspection, report, row, requirement, over, *, rule_quot
         measured = cell_site(inspection.tables, report.sheet, row.row_index, column)
         pair = sites(expected, measured)
         # The range is imposed by this report's requirement cell, not by a numeric literal in the frozen clause.
-        yield Violated(
-            defect=scope_defect(
-                inspection,
-                point_id=occurrence("measurement-outside", pair),
-                requirement=f"实测值在要求“{requirement}”范围内"
-                + ("；超差时同批提交具体指向该超差项的顾客工程批准或偏差许可，或在已写明超差量的该行由顾客工程师在“顾客工程师”栏签名" if approval else ""),
-                observation=f"实测值“{value}”超出要求“{requirement}”",
-                rule_quote=rule_quote,
-                sources=pair or (expected, measured),
-            )
+        yield observed_defect(
+            point_id=occurrence("measurement-outside", pair),
+            requirement=f"实测值在要求“{requirement}”范围内" + ("；超差时同批提交具体指向该超差项的顾客工程批准或偏差许可，或在已写明超差量的该行由顾客工程师在“顾客工程师”栏签名" if approval else ""),
+            observation=f"实测值“{value}”超出要求“{requirement}”",
+            rule_quote=rule_quote,
+            sources=(expected, measured),
         )
 
 
@@ -203,10 +178,10 @@ def clause_1(inspection: InspectionReports) -> ClauseProof:
             return undecided(
                 inspection, "dimension-report-unread", "尺寸报告", f"未找到尺寸报告，但原件表格未能完整读出（{inspection.tables.limitation.rstrip('。')}），尚不能确认是否缺少，需人工复核。"
             )
-        missing = scope_defect(
-            inspection, point_id="missing-dimension-report", requirement="文件中有尺寸报告", observation="文件缺少尺寸报告", rule_quote=DIMENSION_REPORT, sources=inspection.report_inventory()
+        missing = observed_defect(
+            point_id="missing-dimension-report", requirement="文件中有尺寸报告", observation="文件缺少尺寸报告", rule_quote=DIMENSION_REPORT, sources=inspection.report_inventory()
         )
-        return proof(inspection, [Violated(defect=missing)])
+        return proof(inspection, [missing])
     notes, wrong, outside, unknown, skipped = [], [], [], [], 0
     exceedances: list[tuple[str, str, str | None, bool]] = []
     indexes: list[str] = []
@@ -220,15 +195,12 @@ def clause_1(inspection: InspectionReports) -> ClauseProof:
             wrong.append(f"{where}实测值有读数的列数为{len(filled)}，不是3或3的倍数")
             area = sites(examined_range(inspection.tables, report.sheet, report.header, min(report.band), max((r.row_index for r in report.rows), default=report.header), max(report.band)))
             count_defects.append(
-                Violated(
-                    defect=scope_defect(
-                        inspection,
-                        point_id=occurrence("measurement-column-count", area),
-                        requirement="有读数的实测值列数为3的正整数倍（整列只填“/”的列不算有读数）",
-                        observation=wrong[-1],
-                        rule_quote=COLUMN_COUNT,
-                        sources=area or (header,),
-                    )
+                observed_defect(
+                    point_id=occurrence("measurement-column-count", area),
+                    requirement="有读数的实测值列数为3的正整数倍（整列只填“/”的列不算有读数）",
+                    observation=wrong[-1],
+                    rule_quote=COLUMN_COUNT,
+                    sources=area or (header,),
                 )
             )
             continue
@@ -268,7 +240,7 @@ def clause_1(inspection: InspectionReports) -> ClauseProof:
             }.values()
         )
         unread_permit = has_unavailable_counterpart(inspection.batch, APPROVAL_KINDS, customer="UAES")
-        measured = tuple(dict.fromkeys(source for group in deviations_by_item for outcome in group for source in outcome.defect.sources))  # type: ignore[union-attr]
+        measured = tuple(dict.fromkeys(source for group in deviations_by_item for outcome in group for source in outcome_sources(outcome)))
         if not approvals and unread_permit:
             return undecided(inspection, "approval-unread", APPROVAL, f"{listed}；本批有无法读取的批准资料，尚不能确认是否覆盖该超差项。", measured)
         if not approvals and not any(inline for _, _, inline, _ in exceedances):
@@ -388,8 +360,7 @@ def clause_2(inspection: InspectionReports) -> ClauseProof:
     unknown, reminders, evaluation_gaps, checked = [], [], [], 0
     inventory = inspection.report_inventory() if missing else ()
     outcomes: list = [
-        Violated(defect=scope_defect(inspection, point_id=f"missing-report:{title}", requirement=f"文件中有{title}", observation=f"文件缺少{title}", rule_quote=FOUR_REPORTS_2, sources=inventory))
-        for title in missing
+        observed_defect(point_id=f"missing-report:{title}", requirement=f"文件中有{title}", observation=f"文件缺少{title}", rule_quote=FOUR_REPORTS_2, sources=inventory) for title in missing
     ]
     for report in reports:
         if report.evaluation_gap:
@@ -411,13 +382,7 @@ def clause_2(inspection: InspectionReports) -> ClauseProof:
                 else "“要求”列逐项写明要求（本报告不能整表标注不适用）"
             )
             observation = f"“{report.sheet.title}”要求列只有不适用一类的标注" if rows else f"“{report.sheet.title}”要求列没有内容"
-            outcomes.append(
-                Violated(
-                    defect=scope_defect(
-                        inspection, point_id=occurrence("empty-requirements", area), requirement=target, observation=observation, rule_quote=REQUIREMENT_COLUMN, sources=area or (header,)
-                    )
-                )
-            )
+            outcomes.append(observed_defect(point_id=occurrence("empty-requirements", area), requirement=target, observation=observation, rule_quote=REQUIREMENT_COLUMN, sources=area or (header,)))
             continue
         for row in rows:
             checked += 1
@@ -443,29 +408,26 @@ def clause_2(inspection: InspectionReports) -> ClauseProof:
                 area = sites(source)
                 allowed = InSetExpect(allowed=tuple(value.upper() for value in sorted(OK_VALUES)), case_insensitive=True)
                 if source is not None and source.file_version_id == inspection.doc.file_version_id and source.excerpt.strip() and allowed.is_violated_by(source.excerpt):
-                    defect: ScopeDefect | TargetDefect = TargetDefect(
-                        point_id=occurrence("evaluation-not-ok", area), field="结果", source=source, actual=source.excerpt.strip(), expect=allowed, rule_quote=RESULT_OK
+                    defect: Violated | Undetermined = Violated(
+                        defect=TargetDefect(point_id=occurrence("evaluation-not-ok", area), field="结果", source=source, actual=source.excerpt.strip(), expect=allowed, rule_quote=RESULT_OK)
                     )
                 else:
-                    defect = scope_defect(
-                        inspection,
+                    defect = observed_defect(
                         point_id=occurrence("evaluation-not-ok", area),
                         requirement="同行“结果”为“OK”",
                         observation=f"“结果”栏写的是“{source.excerpt}”" if source else "“结果”不是“OK”",
                         rule_quote=RESULT_OK,
                         sources=area,
                     )
-                outcomes.append(Violated(defect=defect))
+                outcomes.append(defect)
             elif verdict is None and not report.evaluation_gap:
                 unknown.append(Place.of(f"“{report.sheet.title}”第{row.row_index}行结果栏没有可确认的OK", report.sheet, row.row_index, evaluation_column or 1))
             unknown += open_
             if limits(requirement) is not None and not values and not over and not open_:
                 unknown.append(Place.of(f"“{report.sheet.title}”第{row.row_index}行要求“{requirement}”没有供应商实测值", report.sheet, row.row_index, report.band[0]))
     gaps = [*unread_gaps(inspection, evaluation_gaps, "结果栏"), *unread_gaps(inspection, unknown)]
-    if any(isinstance(outcome, Violated) for outcome in outcomes):
+    if outcomes or gaps:
         return proof(inspection, [*outcomes, *gaps], tuple(reminders))
-    if gaps:
-        return proof(inspection, gaps, tuple(reminders))
     return met(inspection, f"四份报告共{checked}项要求的实测值均在要求范围内且结果为OK", tuple(reminders))
 
 
@@ -484,8 +446,7 @@ def clause_3(inspection: InspectionReports) -> ClauseProof:
 
     inventory = inspection.report_inventory() if missing else ()
     outcomes: list = [
-        Violated(defect=scope_defect(inspection, point_id=f"missing-report:{title}", requirement=f"文件中有{title}", observation=f"文件缺少{title}", rule_quote=FOUR_REPORTS_3, sources=inventory))
-        for title in missing
+        observed_defect(point_id=f"missing-report:{title}", requirement=f"文件中有{title}", observation=f"文件缺少{title}", rule_quote=FOUR_REPORTS_3, sources=inventory) for title in missing
     ]
     anchors: list[EvidenceSource | None] = []
     seal_regions = []
@@ -495,15 +456,8 @@ def clause_3(inspection: InspectionReports) -> ClauseProof:
         if area is None:
             header = cell_site(inspection.tables, report.sheet, report.header, report.band[0])
             outcomes.append(
-                Violated(
-                    defect=scope_defect(
-                        inspection,
-                        point_id=f"supplier-signature-area:{report.sheet.title}",
-                        requirement=asked,
-                        observation=f"“{report.sheet.title}”没有供应商负责人签署区",
-                        rule_quote=SIGNATURE,
-                        sources=(header,),
-                    )
+                observed_defect(
+                    point_id=f"supplier-signature-area:{report.sheet.title}", requirement=asked, observation=f"“{report.sheet.title}”没有供应商负责人签署区", rule_quote=SIGNATURE, sources=(header,)
                 )
             )
             continue
@@ -523,15 +477,12 @@ def clause_3(inspection: InspectionReports) -> ClauseProof:
                 unknown.append(f"“{report.sheet.title}”供应商签署区与邻栏图片重叠，无法确定签字归属")
             else:
                 outcomes.append(
-                    Violated(
-                        defect=scope_defect(
-                            inspection,
-                            point_id=occurrence("supplier-signature", region),
-                            requirement=asked,
-                            observation=f"“{report.sheet.title}”供应商负责人处没有签字",
-                            rule_quote=SIGNATURE,
-                            sources=region or (anchor,),
-                        )
+                    observed_defect(
+                        point_id=occurrence("supplier-signature", region),
+                        requirement=asked,
+                        observation=f"“{report.sheet.title}”供应商负责人处没有签字",
+                        rule_quote=SIGNATURE,
+                        sources=region or (anchor,),
                     )
                 )
             continue
@@ -548,15 +499,12 @@ def clause_3(inspection: InspectionReports) -> ClauseProof:
             unknown.append(f"“{report.sheet.title}”供应商负责人处图片是否为手写签名")
         else:
             outcomes.append(
-                Violated(
-                    defect=scope_defect(
-                        inspection,
-                        point_id=occurrence("supplier-signature", region),
-                        requirement=asked,
-                        observation=f"“{report.sheet.title}”供应商负责人处没有手写签字（区域的图片都不是手写签名）",
-                        rule_quote=SIGNATURE,
-                        sources=region or (anchor,),
-                    )
+                observed_defect(
+                    point_id=occurrence("supplier-signature", region),
+                    requirement=asked,
+                    observation=f"“{report.sheet.title}”供应商负责人处没有手写签字（区域的图片都不是手写签名）",
+                    rule_quote=SIGNATURE,
+                    sources=region or (anchor,),
                 )
             )
         supplier = inspection.supplier(report)
@@ -584,23 +532,20 @@ def clause_3(inspection: InspectionReports) -> ClauseProof:
         elif seal is None:
             open_seal = True
     gaps = [gap(f"signature-unread:{index}", "供应商负责人签字", f"检查程序未能核实{text}，需人工复核。") for index, text in enumerate(unknown, 1)]
-    if any(isinstance(outcome, Violated) for outcome in outcomes):
+    if outcomes or gaps:
         return proof(inspection, [*outcomes, *gaps])
-    if gaps:
-        return proof(inspection, gaps)
     if not seals:
         if open_seal:
             return undecided(inspection, "supplier-seal-unread", "供应商印章", "供应商负责人均已签字；签署区图片是否为供应商印章未能核实，需人工复核。")
         evidence = tuple(source for region in seal_regions for source in region) if all(seal_regions) else tuple(anchors)
-        defect = scope_defect(
-            inspection,
+        defect = observed_defect(
             point_id="supplier-seal",
             requirement="须签字报告的签署区合计至少有一处供应商有效印章（供应商的“质量检验专用章”、电子章图片都算有效印章）",
             observation=("签署区印章的章面单位为" + "、".join(dict.fromkeys(foreign)) if foreign else "签署区没有公司印章"),
             rule_quote=SEAL,
             sources=evidence,
         )
-        return proof(inspection, [Violated(defect=defect)], ("要求的供应商负责人均已签字（" + "、".join(signed) + "），但签署区没有任何有效印章，签署不完整",))
+        return proof(inspection, [defect], ("要求的供应商负责人均已签字（" + "、".join(signed) + "），但签署区没有任何有效印章，签署不完整",))
     return met(inspection, "有要求的报告（" + "、".join(signed) + "）供应商负责人均已签字，签署区有供应商印章（" + "、".join(seals) + "）。")
 
 
@@ -639,19 +584,20 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
                         own = identities.get(role, {})
                         pair = (next(iter(own.values())), *drawing.subjects) if len(own) == 1 and drawing.subjects else ()
                         if len(pair) >= 2 and pair[0].locator != pair[1].locator and stated(expected, pair[0]) and stated(actual, pair[1]):
-                            defect: ConflictDefect | ScopeDefect = ConflictDefect(
-                                point_id=role, field=field, left_role="检验报告", right_role="气泡图标题栏", left_value=expected, right_value=actual, left_source=pair[0], right_source=pair[1]
+                            defect: Violated | Undetermined = Violated(
+                                defect=ConflictDefect(
+                                    point_id=role, field=field, left_role="检验报告", right_role="气泡图标题栏", left_value=expected, right_value=actual, left_source=pair[0], right_source=pair[1]
+                                )
                             )
                         else:
-                            defect = scope_defect(
-                                inspection,
+                            defect = observed_defect(
                                 point_id=role,
                                 requirement=f"气泡图标题栏的{field}与检验报告一致",
                                 observation=f"检验报告的{field}为“{expected}”，气泡图标题栏为“{actual}”",
                                 rule_quote=BUBBLE_IDENTITY,
-                                sources=(*pair, *drawing.subjects) if pair else (*own.values(), *drawing.subjects),
+                                sources=(*own.values(), *drawing.subjects) if own and drawing.subjects else (),
                             )
-                        outcomes.append(Violated(defect=defect))
+                        outcomes.append(defect)
                 return proof(inspection, outcomes, (f"气泡图标题栏写“{drawing.part}／{drawing.name}”，与本报告“{part}／{name}”不一致",))
             items: dict[str, tuple[EvidenceSource, Read[str]]] = {}
             complete = True
@@ -678,28 +624,22 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
                 notes = []
                 for key in absent:
                     outcomes.append(
-                        Violated(
-                            defect=scope_defect(
-                                inspection,
-                                point_id=f"missing-drawing-index:{key}",
-                                requirement=f"气泡图上有与报告{key}号尺寸对应的{key}号气泡",
-                                observation=f"报告有{key}号尺寸，气泡图上没有{key}号气泡",
-                                rule_quote=BUBBLE_MISSING_INDEX,
-                                sources=(items[key][0], *drawing.pages),
-                            )
+                        observed_defect(
+                            point_id=f"missing-drawing-index:{key}",
+                            requirement=f"气泡图上有与报告{key}号尺寸对应的{key}号气泡",
+                            observation=f"报告有{key}号尺寸，气泡图上没有{key}号气泡",
+                            rule_quote=BUBBLE_MISSING_INDEX,
+                            sources=(items[key][0], *drawing.pages),
                         )
                     )
                 for key in extra:
                     outcomes.append(
-                        Violated(
-                            defect=scope_defect(
-                                inspection,
-                                point_id=f"missing-report-index:{key}",
-                                requirement=f"报告中有与{key}号气泡对应的{key}号尺寸项",
-                                observation=f"气泡图有{key}号气泡，报告中没有{key}号尺寸项",
-                                rule_quote=REPORT_MISSING_INDEX,
-                                sources=(drawing.entries[key].source, *(source for source, _ in items.values())),
-                            )
+                        observed_defect(
+                            point_id=f"missing-report-index:{key}",
+                            requirement=f"报告中有与{key}号气泡对应的{key}号尺寸项",
+                            observation=f"气泡图有{key}号气泡，报告中没有{key}号尺寸项",
+                            rule_quote=REPORT_MISSING_INDEX,
+                            sources=(drawing.entries[key].source, *(source for source, _ in items.values())),
                         )
                     )
                 if absent or extra:

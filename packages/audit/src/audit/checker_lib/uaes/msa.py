@@ -205,6 +205,9 @@ def _same_gauge(left: str, right: str) -> bool:
     return False
 
 
+_GRR_TERMS = ("重复性和再现性", "重复性与再现性", "重复性及再现性", "repeatability", "r&r", "grr")
+
+
 @dataclass
 class Report:
     """One analysis report (a GR&R report, a Kappa/attribute study or a Cg/Cgk sheet) of one MSA original."""
@@ -298,6 +301,15 @@ class PlanTable:
     places: tuple[Place, ...]
 
 
+@dataclass(frozen=True)
+class PlanSubject:
+    serial: str
+    gauge: str
+    part: str
+    candidates: tuple[str, ...]
+    feature: str
+
+
 @dataclass
 class PlanRow:
     item: Any
@@ -323,6 +335,34 @@ class PlanRow:
     @property
     def gauge(self) -> str:
         return self.values.get("量具名称", "")
+
+    @property
+    def subject(self) -> PlanSubject:
+        return PlanSubject(_c(self.values.get("序号")), _c(self.gauge), self.part_number, self.part_candidates, _c(self.values.get("特性名称")))
+
+
+def _plan_copies(rows: list[PlanRow]) -> list[PlanRow]:
+    """Only copies of one subject across files can share a plan entry. Retain every instrument number."""
+    first = rows[0]
+    if all(row.item == first.item for row in rows):
+        return rows
+    parts = tuple(row.fields["零件号"] for row in rows if row.item != first.item and "零件号" in row.fields)
+    spelling: dict[str, str] = {}
+    numbers: dict[str, list[str]] = {}
+    places: dict[str, list[Place]] = {}
+    for row in rows:
+        number = _text(row.values.get("量具编号"))
+        if not _c(number) or _c(number) in _PLACEHOLDERS | _DECLARED_NA or UNREADABLE in number:
+            continue
+        number = spelling.setdefault(_c(number), number)
+        files = numbers.setdefault(number, [])
+        if (name := original_name(row.item)) not in files:
+            files.append(name)
+        if place := row.fields.get("量具编号"):
+            places.setdefault(number, []).append(place)
+    if len(numbers) <= 1:
+        return [replace(first, copy_parts=parts)]
+    return [replace(first, copy_parts=parts, copy_numbers={key: tuple(files) for key, files in numbers.items()}, copy_places={key: tuple(refs) for key, refs in places.items()})]
 
 
 @dataclass
@@ -898,53 +938,46 @@ class MsaFacts(TableRead):
     def all_reports(self, ctx: RuleContext) -> list[Report]:
         return [report for item in self.suite() for report in self.reports_of(ctx, item)]
 
+    def excluded_studies(self, gauge: str, part: str, kinds: tuple[str, ...]) -> tuple[EvidenceSource, ...]:
+        """Each suite member must be accounted for. A different gauge, part or study method excludes a report. A conclusion alone cannot."""
+        reports = self.all_reports(self.scope)
+        if {version_of(report.item) for report in reports} != {version_of(item) for item in self.suite()}:
+            return ()
+        exclusions: list[EvidenceSource] = []
+        for report in reports:
+            values: Iterable[str]
+            if report.names and not report.named(gauge):
+                role, values = "gauge", report.names
+            elif report.subject_codes and part not in report.subject_codes:
+                role, values = "part", report.subject_codes
+            elif report.kind == "Kappa" and report.kind not in kinds and not any(term in report.text for term in _GRR_TERMS):
+                # The metric label identifies the method. A numeric score by itself cannot.
+                role, values = "method", (report.kind,)
+            else:
+                return ()
+            if any(UNREADABLE in value or _c(value) in _PLACEHOLDERS | _DECLARED_NA for value in values):
+                return ()
+            observed = self.observation_sources(report, role, values)
+            if {value for value, _, _ in observed} != set(values):
+                return ()
+            exclusions.extend(source for _, source, _ in observed)
+        return tuple(dict.fromkeys(exclusions))
+
     def suite_plan(self, ctx: RuleContext) -> tuple[list[PlanRow], Any, list[str]]:
         """(the union of the suite's plan rows, the suite's main file, files whose scanned pages leave open whether they
         hold a plan: pages without a text layer, or a gauge list heading the transcription could not read)."""
-        rows: list[PlanRow] = []
+        subjects: dict[PlanSubject, list[PlanRow]] = {}
+        suite = self.suite()
         main, scanned = None, []
-        seen: dict[tuple, PlanRow] = {}
-        # Per kept row: each readable gauge number its copies write (compacted) -> (as written, files writing it).
-        numbers: dict[tuple, dict[str, tuple[str, list[str]]]] = {}
-        places: dict[tuple, dict[str, list[Place]]] = {}
-        parts: dict[tuple, list[Place]] = {}
-        for item in self.suite():
+        for item in suite:
             found, tables = self.plans(ctx, item)
             if tables and main is None:
                 main = item
             if not tables and (self.unread_pages(item) or self.unreadable_lists(ctx, item)):
                 scanned.append(original_name(item))
             for row in found:
-                key = (_c(row.values.get("序号")), _c(row.gauge))
-                if key not in seen:
-                    seen[key] = row
-                    rows.append(row)
-                kept = seen[key]
-                if (row.part_number, _c(row.values.get("特性名称"))) != (kept.part_number, _c(kept.values.get("特性名称"))):
-                    continue  # Not a copy of the kept row.
-                if row is not kept and original_name(item) != original_name(kept.item) and (place := row.fields.get("零件号")) is not None:
-                    parts.setdefault(key, []).append(place)
-                number = _text(row.values.get("量具编号"))
-                if not _c(number) or _c(number) in _PLACEHOLDERS | _DECLARED_NA or UNREADABLE in number:
-                    continue
-                files = numbers.setdefault(key, {}).setdefault(_c(number), (number, []))[1]
-                if original_name(item) not in files:
-                    files.append(original_name(item))
-                if (place := row.fields.get("量具编号")) is not None:
-                    places.setdefault(key, {}).setdefault(_c(number), []).append(place)
-        for key, written in numbers.items():
-            if len(written) > 1 and len({name for _, files in written.values() for name in files}) > 1:
-                at = next(i for i, row in enumerate(rows) if row is seen[key])
-                where = places.get(key, {})
-                rows[at] = replace(
-                    seen[key],
-                    copy_numbers={number: tuple(files) for number, files in written.values()},
-                    copy_places={number: tuple(where.get(compacted, ())) for compacted, (number, _files) in written.items()},
-                )
-        for key, found_parts in parts.items():
-            at = next(i for i, row in enumerate(rows) if (_c(row.values.get("序号")), _c(row.gauge)) == key)
-            rows[at] = replace(rows[at], copy_parts=tuple(found_parts))
-        return rows, main or self.suite()[0], scanned
+                subjects.setdefault(row.subject, []).append(row)
+        return [row for group in subjects.values() for row in _plan_copies(group)], main or suite[0], scanned
 
     def file_gauges(self, ctx: RuleContext, item: Any, void: Callable[[Report], bool] | None = None) -> list[str]:
         """The gauges a suite file is about: those its reports name, then the one its file name names. A file whose
@@ -1542,7 +1575,7 @@ class MsaFacts(TableRead):
             kind = "Kappa"
         elif has("计数型") and any(_CONCLUSION_LABEL.match(word) for word in words):
             kind = "Attr"
-        elif has("重复性和再现性", "重复性与再现性", "重复性及再现性", "repeatability", "r&r", "grr") and any(_CONCLUSION_LABEL.match(word) for word in words):
+        elif has(*_GRR_TERMS) and any(_CONCLUSION_LABEL.match(word) for word in words):
             kind = "GRR"
         else:
             return None
@@ -1713,6 +1746,7 @@ class MsaFacts(TableRead):
                         report.conclusions.append(inline or original(row, c))
                         report.observed("conclusion", report.conclusions[-1], (ws, row, c))
                 elif word == "kappa" or ("kappa" in word and any(term in word for term in ("总体", "整体", "overall"))):
+                    report.observations.setdefault("method", []).append(("Kappa", (ws, row, column)))
                     for c, value in self.right(grid, row, column):
                         if re.fullmatch(r"-?\d+(?:\.\d+)?", _c(value)):
                             number = Decimal(_c(value))
@@ -1874,6 +1908,8 @@ class MsaFacts(TableRead):
                 for box, line in regions:
                     word = _c(line)
                     if word in {"kappa", "overallkappa"}:
+                        cite_value(report, box, line, line)
+                        report.observations.setdefault("method", []).append(("Kappa", report.pdf_evidence[-1]))
                         for where, raw in row_values(box):
                             if re.fullmatch(r"-?\d+(?:\.\d+)?", _c(raw)):
                                 amount = Decimal(_c(raw))

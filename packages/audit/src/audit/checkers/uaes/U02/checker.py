@@ -6,7 +6,7 @@ from audit.checker_lib.uaes.resources.measurement_comparison import FIELDS, FORM
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, clause
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, Met, ReadScope, Undetermined, UnreadGap, Violated, observed_defect
 from audit.tools.audit_diagnostics import visual_field_defect, visual_witnesses
 from audit.tools.locate import form_labels
 from audit.tools.read import FormInputError
@@ -22,20 +22,6 @@ def _read(sources: tuple[EvidenceSource, ...]) -> ReadScope:
 
 def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...]) -> Undetermined:
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
-
-
-def _defect(
-    point_id: str,
-    requirement: str,
-    observation: str,
-    quote: str,
-    sources: tuple[EvidenceSource, ...],
-    fallback: tuple[EvidenceSource, ...] = (),
-) -> Violated | Undetermined:
-    """A located absence is a defect; one without a located witness is only an open reading."""
-    if not sources:
-        return _gap(point_id, requirement, observation + "，但缺少可定位的原件依据，需人工复核", fallback)
-    return Violated(defect=ScopeDefect(point_id=point_id, requirement=requirement, observation=observation, rule_quote=quote, scope=_read(sources), sources=sources))
 
 
 @clause("MCMP:1", title="测量比较报告四方签字与供应商印章", formats=FORMATS)
@@ -72,7 +58,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         located = labels.searched or labels.sources
         return finish(
             tuple(
-                _defect(
+                observed_defect(
                     f"missing-label:{label}",
                     "文件中有测量比较报告，标题写明“测量比较报告”" if label == TITLE else f"报告底部有“{label}”字段，对应区域有签字" + ("并加盖供应商有效印章" if label == "供应商" else ""),
                     "没有“测量比较报告”标题" if label == TITLE else f"报告底部没有“{label}”字段",
@@ -95,7 +81,6 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
 
     checks = [*((f"sign_{index}", name, "签字") for index, name in enumerate(SIGNERS)), ("supplier_seal", "供应商", "供应商有效印章")]
     outcomes: list[Violated | Undetermined | Met] = []
-    shared_area = reading.sources if not reading.observations and len(reading.sources) == 1 else ()
     for key, role, mark in checks:
         state = reading.state(key)
         if state == "absent":
@@ -106,7 +91,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
                     requirement=f"“{role}”区域有{mark}",
                     observation=f"“{role}”区域没有{mark}",
                     rule_quote=quote,
-                    witnesses=visual_witnesses(reading, key, False) or shared_area,
+                    witnesses=visual_witnesses(reading, key, False),
                     fallback=reading.sources,
                 )
             )

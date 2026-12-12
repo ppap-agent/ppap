@@ -5,7 +5,7 @@ from audit.checker_lib.uaes.packaging import SIGNERS, missing_sections, sign_fie
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, clause, read_failure
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, Met, ReadScope, Undetermined, UnreadGap, Violated, observed_defect
 from audit.tools.audit_diagnostics import visual_field_defect, visual_witnesses
 from audit.tools.compare import all_of
 from audit.tools.read import read_form_text
@@ -29,14 +29,6 @@ def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, 
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
-def _defect(point_id: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...]) -> Violated | Undetermined:
-    """A located absence is a defect; one without a located witness is only an open reading."""
-    if not sources:
-        return _gap(point_id, requirement, observation + "，但缺少可定位的原件依据，需人工复核")
-    scope = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
-    return Violated(defect=ScopeDefect(point_id=point_id, requirement=requirement, observation=observation, rule_quote=quote, scope=scope, sources=sources))
-
-
 @clause("PKG:1", title="包装方案标题、六个内容块与供应商签署", formats=frozenset({".xlsx", ".xlsm", ".xls", ".docx", ".pdf"}))
 def required_content_and_marks(doc: Original, batch: GroupContextInput) -> PreparedProof:
     form = read_form_text(doc)
@@ -58,7 +50,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
         if missing and not complete:
             outcomes.append(_gap("content-unread", labels, f"未能在可读取内容中确认{labels}，原件仍有未读取内容", scope))
         else:
-            outcomes.extend(_defect(f"content:{label}", _content_requirement(label), f"原件缺少{label}", _CONTENT_QUOTE, scope) for label in missing)
+            outcomes.extend(observed_defect(f"content:{label}", _content_requirement(label), f"原件缺少{label}", _CONTENT_QUOTE, scope) for label in missing)
             if missing and not assessed:
                 outcomes.append(_gap("content-unassessed", "六个内容块", "文件缺少“包装方案”内容标题，其余正文未归类读取，未据此判断各内容块是否缺失", scope))
 
@@ -71,7 +63,8 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
             outcomes.append(_gap("slot-unread", f"供应商{labels}签署栏", "原件仍有未读取内容", scope))
         else:
             outcomes.extend(
-                _defect(f"slot:{role}", f"设供应商“{role}”签署栏，栏内手写签字", f"原件中没有“{role}”签署栏" if roles else f"原件中没有供应商“{role}”签署栏", _MARKS_QUOTE, scope) for role in absent
+                observed_defect(f"slot:{role}", f"设供应商“{role}”签署栏，栏内手写签字", f"原件中没有“{role}”签署栏" if roles else f"原件中没有供应商“{role}”签署栏", _MARKS_QUOTE, scope)
+                for role in absent
             )
     if roles:
         marks, failure = read_visual_fields(batch.by_audit_id[doc.file_version_id], sign_fields(roles), native=False)
@@ -87,7 +80,6 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
         else:
             signed = {role: is_present(marks.state(f"sign_{i}"), unreadable=None) for i, role in enumerate(roles)}
             seal = is_present(marks.state("seal"), unreadable=None)
-            shared_area = marks.sources if not marks.observations and len(marks.sources) == 1 else ()
             if all_of((*signed.values(), seal)) is not True:
                 for i, role in enumerate(roles):
                     if signed[role] is False:
@@ -97,7 +89,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
                                 requirement=f"供应商“{role}”栏手写签字（纯打印体姓名不算，电子手写签名也算）",
                                 observation=f"“{role}”栏没有手写签字",
                                 rule_quote=_MARKS_QUOTE,
-                                witnesses=visual_witnesses(marks, f"sign_{i}", False) or shared_area,
+                                witnesses=visual_witnesses(marks, f"sign_{i}", False),
                                 fallback=marks.sources,
                             )
                         )
@@ -110,18 +102,12 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
                             requirement="签署区盖受控印章或公章（电子签章也算），一处即可；章面没有“受控”字样的普通部门专用章（如“质量部专用章”）不算",
                             observation="编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章",
                             rule_quote=_MARKS_QUOTE,
-                            witnesses=visual_witnesses(marks, "seal", False) or shared_area,
+                            witnesses=visual_witnesses(marks, "seal", False),
                             fallback=marks.sources,
                         )
                     )
                 elif seal is None:
                     outcomes.append(_gap("seal", "签署区的受控印章或公章", "尚未从原件核实，需人工复核", marks.sources))
-            elif marks.observations:
-                for i, role in enumerate(roles):
-                    if not visual_witnesses(marks, f"sign_{i}", True):
-                        outcomes.append(_gap(f"sign:{role}", f"“{role}”栏手写签字", "缺少该栏专属的可定位目视依据，需人工复核", marks.sources))
-                if not visual_witnesses(marks, "seal", True):
-                    outcomes.append(_gap("seal", "签署区的受控印章或公章", "缺少印章专属的可定位目视依据，需人工复核", marks.sources))
 
     sources = tuple(reads.sources)
     if errors and not any(isinstance(outcome, Violated) for outcome in outcomes):

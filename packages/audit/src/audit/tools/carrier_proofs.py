@@ -43,6 +43,7 @@ from audit.checker_core import _contains_excerpt
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
+from audit.engine.rule_engine.context import unable
 from audit.engine.runtime import get_runtime
 from audit.evidence import TextWindow, inspect_text_window, native_pdf_cells, resolve
 from audit.kinds import PpapDocumentType
@@ -421,29 +422,10 @@ class CarrierWorkbook:
         pages = self.doc.snapshot.get("pages") or ()
         return tuple(str(page.get("text") or "") for page in pages if isinstance(page, Mapping))
 
-    def fallback_source(self) -> EvidenceSource:
-        snap = self.doc.snapshot
-        if self.source_format in {"xlsx", "xlsm", "xls"}:
-            tables = snap.get("tables") or ()
-            if tables:
-                sheet_name = str(tables[0]["id"])
-                loc = ExcelCell(sheet=sheet_name, cell="A1")
-                try:
-                    obs = resolve(snap, loc)
-                except ValueError:
-                    obs = None
-                if obs is not None and obs.known:
-                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=loc, excerpt="\n".join(obs.values)[:500])
-        elif self.source_format == "pdf":
-            pages = snap.get("pages") or ()
-            if pages:
-                first_text = str(pages[0].get("text") or "").strip()
-                if first_text:
-                    line = first_text.splitlines()[0].strip()[:200]
-                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=PdfPage(page=1), excerpt=line)
-        elif self.source_format == "docx":
-            return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan(part="word/document.xml"))
-        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan())
+    def file_scope(self) -> EvidenceSource:
+        """A search of the whole original has no implied first cell or first page."""
+        locator = FileSpan(part="word/document.xml") if self.source_format == "docx" else FileSpan()
+        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=locator)
 
     @staticmethod
     def _pdf_excerpt_candidates(raw_excerpt: str) -> list[str]:
@@ -471,7 +453,8 @@ class CarrierWorkbook:
     def _native_pdf_cells(self) -> dict[tuple[int, tuple[float, ...]], tuple[PdfCell, str]]:
         return native_pdf_cells(self.doc.snapshot)
 
-    def _pdf_cell_source(self, loc: ExcelCell, excerpt: str) -> EvidenceSource | None:
+    def printed_cell(self, loc: ExcelCell, *, letters_only: bool = False) -> EvidenceSource | None:
+        """Read the complete printed field at a mapped position, independently of the converted value."""
         if self.conversion_artifact is None or self.workbook is None or loc.sheet not in self.workbook.sheetnames:
             return None
         sheet = self.workbook.sheetnames.index(loc.sheet)
@@ -479,7 +462,6 @@ class CarrierWorkbook:
         if where is None:
             return None
         native = self._native_pdf_cells.get(where)
-        raw = excerpt.strip()
         if native is not None:
             locator: PdfCell | PdfPage
             locator, original = native
@@ -495,9 +477,20 @@ class CarrierWorkbook:
                 if not valid_pdf_bbox(list(bounds), page.rect.width, page.rect.height):
                     return None
                 original = str(page.get_text(clip=fitz.Rect(bounds))).strip()
-            if not raw and graphic_inside(str(self.doc.path), page_number, list(bounds), 1.0):
+            if not original and graphic_inside(str(self.doc.path), page_number, list(bounds), 1.0, letters_only=letters_only):
                 return None
             locator = PdfPage(page=page_number, region=bounds)
+        original = original.strip()
+        if len(original) > 500:
+            return None
+        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=locator, excerpt=original)
+
+    def _pdf_cell_source(self, loc: ExcelCell, excerpt: str) -> EvidenceSource | None:
+        source = self.printed_cell(loc)
+        if source is None:
+            return None
+        original = source.excerpt
+        raw = excerpt.strip()
         matched = original.strip() == raw or any(_contains_excerpt(candidate, original) and _contains_excerpt(original, candidate) for candidate in self._pdf_excerpt_candidates(raw))
         if not matched:
             try:
@@ -506,7 +499,23 @@ class CarrierWorkbook:
                 pass
         if not matched:
             return None
-        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=locator, excerpt=original.strip()[:500])
+        return source
+
+    def _pdf_scope(self, loc: ExcelSheet | ExcelRange) -> tuple[EvidenceSource, ...]:
+        """A converted search may span several pages. Never use a page as a cell value."""
+        if self.workbook is None or self.conversion_artifact is None or loc.sheet not in self.workbook.sheetnames:
+            return ()
+        sheet = self.workbook.sheetnames.index(loc.sheet)
+        cells = self.conversion_artifact.cell_regions.get(sheet, {})
+        if isinstance(loc, ExcelRange):
+            top, left = _coord_to_row_col(loc.start)
+            bottom, right = _coord_to_row_col(loc.end)
+            pages = {page for address, (page, _) in cells.items() for row, col in [_coord_to_row_col(address)] if top <= row <= bottom and left <= col <= right}
+        else:
+            pages = {page for page, _ in cells.values()}
+        if not cells and len(self.page_texts()) == 1:
+            pages = {1}
+        return tuple(EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=PdfPage(page=number)) for number in sorted(pages))
 
     def try_translate_source(self, source: EvidenceSource) -> EvidenceSource | None:
         if source.file_version_id != self.file_version_id or source.kind != "structure":
@@ -523,6 +532,8 @@ class CarrierWorkbook:
                 max_r, max_c = max(1, int(table["rows"])), max(1, int(table["cols"]))
                 r1, c1 = _coord_to_row_col(loc.start)
                 r2, c2 = _coord_to_row_col(loc.end)
+                if r1 > max_r or c1 > max_c or r1 > r2 or c1 > c2:
+                    return None
                 cr2, cc2 = min(max(1, r2), max_r), min(max(1, c2), max_c)
                 cr1, cc1 = min(max(1, r1), cr2), min(max(1, c1), cc2)
                 clamped = ExcelRange(sheet=loc.sheet, start=ref(cr1, cc1), end=ref(cr2, cc2))
@@ -577,7 +588,8 @@ class CarrierWorkbook:
             if isinstance(loc, ExcelCell):
                 return self._pdf_cell_source(loc, source.excerpt)
             if isinstance(loc, (ExcelSheet, ExcelRange)):
-                return self.fallback_source()
+                pages = self._pdf_scope(loc)
+                return pages[0] if len(pages) == 1 else None
             if isinstance(loc, FileSpan) and source.excerpt.strip():
                 for number, text in enumerate(self.page_texts(), 1):
                     if _contains_excerpt(source.excerpt, text):
@@ -595,11 +607,32 @@ class CarrierWorkbook:
             return matched
         if unread and self.source_format in {"xlsx", "xlsm", "xls"} and isinstance(source.locator, ExcelCell):
             return source.model_copy(update={"excerpt": ""})
-        return self.fallback_source()
+        if unread:
+            if isinstance(source.locator, ExcelCell) and self.source_format == "pdf":
+                area = source.model_copy(update={"locator": ExcelRange(sheet=source.locator.sheet, start=source.locator.cell, end=source.locator.cell), "excerpt": ""})
+                return self.try_translate_source(area) or self.file_scope()
+            return self.file_scope()
+        raise unable("未能在原件中定位所查字段。")
+
+    def located_sources(self, sources: Sequence[EvidenceSource]) -> tuple[EvidenceSource, ...]:
+        located: list[EvidenceSource] = []
+        for source in sources:
+            if self.source_format == "pdf" and source.file_version_id == self.file_version_id and isinstance(source.locator, (ExcelSheet, ExcelRange)):
+                if not (pages := self._pdf_scope(source.locator)):
+                    return ()
+                located.extend(pages)
+                continue
+            match = self.try_translate_source(source)
+            if match is None:
+                return ()
+            located.append(match)
+        return tuple(dict.fromkeys(located))
 
     def translate_scope(self, scope: ReadScope) -> ReadScope:
         unread = tuple(gap.model_copy(update={"sources": tuple(dict.fromkeys(self.translate_source(s, unread=True) for s in gap.sources))}) for gap in scope.unread)
-        searched = tuple(dict.fromkeys(self.translate_source(s) for s in scope.searched_sources))
+        searched = self.located_sources(scope.searched_sources)
+        if scope.searched_sources and not searched:
+            unread += (UnreadGap(point_id="original-scope", scope_label="原件范围", reason="未能确认已检查区域在原件中的位置。"),)
         return scope.model_copy(update={"unread": unread, "searched_sources": searched})
 
     def translate_fact(self, fact: RawFact[_T]) -> RawFact[_T]:
@@ -608,10 +641,10 @@ class CarrierWorkbook:
             if matched is None:
                 if self.source_format in {"xlsx", "xlsm", "xls"} and isinstance(fact.source.locator, ExcelCell):
                     return Unread("原件单元格的内容未能核实", fact.source.model_copy(update={"excerpt": ""}))
-                if self.source_format == "pdf" or self.source_format == "docx" and fact.raw is not None and str(fact.raw).strip():
-                    return Unread("转换单元格内容未能在原件定位核实，需人工复核", self.fallback_source())
-                matched = self.fallback_source()
-            label = self.translate_source(fact.label_source) if fact.label_source is not None else None
+                return Unread("转换单元格内容未能在原件定位核实，需人工复核", self.translate_source(fact.source, unread=True))
+            label = self.try_translate_source(fact.label_source) if fact.label_source is not None else None
+            if fact.label_source is not None and label is None:
+                return Unread("未能在原件中定位字段标签", matched)
             return Read(fact.raw, matched, label, fact.inline_label)
         if isinstance(fact, Unread):
             src = self.translate_source(fact.source, unread=True) if fact.source is not None else None
@@ -818,7 +851,12 @@ class CarrierWorkbook:
                     {role: (unit, self.translate_source(src)) for role, (unit, src) in row.units.items()},
                 )
             )
-        translated_headers = {role: self.translate_source(src) for role, src in headers.items()}
+        translated_headers = {}
+        for role, source in headers.items():
+            if matched := self.try_translate_source(source):
+                translated_headers[role] = matched
+            else:
+                row_gaps.append(UnreadGap(point_id=f"{sheet.title}!header/{role}", scope_label=f"表头“{role}”", reason="未能确认表头在原件中的位置。"))
         translated_scope = self.translate_scope(scope)
         if row_gaps:
             translated_scope = translated_scope.model_copy(update={"checked": max(0, translated_scope.checked - len(row_gaps)), "unread": (*translated_scope.unread, *row_gaps)})
@@ -1139,7 +1177,7 @@ def open_related_carriers(
             mode="missing",
             document=name,
             checked_versions=tuple(sorted({own, *batch.by_audit_id})),
-            sources=(target_carrier.fallback_source(),),
+            sources=(target_carrier.file_scope(),),
         )
         yield (), Violated(defect=defect)
         return
@@ -1194,7 +1232,7 @@ def unique_point_id(seen: set[str], base: str) -> str:
 def issue_proof(carrier: CarrierWorkbook, *, rule_text: str, requirement: str, preferred_quotes: Sequence[str] = ()) -> ClauseProof:
     """Convert a CarrierOpenIssue (PDF unconfirmed table or DOCX missing/ambiguous table) into a ClauseProof."""
     assert carrier.issue is not None
-    src = carrier.fallback_source()
+    src = carrier.file_scope()
     if carrier.issue.kind == "unable":
         gap = UnreadGap(point_id="table-unconfirmed", scope_label=requirement, reason=carrier.issue.reason, sources=(src,))
         return ClauseProof(outcomes=(Undetermined(gap=gap),))
@@ -1223,7 +1261,9 @@ def violated_non_empty(
     scope: ReadScope | None = None,
     observation: str | None = None,
 ) -> Violated | Undetermined:
-    translated = carrier.translate_source(source)
+    translated = carrier.try_translate_source(source)
+    if translated is None:
+        return undetermined_unread(carrier, point_id=point_id, merge_scope=merge_scope, scope_label=field, reason="未能定位原件中的字段，无法判定是否空白。")
     rq = quote_clause(rule_text, *preferred_quotes)
     actual = translated.excerpt
     expect = NonEmptyExpect(blank_tokens=tuple(blank_tokens))
@@ -1246,8 +1286,7 @@ def violated_non_empty(
             )
         )
     obs = observation or (f"“{field}”填写为“{actual.strip()}”，未填写有效值" if actual.strip() else f"“{field}”为空白")
-    witness = translated if not (isinstance(translated.locator, PdfPage) and not actual.strip()) else carrier.fallback_source()
-    return violated_scope(carrier, point_id=point_id, merge_scope=merge_scope, requirement=f"“{field}”必须填写有效内容", observation=obs, rule_text=rq, sources=(witness,), scope=scope)
+    return violated_scope(carrier, point_id=point_id, merge_scope=merge_scope, requirement=f"“{field}”必须填写有效内容", observation=obs, rule_text=rq, sources=(translated,), scope=scope)
 
 
 def check_calendar_day(
@@ -1295,7 +1334,9 @@ def violated_scope(
     merge_scope: MergeScope = "clause",
     scope: ReadScope | None = None,
 ) -> Violated | Undetermined:
-    translated = tuple(dict.fromkeys(carrier.translate_source(s) for s in sources)) or (carrier.fallback_source(),)
+    translated = carrier.located_sources(sources or (scope.searched_sources if scope else ()))
+    if not translated:
+        return undetermined_unread(carrier, point_id=point_id, merge_scope=merge_scope, scope_label=requirement, reason="缺少该检查点的完整原件依据。")
     if scope is not None and not scope.is_complete:
         unread_sources = tuple(source for gap in scope.unread for source in gap.sources)
         reason = "；".join(dict.fromkeys(gap.reason for gap in scope.unread)) or f"仅核查 {scope.checked}/{scope.total} 项"
@@ -1341,8 +1382,13 @@ def undetermined_unread(
     )
 
 
-def met_outcome(carrier: CarrierWorkbook, *witnesses: EvidenceSource, summary: str = "") -> Met:
-    translated = tuple(dict.fromkeys(carrier.translate_source(s) for s in witnesses)) or (carrier.fallback_source(),)
+def met_outcome(carrier: CarrierWorkbook, *witnesses: EvidenceSource, summary: str = "", scope: ReadScope | None = None, points: set[str] | None = None) -> Met | Undetermined:
+    if not witnesses and scope and scope.is_complete and scope.empty_basis:
+        witnesses = scope.searched_sources
+    translated = carrier.located_sources(witnesses)
+    if not translated:
+        point = unique_point_id(points, "unverified") if points is not None else "unverified"
+        return undetermined_unread(carrier, point_id=point, scope_label="原件事实", reason="缺少该检查点的完整原件依据。", sources=witnesses)
     return Met(witnesses=translated, summary=summary)
 
 

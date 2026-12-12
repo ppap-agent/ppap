@@ -1393,3 +1393,27 @@ def test_dvp_ambiguous_result_column_is_not_missing(tmp_path):
     workbook.active["Q7"] = "试验结果"
     workbook.active.merge_cells("Q7:Q8")
     assert check(tmp_path, workbook, "L02", 6).status == "UNABLE"
+
+
+@pytest.mark.parametrize(("picture_row", "expected"), [(2, "PASS"), (3, "NG"), (5, "NG")])
+def test_phase_picture_columns_override_the_sheet_wide_picture_test(tmp_path, picture_row, expected):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "试验报告"
+    sheet.append(["序号", "试验报告编号", "试验前图片", "试验中图片", "试验后图片"])
+    sheet.append([1, "R-001", "见图", "见图", "见图"])
+    sheet.append([None, "说明"])
+    sheet.append([2, "R-002", "见图", "见图", "见图"])
+    for column in "CDE":
+        sheet.add_image(picture(), f"{column}{picture_row}")
+    assert check(tmp_path, workbook, "L03", 5).status == expected
+
+
+@pytest.mark.parametrize(("label", "expected"), [("After the tes", "NG"), ("After the test", "PASS")])
+def test_phase_label_requires_complete_words_and_has_no_row_cutoff(tmp_path, label, expected):
+    workbook = dpvr()
+    sheet = workbook.active
+    sheet["A5"], sheet["C5"] = "试验前", "试验中"
+    sheet["E221"] = label
+    sheet.add_image(picture(), "A6")
+    assert check(tmp_path, workbook, "L03", 5).status == expected

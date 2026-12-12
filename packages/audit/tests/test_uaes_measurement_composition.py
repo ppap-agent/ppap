@@ -1354,3 +1354,48 @@ def test_unread_plan_heading_cannot_prove_absence_of_a_required_column(tmp_path,
         assert any(isinstance(p, UnreadGap) and any(getattr(s.locator, "cell", None) == "F1" for s in p.sources) for p in points)
         if gauge is None:
             assert any(isinstance(p, TargetDefect) and p.source.locator.cell == "E2" for p in points)
+
+
+@pytest.mark.parametrize(("part", "feature", "number"), [("F1-0042", "12±0.1 mm", "ID-2"), ("F1-0043", "10±0.1 mm", "ID-2"), ("F1-0042", "10±0.1 mm", "ID-3")])
+def test_same_serial_and_gauge_do_not_erase_a_second_plan_obligation(tmp_path, part, feature, number):
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "10±0.1 mm", "卡尺", "ID-2", "GR&R"], [1, part, feature, "卡尺", number, "GR&R"]]
+    report = [["重复性与再现性"], ["零件号", "F1-0042"], ["量具名称", "卡尺"], ["测量参数", "10±0.1 mm"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+    target = source(tmp_path, "same-serial", [("计划", plan), ("GRR", report)])
+    result = clause_2(target)
+    assert result.status == "NG", result.suggestions
+    if number == "ID-3":
+        assert "份数不足" in result.suggestions
+
+
+def test_missing_feature_study_needs_the_entire_candidate_inventory(tmp_path):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    def study(name, gauge):
+        return source(tmp_path, name, [("GRR", [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", gauge], ["测量参数", "壁厚"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]])])
+
+    target, second = study("a", "卡尺"), study("b", "高度规")
+    pg = source(tmp_path, "feature", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", "千分尺"]])])
+
+    def check(*reports):
+        return clause_6(target, group(("测量系统分析评价", [target, *reports]), ("E12", [pg])))
+
+    result = check(second)
+    assert result.status == "NG"
+    (missing,) = found(result, ScopeDefect)
+    assert {s.file_version_id for s in missing.sources} == {"a", "b", "feature"}
+    assert check(second, study("c", "千分尺")).status == "PASS"
+    assert check(second, study("d", None)).status == "UNABLE"
+
+
+@pytest.mark.parametrize(("gauge", "extra", "expected"), [("千分尺", None, "NG"), ("塞规", None, "UNABLE"), ("千分尺", "%GRR", "UNABLE")])
+def test_exclusion_requires_an_identified_incompatible_study(tmp_path, gauge, extra, expected):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    target = source(tmp_path, "a", [("GRR", [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]])])
+    other = source(tmp_path, "b", [("Kappa", [["Kappa分析"], ["零件号", "AB-4"], ["结论", "Acceptable"], ["Kappa", 0.7, 0.7], [extra, 4.5]])])
+    pg = source(tmp_path, "feature", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", gauge]])])
+    result = clause_6(target, group(("测量系统分析评价", [target, other]), ("E12", [pg])))
+    assert result.status == expected
+    if expected == "NG":
+        (missing,) = found(result, ScopeDefect)
+        assert any(s.file_version_id == "b" and s.excerpt == "Kappa" for s in missing.sources)

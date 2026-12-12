@@ -378,10 +378,21 @@ def workbook_cell_sources(path: str, spec, workbook) -> tuple[dict[tuple[int, in
     return converted_cell_sources(extraction) if match else {}, extraction.spec.extraction.line_tolerance
 
 
-def graphic_inside(path: str, page_number: int, bbox: list[float], tolerance: float) -> bool:
-    """Whether an image or a non-border stroke lies inside one cell of a PDF page."""
+def graphic_inside(path: str, page_number: int, bbox: list[float], tolerance: float, *, letters_only: bool = False) -> bool:
+    """A full-width horizontal divider cannot encode a letter. It can still be a mark."""
     drawings, images, corners = _page_graphics(path, page_number)
-    return any(_intersects(bbox, image) for image in images) or any(_vector_inside(drawing, bbox, tolerance, corners) for drawing in drawings)
+    if any(_intersects(bbox, image) for image in images):
+        return True
+    for drawing in drawings:
+        if not _vector_inside(drawing, bbox, tolerance, corners):
+            continue
+        items = drawing["items"]
+        if letters_only and len(items) == 1 and items[0][0] == "re" and drawing.get("fill") is not None:
+            left, top, right, bottom = items[0][1]
+            if left <= bbox[0] and right >= bbox[2] and bottom - top <= tolerance:
+                continue
+        return True
+    return False
 
 
 @functools.lru_cache(maxsize=32)

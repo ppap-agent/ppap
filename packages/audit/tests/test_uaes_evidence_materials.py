@@ -208,8 +208,14 @@ def test_unlocated_required_role_stays_unknown_when_other_signatures_present(tmp
     )
 
     def visual(item, fields, witness, **kwargs):
-        witness({"kind": "xlsx_cell", "sheet": "装配件 材料及分供方清单", "cell": "B2"}, "签署", visual=True)
-        return dict.fromkeys(fields, True)
+        observed_fields_map = dict.fromkeys(fields, True)
+        for key, value in observed_fields_map.items():
+            witness(
+                {"kind": "xlsx_cell", "sheet": "装配件 材料及分供方清单", "cell": "B2", "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"},
+                "签署",
+                visual=True,
+            )
+        return observed_fields_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     item = clause_2(path)
@@ -236,8 +242,14 @@ def test_revision_record_reviser_is_not_an_extra_sign_off_column(tmp_path, monke
     path = workbook(tmp_path / "材料及分供方清单.xlsx", "装配件 材料及分供方清单", rows)
 
     def visual(item, fields, witness, **kwargs):
-        witness({"kind": "xlsx_cell", "sheet": "装配件 材料及分供方清单", "cell": "B1"}, "签署", visual=True)
-        return dict.fromkeys(fields, True)
+        observed_fields_map = dict.fromkeys(fields, True)
+        for key, value in observed_fields_map.items():
+            witness(
+                {"kind": "xlsx_cell", "sheet": "装配件 材料及分供方清单", "cell": "B1", "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"},
+                "签署",
+                visual=True,
+            )
+        return observed_fields_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     item = clause_2(path)
