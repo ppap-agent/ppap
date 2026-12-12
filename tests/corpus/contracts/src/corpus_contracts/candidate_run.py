@@ -107,6 +107,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="逐行输出 JSON")
     args = parser.parse_args(argv)
 
+    if args.json:
+        import pymupdf
+
+        pymupdf.set_messages(stream=sys.stderr)
     suites, installed = candidates(args.leaf.resolve())
     replaced = {**installed, **{suite.source_path: suite for suite in suites}}
     if args.benchmark:

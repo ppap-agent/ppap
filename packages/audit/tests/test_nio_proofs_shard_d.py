@@ -262,8 +262,8 @@ def test_issue_deadline_uses_every_date_in_the_cell_and_the_frozen_audit_instant
     audit_at = datetime(2031, 6, 15, 14, 30)
     item = run(n15.corrective_actions_complete_and_current, issues(tmp_path, rows=[["异响", "更换", written, "张三", "Yes"]]), audit_at=audit_at)
     assert item.status == expected
-    (check,) = item.proof.target_checks
-    assert check.field == "时间节点" and check.locator.cell == "C6"
+    (check,) = (checkpoint for checkpoint in item.proof.target_checks if checkpoint.field == "时间节点")
+    assert check.locator.cell == "C6"
     assert check.expect.as_of == audit_at and check.expect.policy.precision == "instant"
 
 

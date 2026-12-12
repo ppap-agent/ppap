@@ -1,5 +1,6 @@
 """Dimension value parsing and the registered L01 workbook rules."""
 
+from decimal import Decimal
 from importlib import import_module
 
 import pytest
@@ -24,12 +25,21 @@ from openpyxl import Workbook
         ("R2max", (0.0, 2.0)),
         ("5max", (0.0, 5.0)),
         ("Ra3.2", (0.0, 3.2)),
-        ("≤0.5", (0.0, 0.5)),
-        ("10min", (10.0, float("inf"))),
+        ("≤0.5", (None, 0.5)),
+        ("10min", (10.0, None)),
     ],
 )
 def test_existing_tolerance_notations(standard, expected):
-    assert parse_quality_standard_range(standard) == expected
+    interval = parse_quality_standard_range(standard)
+    assert interval is not None
+    assert (interval.lower, interval.upper) == tuple(Decimal(str(v)) if v is not None else None for v in expected)
+
+
+def test_exact_tolerance_endpoints():
+    assert parse_quality_standard_range("<0").accepts("-0.1")
+    assert not parse_quality_standard_range("<5").accepts("5")
+    assert parse_quality_standard_range("5max").accepts("5")
+    assert parse_quality_standard_range("0.8±0.1").accepts("0.7")
 
 
 @pytest.mark.parametrize(("value", "expected"), [("OK / 合格", True), ("ok", True), ("PASS", False), ("正确", False), ("OK/NG", False), (None, False)])

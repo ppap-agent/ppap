@@ -6,9 +6,9 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from uuid import UUID
 
-from audit.checker_core import verify_fact_answer_proof
-from audit.fact_questions import FactQuestion, fingerprint
-from audit.proofs import ClauseProof
+from audit.checker_core import ProofChecker, verify_fact_answer_proof
+from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
+from audit.proofs import ClauseProof, Violated
 from documents.location import location_label
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
@@ -49,10 +49,12 @@ def _same_fact(left, right):
     return all(left.get(key) == right.get(key) for key in _ANSWER_FIELDS)
 
 
-def _confirmable_proof(finding):
+def _frozen_facts(finding):
     semantic = finding["locator"].get("semantic") or {}
     if finding["status"] in {"NG", "UNABLE"} and semantic.get("diagnostic_schema_version") == "2":
         return semantic.get("clause_proof")
+    if finding["status"] == "UNABLE" and semantic.get("diagnostic_schema_version") in (None, "1") and semantic.get("fact_questions"):
+        return semantic
     return None
 
 
@@ -61,7 +63,7 @@ def _questions(findings, versions, *, results=None, answers=()):
     questions = {}
     ambiguous = set()
     for finding in findings:
-        if not (saved := _confirmable_proof(finding)):
+        if not (saved := _frozen_facts(finding)):
             continue
         location = finding["locator"]
         version, clause = location.get("file_version_id"), location.get("rule_item_id")
@@ -69,7 +71,12 @@ def _questions(findings, versions, *, results=None, answers=()):
             continue
         result = results.get(finding["item_key"]) if results else None
         pending = (result.get("clause_proof") or {}).get("fact_questions", ()) if result is not None else None
+        legacy = saved is location.get("semantic")
+        if legacy and result and result["status"] == "UNABLE":
+            pending = None
         for raw in saved.get("fact_questions", []):
+            if legacy and isinstance(raw, dict) and "merge_scope" not in raw and str(raw.get("field", "")).startswith("batch:"):
+                raw = {**raw, "merge_scope": "batch"}
             try:
                 dumped = FactQuestion.model_validate(raw).model_dump(mode="json")
             except ValidationError:
@@ -155,28 +162,66 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
     results = []
     version = question["file_version_id"]
     for finding in findings:
-        if finding["item_key"] not in question["item_keys"] or not (saved := _confirmable_proof(finding)):
+        if finding["item_key"] not in question["item_keys"] or not (saved := _frozen_facts(finding)):
             continue
         semantic = finding["locator"]["semantic"]
-        baseline = ClauseProof.model_validate(saved)
-        shown = [q.model_dump(mode="json") for q in baseline.fact_questions if q.file_version_id == version]
-        used = [answer for answer in answers if isinstance(answer["value"], bool) and any(_same_fact(answer, fact) for fact in shown)]
-        if not used:
-            continue
-        verified = verify_fact_answer_proof(
-            baseline,
-            {a["field"]: a["value"] for a in used},
-            target_version=version,
-            allowed_versions=allowed_versions or {version, *(s.file_version_id for s in baseline.cited_sources())},
-            rule_text=str(semantic.get("rule_text") or ""),
-        )
-        proof = verified.proof
-        if proof is not None:
-            pending = {q.field for q in proof.fact_questions if q.file_version_id == version}
-            used = [answer for answer in used if answer["field"] not in pending]
+        if saved is semantic:
+            # An in-flight v1 round froze an all-true formula, before clause proofs existed.
+            raw = saved.get("fact_evaluation")
+            try:
+                frozen = [FactQuestion.model_validate(q) for q in saved["fact_questions"] if q.get("file_version_id") == version]
+                evaluation = BooleanFactEvaluation.model_validate(raw) if raw else None
+            except ValidationError:
+                continue
+            if evaluation and evaluation.file_version_id != version:
+                continue
+            shown = [q.model_dump(mode="json") for q in frozen]
+            used = [a for a in answers if isinstance(a["value"], bool) and any(_same_fact(a, q) for q in shown)]
             if answers[-1] not in used:
                 continue
-        status, message = (proof.status, proof.derive_reason()) if proof is not None else ("ERR", "人工确认后的证明未通过宿主核验。")
+            values = dict(evaluation.facts) if evaluation else {}
+            applied = {a["field"]: a["value"] for a in used if a["field"] in values and values[a["field"]] is None}
+            values.update(applied)
+            false = {a["field"] for a in used if a["value"] is False and (a["field"] not in values or a["field"] in applied)}
+            defects = [q.when_false for q in frozen if q.field in false and q.when_false]
+            if evaluation:
+                defects.extend(d for field, d in evaluation.when_false.items() if field in false)
+            proof = None
+            if defects:
+                checked = ProofChecker.verify_clause_proof(
+                    ClauseProof(outcomes=tuple(Violated(defect=d) for d in dict.fromkeys(defects))),
+                    target_version=version,
+                    allowed_versions=allowed_versions or {version},
+                    rule_text=str(semantic.get("rule_text") or ""),
+                )
+                proof = checked.proof
+                status, message = (proof.status, proof.derive_reason()) if proof else ("ERR", "人工确认后的证明未通过宿主核验。")
+            elif evaluation and answers[-1]["field"] in applied:
+                status = "NG" if False in values.values() else "PASS" if all(v is True for v in values.values()) else "UNABLE"
+                message = f"根据本轮已确认的原件事实复算：{evaluation.description}（{status}）。"
+                used = [a for a in used if a["field"] in applied]
+            else:
+                continue
+        else:
+            baseline = ClauseProof.model_validate(saved)
+            shown = [q.model_dump(mode="json") for q in baseline.fact_questions if q.file_version_id == version]
+            used = [answer for answer in answers if isinstance(answer["value"], bool) and any(_same_fact(answer, fact) for fact in shown)]
+            if not used:
+                continue
+            verified = verify_fact_answer_proof(
+                baseline,
+                {a["field"]: a["value"] for a in used},
+                target_version=version,
+                allowed_versions=allowed_versions or {version, *(s.file_version_id for s in baseline.cited_sources())},
+                rule_text=str(semantic.get("rule_text") or ""),
+            )
+            proof = verified.proof
+            if proof is not None:
+                pending = {q.field for q in proof.fact_questions if q.file_version_id == version}
+                used = [answer for answer in used if answer["field"] not in pending]
+                if answers[-1] not in used:
+                    continue
+            status, message = (proof.status, proof.derive_reason()) if proof is not None else ("ERR", "人工确认后的证明未通过宿主核验。")
         entry: dict = {
             "item_key": finding["item_key"],
             "status": status,

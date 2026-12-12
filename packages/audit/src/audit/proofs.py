@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -13,11 +11,11 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
 from pydantic import Field, field_validator, model_serializer, model_validator
 
+from audit.clause_execution import record_checkpoint
 from audit.engine.checkers.date_utils import deadline_values, normalize_excel_date
 from audit.models import Artifact, EvidenceSource, Locator, _Text
 from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width
-from audit.tools.measurement_formula import MeasurementFormula, MeasurementOperands, ScoreOperands
-from audit.tools.pfmea_scores import PfmeaScoreFormula
+from audit.tools.measurement_formula import BoundFormula, BoundOperands
 from audit.tools.quantity_ir import same_spec_text
 
 if TYPE_CHECKING:
@@ -161,10 +159,10 @@ class BoundsCriterion(Artifact):
     lower_inclusive: bool = True
     upper_inclusive: bool = True
 
-    operands: MeasurementOperands | ScoreOperands | None = None
+    operands: BoundOperands | None = None
 
     @property
-    def declaration(self) -> BoundsCriterion | MeasurementFormula | PfmeaScoreFormula:
+    def declaration(self) -> BoundsCriterion | BoundFormula:
         return self.operands.formula if self.operands is not None else self
 
     @model_validator(mode="after")
@@ -200,7 +198,7 @@ class ConditionalCriterion:
     rule_quote: str | None = None
 
 
-ScalarCriterion = DeadlineCriterion | FutureDatesExpect | NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | MeasurementFormula | PfmeaScoreFormula
+ScalarCriterion = DeadlineCriterion | FutureDatesExpect | NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | BoundFormula
 
 
 class InBoundsExpect(BoundsCriterion):
@@ -455,23 +453,6 @@ class RelationCheckpoint(Artifact):
 
 
 Checkpoint = TargetCheckpoint | RelationCheckpoint
-_BOUND_CHECKS: ContextVar[set[Checkpoint] | None] = ContextVar("bound_checks", default=None)
-
-
-def record_checkpoint(check: Checkpoint) -> None:
-    if (bound := _BOUND_CHECKS.get()) is not None:
-        bound.add(check)
-
-
-@contextmanager
-def capture_checkpoints(enabled: bool) -> Iterator[set[Checkpoint] | None]:
-    """Collect the operands bound by the frozen program before it assembles the proof."""
-    bound: set[Checkpoint] | None = set() if enabled else None
-    token = _BOUND_CHECKS.set(bound)
-    try:
-        yield bound
-    finally:
-        _BOUND_CHECKS.reset(token)
 
 
 class ConflictDefect(RelationCheckpoint):
@@ -697,10 +678,8 @@ def _outcome_reason(outcome: PointOutcome) -> str:
         required = expect.violation(defect.actual) or ""
     elif isinstance(expect, EqualsExpect):
         required = f"应与{expect.authority_role}的值「{expect.authority_value}」一致"
-    elif isinstance(expect.operands, ScoreOperands):
-        operand = expect.operands
-        which = "最大值" if operand.formula.maximum else "最小值"
-        required = f"应为同一行分值（{'、'.join(map(str, operand.scores))}）的{which} {expect.lower}"
+    elif expect.operands is not None:
+        required = expect.operands.describe_bounds(expect.lower, expect.upper)
     else:
         limits = []
         if expect.lower is not None:
@@ -848,10 +827,13 @@ class ClauseProof(Artifact):
     def placeholder_counterexamples(self) -> set[EvidenceSource]:
         """Only these sources can show a displayed error without also attesting a regular value."""
         placeholders: set[EvidenceSource] = set()
-        other = set((*self._comparison_sources(), *_scope_sources(self.scope)))
+        other = set(self._comparison_sources())
         for outcome in self.outcomes:
-            if isinstance(outcome, Violated) and isinstance(point := outcome.defect, TargetDefect) and isinstance(point.expect, NonEmptyExpect):
-                if point.inline_label is None and point.actual == point.source.excerpt and point.actual in point.expect.blank_tokens:
+            if isinstance(outcome, Violated) and isinstance(point := outcome.defect, TargetDefect):
+                expect = point.expect
+                blank = isinstance(expect, NonEmptyExpect) and point.actual in expect.blank_tokens
+                invalid_number = isinstance(expect, InBoundsExpect) and expect.require_number and expect.value is None
+                if point.inline_label is None and point.actual == point.source.excerpt and (blank or invalid_number):
                     placeholders.add(point.source)
                     other.update(point.unit_sources)
                     continue

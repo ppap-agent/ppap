@@ -28,8 +28,22 @@ from audit.engine.checkers.psw_visual_evidence import PswPolicy
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, PdfCell
-from audit.proofs import ClauseProof, ConditionalCriterion, DeadlineCriterion, FutureDatesExpect, InSetExpect, Met, PointOutcome, ReadScope, ScalarExpect, TargetCheckpoint, Undetermined, Violated
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
+from audit.proofs import (
+    ClauseProof,
+    ConditionalCriterion,
+    DeadlineCriterion,
+    FutureDatesExpect,
+    InSetExpect,
+    Met,
+    NonEmptyExpect,
+    PointOutcome,
+    ReadScope,
+    ScalarExpect,
+    TargetCheckpoint,
+    Undetermined,
+    Violated,
+)
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar, rows_with_value
 from audit.tools.carrier_proofs import (
     PSW_DOCX_CONTRACT,
     CarrierWorkbook,
@@ -50,7 +64,6 @@ LI_PSW = PswPolicy(typed_signature=True, date="written_ymd", comment_below=False
 
 Proof = ClauseProof | PreparedProof
 
-MAX_DEFECTS = 40
 _NA = ("NA",)
 
 
@@ -74,7 +87,6 @@ class Ledger:
         self.diagnostics: list[EvidenceDiagnostic] = []
         self.notes: list[str] = []
         self._seen: set[str] = set()
-        self._dropped = 0
 
     def point(self, base: str) -> str:
         return unique_point_id(self._seen, base)
@@ -107,27 +119,17 @@ class Ledger:
         self.witnesses.extend(self.clean(sources))
 
     @property
-    def defects(self) -> int:
-        return sum(isinstance(outcome, Violated) for outcome in self.outcomes)
-
-    @property
     def open(self) -> bool:
         return any(isinstance(outcome, (Violated, Undetermined)) for outcome in self.outcomes)
 
-    def add(self, outcome: PointOutcome) -> None:
-        if isinstance(outcome, Violated) and self.defects >= MAX_DEFECTS:
-            self._dropped += 1
-            return
-        self.outcomes.append(outcome)
-
     def gap(self, base: str, label: str, reason: str, *sources: EvidenceSource | None) -> None:
-        self.add(undetermined_unread(self.carrier, point_id=self.point(base), scope_label=label, reason=reason, sources=self.clean(sources)))
+        self.outcomes.append(undetermined_unread(self.carrier, point_id=self.point(base), scope_label=label, reason=reason, sources=self.clean(sources)))
 
     def unread(self, base: str, label: str, fact: Unread) -> None:
         self.gap(base, label, fact.reason, fact.source)
 
     def blank(self, base: str, field: str, source: EvidenceSource, *, quotes: Sequence[str] = (), blank_tokens: Sequence[str] = (), scope: ReadScope | None = None) -> None:
-        self.add(
+        self.outcomes.append(
             violated_non_empty(
                 self.carrier,
                 point_id=self.point(base),
@@ -149,7 +151,7 @@ class Ledger:
         quotes: Sequence[str] = (),
         scope: ReadScope | None = None,
     ) -> None:
-        self.add(
+        self.outcomes.append(
             violated_scope(
                 self.carrier,
                 point_id=self.point(base),
@@ -169,16 +171,13 @@ class Ledger:
 
     def finish(self, summary: str, *, empty_basis: str | None = None) -> Proof:
         outcomes: list[PointOutcome] = list(self.outcomes)
-        notes = list(self.notes)
-        if self._dropped:
-            notes.append(f"另有{self._dropped}处同类不符合项未逐项列出")
         scope = ReadScope.combine(*self.scopes)
         if scope is not None and scope.total == 0 and not scope.empty_basis and empty_basis:
             scope = scope.model_copy(update={"empty_basis": empty_basis})
         if not outcomes:
             witnesses = tuple(dict.fromkeys(self.witnesses)) or (self.carrier.fallback_source(),)
-            outcomes.append(Met(witnesses=witnesses[:30], summary=summary))
-        return finish_carrier(self.carrier, outcomes, scope=scope, notes=notes, target_checks=self.target_checks, extra_diagnostics=self.diagnostics)
+            outcomes.append(Met(witnesses=witnesses, summary=summary))
+        return finish_carrier(self.carrier, outcomes, scope=scope, notes=self.notes, target_checks=self.target_checks, extra_diagnostics=self.diagnostics)
 
 
 def present(raw: object, *, na_blank: bool = True) -> bool:
@@ -752,6 +751,7 @@ def issue_columns(*roles: str) -> dict[str, ColumnBindSpec]:
     return {role: table[role] for role in roles}
 
 
+ISSUE_REQUIRED = NonEmptyExpect(blank_tokens=_NA)
 ISSUE_DEADLINE = DeadlineCriterion(precision="day", chinese_dates=True)
 
 
@@ -779,7 +779,17 @@ def issue_rule_1(doc: Original, rule_text: str) -> Proof:
 
 
 def _issue_rows(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet, roles: Sequence[str], requirement: str, quotes: Sequence[str]) -> RequiredTable | None:
-    table = carrier.required_table(sheet, issue_columns(*roles), roles, anchor_columns=("问题描述",), stop_tokens=_ISSUE_STOP, empty_basis="没有“问题描述”不为空的行", header_max_row=260)
+    table = carrier.required_table(
+        sheet,
+        issue_columns(*roles),
+        roles,
+        anchor_columns=("问题描述",),
+        stop_tokens=_ISSUE_STOP,
+        stop_before_field="问题描述",
+        row_filter=rows_with_value("问题描述", ISSUE_REQUIRED),
+        empty_basis="没有“问题描述”不为空的行",
+        header_max_row=260,
+    )
     ledger.scope(table.scope)
     if not table.found:
         header_defect(ledger, table, "table:header", requirement, quotes=quotes)
@@ -789,7 +799,7 @@ def _issue_rows(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet, role
 
 def _described(table: RequiredTable) -> list[DetailRow]:
     """Rows whose “问题描述” is written; blank and ``NA`` are empty."""
-    return [row for row in table.rows if present(text_of(row.fields["问题描述"]))]
+    return [row for row in table.rows if isinstance(row.fields["问题描述"], Read)]
 
 
 def issue_rule_2(doc: Original, rule_text: str) -> Proof:
@@ -855,11 +865,7 @@ def issue_rule_3(doc: Original, rule_text: str, deadline: FutureDatesExpect) -> 
             return ledger.finish("")
         for row in _described(table):
             for role in ("对应措施", "负责人"):
-                fact = row.fields[role]
-                if isinstance(fact, Unread):
-                    ledger.unread(f"r{row.row_index}:{role}", f"第{row.row_index}行“{role}”", fact)
-                elif isinstance(fact, Read) and not present(fact.raw):
-                    ledger.blank(f"r{row.row_index}:{role}", role, fact.source, quotes=quotes, blank_tokens=_NA, scope=table.scope)
+                ledger.require_scalar(f"r{row.row_index}:{role}", role, row.fields[role], ISSUE_REQUIRED, *quotes)
             ledger.require_scalar(f"r{row.row_index}:时间节点", "时间节点", row.fields["时间节点"], deadline, "“比当前时间晚”指晚于审核当天")
         return ledger.finish("“问题描述”不为空的各行，对应措施、时间节点、负责人均已填写且时间节点晚于当前时间", empty_basis="没有“问题描述”不为空的行")
 
@@ -999,7 +1005,7 @@ def annual_rule_2(doc: Original, rule_text: str) -> Proof:
                 ledger.unread(f"{sheet.title}:r{row.row_index}:试验项目", "试验项目", original_item)
                 continue
             assert isinstance(original_item, Read)
-            ledger.add(Met(witnesses=(original_item.source,), summary=f"试验项目为“{original_item.raw}”"))
+            ledger.outcomes.append(Met(witnesses=(original_item.source,), summary=f"试验项目为“{original_item.raw}”"))
             criterion, quote = OTHER_FREQUENCY if BIENNIAL_ITEMS.is_violated_by(str(original_item.raw)) else BIENNIAL_FREQUENCY
             ledger.require_scalar(f"{sheet.title}:r{row.row_index}:freq", "测试频率", freq, criterion, quote)
         if not counted:
@@ -1074,7 +1080,6 @@ def annual_rule_5(doc: Original, rule_text: str) -> Proof:
 
 
 __all__ = [
-    "MAX_DEFECTS",
     "Ledger",
     "Proof",
     "UnreadableOriginal",

@@ -31,6 +31,10 @@ class ScoreOperands(Artifact):
     description: EvidenceSource
     scores: tuple[int, ...] = Field(min_length=1)
 
+    def describe_bounds(self, lower: Decimal | None, upper: Decimal | None) -> str:
+        which = "最大值" if self.formula.maximum else "最小值"
+        return f"应为同一行分值（{'、'.join(map(str, self.scores))}）的{which} {lower}"
+
     def sources(self) -> tuple[EvidenceSource, ...]:
         return (self.description,)
 
@@ -54,6 +58,9 @@ class MeasurementOperands(Artifact):
     lower: EvidenceSource
     nominal: EvidenceSource | None = None
     measurements: tuple[EvidenceSource, ...] = ()
+
+    def describe_bounds(self, lower: Decimal | None, upper: Decimal | None) -> str:
+        return f"应不小于 {lower} 原值且不大于 {upper} 原值"
 
     def sources(self) -> tuple[EvidenceSource, ...]:
         return (self.upper, self.lower, *((self.nominal,) if self.nominal else ()), *self.measurements)
@@ -103,3 +110,7 @@ class MeasurementOperands(Artifact):
                 return None
             value = (max(sample) - min(sample)) / (upper - lower)
         return value - self.formula.tolerance, value + self.formula.tolerance
+
+
+BoundFormula = MeasurementFormula | PfmeaScoreFormula
+BoundOperands = MeasurementOperands | ScoreOperands

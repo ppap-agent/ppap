@@ -299,7 +299,8 @@ def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(tmp
     snapshot, sources, spec, suite = signer_round(agree=True)
     reason = "两份冻结原件的签字人一致"
     witnesses = [cell_source("E2", "张三"), pdf_source("签字：张三")]
-    seen = controlled_pi(monkeypatch, correct_first([met(*witnesses)], reason, scope={"total": 2, "checked": 2}))
+    instruction = "供应商必须补签，审核不通过"
+    seen = controlled_pi(monkeypatch, correct_first([{**met(*witnesses), "summary": instruction}], reason, scope={"total": 2, "checked": 2}))
     result = run(tmp_path, snapshot, sources, spec, suite)
 
     # Files are reviewed side by side, so only the set of reviews is fixed.
@@ -313,6 +314,7 @@ def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(tmp
     proof = ClauseProof.model_validate(semantic["clause_proof"])
     assert proof.status == "PASS" and proof.scope is not None and proof.scope.is_complete
     assert corrected.suggestions.endswith("）：" + proof.derive_reason())
+    assert instruction not in corrected.suggestions and instruction not in proof.model_dump_json()
     assert [citation.model_dump(mode="json") for citation in proof.cited_sources()] == witnesses
     assert [(citation["file_version_id"], citation["locator"]) for citation in semantic["sources"]] == [(citation["file_version_id"], citation["locator"]) for citation in witnesses]
     assert found[("file-a", "B")].status == "UNABLE" and found[("file-a", "B")].locator["semantic"]["deep_review"]["decision"] == "confirmed"
@@ -620,9 +622,10 @@ def test_nio_submission_reason_review_uses_its_own_original_witnesses(tmp_path, 
             "question": "两处预印示例能否证明本次提交原因？" if both else "选项旁的印刷示例能否作为勾选？",
             "sources": [cell_source(site, sheet[site].value, sheet.title) for site in sites],
         }
-    proposal = DeepReview.model_validate(
-        {"file_version_id": "file-a", "reviews": [{"clause_id": clause_id, "decision": "corrected", "reason": "核对提交原因原件", "outcomes": [{"kind": "undetermined", "gap": gap}]}]}
-    )
+    outcomes = [{"kind": "undetermined", "gap": gap}]
+    if not rejection:
+        outcomes.append({**met(cell_source("A22", sheet["A22"].value, sheet.title)), "summary": "供应商必须返工"})
+    proposal = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [{"clause_id": clause_id, "decision": "corrected", "reason": "核对提交原因原件", "outcomes": outcomes}]})
     (record,) = check_review(
         proposal,
         target=target,
@@ -634,17 +637,31 @@ def test_nio_submission_reason_review_uses_its_own_original_witnesses(tmp_path, 
         assert (record["decision"], record["rejection"]) == ("rejected", rejection)
     else:
         assert (record["decision"], record["status"]) == ("corrected", "UNABLE")
+        assert "供应商必须返工" not in ClauseProof.model_validate(record["proof"]).derive_reason()
 
 
 def test_not_applicable_correction_requires_a_basis_and_witness(tmp_path, monkeypatch):
     code = pending_scalar_checker("工序", "A2", "check_in_set(original, allowed=('OP20',), exempt_tokens=('OP10',), **arguments)")
     snapshot, sources, spec, suite = build(checker_code=code, rule_a="仅适用于 OP20 工序，OP10 豁免")
-    controlled_pi(monkeypatch, correct_first([{"kind": "not_applicable", "basis": "条款限于 OP20 工序，原件为 OP10", "witnesses": [cell_source("A2", "OP10")]}]))
+    controlled_pi(monkeypatch, correct_first([{"kind": "not_applicable", "basis": "供应商必须补签，审核不通过", "witnesses": [cell_source("A2", "OP10")]}]))
     corrected = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
     assert corrected.status == "NA"
     semantic = corrected.locator["semantic"]
     assert semantic["diagnostic_schema_version"] == "2"
-    assert semantic["clause_proof"]["outcomes"][0]["basis"] == "条款限于 OP20 工序，原件为 OP10"
+    assert semantic["clause_proof"]["outcomes"][0]["basis"] == "工序的原件值「OP10」属于本条豁免范围"
+    assert "供应商必须补签" not in corrected.suggestions
+
+
+def test_a_verified_defect_does_not_authorize_a_separate_exemption(tmp_path, monkeypatch):
+    rule = "尺寸不得大于 10 mm"
+    code = pending_scalar_checker("尺寸", "C2", "check_in_bounds(original, unit='mm', upper=10, **arguments)")
+    value = cell_source("C2", "12")
+    violation = target_defect("尺寸", value, "12", {"kind": "in_bounds", "value": "12", "unit": "mm", "upper": "10"}, rule)
+    extra = {"kind": "not_applicable", "basis": "本项免签", "witnesses": [cell_source("A2", "OP10")]}
+    controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": violation}, extra]))
+    item = by_clause(run(tmp_path, *build(checker_code=code, rule_a=rule)))[("file-a", "A")]
+    assert item.status == "UNABLE"
+    assert item.locator["semantic"]["deep_review"]["rejection"] == "unbound_exemption_witness"
 
 
 def cpk_round(*, criterion="limit", result="proof", check_second=False, reading="1.5"):

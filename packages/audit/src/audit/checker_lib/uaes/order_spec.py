@@ -189,7 +189,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
             internal[n], revisions = revision_rows(page, spans)
             native_roles[n] = [(v, fitz.Rect(b)) for v, b in spans if any(t in label_text(v) for group in SIGNER_LABELS.values() for t in group)]
             for bbox, text in revisions:
-                witness({"kind": "pdf_region", "page": n, "bbox": list(bbox), "coordinate_system": "pdf_points_unrotated"}, text)
+                witness({"kind": "pdf_region", "page": n, "bbox": list(bbox), "coordinate_system": "pdf_points_unrotated"}, page.get_text(clip=bbox))
                 notes.append(f"第{n}页内部修订记录（{text}）")
 
         def local_read(page, box, kind, state):

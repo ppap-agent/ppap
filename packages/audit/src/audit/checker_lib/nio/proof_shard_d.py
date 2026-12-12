@@ -37,10 +37,9 @@ from audit.proofs import (
     ReadScope,
     ScalarExpect,
     TargetCheckpoint,
-    Undetermined,
     is_blank_token,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar, rows_with_value
 from audit.tools.carrier_proofs import (
     DOCX_TABLE_FORMATS,
     PSW_DOCX_CONTRACT,
@@ -86,33 +85,20 @@ class Draft:
     carrier: CarrierWorkbook
     rule_text: str
     quotes: tuple[str, ...] = ()
-    limit: int = 30
     outcomes: list[PointOutcome] = field(default_factory=list)
     target_checks: list[TargetCheckpoint] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)
-    defects: int = 0
-    dropped: int = 0
     witnesses: list[EvidenceSource] = field(default_factory=list)
 
     def pid(self, base: str) -> str:
         return unique_point_id(self.seen, base)
 
-    def _record(self, outcome: PointOutcome) -> None:
-        if not isinstance(outcome, Undetermined):
-            if self.defects >= self.limit:
-                self.dropped += 1
-                return
-            self.defects += 1
-        self.outcomes.append(outcome)
-
     @property
     def clean(self) -> bool:
-        return not self.dropped and all(isinstance(outcome, Met) for outcome in self.outcomes)
+        return all(isinstance(outcome, Met) for outcome in self.outcomes)
 
     def witness(self, *sources: EvidenceSource | None) -> None:
-        for source in sources:
-            if source is not None and len(self.witnesses) < 12 and source not in self.witnesses:
-                self.witnesses.append(source)
+        self.witnesses.extend(source for source in sources if source is not None)
 
     def gap(self, base: str, label: str, reason: str, sources: Sequence[EvidenceSource | None] = ()) -> None:
         self.outcomes.append(
@@ -129,7 +115,7 @@ class Draft:
         quotes: Sequence[str] = (),
         scope: ReadScope | None = None,
     ) -> None:
-        self._record(
+        self.outcomes.append(
             violated_scope(
                 self.carrier,
                 point_id=self.pid(base),
@@ -143,7 +129,7 @@ class Draft:
         )
 
     def blank(self, base: str, name: str, source: EvidenceSource, tokens: Sequence[str] = (), *, quotes: Sequence[str] = (), scope: ReadScope | None = None) -> None:
-        self._record(
+        self.outcomes.append(
             violated_non_empty(
                 self.carrier,
                 point_id=self.pid(base),
@@ -187,18 +173,15 @@ class Draft:
         return True
 
     def finish(self, scope: ReadScope | None = None, *, notes: Sequence[str] = (), summary: str = "") -> Proof:
-        extra = list(notes)
         if scope is not None and scope.unread:
             # A region that holds an unreadable cell cannot itself be cited as read text.
             scope = scope.model_copy(update={"searched_sources": ()})
-        if self.dropped:
-            extra.append(f"另有{self.dropped}处同类问题未逐一列出")
         outcomes = list(self.outcomes)
         if self.clean and (self.witnesses or not outcomes):
             outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary))
         if not outcomes:
             outcomes.append(undetermined_unread(self.carrier, point_id=self.pid("unread"), scope_label="检查范围", reason="未取得可判断的原件内容"))
-        return finish_carrier(self.carrier, outcomes, scope=scope, notes=extra, target_checks=self.target_checks)
+        return finish_carrier(self.carrier, outcomes, scope=scope, notes=notes, target_checks=self.target_checks)
 
 
 @contextmanager
@@ -542,6 +525,8 @@ ISSUE_COLUMNS: dict[str, ColumnBindSpec] = {
 ISSUE_STOP = ("理想PTC工程师", "PPAP通过条件")
 
 
+ISSUE_DESCRIPTION = NonEmptyExpect(blank_tokens=("NA",))
+ISSUE_REQUIRED = NonEmptyExpect()
 ISSUE_DEADLINE = DeadlineCriterion(precision="instant")
 
 
@@ -574,11 +559,9 @@ def issue_header(doc: Original, batch: GroupContextInput, clause_id: str) -> Pro
 def issue_rows(draft: Draft, sheet: Worksheet, roles: Sequence[str], basis: str, quotes: Sequence[str] = ()) -> RequiredTable | None:
     columns = {role: ISSUE_COLUMNS[role] for role in dict.fromkeys(("问题描述", *roles))}
 
-    def has_issue(fields: Any) -> bool:
-        fact = fields.get("问题描述")
-        return not (isinstance(fact, Read) and is_blank(fact.raw, ISSUE_BLANK))
-
-    table = draft.carrier.required_table(sheet, columns, tuple(columns), stop_tokens=ISSUE_STOP, row_filter=has_issue, empty_basis=basis)
+    table = draft.carrier.required_table(
+        sheet, columns, tuple(columns), stop_tokens=ISSUE_STOP, stop_before_field="问题描述", row_filter=rows_with_value("问题描述", ISSUE_DESCRIPTION), empty_basis=basis
+    )
     if header_failure(draft, table, sheet, f"问题跟踪区须含{'、'.join(columns)}列", quotes=quotes):
         return None
     return table
@@ -601,10 +584,10 @@ def issue_closure(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
             draft.witness(*(fact.source for fact in statuses.values()))
             return draft.finish(scope, summary="四个关闭状态字段均不为“No”，无需问题描述")
         columns = {"问题描述": ISSUE_COLUMNS["问题描述"]}
-        table = draft.carrier.required_table(sheet, columns, ("问题描述",), stop_tokens=ISSUE_STOP)
+        table = draft.carrier.required_table(sheet, columns, ("问题描述",), stop_tokens=ISSUE_STOP, stop_before_field="问题描述", row_filter=rows_with_value("问题描述", ISSUE_DESCRIPTION))
         if header_failure(draft, table, sheet, "问题跟踪区须含“问题描述”列"):
             return draft.finish(scope)
-        described = [row for row in table.rows if (cell := read_of(row, "问题描述")) is not None and not is_blank(cell.raw, ISSUE_BLANK)]
+        described = [row for row in table.rows if read_of(row, "问题描述") is not None]
         unread = [row for row in table.rows if isinstance(row.fields["问题描述"], Unread)]
         if described:
             draft.witness(*(cell.source for row in described[:3] if (cell := read_of(row, "问题描述")) is not None), *(statuses[role].source for role in opened_roles))
@@ -639,7 +622,7 @@ def issue_actions(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
                 continue
             base = f"{sheet.title}!R{row.row_index}"
             for role in ("对应措施", "负责人"):
-                draft.filled(f"{base}:{role}", role, row.fields[role], ISSUE_BLANK)
+                draft.require_scalar(f"{base}:{role}", role, row.fields[role], ISSUE_REQUIRED)
             draft.require_scalar(f"{base}:时间节点", "时间节点", row.fields["时间节点"], deadline, "“时间节点”下的内容须比当前时间（审核执行时刻）晚")
         return draft.finish(table.scope, summary="有问题描述的各行措施、时间节点、负责人齐全且时间节点未过期")
 

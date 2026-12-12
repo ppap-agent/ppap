@@ -267,8 +267,9 @@ def _target(point: dict, evidence: list[dict], target: str) -> tuple[dict, list[
             return _words("verify", problem, fix, f"{problem}。{fix}", [main, *rest]), []
         case "in_bounds":
             if operands := expect.get("operands"):
-                raw_inputs = [operands["upper"], operands["lower"], *([operands["nominal"]] if operands.get("nominal") else []), *operands.get("measurements", ())]
-                if (inputs := _match_all(raw_inputs, evidence)) is None:
+                # Every source operand in the frozen derivation must be visible.
+                raw_inputs = [source for key, value in operands.items() if key != "formula" for source in (value if isinstance(value, list) else [value]) if isinstance(source, dict)]
+                if (inputs := _match_all(raw_inputs, evidence, required=True)) is None:
                     return None
                 rest.extend(item for item in inputs if item != main and item not in rest)
             value, raw_unit = expect.get("value"), str(expect.get("unit", "")).strip()

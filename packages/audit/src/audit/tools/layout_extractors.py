@@ -383,6 +383,7 @@ def scan_detail_rows(
     row_filter: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
     skip_pattern: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
     stop_tokens: Collection[str] = (),
+    stop_before_field: str | None = None,
     empty_basis: str | None = None,
     uncomputed: Callable[[Worksheet, int, int], bool] | None = None,
 ) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
@@ -461,6 +462,10 @@ def scan_detail_rows(
     units = {role: (column.unit, column.header) for role, column in bound.items() if column.unit is not None}
 
     def stops_here(row: int) -> bool:
+        if stop_before_field is not None:
+            # A section label sits before the bound field. The same words inside its data cell remain a value.
+            field = bound.get(stop_before_field)
+            return field is not None and next((compact(value) for col in range(1, field.col) if not _blank(value := grid.physical(row, col))), "") in stops
         first = next((_text(grid.physical(row, col)) for col in range(1, last_col + 1) if not _blank(grid.physical(row, col))), "")
         texts = [first, *(_text(grid.physical(row, col)) for col in anchors)]
         return any(key.startswith(token) for key in (compact(text) for text in texts) if key for token in stops)

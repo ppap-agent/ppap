@@ -233,7 +233,7 @@ SUPPLIER = TableLayout(
     2,
 )
 MSA_PLAN = TableLayout(("测量系统分析计划", "msa"), (), MSA_PLAN_COLUMNS, ("序号",), 1, 80, 80, 2, False)
-CAPACITY = TableLayout(("产品过程CCSC特性管理清单",), ("模板",), CAPACITY_COLUMNS, tuple(CAPACITY_COLUMNS), 1, 80, 80, 2)
+CAPACITY_TITLE = "产品过程CCSC特性管理清单"
 EQUIPMENT = TableLayout(
     ("验收清单", "开发计划"),
     ("变更", "更新", "指南"),
@@ -363,6 +363,33 @@ def grids(carrier: CarrierWorkbook, *, titles: tuple[str, ...], excluded: tuple[
 
 def table_grids(carrier: CarrierWorkbook, layout: TableLayout) -> tuple[tuple[Grid, ...], ReadScope]:
     return grids(carrier, titles=layout.titles, excluded=layout.excluded, layout=layout)
+
+
+def capacity_tables(carrier: CarrierWorkbook) -> tuple[list[tuple[Grid, list[Table]]], ReadScope]:
+    """Read exact CCSC column labels and every printed continuation header in sheet order."""
+    native_book = carrier.source_format in {"xls", "xlsx", "xlsm"}
+    sheets, scope = carrier.select_sheets(include=(CAPACITY_TITLE,) if native_book else (), exclude=("模板",) if native_book else (), fallback_all=True)
+    aliases = {compact(alias).lower(): role for role, labels in CAPACITY_COLUMNS.items() for alias in labels}
+    result = []
+    for sheet in sheets:
+        grid = Grid(carrier, sheet)
+        anchors = []
+        for row, col in grid.ops.iter_filled_cell_positions(sheet, row_min=1, row_max=sheet.max_row, col_min=1, col_max=sheet.max_column):
+            role = aliases.get(compact(sheet.cell(row, col).value).lower())
+            if role:
+                anchors.append((role, row, col, resolver.data_start_row(grid.ops, sheet, row, col)))
+        headers = []
+        for line in sorted({row for _, row, _, _ in anchors}):
+            # A vertically merged heading also belongs to the lower tier of the same header.
+            columns = {role: (row, col) for role, row, col, end in anchors if row <= line < end}
+            if "工序流程编号" in columns and len(columns) >= 2:
+                headers.append(Table(grid, min(r for r, _ in columns.values()), columns))
+        if anchors and not headers:
+            line = anchors[0][1]
+            headers.append(Table(grid, line, {role: (row, col) for role, row, col, _ in anchors if row == line}))
+        if headers or native_book and CAPACITY_TITLE.lower() in compact(sheet.title).lower():
+            result.append((grid, headers))
+    return result, scope
 
 
 @dataclass

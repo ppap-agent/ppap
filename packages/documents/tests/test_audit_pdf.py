@@ -64,14 +64,15 @@ def test_optional_evidence_and_scope_can_be_absent_without_losing_the_report_or_
         assert "该位置内容为空" not in text
 
 
-def test_pdf_table_cell_report_keeps_the_original_pdf_page_and_coordinates():
+def test_pdf_table_cell_report_locates_the_original_page():
     source = report_source()
     source["filename"] = source["originals"]["version-one"] = "尺寸检验报告.pdf"
     source["audit"]["checks"][0]["evidence"][0]["locator"] = {"kind": "pdf_cell", "page": 3, "row": 12, "column": 4}
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         text = "".join("".join(page.get_text().split()) for page in document)
         assert "尺寸检验报告.pdf" in text
-        assert "第3页表格第12行第4列" in text
+        assert "第3页" in text
+        assert "表格第12行" not in text
         assert "不符合" in text
         assert "该位置内容为空" in text
         assert "Sheet" not in text
