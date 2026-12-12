@@ -26,7 +26,7 @@ type Screen = { kind: 'reading' } | { kind: 'failed'; text: string } | { kind: '
 type Group = ReturnType<typeof byFile>[number];
 type Line = Pick<View, 'tag' | 'text' | 'tone' | 'spinning'>;
 
-const more = (rows: number) => ({ rows, expandable: true, collapsible: true, expandText: '展开', collapseText: '收起' });
+const confirmLabel = { approved: '确认完全认可', conditional: '确认条件认可', rejected: '确认退回供应商' };
 const STALE = '递交之后文件改过，这一轮的结论已作废。只能不认可，把资料退回给供应商重新提交。';
 const UNSETTLED = '尚未核实签字结果。再次确认只会提交原决定。';
 const SCOPE_CHANGED = '评审范围或要求已变化，请核对未审资料和当前要求后重新决定。';
@@ -51,6 +51,7 @@ function GroupTitle({ group }: { group: Group }) {
   return <span>
     <Text strong>{name}</Text>
     {group.field_name && <Text type="tertiary">{'\u00a0'}· {group.field_name}</Text>}
+    {group.ambiguous && <Text type="warning"> · 本轮有同名文件，请按原件和位置核对</Text>}
   </span>;
 }
 
@@ -239,7 +240,10 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     ...previous, added: previous.added.map(entry => (entry.id === id ? { ...entry, ...change } : entry)),
   }));
 
-  const confirm = <Button theme="solid" type="primary" block={at === 'full'} disabled={Boolean(lacking) || busy} loading={busy} onClick={() => void send(false)}>确认</Button>;
+  const roundLabel = stale ? '不认可 · 仅可退回' : `第 ${got.round.number} 轮 · ${decision ? DECISION_LABELS[decision] + '（待确认）' : '尚未签字'}`;
+  const confirm = <Button theme="solid" type="primary" block={at === 'full'} disabled={Boolean(lacking) || busy || !decision} loading={busy} onClick={() => void send(false)}>
+    {decision ? confirmLabel[decision] : '确认评审'}
+  </Button>;
   const conditional = !stale && decision === 'conditional';
   const category = form.category?.type ?? null;
   // The web host owns these popups outside the iframe. Mobile resources use the device's pickers.
@@ -248,7 +252,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   const setDeadline = (deadline: string) => setDraft(previous => ({ ...previous, deadline }));
   const foot = <div className="ppap-review-foot">
     <div className="ppap-review-result" role="group" aria-label="这一次的整体结果">
-      <Text strong>{decision ? `这一次的整体结果：${DECISION_LABELS[decision]}` : '这一次的整体结果：每一项都表态后显示'}</Text>
+      <Text strong>{unresolved ? '签字结果待核实' : roundLabel}</Text>
       {decision && <Text type="tertiary">{forecast(decision, form, stale)}</Text>}
       {lacking && <Text type={decision ? 'warning' : 'tertiary'}>{lacking}</Text>}
     </div>
@@ -257,7 +261,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
       {(form.category?.options ?? []).map(option => <Radio key={option.value} value={option.value}>{option.label}</Radio>)}
     </RadioGroup>}
     {conditional && category === 'text' && <Input aria-label="条件认可的分类" placeholder="条件认可的分类" value={draft.category} maxLength={WORDS_LIMIT} disabled={locked}
-      style={{ width: 220, maxWidth: '100%' }} onChange={value => setDraft(previous => ({ ...previous, category: value }))} />}
+      className="ppap-category" onChange={value => setDraft(previous => ({ ...previous, category: value }))} />}
     {conditional && form.deadline && <label className="ppap-deadline">
       <Text>截止日期</Text>
       {DatePicker
@@ -282,7 +286,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     return <Frame at={at} action={bar}>{body}</Frame>;
   }
 
-  const groups = byFile(got.items);
+  const groups = byFile(got.items, got.input_files);
   const { audited } = got.overview;
   const pending = keys.length;
   const first = `第 ${got.round.number} 轮${got.round.released ? '经人工放行递交，' : ''}已审 ${audited} 份文件，`;
@@ -301,10 +305,10 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   const previous = got.previous_rejected;
   const before = `上一轮你不认可的 ${previous.length} 项`;
   // As written then, side by side with nothing: PPAP does not say whether any of it was fixed.
-  const earlier = previous.length > 0 && <Collapse defaultActiveKey={previous.length <= 3 ? ['previous'] : []}>
+  const earlier = previous.length > 0 && <Collapse>
     <Collapse.Panel itemKey="previous" header={<Text strong>{before}</Text>}>
       <List size="small" split aria-label={before} dataSource={previous} renderItem={(entry: ReviewRead['previous_rejected'][number]) => <List.Item main={<div className="ppap-item">
-        <Paragraph style={{ margin: 0 }} type="tertiary" ellipsis={more(3)}>{entry.text}</Paragraph>
+        <Paragraph style={{ margin: 0 }} type="tertiary">{entry.text}</Paragraph>
         <Paragraph style={{ margin: 0 }}>{`你写的：${entry.words}`}</Paragraph>
       </div>} />} />
     </Collapse.Panel>
@@ -371,10 +375,10 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
       </Collapse.Panel>
     </Collapse>}
     {unaudited}
-    {earlier}
     {items}
     {own}
     {add}
+    {earlier}
   </div>;
   return <Frame at={at} action={bar}>
     <Head shown={head} behind={behind} />

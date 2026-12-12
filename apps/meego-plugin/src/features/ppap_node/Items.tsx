@@ -25,7 +25,7 @@ function listed(row: ShownRow) {
   return <List.Item main={<div className="ppap-item">
     <div className="ppap-source">
       <Text type="secondary" className="ppap-nowrap">{row.number}</Text>
-      {row.location && <Paragraph type="secondary" ellipsis={{ rows: 3, expandable: true, collapsible: true, expandText: '展开', collapseText: '收起' }}>{row.location}</Paragraph>}
+      {row.location && <Paragraph type="secondary">{row.location}</Paragraph>}
     </div>
     {row.problem && <Text>{row.problem}</Text>}
     {row.fix && <Text strong>{row.fix}</Text>}

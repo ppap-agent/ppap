@@ -27,7 +27,8 @@
 .ppap-item-list { min-width: 0; }
 .ppap-item-list .semi-list-header, .ppap-item-list .semi-list-item { padding-left: 0; padding-right: 0; }
 /* Groups shown closed open from their titles, on the same left edge. */
-.ppap-item-list .semi-collapse-header { margin: 0; padding-left: 0; padding-right: 0; }
+.ppap-item-list .semi-collapse-header, .ppap-review-body .semi-collapse-header { margin: 0; padding-left: 0; padding-right: 0; }
+.ppap-review-body .semi-collapse-header > :first-child { min-width: 0; overflow-wrap: anywhere; }
 .ppap-item-list .semi-collapse-content { padding: 0; }
 .ppap-full-action { position: sticky; bottom: 0; margin-top: auto; padding: 8px 0; background: var(--semi-color-bg-0); border-top: 1px solid var(--semi-color-border); }
 .ppap-item { display: flex; flex-direction: column; gap: 2px; }
@@ -57,6 +58,8 @@
 .ppap-field-choice > :first-child, .ppap-deadline > :first-child { flex: none; }
 .ppap-field-choice > :last-child, .ppap-deadline > :last-child { flex: 1; min-width: 0; }
 .ppap-stance { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
+.ppap-stance .semi-radioGroup { display: flex; flex-wrap: wrap; max-width: 100%; }
+.ppap-stance .semi-radio { white-space: normal; height: auto; min-width: 0; }
 .ppap-stance .semi-input-textarea-wrapper { width: 100%; }
 .ppap-added { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); }
 .ppap-added-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; }
@@ -65,4 +68,5 @@
 .ppap-web > .ppap-review-foot { padding-top: 8px; border-top: 1px solid var(--semi-color-border); }
 .ppap-review-result { flex: 1 1 320px; display: flex; flex-direction: column; min-width: 0; }
 .ppap-review-foot > .semi-button { margin-left: auto; }
+.ppap-review-foot .ppap-category { flex: 1 1 14em; min-width: 0; }
 .ppap-full-action > .ppap-review-foot { padding-bottom: 8px; }

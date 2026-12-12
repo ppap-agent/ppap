@@ -257,6 +257,12 @@ function returnPending(summary: Summary): boolean {
   return summary.review?.decision === 'rejected' && summary.review.state === 'writing';
 }
 
+function submissionScope(materials: Summary['materials']): string {
+  if (!materials?.count) return '';
+  const { count, references = 0 } = materials;
+  return `将审核 ${count} 份文件${references > 0 ? `，另有 ${references} 份只用来比对` : ''}。`;
+}
+
 /** Where things stand in the node the files are submitted from, by priority: the first state that holds is shown. */
 function standing(summary: Summary, reason: Reason): View {
   const { submission, round, materials, block, field_conclusion: conclusion, handin, voided } = summary;
@@ -361,10 +367,8 @@ function standing(summary: Summary, reason: Reason): View {
     return line(`${conclusion === '人工放行' ? '已放行' : '预审已通过'}，可以完成本节点。${pending > 0 ? `有 ${pending} 项待 SQE 判断。` : ''}`, { tag, items: drawn });
   }
   if (empty) return upload;
-  const references = materials?.references ?? 0;
-  const files = `将审核 ${count} 份文件${references > 0 ? `，另有 ${references} 份只用来比对` : ''}。`;
   // A round written with no conclusion (the field lacks its option, or a person cleared it): its items stay in view.
-  return line(files, { action: submit(true), items: round ? earlier() : 'hidden' });
+  return line(submissionScope(materials), { action: submit(true), items: round ? earlier() : 'hidden' });
 }
 
 /** The control's line. A submission whose receipt never arrived is said so, keeping the action to click again. */
@@ -372,15 +376,16 @@ export function view(summary: Summary, { unconfirmed = false, reason }: { unconf
   const shown = standing(summary, reason);
   if (!unconfirmed) {
     if (shown.action && !shown.action.disabled && !shown.action.reload && !shown.completesNode && summary.audit_points) {
-      const cost = `受理时最多计 ${summary.audit_points} 点。`;
+      const scope = submissionScope(summary.materials);
+      const quote = `${scope}受理时最多计 ${summary.audit_points} 点。`;
       const items = summary.returned?.items;
       if (shown.returned && summary.submission?.state !== 'blocked' && items?.length === 1) {
         const [note] = items;
         if (!note.field_name && !note.file && note.words.trim()) {
-          return { ...shown, returned: false, returnNote: note.words, text: cost, tone: 'muted' };
+          return { ...shown, returned: false, returnNote: note.words, text: quote, tone: 'muted' };
         }
       }
-      return { ...shown, text: shown.text + cost };
+      return { ...shown, text: shown.text === scope ? quote : shown.text + quote };
     }
     return shown;
   }
