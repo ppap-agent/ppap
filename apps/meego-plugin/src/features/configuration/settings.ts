@@ -151,7 +151,7 @@ export const REVIEW_FIELD_TYPES = {
   approval_field_key: ['select'], category_field_key: ['select', 'text'], deadline_field_key: ['date'],
 } satisfies Record<string, CatalogField['type'][]>;
 
-export function unavailableTypes(settings: Settings, types: Named[], kinds: Named[]): string[] {
-  return [...new Set(settings.type_fields.filter(row =>
-    !(row.reference ? kinds : types).some(type => type.code === row.type_code)).map(row => row.type_code))];
+export function unavailableTypes(settings: Settings, types: Named[], kinds: Named[]): TypeField[] {
+  return settings.type_fields.filter(row =>
+    !(row.reference ? kinds : types).some(type => type.code === row.type_code));
 }

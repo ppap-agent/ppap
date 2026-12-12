@@ -2,6 +2,7 @@
 import { Banner, Button, Empty, List, Select, Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { pluginId, PPAP_API_URL } from '../../shared/config';
+import { useVisiblePanel } from '../../shared/visible-panel';
 import { toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { PpapError, refused, replyError, say } from '../../shared/ppap';
@@ -134,6 +135,7 @@ function fieldsItem(fields: FieldRow[]): { status: Status; text: ReactNode; fixa
 }
 
 function Configuration() {
+  const panel = useVisiblePanel<HTMLElement>();
   const [plan, setPlan] = useState<Plan | null>(null);
   const [busy, setBusy] = useState<'read' | 'apply' | 'save' | null>('read');
   const [failure, setFailure] = useState<{ text: string; final: boolean; type: string | null } | null>(null);
@@ -212,7 +214,7 @@ function Configuration() {
   </div>;
 
   if (!plan) {
-    return <main className="ppap-page ppap-configuration">
+    return <main ref={panel} className="ppap-page ppap-configuration">
       {head()}
       {failure ? <Empty className="configuration-empty" description={<span role="alert">{failure.text}</span>}>
         {!failure.final && <Button disabled={busy !== null} onClick={() => void run(failure.type)}>重试</Button>}
@@ -220,7 +222,7 @@ function Configuration() {
     </main>;
   }
   if (plan.work_item_types.length === 0) {
-    return <main className="ppap-page ppap-configuration">{head()}<Empty className="configuration-empty" description="这个空间没有可用的工作项类型。" /></main>;
+    return <main ref={panel} className="ppap-page ppap-configuration">{head()}<Empty className="configuration-empty" description="这个空间没有可用的工作项类型。" /></main>;
   }
 
   const saved = tabled(plan.settings) ? plan.settings : null;
@@ -249,7 +251,7 @@ function Configuration() {
     },
   ];
 
-  return <main className="ppap-page ppap-configuration">
+  return <main ref={panel} className="ppap-page ppap-configuration">
     {head(plan.work_item_types, plan.work_item_type_key)}
     {notice && <Banner type="info" description={notice} onClose={() => setNotice('')} />}
     {failure && <Empty description={<span role="alert">{failure.text}</span>}>

@@ -161,9 +161,10 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       onChange={code => { onEdit(); setState(state => withCustomer(sources, state, String(code))); }} />
     {customer && <>
       {retired.length > 0 && <Banner type="warning" fullMode={false} closeIcon={null}
-        description={`当前标准不包含以下资料，保存后不再送审：${retired.map(code => {
-          const key = sources.settings?.type_fields.find(field => field.type_code === code)?.field_key;
-          return catalog.find(field => field.field_key === key)?.name ?? code;
+        description={`保存后，以下附件栏不再用于原来的资料类型：${retired.map(({ field_key }) => {
+          const name = catalog.find(field => field.field_key === field_key)?.name ?? field_key;
+          const next = used.get(field_key);
+          return next?.length ? `${name}（改为${next.map(use => use.label).join('、')}）` : `${name}（不读取）`;
         }).join('、')}。`} />}
       {guessed && <Banner type="info" fullMode={false} closeIcon={null} description="按栏名预填，保存后生效。请逐行核对，改掉不对的再保存。" />}
       <Table className="ppap-reflow" size="small" pagination={false} rowKey="key" columns={columns('文件', '附件栏')} dataSource={fileRows}

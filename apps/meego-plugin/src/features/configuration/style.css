@@ -1,4 +1,4 @@
-/* Layout only. */
+.ppap-configuration { container: configuration / inline-size; }
 .configuration-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
 .configuration-head h5 { margin: 0; }
 .configuration-context { display: grid; gap: 4px; margin-top: 12px; }
@@ -19,7 +19,7 @@
 /* The three options belong to the field in the row above them. */
 .configuration-sub { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; padding-left: 16px; }
 /* Phones: an item's action goes below its text. */
-@media (max-width: 520px) {
+@container configuration (max-width: 520px) {
   .ppap-configuration .semi-list-item { flex-wrap: wrap; gap: 8px; }
   .ppap-configuration .semi-list-item-extra { flex: 1 1 100%; margin-left: 0; }
   /* The tables need the whole width: an item's tag goes above its text. */

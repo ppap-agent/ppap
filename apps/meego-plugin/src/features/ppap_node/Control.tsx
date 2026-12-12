@@ -2,6 +2,7 @@
 // PPAP says what it is here for this person (`summary.mode`): submitting, confirming once as the review node's owner,
 // or only reading. This entry reads the summary and keeps it fresh; each face draws its own.
 import { Button, Spin, Typography } from '@douyinfe/semi-ui';
+import { useVisiblePanel } from '../../shared/visible-panel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useReturn } from '../../shared/feedback';
 import { itemPath, workItem, type Item } from '../../shared/host';
@@ -34,23 +35,7 @@ export default function Control(props: Props) {
   // A host may reuse the iframe. Mount a fresh form, including a new session and empty inputs.
   const [visit, setVisit] = useState(0);
   const reopen = useCallback(() => setVisit(previous => previous + 1), []);
-  const panel = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const element = panel.current;
-    if (!element || window.top === window || typeof IntersectionObserver === 'undefined') return;
-    // The desktop node can be wider than the pane showing it. Observe the unmodified frame, so resizing
-    // the content cannot hide the fact that the host has given us more room again.
-    const observer = new IntersectionObserver(entries => {
-      const { intersectionRect: visible, boundingClientRect: frame } = entries[entries.length - 1];
-      if (visible.width && visible.height) {
-        const inset = Math.max(0, Math.ceil(visible.left - frame.left));
-        element.style.marginLeft = inset ? `${inset}px` : '';
-        element.style.maxWidth = visible.width < frame.width ? `${Math.floor(visible.right - frame.left) - inset}px` : '';
-      }
-    }, { threshold: Array.from({ length: 501 }, (_, i) => i / 500) });
-    observer.observe(document.documentElement);
-    return () => observer.disconnect();
-  }, [props.layout]);
+  const panel = useVisiblePanel<HTMLDivElement>(props.layout !== 'full');
   const form = <NodeForm key={visit} {...props} reopen={reopen} />;
   return props.layout === 'full' ? form : <div ref={panel}>{form}</div>;
 }
