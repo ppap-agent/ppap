@@ -1,10 +1,13 @@
 /* Layout only. */
-.ppap-page.ppap-plan { max-width: 960px; }
-.ppap-plan section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ppap-plan section { container-type: inline-size; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .ppap-plan .semi-banner { margin-top: 12px; }
 .plan-status { margin-top: 24px; }
 .plan-empty { margin-top: 40px; }
 .plan-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .plan-actions { justify-content: flex-end; align-items: flex-end; }
-.plan-nowrap { white-space: nowrap; }
-.plan-actions { flex-wrap: nowrap; }
+@container records (width < 50rem) {
+  .plan-actions { justify-content: flex-start; align-items: flex-start; }
+}
+@container (width < 44rem) {
+  .ppap-plan .semi-descriptions tr { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
+}

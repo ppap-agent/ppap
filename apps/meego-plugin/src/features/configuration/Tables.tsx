@@ -3,6 +3,7 @@
 // fields: the admin sees at once which kinds have no field yet, and fields nobody chose are simply not read.
 import { Banner, Button, Select, Table, Tag, Typography } from '@douyinfe/semi-ui';
 import { useId, useState, type ReactNode } from 'react';
+import { labeled } from '../../shared/column';
 import {
   audited, halves, problems, RESULTS, review, REVIEW_FIELD_TYPES, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
   type CatalogField, type Customer, type Draft, type Named, type ReviewKey, type Saved, type Seed, type Settings, type Suggested, type Use,
@@ -64,7 +65,7 @@ function Choice({ label, value, multiple, options, placeholder, none, disabled, 
 
 const columns = (first: string, second: string) => [
   { title: first, dataIndex: 'name', width: '42%' },
-  { title: second, dataIndex: 'cell' },
+  { ...labeled(second), dataIndex: 'cell' },
 ];
 
 export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
@@ -155,13 +156,13 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       {retired.length > 0 && <Banner type="warning" fullMode={false} closeIcon={null}
         description={`当前客户已不能选择这些文件类型：${retired.join('、')}。保存后将移除对应的映射。`} />}
       {guessed && <Banner type="info" fullMode={false} closeIcon={null} description="按栏名预填，保存后生效。请逐行核对，改掉不对的再保存。" />}
-      <Table size="small" pagination={false} rowKey="key" columns={columns('文件', '附件栏')} dataSource={fileRows}
+      <Table className="ppap-reflow" size="small" pagination={false} rowKey="key" columns={columns('文件', '附件栏')} dataSource={fileRows}
         title={title('文件放在哪个栏', '一类文件放一个栏，一个栏只放一类。只用来比对的资料不单独出结论、不计点，审别的文件时拿来对照。',
           <>{types.length} 种文件里 {types.length - without.length} 种已有栏{without.length > 0 && <>，还没有栏的 {without.length} 种：{without.map(type => type.name).join('、')}</>}。</>)} />
       {unread.length > 0 && <Paragraph type="tertiary" size="small" ellipsis={{ rows: 2, expandable: true, collapsible: true }}>
         其余 {unread.length} 个附件栏不读：{unread.map(field => field.name).join('、')}
       </Paragraph>}
-      <Table size="small" pagination={false} rowKey="key" columns={columns('评审结果', '写到哪个栏')} dataSource={reviewRows}
+      <Table className="ppap-reflow" size="small" pagination={false} rowKey="key" columns={columns('评审结果', '写到哪个栏')} dataSource={reviewRows}
         title={title('评审结果写到哪', 'SQE 确认后，PPAP 以他的名义把结果写进这些栏。留空的不写；全部留空时只完成或退回节点。')} />
     </>}
     {messages.length > 0 && <div className="configuration-lines" role="alert">

@@ -1,8 +1,25 @@
 /* Layout only. Components, colors and type come from Feishu Project's own Semi theme. */
 body { margin: 0; background: transparent; color: var(--semi-color-text-0); }
-.ppap-page { box-sizing: border-box; max-width: 760px; padding: 16px 20px 24px; line-height: 1.5; overflow-wrap: anywhere; }
+.ppap-page { box-sizing: border-box; width: 100%; min-width: 0; padding: 16px clamp(12px, 2.5%, 24px) 24px; line-height: 1.5; overflow-wrap: anywhere; }
 .ppap-page section { margin-top: 20px; }
 .ppap-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; }
 /* Named for assistive technology only. */
 .ppap-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-@media (max-width: 480px) { .ppap-page { padding: 12px; } }
+
+/* Change the layout in place so focused inputs, selections and open groups survive a resize. */
+.ppap-reflow { container: records / inline-size; min-width: 0; }
+.ppap-reflow table { table-layout: fixed; width: 100%; }
+.ppap-reflow .semi-table-row-cell { overflow-wrap: anywhere; }
+@container records (width < 50rem) {
+  .ppap-reflow .semi-table-tbody > tr td.semi-table-row-cell:empty { display: none; }
+  .ppap-reflow :is(table, tbody) { display: block; }
+  .ppap-reflow colgroup { display: none; }
+  .ppap-reflow thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .ppap-reflow .semi-table-tbody > tr { display: grid; grid-template-columns: minmax(0, 1fr); padding-block: 6px; border-bottom: 1px solid var(--semi-color-border); }
+  .ppap-reflow .semi-table-tbody > tr td.semi-table-row-cell { padding: 4px 12px; min-width: 0; border-bottom: none; }
+  .ppap-reflow .semi-table-tbody > tr:last-child { border-bottom: none; }
+  .ppap-reflow td[data-heading]::before { content: attr(data-heading); display: block; color: var(--semi-color-text-2); font-size: 12px; }
+}
+@container records (30rem <= width < 50rem) {
+  .ppap-reflow .semi-table-tbody > tr td[data-heading] { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: 8px; align-items: baseline; }
+}

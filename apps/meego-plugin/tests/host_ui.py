@@ -2670,7 +2670,7 @@ def test_a_waiting_submission_is_approved_once_or_for_its_work_item(browser, dis
         case.handlers.append(plan)
         case.open("page")
         waiting = page.get_by_role("region", name="等待批准")
-        # On a narrow page the table scrolls sideways, but the action column stays pinned in view.
+        # The action stays with the submission and fits without horizontal scrolling.
         expect(waiting.get_by_role("button", name="只批准这一次").first).to_be_visible()
         box = waiting.get_by_role("button", name="只批准这一次").first.bounding_box()
         assert box and box["x"] >= 0 and box["x"] + box["width"] <= 375
@@ -3432,6 +3432,47 @@ def test_configuration_is_for_space_admins_of_registered_spaces_only(browser, di
         expect(page.get_by_role("alert")).to_have_text(text)
         expect(page.get_by_role("button")).to_have_count(0)
         assert len(requests) == 1 and not requests[0].get("apply") and not case.sessions
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("view", ["submit", "review", "page", "configuration"])
+def test_resize_inside_the_same_web_host_keeps_actions_and_input(browser, dist, view):
+    page = host_page(browser, 1440)
+    try:
+        case = at_review(page, dist) if view == "review" else Host(page, dist)
+        if view == "page":
+            plan = Plan(case)
+            case.handlers.append(plan)
+        if view == "configuration":
+            case.handlers.append(Configuration([{"key": "parts", "name": "零件送审"}]))
+        case.open(view if view in ("page", "configuration") else "control")
+        if view == "configuration":
+            pick(page, "客户", "联合汽车电子")
+        expect(page.locator(".semi-table-row-cell").first).to_be_visible()
+        if view == "review":
+            card = control(page)
+            stance(card, "2-S1", "认可")
+            stance(card, "2-S2", "不认可")
+            words = card.get_by_role("textbox", name="2-S2：给供应商的话")
+            words.fill(WORDS)
+        for width in (1440, 760, 375, 320, 900, 1440):
+            page.set_viewport_size({"width": width, "height": 800})
+            case.fits()
+            assert page.locator(".semi-table-body, .semi-table-row-cell").evaluate_all("cells => cells.every(el => el.scrollWidth <= el.clientWidth + 1)")
+            if width == 1440:
+                assert page.locator(".semi-table").first.bounding_box()["width"] > width * 0.8
+            if view == "review":
+                expect(words).to_be_focused()
+                expect(words).to_have_value(WORDS)
+                expect(words).to_be_in_viewport(ratio=1)
+                expect(card.get_by_role("button", name="确认", exact=True)).to_be_enabled()
+                group = card.get_by_role("radiogroup", name="2-S2的表态")
+                assert group.evaluate("el => new Set([...el.querySelectorAll('label')].map(label => label.offsetTop)).size === 1")
+        if view == "page":
+            assert not plan.sent
+        assert not case.confirmations and not case.posts
         case.checked()
     finally:
         page.close()

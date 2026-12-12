@@ -3,6 +3,7 @@
 // their work items. The entry is visible to every member; PPAP shows the plan to space admins only.
 import { Banner, Button, Descriptions, Empty, InputNumber, Spin, Table, Tag, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { labeled } from '../../shared/column';
 import { confirm, toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { call, PpapError, refused, say, startSession } from '../../shared/ppap';
@@ -36,12 +37,6 @@ type Screen = { kind: 'loading' } | { kind: 'error'; text: string } | { kind: 'a
 type Body = { scope: Scope; target?: string; max_points: number | null };
 
 const MAX_POINTS = 100_000_000;
-// The tables share one width, which the page has at 1200 and 1440 (about 860 and 920 beside Feishu Project's
-// navigation); narrower pages scroll them sideways with the action column pinned in view.
-const TABLE_WIDTH = 820;
-// The two actions of a waiting submission side by side, with the cell's padding: a narrower column pushes them over
-// the 文件 column.
-const WAITING_ACTIONS = 280;
 const number = (value: number) => value.toLocaleString('zh-CN');
 const CAP_RULE = '上限请填 500 的整数倍，或清空表示不设上限。';
 const APPROVAL_UNSURE = '不确定是否已批准，已重新读取，请核对。';
@@ -235,20 +230,20 @@ function ApprovalPlan() {
 
     {plan.waiting.length > 0 && <section aria-label="等待批准">
       <Text strong>等待批准 · {plan.waiting.length} 条提交，共 {number(plan.waiting_points)} 点</Text>
-      <Table size="small" pagination={false} rowKey="submission_id" dataSource={plan.waiting} scroll={{ x: TABLE_WIDTH }} columns={[
+      <Table className="ppap-reflow" size="small" pagination={false} rowKey="submission_id" dataSource={plan.waiting} columns={[
         { title: '工作项', dataIndex: 'work_item', render: (_: unknown, row: Waiting) => <div className="plan-cell">
           <WorkItemName item={row.work_item} />
           {row.covered && <Text type="tertiary" size="small">即将开始审核</Text>}
           {row.covered === false && row.reason && <Text type="warning" size="small">{row.reason}</Text>}
         </div> },
         // Who and when in one cell, as in 其他批准: the work item keeps room for its name.
-        { title: '提交人 / 时间', dataIndex: 'submitted_at', width: 150, render: (_: unknown, row: Waiting) => <div className="plan-cell">
+        { ...labeled('提交人 / 时间'), dataIndex: 'submitted_at', width: 150, render: (_: unknown, row: Waiting) => <div className="plan-cell">
           <Text>{row.submitted_by || '—'}</Text>
-          <Text type="tertiary" size="small" className="plan-nowrap">{beijingMinute(row.submitted_at)}</Text>
+          <Text type="tertiary" size="small">{beijingMinute(row.submitted_at)}</Text>
         </div> },
-        { title: '文件', dataIndex: 'points', width: 140, render: (_: unknown, row: Waiting) => <span className="plan-nowrap">{row.target_count} 份 · {number(row.points)} 点</span> },
+        { title: '文件', dataIndex: 'points', width: 140, render: (_: unknown, row: Waiting) => <span>{row.target_count} 份 · {number(row.points)} 点</span> },
         // One that an approval in force covers starts on its own: nothing to decide.
-        { title: '', dataIndex: 'submission_id', width: WAITING_ACTIONS, align: 'right', fixed: 'right', render: (_: unknown, row: Waiting) => !row.covered && <div className="ppap-row plan-actions">
+        { title: '', dataIndex: 'submission_id', width: 280, align: 'right', render: (_: unknown, row: Waiting) => !row.covered && <div className="ppap-row plan-actions">
           <Button size="small" type="tertiary" disabled={busy} onClick={() => void approveOnce(row)}>只批准这一次</Button>
           {row.work_item.ref && !itemApproved(row.work_item.ref) && <Button size="small" type="tertiary" disabled={busy} onClick={() => void approveItem(plan, row)}>批准这个工作项</Button>}
         </div> },
@@ -257,12 +252,12 @@ function ApprovalPlan() {
 
     {writebacks.length > 0 && <section aria-label="没写进工作项的结果">
       <Text strong>没写进工作项的结果</Text>
-      <Table size="small" pagination={false} rowKey={(row?: Writeback) => `${row?.work_item.ref ?? row?.work_item.name}:${row?.round_number}`} dataSource={writebacks} scroll={{ x: TABLE_WIDTH }} columns={[
-        { title: '工作项', dataIndex: 'work_item', width: 240, render: (item: WorkItemLink) => <WorkItemName item={item} /> },
-        { title: '轮次', dataIndex: 'round_number', width: 90, render: (value: number) => <span className="plan-nowrap">第 {value} 轮</span> },
+      <Table className="ppap-reflow" size="small" pagination={false} rowKey={(row?: Writeback) => `${row?.work_item.ref ?? row?.work_item.name}:${row?.round_number}`} dataSource={writebacks} columns={[
+        { title: '工作项', dataIndex: 'work_item', width: '36%', render: (item: WorkItemLink) => <WorkItemName item={item} /> },
+        { title: '轮次', dataIndex: 'round_number', width: 90, render: (value: number) => <span>第 {value} 轮</span> },
         { title: '状态', dataIndex: 'state', width: 100, render: (value: Writeback['state']) => value === 'failed'
           ? <Tag color="red" type="light">没写进去</Tag> : <Tag color="orange" type="light">等待写入</Tag> },
-        { title: '原因', dataIndex: 'reason', render: (value: string | null) => value ? <Text type="tertiary">{value}</Text> : '—' },
+        { ...labeled('原因'), dataIndex: 'reason', render: (value: string | null) => value ? <Text type="tertiary">{value}</Text> : '—' },
       ]} />
     </section>}
 
@@ -292,14 +287,14 @@ function ApprovalPlan() {
 
     {others.length > 0 && <section aria-label="其他批准">
       <Text strong>其他批准</Text>
-      <Table size="small" pagination={false} rowKey="id" dataSource={others} scroll={{ x: TABLE_WIDTH }} columns={[
+      <Table className="ppap-reflow" size="small" pagination={false} rowKey="id" dataSource={others} columns={[
         { title: '范围', dataIndex: 'work_item', render: (_: unknown, approval: Approval) => <div className="plan-cell">
           {approval.work_item ? <WorkItemName item={approval.work_item} /> : <Text>{nameOf(null)}</Text>}
           <Text type="tertiary" size="small">{approval.scope === 'submission' ? '只这一次' : '这个工作项'}</Text>
         </div> },
-        { title: '已用 / 上限', dataIndex: 'used_points', width: 180, render: (_: unknown, approval: Approval) => approval.scope === 'submission' ? '—' : usage(approval).replace('已用 ', '') },
-        { title: '批准', dataIndex: 'approved_at', width: 220, render: (_: unknown, approval: Approval) => <span className="plan-nowrap">{approvedBy(approval)}</span> },
-        { title: '', dataIndex: 'id', width: 200, align: 'right', fixed: 'right', render: (_: unknown, approval: Approval) => <div className="plan-cell plan-actions">
+        { ...labeled('已用 / 上限'), dataIndex: 'used_points', width: 180, render: (_: unknown, approval: Approval) => approval.scope === 'submission' ? '—' : usage(approval).replace('已用 ', '') },
+        { ...labeled('批准'), dataIndex: 'approved_at', width: 220, render: (_: unknown, approval: Approval) => <span>{approvedBy(approval)}</span> },
+        { title: '', dataIndex: 'id', width: 200, align: 'right', render: (_: unknown, approval: Approval) => <div className="plan-cell plan-actions">
           {capEditor(approval) || <div className="ppap-row">
             {approval.scope === 'work_item' && <Button size="small" type="tertiary" disabled={busy} onClick={() => startEditing(approval)}>修改上限</Button>}
             <Button size="small" type="danger" disabled={busy} onClick={() => void withdraw(approval)}>撤回</Button>

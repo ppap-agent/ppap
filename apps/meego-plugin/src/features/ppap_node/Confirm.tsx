@@ -4,6 +4,7 @@
 // the files back to the supplier, in their name. The form says which of the two before the click.
 import { Button, Collapse, Input, List, Radio, RadioGroup, Select, Spin, Table, Tag, TextArea, Typography } from '@douyinfe/semi-ui';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { labeled } from '../../shared/column';
 import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
 import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
@@ -28,7 +29,6 @@ type Line = Pick<View, 'tag' | 'text' | 'tone' | 'spinning'>;
 
 const NUMBER = 72;
 const STANCE = 300;
-const TABLE = 780;
 const more = (rows: number) => ({ rows, expandable: true, collapsible: true, expandText: '展开', collapseText: '收起' });
 const STALE = '递交之后文件改过，这一轮的结论已作废。只能不认可，把资料退回给供应商重新提交。';
 const UNSETTLED = '没有确认 PPAP 收到这次确认，请再点一次。';
@@ -41,7 +41,7 @@ function StanceInput({ name, choice, disabled, onChange }: { name: string; choic
       onChange={event => onChange({ stance: event.target.value as Stance })}>
       {STANCES.map(value => <Radio key={value} value={value}>{STANCE_LABELS[value]}</Radio>)}
     </RadioGroup>
-    {stance && stance !== 'approved' && <Input size="small" value={choice?.words ?? ''} maxLength={WORDS_LIMIT} disabled={disabled}
+    {stance && stance !== 'approved' && <TextArea autosize={{ minRows: 1, maxRows: 6 }} rows={1} value={choice?.words ?? ''} maxLength={WORDS_LIMIT} disabled={disabled}
       aria-label={`${name}：给供应商的话`} placeholder={stance === 'rejected' ? '写给供应商的话（必填）' : '给供应商的说明（可不写）'}
       onChange={words => onChange({ words })} />}
   </div>;
@@ -50,10 +50,10 @@ function StanceInput({ name, choice, disabled, onChange }: { name: string; choic
 /** 「控制计划（U08-CP.xlsx）· 7. 控制计划」: the file's type, the file, and the field it sits in. */
 function GroupTitle({ group }: { group: Group }) {
   const name = group.file ? `${group.document ?? '文件'}（${group.file}）` : group.document ?? '不针对某一份文件';
-  return <>
+  return <span>
     <Text strong>{name}</Text>
     {group.field_name && <Text type="tertiary">{'\u00a0'}· {group.field_name}</Text>}
-  </>;
+  </span>;
 }
 
 const named = (item: ReviewItem) => item.number ?? item.key;
@@ -105,6 +105,23 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   useEffect(() => {
     void read(true);
   }, [read]);
+
+  // Reflow can move the focused response behind the decision bar. Scroll only this panel, never the host.
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const box = panel.current;
+    if (!box || at !== 'web') return;
+    const observer = new ResizeObserver(() => {
+      const active = document.activeElement;
+      if (!active || !box.contains(active)) return;
+      const rect = (active.closest('.ppap-stance') ?? active).getBoundingClientRect();
+      const area = box.getBoundingClientRect();
+      if (rect.bottom > area.bottom) box.scrollTop += Math.ceil(rect.bottom - area.bottom);
+      else if (rect.top < area.top) box.scrollTop -= Math.ceil(area.top - rect.top);
+    });
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [at, screen.kind]);
 
   if (screen.kind === 'reading') return <Frame at={at}><div className="ppap-submit" role="status" aria-label="正在读取"><Spin size="small" /></div></Frame>;
   if (screen.kind === 'failed') {
@@ -218,10 +235,10 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
       {(form.category?.options ?? []).map(option => <Radio key={option.value} value={option.value}>{option.label}</Radio>)}
     </RadioGroup>}
     {conditional && category === 'text' && <Input aria-label="条件认可的分类" placeholder="条件认可的分类" value={draft.category} maxLength={WORDS_LIMIT} disabled={busy}
-      style={{ width: 220 }} onChange={value => setDraft(previous => ({ ...previous, category: value }))} />}
+      style={{ width: 220, maxWidth: '100%' }} onChange={value => setDraft(previous => ({ ...previous, category: value }))} />}
     {/* The browser's own date picker: it opens outside the control's frame, which a drawn one would be cut by. */}
     {conditional && form.deadline && <Input type="date" aria-label="条件认可的截止日期" prefix="截止日期" value={draft.deadline} disabled={busy}
-      style={{ width: 240 }} onChange={value => setDraft(previous => ({ ...previous, deadline: value }))} />}
+      style={{ width: 240, maxWidth: '100%' }} onChange={value => setDraft(previous => ({ ...previous, deadline: value }))} />}
     {at !== 'full' && confirm}
   </div>;
   // On a phone the result and 「确认」 stay in the bar at the bottom of the screen, whatever the list's length.
@@ -249,8 +266,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   };
 
   const unaudited = got.unaudited_fields.length > 0 && <div className="ppap-review-note" role="group" aria-label="系统没审的栏">
-    <Text strong>系统没审的栏</Text>
-    <Text type="tertiary">这些栏里有文件，系统没有审，仍由你自己看：</Text>
+    <Text strong>以下资料未经系统审核，请你核对</Text>
     {got.unaudited_fields.map(field => <Tag key={field.name} color="white">{field.name} · {field.count} 份</Tag>)}
   </div>;
 
@@ -272,8 +288,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     items = <div className="ppap-item-list" role="group" aria-label="待你表态的项">
       {groups.map(group => <List key={group.key} size="small" split header={<span><GroupTitle group={group} /></span>} dataSource={group.items}
         renderItem={(entry: ReviewItem) => <List.Item main={<div className="ppap-item">
-          <Paragraph style={{ margin: 0 }} ellipsis={{ ...more(3), suffix: entry.location ? '：' : '' }}>{`${named(entry)}）${entry.location ?? ''}`}</Paragraph>
-          <Paragraph style={{ margin: 0 }} ellipsis={more(4)}>{entry.text}</Paragraph>
+          <Paragraph style={{ margin: 0 }}>{`${named(entry)}）${entry.location ? entry.location + '：' : ''}`}</Paragraph>
+          <Paragraph style={{ margin: 0 }}>{entry.text}</Paragraph>
           {stanceOf(entry)}
         </div>} />} />)}
     </div>;
@@ -281,7 +297,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     const byKey = new Map(groups.map(group => [group.key, group]));
     const rows: Row[] = groups.flatMap(group => group.items.map(entry => ({ ...entry, group: group.key })));
     items = <div className="ppap-review-items" role="group" aria-label="待你表态的项">
-      <Table<Row> size="small" pagination={false} dataSource={rows} scroll={{ x: TABLE }} rowKey="key"
+      <Table<Row> className="ppap-reflow" size="small" pagination={false} dataSource={rows} rowKey="key"
         groupBy="group" clickGroupedRowToExpand defaultExpandAllGroupRows
         renderGroupSection={key => {
           const group = byKey.get(String(key));
@@ -289,9 +305,9 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
         }}
         columns={[
           { title: '编号', dataIndex: 'number', width: NUMBER, render: (_: unknown, row: Row) => <Text className="ppap-nowrap">{row.number ?? ''}</Text> },
-          { title: '位置', dataIndex: 'location', render: (_: unknown, row: Row) => <Paragraph style={{ margin: 0 }} ellipsis={more(3)}>{row.location ?? ''}</Paragraph> },
-          { title: '内容', dataIndex: 'text', render: (_: unknown, row: Row) => <Paragraph style={{ margin: 0 }} ellipsis={more(4)}>{row.text}</Paragraph> },
-          { title: '你的表态', dataIndex: 'key', width: STANCE, render: (_: unknown, row: Row) => stanceOf(row) },
+          { ...labeled('位置'), dataIndex: 'location', render: (_: unknown, row: Row) => row.location || null },
+          { ...labeled('内容'), dataIndex: 'text', render: (_: unknown, row: Row) => <Paragraph style={{ margin: 0 }}>{row.text}</Paragraph> },
+          { ...labeled('你的表态'), dataIndex: 'key', width: STANCE, render: (_: unknown, row: Row) => stanceOf(row) },
         ]} />
     </div>;
   }
@@ -303,7 +319,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     <div className="ppap-added-row">
       {/* Semi's Select takes its name from another element only. */}
       {fields.length > 0 && <span id={`ppap-field-${entry.id}`} className="ppap-hidden">所在的栏</span>}
-      {fields.length > 0 && <Select aria-labelledby={`ppap-field-${entry.id}`} placeholder="所在的栏（可不选）" showClear maxHeight={200} style={{ width: 240 }} disabled={busy}
+      {fields.length > 0 && <Select aria-labelledby={`ppap-field-${entry.id}`} placeholder="所在的栏（可不选）" showClear maxHeight={200} style={{ width: 240, maxWidth: '100%' }} disabled={busy}
         value={entry.field_key ?? undefined} optionList={fields.map(field => ({ value: field.field_key, label: field.name }))}
         onChange={value => amend(entry.id, { field_key: typeof value === 'string' && value ? value : null })} />}
       <StanceInput name={`你补的第 ${index + 1} 项`} choice={entry} disabled={busy} onChange={change => amend(entry.id, change)} />
@@ -320,7 +336,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
 
   // While an item is being added on a computer, the control keeps room for the list of fields to open in.
   const roomy = at !== 'full' && draft.added.length > 0 && fields.length > 0;
-  const body = <div className={`ppap-review-body${roomy ? ' ppap-review-adding' : ''}`}>
+  const body = <div ref={panel} className={`ppap-review-body${roomy ? ' ppap-review-adding' : ''}`}>
     {got.input_files && <Collapse>
       <Collapse.Panel itemKey="inputs" header="本轮文件">
         <div>

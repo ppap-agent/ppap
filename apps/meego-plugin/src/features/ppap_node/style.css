@@ -9,8 +9,7 @@
 /* The node form: the line, then what the face shows under it (the round's items, what SQE sent back, the review). */
 .ppap-node { box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; }
 .ppap-node > .ppap-submit { padding: 0; }
-/* Feishu Project grows a web control's frame with its content up to 800px (the frame's own max-height, read on the live
-   node form 2026-12-11; no SDK call sets it) and scrolls the whole frame beyond that, line and action included. In a
+/* Feishu Project grows a web control's frame with its content up to 800px and scrolls the whole frame beyond that, line and action included. In a
    900px-high window the node form shows only about 690px between the host's bars, so the control stops at 640px: the
    line stays in view with the table's bottom edge, and only the table's box scrolls, inside
    its border, with its header kept at the top, a scrollbar that stays visible, and its end not handed on to the page. */
@@ -21,8 +20,6 @@
 .ppap-web .ppap-items { overflow: hidden auto; overscroll-behavior: contain; }
 .ppap-web .ppap-items::-webkit-scrollbar { width: 8px; }
 .ppap-web .ppap-items::-webkit-scrollbar-thumb { border-radius: 4px; background: var(--semi-color-fill-2); }
-/* The three long columns share what the fixed ones leave, evenly; the table fills the box and scrolls below its width. */
-.ppap-items table { table-layout: fixed; min-width: 100%; }
 .ppap-items-area { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
 /* A row reads from its top: number, place and basis stay on the first line of a long text. */
 .ppap-items .semi-table-tbody .semi-table-row-cell { vertical-align: top; }
@@ -58,11 +55,11 @@
 /* The list of fields an added item may point to opens inside the control's frame: keep room for it. */
 .ppap-web > .ppap-review-adding { min-height: 360px; }
 .ppap-review-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.ppap-review-note .semi-tag { height: auto; max-width: 100%; white-space: normal; }
 .ppap-review-items { border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); overflow: hidden; }
-.ppap-review-items table { table-layout: fixed; min-width: 100%; }
 .ppap-review-items .semi-table-tbody .semi-table-row-cell { vertical-align: top; }
 .ppap-stance { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
-.ppap-stance .semi-input-wrapper { width: 100%; }
+.ppap-stance .semi-input-textarea-wrapper { width: 100%; }
 .ppap-added { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); }
 .ppap-added-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; }
 .ppap-added-row > .ppap-stance { flex: 1 1 260px; }
