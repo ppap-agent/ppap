@@ -167,7 +167,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     }
   }
 
-  const tag = stale ? null : tagOf(summary);
+  const tag = stale ? null : tagOf(summary, settled);
   const said = (line: Line, action: ReactNode = null) => (at === 'full'
     ? <Frame at={at} action={action}><Head shown={line} behind={behind} /></Frame>
     : <Frame at={at}><Head shown={line} behind={behind}>{action}</Head></Frame>);

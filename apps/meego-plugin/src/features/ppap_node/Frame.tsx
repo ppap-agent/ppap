@@ -39,13 +39,15 @@ export function Frame({ at, children, action = null }: { at: Layout; children: R
 /** One line like a field value: the value of 「PPAP 审核结论」, where things stand, and what follows it on the line. */
 export function Head({ shown, behind, children = null }: { shown: Pick<View, 'tag' | 'text' | 'tone' | 'spinning'>; behind: boolean; children?: ReactNode }) {
   const { tag } = shown;
+  const conclusion = tag && <Tag color={tag.color as TagColor} type={tag.solid ? 'solid' : 'light'}>{tag.text}</Tag>;
   return <div className="ppap-submit">
-    {tag && <Tag color={tag.color as TagColor} type={tag.solid ? 'solid' : 'light'}>{tag.text}</Tag>}
+    {!tag?.afterReview && conclusion}
     {shown.spinning && <Spin size="small" />}
     <Text className="ppap-submit-text" type={toneType[shown.tone]} role="status">
       {shown.text}
       {behind && <Text type="quaternary"> · 暂未刷新</Text>}
     </Text>
+    {tag?.afterReview && <Text type="tertiary">预审结论 {conclusion}</Text>}
     {children}
   </div>;
 }

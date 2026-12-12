@@ -132,7 +132,7 @@ export const DECISIONS: Record<Decision, string> = { approved: '完全认可', c
  * collapsed / expanded: GET …/items is drawn, its groups closed or open at first. */
 export type Items = 'hidden' | 'record' | 'collapsed' | 'expanded';
 export type View = {
-  tag: { text: string; color: string; solid: boolean } | null;
+  tag: { text: string; color: string; solid: boolean; afterReview: boolean } | null;
   text: string;
   tone: Tone;
   action: Action | null;
@@ -206,8 +206,11 @@ function items(summary: Summary, wanted: 'collapsed' | 'expanded'): Items {
 }
 
 /** The value of 「PPAP 审核结论」 in its own option colour; none while the field is empty. */
-export const tagOf = (summary: Summary): View['tag'] =>
-  (summary.field_conclusion ? { text: summary.field_conclusion, ...tagColor(summary.field_conclusion_color) } : null);
+export function tagOf(summary: Summary, review: { state: string | null; decision: Decision | null } | null | undefined = summary.review): View['tag'] {
+  if (!summary.field_conclusion) return null;
+  const afterReview = review?.state === 'done' && Boolean(review.decision);
+  return { text: summary.field_conclusion, ...tagColor(summary.field_conclusion_color), afterReview };
+}
 /** How many items wait for SQE in the latest round. */
 const waiting = (summary: Summary) => summary.review?.pending ?? summary.round?.check_items ?? 0;
 /** What SQE decided, once it is written; a review still being written or that failed has decided nothing yet. */

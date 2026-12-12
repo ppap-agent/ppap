@@ -180,7 +180,17 @@ test('the tag takes the option colour Feishu Project keeps', () => {
   assert.deepEqual(tagColor('green-3'), { color: 'green', solid: true });
   assert.deepEqual(tagColor('light-blue-1'), { color: 'light-blue', solid: false });
   for (const unknown of [null, undefined, '', 'red', 'red-2', 'magenta-1']) assert.deepEqual(tagColor(unknown), { color: 'grey', solid: false }, String(unknown));
-  assert.deepEqual(show(summary({ round, field_conclusion: '不符合', field_conclusion_color: 'red-1' })).tag, { text: '不符合', color: 'red', solid: false });
+  assert.deepEqual(show(summary({ round, field_conclusion: '不符合', field_conclusion_color: 'red-1' })).tag, { text: '不符合', color: 'red', solid: false, afterReview: false });
+});
+
+test('the pre-review field follows a completed SQE decision in both node views', () => {
+  for (const state of ['done', 'awaiting_node', 'completion_unverified', 'review_reopened']) {
+    const value = summary({ round, node: { id: 'n', state: 'done' }, field_conclusion: '待审核', review: { pending: 0, decision: 'approved', state } });
+    for (const line of [show(value), glance(value, reason)]) {
+      assert.equal(line.tag.text, '待审核');
+      assert.equal(line.tag.afterReview, state === 'done');
+    }
+  }
 });
 
 test('the time estimate is said only when PPAP measured enough audits', () => {

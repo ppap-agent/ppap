@@ -438,10 +438,14 @@ def test_supplier_reads_the_saved_decision_and_native_completion_without_signing
     page = host_page(browser, 900)
     try:
         case = Host(page, dist)
-        case.handed_in(review={"pending": 0, "decision": "approved", "state": state})
+        case.handed_in(field_conclusion="待审核", review={"pending": 0, "decision": "approved", "state": state})
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text(message)
+        if state == "done":
+            expect(card.locator(".ppap-submit").first).to_have_text(re.compile("完全认可.*评审节点已完成。.*预审结论.*待审核", re.S))
+        else:
+            expect(card.get_by_text("预审结论", exact=True)).to_have_count(0)
         expect(actions(card)).to_have_count(0)
         assert not case.confirmations
         case.checked()
