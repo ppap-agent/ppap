@@ -172,7 +172,7 @@ class SubmissionPreparer:
                 self._end(sid, "preparation_timeout")
             with self.store._conn() as conn:
                 who = submissions.submitter_of(conn, row)
-            if who is None:
+            if who is None or not self._registered(row, who):
                 self._end(sid, "meego_access_denied")
             payload = self._advance(row, who, claimed)
         except _Ended:
@@ -207,6 +207,9 @@ class SubmissionPreparer:
     def _end(self, sid: str, code: str, reason: str | None = None) -> NoReturn:
         submissions.block(self.store, sid, code, reason)
         raise _Ended()
+
+    def _registered(self, row: dict, who) -> bool:
+        return self.client_of(row["plugin_id"]).registered_for(WorkItemRef.parse(row["object_ref"]), row["meego_tenant_key"], who.tenant_key, row["created_at"])
 
     def _settings(self, row: dict) -> dict:
         """The fields the submission's space binds now for its work item type."""
@@ -415,7 +418,7 @@ class SubmissionPreparer:
         with self.store._conn() as conn:
             who = submissions.submitter_of(conn, row)
         try:
-            if who is None:
+            if who is None or not self._registered(row, who):
                 raise KeyError("missing")
             self._confirm(row, who, str(row["draft_id"]), row["input_revision"], row["confirmation_basis_digest"], row["materials"])
         except KeyError:

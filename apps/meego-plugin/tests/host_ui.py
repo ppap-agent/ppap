@@ -3128,14 +3128,14 @@ def test_configuration_supplements_fields_and_saves_customer_attachments_and_rev
         expect(page.get_by_text("不确定字段是否已补齐，已重新读取，请核对。")).to_have_count(0)
 
         # Customer selection determines which mappings are available.
-        mapping = item(page, "客户与对照表")
-        for fact in ("选客户", "文件", "评审结果", "保存"):
+        mapping = item(page, "审核标准与字段")
+        for fact in ("审核标准", "文件", "评审结果", "保存"):
             expect(mapping).to_contain_text(fact, use_inner_text=True)
         expect(mapping.get_by_text("待处理", exact=True)).to_be_visible()
 
         check_mapping_access(page, editing=False)
         expect(mapping.get_by_role("button", name="保存")).to_be_disabled()
-        pick(page, "客户", "联合汽车电子")
+        pick(page, "审核标准", "联合汽车电子")
         check_mapping_access(page, editing=True)
 
         # Guessed from the fields' names and said so; the type nothing was guessed for is named.
@@ -3239,7 +3239,7 @@ def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_d
         case.open("configuration")
         expect(chosen(page, "工作项类型")).to_contain_text("需求")
         assert [r.get("work_item_type_key") for r in endpoint.requests] == [None, "story"]
-        mapping = item(page, "客户与对照表")
+        mapping = item(page, "审核标准与字段")
         # Closed, saying which kinds of file still have no field without opening it.
         check_mapping_access(page, editing=False)
         for fact in ("蔚来", "2 种文件", "1 种已有栏", "1 个栏只用来比对"):
@@ -3278,10 +3278,10 @@ def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_d
         expect(chosen(page, "完全认可的选项")).to_have_attribute("aria-disabled", "true")
         expect(mapping.get_by_role("button", name="保存")).to_be_disabled()
         # Another customer has nothing saved: its rows are the guess, marked; back on the saved one they are not.
-        pick(page, "客户", "联合汽车电子")
+        pick(page, "审核标准", "联合汽车电子")
         expect(page.get_by_text(PREFILLED)).to_be_visible()
         expect(chosen(page, "零件提交保证书的栏")).to_contain_text("18. 零件提交保证书")
-        pick(page, "客户", "蔚来")
+        pick(page, "审核标准", "蔚来")
         expect(page.get_by_text("预填", exact=True)).to_have_count(0)
         expect(mapping.get_by_role("button", name="保存")).to_be_disabled()
         mapping.get_by_role("button", name="取消").click()
@@ -3304,7 +3304,7 @@ def test_configuration_keeps_unavailable_mappings_until_the_admin_corrects_them(
         endpoint.settings["parts"] = saved
         case.handlers.append(endpoint)
         case.open("configuration")
-        mapping = item(page, "客户与对照表")
+        mapping = item(page, "审核标准与字段")
         expect(mapping.get_by_text("待处理", exact=True)).to_be_visible()
         mapping.get_by_role("button", name="修改").click()
         expect(local_problems(page)).to_contain_text("当前可选栏里没有原来选的栏")
@@ -3343,7 +3343,7 @@ def test_configuration_recovers_a_failed_refresh_without_losing_the_draft(browse
         case.handlers.append(endpoint)
         case.open("configuration")
         expect(page.get_by_text("整空间已批准用点。", exact=False)).to_be_visible()
-        mapping = item(page, "客户与对照表")
+        mapping = item(page, "审核标准与字段")
         mapping.get_by_role("button", name="修改").click()
         pick(page, "条件认可截止日期栏", "不选（不写这一项）")
         case.handlers.insert(0, lambda method, path, body: (503, {"error": "temporarily_unavailable"}))
@@ -3379,10 +3379,10 @@ def test_customer_alone_does_not_authorize_reading_suggested_fields(browser, dis
         endpoint.settings["story"] = {"customer": "UAES", "type_fields": [], "review_fields": NO_REVIEW_FIELDS, "updated_by": "空间管理员王五", "updated_at": "2026-12-09T10:00:00Z"}
         case.handlers.append(endpoint)
         case.open("configuration")
-        mapping = item(page, "客户与对照表")
+        mapping = item(page, "审核标准与字段")
         expect(mapping.get_by_text("待处理", exact=True)).to_be_visible()
         check_mapping_access(page, editing=True)
-        expect(chosen(page, "客户")).to_contain_text("联合汽车电子")
+        expect(chosen(page, "审核标准")).to_contain_text("联合汽车电子")
         expect(page.get_by_text(PREFILLED)).to_be_visible()
         expect(chosen(page, "零件提交保证书的栏")).to_contain_text("18. 零件提交保证书")
         expect(chosen(page, "图纸（只用来比对）的栏")).to_contain_text("1. 设计记录")
@@ -3401,8 +3401,8 @@ def test_configuration_shows_a_refused_save_as_ppap_says_it_and_saves_with_no_re
         endpoint = Configuration([{"key": "parts", "name": "零件送审"}], fields=ready)
         case.handlers.append(endpoint)
         case.open("configuration")
-        mapping = item(page, "客户与对照表")
-        pick(page, "客户", "联合汽车电子")
+        mapping = item(page, "审核标准与字段")
+        pick(page, "审核标准", "联合汽车电子")
         pick(page, "控制计划的栏", "7. 控制计划")
         save = mapping.get_by_role("button", name="保存")
         # PPAP's sentence names the field: shown whole in the form, which stays as it was filled in.
@@ -3448,8 +3448,8 @@ def test_configuration_reads_back_a_save_whose_receipt_was_lost_and_never_sends_
         endpoint = Configuration([{"key": "parts", "name": "零件送审"}], fields=ready)
         case.handlers.append(endpoint)
         case.open("configuration")
-        mapping = item(page, "客户与对照表")
-        pick(page, "客户", "联合汽车电子")
+        mapping = item(page, "审核标准与字段")
+        pick(page, "审核标准", "联合汽车电子")
         pick(page, "控制计划的栏", "7. 控制计划")
         endpoint.lose = "after" if arrived else "before"
         mapping.get_by_role("button", name="保存").click()
@@ -3514,7 +3514,7 @@ def test_resize_inside_the_same_web_host_keeps_actions_and_input(browser, dist, 
             case.handlers.append(Configuration([{"key": "parts", "name": "零件送审"}]))
         case.open(view if view in ("page", "configuration") else "control")
         if view == "configuration":
-            pick(page, "客户", "联合汽车电子")
+            pick(page, "审核标准", "联合汽车电子")
         target = {
             "review": page.get_by_text(FOR_SQE, exact=True),
             "submit": page.get_by_text("2-1", exact=True),

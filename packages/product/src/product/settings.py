@@ -153,14 +153,14 @@ class Settings(BaseSettings):
     def one_enterprise_per_installed_tenant(self) -> Self:
         for plugin, spaces in self.meego_configuration_installations.items():
             enterprises: dict[str, str] = {}
-            seen: set[tuple[str, str]] = set()
+            seen: set[str] = set()
             for space in spaces:
                 # A person signs in before any space is known: the plugin and the Feishu Project tenant name the enterprise.
                 if enterprises.setdefault(space.meego_tenant_key, space.ppap_tenant_key) != space.ppap_tenant_key:
                     raise ValueError(f"Plugin {plugin} registers one Feishu Project tenant under two enterprises")
-                if (space.meego_tenant_key, space.project_key) in seen:
+                if space.project_key in seen:
                     raise ValueError(f"Plugin {plugin} registers one space twice")
-                seen.add((space.meego_tenant_key, space.project_key))
+                seen.add(space.project_key)
         return self
 
     @model_validator(mode="after")

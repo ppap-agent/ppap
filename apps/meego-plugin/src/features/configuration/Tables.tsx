@@ -2,7 +2,7 @@ import { Banner, Button, Select, Table, Tag, Typography } from '@douyinfe/semi-u
 import { useId, useState, type ReactNode } from 'react';
 import { labeled } from '../../shared/column';
 import {
-  audited, halves, problems, RESULTS, review, REVIEW_FIELD_TYPES, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
+  audited, forStandard, halves, problems, RESULTS, review, REVIEW_FIELD_TYPES, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
   type CatalogField, type Customer, type Draft, type Named, type ReviewKey, type Saved, type Seed, type Settings, type Suggested, type Use,
 } from './settings';
 
@@ -20,9 +20,11 @@ type Row = { key: string; name: ReactNode; cell: ReactNode };
 function withCustomer(sources: Sources, state: State, code: string): State {
   const kinds = sources.reference_kinds ?? [];
   const types = audited(sources.customers.find(row => row.code === code), kinds);
-  const saved = tabled(sources.settings) && sources.settings.customer === code ? sources.settings : null;
-  const rows = halves(saved ? saved.type_fields : sources.suggested?.type_fields?.[code], types, kinds);
-  return { draft: { ...state.draft, customer: code, ...rows }, seed: { ...state.seed, ...(saved ? { bound: {}, refs: {} } : rows) } };
+  const saved = sources.settings;
+  const proposals = saved?.customer === code ? [] : sources.suggested?.type_fields?.[code] ?? [];
+  const { retained, guesses } = forStandard(saved, proposals, types, kinds);
+  const rows = halves([...retained, ...guesses], types, kinds);
+  return { draft: { ...state.draft, customer: code, ...rows }, seed: { ...state.seed, ...halves(guesses, types, kinds) } };
 }
 
 function opening(sources: Sources): State {
@@ -70,14 +72,16 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
 }) {
   const [{ draft, seed }, setState] = useState(() => opening(sources));
   const kinds = sources.reference_kinds ?? [];
-  const catalog = sources.catalog ?? [];
+  const source = sources.catalog ?? [];
+  const catalog = source.map(field => source.some(other => other.field_key !== field.field_key && other.name.trim() === field.name.trim())
+    ? { ...field, name: `${field.name}（${field.field_key}）` } : field);
   const customer = sources.customers.find(row => row.code === draft.customer);
   const types = audited(customer, kinds);
   const settings = settingsOf(draft, types, kinds);
   const used = uses(settings, types, kinds);
   const wrong = problems(settings, used, catalog);
   const messages = [...new Set([...wrong.values()].flat())];
-  const retired = sources.settings?.customer === draft.customer ? unavailableTypes(sources.settings, types, kinds) : [];
+  const retired = sources.settings ? unavailableTypes(sources.settings, types, kinds) : [];
   const change = (next: Partial<Draft>) => { onEdit(); setState(state => ({ ...state, draft: { ...state.draft, ...next } })); };
   const guessed = Object.keys(seed.bound).length + Object.keys(seed.refs).length + REVIEW_KEYS.filter(key => seed.review[key]).length > 0;
 
@@ -123,7 +127,7 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
     set = (value: string | null) => change({ review: { ...draft.review, [key]: value } })): Row => ({
     key: `review:${key}`,
     name: <span className="ppap-row">{name}{mark(seed.review[key] && seed.review[key] === draft.review[key])}</span>,
-    cell: <Choice label={label} value={draft.review[key]} options={options} placeholder={placeholder} none="不选（不写这一项）" disabled={busy || off}
+    cell: <Choice label={label} value={draft.review[key]} options={options} placeholder={placeholder} none={RESULTS.some(result => result.key === key) ? undefined : "不选（不写这一项）"} disabled={busy || off}
       errors={wrong.get(`review:${key}`)} onChange={([value]) => set(value ?? null)} />,
   });
   const reviewRows: Row[] = [
@@ -145,12 +149,15 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
   ];
 
   return <div className="configuration-form">
-    <Select aria-labelledby="configuration-customer" insetLabelId="configuration-customer" insetLabel="客户" placeholder="选择客户" value={draft.customer || undefined} disabled={busy} style={{ width: 280, maxWidth: '100%' }}
+    <Select aria-labelledby="configuration-customer" insetLabelId="configuration-customer" insetLabel="审核标准" placeholder="选择审核标准" value={draft.customer || undefined} disabled={busy} style={{ width: 280, maxWidth: '100%' }}
       optionList={sources.customers.map(row => ({ value: row.code, label: row.name }))}
       onChange={code => { onEdit(); setState(state => withCustomer(sources, state, String(code))); }} />
     {customer && <>
       {retired.length > 0 && <Banner type="warning" fullMode={false} closeIcon={null}
-        description={`当前客户已不能选择这些文件类型：${retired.join('、')}。保存后将移除对应的映射。`} />}
+        description={`当前标准不包含以下资料，保存后不再送审：${retired.map(code => {
+          const key = sources.settings?.type_fields.find(field => field.type_code === code)?.field_key;
+          return catalog.find(field => field.field_key === key)?.name ?? code;
+        }).join('、')}。`} />}
       {guessed && <Banner type="info" fullMode={false} closeIcon={null} description="按栏名预填，保存后生效。请逐行核对，改掉不对的再保存。" />}
       <Table className="ppap-reflow" size="small" pagination={false} rowKey="key" columns={columns('文件', '附件栏')} dataSource={fileRows}
         title={title('文件放在哪个栏', '一类文件放一个栏，一个栏只放一类。只用来比对的资料不单独出结论、不计点，审别的文件时拿来对照。',
@@ -159,7 +166,7 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
         其余 {unread.length} 个附件栏不读：{unread.map(field => field.name).join('、')}
       </Paragraph>}
       <Table className="ppap-reflow" size="small" pagination={false} rowKey="key" columns={columns('评审结果', '写到哪个栏')} dataSource={reviewRows}
-        title={title('评审结果写到哪', 'SQE 确认后，PPAP 以他的名义把结果写进这些栏。留空的不写；全部留空时只完成或退回节点。')} />
+        title={title('评审结果写到哪', '签字后写入所选栏。选择认可状态栏时，三种结果须分别对应不同选项。')} />
     </>}
     {messages.length > 0 && <div className="configuration-lines" role="alert">
       {messages.map(text => <Text key={text} type="danger">{text}</Text>)}

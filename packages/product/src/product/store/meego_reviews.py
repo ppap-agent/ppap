@@ -78,6 +78,8 @@ def open(
     reviewer_user_id: str,
     reviewer_key: str,
     content: dict,
+    destinations: dict,
+    binding: list,
 ) -> tuple[dict, bool]:
     """Keep the review a request asks for (``meego_review.validate``'s result) as the round's one review, 'writing'.
 
@@ -87,7 +89,7 @@ def open(
     or answers what became of it. A 'failed' review is written anew in its row, under this request's id, with no
     receipts. A request id that already names another round's review is refused (``invalid_review_request``).
     """
-    steps = {}
+    steps: dict[str, dict] = {"target": {"fields": destinations, "binding": binding}}
     if node_began_at:
         steps["node"] = {"state": "bound" if content["decision"] == "rejected" else "pending", "began_at": node_began_at.isoformat()}
         if expects_signature and content["decision"] != "rejected":

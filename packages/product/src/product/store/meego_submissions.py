@@ -195,6 +195,28 @@ def configured_types(product, space: Space) -> list[str]:
     return [row[0] for row in rows]
 
 
+def check_review_fields(review: Mapping, known: Mapping[str, Mapping]) -> None:
+    """A destination is optional. Once chosen, it must represent every outcome, including on retries."""
+    for key, (purpose, kinds, kind_name) in _REVIEW_KINDS.items():
+        field_key = review.get(key)
+        if field_key is None:
+            continue
+        if field_key not in known:
+            raise SettingsRefused("field_type_mismatch", _GONE)
+        if known[field_key].get("type") not in kinds:
+            raise SettingsRefused("field_type_mismatch", f"「{known[field_key].get('name') or field_key}」的类型不对：{purpose}要选{kind_name}。")
+    if review.get("approval_field_key") and review["approval_field_key"] == review.get("category_field_key"):
+        raise SettingsRefused("field_bound_twice", "认可状态和条件认可分类需要各用一个栏，请另选或清空其中一项。")
+    options = [review[key] for key in _OPTIONS if review.get(key)]
+    if options or review.get("approval_field_key"):
+        approval = review.get("approval_field_key")
+        if approval is None:
+            raise SettingsRefused("approval_options_invalid", "先选认可状态栏，再选它的三个选项。")
+        offered = {str(option.get("value")) for option in known[approval].get("options") or ()}
+        if len(set(options)) != len(_OPTIONS) or not set(options) <= offered:
+            raise SettingsRefused("approval_options_invalid", f"三种结果要各选「{known[approval].get('name') or approval}」里的一个选项，不能重复，请重新选择。")
+
+
 def _checked_settings(settings: object, catalog: Sequence[Mapping]) -> tuple[str, list[dict], dict]:
     """The customer, bound fields and review fields a configuration request asks to save, or ``SettingsRefused``.
 
@@ -240,24 +262,7 @@ def _checked_settings(settings: object, catalog: Sequence[Mapping]) -> tuple[str
     for row in rows:
         if known[row["field_key"]].get("type") != "attachment":
             raise SettingsRefused("field_not_attachment", f"「{name(row['field_key'])}」不是附件栏，不能用来放文件。")
-    for key, (purpose, kinds, kind_name) in _REVIEW_KINDS.items():
-        field_key = review[key]
-        if field_key is None:
-            continue
-        if field_key not in known:
-            raise SettingsRefused("field_type_mismatch", _GONE)
-        if known[field_key].get("type") not in kinds:
-            raise SettingsRefused("field_type_mismatch", f"「{name(field_key)}」的类型不对：{purpose}要选{kind_name}。")
-    if review["approval_field_key"] and review["approval_field_key"] == review["category_field_key"]:
-        raise SettingsRefused("field_bound_twice", "认可状态和条件认可分类需要各用一个栏，请另选或清空其中一项。")
-    options = [review[key] for key in _OPTIONS if review[key]]
-    if options:
-        approval = review["approval_field_key"]
-        if approval is None:
-            raise SettingsRefused("approval_options_invalid", "先选认可状态栏，再选它的三个选项。")
-        offered = {str(option.get("value")) for option in known[approval].get("options") or ()}
-        if len(set(options)) != len(options) or not set(options) <= offered:
-            raise SettingsRefused("approval_options_invalid", f"三种结果要各选「{name(approval)}」里的一个选项，不能重复，请重新选择。")
+    check_review_fields(review, known)
     return customer.id, [{"field_key": row["field_key"], "type_code": row["type_code"], "reference": row["reference"]} for row in rows], review
 
 
@@ -697,7 +702,10 @@ def handoff(conn, tenant_id: str, object_ref: str) -> dict | None:
                       v.steps->'node'->>'began_at' AS review_began_at,
                       coalesce(v.steps->'observed_completion'->>'at', v.steps->'node'->>'at') AS review_finished_at
                FROM product.meego_submissions s LEFT JOIN product.meego_reviews v ON v.round_id = s.round_id AND v.tenant_id = s.tenant_id
-               WHERE s.round_id = %s AND s.tenant_id = %s AND s.state = 'accepted' LIMIT 1""",
+               WHERE s.round_id = %s AND s.tenant_id = %s AND s.state = 'accepted'
+                 AND NOT EXISTS (SELECT 1 FROM product.meego_installations i
+                                  WHERE i.plugin_id = s.plugin_id AND i.project_key = split_part(s.object_ref, '/', 1)
+                                    AND (i.disabled_at IS NOT NULL OR i.enabled_at > s.created_at)) LIMIT 1""",
             (latest["id"], tenant_id),
         )
         row = cur.fetchone() or {}

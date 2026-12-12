@@ -12,14 +12,14 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import httpx
 
 from product.meego_fields import StandardField, own
-from product.settings import MeegoReviewPath, Settings
+from product.settings import MeegoConfigurationInstallation, MeegoReviewPath, Settings
 
 TIMEOUT = httpx.Timeout(20.0)
 DOWNLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
@@ -320,7 +320,17 @@ class MeegoClient:
     _lock = threading.Lock()
     _tokens: dict[tuple[str, str], tuple[str, float]] = {}
 
-    def __init__(self, http: httpx.Client, settings: Settings, *, plugin_id: str = ""):
+    def __init__(
+        self,
+        http: httpx.Client,
+        settings: Settings,
+        *,
+        plugin_id: str = "",
+        installations: Callable[[], Sequence[MeegoConfigurationInstallation]] | None = None,
+        on_removed: Callable[[MeegoConfigurationInstallation], None] | None = None,
+    ):
+        self.on_removed = on_removed
+        self.installations = installations or (lambda: settings.meego_configuration_installations.get(self.plugin_id, ()))
         self.http = http
         self.settings = settings
         self.base = settings.meego_base_url.rstrip("/")
@@ -576,15 +586,45 @@ class MeegoClient:
                         missing.append(key)
         return [empty[key] if key in named else "" for key in missing]
 
+    def installed(self, space: MeegoConfigurationInstallation) -> bool:
+        """Read both sides from the provider. A failed lookup is not an uninstall."""
+        params = {"tenant_key": space.meego_tenant_key}
+        headers = {"X-Plugin-Token": self.plugin_token()}
+        try:
+            response = self.http.get(self.base + "/open_api/commercial/tenant", params=params, headers=headers, timeout=TIMEOUT)
+            payload = self._json(response, "installation")
+            value = payload.get("data", payload)
+            tenant = value.get("tenant") if isinstance(value, dict) else None
+            if not isinstance(tenant, dict) or tenant.get("tenant_key") != space.meego_tenant_key or tenant.get("tenant_key_lark") != space.ppap_tenant_key:
+                return False
+            response = self.http.post(self.base + "/open_api/tenant/projects/install/list", params=params, headers=headers, timeout=TIMEOUT)
+            data = self._json(response, "installation").get("data")
+        except httpx.HTTPError:
+            raise MeegoError("meego_unavailable") from None
+        if not isinstance(data, dict) or data.get("tenant_key") != space.meego_tenant_key or not isinstance(data.get("project_key_list"), list):
+            raise MeegoError("meego_installation_failed")
+        projects = data["project_key_list"]
+        if any(not isinstance(key, str) or not key for key in projects):
+            raise MeegoError("meego_installation_failed")
+        if space.project_key in projects:
+            return True
+        if self.on_removed:
+            self.on_removed(space)
+        return False
+
+    def registered_for(self, item: WorkItemRef, tenant: str, payer: str, created_at: datetime) -> bool:
+        """Queued work may outlive the binding that authorized it."""
+        if not self.plugin_secret or not self.settings.tenant_allowed(payer):
+            return False
+        for space in self.installations():
+            if (space.project_key, space.meego_tenant_key, space.ppap_tenant_key) == (item.project_key, tenant, payer):
+                since = getattr(space, "enabled_at", None)
+                return since is None or (created_at >= since and self.installed(space))
+        return False
+
     def review_paths(self, item: WorkItemRef) -> list[MeegoReviewPath]:
         """Installed responsibilities are independent of whether the current workflow read succeeds."""
-        return [
-            path
-            for space in self.settings.meego_configuration_installations.get(self.plugin_id, ())
-            if space.project_key == item.project_key
-            for path in space.review_paths
-            if path.work_item_type_key == item.work_item_type_key
-        ]
+        return [path for space in self.installations() if space.project_key == item.project_key for path in space.review_paths if path.work_item_type_key == item.work_item_type_key]
 
     def workflow(self, user_key: str, item: WorkItemRef) -> dict | None:
         """Where the nodes of a node-flow work item stand for this person, and how they connect.

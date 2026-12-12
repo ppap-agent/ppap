@@ -305,3 +305,43 @@ def test_preparing_a_type_checks_three_fields_and_returns_its_catalog():
     result = configuration.prepare("aqp", apply=False)
     assert [(row["name"], row["state"]) for row in result["fields"]] == [("PPAP 审核结论", "ready"), ("PPAP 审核意见", "ready"), ("PPAP 核对项", "ready")]
     assert result["catalog"] == catalog(definitions) and "field_arvokf" not in {field["field_key"] for field in result["catalog"]}
+
+
+def test_native_result_must_be_able_to_represent_each_decision():
+    from product.store.meego_submissions import SettingsRefused, check_review_fields
+
+    mapped = {"approval_field_key": "status", "approved_option": "y", "conditional_option": "c", "rejected_option": "n"}
+    binary = {"status": {"type": "select", "options": [{"value": key} for key in ("y", "n")]}}
+    for value in (None, "c", "y"):
+        with pytest.raises(SettingsRefused):
+            check_review_fields({**mapped, "conditional_option": value}, binary)
+    binary["status"]["options"].append({"value": "c"})
+    check_review_fields(mapped, binary)
+
+
+def test_installation_access_requires_both_provider_records(monkeypatch):
+    from product.meego import MeegoError
+    from product.settings import MeegoConfigurationInstallation
+
+    target = MeegoConfigurationInstallation(meego_tenant_key="tenant", ppap_tenant_key="buyer", project_key="space")
+    remote = {"tenant": {"tenant_key": "tenant", "tenant_key_lark": "buyer"}}
+    installed = {"tenant_key": "tenant", "project_key_list": ["space"]}
+
+    def lookup(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"err_code": 0, "data": remote})
+        return httpx.Response(200, json={"err_code": 0, "data": installed})
+
+    removed = []
+    with httpx.Client(transport=httpx.MockTransport(lookup)) as http:
+        client = MeegoClient(http, Settings(), on_removed=removed.append)
+        monkeypatch.setattr(client, "plugin_token", lambda: "fixture")
+        assert client.installed(target)
+        assert not client.installed(target.model_copy(update={"ppap_tenant_key": "other"}))
+        installed["tenant_key"] = "other"
+        with pytest.raises(MeegoError):
+            client.installed(target)
+        assert not removed
+        installed.update(tenant_key="tenant", project_key_list=[])
+        assert not client.installed(target)
+        assert removed == [target]

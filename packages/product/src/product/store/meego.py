@@ -80,7 +80,7 @@ class MeegoStore:
     def load_host_session(self, raw: str) -> tuple[Session, dict] | None:
         with self.connection() as conn:
             row = conn.execute(
-                """SELECT s.user_id, s.tenant_id, s.expires_at, i.provider, i.app_id, i.tenant_key, i.subject, m.role, i.display_name,
+                """SELECT s.user_id, s.tenant_id, s.expires_at, s.created_at, i.provider, i.app_id, i.tenant_key, i.subject, m.role, i.display_name,
                           b.id AS binding_id, b.user_key, b.meego_tenant_key, b.plugin_id, b.meego_name
                    FROM product.sessions s
                    JOIN product.meego_bindings b ON b.id=s.meego_binding_id AND b.revoked_at IS NULL AND b.provider_authorization_id IS NULL
@@ -100,6 +100,7 @@ class MeegoStore:
         session = Session(principal, row["expires_at"])
         binding = {
             "id": str(row["binding_id"]),
+            "created_at": row["created_at"],
             "user_key": row["user_key"],
             "meego_tenant_key": row["meego_tenant_key"],
             "plugin_id": row["plugin_id"],

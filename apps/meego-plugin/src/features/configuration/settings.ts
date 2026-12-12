@@ -31,6 +31,15 @@ export const tabled = (saved: Saved | null | undefined): saved is Saved => Boole
 export const review = (given?: Partial<ReviewFields> | null): ReviewFields =>
   Object.fromEntries(REVIEW_KEYS.map(key => [key, given?.[key] || null])) as ReviewFields;
 
+/** Keep confirmed uses across standards. A name match cannot take over a field from a different use. */
+export function forStandard(saved: Saved | null, suggested: TypeField[], types: Named[], kinds: Named[]) {
+  const known = saved?.type_fields ?? [];
+  const retained = known.filter(row => (row.reference ? kinds : types).some(type => type.code === row.type_code));
+  const guesses = suggested.filter(row => !known.some(old => old.field_key === row.field_key ||
+    (!row.reference && !old.reference && old.type_code === row.type_code)));
+  return { retained, guesses };
+}
+
 /** The types a customer's files are audited as: reference material has no rules of its own, so it is not among them. */
 export const audited = (customer: Customer | undefined, kinds: Named[]): Named[] =>
   (customer?.types ?? []).filter(type => !kinds.some(kind => kind.code === type.code));
@@ -117,9 +126,14 @@ export function problems(settings: Settings, used: Map<string, Use[]>, catalog: 
     else if (!allowed.includes(field.type)) add(`review:${key}`, `「${field.name}」的字段类型不适用，请重新选或清空。`);
   }
   const approval = known.get(fields.approval_field_key ?? '');
+  if (approval?.type === 'select' && new Set(approval.options?.map(option => option.value)).size < RESULTS.length)
+    add('review:approval_field_key', '这个栏无法区分三种评审结果。请选择有三个不同选项的原生栏。');
   for (const result of RESULTS) {
     const value = fields[result.key];
-    if (!value) continue;
+    if (!value) {
+      if (approval) add(`review:${result.key}`, `请选择「${result.name}」对应的选项。`);
+      continue;
+    }
     if (!approval?.options?.some(option => option.value === value))
       add(`review:${result.key}`, `「${result.name}」原来对应的选项当前不可用，请核对认可状态栏并重新选或清空。`);
     const twins = RESULTS.filter(other => fields[other.key] === value);

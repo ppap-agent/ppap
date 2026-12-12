@@ -70,8 +70,8 @@ function closed(error: unknown): string {
 // Why PPAP did not save the mapping, for the codes that may come without a sentence of their own.
 const NOT_SAVED: Record<string, string> = {
   invalid_space_settings: '这份设置不完整，没有保存。请刷新页面后重新填写。',
-  customer_not_offered: '这个客户现在不能选，请重新选客户。',
-  type_not_in_customer: '有的文件类型不属于所选客户，请重新选客户后再核对一遍。',
+  customer_not_offered: '这个审核标准现在不能选，请重新选择审核标准。',
+  type_not_in_customer: '有的文件类型不属于所选择审核标准，请重新选择审核标准后再核对一遍。',
   field_bound_twice: '有一个栏被选了两次，一个栏只能选一次。',
   field_not_attachment: '「文件放在哪个栏」里只能选附件栏，请重新选。',
   field_type_mismatch: '「评审结果写到哪」里有栏的类型不对：认可状态要单选栏，分类要单选栏或文本栏，截止日期要日期栏，清单要附件栏。',
@@ -88,7 +88,7 @@ function failureText(error: unknown): string {
 
 function mappingProblem(plan: Plan, saved: Settings): string {
   const customer = plan.customers.find(row => row.code === saved.customer);
-  if (!customer) return '原来选的客户当前不可用，请重新选择客户。';
+  if (!customer) return '原来选的审核标准当前不可用，请重新选择审核标准。';
   const kinds = plan.reference_kinds ?? [];
   const types = audited(customer, kinds);
   const fields = uses(saved, types, kinds);
@@ -104,7 +104,7 @@ function savedLines(plan: Plan, saved: Settings): string[] {
   const references = saved.type_fields.filter(row => row.reference).length;
   const written = REVIEW_KEYS.filter(key => key.endsWith('_field_key') && saved.review_fields?.[key]).length;
   return [
-    `${customer?.name ?? '客户已不能选，请重新选'} · ${types.length} 种文件里 ${types.length - without.length} 种已有栏${references ? ` · ${references} 个栏只用来比对` : ''}`,
+    `${customer?.name ?? '审核标准已不能选，请重新选'} · ${types.length} 种文件里 ${types.length - without.length} 种已有栏${references ? ` · ${references} 个栏只用来比对` : ''}`,
     ...(without.length ? [`还没有栏：${without.map(type => type.name).join('、')}`] : []),
     written ? `评审结果写到 ${written} 个栏` : '评审结果不写进栏，确认时只完成或退回节点',
   ];
@@ -232,11 +232,11 @@ function Configuration() {
         onClick={() => void run(plan.work_item_type_key, { apply: true })}>补齐字段</Button>,
     },
     {
-      title: '客户与对照表',
+      title: '审核标准与字段',
       status: saved && !issue ? 'done' : 'todo',
       text: issue || (saved
         ? <span className="configuration-lines">{savedLines(plan, saved).map(line => <Text key={line} type="tertiary">{line}</Text>)}</span>
-        : '选客户，核对每类文件放在哪个栏、评审结果写到哪，然后保存。'),
+        : '选择审核标准，核对每类文件放在哪个栏、评审结果写到哪，然后保存。'),
       action: !open && <Button disabled={busy !== null} onClick={() => setEditing(true)}>修改</Button>,
       body: open && <Tables key={plan.work_item_type_key} sources={plan} busy={busy !== null} refusal={refusal} onEdit={() => setRefusal('')}
         onSave={settings => void run(plan.work_item_type_key, { settings })}

@@ -1,6 +1,6 @@
 """Feishu Project (Meego) plugin host routes (ADR 0003).
 
-Only spaces registered in `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` use PPAP from Feishu Project. Everyone there acts
+Only registered spaces use PPAP from Feishu Project. Everyone there acts
 with their own Feishu Project identity: the plugin exchanges a Meego auth code for a short Bearer host session in the
 enterprise the space is registered to, and Feishu Project checks each read and write against that person's rights.
 
@@ -45,6 +45,7 @@ from product.meego import node as flow_node
 from product.meego_configuration import REFERENCE_KINDS, REVIEW_FIELDS, MeegoConfiguration, catalog, suggest
 from product.meego_feedback import attachment_notes
 from product.meego_fields import CHECKS, CONCLUSION, LEGACY_UNKNOWN_OPTION, active_options, option_color
+from product.meego_installations import Registration, record_removal, registrations
 from product.meego_writeback import (
     DONE,
     RELEASE_LABEL,
@@ -157,14 +158,16 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         """The client of one plugin: a person's codes and calls go through the plugin they use, with its own credentials."""
         with clients_lock:
             if plugin_id not in clients:
-                clients[plugin_id] = MeegoClient(http, settings, plugin_id=plugin_id)
+                clients[plugin_id] = MeegoClient(
+                    http, settings, plugin_id=plugin_id, installations=lambda: registered_spaces(plugin_id), on_removed=lambda space: record_removal(store, plugin_id, space)
+                )
             return clients[plugin_id]
 
     preparer = SubmissionPreparer(store, client_of)
 
-    def registered_spaces(plugin_id: str) -> list:
+    def registered_spaces(plugin_id: str) -> list[Registration]:
         """The spaces a plugin is registered in, each with the enterprise that pays for it."""
-        return settings.meego_configuration_installations.get(plugin_id, [])
+        return registrations(store, settings, plugin_id)
 
     def check_tab_identity(binding: dict, enterprise: str) -> frozenset[str]:
         """The registered spaces this person may use: their Feishu Project tenant's spaces registered to this enterprise.
@@ -172,7 +175,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         Being a space administrator is not required: each read and write is checked by Feishu Project against
         this person's own rights on the work item. A frozen or resigned account is refused.
         """
-        spaces = frozenset(space.project_key for space in registered_spaces(binding["plugin_id"]) if space.meego_tenant_key == binding["meego_tenant_key"] and space.ppap_tenant_key == enterprise)
+        spaces = frozenset(
+            space.project_key
+            for space in registered_spaces(binding["plugin_id"])
+            if space.meego_tenant_key == binding["meego_tenant_key"] and space.ppap_tenant_key == enterprise and (space.enabled_at is None or binding["created_at"] >= space.enabled_at)
+        )
         if not spaces or not settings.tenant_allowed(enterprise) or not settings.meego_plugin_secret_for(binding["plugin_id"]):
             raise MeegoError("meego_space_not_registered")
         client_of(binding["plugin_id"]).user(binding["user_key"], allowed_statuses=TAB_STATUSES)
@@ -181,6 +188,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def validate_host_session(session: Session, binding: dict) -> bool:
         """Each request: the registration still names this enterprise, and the person may still use Feishu Project."""
         try:
+            binding["payer"] = session.principal.tenant_key
             binding["project_keys"] = check_tab_identity(binding, session.principal.tenant_key)
         except MeegoError as exc:
             emit("meego_host_access_denied", level=logging.WARNING, code=exc.code)
@@ -188,8 +196,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         return True
 
     def require_project(binding: dict, project_key: str) -> None:
-        if project_key not in binding.get("project_keys", frozenset()):
-            raise MeegoError("meego_space_not_registered")
+        if project_key in binding.get("project_keys", frozenset()):
+            for space in registered_spaces(binding["plugin_id"]):
+                if space.project_key == project_key and space.meego_tenant_key == binding["meego_tenant_key"] and space.ppap_tenant_key == binding["payer"]:
+                    if space.enabled_at is None or (binding["created_at"] >= space.enabled_at and client_of(binding["plugin_id"]).installed(space)):
+                        return
+        raise MeegoError("meego_space_not_registered")
 
     def disabled() -> JSONResponse | None:
         if not settings.meego_enabled():
@@ -209,6 +221,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         return session, binding, None
 
     def meego_failure(exc: MeegoError) -> JSONResponse:
+        if exc.code == "review_scope_changed":
+            return refuse(exc.code, 409, "评审流程或写入目标已改变，原决定已保留。请空间管理员核对配置。")
         if exc.code in {"meego_access_denied", "meego_user_inactive", "meego_space_not_registered"}:
             return JSONResponse({"error": "meego_access_denied" if exc.code == "meego_user_inactive" else exc.code}, status_code=403)
         if exc.code == "meego_work_item_not_found":
@@ -259,10 +273,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if isinstance(entered, JSONResponse):
             return entered
         user, installation = entered
-        if not any((space.meego_tenant_key, space.project_key) == (user.tenant_key, project) for space in registered_spaces(plugin)):
-            return refuse("meego_space_not_registered", 403)
+        installation = next((entry for entry in registered_spaces(plugin) if entry.meego_tenant_key == user.tenant_key and entry.project_key == project), None)
         client = client_of(plugin)
         try:
+            if not installation or (installation.enabled_at and not client.installed(installation)):
+                return refuse("meego_space_not_registered", 403)
             # Feishu Project confirms the person administers this space before anything is read or changed.
             result = MeegoConfiguration(client, user.user_key, project).prepare(kind, apply=apply)
             admin = store.upsert_meego_member(installation.ppap_tenant_key, plugin, user.user_key, user.name)
@@ -363,7 +378,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         look: the latest round of each work item named is checked by reading the work item (``write_void``), which
         needs nobody to open it. A changed field counts when the space bound it for the work item's type; a rollback
         counts for a round that is handed in and still stands. An event is taken once (``idempotent_key``) and never
-        once its time is past the window. Nothing calls out here.
+        once its time is past the window. Only an installation change triggers a provider lookup here.
 
         Who caused an event is not read from it. What PPAP itself does is told apart by what PPAP recorded before doing
         it: a reviewer's rejection marks its round returned before the node is rolled back, so the rollback's own event
@@ -389,6 +404,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
         kind, project = str(data.get("event_type")), str(data.get("project_key") or "")
         spaces = [space for space in registered_spaces(plugin_id) if space.project_key == project]
+        if kind in ("6001", "6002") and spaces and spaces[0].enabled_at:
+            # Events are hints, never authority to enable a space or reset its permissions.
+            try:
+                client_of(plugin_id).installed(spaces[0])
+            except MeegoError as exc:
+                return meego_failure(exc)
+            return JSONResponse({})
         if kind not in (str(FIELD_CHANGED), str(NODE_ROLLED_BACK)) or not spaces:
             return JSONResponse({})
         # A work item is named by its space and its number: events may give its type by another key than the plugin's.
@@ -519,6 +541,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def read_as(principal, binding, item: WorkItemRef) -> Seen | JSONResponse:
         try:
             client = client_of(binding["plugin_id"])
+            if not any(
+                entry.project_key == item.project_key and (entry.enabled_at is None or any(path.work_item_type_key == item.work_item_type_key for path in entry.review_paths))
+                for entry in registered_spaces(binding["plugin_id"])
+            ):
+                raise MeegoError("meego_space_not_registered")
             space = Space(principal.tenant_id, binding["plugin_id"], binding["meego_tenant_key"], item.project_key)
             chosen = submissions.space_settings(store, space, item.work_item_type_key)
             # Recheck THIS person's access to THIS host object before exposing any PPAP facts. Only the fields the
@@ -1348,6 +1375,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("review_not_open", 409, "无法核对原决定对应的这次节点。这次没有继续执行，请刷新查看节点状态。")
             if view["found"]["review_state"] in {"awaiting_node", "signature_unverified", "command_unverified"}:
                 return answer(row, view["found"]["review_state"])
+        try:
+            submissions.check_review_fields(view["chosen"], view["fields"])
+        except submissions.SettingsRefused as exc:
+            return refuse(exc.code, exc.status, "评审结果无法完整写入，请空间管理员核对原生栏和选项。")
         if row is None or row["state"] not in meego_reviews.IN_HAND:
             if view["found"]["mode"] != "confirm":
                 return refuse("review_not_open", 409, SAID["review_not_open"])
@@ -1355,9 +1386,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("review_visit_changed", 409, "当前插件版本无法核对本次评审节点。请让空间管理员更新 PPAP 插件，再打开评审表。")
             if not same_node_visit(me, body.get("expected_node_began_at")):
                 return refuse("review_visit_changed", 409, "评审表对应的节点已变化或无法核对。请刷新评审表，核对后再决定。")
-            chosen = view["chosen"]
-            if not view["stale"] and chosen.get("approval_field_key") and chosen["approval_field_key"] == chosen.get("category_field_key"):
-                return refuse("field_bound_twice", 409, "认可状态和条件认可分类使用了同一个栏。请空间管理员调整后再签字。")
             if not view["stale"] and body.get("expected_review_scope") != meego_review.review_scope(seen.listed, view):
                 return refuse("review_scope_changed", 409, "本次评审的资料范围或评审设置无法核对，请重新打开评审表。本次未签字。")
             if not view["stale"] and "items" not in body and "note" in body:
@@ -1381,6 +1409,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                         reviewer_user_id=principal.user_id,
                         reviewer_key=seen.user_key,
                         content=content,
+                        destinations=view["chosen"],
+                        binding=view["found"]["flow"]["review_binding"],
                     )
                     if created and row["decision"] == "rejected":
                         # Commit the decision, invalidate the old result and arrange recovery before any native write.
@@ -1413,6 +1443,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         round_id, decision, items = handed["round_id"], row["decision"], row["items"]
         steps = Steps(client, item, round_id, REVIEW)
         receipts = dict(row["steps"] or {})
+        target = receipts.get("target")
+        if target and (target["fields"] != chosen or target["binding"] != view["found"]["flow"].get("review_binding")):
+            raise MeegoError("review_scope_changed")
+        if decision == "conditional" and row["category"] and view["form"]["category"]["type"] == "select":
+            if not any(option["value"] == row["category"] for option in view["form"]["category"]["options"]):
+                raise MeegoError("review_scope_changed")
 
         def keep(name: str, receipt: dict) -> None:
             receipts[name] = receipt
@@ -1628,17 +1664,18 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if plan is None or plan["reader"] is None:
             # Not from an accepted submission: there is nobody the server may write as.
             return {"state": "not_writable", "reason": "writeback_target_missing"}
-        registered = any((space.meego_tenant_key, space.project_key) == (plan["meego_tenant_key"], item.project_key) for space in registered_spaces(plan["plugin_id"]))
-        if not registered or not settings.meego_plugin_secret_for(plan["plugin_id"]):
-            # Registering an installation is what lets the server write in its space.
-            return {"state": "not_writable", "reason": "installation_not_registered"}
+        client = client_of(plan["plugin_id"])
+        try:
+            if not client.registered_for(item, plan["meego_tenant_key"], plan["reader"].tenant_key, plan["submitted_at"]):
+                return {"state": "not_writable", "reason": "installation_not_registered"}
+        except MeegoError:
+            return {"state": "retry", "reason": "meego_unavailable"}
         with item_lock(item) as locked:
             if not locked:
                 return {"state": "retry", "reason": "writeback_in_progress"}
             state = meego_writebacks.round_state(store, tenant_id, round_id)
             if state is None or (not state["latest"] and phase != meego_writebacks.RESULT):
                 return {"state": "not_writable", "reason": "writeback_older_round"}
-            client = client_of(plan["plugin_id"])
             if phase == meego_writebacks.OPEN:
                 if state["finished"]:
                     return {"state": "not_writable", "reason": "round_finished"}
@@ -1702,6 +1739,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if not flow or not target or target["key"] != row["node_key"] or reviewer not in target["owners"]:
                 return {"state": "unavailable", "reason": "meego_unreadable", "step": "review"}
             setup = review_setup(client, reviewer, item, submissions.space_settings(store, space, item.work_item_type_key))
+            try:
+                submissions.check_review_fields(setup["chosen"], setup["fields"])
+            except submissions.SettingsRefused as exc:
+                return {"state": "unavailable", "reason": exc.code, "step": "review"}
             field, _label, _color, concluded = conclusion_of(client, reviewer, item)
             if not concluded:
                 return {"state": "unavailable", "reason": "meego_field_failed", "step": "review"}
