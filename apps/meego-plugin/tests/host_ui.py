@@ -45,7 +45,14 @@ SDK = """
       { id: 'field_conclusion', name: 'PPAP 审核结论', type: 'select' },
       { id: 'field_note', name: '说明', type: 'text' },
     ] }) },
-    Context: { load: async () => ({ colorScheme: 'light', watch: () => () => {} }) },
+    Context: { load: async () => ({
+      colorScheme: 'light', loginUser: { id: window.viewer || 'supplier' },
+      watch: callback => {
+        window.contextListeners ??= new Set();
+        window.contextListeners.add(callback);
+        return () => window.contextListeners.delete(callback);
+      },
+    }) },
     navigation: {
       open: async url => { window.lastNavigation = url; },
       openWorkItemDetailPage: async options => { window.lastDetail = options; },
@@ -1179,6 +1186,81 @@ def test_refresh_after_access_ends_removes_previous_round_and_actions(browser, d
         expect(page.get_by_role("alert")).to_be_visible()
         expect(page.get_by_role("button")).to_have_count(0)
         expect(items_box(control(page))).to_have_count(0)
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("change", ["work_item", "node", "viewer"])
+def test_reused_control_drops_previous_items_and_reenters_as_current_viewer(browser, dist, change):
+    page = host_page(browser, 1280)
+    try:
+        case = Host(page, dist)
+        case.open()
+        expect(items_box(control(page))).to_be_visible()
+        target = ITEM.rsplit("/", 1)[0] + "/18" if change == "work_item" else ITEM
+        case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == target + "/summary" else None)
+        page.evaluate(
+            """async change => {
+            if (change === 'work_item') window.hostContext.workItemId = 18;
+            if (change === 'node') window.hostContext.nodeId = 'node_review';
+            if (change === 'viewer') window.viewer = 'someone-else';
+            const next = await window.JSSDK.Context.load();
+            for (const listener of window.contextListeners) listener(next);
+        }""",
+            change,
+        )
+        expect(page.get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
+        expect(items_box(control(page))).to_have_count(0)
+        expect(page.get_by_role("button")).to_have_count(0)
+        assert len(case.sessions) == 2
+        assert case.queries[-1] == ("GET", target + "/summary", "node_id=node_review" if change == "node" else "node_id=node_supply")
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_session_renewal_does_not_resend_a_submission_after_viewer_changes(browser, dist):
+    page = host_page(browser, 1280)
+    try:
+        case = Host(page, dist)
+        case.open()
+        expect(items_box(control(page))).to_be_visible()
+        page.evaluate("""() => {
+            const auth = window.JSSDK.utils.getAuthCode;
+            window.JSSDK.utils.getAuthCode = () => { window.viewer = 'new'; return auth(); };
+        }""")
+
+        def expired(method, path, body):
+            if path == ITEM + "/submissions":
+                return 401, {"error": "expired"}
+            if path == ITEM + "/summary":
+                return 403, {"error": "meego_access_denied"}
+
+        case.handlers.append(expired)
+        submit_button(control(page)).click()
+        expect(page.get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
+        assert case.count("POST", ITEM + "/submissions") == 1
+        expect(items_box(control(page))).to_have_count(0)
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_previous_confirmation_cannot_release_after_switching_nodes(browser, dist):
+    page = host_page(browser, 1280)
+    try:
+        case = Host(page, dist)
+        case.summary["can_release"] = True
+        page.add_init_script("window.confirmHeld = true;")
+        case.open()
+        control(page).get_by_role("button", name="放行").click()
+        eventually(page, lambda: len(case.confirms()) == 1)
+        case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == ITEM + "/summary" else None)
+        page.evaluate("window.hostContext.nodeId = 'node_review'; window.confirmRelease()")
+        expect(page.get_by_role("alert")).to_be_visible()
+        assert not case.releases and not case.posts
+        assert case.queries[-1] == ("GET", ITEM + "/summary", "node_id=node_review")
         case.checked()
     finally:
         page.close()

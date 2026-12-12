@@ -18,6 +18,7 @@ export type Face = {
   /** The summary could not be read again: what is shown may be out of date. */
   behind: boolean;
   reload: () => Promise<void>;
+  beforeWrite: () => Promise<void>;
 };
 
 type TagColor = ComponentProps<typeof Tag>['color'];

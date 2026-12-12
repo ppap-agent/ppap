@@ -16,7 +16,7 @@ import './style.css';
 const { Text } = Typography;
 
 // Checked by workItem(); a form of a work item not yet created has no workItemId. nodeId is there in a node form.
-type Where = { spaceId?: unknown; workItemId?: unknown; nodeId?: unknown };
+type Where = { spaceId?: unknown; workObjectId?: unknown; workItemId?: unknown; nodeId?: unknown };
 type WatchKey = { key: string; type: string };
 type Off = () => void;
 export type { Layout };
@@ -30,7 +30,20 @@ type Screen = { kind: 'loading' } | { kind: 'error'; text: string; retry: boolea
 
 const POLL_MS = 5000;
 
-export default function Control({ context, watch, layout: at = 'web' }: Props) {
+export default function Control(props: Props) {
+  // A host may reuse the iframe. Mount a fresh form, including a new session and empty inputs.
+  const [visit, setVisit] = useState(0);
+  const reopen = useCallback(() => setVisit(previous => previous + 1), []);
+  return <NodeForm key={visit} {...props} reopen={reopen} />;
+}
+
+async function viewerKey() {
+  if (!window.JSSDK.Context?.load) return '';
+  const { loginUser } = await window.JSSDK.Context.load();
+  return JSON.stringify([loginUser?.tenantId, loginUser?.id]);
+}
+
+function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reopen: () => void }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [behind, setBehind] = useState(false);
   // PPAP answered that this round is not this person's to confirm after all (not the node's owner, or the round is no
@@ -42,6 +55,31 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
   // Something of the work item was refused to this person: the refusal stays until the control is opened again.
   const denied = useRef(false);
   const turn = useRef(0);
+  const viewer = useRef('');
+  const closed = useRef(false);
+
+  const checkContext = useCallback(async () => {
+    if (closed.current) return false;
+    const [where, person] = await Promise.all([context(), viewerKey()]);
+    if (closed.current) return false;
+    const target = item.current;
+    if (target && person === viewer.current
+      && where.spaceId === target.project_key && where.workObjectId === target.work_item_type_key
+      && String(where.workItemId) === target.work_item_id && (where.nodeId ?? '') === node.current) return true;
+    closed.current = true;
+    turn.current++;
+    reopen();
+    return false;
+  }, [context, reopen]);
+
+  const beforeWrite = useCallback(async () => {
+    try {
+      if (await checkContext() && !denied.current) return;
+    } catch {
+      setBehind(true);
+    }
+    throw new PpapError('node_not_recognized', 409);
+  }, [checkContext]);
 
   const refuse = useCallback((text: string, retry = false) => {
     denied.current = true;
@@ -50,18 +88,22 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
   }, []);
 
   const load = useCallback(async () => {
+    if (closed.current) return;
     const current = ++turn.current;
     try {
       if (!item.current) {
+        const [where, person] = await Promise.all([context(), viewerKey()]);
+        if (current !== turn.current) return;
         await startSession();
-        const where = await context();
+        if (current !== turn.current) return;
+        viewer.current = person;
         if (!where.workItemId) {
-          if (current === turn.current) setScreen({ kind: 'new' });
+          setScreen({ kind: 'new' });
           return;
         }
         item.current = workItem(where);
         node.current = typeof where.nodeId === 'string' ? where.nodeId : '';
-      }
+      } else if (!await checkContext() || current !== turn.current) return;
       const target = item.current;
       const query = node.current ? `?node_id=${encodeURIComponent(node.current)}` : '';
       const summary = await call<Summary>(`${itemPath(target)}/summary${query}`);
@@ -79,7 +121,7 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
       if (shown.current) setBehind(true);
       else setScreen({ kind: 'error', text: say(error), retry: !refused(error) });
     }
-  }, [context, refuse]);
+  }, [context, refuse, checkContext]);
 
   const queued = useRef<ReturnType<typeof setTimeout>>();
   const soon = useCallback(() => {
@@ -91,12 +133,24 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
   }, [load]);
 
   useEffect(() => {
+    closed.current = false;
     void load();
+    let stop: Off | undefined;
+    // A selection change is only a hint. The selected node can differ from this control's node.
+    void window.JSSDK.Context?.load?.().then(host => {
+      if (closed.current) return;
+      stop = host.watch(() => {
+        if (!item.current) void load();
+        else void checkContext().catch(() => setBehind(true));
+      });
+    }).catch(() => undefined);
     return () => {
+      closed.current = true;
+      stop?.();
       turn.current++;
       clearTimeout(queued.current);
     };
-  }, [load]);
+  }, [load, checkContext]);
   // Clicking in the node form focuses this frame too: at most one read every five seconds.
   useReturn(() => void load());
 
@@ -161,7 +215,7 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
   }
 
   const { summary } = screen;
-  const face = { at, item: screen.item, node: node.current, summary, behind, reload: load };
+  const face = { at, item: screen.item, node: node.current, summary, behind, reload: load, beforeWrite };
   const mode = summary.mode ?? 'submit';
   // The form is one round's, and only while its files are those handed in: a change starts it over.
   const round = `${summary.round?.id ?? ''}:${summary.voided?.cause ?? ''}:${summary.materials?.changed ? 'changed' : ''}:${Boolean(summary.evidence_limited)}:${Boolean(summary.has_previous_rejections)}`;

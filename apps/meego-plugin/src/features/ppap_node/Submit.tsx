@@ -56,7 +56,7 @@ function ReturnedList({ items }: { items: Returned[] }) {
   </div>;
 }
 
-export default function Submit({ at, item, node, summary, behind, reload, patch, onRefused }: Props) {
+export default function Submit({ at, item, node, summary, behind, reload, beforeWrite, patch, onRefused }: Props) {
   const [busy, setBusy] = useState<'submit' | 'release' | null>(null);
   const releasing = useRef(false);
   const [doubt, setDoubt] = useState(false);
@@ -138,7 +138,7 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
       let receipt = again ? await readBack(`${path}/${encodeURIComponent(id)}`) : null;
       if (!receipt) {
         try {
-          receipt = await call<Receipt>(path, { method: 'POST', body: command });
+          receipt = await call<Receipt>(path, { method: 'POST', body: command, beforeWrite });
         } catch (error) {
           if (refused(error)) {
             unconfirmed.current = null;
@@ -195,7 +195,7 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
       if (!agreed) return;
       try {
         const body = { request_id: newId(), expected_round_id: summary.round?.id, ...(node ? { node_id: node } : {}) };
-        const { handin } = await call<{ handin?: Handin }>(`${where}/release`, { method: 'POST', body });
+        const { handin } = await call<{ handin?: Handin }>(`${where}/release`, { method: 'POST', body, beforeWrite });
         completed(handin, '已放行，资料已递交');
       } catch (error) {
         // PPAP's own sentence first, also when what became of it is not known.

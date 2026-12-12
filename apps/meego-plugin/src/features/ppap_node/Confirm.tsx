@@ -58,7 +58,7 @@ function GroupTitle({ group }: { group: Group }) {
 
 const named = (item: ReviewItem) => item.number ?? item.key;
 
-export default function Confirm({ at, item, node, summary, behind, reload, onNotOwner, onRefused }: Props) {
+export default function Confirm({ at, item, node, summary, behind, reload, beforeWrite, onNotOwner, onRefused }: Props) {
   const [screen, setScreen] = useState<Screen>({ kind: 'reading' });
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [busy, setBusy] = useState(false);
@@ -127,7 +127,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
     setBusy(true);
     setNotice('');
     try {
-      const { review } = await call<{ review: Outcome }>(path, { method: 'POST', body });
+      const { review } = await call<{ review: Outcome }>(path, { method: 'POST', body, beforeWrite });
       request.current = '';
       setAnswered(review);
       if (review.state === 'done') toast('success', `已确认：${review.decision ? DECISION_LABELS[review.decision] : '已完成'}`);

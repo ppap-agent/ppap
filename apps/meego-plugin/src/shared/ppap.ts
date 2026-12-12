@@ -16,8 +16,14 @@ export async function replyError(response: Response, fallback: string): Promise<
 }
 
 let token = '';
+let sessionVersion = 0;
 
-export async function startSession(): Promise<void> {
+export function startSession(): Promise<void> {
+  token = '';
+  return exchange(++sessionVersion);
+}
+
+async function exchange(version: number): Promise<void> {
   const { code } = await window.JSSDK.utils.getAuthCode();
   const plugin = pluginId();
   const response = await fetch(`${PPAP_API_URL}/integrations/meego/session`, {
@@ -29,10 +35,15 @@ export async function startSession(): Promise<void> {
   if (!response.ok) throw await replyError(response, 'session_failed');
   const body = await response.json().catch(() => ({}));
   if (typeof body.token !== 'string' || !body.token) throw new PpapError('session_failed', response.status);
+  if (version !== sessionVersion) throw new PpapError('session_changed', 401);
   token = body.token;
 }
 
-async function send(path: string, init: { method?: string; body?: unknown }, renewed = false): Promise<Response> {
+type RequestOptions = { method?: string; body?: unknown; beforeWrite?: () => Promise<void> };
+
+async function send(path: string, init: RequestOptions, renewed = false): Promise<Response> {
+  if (init.beforeWrite) await init.beforeWrite();
+  const version = sessionVersion;
   const response = await fetch(`${PPAP_API_URL}${path}`, {
     method: init.method || 'GET',
     credentials: 'omit',
@@ -41,14 +52,15 @@ async function send(path: string, init: { method?: string; body?: unknown }, ren
   });
   // An expired session was not acted on: renew it from a fresh auth code and send the same request once more.
   if (response.status === 401 && !renewed) {
-    await startSession();
+    if (version !== sessionVersion) throw new PpapError('session_changed', 401);
+    await exchange(version);
     return send(path, init, true);
   }
   if (!response.ok) throw await replyError(response, 'request_failed');
   return response;
 }
 
-export async function call<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+export async function call<T>(path: string, init: RequestOptions = {}): Promise<T> {
   const response = await send(path, init);
   return (await response.json().catch(() => ({}))) as T;
 }
