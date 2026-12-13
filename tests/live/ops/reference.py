@@ -12,6 +12,8 @@ import os
 import resource
 import signal
 import sys
+import threading
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -21,7 +23,8 @@ LEGACY_PAGES, LEGACY_PAGE_SIZE = 100, 100
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # The runner stops waiting after 900 s; the container ends this run before that, so no transaction outlives it.
 DEADLINE_SECONDS, STATEMENT_MS = 780, 120000
-# Memory: this run starts only with 256 MiB free in the container and keeps 128 MiB of that for the service.
+# Memory: this run starts only with 256 MiB free in the container, keeps 128 MiB of that for the service, and ends
+# itself when its resident memory passes the rest (a limit on virtual memory would refuse loading the product code).
 HEADROOM, SPARE, UNLIMITED = 256 * 2**20, 128 * 2**20, 2**30
 
 
@@ -33,6 +36,25 @@ def _headroom() -> int:
                 used, cap = int(used_file.read()), limit_file.read().strip()
             return (UNLIMITED if cap == "max" or int(cap) >= 2**60 else int(cap)) - used
     raise OSError("no memory accounting")
+
+
+def _resident() -> int:
+    with open("/proc/self/statm") as handle:
+        return int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
+def _watch(cap: int) -> None:
+    """End this run as soon as its resident memory passes `cap`; the kernel also kills it first (oom_score_adj)."""
+
+    def loop() -> None:
+        while True:
+            if _resident() > cap:
+                sys.stdout.write(json.dumps({"ok": False, "stage": "memory", "error": "over_cap"}))
+                sys.stdout.flush()
+                os._exit(0)
+            time.sleep(0.05)
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def _states() -> dict:
@@ -85,7 +107,7 @@ def run(config: dict) -> dict:
         free = _headroom()
         if free < HEADROOM:
             return {"ok": False, "stage": stage, "error": "too_little_memory"}
-        resource.setrlimit(resource.RLIMIT_DATA, (free - SPARE, free - SPARE))
+        _watch(free - SPARE)
         stage = "setup"
         os.environ["PGOPTIONS"] = f"-c default_transaction_read_only=on -c statement_timeout={STATEMENT_MS}"
         key = bytes.fromhex(config["key"])
@@ -282,4 +304,6 @@ def run(config: dict) -> dict:
 
 
 if __name__ == "__main__":
-    sys.stdout.write(json.dumps(run(CONFIG), ensure_ascii=False, sort_keys=True))  # noqa: F821 - the runner's first line
+    answer = run(CONFIG)  # noqa: F821 - the runner's first line
+    answer["peak_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    sys.stdout.write(json.dumps(answer, ensure_ascii=False, sort_keys=True))
