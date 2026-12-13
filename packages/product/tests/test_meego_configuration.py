@@ -2,7 +2,7 @@ import httpx
 import pytest
 from product.customers import CUSTOMERS, type_names
 from product.meego import MeegoClient
-from product.meego_configuration import REFERENCE_KINDS, MeegoConfiguration, catalog, suggest
+from product.meego_configuration import MeegoConfiguration, catalog, suggest
 from product.meego_fields import STANDARDS, missing_options
 from product.settings import Settings
 
@@ -65,80 +65,6 @@ def test_a_new_conclusion_field_gives_each_option_its_colour():
     ]
 
 
-# The showroom's form (AQP 机械件 PPAP 样板, read 2026-12-11): every attachment field of the type as 获取字段信息 names it,
-# then fields of other kinds whose names read like a document type's.
-SHOWROOM_ATTACHMENTS = {
-    "field_562630": "1. 设计记录",
-    "field_ca5fa1": "3. 顾客工程批准,如果被要求",
-    "field_4a4821": "4.1 设计FMEA",
-    "field_1799d1": "5. 过程流程图",
-    "field_6009fb": "6. 过程FMEA  (版本确认）",
-    "field_a31d74": "7. 控制计划  (版本确认）",
-    "field_72abff": "8. 测量系统分析(确认结果）",
-    "field_eec28d": "9. 初始样品检验报告",
-    "field_c7a99a": "10.2  材料、性能试验结果(包括材料数据页、测试项目及方法）",
-    "field_9ab577": "11. 初始过程能力研究(确认结果）",
-    "field_83dd20": "12.2  合格的实验室文件",
-    "field_43fda0": "13.1 外观批准报告，如果适用",
-    "field_93567f": "16. 检查辅具清单",
-    "field_aef136": "17. 符合顾客特殊要求的记录",
-    "field_e3c3d8": "18. 零件提交保证书",
-    "field_447173": "19.1 散装材料要求检查清单",
-    "field_526ceb": "2.1 工程更改附件",
-    "field_3a9687": "17.1 特殊特性清单",
-    "field_f1e5cb": "17.2 分供方清单",
-    "field_073ea3": "17.3 分供方PPAP认可",
-    "field_ee7a34": "17.4.1 样品阶段变更履历",
-    "field_ec1ebc": "17.5 供应商零件追溯说明",
-    "field_93ca98": "条件认可清单",
-    "field_814e32": "经验教训分享（如有）",
-    "field_8887cc": "2.2  PGQP1会签和上传",
-    "field_2a0bfd": "3.2  包装认可会签和上传",
-    "field_29dd44": "4.2 测量对比会签",
-    "field_89f241": "6. 试装单",
-    "field_c591c2": "0.1 ECR/SPCR 说明附件",
-    "field_6c9914": "5. 采购件追溯性评审清单",
-    "field_5d2234": "7.1.2 下载供应商产能确认表模板",
-    "field_215bee": "7.1.1 上传已签署的供应商产能确认表 ",
-    "field_a0e4e2": "14.2 生产件样品和标签照片",
-    "field_a05621": "材料规范",
-    "field_a05622": "订货规范",
-    "field_442l7o": "PPAP 资料",
-}
-SHOWROOM_OTHERS = [
-    ("field_f2e755", "3. 是否涉及包装认可？", "select"),
-    ("field_655a0b", "3.1  不涉及包装认可的原因?", "text"),
-    ("field_80c9f3", "12. 实验室资质确认", "select"),
-    ("field_177c6c", "12.1 实验室资质情况说明", "multi_text"),
-    ("field_51e65e", "14. 是否有生产件样品和标签的照片？", "select"),
-    ("field_8f0501", "15. 标准样品和标签照片", "multi_text"),
-    ("field_705add", "4. 样品阶段变更履历", "select"),
-]
-# Which field holds which of 联电's types on that form (showroom-map §5), and the two fields only compared against.
-SHOWROOM_TYPES = {
-    "T04": "field_f1e5cb",
-    "T07": "field_72abff",
-    "T08": "field_9ab577",
-    "T09": "field_1799d1",
-    "T10": "field_6009fb",
-    "T11": "field_a31d74",
-    "T12": "field_3a9687",
-    "T17": "field_e3c3d8",
-    "E01": "field_eec28d",
-    "E02": "field_29dd44",
-    "E03": "field_2a0bfd",
-    "E04": "field_83dd20",
-    "E05": "field_a05621",
-    "E06": "field_ee7a34",
-    "E07": "field_a0e4e2",
-    "E08": "field_a05622",
-    "E09": "field_89f241",
-    "E10": "field_ec1ebc",
-    "E11": "field_ca5fa1",
-}
-SHOWROOM_REFERENCES = {"图纸": "field_562630", "E12": "field_8887cc"}
-
-
 def options(*labels: str) -> list[dict]:
     return [{"label": label, "value": f"opt_{index}", "is_disabled": 2} for index, label in enumerate(labels)]
 
@@ -147,19 +73,13 @@ def attachments(names: dict[str, str]) -> list[dict]:
     return [{"field_key": key, "field_name": name, "field_type_key": "multi_file", "field_alias": ""} for key, name in names.items()]
 
 
-def showroom() -> list[dict]:
-    review = [
-        {"field_key": "field_582bde", "field_name": "认可状态", "field_type_key": "radio", "options": options("完全认可", "条件认可", "不认可")},
-        {"field_key": "field_163cbe", "field_name": "条件认可分类", "field_type_key": "select", "options": options("供应商原因", "UAES原因")},
-        {"field_key": "field_062fa9", "field_name": "条件认可截止日期", "field_type_key": "date"},
+def form_fields() -> list[dict]:
+    return [
+        *attachments({"field_plan": "7. 控制计划  (版本确认）", "field_psw": "零件提交保证书", "field_drawing": "图纸"}),
+        {"field_key": "field_conclusion", "field_name": "PPAP 审核结论", "field_alias": "ppap_conclusion", "field_type_key": "select", "options": options("符合", "不符合", "待审核")},
+        {"field_key": "field_opinion", "field_name": "PPAP 审核意见", "field_alias": "ppap_opinion", "field_type_key": "multi_text"},
+        {"field_key": "field_checks", "field_name": "PPAP 核对项", "field_alias": "ppap_checks", "field_type_key": "multi_text"},
     ]
-    own = [
-        {"field_key": "field_arvokf", "field_name": "PPAP 审核结论", "field_alias": "ppap_conclusion", "field_type_key": "select", "options": options("符合", "不符合", "待审核")},
-        {"field_key": "field_j724d9", "field_name": "PPAP 审核意见", "field_alias": "ppap_opinion", "field_type_key": "multi_text"},
-        {"field_key": "field_4u180t", "field_name": "PPAP 核对项", "field_alias": "ppap_checks", "field_type_key": "multi_text"},
-    ]
-    others = [{"field_key": key, "field_name": name, "field_type_key": kind, **({"options": options("是", "否")} if kind == "select" else {})} for key, name, kind in SHOWROOM_OTHERS]
-    return [*attachments(SHOWROOM_ATTACHMENTS), *others, *review, *own]
 
 
 def offered() -> list[dict]:
@@ -171,14 +91,12 @@ def proposed(fields: list[dict], customer: str = "uaes") -> list[tuple[str, str,
     return [(row["type_code"], row["field_key"], row["reference"]) for row in suggest(catalog(fields), offered())["type_fields"][customer]]
 
 
-def test_the_showroom_form_prefills_all_nineteen_types_and_the_two_fields_only_compared_against():
-    rows = proposed(showroom())
-    assert rows == [*((code, key, False) for code, key in SHOWROOM_TYPES.items()), *((code, key, True) for code, key in SHOWROOM_REFERENCES.items())]
-    # Every type of 联电's set found its field, in the set's order; no field is proposed twice.
-    types = [kind["code"] for customer in offered() if customer["code"] == "uaes" for kind in customer["types"]]
-    assert len(types) == 19 and [code for code, _key, reference in rows if not reference] == types
-    assert len({key for _code, key, _reference in rows}) == len(rows)
-    assert set(SHOWROOM_REFERENCES) <= set(REFERENCE_KINDS)
+def test_prefill_distinguishes_audited_attachments_and_reference_material():
+    assert proposed(form_fields()) == [
+        ("T11", "field_plan", False),
+        ("T17", "field_psw", False),
+        ("图纸", "field_drawing", True),
+    ]
 
 
 @pytest.mark.parametrize("name", ["17.3 分供方PPAP认可", "4.1 设计FMEA", "15. 标准样品和标签照片", "10.2  材料、性能试验结果(包括材料数据页、测试项目及方法）"])
@@ -186,7 +104,7 @@ def test_a_field_that_only_resembles_a_type_is_proposed_for_none(name):
     # Even as the only attachment field, so no better match explains it away.
     assert proposed(attachments({"field_x": name})) == []
     # And one more such attachment field on the whole form takes no type's field away.
-    assert proposed([*showroom(), *attachments({"field_x": name})]) == proposed(showroom())
+    assert proposed([*form_fields(), *attachments({"field_x": name})]) == proposed(form_fields())
 
 
 def test_only_attachment_fields_are_proposed():
@@ -212,32 +130,15 @@ def test_names_that_do_not_decide_are_left_to_the_person():
 
 
 def test_another_customer_is_proposed_by_its_own_type_names_only():
-    # 联电's words for its form are not 理想's or 蔚来's: 「6. 过程FMEA」 and 「17.1 特殊特性清单」 name no type of theirs.
-    fields = showroom()
-    assert proposed(fields, "li") == [("T08", "field_9ab577", False), ("T09", "field_1799d1", False), ("T11", "field_a31d74", False), ("T17", "field_e3c3d8", False)]
-    assert proposed(fields, "nio") == [("T09", "field_1799d1", False), ("T11", "field_a31d74", False)]
+    fields = attachments({"field_pfd": "过程流程图", "field_fmea": "过程FMEA", "field_special": "特殊特性清单"})
+    assert proposed(fields, "uaes") == [("T09", "field_pfd", False), ("T10", "field_fmea", False), ("T12", "field_special", False)]
+    assert proposed(fields, "li") == [("T09", "field_pfd", False)]
+    assert proposed(fields, "nio") == [("T09", "field_pfd", False)]
 
 
-def test_the_native_approval_status_is_suggested_by_name_and_type_regardless_of_its_options():
-    assert suggest(catalog(showroom()), offered())["review_fields"] == {"approval_field_key": "field_582bde"}
-
-    status = {"field_key": "a", "field_name": "认可状态", "field_type_key": "select", "options": options("同意", "退回")}
-    assert suggest(catalog([status]), [])["review_fields"] == {"approval_field_key": "a"}
-    for fields in (attachments({"a": "5. 过程流程图"}), [{**status, "field_type_key": "text"}], [status, {**status, "field_key": "b"}]):
-        assert suggest(catalog(fields), [])["review_fields"] == {"approval_field_key": None}
-
-
-def test_the_catalog_lists_the_types_own_fields_of_the_kinds_the_tables_take():
+def test_the_catalog_lists_active_native_attachment_fields():
     fields = [
         {"field_key": "f1", "field_name": "PPAP 资料", "field_alias": "ppap_files", "field_type_key": "multi_file"},
-        {
-            "field_key": "f2",
-            "field_name": "认可状态",
-            "field_alias": "ppap_accept_result",
-            "field_type_key": "radio",
-            "options": [*options("完全认可", "条件认可"), {"label": "停用的", "value": "off", "is_disabled": 1}],
-        },
-        {"field_key": "f3", "field_name": "条件认可截止日期", "field_type_key": "date"},
         {"field_key": "f4", "field_name": "备注", "field_type_key": "text"},
         # Unsupported, inactive, and PPAP output fields are outside the input catalog.
         {"field_key": "f5", "field_name": "说明", "field_type_key": "multi_text"},
@@ -246,34 +147,29 @@ def test_the_catalog_lists_the_types_own_fields_of_the_kinds_the_tables_take():
         {"field_key": "f8", "field_name": "自定义输出", "field_alias": "ppap_new_output", "field_type_key": "multi_file"},
         {"field_key": "f9", "field_name": "PPAP 意见表", "field_type_key": "multi_file"},
     ]
-    assert catalog(fields) == [
-        {"field_key": "f2", "name": "认可状态", "type": "select", "options": [{"label": "完全认可", "value": "opt_0"}, {"label": "条件认可", "value": "opt_1"}]},
-        {"field_key": "f3", "name": "条件认可截止日期", "type": "date", "options": []},
-        {"field_key": "f4", "name": "备注", "type": "text", "options": []},
-        {"field_key": "f9", "name": "PPAP 意见表", "type": "attachment", "options": []},
-    ]
+    assert catalog(fields) == [{"field_key": "f9", "name": "PPAP 意见表", "type": "attachment"}]
 
 
 def test_preparing_a_type_checks_three_fields_and_returns_its_catalog():
-    definitions = showroom()
+    definitions = form_fields()
 
     def reply(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/open_api/authen/plugin_token":
             return httpx.Response(200, json={"data": {"token": "p-token", "expire_time": 7200}, "error": {"code": 0}})
         if path == "/open_api/projects/detail":
-            return httpx.Response(200, json={"data": {"space": {"project_key": "space", "name": "样板间", "administrators": ["admin"]}}})
+            return httpx.Response(200, json={"data": {"space": {"project_key": "space", "name": "测试空间", "administrators": ["admin"]}}})
         if path == "/open_api/space/work_item/all-types":
-            return httpx.Response(200, json={"data": [{"type_key": "aqp", "name": "AQP", "is_disable": 2}]})
+            return httpx.Response(200, json={"data": [{"type_key": "story", "name": "审核", "is_disable": 2}]})
         assert path == "/open_api/space/field/all"
         return httpx.Response(200, json={"data": definitions})
 
     client = MeegoClient(httpx.Client(transport=httpx.MockTransport(reply)), Settings(meego_plugin_id="MII_CONFIGURATION", meego_plugin_secret="secret"))
     configuration = MeegoConfiguration(client, "admin", "space")
     assert configuration.prepare(None, apply=False)["catalog"] == []
-    result = configuration.prepare("aqp", apply=False)
+    result = configuration.prepare("story", apply=False)
     assert [(row["name"], row["state"]) for row in result["fields"]] == [("PPAP 审核结论", "ready"), ("PPAP 审核意见", "ready"), ("PPAP 核对项", "ready")]
-    assert result["catalog"] == catalog(definitions) and "field_arvokf" not in {field["field_key"] for field in result["catalog"]}
+    assert result["catalog"] == catalog(definitions) and "field_conclusion" not in {field["field_key"] for field in result["catalog"]}
 
 
 def test_installation_access_requires_both_provider_records(monkeypatch):

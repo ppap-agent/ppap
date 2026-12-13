@@ -11,8 +11,9 @@ import httpx
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
-from product.meego import MeegoClient, MeegoError, WorkItemRef, audit_only, review_target
-from product.settings import MeegoConfigurationInstallation, MeegoReviewPath, Settings
+from product.meego import MeegoClient, MeegoError
+from product.meego_configuration import MeegoConfiguration
+from product.settings import MeegoConfigurationInstallation, Settings
 
 
 class Registration(MeegoConfigurationInstallation):
@@ -24,15 +25,15 @@ def registrations(store, settings: Settings, plugin: str) -> list[Registration]:
     active = {item.project_key: Registration(**item.model_dump()) for item in settings.meego_configuration_installations.get(plugin, ())}
     with store._conn() as conn:
         rows = conn.execute(
-            """SELECT project_key, meego_tenant_key, ppap_tenant_key, review_paths, enabled_at, disabled_at
+            """SELECT project_key, meego_tenant_key, ppap_tenant_key, review_paths AS work_item_type_keys, enabled_at, disabled_at
                FROM product.meego_installations WHERE plugin_id=%s""",
             (plugin,),
         ).fetchall()
-    for key, tenant, payer, paths, enabled, disabled in rows:
+    for key, tenant, payer, type_keys, enabled, disabled in rows:
         original = active.pop(key, None)
-        if disabled or (original and (original.meego_tenant_key, original.ppap_tenant_key) != (tenant, payer)):
+        if disabled or not type_keys or (original and (original.meego_tenant_key, original.ppap_tenant_key) != (tenant, payer)):
             continue
-        active[key] = Registration(project_key=key, meego_tenant_key=tenant, ppap_tenant_key=payer, review_paths=paths, enabled_at=enabled)
+        active[key] = Registration(project_key=key, meego_tenant_key=tenant, ppap_tenant_key=payer, work_item_type_keys=type_keys, enabled_at=enabled)
     payers: dict[str, set[str]] = {}
     for item in active.values():
         payers.setdefault(item.meego_tenant_key, set()).add(item.ppap_tenant_key)
@@ -46,7 +47,7 @@ def record_removal(store, plugin: str, space: MeegoConfigurationInstallation) ->
             conn.execute(
                 """INSERT INTO product.meego_installations (plugin_id, project_key, meego_tenant_key, ppap_tenant_key, review_paths, disabled_at)
                    VALUES (%s, %s, %s, %s, %s, now()) ON CONFLICT (plugin_id, project_key) DO NOTHING""",
-                (plugin, space.project_key, space.meego_tenant_key, space.ppap_tenant_key, Jsonb(space.model_dump(mode="json")["review_paths"])),
+                (plugin, space.project_key, space.meego_tenant_key, space.ppap_tenant_key, Jsonb(sorted(space.work_item_type_keys))),
             )
             return
         conn.execute(
@@ -56,32 +57,24 @@ def record_removal(store, plugin: str, space: MeegoConfigurationInstallation) ->
         )
 
 
-def verify(client: MeegoClient, space: MeegoConfigurationInstallation, admin: str, samples: dict) -> None:
-    """Provider-owned identity and one actual work item per template version. No changes to Feishu."""
+def verify(client: MeegoClient, space: MeegoConfigurationInstallation, admin: str) -> None:
+    """Check the provider's installation, administrator and active work item types."""
     if not client.settings.tenant_allowed(space.ppap_tenant_key) or not client.plugin_secret:
         raise ValueError("enterprise_not_allowed")
+    if not space.work_item_type_keys:
+        raise ValueError("missing_work_item_types")
     if not client.installed(space):
         raise ValueError("installation_mismatch")
     client.user(admin, allowed_statuses=("activated",))
-    client.administered_space(admin, space.project_key)
-    seen = set()
-    for path in space.review_paths:
-        for version in path.versions:
-            name = f"{path.work_item_type_key}/{path.template_id}/{version}"
-            if name in seen or not str(samples.get(name, "")).isdigit():
-                raise ValueError("ambiguous_or_missing_example")
-            seen.add(name)
-            item = WorkItemRef(space.project_key, path.work_item_type_key, str(samples[name]))
-            flow = client.workflow(admin, item)
-            bound = flow and flow.get("review_path") == path and flow["review_binding"][:2] == [path.template_id, version]
-            if not bound or not (audit_only(flow) or review_target(flow, path.handin, active=False)):
-                raise ValueError("review_path_mismatch")
-    if not seen:
-        raise ValueError("missing_review_path")
+    _, available = MeegoConfiguration(client, admin, space.project_key).space()
+    if not space.work_item_type_keys.issubset({kind["key"] for kind in available}):
+        raise ValueError("invalid_work_item_type")
 
 
 def change(store, settings: Settings, plugin: str, space: MeegoConfigurationInstallation, *, disable: bool) -> str:
     """Serialize registration by plugin. No reassignment, activation by event, or revival of existing approvals."""
+    if not disable and not space.work_item_type_keys:
+        raise ValueError("missing_work_item_types")
     key = (plugin, space.project_key)
     with store._conn() as conn, conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("meego-install:" + plugin,))
@@ -90,23 +83,21 @@ def change(store, settings: Settings, plugin: str, space: MeegoConfigurationInst
         owners.extend(conn.execute("SELECT project_key, meego_tenant_key, ppap_tenant_key FROM product.meego_installations WHERE plugin_id=%s", (plugin,)).fetchall())
         if any((project == space.project_key and tenant != space.meego_tenant_key) or (tenant == space.meego_tenant_key and payer != space.ppap_tenant_key) for project, tenant, payer in owners):
             raise ValueError("installation_conflict")
-        old = conn.execute("SELECT review_paths, disabled_at FROM product.meego_installations WHERE plugin_id=%s AND project_key=%s", key).fetchone()
+        old = conn.execute("SELECT review_paths AS work_item_type_keys, disabled_at FROM product.meego_installations WHERE plugin_id=%s AND project_key=%s", key).fetchone()
         original = next((x for x in static if x.project_key == space.project_key), None)
-        paths = space.model_dump(mode="json")["review_paths"]
-        for route in paths:
-            route["versions"].sort()
+        type_keys = sorted(space.work_item_type_keys)
         if disable:
             if old and old[1]:
                 return "disabled"
             if old:
-                paths = old[0]
+                type_keys = old[0]
             elif original:
-                paths = original.model_dump(mode="json")["review_paths"]
+                type_keys = sorted(original.work_item_type_keys)
             else:
                 raise ValueError("installation_missing")
         else:
             if old and not old[1]:
-                if [MeegoReviewPath.model_validate(path) for path in old[0]] != space.review_paths:
+                if frozenset(old[0]) != space.work_item_type_keys:
                     raise ValueError("active_binding_conflict")
                 return "active"
             if not old and original:
@@ -124,7 +115,7 @@ def change(store, settings: Settings, plugin: str, space: MeegoConfigurationInst
                          VALUES (%s,%s,%s,%s,%s,CASE WHEN %s THEN now() END)
                          ON CONFLICT (plugin_id,project_key) DO UPDATE SET review_paths=excluded.review_paths,disabled_at=excluded.disabled_at,
                          enabled_at=CASE WHEN excluded.disabled_at IS NULL THEN now() ELSE product.meego_installations.enabled_at END""",
-            (*key, space.meego_tenant_key, space.ppap_tenant_key, Jsonb(paths), disable),
+            (*key, space.meego_tenant_key, space.ppap_tenant_key, Jsonb(type_keys), disable),
         )
     return "disabled" if disable else "active"
 
@@ -147,7 +138,7 @@ def main() -> int:
         if args.action != "disable":
             with httpx.Client() as http:
                 client = MeegoClient(http, settings, plugin_id=plugin, installations=lambda: [space])
-                verify(client, space, request["admin"], request["samples"])
+                verify(client, space, request["admin"])
         result = "verified" if args.action == "verify" else change(store, settings, plugin, space, disable=args.action == "disable")
     except (ValidationError, KeyError, TypeError, json.JSONDecodeError):
         print("invalid_registration", file=sys.stderr)

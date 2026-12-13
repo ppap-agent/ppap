@@ -4,15 +4,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { itemPath, workItem, type Item } from '../../shared/host';
 import { call, lostAccess, PpapError, refused, say, startSession } from '../../shared/ppap';
 import { Frame, type Layout } from './Frame';
-import Readonly from './Readonly';
 import Submit from './Submit';
 import { moving, type Summary } from './status';
 import './style.css';
 
 const { Text } = Typography;
 
-// Checked by workItem(); a form of a work item not yet created has no workItemId. nodeId is there in a node form.
-type Where = { spaceId?: unknown; workObjectId?: unknown; workItemId?: unknown; nodeId?: unknown };
+// A work item must exist before its audit can start.
+type Where = { spaceId?: unknown; workObjectId?: unknown; workItemId?: unknown };
 type WatchKey = { key: string; type: string };
 type Off = () => void;
 export type { Layout };
@@ -31,7 +30,7 @@ export default function Control(props: Props) {
   const [visit, setVisit] = useState(0);
   const reopen = useCallback(() => setVisit(previous => previous + 1), []);
   const panel = useVisiblePanel<HTMLDivElement>(props.layout !== 'full');
-  const form = <NodeForm key={visit} {...props} reopen={reopen} />;
+  const form = <AuditForm key={visit} {...props} reopen={reopen} />;
   return props.layout === 'full' ? form : <div ref={panel}>{form}</div>;
 }
 
@@ -41,11 +40,10 @@ async function viewerKey() {
   return JSON.stringify([loginUser?.tenantId, loginUser?.id]);
 }
 
-function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reopen: () => void }) {
+function AuditForm({ context, watch, layout: at = 'web', reopen }: Props & { reopen: () => void }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [behind, setBehind] = useState(false);
   const item = useRef<Item | null>(null);
-  const node = useRef('');
   const shown = useRef(false);
   // Something of the work item was refused to this person: the refusal stays until the control is opened again.
   const denied = useRef(false);
@@ -60,7 +58,7 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
     const target = item.current;
     if (target && person === viewer.current
       && where.spaceId === target.project_key && where.workObjectId === target.work_item_type_key
-      && String(where.workItemId) === target.work_item_id && (where.nodeId ?? '') === node.current) return true;
+      && String(where.workItemId) === target.work_item_id) return true;
     closed.current = true;
     turn.current++;
     reopen();
@@ -73,7 +71,7 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
     } catch {
       setBehind(true);
     }
-    throw new PpapError('node_not_recognized', 409);
+    throw new PpapError('work_item_context_changed', 409);
   }, [checkContext]);
 
   const refuse = useCallback((text: string, retry = false) => {
@@ -97,11 +95,9 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
           return;
         }
         item.current = workItem(where);
-        node.current = typeof where.nodeId === 'string' ? where.nodeId : '';
       } else if (!await checkContext() || current !== turn.current) return;
       const target = item.current;
-      const query = node.current ? `?node_id=${encodeURIComponent(node.current)}` : '';
-      const summary = await call<Summary>(`${itemPath(target)}/summary${query}`);
+      const summary = await call<Summary>(`${itemPath(target)}/summary`);
       if (current !== turn.current || denied.current) return;
       shown.current = true;
       setBehind(false);
@@ -131,7 +127,7 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
     closed.current = false;
     void load();
     let stop: Off | undefined;
-    // A selection change is only a hint. The selected node can differ from this control's node.
+    // The host can reuse this control for another work item or viewer.
     void window.JSSDK.Context?.load?.().then(host => {
       if (closed.current) return;
       stop = host.watch(() => {
@@ -164,10 +160,8 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
     };
   }, [active, load]);
 
-  // New attachments or a person's change of the conclusion show without a reload.
+  // Reload after changes to the work item's attachments.
   const where = ready ? itemPath(ready.item) : '';
-  const review = ready?.summary.review;
-  const recognitionKey = review?.state === 'ongoing' ? review.label_key : undefined;
   useEffect(() => {
     const target = item.current;
     if (!where || !target || !watch) return;
@@ -180,9 +174,8 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
     void (async () => {
       const kind = await window.JSSDK.WorkObject.load({ spaceId: target.project_key, workObjectId: target.work_item_type_key });
       const keys: WatchKey[] = kind.fieldList
-        .filter(field => field.type === 'multi_file' || (field.type === 'select' && field.name === 'PPAP 审核结论'))
+        .filter(field => field.type === 'multi_file')
         .map(field => ({ key: field.id, type: field.type }));
-      if (recognitionKey && !keys.some(field => field.key === recognitionKey)) keys.push({ key: recognitionKey, type: 'select' });
       // The host accepts at most ten fields per listener.
       for (let i = 0; i < keys.length && live; i += 10) {
         const stop = await watch({ watchKeys: keys.slice(i, i + 10) }, soon);
@@ -194,7 +187,7 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
       live = false;
       stops.forEach(stop => stop());
     };
-  }, [where, watch, soon, refuse, recognitionKey]);
+  }, [where, watch, soon, refuse]);
 
   const patch = useCallback((change: (summary: Summary) => Summary) => {
     setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: change(previous.summary) } : previous));
@@ -205,18 +198,16 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
     return at === 'full' ? <Frame at={at}>{spin}</Frame> : spin;
   }
   if (screen.kind === 'new') {
-    const line = <Text type="tertiary">工作项创建后才能提交。</Text>;
-    return at === 'full' ? <Frame at={at}><div className="ppap-submit">{line}</div></Frame> : <section className="ppap-submit" aria-label="PPAP 预审">{line}</section>;
+    const line = <Text type="tertiary">工作项创建后才能发起审核。</Text>;
+    return at === 'full' ? <Frame at={at}><div className="ppap-submit">{line}</div></Frame> : <section className="ppap-submit" aria-label="PPAP 审核">{line}</section>;
   }
   if (screen.kind === 'error') {
     const line = <Text className="ppap-submit-text" role="alert">{screen.text}</Text>;
     const retry = screen.retry && <Button type="tertiary" block={at === 'full'} onClick={reopen}>刷新</Button>;
-    return at === 'full' ? <Frame at={at} action={retry}><div className="ppap-submit">{line}</div></Frame> : <section className="ppap-submit" aria-label="PPAP 预审">{line}{retry}</section>;
+    return at === 'full' ? <Frame at={at} action={retry}><div className="ppap-submit">{line}</div></Frame> : <section className="ppap-submit" aria-label="PPAP 审核">{line}{retry}</section>;
   }
 
   const { summary } = screen;
-  const face = { at, item: screen.item, node: node.current, summary, behind, reload: load, beforeWrite, onRefused: refuse };
-  const mode = summary.mode ?? 'submit';
-  if (mode === 'submit') return <Submit key={summary.evidence_limited ? 'limited' : 'visible'} {...face} patch={patch} />;
-  return <Readonly {...face} />;
+  return <Submit at={at} item={screen.item} summary={summary} behind={behind} reload={load}
+    beforeWrite={beforeWrite} patch={patch} onRefused={refuse} />;
 }

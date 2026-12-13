@@ -1,7 +1,7 @@
 import { Banner, Button, Select, Tag, Typography } from '@douyinfe/semi-ui';
 import { useId, useState, type ReactNode } from 'react';
 import {
-  audited, forStandard, halves, problems, review, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
+  audited, forStandard, halves, problems, same, settingsOf, unavailableTypes, uses,
   type CatalogField, type Customer, type Draft, type Named, type Saved, type Seed, type Settings, type Suggested, type Use,
 } from './settings';
 
@@ -27,11 +27,9 @@ function withCustomer(sources: Sources, state: State, code: string): State {
 }
 
 function opening(sources: Sources): State {
-  const saved = tabled(sources.settings) ? sources.settings : null;
-  const guess = sources.suggested?.review_fields ?? {};
   const blank: State = {
-    draft: { customer: '', bound: {}, refs: {}, review: review(saved ? saved.review_fields : guess) },
-    seed: { bound: {}, refs: {}, review: saved ? {} : guess },
+    draft: { customer: '', bound: {}, refs: {} },
+    seed: { bound: {}, refs: {} },
   };
   const customer = sources.settings?.customer;
   return customer && sources.customers.some(row => row.code === customer) ? withCustomer(sources, blank, customer) : blank;
@@ -81,21 +79,19 @@ export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
   const types = audited(customer, kinds);
   const settings = settingsOf(draft, types, kinds);
   const used = uses(settings, types, kinds);
-  const wrong = problems(settings, used, catalog);
+  const wrong = problems(used, catalog);
   const messages = [...new Set([...wrong.values()].flat())];
   const retired = sources.settings ? unavailableTypes(sources.settings, types, kinds) : [];
   const change = (next: Partial<Draft>) => { onEdit(); setState(state => ({ ...state, draft: { ...state.draft, ...next } })); };
-  const guessed = Object.keys(seed.bound).length + Object.keys(seed.refs).length + REVIEW_KEYS.filter(key => seed.review[key]).length > 0;
+  const guessed = Object.keys(seed.bound).length + Object.keys(seed.refs).length > 0;
 
-  const fields = (...kind: CatalogField['type'][]) => catalog.filter(field => kind.includes(field.type));
   // In the order of their numbers, as the form lists them: 「2. …」 before 「10. …」.
-  const attachments = fields('attachment').sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+  const attachments = [...catalog].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
   /** Attachment fields for one row; a field another row already has says whose it is. */
   const free = (row: string): Option[] => attachments.map(field => {
     const others = (used.get(field.field_key) ?? []).filter((use: Use) => use.row !== row);
     return { value: field.field_key, label: others.length ? `${field.name}（已选给${others.map(use => use.label).join('、')}）` : field.name };
   });
-  const named = (list: CatalogField[]): Option[] => list.map(field => ({ value: field.field_key, label: field.name }));
   const mark = (yes: unknown) => yes ? <Tag color="blue" type="light" size="small">预填</Tag> : null;
   const title = (name: string, note: string, count?: ReactNode) => <div className="configuration-lines">
     <Text strong>{name}</Text><Text type="tertiary" size="small">{note}</Text>{count && <Text>{count}</Text>}
@@ -124,8 +120,6 @@ export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
     })),
   ];
 
-  const approval = draft.review.approval_field_key;
-
   return <div className="configuration-form">
     <Select aria-labelledby="configuration-customer" insetLabelId="configuration-customer" insetLabel="审核标准" placeholder="选择审核标准" value={draft.customer || undefined} disabled={busy} style={{ width: 280, maxWidth: '100%' }}
       optionList={sources.customers.map(row => ({ value: row.code, label: row.name }))}
@@ -144,13 +138,6 @@ export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       {unread.length > 0 && <Paragraph type="tertiary" size="small" ellipsis={{ rows: 2, expandable: true, collapsible: true }}>
         其余 {unread.length} 个附件栏不读：{unread.map(field => field.name).join('、')}
       </Paragraph>}
-      <Mapping row={{
-        key: 'review:approval_field_key',
-        name: <span className="ppap-row">认可状态{mark(approval && approval === seed.review.approval_field_key)}</span>,
-        cell: <Choice label="认可状态栏" value={approval} options={named(fields('select'))} placeholder="可选，仅读取飞书的选择"
-          none="不读取" disabled={busy} errors={wrong.get('review:approval_field_key')}
-          onChange={([value]) => change({ review: { approval_field_key: value ?? null } })} />,
-      }} />
     </>}
     {messages.length > 0 && <div className="configuration-lines" role="alert">
       {messages.map(text => <Text key={text} type="danger">{text}</Text>)}

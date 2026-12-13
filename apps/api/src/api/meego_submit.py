@@ -22,14 +22,14 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import timedelta, timezone
+from datetime import timedelta
 from typing import NoReturn
 
 from audit.customer_leaves import LEAVES
 from product.customers import find
 from product.files import READY
 from product.logs import emit
-from product.meego import MeegoClient, MeegoError, WorkItemRef, audit_only, node, submission_node
+from product.meego import MeegoClient, MeegoError, WorkItemRef
 from product.meego_writeback import material_selection
 from product.store import meego_submissions as submissions
 from product.store.meego_approvals import MeegoApprovals, Space, SubmissionGate, close_other_drafts
@@ -57,28 +57,8 @@ def validation_scope(customer_key: str, file: Mapping) -> dict:
     return {"declared_type": declared_type}
 
 
-def current_visit(flow: Mapping | None, handin: Mapping | None) -> dict | None:
-    if not handin or not handin.get("began_at"):
-        return None
-    return {
-        "node": handin["key"],
-        "began_at": handin["began_at"].astimezone(timezone.utc).isoformat(),
-        "binding": (flow or {}).get("review_binding"),
-    }
-
-
-def materials_unchanged(
-    client: MeegoClient, user_key: str, materials: Sequence[Mapping] | None, settings: Callable[[], dict], node_key: str | None, visit: dict | None
-) -> Callable[[str, set[str]], None]:
-    """Before acceptance: the work item has not ended (a submission left waiting meanwhile is not charged for it), and
-    the fields the space binds now, read as this person, still hold exactly the files to audit that
-    preparing read (``materials``), each in its field: the files the round's conclusion will speak for. One added,
-    removed or moved is a change, as when the round's result is written (``changed_since``); a file only compared
-    against is also checked for an independent audit. Every audited file of the round is one of them. A submission prepared before
-    those were kept (None) only checks the files of the round. When a source node was recorded, it must still be
-    the same visit. Node completion requirements apply only if this submission configured a handover (``node_key``).
-
-    Feishu Project not answering is raised as it is: nothing is decided, and the acceptance is tried again later."""
+def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[Mapping], settings: Callable[[], dict]) -> Callable[[str, set[str]], None]:
+    """Re-read all source identities, types and roles under the submitting person's rights before charging."""
 
     def check(target: str, source_refs: set[str]) -> None:
         chosen = settings()
@@ -96,28 +76,8 @@ def materials_unchanged(
         if not listed["audit_fields_available"]:
             raise ValueError("audit_fields_unavailable")
         held = {f"{target}/{file['uid']}" for file in listed["files"]}
-        if node_key:
-            held.update(f"{target}/{file['uid']}" for file in materials or () if file["reference"])
-
-        def selected(files):
-            return material_selection([file for file in files if not node_key or not file["reference"]])
-
-        if not source_refs <= held or (materials is not None and selected(materials) != selected(listed["files"])):
+        if not source_refs <= held or material_selection(materials) != material_selection(listed["files"]):
             raise ValueError("meego_material_changed")
-        source_key = node_key or (visit or {}).get("node")
-        if not source_key:
-            if client.review_paths(item):
-                raise ValueError("submission_changed")
-            return
-        flow = client.workflow(user_key, item)
-        if flow is None:
-            raise MeegoError("meego_unavailable")
-        source = node(flow, source_key)
-        independent = node_key is None
-        if independent != audit_only(flow) or not visit or not source or source["state"] != "ongoing" or current_visit(flow, source) != visit or not submission_node(flow, source_key):
-            raise ValueError("submission_changed")
-        if node_key and client.missing_attachments(user_key, item, source, listed):
-            raise ValueError("required_attachments")
 
     return check
 
@@ -399,7 +359,7 @@ class SubmissionPreparer:
                 self._end(sid, str(exc))
         return None
 
-    def _confirm(self, row: dict, who, task_id: str, revision: int, digest: str, materials: Sequence[Mapping] | None) -> None:
+    def _confirm(self, row: dict, who, task_id: str, revision: int, digest: str, materials: Sequence[Mapping]) -> None:
         """Confirm the submission's task as its submitter, through the space's approvals: accepted, or left waiting.
         ``materials``: the files preparing read in the bound fields (``materials_unchanged``)."""
         self.store.confirm_audit_task(
@@ -409,9 +369,7 @@ class SubmissionPreparer:
             revision,
             expected_confirmation_basis_digest=digest,
             require_confirmation_basis=True,
-            check_meego_materials=materials_unchanged(
-                self.client_of(row["plugin_id"]), row["user_key"], materials, lambda: self._settings(row), row["node_key"], submissions.submission_visit(self.store, str(row["id"]))
-            ),
+            check_meego_materials=materials_unchanged(self.client_of(row["plugin_id"]), row["user_key"], materials, lambda: self._settings(row)),
             approval=SubmissionGate(row["plugin_id"], row["meego_tenant_key"], row["user_key"], row["object_ref"]),
         )
 

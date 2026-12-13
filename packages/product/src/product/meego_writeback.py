@@ -1,24 +1,11 @@
-"""What the server writes to a Feishu Project work item for one round, and how each write is settled (ADR 0003).
+"""Write audit progress, decisions and corrective actions to a Feishu Project work item.
 
-Every round is written twice. When it is accepted ("open"), 「PPAP 审核结论」 is cleared and 「PPAP 审核意见」 and
-「PPAP 核对项」 say the round is under way, so nobody moves the work item on with the previous round's result. When it
-ends ("result"), 「PPAP 审核意见」 gets the round's record and 「PPAP 核对项」 gets the items that need judgment.
-「PPAP 审核结论」 gets the conclusion of a complete round unless a person changed the field during the round.
-With handover configured, a round that passed has its node completed in the submitter's name (``Steps.node``).
-The result comment points to the work item's record after the fields are written.
+An accepted round clears the earlier conclusion and marks the audit in progress. A completed round writes
+its opinion, checks and conclusion. A change to the standard, attachments or their assigned roles invalidates
+the conclusion. Only the latest round can write to the work item.
 
-Each step reads the work item first and is recorded once done, so a step is never sent twice; a write whose outcome is
-unknown is read back, never sent again blindly. Feishu Project accepts a write only in a person's name and judges that
-person's rights, so each step is tried as the round's writers in turn until one of them can. Only Feishu Project's
-own answer that this person may not write moves on to the next one; a request Feishu Project refuses as such (its
-parameters, a missing field, a limit) ends the writeback with the reason, as no one else's name would change that.
-A node is different: it is completed or rolled back in one person's name only (the submitter's), so a
-refusal there is an outcome to tell people about (``node_refusal_text``), never a reason to try someone else.
-
-Only the work item's latest round speaks for its fields. An independent round's conclusion depends on its files,
-their assigned types and roles, and the selected standard (``basis_key``). A hand-in compares the audited files in
-their original fields (``changed_since``). When the basis changes or the hand-in node reopens, the conclusion is
-cleared and the opinion says why (``void_text``). Material changes do not affect a completed native review.
+Feishu Project checks each reader's and writer's permissions. Each write is recorded and an unknown outcome
+is read back before retrying.
 """
 
 from __future__ import annotations
@@ -28,15 +15,13 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import datetime
+from collections.abc import Callable, Mapping, Sequence
 
 from product.logs import emit
-from product.meego import MeegoError, WorkItemRef, audit_only, review_target, same_node_visit, sources_visible
-from product.meego import node as flow_node
+from product.meego import MeegoError, WorkItemRef, sources_visible
 from product.meego_feedback import note_fields
 from product.meego_fields import CONCLUSION, OPINION, StandardField, active_options
-from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title, inert
+from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title
 
 # A step in one of these states is not sent again.
 DONE = frozenset({"written", "unchanged", "not_configured", "kept", "withheld"})
@@ -49,7 +34,6 @@ _REFUSED = (
     ({30009, 1000050248, 20025}, "工作项上找不到要写的字段，请空间管理员在插件配置页重新检查字段"),
     ({20050}, "「PPAP 审核结论」的选项已被改动，请空间管理员在插件配置页重新检查字段"),
     ({20090}, "写入被空间的拦截规则挡下了"),
-    ({1000053856}, "这个工作项的评论数已到上限"),
     ({20004, 20006, 1000050156, 1000050190, 1000051280}, "飞书项目认为写入的内容格式不对"),
 )
 # What each step writes to, as people know it.
@@ -62,21 +46,7 @@ _TARGETS = {
     "notice": "写入「PPAP 审核意见」",
     "checks": "写入「PPAP 核对项」",
     "checks_notice": "写入「PPAP 核对项」",
-    "comment": "添加评论",
 }
-# How Feishu Project turns a node operation down (``MeegoClient.operate_node``): each is an answer that it did not
-# move the node.
-NODE_REFUSALS = frozenset({"conditions", "permission", "required", "node_state", "intercepted", "other"})
-# What a node operation is for, and where the node stands once it is done.
-_NODE_ACTIONS = {"confirm": ("完成", "done", "finished_at"), "rollback": ("退回", "ongoing", "began_at")}
-# Why a round's conclusion stops standing, as the fields and the comment say it.
-_VOID_TEXTS = {"materials": "文件在第 {number} 轮之后改过，需要重新提交", "reopened": "节点在第 {number} 轮之后被退回，需要重新提交"}
-XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-
-
-def legacy_mark(number: int) -> str:
-    """What opinions and comments of round ``number`` written before 2026-12-10 ended with: still taken as written."""
-    return f"PPAP 第 {number} 轮审核意见"
 
 
 def open_mark(number: int) -> str:
@@ -90,50 +60,13 @@ def open_text(number: int) -> str:
 def opinion_marks(number: int) -> tuple[str, ...]:
     """What the round's opinion in 「PPAP 审核意见」 is known by, read back before it is written again: its title, which
     a round that did not run to its end words otherwise (``opinion_sheet``)."""
-    return f"PPAP 第 {number} 轮意见", f"PPAP 第 {number} 轮没有审完", legacy_mark(number)
+    return f"PPAP 第 {number} 轮意见", f"PPAP 第 {number} 轮没有审完"
 
 
 def checks_marks(number: int) -> tuple[str, ...]:
     """What round ``number``'s 「PPAP 核对项」 is known by (``opinion_sheet.render_checks``), or the line it shares with
     「PPAP 审核意见」 for a round that did not run to its end."""
-    return f"第 {number} 轮有 ", f"第 {number} 轮没有待核对项", f"第 {number} 轮没有要 SQE 核对的项", incomplete_title(number)
-
-
-def pairs(files: Iterable[Mapping]) -> frozenset[tuple[str, str]]:
-    """What a set of files is compared by: each file with the field it sits in. A file moved to another field is
-    another file, since the field says what it is audited as."""
-    return frozenset((str(file["field_key"]), str(file["uid"])) for file in files)
-
-
-def audited_pairs(materials: Iterable[Mapping], fields: Iterable[str] | None = None) -> frozenset[tuple[str, str]]:
-    """The files a round's conclusion speaks for, out of what its submission kept (``meego_submissions.materials``):
-    those it audited, each with its field. A file only compared against is none of them. ``fields`` keeps to the
-    files in those fields (the ones a later reading covered)."""
-    covered = None if fields is None else set(fields)
-    return pairs(file for file in materials if not file["reference"] and (covered is None or str(file["field_key"]) in covered))
-
-
-def current_pairs(files: Iterable[Mapping], materials: Iterable[Mapping] | None) -> frozenset[tuple[str, str]]:
-    """The files a work item holds now (``MeegoClient.work_item_files``'s ``files``) that count against a round's kept
-    ``materials``: those in the fields the round audited. What a field is for is what the round kept for it, whatever
-    the space binds it to now; a field the round read nothing from counts as the space binds it now, so a file put
-    into an audited field that was empty is a change. Files in a field only compared against never count."""
-    roles = {str(file["field_key"]): bool(file["reference"]) for file in materials or ()}
-    return pairs(file for file in files if not roles.get(str(file["field_key"]), bool(file["reference"])))
-
-
-def changed_since(materials: Sequence[Mapping] | None, files: Iterable[Mapping], fields: Iterable[str] | None = None) -> bool:
-    """The audited files are no longer those the round read (``materials``, as kept): one was added, removed, replaced
-    or moved to another field. ``files`` is a reading of the work item now and ``fields`` the bound fields that reading
-    covered (its ``bound_field_keys``): a field it did not cover says nothing. Never changed when what the round read
-    is not known (None)."""
-    return materials is not None and audited_pairs(materials, fields) != current_pairs(files, materials)
-
-
-def seen_key(files: Iterable[Sequence[str]]) -> str:
-    """One short name for a set of files (``Steps.materials``'s ``files``): what was cleared for these is not cleared
-    for them again."""
-    return hashlib.sha256("\n".join(sorted("\t".join(pair) for pair in files)).encode()).hexdigest()[:32]
+    return f"第 {number} 轮有 ", f"第 {number} 轮没有待核对项", incomplete_title(number)
 
 
 def material_selection(files: Sequence[Mapping]) -> list[tuple[str, str, str, bool]]:
@@ -142,27 +75,13 @@ def material_selection(files: Sequence[Mapping]) -> list[tuple[str, str, str, bo
 
 
 def basis_key(customer: str | None, files: Sequence[Mapping]) -> str:
-    """The standard and full input selection of an independent audit."""
+    """The standard and full input selection of an audit."""
     return hashlib.sha256(json.dumps([customer, material_selection(files)], separators=(",", ":")).encode()).hexdigest()[:32]
 
 
-def void_text(number: int, cause: str, *, independent: bool = False) -> str:
-    """The line 「PPAP 审核意见」 and 「PPAP 核对项」 open with, and the comment says, once round ``number``'s conclusion
-    no longer stands: its files changed after it was submitted ("materials"), or the node it was handed in from is
-    under way again ("reopened")."""
-    if independent and cause == "materials":
-        return f"审核依据在第 {number} 轮之后改过，需要重新提交"
-    return _VOID_TEXTS[cause].format(number=number)
-
-
-def void_marks(number: int) -> tuple[str, ...]:
-    """What the one comment about round ``number``'s conclusion no longer standing is known by, whichever the cause."""
-    return f"在第 {number} 轮之后改过", f"在第 {number} 轮之后被退回"
-
-
-def void_comment(number: int, who: str, cause: str, *, independent: bool = False) -> str:
-    """That comment, mentioning the round's submitter (``who``), who has to submit again."""
-    return " ".join(part for part in (who, void_text(number, cause, independent=independent)) if part)
+def void_text(number: int) -> str:
+    """The heading in the opinion and checks after the audit basis changes."""
+    return f"审核依据在第 {number} 轮之后改过，需要重新提交"
 
 
 def refused_reason(step: str, platform: int | None) -> str:
@@ -171,107 +90,10 @@ def refused_reason(step: str, platform: int | None) -> str:
     return f"{_TARGETS.get(step, '写入工作项')}时，{why}。"
 
 
-def refusal_of(receipt: Mapping) -> dict | None:
-    """Why a node was not moved, from ``Steps.node``'s receipt, as it is kept and told: ``{"code", "fields"}`` with the
-    names of the fields Feishu Project named (a field without a name by its key). None unless it was refused."""
-    if receipt.get("state") != "refused":
-        return None
-    return {"code": str(receipt.get("reason") or "other"), "fields": [str(field.get("name") or field.get("field_key") or "") for field in receipt.get("fields") or ()]}
-
-
-def node_refusal_text(code: str | None, fields: Sequence[str] = (), action: str = "confirm") -> str:
-    """Why Feishu Project did not complete (or roll back) a node, in words for whoever asked, without a full stop.
-
-    ``code`` is ``Steps.node``'s ``reason``; ``fields`` the names of the fields Feishu Project named: the required
-    ones left empty, or the one this person may not edit."""
-    verb = _NODE_ACTIONS[action][0]
-    named = "".join(f"「{inert(name)}」" for name in fields if name)
-    if code == "required":
-        return f"必填栏{named}还没填" if named else "有必填的栏还没填"
-    if code == "permission":
-        return f"{named}不能修改，节点没有{verb}" if named else f"没有{verb}这个节点的权限"
-    if code == "conditions":
-        return "节点的流转条件还没满足"
-    if code == "node_state":
-        return f"节点现在的状态不能{verb}"
-    if code == "intercepted":
-        return "被空间的拦截规则挡下了"
-    if code == "unknown":
-        return f"还没有确认节点是否已{verb}"
-    return f"飞书项目没有{verb}这个节点"
-
-
 def conclusion_option(options: dict[str, str], conclusion: str) -> tuple[str, str] | None:
     """The option label and ID for the current PPAP conclusion."""
     label = CONCLUSION_LABELS[conclusion]
     return (label, value) if (value := options.get(label)) else None
-
-
-def mention(user_key: str, name: str, email: str, fallback: str = "提交人") -> str:
-    """@ a person in Feishu Project Markdown: /b/helpcenter/1p8d7djs/i10jbjk4 (all five keys, no space before the note).
-    ``fallback`` is what a person without a name reads as."""
-    # ">" is escaped inside the JSON so nothing in a name can end the note early.
-    data = json.dumps({"id": user_key, "cn_name": name, "en_name": name, "email": email, "blockType": "AT_USER_BLOCK"}, ensure_ascii=False).replace(">", "\\u003e")
-    return f"@{inert(name) or fallback}<!-- mention:{data} -->"
-
-
-def comment_text(number: int, who: str, case: str, fixes: int = 0, *, native: bool = True, pending: int = 0, independent: bool = False) -> str:
-    """The round's one comment, one line by how it ended ("result", "changed", "incomplete" or "later"), mentioning the
-    submitter (``who``) unless a later round speaks for the work item. Whatever it says, a comment of the round found
-    on the work item is the one (``comment_marks``)."""
-    if case == "later":
-        return f"第 {number} 轮已结束，之后已有新的一轮，以「PPAP 审核意见」为准"
-    if case == "changed":
-        subject = "审核依据" if independent else "文件"
-        return f"{who} 第 {number} 轮：{subject}在审核期间改过，请重新提交"
-    if case == "incomplete":
-        return f"{who} 第 {number} 轮没有审完，请重新提交"
-    where = "「PPAP 审核意见」" if native else "此工作项的 PPAP 插件"
-    if fixes:
-        result = f"需修改 {fixes} 处"
-        if pending:
-            result += f"，另有 {pending} 项待判断"
-    else:
-        result = f"有 {pending} 项待判断" if pending else "无需修改"
-    return f"{who} 第 {number} 轮：{result}，详见{where}"
-
-
-def comment_marks(number: int) -> tuple[str, ...]:
-    """What a comment of round ``number`` says in every case, and what older ones ended with."""
-    return (
-        f"第 {number} 轮：需修改",
-        f"第 {number} 轮：无需修改",
-        f"第 {number} 轮：有 ",
-        f"第 {number} 轮：文件在审核期间改过",
-        f"第 {number} 轮：资料在审核期间改过",
-        f"第 {number} 轮：审核依据在审核期间改过",
-        f"第 {number} 轮没有审完",
-        f"第 {number} 轮已结束，之后已有新的一轮",
-        legacy_mark(number),
-    )
-
-
-def handed_text(number: int, who: str, pending: int) -> str:
-    """The comment once round ``number`` is handed in, mentioning the owners of the node that follows (``who``, empty
-    when they cannot be told): how many items wait for their stance, and where they give it."""
-    left = f"有 {pending} 项待判断" if pending else "没有待判断项"
-    return " ".join(part for part in (who, f"第 {number} 轮资料已递交，{left}，请在飞书评审节点办理") if part)
-
-
-def handed_marks(number: int) -> tuple[str, ...]:
-    return (f"第 {number} 轮资料已递交",)
-
-
-def held_text(number: int, who: str, code: str | None, fields: Sequence[str] = ()) -> str:
-    """The comment once round ``number`` passed and its node could not be completed, mentioning the submitter: which
-    required field is empty, or that they may not complete the node, and what to do. Submitting again then only
-    completes the node."""
-    then = "请有权限的人在飞书节点点「完成」" if code == "permission" else "处理好后可完成递交，不会重新审核"
-    return " ".join(part for part in (who, f"第 {number} 轮预审已通过，节点还没完成：{node_refusal_text(code, fields)}。{then}") if part)
-
-
-def held_marks(number: int) -> tuple[str, ...]:
-    return (f"第 {number} 轮预审已通过，节点还没完成",)
 
 
 def step_id(round_id: str, phase: str, step: str, writer: str, detail: str = "") -> str:
@@ -295,22 +117,6 @@ def _settle(write: Callable[[], object], landed: Callable[[], bool]) -> str:
     return "written"
 
 
-def _holds(held: object, wanted: object) -> bool:
-    """Whether a field read back (``MeegoClient.field_values``) holds what was to be written (``set_fields``'s formats):
-    a single select by its option's value, a date by its timestamp, text as it is; None wants it empty."""
-    if wanted is None:
-        return held in (None, "", [], {})
-    if isinstance(wanted, Mapping):
-        value = held.get("value") if isinstance(held, Mapping) else held
-        return value not in (None, "") and str(value) == str(wanted.get("value"))
-    if isinstance(wanted, (int, float)) and not isinstance(wanted, bool):
-        try:
-            return held is not None and not isinstance(held, bool) and int(str(held)) == int(wanted)
-        except ValueError:
-            return False
-    return held == wanted
-
-
 def _body(text: str) -> str:
     """Ignore rich-text paragraph spacing, but keep every word, number and symbol."""
     return " ".join(text.split())
@@ -324,7 +130,7 @@ def _plain(value: object) -> str:
 
 def _later_round(current: str, number: int) -> bool:
     """Only PPAP headings identify a newer record. A reference inside an instruction is not a heading."""
-    header = re.match(r"(?:PPAP |文件在|审核依据在|节点在)?第 ([0-9]{1,19}) 轮", current.lstrip().removeprefix("**"))
+    header = re.match(r"(?:PPAP |审核依据在)?第 ([0-9]{1,19}) 轮", current.lstrip().removeprefix("**"))
     return bool(header and int(header[1]) > number)
 
 
@@ -337,107 +143,16 @@ class Steps:
     def _key(self, user_key: str, step: str, detail: str = "") -> str:
         return step_id(self.round_id, self.phase, step, user_key, detail)
 
-    def materials(self, user_key: str, kept: Sequence[Mapping] | None, bound: Mapping[str, Mapping], *, standards: tuple[str, str | None] | None = None) -> dict:
-        """Read the work item again on each attempt. Independent audits compare the full basis under the frozen and
-        current standards. Hand-ins compare the files in the original audited fields under their frozen roles.
-        """
-        if standards is not None:
-            original, current_standard = standards
-            listed = self.client.work_item_files(user_key, self.item, bound)
-            basis = basis_key(current_standard, listed["files"])
-            return {"state": "checked", "changed": kept is not None and basis != basis_key(original, kept), "basis": basis}
-        asked = {str(file["field_key"]): {"type_code": file["type_code"], "reference": bool(file["reference"])} for file in kept or ()}
-        listed = self.client.work_item_files(user_key, self.item, {**asked, **bound})
-        current = sorted(current_pairs(listed["files"], kept))
-        return {"state": "checked", "changed": changed_since(kept, listed["files"], listed["bound_field_keys"]), "files": [list(pair) for pair in current]}
-
-    def node(
-        self,
-        user_key: str,
-        node_key: str,
-        action: str,
-        *,
-        reason: str | None = None,
-        attempt: str | None = "",
-        handin_visit: datetime | None = None,
-        withdraw_visit: tuple[str, datetime] | None = None,
-        expected_binding: Sequence | None = None,
-    ) -> dict:
-        """Advance the hand-in or withdraw it on a material change. Feishu decides permissions."""
-        _verb, target, moment = _NODE_ACTIONS[action]
-
-        def matches(flow: Mapping | None) -> bool:
-            if expected_binding is None:
-                return True
-            if not flow or flow.get("review_binding") != expected_binding:
-                return False
-            target_node = review_target(flow, node_key, active=False)
-            return bool(target_node and target_node["key"] == expected_binding[-1])
-
-        def observed(row: dict | None, state: str) -> dict | None:
-            # Rollback can reopen the same node between the two reads.
-            if handin_visit is not None:
-                if not row or not row.get("began_at") or row.get("state") not in {"ongoing", "done"}:
-                    return {"state": "unknown"}
-                if row["began_at"] != handin_visit:
-                    return {"state": "reopened"}
-            if row is None or row["state"] != target:
-                return None
-            at = row.get(moment)
-            return {"state": state, "at": at.isoformat() if isinstance(at, datetime) else None}
-
-        flow = self.client.workflow(user_key, self.item)
-        if audit_only(flow) and (expected_binding is None or flow.get("review_binding") == expected_binding):
-            return {"state": "not_configured"}
-        before = flow_node(flow, node_key)
-        if not matches(flow):
-            if withdraw_visit:
-                return {"state": "command_unverified"}
-            raise MeegoError("meego_unreadable")
-        if found := observed(before, "unchanged"):
-            return found
-        if action == "confirm":
-            target_node = review_target(flow, node_key, active=False)
-            if not target_node or not flow or flow["review_path"].precheck or not before or before["state"] != "ongoing":
-                raise MeegoError("meego_unreadable")
-        if withdraw_visit:
-            # A material change withdraws the original submission, never a later visit.
-            review = review_target(flow, node_key)
-            if (
-                action != "rollback"
-                or not flow
-                or not review
-                or flow["review_path"].precheck
-                or not before
-                or not same_node_visit(before, withdraw_visit[0])
-                or before["finished_at"] != withdraw_visit[1]
-            ):
-                return {"state": "command_unverified"}
-        key = self._key(user_key, action, f"{node_key}:{attempt}")
-        state = "written"
-        refusal = None
-        try:
-            self.client.operate_node(user_key, self.item, node_key, action, reason=reason, idempotency=key)
-        except MeegoError as exc:
-            if not exc.unknown:
-                if exc.refusal not in NODE_REFUSALS:
-                    raise
-                refusal = {"state": "refused", "reason": exc.refusal, "platform": exc.platform, "fields": [dict(field) for field in exc.fields]}
-                if exc.refusal not in {"other", "node_state"}:
-                    return refusal
-            # Only the node was observed. A missing acknowledgement cannot identify who completed it.
-            if refusal:
-                state = "unchanged"
-        try:
-            after = self.client.workflow(user_key, self.item)
-            if not matches(after):
-                return {"state": "unknown"}
-            found = observed(flow_node(after, node_key), state)
-        except MeegoError:
-            if refusal:
-                raise
-            found = None
-        return found or refusal or {"state": "unknown"}
+    def materials(self, user_key: str, kept: Sequence[Mapping] | None, bound: Mapping[str, Mapping], *, standards: tuple[str, str | None]) -> dict:
+        """Read the work item again and compare the full basis under the frozen and current standards."""
+        original, current_standard = standards
+        listed = self.client.work_item_files(user_key, self.item, bound)
+        # A field absent from this writer's catalogue does not establish that its attachment changed.
+        omitted = bound.keys() - set(listed["bound_field_keys"])
+        if not listed["audit_fields_available"] or any(file["field_key"] in omitted for file in kept or ()):
+            raise MeegoError("meego_audit_fields_unavailable", refusal="permission")
+        basis = basis_key(current_standard, listed["files"])
+        return {"state": "checked", "changed": kept is not None and basis != basis_key(original, kept), "basis": basis}
 
     def _supplier_fields(self, user_key: str, notes: Mapping[str, str]) -> tuple[dict | None, dict[str, str]]:
         catalog = self.client.field_catalog(user_key, self.item.project_key, self.item.work_item_type_key)
@@ -531,14 +246,14 @@ class Steps:
         expected = markdown.replace("**", "")
         if _body(current) != _body(expected):
             heading = current.lstrip().partition("\n")[0]
-            invalid = (void_text(number, "materials"), void_text(number, "materials", independent=True), void_text(number, "reopened"))
+            invalid = void_text(number)
             result = (*opinion_marks(number), *checks_marks(number))
             if heading.startswith(invalid) and not expected.startswith(invalid):
                 return {"state": "kept"}
             if self.phase == "open" and heading.startswith(result):
                 return {"state": "kept"}
             # Same stage with different content: wait for a complete read, never overwrite a different record.
-            if any(heading.startswith(mark) and expected.startswith(mark) for mark in (*invalid, *result, open_mark(number))):
+            if any(heading.startswith(mark) and expected.startswith(mark) for mark in (invalid, *result, open_mark(number))):
                 return {"state": "unknown"}
         return self._write_text(user_key, key, markdown, step, current, adjacent, reader_key=reader_key, materials=materials)
 
@@ -600,8 +315,7 @@ class Steps:
         return {"state": "withheld" if state == "written" else state}
 
     def clear_conclusion(self, user_key: str, seen: str) -> dict:
-        """The round's conclusion no longer stands (its files changed, or its node is under way again): clear
-        the pre-audit field. The idempotency key identifies the changed files or reopened node."""
+        """Clear a stale conclusion with an idempotency key for the changed basis."""
         field = self.client.standard_field(user_key, self.item, CONCLUSION)
         if field is None:
             return {"state": "not_configured"}
@@ -622,13 +336,10 @@ class Steps:
         seen: str,
         standard: StandardField = OPINION,
         step: str = "notice",
-        cause: str = "materials",
         *,
         remember: Callable[[str, str], str],
-        independent: bool = False,
     ) -> dict:
-        """Round ``number``'s conclusion no longer stands, for ``cause`` (``void_text``): the rich-text field
-        (「PPAP 审核意见」 unless ``standard`` says otherwise) opens with a line saying so; all it said stays."""
+        """Mark the written opinion or checks as stale while preserving the original text."""
         adjacent: dict[str, str] = {}
         if standard is OPINION:
             field, adjacent = self._supplier_fields(user_key, {})
@@ -636,7 +347,7 @@ class Steps:
             field = self.client.standard_field(user_key, self.item, standard)
         if field is None:
             return {"state": "not_configured"}
-        key, line = str(field["field_key"]), void_text(number, cause, independent=independent)
+        key, line = str(field["field_key"]), void_text(number)
         current = self.client.field_markdown(user_key, self.item, key)
         if _later_round(current, number):
             return {"state": "unknown"}
@@ -647,18 +358,6 @@ class Steps:
             return {"state": "unknown"}
         return self._write_text(user_key, key, markdown, step, current.replace("**", ""), adjacent, seen=seen)
 
-    def comment(self, user_key: str, markdown: str, marks: Sequence[str], kind: str = "") -> dict:
-        """One comment of the round; a comment carrying one of its marks already is the one. ``kind`` names which of
-        the round's comments it is (the round's own result needs none), so two comments one person writes in one
-        phase are two requests to Feishu Project, never one taken for the other."""
-
-        def landed() -> bool:
-            return any(mark in text for text in self.client.comment_texts(user_key, self.item) for mark in marks)
-
-        if landed():
-            return {"state": "unchanged"}
-        return {"state": _settle(lambda: self.client.add_comment(user_key, self.item, markdown, self._key(user_key, "comment", kind)), landed)}
-
 
 def run(steps: Sequence[tuple[str, Callable[[str], dict]]], writers: Sequence[str], receipts: dict, save: Callable[[dict], None]) -> dict:
     """Each step in order, as the first writer Feishu Project lets write it; a step already done is not sent again.
@@ -666,10 +365,7 @@ def run(steps: Sequence[tuple[str, Callable[[str], dict]]], writers: Sequence[st
     Feishu Project answering that this person may not moves on to the next writer. Feishu Project refusing the request
     itself ends the writeback as failed, with the reason in plain words: someone else's name would not change it. An
     unknown outcome, or Feishu Project not answering at all or not as documented, stops here: that says nothing about
-    anyone's rights, the job is taken up again later and every step reads the work item first. When every writer is
-    refused a step, the later ones wait with it. A step that answers "refused" itself (``Steps.node``: one person's
-    node, not moved) is recorded and stops here too, as ``{"state": "refused", "reason", "step"}``: what follows a node
-    is not done while the node stands where it was.
+    anyone's rights, the job is taken up again later and every step reads the work item first. When every writer is refused, the later steps wait.
     """
     for name, step in steps:
         if (receipts.get(name) or {}).get("state") in DONE:
@@ -692,8 +388,6 @@ def run(steps: Sequence[tuple[str, Callable[[str], dict]]], writers: Sequence[st
             save(receipts)
             if receipt["state"] == "unknown":
                 return {"state": "unknown", "reason": "meego_writeback_unknown", "step": name}
-            if receipt["state"] == "refused":
-                return {"state": "refused", "reason": receipt.get("reason"), "step": name}
             break
         else:
             done = any((receipts.get(other) or {}).get("state") in DONE for other, _ in steps)

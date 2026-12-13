@@ -14,16 +14,12 @@ import httpx
 
 from product.customers import type_aliases
 from product.meego import TIMEOUT, MeegoClient, MeegoError, _safe_segment
-from product.meego_fields import STANDARDS, StandardField, active_options, missing_options, own
+from product.meego_fields import STANDARDS, StandardField, missing_options, own
 
 # What an attachment field marked "only compared against" may hold, by the code stored as its type: drawings (bubble
 # drawings among them), the purchased-part quality plan and the deviation approval list. Checkers look these up beside
 # the files they audit; none is audited or charged on its own, and one kind may sit in several fields (ADR 0003).
 REFERENCE_KINDS = {"图纸": "图纸", "E12": "采购件质量计划", "E11A": "偏差认可汇总清单"}
-# Read the label chosen in Feishu. The workflow owns its options.
-REVIEW_FIELDS = ("approval_field_key",)
-
-_KINDS = {"multi_file": "attachment", "select": "select", "radio": "select", "date": "date", "text": "text"}
 # A form numbers its fields (「17.4.1 样品阶段变更履历」) and adds remarks in brackets, half or full width, even mixed
 # (「8. 测量系统分析(确认结果）」): neither says what the field holds.
 _NUMBER = re.compile(r"^\s*\d+(?:[.．]\d+)*(?:[.．、]\s*|\s+)")
@@ -31,21 +27,15 @@ _BRACKETED = re.compile(r"[（(][^（()）]*[)）]")
 
 
 def catalog(fields: Sequence[Mapping]) -> list[dict]:
-    """A work item type's field definitions (获取字段信息) as the configuration page chooses from them.
-
-    Only fields in use that are not PPAP's own, eligible for mapping: ``{"field_key", "name", "type":
-    "attachment" | "select" | "date" | "text", "options": [{"label", "value"}]}``, options only for a select and only
-    those in use that one label addresses.
-    """
+    """The native attachment fields available for mapping."""
     return [
         {
             "field_key": str(field["field_key"]),
             "name": str(field.get("field_name") or ""),
-            "type": _KINDS[field["field_type_key"]],
-            "options": [{"label": label, "value": value} for label, value in active_options(dict(field)).items()] if _KINDS[field["field_type_key"]] == "select" else [],
+            "type": "attachment",
         }
         for field in fields
-        if field.get("field_type_key") in _KINDS and not field.get("is_obsoleted") and not own(dict(field))
+        if field.get("field_type_key") == "multi_file" and not field.get("is_obsoleted") and not own(dict(field))
     ]
 
 
@@ -81,19 +71,13 @@ def _type_fields(attachments: Sequence[Mapping], customer: Mapping) -> list[dict
     return [{"field_key": key, "type_code": code, "reference": reference} for code, reference, _words in targets if reference or len(hits[code]) == 1 for key in hits[code] if claims[key] == 1]
 
 
-def _review_fields(fields: Sequence[Mapping]) -> dict:
-    keys = [field["field_key"] for field in fields if field["name"].strip() == "认可状态" and field["type"] == "select"]
-    return {"approval_field_key": keys[0] if len(keys) == 1 else None}
-
-
 def suggest(catalog: Sequence[Mapping], customers: Sequence[Mapping]) -> dict:
     """What the configuration page pre-fills, from the fields' names alone: ``{"type_fields": {customer code: [{"field_key",
-    "type_code", "reference"}]}, "review_fields": {...}}``.
+    "type_code", "reference"}]}}``.
 
     ``catalog`` is ``catalog()``'s; ``customers`` are the offered ones, each ``{"code", "types": [{"code", "name"}]}``.
     """
-    attachments = [field for field in catalog if field["type"] == "attachment"]
-    return {"type_fields": {str(customer["code"]): _type_fields(attachments, customer) for customer in customers}, "review_fields": _review_fields(catalog)}
+    return {"type_fields": {str(customer["code"]): _type_fields(catalog, customer) for customer in customers}}
 
 
 class MeegoConfiguration:
@@ -122,7 +106,7 @@ class MeegoConfiguration:
 
     def prepare(self, type_key: str | None, *, apply: bool) -> dict:
         name, types = self.space()
-        result: dict = {"project_key": self.project_key, "project_name": name, "types": types, "work_item_type_key": type_key, "fields": [], "catalog": [], "layout_verified": False}
+        result: dict = {"project_key": self.project_key, "project_name": name, "types": types, "work_item_type_key": type_key, "fields": [], "catalog": []}
         if type_key is None:
             if apply:
                 raise ValueError("missing_work_item_type")

@@ -103,13 +103,12 @@ const errorText: Record<string, string> = {
   // PPAP sends its own sentence with these; the wording here is only for a reply that comes without one.
   meego_unavailable: '暂时读不到飞书项目，请稍后再点。',
   meego_unreadable: '暂时读不到飞书项目，请稍后再点。',
-  node_not_recognized: '认不出这个控件所在的节点，这次没有提交，请刷新页面后再点。',
+  work_item_context_changed: '当前工作项或账号已变更，请刷新后再发起审核。',
   file_not_auditable: '要审的栏里有一份文件不能审核，这次没有开始审核，也没有计点，请换一份能打开的文件后重新提交。',
   file_in_two_fields: '同一份文件放进了两个栏，这次没有开始审核，也没有计点，请只在对的那个栏里留一份后重新提交。',
   meego_work_item_not_found: '找不到这个工作项，可能已被删除，或者你看不到它。',
-  not_hand_in_node: '这一轮资料是从另一个节点提交的，请到那个节点里提交。',
   work_item_busy: '这个工作项正在处理另一次操作，请稍等几秒再点。',
-  invalid_submission_request: '这次提交没有发出去，请刷新页面后再点「提交」。',
+  invalid_submission_request: '这次提交没有发出去，请刷新页面后再发起审核。',
 };
 
 /** What a person reads for a failure: PPAP's own sentence, else our wording for known codes. */

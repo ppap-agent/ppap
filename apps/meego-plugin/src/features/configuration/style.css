@@ -24,8 +24,6 @@
 .configuration-form .semi-typography { margin: 0; }
 /* A choice and what is wrong about it, one under the other. */
 .configuration-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-/* The three options belong to the field in the row above them. */
-.configuration-sub { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; padding-left: 16px; }
 /* Phones: an item's action goes below its text. */
 @container configuration (max-width: 520px) {
   .ppap-configuration .semi-list-item { flex-wrap: wrap; gap: 8px; }
@@ -35,5 +33,5 @@
   .ppap-configuration .semi-list-item-body { flex-direction: column; gap: 4px; flex: 1 1 100%; }
 }
 
-.configuration-native, .configuration-native-step { display: grid; gap: 4px; margin-top: 12px; }
 .ppap-configuration summary { cursor: pointer; color: var(--semi-color-primary); width: fit-content; padding: 6px 0; }
+.configuration-native { display: grid; gap: 4px; margin-top: 16px; }

@@ -4,8 +4,7 @@ import type { Layout, Props } from './Control';
 
 const Control = lazy(() => import('./Control'));
 
-// The node form control, in the node the files are handed in from and in the review node. The layout follows the
-// resource the host loads, never a guess from the browser: this entry is the web resource; mobile.tsx is the mobile one.
+// The host selects the desktop or mobile resource.
 const context: Props['context'] = () => window.JSSDK.control.getContext();
 const watch: Props['watch'] = (options, callback) => window.JSSDK.control.onWorkItemFormValueChanged(options as never, callback);
 

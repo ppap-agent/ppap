@@ -6,7 +6,7 @@
 /* The action stays at the end of the line, also when it wraps below the sentence. */
 .ppap-submit > .semi-button { margin-left: auto; }
 
-/* The node form: the line, then what the face shows under it (the round's items, the return reason, the review). */
+/* Audit status and details in the work-item form. */
 .ppap-node { box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; }
 .ppap-node > .ppap-submit { padding: 0; }
 /* Keep the action visible within the host frame while long feedback scrolls. */
@@ -27,16 +27,9 @@
 .ppap-item-list { min-width: 0; }
 .ppap-item-list .semi-list-header, .ppap-item-list .semi-list-item { padding-left: 0; padding-right: 0; }
 /* Groups shown closed open from their titles, on the same left edge. */
-.ppap-item-list .semi-collapse-header, .ppap-review-body .semi-collapse-header { margin: 0; padding-left: 0; padding-right: 0; }
-.ppap-review-body .semi-collapse-header > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.ppap-item-list .semi-collapse-header { margin: 0; padding-left: 0; padding-right: 0; }
 .ppap-item-list .semi-collapse-content { padding: 0; }
 .ppap-full-action { position: sticky; bottom: 0; margin-top: auto; padding: 8px 0; background: var(--semi-color-bg-0); border-top: 1px solid var(--semi-color-border); }
 .ppap-item { display: flex; flex-direction: column; gap: 2px; }
-
-/* The native return and earlier feedback share the available height. */
-.ppap-return-note { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.ppap-return-note > :first-child { flex: none; }
-.ppap-return-note > :last-child { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.ppap-web .ppap-return-note > :last-child { max-height: calc(640px - 8em); overflow-y: auto; }
 
 .ppap-native-note { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }

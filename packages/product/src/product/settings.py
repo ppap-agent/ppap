@@ -24,33 +24,14 @@ def _held_production_secret(value: str) -> bool:
     return bool(value.strip()) and value != ISOLATED_DEV_SECRET
 
 
-class MeegoReviewPath(BaseModel, extra="forbid"):
-    """An audit source and optional handover, verified for the listed versions of one installed template."""
-
-    work_item_type_key: str = Field(min_length=1)
-    template_id: int = Field(strict=True, gt=0)
-    versions: frozenset[Annotated[int, Field(strict=True, gt=0)]] = Field(min_length=1)
-    handin: str = Field(min_length=1)
-    precheck: str | None = Field(default=None, min_length=1)
-    review: str | None = Field(default=None, min_length=1)
-
-    @model_validator(mode="after")
-    def distinct_nodes(self) -> Self:
-        if self.review is None:
-            if self.precheck is not None:
-                raise ValueError("Precheck requires a review node")
-        elif len({self.handin, self.precheck, self.review}) != 3:
-            raise ValueError("Submission, precheck and review must use distinct nodes")
-        return self
-
-
-class MeegoConfigurationInstallation(BaseModel):
-    review_paths: list[MeegoReviewPath] = Field(default_factory=list)
+class MeegoConfigurationInstallation(BaseModel, extra="forbid"):
+    work_item_type_keys: frozenset[Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[\p{L}\p{N}_-]+$")]] = frozenset()
     meego_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     project_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     ppap_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-    # Read for older registrations; every registered space now works the same way (#389).
-    allow_initialized_tab: bool = False
+
+    def allows_type(self, work_item_type_key: str) -> bool:
+        return not self.work_item_type_keys or work_item_type_key in self.work_item_type_keys
 
 
 class Settings(BaseSettings):
