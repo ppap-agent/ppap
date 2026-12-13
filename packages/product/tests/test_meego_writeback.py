@@ -531,6 +531,32 @@ def test_native_capacity_refusal_preserves_the_full_record_for_the_authorized_co
     assert len(check_groups(many, 2, host.field_text("reader", ITEM, "f_checks"))) == 50
 
 
+def test_large_result_delivers_the_file_index_before_the_host_can_lose_the_request():
+    from product.meego_feedback import attachment_notes, attachment_notices, opinion_notices
+    from product.opinion_sheet import Group, Row, Sheet, render
+
+    class Host(WorkItem):
+        def set_rich_fields(self, user_key, item, values, idempotency):
+            assert "长原文" not in str(values)
+            self.values.update(values)
+
+        def set_markdown(self, user_key, item, key, markdown, idempotency):
+            assert "长原文" not in markdown
+            super().set_markdown(user_key, item, key, markdown, idempotency)
+
+    host = Host([*DEFINITIONS, {"field_key": "feedback", "field_alias": "ppap_fix_f_plan", "field_type_key": "multi_text"}])
+    files = [{"field_key": "f_plan", "name": "cp.xlsx"}]
+    row = Row("2-1", "G7", "长原文" * 50000, "补充", "依据甲")
+    sheet = Sheet((Group("file", "file", "控制计划", "cp.xlsx", (row,), 1),), ())
+    title = "PPAP 第 2 轮意见 · 需修改 1 处"
+    steps = Steps(host, ITEM, ROUND, "result")
+    for expected in ("written", "unchanged"):
+        receipt = steps.text("writer", render(sheet, title), 2, notes=attachment_notes(2, files, sheet=sheet), note_notices=attachment_notices(2, files, sheet), notices=opinion_notices(title, sheet))
+        assert receipt["state"] == receipt["attachments"] == expected
+        assert receipt["notice_field"] == "f_opinion"
+    assert all(value in host.values[key] for key in ("feedback", "f_opinion") for value in ("2-1", "G7", "cp.xlsx", "PPAP 审核"))
+
+
 def test_compact_delivery_never_replaces_a_permission_error_or_an_unknown_write():
     class Denied(WorkItem):
         def set_markdown(self, user_key, item, key, markdown, idempotency):
