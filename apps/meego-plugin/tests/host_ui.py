@@ -2045,17 +2045,14 @@ def test_the_review_nodes_owner_takes_a_stance_on_every_item_and_a_rejection_nee
         page.close()
 
 
-def test_a_conditional_approval_asks_for_category_and_deadline_takes_an_added_item_and_retries_only_the_node(browser, dist):
+def test_a_conditional_approval_keeps_the_decision_and_leaves_native_conditions_to_feishu(browser, dist):
     page = host_page(browser, 1280)
     case = None
     pending = {"decision": "conditional", "state": "node_pending", "reason": {"code": "conditions", "message": "「校验原材料、特殊工艺、模具放行状态」还在进行中"}}
 
     def confirm(body):
-        if len(case.confirmations) == 1:
-            case.summary["review"] = {"pending": 2, "decision": "conditional", "state": "node_pending"}
-            return 200, {"review": pending}
-        case.summary.update(mode="readonly", node={"id": "node_review", "state": "done"}, review={"pending": 2, "decision": "conditional", "state": "done"})
-        return 200, {"review": {"decision": "conditional", "state": "done", "reason": None}}
+        case.summary.update(mode="readonly", review={"pending": 2, "decision": "conditional", "state": "node_pending"})
+        return 200, {"review": pending}
 
     try:
         case = at_review(page, dist)
@@ -2100,7 +2097,7 @@ def test_a_conditional_approval_asks_for_category_and_deadline_takes_an_added_it
         confirm_button(card).click()
         eventually(page, lambda: len(case.confirmations) == 1)
         sent = dict(case.confirmations[0])
-        first_id = sent.pop("request_id")
+        assert sent.pop("request_id")
         assert sent == {
             "node_id": "node_review",
             "expected_round_id": "round-2",
@@ -2110,16 +2107,30 @@ def test_a_conditional_approval_asks_for_category_and_deadline_takes_an_added_it
             "category": "opt_supplier",
             "deadline": "2027-01-10",
         }
-        # The result is written but the node's own condition holds it: said with the reason, and only the node is retried.
-        expect(card.get_by_role("status")).to_have_text("评审结果（条件认可）已写入，但本节点还没完成：「校验原材料、特殊工艺、模具放行状态」还在进行中。条件满足后点「再试一次」，只完成本节点。")
-        expect(actions(card)).to_have_text(["再试一次"])
-        expect(card.get_by_role("radio")).to_have_count(0)
-        card.get_by_role("button", name="再试一次").click()
-        eventually(page, lambda: len(case.confirmations) == 2)
-        assert case.confirmations[1]["expected_round_id"] == "round-2" and case.confirmations[1]["request_id"] != first_id
-        expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已确认，条件认可。")
+        status = card.get_by_role("status")
+        expect(status).to_contain_text("条件认可")
+        expect(status).to_contain_text("校验原材料、特殊工艺、模具放行状态")
+        expect(status).to_contain_text("飞书")
         expect(actions(card)).to_have_count(0)
-        eventually(page, lambda: case.toasts() == [("success", "已确认：条件认可")])
+        expect(card.get_by_role("radio")).to_have_count(0)
+        assert len(case.confirmations) == 1
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("mode", ["readonly", "submit"])
+def test_native_completion_does_not_claim_a_ppap_decision(browser, dist, mode):
+    page = host_page(browser, 1280)
+    try:
+        case = at_review(page, dist)
+        case.summary.update(mode=mode, node={"id": "node_review" if mode == "readonly" else "node_handin", "state": "done"}, review={"pending": 2, "decision": None, "state": "native_completed_only"})
+        case.open()
+        card = control(page)
+        expect(card.get_by_role("status")).to_contain_text("评审节点已完成")
+        expect(card.get_by_role("status")).to_contain_text("未收到本轮评审决定")
+        expect(actions(card)).to_have_count(0)
+        assert not case.confirmations
         case.checked()
     finally:
         page.close()
@@ -2131,12 +2142,9 @@ def test_a_review_left_with_its_node_not_completed_is_found_again_on_opening(bro
         case = at_review(page, dist, review={"decision": "approved", "state": "node_pending", "reason": {"code": "required", "message": "必填的「认可状态」还没填。"}})
         case.open()
         card = control(page)
-        expect(card.get_by_role("status")).to_have_text("评审结果（完全认可）已写入，但本节点还没完成：必填的「认可状态」还没填。条件满足后点「再试一次」，只完成本节点。")
-        expect(actions(card)).to_have_text(["再试一次"])
-        card.get_by_role("button", name="再试一次").click()
-        eventually(page, lambda: len(case.confirmations) == 1)
-        assert set(case.confirmations[0]) == {"request_id", "node_id", "expected_round_id"}
-        expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已确认，完全认可。")
+        expect(card.get_by_role("status")).to_contain_text("认可状态")
+        expect(actions(card)).to_have_count(0)
+        assert not case.confirmations
         case.checked()
     finally:
         page.close()

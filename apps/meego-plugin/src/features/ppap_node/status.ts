@@ -152,6 +152,7 @@ export type Reason = (code: string | null | undefined, message?: string | null) 
 export const UNCONFIRMED = '没有确认 PPAP 收到这次提交，请再点一次。';
 const REVIEW_VISIT_NOTICE: Partial<Record<string, string>> = {
   command_unverified: '本轮 SQE 决定已保存，上次节点操作的结果尚未核实。请在飞书查看评审节点进度。',
+  native_completed_only: '飞书评审节点已完成，PPAP 未收到本轮评审决定。',
   native_signed_first: '飞书已记录你在本节点的确认。本轮 PPAP 评审尚未完成，请在飞书核对后续审批。',
   native_signature_unavailable: '暂时无法核对你在本节点的签字状态，请在飞书查看会签进度。',
   signature_unverified: '本轮 SQE 决定已保存，暂时无法核对对应的飞书签字。请在飞书查看会签进度。',
@@ -401,6 +402,7 @@ export function glance(summary: Summary, reason: Reason): View {
   const quiet = (text: string, extra: Partial<View> = {}) => line(text, { tone: 'muted', ...extra });
   if (summary.checking_materials) return quiet('正在核对当前资料。', { spinning: true });
   if (summary.evidence_limited) return quiet('当前账号无法核对历史意见所依据的全部资料。', { action: again });
+  if (review?.state === 'native_completed_only' && !filesChanged(summary)) return quiet(reviewNotice(review)!);
   if (summary.work_item?.ended || code === 'work_item_ended') return quiet('工作项已结束。', { tag: tagOf(summary) });
   if (code && UNREADABLE.has(code)) return line(reason(code, block?.message) || NOT_READ, { tone: 'warning', action: again });
   // PPAP's sentence for a node not started speaks to whoever uploads and submits there. Here nobody does: the node is
@@ -425,7 +427,7 @@ export function glance(summary: Summary, reason: Reason): View {
   const visit = reviewNotice(review);
   if (visit) return quiet(visit, { tag });
   const result = decided(summary);
-  if (result) return quiet(review?.state === 'done' ? `${k}：SQE 已确认，${result}。` : `${k}：SQE 已表态（${result}），评审节点还没完成。`, { tag });
+  if (result) return quiet(review?.state === 'done' ? `${k}：SQE 已确认，${result}。` : `${k}：SQE 已表态（${result}），请在飞书评审节点查看完成条件。`, { tag });
   const n = round.supplier_items ?? 0;
   const m = waiting(summary);
   const counts = conclusion === '人工放行'

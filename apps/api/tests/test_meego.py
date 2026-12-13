@@ -2915,7 +2915,7 @@ def test_a_round_with_nothing_left_to_the_sqe_is_confirmed_without_a_single_item
         assert {name: receipt["state"] for name, receipt in space.stored_review(round_id)["steps"].items()} == {"fields": "not_configured", "checks": "written", "node": "written"}
 
 
-def test_a_review_whose_node_cannot_complete_keeps_what_it_wrote_and_only_completes_when_asked_again(auth_store_factory, monkeypatch):
+def test_a_refused_completion_leaves_the_node_to_feishu_without_replaying_the_decision(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         client, host = space.client, space.host
         round_id = space.handed_round(unable=1)
@@ -2934,7 +2934,7 @@ def test_a_review_whose_node_cannot_complete_keeps_what_it_wrote_and_only_comple
         assert host.values["field_approval"] == "801" and host.values["field_checks"].startswith("**第 1 轮评审结果：完全认可**")
         assert host.node("sqe_review")["status"] == 2 and space.stored_review(round_id)["state"] == "node_pending"
         shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["review"]) == ("confirm", {"pending": 1, "decision": "approved", "state": "node_pending"})
+        assert (shown["mode"], shown["review"]) == ("readonly", {"pending": 1, "decision": "approved", "state": "node_pending"})
         assert space.review().json()["review"] == pending
 
         writes, calls = len(host.item_writes), len(host.node_calls)
@@ -2949,24 +2949,29 @@ def test_a_review_whose_node_cannot_complete_keeps_what_it_wrote_and_only_comple
         assert (changed.status_code, changed.json()["error"]) == (409, "review_not_open")
         assert space.confirm(request_id, items=[{"key": item["key"], "stance": "approved"}]).json() == {"review": pending}
         assert len(host.item_writes) == writes and len(host.node_calls) == calls
-        # Explicitly resuming in the original node only tries the pending step.
-        again = space.confirm()
-        assert again.json() == {"review": pending}
-        assert len(host.item_writes) == writes and len(host.node_calls) == calls + 1 and host.node("handin")["status"] == 3
-        assert space.stored_review(round_id)["id"] == request_id
-
-        # Filled: 「再试一次」 sends only the request and the node, and the node completes.
+        # Even after the required field is filled, an old plugin cannot send another native command.
         del host.node_refusals[("sqe_review", "confirm")]
-        space.acting(space.sqe_key)
-        done = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": round_id}, headers=space.sqe)
-        assert (done.status_code, done.json()) == (200, {"review": {"decision": "approved", "state": "done", "reason": None}})
-        assert len(host.item_writes) == writes and len(host.node_calls) == calls + 2 and host.node("sqe_review")["status"] == 3
-        kept = space.stored_review(round_id)
-        assert (kept["id"], kept["state"], kept["reason_code"]) == (request_id, "done", None)
-        assert kept["steps"]["node"]["by"] == space.sqe_key and host.node("parallel")["status"] == 2
-        # Each click asked Feishu Project under a key of its own: a refused completion is not taken for the next.
-        keys = [key for who, what, key in host.idempotency if what == "node:sqe_review:confirm"]
-        assert len(keys) == 3 and len(set(keys)) == 3
+        assert space.confirm().json() == {"review": pending}
+        assert (len(host.item_writes), len(host.node_calls)) == (writes, calls)
+        assert space.stored_review(round_id)["id"] == request_id
+        assert host.node("sqe_review")["status"] == host.node("parallel")["status"] == 2
+
+
+def test_native_completion_without_a_decision_is_visible_but_does_not_sign(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        round_id = space.handed_round(unable=1)
+        host = space.host
+        before = len(host.item_writes), len(host.node_calls), space.charged()
+        node = host.node("sqe_review")
+        node.update(status=3, owners=[], actual_finish_time=datetime.now(timezone.utc).isoformat())
+        for entry in ("node_handin", "node_review"):
+            shown = space.summary(entry)
+            assert shown["review"]["state"] == "native_completed_only"
+            assert shown["review"]["decision"] is None and shown["mode"] != "confirm"
+        node.update(status=2, actual_begin_time=datetime.now(timezone.utc).isoformat(), actual_finish_time=None)
+        assert space.summary("node_review")["review"]["state"] is None
+        assert space.stored_review(round_id) is None
+        assert (len(host.item_writes), len(host.node_calls), space.charged()) == before
 
 
 def test_reading_a_native_completion_settles_only_the_saved_review_on_its_original_visit(auth_store_factory, monkeypatch):
@@ -3080,22 +3085,20 @@ def test_one_native_signature_is_never_repeated_and_does_not_complete_the_whole_
         assert (len(host.item_writes), len(host.node_calls), space.charged()) == counts
 
 
-def test_node_retry_keeps_an_unacknowledged_command_key_and_replaces_only_a_refused_one(auth_store_factory, monkeypatch):
+def test_node_retry_keeps_an_unacknowledged_command_key(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         round_id = space.handed_round(passed=True)
         host = space.host
         command = ("sqe_review", "confirm")
-        host.node_refusals[command] = (400, 20038, "Param missing", "评审结论(field_r1) required")
-        assert space.confirm(items=[]).json()["review"]["state"] == "node_pending"
         host.node_refusals[command] = (502, 0, "", "")
-        assert space.confirm().json()["review"]["state"] == "unknown"
+        assert space.confirm(items=[]).json()["review"]["state"] == "unknown"
         saved_id = space.stored_review(round_id)["steps"]["node"]["attempt_id"]
         assert space.confirm().json()["review"]["state"] == "unknown"
         assert space.stored_review(round_id)["steps"]["node"]["attempt_id"] == saved_id
         del host.node_refusals[command]
         assert space.confirm().json()["review"]["state"] == "done"
         keys = [key for _, op, key in host.idempotency if op == "node:sqe_review:confirm"]
-        assert len(keys) == 4 and keys[0] != keys[1] and keys[1:] == [keys[1]] * 3
+        assert len(keys) == 3 and len(set(keys)) == 1
 
 
 def test_older_unacknowledged_node_without_a_command_key_is_only_reconciled_by_reading(auth_store_factory, monkeypatch):

@@ -38,7 +38,7 @@ STANCE_LABELS = {"approved": "认可", "conditional": "条件认可", "rejected"
 # The decision as the customer's 认可状态 names it.
 DECISION_LABELS = {"approved": "完全认可", "conditional": "条件认可", "rejected": "不认可"}
 # A review that is still to be carried out or may be given again; "done" and "returned" end it.
-OPEN_STATES = frozenset({None, "writing", "node_pending", "failed"})
+OPEN_STATES = frozenset({None, "writing", "failed"})
 # The one item of a review of a round whose files changed after it was handed in.
 STALE_TEXT = "递交之后文件改过"
 # One sentence, not a document: what an SQE writes for the supplier, or the item they add.
@@ -91,9 +91,12 @@ def mode(flow: Mapping | None, node_id: str | None, user_key: str, handoff: Mapp
     if me is None:
         # Whose node this is and whether it is under way cannot be known: never a confirmation.
         return "readonly"
-    follows = review_target(flow, handin_key) is me
-    handed_in = handoff.get("handin") == "done" and handoff.get("voided") in (None, "materials")
-    if me.get("state") == "ongoing" and handed_in and handoff.get("review_state") in OPEN_STATES and user_key in (me.get("owners") or ()) and follows:
+    if review_target(flow, handin_key) is not me or user_key not in me["owners"]:
+        return "readonly"
+    # A rejection invalidates the hand-in before its native rollback is settled.
+    if handoff.get("review_state") == "writing" and handoff.get("review_decision") == "rejected":
+        return "confirm"
+    if handoff.get("handin") == "done" and handoff.get("voided") in (None, "materials") and handoff.get("review_state") in OPEN_STATES:
         return "confirm"
     return "readonly"
 

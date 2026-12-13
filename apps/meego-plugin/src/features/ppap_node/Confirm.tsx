@@ -212,7 +212,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   if (settled?.state === 'node_pending') {
     const why = explain(settled.reason?.code, settled.reason?.message) || '飞书项目没有让本节点完成';
     const decision = settled.decision ? `（${DECISION_LABELS[settled.decision]}）` : '';
-    return said({ tag, text: `评审结果${decision}已写入，但本节点还没完成：${/[。！？.!?]$/.test(why) ? why : `${why}。`}条件满足后点「再试一次」，只完成本节点。`, tone: 'warning', spinning: false }, retry);
+    return said({ tag, text: `评审结果${decision}已写入，但本节点还没完成：${/[。！？.!?]$/.test(why) ? why : `${why}。`}请在飞书评审节点办理。`, tone: 'warning', spinning: false });
   }
   if (settled?.state === 'writing' || settled?.state === 'unknown') {
     return said({ tag, text: '上一次确认还没做完。点「再试一次」接着做完，已经写好的不会重写。', tone: 'warning', spinning: false }, retry);

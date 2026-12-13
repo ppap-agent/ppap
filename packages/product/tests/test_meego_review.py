@@ -60,7 +60,7 @@ def test_the_owner_of_the_node_after_the_hand_in_node_confirms_while_it_is_under
     assert mode(REVIEWING, "review", "sqe", handed()) == mode(REVIEWING, "id-review", "sqe", handed()) == "confirm"
     assert mode(REVIEWING, "plan", "planner", handed()) == "readonly"
     # A review that is being carried out, or whose rollback was refused, is still the reviewer's to finish.
-    assert {mode(REVIEWING, "review", "sqe", handed(review_state=state)) for state in ("writing", "node_pending", "failed")} == {"confirm"}
+    assert {mode(REVIEWING, "review", "sqe", handed(review_state=state)) for state in ("writing", "failed")} == {"confirm"}
     # Files changed after the hand-in: the reviewer still confirms, and can only reject (``validate``).
     assert mode(REVIEWING, "review", "sqe", handed(voided="materials")) == "confirm"
 
@@ -94,6 +94,7 @@ def test_everyone_else_and_every_other_state_only_reads():
         handed(handin="refused"),
         handed(handin="unknown"),
         handed(handin=None),
+        handed(review_state="node_pending"),
         handed(review_state="done"),
         handed(review_state="returned"),
         handed(voided="reopened"),

@@ -677,6 +677,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     # Only a workflow read after this round was handed in can say its node began again; otherwise
                     # the next read settles it.
                     submissions.void_if_reopened(conn, tenant_id, handed, flow)
+                if handed["handin"] == "done" and not handed["voided"] and handed["review_state"] is None and hand_in and hand_in["state"] == "done" and authorized and authorized["state"] == "done":
+                    review_state = "native_completed_only"
                 if (
                     item_locked
                     and reviewing
@@ -725,18 +727,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if signed and signed["state"] != "pending":
                 mode = "readonly"
                 review_state = "native_signed_first" if signed["state"] == "observed" else "native_signature_unavailable"
-        if reviewing is not None and mode != "submit":
-            # A partial review belongs to the person who decided, in the node where they decided. The original
-            # reviewer can recover a rejection even after its first step marked the round returned.
-            resume = (
-                me is not None
-                and handed is not None
-                and review_target(flow, handed["node_key"]) is me
-                and me["key"] == reviewing["node_key"]
-                and user_key == reviewing["reviewer_key"]
-                and user_key in me["owners"]
-            )
-            mode = "confirm" if resume and not review_state else "readonly"
+        if reviewing and mode == "confirm" and (me is None or review_state or reviewing["reviewer_key"] != user_key or reviewing["node_key"] != me["key"]):
+            mode = "readonly"
         limited = not facts["sources_visible"]
         # A change the server already verified can still be returned by its assigned SQE without disclosing the old evidence.
         return_only = bool(limited and mode == "confirm" and handed and rounds_match and handed["voided"] == meego_writebacks.MATERIALS and reviewing is None)
@@ -1214,7 +1206,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         principal, client, user_key, item, listed = seen.principal, seen.client, seen.user_key, seen.item, seen.listed
         found = situation(seen, node_id, item_locked=item_locked)
         me, handed, round = found["me"], found["handed"], found["round"]
-        if me is None or user_key not in me["owners"]:
+        if me is None or (found["mode"] != "confirm" and user_key not in me["owners"]):
             return refuse("review_not_owner", 403, SAID["review_not_owner"])
         row = kept = None
         if handed is not None:
@@ -1283,7 +1275,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         began = me["began_at"]
         visit = began.isoformat() if began else None
         # A signer may still read the outcome of their decision without reopening the previous review.
-        receipt_only = review_target(view["found"]["flow"], view["handed"]["node_key"]) is not me or view["found"]["review_state"] == "review_reopened"
+        receipt_only = view["found"]["mode"] != "confirm"
         if view["found"]["return_only"] or receipt_only:
             return JSONResponse(
                 {
@@ -1373,7 +1365,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("review_not_open", 409, "原决定对应的资料已变化或无法核对。这次没有继续执行，请刷新查看本轮状态。")
             if review_target(view["found"]["flow"], handed["node_key"]) is not me or not same_node_visit(me, visit):
                 return refuse("review_not_open", 409, "无法核对原决定对应的这次节点。这次没有继续执行，请刷新查看节点状态。")
-            if view["found"]["review_state"] in {"awaiting_node", "signature_unverified", "command_unverified"}:
+            if row["state"] == "node_pending" or view["found"]["review_state"] in {"awaiting_node", "signature_unverified", "command_unverified"}:
                 return answer(row, view["found"]["review_state"])
         try:
             submissions.check_review_fields(view["chosen"], view["fields"])
@@ -1420,7 +1412,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("invalid_review_request", 400, SAID["invalid_review_request"])
             except KeyError:
                 return refuse("review_not_open", 409, SAID["review_not_open"])
-        row, unknown = carry_review(principal.tenant_id, seen.client, seen.user_key, seen.item, view, row, request_id)
+        row, unknown = carry_review(principal.tenant_id, seen.client, seen.user_key, seen.item, view, row)
         return answer(row, unknown)
 
     def carry_review(
@@ -1430,7 +1422,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         item: WorkItemRef,
         view: dict,
         row: dict,
-        request_id: str,
         *,
         observe_rollback: bool = False,
         on_unknown_rollback: Callable[[], None] | None = None,
@@ -1599,11 +1590,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return row, "unknown"
         node_attempt = receipts.get("node") or {}
         visit = node_attempt.get("began_at")
-        # Only a definitive refusal opens a new command. A new click after a lost acknowledgement is the same command.
+        # Feishu owns completion after a refusal. Only an uncertain command may continue under its original key.
         attempt = node_attempt.get("attempt_id")
         if node_attempt.get("state") == "refused":
-            attempt = request_id
-        elif not attempt and node_attempt.get("state") != "unknown":
+            return close("node_pending"), None
+        if not attempt and node_attempt.get("state") != "unknown":
             attempt = row["id"]
 
         def sending() -> None:
@@ -1747,7 +1738,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if not concluded:
                 return {"state": "unavailable", "reason": "meego_field_failed", "step": "review"}
             view = {"handed": handed, "number": state["number"], "fields": setup["fields"], "chosen": setup["chosen"], "form": setup, "found": {"field": field, "flow": flow}}
-            row, _unknown = carry_review(tenant_id, client, reviewer, item, view, row, row["id"], observe_rollback=observe_rollback, on_unknown_rollback=count_unknown)
+            row, _unknown = carry_review(tenant_id, client, reviewer, item, view, row, observe_rollback=observe_rollback, on_unknown_rollback=count_unknown)
         except MeegoError as exc:
             return {"state": "unknown" if exc.unknown else "unavailable", "reason": exc.code, "step": "review"}
         return {"state": "unknown", "reason": "review_steps_left", "step": "review"} if review_left(row) else {"state": "written", "reason": None}
