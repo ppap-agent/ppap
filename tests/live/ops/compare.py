@@ -272,9 +272,9 @@ def compare(run: Path) -> dict:
             expanded.append(detail)
         o1.check("本企业按用户", _people(C["people"], detail.get("people") or []))
         row = next((row for row in (overview or {}).get("rows", []) if row["enterprise"] == own_mac), None)
-        name_same = bool(name) and (row or detail).get("name") == name["name"]
-        # Without the name the operator reads in Feishu nothing was compared: that is no product fault.
-        o1.check("本企业名称与飞书客户端一致", name_same, OURS if name else UNCLEAR)
+        # The operator says whether the name shown is their enterprise; without an answer nothing was judged.
+        name_same = bool(name) and name.get("confirmed") is True and not (row or detail).get("unnamed")
+        o1.check("本企业名称经运营人员确认", name_same, OURS if name else UNCLEAR)
         usage_ok = bool(usage) and usage.get("edition") and usage.get("current") and usage.get("terminal")
         o1.check("本企业 /usage 是新版且显示完", bool(usage_ok), UNCLEAR)
         free_same = False
@@ -285,7 +285,12 @@ def compare(run: Path) -> dict:
             o1.check("/usage 自注入起只发出读请求", not any(count for method, count in usage.get("methods", {}).items() if method != "GET"))
             evidence["/usage 显示耗时（秒，仅诊断）"] = round((usage["terminalAt"] - usage["opened"]) / 1000, 1)
             evidence["/usage 页曾在后台的次数"] = usage.get("hidden")
-        evidence["本企业"] = {"名称一致": name_same, "免费额度与 /usage 一致": free_same, "按用户一致": _people(C["people"], detail.get("people") or []), "发起人数": len(detail.get("people") or [])}
+        evidence["本企业"] = {
+            "名称经运营人员确认": name_same,
+            "免费额度与 /usage 一致": free_same,
+            "按用户一致": _people(C["people"], detail.get("people") or []),
+            "发起人数": len(detail.get("people") or []),
+        }
     else:
         o1.check("本企业明细", False, UNCLEAR)
 

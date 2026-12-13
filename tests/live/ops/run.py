@@ -8,12 +8,13 @@ One run, in order (DIR is a new folder; JS means: run what `snippet` prints with
 
     run.py init --run DIR --commit TESTED     # run folder (0700), one-off HMAC key, the scripts' commit and digests
     run.py pre --run DIR                      # version and every pod's image; contract tests on TESTED; one API pod
-    run.py name --run DIR < name              # the enterprise name the operator sees in Feishu, kept as its HMAC
     (tab A) open https://ppap.icoastline.com/ops/runtime-config.json; JS first -> run.py own --run DIR <the answer>
     run.py ref --run DIR --mode A
     (tab A) front it and set its window to 1440x900; one batch: navigate to https://ppap.icoastline.com/ops, then JS
             overview; while the answer is 'paused', call `await window.__opsLive.run('overview')` again
     run.py ref --run DIR --mode C; (tab A) JS own; (tab B, new, in the background) open /usage, JS usage; run.py ref D
+    run.py name --run DIR yes|no              # the operator looks at their own enterprise's name on /ops and says
+                                              # whether it is their enterprise (full or short name alike)
     run.py ref --run DIR --mode E; (tab A) front it, JS foreign; run.py ref --run DIR --mode F
     run.py ref --run DIR --mode B
     (tab A) `await window.__opsLive.dump(NAME)` for overview, own, foreign and page-state; (tab B)
@@ -31,7 +32,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -294,8 +294,9 @@ def main() -> None:
             sys.exit("own takes the page's HMAC of the operator's enterprise")
         (run / "own").write_text(args.value)
     elif args.command == "name":
-        name = sys.stdin.read().strip()
-        _write(run / "name.json", {"name": hmac.new(bytes.fromhex((run / "key").read_text().strip()), name.encode(), hashlib.sha256).hexdigest()[:16]})
+        if args.value not in ("yes", "no"):
+            sys.exit("name takes yes or no: the operator's answer whether the name shown is their enterprise")
+        _write(run / "name.json", {"confirmed": args.value == "yes"})
         print("kept")
     elif args.command == "ref":
         ref(run, args.mode or sys.exit("--mode"))
