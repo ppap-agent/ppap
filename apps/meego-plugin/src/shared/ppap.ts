@@ -107,7 +107,7 @@ const errorText: Record<string, string> = {
   review_not_open: '这一轮现在不能确认，可能已经确认过或者资料已被退回。请看最新状态。',
   review_items_changed: '要判断的项有变化，已重新读取，请重新表态。',
   review_words_required: '不认可的项要写一句给供应商的话。',
-  review_materials_changed: '递交之后文件改过，这一轮只能不认可，并写一句话说明。',
+  review_materials_changed: '递交后资料已更改，本轮预审已失效，不能签字。',
   invalid_review_request: '这次确认填写得不完整，没有提交。请检查每一项的表态后再点「确认」。',
   // PPAP sends its own sentence with these; the wording here is only for a reply that comes without one.
   meego_unavailable: '暂时读不到飞书项目，请稍后再点。',

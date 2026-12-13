@@ -80,14 +80,6 @@ test('a conditional approval asks for the category and the deadline only where t
   assert.equal(ready(keys, rejected, customer), true);
 });
 
-test('files changed after the hand-in leave one sentence to write, and nothing else is sent', () => {
-  assert.equal(missing(keys, emptyDraft(), customer, true), '写一句话，告诉供应商为什么退回。');
-  assert.equal(ready(keys, { ...emptyDraft(), note: '  ' }, customer, true), false);
-  const draft = { ...chosen('approved', 'approved'), note: ' 递交后文件有改动，请重新提交 ' };
-  assert.equal(ready(keys, draft, customer, true), true);
-  assert.deepEqual(payload(keys, draft, customer, true), { note: '递交后文件有改动，请重新提交' });
-});
-
 test('the request carries every stance, words only with a reservation or a rejection, and the conditional fields only then', () => {
   const draft = {
     ...emptyDraft(),
@@ -113,9 +105,8 @@ test('what 「确认」 will do is said before the click', () => {
   assert.match(forecast('conditional', customer), /条件认可清单.*以你的身份提交本次评审/);
   assert.doesNotMatch(forecast('conditional', plain), /清单/);
   assert.match(forecast('rejected', customer), /退回给供应商/);
-  assert.match(forecast('rejected', customer, true), /供应商.*原因.*重新提交/);
-  assert.match(forecast('conditional', customer, false, true), /清单.*个人确认/);
-  assert.doesNotMatch(forecast('rejected', customer, false, true), /个人确认/);
+  assert.match(forecast('conditional', customer, true), /清单.*个人确认/);
+  assert.doesNotMatch(forecast('rejected', customer, true), /个人确认/);
   assert.equal(forecast(null, customer), '');
 });
 

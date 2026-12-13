@@ -37,7 +37,7 @@ test('each state is one sentence with at most one action, first match wins', () 
     ['handed in, SQE confirmed', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round, review: { pending: 2, decision: 'conditional', state: 'done' } }), '已递交。SQE 的评审结果：条件认可。评审节点已完成。', null, '待审核'],
     ['handed in, the review node is pending', summary({ node: { id: 'n', state: 'done' }, round, review: { pending: 0, decision: 'approved', state: 'node_pending' } }), '已递交。SQE 的评审结果：完全认可。评审节点尚未完成。', null, null],
     ['completed node with an unverified visit', summary({ node: { id: 'n', state: 'done' }, round, review: { pending: 0, decision: 'approved', state: 'completion_unverified' } }), '飞书中的评审节点已完成。本轮 SQE 决定已保存，尚无法确认这次节点完成对应本轮决定。', null, null],
-    ['handed in, files changed since', summary({ node: { id: 'n', state: 'done' }, round, voided: { cause: 'materials' }, review: { pending: 2, decision: null, state: null } }), '已递交。递交之后文件改过，结论已作废，SQE 确认时只能退回。', null, null],
+    ['handed in, files changed since', summary({ node: { id: 'n', state: 'done' }, round, voided: { cause: 'materials' }, review: { pending: 2, decision: null, state: null } }), '递交后文件已变，本轮预审已失效。', null, null],
     ['work item ended', summary({ work_item: { ended: true }, field_conclusion: '不符合', round }), '工作项已结束。', null, '不符合'],
     ['blocked', summary(blocked('meego_space_not_configured')), words.meego_space_not_configured, null, null],
     // The node has not started: PPAP's sentence, no button, whatever an earlier round left.
@@ -144,7 +144,7 @@ test('whoever only reads sees the conclusion, the counts and where the round sta
     ['confirmed, the review node not completed', summary({ round, field_conclusion: '待审核', review: { pending: 1, decision: 'conditional', state: 'node_pending' }, ...done }), '第 2 轮：SQE 已表态（条件认可），评审节点还没完成。', '待审核'],
     ['sent back', summary({ round, voided: { cause: 'returned' }, review: { pending: 1, decision: 'rejected', state: 'returned' }, ...done }), '第 2 轮：SQE 已退回，等供应商重新提交。', null],
     ['reopened', summary({ round, voided: { cause: 'reopened' }, ...done }), '第 2 轮：递交节点被退回，等供应商重新提交。', null],
-    ['changed after the hand-in', summary({ round, voided: { cause: 'materials' }, ...done }), '第 2 轮：递交之后文件改过，结论已作废，等评审节点的负责人退回。', null],
+    ['changed after the hand-in', summary({ round, voided: { cause: 'materials' }, ...done }), '第 2 轮：递交后文件已变，本轮预审已失效。', null],
     ['ended', summary({ round, field_conclusion: '符合', work_item: { ended: true } }), '工作项已结束。', '符合'],
   ];
   for (const [name, value, text, tag] of cases) {

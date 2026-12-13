@@ -120,7 +120,7 @@ SAID = {
     "review_not_open": "这一轮现在不能确认，请刷新后看最新状态。",
     "review_items_changed": "要表态的项有变化，请刷新后重新表态。",
     "review_words_required": "不认可的项要写一句给供应商的话。",
-    "review_materials_changed": "递交之后文件改过，这一轮只能不认可，请写一句话退回给供应商。",
+    "review_materials_changed": "递交后资料已更改，本轮预审已失效，不能签字。",
     "release_not_allowed": "只有指定的资料评审负责人可以人工放行。",
     "handin_reopened": "递交节点已重新开始，上一轮结论已失效。请重新提交资料。",
     "release_changed": "无法确认当前递交节点和资料与放行前一致。这次没有放行，请重新打开节点后再决定。",
@@ -720,8 +720,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             last_node = (reviewing["steps"] or {}).get("node") or {}
             if last_node.get("state") == "unknown" and not last_node.get("attempt_id"):
                 review_state = "command_unverified"
-        return_changed_files = facts["changed"] or (handed or {}).get("voided") == meego_writebacks.MATERIALS
-        if mode == "confirm" and reviewing is None and not return_changed_files and me and me["began_at"] and "sub_status" in me:
+        changed_files = facts["changed"] or (handed or {}).get("voided") == meego_writebacks.MATERIALS
+        if mode == "confirm" and changed_files and not (reviewing and reviewing["decision"] == "rejected" and reviewing["state"] == "writing"):
+            mode = "readonly"
+        if mode == "confirm" and reviewing is None and me and me["began_at"] and "sub_status" in me:
             signed = personal_signature(me, user_key, me["began_at"])
             if signed and signed["state"] != "pending":
                 mode = "readonly"
@@ -729,9 +731,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if reviewing and mode == "confirm" and (me is None or review_state or reviewing["reviewer_key"] != user_key or reviewing["node_key"] != me["key"]):
             mode = "readonly"
         limited = not facts["sources_visible"]
-        # A change the server already verified can still be returned by its assigned SQE without disclosing the old evidence.
-        return_only = bool(limited and mode == "confirm" and handed and rounds_match and handed["voided"] == meego_writebacks.MATERIALS and reviewing is None)
-        if limited and mode == "confirm" and not return_only:
+        if limited and mode == "confirm":
             mode = "readonly"
         state = (me or {}).get("state")
         audited = [file for file in listed["files"] if not file["reference"]]
@@ -812,7 +812,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             "can_complete": bool(can_complete),
             "releaser": releaser,
             "releasable": releasable,
-            "return_only": return_only,
             "checking_materials": checking_materials,
         }
 
@@ -1220,8 +1219,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if handed and review_target(found["flow"], handed["node_key"], active=False) is not me:
             return refuse("review_not_open", 409, SAID["review_not_open"])
         mine = row is not None and row["node_key"] == me["key"] and row["reviewer_key"] == user_key
-        if not found["facts"]["sources_visible"] and not (found["return_only"] and row is None):
+        if not found["facts"]["sources_visible"]:
             return refuse("meego_evidence_unavailable", 403, submissions.reason_for("meego_evidence_unavailable"))
+        if row is None and handed and (handed["voided"] == meego_writebacks.MATERIALS or found["facts"]["changed"]):
+            return refuse("review_materials_changed", 409, SAID["review_materials_changed"])
         if row is not None and row["state"] in meego_reviews.IN_HAND and not mine:
             return refuse("review_not_open", 409, SAID["review_not_open"])
         if handed is None or round is None or kept is None or not (found["mode"] == "confirm" or mine):
@@ -1244,7 +1245,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             "row": row,
             "number": number if number is not None else round["number"],
             "released": released,
-            "items": [] if found["return_only"] else meego_review.pending_items(sheet, materials, released),
+            "items": meego_review.pending_items(sheet, materials, released),
             "form": form,
             "fields": fields,
             "chosen": chosen,
@@ -1273,18 +1274,16 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         began = me["began_at"]
         visit = began.isoformat() if began else None
         # A signer may still read the outcome of their decision without reopening the previous review.
-        receipt_only = view["found"]["mode"] != "confirm"
-        if view["found"]["return_only"] or receipt_only:
+        if view["found"]["mode"] != "confirm" or view["stale"]:
             return JSONResponse(
                 {
                     "round": {"id": view["handed"]["round_id"]},
                     "node_began_at": visit,
-                    **({} if receipt_only else {"review_scope": meego_review.review_scope(seen.listed, view, seen.user_key)}),
                     "items": [],
                     "previous_rejected": [],
                     "unaudited_fields": [],
                     "form": {"category": {"type": None, "options": []}, "deadline": False, "list": False, "fields": []},
-                    "review": review_shown(view["row"], view["found"]["review_state"]) if receipt_only else None,
+                    "review": review_shown(view["row"], view["found"]["review_state"]),
                     "stale": True,
                 },
                 headers={"Cache-Control": "private, no-store"},
@@ -1302,14 +1301,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "overview": {"audited": len(inputs["audited"]), "pending": len(view["items"])},
                 "personal_confirmation": "sub_status" in me,
                 "review_scope": meego_review.review_scope(seen.listed, view, seen.user_key),
-                **({} if view["stale"] else {"input_files": inputs}),
+                "input_files": inputs,
                 # Attachment fields holding files that no rule was bound to; the list PPAP itself uploads is not one.
                 "unaudited_fields": [{"name": other["name"], "count": other["count"]} for other in seen.listed["others"] if other["field_key"] != own_list],
                 "items": view["items"],
                 "previous_rejected": view["earlier"],
                 "form": view["form"],
                 "review": review_shown(view["row"], view["found"]["review_state"]),
-                "stale": view["stale"],
+                "stale": False,
             },
             headers={"Cache-Control": "private, no-store"},
         )
@@ -1326,7 +1325,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         node_id = as_node(body.get("node_id"))
         request_id = (
             _as_uuid(str(body.get("request_id") or ""))
-            if set(body) <= {"request_id", "node_id", "expected_round_id", "expected_node_began_at", "expected_review_scope", "items", "added", "category", "deadline", "note"}
+            if set(body) <= {"request_id", "node_id", "expected_round_id", "expected_node_began_at", "expected_review_scope", "items", "added", "category", "deadline"}
             else None
         )
         if not request_id or not node_id:
@@ -1355,7 +1354,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if row is not None and row["state"] in {"done", "returned"}:
             # The request that gave it, sent again after a lost reply, reads what became of it; any other is too late.
             return answer(row, view["found"]["review_state"]) if row["id"] == request_id else refuse("review_not_open", 409, SAID["review_not_open"])
-        if row is not None and row["state"] in meego_reviews.IN_HAND and body.keys() & {"items", "added", "category", "deadline", "note"}:
+        if row is not None and row["state"] in meego_reviews.IN_HAND and body.keys() & {"items", "added", "category", "deadline"}:
             # A replay reads its receipt. A fresh decision from an older form must not execute the saved one.
             # The control sends no new decision when its reviewer explicitly resumes an incomplete operation.
             return answer(row, view["found"]["review_state"]) if row["id"] == request_id else refuse("review_not_open", 409, SAID["review_not_open"])
@@ -1379,11 +1378,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("review_visit_changed", 409, "当前插件版本无法核对本次评审节点。请让空间管理员更新 PPAP 插件，再打开评审表。")
             if not same_node_visit(me, body.get("expected_node_began_at")):
                 return refuse("review_visit_changed", 409, "评审表对应的节点已变化或无法核对。请刷新评审表，核对后再决定。")
-            if not view["stale"] and "items" not in body and "note" in body:
-                # Written for a round whose files had changed; they are as handed in after all, so every item needs a stance.
-                return refuse("review_items_changed", 409, SAID["review_items_changed"])
+            if view["stale"]:
+                return refuse("review_materials_changed", 409, SAID["review_materials_changed"])
             try:
-                content = meego_review.validate(body, view["items"], view["form"], view["stale"])
+                content = meego_review.validate(body, view["items"], view["form"])
             except meego_review.Refused as exc:
                 return refuse(exc.code, 400 if exc.code == meego_review.INVALID else 409, SAID.get(exc.code))
             if body.get("expected_review_scope") != meego_review.review_scope(seen.listed, view, seen.user_key):
@@ -1749,8 +1747,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         item as the round's writers: when the bound fields no longer hold the files the round read ("materials"), or
         its hand-in node is under way again though the round was handed in ("reopened"), the round is void:
         「PPAP 审核结论」 is cleared, 人工放行 too (it was given for those files and that hand-in), 「PPAP 审核意见」 and
-        「PPAP 核对项」 open by saying why, and one comment tells the round's submitter. Nothing else is written, and
-        nothing at all for a round already void for another cause (its reviewer's return, say, expects new files).
+        「PPAP 核对项」 open by saying why, and one comment tells the round's submitter. A changed hand-in awaiting review is withdrawn as the submitter.
+        A round already void for another cause is left alone.
         A round reviewed to its end is not voided for its files any more; its node begun again still voids it.
 
         The files are judged by what the round's writers read here, never by what whoever asked read: only the
@@ -1821,8 +1819,27 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             receipts,
             save,
         )
-        if done["state"] == "written":
-            meego_writebacks.note(store, job, {"cleared": cleared})
+        if done["state"] != "written":
+            return done
+        if cause == meego_writebacks.MATERIALS and plan["handin"] == "done" and plan["handed_at"] and plan["node_key"]:
+            with store._conn() as conn:
+                current = submissions.handoff(conn, tenant_id, job["object_ref"])
+            visit = submissions.submission_visit(store, plan["submission_id"])
+            if current and current["round_id"] == round_id and current["review_state"] is None and visit and visit.get("binding"):
+                withdrawal = steps.node(
+                    plan["submitter_key"],
+                    plan["node_key"],
+                    "rollback",
+                    reason=void_text(number, cause),
+                    expected_binding=visit["binding"],
+                    withdraw_visit=(visit["began_at"], plan["handed_at"]),
+                    attempt=cause,
+                )
+                receipts["withdrawal"] = withdrawal
+                save(receipts)
+                if withdrawal["state"] == "unknown":
+                    return {"state": "unknown", "reason": "meego_workflow_failed", "step": "withdrawal"}
+        meego_writebacks.note(store, job, {"cleared": cleared})
         return done
 
     def write_result(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict) -> dict:

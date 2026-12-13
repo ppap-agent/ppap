@@ -28,7 +28,6 @@ type Line = Pick<View, 'tag' | 'text' | 'tone' | 'spinning'>;
 
 const confirmLabel = { approved: '确认完全认可', conditional: '确认条件认可', rejected: '确认退回供应商' };
 const STALE = '递交后文件已变，本轮结论已失效。';
-const RETURN_CHANGED = '资料或流程再次变化，本次未退回。请核对当前附件后重新填写原因。';
 const UNSETTLED = '尚未核实签字结果。再次确认只会提交原决定。';
 const SCOPE_CHANGED = '资料或评审流程已变化，请重新核对后再决定。';
 
@@ -110,9 +109,9 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     } catch (error) {
       // Not theirs to confirm, or no round is open for confirming any more (sent back or voided meanwhile): asking
       // again would answer the same, so this node only reads and the summary says where things stand now.
-      if (error instanceof PpapError && (error.code === 'review_not_owner' || error.code === 'review_not_open')) {
+      if (error instanceof PpapError && (error.code === 'review_not_owner' || error.code === 'review_not_open' || error.code === 'review_materials_changed')) {
         leave.current.onNotOwner();
-        if (error.code === 'review_not_open') void leave.current.reload();
+        if (error.code !== 'review_not_owner') void leave.current.reload();
       } else if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) leave.current.onRefused(say(error), evidenceUnavailable(error));
       else setScreen(previous => (previous.kind === 'read' ? previous : { kind: 'failed', text: say(error) }));
       return null;
@@ -155,7 +154,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     if (busy) return;
     const body = unresolved ?? { request_id: newId(), expected_round_id: got.round.id, ...(node ? { node_id: node } : {}),
       ...(!again && got.review_scope ? { expected_review_scope: got.review_scope } : {}),
-      ...(again ? {} : { expected_node_began_at: got.node_began_at, ...payload(keys, draft, form, stale) }) };
+      ...(again ? {} : { expected_node_began_at: got.node_began_at, ...payload(keys, draft, form) }) };
     setBusy(true);
     setNotice('');
     try {
@@ -186,7 +185,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
       if (code === 'decision_round_changed' || code === 'review_visit_changed' || code === 'review_scope_changed' || code === 'review_items_changed' || code === 'review_materials_changed' || code === 'review_not_open') {
         if (code === 'review_visit_changed' || code === 'review_scope_changed') {
           const change = code === 'review_scope_changed' ? SCOPE_CHANGED : '评审节点已变化，请核对当前资料后重新决定。';
-          setNotice(stale ? RETURN_CHANGED : change);
+          setNotice(change);
           setDraft(emptyDraft());
           setScreen({ kind: 'reading' });
         }
@@ -224,7 +223,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
 
   // A missing decision or two rows sharing a key would change the scope of the signature.
   const keys = got.items?.map(entry => entry.key);
-  if (!stale && (!keys || got.overview?.pending !== keys.length || keys.some(key => !key) || new Set(keys).size !== keys.length)) {
+  if (stale) return said({ tag: null, text: STALE, tone: 'normal', spinning: false });
+  if (!keys || got.overview?.pending !== keys.length || keys.some(key => !key) || new Set(keys).size !== keys.length) {
     return said({ tag: null, text: '待判断项与本轮资料不一致，请刷新后再评审。', tone: 'warning', spinning: false },
       <Button type="tertiary" onClick={() => void read(true)}>刷新</Button>);
   }
@@ -233,8 +233,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     ? `上一次确认没有做成：${explain(settled.reason?.code, settled.reason?.message) || '飞书项目拒绝了这次操作'}`
     : '';
   const alert = (notice || failed) && <Text type={notice ? 'warning' : 'danger'} role="alert">{notice || failed}</Text>;
-  const decision = result(keys, draft, stale);
-  const lacking = missing(keys, draft, form, stale);
+  const decision = result(keys, draft);
+  const lacking = missing(keys, draft, form);
   const choose = (key: string, change: Partial<Choice>) => setDraft(previous => ({
     ...previous, choices: { ...previous.choices, [key]: { ...(previous.choices[key] ?? { stance: null, words: '' }), ...change } },
   }));
@@ -242,11 +242,11 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     ...previous, added: previous.added.map(entry => (entry.id === id ? { ...entry, ...change } : entry)),
   }));
 
-  const roundLabel = stale ? '不认可（待确认）' : `第 ${got.round.number} 轮 · ${decision ? DECISION_LABELS[decision] + '（待确认）' : '尚未签字'}`;
+  const roundLabel = `第 ${got.round.number} 轮 · ${decision ? DECISION_LABELS[decision] + '（待确认）' : '尚未签字'}`;
   const confirm = <Button theme="solid" type="primary" block={at === 'full'} disabled={Boolean(lacking) || busy || !decision} loading={busy} onClick={() => void send(false)}>
     {decision ? confirmLabel[decision] : '确认评审'}
   </Button>;
-  const conditional = !stale && decision === 'conditional';
+  const conditional = decision === 'conditional';
   const category = form.category?.type ?? null;
   // The web host owns these popups outside the iframe. Mobile resources use the device's pickers.
   const DatePicker = at === 'web' && Project?.DatePicker;
@@ -255,8 +255,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   const foot = <div className="ppap-review-foot">
     <div className="ppap-review-result" role="group" aria-label="这一次的整体结果">
       <Text strong>{unresolved ? '签字结果待核实' : roundLabel}</Text>
-      {decision && <Text type="tertiary">{forecast(decision, form, stale, got.personal_confirmation)}</Text>}
-      {lacking && (!stale || draft.note.trim()) && <Text type={decision ? 'warning' : 'tertiary'}>{lacking}</Text>}
+      {decision && <Text type="tertiary">{forecast(decision, form, got.personal_confirmation)}</Text>}
+      {lacking && <Text type={decision ? 'warning' : 'tertiary'}>{lacking}</Text>}
     </div>
     {conditional && category === 'select' && <RadioGroup aria-label="条件认可的分类" value={draft.category || undefined} disabled={locked}
       onChange={event => setDraft(previous => ({ ...previous, category: String(event.target.value) }))}>
@@ -276,17 +276,6 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   </div>;
   // On a phone the result and 「确认」 stay in the bar at the bottom of the screen, whatever the list's length.
   const bar = at === 'full' ? <>{foot}{confirm}</> : null;
-
-  if (stale) {
-    const body = <>
-      <Head shown={{ tag: null, text: notice || STALE, tone: 'normal', spinning: false }} behind={behind} />
-      {!notice && alert}
-      <TextArea autosize rows={2} maxLength={WORDS_LIMIT} aria-label="给供应商的话" placeholder="退回原因（必填）" value={draft.note} disabled={locked}
-        onChange={value => setDraft(previous => ({ ...previous, note: value }))} />
-      {at !== 'full' && foot}
-    </>;
-    return <Frame at={at} action={bar}>{body}</Frame>;
-  }
 
   const groups = byFile(got.items, got.input_files);
   const { audited } = got.overview;

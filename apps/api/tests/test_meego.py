@@ -1857,7 +1857,7 @@ class HandoverSpace(WrittenSpace):
         self.acting(self.sqe_key)
         payload = {"request_id": request_id or str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": (self.handed() or {}).get("round_id")}
         payload["expected_node_began_at"] = self.host.node("sqe_review")["actual_begin_time"]
-        if body.keys() & {"items", "added", "note"} and "expected_review_scope" not in body:
+        if body.keys() & {"items", "added"} and "expected_review_scope" not in body:
             payload["expected_review_scope"] = self.review().json().get("review_scope")
         return self.client.post(ITEM + "/review", json={**payload, **body}, headers=self.sqe)
 
@@ -2702,7 +2702,7 @@ def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_
         shown = space.review()
         assert shown.status_code == 200 and shown.headers["Cache-Control"] == "private, no-store"
         view = shown.json()
-        assert set(view) == {"round", "node_began_at", "overview", "input_files", "unaudited_fields", "items", "previous_rejected", "form", "review", "stale"}
+        assert view["review_scope"] and not view["personal_confirmation"]
         assert view["round"] == {"id": round_id, "number": 1, "conclusion": "待审核", "released": False} and view["overview"] == {"audited": 1, "pending": 2}
         assert (view["unaudited_fields"], view["previous_rejected"], view["review"], view["stale"]) == ([], [], None, False)
         first, second = view["items"]
@@ -3218,46 +3218,23 @@ def test_a_review_feishu_project_turned_down_leaves_the_round_as_it_was_and_is_g
         assert len(keys) == 2 and len(set(keys)) == 2
 
 
-def test_a_round_whose_files_changed_after_it_was_handed_in_can_only_be_rejected_with_one_sentence(auth_store_factory, monkeypatch):
+def test_material_change_withdraws_the_original_submission_without_an_sqe_decision(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         host = space.host
         round_id = space.handed_round(unable=2)
-        first, second = space.review().json()["items"]
-        # After handing in, the supplier puts another file into the bound field.
+        scope = space.review().json()["review_scope"]
+        before, calls = space.charged(), len(host.node_calls)
         host.files.append({"uid": "added-later", "name": "补充说明.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"})
-        view = space.review().json()
-        assert view["stale"] is True and len(view["items"]) == 2 and view["review"] is None
-        # Who reads decides nothing: the read sets one check off, and the server's own reading voids the round.
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["voided"], shown["materials"]["changed"]) == ("confirm", None, True)
+        refused = space.confirm(items=[], expected_review_scope=scope)
+        assert (refused.status_code, refused.json()["error"]) == (409, "review_materials_changed")
         space.write_all()
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["voided"], shown["materials"]["changed"]) == ("confirm", {"cause": "materials"}, True)
-
-        # The round no longer speaks for these files: no stance on its items is taken, only a rejection in one sentence.
-        stances = [{"key": first["key"], "stance": "approved"}, {"key": second["key"], "stance": "approved"}]
-        for body in ({"items": stances}, {"items": stances, "note": "  "}, {}):
-            refused = space.confirm(**body)
-            assert (refused.status_code, refused.json()["error"]) == (409, "review_materials_changed")
-            assert refused.json()["message"] == "递交之后文件改过，这一轮只能不认可，请写一句话退回给供应商。"
-        assert space.stored_review(round_id) is None and host.node("handin")["status"] == 3
-
-        note = "递交后又换了文件，请确认后重新提交"
-        host.files[-1]["uid"] = "same-name-new-original"
-        calls = len(host.node_calls)
-        old = space.confirm(note=note, expected_review_scope=view["review_scope"])
-        assert (old.status_code, old.json()["error"]) == (409, "review_scope_changed")
-        assert space.stored_review(round_id) is None and len(host.node_calls) == calls
-        done = space.confirm(note=note, items=stances)
-        assert done.json() == {"review": {"decision": "rejected", "state": "returned", "reason": None}}
-        assert host.node_calls[-1][2]["rollback_reason"] == note and host.node("handin")["status"] == 2 and host.values["field_ppap"] is None
-        kept = space.stored_review(round_id)
-        assert [(item["source"], item["stance"], item["words"], item["field_name"]) for item in kept["items"]] == [("note", "rejected", note, None)]
-        # What came back is that one sentence, belonging to no field; the supplier reads the round as returned.
+        assert space.stored_review(round_id) is None and space.charged() == before
+        [(actor, key, command)] = host.node_calls[calls:]
+        assert (actor, key, command["action"]) == (space.supplier_key, "handin", "rollback")
+        assert "重新提交" in command["rollback_reason"]
+        assert host.node("handin")["status"] == 2 and host.values["field_ppap"] is None
         back = space.summary("node_handin")
-        assert (back["returned"], back["voided"], back["can_submit"]) == ({"items": [{"field_name": None, "file": None, "words": note}]}, {"cause": "returned"}, True)
-        assert "【不认可】递交之后文件改过（SQE：" + note + "）" in host.values["field_checks"]
-        assert host.comments[-1].endswith(" 第 1 轮资料被退回，1 项整改意见见「PPAP 审核意见」，改好后重新提交")
+        assert (back["returned"], back["voided"], back["can_submit"]) == (None, {"cause": "materials"}, True)
 
 
 def test_a_late_rollback_is_observed_without_a_new_decision_or_another_automatic_send(auth_store_factory, monkeypatch):
@@ -3680,7 +3657,7 @@ def test_only_previous_round_loses_its_opinions_when_its_reference_is_no_longer_
         assert restored["items"] == current["items"] and restored["previous_rejected"][0]["words"] == "请补检验方法"
 
 
-def test_the_sqe_can_return_verified_changed_files_without_reading_the_missing_source(auth_store_factory, monkeypatch):
+def test_changed_files_need_no_private_disclosure_to_an_sqe(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         round_id = space.handed_round(unable=1)
         before = space.charged()
@@ -3688,12 +3665,8 @@ def test_the_sqe_can_return_verified_changed_files_without_reading_the_missing_s
         assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["evidence_limited"]
         space.write_all()
         assert space.handed()["voided"] == "materials"
-        read = space.review().json()
-        assert read["stale"] and read["round"] == {"id": round_id} and read["items"] == [] and "overview" not in read and "input_files" not in read
-        refused = space.confirm(items=[])
-        assert (refused.status_code, refused.json()["error"]) == (409, "review_materials_changed")
-        returned = space.confirm(note="请重新递交当前资料。")
-        assert returned.json()["review"]["state"] == "returned" and space.charged() == before
+        assert space.review().status_code == 403
+        assert space.stored_review(round_id) is None and space.charged() == before
         assert space.summary("node_handin")["can_submit"]
 
 

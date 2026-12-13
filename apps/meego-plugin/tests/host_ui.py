@@ -2205,36 +2205,17 @@ def test_a_round_with_nothing_to_judge_is_still_confirmed_by_a_person_as_a_full_
 
 
 @pytest.mark.parametrize("width", [1280, 390])
-def test_files_changed_after_the_hand_in_leave_only_a_rejection_with_one_sentence(browser, dist, width):
+def test_changed_materials_do_not_ask_for_an_sqe_decision(browser, dist, width):
     page = host_page(browser, width)
     try:
-        case = at_review(page, dist, stale=True, review_scope="changed-files")
-        case.summary.update(field_conclusion=None, field_conclusion_color=None, voided={"cause": "materials"}, materials={"count": 4, "changed": True})
-        sent_back(case)
+        case = at_review(page, dist)
+        case.summary.update(mode="readonly", field_conclusion=None, field_conclusion_color=None, voided={"cause": "materials"}, materials={"count": 4, "changed": True})
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_contain_text(re.compile("文件.*(变|改).*(失效|作废)"))
-        # No approval of any kind to choose, and no items to go through: the round is no longer about these files.
-        expect(card.get_by_role("radio")).to_have_count(0)
-        expect(card.get_by_role("group", name="待你表态的项")).to_have_count(0)
-        expect(card.get_by_role("button", name="补一项")).to_have_count(0)
-        result = result_box(card)
-        expect(result).to_contain_text("不认可")
-        expect(result).to_contain_text(re.compile("供应商.*原因.*重新提交"))
-        expect(confirm_button(card)).to_be_disabled()
-        card.get_by_role("textbox", name="给供应商的话").fill("递交后文件有改动，请重新提交")
-        expect(confirm_button(card)).to_be_enabled()
-        confirm_button(card).click()
-        eventually(page, lambda: len(case.confirmations) == 1)
-        sent = dict(case.confirmations[0])
-        assert UUID.match(sent.pop("request_id")) and sent == {
-            "node_id": "node_review",
-            "expected_round_id": "round-2",
-            "expected_node_began_at": "2026-12-11T09:00:00Z",
-            "expected_review_scope": "changed-files",
-            "note": "递交后文件有改动，请重新提交",
-        }
-        expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已退回，等供应商重新提交。")
+        expect(card.get_by_role("textbox")).to_have_count(0)
+        expect(confirm_button(card)).to_have_count(0)
+        assert not case.confirmations
         case.fits()
         case.checked()
     finally:

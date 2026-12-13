@@ -362,6 +362,7 @@ class Steps:
         review_from: str | None = None,
         expected_binding: Sequence | None = None,
         rollback_from: tuple[str, str | None] | None = None,
+        withdraw_visit: tuple[str, datetime] | None = None,
         signature: Mapping | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> dict:
@@ -432,7 +433,7 @@ class Steps:
         if review_visit and before and "sub_status" in before and signature is None:
             signature = {"state": "pending"}
         if not matches(flow):
-            if review_visit or rollback_from:
+            if review_visit or rollback_from or withdraw_visit:
                 return {"state": "command_unverified"}
             raise MeegoError("meego_unreadable")
         if found := observed(before, "unchanged", sent=False):
@@ -444,6 +445,20 @@ class Steps:
         if review_visit:
             assigned = review_target(flow, review_from)
             if not assigned or assigned["key"] != node_key:
+                return {"state": "command_unverified"}
+        if withdraw_visit:
+            # A material change withdraws the original submission, never a later visit or a co-signature.
+            review = review_target(flow, node_key)
+            if (
+                action != "rollback"
+                or not flow
+                or not review
+                or flow["review_path"].precheck
+                or "sub_status" in review
+                or not before
+                or not same_node_visit(before, withdraw_visit[0])
+                or before["finished_at"] != withdraw_visit[1]
+            ):
                 return {"state": "command_unverified"}
         if rollback_from:
             review = review_target(flow, node_key)

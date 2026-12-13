@@ -47,8 +47,8 @@ export type ReviewRead = {
 export type Choice = { stance: Stance | null; words: string };
 export type Added = Choice & { id: string; text: string; field_key: string | null };
 /** What the reviewer has filled in. Nothing is chosen for them: an item without a choice has no entry. */
-export type Draft = { choices: Record<string, Choice>; added: Added[]; category: string; deadline: string; note: string };
-export const emptyDraft = (): Draft => ({ choices: {}, added: [], category: '', deadline: '', note: '' });
+export type Draft = { choices: Record<string, Choice>; added: Added[]; category: string; deadline: string };
+export const emptyDraft = (): Draft => ({ choices: {}, added: [], category: '', deadline: '' });
 
 const taken = (keys: string[], draft: Draft): (Stance | null)[] =>
   [...keys.map(key => draft.choices[key]?.stance ?? null), ...draft.added.map(item => item.stance)];
@@ -67,8 +67,7 @@ export function progress(keys: string[], draft: Draft): { chosen: number; total:
 }
 
 /** What this confirmation will be, once every item has a stance; a rejection is certain as soon as one item has it. */
-export function result(keys: string[], draft: Draft, stale = false): Stance | null {
-  if (stale) return 'rejected';
+export function result(keys: string[], draft: Draft): Stance | null {
   const all = taken(keys, draft);
   const now = overall(all);
   return now === 'rejected' || all.every(Boolean) ? now : null;
@@ -81,11 +80,7 @@ const day = (value: string) => {
 };
 
 /** The first thing still missing before the form can be sent, as a sentence for the reviewer; null when nothing is. */
-export function missing(keys: string[], draft: Draft, form: Form, stale = false): string | null {
-  if (stale) {
-    if (!draft.note.trim()) return '写一句话，告诉供应商为什么退回。';
-    return draft.note.length > WORDS_LIMIT ? `这句话最多 ${WORDS_LIMIT} 字。` : null;
-  }
+export function missing(keys: string[], draft: Draft, form: Form): string | null {
   if (draft.added.length > ADDED_LIMIT) return `自己补的最多 ${ADDED_LIMIT} 项。`;
   if (draft.added.some(item => !item.text.trim())) return '自己补的那一项还没写内容。';
   const { chosen, total } = progress(keys, draft);
@@ -103,14 +98,13 @@ export function missing(keys: string[], draft: Draft, form: Form, stale = false)
 }
 
 /** Every item has a stance and what the stances need is filled in: 「确认」 can be clicked. */
-export const ready = (keys: string[], draft: Draft, form: Form, stale = false): boolean => missing(keys, draft, form, stale) === null;
+export const ready = (keys: string[], draft: Draft, form: Form): boolean => missing(keys, draft, form) === null;
 
 // Words go with a reservation or a rejection only: an approval says nothing to the supplier.
 const said = ({ stance, words }: Choice) => (stance !== 'approved' && words.trim() ? { words: words.trim() } : {});
 
 /** The body of POST …/review, less the request id and the node. A round whose files changed carries one sentence only. */
-export function payload(keys: string[], draft: Draft, form: Form, stale = false): Record<string, unknown> {
-  if (stale) return { note: draft.note.trim() };
+export function payload(keys: string[], draft: Draft, form: Form): Record<string, unknown> {
   const items = keys.map(key => ({ key, stance: draft.choices[key]?.stance, ...said(draft.choices[key] ?? { stance: null, words: '' }) }));
   const added = draft.added.map(item => ({ text: item.text.trim(), stance: item.stance, ...said(item), ...(item.field_key ? { field_key: item.field_key } : {}) }));
   const conditional = overall(taken(keys, draft)) === 'conditional';
@@ -119,8 +113,7 @@ export function payload(keys: string[], draft: Draft, form: Form, stale = false)
 }
 
 /** What clicking 「确认」 will do, said before it is clicked. */
-export function forecast(decision: Stance | null, form: Form, stale = false, personal = false): string {
-  if (stale) return '确认后退回给供应商，供应商会看到原因，需重新提交资料。';
+export function forecast(decision: Stance | null, form: Form, personal = false): string {
   if (decision === 'rejected') return '确认后资料退回给供应商：他在递交节点看到所在的栏和你写的话，改好后重新提交。';
   if (!decision) return '';
   const list = decision === 'conditional' && form.list ? '和条件认可清单' : '';

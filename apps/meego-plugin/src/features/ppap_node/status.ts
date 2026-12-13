@@ -240,7 +240,7 @@ function held(summary: Summary, reason: Reason): string {
 
 /** The node the files were handed in from, completed: where the round stands with SQE. */
 function handed(summary: Summary): string {
-  if (filesChanged(summary)) return '已递交。递交之后文件改过，结论已作废，SQE 确认时只能退回。';
+  if (filesChanged(summary)) return '递交后文件已变，本轮预审已失效。';
   const visit = reviewNotice(summary.review);
   if (visit) return visit;
   const result = decided(summary);
@@ -425,7 +425,7 @@ export function glance(summary: Summary, reason: Reason): View {
   if (voided?.cause === 'returned' || review?.state === 'returned') return quiet(`${k}：SQE 已退回，等供应商重新提交。`);
   if (voided?.cause === 'reopened') return quiet(`${k}：递交节点被退回，等供应商重新提交。`);
   const done = handin?.state === 'done';
-  if (filesChanged(summary)) return quiet(done ? `${k}：递交之后文件改过，结论已作废，等评审节点的负责人退回。` : `${k}：文件改过，等供应商重新提交。`);
+  if (filesChanged(summary)) return quiet(done ? `${k}：递交后文件已变，本轮预审已失效。` : `${k}：文件改过，等供应商重新提交。`);
   const tag = tagOf(summary);
   const visit = reviewNotice(review);
   if (visit) return quiet(visit, { tag });

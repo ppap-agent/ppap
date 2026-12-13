@@ -8,7 +8,6 @@ from openpyxl import load_workbook
 from product.meego_review import (
     LIST_HEADER,
     ROLLBACK_REASON_LIMIT,
-    STALE_TEXT,
     WORDS_LIMIT,
     Refused,
     checks_markdown,
@@ -62,7 +61,7 @@ def test_the_owner_of_the_node_after_the_hand_in_node_confirms_while_it_is_under
     # A review that is being carried out, or whose rollback was refused, is still the reviewer's to finish.
     assert {mode(REVIEWING, "review", "sqe", handed(review_state=state)) for state in ("writing", "failed")} == {"confirm"}
     # Files changed after the hand-in: the reviewer still confirms, and can only reject (``validate``).
-    assert mode(REVIEWING, "review", "sqe", handed(voided="materials")) == "confirm"
+    assert mode(REVIEWING, "review", "sqe", handed(voided="materials")) == "readonly"
 
 
 def test_precheck_is_not_a_review_and_reopening_it_blocks_the_review():
@@ -191,9 +190,9 @@ def stances(*values):
     return [{"key": item["key"], "stance": stance, **({"words": words} if words is not None else {})} for item, (stance, words) in zip(ITEMS, values, strict=True)]
 
 
-def refusal(request, items=ITEMS, form=FORM, stale=False):
+def refusal(request, items=ITEMS, form=FORM):
     with pytest.raises(Refused) as caught:
-        validate(request, items, form, stale)
+        validate(request, items, form)
     return caught.value.code
 
 
@@ -278,32 +277,8 @@ def test_stances_on_other_items_than_the_rounds_and_a_rejection_without_words_ar
     assert refusal({"items": good, "added": [{"text": "补一条", "stance": "rejected"}]}) == "review_words_required"
 
 
-def test_a_round_whose_files_changed_after_the_hand_in_is_only_rejected_with_one_sentence_that_names_no_field():
-    approving = {"items": stances(("approved", None), ("approved", None))}
-    assert refusal(approving, stale=True) == refusal({**approving, "note": "  "}, stale=True) == "review_materials_changed"
-    # The items and anything added are not read: the files they were about are no longer the ones in the fields.
-    review = validate({"items": [{"key": "gone", "stance": "approved"}], "added": "x", "note": "递交后文件有改动，\n请重新提交"}, ITEMS, FORM, stale=True)
-    assert review == {
-        "decision": "rejected",
-        "items": [
-            {
-                "key": "note",
-                "source": "note",
-                "number": None,
-                "document": None,
-                "file": None,
-                "field_name": None,
-                "location": "",
-                "text": STALE_TEXT,
-                "stance": "rejected",
-                "words": "递交后文件有改动， 请重新提交",
-            }
-        ],
-        "category": None,
-        "deadline": None,
-    }
-    assert returned_items(review["items"]) == [{"field_name": None, "file": None, "words": "递交后文件有改动， 请重新提交"}]
-    assert rollback_reason(review["items"]) == "递交后文件有改动， 请重新提交"
+def test_an_explanation_alone_is_never_an_approval():
+    assert refusal({"note": "请重新递交"}, items=[]) == "invalid_review_request"
 
 
 def reviewed(*values, added=()):
@@ -356,7 +331,7 @@ def test_every_stance_is_written_to_the_checks_record_under_marks_both_the_round
     assert review_marks(2)[0] not in "**第 2 轮有 2 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。**\n" and review_marks(12)[0] not in text
     none = checks_markdown(3, [])
     assert none == "**第 3 轮评审结果：完全认可**\n\n第 3 轮没有要 SQE 核对的项。\n" and "第 3 轮没有要 SQE 核对的项" in none
-    stale = validate({"note": "递交后文件有改动"}, ITEMS, FORM, stale=True)["items"]
+    stale = [{"source": "note", "text": "递交之后文件改过", "stance": "rejected", "words": "递交后文件有改动", "number": None}]
     assert checks_markdown(2, stale) == "**第 2 轮评审结果：不认可**\n\n第 2 轮有 1 项，SQE 的表态如下。\n\n【不认可】递交之后文件改过（SQE：递交后文件有改动）\n"
     # A document a checker found missing is read by its group, an item in a file by the file.
     released = [{**item, "source": "system", "stance": "rejected", "words": "补交图纸"} for item in pending_items(SHEET, MATERIALS, released=True)[1:3]]

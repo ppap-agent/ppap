@@ -6,9 +6,7 @@ carries the steps out in the reviewer's name; ``product.store.meego_reviews`` ke
 
 A review gives one stance on every item the round leaves to the SQE (``pending_items``): approved, conditional or
 rejected, rejected always with words for the supplier. The SQE may add items of their own. The review's decision is
-its strictest stance, approved when there is nothing to take a stance on: the approval is still a person's. A round
-whose files changed after it was handed in ("stale") can only be rejected, with one sentence that belongs to no
-field.
+its strictest stance, approved when there is nothing to take a stance on: the approval is still a person's.
 
 What the supplier is shown of a rejection is the field an item sits in and the SQE's words, never the item's own
 text, which is written for the SQE (ruling 9). Every stance is written to 「PPAP 核对项」 for the reviewers after
@@ -39,8 +37,6 @@ STANCE_LABELS = {"approved": "认可", "conditional": "条件认可", "rejected"
 DECISION_LABELS = {"approved": "完全认可", "conditional": "条件认可", "rejected": "不认可"}
 # A review that is still to be carried out or may be given again; "done" and "returned" end it.
 OPEN_STATES = frozenset({None, "writing", "failed"})
-# The one item of a review of a round whose files changed after it was handed in.
-STALE_TEXT = "递交之后文件改过"
 # One sentence, not a document: what an SQE writes for the supplier, or the item they add.
 WORDS_LIMIT = 500
 ADDED_LIMIT = 50
@@ -52,7 +48,7 @@ _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 class Refused(ValueError):
     """A review request PPAP does not take. ``code`` is the error the route answers with: ``invalid_review_request``
-    (400), or ``review_items_changed``, ``review_words_required``, ``review_materials_changed`` (409)."""
+    (400), or ``review_items_changed``, ``review_words_required`` (409)."""
 
     def __init__(self, code: str):
         super().__init__(code)
@@ -96,7 +92,7 @@ def mode(flow: Mapping | None, node_id: str | None, user_key: str, handoff: Mapp
     # A rejection invalidates the hand-in before its native rollback is settled.
     if handoff.get("review_state") == "writing" and handoff.get("review_decision") == "rejected":
         return "confirm"
-    if handoff.get("handin") == "done" and handoff.get("voided") in (None, "materials") and handoff.get("review_state") in OPEN_STATES:
+    if handoff.get("handin") == "done" and handoff.get("voided") is None and handoff.get("review_state") in OPEN_STATES:
         return "confirm"
     return "readonly"
 
@@ -120,8 +116,6 @@ def review_scope(listed: Mapping, view: Mapping, user_key: str) -> str:
         "reviewer": user_key,
         "binding": view["found"]["flow"]["review_binding"],
         "personal": "sub_status" in view["found"]["me"],
-        "return_only": view["found"]["return_only"],
-        "stale": view["stale"],
         "unaudited": other,
         "originals": sorted(listed["visible_sources"]),
         "released": view["released"],
@@ -190,35 +184,26 @@ def _stance(entry: object) -> tuple[str, str]:
     return entry["stance"], _words(entry.get("words"))
 
 
-def validate(request: object, items: Sequence[Mapping], form: Mapping, stale: bool = False) -> dict:
+def validate(request: object, items: Sequence[Mapping], form: Mapping) -> dict:
     """The review a ``POST …/review`` body asks for, or ``Refused`` with the error to answer.
 
     ``items`` are the round's ``pending_items``; ``form`` what the space configured, as ``GET …/review`` serves it:
     ``{"category": {"type": "select" | "text" | None, "options": [{"label", "value"}]}, "deadline": bool,
-    "list": bool, "fields": [{"field_key", "name"}]}``; ``stale`` says the round's files changed after it was handed
-    in.
+    "list": bool, "fields": [{"field_key", "name"}]}``.
 
     Returned: ``{"decision", "items", "category", "deadline"}``. Each of ``items`` is a pending item with
     ``"source": "system"``, its ``stance`` and the SQE's ``words`` ("" when none), in the round's order; then the
     SQE's own (``"source": "added"``, key ``added-n``, no number, file or document, ``field_name`` the field they
-    chose). A stale round's review is one rejected item that belongs to no field (``"source": "note"``, key
-    ``note``) whose words are the request's ``note``; its ``items`` and ``added`` are not read. ``category`` (the
+    chose). ``category`` (the
     option's value, or the text) and ``deadline`` (``YYYY-MM-DD``) are None unless the decision is conditional.
 
     Refused: a body of another shape, a stance on the same item twice, an added item without text or in a field the
     space did not bind, or a conditional review without the category or deadline the space configured
     (``invalid_review_request``); stances that are not on exactly the round's items (``review_items_changed``); a
-    rejected item without words for the supplier (``review_words_required``); a stale round reviewed without the
-    one sentence that rejects it (``review_materials_changed``).
+    rejected item without words for the supplier (``review_words_required``).
     """
-    if not isinstance(request, Mapping):
+    if not isinstance(request, Mapping) or "note" in request:
         raise Refused(INVALID)
-    if stale:
-        note = _words(request.get("note"))
-        if not note:
-            raise Refused("review_materials_changed")
-        entry = {"key": "note", "source": "note", "number": None, "document": None, "file": None, "field_name": None, "location": "", "text": STALE_TEXT, "stance": "rejected", "words": note}
-        return {"decision": "rejected", "items": [entry], "category": None, "deadline": None}
     given, added = request.get("items", []), request.get("added", [])
     if not isinstance(given, list) or not isinstance(added, list) or len(added) > ADDED_LIMIT:
         raise Refused(INVALID)
