@@ -21,6 +21,18 @@ LEGACY_PAGES, LEGACY_PAGE_SIZE = 100, 100
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # The runner stops waiting after 900 s; the container ends this run before that, so no transaction outlives it.
 DEADLINE_SECONDS, STATEMENT_MS = 780, 120000
+# Memory: this run starts only with 256 MiB free in the container and keeps 128 MiB of that for the service.
+HEADROOM, SPARE, UNLIMITED = 256 * 2**20, 128 * 2**20, 2**30
+
+
+def _headroom() -> int:
+    """The container's memory limit less what it uses now (cgroup v2, else v1); an unlimited container counts 1 GiB."""
+    for current, limit in (("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"), ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+        if os.path.exists(current):
+            with open(current) as used_file, open(limit) as limit_file:
+                used, cap = int(used_file.read()), limit_file.read().strip()
+            return (UNLIMITED if cap == "max" or int(cap) >= 2**60 else int(cap)) - used
+    raise OSError("no memory accounting")
 
 
 def _states() -> dict:
@@ -69,8 +81,12 @@ def run(config: dict) -> dict:
         signal.alarm(DEADLINE_SECONDS)
         with open("/proc/self/oom_score_adj", "w") as handle:
             handle.write("1000")
-        limit = int(config["memory_bytes"])
-        resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+        stage = "headroom"
+        free = _headroom()
+        if free < HEADROOM:
+            return {"ok": False, "stage": stage, "error": "too_little_memory"}
+        resource.setrlimit(resource.RLIMIT_DATA, (free - SPARE, free - SPARE))
+        stage = "setup"
         os.environ["PGOPTIONS"] = f"-c default_transaction_read_only=on -c statement_timeout={STATEMENT_MS}"
         key = bytes.fromhex(config["key"])
 

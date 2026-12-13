@@ -125,7 +125,7 @@ def compare(run: Path) -> dict:
     reached = []
 
     # ---- before the run ----
-    keys = ("version_matches", "manifest_build_matches", "pods_match", "scripts_unchanged", "headroom_ok")
+    keys = ("version_matches", "manifest_build_matches", "pods_match", "scripts_unchanged", "api_pod_running")
     evidence["前置"] = {key: (pre or {}).get(key) for key in (*keys, "contract_tests_pass", "contract_tests_on_tested_code", "pods_checked")}
     ready = bool(pre) and all(pre.get(key) for key in keys)
     both(stories, "前置：版本、镜像、脚本、内存余量", ready, UNCLEAR)

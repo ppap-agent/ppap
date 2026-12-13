@@ -5,7 +5,7 @@ this repository on GitHub at the commit that holds them (it must be pushed) and 
 One run, in order (DIR is a new folder; JS means: run what `snippet` prints with the browser tool's javascript call):
 
     run.py init --run DIR --commit TESTED     # run folder (0700), one-off HMAC key, the scripts' commit and digests
-    run.py pre --run DIR                      # version and every pod's image; contract tests on TESTED; API pod headroom
+    run.py pre --run DIR                      # version and every pod's image; contract tests on TESTED; one API pod
     run.py name --run DIR < name              # the enterprise name the operator sees in Feishu, kept as its HMAC
     (tab A) open https://ppap.icoastline.com/ops/runtime-config.json; JS first -> run.py own --run DIR <the answer>
     run.py ref --run DIR --mode A
@@ -49,8 +49,6 @@ VERSION_URL = f"{SITE}/ppap/version"
 RAW = "https://raw.githubusercontent.com/ppap-agent/ppap/{commit}/tests/live/ops/{name}"
 MODES = ("A", "B", "C", "D", "E", "F")
 PAGE_RESULTS = ("overview", "own", "foreign", "page-state", "usage")
-HEADROOM = 256 * 2**20
-SPARE = 128 * 2**20
 # The contract tests the Stories leave their preconditions to (apps/web/README.md「运营后台验收」), run on the tested
 # commit's code with these files as the scripts' commit has them.
 TEST_FILES = ("apps/api/tests/test_ops_usage.py", "tests/schema/test_audit_bindings.py")
@@ -85,14 +83,6 @@ def _kubectl(*args: str, stdin: str | None = None, timeout: int = 60) -> subproc
     return subprocess.run(["kubectl", "-n", NAMESPACE, *args], input=stdin, capture_output=True, text=True, timeout=timeout)
 
 
-def _bytes(quantity: str) -> int:
-    units = {"Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "K": 10**3, "M": 10**6, "G": 10**9}
-    match = re.fullmatch(r"(\d+)([KMG]i?)?", quantity.strip())
-    if not match:
-        raise ValueError("quantity")
-    return int(match.group(1)) * units.get(match.group(2) or "", 1)
-
-
 def _deployed(commit: str) -> dict:
     """Whether the public version and every pod of the three deployments run the tested commit's build."""
     with urllib.request.urlopen(VERSION_URL, timeout=15) as response:
@@ -119,15 +109,6 @@ def _deployed(commit: str) -> dict:
         "pods_checked": checked,
         "pods_match": checked > 0 and mismatched == 0 and all(len(value) == 1 for value in images.values()),
     }
-
-
-def _headroom(pod: str) -> int:
-    """The api container's memory limit less what it uses now."""
-    top = _kubectl("top", "pod", pod, "--containers", "--no-headers")
-    used = next(_bytes(line.split()[3]) for line in top.stdout.splitlines() if line.split()[1] == "api")
-    spec = json.loads(_kubectl("get", "pod", pod, "-o", "json").stdout)
-    limit = next(_bytes(c["resources"]["limits"]["memory"]) for c in spec["spec"]["containers"] if c["name"] == "api")
-    return limit - used
 
 
 def init(run: Path, commit: str) -> None:
@@ -173,10 +154,11 @@ def pre(run: Path) -> None:
     pods = json.loads(_kubectl("get", "pods", "-o", "json").stdout)["items"]
     api = sorted(p["metadata"]["name"] for p in pods if p["metadata"]["name"].startswith("ppap-current-api-") and p["status"].get("phase") == "Running")
     result["pod"] = api[0] if api else None
-    result["headroom_ok"] = bool(api) and _headroom(api[0]) >= HEADROOM
+    # Memory headroom is checked by each reference inside the container before it reads anything (reference.py).
+    result["api_pod_running"] = bool(api)
     result["at"] = time.time()
     _write(run / "pre.json", result)
-    keys = ("version_matches", "manifest_build_matches", "pods_match", "scripts_unchanged", "contract_tests_pass", "headroom_ok")
+    keys = ("version_matches", "manifest_build_matches", "pods_match", "scripts_unchanged", "contract_tests_pass", "api_pod_running")
     print(json.dumps({key: result[key] for key in (*keys, "pods_checked", "contract_tests_on_tested_code")}, sort_keys=True))
     print("may start" if all(result[key] for key in keys) else "do not start")
 
@@ -197,11 +179,7 @@ def ref(run: Path, mode: str) -> None:
     if mode in ("E", "F") and not (pick or {}).get("foreign"):
         sys.exit("no other enterprise was chosen; E and F do not run")
     pod = prior["pod"]
-    headroom = _headroom(pod)
-    if headroom < HEADROOM:
-        _write(path, {"started": None, "ended": None, "output": {"ok": False, "stage": "headroom", "error": "too_little_memory"}})
-        sys.exit("too little memory headroom; this step is not proven")
-    config = {"key": (run / "key").read_text().strip(), "mode": mode, "own": own, "pick": pick, "legacy": mode in ("A", "B"), "memory_bytes": headroom - SPARE}
+    config = {"key": (run / "key").read_text().strip(), "mode": mode, "own": own, "pick": pick, "legacy": mode in ("A", "B")}
     script = f"CONFIG = {config!r}\n" + _git("show", f"{_read(run / 'run.json')['scripts']}:tests/live/ops/reference.py").stdout.decode()
     started = time.time()
     # Written before the exec: whatever happens next, this step has been spent.
