@@ -315,7 +315,7 @@ def submit_button(card):
 
 def actions(card):
     """The control's own actions; a long item's 展开 is not one."""
-    return card.get_by_role("button", name=re.compile(r"^(提交|完成递交|再试一次|补一项|重试|刷新|查看详情)$"))
+    return card.get_by_role("button", name=re.compile(r"^(提交|发起审核|重试审核申请|完成递交|再试一次|补一项|重试|刷新|查看详情)$"))
 
 
 def test_the_host_can_clip_the_node_without_resizing_its_iframe(browser, dist):
@@ -427,7 +427,7 @@ def test_supplier_reads_native_review_without_editing_or_signing(browser, dist, 
     page = host_page(browser, 900)
     try:
         case = Host(page, dist)
-        case.handed_in(field_conclusion="待审核", review={"pending": 2, "label": "客户模板选项", "state": state, "here": False})
+        case.handed_in(field_conclusion="待审核", pending=2, review={"label": "客户模板选项", "state": state, "here": False})
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_contain_text("进行中" if state == "ongoing" else "已完成")
@@ -685,7 +685,7 @@ def test_polling_follows_the_submission_until_the_field_has_the_conclusion(brows
         # Completed in the submitter's name: handed in, nothing left to click; what waits for SQE is only a number.
         case.handed_in(round=completed_round(id="round-1", number=1, supplier_items=0, check_items=1), items_round="round-1")
         page.clock.run_for(5000)
-        expect(status).to_have_text("已递交，有 1 项待 SQE 判断。")
+        expect(status).to_have_text("已递交，有 1 项待判断。")
         expect(card.get_by_text("待审核", exact=True)).to_be_visible()
 
         expect(actions(card)).to_have_count(0)
@@ -1433,7 +1433,7 @@ def test_a_round_to_fix_says_how_many_items_wait_for_sqe_beside_how_many_to_chan
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_contain_text("需修改 3 处")
-        expect(card.get_by_role("status")).to_contain_text("2 项待 SQE 判断")
+        expect(card.get_by_role("status")).to_contain_text("2 项待判断")
         expect(actions(card)).to_have_text(["提交"])
         expect(items_box(card)).to_be_visible()
         case.checked()
@@ -1621,6 +1621,58 @@ def test_a_refusal_is_said_in_ppaps_sentence_and_in_the_controls_own_words_only_
 # --- The review node reads the native state and the current viewer's opinion ------------------------------
 
 
+@pytest.mark.parametrize("mode", ["submit", "readonly"])
+def test_standalone_audit_delivers_the_current_result_without_a_review_path(browser, dist, mode):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        case.summary.update(
+            audit_only=True,
+            mode=mode,
+            audit_conclusion="不符合",
+            field_conclusion="符合",
+            field_stale=True,
+            can_submit=False,
+            block={"code": "audit_current", "message": None},
+            checks="核对控制计划",
+            pending=1,
+            audited_count=2,
+            reference_count=1,
+            writeback="pending",
+            unaudited_fields=[{"name": "附加证明", "count": 2}],
+        )
+        case.open()
+        card = control(page)
+        expect(card.get_by_text("不符合", exact=True)).to_be_visible()
+        expect(card.get_by_role("status")).to_contain_text("待判断")
+        expect(card.get_by_role("status")).to_contain_text("已审核 2 份文件，1 份仅用于比对")
+        expect(card.get_by_role("status")).to_contain_text("正在将结果写入飞书")
+        expect(card.get_by_role("region", name="PPAP 核对项")).to_contain_text("核对控制计划")
+        expect(card.get_by_role("region", name="未纳入审核的附件")).to_contain_text("附加证明 · 2 份")
+        expect(card.get_by_text("第 1 页", exact=True)).to_be_visible()
+        expect(card).not_to_contain_text("已递交")
+        expect(actions(card)).to_have_count(0)
+
+        case.summary["materials"]["changed"] = True
+        case.summary.update(audit_conclusion=None, checks=None, pending=None, items_round=None, block=None, can_submit=mode == "submit", audit_points=1500)
+        change_field(page, "field_trace")
+        expect(card.get_by_role("status")).to_contain_text("资料已变更")
+        expect(card.get_by_text("不符合", exact=True)).to_have_count(0)
+        expect(card.get_by_text("第 1 页", exact=True)).to_have_count(0)
+        expect(card.get_by_text("核对控制计划", exact=True)).to_have_count(0)
+        if mode == "submit":
+            expect(card.get_by_role("status")).to_contain_text("1500 点")
+            card.get_by_role("button", name="发起审核").click()
+            expect(card.get_by_role("status")).to_contain_text("等待空间管理员批准")
+            assert [entry["intent"] for entry in case.posts] == ["audit"]
+        else:
+            expect(actions(card)).to_have_count(0)
+            assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("loss", ["source", "role"])
 def test_readonly_node_reads_native_review_and_drops_old_evidence(browser, dist, loss):
     page = host_page(browser, 900)
@@ -1632,7 +1684,9 @@ def test_readonly_node_reads_native_review_and_drops_old_evidence(browser, dist,
             mode="readonly",
             node={"id": "node_review", "state": "ongoing"},
             field_conclusion="待审核",
-            review={"pending": 1, "state": "ongoing", "here": True, "label": "有条件接受", "checks": "核对控制计划", "conclusion": "同意", "opinion": "须确认抽样频次"},
+            pending=1,
+            checks="核对控制计划",
+            review={"state": "ongoing", "here": True, "label": "有条件接受", "conclusion": "同意", "opinion": "须确认抽样频次"},
         )
         case.open()
         card = control(page)
@@ -1669,7 +1723,9 @@ def test_native_review_refreshes_recognition_and_preserves_the_finished_opinion(
             mode="readonly",
             node={"id": "node_review", "state": "ongoing"},
             field_conclusion="待审核",
-            review={"pending": 1, "state": "ongoing", "here": True, "label_key": "native_approval", "unaudited_fields": [{"name": "附加证明", "count": 2}]},
+            pending=1,
+            unaudited_fields=[{"name": "附加证明", "count": 2}],
+            review={"state": "ongoing", "here": True, "label_key": "native_approval"},
         )
         case.open()
         card = control(page)
@@ -1677,7 +1733,8 @@ def test_native_review_refreshes_recognition_and_preserves_the_finished_opinion(
         expect(card).to_contain_text("未读到 PPAP 核对项")
         expect(card.get_by_role("region", name="未纳入预审的附件")).to_contain_text("附加证明 · 2 份")
 
-        case.summary["review"].update(label="有条件接受", checks="核对控制计划")
+        case.summary["review"]["label"] = "有条件接受"
+        case.summary["checks"] = "核对控制计划"
         change_field(page, "native_approval")
         expect(card.get_by_role("status")).to_contain_text("有条件接受")
         expect(card).to_contain_text("核对控制计划")
@@ -2368,13 +2425,14 @@ def test_configuration_reads_back_partial_field_setup_after_an_unknown_write(bro
         page.close()
 
 
-def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_do_in_feishu(browser, dist):
+@pytest.mark.parametrize("path", ["audit_only", "direct"])
+def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_do_in_feishu(browser, dist, path):
     page = host_page(browser, 1280)
     try:
         case = Host(page, dist)
         ready = [field | {"state": "ready"} for field in FIELDS]
         endpoint = Configuration([{"key": "parts", "name": "零件送审"}, {"key": "story", "name": "需求"}], fields=ready)
-        endpoint.review_paths["story"] = ["direct"]
+        endpoint.review_paths["story"] = [path]
         endpoint.settings["story"] = {
             "customer": "NIO",
             "type_fields": [{"field_key": "att_cp", "type_code": "N02", "reference": False}, {"field_key": "att_change", "type_code": "图纸", "reference": True}],
@@ -2401,12 +2459,13 @@ def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_d
         request_count = len(endpoint.requests)
         native = page.get_by_role("region", name="原生流程与权限")
         expect(native).to_contain_text("无法核实实际表单和权限")
-        expect(native).to_contain_text("直连路径")
-        guidance = native.get_by_text("供应商", exact=True)
+        expect(native).to_contain_text("直连路径" if path == "direct" else "仅审核的入口")
+        guidance = native.get_by_text("审核与整改", exact=True)
         expect(guidance).to_be_hidden()
         guide.focus()
         guide.press("Enter")
         expect(guidance).to_be_visible()
+        expect(native.get_by_text("流程联动", exact=True)).to_have_count(1 if path == "direct" else 0)
         guide.press("Space")
         expect(guidance).to_be_hidden()
         assert len(endpoint.requests) == request_count

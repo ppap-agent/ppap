@@ -30,7 +30,7 @@ test('the node reports the current state and only offers an available action', (
     ['handed in, node done by block', summary({ ...blocked('node_done'), field_conclusion: '符合', round }), '已递交。', null, '符合'],
     ['handed in, the node not readable', summary({ field_conclusion: '符合', round, handin: handin('done') }), '已递交。', null, '符合'],
     // The supplier is told how many items wait for SQE, never what they say.
-    ['handed in, the count from the round', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round: { ...round, check_items: 1 } }), '已递交，有 1 项待 SQE 判断。', null, '待审核'],
+    ['handed in, the count from the round', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round: { ...round, check_items: 1 } }), '已递交，有 1 项待判断。', null, '待审核'],
     ['handed in, files changed since', summary({ node: { id: 'n', state: 'done' }, round, voided: { cause: 'materials' } }), '递交后文件已变，本轮预审已失效。', null, null],
     ['work item ended', summary({ work_item: { ended: true }, field_conclusion: '不符合', round }), '工作项已结束。', null, '不符合'],
     ['blocked', summary(blocked('meego_space_not_configured')), words.meego_space_not_configured, null, null],
@@ -66,7 +66,7 @@ test('the node reports the current state and only offers an available action', (
     ['passed, completing is not submitting', summary({ round, field_conclusion: '符合', can_complete: true, can_submit: false }), /还没完成.*不会重新审核/, complete, '符合'],
     ['passed, completing the node', summary({ round, field_conclusion: '符合', handin: handin('unknown') }), '预审已通过，正在完成本节点。', null, '符合'],
     ['passed, nothing known of the node', summary({ round, field_conclusion: '符合' }), '预审已通过，可以完成本节点。', null, '符合'],
-    ['for SQE, nothing known of the node', summary({ round: { ...round, check_items: 2 }, field_conclusion: '待审核' }), '预审已通过，可以完成本节点。有 2 项待 SQE 判断。', null, '待审核'],
+    ['for SQE, nothing known of the node', summary({ round: { ...round, check_items: 2 }, field_conclusion: '待审核' }), '预审已通过，可以完成本节点。有 2 项待判断。', null, '待审核'],
     ['not met, set by a person without items', summary({ round: { ...round, supplier_items: 0 }, field_conclusion: '不符合' }), SET_BY_A_PERSON, submit(), '不符合'],
     ['not met, no round counted', summary({ round: { ...round, supplier_items: null }, field_conclusion: '不符合' }), SET_BY_A_PERSON, submit(), '不符合'],
     ['not met, no round at all', summary({ field_conclusion: '不符合' }), SET_BY_A_PERSON, submit(), '不符合'],
@@ -106,17 +106,17 @@ test('whoever only reads sees the conclusion, the counts and where the round sta
     // The sentence about uploading and submitting is for the node the files are submitted from, not for a reader.
     ['node not started', summary({ can_submit: false, block: { code: 'node_not_started', message: NOT_STARTED } }), '本节点还没开始。', null],
     ['node not started, a round to fix', summary({ can_submit: false, block: { code: 'node_not_started', message: NOT_STARTED }, round: { ...round, check_items: 2 }, field_conclusion: '不符合' }),
-      /还没开始.*需修改 3 处.*2 项待 SQE 判断/, '不符合'],
+      /还没开始.*需修改 3 处.*2 项待判断/, '不符合'],
     ['node not started, auditing', summary({ can_submit: false, block: { code: 'node_not_started', message: NOT_STARTED }, submission: submission('accepted'), round: { ...round, state: 'running' } }), '本节点还没开始。第 2 轮正在审核。', null],
     ['not set up', summary(blocked('meego_space_not_configured')), words.meego_space_not_configured, null],
     ['auditing', summary({ submission: submission('accepted'), round: { ...round, state: 'running' } }), '第 2 轮正在审核。', null],
     ['waiting for approval', summary({ submission: submission('waiting') }), '已提交，等待空间管理员批准后开始审核。', null],
-    ['not finished', summary({ round: { ...round, outcome: 'incomplete' } }), '第 2 轮没有审完，等供应商重新提交。', null],
-    ['not met', summary({ round: { ...round, check_items: 2 }, field_conclusion: '不符合' }), /需修改 3 处.*2 项待 SQE 判断.*预审没过/, '不符合'],
-    ['handed in', summary({ round: { ...round, supplier_items: 0, check_items: 1 }, field_conclusion: '待审核', ...done }), '第 2 轮有 1 项待 SQE 判断。已递交，等评审节点的负责人确认。', '待审核'],
+    ['not finished', summary({ round: { ...round, outcome: 'incomplete' } }), '第 2 轮没有审完，等待重新提交。', null],
+    ['not met', summary({ round: { ...round, check_items: 2 }, field_conclusion: '不符合' }), /需修改 3 处.*2 项待判断.*预审没过/, '不符合'],
+    ['handed in', summary({ round: { ...round, supplier_items: 0, check_items: 1 }, field_conclusion: '待审核', ...done }), '第 2 轮有 1 项待判断。已递交，等评审节点的负责人确认。', '待审核'],
     ['handed in, nothing to judge', summary({ round: { ...round, supplier_items: 0 }, field_conclusion: '符合', ...done }), '第 2 轮：已递交，等评审节点的负责人确认。', '符合'],
     ['passed, not handed in', summary({ round: { ...round, supplier_items: 0 }, field_conclusion: '符合', handin: handin('refused') }), '第 2 轮：预审已通过，递交节点还没完成。', '符合'],
-    ['reopened', summary({ round, voided: { cause: 'reopened' }, ...done }), '第 2 轮：递交节点被退回，等供应商重新提交。', null],
+    ['reopened', summary({ round, voided: { cause: 'reopened' }, ...done }), '第 2 轮：递交节点被退回，等待重新提交。', null],
     ['changed after the hand-in', summary({ round, voided: { cause: 'materials' }, ...done }), '第 2 轮：递交后文件已变，本轮预审已失效。', null],
     ['ended', summary({ round, field_conclusion: '符合', work_item: { ended: true } }), '工作项已结束。', '符合'],
   ];
@@ -166,7 +166,7 @@ test('Feishu review progress and its actual option are independent of the preche
   const base = summary({ round, node: { id: 'n', state: 'done' }, field_conclusion: '待审核' });
   const label = '客户模板的认可选项';
   for (const [state, progress] of [['ongoing', /进行中/], ['done', /已完成/]]) {
-    const value = { ...base, review: { pending: 0, label, state } };
+    const value = { ...base, review: { label, state } };
     for (const shown of [show(value), glance(value, reason)]) {
       assert.match(shown.text, progress);
       assert.ok(shown.text.includes(label));
@@ -174,7 +174,7 @@ test('Feishu review progress and its actual option are independent of the preche
       assert.equal(shown.action, null);
     }
   }
-  const nativeDone = { ...base, review: { pending: 0, state: 'done' } };
+  const nativeDone = { ...base, review: { state: 'done' } };
   for (const shown of [show(nativeDone), glance(nativeDone, reason)]) {
     assert.match(shown.text, /已完成/);
     assert.doesNotMatch(shown.text, /认可状态/);
@@ -293,8 +293,8 @@ test('a round to fix reports distinct supplier and SQE counts', () => {
   const failed = extra => summary({ field_conclusion: '不符合', round, ...extra });
   const shown = show(failed({ round: { ...round, check_items: 2 } }));
   assert.match(shown.text, /需修改 3 处/);
-  assert.match(shown.text, /2 项待 SQE 判断/);
-  assert.doesNotMatch(show(failed({})).text, /待 SQE 判断/);
+  assert.match(shown.text, /2 项待判断/);
+  assert.doesNotMatch(show(failed({})).text, /待判断/);
 });
 
 test('a completion whose fate is unknown keeps 「完成递交」 when the person may complete the node, and never spins on', () => {
@@ -354,4 +354,53 @@ test('only an outstanding source check keeps a restricted completed round pollin
   assert.match(show(ready).text, /1500 点/);
   assert.equal(show(ready).action.label, '提交');
   assert.equal(show(ready).action.disabled, false);
+});
+
+test('a stand-alone audit uses the frozen result and never treats it as a hand-in', () => {
+  const audited = summary({
+    audit_only: true, audit_conclusion: '不符合', field_conclusion: '符合', field_stale: true,
+    round, items_round: round.id, pending: 2, checks: '核对控制计划', handin: handin('done'), can_complete: true, ...blocked('audit_current'),
+  });
+  for (const shown of [show(audited), glance(audited, reason)]) {
+    assert.equal(shown.tag?.text, '不符合');
+    assert.match(shown.text, /需修改 3 处.*2 项待判断/);
+    assert.doesNotMatch(shown.text, /已递交|评审/);
+    assert.equal(shown.action, null);
+    assert.equal(shown.items, 'expanded');
+    assert.doesNotMatch(shown.text, /已审核 3 份文件/);
+  }
+  const changed = show({
+    ...audited, materials: { count: 3, changed: true }, audit_conclusion: null, can_submit: true, block: null, audit_points: 1500,
+  });
+  assert.equal(changed.tag, null);
+  assert.equal(changed.items, 'hidden');
+  assert.equal(changed.action?.label, '发起审核');
+  assert.match(changed.text, /最多计 1500 点/);
+
+  const unsynced = show({ ...audited, audited_count: 2, reference_count: 1, writeback: 'failed' });
+  assert.equal(unsynced.tag?.text, '不符合');
+  assert.match(unsynced.text, /未写入飞书/);
+  assert.match(unsynced.text, /已审核 2 份文件，1 份仅用于比对/);
+  assert.equal(unsynced.items, 'expanded');
+  assert.equal(unsynced.action, null);
+});
+
+test('a refused new audit and a confirmed invalidation take precedence over historical evidence', () => {
+  const old = summary({ audit_only: true, audit_conclusion: '符合', round, items_round: round.id });
+  const rejected = submission('blocked', { reason: '附件无法打开。' });
+  for (const evidence_limited of [false, true]) {
+    const refused = { ...old, materials: { count: 3, changed: true }, submission: rejected, evidence_limited };
+    for (const shown of [show(refused), glance(refused, reason)]) {
+      assert.match(shown.text, /附件无法打开/);
+      assert.equal(shown.tag, null);
+      assert.equal(shown.items, 'hidden');
+    }
+  }
+  const voided = { ...old, voided: { cause: 'materials' }, evidence_limited: true, checking_materials: true, can_submit: false };
+  for (const shown of [show(voided), glance(voided, reason)]) {
+    assert.match(shown.text, /审核结果已失效/);
+    assert.doesNotMatch(shown.text, /无法核对/);
+    assert.equal(shown.tag, null);
+    assert.equal(shown.items, 'hidden');
+  }
 });

@@ -14,7 +14,7 @@ export type Round = {
   /** `incomplete`: the round did not finish; the conclusion field is left empty. */
   outcome?: string | null;
   supplier_items: number | null;
-  /** What SQE is to judge in this round; null when the round's opinion was not kept. */
+  /** The number of items to judge in this round, or null when its opinion was not kept. */
   check_items?: number | null;
   /** The round's result is kept, or its writeback to the work item is over; false while either is under way. */
   settled?: boolean;
@@ -33,6 +33,13 @@ export type Summary = {
   submission: Submission | null;
   round: Round | null;
   field_conclusion: string | null;
+  /** This entry only starts audits. It has no configured action to move the workflow. */
+  audit_only?: boolean;
+  /** Conclusion of a completed audit on the current materials, independent of the native field. */
+  audit_conclusion?: '符合' | '不符合' | '待审核' | null;
+  /** Counts of the frozen files actually used by the completed audit. */
+  audited_count?: number | null;
+  reference_count?: number | null;
   /** The colour of the field's current option as Feishu Project keeps it, such as `red-1`. */
   field_conclusion_color?: string | null;
   /** The value in 「PPAP 审核结论」 belongs to earlier files. */
@@ -51,7 +58,7 @@ export type Summary = {
   writeback?: 'done' | 'pending' | 'failed' | null;
   /** One file's audit time in this enterprise (median and 90th percentile seconds), when enough were measured. */
   estimate?: { per_file_seconds: { low: number; high: number } | null } | null;
-  /** The round whose items PPAP kept and wrote into the work item (GET …/items has them), else null. */
+  /** The readable round whose items PPAP kept (GET …/items has them), else null. */
   items_round?: string | null;
   /** What the control is here for this person; a server that does not say means submitting. */
   mode?: 'submit' | 'readonly';
@@ -60,16 +67,16 @@ export type Summary = {
   can_complete?: boolean;
   voided?: { cause: 'materials' | 'reopened' } | null;
   return_reason?: string | null;
+  pending?: number;
+  unaudited_fields?: { name: string; count: number }[];
+  checks?: string | null;
   review?: {
-    pending: number;
     state: 'ongoing' | 'done';
     here: boolean;
     label?: string;
     label_key?: string;
-    unaudited_fields?: { name: string; count: number }[];
     opinion?: string;
     conclusion?: string;
-    checks?: string;
   } | null;
 };
 
@@ -117,6 +124,7 @@ export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
 /** `reload`: the button reads the standing again instead of submitting. */
 export type Action = { label: string; primary: boolean; disabled: boolean; reload?: boolean };
 export const SUBMIT = '提交';
+const START_AUDIT = '发起审核';
 const COMPLETE_NODE = '完成递交';
 export const REFRESH = '刷新';
 /** The whole round's result as the customer's 「认可状态」 names it. */
@@ -137,9 +145,9 @@ export type View = {
 export type Reason = (code: string | null | undefined, message?: string | null) => string;
 
 export const UNCONFIRMED = '没有确认 PPAP 收到这次提交，请再点一次。';
-function reviewNotice(review: Summary['review']): string | undefined {
+function reviewNotice({ review, pending }: Summary): string | undefined {
   if (!review) return;
-  const stage = review.state === 'done' ? '飞书评审已完成' : '飞书评审进行中' + (review.pending ? '，预审列出 ' + review.pending + ' 项待判断' : '');
+  const stage = review.state === 'done' ? '飞书评审已完成' : '飞书评审进行中' + (pending ? '，预审列出 ' + pending + ' 项待判断' : '');
   return review.label ? stage + '。认可状态为「' + review.label + '」。' : stage + '。';
 }
 
@@ -191,10 +199,11 @@ export function tagOf(summary: Summary): View['tag'] {
   const afterReview = Boolean(summary.review);
   return { text: summary.field_conclusion, ...tagColor(summary.field_conclusion_color), afterReview };
 }
-/** How many items wait for SQE in the latest round. */
-const waiting = (summary: Summary) => summary.review?.pending ?? summary.round?.check_items ?? 0;
+/** How many items wait for a decision in the latest round. */
+const waiting = (summary: Summary) => summary.pending ?? summary.round?.check_items ?? 0;
 /** The files are no longer those the latest round's conclusion is about. */
-const filesChanged = ({ voided, materials, field_stale }: Summary) => voided?.cause === 'materials' || Boolean(materials?.changed) || Boolean(field_stale);
+export const filesChanged = ({ audit_only, voided, materials, field_stale }: Summary) =>
+  voided?.cause === 'materials' || Boolean(materials?.changed) || (!audit_only && Boolean(field_stale));
 const sentence = (text: string) => (/[。！？.!?]$/.test(text) ? text : `${text}。`);
 
 // Why Feishu Project did not complete the node, when PPAP sends a code without its own sentence.
@@ -211,16 +220,16 @@ function held(summary: Summary, reason: Reason): string {
   return `预审已通过，但本节点还没完成：${said}补好后点「完成递交」，不会重新审核。`;
 }
 
-/** The node the files were handed in from, completed: where the round stands with SQE. */
+/** The state of a hand-in that took place in Feishu Project. */
 function handed(summary: Summary): string {
-  const visit = reviewNotice(summary.review);
+  const visit = reviewNotice(summary);
   if (filesChanged(summary)) {
     if (summary.review?.state === 'done') return visit + '递交后资料已变。';
     return '递交后文件已变，本轮预审已失效。';
   }
   if (visit) return visit;
   const pending = waiting(summary);
-  return pending > 0 ? `已递交，有 ${pending} 项待 SQE 判断。` : '已递交。';
+  return pending > 0 ? `已递交，有 ${pending} 项待判断。` : '已递交。';
 }
 
 function submissionScope(materials: Summary['materials']): string {
@@ -230,6 +239,61 @@ function submissionScope(materials: Summary['materials']): string {
 }
 
 const syncing = () => line('正在同步审核结果，无需重新提交。', { tone: 'muted', spinning: true });
+
+function auditOnly(summary: Summary, reason: Reason, writable: boolean): View {
+  const { submission, round, materials, block, audit_conclusion: conclusion, audited_count, reference_count, writeback, voided } = summary;
+  const code = block?.code ?? null;
+  const count = materials?.count ?? 0;
+  const start: Action | null = writable && summary.can_submit && code !== 'audit_current'
+    ? { label: START_AUDIT, primary: true, disabled: false } : null;
+  const preparing = submission?.state === 'preparing' || code === 'submission_preparing';
+  const waiting = submission?.state === 'waiting' && !materials?.submission_changed;
+  const quiet = (text: string, extra: Partial<View> = {}) => line(text, { tone: 'muted', ...extra });
+
+  if (submission?.state === 'blocked') {
+    return line(reason(submission.reason_code, submission.reason) || '这次审核未开始。', { tone: 'danger', action: start });
+  }
+  if (!voided && summary.checking_materials) return quiet('正在核对当前资料。', { spinning: true });
+  if (!voided && summary.evidence_limited) return quiet('当前账号无法核对本轮审核所依据的全部资料。', { action: start ?? again });
+  if (preparing) return quiet('正在准备审核。', { spinning: true });
+  if (waiting) return quiet('审核申请等待空间管理员批准。');
+  if (round?.state === 'running' || (submission?.state === 'accepted' && !round) || code === 'work_item_audit_in_progress') {
+    const about = duration(summary.estimate, count);
+    return quiet(`正在审核${count ? ` ${count} 份文件` : ''}${about ? `，${about}` : ''}。`, { spinning: true });
+  }
+
+  const changed = filesChanged(summary) || (submission?.state === 'waiting' && materials?.submission_changed);
+  if (changed) return line(start ? '资料已变更，可以发起新审核。' : '资料已变更，之前的审核结果已失效。', { tone: 'warning', action: start });
+  if (voided) return line('本轮审核结果已失效。', { tone: 'warning', action: start });
+  if (conclusion && round?.state === 'completed' && round.outcome === 'complete') {
+    const tag = { text: conclusion, color: { 符合: 'green', 不符合: 'red', 待审核: 'orange' }[conclusion], solid: false, afterReview: false };
+    const fixes = round.supplier_items ?? 0;
+    const pending = summary.pending ?? 0;
+    const parts = [`第 ${round.number} 轮审核已完成`, audited_count == null ? '' : `已审核 ${audited_count} 份文件`,
+      reference_count ? `${reference_count} 份仅用于比对` : '', fixes ? `需修改 ${fixes} 处` : '', pending ? `有 ${pending} 项待判断` : ''];
+    const written = writeback === 'pending' ? '正在将结果写入飞书。' : writeback === 'failed' ? '结果未写入飞书，请联系空间管理员。' : '';
+    return line(`${parts.filter(Boolean).join('，')}。${written}`, {
+      tag, spinning: writeback === 'pending', tone: writeback === 'failed' ? 'warning' : 'normal',
+      items: summary.items_round === round.id && round.supplier_items !== 0 ? 'expanded' : 'hidden',
+      action: pending > 0 && !summary.checks ? again : null,
+    });
+  }
+
+  if (code && UNREADABLE.has(code)) return line(reason(code, block?.message) || NOT_READ, { tone: 'warning', action: again });
+  if (round?.settled === false && round.state === 'completed') return quiet('正在整理审核结果。', { spinning: true });
+  if (round?.state === 'failed' || round?.outcome === 'incomplete') {
+    return line(`第 ${round.number} 轮未审完。`, { tone: 'warning', action: start });
+  }
+  if (writeback === 'pending') return syncing();
+  if (writeback === 'failed') return line('结果未写入飞书，请联系空间管理员。', { tone: 'warning' });
+  if (code === 'audit_current') return quiet('当前资料已审核，暂时读不到审核结论。', { action: again });
+  if (code === 'node_done') return quiet('本节点已完成。');
+  if (code === 'work_item_ended') return quiet('工作项已结束。');
+  if (code === 'node_not_started') return quiet('本节点还没开始。');
+  if (!start && code && code !== 'materials_empty') return quiet(reason(code, block?.message) || '当前无法发起审核。');
+  if (!count) return quiet(writable ? '没有可审核的文件。请在表单的附件栏上传文件。' : '没有可审核的文件。');
+  return start ? line(submissionScope(materials), { action: start }) : quiet('当前资料还没有审核结果。');
+}
 
 /** Where things stand in the node the files are submitted from, by priority: the first state that holds is shown. */
 function standing(summary: Summary, reason: Reason): View {
@@ -306,8 +370,7 @@ function standing(summary: Summary, reason: Reason): View {
     const some = typeof n === 'number' && n > 0;
     const drawn = some ? items(summary, 'expanded') : 'hidden';
     const pending = waiting(summary);
-    // Both numbers of the round: what the supplier is to fix, and what waits for SQE whoever reads this.
-    const then = pending > 0 ? `，另有 ${pending} 项待 SQE 判断。` : '，';
+    const then = pending > 0 ? `，另有 ${pending} 项待判断。` : '，';
     // A conclusion a person set matches no round's items: no round is named.
     const text = some && round
       ? `第 ${round.number} 轮需修改 ${n} 处${then}改好后在对应的栏里换上新文件，再点「提交」。`
@@ -320,7 +383,7 @@ function standing(summary: Summary, reason: Reason): View {
     }
     if (summary.can_complete) return line(held(summary, reason), { tag, completesNode: true, action: { label: COMPLETE_NODE, primary: true, disabled: false } });
     const pending = waiting(summary);
-    return line(`预审已通过，可以完成本节点。${pending > 0 ? `有 ${pending} 项待 SQE 判断。` : ''}`, { tag });
+    return line(`预审已通过，可以完成本节点。${pending > 0 ? `有 ${pending} 项待判断。` : ''}`, { tag });
   }
   if (empty) return upload;
   // A round written with no conclusion (the field lacks its option, or a person cleared it): its items stay in view.
@@ -329,7 +392,7 @@ function standing(summary: Summary, reason: Reason): View {
 
 /** The control's line. A submission whose receipt never arrived is said so, keeping the action to click again. */
 export function view(summary: Summary, { unconfirmed = false, reason }: { unconfirmed?: boolean; reason: Reason }): View {
-  const shown = standing(summary, reason);
+  const shown = summary.audit_only ? auditOnly(summary, reason, true) : standing(summary, reason);
   if (!unconfirmed) {
     if (shown.action && !shown.action.disabled && !shown.action.reload && !shown.completesNode && summary.audit_points) {
       const scope = submissionScope(summary.materials);
@@ -338,11 +401,14 @@ export function view(summary: Summary, { unconfirmed = false, reason }: { unconf
     }
     return shown;
   }
-  const action = shown.action && !shown.action.reload ? shown.action : { label: SUBMIT, primary: true, disabled: false };
-  return { ...shown, text: UNCONFIRMED, tone: 'warning', spinning: false, action };
+  const action = summary.audit_only ? { label: '重试审核申请', primary: true, disabled: false }
+    : shown.action && !shown.action.reload ? shown.action : { label: SUBMIT, primary: true, disabled: false };
+  const text = summary.audit_only ? '暂未确认是否收到审核申请。重试会先核对此次申请。' : UNCONFIRMED;
+  return { ...shown, text, tone: 'warning', spinning: false, action };
 }
 
 export function glance(summary: Summary, reason: Reason): View {
+  if (summary.audit_only) return auditOnly(summary, reason, false);
   const { submission, round, block, field_conclusion: conclusion, handin, voided, review } = summary;
   const code = block?.code ?? null;
   const quiet = (text: string, extra: Partial<View> = {}) => line(text, { tone: 'muted', ...extra });
@@ -351,7 +417,7 @@ export function glance(summary: Summary, reason: Reason): View {
   if (review && !voided) {
     const changed = filesChanged(summary);
     if (!changed || review.state === 'done') {
-      const notice = reviewNotice(review)!;
+      const notice = reviewNotice(summary)!;
       return changed ? quiet(notice + '递交后资料已变。') : quiet(notice, { tag: tagOf(summary) });
     }
   }
@@ -370,16 +436,16 @@ export function glance(summary: Summary, reason: Reason): View {
   if (summary.writeback === 'pending') return syncing();
   if (!round) return quiet(submission?.state === 'waiting' ? '已提交，等待空间管理员批准后开始审核。' : '还没有提交过。');
   const k = `第 ${round.number} 轮`;
-  if (round.state === 'failed' || round.outcome === 'incomplete') return quiet(`${k}没有审完，等供应商重新提交。`);
-  if (voided?.cause === 'reopened') return quiet(`${k}：递交节点被退回，等供应商重新提交。`);
+  if (round.state === 'failed' || round.outcome === 'incomplete') return quiet(`${k}没有审完，等待重新提交。`);
+  if (voided?.cause === 'reopened') return quiet(`${k}：递交节点被退回，等待重新提交。`);
   const done = handin?.state === 'done';
-  if (filesChanged(summary)) return quiet(done ? `${k}：递交后文件已变，本轮预审已失效。` : `${k}：文件改过，等供应商重新提交。`);
+  if (filesChanged(summary)) return quiet(done ? `${k}：递交后文件已变，本轮预审已失效。` : `${k}：文件改过，等待重新提交。`);
   const tag = tagOf(summary);
   const n = round.supplier_items ?? 0;
   const m = waiting(summary);
-  const counts = [n > 0 ? `需修改 ${n} 处` : '', m > 0 ? `有 ${m} 项待 SQE 判断` : ''].filter(Boolean).join('，');
+  const counts = [n > 0 ? `需修改 ${n} 处` : '', m > 0 ? `有 ${m} 项待判断` : ''].filter(Boolean).join('，');
   const stage = done ? '已递交，等评审节点的负责人确认。'
-    : conclusion === '不符合' ? '预审没过，资料还在供应商手里。'
+    : conclusion === '不符合' ? '预审没过。'
       : conclusion && SETTLED.has(conclusion) ? '预审已通过，递交节点还没完成。' : '';
   return quiet(`${k}${counts ? `${counts}。` : stage ? '：' : '已审完。'}${stage}`, { tag });
 }
@@ -390,5 +456,5 @@ export function moving(summary: Summary): boolean {
   if (evidence_limited) return Boolean(checking_materials) || submission?.state === 'preparing' || submission?.state === 'waiting';
   return submission?.state === 'preparing' || submission?.state === 'waiting' || round?.state === 'running'
     || round?.settled === false || (submission?.state === 'accepted' && !round) || writeback === 'pending'
-    || handin?.state === 'unknown';
+    || (!summary.audit_only && handin?.state === 'unknown');
 }

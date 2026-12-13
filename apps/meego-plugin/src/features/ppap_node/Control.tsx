@@ -215,8 +215,8 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
   }
 
   const { summary } = screen;
-  const face = { at, item: screen.item, node: node.current, summary, behind, reload: load, beforeWrite };
+  const face = { at, item: screen.item, node: node.current, summary, behind, reload: load, beforeWrite, onRefused: refuse };
   const mode = summary.mode ?? 'submit';
-  if (mode === 'submit') return <Submit key={summary.evidence_limited ? 'limited' : 'visible'} {...face} patch={patch} onRefused={refuse} />;
+  if (mode === 'submit') return <Submit key={summary.evidence_limited ? 'limited' : 'visible'} {...face} patch={patch} />;
   return <Readonly {...face} />;
 }

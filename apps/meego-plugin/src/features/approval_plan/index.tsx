@@ -158,7 +158,7 @@ function ApprovalPlan() {
     if (!validCap(spaceCap)) return setCapError(CAP_RULE);
     setCapError('');
     const limit = spaceCap === null ? '不设上限。' : `上限 ${number(spaceCap)} 点（约 ${number(Math.floor(spaceCap / step))} 份文件）。`;
-    if (!await confirm({ title: '批准本空间', content: `${limit}批准后供应商的提交直接开始审核，每份文件扣 ${number(step)} 点。`, confirmText: '批准' })) return;
+    if (!await confirm({ title: '批准本空间', content: `${limit}批准后，符合条件的审核申请可以直接开始。每份文件扣 ${number(step)} 点。`, confirmText: '批准' })) return;
     await send({ scope: 'space', max_points: spaceCap }, '已批准', APPROVAL_UNSURE);
   }
 

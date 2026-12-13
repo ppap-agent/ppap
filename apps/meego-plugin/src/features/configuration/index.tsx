@@ -20,7 +20,7 @@ type Plan = Sources & {
   work_item_type_key: string | null;
   /** Types whose settings are already saved, when PPAP says so. */
   configured_types?: string[];
-  review_paths?: ('direct' | 'precheck')[];
+  review_paths?: ('audit_only' | 'direct' | 'precheck')[];
   fields: FieldRow[];
 };
 type Change = { apply?: true; settings?: Settings };
@@ -40,12 +40,13 @@ const statusTag: Record<Status, ReactNode> = {
   todo: <Tag color="orange" type="light">待处理</Tag>,
 };
 function workflowNote(paths: Plan['review_paths']): string {
-  if (!paths) return '未能核对资料评审路径。';
-  if (!paths.length) return '尚未登记资料评审路径。请由接入负责人核对流程模板及递交、评审节点。';
-  if (paths.includes('precheck')) return paths.includes('direct')
-    ? '已登记直连与独立预审流程。请按实际使用的模板分别核对，独立预审尚未启用自动送审。'
-    : '已登记独立预审节点。尚未启用自动送审，请勿增加第二个提交入口。';
-  return '已登记资料递交到评审的直连路径。实际工作项还需匹配已登记的模板版本。';
+  if (!paths) return '未能核对已登记的审核入口。';
+  if (!paths.length) return '该工作项类型还没有登记审核入口。请由接入负责人核对当前模板及审核节点。';
+  return [
+    paths.includes('audit_only') && '已登记仅审核的入口，审核结果在原节点查看。',
+    paths.includes('direct') && '已登记自动递交的直连路径。',
+    paths.includes('precheck') && '已登记独立预审路径，尚未启用自动递交。',
+  ].filter(Boolean).join('');
 }
 
 async function request(space: string, type: string | null, change: Change = {}): Promise<Plan> {
@@ -228,6 +229,7 @@ function Configuration() {
   const issue = saved ? mappingProblem(plan, saved) : '';
   const open = editing || !saved;
   const allowance = plan.space.allowance && allowanceText[plan.space.allowance];
+  const linked = plan.review_paths?.some(path => path === 'direct' || path === 'precheck');
   const items: { title: string; status: Status; text: ReactNode; action?: ReactNode; body?: ReactNode }[] = [
     {
       title: '字段',
@@ -259,7 +261,7 @@ function Configuration() {
       <div className="configuration-context">
         <Text>{allowance ?? '整空间用点授权待核对，请查看「PPAP 批准计划」。'}</Text>
       </div>
-      <List aria-label="预审设置清单" dataSource={items} renderItem={item => <List.Item
+      <List aria-label="审核设置清单" dataSource={items} renderItem={item => <List.Item
         header={statusTag[item.status]}
         main={<div className="configuration-item">
           <Text strong>{item.title}</Text>
@@ -270,17 +272,17 @@ function Configuration() {
       <section className="configuration-native" aria-label="原生流程与权限">
         <Text strong>原生流程与权限</Text>
         <Text>{workflowNote(plan.review_paths)}</Text>
-        <Text type="secondary">本页无法核实实际表单和权限。首次启用或更改流程后，请供应商和 SQE 分别核对自己的入口。</Text>
+        <Text type="secondary">本页无法核实实际表单和权限。启用或更改流程后，请用实际办理人的账号核对入口及可读范围。</Text>
         <details>
           <summary>查看原生配置说明</summary>
           <div className="configuration-native-step">
-            <Text strong>供应商</Text>
-            <Text type="secondary">在原附件栏提交和整改，能读全「PPAP 审核意见」。退回后附件栏应解锁。使用「PPAP 预审」提交时，核对资料范围和用点，避免重复入口。</Text>
+            <Text strong>审核与整改</Text>
+            <Text type="secondary">将审核控件放到原附件附近。核对可审核的文件、发起权限、用点和结果的可读范围。</Text>
           </div>
-          <div className="configuration-native-step">
-            <Text strong>评审与流转</Text>
+          {linked && <div className="configuration-native-step">
+            <Text strong>流程联动</Text>
             <Text type="secondary">限制「PPAP 审核结论」的编辑权限和「PPAP 核对项」的查看权限。在飞书项目中设置评审权限、流转条件和退回路径。</Text>
-          </div>
+          </div>}
         </details>
       </section>
     </div>

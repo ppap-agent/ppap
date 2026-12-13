@@ -1,30 +1,19 @@
-// The node the files are handed in from: one line like a field value — the value of 「PPAP 审核结论」, where things
-// stand, and 「提交」 — and below it what SQE sent back and the round's items by file. Submitting only sends the
-// command; PPAP reads the files in the fields, audits them and, when the round passes, completes the node in the
-// submitter's name, so the person may leave. An unknown receipt is read back by its request id, never sent again
-// blindly.
-import { Button, Spin, Typography } from '@douyinfe/semi-ui';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Button } from '@douyinfe/semi-ui';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
 import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
-import { ItemList } from './Items';
-import { view, type Handin, type RoundItems, type Submission, type Summary } from './status';
-
-const { Text } = Typography;
+import { AuditDetails } from './Items';
+import { REFRESH, view, type Handin, type Submission, type Summary } from './status';
 
 type Props = Face & {
   /** Show what a command answered before the summary is read again. */
   patch: (change: (summary: Summary) => Summary) => void;
-  /** PPAP refused this person the work item's items: the whole control says so. */
-  onRefused: (text: string, retry?: boolean) => void;
 };
 /** What 「提交」 answers: a submission taken, or — when the round had already passed — the node's completion. */
 type Receipt = { submission?: Submission; handin?: Handin };
 type SubmitCommand = { request_id: string; intent: 'audit' | 'complete_node'; expected_basis?: string; node_id?: string };
-/** The items of one round as read: being read, not readable now, or read (null when PPAP had none for that round). */
-type Read = { round: string; state: 'reading' | 'failed' | 'read'; items: RoundItems | null };
 
 async function readBack(path: string): Promise<Receipt | null> {
   try {
@@ -56,54 +45,19 @@ export default function Submit({ at, item, node, summary, behind, reload, before
     // Completing the node: it is completed, or Feishu Project refused and the line says why. Either way the click is
     // answered, and the next one is a new request.
     const completion = pending.command.intent === 'complete_node' && (summary.handin?.state === 'done' || summary.handin?.state === 'refused');
-    if ((latest && latest !== pending.before) || completion || pending.command.expected_basis !== summary.submission_basis) {
+    const wrongAction = summary.audit_only && pending.command.intent === 'complete_node';
+    if ((latest && latest !== pending.before) || completion || wrongAction || pending.command.expected_basis !== summary.submission_basis) {
       // PPAP has it, or a newer submission replaced it: the next click submits the files as they are then.
       unconfirmed.current = null;
       setDoubt(false);
     }
   }, [summary]);
 
-  // The round's items are read once per round, again only when a read failed and the person asks.
   const shown = view(summary, { unconfirmed: doubt, reason: explain });
-  const drawn = shown.items === 'collapsed' || shown.items === 'expanded';
-  const wanted = drawn ? summary.items_round ?? null : null;
-  const [read, setRead] = useState<Read | null>(null);
-  const [retries, setRetries] = useState(0);
-  const kept = useRef(new Map<string, RoundItems>());
   const where = itemPath(item);
-  // How many places the round asks the supplier to fix.
-  useEffect(() => {
-    if (!wanted) return;
-    const known = kept.current.get(wanted);
-    if (known) {
-      setRead({ round: wanted, state: 'read', items: known });
-      return;
-    }
-    let live = true;
-    setRead({ round: wanted, state: 'reading', items: null });
-    call<RoundItems>(`${where}/items`).then(items => {
-      if (!live) return;
-      if (items.state === 'unavailable') {
-        kept.current.clear();
-        onRefused('当前账号无法核对历史意见所依据的全部资料。', true);
-        return;
-      }
-      // Another round was written in between: nothing is drawn until the summary names it.
-      const same = items.state === 'shown' && items.round?.id === wanted;
-      if (same) kept.current.set(wanted, items);
-      setRead({ round: wanted, state: 'read', items: same ? items : null });
-    }).catch(error => {
-      if (!live) return;
-      if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) onRefused(say(error), evidenceUnavailable(error));
-      else setRead({ round: wanted, state: 'failed', items: null });
-    });
-    return () => {
-      live = false;
-    };
-  }, [wanted, retries, where, onRefused]);
 
   async function submit() {
-    if (busy) return;
+    if (busy || (summary.audit_only && unconfirmed.current?.command.intent === 'complete_node')) return;
     const path = `${where}/submissions`;
     const again = unconfirmed.current;
     const command: SubmitCommand = again?.command ?? {
@@ -121,6 +75,11 @@ export default function Submit({ at, item, node, summary, behind, reload, before
     try {
       let receipt = again ? await readBack(`${path}/${encodeURIComponent(id)}`) : null;
       if (!receipt) {
+        if (summary.audit_only && !summary.can_submit) {
+          unconfirmed.current = null;
+          setDoubt(false);
+          return;
+        }
         try {
           receipt = await call<Receipt>(path, { method: 'POST', body: command, beforeWrite });
         } catch (error) {
@@ -146,10 +105,10 @@ export default function Submit({ at, item, node, summary, behind, reload, before
       setDoubt(false);
       const known = receipt.submission;
       // The round had passed: PPAP only completed the node, nothing was submitted and there is no submission to follow.
-      if (!known) completed(receipt.handin, '本节点已完成，资料已递交');
-      else {
+      if (!known && command.intent === 'complete_node') completed(receipt.handin, '本节点已完成，资料已递交');
+      else if (known) {
         if (known.state === 'blocked') toast('error', explain(known.reason_code, known.reason) || '这次提交没有开始审核。');
-        else toast('success', '已提交');
+        else toast('success', summary.audit_only ? '已收到审核申请' : '已提交');
         patch(previous => ({ ...previous, submission: known }));
       }
     } catch (error) {
@@ -165,37 +124,14 @@ export default function Submit({ at, item, node, summary, behind, reload, before
     }
   }
 
-  const { action, items } = shown;
-  const button = action && <Button theme={action.primary ? 'solid' : 'light'} type={action.primary ? 'primary' : 'tertiary'}
+  const { action } = shown;
+  const refresh = summary.audit_only && !action && behind;
+  const button = action ? <Button theme={action.primary ? 'solid' : 'light'} type={action.primary ? 'primary' : 'tertiary'}
     block={at === 'full'} disabled={action.disabled || busy !== null} loading={busy === 'submit'}
-    onClick={() => void (action.reload ? reload() : submit())}>{action.label}</Button>;
-  const current = read && read.round === wanted ? read : null;
-  const record = items === 'record' && <Text type="tertiary">这一轮的条目见「PPAP 审核意见」。</Text>;
-  let list: ReactNode = null;
-  if (wanted && (!current || current.state === 'reading')) list = <Spin size="small" />;
-  else if (current?.state === 'failed') {
-    list = <div className="ppap-items-failed">
-      <Text type="tertiary">条目暂时读不到，全文见详情页「PPAP 审核意见」。</Text>
-      <Button type="tertiary" size="small" onClick={() => setRetries(value => value + 1)}>重试</Button>
-    </div>;
-  } else if (current?.items?.round && current.items.groups.length) {
-    const { round, groups } = current.items;
-    const open = items === 'expanded';
-    list = <>
-      {!open && <Text type="tertiary" size="small">以下是第 {round.number} 轮的意见</Text>}
-      <ItemList key={`${round.id}:${items}`} groups={groups} round={round.number} open={open} />
-    </>;
-  }
-
-  if (at === 'full') {
-    return <Frame at={at} action={button}>
-      <Head shown={shown} behind={behind} />
-      {record}
-      {list}
-    </Frame>;
-  }
-  return <Frame at={at}>
-    <Head shown={shown} behind={behind}>{button}</Head>
-    {(record || list) && <div className="ppap-items-area">{record}{list}</div>}
+    onClick={() => void (action.reload ? reload() : submit())}>{action.label}</Button>
+    : refresh ? <Button type="tertiary" block={at === 'full'} onClick={() => void reload()}>{REFRESH}</Button> : null;
+  return <Frame at={at} action={at === 'full' ? button : null}>
+    <Head shown={shown} behind={behind}>{at !== 'full' && button}</Head>
+    <AuditDetails item={item} summary={summary} items={shown.items} onRefused={onRefused} />
   </Frame>;
 }

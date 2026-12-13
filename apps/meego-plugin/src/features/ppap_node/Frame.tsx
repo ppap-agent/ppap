@@ -19,6 +19,8 @@ export type Face = {
   behind: boolean;
   reload: () => Promise<void>;
   beforeWrite: () => Promise<void>;
+  /** Access to the work item's result was refused. Clear the control before offering a refresh. */
+  onRefused: (text: string, retry?: boolean) => void;
 };
 
 type TagColor = ComponentProps<typeof Tag>['color'];
