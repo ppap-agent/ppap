@@ -16,6 +16,7 @@ import sys
 
 import httpx
 from product.composition import build_product_store
+from product.runtime_config import load_for_job
 from product.settings import Settings
 
 # Spring's JdkSerializationRedisSerializer key: AC ED 00 05 74 <u16 length> "feishu-app-ticket".
@@ -54,6 +55,8 @@ def legacy_ticket() -> str | None:
 
 
 def main() -> int:
+    # The back office holds the configuration this job reads, as for the services (#390).
+    load_for_job("api")
     settings = Settings()
     try:
         ticket = legacy_ticket()

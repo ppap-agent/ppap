@@ -13,6 +13,7 @@ from agent.source import authorize_execution, object_file_source
 from audit.checker_core import runtime_revision
 from audit.standard_suites import library_revision
 from product.db import connect
+from product.runtime_config import service_runtime
 from product.settings import load_settings
 from product.storage import S3Objects
 from product.store.store import AuthStore
@@ -53,7 +54,11 @@ def model_call_log(settings, objects, spec):
 
 
 def main() -> int:
+    config_runtime = service_runtime()
     settings = load_settings()
+    if config_runtime is not None:
+        config_runtime.attach(settings)
+        config_runtime.start(threading.Event())
     socket_path = settings.deep_controller_socket.strip()
     if not socket_path:
         print("PPAP_DEEP_CONTROLLER_SOCKET is required", file=sys.stderr)

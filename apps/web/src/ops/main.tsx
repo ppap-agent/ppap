@@ -13,7 +13,28 @@ import {TooltipProvider} from '../components/ui/tooltip'
 import {Tabs, TabsList, TabsTrigger} from '../components/ui/tabs'
 import {DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger} from '../components/ui/dropdown-menu'
 import {Toaster} from '../components/toast'
-import {OpsUsage} from './usage'
+import {OpsUsage, go, plainClick} from './usage'
+import {OpsChanges, OpsConfig, OpsOperators} from './config'
+
+type Page = 'usage' | 'config' | 'changes' | 'operators'
+const pages: {page: Page; href: string; label: string}[] = [
+  {page: 'usage', href: '/ops', label: '用量与扣费'},
+  {page: 'config', href: '/ops/config', label: '配置'},
+  {page: 'changes', href: '/ops/changes', label: '修改记录'},
+  {page: 'operators', href: '/ops/operators', label: '运营人员'},
+]
+function readPage(): Page {
+  const path = location.pathname.replace(/\/+$/, '')
+  return path === '/ops/config' ? 'config' : path === '/ops/changes' ? 'changes' : path === '/ops/operators' ? 'operators' : 'usage'
+}
+function usePage() {
+  const [page, setPage] = useState(readPage)
+  useEffect(() => {
+    const changed = () => setPage(readPage())
+    window.addEventListener('popstate', changed); return () => window.removeEventListener('popstate', changed)
+  }, [])
+  return page
+}
 
 const Brand = () => <span className="flex shrink-0 items-center gap-2 text-lg font-semibold"><span aria-hidden="true" className="flex size-6.5 items-center justify-center rounded-md bg-linear-135 from-brand-light to-primary text-primary-foreground"><Icon icon={iconWandMagicSparkles} className="size-3.5"/></span>PPAP 运营后台</span>
 const signInHref = () => `${apiUrl}/login/feishu?return_to=${encodeURIComponent(location.href)}`
@@ -31,12 +52,12 @@ function AccountMenu({principal, onLogout}: {principal: PrincipalPublic; onLogou
   </DropdownMenu>
 }
 
-function Frame({principal, onLogout, navigation = true, children}: {principal?: PrincipalPublic; onLogout?: () => void; navigation?: boolean; children: ReactNode}) {
+function Frame({principal, onLogout, navigation = true, page = 'usage', children}: {principal?: PrincipalPublic; onLogout?: () => void; navigation?: boolean; page?: Page; children: ReactNode}) {
   return <TooltipProvider><div className="flex min-h-dvh flex-col bg-canvas text-sm text-foreground">
     <a href="#ops-main" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:p-3 focus-visible:ring-2 focus-visible:ring-ring">跳到主要内容</a>
     <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-7 border-b bg-card px-6 max-xl:gap-3 max-xl:px-4">
       <Brand/>
-      {principal && navigation && <nav aria-label="运营后台导航" className="min-w-0"><Tabs value="usage"><TabsList variant="line"><TabsTrigger value="usage" asChild><a href="/ops" aria-current="page">用量与扣费</a></TabsTrigger></TabsList></Tabs></nav>}
+      {principal && navigation && <nav aria-label="运营后台导航" className="min-w-0 overflow-x-auto"><Tabs value={page}><TabsList variant="line">{pages.map(item => <TabsTrigger key={item.page} value={item.page} asChild><a href={item.href} aria-current={item.page === page ? 'page' : undefined} onClick={event => {if (plainClick(event)) {event.preventDefault(); go(item.href)}}}>{item.label}</a></TabsTrigger>)}</TabsList></Tabs></nav>}
       {principal && onLogout && <div className="ml-auto"><AccountMenu principal={principal} onLogout={onLogout}/></div>}
     </header>
     <main id="ops-main" className="mx-auto flex w-full max-w-[90rem] min-w-0 flex-1 flex-col p-4 max-xl:p-3">{children}</main>
@@ -62,6 +83,7 @@ function OpsApp() {
   const [state, setState] = useState<'reading' | 'signed-out' | 'ready' | 'failed'>('reading'), [error, setError] = useState(''), [revision, setRevision] = useState(0)
   const [canSignIn, setCanSignIn] = useState(false), [denied, setDenied] = useState(false)
   const epoch = useRef(0)
+  const page = usePage()
   useEffect(() => {
     const url = new URL(location.href)
     if (url.searchParams.has('auth_error')) {url.searchParams.delete('auth_error'); history.replaceState(history.state, '', url)}
@@ -90,11 +112,12 @@ function OpsApp() {
   const signIn = <Button asChild><a href={signInHref()}>使用飞书登录<Icon icon={iconArrowRight}/></a></Button>
   if (state === 'ready' && principal) {
     if (denied) return <Frame principal={principal} onLogout={() => void logout()} navigation={false}><Gate title="只有平台运营人员可以打开运营后台"><p className="text-sm text-muted-foreground">当前登录的飞书账号不在运营人员名单里。需要查看时，请退出后用运营人员的账号登录。</p><Button variant="outline" onClick={() => void logout()}>退出登录</Button></Gate></Frame>
-    return <Frame principal={principal} onLogout={() => void logout()}><OpsUsage onDenied={() => setDenied(true)}/></Frame>
+    const onDenied = () => setDenied(true)
+    return <Frame principal={principal} onLogout={() => void logout()} page={page}>{page === 'config' ? <OpsConfig onDenied={onDenied}/> : page === 'changes' ? <OpsChanges onDenied={onDenied}/> : page === 'operators' ? <OpsOperators onDenied={onDenied}/> : <OpsUsage onDenied={onDenied}/>}</Frame>
   }
   return <Frame>{state === 'reading' ? <ReadSkeleton label="正在确认登录状态…" kind="inline" className="m-auto"/> : <Gate title="登录 PPAP 运营后台">
     {state === 'failed' ? <><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>{canSignIn && signIn}<Button variant={canSignIn ? 'outline' : 'default'} onClick={() => setRevision(value => value + 1)}>重试</Button></>
-      : canSignIn ? <>{signInFailure && <Alert variant="destructive"><AlertDescription>{signInFailure}</AlertDescription></Alert>}<p className="text-sm text-muted-foreground">查看各企业的用量与扣费。只有平台运营人员可以使用，登录后回到当前页面。</p>{signIn}</>
+      : canSignIn ? <>{signInFailure && <Alert variant="destructive"><AlertDescription>{signInFailure}</AlertDescription></Alert>}<p className="text-sm text-muted-foreground">查看各企业的用量与扣费，维护线上配置。只有平台运营人员可以使用，登录后回到当前页面。</p>{signIn}</>
       : <><Alert><AlertDescription>当前无法使用飞书登录，请稍后重试。</AlertDescription></Alert><Button onClick={() => setRevision(value => value + 1)}>重试</Button></>}
   </Gate>}</Frame>
 }

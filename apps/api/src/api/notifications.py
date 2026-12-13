@@ -77,12 +77,12 @@ def dispatch_meego_writeback(store: AuthStore, write, worker_ident: str) -> bool
     return True
 
 
-def run_meego_writebacks(store: AuthStore, write, stop: threading.Event) -> None:
+def run_meego_writebacks(store: AuthStore, write, stop: threading.Event, settings: Settings | None = None) -> None:
     worker_ident = "api-writeback-" + str(uuid.uuid4())
     while not stop.is_set():
         worked = False
         try:
-            worked = dispatch_meego_writeback(store, write, worker_ident)
+            worked = (settings is None or settings.meego_enabled()) and dispatch_meego_writeback(store, write, worker_ident)
         except Exception:
             emit("meego_server_writeback_unavailable", level=logging.WARNING)
         stop.wait(0.1 if worked else 5)

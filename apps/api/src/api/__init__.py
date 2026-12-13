@@ -6,12 +6,13 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import escape
+from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -74,11 +75,13 @@ from product.identity import DOCS_SESSION_SECONDS, DOCS_TOKEN_PREFIX, EDITION_CO
 from product.logs import QUIET_PATHS, bind, emit, new_request_id, reset, round_id_from_path
 from product.logs import configure as configure_logs
 from product.mcp import McpError
+from product.runtime_config import service_runtime
 from product.settings import Settings, load_settings
 from product.storage import object_store_ready
 from product.store import AuthStore, actions
 from product.store.meego import MeegoStore
 from product.writeback_targets import public_target
+from starlette.types import ASGIApp
 
 from api import web_contract as wc
 from api.access import object_denied
@@ -177,6 +180,17 @@ async def _error_code(response):
     return rebuilt, code if isinstance(code, str) else None
 
 
+class CurrentOrigins(CORSMiddleware):
+    """CORS for the origins the configuration names now: a plugin added in the back office works without a restart."""
+
+    def __init__(self, app: ASGIApp, /, *, origins: Callable[[], Collection[str]], **options: Any) -> None:
+        super().__init__(app, allow_origins=(), **options)
+        self.origins = origins
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        return origin in self.origins()
+
+
 def create_app(
     settings: Settings | None = None,
     postgres_probe: Probe | None = None,
@@ -184,13 +198,17 @@ def create_app(
     auth_store: AuthStore | None = None,
     http: httpx.Client | None = None,
 ) -> FastAPI:
+    # A running API service loads the back office's current configuration first and keeps it current (#390).
+    config_runtime = service_runtime() if settings is None else None
     settings = settings or load_settings()
+    if config_runtime is not None:
+        config_runtime.attach(settings)
     postgres_probe = postgres_probe or postgres_ready
     object_store_probe = object_store_probe or object_store_ready
     store = auth_store or build_product_store(settings)
     meego_store = MeegoStore(store)
     http = http or httpx.Client()
-    request_hooks = getattr(http, "event_hooks", {}).get("request") if settings.meego_enabled() else None
+    request_hooks = getattr(http, "event_hooks", {}).get("request") if settings.meego_enabled() or config_runtime is not None else None
     meego_api_prefix = str(httpx.URL(settings.meego_base_url.rstrip("/") + "/open_api/")) if request_hooks is not None else ""
     if request_hooks is not None and _count_meego_call not in request_hooks:
         request_hooks.append(_count_meego_call)
@@ -201,13 +219,16 @@ def create_app(
         stop = threading.Event()
         notifier = None
         usage_reporter = None
+        if config_runtime is not None:
+            config_runtime.start(stop)
         if settings.feishu_app_id and settings.feishu_app_secret:
             notifier = threading.Thread(target=run_task_notifications, args=(store, settings, stop), name="ppap-notifier", daemon=True)
             notifier.start()
-        if settings.meego_enabled():
-            threading.Thread(target=run_meego_writebacks, args=(store, _app.state.write_meego_round, stop), name="ppap-meego-writeback", daemon=True).start()
-            threading.Thread(target=run_meego_submissions, args=(_app.state.meego_submissions, stop), name="ppap-meego-submission", daemon=True).start()
-        if settings.usage_charge_enabled and settings.feishu_app_id and settings.feishu_app_secret:
+        # Configuration loaded later may turn these on: a running service keeps the loops and each pass reads the switch.
+        if settings.meego_enabled() or config_runtime is not None:
+            threading.Thread(target=run_meego_writebacks, args=(store, _app.state.write_meego_round, stop, settings), name="ppap-meego-writeback", daemon=True).start()
+            threading.Thread(target=run_meego_submissions, args=(_app.state.meego_submissions, stop, settings), name="ppap-meego-submission", daemon=True).start()
+        if (settings.usage_charge_enabled or config_runtime is not None) and settings.feishu_app_id and settings.feishu_app_secret:
             usage_reporter = threading.Thread(target=run_pending_usage, args=(store, settings, stop), name="ppap-usage", daemon=True)
             usage_reporter.start()
         try:
@@ -224,10 +245,10 @@ def create_app(
 
     app = FastAPI(title="PPAP Product API", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.add_middleware(
-        CORSMiddleware,
+        CurrentOrigins,
         # Meego plugin pages run on their own origin and authenticate with a
         # Bearer host session; SameSite=Lax cookies are never sent to them.
-        allow_origins=settings.web_origins() + (settings.meego_plugin_origins if settings.meego_enabled() else []),
+        origins=lambda: settings.web_origins() + (settings.meego_plugin_origins if settings.meego_enabled() else []),
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE"],
         allow_headers=["Accept", "Content-Type", "Authorization", "X-PPAP-Intent"],

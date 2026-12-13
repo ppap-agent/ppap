@@ -56,9 +56,17 @@ is needed. Only preview caches are ephemeral; originals remain in PPAP storage.
 
 ## 配置与模型来源
 
-- **配置**：按显式 `Settings(...)` 参数、进程环境、指定 dotenv、默认值依次取值，显式 `False`、空字符串不被低优先级覆盖。isolated-dev Compose 从仓库根的可选 `.env` 和 Compose 环境取配置，`.env.dev` 可显式用于本地工具；线上非秘密项见 [current.yaml](current.yaml)，密钥由 Secret `ppap-current` 注入，[configmap-env.sh](configmap-env.sh) 只读仓库声明值，不读运行集群。各环境的收费开关以 Settings、对应 dotenv 和 [isolated-dev Compose](../isolated-dev/compose.yaml) 为准，验证真实收费前检查实际生效值并取得授权。新增配置项前先确认它是独立运行决策。可选能力缺配置只影响该能力：Deep 由 `PPAP_DEEP_CONTROLLER_SOCKET` 表示是否配置，未配置时审核执行明确失败。放行企业用 `PPAP_CURRENT_TENANT_ALLOWLIST`（飞书 tenant_key，空即不限）。
-- **模型来源**：客户不选模型。平台模型分文本 `PPAP_MODEL_TEXT_*`、视觉 `PPAP_MODEL_VISION_*`（缺少时不借用文本配置）、Deep 编码 `PPAP_MODEL_CODING_*`（回退规则见 [Deep runtime](../deep/README.md)）；企业 Key 存在时三种用途全部改用它。推理强度 `PPAP_MODEL_{TEXT,VISION,CODING}_REASONING_EFFORT`（按用途解析；[current.yaml](current.yaml) 是部署声明，不是线上读回）。普通模型请求统一经 `documents.ai.run_json`：最多一次输出校正，不做传输重试，失败只返回代码；Schema 合法不等于业务正确。Deep 的现行执行边界见 [Deep runtime](../deep/README.md)。
-- **模型凭据**：平台 Key 只在部署 Secret；企业 Key（BYOK）由运营用 `python -m product.tenant_models` 从标准输入写入，用 `PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY` 加密并绑定租户、地址、模型与配置修订，地址须在 `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS` 精确批准（不跟随重定向、不用代理、不接受本机与特殊地址）。企业 Key 不可用时报告不可用，不回退平台模型；受理时冻结非秘密模型身份，不一致即 `model_configuration_changed`。Deep guest 只拿本地网关的短期 Grant，接触不到真实 Key。
+- **线上配置以运营后台为准**（`/ops` 的「配置」，#390）：API 和 Worker（`worker`、`deep` 容器）读的配置，除下面的引导项和发布信息外，都取自库里的当前配置修订（`product.config_revisions`），改动在后台做，不改 `current.yaml` 或 Secret。每次改动存一份完整修订，记下修改人、时间和改了哪几项（密钥只记指纹），可撤回到任一旧修订；保存时带上打开页面时的修订号，期间已有别的修订就拒绝。以 `PPAP_SERVICE` 启动的进程先加载当前修订再建 Settings，之后每分钟检查一次新修订、原地刷新（不重启，执行中的审核照常跑完），并把已加载的修订号报到 `product.config_loads`，后台按 Pod 和容器列出。修订里没有的配置名在进程里视为未设置，不回退到部署清单里的值。定时任务和一次性任务（`legacy-ticket-sync`、`seed-suites`）启动时同样从当前修订取值（它们不持有配置加密主密钥，取不到密钥项）。还没有任何修订时，部署里的值就是配置：API 启动时把它们按容器里的名称导入为修订 1（修改人记为「导入」）。
+- **配置项名单**（以第 2 步之前最后部署的 `current.yaml` 在 API、Worker 容器里注入的名称为准；镜像自带的、集群注入的服务发现变量、`HOSTNAME`、`KUBERNETES_*` 不算；之后新增的名称随实现归入一类，代码里的名单是 `product.runtime_config`，合同测试核对清单里的每个名称都已归类）：
+  - **引导项**，留在部署清单或部署 Secret，后台只列名称和位置：数据库连接 `PPAP_PG_HOST`、`PPAP_PG_PORT`、`PPAP_PG_DATABASE`、`PPAP_PG_{BOOTSTRAP,MIGRATOR,API,WORKER}_USER`、`PPAP_PG_API_PASSWORD`、`PPAP_PG_WORKER_PASSWORD`；对象存储 `PPAP_S3_ENDPOINT`、`PPAP_S3_REGION`、`PPAP_S3_BUCKET`、`PPAP_S3_ACCESS_KEY`、`PPAP_S3_SECRET_KEY`；配置加密主密钥 `PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY`；飞书应用与登录 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_VERIFICATION_TOKEN` 和企业准入名单 `PPAP_CURRENT_TENANT_ALLOWLIST`；签名与共享密钥 `PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY`、`PPAP_ONLYOFFICE_SECRET`；兜底运营人员 `PPAP_PLATFORM_OPERATORS`。
+  - **发布与运行环境信息**，由部署清单记录，不进后台：`PPAP_BUILD_SHA`、`PPAP_DEEP_EXECUTOR_REVISION`、`PPAP_PROFILE`、`PPAP_SERVICE`、`PPAP_WEB_URL`、`PPAP_PUBLIC_API_URL`、`PPAP_ONLYOFFICE_URL`、`PPAP_ONLYOFFICE_API_URL`、`PPAP_DEEP_CONTROLLER_SOCKET`、`PPAP_DEEP_RUNTIME`、`PPAP_DEEP_SANDBOX_PROFILE`、`LOG_FORMAT`、`LOG_LEVEL`，以及进程启动时就定型、改了要重启的 `PPAP_DEEP_REVIEW_SECONDS`、`PPAP_DEEP_REVIEW_CONCURRENCY`（Deep 运行时的时限和并发槽）和 `PPAP_MCP_ENABLED`（是否装上 MCP 服务）。
+  - **废弃项**，不进后台：只作别名注入、代码不读的 `PPAP_MODEL_CODEX_*`、`PPAP_MODEL_DEEPSEEK_*`。
+  - **后台配置项**：其余名称，以及后台新增的 `PPAP_INTAKE_PAUSED`（暂停受理）、`PPAP_OPS_OPERATORS`（后台添加的运营人员）和深度模式单独模型 `PPAP_MODEL_CODING_{BASE_URL,MODEL,API_KEY}`（代码读取、[Deep 部署](../deep/README.md)支持，现网清单没有注入，未设置时深度模式用文本模型）。迁移前取自部署 Secret 的是**密钥项**（`PPAP_MODEL_{TEXT,VISION}_API_KEY`、`PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`、`PPAP_MEEGO_PLUGINS`、`PPAP_MEEGO_EVENT_TOKENS`、`PPAP_CLAUSE_REVIEWERS`），`PPAP_MODEL_CODING_API_KEY` 也是：用配置加密主密钥加密存储，后台只能写、不能读，只显示「已设置」或「未设置」和指纹（值按 UTF-8 编码后 SHA-256 的前 12 位十六进制），接口和日志里都没有明文。飞书项目插件的四项和 `PPAP_CLAUSE_REVIEWERS` 只有 API 读：它们存在 Worker 数据库角色读不到的单独一列，也不下发到 Worker 容器。
+- **改动的限制**：端点地址须是合法的 HTTPS 地址并列在模型端点白名单 `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS` 里（与企业自带模型同一套检查）；改模型的端点、模型或密钥时，先用新配置各调用一次文本、结构化和识图，失败就不保存。改模型、端点或推理强度（`PPAP_MODEL_{TEXT,VISION,CODING}_{BASE_URL,MODEL,REASONING_EFFORT}`），或从模型端点白名单里删掉地址（用它的企业自带模型随之不可用），会改变已受理轮次冻结的执行环境，后台按[发布门禁](#执行环境切换的发布门禁)把关：先暂停受理，等已受理还没处理完的审核和模型任务归零、各实例都加载了当前修订才能保存；各实例都加载了切换后的修订才能恢复受理。暂停期间新的审核、文件检查和识别在受理时就被拒绝（`intake_paused`），已受理的照常处理完；飞书项目的递交不结束，每分钟再试一次，恢复受理后接着准备。受理和切换用同一把数据库咨询锁：保存切换的那一笔事务等在途的受理提交后，再核对一次未处理完的工作。
+- **运营人员**：能进运营后台的人 = 部署 Secret 里的兜底运营人员 + 后台添加的运营人员。后台只能添加用飞书登录过 PPAP 的人，删不掉兜底运营人员，也不允许删到一位不剩。增删、改配置和撤回只接受本人网页登录会话、登录不超过 30 分钟（超过先重新登录），改密钥另需二次确认。
+- **本地与测试**：isolated-dev Compose 从仓库根的可选 `.env` 和 Compose 环境取配置，同样在 API 首次启动时导入为修订 1，之后在本地 `/ops` 修改；没有配置加密主密钥时用固定的开发密钥。测试和命令行工具（没有 `PPAP_SERVICE`）直接读进程环境，按显式 `Settings(...)` 参数、进程环境、默认值依次取值。新增配置项前先确认它是独立运行决策；可选能力缺配置只影响该能力：Deep 由 `PPAP_DEEP_CONTROLLER_SOCKET` 表示是否配置，未配置时审核执行明确失败。放行企业用 `PPAP_CURRENT_TENANT_ALLOWLIST`（飞书 tenant_key，空即不限）。
+- **模型来源**：客户不选模型。平台模型分文本 `PPAP_MODEL_TEXT_*`、视觉 `PPAP_MODEL_VISION_*`（缺少时不借用文本配置）、Deep 编码 `PPAP_MODEL_CODING_*`（回退规则见 [Deep runtime](../deep/README.md)）；企业 Key 存在时三种用途全部改用它。推理强度 `PPAP_MODEL_{TEXT,VISION,CODING}_REASONING_EFFORT`（按用途解析，线上值以后台当前修订为准）。普通模型请求统一经 `documents.ai.run_json`：最多一次输出校正，不做传输重试，失败只返回代码；Schema 合法不等于业务正确。Deep 的现行执行边界见 [Deep runtime](../deep/README.md)。
+- **模型凭据**：平台 Key 在后台配置里加密存储（见上）；企业 Key（BYOK）由运营用 `python -m product.tenant_models` 从标准输入写入，用 `PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY` 加密并绑定租户、地址、模型与配置修订，地址须在 `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS` 精确批准（不跟随重定向、不用代理、不接受本机与特殊地址）。企业 Key 不可用时报告不可用，不回退平台模型；受理时冻结非秘密模型身份，不一致即 `model_configuration_changed`。Deep guest 只拿本地网关的短期 Grant，接触不到真实 Key。
 - **本地连现网**：本地 Web 或候选 API 可以连现网数据做联调，但写入是真实业务操作；不运行初始化、迁移、测试重置或额外 Worker，会收费、通知或受理的动作按联调范围控制。
 
 ## 发布 SOP
@@ -67,7 +75,7 @@ is needed. Only preview caches are ephemeral; originals remain in PPAP storage.
 
 - **推送前**：在本机跑受影响范围的 CI 等效测试，通过再推：`python3 -m scripts.ci_shards integration`（需要 Docker），`distributions --shard <n>`，以及相关单元测试。本地 API 测试用的开发数据库要先起来。
 - **构建**：`deploy/tke/build-current.py <完整 SHA>` 在云效流水线构建，本机只是发起和等待（细节见下文「构建镜像」）。并发由云效自己排队；中断后用 `--run-id` 续读原运行，不盲目重发。构建期间不改 `deploy/tke/current.yaml`。改 `pyproject.toml` 或 `uv.lock` 会让依赖基础层失效、要求先重建基础层，非依赖改动不要碰这两个文件。
-- **部署**（ppap-test，整套一起）：执行环境摘要改变时，先满足[发布门禁](#执行环境切换的发布门禁)。有新迁移时先更新 ConfigMap `ppap-current-migrations` 并重跑 Job `ppap-current-init-db`，读回 `product.schema_migrations`；再按下文「更新镜像或应用清单」先写入并核对本次规则与检查程序，再切换 Deployment；提交 `current.yaml` 的镜像版本。个人标识和密钥只放根目录 `.env` ，密钥由 Secret `ppap-current` 注入，容器只按 key 引用，不进 git。
+- **部署**（ppap-test，整套一起）：执行环境摘要改变时，先满足[发布门禁](#执行环境切换的发布门禁)。有新迁移时先更新 ConfigMap `ppap-current-migrations` 并重跑 Job `ppap-current-init-db`，读回 `product.schema_migrations`；再按下文「更新镜像或应用清单」先写入并核对本次规则与检查程序，再切换 Deployment；提交 `current.yaml` 的镜像版本。部署只带引导项和发布信息：引导项里的个人标识和密钥只放根目录 `.env`，按 key 同步到 Secret `ppap-current`，容器只按 key 引用，不进 git；其余配置在 `/ops` 修改，不随部署变化。
 - **线上验证**：用真实客户端走真实路径，读回页面上看得到的结果；授权页和签字类提议的网页在内置浏览器里点。会改动真实客户数据、且无法撤回的步骤（如关闭真实问卷、往里加卡片），改在单独的测试版本上验证，并告诉产品负责人留下了哪些测试数据。扣点数的操作先说明点数；能用预检、报价、结果读取验证的，不发起新审核。
 
 ### 执行环境切换的发布门禁
@@ -77,6 +85,8 @@ Worker 会核对轮次冻结的执行环境摘要；应用提交、检查运行�
 1. 暂停受影响的受理；检查已受理、排队、执行中和可重试的轮次。用原环境完成它们，或验证它们仍会路由到能运行其冻结程序的环境。不能只看正在执行的任务数。
 2. 发布件读回要与目标 `main` 的检查程序和规则一致。旧企业绑定不是新任务的受理依据；只检查已受理轮次需要的历史执行环境。
 3. 历史执行环境或新发布件读回不一致，就不恢复受理。不要改写历史冻结记录。
+
+只改后台配置里的模型、端点或推理强度时，后台替你执行第 1 步：先在「配置」里暂停受理，未处理完的审核归零、各实例加载了当前修订后才能保存改动，各实例加载了新修订后才能恢复受理。
 
 ### 部署命令
 
@@ -178,7 +188,7 @@ API／Web readiness 和 Deep 本地通信探针由 Kubernetes 持续执行，不
 
 ### 仅修改配置或重启
 
-修改 `current.yaml` 后执行上面的 apply 命令。ConfigMap 和 Secret 的环境变量需要重建 Pod 才能生效；仅配置内容变化、尚未触发滚动时，直接重启受影响的进程：
+后台配置项在 `/ops` 修改，不走这里。引导项和发布信息改 `current.yaml`（或按 key 同步 Secret）后执行上面的 apply 命令。ConfigMap 和 Secret 的环境变量需要重建 Pod 才能生效；仅配置内容变化、尚未触发滚动时，直接重启受影响的进程：
 
 ```sh
 kubectl -n ppap-test rollout restart deployment/ppap-current-worker deployment/ppap-current-api
@@ -249,6 +259,6 @@ python3 deploy/tke/build-current.py <full-source-sha> --run-id <run-id>
 
 ## Deep 配置
 
-现网 Deep 沿用文本模型（`PPAP_MODEL_TEXT_*`）。要换 Deep 专用模型时，在每个容器把 `PPAP_MODEL_CODING_*` 指向那个模型的分组；回退与配置不完整的规则见 [deploy/deep](../deep/README.md)。
+Deep 的端点、模型和密钥未设置时沿用文本模型。要换 Deep 专用模型时，在 `/ops` 配置页的「深度模式模型」一组设置（属于执行环境，按[改动的限制](#配置与模型来源)先暂停受理）；回退与配置不完整的规则见 [deploy/deep](../deep/README.md)。
 
 Worker 与 Deep Controller 共享 `/run/ppap-deep` 的 UDS。配置变更后直接重启其 Deployment；UDS 可用只表示进程连通，不证明真实 Deep 审核成功。当前 `container-only` / sandbox `off` 的能力边界仍见 `deploy/deep/README.md`。

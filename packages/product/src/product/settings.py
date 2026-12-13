@@ -121,6 +121,8 @@ class Settings(BaseSettings):
     # Platform operators: comma-separated Feishu identities `tenant_key:open_id`. Only they upload/publish
     # rules or adopt checker versions; tenant members only read. Empty means nobody (isolated-dev: the fixtures).
     platform_operators: str = Field(default="", alias="PPAP_PLATFORM_OPERATORS")
+    # Operators added in the back office (#390). Those in PPAP_PLATFORM_OPERATORS stay as the fallback it cannot remove.
+    ops_operators: str = Field(default="", alias="PPAP_OPS_OPERATORS")
     # People the platform has commissioned to prepare rule clarifications (reviews, proposed wording, readings) in an
     # enterprise. They cannot send, confirm or publish anything; a platform operator does that.
     clause_reviewers: str = Field(default="", alias="PPAP_CLAUSE_REVIEWERS")
@@ -307,8 +309,11 @@ class Settings(BaseSettings):
             identities.add((tenant_key, subject))
         return frozenset(identities)
 
-    def platform_operator_identities(self) -> frozenset[tuple[str, str]]:
+    def fallback_operator_identities(self) -> frozenset[tuple[str, str]]:
         return self._identities(self.platform_operators, "PPAP_PLATFORM_OPERATORS")
+
+    def platform_operator_identities(self) -> frozenset[tuple[str, str]]:
+        return self.fallback_operator_identities() | self._identities(self.ops_operators, "PPAP_OPS_OPERATORS")
 
     def platform_operator(self, tenant_key: str, subject: str) -> bool:
         return (tenant_key, subject) in self.platform_operator_identities()

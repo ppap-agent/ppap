@@ -38,6 +38,8 @@ from product.writeback_targets import MeegoFirstTaskExists
 RETRIES = 5
 NO_ACCESS = {"meego_access_denied", "meego_user_inactive", "meego_work_item_not_found", "meego_auth_failed"}
 WAIT = timedelta(seconds=3)
+# While the back office pauses intake to switch models, a submission is taken up again this often.
+PAUSED = timedelta(seconds=60)
 # The file check that takes pictures (``Store.accept_file_validation``): 联电's sample photos, by their preset.
 PHOTO_SCOPE = {"customer_preference": "UAES", "preset_key": "U13"}
 
@@ -184,6 +186,11 @@ class SubmissionPreparer:
             self._retry(claimed, sid, row["state"], exc.code)
             return
         except Exception as exc:  # noqa: BLE001 - one preparation never stops the others
+            if isinstance(exc, ValueError) and str(exc) == "intake_paused":
+                # The platform is switching models: the submission waits for intake to resume, not counted as a failure.
+                submissions.release(self.store, claimed, delay=PAUSED, payload={"failures": int(claimed.get("failures") or 0)})
+                emit("meego_submission_deferred", code="intake_paused")
+                return
             emit("meego_submission_step_failed", level=logging.WARNING, code=type(exc).__name__)
             self._retry(claimed, sid, row["state"], "meego_unavailable")
             return
@@ -358,6 +365,8 @@ class SubmissionPreparer:
         except KeyError:
             self._end(sid, "meego_access_denied")
         except ValueError as exc:
+            if str(exc) == "intake_paused":
+                raise
             self._end(sid, str(exc) or "no_auditable_files")
         if not submissions.record(self.store, sid, draft_id=task_id):
             # Replaced while preparing: what it prepared is closed with it.
@@ -381,6 +390,8 @@ class SubmissionPreparer:
         except KeyError:
             self._end(sid, "meego_access_denied")
         except ValueError as exc:
+            if str(exc) == "intake_paused":
+                raise
             if str(exc) != "submission_closed":
                 self._end(sid, str(exc))
         return None
@@ -421,6 +432,8 @@ class SubmissionPreparer:
         except KeyError:
             submissions.block(self.store, sid, "meego_access_denied", states=("waiting",))
         except ValueError as exc:
+            if str(exc) == "intake_paused":
+                raise
             if str(exc) != "submission_closed":
                 submissions.block(self.store, sid, str(exc), states=("waiting",))
 
@@ -439,12 +452,12 @@ class SubmissionPreparer:
         ]
 
 
-def run_meego_submissions(preparer: SubmissionPreparer, stop: threading.Event) -> None:
+def run_meego_submissions(preparer: SubmissionPreparer, stop: threading.Event, settings=None) -> None:
     worker_ident = "api-submission-" + str(uuid.uuid4())
     while not stop.is_set():
         worked = False
         try:
-            worked = preparer.run_once(worker_ident)
+            worked = (settings is None or settings.meego_enabled()) and preparer.run_once(worker_ident)
         except Exception:
             emit("meego_submission_unavailable", level=logging.WARNING)
         stop.wait(0.05 if worked else 1)

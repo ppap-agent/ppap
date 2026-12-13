@@ -44,6 +44,7 @@ const messages: Record<string,string> = {
   rule_required: '请为待审文件选择规则。', target_required: '请添加至少一份待审文件。', review_conflict: '复核已被更新，请刷新后核对。',
   draft_already_accepted: '此草稿已提交，请打开对应审核。',
   model_configuration_changed: '系统设置已更新，本次操作未被接收。请重新开始。',
+  intake_paused: '平台正在切换模型，暂停受理新的审核，请稍后再试。',
   feedback_revision_conflict: '规则说明已被更新，请读取最新依据后再核对。',
   feedback_scope_conflict: '本次说明超出了可修改范围，请核对文件与要求。',
   feedback_question_expired: '该问题已随分析依据改变，请读取当前问题。',

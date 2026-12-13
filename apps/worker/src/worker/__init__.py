@@ -14,6 +14,7 @@ from product.db import connect
 from product.logs import bind, emit, reset
 from product.logs import configure as configure_logs
 from product.rules import FILE_PREPARATION_KINDS
+from product.runtime_config import service_runtime
 from product.settings import get_settings
 from product.store import AuthStore
 
@@ -271,9 +272,13 @@ def run_core_round(store: AuthStore, claimed, work, ident: str = "") -> tuple[di
 def run() -> None:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    # Engine/OCR clients read this same process-lifetime settings object.
-    # Configuration changes require a new process, not a hot mutation.
+    # Engine/OCR clients read this same process-lifetime settings object. The back office's configuration is loaded
+    # before it is built and refreshed in place while jobs run (#390); a job already running keeps going.
+    config_runtime = service_runtime()
     settings = get_settings()
+    if config_runtime is not None:
+        config_runtime.attach(settings)
+        config_runtime.start(threading.Event())
     configure_logs(settings)
     ident = worker_id(settings.worker_id)
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

@@ -29,16 +29,18 @@ type State = (typeof settlementStates)[number]
 const number = (value: number) => value.toLocaleString('zh-CN')
 const zoneLabel = (zone: string) => ({'Asia/Shanghai': '北京时间'} as Record<string, string>)[zone] || zone
 const channelLabels = {meego: '飞书项目', other: '其他'} as const
-const plainClick = (event: MouseEvent) => event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
+export const plainClick = (event: MouseEvent) => event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
 
-function go(url: string, replace = false) {
+export function go(url: string, replace = false) {
   history[replace ? 'replaceState' : 'pushState'](null, '', url)
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
+// Back-office pages whose address would otherwise read as an enterprise.
+const reserved = new Set(['config', 'changes', 'operators'])
 const tenantAddress = (key: string) => `/ops/${encodeURIComponent(key)}`
 function readTenant() {
   const match = /^\/ops\/([^/]+)\/?$/.exec(location.pathname)
-  return match ? decodeURIComponent(match[1]) : null
+  return match && !reserved.has(match[1]) ? decodeURIComponent(match[1]) : null
 }
 function writeParams(update: Record<string, string>) {
   const url = new URL(location.href)
@@ -47,7 +49,7 @@ function writeParams(update: Record<string, string>) {
 }
 
 /** One read of the back office: the last good answer stays on screen while a refresh runs or fails. */
-function useOpsRead<T>(path: string, onDenied: () => void) {
+export function useOpsRead<T>(path: string, onDenied: () => void, failure = '用量读取未完成。') {
   const denied = useRef(onDenied)
   useEffect(() => {denied.current = onDenied}, [onDenied])
   const [data, setData] = useState<T | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState(''), [missing, setMissing] = useState<'' | 'absent' | 'legacy'>(''), [revision, setRevision] = useState(0)
@@ -60,10 +62,10 @@ function useOpsRead<T>(path: string, onDenied: () => void) {
       const status = (cause as {status?: number}).status
       if (status === 403) denied.current()
       else if (status === 404) {setMissing((cause as {code?: string}).code === 'legacy_unavailable' ? 'legacy' : 'absent'); setData(null)}
-      else if (status !== 401) setError(cause instanceof Error ? cause.message : '用量读取未完成。')
+      else if (status !== 401) setError(cause instanceof Error ? cause.message : failure)
     }).finally(() => {if (epoch.current === run) setLoading(false)})
     return () => {epoch.current += 1}
-  }, [path, revision])
+  }, [path, revision, failure])
   return {data, loading, error, missing, reload: useCallback(() => setRevision(value => value + 1), [])}
 }
 
@@ -77,7 +79,7 @@ export function OpsUsage({onDenied}: {onDenied: () => void}) {
   return tenant ? <TenantUsage key={tenant} tenantKey={tenant} address={address} onDenied={onDenied}/> : <UsageOverview address={address} onDenied={onDenied}/>
 }
 
-function Refresh({loading, onClick, label}: {loading: boolean; onClick: () => void; label: string}) {
+export function Refresh({loading, onClick, label}: {loading: boolean; onClick: () => void; label: string}) {
   return <Button variant="outline" type="button" size="icon-sm" aria-label={label} disabled={loading} onClick={onClick}><Icon icon={iconArrowsRotate} className={cn(loading && 'animate-spin motion-reduce:animate-none')}/></Button>
 }
 

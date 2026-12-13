@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 
 from product.db import connect
 from product.files import ObjectExists, ObjectMissing
+from product.runtime_config import ensure_intake_open
 from product.storage import S3Objects
 from product.suites import MAX_OBJECT_BYTES, ResolvedSuite, SuiteRevision, content_digest, resolve_suite, resolved_digest, validate_content
 
@@ -235,6 +236,7 @@ def freeze_round_execution(store, conn, principal, *, round_id: str, prepared: l
     from audit.standard_suites import library_revision
 
     library = library_revision()
+    ensure_intake_open(conn)
     identity = store.model_identity(principal.tenant_id, conn=conn)
     policy = store.settings.deep_execution_policy(identity)
     targets = freeze_selected_targets(store, conn, prepared)

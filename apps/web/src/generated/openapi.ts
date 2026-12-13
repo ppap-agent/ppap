@@ -1425,6 +1425,92 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ops/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Config */
+        get: operations["ops_config_ops_config_get"];
+        /** Ops Config Change */
+        put: operations["ops_config_change_ops_config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/config/revert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ops Config Revert */
+        post: operations["ops_config_revert_ops_config_revert_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/config/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Config Revisions */
+        get: operations["ops_config_revisions_ops_config_revisions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/operators": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Operators */
+        get: operations["ops_operators_ops_operators_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/operators/candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Operator Candidates */
+        get: operations["ops_operator_candidates_ops_operators_candidates_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ops/usage": {
         parameters: {
             query?: never;
@@ -3539,6 +3625,30 @@ export interface components {
              */
             state: "none" | "trial" | "charged" | "pending" | "processing" | "unknown";
         };
+        /** ConfigChange */
+        ConfigChange: {
+            /** Base Revision */
+            base_revision: number;
+            /** Confirm Secrets */
+            confirm_secrets?: string[];
+            /** Secrets */
+            secrets?: {
+                [key: string]: string | null;
+            };
+            /** Values */
+            values?: {
+                [key: string]: string | null;
+            };
+        };
+        /** ConfigRevert */
+        ConfigRevert: {
+            /** Base Revision */
+            base_revision: number;
+            /** Confirm Secrets */
+            confirm_secrets?: string[];
+            /** Target Revision */
+            target_revision: number;
+        };
         /** Coverage */
         Coverage: {
             /** Checked */
@@ -4179,6 +4289,120 @@ export interface components {
             /** Intents */
             intents: components["schemas"]["OpenIntent"][];
         };
+        /** OpsCandidates */
+        OpsCandidates: {
+            /** People */
+            people: components["schemas"]["OpsPerson"][];
+        };
+        /** OpsConfig */
+        OpsConfig: {
+            /** Bootstrap */
+            bootstrap: components["schemas"]["OpsConfigBootstrap"][];
+            /** Instances */
+            instances: components["schemas"]["OpsConfigInstance"][];
+            intake: components["schemas"]["OpsIntake"];
+            /** Items */
+            items: components["schemas"]["OpsConfigItem"][];
+            /** May Change Until */
+            may_change_until: string | null;
+            revision: components["schemas"]["OpsConfigRevision"] | null;
+        };
+        /**
+         * OpsConfigBootstrap
+         * @description Kept in the deployment: only its name and where it is.
+         */
+        OpsConfigBootstrap: {
+            /** Location */
+            location: string;
+            /** Name */
+            name: string;
+        };
+        /** OpsConfigChange */
+        OpsConfigChange: {
+            /** After */
+            after: string | null;
+            /** Before */
+            before: string | null;
+            /** Name */
+            name: string;
+            /** Secret */
+            secret: boolean;
+        };
+        /** OpsConfigHistory */
+        OpsConfigHistory: {
+            /** People */
+            people: {
+                [key: string]: string;
+            };
+            /** Revisions */
+            revisions: components["schemas"]["OpsConfigRevision"][];
+        };
+        /** OpsConfigInstance */
+        OpsConfigInstance: {
+            /** Container */
+            container: string;
+            /** Failure */
+            failure: string | null;
+            /** Pod */
+            pod: string;
+            /** Reported At */
+            reported_at: string;
+            /** Reporting */
+            reporting: boolean;
+            /** Revision */
+            revision: number;
+            /** Started At */
+            started_at: string;
+        };
+        /**
+         * OpsConfigItem
+         * @description A configuration the back office holds. A secret shows only whether it is set and its fingerprint, never a value.
+         */
+        OpsConfigItem: {
+            /** Execution */
+            execution: boolean;
+            /** Fingerprint */
+            fingerprint: string | null;
+            /** Group */
+            group: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "text" | "bool" | "int" | "json" | "url" | "list" | "effort" | "operators";
+            /** Label */
+            label: string;
+            /** Name */
+            name: string;
+            /** Secret */
+            secret: boolean;
+            /** Set */
+            set: boolean;
+            /** Value */
+            value: string | null;
+        };
+        /**
+         * OpsConfigRevision
+         * @description One stored revision: who made it (imported first), when, and what it changed. Secrets appear as fingerprints.
+         */
+        OpsConfigRevision: {
+            /** Author */
+            author: string;
+            /** Changes */
+            changes: components["schemas"]["OpsConfigChange"][];
+            /** Created At */
+            created_at: string;
+            /** Id */
+            id: number;
+            /** Imported */
+            imported: boolean;
+            /** Reverted To */
+            reverted_to: number | null;
+        };
+        /** OpsConfigSaved */
+        OpsConfigSaved: {
+            revision: components["schemas"]["OpsConfigRevision"];
+        };
         /** OpsFreeQuota */
         OpsFreeQuota: {
             /** Total */
@@ -4195,6 +4419,13 @@ export interface components {
             /** Points */
             points: number;
             states: components["schemas"]["OpsUsageStates"];
+        };
+        /** OpsIntake */
+        OpsIntake: {
+            /** Paused */
+            paused: boolean;
+            /** Unfinished */
+            unfinished: number;
         };
         /** OpsLegacyAvailability */
         OpsLegacyAvailability: {
@@ -4221,6 +4452,24 @@ export interface components {
             paid_points: number | null;
             /** Trial Points */
             trial_points: number;
+        };
+        /** OpsOperators */
+        OpsOperators: {
+            /** Operators */
+            operators: components["schemas"]["OpsPerson"][];
+            /** Revision */
+            revision: number | null;
+        };
+        /** OpsPerson */
+        OpsPerson: {
+            /** Enterprise */
+            enterprise: string | null;
+            /** Fallback */
+            fallback: boolean;
+            /** Identity */
+            identity: string;
+            /** Name */
+            name: string;
         };
         /**
          * OpsTenantUsage
@@ -9027,6 +9276,163 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_config_ops_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsConfig"];
+                };
+            };
+        };
+    };
+    ops_config_change_ops_config_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsConfigSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_config_revert_ops_config_revert_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigRevert"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsConfigSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_config_revisions_ops_config_revisions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsConfigHistory"];
+                };
+            };
+        };
+    };
+    ops_operators_ops_operators_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsOperators"];
+                };
+            };
+        };
+    };
+    ops_operator_candidates_ops_operators_candidates_get: {
+        parameters: {
+            query: {
+                q: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsCandidates"];
                 };
             };
             /** @description Validation Error */

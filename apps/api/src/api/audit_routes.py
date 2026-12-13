@@ -47,6 +47,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 "round_signed",
                 "review_hint_response_conflict",
                 "model_configuration_changed",
+                "intake_paused",
                 "task_input_locked",
                 "writeback_target_conflict",
                 "validation_scope_mismatch",

@@ -88,6 +88,7 @@ from product.rules import (
     FILE_PREPARATION_KINDS,
     customer_scope,
 )
+from product.runtime_config import ensure_intake_open
 from product.settings import Settings
 from product.storage import S3Objects
 from product.store.meego_approvals import ApprovalRequired, close_other_drafts, in_flight
@@ -1090,6 +1091,9 @@ class AuthStore:
                 prepared = self._prepared_items(conn, principal, [{"file_version_id": payload["source_file_version_id"], "role": "reference"}])
                 if prepared[0]["file_id"] != payload["source_file_id"]:
                     raise KeyError("missing")
+                # A retry of a check already accepted reads it back even while intake is paused.
+                if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s", (job_id,)).fetchone() is None:
+                    ensure_intake_open(conn)
                 payload["model_identity"] = self.model_identity(principal.tenant_id, conn=conn)
                 conn.execute(
                     """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status)
@@ -1549,6 +1553,7 @@ class AuthStore:
                 chosen = typed[0]
             analysis_id = (receipt_id or str(uuid.uuid4())) if row["selection"] == "selected" else None
             if analysis_id:
+                ensure_intake_open(conn)
                 payload = {
                     "task_id": task_id,
                     "initiating_user_id": principal.user_id,

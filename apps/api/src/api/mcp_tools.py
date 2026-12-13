@@ -39,6 +39,7 @@ _SAY = {
     "feishu_user_token_missing": "当前连接没有飞书授权。请用户重新连接 PPAP 并用飞书登录。",
     "provider_reauthorization_required": "飞书授权已失效。请用户重新登录飞书并重新连接 PPAP。",
     "denied_by_user": "用户在网页上拒绝了这次操作。",
+    "intake_paused": "平台正在切换模型，暂停受理新的审核，请稍后再试。请告诉用户稍后再发起。",
     "confirmation_retired": "这次操作是按旧的确认方式发起的，已经失效。请用新的 request_id 重新发起，由用户在网页完成。",
     "proposal_outdated": "这一步已经变化。请读取任务的最新状态，再按 next 继续。",
     "request_conflict": "这个 request_id 已经用于另一次不同的请求。请为新的请求生成一个新的随机 UUID。",

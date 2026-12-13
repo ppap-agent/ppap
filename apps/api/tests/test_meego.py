@@ -1383,6 +1383,29 @@ def test_an_unavailable_audited_field_stops_partial_audits_without_charging(auth
         assert client.get(ITEM + "/summary", headers=supplier).json()["can_submit"]
 
 
+def test_a_submission_waits_while_the_back_office_pauses_intake_and_goes_on_after(auth_store_factory, monkeypatch):
+    from product import runtime_config as rc
+
+    def paused(store, value: str) -> None:
+        with store._conn() as conn:
+            found = rc.current(conn) or rc.import_environ(conn, {}, rc.encryption_key({}))
+            rc.write(conn, found, {**found.values, rc.INTAKE_PAUSED: value}, found.secrets, author=("运营人员", "isolated-dev-a", "ou_alice"))
+
+    with NativeSpace(auth_store_factory, monkeypatch) as space:
+        supplier = space.enter(space.supplier_key)
+        space.configure()
+        paused(space.seed, "true")
+        request_id = str(uuid.uuid4())
+        assert space.submit(supplier, request_id).status_code == 202
+        # While models are switched it is taken up again and again, never ended or counted as a failure.
+        with pytest.raises(AssertionError, match="did not end"):
+            space.prepare()
+        assert space.submission(request_id)[:2] == ("preparing", None)
+        paused(space.seed, "false")
+        space.prepare()
+        assert space.submission(request_id)[0] == "waiting"
+
+
 def test_a_submission_whose_materials_changed_before_acceptance_is_not_accepted_and_charges_nothing(auth_store_factory, monkeypatch):
     """The round's conclusion speaks for exactly the attachments preparing read: one added (or removed) while the
     submission waits would leave it with no conclusion, so it is not accepted, and the widget says so meanwhile."""

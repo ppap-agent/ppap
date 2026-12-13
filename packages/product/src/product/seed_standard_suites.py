@@ -128,9 +128,11 @@ def main() -> None:
     parser.add_argument("--verify-release", action="store_true", help="Read back new audits’ exact rule, checker and binding. Alone, uses the API role and never writes.")
     args = parser.parse_args()
     if args.verify_release and not args.apply:
+        from product.runtime_config import load_for_job
         from product.settings import Settings
         from product.store.suites import SuiteStore
 
+        load_for_job("api")
         print(json.dumps({"effective": readback_repository_release(SuiteStore(Settings(), role="api"))}, ensure_ascii=False))
         return
     if not args.apply:
@@ -144,9 +146,12 @@ def main() -> None:
             )
         )
         return
+    from product.runtime_config import load_for_job
     from product.settings import Settings
     from product.store.suites import SuiteStore
 
+    # The back office holds the configuration this job reads, as for the services (#390).
+    load_for_job("migrator")
     store = SuiteStore(Settings(), role="migrator")
     seeded = seed_standard_suites(store)
     result = {"seeded": seeded, "effective": readback_repository_release(store)} if args.verify_release else seeded

@@ -32,7 +32,7 @@ export default defineConfig({
       configureServer(server) {
         server.middlewares.use((req, res, next) => {
           const url = new URL(req.url || '/', 'http://127.0.0.1')
-          // The back office is one page at /ops and /ops/<enterprise>, as the production server answers it.
+          // The back office is one page at /ops and /ops/<one segment> (an enterprise or a back-office page), as the production server answers it.
           if (url.pathname === '/ops' || /^\/ops\/[^/.]+\/?$/.test(url.pathname)) {
             req.url = '/ops.html' + url.search
             next()

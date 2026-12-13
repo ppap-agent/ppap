@@ -1695,6 +1695,95 @@ class OpsTenantUsageDetail(TypedDict):
     legacy_records: list[OpsLegacyRecord] | None
 
 
+class OpsConfigChange(TypedDict):
+    name: str
+    secret: bool
+    before: str | None
+    after: str | None
+
+
+class OpsConfigRevision(TypedDict):
+    """One stored revision: who made it (imported first), when, and what it changed. Secrets appear as fingerprints."""
+
+    id: int
+    created_at: str
+    author: str
+    imported: bool
+    reverted_to: int | None
+    changes: list[OpsConfigChange]
+
+
+class OpsConfigItem(TypedDict):
+    """A configuration the back office holds. A secret shows only whether it is set and its fingerprint, never a value."""
+
+    name: str
+    label: str
+    group: str
+    kind: Literal["text", "bool", "int", "json", "url", "list", "effort", "operators"]
+    secret: bool
+    execution: bool
+    set: bool
+    value: str | None
+    fingerprint: str | None
+
+
+class OpsConfigBootstrap(TypedDict):
+    """Kept in the deployment: only its name and where it is."""
+
+    name: str
+    location: str
+
+
+class OpsConfigInstance(TypedDict):
+    pod: str
+    container: str
+    revision: int
+    failure: str | None
+    started_at: str
+    reported_at: str
+    reporting: bool
+
+
+class OpsIntake(TypedDict):
+    paused: bool
+    unfinished: int
+
+
+class OpsConfig(TypedDict):
+    revision: OpsConfigRevision | None
+    items: list[OpsConfigItem]
+    bootstrap: list[OpsConfigBootstrap]
+    instances: list[OpsConfigInstance]
+    intake: OpsIntake
+    # Until when this sign-in may change configuration; after it the person signs in again.
+    may_change_until: str | None
+
+
+class OpsConfigHistory(TypedDict):
+    revisions: list[OpsConfigRevision]
+    people: dict[str, str]
+
+
+class OpsPerson(TypedDict):
+    identity: str
+    name: str
+    enterprise: str | None
+    fallback: bool
+
+
+class OpsOperators(TypedDict):
+    revision: int | None
+    operators: list[OpsPerson]
+
+
+class OpsCandidates(TypedDict):
+    people: list[OpsPerson]
+
+
+class OpsConfigSaved(TypedDict):
+    revision: OpsConfigRevision
+
+
 class AuditUsagePage(TypedDict):
     """Read-only projection; date windows use summary.timezone, not browser time."""
 

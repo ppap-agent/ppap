@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -76,12 +76,13 @@ ModelResolver = Callable[[ModelPurpose], ModelAccess]
 _ACCESS: ContextVar[ModelResolver | None] = ContextVar("model_resolver", default=None)
 
 
-def _env(name: str) -> str:
-    return os.environ.get(name, "").strip()
+def platform_model_access(purpose: ModelPurpose, environ: Mapping[str, str] | None = None) -> ModelAccess:
+    """The platform model for one use, read from this process's configuration (or from `environ` to check a change)."""
+    source = os.environ if environ is None else environ
 
+    def _env(name: str) -> str:
+        return source.get(name, "").strip()
 
-def platform_model_access(purpose: ModelPurpose) -> ModelAccess:
-    """The platform model for one use, read from this process's deployment configuration."""
     isolated = (_env("PPAP_PROFILE") or "isolated-dev") == "isolated-dev"
     text_url = _env("PPAP_MODEL_TEXT_BASE_URL") or (ISOLATED_DEV_LLM_BASE_URL if isolated else "")
     text_model = _env("PPAP_MODEL_TEXT_MODEL") or (ISOLATED_DEV_LLM_MODEL if isolated else "")
