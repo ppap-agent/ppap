@@ -1,7 +1,7 @@
 // 「PPAP 批准计划」: the space's navigation page where a space admin decides which submissions are audited, up to how
 // many PPAP points. What needs the admin comes first: submissions waiting for approval and results not written into
 // their work items. The entry is visible to every member; PPAP shows the plan to space admins only.
-import { Banner, Button, Descriptions, Empty, InputNumber, Spin, Table, Tag, Typography } from '@douyinfe/semi-ui';
+import { Banner, Button, Empty, InputNumber, Spin, Table, Tag, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { labeled } from '../../shared/column';
 import { confirm, toast, useReturn } from '../../shared/feedback';
@@ -264,11 +264,14 @@ function ApprovalPlan() {
     <section aria-label="本空间批准">
       <Text strong>本空间批准</Text>
       {spaceApproval ? <>
-        <Descriptions layout="horizontal" column={3} size="small" data={[
-          { key: '剩余点数', value: number(plan.points.remaining) },
-          { key: '本空间', value: usage(spaceApproval) },
-          { key: '批准', value: approvedBy(spaceApproval) },
-        ]} />
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))', gap: '12px 24px', overflowWrap: 'anywhere' }}>
+          <div><Text type="secondary">企业可用点数</Text><div>{number(plan.points.remaining)} 点</div></div>
+          <div><Text type="secondary">本空间批准剩余</Text>
+            <div>{spaceApproval.max_points == null ? '不设上限' : number(Math.max(0, spaceApproval.max_points - spaceApproval.used_points)) + ' 点'}</div>
+            <Text type="tertiary">{usage(spaceApproval)}</Text>
+          </div>
+          <div><Text type="secondary">批准人</Text><div>{approvedBy(spaceApproval)}</div></div>
+        </div>
         {capEditor(spaceApproval) || <div className="ppap-row">
           {exhausted(spaceApproval)
             ? <Button theme="solid" type="primary" disabled={busy} onClick={() => startEditing(spaceApproval)}>提高上限</Button>

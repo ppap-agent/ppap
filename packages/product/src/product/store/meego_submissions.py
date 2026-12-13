@@ -1,7 +1,7 @@
 """Submissions from a Feishu Project space, the space settings they follow, and what a work item shows (ADR 0003).
 
 A space says, per work item type, whose rules apply (the customer), which attachment field holds which document type
-or is only compared against, and where a review's result is written in the customer's own fields. A supplier only
+or is only compared against, and which native result to read in the customer's own fields. A supplier only
 submits. The submission is 'preparing' while the server, as that supplier, reads the bound fields, prepares the task
 and confirms it through the space's approvals; it then waits for approval, is accepted, or is blocked with the reason.
 A work item has one submission in hand at a time: a new one replaces the one preparing or waiting, and none is taken
@@ -50,12 +50,10 @@ KIND = "meego_submission"
 PREPARATION_LIMIT = timedelta(hours=6)
 # What a submission keeps of each file it read (``meego_submissions.materials``).
 MATERIAL_KEYS = ("field_key", "field_name", "uid", "name", "type_code", "reference")
-# Why a round's conclusion stops standing: its files changed, the node it was handed in from is under way again by
-# other means, or its reviewer returned it.
-VOID_CAUSES = ("materials", "reopened", "returned")
+VOID_CAUSES = ("materials", "reopened")
 HANDIN_STATES = ("done", "refused", "unknown")
 # What 「PPAP 审核结论」 must hold for the hand-in node to be completed (ADR 0003, ruling 3).
-PASSING = frozenset({"符合", "待审核", "人工放行"})
+PASSING = frozenset({"符合", "待审核"})
 
 # What a person reads when a submission cannot be made or ends without its audit starting: what happened, and what to
 # do or whom to ask.
@@ -72,7 +70,6 @@ REASONS = {
     "node_done": "本节点已完成，资料已递交。",
     "work_item_ended": "工作项已结束，不能再提交。",
     "node_not_started": "本节点还没开始，现在上传的文件不会保存。等节点开始后再上传文件、提交。",
-    "release_unverified": "原放行记录与当前流程无法对应，已暂停递交。请由资料评审负责人核实放行。",
     "meego_unreadable": "暂时读不到飞书项目，请稍后再点。",
     "node_not_recognized": "认不出这个控件所在的节点，这次没有提交，请刷新页面后再点。",
     "points_insufficient": "企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。",
@@ -116,14 +113,6 @@ class SettingsRefused(ValueError):
 
 _INVALID = "设置的内容不完整，请刷新页面后重新保存。"
 _GONE = "有一个选中的栏在飞书项目里找不到了，请刷新页面后重新选择。"
-# Where a review's result goes: what each field is for, and the kinds of field it may be (``meego_configuration.catalog``).
-_REVIEW_KINDS = {
-    "approval_field_key": ("认可状态", ("select",), "单选栏"),
-    "category_field_key": ("条件认可分类", ("select", "text"), "单选栏或文本栏"),
-    "deadline_field_key": ("条件认可截止日期", ("date",), "日期栏"),
-    "list_field_key": ("条件认可清单", ("attachment",), "附件栏"),
-}
-_OPTIONS = ("approved_option", "conditional_option", "rejected_option")
 
 
 def offered_customers() -> list[dict]:
@@ -172,7 +161,7 @@ def _settings_row(conn, space: Space, type_key: str) -> dict | None:
 
 def space_settings(product, space: Space, type_key: str) -> dict | None:
     """What the space chose for one work item type, or None when nothing is chosen yet: ``{"customer", "type_fields":
-    [{"field_key", "type_code", "reference"}], "review_fields": {the seven keys of REVIEW_FIELDS, None where nothing is
+    [{"field_key", "type_code", "reference"}], "review_fields": {the keys of REVIEW_FIELDS, None where nothing is
     chosen}, "updated_by", "updated_at"}``."""
     with product._conn() as conn:
         return _settings_public(conn, product, _settings_row(conn, space, type_key))
@@ -196,25 +185,9 @@ def configured_types(product, space: Space) -> list[str]:
 
 
 def check_review_fields(review: Mapping, known: Mapping[str, Mapping]) -> None:
-    """A destination is optional. Once chosen, it must represent every outcome, including on retries."""
-    for key, (purpose, kinds, kind_name) in _REVIEW_KINDS.items():
-        field_key = review.get(key)
-        if field_key is None:
-            continue
-        if field_key not in known:
-            raise SettingsRefused("field_type_mismatch", _GONE)
-        if known[field_key].get("type") not in kinds:
-            raise SettingsRefused("field_type_mismatch", f"「{known[field_key].get('name') or field_key}」的类型不对：{purpose}要选{kind_name}。")
-    if review.get("approval_field_key") and review["approval_field_key"] == review.get("category_field_key"):
-        raise SettingsRefused("field_bound_twice", "认可状态和条件认可分类需要各用一个栏，请另选或清空其中一项。")
-    options = [review[key] for key in _OPTIONS if review.get(key)]
-    if options or review.get("approval_field_key"):
-        approval = review.get("approval_field_key")
-        if approval is None:
-            raise SettingsRefused("approval_options_invalid", "先选认可状态栏，再选它的三个选项。")
-        offered = {str(option.get("value")) for option in known[approval].get("options") or ()}
-        if len(set(options)) != len(_OPTIONS) or not set(options) <= offered:
-            raise SettingsRefused("approval_options_invalid", f"三种结果要各选「{known[approval].get('name') or approval}」里的一个选项，不能重复，请重新选择。")
+    key = review.get("approval_field_key")
+    if key and known.get(key, {}).get("type") != "select":
+        raise SettingsRefused("field_type_mismatch", "认可状态要选当前工作项类型的单选栏。")
 
 
 def _checked_settings(settings: object, catalog: Sequence[Mapping]) -> tuple[str, list[dict], dict]:
@@ -252,8 +225,7 @@ def _checked_settings(settings: object, catalog: Sequence[Mapping]) -> tuple[str
         if not row["reference"] and audited.count(row["type_code"]) > 1:
             raise SettingsRefused("invalid_space_settings", f"「{names.get(row['type_code'], row['type_code'])}」选了不止一个栏，一种文件只能放在一个栏里。")
     review = {key: (review.get(key) or None) for key in REVIEW_FIELDS}
-    # One field holds one thing: a document type, a kind compared against, or the condition list PPAP uploads.
-    chosen = [row["field_key"] for row in rows] + ([review["list_field_key"]] if review["list_field_key"] else [])
+    chosen = [row["field_key"] for row in rows]
     for field_key in chosen:
         if field_key not in known:
             raise SettingsRefused("field_not_attachment", _GONE)
@@ -268,13 +240,13 @@ def _checked_settings(settings: object, catalog: Sequence[Mapping]) -> tuple[str
 
 def save_space_settings(product, principal: Principal, space: Space, type_key: str, settings: object, catalog: Sequence[Mapping]) -> dict:
     """Save a space administrator's choice for one work item type, replacing what was chosen before: the customer, what
-    each attachment field holds, and where a review's result is written. Returns it as ``space_settings`` does.
+    each attachment field holds, and which native result to read. Returns it as ``space_settings`` does.
 
     ``settings`` is ``{"customer", "type_fields": [{"field_key", "type_code", "reference"}], "review_fields": {...}}``;
     ``catalog`` the type's fields as ``MeegoConfiguration.prepare`` read them just now. An audited field's type is one
     of the customer's, each type in one field at most; a field only compared against names its kind
     (``REFERENCE_KINDS``), and one kind may sit in several fields; no field is chosen twice, the condition list's
-    included. The review fields may all be empty: what is not chosen is not written. ``SettingsRefused`` says what
+    included. Reading a native result is optional. ``SettingsRefused`` says what
     cannot be saved; nothing is saved then.
     """
     customer, rows, review = _checked_settings(settings, catalog)
@@ -614,7 +586,7 @@ def items_round(conn, round: dict | None) -> str | None:
 def round_items(conn, tenant_id: str, object_ref: str, visible: set[tuple[str, str]], files: Sequence[Mapping]) -> dict:
     """The supplier's items of the work item's latest round as the node control lists them, by the same test as
     ``items_round``. Nothing is computed again: they are the copy the round's records were written from. What the SQE
-    takes a stance on is not listed: only the owner of the node that follows reads it (``meego_review.pending_items``)."""
+    takes a stance on is not listed: Feishu controls visibility of the review field."""
     row = latest_round(conn, tenant_id, object_ref)
     kept = kept_items(conn, str(row["id"])) if row is not None and row["execution"] in {"completed", "failed"} else None
     if row is None or kept is None:
@@ -685,27 +657,14 @@ def in_hand_changed(conn, tenant_id: str, object_ref: str, files: Sequence[Mappi
 
 
 def handoff(conn, tenant_id: str, object_ref: str) -> dict | None:
-    """The work item's latest accepted round as handing in and reviewing read it; None when it has no round.
-
-    ``{"round_id", "node_key"`` (the state key of the node it was submitted from; None on rounds kept before that
-    was)``, "handin"`` ("done", "refused", "unknown", or None while nobody tried)``, "handin_reason"`` (why it was not
-    done: ``{"code", "fields"}`` as ``meego_writeback.refusal_of`` gives it, else None)``, "handin_by"`` (the user key
-    it was last tried as)``, "handed_at"`` (when Feishu Project says the node finished)``, "voided"`` (None, or why the
-    conclusion no longer stands: "materials", "reopened", "returned")``, "voided_at", "review_state"`` and
-    ``"review_decision"`` (the round's review, None without one)``, "submitter_key"`` and ``"submitted_by"`` (who
-    submitted it: their Feishu Project user key and their user id)``, "materials"`` (the files it read, as kept; None
-    when not known)``}``. ``product.meego_review.mode`` takes it as it is.
-    """
+    """The current accepted submission and its delivery receipt."""
     latest = latest_round(conn, tenant_id, object_ref)
     if latest is None:
         return None
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """SELECT s.node_key, s.handin, s.handin_reason, s.handin_by, s.handed_at, s.void_cause, s.voided_at, s.materials, s.user_key, s.submitted_by::text AS submitted_by,
-                      v.state AS review_state, v.decision AS review_decision, v.node_key AS review_node_key, v.created_at AS review_created_at,
-                      v.steps->'target'->'binding' AS review_binding, v.steps->'node'->>'began_at' AS review_began_at,
-                      coalesce(v.steps->'observed_completion'->>'at', v.steps->'node'->>'at') AS review_finished_at
-               FROM product.meego_submissions s LEFT JOIN product.meego_reviews v ON v.round_id = s.round_id AND v.tenant_id = s.tenant_id
+            """SELECT s.created_at, s.node_key, s.handin, s.handin_reason, s.handin_by, s.handed_at, s.void_cause, s.voided_at, s.materials, s.user_key, s.submitted_by::text AS submitted_by
+               FROM product.meego_submissions s
                WHERE s.round_id = %s AND s.tenant_id = %s AND s.state = 'accepted'
                  AND NOT EXISTS (SELECT 1 FROM product.meego_installations i
                                   WHERE i.plugin_id = s.plugin_id AND i.project_key = split_part(s.object_ref, '/', 1)
@@ -722,18 +681,11 @@ def handoff(conn, tenant_id: str, object_ref: str) -> dict | None:
         "node_key": row.get("node_key"),
         "handin": row.get("handin"),
         "handin_reason": {"code": str(reason.get("code") or "other"), "fields": [str(name) for name in reason.get("fields") or ()]} if isinstance(reason, dict) and reason.get("code") else None,
-        "release": reason.get("release") if isinstance(reason, dict) and isinstance(reason.get("release"), dict) else None,
         "handin_by": row.get("handin_by"),
         "handed_at": row.get("handed_at"),
+        "submitted_at": row["created_at"],
         "voided": row.get("void_cause"),
         "voided_at": row.get("voided_at"),
-        "review_state": row.get("review_state"),
-        "review_decision": row.get("review_decision"),
-        "review_node_key": row.get("review_node_key"),
-        "review_created_at": row.get("review_created_at"),
-        "review_binding": row.get("review_binding"),
-        "review_began_at": row.get("review_began_at"),
-        "review_finished_at": row.get("review_finished_at"),
         "submitter_key": row.get("user_key"),
         "submitted_by": row.get("submitted_by"),
         "materials": row.get("materials"),
@@ -755,17 +707,14 @@ def handin_shown(handed: Mapping | None, flow: Mapping | None) -> dict | None:
     }
 
 
-def mark_handin(conn, round_id: str, state: str, *, reason: Mapping | None = None, by: str | None = None, at: datetime | None = None, release: Mapping | None = None) -> bool:
+def mark_handin(conn, round_id: str, state: str, *, reason: Mapping | None = None, by: str | None = None, at: datetime | None = None) -> bool:
     """Record what became of completing the round's hand-in node: "done" (``at``: when Feishu Project says it finished,
     now when that could not be read), "refused" (``reason``: ``meego_writeback.refusal_of``'s ``{"code", "fields"}``)
     or "unknown". ``by`` is the user key it was tried as. A round handed in stays handed in: False then, and for a
     round no accepted submission stands behind."""
     if state not in HANDIN_STATES:
         raise ValueError("invalid_handin_state")
-    # An SQE may release the files and a supplier may retry delivery. The two actions have different authors.
     details: dict = {"code": str(reason.get("code") or "other"), "fields": [str(name) for name in reason.get("fields") or ()]} if reason and state == "refused" else {}
-    if release:
-        details["release"] = release
     kept = json.dumps(details, ensure_ascii=False) if details else None
     return bool(
         conn.execute(
@@ -785,36 +734,24 @@ def void(conn, round_id: str, cause: str) -> bool:
         raise ValueError("invalid_void_cause")
     return bool(
         conn.execute(
-            """UPDATE product.meego_submissions s SET voided_at = now(), void_cause = %s WHERE s.round_id = %s AND s.state = 'accepted' AND s.voided_at IS NULL
-               AND (%s <> 'materials' OR NOT EXISTS (SELECT 1 FROM product.meego_reviews v WHERE v.round_id = s.round_id AND v.state = 'done')) RETURNING 1""",
-            (cause, round_id, cause),
-        ).fetchone()
-    )
-
-
-def unvoid(conn, round_id: str, cause: str) -> bool:
-    """Take back a ``void`` for ``cause`` that did not come about: a reviewer's rejection whose rollback Feishu Project
-    refused leaves the round as it stood. Only a round voided for that very cause is touched; True when it was."""
-    return bool(
-        conn.execute(
-            "UPDATE product.meego_submissions SET voided_at = NULL, void_cause = NULL WHERE round_id = %s AND state = 'accepted' AND void_cause = %s RETURNING 1",
-            (round_id, cause),
+            """UPDATE product.meego_submissions s SET voided_at = now(), void_cause = %s WHERE s.round_id = %s AND s.state = 'accepted' AND s.voided_at IS NULL RETURNING 1""",
+            (cause, round_id),
         ).fetchone()
     )
 
 
 def reopened(handed: Mapping | None, flow: Mapping | None) -> bool:
-    """The latest round (``handoff``) was handed in and stands, yet the node it was handed in from is under way again,
-    or began again after it was handed in: someone reopened it by other means than the round's review. False whenever
-    the workflow or the node cannot be read. A round reviewed to its end is reopened like any other: whoever sends the
-    work item back to its hand-in node asks for a new round."""
-    if not handed or handed.get("handin") != "done" or handed.get("voided") or not handed.get("node_key"):
+    """A new visit after submission also covers native completion and rollback while nobody had the control open."""
+    if not handed or handed.get("voided") or not handed.get("node_key"):
         return False
     found = flow_node(flow, handed["node_key"])
     if found is None:
         return False
     began, at = found.get("began_at"), handed.get("handed_at")
-    return found["state"] == "ongoing" or bool(began and at and began > at)
+    if handed.get("handin") == "done":
+        return found["state"] == "ongoing" or bool(began and at and began > at)
+    submitted = handed.get("submitted_at")
+    return bool(began and submitted and began > submitted and found["state"] == "ongoing")
 
 
 def void_if_reopened(conn, tenant_id: str, handed: dict | None, flow: Mapping | None) -> bool:
@@ -832,7 +769,7 @@ def conclusion_stands(handed: Mapping | None, round: Mapping | None, files: Sequ
     """The latest round's conclusion still lets its node be handed in: the round ran to its end and its result is
     settled, nothing voided it, the audited fields hold exactly the files it read (``files``, as listed now, and
     ``fields`` the bound fields that listing covered: ``meego_writeback.changed_since``), and 「PPAP 审核结论」 holds
-    符合, 待审核 or 人工放行 (``field_label``: its label as read now).
+    符合 or 待审核 (``field_label``: its label as read now).
 
     ``handed`` is ``handoff``'s, ``round`` ``round_summary``'s once ``materials_standing`` completed it. While this
     holds and the node is not handed in, submitting only completes the node: no new round, no charge.

@@ -3,7 +3,7 @@ import pytest
 from product.customers import CUSTOMERS, type_names
 from product.meego import MeegoClient
 from product.meego_configuration import REFERENCE_KINDS, MeegoConfiguration, catalog, suggest
-from product.meego_fields import LEGACY, REPORT, STANDARDS, missing_options
+from product.meego_fields import STANDARDS, missing_options
 from product.settings import Settings
 
 conclusion, opinion, checks = STANDARDS
@@ -29,16 +29,9 @@ def test_exact_role_and_type_not_a_duplicate_name_or_another_purpose(spec, field
     assert spec.inspect([{"field_key": f"f{i}", **f} for i, f in enumerate(fields)])["state"] == expected
 
 
-def test_fields_of_earlier_versions_are_reserved_and_never_created():
-    assert REPORT in LEGACY and not set(LEGACY) & set(STANDARDS)
-    # PPAP has no attachment field of its own: the supplier's files sit in the flow's own fields.
-    assert [standard.name for standard in STANDARDS] == ["PPAP 审核结论", "PPAP 审核意见", "PPAP 核对项"]
-    assert [standard.name for standard in LEGACY] == ["PPAP 审核报告", "PPAP 意见表", "PPAP 轮次"]
-
-
 @pytest.mark.parametrize("change", ["disable", "ambiguous", "id-collision", "no-id", "unknown-enabled", "none"])
 def test_conclusion_requires_distinct_active_addressable_options(change):
-    options = [{"label": label, "value": str(i), "is_disabled": 2} for i, label in enumerate(["符合", "不符合", "待审核", "人工放行"], 1)]
+    options = [{"label": label, "value": str(i), "is_disabled": 2} for i, label in enumerate(["符合", "不符合", "待审核"], 1)]
     if change == "disable":
         options[0]["is_disabled"] = 1
     if change == "unknown-enabled":
@@ -53,22 +46,15 @@ def test_conclusion_requires_distinct_active_addressable_options(change):
     assert conclusion.inspect([field])["state"] == ("ready" if change == "none" else "conflict")
 
 
-def test_an_older_conclusion_field_renames_its_unknown_option_and_adds_what_it_lacks():
+def test_missing_conclusion_options_are_appended_after_existing_options():
     legacy = [{"label": label, "value": str(i), "is_disabled": 2} for i, label in enumerate(["符合", "不符合", "尚有未确定项"], 1)]
     field = {"field_key": "existing", "field_name": "PPAP 审核结论", "field_type_key": "select", "options": legacy}
     row = conclusion.inspect([field])
-    assert (row["state"], row["detail"]) == ("options_missing", "还缺选项「待审核」「人工放行」。")
-    # A renamed option keeps its colour and place; an added one gets PPAP's colour and goes after all the others.
-    assert missing_options(field) == [{"label": "待审核", "value": "3", "action": 1}, {"label": "人工放行", "color": "blue-1", "action": 0, "config_order": 4}]
-    # Without the older option 待审核 is added like any other, in the conclusion's order.
-    field["options"] = legacy[:2]
-    assert missing_options(field) == [
-        {"label": "待审核", "color": "orange-1", "action": 0, "config_order": 3},
-        {"label": "人工放行", "color": "blue-1", "action": 0, "config_order": 4},
-    ]
+    assert (row["state"], row["detail"]) == ("options_missing", "还缺选项「待审核」。")
+    assert missing_options(field) == [{"label": "待审核", "color": "orange-1", "action": 0, "config_order": 4}]
     # The order Feishu Project reads back counts, a disabled option's included.
     field["options"] = [{**legacy[0], "order": 4}, {**legacy[1], "order": "7", "is_disabled": 1}]
-    assert [change["config_order"] for change in missing_options(field)] == [9, 10]
+    assert [change["config_order"] for change in missing_options(field)] == [9]
 
 
 def test_a_new_conclusion_field_gives_each_option_its_colour():
@@ -76,7 +62,6 @@ def test_a_new_conclusion_field_gives_each_option_its_colour():
         {"label": "符合", "color": "green-1"},
         {"label": "不符合", "color": "red-1"},
         {"label": "待审核", "color": "orange-1"},
-        {"label": "人工放行", "color": "blue-1"},
     ]
 
 
@@ -169,7 +154,7 @@ def showroom() -> list[dict]:
         {"field_key": "field_062fa9", "field_name": "条件认可截止日期", "field_type_key": "date"},
     ]
     own = [
-        {"field_key": "field_arvokf", "field_name": "PPAP 审核结论", "field_alias": "ppap_conclusion", "field_type_key": "select", "options": options("符合", "不符合", "待审核", "人工放行")},
+        {"field_key": "field_arvokf", "field_name": "PPAP 审核结论", "field_alias": "ppap_conclusion", "field_type_key": "select", "options": options("符合", "不符合", "待审核")},
         {"field_key": "field_j724d9", "field_name": "PPAP 审核意见", "field_alias": "ppap_opinion", "field_type_key": "multi_text"},
         {"field_key": "field_4u180t", "field_name": "PPAP 核对项", "field_alias": "ppap_checks", "field_type_key": "multi_text"},
     ]
@@ -233,55 +218,39 @@ def test_another_customer_is_proposed_by_its_own_type_names_only():
     assert proposed(fields, "nio") == [("T09", "field_1799d1", False), ("T11", "field_a31d74", False)]
 
 
-def test_the_review_table_is_prefilled_by_field_name_and_option_label():
-    review = suggest(catalog(showroom()), offered())["review_fields"]
-    assert review == {
-        "approval_field_key": "field_582bde",
-        "approved_option": "opt_0",
-        "conditional_option": "opt_1",
-        "rejected_option": "opt_2",
-        "category_field_key": "field_163cbe",
-        "deadline_field_key": "field_062fa9",
-        "list_field_key": "field_93ca98",
-    }
-    empty = dict.fromkeys(review)
-    # A space without such fields gets an empty table, every key present.
-    assert suggest(catalog(attachments({"a": "5. 过程流程图"})), offered())["review_fields"] == empty
+def test_the_native_approval_status_is_suggested_by_name_and_type_regardless_of_its_options():
+    assert suggest(catalog(showroom()), offered())["review_fields"] == {"approval_field_key": "field_582bde"}
 
-    def only(*fields: dict) -> dict:
-        return {key: value for key, value in suggest(catalog(list(fields)), [])["review_fields"].items() if value is not None}
-
-    # The kind must fit: a text 认可状态, a text deadline or a select list is not proposed; a text category is.
-    assert only({"field_key": "a", "field_name": "认可状态", "field_type_key": "text"}, {"field_key": "d", "field_name": "条件认可截止日期", "field_type_key": "text"}) == {}
-    assert only({"field_key": "l", "field_name": "条件认可清单", "field_type_key": "select", "options": options("有")}, {"field_key": "c", "field_name": "条件认可分类", "field_type_key": "text"}) == {
-        "category_field_key": "c"
-    }
-    # An option the field lacks, or has only disabled, is left for the person to choose.
-    partial = [*options("完全认可", "不认可"), {"label": "条件认可", "value": "off", "is_disabled": 1}]
-    assert only({"field_key": "a", "field_name": "认可状态", "field_type_key": "select", "options": partial}) == {"approval_field_key": "a", "approved_option": "opt_0", "rejected_option": "opt_1"}
-    # Two fields of the name decide nothing.
-    assert only(*({"field_key": key, "field_name": "认可状态", "field_type_key": "select", "options": options("完全认可", "条件认可", "不认可")} for key in ("a", "b"))) == {}
+    status = {"field_key": "a", "field_name": "认可状态", "field_type_key": "select", "options": options("同意", "退回")}
+    assert suggest(catalog([status]), [])["review_fields"] == {"approval_field_key": "a"}
+    for fields in (attachments({"a": "5. 过程流程图"}), [{**status, "field_type_key": "text"}], [status, {**status, "field_key": "b"}]):
+        assert suggest(catalog(fields), [])["review_fields"] == {"approval_field_key": None}
 
 
 def test_the_catalog_lists_the_types_own_fields_of_the_kinds_the_tables_take():
     fields = [
         {"field_key": "f1", "field_name": "PPAP 资料", "field_alias": "ppap_files", "field_type_key": "multi_file"},
-        {"field_key": "f2", "field_name": "认可状态", "field_type_key": "radio", "options": [*options("完全认可", "条件认可"), {"label": "停用的", "value": "off", "is_disabled": 1}]},
+        {
+            "field_key": "f2",
+            "field_name": "认可状态",
+            "field_alias": "ppap_accept_result",
+            "field_type_key": "radio",
+            "options": [*options("完全认可", "条件认可"), {"label": "停用的", "value": "off", "is_disabled": 1}],
+        },
         {"field_key": "f3", "field_name": "条件认可截止日期", "field_type_key": "date"},
         {"field_key": "f4", "field_name": "备注", "field_type_key": "text"},
-        # Not offered: unsupported field types, a field out of use, and PPAP's own fields of this and earlier versions.
+        # Unsupported, inactive, and PPAP output fields are outside the input catalog.
         {"field_key": "f5", "field_name": "说明", "field_type_key": "multi_text"},
         {"field_key": "f6", "field_name": "旧附件", "field_type_key": "multi_file", "is_obsoleted": True},
         {"field_key": "f7", "field_name": "PPAP 审核结论", "field_alias": "ppap_conclusion", "field_type_key": "select", "options": options("符合")},
-        {"field_key": "f8", "field_name": "PPAP 审核报告", "field_alias": "ppap_reports", "field_type_key": "multi_file"},
+        {"field_key": "f8", "field_name": "自定义输出", "field_alias": "ppap_new_output", "field_type_key": "multi_file"},
         {"field_key": "f9", "field_name": "PPAP 意见表", "field_type_key": "multi_file"},
     ]
     assert catalog(fields) == [
-        # The field earlier versions read the supplier's files from is an ordinary attachment field now.
-        {"field_key": "f1", "name": "PPAP 资料", "type": "attachment", "options": []},
         {"field_key": "f2", "name": "认可状态", "type": "select", "options": [{"label": "完全认可", "value": "opt_0"}, {"label": "条件认可", "value": "opt_1"}]},
         {"field_key": "f3", "name": "条件认可截止日期", "type": "date", "options": []},
         {"field_key": "f4", "name": "备注", "type": "text", "options": []},
+        {"field_key": "f9", "name": "PPAP 意见表", "type": "attachment", "options": []},
     ]
 
 
@@ -305,18 +274,6 @@ def test_preparing_a_type_checks_three_fields_and_returns_its_catalog():
     result = configuration.prepare("aqp", apply=False)
     assert [(row["name"], row["state"]) for row in result["fields"]] == [("PPAP 审核结论", "ready"), ("PPAP 审核意见", "ready"), ("PPAP 核对项", "ready")]
     assert result["catalog"] == catalog(definitions) and "field_arvokf" not in {field["field_key"] for field in result["catalog"]}
-
-
-def test_native_result_must_be_able_to_represent_each_decision():
-    from product.store.meego_submissions import SettingsRefused, check_review_fields
-
-    mapped = {"approval_field_key": "status", "approved_option": "y", "conditional_option": "c", "rejected_option": "n"}
-    binary = {"status": {"type": "select", "options": [{"value": key} for key in ("y", "n")]}}
-    for value in (None, "c", "y"):
-        with pytest.raises(SettingsRefused):
-            check_review_fields({**mapped, "conditional_option": value}, binary)
-    binary["status"]["options"].append({"value": "c"})
-    check_review_fields(mapped, binary)
 
 
 def test_installation_access_requires_both_provider_records(monkeypatch):

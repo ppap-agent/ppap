@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { forStandard, problems, review } from '../src/features/configuration/settings.ts';
+import { forStandard, problems, settingsOf } from '../src/features/configuration/settings.ts';
 
 test('compatible bindings survive a change of standard and an incompatible field is never repurposed silently', () => {
   const row = (field_key, type_code, reference = false) => ({ field_key, type_code, reference });
@@ -13,13 +13,13 @@ test('compatible bindings survive a change of standard and an incompatible field
   assert.deepEqual(next.guesses, []);
 });
 
-test('a binary destination cannot represent conditional approval', () => {
-  const mapped = review({ approval_field_key: 'decision', approved_option: 'yes', rejected_option: 'no' });
+test('recognition reads a current native select field without mapping its options', () => {
   const field = { field_key: 'decision', type: 'select', options: [{ value: 'yes' }, { value: 'no' }] };
-  const issues = () => problems({ review_fields: mapped, type_fields: [] }, new Map(), [field]);
-  assert.ok(issues().size);
-  field.options.push({ value: 'conditional' });
-  assert.ok(issues().size);
-  mapped.conditional_option = 'conditional';
-  assert.equal(issues().size, 0);
+  const settings = settingsOf({ customer: 'UAES', bound: {}, refs: {}, review: { approval_field_key: 'decision' } }, [], []);
+  assert.deepEqual(settings.review_fields, { approval_field_key: 'decision' });
+  assert.equal(problems(settings, new Map(), [field]).size, 0);
+  assert.ok(problems(settings, new Map(), []).has('review:approval_field_key'));
+  assert.ok(problems(settings, new Map(), [{ ...field, type: 'attachment' }]).has('review:approval_field_key'));
+  const unbound = { ...settings, review_fields: { approval_field_key: null } };
+  assert.equal(problems(unbound, new Map(), []).size, 0);
 });

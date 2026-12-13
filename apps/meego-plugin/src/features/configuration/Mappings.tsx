@@ -1,8 +1,8 @@
 import { Banner, Button, Select, Tag, Typography } from '@douyinfe/semi-ui';
 import { useId, useState, type ReactNode } from 'react';
 import {
-  audited, canRepresentResults, forStandard, halves, problems, RESULTS, review, REVIEW_FIELD_TYPES, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
-  type CatalogField, type Customer, type Draft, type Named, type ReviewKey, type Saved, type Seed, type Settings, type Suggested, type Use,
+  audited, forStandard, halves, problems, review, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
+  type CatalogField, type Customer, type Draft, type Named, type Saved, type Seed, type Settings, type Suggested, type Use,
 } from './settings';
 
 const { Text, Paragraph } = Typography;
@@ -124,38 +124,7 @@ export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
     })),
   ];
 
-  const approval = fields(...REVIEW_FIELD_TYPES.approval_field_key).find(field => field.field_key === draft.review.approval_field_key);
-  const reviewRow = (key: ReviewKey, name: ReactNode, label: string, options: Option[], placeholder: string, off = false,
-    set = (value: string | null) => change({ review: { ...draft.review, [key]: value } })): Row => ({
-    key: `review:${key}`,
-    name: <span className="ppap-row">{name}{mark(seed.review[key] && seed.review[key] === draft.review[key])}</span>,
-    cell: <Choice label={label} value={draft.review[key]} options={options} placeholder={placeholder} none={RESULTS.some(result => result.key === key) ? undefined : "不选（不写这一项）"} disabled={busy || off}
-      errors={wrong.get(`review:${key}`)} onChange={([value]) => set(value ?? null)} />,
-  });
-  const reviewRows: Row[] = [
-    reviewRow('approval_field_key', '认可状态', '认可状态栏', named(catalog.filter(field => field === approval || canRepresentResults(field))), '选单选栏；留空则不写', false, value => {
-      // The three options belong to the field: the guessed field keeps its guess; another takes the options named
-      // like the results, as PPAP's guess does, and nothing where none is.
-      const back: Seed['review'] = value && value === seed.review.approval_field_key ? seed.review : {};
-      const options = catalog.find(field => field.field_key === value)?.options ?? [];
-      const named = (name: string) => {
-        const matches = options.filter(option => option.label.trim() === name);
-        return matches.length === 1 ? matches[0].value : null;
-      };
-      change({ review: { ...draft.review, approval_field_key: value, ...Object.fromEntries(RESULTS.map(result => [result.key, back[result.key] || named(result.name)])) } });
-    }),
-    ...RESULTS.map(result => reviewRow(result.key,
-      <span className="configuration-sub">{result.name}<Text type="tertiary" size="small">对应的选项</Text></span>, `${result.name}的选项`,
-      (approval?.options ?? []).map(option => ({
-        value: option.value,
-        label: approval?.options?.some(other => other.value !== option.value && other.label.trim() === option.label.trim())
-          ? `${option.label}（${option.value}）` : option.label,
-      })), approval ? '选这个栏里的选项' : '先选认可状态栏',
-      !approval && !draft.review[result.key])),
-    reviewRow('category_field_key', '条件认可分类', '条件认可分类栏', named(fields(...REVIEW_FIELD_TYPES.category_field_key)), '选单选栏或文本栏；留空则不写'),
-    reviewRow('deadline_field_key', '条件认可截止日期', '条件认可截止日期栏', named(fields(...REVIEW_FIELD_TYPES.deadline_field_key)), '选日期栏；留空则不写'),
-    reviewRow('list_field_key', '条件认可清单', '条件认可清单栏', free('review:list_field_key'), '选附件栏；留空则不写'),
-  ];
+  const approval = draft.review.approval_field_key;
 
   return <div className="configuration-form">
     <Select aria-labelledby="configuration-customer" insetLabelId="configuration-customer" insetLabel="审核标准" placeholder="选择审核标准" value={draft.customer || undefined} disabled={busy} style={{ width: 280, maxWidth: '100%' }}
@@ -175,8 +144,13 @@ export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       {unread.length > 0 && <Paragraph type="tertiary" size="small" ellipsis={{ rows: 2, expandable: true, collapsible: true }}>
         其余 {unread.length} 个附件栏不读：{unread.map(field => field.name).join('、')}
       </Paragraph>}
-      {title('评审结果写到哪', '签字后写入所选栏。认可状态只列出至少有三个选项的单选栏，三种结果须分别对应不同选项。')}
-      {reviewRows.map(row => <Mapping key={row.key} row={row} />)}
+      <Mapping row={{
+        key: 'review:approval_field_key',
+        name: <span className="ppap-row">认可状态{mark(approval && approval === seed.review.approval_field_key)}</span>,
+        cell: <Choice label="认可状态栏" value={approval} options={named(fields('select'))} placeholder="可选，仅读取飞书的选择"
+          none="不读取" disabled={busy} errors={wrong.get('review:approval_field_key')}
+          onChange={([value]) => change({ review: { approval_field_key: value ?? null } })} />,
+      }} />
     </>}
     {messages.length > 0 && <div className="configuration-lines" role="alert">
       {messages.map(text => <Text key={text} type="danger">{text}</Text>)}

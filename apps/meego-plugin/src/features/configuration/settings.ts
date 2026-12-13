@@ -8,10 +8,7 @@ export type CatalogField = {
 };
 export type TypeField = { field_key: string; type_code: string; reference: boolean };
 
-export const REVIEW_KEYS = [
-  'approval_field_key', 'approved_option', 'conditional_option', 'rejected_option',
-  'category_field_key', 'deadline_field_key', 'list_field_key',
-] as const;
+export const REVIEW_KEYS = ['approval_field_key'] as const;
 export type ReviewKey = typeof REVIEW_KEYS[number];
 export type ReviewFields = Record<ReviewKey, string | null>;
 
@@ -87,18 +84,9 @@ export function uses(settings: Settings, types: Named[], kinds: Named[]): Map<st
     const name = (reference ? kinds : types).find(type => type.code === type_code)?.name ?? type_code;
     add(field_key, { row: `${reference ? 'ref' : 'type'}:${type_code}`, label: reference ? `${name}（只用来比对）` : name });
   }
-  add(settings.review_fields.list_field_key, { row: 'review:list_field_key', label: '条件认可清单' });
+
   return found;
 }
-
-export const RESULTS: { key: ReviewKey; name: string }[] = [
-  { key: 'approved_option', name: '完全认可' },
-  { key: 'conditional_option', name: '条件认可' },
-  { key: 'rejected_option', name: '不认可' },
-];
-
-export const canRepresentResults = (field: CatalogField): boolean =>
-  field.type === 'select' && new Set(field.options?.map(option => option.value).filter(Boolean)).size >= RESULTS.length;
 
 /** Check the saved choices and the editable choices against the same current field catalogue. */
 export function problems(settings: Settings, used: Map<string, Use[]>, catalog: CatalogField[]): Map<string, string[]> {
@@ -115,41 +103,10 @@ export function problems(settings: Settings, used: Map<string, Use[]>, catalog: 
       users.forEach(use => add(use.row, text));
     }
   }
-  const fields = settings.review_fields;
-  if (fields.approval_field_key && fields.approval_field_key === fields.category_field_key) {
-    const message = '认可状态和条件认可分类需要各用一个栏，请另选或清空其中一项。';
-    add('review:approval_field_key', message);
-    add('review:category_field_key', message);
-  }
-  for (const [key, allowed] of Object.entries(REVIEW_FIELD_TYPES) as [keyof typeof REVIEW_FIELD_TYPES, CatalogField['type'][]][]) {
-    const value = fields[key];
-    if (!value) continue;
-    const field = known.get(value);
-    if (!field) add(`review:${key}`, unavailable);
-    else if (!allowed.includes(field.type)) add(`review:${key}`, `「${field.name}」的字段类型不适用，请重新选或清空。`);
-  }
-  const approval = known.get(fields.approval_field_key ?? '');
-  if (approval?.type === 'select' && !canRepresentResults(approval)) {
-    add('review:approval_field_key', '这个栏无法区分三种评审结果。请选择有三个不同选项的原生栏。');
-    return found;
-  }
-  for (const result of RESULTS) {
-    const value = fields[result.key];
-    if (!value) {
-      if (approval) add(`review:${result.key}`, `请选择「${result.name}」对应的选项。`);
-      continue;
-    }
-    if (!approval?.options?.some(option => option.value === value))
-      add(`review:${result.key}`, `「${result.name}」原来对应的选项当前不可用，请核对认可状态栏并重新选或清空。`);
-    const twins = RESULTS.filter(other => fields[other.key] === value);
-    if (twins.length > 1) add(`review:${result.key}`, `${twins.map(twin => `「${twin.name}」`).join('和')}选了同一个选项，三种结果要各用一个。`);
-  }
+  const key = settings.review_fields.approval_field_key;
+  if (key && known.get(key)?.type !== 'select') add('review:approval_field_key', '请选择当前工作项的单选栏，或清空。');
   return found;
 }
-
-export const REVIEW_FIELD_TYPES = {
-  approval_field_key: ['select'], category_field_key: ['select', 'text'], deadline_field_key: ['date'],
-} satisfies Record<string, CatalogField['type'][]>;
 
 export function unavailableTypes(settings: Settings, types: Named[], kinds: Named[]): TypeField[] {
   return settings.type_fields.filter(row =>

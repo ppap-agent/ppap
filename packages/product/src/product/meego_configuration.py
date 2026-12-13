@@ -20,16 +20,14 @@ from product.meego_fields import STANDARDS, StandardField, active_options, missi
 # drawings among them), the purchased-part quality plan and the deviation approval list. Checkers look these up beside
 # the files they audit; none is audited or charged on its own, and one kind may sit in several fields (ADR 0003).
 REFERENCE_KINDS = {"图纸": "图纸", "E12": "采购件质量计划", "E11A": "偏差认可汇总清单"}
-# Where a review's outcome is written, all optional: a step whose field is not chosen is not written.
-REVIEW_FIELDS = ("approval_field_key", "approved_option", "conditional_option", "rejected_option", "category_field_key", "deadline_field_key", "list_field_key")
-# The kinds of field eligible for mapping, by Feishu Project's field type (/b/helpcenter/1p8d7djs/1tj6ggll): a
-# radio (单选按钮) reads and writes as a single select does.
+# Read the label chosen in Feishu. The workflow owns its options.
+REVIEW_FIELDS = ("approval_field_key",)
+
 _KINDS = {"multi_file": "attachment", "select": "select", "radio": "select", "date": "date", "text": "text"}
 # A form numbers its fields (「17.4.1 样品阶段变更履历」) and adds remarks in brackets, half or full width, even mixed
 # (「8. 测量系统分析(确认结果）」): neither says what the field holds.
 _NUMBER = re.compile(r"^\s*\d+(?:[.．]\d+)*(?:[.．、]\s*|\s+)")
 _BRACKETED = re.compile(r"[（(][^（()）]*[)）]")
-_APPROVAL_OPTIONS = {"approved_option": "完全认可", "conditional_option": "条件认可", "rejected_option": "不认可"}
 
 
 def catalog(fields: Sequence[Mapping]) -> list[dict]:
@@ -84,20 +82,8 @@ def _type_fields(attachments: Sequence[Mapping], customer: Mapping) -> list[dict
 
 
 def _review_fields(fields: Sequence[Mapping]) -> dict:
-    """Where a review's outcome goes, proposed by the names 联电's form uses; a name several fields of the kind share decides nothing."""
-
-    def named(name: str, *kinds: str) -> Mapping | None:
-        found = [field for field in fields if field["name"].strip() == name and field["type"] in kinds]
-        return found[0] if len(found) == 1 else None
-
-    proposed: dict = dict.fromkeys(REVIEW_FIELDS)
-    if approval := named("认可状态", "select"):
-        options = {option["label"]: option["value"] for option in approval["options"]}
-        proposed.update(approval_field_key=approval["field_key"], **{key: options.get(label) for key, label in _APPROVAL_OPTIONS.items()})
-    for key, name, kinds in (("category_field_key", "条件认可分类", ("select", "text")), ("deadline_field_key", "条件认可截止日期", ("date",)), ("list_field_key", "条件认可清单", ("attachment",))):
-        if field := named(name, *kinds):
-            proposed[key] = field["field_key"]
-    return proposed
+    keys = [field["field_key"] for field in fields if field["name"].strip() == "认可状态" and field["type"] == "select"]
+    return {"approval_field_key": keys[0] if len(keys) == 1 else None}
 
 
 def suggest(catalog: Sequence[Mapping], customers: Sequence[Mapping]) -> dict:

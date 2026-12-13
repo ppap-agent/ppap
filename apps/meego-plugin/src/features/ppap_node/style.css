@@ -6,7 +6,7 @@
 /* The action stays at the end of the line, also when it wraps below the sentence. */
 .ppap-submit > .semi-button { margin-left: auto; }
 
-/* The node form: the line, then what the face shows under it (the round's items, what SQE sent back, the review). */
+/* The node form: the line, then what the face shows under it (the round's items, the return reason, the review). */
 .ppap-node { box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; }
 .ppap-node > .ppap-submit { padding: 0; }
 /* Keep the action visible within the host frame while long feedback scrolls. */
@@ -33,40 +33,10 @@
 .ppap-full-action { position: sticky; bottom: 0; margin-top: auto; padding: 8px 0; background: var(--semi-color-bg-0); border-top: 1px solid var(--semi-color-border); }
 .ppap-item { display: flex; flex-direction: column; gap: 2px; }
 
-/* The SQE return and earlier feedback share the available height. */
+/* The native return and earlier feedback share the available height. */
 .ppap-return-note { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .ppap-return-note > :first-child { flex: none; }
 .ppap-return-note > :last-child { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ppap-web .ppap-return-note > :last-child { max-height: calc(640px - 8em); overflow-y: auto; }
-.ppap-returned .ppap-item { min-width: 0; overflow-wrap: anywhere; }
-.ppap-returned { border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); padding: 0 12px; }
-.ppap-returned .semi-list-header, .ppap-returned .semi-list-item { padding-left: 0; padding-right: 0; }
 
-/* The review node's form: the line, what to read and decide (the only part that scrolls), then the result and 「确认」,
-   which stay in view however many items there are. */
-.ppap-web > .ppap-review-body { flex-shrink: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
-.ppap-review-body { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.ppap-review-body > * { flex-shrink: 0; }
-.ppap-review-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-.ppap-review-note .semi-tag { height: auto; max-width: 100%; white-space: normal; }
-.ppap-judgments .semi-list-item-body-main { flex: 1; min-width: 0; }
-.ppap-judgment { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 16px; }
-.ppap-judgment > .ppap-item { flex: 3 1 25em; min-width: 0; }
-.ppap-judgment > .ppap-stance { flex: 1 1 16em; }
-.ppap-field-choice, .ppap-deadline { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.ppap-field-choice { flex: 1 1 18em; }
-.ppap-field-choice > :first-child, .ppap-deadline > :first-child { flex: none; }
-.ppap-field-choice > :last-child, .ppap-deadline > :last-child { flex: 1; min-width: 0; }
-.ppap-stance { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
-.ppap-stance .semi-radioGroup { display: flex; flex-wrap: wrap; max-width: 100%; }
-.ppap-stance .semi-radio { white-space: normal; height: auto; min-width: 0; }
-.ppap-stance .semi-input-textarea-wrapper { width: 100%; }
-.ppap-added { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); }
-.ppap-added-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; }
-.ppap-added-row > .ppap-stance { flex: 1 1 260px; }
-.ppap-review-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
-.ppap-web > .ppap-review-foot { padding-top: 8px; border-top: 1px solid var(--semi-color-border); }
-.ppap-review-result { flex: 1 1 320px; display: flex; flex-direction: column; min-width: 0; }
-.ppap-review-foot > .semi-button { margin-left: auto; }
-.ppap-review-foot .ppap-category { flex: 1 1 14em; min-width: 0; }
-.ppap-full-action > .ppap-review-foot { padding-bottom: 8px; }
+.ppap-native-note { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }

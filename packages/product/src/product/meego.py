@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import httpx
 
@@ -23,7 +23,6 @@ from product.settings import MeegoConfigurationInstallation, MeegoReviewPath, Se
 
 TIMEOUT = httpx.Timeout(20.0)
 DOWNLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
-UPLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 
 
@@ -227,30 +226,6 @@ def same_node_visit(row: Mapping | None, expected_begin: object) -> bool:
     return expected is not None and row is not None and row.get("began_at") == expected
 
 
-def personal_signature(node: Mapping, reviewer: str, since: datetime, kept: Mapping | None = None) -> dict | None:
-    """The original reviewer's signature on this visit. A filled opinion or another owner's signature proves nothing."""
-    if "sub_status" not in node and kept is None:
-        return None
-    statuses = node.get("sub_status")
-    entries = [entry for entry in statuses if isinstance(entry, dict) and entry.get("owner") == reviewer] if isinstance(statuses, list) else []
-    if len(entries) != 1:
-        return {"state": "unverified"}
-    entry = entries[0]
-    status, stamp = entry.get("status"), entry.get("checked_time")
-    prior = (kept or {}).get("at")
-    if type(status) is int and status == 0 and (stamp is None or (type(stamp) is int and stamp == 0)) and not prior:
-        return {"state": "pending"}
-    if type(status) is not int or status != 1 or type(stamp) is not int or stamp <= 0 or not node.get("began_at"):
-        return {"state": "unverified"}
-    try:
-        at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=stamp)
-    except OverflowError:
-        return {"state": "unverified"}
-    if at < max(since, node["began_at"]) or at > (node.get("finished_at") or datetime.now(timezone.utc)) or (prior is not None and node_time(prior) != at):
-        return {"state": "unverified"}
-    return {"state": "observed", "at": at.isoformat()}
-
-
 def successors(flow: Mapping | None, key: str) -> list[str] | None:
     """The state keys of the nodes a node leads to directly, in the flow's order; None when the flow's connections could not be read."""
     if not flow or flow.get("connections") is None:
@@ -258,8 +233,17 @@ def successors(flow: Mapping | None, key: str) -> list[str] | None:
     return list(dict.fromkeys(target for source, target in flow["connections"] if source == key))
 
 
+def submission_node(flow: Mapping | None, node_id: str | None, handin: str | None = None) -> bool:
+    """Only the designated hand-in offers submission. All reviews use Feishu's node form."""
+    current = node(flow, node_id)
+    if flow and "review_path" in flow:
+        path = flow["review_path"]
+        return bool(path and not path.precheck and current and current["key"] == path.handin and review_target(flow, path.handin, active=False))
+    return not handin or (current["key"] if current else node_id) == handin
+
+
 def review_target(flow: Mapping | None, handin: str | None, *, active: bool = True) -> dict | None:
-    """Only the registered review node on the actual graph. Release precedes arrival, so checks the path without requiring arrival."""
+    """Only the registered review node on the actual graph."""
     if not flow or not (path := flow.get("review_path")) or path.handin != handin:
         return None
     keys = [path.handin, *([path.precheck] if path.precheck else []), path.review]
@@ -498,7 +482,9 @@ class MeegoClient:
         row = _item_row(payload, item)
         # Work-item values need not repeat a field's name; the type's definitions give it, and say which fields are
         # attachments and which are PPAP's own.
-        definitions = {f["field_key"]: f for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key) if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted")}
+        definitions = {
+            f["field_key"]: f for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key) if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted") and not own(f)
+        }
         held: dict[str, list[dict]] = {}
         for field in row["fields"]:
             if not isinstance(field, dict) or field.get("field_key") not in definitions:
@@ -528,7 +514,7 @@ class MeegoClient:
             for key in present
             for value in held.get(key, [])
         ]
-        others = [{"field_key": key, "name": str(f.get("field_name") or ""), "count": len(held[key])} for key, f in definitions.items() if key not in bound and not own(f) and held.get(key)]
+        others = [{"field_key": key, "name": str(f.get("field_name") or ""), "count": len(held[key])} for key, f in definitions.items() if key not in bound and held.get(key)]
         audit_fields_available = all(key in definitions for key, binding in bound.items() if not binding.get("reference"))
         return {
             "name": str(row.get("name") or ""),
@@ -542,7 +528,7 @@ class MeegoClient:
             "ended": _ended(row.get("work_item_status")),
         }
 
-    def missing_attachments(self, user_key: str, item: WorkItemRef, handin: Mapping, listed: Mapping, output_key: str | None) -> list[str]:
+    def missing_attachments(self, user_key: str, item: WorkItemRef, handin: Mapping, listed: Mapping) -> list[str]:
         """Only name a visible, empty input that this node explicitly assigns to the caller.
 
         An empty checklist, a task with no assignee or a parallel node cannot tell us that. The
@@ -574,7 +560,6 @@ class MeegoClient:
                     (group != "form_items" or row.get("class") == "field")
                     and row.get("finished") is False
                     and isinstance(key, str)
-                    and key != output_key
                     and (key in candidates or key in empty)
                     and (owners in (None, []) or (isinstance(owners, list) and user_key in owners))
                     and key not in missing
@@ -655,13 +640,75 @@ class MeegoClient:
                 flow["review_binding"] = [template, version, path.handin, path.precheck, path.review]
         return flow
 
-    def operate_node(self, user_key: str, item: WorkItemRef, node_key: str, action: str, *, reason: str | None = None, fields: Sequence[Mapping] | None = None, idempotency: str) -> dict:
+    def native_opinion(self, user_key: str, item: WorkItemRef, node_key: str) -> dict[str, str]:
+        """The viewer's own native entries, independent of the node's completion."""
+        if not item.work_item_id.isdigit():
+            return {}
+        data = self._post("/open_api/work_item/finished/batch_query", {"project_key": item.project_key, "work_item_id": int(item.work_item_id), "node_ids": [node_key]}, user_key, "workflow").get(
+            "data"
+        )
+        result = {}
+        for entry in data.get("finished_infos") or [] if isinstance(data, dict) else []:
+            if not isinstance(entry, dict) or entry.get("node_id") != node_key:
+                continue
+            for kind in ("opinion", "conclusion"):
+                section = entry.get(kind)
+                key = f"owners_finished_{kind}_result"
+                for row in section.get(key) or [] if isinstance(section, dict) else []:
+                    if not isinstance(row, dict) or row.get("owner") != user_key:
+                        continue
+                    value = row.get("finished_opinion_result") if kind == "opinion" else row.get(key)
+                    if isinstance(value, dict):
+                        value = value.get("label")
+                    if isinstance(value, str) and value.strip():
+                        result[kind] = value
+        return result
+
+    def rollback_reason(self, user_key: str, item: WorkItemRef, node_key: str, since: datetime) -> str | None:
+        """Return only a native reason attached to this hand-in, never another branch's note."""
+        if not item.work_item_id.isdigit():
+            return None
+        matches = []
+        for record in self._operation_records(user_key, item):
+            if not isinstance(record, dict) or str(record.get("work_item_id")) != item.work_item_id or record.get("operation_type") != "rollback":
+                continue
+            millis = record.get("operation_time")
+            if type(millis) is not int or not 0 < millis < 253402300800000:
+                continue
+            at = datetime.fromtimestamp(millis / 1000, timezone.utc)
+            if at < since:
+                continue
+            for change in record.get("record_contents") or []:
+                if not isinstance(change, dict):
+                    continue
+                obj = change.get("object") or {}
+                if isinstance(obj, dict) and obj.get("object_type") == "node" and obj.get("object_value") == node_key:
+                    extra = change.get("extra")
+                    lines = extra.get("reason_suffix") if isinstance(extra, dict) else None
+                    matches.append((at, "\n".join(x for x in lines if isinstance(x, str)) if isinstance(lines, list) else ""))
+        return max(matches)[1] if matches else None
+
+    def _operation_records(self, user_key: str, item: WorkItemRef):
+        query: dict = {"project_key": item.project_key, "work_item_ids": [int(item.work_item_id)], "page_size": 70}
+        cursors: set[str] = set()
+        while True:
+            data = self._post("/open_api/op_record/work_item/list", query, user_key, "workflow").get("data")
+            if not isinstance(data, dict) or not isinstance(data.get("op_records"), list):
+                raise MeegoError("meego_workflow_failed")
+            yield from data["op_records"]
+            if not data.get("has_more"):
+                return
+            cursor = data.get("start_from")
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise MeegoError("meego_workflow_failed")
+            query["start_from"] = cursor
+            cursors.add(cursor)
+
+    def operate_node(self, user_key: str, item: WorkItemRef, node_key: str, action: str, *, reason: str | None = None, idempotency: str) -> dict:
         """Complete ("confirm") or roll back ("rollback") one node as this person: /b/helpcenter/1p8d7djs/48ft4i1k.
 
         ``node_key`` is the node's state key. A rollback needs ``reason`` (20005 without it), which only the work item's
-        activity log shows. ``fields`` are written in the same call, each ``{"field_key", "field_value"}`` as
-        ``set_fields`` takes them; Feishu Project writes them before it judges the node, so a refused completion may
-        have written them, and one field this person may not edit refuses the whole call, the node not moving.
+        activity log shows.
 
         Returns the answer's ``data``. Raises ``MeegoError``: with ``refusal`` when Feishu Project answered that it did
         not do it ("conditions": the node's transition conditions are not met; "required": a required field is empty;
@@ -675,8 +722,6 @@ class MeegoClient:
         body: dict = {"action": action}
         if action == "rollback":
             body["rollback_reason"] = reason
-        if fields:
-            body["fields"] = _pairs(fields)
         path = f"/open_api/{item.project_key}/workflow/{item.work_item_type_key}/{item.work_item_id}/node/{node_key}/operate"
         data = self._post(path, body, user_key, "node", idempotency=idempotency, on_node=True).get("data")
         return data if isinstance(data, dict) else {}
@@ -768,21 +813,6 @@ class MeegoClient:
     def set_field(self, user_key: str, item: WorkItemRef, field_key: str, option: tuple[str, str] | None, idempotency: str) -> None:
         """Set a single-select field to an option (label, id), or clear it with None."""
         self.set_fields(user_key, item, [{"field_key": field_key, "field_value": {"label": option[0], "value": option[1]} if option else None}], idempotency)
-
-    def upload_file(self, user_key: str, item: WorkItemRef, field_key: str, name: str, data: bytes, content_type: str) -> None:
-        """Append one file to an attachment field of this work item (multipart ``file`` + ``field_key``).
-
-        Feishu Project takes no idempotency key here: an unknown outcome is settled by reading the field for a file of
-        this name, and a file is never sent again while that is not known.
-        """
-        url = f"{self.base}/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/file/upload"
-        try:
-            response = self.http.post(url, headers=self.person_headers(user_key), data={"field_key": field_key}, files={"file": (name, data, content_type)}, timeout=UPLOAD_TIMEOUT)
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            raise MeegoError("meego_unavailable") from None
-        except httpx.HTTPError:
-            raise MeegoError("meego_upload_failed", unknown=True) from None
-        self._json(response, "upload")
 
     def field_markdown(self, user_key: str, item: WorkItemRef, field_key: str) -> str:
         """A rich-text field as Markdown, or its plain text when Feishu Project gives no Markdown; empty when it holds nothing."""

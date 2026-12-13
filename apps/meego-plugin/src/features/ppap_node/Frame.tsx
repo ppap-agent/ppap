@@ -1,4 +1,4 @@
-// What the three faces of 「PPAP 预审」 share: the control's box in a node form or on a phone's page, and its first line.
+// What the two views of 「PPAP 预审」 share: the control's box in a node form or on a phone's page, and its first line.
 import { Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import type { ComponentProps, ReactNode } from 'react';
 import type { Item } from '../../shared/host';
@@ -44,7 +44,7 @@ export function Head({ shown, behind, children = null }: { shown: Pick<View, 'ta
     {!tag?.afterReview && conclusion}
     {shown.spinning && <Spin size="small" />}
     {shown.returnNote && <div className="ppap-submit-text ppap-return-note" role="status">
-      <Text strong>SQE 退回</Text>
+      <Text strong>飞书退回原因</Text>
       <Text>{shown.returnNote}</Text>
     </div>}
     <Text className={shown.returnNote ? undefined : 'ppap-submit-text'} type={toneType[shown.tone]} role={shown.returnNote ? undefined : "status"}>

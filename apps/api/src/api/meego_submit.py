@@ -28,8 +28,7 @@ from typing import NoReturn
 from product.customers import find
 from product.files import READY
 from product.logs import emit
-from product.meego import MeegoClient, MeegoError, WorkItemRef, node
-from product.meego_review import mode
+from product.meego import MeegoClient, MeegoError, WorkItemRef, node, submission_node
 from product.precheck_content import ENTRIES
 from product.store import meego_submissions as submissions
 from product.store.meego_approvals import MeegoApprovals, Space, SubmissionGate, close_other_drafts
@@ -110,9 +109,9 @@ def materials_unchanged(
         if flow is None:
             raise MeegoError("meego_unavailable")
         handin = node(flow, node_key)
-        if not visit or not handin or handin["state"] != "ongoing" or current_visit(flow, handin) != visit or mode(flow, node_key, user_key, None) != "submit":
+        if not visit or not handin or handin["state"] != "ongoing" or current_visit(flow, handin) != visit or not submission_node(flow, node_key):
             raise ValueError("submission_changed")
-        if client.missing_attachments(user_key, item, handin, listed, chosen["review_fields"].get("list_field_key")):
+        if client.missing_attachments(user_key, item, handin, listed):
             raise ValueError("required_attachments")
 
     return check

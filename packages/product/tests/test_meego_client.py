@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
-from product.meego import MeegoClient, MeegoError, named_fields, node, personal_signature, successors, work_item
+from product.meego import MeegoClient, MeegoError, named_fields, node, successors, work_item
 from product.settings import Settings
 
 ITEM = work_item("space", "aqp", "7207296709")
@@ -40,9 +40,9 @@ def test_completing_and_rolling_back_a_node_send_one_request_as_the_person():
     assert (request.method, request.url.path) == ("POST", "/open_api/space/workflow/aqp/7207296709/node/state_12/operate")
     assert json.loads(request.content) == {"action": "confirm"}
     assert (request.headers["X-User-Key"], request.headers["X-IDEM-UUID"], request.headers["X-Plugin-Token"]) == (OWNER, "key-1", "p-token")
-    # A rollback carries its reason, and may empty PPAP's own field in the same call.
-    adapter.operate_node(OWNER, ITEM, "state_12", "rollback", reason="尺寸报告缺第 3 页", fields=[{"field_key": "field_arvokf", "field_value": None}], idempotency="key-2")
-    assert json.loads(sent[-1].content) == {"action": "rollback", "rollback_reason": "尺寸报告缺第 3 页", "fields": [{"field_key": "field_arvokf", "field_value": None}]}
+    # A withdrawal carries its reason.
+    adapter.operate_node(OWNER, ITEM, "state_12", "rollback", reason="尺寸报告缺第 3 页", idempotency="key-2")
+    assert json.loads(sent[-1].content) == {"action": "rollback", "rollback_reason": "尺寸报告缺第 3 页"}
 
 
 @pytest.mark.parametrize(
@@ -57,8 +57,6 @@ def test_a_node_operation_that_cannot_be_meant_is_never_sent(arguments, error):
     adapter, sent = client(lambda request: httpx.Response(200, json={"err_code": 0}))
     with pytest.raises(ValueError, match=error):
         adapter.operate_node(OWNER, ITEM, *arguments, idempotency="key")
-    with pytest.raises(ValueError, match="invalid_field_values"):
-        adapter.operate_node(OWNER, ITEM, "state_12", "confirm", fields=[{"field_key": "field_x"}], idempotency="key")
     assert sent == []
 
 
@@ -221,6 +219,7 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         # Bound once, no longer an attachment field of the type: not read, and not among the fields it still has.
         "field_gone": {"type_code": "T17", "reference": False},
         "field_note": {"type_code": "E05", "reference": False},
+        "field_legacy": {"type_code": "T17", "reference": False},
     }
     adapter, sent = client(work_item_answers(values, definitions))
     package = adapter.work_item_files(OWNER, ITEM, bound)
@@ -250,9 +249,8 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         },
         {"uid": "u3", "name": "drawing.pdf", "size": "1024", "content_type": "application/pdf", "field_key": "field_design", "field_name": "1. 设计记录", "type_code": "图纸", "reference": True},
     ]
-    # Unbound attachment fields with files are only counted: the field earlier versions read counts, PPAP's own and
-    # fields out of use do not, nor an empty one.
-    assert package["others"] == [{"field_key": "field_tests", "name": "10.2  材料、性能试验结果", "count": 1}, {"field_key": "field_legacy", "name": "PPAP 资料", "count": 2}]
+    # Count the other active input fields with files.
+    assert package["others"] == [{"field_key": "field_tests", "name": "10.2  材料、性能试验结果", "count": 1}]
     # Nothing was downloaded: one read of the work item, one of the type's fields.
     assert sorted(request.url.path for request in sent) == ["/open_api/space/field/all", "/open_api/space/work_item/aqp/query"]
     only_reference_missing = {"field_cp": bound["field_cp"], "field_gone": {"type_code": "图纸", "reference": True}}
@@ -372,23 +370,6 @@ def test_the_workflow_tells_each_node_s_state_owners_and_times_and_how_the_nodes
     assert node(flow, "state_99") is None and node(flow, None) is None and node(None, "state_12") is None and successors(None, "state_12") is None
 
 
-def test_personal_confirmation_requires_one_personal_record_and_a_time_within_the_decided_visit():
-    # The native sample reports milliseconds. Its personal signature precedes the whole node's finish by 15 ms.
-    began = datetime.fromisoformat("2026-12-11T20:13:39.593+00:00")
-    finished = datetime.fromisoformat("2026-12-11T20:18:49.357+00:00")
-    person = {"owner": OWNER, "status": 1, "checked_time": 1797020329342}
-    step = {"owners": [OWNER], "began_at": began, "finished_at": finished, "sub_status": [person]}
-    expected = {"state": "observed", "at": "2026-12-11T20:18:49.342000+00:00"}
-    assert personal_signature(step, OWNER, began) == personal_signature(step, OWNER, began, expected) == expected
-    assert personal_signature(step, OWNER, finished) == {"state": "unverified"}
-    for entries in ([person, person], [{"owner": "peer", "status": 1, "checked_time": person["checked_time"]}], [{**person, "checked_time": 0}], [{**person, "checked_time": 1797020329358}]):
-        assert personal_signature({**step, "sub_status": entries}, OWNER, began) == {"state": "unverified"}
-    unsigned = {**step, "sub_status": [{**person, "status": 0, "checked_time": 0}]}
-    assert personal_signature(unsigned, OWNER, began) == {"state": "pending"}
-    assert personal_signature(unsigned, OWNER, began, expected) == {"state": "unverified"}
-    assert personal_signature({**step, "owners": ["peer"]}, OWNER, began, expected) == expected
-
-
 def test_a_node_is_found_by_its_id_or_its_state_key_only_when_one_node_answers_to_it():
     nodes = [
         {"id": "7001", "state_key": "handin", "name": "递交", "status": 3, "owners": [OWNER]},
@@ -477,26 +458,3 @@ def test_fields_are_read_back_as_feishu_project_holds_them():
     read = adapter.field_values(OWNER, ITEM, ["field_582bde", "field_062fa9", "field_93ca98", "field_163cbe"])
     assert json.loads(sent[-1].content) == {"work_item_ids": [7207296709], "fields": ["field_582bde", "field_062fa9", "field_93ca98", "field_163cbe"]}
     assert read == {"field_582bde": {"label": "条件认可", "value": "36r701vca"}, "field_062fa9": 1799337600000, "field_93ca98": [file("u1", "条件认可清单.xlsx")], "field_163cbe": None}
-
-
-def test_a_file_is_uploaded_to_one_attachment_field_as_the_person():
-    adapter, sent = client(lambda request: httpx.Response(200, json={"err_code": 0, "data": {}}))
-    adapter.upload_file(OWNER, ITEM, "field_93ca98", "条件认可清单.xlsx", b"workbook-bytes", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    request = sent[-1]
-    assert (request.method, request.url.path, request.headers["X-User-Key"]) == ("POST", "/open_api/space/work_item/aqp/7207296709/file/upload", OWNER)
-    assert request.headers["Content-Type"].startswith("multipart/form-data") and "X-IDEM-UUID" not in request.headers
-    body = request.content
-    assert b'name="field_key"' in body and b"field_93ca98" in body and b'name="file"' in body and b"workbook-bytes" in body
-    # A locked field refuses it; no answer in time leaves it unknown, to be settled by reading the field.
-    adapter, _sent = client(lambda request: refused(403, 10001, "No Permission", "No Permission"))
-    with pytest.raises(MeegoError) as raised:
-        adapter.upload_file(OWNER, ITEM, "field_93ca98", "a.xlsx", b"x", "application/octet-stream")
-    assert (raised.value.refusal, raised.value.unknown) == ("permission", False)
-
-    def timed_out(request: httpx.Request) -> httpx.Response:
-        raise httpx.WriteTimeout("no answer in time")
-
-    adapter, _sent = client(timed_out)
-    with pytest.raises(MeegoError) as raised:
-        adapter.upload_file(OWNER, ITEM, "field_93ca98", "a.xlsx", b"x", "application/octet-stream")
-    assert (raised.value.code, raised.value.unknown) == ("meego_upload_failed", True)

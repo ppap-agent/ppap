@@ -17,7 +17,7 @@ def attachment_targets(materials: Sequence[Mapping] | None) -> dict[str, str]:
     return {name: key for name, key in targets.items() if key}
 
 
-def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet: Sheet | None = None, returned: Sequence[Mapping] = ()) -> dict[str, str]:
+def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet: Sheet | None = None) -> dict[str, str]:
     """Keep the original numbers, including a reference to a row owned by another group."""
     targets = attachment_targets(materials)
     parts: dict[str, list[str]] = {}
@@ -49,11 +49,6 @@ def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet:
                     lines.append(f"**{inert(row.fix)}**")
                 if row.basis:
                     lines.append(inert(row.basis))
-    for index, item in enumerate(returned, 1):
-        key = targets.get(item["file"]) if item.get("file") else item.get("field_key")
-        if key:
-            subject = inert(item.get("file") or item.get("field_name"))
-            parts.setdefault(key, []).extend([f"**第 {number} 轮 · SQE 退回 · {subject}**", f"{index}）{inert(item['words'])}"])
     return {key: "\n\n".join(lines) + "\n" for key, lines in parts.items()}
 
 

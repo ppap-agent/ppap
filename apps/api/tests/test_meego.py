@@ -296,13 +296,13 @@ class FieldDefinitionHost(FakeMeego):
         self.after_workflow_read: Callable[[], None] | None = None
         # Every node operation asked for: who, the node's state key and the request's body.
         self.node_calls: list[tuple[str, str, dict]] = []
-        # Node operations Feishu Project refuses, as it answers them: (state key, action) -> HTTP status, err_code, outer and inner words.
+        self.native_opinions: list[dict] = []
+        self.native_operations: list[dict] = []
+        # Node operations Feishu Project refuses: (state key, action) -> HTTP status, err_code, outer and inner words.
         self.node_refusals: dict[tuple[str, str], tuple[int, int, str, str]] = {}
         self.lose_node_ack = False
         # Fields nobody may edit now, as a node's form locks them (10001, naming the field).
         self.locked: set[str] = set()
-        # Every file put into an attachment field: who, the field, its name and bytes.
-        self.uploads: list[tuple[str, str, str, bytes]] = []
         # Node operations answered for (200) that leave the node where it was, by (state key, action).
         self.inert_nodes: set[tuple[str, str]] = set()
         # Fields of the work item a person does not see the value of, by user key: their reading comes without them.
@@ -327,12 +327,12 @@ class FieldDefinitionHost(FakeMeego):
             if kind == "multi_file" and key != "field_files":
                 fields.append({"field_key": key, "field_type_key": kind, "field_value": self.attachments.get(key, [])})
             elif kind == "select" and self.values.get(key):
-                fields.append({"field_key": key, "field_type_key": kind, "field_value": {"label": "?", "value": self.values[key]}})
+                value = self.values[key]
+                label = next((option["label"] for option in definition.get("options", []) if option["value"] == value), "?")
+                fields.append({"field_key": key, "field_type_key": kind, "field_value": {"label": label, "value": value}})
             elif kind == "multi_text" and self.values.get(key):
                 text = self.values[key]
                 fields.append({"field_key": key, "field_type_key": kind, "field_value": {"doc_text": text.replace("**", "")}, **({"field_value_markdown": {"markdown": text}} if markdown else {})})
-            elif kind in {"date", "text"} and self.values.get(key) is not None:
-                fields.append({"field_key": key, "field_type_key": kind, "field_value": self.values[key]})
         return fields
 
     def node(self, key: str) -> dict:
@@ -352,34 +352,23 @@ class FieldDefinitionHost(FakeMeego):
 
     def put(self, update: dict) -> None:
         key = update["field_key"]
-        kind = next((field["field_type_key"] for field in self.definitions if field["field_key"] == key), None)
         if "field_value_markdown" in update:
             self.values[key] = update["field_value_markdown"]["markdown"]
-        elif kind == "multi_file":
-            # An attachment field is emptied with null; files come in by upload alone.
-            assert update["field_value"] is None
-            self.attachments[key] = []
-        elif kind in {"date", "text"}:
-            assert update["field_value"] is None or isinstance(update["field_value"], int if kind == "date" else str)
-            self.values[key] = update["field_value"]
         else:
             # Feishu Project takes an option as its label and id; null clears the field.
             assert update["field_value"] is None or set(update["field_value"]) == {"label", "value"}
             self.values[key] = update["field_value"] and update["field_value"]["value"]
 
     def operate(self, request: httpx.Request, key: str, body: dict) -> httpx.Response:
-        """节点完成/回滚 as the demo space answered it (2026-12-11): the fields that ride with it are written first, a
-        completion starts the nodes that follow, a rollback takes them back to not started."""
+        """Completion starts the nodes that follow. Withdrawal moves them back to not started."""
         writer, action = request.headers["X-User-Key"], body["action"]
-        assert writer in {self.user_key, *self.others} and request.headers["X-Plugin-Token"] == self.plugin_token and set(body) <= {"action", "rollback_reason", "fields"}
+        assert writer in {self.user_key, *self.others} and request.headers["X-Plugin-Token"] == self.plugin_token and set(body) <= {"action", "rollback_reason"}
         self.idempotency.append((writer, f"node:{key}:{action}", request.headers.get("X-IDEM-UUID")))
         self.node_calls.append((writer, key, body))
         if (key, action) in self.node_refusals:
             status, code, outer, inner = self.node_refusals[(key, action)]
             # Without Feishu Project's own code (a gateway's 5xx) nothing says whether the node moved.
             return self.refusal(status, code, outer, inner) if code else httpx.Response(status, json={})
-        if refused := self.locked_among([pair["field_key"] for pair in body.get("fields", [])]):
-            return refused
         if (key, action) in self.inert_nodes:
             return httpx.Response(200, json={"err_code": 0, "err_msg": "", "err": {}, "data": {}})
         node, now = self.node(key), datetime.now(timezone.utc).isoformat()
@@ -400,31 +389,9 @@ class FieldDefinitionHost(FakeMeego):
             node.update(status=2, actual_begin_time=now, actual_finish_time="")
             for follower in followers:
                 follower.update(status=1, actual_begin_time="", actual_finish_time="")
-        for pair in body.get("fields", []):
-            self.put(pair)
         if self.lose_node_ack:
             raise httpx.ReadTimeout("lost reply", request=request)
         return httpx.Response(200, json={"err_code": 0, "err_msg": "", "err": {}, "data": {}})
-
-    def upload(self, request: httpx.Request) -> httpx.Response:
-        """One file appended to an attachment field (multipart ``file`` and ``field_key``); no idempotency key is taken."""
-        writer = request.headers["X-User-Key"]
-        assert writer in {self.user_key, *self.others} and request.headers["X-Plugin-Token"] == self.plugin_token and "X-IDEM-UUID" not in request.headers
-        boundary = request.headers["content-type"].split("boundary=")[1].encode()
-        parts = [part.partition(b"\r\n\r\n") for part in request.content.split(b"--" + boundary) if b"\r\n\r\n" in part]
-        field_key = next(data[:-2].decode() for head, _, data in parts if b'name="field_key"' in head)
-        head, data = next((head, data[:-2]) for head, _, data in parts if b"filename=" in head)
-        name = re.search(rb'filename="([^"]*)"', head).group(1).decode()
-        if writer in self.refuse_writes:
-            return httpx.Response(200, json={"err_code": 10001, "err_msg": "No Permission", "err": {}})
-        if refused := self.locked_among([field_key]):
-            return refused
-        self.item_writes.append((writer, field_key))
-        self.uploads.append((writer, field_key, name, data))
-        self.attachments.setdefault(field_key, []).append(
-            {"uid": "uploaded-" + uuid.uuid4().hex, "name": name, "size": f"{len(data)}B", "type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
-        )
-        return httpx.Response(200, json={"err_code": 0, "data": {}})
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -449,10 +416,16 @@ class FieldDefinitionHost(FakeMeego):
                 self.after_workflow_read = None
                 hook()
             return answer
+        if path == "/open_api/work_item/finished/batch_query":
+            assert request.headers["X-User-Key"] in {self.user_key, *self.others}
+            assert (body["project_key"], body["work_item_id"]) == ("A", 42)
+            return httpx.Response(200, json={"err_code": 0, "data": {"finished_infos": self.native_opinions}})
+        if path == "/open_api/op_record/work_item/list":
+            assert request.headers["X-User-Key"] in {self.user_key, *self.others}
+            assert (body["project_key"], body["work_item_ids"]) == ("A", [42])
+            return httpx.Response(200, json={"err_code": 0, "data": {"op_records": self.native_operations}})
         if request.method == "POST" and (operated := re.fullmatch(r"/open_api/A/workflow/story/42/node/([^/]+)/operate", path)):
             return self.operate(request, operated.group(1), body)
-        if request.method == "POST" and path == "/open_api/A/work_item/story/42/file/upload":
-            return self.upload(request)
         if request.method == "PUT" and path == "/open_api/A/work_item/story/42":
             # One call may write several fields; it lands whole or not at all.
             updates = body["update_fields"]
@@ -481,10 +454,8 @@ class FieldDefinitionHost(FakeMeego):
             assert request.headers["X-User-Key"] == self.user_key
             definition = next(f for f in self.definitions if f["field_key"] == body["field_key"])
             for change in body["field_value"]:
-                if change["action"] == 1:
-                    next(o for o in definition["options"] if o["value"] == change["value"])["label"] = change["label"]
-                else:
-                    definition["options"].append({"label": change["label"], "value": str(701 + len(definition["options"])), "is_disabled": 2, "color": change.get("color")})
+                assert change["action"] == 0
+                definition["options"].append({"label": change["label"], "value": str(701 + len(definition["options"])), "is_disabled": 2, "color": change.get("color")})
             # Only the options: who may change the field stays the space administrator's, never sent.
             assert set(body) == {"field_key", "field_value"}
             self.writes.append({"options": [(change["label"], change.get("color"), change.get("config_order")) for change in body["field_value"]]})
@@ -517,7 +488,7 @@ class FieldDefinitionHost(FakeMeego):
                 definition = {"field_key": key, "field_name": body["field_name"], "field_type_key": body["field_type_key"], "field_alias": alias}
                 if definition["field_type_key"] == "select":
                     assert body["value_type"] == 0
-                    colors = [{"label": "符合", "color": "green-1"}, {"label": "不符合", "color": "red-1"}, {"label": "待审核", "color": "orange-1"}, {"label": "人工放行", "color": "blue-1"}]
+                    colors = [{"label": "符合", "color": "green-1"}, {"label": "不符合", "color": "red-1"}, {"label": "待审核", "color": "orange-1"}]
                     assert body["field_value"] == colors
                     definition["options"] = [{**o, "value": str(i + 701), "is_disabled": 2} for i, o in enumerate(body["field_value"])]
                 self.definitions.append(definition)
@@ -601,7 +572,7 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
 
 
 def form_fields(host: FieldDefinitionHost) -> None:
-    """The customer's own form: a numbered field per document type, one for drawings, the review's, and others never offered."""
+    """The customer's own form: a field per document type, one for drawings, a native result field and fields not offered."""
     host.definitions = [
         {"field_key": "f_plan", "field_alias": "", "field_type_key": "multi_file", "field_name": "5. 控制计划（CP）"},
         {"field_key": "f_material", "field_alias": "", "field_type_key": "multi_file", "field_name": "材料证明"},
@@ -610,7 +581,7 @@ def form_fields(host: FieldDefinitionHost) -> None:
         {"field_key": "f_gone", "field_alias": "", "field_type_key": "multi_file", "field_name": "旧附件", "is_obsoleted": True},
         {"field_key": "f_owner", "field_alias": "", "field_type_key": "user", "field_name": "负责人"},
     ]
-    review_fields(host)
+    native_approval_field(host)
 
 
 def test_meego_request_log_counts_only_its_own_platform_calls(auth_store_factory, monkeypatch):
@@ -698,9 +669,6 @@ def test_the_configuration_prefills_both_tables_by_name_and_refuses_a_field_boun
             ("f_drawing", "attachment"),
             ("f_other", "attachment"),
             ("field_approval", "select"),
-            ("field_category", "text"),
-            ("field_deadline", "date"),
-            ("field_list", "attachment"),
         ]
         assert preview["catalog"][4]["options"] == [{"label": label, "value": str(801 + index)} for index, label in enumerate(["完全认可", "条件认可", "不认可"])]
         # A customer is named by its code in the register, with the document types of its set.
@@ -731,10 +699,7 @@ def test_the_configuration_prefills_both_tables_by_name_and_refuses_a_field_boun
         assert refused([plan, {**drawing, "field_key": "f_plan"}]) == (409, "field_bound_twice")
         twice = client.post(path, json={**story, "settings": {"customer": "uaes", "type_fields": [plan, {**drawing, "field_key": "f_plan"}], "review_fields": {}}})
         assert twice.json()["message"] == "「5. 控制计划（CP）」被选了不止一次，一个栏只能选一次。"
-        assert refused([plan], {"list_field_key": "f_plan"}) == (409, "field_bound_twice")
-        assert refused([plan], {"deadline_field_key": "field_category"}) == (409, "field_type_mismatch")
-        assert refused([plan], {"approval_field_key": "field_approval", "approved_option": "801", "conditional_option": "801"}) == (409, "approval_options_invalid")
-        assert refused([plan], {"approved_option": "801"}) == (409, "approval_options_invalid")
+        assert refused([plan], {"approval_field_key": "f_plan"}) == (409, "field_type_mismatch")
         assert refused([plan, {**plan, "field_key": "f_material"}]) == (400, "invalid_space_settings")
         for wrong in (
             {"customer": "uaes"},
@@ -756,7 +721,7 @@ def test_the_configuration_prefills_both_tables_by_name_and_refuses_a_field_boun
         assert (saved["customer"], saved["review_fields"]) == ("uaes", REVIEW_FIELDS)
         assert [(row["field_key"], row["reference"]) for row in saved["type_fields"]] == [("f_material", False), ("f_plan", False), ("f_drawing", True), ("f_other", True)]
         assert client.post(path, json=story).json()["settings"] == saved
-        # Saved again it replaces what was chosen; a review's outcome may go nowhere at all.
+        # Saved again it replaces what was chosen; the native status field is optional.
         less = client.post(path, json={**story, "settings": {"customer": "uaes", "type_fields": [plan], "review_fields": {}}}).json()["settings"]
         assert less["type_fields"] == [plan] and set(less["review_fields"].values()) == {None}
         # What is saved does not change what the names suggest: the proposal is always read from the fields as they are.
@@ -793,7 +758,7 @@ def test_configure_field_reconciles_lost_reply_and_partial_failure_then_real_con
         assert (conclusion["field_key"], opinion) == ("field_3", "field_1")
         assert conclusion_option(active_options(conclusion), "UNKNOWN") == ("待审核", "703")
         # Each conclusion is shown in its option's colour, as the field defines it.
-        assert [option_color(conclusion, value) for value in ("701", "702", "703", "704")] == ["green-1", "red-1", "orange-1", "blue-1"]
+        assert [option_color(conclusion, value) for value in ("701", "702", "703")] == ["green-1", "red-1", "orange-1"]
         # Files are read from the fields the space bound and nowhere else: PPAP's own fields are never among them.
         host.definitions.append({"field_key": "other_field", "field_alias": "invoice_files", "field_name": "其他业务附件", "field_type_key": "multi_file"})
         host.metadata_only_files = True
@@ -802,7 +767,7 @@ def test_configure_field_reconciles_lost_reply_and_partial_failure_then_real_con
         assert adapter.work_item_files(host.user_key, item, {})["files"] == []
 
 
-def test_an_older_conclusion_field_gets_its_missing_options_keeping_the_one_it_renames(auth_store_factory):
+def test_configuration_adds_the_missing_standard_option_alongside_existing_options(auth_store_factory):
     host = FieldDefinitionHost()
     legacy = [{"label": label, "value": str(701 + index), "is_disabled": 2} for index, label in enumerate(["符合", "不符合", "尚有未确定项"])]
     host.definitions = [{"field_key": "field_ppap", "field_alias": "ppap_conclusion", "field_type_key": "select", "field_name": "PPAP 审核结论", "options": legacy}]
@@ -811,13 +776,11 @@ def test_an_older_conclusion_field_gets_its_missing_options_keeping_the_one_it_r
     command = {"code": "good-code", "project_key": "A", "work_item_type_key": "story"}
     with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         preview = client.post(path, json=command).json()["fields"][0]
-        assert (preview["state"], preview["detail"]) == ("options_missing", "还缺选项「待审核」「人工放行」。") and not host.writes
+        assert (preview["state"], preview["detail"]) == ("options_missing", "还缺选项「待审核」。") and not host.writes
         applied = client.post(path, json={**command, "apply": True}).json()["fields"]
         assert (applied[0]["state"], applied[0]["detail"]) == ("ready", "已补齐选项，并已在飞书项目中核实。")
-        # 尚有未确定项 became 待审核 under its own id, so work items that hold it now read 待审核.
-        assert [(o["label"], o["value"]) for o in host.definitions[0]["options"]] == [("符合", "701"), ("不符合", "702"), ("待审核", "703"), ("人工放行", "704")]
-        # The renamed option keeps its colour and place; the added one is given its own colour and goes last.
-        assert {"options": [("待审核", None, None), ("人工放行", "blue-1", 4)]} in host.writes
+        assert [(o["label"], o["value"]) for o in host.definitions[0]["options"]] == [("符合", "701"), ("不符合", "702"), ("尚有未确定项", "703"), ("待审核", "704")]
+        assert {"options": [("待审核", "orange-1", 4)]} in host.writes
         writes = len(host.writes)
         # Nothing is left to add: applying again writes nothing.
         assert [f["state"] for f in client.post(path, json={**command, "apply": True}).json()["fields"]] == ["ready"] * 3 and len(host.writes) == writes
@@ -840,15 +803,14 @@ def test_field_setup_leaves_the_customers_fields_alone_and_a_field_of_an_earlier
         # A field of the customer's that only shares a PPAP field's name is theirs: nothing is created over it.
         assert [f["state"] for f in plan["fields"]] == ["created", "conflict", "created"]
         assert [w["field_alias"] for w in host.writes] == ["ppap_conclusion", "ppap_checks"]
-        # 「PPAP 资料」, which an earlier version created, is an attachment field like any other now: bound or left.
-        assert [f["field_key"] for f in plan["catalog"]] == ["old", "invoice"]
+        # The PPAP output alias excludes the field from attachment choices.
+        assert [f["field_key"] for f in plan["catalog"]] == ["invoice"]
         adapter = MeegoClient(http, store.settings)
         item = work_item("A", "story", "42")
         assert adapter.standard_field(host.user_key, item, OPINION) is None
-        # Left unbound its files are not read: they are only counted among the fields nobody audited. PPAP's own are not.
         host.metadata_only_files = True
         listed = adapter.work_item_files(host.user_key, item, {"invoice": {"type_code": CONTROL_PLAN, "reference": False}})
-        assert [f["field_key"] for f in listed["files"]] == ["invoice"] and listed["others"] == [{"field_key": "old", "name": "PPAP 资料", "count": 1}]
+        assert [f["field_key"] for f in listed["files"]] == ["invoice"] and listed["others"] == []
 
 
 def test_simultaneous_admins_create_one_copy_of_each_field(auth_store_factory):
@@ -872,8 +834,7 @@ EVENT_TOKEN = "callback-token"
 # 联电's type codes: the control plan (the one type whose checkers the tests install), and two bound beside it.
 CONTROL_PLAN, MATERIAL, PHOTO = "T11", "T04", "E07"
 CONCLUSION_OPTIONS = [
-    {"label": label, "value": str(701 + index), "is_disabled": 2, "color": color}
-    for index, (label, color) in enumerate([("符合", "green-1"), ("不符合", "red-1"), ("待审核", "orange-1"), ("人工放行", "blue-1")])
+    {"label": label, "value": str(701 + index), "is_disabled": 2, "color": color} for index, (label, color) in enumerate([("符合", "green-1"), ("不符合", "red-1"), ("待审核", "orange-1")])
 ]
 
 
@@ -889,25 +850,12 @@ def ppap_fields(host: FieldDefinitionHost) -> None:
 
 
 APPROVAL_OPTIONS = [{"label": label, "value": str(801 + index), "is_disabled": 2} for index, label in enumerate(["完全认可", "条件认可", "不认可"])]
-REVIEW_FIELDS = {
-    "approval_field_key": "field_approval",
-    "approved_option": "801",
-    "conditional_option": "802",
-    "rejected_option": "803",
-    "category_field_key": "field_category",
-    "deadline_field_key": "field_deadline",
-    "list_field_key": "field_list",
-}
+REVIEW_FIELDS = {"approval_field_key": "field_approval"}
 
 
-def review_fields(host: FieldDefinitionHost) -> None:
-    """The customer's own fields a review's outcome goes to, named as 联电's form names them."""
-    host.definitions += [
-        {"field_key": "field_approval", "field_alias": "", "field_type_key": "select", "field_name": "认可状态", "options": APPROVAL_OPTIONS},
-        {"field_key": "field_category", "field_alias": "", "field_type_key": "text", "field_name": "条件认可分类"},
-        {"field_key": "field_deadline", "field_alias": "", "field_type_key": "date", "field_name": "条件认可截止日期"},
-        {"field_key": "field_list", "field_alias": "", "field_type_key": "multi_file", "field_name": "条件认可清单"},
-    ]
+def native_approval_field(host: FieldDefinitionHost) -> None:
+    """The native field for the approval status."""
+    host.definitions.append({"field_key": "field_approval", "field_alias": "ppap_accept_result", "field_type_key": "select", "field_name": "认可状态", "options": APPROVAL_OPTIONS})
 
 
 def signed_event(data: dict, *, at: float | None = None, token: str = EVENT_TOKEN, **more) -> dict:
@@ -1065,7 +1013,7 @@ class NativeSpace:
 
     def configure(self, type_fields: list[dict] | None = None, review_fields: dict | None = None) -> dict:
         """The space's mappings: which attachment field holds which type (the control plan's field unless told),
-        and where a review's outcome is written (nowhere unless told)."""
+        and the optional native approval status field."""
         self.acting(self.admin_key)
         rows = [{"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False}] if type_fields is None else type_fields
         settings = {"customer": "uaes", "type_fields": rows, "review_fields": review_fields or {}}
@@ -1106,7 +1054,7 @@ class NativeSpace:
         raise AssertionError("the preparation did not end")
 
     def reads(self) -> list[dict]:
-        """The summary and review reads of work items so far, as the log counts them."""
+        """The summary reads of work items so far, as the log counts them."""
         return [fields for event, fields in self.logged if event == "meego_item_read"]
 
     def preparing_jobs(self) -> bool:
@@ -1184,15 +1132,8 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         assert (summary["configured"], summary["can_submit"], summary["block"]["code"]) == (False, False, "meego_space_not_configured")
         # No field is bound yet: no file is read.
         assert summary["materials"] == {"count": 0, "references": 0, "changed": False, "submission_changed": False} and summary["submission"] is None and summary["round"] is None
-        assert (summary["mode"], summary["can_complete"], summary["can_release"], summary["handin"], summary["voided"], summary["returned"], summary["review"]) == (
-            "submit",
-            False,
-            False,
-            None,
-            None,
-            None,
-            None,
-        )
+        assert (summary["mode"], summary["can_complete"]) == ("submit", False)
+        assert all(summary[k] is None for k in ("handin", "voided", "return_reason", "review"))
         assert "required_documents" not in summary
         assert summary["field_stale"] is False and (summary["node"], summary["work_item"], summary["writeback"], summary["estimate"]) == (None, {"ended": False}, None, None)
         refused = space.submit(supplier)
@@ -1665,11 +1606,11 @@ def test_a_writeback_waits_out_feishu_project_being_unreachable_and_leaves_a_con
         assert job(meego_writebacks.OPEN) == ("queued", meego_writebacks.RETRIES + 3, False, "unavailable")
         assert host.values["field_ppap"] == "702" and host.item_writes == []
 
-        # Meanwhile a person sets 人工放行 for this round: PPAP no longer clears it, and the round's result leaves it too.
-        host.values["field_ppap"] = "704"
+        # Meanwhile a person sets 符合 for this round: PPAP no longer clears it, and the round's result leaves it too.
+        host.values["field_ppap"] = "701"
         space.unreachable = set()
         assert writeback()
-        assert job(meego_writebacks.OPEN)[0] == "succeeded" and host.values["field_ppap"] == "704"
+        assert job(meego_writebacks.OPEN)[0] == "succeeded" and host.values["field_ppap"] == "701"
         assert host.values["field_opinion"] == "**PPAP 第 1 轮审核中**\n"
 
         # Its result is queued as the round ends, and again as its reports end, should the round's end not have (a round
@@ -1683,7 +1624,7 @@ def test_a_writeback_waits_out_feishu_project_being_unreachable_and_leaves_a_con
         with space.worker._conn() as conn, conn.transaction():
             space.worker._queue_finished_notification(conn, task_id, round_id)
         assert writeback() and job(meego_writebacks.RESULT)[0] == "succeeded"
-        assert host.values["field_ppap"] == "704" and host.values["field_opinion"].startswith("**PPAP 第 1 轮意见")
+        assert host.values["field_ppap"] == "701" and host.values["field_opinion"].startswith("**PPAP 第 1 轮意见")
         [comment] = host.comments
         assert " 第 1 轮：" in comment and "\n" not in comment
 
@@ -1821,7 +1762,7 @@ class WrittenSpace(NativeSpace):
 
 class HandoverSpace(WrittenSpace):
     """A written space whose work item hands its files in from the supplier's node to the SQE's review node, the
-    customer's own fields for a review's outcome chosen, and every submission approved from PPAP points."""
+    customer's native status field chosen, and every submission approved from PPAP points."""
 
     def __init__(self, auth_store_factory, monkeypatch, **extra):
         extra.setdefault("review_paths", [{"work_item_type_key": "story", "template_id": 700, "versions": [1], "handin": "handin", "review": "sqe_review"}])
@@ -1835,7 +1776,7 @@ class HandoverSpace(WrittenSpace):
             {"id": "node_review", "state_key": "sqe_review", "name": "SQE 评审", "status": 1, "owners": [self.sqe_key], "actual_begin_time": "", "actual_finish_time": ""},
         ]
         host.connections = [{"source_state_key": "handin", "target_state_key": "sqe_review"}]
-        review_fields(host)
+        native_approval_field(host)
 
     def __enter__(self):
         super().__enter__()
@@ -1848,29 +1789,8 @@ class HandoverSpace(WrittenSpace):
         """A round submitted from the hand-in node, to its result on the work item."""
         return self.written_round("node_handin", **ended)
 
-    def review(self, node_id: str = "node_review", *, who: str | None = None, headers: dict | None = None):
-        self.acting(who or self.sqe_key)
-        return self.client.get(ITEM + "/review", params={"node_id": node_id}, headers=headers or self.sqe)
-
-    def confirm(self, request_id: str | None = None, **body):
-        """The SQE confirms from the review node's control."""
-        self.acting(self.sqe_key)
-        payload = {"request_id": request_id or str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": (self.handed() or {}).get("round_id")}
-        payload["expected_node_began_at"] = self.host.node("sqe_review")["actual_begin_time"]
-        if body.keys() & {"items", "added"} and "expected_review_scope" not in body:
-            payload["expected_review_scope"] = self.review().json().get("review_scope")
-        return self.client.post(ITEM + "/review", json={**payload, **body}, headers=self.sqe)
-
-    def release(self, headers: dict, who: str, **body):
-        shown = self.summary("node_handin", who=who, headers=headers)
-        payload = {"request_id": str(uuid.uuid4()), "node_id": "node_handin", "expected_round_id": (self.handed() or {}).get("round_id"), "expected_basis": shown["submission_basis"]}
-        return self.client.post(ITEM + "/release", json={**payload, **body}, headers=headers)
-
-    def stored_review(self, round_id: str) -> dict | None:
-        from product.store import meego_reviews
-
-        with self.seed._conn() as conn:
-            return meego_reviews.read(conn, self.tenant_id, round_id)
+    def review_summary(self) -> dict | None:
+        return self.summary("node_review", who=self.sqe_key, headers=self.sqe)["review"]
 
     def handed(self) -> dict | None:
         from product.store import meego_submissions
@@ -1879,7 +1799,7 @@ class HandoverSpace(WrittenSpace):
             return meego_submissions.handoff(conn, self.tenant_id, OBJECT_REF)
 
     def again(self, round_id: str, phase: str = "result") -> None:
-        """Take a writeback of the round up once more from its start, as after a lost reply or a later release."""
+        """Take a writeback of the round up once more from its start, as after a lost reply."""
         from product.store import meego_writebacks
 
         with self.seed._conn() as conn:
@@ -1915,20 +1835,73 @@ def test_a_passing_round_completes_its_node_as_the_submitter_and_tells_the_revie
         result, told = host.comments
         assert f'"id": "{space.supplier_key}"' in result and result.endswith(" 第 1 轮：无需修改，详见「PPAP 审核意见」")
         assert f'"id": "{space.sqe_key}"' in told and space.supplier_key not in told
-        assert told.endswith(" 第 1 轮资料已递交，有 2 项待 SQE 判断，请在评审节点的「PPAP 预审」控件里确认")
+        assert told.endswith(" 第 1 轮资料已递交，有 2 项待 SQE 判断，请在飞书评审节点办理")
         status, payload, _ = space.job(round_id, "result")
         assert status == "succeeded" and payload["steps"]["handin"]["state"] == "written" and payload["steps"]["handin"]["by"] == space.supplier_key
 
         shown = space.summary("node_handin")
         assert shown["handin"] == {"state": "done", "reason": None, "node": HANDIN_NODE}
-        assert (shown["mode"], shown["can_submit"], shown["can_complete"], shown["can_release"], shown["voided"], shown["returned"]) == ("submit", False, False, False, None, None)
+        assert (shown["mode"], shown["can_submit"], shown["can_complete"], shown["voided"], shown["return_reason"]) == ("submit", False, False, None, None)
         assert shown["block"]["code"] == "node_done" and shown["node"] == {"id": "node_handin", "state": "done"}
-        # Anyone who may read the work item sees how many items wait for the SQE, and only that.
-        assert shown["review"] == {"pending": 2, "decision": None, "state": None}
+        # On the hand-in node, show the review status and count.
+        assert shown["review"] == {"pending": 2, "state": "ongoing", "here": False}
 
-        # Written again (a lost reply, a release later): the node is found done and nothing is asked or said twice.
+        # Written again (a lost reply): the node is found done and nothing is asked or said twice.
         space.again(round_id)
         assert len(host.node_calls) == 1 and len(host.comments) == 2
+
+
+def test_the_review_summary_reads_native_status_checks_and_the_viewers_own_opinion(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        client, host = space.client, space.host
+        space.handed_round(unable=1)
+        host.values["field_approval"] = "802"
+        host.native_opinions = [
+            {
+                "node_id": "sqe_review",
+                "opinion": {
+                    "owners_finished_opinion_result": [
+                        {"owner": space.admin_key, "finished_opinion_result": "管理员意见"},
+                        {"owner": space.sqe_key, "finished_opinion_result": "请核对签字"},
+                    ]
+                },
+                "conclusion": {
+                    "owners_finished_conclusion_result": [
+                        {"owner": space.sqe_key, "owners_finished_conclusion_result": {"label": "同意"}},
+                    ]
+                },
+            }
+        ]
+        snapshot = dict(host.values), list(host.node_calls), list(host.item_writes)
+        reads = len(space.reads())
+
+        sqe = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
+        assert (sqe["mode"], sqe["can_submit"]) == ("readonly", False)
+        assert sqe["review"] == {
+            "here": True,
+            "label_key": "field_approval",
+            "state": "ongoing",
+            "pending": 1,
+            "label": "条件认可",
+            "opinion": "请核对签字",
+            "conclusion": "同意",
+            "checks": host.values["field_checks"].replace("**", ""),
+        }
+        supplier = space.summary("node_review")
+        assert (supplier["mode"], supplier["can_submit"]) == ("readonly", False)
+        assert supplier["review"]["label"] == "条件认可"
+        assert all(key not in supplier["review"] for key in ("opinion", "conclusion"))
+        assert space.reads()[reads:] == [{"read": "summary", "work_item": OBJECT_REF}] * 2
+
+        space.acting(space.sqe_key)
+        command = {"request_id": str(uuid.uuid4()), "node_id": "node_review"}
+        for method, endpoint in (("GET", "review"), ("POST", "review"), ("POST", "release")):
+            assert client.request(method, ITEM + "/" + endpoint, json=command, headers=space.sqe).status_code == 404
+        assert (host.values, host.node_calls, host.item_writes) == snapshot
+
+        host.node("sqe_review").update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
+        assert space.review_summary()["state"] == "done"
+        assert (host.values, host.node_calls, host.item_writes) == snapshot
 
 
 def test_a_refused_completion_is_not_retried_and_submitting_again_only_completes_the_node_without_a_charge(auth_store_factory, monkeypatch):
@@ -1972,7 +1945,7 @@ def test_a_refused_completion_is_not_retried_and_submitting_again_only_completes
         assert (host.node("handin")["status"], host.node("sqe_review")["status"]) == (3, 2)
         assert space.submission(second) is None and space.charged() == charged
         assert len(host.comments) == 3 and f'"id": "{space.sqe_key}"' in host.comments[2]
-        assert host.comments[2].endswith(" 第 1 轮资料已递交，没有待 SQE 判断的项，请在评审节点的「PPAP 预审」控件里确认")
+        assert host.comments[2].endswith(" 第 1 轮资料已递交，没有待 SQE 判断的项，请在飞书评审节点办理")
         shown = space.summary("node_handin")
         assert (shown["handin"]["state"], shown["can_complete"], shown["can_submit"]) == ("done", False, False)
         # Each click was its own request to Feishu Project: the refused one is not taken for the one that followed.
@@ -2004,7 +1977,7 @@ def test_a_node_refusal_answered_with_http_500_is_a_refusal_not_an_unknown_outco
         shown = space.summary("node_handin")
         assert (shown["handin"], shown["can_complete"], shown["voided"]) == ({"state": "done", "reason": None, "node": HANDIN_NODE}, False, None)
         assert space.handed()["handed_at"] == datetime.fromisoformat(finished)
-        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "confirm"
+        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "readonly"
 
 
 def test_a_completion_nobody_answered_for_is_read_back_before_it_is_asked_again(auth_store_factory, monkeypatch):
@@ -2084,69 +2057,6 @@ def test_reopened_handin_invalidates_old_audit_and_free_completion(auth_store_fa
         assert not shown["can_complete"] and not shown["can_submit"] and shown["block"]["code"] == "meego_unreadable"
 
 
-def test_reopened_handin_invalidates_old_release_even_for_the_same_round(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        space.handed_round(ng=1)
-        old = space.summary("node_handin", who=space.sqe_key, headers=space.sqe)
-        assert old["can_release"]
-        writes, calls = list(host.item_writes), list(host.node_calls)
-        host.node("handin")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
-        for stale in (old["submission_basis"], None, space.summary("node_handin")["submission_basis"]):
-            refused = space.release(space.sqe, space.sqe_key, expected_basis=stale)
-            assert (refused.status_code, refused.json()["error"]) == (409, "release_changed")
-        host.node("handin")["actual_begin_time"] = ""
-        assert not space.summary("node_handin", who=space.sqe_key, headers=space.sqe)["can_release"]
-        assert space.release(space.sqe, space.sqe_key).status_code == 409
-        assert host.item_writes == writes and host.node_calls == calls and host.values["field_ppap"] == "702"
-
-
-@pytest.mark.parametrize("change", ["owner", "connection"])
-def test_release_follows_the_same_path_even_if_the_reviewer_changes(auth_store_factory, monkeypatch, change):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        space.handed_round(ng=1)
-        write = host.write
-
-        def change_path(request, what):
-            result = write(request, what)
-            if change == "owner":
-                host.node("sqe_review")["owners"] = [space.admin_key]
-            else:
-                host.connections = []
-            return result
-
-        monkeypatch.setattr(host, "write", change_path)
-        result = space.release(space.sqe, space.sqe_key)
-        if change == "owner":
-            assert result.status_code == 200 and result.json()["handin"]["state"] == "done"
-            assert host.node_calls == [(space.sqe_key, "handin", {"action": "confirm"})]
-            return
-        assert result.status_code == 409
-        assert not host.node_calls and not space.summary("node_handin")["can_complete"]
-        assert not any("资料已递交" in c for c in host.comments)
-
-
-def test_reopening_handin_during_release_stops_the_completion(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        space.handed_round(ng=1)
-        calls, write = list(host.node_calls), host.write
-
-        def reopen(request, what):
-            result = write(request, what)
-            host.node("handin")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
-            return result
-
-        monkeypatch.setattr(host, "write", reopen)
-        result = space.release(space.sqe, space.sqe_key)
-        assert (result.status_code, result.json()["error"]) == (409, "handin_reopened")
-        assert host.node_calls == calls and host.node("handin")["status"] == 2
-        assert space.handed()["voided"] == "reopened" and not space.summary("node_handin")["can_complete"]
-        space.write_all()
-        assert host.values["field_ppap"] is None
-
-
 def test_material_selection_is_kept_from_display_through_preparation(auth_store_factory, monkeypatch):
     with NativeSpace(auth_store_factory, monkeypatch) as space:
         supplier = space.enter(space.supplier_key)
@@ -2212,9 +2122,9 @@ def test_a_click_that_may_only_complete_the_node_never_becomes_a_new_round_becau
 
 def test_a_node_operation_answered_for_that_did_not_move_the_node_is_not_taken_for_done(auth_store_factory, monkeypatch):
     """Feishu Project answers 200 for a completion and the workflow, read back, still shows the node under way: the
-    outcome is not known. The round is not recorded as handed in, nor a review as done."""
+    outcome is not known. The round is not recorded as handed in."""
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        client, host = space.client, space.host
+        host = space.host
         host.inert_nodes.add(("handin", "confirm"))
         space.submit_round("node_handin")
         space.write_all()
@@ -2224,31 +2134,17 @@ def test_a_node_operation_answered_for_that_did_not_move_the_node_is_not_taken_f
         assert space.handed()["handin"] == "unknown" and host.node("handin")["status"] == 2
         status, _payload, result = space.job(round_id, "result")
         assert (status, result["state"], result["step"]) == ("queued", "unknown", "handin")
-        # Nobody is told the files were handed in, and the reviewer has nothing to confirm.
+        # Nobody is told the files were handed in, and the review is still unavailable.
         assert not any("资料已递交" in comment for comment in host.comments)
         shown = space.summary("node_handin")
         assert (shown["handin"]["state"], shown["can_complete"]) == ("unknown", True)
-        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "readonly"
+        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["review"] is None
         # Taken up again once Feishu Project does move the node: read first, asked under the same key, handed in.
         host.inert_nodes.clear()
         space.write_all()
         assert space.handed()["handin"] == "done" and host.node("handin")["status"] == 3 and any("资料已递交" in comment for comment in host.comments)
         keys = [key for who, what, key in host.idempotency if what == "node:handin:confirm"]
         assert len(keys) == 2 and len(set(keys)) == 1
-
-        # The same for the reviewer's own node: what the review wrote stays, and the review is not closed.
-        [item] = space.review().json()["items"]
-        host.inert_nodes.add(("sqe_review", "confirm"))
-        request_id = str(uuid.uuid4())
-        first = space.confirm(request_id, items=[{"key": item["key"], "stance": "approved"}])
-        assert first.json() == {"review": {"decision": "approved", "state": "unknown", "reason": None}}
-        assert space.stored_review(round_id)["state"] == "writing" and host.node("sqe_review")["status"] == 2 and host.values["field_approval"] == "801"
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["review"]["state"]) == ("confirm", "writing")
-        host.inert_nodes.clear()
-        space.acting(space.sqe_key)
-        done = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": round_id}, headers=space.sqe)
-        assert done.json() == {"review": {"decision": "approved", "state": "done", "reason": None}} and host.node("sqe_review")["status"] == 3
 
 
 def test_a_reader_who_sees_fewer_files_voids_nothing_and_a_round_reviewed_to_its_end_is_not_voided_for_its_files(auth_store_factory, monkeypatch):
@@ -2263,8 +2159,7 @@ def test_a_reader_who_sees_fewer_files_voids_nothing_and_a_round_reviewed_to_its
         shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
         assert shown["evidence_limited"] and shown["materials"]["changed"] is None and shown["round"] is None and shown["voided"] is None
         # Their restricted view cannot establish that the files changed, or disclose the old items.
-        refused = space.review()
-        assert (refused.status_code, refused.json()["error"]) == (403, "meego_evidence_unavailable")
+        assert shown["review"] is None
         status, payload, _ = space.job(round_id, meego_writebacks.MATERIALS)
         assert status == "queued" and payload["asked"]
         # The server reads the work item as the round's writers: the files are the round's, and nothing is written.
@@ -2275,7 +2170,6 @@ def test_a_reader_who_sees_fewer_files_voids_nothing_and_a_round_reviewed_to_its
         # They read again and again: the one check is not set off anew.
         for _ in range(3):
             space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-            space.review()
         assert space.job(round_id, meego_writebacks.MATERIALS)[0] == "succeeded"
         # The supplier, who sees every field, reads the round as it stands.
         shown = space.summary("node_handin")
@@ -2283,8 +2177,7 @@ def test_a_reader_who_sees_fewer_files_voids_nothing_and_a_round_reviewed_to_its
         host.hidden.clear()
 
         # Reviewed to its end. From here on a changed file, told of or read, does not touch the round.
-        [item] = space.review().json()["items"]
-        assert space.confirm(items=[{"key": item["key"], "stance": "approved"}]).json()["review"]["state"] == "done"
+        host.node("sqe_review").update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
         with space.seed._conn() as conn:
             conn.execute("DELETE FROM engine.jobs WHERE id = %s", (meego_writebacks.job_id(round_id, meego_writebacks.MATERIALS),))
         writes, comments = len(host.item_writes), len(host.comments)
@@ -2292,7 +2185,6 @@ def test_a_reader_who_sees_fewer_files_voids_nothing_and_a_round_reviewed_to_its
         assert client.post(EVENTS, json=materials_event("after-review")).status_code == 200
         shown = space.summary("node_handin")
         assert (shown["materials"]["changed"], shown["voided"], shown["review"]["state"]) == (True, None, "done")
-        assert space.job(round_id, meego_writebacks.MATERIALS) is None
         space.write_all()
         assert space.handed()["voided"] is None and host.values["field_ppap"] == "703" and (len(host.item_writes), len(host.comments)) == (writes, comments)
         # Its hand-in node rolled back in Feishu Project (a later review sent the work item back) still voids it:
@@ -2305,121 +2197,6 @@ def test_a_reader_who_sees_fewer_files_voids_nothing_and_a_round_reviewed_to_its
         assert space.handed()["voided"] == "reopened" and host.values["field_ppap"] in (None, "") and len(host.comments) == comments + 1
         shown = space.summary("node_handin")
         assert (shown["voided"], shown["mode"], shown["can_submit"], shown["can_complete"]) == ({"cause": "reopened"}, "submit", True, False)
-
-
-@pytest.mark.parametrize("stop_at", ["before_send", "before_receipt", "after_receipt"])
-def test_a_saved_rejection_finishes_even_if_the_confirmation_process_stops(auth_store_factory, monkeypatch, stop_at):
-    from product.meego_writeback import Steps
-    from product.store import meego_reviews, meego_writebacks
-
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        round_id = space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        before = space.charged()
-        calls, comments = len(space.host.node_calls), len(space.host.comments)
-        request = str(uuid.uuid4())
-        with monkeypatch.context() as interrupted:
-
-            def stopped(*args, **kwargs):
-                raise RuntimeError("simulated interruption")
-
-            owner, method = {"before_send": (Steps, "node"), "before_receipt": (meego_reviews, "note"), "after_receipt": (meego_reviews, "close")}[stop_at]
-            interrupted.setattr(owner, method, stopped)
-            with pytest.raises(RuntimeError, match="simulated interruption"):
-                space.confirm(request, items=[{"key": item["key"], "stance": "rejected", "words": "请补充检测记录"}])
-        assert len(space.host.node_calls) == calls + (stop_at != "before_send")
-        kept = space.stored_review(round_id)
-        assert kept["id"] == request and kept["state"] == "writing"
-        assert ("rollback" in kept["steps"]) == (stop_at == "after_receipt")
-        assert space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
-        space.write_all()
-        assert space.stored_review(round_id)["state"] == "returned"
-        assert space.host.values["field_approval"] == "803"
-        assert space.summary("node_handin")["returned"]["items"][0]["words"] == "请补充检测记录"
-        assert len(space.host.comments) == comments + 1
-        assert len(space.host.node_calls) == calls + 1 and space.charged() == before
-
-
-def test_disconnected_native_endpoint_recovers_the_saved_rejection(auth_store_factory, monkeypatch):
-    from api import meego_routes
-
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        round_id = space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        monkeypatch.setattr(meego_routes, "REVIEW_TRIES", 1)
-        space.unreachable.add("/node/handin/operate")
-        before = len(space.host.node_calls)
-        assert space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "签字不全"}]).json()["review"]["state"] == "unknown"
-        assert space.writeback()
-        assert space.stored_review(round_id)["state"] == "writing" and len(space.host.node_calls) == before
-        space.unreachable.clear()
-        space.write_all()
-        assert space.stored_review(round_id)["state"] == "returned" and len(space.host.node_calls) == before + 1
-
-
-def test_what_is_left_of_a_rejection_is_carried_on_by_the_server_as_the_reviewer(auth_store_factory, monkeypatch):
-    """The reviewer rejected and may not come back. A rollback nobody answered for is read back and asked again; once
-    the node is back, what follows it is written until it is done, each as the reviewer."""
-    from product.store import meego_writebacks
-
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        round_id = space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        stances = [{"key": item["key"], "stance": "rejected", "words": "签字不全"}]
-
-        # A gateway's 502 for the rollback: not known, and nobody clicks again.
-        host.node_refusals[("handin", "rollback")] = (502, 0, "", "")
-        assert space.confirm(items=stances).json()["review"]["state"] == "unknown"
-        assert space.stored_review(round_id)["state"] == "writing" and space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
-        # Still not answering: the server keeps it to try again later.
-        assert space.writeback()
-        status, _payload, result = space.job(round_id, meego_writebacks.REVIEW)
-        assert (status, result["state"]) == ("queued", "unknown") and space.stored_review(round_id)["state"] == "writing"
-        # Answering again, with the comment not getting through yet: the node is rolled back under the same key, the
-        # round is returned, the status and the stances are written, and the comment stays to be written.
-        del host.node_refusals[("handin", "rollback")]
-        space.unreachable.add("/comment/create")
-        comments = len(host.comments)
-        assert space.writeback()
-        kept = space.stored_review(round_id)
-        assert kept["state"] == "returned" and host.node("handin")["status"] == 2 and host.values["field_ppap"] is None
-        assert (host.values["field_approval"], kept["steps"]["checks"]["state"], kept["steps"]["comment"]["state"]) == ("803", "written", "unknown")
-        assert len(host.comments) == comments and space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
-        keys = [key for who, what, key in host.idempotency if what == "node:handin:rollback"]
-        assert len(keys) >= 2 and len(set(keys)) == 1
-        # The supplier already reads what came back.
-        assert space.summary("node_handin")["returned"] == {"items": [{"field_name": "控制计划", "file": "控制计划.xlsx", "words": "签字不全"}]}
-        # Getting through: the comment is written once, by the reviewer, and nothing is left.
-        space.unreachable.clear()
-        writes = len(host.item_writes)
-        space.write_all()
-        assert len(host.comments) == comments + 1 and host.comments[-1].endswith(" 第 1 轮资料被退回，1 项整改意见见「PPAP 审核意见」，改好后重新提交")
-        assert host.item_writes[writes:] == [(space.sqe_key, "comment")]
-        status, _payload, result = space.job(round_id, meego_writebacks.REVIEW)
-        assert (status, result["state"]) == ("succeeded", "written") and space.stored_review(round_id)["steps"]["comment"]["state"] == "written"
-        space.write_all()
-        assert len(host.comments) == comments + 1
-
-        # The field is refused, but the notification still needs delivery.
-        second = space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        host.values["field_approval"], host.locked = None, {"field_approval"}
-        space.unreachable.add("/comment/create")
-        assert space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "仍然签字不全"}]).json()["review"]["state"] == "returned"
-        kept = space.stored_review(second)
-        assert (kept["steps"]["fields"]["state"], kept["steps"]["comment"]["state"]) == ("refused", "unknown")
-        returned_at = kept["closed_at"]
-        before = len(host.comments), len(host.node_calls)
-        host.locked.clear()
-        space.unreachable.clear()
-        space.write_all()
-        kept = space.stored_review(second)
-        assert kept["closed_at"] == returned_at
-        assert host.values["field_approval"] is None
-        assert (kept["steps"]["fields"]["state"], kept["steps"]["comment"]["state"]) == ("refused", "written")
-        assert (len(host.comments), len(host.node_calls)) == (before[0] + 1, before[1])
-        assert space.job(second, meego_writebacks.REVIEW)[0] == "succeeded"
 
 
 def test_required_attachment_is_checked_before_preparing_and_again_before_charging(auth_store_factory, monkeypatch):
@@ -2501,835 +2278,11 @@ def test_a_registered_flow_cannot_fall_back_to_a_paid_submission_without_node_co
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         space.unreachable.add("/workflow/query")
         shown = space.summary()
-        assert not shown["can_submit"] and not shown["can_complete"] and not shown["can_release"]
+        assert not shown["can_submit"] and not shown["can_complete"]
         charged = space.charged()
         request_id = str(uuid.uuid4())
         assert space.submit(space.supplier, request_id).status_code == 502
         assert space.submission(request_id) is None and space.charged() == charged
-
-
-def test_a_failed_supplier_retry_preserves_the_release_and_never_authorizes_another_visit(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        space.handed_round(ng=1)
-        host = space.host
-        host.node_refusals[("handin", "confirm")] = (400, 20038, "Param missing", "测试必填(field_example) required")
-        charged = space.charged()
-        assert space.release(space.sqe, space.sqe_key).json()["handin"]["state"] == "refused"
-        assert space.submit(space.supplier, str(uuid.uuid4()), node_id="node_handin").json()["handin"]["state"] == "refused"
-        assert space.summary("node_handin")["can_complete"] and space.charged() == charged
-        host.node("handin")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
-        shown = space.summary("node_handin")
-        assert not shown["can_complete"] and not shown["can_submit"]
-        assert space.submit(space.supplier, str(uuid.uuid4()), node_id="node_handin").status_code == 409
-        assert space.charged() == charged and len(host.node_calls) == 2
-
-
-def test_only_the_registered_review_can_receive_or_decide_even_when_node_titles_match(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        host.nodes.append({**host.node("sqe_review"), "id": "node_other", "state_key": "other", "owners": [space.admin_key]})
-        host.connections.insert(0, {"source_state_key": "handin", "target_state_key": "other"})
-        round_id = space.handed_round(unable=1)
-        assert space.sqe_key in host.comments[-1] and space.admin_key not in host.comments[-1]
-        assert space.review("node_other", who=space.admin_key, headers=space.admin).status_code == 409
-        host.node("sqe_review")["name"] = "资料评审"
-        [item] = space.review().json()["items"]
-        calls, writes = len(host.node_calls), len(host.item_writes)
-        for shape in ({"template_id": 700, "version": 2}, {"template_id": 701, "version": 1}, {}):
-            host.template = shape
-            assert space.review().status_code == 409
-            assert space.confirm(items=[{"key": item["key"], "stance": "approved"}]).status_code == 409
-        assert space.stored_review(round_id) is None and (len(host.node_calls), len(host.item_writes)) == (calls, writes)
-
-
-def test_the_control_is_in_submit_confirm_or_read_only_mode_by_node_and_owner(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        client, host = space.client, space.host
-        # Beside the review node runs another one of the SQE's that the hand-in node does not lead to.
-        host.nodes.append({"id": "node_side", "state_key": "side", "name": "并行节点", "status": 2, "owners": [space.sqe_key], "actual_begin_time": host.node("handin")["actual_begin_time"]})
-
-        def mode(node_id: str | None, who: str, headers: dict) -> tuple:
-            shown = space.summary(node_id, who=who, headers=headers)
-            return shown["mode"], shown["can_submit"]
-
-        # The registered submission node is known before the first round.
-        assert mode("node_handin", space.supplier_key, space.supplier) == ("submit", True)
-        assert mode("node_side", space.sqe_key, space.sqe) == ("readonly", False)
-        round_id = space.handed_round(unable=1)
-
-        # Handed in. The node it was submitted from stays the one that submits, whoever looks.
-        assert mode("node_handin", space.supplier_key, space.supplier) == ("submit", False)
-        assert mode("handin", space.sqe_key, space.sqe) == ("submit", False)
-        # The node that follows confirms, for its owner alone; everyone else there only reads.
-        assert mode("node_review", space.sqe_key, space.sqe) == ("confirm", False)
-        assert mode("sqe_review", space.sqe_key, space.sqe) == ("confirm", False)
-        assert mode("node_review", space.supplier_key, space.supplier) == ("readonly", False)
-        assert mode("node_review", space.admin_key, space.admin) == ("readonly", False)
-        # A node the hand-in node does not lead to, a node that cannot be told, or none named: read only.
-        assert mode("node_side", space.sqe_key, space.sqe) == ("readonly", False)
-        assert mode("elsewhere", space.sqe_key, space.sqe) == ("readonly", False)
-        assert mode(None, space.sqe_key, space.sqe) == ("readonly", False)
-        # Where the workflow's connections cannot be read, which node follows cannot be told: nobody confirms.
-        host.connections = None
-        assert mode("node_side", space.sqe_key, space.sqe) == mode("node_review", space.sqe_key, space.sqe) == ("readonly", False)
-        host.connections = [{"source_state_key": "handin", "target_state_key": "sqe_review"}]
-
-        # Nothing is submitted from a node that confirms or reads: the round's hand-in node is never taken for another.
-        charged = space.charged()
-        space.acting(space.sqe_key)
-        refused = client.post(ITEM + "/submissions", json=space.submit_command(space.sqe, str(uuid.uuid4()), "node_review"), headers=space.sqe)
-        assert (refused.status_code, refused.json()["error"], refused.json()["message"]) == (409, "not_hand_in_node", "这个节点不提交资料，请到递交资料的节点里提交。")
-        assert space.charged() == charged
-
-        # Reviewed to its end, the review node only reads too.
-        [item] = space.review().json()["items"]
-        assert space.confirm(items=[{"key": item["key"], "stance": "approved"}]).json()["review"]["state"] == "done"
-        assert mode("node_review", space.sqe_key, space.sqe) == ("readonly", False)
-        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["review"] == {"pending": 1, "decision": "approved", "state": "done"}
-        assert space.stored_review(round_id)["node_key"] == "sqe_review"
-
-
-def test_every_summary_and_review_read_writes_one_log_line_naming_only_the_work_item_and_the_kind_of_read(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        space.handed_round(unable=1)
-        before = len(space.reads())
-        space.summary("node_handin")
-        assert space.review().status_code == 200
-        # A read that is refused is a read all the same.
-        assert space.review(who=space.supplier_key, headers=space.supplier).status_code == 403
-        assert space.reads()[before:] == [{"read": "summary", "work_item": OBJECT_REF}, {"read": "review", "work_item": OBJECT_REF}, {"read": "review", "work_item": OBJECT_REF}]
-        # The items, a submission read back and the writebacks are not counted as reads.
-        space.items()
-        space.write_all()
-        assert len(space.reads()) == before + 3
-
-
-def test_manual_release_requires_the_designated_review_owner_and_completes_the_handin_node(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        client, host = space.client, space.host
-        # The node's form has a required field left empty, whoever asks to complete it.
-        host.node_refusals[("handin", "confirm")] = (400, 20038, "Param missing", "测试必填(field_7zllh1) required")
-
-        def can_release(who: str, headers: dict, node_id: str = "node_handin") -> bool:
-            return space.summary(node_id, who=who, headers=headers)["can_release"]
-
-        # Before any round there is nothing to release; who may not is told so first.
-        refused = space.release(space.sqe, space.sqe_key)
-        assert (refused.status_code, refused.json()["error"]) == (409, "release_not_open")
-        refused = space.release(space.supplier, space.supplier_key)
-        assert (refused.status_code, refused.json()["error"]) == (403, "release_not_allowed")
-        space.acting(space.sqe_key)
-        assert client.post(ITEM + "/release", json={"request_id": str(uuid.uuid4())}, headers=space.sqe).json() == {"error": "invalid_release_request"}
-
-        # A round that passed needs no release, though its node is still under way.
-        earlier = space.handed_round(unable=1)
-        assert host.values["field_ppap"] == "703" and not can_release(space.sqe_key, space.sqe)
-        refused = space.release(space.sqe, space.sqe_key)
-        assert (refused.status_code, refused.json()["error"], refused.json()["message"]) == (409, "release_not_open", "这一轮现在不能人工放行，请刷新后看最新状态。")
-
-        # The supplier replaces the file and submits again; this round finds something to fix: 不符合, and nothing moves.
-        host.files[0] = {**host.files[0], "uid": "second-file"}
-        checking = space.summary("node_handin")
-        assert checking["checking_materials"] and not checking["can_submit"]
-        space.write_all()
-        assert space.summary("node_handin")["can_submit"]
-        calls = len(host.node_calls)
-        round_id = space.handed_round(ng=1, unable=2)
-        assert host.values["field_ppap"] == "702" and len(host.node_calls) == calls and space.handed()["handin"] is None
-        shown = space.summary("node_handin")
-        assert (shown["can_release"], shown["can_complete"], shown["handin"], shown["review"]) == (False, False, None, {"pending": 2, "decision": None, "state": None})
-        refused = space.release(space.sqe, space.sqe_key, expected_round_id=earlier)
-        assert (refused.status_code, refused.json()["error"]) == (409, "decision_round_changed")
-        assert host.values["field_ppap"] == "702" and len(host.node_calls) == calls
-        # A parallel owner cannot release even if the parallel node has the same title.
-        host.nodes.append({**host.node("sqe_review"), "id": "node_side", "state_key": "side", "owners": [space.admin_key]})
-        host.connections.append({"source_state_key": "handin", "target_state_key": "side"})
-        assert can_release(space.sqe_key, space.sqe) and not can_release(space.admin_key, space.admin) and not can_release(space.sqe_key, space.sqe, "node_review")
-        for headers, who in ((space.supplier, space.supplier_key), (space.admin, space.admin_key)):
-            refused = space.release(headers, who)
-            assert (refused.status_code, refused.json()["error"]) == (403, "release_not_allowed")
-        assert host.values["field_ppap"] == "702" and len(host.node_calls) == calls
-        # Who may is read from the workflow as it is now: unreadable, nobody may.
-        space.unreachable.add("/workflow/query")
-        assert space.release(space.sqe, space.sqe_key).status_code == 403
-        space.unreachable.clear()
-
-        # Released: the conclusion is set as the SQE; the node is asked to complete as the SQE, and Feishu Project
-        # says a required field is empty. The conclusion stays 人工放行 and the answer says why.
-        writes, charged = len(host.item_writes), space.charged()
-        held = space.release(space.sqe, space.sqe_key)
-        refusal = {"state": "refused", "reason": {"code": "required", "message": "必填栏「测试必填」还没填。"}, "node": HANDIN_NODE}
-        assert (held.status_code, held.json()) == (200, {"handin": refusal})
-        assert host.values["field_ppap"] == "704" and host.item_writes[writes:] == [(space.sqe_key, "field_ppap")]
-        assert host.node_calls[-1] == (space.sqe_key, "handin", {"action": "confirm"}) and host.node("handin")["status"] == 2
-        # The supplier's 提交 would now only complete the node.
-        shown = space.summary("node_handin")
-        assert (shown["field_conclusion"], shown["can_complete"], shown["handin"], shown["voided"]) == ("人工放行", True, refusal, None)
-
-        # The field filled, the SQE's next click completes the node; the conclusion is not written again.
-        del host.node_refusals[("handin", "confirm")]
-        writes = len(host.item_writes)
-        done = space.release(space.sqe, space.sqe_key)
-        assert (done.status_code, done.json()) == (200, {"handin": {"state": "done", "reason": None, "node": HANDIN_NODE}})
-        assert host.values["field_ppap"] == "704" and host.item_writes[writes:] == [(space.sqe_key, "comment")]
-        assert (host.node("handin")["status"], host.node("sqe_review")["status"]) == (3, 2)
-        handed = space.handed()
-        assert (handed["handin"], handed["handin_by"], handed["round_id"]) == ("done", space.sqe_key, round_id)
-        # No new round, nothing charged, and nothing more to release.
-        assert space.sqe_key in host.comments[-1] and space.admin_key not in host.comments[-1]
-        assert space.charged() == charged and not can_release(space.sqe_key, space.sqe)
-        assert space.release(space.sqe, space.sqe_key).status_code == 409
-
-        # What the round found to fix is now the SQE's to take a stance on, before what it left undecided.
-        view = space.review().json()
-        assert view["round"] == {"id": round_id, "number": 2, "conclusion": "不符合", "released": True} and view["overview"] == {"audited": 1, "pending": 3}
-        assert [item["number"] for item in view["items"]] == ["2-1", "2-S1", "2-S2"] and view["items"][0]["text"].startswith("没有写检验频次（《控制计划》")
-        assert space.summary("node_handin")["review"] == {"pending": 3, "decision": None, "state": None}
-
-
-def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_the_items_in_the_reviewers_words(auth_store_factory, monkeypatch):
-    """S4: the SQE does not accept an item. The hand-in node is under way again, and the supplier reads what came
-    back in the SQE's own words, by field and file."""
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        client, host = space.client, space.host
-        round_id = space.handed_round(unable=2)
-
-        # Only an owner of the node reads what waits for the SQE.
-        for headers, who in ((space.supplier, space.supplier_key), (space.admin, space.admin_key)):
-            refused = space.review(who=who, headers=headers)
-            assert (refused.status_code, refused.json()["error"], refused.json()["message"]) == (403, "review_not_owner", "只有本节点的负责人可以确认。")
-        assert space.review("node_handin").status_code == 403
-        shown = space.review()
-        assert shown.status_code == 200 and shown.headers["Cache-Control"] == "private, no-store"
-        view = shown.json()
-        assert view["review_scope"] and not view["personal_confirmation"]
-        assert view["round"] == {"id": round_id, "number": 1, "conclusion": "待审核", "released": False} and view["overview"] == {"audited": 1, "pending": 2}
-        assert (view["unaudited_fields"], view["previous_rejected"], view["review"], view["stale"]) == ([], [], None, False)
-        first, second = view["items"]
-        assert set(first) == {"key", "number", "document", "file", "field_name", "location", "text"}
-        assert (first["number"], first["document"], first["file"], first["field_name"]) == ("1-S1", "控制计划", "控制计划.xlsx", "控制计划")
-        assert first["text"] == "重新取证：签字。未读到的原因：需要核对签字是否齐全。"
-        # What the space configured for a conditional approval, and the fields an item the SQE adds may belong to.
-        assert view["form"] == {"category": {"type": "text", "options": []}, "deadline": True, "list": True, "fields": [{"field_key": "field_files", "name": "控制计划"}]}
-
-        # A confirmation that cannot be taken, each said by its code; nothing is kept or written of it.
-        words = "受控章不清楚，请重新盖章"
-        stances = [{"key": first["key"], "stance": "rejected", "words": words}, {"key": second["key"], "stance": "approved"}]
-        wrong = [
-            (400, "invalid_review_request", {"items": stances, "extra": 1}),
-            (400, "invalid_review_request", {"items": [{"key": first["key"], "stance": "maybe"}, stances[1]]}),
-            (400, "invalid_review_request", {"items": stances, "added": [{"text": "", "stance": "approved"}]}),
-            (400, "invalid_review_request", {"items": stances, "added": [{"text": "缺批次号", "stance": "approved", "field_key": "field_ppap"}]}),
-            (409, "review_items_changed", {"items": stances[:1]}),
-            (409, "review_items_changed", {"items": [*stances, {"key": "9-S9", "stance": "approved"}]}),
-            (409, "review_words_required", {"items": [{"key": first["key"], "stance": "rejected"}, stances[1]]}),
-            # Written for a round whose files changed; this one's did not, so every item needs a stance.
-            (409, "review_items_changed", {"note": "文件换过了"}),
-        ]
-        for status, code, body in wrong:
-            refused = space.confirm(**body)
-            assert (refused.status_code, refused.json()["error"]) == (status, code) and refused.json()["message"], body
-        assert client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "items": stances}, headers=space.sqe).status_code == 400
-        space.acting(space.supplier_key)
-        refused = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review", "items": stances}, headers=space.supplier)
-        assert (refused.status_code, refused.json()["error"]) == (403, "review_not_owner")
-        assert space.stored_review(round_id) is None and host.node("handin")["status"] == 3
-
-        # Rejected: one item of the round's, and one the SQE adds in the control plan's field.
-        writes, comments = len(host.item_writes), len(host.comments)
-        request_id = str(uuid.uuid4())
-        added = [{"text": "缺少追溯批次号", "stance": "rejected", "words": "请补上批次号", "field_key": "field_files"}]
-        rejected = space.confirm(request_id, items=stances, added=added)
-        returned = {"review": {"decision": "rejected", "state": "returned", "reason": None}}
-        assert (rejected.status_code, rejected.json(), rejected.headers["Cache-Control"]) == (200, returned, "no-store")
-        # The hand-in node is rolled back as the SQE, for the reason they wrote; only PPAP's conclusion goes with it.
-        who, node, body = host.node_calls[-1]
-        assert (who, node, set(body)) == (space.sqe_key, "handin", {"action", "rollback_reason", "fields"}) and body["action"] == "rollback"
-        assert words in body["rollback_reason"] and "请补上批次号" in body["rollback_reason"] and body["fields"] == [{"field_key": "field_ppap", "field_value": None}]
-        assert (host.node("handin")["status"], host.node("sqe_review")["status"]) == (2, 1)
-        assert host.values["field_ppap"] is None
-        # Then, each on its own: the customer's status field, the stances in 「PPAP 核对项」, and one comment to the submitter.
-        assert host.values["field_approval"] == "803" and host.values.get("field_category") is None and host.uploads == []
-        checks = host.values["field_checks"]
-        assert checks.startswith("**第 1 轮评审结果：不认可**") and f"【不认可】控制计划（控制计划.xlsx）：{first['text']}（SQE：{words}）" in checks
-        assert f"【认可】控制计划（控制计划.xlsx）：{second['text']}" in checks and "补 1）【不认可】控制计划：缺少追溯批次号（SQE：请补上批次号）" in checks
-        assert len(host.comments) == comments + 1 and f'"id": "{space.supplier_key}"' in host.comments[-1]
-        assert host.comments[-1].endswith(" 第 1 轮资料被退回，2 项整改意见见「PPAP 审核意见」，改好后重新提交")
-        # Every one of them is the SQE's own act in Feishu Project.
-        assert {writer for writer, _ in host.item_writes[writes:]} == {space.sqe_key}
-        opinion = host.values["field_opinion"]
-        assert "控制计划.xlsx" in opinion and words in opinion and "请补上批次号" in opinion
-        assert first["text"] not in opinion and second["text"] not in opinion and "缺少追溯批次号" not in opinion
-        assert {what for _, what in host.item_writes[writes:]} == {"field_approval", "field_checks", "field_opinion", "comment"}
-        kept = space.stored_review(round_id)
-        assert (kept["id"], kept["state"], kept["decision"], kept["node_key"], kept["reviewer_key"]) == (request_id, "returned", "rejected", "sqe_review", space.sqe_key)
-        assert {name: receipt["state"] for name, receipt in kept["steps"].items() if "state" in receipt} == {
-            "node": "bound",
-            "rollback": "written",
-            "release": "unchanged",
-            "fields": "written",
-            "checks": "written",
-            "opinion": "written",
-            "comment": "written",
-        }
-        assert [(item["source"], item["stance"]) for item in kept["items"]] == [("system", "rejected"), ("system", "approved"), ("added", "rejected")]
-
-        # The supplier reads what came back: the field, the file and the SQE's words, never the text written for the SQE.
-        back = space.summary("node_handin")
-        assert back["returned"] == {"items": [{"field_name": "控制计划", "file": "控制计划.xlsx", "words": words}, {"field_name": "控制计划", "file": None, "words": "请补上批次号"}]}
-        assert (back["voided"], back["mode"], back["can_submit"], back["can_complete"], back["field_conclusion"]) == ({"cause": "returned"}, "submit", True, False, None)
-        assert back["review"] == {"pending": 2, "decision": "rejected", "state": "returned"} and back["handin"]["state"] == "done"
-        assert first["text"] not in json.dumps(back, ensure_ascii=False)
-
-        # The rollback's own event is not taken for someone else's: nothing is queued, cleared or said again.
-        from product.store import meego_writebacks
-
-        assert client.post(EVENTS, json=rollback_event("own-rollback", "node_handin")).status_code == 200
-        assert space.job(round_id, meego_writebacks.REOPENED) is None
-        space.write_all()
-        assert space.summary("node_handin")["voided"] == {"cause": "returned"} and len(host.comments) == comments + 1
-
-        # The request that gave the review, sent again after a lost reply, is answered as it was; another comes too late.
-        calls = len(host.node_calls)
-        assert space.confirm(request_id, items=stances, added=added).json() == returned
-        late = space.confirm(items=stances)
-        assert (late.status_code, late.json()["error"]) == (409, "review_not_open")
-        assert len(host.node_calls) == calls and space.review().json()["review"] == returned["review"]
-
-        # Submitted again, files unchanged or not, it is a new round: nothing of the rejection is carried into it, and
-        # the same reviewer is reminded of what they rejected the last time, as they wrote it.
-        second_round = space.handed_round(unable=2)
-        again = space.summary("node_handin")
-        assert (again["returned"], again["voided"], again["round"]["number"], again["handin"]["state"]) == (None, None, 2, "done")
-        view = space.review().json()
-        assert view["round"]["number"] == 2 and view["review"] is None and [item["number"] for item in view["items"]] == ["2-S1", "2-S2"]
-        assert view["previous_rejected"] == [{"text": first["text"], "words": words}, {"text": "缺少追溯批次号", "words": "请补上批次号"}]
-        assert space.stored_review(second_round) is None and space.stored_review(round_id)["state"] == "returned"
-
-
-def test_conditional_approval_writes_status_category_deadline_and_list_then_completes_the_node(auth_store_factory, monkeypatch):
-    """S4: conditionally approved. The customer's own fields take the result in one write, the list goes into the
-    field chosen for it, the stances into 「PPAP 核对项」, and the SQE's node is completed."""
-    from io import BytesIO
-
-    from openpyxl import load_workbook
-    from product import meego_review
-
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        round_id = space.handed_round(unable=2)
-        first, second = space.review().json()["items"]
-        stances = [{"key": first["key"], "stance": "conditional", "words": "下批补做盐雾试验"}, {"key": second["key"], "stance": "approved"}]
-        # The space chose a category and a deadline field: a conditional approval names both.
-        for body in (
-            {"items": stances},
-            {"items": stances, "category": "B 类"},
-            {"items": stances, "category": "B 类", "deadline": "2027-02-30"},
-            {"items": stances, "category": "", "deadline": "2027-01-15"},
-        ):
-            refused = space.confirm(**body)
-            assert (refused.status_code, refused.json()["error"]) == (400, "invalid_review_request")
-        assert space.stored_review(round_id) is None
-
-        writes, idempotent = len(host.item_writes), len(host.idempotency)
-        request_id = str(uuid.uuid4())
-        done = space.confirm(request_id, items=stances, category="B 类", deadline="2027-01-15")
-        answer = {"review": {"decision": "conditional", "state": "done", "reason": None}}
-        assert (done.status_code, done.json()) == (200, answer)
-        # Status, category and deadline in one write; the deadline is that day in the space's own time.
-        assert host.values["field_approval"] == "802" and host.values["field_category"] == "B 类"
-        assert host.values["field_deadline"] == int(datetime(2027, 1, 15, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
-        assert host.item_writes[writes : writes + 3] == [(space.sqe_key, "field_approval"), (space.sqe_key, "field_category"), (space.sqe_key, "field_deadline")]
-        assert len({key for who, what, key in host.idempotency[idempotent : idempotent + 3]}) == 1
-        # The list: one workbook named by the round, holding what was approved conditionally and nothing else.
-        [(who, field, name, data)] = host.uploads
-        assert (who, field, name) == (space.sqe_key, "field_list", meego_review.list_name(1)) and name == "PPAP条件认可清单-第1轮.xlsx"
-        rows = [[cell.value for cell in row] for row in load_workbook(BytesIO(data)).active.iter_rows()]
-        assert rows == [list(meego_review.LIST_HEADER), ["1-S1", "控制计划", "控制计划.xlsx", "控制计划", first["location"] or None, first["text"], "下批补做盐雾试验"]]
-        checks = host.values["field_checks"]
-        assert checks.startswith("**第 1 轮评审结果：条件认可**") and "【条件认可】" in checks and "（SQE：下批补做盐雾试验）" in checks
-        # Last, the SQE's own node is completed as them.
-        assert host.node_calls[-1] == (space.sqe_key, "sqe_review", {"action": "confirm"}) and host.node("sqe_review")["status"] == 3
-        assert {writer for writer, _ in host.item_writes[writes:]} == {space.sqe_key} and host.values["field_ppap"] == "703"
-        kept = space.stored_review(round_id)
-        assert (kept["id"], kept["state"], kept["decision"], kept["category"], kept["deadline"]) == (request_id, "done", "conditional", "B 类", "2027-01-15")
-        assert {name: receipt["state"] for name, receipt in kept["steps"].items() if "state" in receipt} == {"fields": "written", "upload": "written", "checks": "written", "node": "written"}
-
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["review"], shown["voided"]) == ("readonly", {"pending": 2, "decision": "conditional", "state": "done"}, None)
-        # The same request again reads what became of it; nothing is written, uploaded or completed twice.
-        writes, calls = len(host.item_writes), len(host.node_calls)
-        assert space.confirm(request_id, items=stances, category="B 类", deadline="2027-01-15").json() == answer
-        late = space.confirm(items=stances, category="C 类", deadline="2027-03-01")
-        assert (late.status_code, late.json()["error"]) == (409, "review_not_open")
-        assert (len(host.item_writes), len(host.node_calls), len(host.uploads)) == (writes, calls, 1)
-        # The round's own result written again later finds 「PPAP 核对项」 written and leaves the stances in place.
-        space.again(round_id)
-        assert host.values["field_checks"] == checks
-
-
-def test_a_conditional_approval_names_its_category_by_one_of_the_fields_own_options(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        # As the customer's form has it: the category is a single select.
-        options = [{"label": "供应商原因", "value": "901", "is_disabled": 2}, {"label": "客户原因", "value": "902", "is_disabled": 2}]
-        next(field for field in host.definitions if field["field_key"] == "field_category").update(field_type_key="select", options=options)
-        space.configure(review_fields=REVIEW_FIELDS)
-        space.handed_round(unable=1)
-        view = space.review().json()
-        assert view["form"]["category"] == {"type": "select", "options": [{"label": "供应商原因", "value": "901"}, {"label": "客户原因", "value": "902"}]}
-        [item] = view["items"]
-        stances = [{"key": item["key"], "stance": "conditional"}]
-        # Named by the option's value; its label, or a value the field does not have, is not taken.
-        for category in ("供应商原因", "903"):
-            refused = space.confirm(items=stances, category=category, deadline="2027-01-15")
-            assert (refused.status_code, refused.json()["error"]) == (400, "invalid_review_request")
-        done = space.confirm(items=stances, category="901", deadline="2027-01-15")
-        assert done.json() == {"review": {"decision": "conditional", "state": "done", "reason": None}}
-        assert (host.values["field_approval"], host.values["field_category"]) == ("802", "901")
-
-
-def test_same_node_and_start_cannot_transfer_a_decision_between_registered_versions(auth_store_factory, monkeypatch):
-    path = {"work_item_type_key": "story", "template_id": 700, "versions": [1, 2], "handin": "handin", "review": "sqe_review"}
-    with HandoverSpace(auth_store_factory, monkeypatch, review_paths=[path]) as space:
-        host = space.host
-        round_id = space.handed_round(passed=True)
-        form = space.review().json()
-        host.template["version"] = 2
-        calls = len(host.node_calls)
-        old = space.confirm(items=[], expected_review_scope=form["review_scope"])
-        assert (old.status_code, old.json()["error"]) == (409, "review_scope_changed")
-        assert space.stored_review(round_id) is None and len(host.node_calls) == calls
-
-        host.node_refusals[("sqe_review", "confirm")] = (400, 20038, "Param missing", "评审结论(field_r1) required")
-        assert space.confirm(items=[]).json()["review"]["state"] == "node_pending"
-        host.template["version"] = 1
-        host.node("sqe_review").update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
-        assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
-        assert space.stored_review(round_id)["state"] == "node_pending"
-        assert len(host.node_calls) == calls + 1
-
-
-def test_a_round_with_nothing_left_to_the_sqe_is_confirmed_without_a_single_item(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        # The space chose nowhere for a review's outcome to go: those steps are skipped, not failed.
-        space.configure()
-        round_id = space.handed_round(passed=True)
-        assert host.values["field_ppap"] == "701" and host.comments[-1].endswith(" 第 1 轮资料已递交，没有待 SQE 判断的项，请在评审节点的「PPAP 预审」控件里确认")
-        view = space.review().json()
-        assert view["round"] == {"id": round_id, "number": 1, "conclusion": "符合", "released": False} and (view["items"], view["overview"]) == ([], {"audited": 1, "pending": 0})
-        assert view["form"] == {"category": {"type": None, "options": []}, "deadline": False, "list": False, "fields": [{"field_key": "field_files", "name": "控制计划"}]}
-        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["review"] == {"pending": 0, "decision": None, "state": None}
-        for expected, reason in ((None, "decision_round_required"), (str(uuid.uuid4()), "decision_round_changed")):
-            refused = space.confirm(expected_round_id=expected, items=[])
-            assert (refused.status_code, refused.json()["error"]) == (409, reason)
-            assert space.stored_review(round_id) is None and host.node("sqe_review")["status"] == 2
-        old_visit = view["node_began_at"]
-        host.node("sqe_review")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
-        saved_counts = len(host.item_writes), len(host.node_calls), space.charged()
-        legacy_form = {"request_id": str(uuid.uuid4()), "expected_round_id": round_id, "node_id": "node_review", "items": []}
-        refused = space.client.post(ITEM + "/review", json=legacy_form, headers=space.sqe)
-        assert refused.status_code == 409 and "更新 PPAP 插件" in refused.json()["message"]
-        for prior in (old_visit, None):
-            refused = space.confirm(items=[], expected_node_began_at=prior)
-            assert (refused.status_code, refused.json()["error"]) == (409, "review_visit_changed")
-            assert space.stored_review(round_id) is None and host.node("sqe_review")["status"] == 2
-        assert (len(host.item_writes), len(host.node_calls), space.charged()) == saved_counts
-        assert space.review().json()["node_began_at"] == host.node("sqe_review")["actual_begin_time"]
-        # No item, so nothing to disagree with: approved.
-        done = space.confirm(items=[])
-        assert (done.status_code, done.json()) == (200, {"review": {"decision": "approved", "state": "done", "reason": None}})
-        assert host.values.get("field_approval") is None and host.uploads == [] and host.node("sqe_review")["status"] == 3
-        assert host.values["field_checks"] == "**第 1 轮评审结果：完全认可**\n\n第 1 轮没有要 SQE 核对的项。\n"
-        assert {name: receipt["state"] for name, receipt in space.stored_review(round_id)["steps"].items() if "state" in receipt} == {
-            "fields": "not_configured",
-            "checks": "written",
-            "node": "written",
-        }
-
-
-def test_a_refused_completion_leaves_the_node_to_feishu_without_replaying_the_decision(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        client, host = space.client, space.host
-        round_id = space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        # The review node's own form has a required field the SQE left empty.
-        host.node("sqe_review")["owners"].append(space.admin_key)
-        host.nodes.append({**host.node("sqe_review"), "id": "node_parallel", "state_key": "parallel"})
-        host.connections.append({"source_state_key": "handin", "target_state_key": "parallel"})
-        assert space.review(who=space.admin_key, headers=space.admin).status_code == 200
-        host.node_refusals[("sqe_review", "confirm")] = (400, 20038, "Param missing", "评审结论(field_r1) required")
-        request_id = str(uuid.uuid4())
-        first = space.confirm(request_id, items=[{"key": item["key"], "stance": "approved"}])
-        pending = {"decision": "approved", "state": "node_pending", "reason": {"code": "required", "message": "必填栏「评审结论」还没填。"}}
-        assert (first.status_code, first.json()) == (200, {"review": pending})
-        # What it wrote stays written.
-        assert host.values["field_approval"] == "801" and host.values["field_checks"].startswith("**第 1 轮评审结果：完全认可**")
-        assert host.node("sqe_review")["status"] == 2 and space.stored_review(round_id)["state"] == "node_pending"
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["review"]) == ("readonly", {"pending": 1, "decision": "approved", "state": "node_pending"})
-        assert space.review().json()["review"] == pending
-
-        writes, calls = len(host.item_writes), len(host.node_calls)
-        # A co-owner and the signer in a parallel successor see the pending decision, with nothing to resume.
-        for node_id, who, headers in (("node_review", space.admin_key, space.admin), ("node_parallel", space.sqe_key, space.sqe)):
-            assert space.summary(node_id, who=who, headers=headers)["mode"] == "readonly"
-            assert space.review(node_id, who=who, headers=headers).status_code == 409
-            refused = client.post(ITEM + "/review", json={"request_id": request_id, "node_id": node_id, "expected_round_id": round_id}, headers=headers)
-            assert (refused.status_code, refused.json()["error"]) == (409, "review_not_open")
-        # A second open form can't send a new decision that quietly executes the earlier approval.
-        changed = space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "改主意了"}])
-        assert (changed.status_code, changed.json()["error"]) == (409, "review_not_open")
-        assert space.confirm(request_id, items=[{"key": item["key"], "stance": "approved"}]).json() == {"review": pending}
-        assert len(host.item_writes) == writes and len(host.node_calls) == calls
-        # Even after the required field is filled, an old plugin cannot send another native command.
-        del host.node_refusals[("sqe_review", "confirm")]
-        assert space.confirm().json() == {"review": pending}
-        assert (len(host.item_writes), len(host.node_calls)) == (writes, calls)
-        assert space.stored_review(round_id)["id"] == request_id
-        assert host.node("sqe_review")["status"] == host.node("parallel")["status"] == 2
-
-
-def test_native_completion_without_a_decision_is_visible_but_does_not_sign(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        round_id = space.handed_round(unable=1)
-        host = space.host
-        before = len(host.item_writes), len(host.node_calls), space.charged()
-        node = host.node("sqe_review")
-        node.update(status=3, owners=[], actual_finish_time=datetime.now(timezone.utc).isoformat())
-        for entry in ("node_handin", "node_review"):
-            shown = space.summary(entry)
-            assert shown["review"]["state"] == "native_completed_only"
-            assert shown["review"]["decision"] is None and shown["mode"] != "confirm"
-        node.update(status=2, actual_begin_time=datetime.now(timezone.utc).isoformat(), actual_finish_time=None)
-        assert space.summary("node_review")["review"]["state"] is None
-        assert space.stored_review(round_id) is None
-        assert (len(host.item_writes), len(host.node_calls), space.charged()) == before
-
-
-def test_reading_a_native_completion_settles_only_the_saved_review_on_its_original_visit(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        round_id = space.handed_round(passed=True)
-        host.node_refusals["sqe_review", "confirm"] = (400, 20038, "Param missing", "评审结论(field_r1) required")
-        assert space.confirm(items=[]).json()["review"]["state"] == "node_pending"
-        node = host.node("sqe_review")
-        visit = node["actual_begin_time"]
-        saved = space.stored_review(round_id)
-        writes, calls = len(host.item_writes), len(host.node_calls)
-        charged = space.charged()
-
-        # A saved personal confirmation cannot establish that the whole node finished.
-        node["sub_status"] = [{"owner": space.sqe_key, "status": 1, "checked_time": int(datetime.now(timezone.utc).timestamp() * 1000)}]
-        assert space.summary("node_handin")["review"]["state"] == "awaiting_node"
-        before_reopen = space.stored_review(round_id)["steps"]
-        assert before_reopen["personal_confirmation"]["state"] == "observed" and before_reopen["node"] == saved["steps"]["node"]
-        finished = datetime.now(timezone.utc).isoformat()
-        node["actual_begin_time"] = finished
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["review"]["state"]) == ("readonly", "review_reopened")
-        assert space.review().json()["review"]["state"] == "review_reopened"
-        assert space.confirm().status_code == 409
-        assert space.stored_review(round_id)["steps"] == before_reopen
-        node.update(status=3, actual_finish_time=finished, actual_begin_time=finished)
-        assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
-        receipt = space.review().json()
-        assert receipt["review"]["state"] == "completion_unverified"
-        assert not receipt["items"] and not receipt["previous_rejected"] and "input_files" not in receipt
-        assert space.confirm().status_code == 409
-        assert space.stored_review(round_id)["state"] == "node_pending"
-
-        node["actual_begin_time"] = visit
-        original = host.files[0]
-        host.files[0] = {**original, "uid": "different-source"}
-        assert space.summary("node_handin")["evidence_limited"]
-        assert space.stored_review(round_id)["state"] == "node_pending"
-        host.files[0] = original
-        host.files.append({**original, "uid": "additional-source"})
-        assert space.summary("node_handin")["materials"]["changed"]
-        assert space.stored_review(round_id)["state"] == "node_pending"
-        host.files.pop()
-
-        # The reader sees the same completed visit and the same sources as the original SQE.
-        assert space.summary("node_handin")["review"]["state"] == "done"
-        assert space.review().json()["review"] == {"decision": "approved", "state": "done", "reason": None}
-        settled = space.stored_review(round_id)
-        assert (settled["id"], settled["reviewer_key"], settled["items"]) == (saved["id"], space.sqe_key, saved["items"])
-        assert settled["steps"]["node"] == saved["steps"]["node"]
-        assert settled["steps"]["observed_completion"] == {"state": "observed", "began_at": visit, "at": finished}
-        assert (len(host.item_writes), len(host.node_calls), space.charged()) == (writes, calls, charged)
-
-        # A historical approval stays done in its own receipt. A later visit has its own progress.
-        later = datetime.now(timezone.utc).isoformat()
-        node.update(status=2, actual_begin_time=later, actual_finish_time="")
-        assert space.summary("node_handin")["review"]["state"] == "review_reopened"
-        assert space.review().json()["review"]["state"] == "review_reopened"
-        assert space.confirm(saved["id"], items=[]).json()["review"]["state"] == "review_reopened"
-        node.update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
-        assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
-        assert space.stored_review(round_id) == settled
-        assert (len(host.item_writes), len(host.node_calls), space.charged()) == (writes, calls, charged)
-
-
-def test_one_native_signature_is_never_repeated_and_does_not_complete_the_whole_node(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        round_id = space.handed_round(passed=True)
-        host = space.host
-        node = host.node("sqe_review")
-        node["owners"].append(space.supplier_key)
-        mine = {"owner": space.sqe_key, "status": 0, "checked_time": 0}
-        peer = {"owner": space.supplier_key, "status": 0, "checked_time": 0}
-        node["sub_status"] = [mine, peer]
-        assert space.review().json()["personal_confirmation"] is True
-        host.inert_nodes.add(("sqe_review", "confirm"))
-        operate = host.operate
-
-        def sign_once(request, key, body):
-            response = operate(request, key, body)
-            if key == "sqe_review":
-                assert request.headers["X-User-Key"] == space.sqe_key and mine["status"] == 0
-                mine.update(status=1, checked_time=int(datetime.now(timezone.utc).timestamp() * 1000))
-                return httpx.Response(502, json={})  # Feishu kept the personal signature. The acknowledgement was lost.
-            return response
-
-        monkeypatch.setattr(host, "operate", sign_once)
-        request_id = str(uuid.uuid4())
-        outcome = {"decision": "approved", "state": "awaiting_node", "reason": None}
-        assert space.confirm(request_id, items=[]).json() == {"review": outcome}
-        saved = space.stored_review(round_id)
-        assert saved["steps"]["personal_confirmation"]["state"] == "observed"
-        assert peer["status"] == 0 and node["status"] == 2
-        counts = len(host.item_writes), len(host.node_calls), space.charged()
-        assert sum(key == "sqe_review" for _, key, _ in host.node_calls) == 1
-        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "readonly"
-        assert space.summary("node_handin")["review"]["state"] == "awaiting_node"
-        assert space.confirm().json() == space.confirm(request_id, items=[]).json() == {"review": outcome}
-        assert space.confirm(items=[]).status_code == 409
-
-        node.pop("sub_status")
-        assert space.summary("node_handin")["review"]["state"] == "signature_unverified"
-        assert space.confirm().json()["review"]["state"] == "signature_unverified"
-        node["sub_status"] = [peer]
-        node.update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
-        assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
-        assert space.stored_review(round_id)["steps"]["personal_confirmation"] == saved["steps"]["personal_confirmation"]
-        peer.update(status=1, checked_time=int(datetime.now(timezone.utc).timestamp() * 1000))
-        node.update(sub_status=[mine, peer], actual_finish_time=datetime.now(timezone.utc).isoformat())
-        assert space.summary("node_handin")["review"]["state"] == "done"
-        assert (len(host.item_writes), len(host.node_calls), space.charged()) == counts
-
-
-def test_node_retry_keeps_an_unacknowledged_command_key(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        round_id = space.handed_round(passed=True)
-        host = space.host
-        command = ("sqe_review", "confirm")
-        host.node_refusals[command] = (502, 0, "", "")
-        assert space.confirm(items=[]).json()["review"]["state"] == "unknown"
-        saved_id = space.stored_review(round_id)["steps"]["node"]["attempt_id"]
-        assert space.confirm().json()["review"]["state"] == "unknown"
-        assert space.stored_review(round_id)["steps"]["node"]["attempt_id"] == saved_id
-        del host.node_refusals[command]
-        assert space.confirm().json()["review"]["state"] == "done"
-        keys = [key for _, op, key in host.idempotency if op == "node:sqe_review:confirm"]
-        assert len(keys) == 3 and len(set(keys)) == 1
-
-
-def test_older_unacknowledged_node_without_a_command_key_is_only_reconciled_by_reading(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        round_id = space.handed_round(passed=True)
-        host = space.host
-        host.node_refusals["sqe_review", "confirm"] = (502, 0, "", "")
-        assert space.confirm(items=[]).json()["review"]["state"] == "unknown"
-        # This is how a pre-upgrade ambiguous receipt was persisted.
-        with space.seed._conn() as conn, conn.transaction():
-            conn.execute("UPDATE product.meego_reviews SET steps = steps #- '{node,attempt_id}' WHERE round_id = %s", (round_id,))
-        counts = len(host.node_calls), len(host.item_writes), space.charged()
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["review"]["state"]) == ("readonly", "command_unverified")
-        assert space.confirm().json()["review"]["state"] == "command_unverified"
-        host.node("sqe_review").update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
-        assert space.summary("node_handin")["review"]["state"] == "done"
-        assert (len(host.node_calls), len(host.item_writes), space.charged()) == counts
-
-
-def test_native_signature_given_before_the_ppap_decision_does_not_authorize_a_new_confirmation(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        round_id = space.handed_round(passed=True)
-        node = space.host.node("sqe_review")
-        counts = len(space.host.item_writes), len(space.host.node_calls), space.charged()
-        mine = {"owner": space.sqe_key, "status": 1, "checked_time": int(datetime.now(timezone.utc).timestamp() * 1000)}
-        node["sub_status"] = [mine]
-        for expected in ("native_signed_first", "native_signature_unavailable"):
-            shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-            assert (shown["mode"], shown["review"]["state"]) == ("readonly", expected)
-            assert space.confirm(items=[]).status_code == 409
-            assert space.stored_review(round_id) is None
-            mine["checked_time"] = 0
-        assert (len(space.host.item_writes), len(space.host.node_calls), space.charged()) == counts
-
-
-def test_a_review_feishu_project_turned_down_leaves_the_round_as_it_was_and_is_given_anew_in_its_row(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        round_id = space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        approved = [{"key": item["key"], "stance": "approved"}]
-        rejected = [{"key": item["key"], "stance": "rejected", "words": "签字不全"}]
-
-        # The node's form locks the customer's status field for the SQE: the write is turned down, and nothing after it is done.
-        host.locked = {"field_approval"}
-        first = str(uuid.uuid4())
-        failed = space.confirm(first, items=approved)
-        reason = {"code": "write_refused", "message": "你不能修改「认可状态」，评审结果没有写完。"}
-        assert (failed.status_code, failed.json()) == (200, {"review": {"decision": "approved", "state": "failed", "reason": reason}})
-        assert host.values.get("field_approval") is None and host.node("sqe_review")["status"] == 2 and not any(node == "sqe_review" for _, node, _ in host.node_calls)
-        assert host.values["field_checks"].startswith("**第 1 轮有 1 项待 SQE 判断")
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["review"]) == ("confirm", {"pending": 1, "decision": "approved", "state": "failed"})
-        assert space.review().json()["review"] == {"decision": "approved", "state": "failed", "reason": reason}
-        host.locked = set()
-
-        # Given anew, this time rejected; Feishu Project does not roll the hand-in node back. The round is as it was.
-        host.node_refusals[("handin", "rollback")] = (400, 20090, "Your request has been Intercept", "Your request has been intercepted.")
-        second = str(uuid.uuid4())
-        failed = space.confirm(second, items=rejected)
-        reason = {"code": "intercepted", "message": "资料没有退回：被空间的拦截规则挡下了。"}
-        assert failed.json() == {"review": {"decision": "rejected", "state": "failed", "reason": reason}}
-        kept = space.stored_review(round_id)
-        assert (kept["id"], kept["state"], kept["decision"], kept["reason_code"]) == (second, "failed", "rejected", "intercepted")
-        assert (host.node("handin")["status"], host.values["field_ppap"], host.values.get("field_approval")) == (3, "703", None)
-        back = space.summary("node_handin")
-        assert (back["voided"], back["returned"], back["handin"]["state"], back["review"]["state"]) == (None, None, "done", "failed")
-        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "confirm"
-
-        # The rule lifted, the SQE confirms once more: the same row, under this request, with none of the old receipts.
-        del host.node_refusals[("handin", "rollback")]
-        third = str(uuid.uuid4())
-        assert space.confirm(third, items=rejected).json() == {"review": {"decision": "rejected", "state": "returned", "reason": None}}
-        kept = space.stored_review(round_id)
-        assert (kept["id"], kept["state"], kept["reason_code"]) == (third, "returned", None) and "stopped" not in kept["steps"]
-        with space.seed._conn() as conn:
-            assert conn.execute("SELECT count(*) FROM product.meego_reviews WHERE round_id = %s", (round_id,)).fetchone() == (1,)
-        assert host.node("handin")["status"] == 2 and space.summary("node_handin")["returned"] == {"items": [{"field_name": "控制计划", "file": "控制计划.xlsx", "words": "签字不全"}]}
-        # Each try rolled back under its own key.
-        keys = [key for who, what, key in host.idempotency if what == "node:handin:rollback"]
-        assert len(keys) == 2 and len(set(keys)) == 2
-
-
-def test_material_change_withdraws_the_original_submission_without_an_sqe_decision(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        round_id = space.handed_round(unable=2)
-        scope = space.review().json()["review_scope"]
-        before, calls = space.charged(), len(host.node_calls)
-        host.files.append({"uid": "added-later", "name": "补充说明.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"})
-        refused = space.confirm(items=[], expected_review_scope=scope)
-        assert (refused.status_code, refused.json()["error"]) == (409, "review_materials_changed")
-        space.write_all()
-        assert space.stored_review(round_id) is None and space.charged() == before
-        [(actor, key, command)] = host.node_calls[calls:]
-        assert (actor, key, command["action"]) == (space.supplier_key, "handin", "rollback")
-        assert "重新提交" in command["rollback_reason"]
-        assert host.node("handin")["status"] == 2 and host.values["field_ppap"] is None
-        back = space.summary("node_handin")
-        assert (back["returned"], back["voided"], back["can_submit"]) == (None, {"cause": "materials"}, True)
-
-
-def test_a_late_rollback_is_observed_without_a_new_decision_or_another_automatic_send(auth_store_factory, monkeypatch):
-    from api import meego_routes
-    from product.store import meego_writebacks
-
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        round_id = space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        host.node_refusals[("handin", "rollback")] = (502, 0, "", "")
-        assert space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "签字不全"}]).json()["review"]["state"] == "unknown"
-        monkeypatch.setattr(meego_routes, "REVIEW_TRIES", 2)
-        assert space.writeback()
-        assert space.stored_review(round_id)["state"] == "writing" and space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
-        assert space.writeback()
-        kept = space.stored_review(round_id)
-        assert (kept["state"], kept["decision"]) == ("writing", "rejected")
-        assert space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
-        assert space.summary("node_handin")["returned"] is None
-        assert space.summary("node_handin")["voided"] == {"cause": "returned"}
-        assert space.confirm(items=[{"key": item["key"], "stance": "approved"}]).status_code == 409
-        calls = len(host.node_calls)
-        comments = len(host.comments)
-        del host.node_refusals[("handin", "rollback")]
-        assert space.writeback()
-        assert host.node("handin")["status"] == 3 and len(host.node_calls) == calls
-        assert len(host.comments) == comments
-        # The original rollback becomes visible later. The worker finishes without another SQE request.
-        host.node("handin").update(status=2, actual_begin_time=datetime.now(timezone.utc).isoformat(), actual_finish_time="")
-        space.write_all()
-        result = space.stored_review(round_id)
-        assert (result["id"], result["state"]) == (kept["id"], "returned")
-        assert len(host.node_calls) == calls and len(host.comments) == comments + 1
-        assert space.job(round_id, meego_writebacks.REVIEW)[0] == "succeeded"
-        assert space.summary("node_handin")["returned"]["items"][0]["words"] == "签字不全"
-
-
-@pytest.mark.parametrize("changed", ["owner", "visit", "disconnected", "template"])
-def test_pending_rollback_uses_the_original_actor_and_same_review_visit(auth_store_factory, monkeypatch, changed):
-    from product.store import meego_writebacks
-
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        round_id = space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        host.node_refusals[("handin", "rollback")] = (502, 0, "", "")
-        assert space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "签字不全"}]).json()["review"]["state"] == "unknown"
-        del host.node_refusals[("handin", "rollback")]
-        if changed == "disconnected":
-            host.connections = []
-        elif changed == "template":
-            host.template["version"] += 1
-        elif changed == "owner":
-            host.node("sqe_review")["owners"] = [space.admin_key]
-        else:
-            host.node("sqe_review")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
-        calls = len(host.node_calls)
-        assert space.writeback()
-        if changed == "owner":
-            assert host.node_calls[calls:][0][0] == space.sqe_key
-            assert host.node("handin")["status"] == 2 and space.stored_review(round_id)["state"] == "returned"
-            return
-        assert len(host.node_calls) == calls and host.node("handin")["status"] == 3
-        assert space.stored_review(round_id)["state"] == "writing"
-        assert space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
-
-
-def test_a_rollback_nobody_answered_for_is_carried_on_by_the_next_click_under_the_same_key(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        client, host = space.client, space.host
-        round_id = space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        # A gateway's 502 without Feishu Project's own code: nothing tells whether the node moved, and it has not.
-        host.node_refusals[("handin", "rollback")] = (502, 0, "", "")
-        request_id = str(uuid.uuid4())
-        first = space.confirm(request_id, items=[{"key": item["key"], "stance": "rejected", "words": "签字不全"}])
-        assert (first.status_code, first.json()) == (200, {"review": {"decision": "rejected", "state": "unknown", "reason": None}})
-        kept = space.stored_review(round_id)
-        assert (kept["state"], kept["steps"]["rollback"]["state"]) == ("writing", "unknown") and host.node("handin")["status"] == 3
-        # Not known yet: nothing came back to the supplier so far, and the review stays its reviewer's to carry on.
-        assert space.summary("node_handin")["returned"] is None
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["review"]) == ("confirm", {"pending": 1, "decision": "rejected", "state": "writing"})
-        assert space.review().json()["review"] == {"decision": "rejected", "state": "writing", "reason": None}
-
-        # 「再试一次」: the workflow is read first, then the same request goes out under the same key, and the rest follows.
-        del host.node_refusals[("handin", "rollback")]
-        space.acting(space.sqe_key)
-        again = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": round_id}, headers=space.sqe)
-        assert again.json() == {"review": {"decision": "rejected", "state": "returned", "reason": None}}
-        keys = [key for who, what, key in host.idempotency if what == "node:handin:rollback"]
-        assert len(keys) == 2 and len(set(keys)) == 1
-        assert host.node("handin")["status"] == 2 and space.stored_review(round_id)["id"] == request_id
-        assert space.summary("node_handin")["returned"] == {"items": [{"field_name": "控制计划", "file": "控制计划.xlsx", "words": "签字不全"}]}
 
 
 def test_a_click_that_finds_the_work_item_being_written_is_told_to_try_again(auth_store_factory, monkeypatch):
@@ -3345,8 +2298,6 @@ def test_a_click_that_finds_the_work_item_being_written_is_told_to_try_again(aut
             assert holder.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", ("meego-writeback:" + OBJECT_REF,)).fetchone() == (True,)
             busy = space.submit(space.supplier, node_id="node_handin")
             assert (busy.status_code, busy.json()) == (409, {"error": "work_item_busy", "message": "这个工作项正在写入，请稍后再试。"})
-            assert space.release(space.sqe, space.sqe_key).json()["error"] == "work_item_busy"
-            assert space.confirm(items=[]).json()["error"] == "work_item_busy"
             holder.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", ("meego-writeback:" + OBJECT_REF,))
         assert len(host.node_calls) == calls
         assert space.submit(space.supplier, node_id="node_handin").json()["handin"]["state"] == "done"
@@ -3399,27 +2350,39 @@ def test_a_handin_node_reopened_by_other_means_voids_the_conclusion_with_or_with
         assert host.values["field_opinion"].splitlines()[0] == f"**{said}**" and host.values["field_checks"].splitlines()[0] == f"**{said}**"
         assert len(host.comments) == comments + 1 and host.comments[-1].endswith(" " + said) and f'"id": "{space.supplier_key}"' in host.comments[-1]
         assert len(space.reads()) == reads
-        # Reopened by other means: no reviewer's items come back, and the files are submitted again from the node.
+        # The supplier uses the same node to submit again.
         shown = space.summary("node_handin")
-        assert (shown["voided"], shown["returned"], shown["mode"], shown["can_submit"], shown["can_complete"]) == ({"cause": "reopened"}, None, "submit", True, False)
-        # Nothing is left to confirm.
-        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "readonly"
-        refused = space.review()
-        assert (refused.status_code, refused.json()["error"], refused.json()["message"]) == (409, "review_not_open", "这一轮现在不能确认，请刷新后看最新状态。")
-        assert space.confirm(items=[]).status_code == 409
+        assert (shown["voided"], shown["return_reason"], shown["mode"], shown["can_submit"], shown["can_complete"]) == ({"cause": "reopened"}, None, "submit", True, False)
+        assert space.review_summary() is None
         # The same event again, or another after the round is void, is left.
         assert client.post(EVENTS, json=rollback_event("reopened", "node_handin")).status_code == 200
         assert client.post(EVENTS, json=rollback_event("reopened-again", "node_handin")).status_code == 200
         space.write_all()
         assert len(host.comments) == comments + 1
 
-        # Without the event: the next round is handed in, reopened the same way, and whoever reads first settles it.
+        # Without the event: the next round is handed in and returned from the native node form.
         second = space.handed_round(unable=1)
-        assert space.handed()["handin"] == "done" and host.values["field_ppap"] == "703" and space.summary("node_handin")["voided"] is None
+        handed = space.handed()
+        assert handed["handin"] == "done" and host.values["field_ppap"] == "703" and space.summary("node_handin")["voided"] is None
         comments = len(host.comments)
         reopen()
+        now = handed["handed_at"] + timedelta(seconds=2)
+
+        def native_return(node_key: str, at: datetime, reason: str) -> dict:
+            return {
+                "work_item_id": 42,
+                "operation_type": "rollback",
+                "operation_time": int(at.timestamp() * 1000),
+                "record_contents": [{"object": {"object_type": "node", "object_value": node_key}, "extra": {"reason_suffix": [reason]}}],
+            }
+
+        host.native_operations = [
+            native_return("handin", handed["handed_at"] - timedelta(seconds=1), "上一轮的退回原因"),
+            native_return("handin", now, "请补尺寸报告"),
+            native_return("sqe_review", now + timedelta(seconds=1), "其他节点的退回原因"),
+        ]
         shown = space.summary("node_handin")
-        assert (shown["voided"], shown["returned"], shown["can_complete"], shown["can_submit"]) == ({"cause": "reopened"}, None, False, True)
+        assert (shown["voided"], shown["return_reason"], shown["can_complete"], shown["can_submit"]) == ({"cause": "reopened"}, "请补尺寸报告", False, True)
         assert space.job(second, meego_writebacks.REOPENED)[0] == "queued"
         space.write_all()
         assert host.values["field_ppap"] is None and host.comments[comments:] == [host.comments[-1]] and host.comments[-1].endswith(" 节点在第 2 轮之后被退回，需要重新提交")
@@ -3455,7 +2418,7 @@ def test_a_workflow_read_while_ppap_hands_the_round_in_never_voids_it(auth_store
         assert shown["voided"] is None and space.handed()["handin"] == "done"
         space.write_all()
         assert host.values["field_ppap"] == "703" and len(host.comments) == comments
-        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "confirm"
+        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "readonly"
 
 
 def test_only_bound_field_changes_void_the_conclusion(auth_store_factory, monkeypatch):
@@ -3500,8 +2463,8 @@ def test_only_bound_field_changes_void_the_conclusion(auth_store_factory, monkey
         with space.seed._conn() as conn:
             conn.execute("DELETE FROM engine.jobs WHERE id = %s", (meego_writebacks.job_id(round_id, meego_writebacks.MATERIALS),))
 
-        # A person releases the work item, then the supplier adds a file. Nobody opens the control from here on.
-        host.values["field_ppap"] = "704"
+        # A person sets the conclusion, then the supplier adds a file. Nobody opens the control from here on.
+        host.values["field_ppap"] = "701"
         host.files.append({"uid": "added-file", "name": "PFMEA.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"})
         reads, writes = len(space.reads()), len(host.item_writes)
 
@@ -3517,7 +2480,7 @@ def test_only_bound_field_changes_void_the_conclusion(auth_store_factory, monkey
             assert client.post(EVENTS, json=ignored).status_code == 200
         assert space.job(round_id, meego_writebacks.MATERIALS) is None
 
-        # A bound field changed: a space administrator's writer clears the conclusion, 人工放行 too, both records open by
+        # A bound field changed: a space administrator's writer clears the conclusion, and both records open by
         # saying why, and one comment tells the submitter.
         assert client.post(EVENTS, json=materials_event("e4")).status_code == 200
         space.write_all()
@@ -3535,7 +2498,7 @@ def test_only_bound_field_changes_void_the_conclusion(auth_store_factory, monkey
         assert len(space.reads()) == reads
 
         shown = space.summary()
-        assert (shown["voided"], shown["returned"], shown["materials"]["changed"], shown["field_stale"], shown["field_conclusion"]) == ({"cause": "materials"}, None, True, False, None)
+        assert (shown["voided"], shown["return_reason"], shown["materials"]["changed"], shown["field_stale"], shown["field_conclusion"]) == ({"cause": "materials"}, None, True, False, None)
         # The files are submitted as they are now.
         assert (shown["can_submit"], shown["can_complete"]) == (True, False)
 
@@ -3543,11 +2506,11 @@ def test_only_bound_field_changes_void_the_conclusion(auth_store_factory, monkey
         assert client.post(EVENTS, json=materials_event("e4")).status_code == 200
         assert space.job(round_id, meego_writebacks.MATERIALS)[0] == "succeeded"
         # What a person sets for the new files is theirs: a later event for the same files leaves it, and says nothing more.
-        host.values["field_ppap"] = "704"
+        host.values["field_ppap"] = "701"
         assert space.summary()["field_stale"] is False
         assert client.post(EVENTS, json=materials_event("e5")).status_code == 200
         space.write_all()
-        assert host.values["field_ppap"] == "704" and len(host.comments) == 2
+        assert host.values["field_ppap"] == "701" and len(host.comments) == 2
         # A file put where the drawings go changes nothing the conclusion spoke for: what the person set stays, and
         # nobody reading the control queues a check for it either.
         host.attachments["field_drawing"] = [{"uid": "drawing-1", "name": "图纸.pdf", "size": "1KB", "type": "application/pdf"}]
@@ -3555,7 +2518,7 @@ def test_only_bound_field_changes_void_the_conclusion(auth_store_factory, monkey
         shown = space.summary()
         assert (shown["materials"]["references"], shown["field_stale"]) == (1, False)
         space.write_all()
-        assert host.values["field_ppap"] == "704" and len(host.comments) == 2
+        assert host.values["field_ppap"] == "701" and len(host.comments) == 2
 
         # A change told of while the check is carried out, maybe after it read the attachments, sets it off again
         # from the start once it ends: the change is never lost.
@@ -3570,7 +2533,7 @@ def test_only_bound_field_changes_void_the_conclusion(auth_store_factory, monkey
         status, payload, _ = space.job(round_id, meego_writebacks.MATERIALS)
         assert status == "queued" and "again" not in payload and "steps" not in payload and payload["cleared"]
         space.write_all()
-        assert space.job(round_id, meego_writebacks.MATERIALS)[0] == "succeeded" and host.values["field_ppap"] == "704"
+        assert space.job(round_id, meego_writebacks.MATERIALS)[0] == "succeeded" and host.values["field_ppap"] == "701"
 
 
 def test_files_found_changed_by_a_read_are_checked_by_the_server_which_voids_the_conclusion_without_any_event(auth_store_factory, monkeypatch):
@@ -3623,50 +2586,38 @@ def test_a_hidden_reference_withholds_the_round_even_when_its_audited_files_are_
     with FormSpace(auth_store_factory, monkeypatch) as space:
         round_id = space.handed_round(unable=1)
         shown = space.items()
-        assert shown["state"] == "shown" and space.review().json()["overview"]["pending"] > 0
+        assert shown["state"] == "shown" and space.review_summary()["pending"] > 0
         before = space.charged(), len(space.host.node_calls)
         for user, headers, node in ((space.supplier_key, space.supplier, "node_handin"), (space.sqe_key, space.sqe, "node_review")):
             space.host.hidden[user] = {"field_drawing"}
             summary = space.summary(node, who=user, headers=headers)
             assert summary["evidence_limited"] and summary["materials"]["count"] > 0
-            assert all(summary[k] is None for k in ("round", "returned", "items_round", "handin", "review", "field_conclusion"))
-            assert not any(summary[k] for k in ("can_complete", "can_release", "can_submit"))
+            assert all(summary[k] is None for k in ("round", "return_reason", "items_round", "handin", "review", "field_conclusion"))
+            assert not any(summary[k] for k in ("can_complete", "can_submit"))
             details = space.client.get(ITEM + "/items", headers=headers)
             assert details.json() == {"state": "unavailable", "round": None, "groups": []}
-        assert space.review().status_code == 403 and space.confirm(items=[]).status_code == 403
         assert (space.charged(), len(space.host.node_calls)) == before and space.handed()["round_id"] == round_id
         del space.host.hidden[space.supplier_key]
-        assert space.items() == shown and space.review().status_code == 403
+        assert space.items() == shown and space.review_summary() is None
         del space.host.hidden[space.sqe_key]
-        assert space.review().json()["overview"]["pending"] > 0
+        assert space.review_summary()["pending"] > 0
 
 
-def test_only_previous_round_loses_its_opinions_when_its_reference_is_no_longer_visible(auth_store_factory, monkeypatch):
-    with FormSpace(auth_store_factory, monkeypatch) as space:
-        space.handed_round(unable=1)
-        stances = [{"key": item["key"], "stance": "rejected", "words": "请补检验方法"} for item in space.review().json()["items"]]
-        assert stances and space.confirm(items=stances).json()["review"]["state"] == "returned"
-        # The new submission uses only the two audited fields. Its reviewer can still review it.
-        drawings = space.host.attachments.pop("field_drawing")
-        space.handed_round(unable=1)
-        current = space.review().json()
-        assert current["items"] and current["previous_rejected"] == []
-        assert not space.summary("node_review", who=space.sqe_key, headers=space.sqe)["has_previous_rejections"]
-        space.host.attachments["field_drawing"] = drawings
-        restored = space.review().json()
-        assert restored["items"] == current["items"] and restored["previous_rejected"][0]["words"] == "请补检验方法"
-
-
-def test_changed_files_need_no_private_disclosure_to_an_sqe(auth_store_factory, monkeypatch):
+def test_changed_files_hide_the_review_and_withdraw_the_original_handin(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
         round_id = space.handed_round(unable=1)
-        before = space.charged()
-        space.host.files[0]["uid"] = "changed-source"
+        before, calls = space.charged(), len(host.node_calls)
+        host.files[0]["uid"] = "changed-source"
         assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["evidence_limited"]
         space.write_all()
         assert space.handed()["voided"] == "materials"
-        assert space.review().status_code == 403
-        assert space.stored_review(round_id) is None and space.charged() == before
+        assert space.review_summary() is None
+        assert space.handed()["round_id"] == round_id and space.charged() == before
+        [(actor, key, command)] = host.node_calls[calls:]
+        assert (actor, key, command["action"]) == (space.supplier_key, "handin", "rollback")
+        assert "重新提交" in command["rollback_reason"]
+        assert host.node("handin")["status"] == 2 and host.values["field_ppap"] is None
         assert space.summary("node_handin")["can_submit"]
 
 
@@ -3685,16 +2636,16 @@ def test_a_round_submitted_before_its_attachments_were_kept_is_never_taken_for_c
         space.write_all()
         with space.seed._conn() as conn:
             conn.execute("UPDATE product.meego_submissions SET materials = NULL WHERE round_id = %s", (round_id,))
-        # An attachment the round did not audit, and an SQE's release.
+        # An attachment the round did not audit, and a conclusion someone set.
         host.files.append({"uid": "never-audited", "name": "说明.txt", "size": "1KB", "type": "text/plain"})
-        host.values["field_ppap"] = "704"
+        host.values["field_ppap"] = "701"
         shown = space.summary()
         assert shown["evidence_limited"] and shown["items_round"] is None
         assert shown["materials"]["changed"] is None and shown["field_conclusion"] is None and shown["voided"] is None
-        assert host.values["field_ppap"] == "704"
+        assert host.values["field_ppap"] == "701"
         assert client.post(EVENTS, json=materials_event("old-round")).status_code == 200
         space.write_all()
-        assert space.job(round_id, meego_writebacks.MATERIALS)[2]["reason"] == "materials_unchanged" and host.values["field_ppap"] == "704"
+        assert space.job(round_id, meego_writebacks.MATERIALS)[2]["reason"] == "materials_unchanged" and host.values["field_ppap"] == "701"
         assert space.summary()["voided"] is None and len(host.comments) == 1
 
 
@@ -4041,40 +2992,6 @@ def test_a_waiting_submission_of_a_work_item_that_ended_meanwhile_is_not_accepte
         assert space.submission(waited)[:2] == ("blocked", "work_item_ended") and space.charged() == (0, [])
 
 
-def test_return_waits_for_readable_attachment_feedback_before_notifying_once(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        host.definitions.append({"field_key": "feedback", "field_alias": "ppap_fix_field_files", "field_type_key": "multi_text", "field_name": "整改意见"})
-        space.handed_round(unable=1)
-        [item] = space.review().json()["items"]
-        host.locked.add("feedback")
-        before = len(host.comments)
-        decision = space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "补充公差"}])
-        assert decision.json()["review"]["state"] == "returned"
-        assert len(host.comments) == before
-        calls = len(host.node_calls)
-        host.locked.remove("feedback")
-        space.write_all()
-        assert "补充公差" in host.values["feedback"]
-        assert len(host.comments) == before + 1 and len(host.node_calls) == calls
-
-
-def test_only_supplier_words_reach_the_field_selected_for_an_sqe_return(auth_store_factory, monkeypatch):
-    with HandoverSpace(auth_store_factory, monkeypatch) as space:
-        host = space.host
-        host.definitions.append({"field_key": "feedback", "field_alias": "ppap_fix_field_files", "field_type_key": "multi_text", "field_name": "整改意见"})
-        space.handed_round(unable=1)
-        first = space.review().json()["items"][0]
-        decision = space.confirm(
-            items=[{"key": first["key"], "stance": "rejected", "words": "更正版本"}],
-            added=[{"text": "内部原因", "stance": "rejected", "words": "补批次号", "field_key": "field_files"}],
-        )
-        assert decision.status_code == 200
-        note = host.values["feedback"]
-        assert "控制计划.xlsx" in note and "更正版本" in note and "补批次号" in note
-        assert first["text"] not in note and "内部原因" not in note
-
-
 def test_native_feedback_follows_the_original_upload_and_is_cleared_on_resubmission(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         host = space.host
@@ -4237,9 +3154,8 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
     only compared against joins the batch without a charge or items of its own, and fields nobody bound are left alone."""
     with FormSpace(auth_store_factory, monkeypatch) as space:
         host = space.host
-        # PPAP's own fields may hold files too (an earlier version's sheet, a list it uploaded): never anyone's to audit.
+        # The older PPAP opinion sheet is outside the bound attachment fields.
         host.attachments["field_sheet"] = [{"uid": "sheet-0", "name": "PPAP意见表-第0轮.xlsx"}]
-        host.attachments["field_list"] = [{"uid": "list-0", "name": "PPAP条件认可清单-第0轮.xlsx"}]
         shown = space.summary("node_handin")
         # Counted: what is audited, and what is only compared against. Nothing else on the work item.
         assert (shown["materials"], shown["block"]) == ({"count": 2, "references": 1, "changed": False, "submission_changed": False}, None)
@@ -4270,16 +3186,9 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
         assert inputs == {"供应商资料-终版.xlsx": ("target", "控制计划"), "IMG_0001.png": ("target", PHOTO), "A-100.xlsx": ("reference", None)}
         assert host.values["field_ppap"] == "703" and space.handed()["handin"] == "done"
 
-        # The reviewer reads which file sits in which field, and which fields nobody audited: the unbound ones, with
-        # the field an earlier version read from among them. PPAP's own are not listed.
-        view = space.review().json()
-        assert view["overview"] == {"audited": 2, "pending": 2}
-        assert sorted(view["input_files"]["audited"]) == ["IMG_0001.png", "供应商资料-终版.xlsx"]
-        assert view["input_files"]["references"] == ["A-100.xlsx"]
-        assert [(item["document"], item["file"], item["field_name"]) for item in view["items"]] == [("控制计划", "供应商资料-终版.xlsx", "控制计划"), ("生产件样品照片", "IMG_0001.png", "样品照片")]
-        assert view["unaudited_fields"] == [{"name": "PPAP 资料", "count": 1}, {"name": "会议纪要", "count": 2}]
-        assert [field["field_key"] for field in view["form"]["fields"]] == ["field_files", "field_photo", "field_drawing"]
-        assert "A-100.xlsx" not in json.dumps(view["items"], ensure_ascii=False) + host.values["field_opinion"] + host.values["field_checks"]
+        review = space.review_summary()
+        assert review["pending"] == 2
+        assert "A-100.xlsx" not in host.values["field_opinion"] + review["checks"]
         # Nothing was fetched since, and never from a field nobody bound.
         assert sorted(space.downloaded) == sorted([FILE_UID, "photo-1", "drawing-1"])
 
@@ -4293,9 +3202,9 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
         assert space.client.post(EVENTS, json=materials_event("drawing-changed", field="field_drawing")).status_code == 200
         shown = space.summary("node_handin")
         assert shown["evidence_limited"] and shown["materials"] == {"count": 2, "references": 1, "changed": None, "submission_changed": False}
-        assert space.review().status_code == 403 and space.handed()["voided"] is None and space.job(round_id, meego_writebacks.MATERIALS) is None
+        assert space.review_summary() is None and space.handed()["voided"] is None and space.job(round_id, meego_writebacks.MATERIALS) is None
         host.attachments["field_drawing"] = original_drawing
-        assert space.review().json()["stale"] is False
+        assert space.review_summary()["pending"] == 2
         # A picture added where the sample photos go is a change: the server reads it so and voids the round.
         host.attachments["field_photo"].append({"uid": "photo-2", "name": "IMG_0002.png", "size": "1KB", "type": "image/png"})
         assert space.client.post(EVENTS, json=materials_event("photo-changed", field="field_photo")).status_code == 200
@@ -4360,4 +3269,4 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
         space.write_all()
         inputs = {item["original_filename"]: item["role"] for item in space.api.get_round(round_id)["inputs"]}
         assert inputs == {"供应商资料-终版.xlsx": "target", "IMG_0001.png": "target"}
-        assert space.review().json()["overview"] == {"audited": 2, "pending": 2}
+        assert space.review_summary()["pending"] == 2

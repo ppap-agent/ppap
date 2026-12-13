@@ -11,7 +11,6 @@ from product.meego import MeegoClient, MeegoError, WorkItemRef, work_item, work_
 from product.meego_fields import CHECKS, CONCLUSION_OPTIONS
 from product.meego_writeback import (
     DONE,
-    RELEASE_LABEL,
     Steps,
     checks_marks,
     comment_marks,
@@ -26,8 +25,6 @@ from product.meego_writeback import (
     node_refusal_text,
     open_text,
     refusal_of,
-    returned_marks,
-    returned_text,
     run,
     seen_key,
     step_id,
@@ -66,8 +63,6 @@ class WorkItem:
         self.refuse: dict[str, set[str]] = {}
         self.lose: set[str] = set()
         self.drop: set[str] = set()
-        # Writes Feishu Project answers as done and does not take.
-        self.ignore: set[str] = set()
         self.keys: dict[str, set[str]] = {}
         # What the bound fields hold now: (field key, attachment uid).
         self.materials: list[tuple[str, str]] = [("f_plan", "a1")]
@@ -127,15 +122,13 @@ class WorkItem:
             "review_path": MeegoReviewPath(work_item_type_key="story", template_id=1, versions=frozenset({1}), handin="handin", review="review"),
         }
 
-    def operate_node(self, user_key, item, node_key, action, *, reason=None, fields=None, idempotency):
+    def operate_node(self, user_key, item, node_key, action, *, reason=None, idempotency):
         self.keys.setdefault("node", set()).add(idempotency)
         if isinstance(self.node_answer, MeegoError):
             raise self.node_answer
         if self.node_answer == "drop":
             raise MeegoError("meego_node_failed", unknown=True)
         self.writes.append((user_key, f"{action}:{node_key}"))
-        for value in fields or ():
-            self.values[value["field_key"]] = value["field_value"]
         if self.node_answer == "inert":
             # Answered for, and the node did not move.
             return {}
@@ -148,23 +141,6 @@ class WorkItem:
         if self.node_answer == "lose":
             raise MeegoError("meego_node_failed", unknown=True)
         return {}
-
-    def field_values(self, user_key, item, field_keys):
-        return {key: self.values.get(key) for key in field_keys}
-
-    def set_fields(self, user_key, item, values, idempotency):
-        lost = self._write(user_key, "fields", idempotency)
-        self.sent = [dict(value) for value in values]
-        if "fields" not in self.ignore:
-            self.values.update({value["field_key"]: value["field_value"] for value in values})
-        if lost:
-            raise MeegoError("meego_unavailable", unknown=True)
-
-    def upload_file(self, user_key, item, field_key, name, data, content_type):
-        lost = self._write(user_key, "upload", name)
-        self.values[field_key] = [*(self.values.get(field_key) or []), {"uid": f"u{len(self.writes)}", "name": name}]
-        if lost:
-            raise MeegoError("meego_upload_failed", unknown=True)
 
     def set_markdown(self, user_key, item, key, markdown, idempotency):
         lost = self._write(user_key, "checks" if key == "f_checks" else "opinion", idempotency)
@@ -239,11 +215,9 @@ def test_open_clears_the_conclusion_and_a_person_s_later_value_is_kept_by_the_re
     assert opened.text("approver", open_text(2), 2) == {"state": "written"}
     assert host.values["f_opinion"] == "**PPAP 第 2 轮审核中**\n" and remembered == {"before": IDS["不符合"]}
     # While the round runs an SQE lets the work item pass.
-    host.values["f_conclusion"] = IDS[RELEASE_LABEL]
+    host.values["f_conclusion"] = IDS["符合"]
     kept = Steps(host, ITEM, ROUND, "result").conclusion("approver", "NG", lambda current: None)
-    assert kept == {"state": "kept", "label": RELEASE_LABEL} and host.values["f_conclusion"] == IDS[RELEASE_LABEL]
-    # PPAP itself never writes 人工放行.
-    assert all(conclusion_option(IDS, conclusion)[0] != RELEASE_LABEL for conclusion in ("PASS", "NG", "UNKNOWN"))
+    assert kept == {"state": "kept", "label": "符合"} and host.values["f_conclusion"] == IDS["符合"]
 
 
 def test_a_clear_taken_up_again_leaves_what_a_person_set_since_the_round_began():
@@ -254,10 +228,10 @@ def test_a_clear_taken_up_again_leaves_what_a_person_set_since_the_round_began()
     with pytest.raises(MeegoError):
         Steps(host, ITEM, ROUND, "open").clear("approver", before)
     assert remembered == {"before": IDS["不符合"]}
-    # Before it is tried again an SQE sets 人工放行 for this round: it stays.
-    host.refuse, host.values["f_conclusion"] = {}, IDS[RELEASE_LABEL]
-    assert Steps(host, ITEM, ROUND, "open").clear("approver", before) == {"state": "kept", "label": RELEASE_LABEL}
-    assert host.values["f_conclusion"] == IDS[RELEASE_LABEL] and host.writes == []
+    # Before it is tried again a person sets 符合 for this round: it stays.
+    host.refuse, host.values["f_conclusion"] = {}, IDS["符合"]
+    assert Steps(host, ITEM, ROUND, "open").clear("approver", before) == {"state": "kept", "label": "符合"}
+    assert host.values["f_conclusion"] == IDS["符合"] and host.writes == []
     # Still what the round began with: cleared as usual.
     host.values["f_conclusion"] = IDS["不符合"]
     assert Steps(host, ITEM, ROUND, "open").clear("approver", before) == {"state": "written"} and host.values["f_conclusion"] is None
@@ -398,9 +372,9 @@ def test_a_space_without_a_ppap_field_skips_that_step_only():
     assert [what for _, what in host.writes] == ["opinion", "comment"] and "f_sheet" not in host.values
 
 
-def test_an_unknown_conclusion_finds_the_new_option_or_a_space_s_older_option_name():
+def test_an_unknown_conclusion_uses_the_standard_option():
     assert conclusion_option({"符合": "a", "不符合": "b", "待审核": "c"}, "UNKNOWN") == ("待审核", "c")
-    assert conclusion_option({"符合": "a", "不符合": "b", "尚有未确定项": "old"}, "UNKNOWN") == ("尚有未确定项", "old")
+    assert conclusion_option({"符合": "a", "不符合": "b", "尚有未确定项": "old"}, "UNKNOWN") is None
     assert conclusion_option({"尚有未确定项": "old"}, "NG") is None
 
 
@@ -550,10 +524,10 @@ def test_files_that_changed_after_the_round_are_read_again_and_clear_what_speaks
     host.materials, host.gone = [], {"f_plan"}
     assert steps.materials("admin", read, BOUND)["changed"] is False
     host.gone = set()
-    # 人工放行 too is cleared: it was given for the files as they were.
-    host.values["f_conclusion"] = IDS[RELEASE_LABEL]
-    assert steps.release("admin", "v2") == {"state": "written"} and host.values["f_conclusion"] is None
-    assert steps.release("admin", "v2") == {"state": "unchanged"}
+    # The conclusion for the original files is cleared once.
+    host.values["f_conclusion"] = IDS["符合"]
+    assert steps.clear_conclusion("admin", "v2") == {"state": "written"} and host.values["f_conclusion"] is None
+    assert steps.clear_conclusion("admin", "v2") == {"state": "unchanged"}
     # The opinion opens by saying so; all it said stays, its title too.
     opinion = "**PPAP 第 1 轮意见 · 需修改 1 处（1 个文件）**\n\n**控制计划.xlsx**\n\n1）件号栏为空 → 按依据条款修改后重新提交。\n"
     host.values["f_opinion"] = opinion
@@ -581,8 +555,8 @@ def test_a_result_for_changed_materials_writes_no_conclusion_and_leaves_one_a_pe
     # What the field held as the round began is not taken for this round's.
     host.values["f_conclusion"] = IDS["不符合"]
     assert steps.withhold("approver", lambda current: IDS["不符合"]) == {"state": "withheld"} and host.values["f_conclusion"] is None
-    host.values["f_conclusion"] = IDS[RELEASE_LABEL]
-    assert steps.withhold("approver", lambda current: None) == {"state": "kept", "label": RELEASE_LABEL} and host.values["f_conclusion"] == IDS[RELEASE_LABEL]
+    host.values["f_conclusion"] = IDS["符合"]
+    assert steps.withhold("approver", lambda current: None) == {"state": "kept", "label": "符合"} and host.values["f_conclusion"] == IDS["符合"]
     assert "withheld" in DONE
 
 
@@ -595,8 +569,8 @@ def test_what_the_sqe_checks_has_its_own_field_written_and_read_back_by_its_own_
     round = frozen_round(findings=[unable])
     round["coverage"] = {"rule_items": [{"file_version_id": "plan", "id": "CP:1", "coverage": "executed", "item_key": "plan:rule:CP:1"}]}
     opinion = opinion_of(round)
-    assert opinion.conclusion == "UNKNOWN" and opinion.markdown.endswith("另有 1 项由 SQE 在评审节点逐项确认。\n")
-    assert opinion.checks_markdown.startswith("**第 2 轮有 1 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。**\n\n2-S1）控制计划（控制计划.xlsx）：")
+    assert opinion.conclusion == "UNKNOWN" and opinion.markdown.endswith("另有 1 项待 SQE 在飞书评审节点判断。\n")
+    assert opinion.checks_markdown.startswith("**第 2 轮有 1 项待 SQE 判断。**\n\n2-S1）控制计划（控制计划.xlsx）：")
 
     # Under way, it says so as 「PPAP 审核意见」 does; then the round's own text replaces it, read back by its marks.
     opened = Steps(host, ITEM, ROUND, "open")
@@ -623,38 +597,6 @@ def test_a_node_already_where_it_should_be_is_not_asked_again_and_a_completed_on
     # Asked again, by the host's node id too, the workflow is read first and nothing is sent.
     assert steps.node("sup", "id-handin", "confirm") == {"state": "unchanged", "at": "2026-12-11T09:30:00+00:00"}
     assert len(host.writes) == 1
-    # Rolled back in the reviewer's name, with the reason and the conclusion cleared in the same call.
-    host.values["f_conclusion"] = IDS["待审核"]
-    review = Steps(host, ITEM, ROUND, "review")
-    back = review.node("sqe", "handin", "rollback", reason="追溯说明缺批次号", fields=[{"field_key": "f_conclusion", "field_value": None}])
-    assert back == {"state": "written", "at": "2026-12-11T10:00:00+00:00"} and host.values["f_conclusion"] is None and host.nodes["handin"]["state"] == "ongoing"
-    assert review.node("sqe", "handin", "rollback", reason="追溯说明缺批次号")["state"] == "unchanged" and len(host.writes) == 2
-
-
-def test_review_completion_needs_the_original_visit_before_and_after_the_operation(monkeypatch):
-    host = WorkItem()
-
-    original = datetime(2026, 12, 11, 9, tzinfo=timezone.utc)
-    later = original.replace(hour=10)
-    visit = (original.isoformat(), original.replace(minute=10))
-    host.nodes = {"handin": {"state": "done"}, "review": {"state": "ongoing", "began_at": later, "owners": ["sqe"]}}
-    steps = Steps(host, ITEM, ROUND, "review")
-    receipt = steps.node("sqe", "review", "confirm", review_visit=visit, review_from="handin")
-    assert receipt == {"state": "unverified", "command_sent": False, "observed_begin": later.isoformat(), "observed_state": "ongoing"}
-    assert not host.writes
-
-    original_read = host.workflow
-    host.nodes["review"]["began_at"] = original
-
-    def latest(*args):
-        if host.writes:
-            host.nodes["review"].update(began_at=later, finished_at=later)
-        return original_read(*args)
-
-    monkeypatch.setattr(host, "workflow", latest)
-    receipt = steps.node("sqe", "review", "confirm", review_visit=visit, review_from="handin")
-    assert receipt == {"state": "unverified", "command_sent": True, "observed_begin": later.isoformat(), "observed_state": "done"}
-    assert host.writes == [("sqe", "confirm:review")]
 
 
 def test_a_refused_node_is_told_with_its_reason_and_never_sent_again_or_as_someone_else():
@@ -727,84 +669,18 @@ def test_a_node_operation_whose_outcome_is_unknown_is_read_back_and_never_sent_b
     assert host.keys["node"] == attempts
 
 
-def test_an_acknowledgement_without_field_readback_does_not_authorize_completion():
-    class Delayed(WorkItem):
-        unavailable = True
-
-        def field_values(self, *args):
-            if self.writes and self.unavailable:
-                raise MeegoError("meego_unreadable")
-            return super().field_values(*args)
-
-    host = Delayed()
-    steps = Steps(host, ITEM, ROUND, "review")
-    wanted = [{"field_key": "f_approval", "field_value": "opt_2"}]
-    assert steps.fields("sqe", wanted)["state"] == "unknown"
-    host.unavailable = False
-    assert steps.fields("sqe", wanted)["state"] == "unchanged"
-    assert len(host.writes) == 1
-
-
-def test_fields_that_already_hold_their_value_are_not_written():
-    host = WorkItem()
-    steps = Steps(host, ITEM, ROUND, "review")
-    wanted = [
-        {"field_key": "f_approval", "field_value": {"label": "条件认可", "value": "opt_2"}},
-        {"field_key": "f_category", "field_value": "模具未放行"},
-        {"field_key": "f_deadline", "field_value": 1799337600000},
-    ]
-    assert steps.fields("sqe", wanted) == {"state": "written"} and host.sent == wanted
-    # Read back as Feishu Project returns them, every one holds its value: nothing is sent.
-    host.values["f_approval"] = {"label": "条件认可", "value": "opt_2"}
-    assert steps.fields("sqe", wanted) == {"state": "unchanged"} and len(host.writes) == 1
-    # Only what differs is written, in one call; another content is another request.
-    host.values["f_deadline"] = 1799424000000
-    host.values["f_approval"] = "opt_2"
-    assert steps.fields("sqe", wanted) == {"state": "written"} and host.sent == [wanted[2]] and len(host.keys["fields"]) == 2
-    # Emptying a field is a write too, and an empty field is already empty.
-    host.values["f_list"] = [{"uid": "u1", "name": "旧清单.xlsx"}]
-    assert steps.fields("sqe", [{"field_key": "f_list", "field_value": None}, {"field_key": "f_note", "field_value": None}]) == {"state": "written"}
-    assert host.sent == [{"field_key": "f_list", "field_value": None}] and host.values["f_list"] is None
-    # A reply lost after the write landed is read back.
-    host.lose = {"fields"}
-    assert steps.fields("sqe", [{"field_key": "f_category", "field_value": "尺寸超差"}]) == {"state": "written"}
-    # Answered as written and not there when read back: Feishu Project did not take it, and no one else's name would change that.
-    host.lose, host.ignore = set(), {"fields"}
-    outcome = run([("fields", lambda user_key: steps.fields(user_key, [{"field_key": "f_category", "field_value": "外观"}]))], ["sqe", "admin"], {}, lambda done: None)
-    assert outcome == {"state": "failed", "reason": "meego_field_update_failed", "step": "fields", "message": "写入评审结果时，飞书项目没有收下这次写入。"}
-    assert [writer for writer, what in host.writes if what == "fields"][-1] == "sqe"
-
-
-def test_a_file_of_the_same_name_already_in_the_field_is_not_uploaded_again():
-    host = WorkItem()
-    steps = Steps(host, ITEM, ROUND, "review")
-    name = "PPAP条件认可清单-第2轮.xlsx"
-    assert steps.upload("sqe", "f_list", name, b"workbook") == {"state": "written"}
-    assert steps.upload("sqe", "f_list", name, b"workbook") == {"state": "unchanged"} and [what for _, what in host.writes] == ["upload"]
-    # Another round's list is another file, beside the first.
-    assert steps.upload("sqe", "f_list", "PPAP条件认可清单-第3轮.xlsx", b"workbook") == {"state": "written"}
-    assert [file["name"] for file in host.values["f_list"]] == [name, "PPAP条件认可清单-第3轮.xlsx"]
-    # An upload has no idempotency key: a lost reply is settled by the same read, and one not found stays unknown.
-    host = WorkItem()
-    host.lose = {"upload"}
-    assert Steps(host, ITEM, ROUND, "review").upload("sqe", "f_list", name, b"workbook") == {"state": "written"}
-    host = WorkItem()
-    host.drop = {"upload"}
-    assert Steps(host, ITEM, ROUND, "review").upload("sqe", "f_list", name, b"workbook") == {"state": "unknown"} and host.values.get("f_list") is None
-
-
 def test_the_comments_about_handing_in_say_who_does_what_next_in_plain_words():
-    assert handed_text(2, "@评审甲 @评审乙", 3) == "@评审甲 @评审乙 第 2 轮资料已递交，有 3 项待 SQE 判断，请在评审节点的「PPAP 预审」控件里确认"
+    assert handed_text(2, "@评审甲 @评审乙", 3) == "@评审甲 @评审乙 第 2 轮资料已递交，有 3 项待 SQE 判断，请在飞书评审节点办理"
     # Nobody to mention, nothing to take a stance on: the round is still confirmed by a person.
-    assert handed_text(2, "", 0) == "第 2 轮资料已递交，没有待 SQE 判断的项，请在评审节点的「PPAP 预审」控件里确认"
+    assert handed_text(2, "", 0) == "第 2 轮资料已递交，没有待 SQE 判断的项，请在飞书评审节点办理"
     assert held_text(2, "@甲", "required", ["2.1 工程更改附件", "3. 备注"]) == "@甲 第 2 轮预审已通过，节点还没完成：必填栏「2.1 工程更改附件」「3. 备注」还没填。处理好后可完成递交，不会重新审核"
     notice = held_text(2, "@甲", "permission")
     assert "@甲" in notice and "第 2 轮" in notice and "有权限的人" in notice and "「完成」" in notice
-    for message in (returned_text(2, "@甲", 1, native=False), comment_text(2, "@甲", "result", 1, native=False)):
-        assert "递交节点" in message and "PPAP 审核意见" not in message
+    message = comment_text(2, "@甲", "result", 1, native=False)
+    assert "递交节点" in message and "PPAP 审核意见" not in message
     assert mention("u1", "", "", "评审人").startswith("@评审人<!-- mention:")
     # Each is found again by its own mark, and never taken for the round's result comment or another round's.
-    texts = {handed_marks: handed_text(2, "@乙", 1), held_marks: held_text(2, "@甲", "conditions"), returned_marks: returned_text(2, "@甲", 2, native=True)}
+    texts = {handed_marks: handed_text(2, "@乙", 1), held_marks: held_text(2, "@甲", "conditions")}
     for marks, text in texts.items():
         assert "\n" not in text and any(mark in text for mark in marks(2)) and not any(mark in text for mark in (*marks(12), *comment_marks(2), *void_marks(2)))
         assert not any(mark in other for other_marks, other in texts.items() if other_marks is not marks for mark in marks(2))
@@ -823,22 +699,6 @@ def test_the_comments_about_handing_in_say_who_does_what_next_in_plain_words():
     assert "[" not in node_refusal_text("required", ["[点此](https://evil.example)"])
     for text in (*texts.values(), void_text(1, "materials"), comment_text(2, "@甲", "incomplete")):
         assert not any(old in text for old in ("PPAP 资料", "提交预审", "应交文件"))
-
-
-def test_a_return_updates_only_the_matching_native_record_and_recovers_a_lost_reply():
-    host = WorkItem()
-    steps = Steps(host, ITEM, ROUND, "review")
-    words = "**第 2 轮资料被退回，共 1 项**"
-    for current in ("", "PPAP 第 12 轮意见", "其他记录，包含 PPAP 第 2 轮意见"):
-        host.values["f_opinion"] = current
-        assert steps.returned_opinion("sqe", 2, words)["state"] == "kept"
-        assert host.values["f_opinion"] == current
-    host.values["f_opinion"] = "**PPAP 第 2 轮意见 · 无需修改**"
-    host.lose.add("opinion")
-    assert steps.returned_opinion("sqe", 2, words)["state"] == "written"
-    assert steps.returned_opinion("sqe", 2, words)["state"] == "unchanged"
-    assert host.writes == [("sqe", "opinion")]
-    assert Steps(WorkItem([]), ITEM, ROUND, "review").returned_opinion("sqe", 2, words)["state"] == "not_configured"
 
 
 def test_attachment_notes_match_only_unique_originals_and_resolve_cross_file_numbers():
@@ -871,11 +731,13 @@ def test_attachment_notes_match_only_unique_originals_and_resolve_cross_file_num
 
 def test_attachment_notes_never_present_a_prefix_as_a_complete_instructions_list():
     from product.meego_feedback import attachment_notes
+    from product.opinion_sheet import Group, Row, Sheet
 
     files = [{"field_key": "plan", "name": "copy.pdf"}]
-    items = [{"file": "copy.pdf", "words": "甲" * 35000}, {"file": "copy.pdf", "words": "尾条"}]
-    notes = attachment_notes(2, files, returned=items)
-    assert all(item["words"] in notes["plan"] for item in items)
+    rows = (Row("2-1", "", "甲" * 35000, "", ""), Row("2-2", "", "尾条", "", ""))
+    sheet = Sheet((Group("plan", "file", "控制计划", "copy.pdf", rows, 2),), ())
+    notes = attachment_notes(2, files, sheet=sheet)
+    assert all(row.problem in notes["plan"] for row in rows)
 
 
 def test_attachment_notes_need_a_unique_active_rich_text_destination():
@@ -909,8 +771,6 @@ def test_lost_feedback_receipt_checks_the_whole_note_and_repairs_only_missing_fi
     assert len(host.writes) == 3
     assert steps.notice("writer", 2, "changed", remember={}.setdefault)["attachments"] == "written"
     assert host.values["feedback"] == ""
-    assert steps.returned_opinion("writer", 2, "第 2 轮资料被退回，全部退回意见", notes={"f_plan": "一条可定位的退回"})["attachments"] == "written"
-    assert "全部退回意见" in host.values["f_opinion"] and host.values["feedback"] == "一条可定位的退回"
 
 
 def test_locked_adjacent_field_blocks_the_notification_until_delivery():
@@ -962,16 +822,13 @@ def test_void_notice_retry_cannot_adopt_a_truncated_record_as_the_original():
     assert len(host.writes) == 1
 
 
-def test_a_late_result_can_add_the_void_warning_but_cannot_replace_a_return_or_signature():
-    host = WorkItem([*DEFINITIONS, {"field_key": "f_checks", "field_alias": "ppap_checks", "field_name": "PPAP 核对项", "field_type_key": "multi_text"}])
+def test_a_result_can_add_the_void_warning_and_cannot_remove_it_on_retry():
+    host = WorkItem()
     steps = Steps(host, ITEM, ROUND, "result")
     opinion = "PPAP 第 2 轮意见\n\n请补频次"
     host.values["f_opinion"] = opinion
     void = void_text(2, "materials") + "\n\n" + opinion
     assert steps.text("writer", void, 2)["state"] == "written"
     assert host.values["f_opinion"] == void
-    host.values["f_opinion"] = "第 2 轮资料被退回，共 1 项\n\n请核对日期"
-    host.values["f_checks"] = "第 2 轮评审结果：不认可\n\n第 2 轮有 1 项"
     assert steps.text("writer", opinion, 2)["state"] == "kept"
-    assert steps.text("writer", "第 2 轮有 1 项待判断", 2, CHECKS, "checks")["state"] == "kept"
-    assert len(host.writes) == 1
+    assert host.values["f_opinion"] == void and len(host.writes) == 1

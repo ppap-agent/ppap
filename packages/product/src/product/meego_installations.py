@@ -42,6 +42,13 @@ def registrations(store, settings: Settings, plugin: str) -> list[Registration]:
 def record_removal(store, plugin: str, space: MeegoConfigurationInstallation) -> None:
     """A delayed observation cannot disable a more recent installation."""
     with store._conn() as conn, conn.transaction():
+        if getattr(space, "enabled_at", None) is None:
+            conn.execute(
+                """INSERT INTO product.meego_installations (plugin_id, project_key, meego_tenant_key, ppap_tenant_key, review_paths, disabled_at)
+                   VALUES (%s, %s, %s, %s, %s, now()) ON CONFLICT (plugin_id, project_key) DO NOTHING""",
+                (plugin, space.project_key, space.meego_tenant_key, space.ppap_tenant_key, Jsonb(space.model_dump(mode="json")["review_paths"])),
+            )
+            return
         conn.execute(
             """UPDATE product.meego_installations SET disabled_at=now()
                WHERE plugin_id=%s AND project_key=%s AND enabled_at=%s AND disabled_at IS NULL""",

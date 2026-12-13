@@ -2,17 +2,17 @@
 // stand, and 「提交」 — and below it what SQE sent back and the round's items by file. Submitting only sends the
 // command; PPAP reads the files in the fields, audits them and, when the round passes, completes the node in the
 // submitter's name, so the person may leave. An unknown receipt is read back by its request id, never sent again
-// blindly. The review node's owner also finds 「放行」 here, for a round that did not pass.
-import { Button, List, Spin, Typography } from '@douyinfe/semi-ui';
+// blindly.
+import { Button, Spin, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { confirm, toast } from '../../shared/feedback';
+import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
 import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
 import { ItemList } from './Items';
-import { view, type Handin, type Returned, type RoundItems, type Submission, type Summary } from './status';
+import { view, type Handin, type RoundItems, type Submission, type Summary } from './status';
 
-const { Text, Paragraph } = Typography;
+const { Text } = Typography;
 
 type Props = Face & {
   /** Show what a command answered before the summary is read again. */
@@ -42,21 +42,8 @@ function completed(handin: Handin | undefined, done: string) {
   else if (handin?.state === 'refused') toast('error', explain(handin.reason?.code, handin.reason?.message) || '本节点没有完成，原因见「PPAP 预审」。');
 }
 
-/** 「退回的 n 项」: the field each is in and what SQE wrote to the supplier. One about the files as a whole has no field. */
-function ReturnedList({ items }: { items: Returned[] }) {
-  const title = `退回的 ${items.length} 项`;
-  return <div className="ppap-returned" role="group" aria-label={title}>
-    <List size="small" split header={<Text strong>{title}</Text>} dataSource={items} renderItem={(item: Returned) => <List.Item main={<div className="ppap-item">
-      {item.file && <Text strong>{item.file}</Text>}
-      {item.field_name && <Text strong={!item.file} type={item.file ? 'secondary' : undefined}>{item.field_name}</Text>}
-      <Paragraph style={{ margin: 0 }}>{item.words}</Paragraph>
-    </div>} />} />
-  </div>;
-}
-
 export default function Submit({ at, item, node, summary, behind, reload, beforeWrite, patch, onRefused }: Props) {
-  const [busy, setBusy] = useState<'submit' | 'release' | null>(null);
-  const releasing = useRef(false);
+  const [busy, setBusy] = useState<'submit' | null>(null);
   const [doubt, setDoubt] = useState(false);
   // A click whose receipt never arrived, and what the summary showed when it was sent. While its fate is unknown the
   // next click reads it back under the same request id first; a summary showing it, a newer one, or a node no longer
@@ -85,7 +72,6 @@ export default function Submit({ at, item, node, summary, behind, reload, before
   const kept = useRef(new Map<string, RoundItems>());
   const where = itemPath(item);
   // How many places the round asks the supplier to fix.
-  const failed = summary.round?.supplier_items ?? 0;
   useEffect(() => {
     if (!wanted) return;
     const known = kept.current.get(wanted);
@@ -179,49 +165,10 @@ export default function Submit({ at, item, node, summary, behind, reload, before
     }
   }
 
-  async function release() {
-    // Taken before the question is asked: a second click while it is open must not ask again.
-    if (busy || releasing.current) return;
-    releasing.current = true;
-    setBusy('release');
-    try {
-      const agreed = await confirm({
-        title: '放行这一轮资料？',
-        content: `预审没过${failed > 0 ? `，有 ${failed} 处要改` : ''}。放行后，资料照现在的样子递交到评审节点，没过的各项由你逐项表态。`,
-        confirmText: '放行',
-      });
-      if (!agreed) return;
-      try {
-        const body = { request_id: newId(), expected_round_id: summary.round?.id, expected_basis: summary.submission_basis, ...(node ? { node_id: node } : {}) };
-        const { handin } = await call<{ handin?: Handin }>(`${where}/release`, { method: 'POST', body, beforeWrite });
-        completed(handin, '已放行，资料已递交');
-      } catch (error) {
-        // PPAP's own sentence first, also when what became of it is not known.
-        if (lostAccess(error)) onRefused(say(error), evidenceUnavailable(error));
-        else if (refused(error)) toast('error', say(error));
-        else toast('warning', (error instanceof PpapError && explain(error.code, error.text)) || '没有确认放行有没有完成，请看最新状态。');
-      } finally {
-        void reload();
-      }
-    } finally {
-      releasing.current = false;
-      setBusy(null);
-    }
-  }
-
   const { action, items } = shown;
   const button = action && <Button theme={action.primary ? 'solid' : 'light'} type={action.primary ? 'primary' : 'tertiary'}
     block={at === 'full'} disabled={action.disabled || busy !== null} loading={busy === 'submit'}
     onClick={() => void (action.reload ? reload() : submit())}>{action.label}</Button>;
-  // Only the review node's owner is told of it; the supplier's control has nothing here.
-  const letThrough = shown.release && !doubt && <div className="ppap-submit ppap-release">
-    <Text className="ppap-submit-text" type="secondary">
-      {`预审没过${failed > 0 ? `，有 ${failed} 处要改` : ''}。你是评审节点的负责人，可以放行：资料照现在的样子递交，没过的各项由你逐项表态。`}
-    </Text>
-    <Button theme="light" type="primary" block={at === 'full'} disabled={busy !== null} loading={busy === 'release'} onClick={() => void release()}>放行</Button>
-  </div>;
-  const returned = shown.returned && summary.returned ? <ReturnedList items={summary.returned.items} /> : null;
-
   const current = read && read.round === wanted ? read : null;
   const record = items === 'record' && <Text type="tertiary">这一轮的条目见「PPAP 审核意见」。</Text>;
   let list: ReactNode = null;
@@ -243,15 +190,12 @@ export default function Submit({ at, item, node, summary, behind, reload, before
   if (at === 'full') {
     return <Frame at={at} action={button}>
       <Head shown={shown} behind={behind} />
-      {letThrough}
-      {returned}
       {record}
       {list}
     </Frame>;
   }
   return <Frame at={at}>
     <Head shown={shown} behind={behind}>{button}</Head>
-    {letThrough}
-    {(returned || record || list) && <div className="ppap-items-area">{returned}{record}{list}</div>}
+    {(record || list) && <div className="ppap-items-area">{record}{list}</div>}
   </Frame>;
 }

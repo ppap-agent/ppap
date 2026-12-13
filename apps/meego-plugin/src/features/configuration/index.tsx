@@ -6,7 +6,7 @@ import { useVisiblePanel } from '../../shared/visible-panel';
 import { toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { PpapError, refused, replyError, say } from '../../shared/ppap';
-import { audited, problems, REVIEW_KEYS, same, tabled, unavailableTypes, uses, type Settings } from './settings';
+import { audited, problems, same, tabled, unavailableTypes, uses, type Settings } from './settings';
 import { Mappings, type Sources } from './Mappings';
 import './style.css';
 
@@ -77,8 +77,7 @@ const NOT_SAVED: Record<string, string> = {
   type_not_in_customer: '有的文件类型不属于所选择审核标准，请重新选择审核标准后再核对一遍。',
   field_bound_twice: '有一个栏被选了两次，一个栏只能选一次。',
   field_not_attachment: '「文件放在哪个栏」里只能选附件栏，请重新选。',
-  field_type_mismatch: '「评审结果写到哪」里有栏的类型不对：认可状态要单选栏，分类要单选栏或文本栏，截止日期要日期栏，清单要附件栏。',
-  approval_options_invalid: '认可状态的三个选项要各不相同，并且都是这个栏里的选项。',
+  field_type_mismatch: '认可状态要选单选栏。',
 };
 
 function failureText(error: unknown): string {
@@ -105,14 +104,13 @@ function savedSummary(plan: Plan, saved: Settings) {
   const types = audited(customer, plan.reference_kinds ?? []);
   const without = types.filter(type => !saved.type_fields.some(row => !row.reference && row.type_code === type.code));
   const references = saved.type_fields.filter(row => row.reference).length;
-  const written = REVIEW_KEYS.filter(key => key.endsWith('_field_key') && saved.review_fields?.[key]).length;
   return <div className="configuration-lines">
     <Text>{customer?.name} · {types.length} 种文件里 {types.length - without.length} 种已有栏{references > 0 && ` · ${references} 个栏只用来比对`}</Text>
     {without.length > 0 && <details>
       <summary>查看未送审的 {without.length} 种资料</summary>
       <Text type="secondary">{without.map(type => type.name).join('、')}</Text>
     </details>}
-    <Text type="secondary">{written ? `评审结果写到 ${written} 个栏` : '评审结果不写进栏，确认时只完成或退回节点'}</Text>
+    {saved.review_fields?.approval_field_key && <Text type="secondary">读取飞书认可状态</Text>}
   </div>;
 }
 
@@ -243,7 +241,7 @@ function Configuration() {
       status: editing ? 'editing' : saved && !issue ? 'configured' : 'todo',
       text: issue || (saved
         ? !open && savedSummary(plan, saved)
-        : '选择审核标准，核对每类文件放在哪个栏、评审结果写到哪，然后保存。'),
+        : '选择审核标准，核对每类文件放在哪个栏，然后保存。'),
       action: !open && <Button disabled={busy !== null} onClick={() => setEditing(true)}>修改</Button>,
       body: open && <Mappings key={plan.work_item_type_key} sources={plan} busy={busy !== null} refusal={refusal} onEdit={() => setRefusal('')}
         onSave={settings => void run(plan.work_item_type_key, { settings })}
@@ -281,7 +279,7 @@ function Configuration() {
           </div>
           <div className="configuration-native-step">
             <Text strong>评审与流转</Text>
-            <Text type="secondary">限制「PPAP 审核结论」的编辑权限和「PPAP 核对项」的查看权限。只有评审负责人能人工放行，放行后仍需评审签字。换件或节点重开后，旧结论不能通过原生按钮、接口或自动化推动流转。</Text>
+            <Text type="secondary">限制「PPAP 审核结论」的编辑权限和「PPAP 核对项」的查看权限。在飞书项目中设置评审权限、流转条件和退回路径。</Text>
           </div>
         </details>
       </section>

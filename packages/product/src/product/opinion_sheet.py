@@ -880,14 +880,12 @@ def render(sheet: Sheet, title: str) -> str:
             if seen := [row for row in rows if isinstance(row, SeeAlso)]:
                 lines += ["", see_also_line(seen)]
     if sheet.checks:
-        lines += ["", f"另有 {len(sheet.checks)} 项由 SQE 在评审节点逐项确认。"]
+        lines += ["", f"另有 {len(sheet.checks)} 项待 SQE 在飞书评审节点判断。"]
     return "\n".join(lines) + "\n"
 
 
 def checks_title(number: int, count: int) -> str:
-    # The SQE gives a stance on each in the control of the node after the hand-in node (ADR 0003); ``meego_review``
-    # then writes this record again with the stances, under the same opening words.
-    return f"第 {number} 轮有 {count} 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。" if count else f"第 {number} 轮没有要 SQE 核对的项。"
+    return f"第 {number} 轮有 {count} 项待 SQE 判断。" if count else f"第 {number} 轮没有要 SQE 核对的项。"
 
 
 def render_checks(number: int, sheet: Sheet) -> str:

@@ -1,12 +1,8 @@
-// 「PPAP 预审」 in a node form. The same control sits in the node the files are handed in from and in the review node;
-// PPAP says what it is here for this person (`summary.mode`): submitting, confirming once as the review node's owner,
-// or only reading. This entry reads the summary and keeps it fresh; each face draws its own.
 import { Button, Spin, Typography } from '@douyinfe/semi-ui';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { itemPath, workItem, type Item } from '../../shared/host';
 import { call, lostAccess, PpapError, refused, say, startSession } from '../../shared/ppap';
-import Confirm from './Confirm';
 import { Frame, type Layout } from './Frame';
 import Readonly from './Readonly';
 import Submit from './Submit';
@@ -48,9 +44,6 @@ async function viewerKey() {
 function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reopen: () => void }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [behind, setBehind] = useState(false);
-  // PPAP answered that this round is not this person's to confirm after all (not the node's owner, or the round is no
-  // longer open for it): they read, as everyone else does. Kept per round, so the next hand-in is asked about anew.
-  const [reader, setReader] = useState<string | null>(null);
   const item = useRef<Item | null>(null);
   const node = useRef('');
   const shown = useRef(false);
@@ -173,6 +166,8 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
 
   // New attachments or a person's change of the conclusion show without a reload.
   const where = ready ? itemPath(ready.item) : '';
+  const review = ready?.summary.review;
+  const recognitionKey = review?.state === 'ongoing' ? review.label_key : undefined;
   useEffect(() => {
     const target = item.current;
     if (!where || !target || !watch) return;
@@ -184,9 +179,10 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
     }).then(stop => { if (live) stops.push(stop); else stop(); }).catch(() => undefined);
     void (async () => {
       const kind = await window.JSSDK.WorkObject.load({ spaceId: target.project_key, workObjectId: target.work_item_type_key });
-      const keys = kind.fieldList
+      const keys: WatchKey[] = kind.fieldList
         .filter(field => field.type === 'multi_file' || (field.type === 'select' && field.name === 'PPAP 审核结论'))
         .map(field => ({ key: field.id, type: field.type }));
+      if (recognitionKey && !keys.some(field => field.key === recognitionKey)) keys.push({ key: recognitionKey, type: 'select' });
       // The host accepts at most ten fields per listener.
       for (let i = 0; i < keys.length && live; i += 10) {
         const stop = await watch({ watchKeys: keys.slice(i, i + 10) }, soon);
@@ -198,7 +194,7 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
       live = false;
       stops.forEach(stop => stop());
     };
-  }, [where, watch, soon, refuse]);
+  }, [where, watch, soon, refuse, recognitionKey]);
 
   const patch = useCallback((change: (summary: Summary) => Summary) => {
     setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: change(previous.summary) } : previous));
@@ -221,9 +217,6 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
   const { summary } = screen;
   const face = { at, item: screen.item, node: node.current, summary, behind, reload: load, beforeWrite };
   const mode = summary.mode ?? 'submit';
-  // The form is one round's, and only while its files are those handed in: a change starts it over.
-  const round = `${summary.round?.id ?? ''}:${summary.voided?.cause ?? ''}:${summary.materials?.changed ? 'changed' : ''}:${Boolean(summary.evidence_limited)}:${Boolean(summary.has_previous_rejections)}`;
-  if (mode === 'confirm' && reader !== round) return <Confirm key={round} {...face} onNotOwner={() => setReader(round)} onRefused={refuse} />;
   if (mode === 'submit') return <Submit key={summary.evidence_limited ? 'limited' : 'visible'} {...face} patch={patch} onRefused={refuse} />;
   return <Readonly {...face} />;
 }

@@ -40,15 +40,9 @@ KIND = "meego_writeback"
 OPEN = "open"
 RESULT = "result"
 # The checks that may find a round's conclusion no longer standing, each named by the cause it looks for
-# (``product.meego_submissions.void``'s; a reviewer's rejection, "returned", is written by the review itself).
 MATERIALS = "materials"
 REOPENED = "reopened"
 VOIDS = (MATERIALS, REOPENED)
-# What is left of a review its reviewer gave (``queue_review``): written as that reviewer, by the server.
-REVIEW = "review"
-# A round its reviewer confirmed to the end is not voided for its files or the space's bindings changing afterwards
-# (ADR 0003). Its hand-in node begun again still voids it: whoever sends the work item back asks for a new round.
-_REVIEWED = "EXISTS (SELECT 1 FROM product.meego_reviews v WHERE v.round_id = {round} AND v.state = 'done')"
 # Every writer refused: tried again a few times (their rights may change) before the writeback waits for a space
 # administrator to open the approval plan.
 RETRIES = 4
@@ -90,8 +84,8 @@ def queue_open(conn, tenant_id: str, round_id: str, object_ref: str) -> None:
 def queue_void(conn, tenant_id: str, round_id: str, cause: str, asked: str | None = None) -> None:
     """Something says the round's conclusion may no longer stand, for ``cause``: the files in the audited fields changed
     ("materials"), or the node it was handed in from is under way again ("reopened"). Read the work item, and clear
-    what no longer speaks for it. Nothing is queued for a round that came from no work item, nor for one its reviewer
-    confirmed to the end.
+    what no longer speaks for it. Nothing is queued for a round that came from no work item.
+    The writer reads the native node before withdrawing a hand-in.
 
     ``asked`` names what made a reader ask (``meego_writeback.seen_key`` of the files they read): asked for the same
     again, nothing is queued, so someone who reads other files than the round's writers do (their rights differ) sets
@@ -108,7 +102,7 @@ def queue_void(conn, tenant_id: str, round_id: str, cause: str, asked: str | Non
         "SELECT w.object_ref FROM product.round_writeback_targets w JOIN product.audit_rounds r ON r.id = w.round_id WHERE w.round_id = %s AND r.tenant_id = %s AND " + _TARGET,
         (round_id, tenant_id),
     ).fetchone()
-    if target is None or (cause == MATERIALS and conn.execute("SELECT " + _REVIEWED.format(round="%s"), (round_id,)).fetchone()[0]):
+    if target is None:
         return
     object_ref = target[0]
     job = job_id(round_id, cause)
@@ -126,28 +120,6 @@ def queue_void(conn, tenant_id: str, round_id: str, cause: str, asked: str | Non
     if taken is None:
         # Being carried out now. ON CONFLICT locked its row until this transaction ends, so it cannot end unmarked.
         conn.execute(f"""UPDATE engine.jobs SET payload = payload || %s WHERE id = %s AND kind = '{KIND}'""", (Jsonb({"again": True, **({"asked": asked} if asked else {})}), job))
-
-
-def queue_review(conn, tenant_id: str, round_id: str) -> None:
-    """Register recovery in the same transaction as a new rejection. A previous refusal's attempts do not
-    count toward this decision's send limit. If the old job is leased, schedule another read after it finishes."""
-    target = conn.execute(
-        "SELECT w.object_ref FROM product.round_writeback_targets w JOIN product.audit_rounds r ON r.id = w.round_id WHERE w.round_id = %s AND r.tenant_id = %s AND " + _TARGET,
-        (round_id, tenant_id),
-    ).fetchone()
-    if target is None:
-        raise KeyError("missing review writeback target")
-    job = job_id(round_id, REVIEW)
-    taken = conn.execute(
-        """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status, result)
-           VALUES (%s, %s, %s, %s, 'queued', '{"state":"queued","reason":null}'::jsonb)
-           ON CONFLICT (id) DO UPDATE SET status = 'queued', payload = EXCLUDED.payload, result = EXCLUDED.result, attempt = 0, lease_owner = NULL, lease_until = NULL, updated_at = now()
-           WHERE engine.jobs.status <> 'leased' OR engine.jobs.lease_until < now()
-           RETURNING 1""",
-        (job, tenant_id, KIND, Jsonb({"round_id": round_id, "object_ref": target[0], "phase": REVIEW})),
-    ).fetchone()
-    if taken is None:
-        conn.execute(f"""UPDATE engine.jobs SET payload = (payload - 'tried') || '{{"again": true}}'::jsonb WHERE id = %s AND kind = '{KIND}'""", (job,))
 
 
 def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: list[str], cause: str, only: str, params: tuple = ()) -> int:
@@ -171,8 +143,7 @@ def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: l
                    ORDER BY r.created_at DESC, r.id DESC LIMIT 1""",
                 (*params, PROVIDER_FEISHU, space.ppap_tenant_key, plugin_id, space.meego_tenant_key, space.project_key, number),
             ).fetchone()
-            # A round its reviewer confirmed to the end is not checked for its files again.
-            if row is not None and row[2] and not (cause == MATERIALS and conn.execute("SELECT " + _REVIEWED.format(round="%s"), (row[0],)).fetchone()[0]):
+            if row is not None and row[2]:
                 queue_void(conn, str(row[1]), str(row[0]), cause)
                 queued += 1
     return queued
@@ -205,7 +176,7 @@ def node_rolled_back(store, plugin_id: str, event_key: str, space, work_item_ids
     """A Feishu Project event says a node of these work items was rolled back. The event only says where to look:
     each one's latest round, when it is handed in and still stands, is checked by reading the workflow
     (``queue_void``). How many checks were queued is returned."""
-    return _event_rounds(store, plugin_id, event_key, space, work_item_ids, REOPENED, "s.handin = 'done' AND s.voided_at IS NULL")
+    return _event_rounds(store, plugin_id, event_key, space, work_item_ids, REOPENED, "s.node_key IS NOT NULL AND s.voided_at IS NULL")
 
 
 def queue(conn, round_id: str) -> None:
@@ -389,7 +360,7 @@ def bound_of(rows: list[dict]) -> dict[str, dict]:
 def jobs_of(conn, round_id: str) -> dict[str, dict | None]:
     """The round's writebacks as they stand, by phase: status, payload (without the kept items) and result, or None when
     there is none."""
-    ids = {job_id(round_id, phase): phase for phase in (OPEN, RESULT, *VOIDS, REVIEW)}
+    ids = {job_id(round_id, phase): phase for phase in (OPEN, RESULT, *VOIDS)}
     rows = conn.execute("SELECT id::text, status, payload - 'sheet', result FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = %s", (list(ids), KIND)).fetchall()
     found: dict[str, dict | None] = dict.fromkeys(ids.values())
     for row in rows:
