@@ -132,7 +132,7 @@
     let sawSkeleton = false
     const watch = new MutationObserver(() => {if (skeleton()) sawSkeleton = true})
     watch.observe(document.body, {childList: true, subtree: true})
-    const since = performance.now(), requested = Date.now(), hiddenBefore = live.hidden + (document.hidden ? 1 : 0)
+    const since = performance.now(), requested = Date.now(), hiddenBefore = live.hidden, hiddenAtStart = document.hidden
     live.opened.push(path)
     go('/ops/' + encodeURIComponent(key))
     const answered = () => performance.getEntriesByType('resource').some(entry => entry.startTime >= since && entry.responseEnd > 0 && new URL(entry.name).pathname.endsWith(path))
@@ -142,7 +142,7 @@
     })
     watch.disconnect()
     const terminalAt = Date.now()
-    const result = {enterprise, requested, terminalAt, hidden: live.hidden + (document.hidden ? 1 : 0) > hiddenBefore}
+    const result = {enterprise, requested, terminalAt, hidden: hiddenAtStart || document.hidden || live.hidden > hiddenBefore}
     if (!root) return {...result, terminal: false}
     const title = text(root.querySelector('#ops-tenant-title'))
     const legacySection = root.querySelector('section[aria-labelledby=ops-legacy]')

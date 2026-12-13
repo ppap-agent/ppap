@@ -9,12 +9,14 @@ Both Stories share the openings, so each opening's time, end state and brackets 
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 STATES = ("charged", "pending", "processing", "unknown", "trial")
 ROW_STATES = ("charged", "pending", "processing", "unknown")
 LIMIT_MS = 30000
 OURS, OUTSIDE, UNCLEAR = "我们这边", "外部环境", "说不清"
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def _load(run: Path, name: str):
@@ -130,6 +132,13 @@ def compare(run: Path) -> dict:
     both(stories, "前提合同测试", bool(pre) and bool(pre.get("contract_tests_pass")), OURS)
     if ready and pre.get("contract_tests_pass"):
         reached.append("前置")
+    # The runner and this judgement are the scripts' commit as they were when the run began.
+    scripts = config.get("scripts")
+    unchanged = bool(scripts) and subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", scripts, "--", "tests/live/ops"], check=False).returncode == 0
+    evidence["判定时脚本未改"] = unchanged
+    both(stories, "判定时脚本未改", unchanged, UNCLEAR)
+    given = _load(run, "snippets") or {}
+    evidence["页面步骤各给出一次"] = sorted(given)
 
     # ---- references ----
     ok = {mode: bool(refs[mode] and refs[mode]["output"].get("ok")) for mode in refs}
@@ -272,7 +281,7 @@ def compare(run: Path) -> dict:
             o1.check("/usage 在 C、D 之间打开", _inside(refs["C"], usage["opened"], usage["terminalAt"], refs["D"]), UNCLEAR)
             free_same = _free_usage(C["figures"]["free"], usage["free"]) and _free(C["figures"]["free"], detail.get("free"))
             o1.check("本企业免费额度与 /usage 一致", free_same)
-            o1.check("/usage 只发出读请求", not any(count for method, count in usage.get("methods", {}).items() if method != "GET"))
+            o1.check("/usage 自注入起只发出读请求", not any(count for method, count in usage.get("methods", {}).items() if method != "GET"))
             evidence["/usage 显示耗时（秒，仅诊断）"] = round((usage["terminalAt"] - usage["opened"]) / 1000, 1)
             evidence["/usage 页曾在后台的次数"] = usage.get("hidden")
         evidence["本企业"] = {"名称一致": name_same, "免费额度与 /usage 一致": free_same, "按用户一致": _people(C["people"], detail.get("people") or []), "发起人数": len(detail.get("people") or [])}

@@ -219,7 +219,15 @@ def ref(run: Path, mode: str) -> None:
 
 
 def snippet(run: Path, step: str) -> str:
-    """The JavaScript for one browser step. It holds the run's key and the plan, never a name."""
+    """The JavaScript for one browser step, given once: a second request is refused, so no stage can be run again in a
+    new page load. It holds the run's key and the plan, never a name."""
+    if step not in ("first", "overview", "own", "foreign", "usage"):
+        sys.exit("unknown step")
+    given = run / "snippets.json"
+    steps = _read(given) or {}
+    if step in steps:
+        sys.exit(f"the {step} step was given once already; a run never repeats a step")
+    _write(given, {**steps, step: time.time()})
     config = _read(run / "run.json")
     key = (run / "key").read_text().strip()
     pick = _pick(run)
