@@ -351,7 +351,9 @@ class Steps:
         current = self.client.field_markdown(user_key, self.item, key)
         if _later_round(current, number):
             return {"state": "unknown"}
-        markdown = current if line in current.partition("\n")[0] else f"**{line}**\n" + (f"\n{current}" if current.strip() else "")
+        # A progress marker has no evidence to retain. Never strip a phrase inside a real opinion.
+        prior = "" if _body(current.replace("**", "")) == open_mark(number) else current
+        markdown = prior if line in prior.partition("\n")[0] else f"**{line}**\n" + (f"\n{prior}" if prior.strip() else "")
         # Preserve evidence across lost replies. A truncated notice cannot become its own baseline.
         digest = hashlib.sha256(_body(markdown.replace("**", "")).encode()).hexdigest()
         if remember(step, digest) != digest:

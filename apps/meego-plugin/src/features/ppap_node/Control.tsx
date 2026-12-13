@@ -130,9 +130,10 @@ function AuditForm({ context, watch, layout: at = 'web', reopen }: Props & { reo
     // The host can reuse this control for another work item or viewer.
     void window.JSSDK.Context?.load?.().then(host => {
       if (closed.current) return;
+      // A transition can end the same work item without changing its ID.
       stop = host.watch(() => {
-        if (!item.current) void load();
-        else void checkContext().catch(() => setBehind(true));
+        if (denied.current && item.current) void checkContext().catch(() => setBehind(true));
+        else void load();
       });
     }).catch(() => undefined);
     return () => {

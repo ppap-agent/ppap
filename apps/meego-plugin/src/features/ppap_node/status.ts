@@ -132,12 +132,13 @@ function submissionScope(materials: Summary['materials']): string {
 }
 
 const syncing = () => line('正在同步审核结果，无需重新提交。', { tone: 'muted', spinning: true });
+const workItemEnded = ({ work_item, block }: Summary) => work_item?.ended || block?.code === 'work_item_ended';
 
 function auditStatus(summary: Summary, reason: Reason): View {
   const { submission, round, materials, block, audit_conclusion: conclusion, audited_count, reference_count, writeback } = summary;
   const code = block?.code ?? null;
   const count = materials?.count ?? 0;
-  const ended = summary.work_item?.ended || code === 'work_item_ended';
+  const ended = workItemEnded(summary);
   const start: Action | null = !ended && summary.can_submit && summary.submission_basis && count > 0 && code !== 'audit_current'
     ? { label: '发起审核', primary: true } : null;
   const preparing = submission?.state === 'preparing' || code === 'submission_preparing';
@@ -145,7 +146,8 @@ function auditStatus(summary: Summary, reason: Reason): View {
   const quiet = (text: string, extra: Partial<View> = {}) => line(text, { tone: 'muted', ...extra });
 
   if (code && UNREADABLE.has(code)) return line(reason(code, block?.message) || '暂时读不到飞书项目，请稍后刷新。', { tone: 'warning', action: again });
-  if (submission?.state === 'blocked') {
+  if (ended && (filesChanged(summary) || submission?.state === 'blocked')) return quiet('工作项已结束。');
+  if (submission?.state === 'blocked' && !code) {
     return line(reason(submission.reason_code, submission.reason) || '这次审核未开始。', { tone: 'danger', action: start });
   }
   if (summary.checking_materials && !summary.voided) return quiet('正在核对当前资料。', { spinning: true });
@@ -153,6 +155,7 @@ function auditStatus(summary: Summary, reason: Reason): View {
   if (preparing) return quiet('正在准备审核。', { spinning: true });
   if (waiting) return quiet('审核申请等待空间管理员批准。');
   if (running(summary)) {
+    if (filesChanged(summary)) return quiet('资料已变更，上一轮结束后可重新审核。', { spinning: true });
     const about = duration(summary.estimate, count);
     return quiet(`正在审核${count ? ` ${count} 份文件` : ''}${about ? `，${about}` : ''}。`, { spinning: true });
   }
@@ -190,7 +193,7 @@ function auditStatus(summary: Summary, reason: Reason): View {
 
 export function view(summary: Summary, { unconfirmed = false, reason }: { unconfirmed?: boolean; reason: Reason }): View {
   const shown = auditStatus(summary, reason);
-  if (unconfirmed) {
+  if (unconfirmed && !workItemEnded(summary)) {
     return { ...shown, text: '暂未确认是否收到审核申请。重试会先核对此次申请。', tone: 'warning', spinning: false,
       action: { label: '重试审核申请', primary: true } };
   }

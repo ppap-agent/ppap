@@ -513,6 +513,10 @@ def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int,
         raise ValueError("round_without_task")
     round, bundle, answers = current
     customer = head["customer"] or store.round_customer(round_id)
+    labels = {file["file_version_id"]: file["display_name"] for file in head["materials"] or () if file.get("display_name")}
+    for row in bundle["files"]:
+        if label := labels.get(row["file"]["id"]):
+            row["display_name"] = label
     opinion = build_opinion(number=number, customer=customer, execution=round["execution"], **bundle)
     facts = {"number": number, "conclusion": opinion.conclusion, "counts": opinion.counts, "summary": opinion.summary, "answers": {"round": answers}}
     return opinion, facts

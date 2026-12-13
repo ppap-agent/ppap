@@ -418,6 +418,19 @@ def test_the_tally_names_the_file_when_two_groups_share_a_type():
     assert "\n\n控制计划（CP-1.xlsx）1 处 · 控制计划（CP-2.xlsx）1 处\n\n" in sheet.markdown
 
 
+def test_technical_values_are_copyable_even_next_to_markdown_links():
+    values = "允许值 [G]、[Z]"
+    message = f"{values} [说明](/doc) [编号]: /doc"
+    row = Row("1-1", "C3", message, "改为 [Z]", "")
+    check = Check("1-S1", "控制计划", "CP.xlsx", "C3", message)
+    sheet = Sheet((Group("g1", "file", "控制计划", "CP.xlsx", (row,), 1),), (check,))
+
+    for text in (render(sheet, "审核意见"), render_checks(1, sheet)):
+        assert values in text
+        assert "](" not in text and "]:" not in text
+        assert "说明" in text and "编号" in text
+
+
 def test_text_from_originals_and_checkers_cannot_become_a_link_mention_html_or_another_line():
     hostile = "A|B `code` <img src=x onerror=alert(1)> @所有人 [点我](https://evil.example/x) www.evil.example\n1. 新行 <!-- mention:{} -->"
     name = "控制计划|v2 <b>@张三</b>.xlsx"

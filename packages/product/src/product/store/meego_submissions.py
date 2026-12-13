@@ -16,11 +16,12 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from product.customers import CUSTOMERS, find, type_names
+from product.files import FileVersion
 from product.identity import PROVIDER_MEEGO, Principal
 from product.meego import sources_visible
 from product.meego_configuration import REFERENCE_KINDS
+from product.meego_feedback import attachment_label, identify_originals
 from product.meego_writeback import basis_key
-from product.opinion_sheet import _clean
 from product.store.meego_approvals import Space, close_other_drafts, in_flight, lock_space
 from product.store.meego_writebacks import (
     RESULT,
@@ -47,6 +48,7 @@ REASONS = {
     "no_bound_fields": "空间管理员还没有选定从哪些栏读文件，请联系空间管理员。",
     "audit_fields_unavailable": "审核所需的附件栏当前不可用，请联系空间管理员核对附件栏映射。",
     "submission_changed": "审核申请或资料已变更。本次未提交，请刷新后重试。",
+    "submission_not_accepted": "上次申请未受理，未计点。",
     "meego_evidence_unavailable": "当前账号无法核对这份意见所依据的全部资料。",
     "materials_empty": "要审的栏里还没有文件，请先上传文件。",
     "work_item_ended": "工作项已结束，不能再提交。",
@@ -239,7 +241,8 @@ def _job_id(submission_id: str) -> str:
 def public(conn, product, row: dict, visible: set[tuple[str, str]]) -> dict:
     reason = row["reason_code"]
     if reason and not sources_visible(row["materials"], visible):
-        reason = "meego_evidence_unavailable"
+        # Replacement and lost visibility look alike. Neither proves why the original is absent.
+        reason = "submission_not_accepted"
     return {
         "request_id": str(row["id"]),
         "state": row["state"],
@@ -356,15 +359,17 @@ def submitter_of(conn, row: dict) -> Principal | None:
     return Principal(str(row["submitted_by"]), str(row["tenant_id"]), PROVIDER_MEEGO, found[0], found[1], found[2], found[4], found[3] or "")
 
 
-def record(product, submission_id: str, **values) -> bool:
+def record(product, submission_id: str, *, versions: Mapping[str, FileVersion] | None = None, **values) -> bool:
     """Record what preparing learned while the submission is still preparing: the work item's name
-    (``work_item_name``), the files it read in the bound fields (``materials``: ``[{"field_key", "field_name", "uid",
-    "name", "type_code", "reference"}]``, every one of them, audited or not), the task (``draft_id``)."""
+    (``work_item_name``), all files in bound fields (``materials``) and the task (``draft_id``)."""
     allowed = {"work_item_name", "materials", "draft_id"}
     if not values or not set(values) <= allowed:
         raise ValueError("invalid_submission_update")
     if "materials" in values:
-        values["materials"] = Jsonb([{key: file[key] for key in MATERIAL_KEYS} for file in values["materials"]])
+        materials = [{key: file[key] for key in MATERIAL_KEYS} for file in values["materials"]]
+        if versions:
+            identify_originals(materials, versions)
+        values["materials"] = Jsonb(materials)
     columns = ", ".join(f"{name} = %s" for name in values)
     with product._conn() as conn, conn.transaction():
         return bool(
@@ -545,7 +550,7 @@ def round_items(conn, tenant_id: str, object_ref: str, visible: set[tuple[str, s
     # The frozen file identifies the source field. Only the current viewer's catalog supplies its displayed name.
     fields_by_file: dict[str, set[str]] = {}
     for material in materials:
-        fields_by_file.setdefault(_clean(material.get("name")) or "未命名文件", set()).add(material["field_key"])
+        fields_by_file.setdefault(attachment_label(material) or "未命名文件", set()).add(material["field_key"])
     field_names = {file["field_key"]: file["field_name"] for file in files}
     groups = []
     for group in sheet["groups"]:

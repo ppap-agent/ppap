@@ -178,18 +178,23 @@ def _clean(value: object) -> str:
     return re.sub(r"\s+", " ", _CONTROL.sub("", str(value if value is not None else ""))).strip()
 
 
-# Characters that would turn text from an original or a checker into a link, a mention, HTML, code, emphasis or a list:
-# replaced by their full-width forms, which read the same and are inert in every parser. Feishu Project ignores backslash
-# escapes, so this is the only way. Read back there on 2026-12-10: "&" and an underscore inside a word (CP_v2.xlsx) stay
-# as typed, so they are kept and a file name stays searchable; an underscore at a word's edge starts emphasis.
-_MARKDOWN = str.maketrans({"|": "｜", "<": "＜", ">": "＞", "@": "＠", "[": "［", "]": "］", "`": "｀", "\\": "＼", "*": "＊", "~": "～"})
+# Feishu Project ignores backslash escapes. Keep literal pairs such as [G] and [Z] copyable,
+# but neutralize link labels, reference definitions and unmatched brackets before joining fields.
+_MARKDOWN = str.maketrans({"|": "｜", "<": "＜", ">": "＞", "@": "＠", "`": "｀", "\\": "＼", "*": "＊", "~": "～"})
+_BRACKETS = re.compile(
+    r"^(?:[-+]|\d+[.)]) \[[ xX]\](?= |$)"  # A task marker at the start of a paragraph.
+    r"|(?P<literal>\[[^\[\]]+\])(?!\s*[(:])"  # A complete pair without a destination or definition.
+    r"|[\[\]]"
+)
+_ESCAPE_BRACKETS = str.maketrans({"[": "［", "]": "］"})
 _EDGE_UNDERSCORE = re.compile(r"(?<![^\W_])_|_(?![^\W_])")
 
 
 def inert(text: object) -> str:
     """Text from outside PPAP (an original, a checker, a person's name) as one line of Markdown that never becomes a
     link, a mention, HTML, code or emphasis."""
-    text = _EDGE_UNDERSCORE.sub("＿", _clean(text).translate(_MARKDOWN)).replace("://", "：//")
+    text = _BRACKETS.sub(lambda m: m["literal"] or m[0].translate(_ESCAPE_BRACKETS), _clean(text))
+    text = _EDGE_UNDERSCORE.sub("＿", text.translate(_MARKDOWN)).replace("://", "：//")
     return re.sub(r"(?i)(www)\.", r"\1．", text)
 
 
@@ -257,7 +262,7 @@ class _Round:
         self.rows = [row for row in files if isinstance(row, dict) and isinstance(row.get("file"), dict)]
         self.inputs = {item["file_version_id"]: item for item in round_inputs}
         self.targets = [item["file_version_id"] for item in round_inputs if item.get("role") == "target"]
-        self.names = {row["file"]["id"]: _clean(row["file"].get("original_filename")) or "未命名文件" for row in self.rows}
+        self.names = {row["file"]["id"]: _clean(row.get("display_name") or row["file"].get("original_filename")) or "未命名文件" for row in self.rows}
         known = [row["file"]["id"] for row in self.rows]
         order = known + [item["file_version_id"] for item in round_inputs if item["file_version_id"] not in known]
         self.audits = [(fid, audits[fid]) for fid in order if fid in audits] + [(fid, audit) for fid, audit in audits.items() if fid not in order]

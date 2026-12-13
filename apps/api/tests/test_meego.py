@@ -1874,13 +1874,30 @@ def test_files_found_changed_by_a_read_are_checked_by_the_server_which_voids_the
         assert host.values["field_ppap"] is None
 
 
-def test_supplier_sees_no_guessed_field_when_two_sources_have_the_same_filename(auth_store_factory, monkeypatch):
+def test_same_named_attachments_in_one_field_are_distinguishable_in_both_records_and_the_control(auth_store_factory, monkeypatch):
+    with ApprovedSpace(auth_store_factory, monkeypatch) as space:
+        original = space.host.files[0]
+        space.host.files.append({**original, "uid": "second"})
+        space.contents["second"] = workbook_bytes("第二份控制计划")
+        space.written_round(ng=1, unable=1)
+        labels = {group["file"] for group in space.items()["groups"]}
+        assert len(labels) == 2
+        checks = space.summary()["checks"]
+        for label in labels:
+            assert original["name"] in label and label in space.host.values["field_opinion"]
+            assert label in space.host.values["field_checks"] and label in checks
+
+
+def test_same_named_target_and_reference_point_to_the_audited_original_only_while_both_are_visible(auth_store_factory, monkeypatch):
     with FormSpace(auth_store_factory, monkeypatch) as space:
         filename = space.host.files[0]["name"]
         space.host.attachments["field_drawing"][0]["name"] = filename
-        space.written_round(ng=1)
-        groups = [group for group in space.items()["groups"] if group["file"] == filename]
-        assert groups and all("field_name" not in group for group in groups)
+        space.written_round(ng=1, unable=1)
+        [group] = [group for group in space.items()["groups"] if filename in (group["file"] or "")]
+        label = group["file"]
+        assert label != filename and group["field_name"] == "控制计划"
+        assert label in space.host.values["field_opinion"] and label in space.host.values["field_checks"]
+        assert label in space.summary()["checks"]
         space.host.hidden[space.supplier_key] = {"field_drawing"}
         assert space.items() == {"state": "unavailable", "round": None, "groups": []}
 
@@ -2390,7 +2407,8 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
             assert shown["reason_code"] == code
             host.hidden[space.supplier_key] = {"field_files"}
             hidden = client.get(ITEM + f"/submissions/{request_id}", headers=space.supplier).json()["submission"]
-            assert hidden["reason_code"] == "meego_evidence_unavailable" and shown["reason"] != hidden["reason"]
+            assert hidden["state"] == "blocked" and hidden["reason_code"] != code
+            assert "未计点" in hidden["reason"] and "意见" not in hidden["reason"]
             assert space.summary()["submission"] == hidden and "xlsx" not in hidden["reason"]
             del host.hidden[space.supplier_key]
             assert client.get(ITEM + f"/submissions/{request_id}", headers=space.supplier).json()["submission"] == shown

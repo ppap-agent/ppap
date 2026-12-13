@@ -1,17 +1,47 @@
-"""Supplier-only, read-only notes next to native attachment fields. Never parse rendered feedback."""
+"""Identify native attachments in the opinion and place supplier-only notes next to their fields."""
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 
+from product.files import FileVersion
 from product.opinion_sheet import Row, Sheet, _clean, inert
 
 
+def identify_originals(materials: list[dict], versions: Mapping[str, FileVersion]) -> None:
+    """Freeze a visible distinction for homonyms while the native UID and imported version are both known."""
+    names = Counter(_clean(file["name"]) for file in materials)
+    positions: Counter[str] = Counter()
+    same: dict[str, list[tuple[dict, int]]] = {}
+    for file in materials:
+        positions[file["field_key"]] += 1
+        name = _clean(file["name"])
+        version = versions.get(file["uid"])
+        if names[name] < 2 or version is None:
+            continue
+        size = version.byte_size
+        amount = f"{size / 1024:.1f} KB" if size < 1024**2 else f"{size / 1024**2:.1f} MB"
+        if size < 1024:
+            amount = f"{size} B"
+        file["file_version_id"] = version.id
+        same.setdefault(f"{name} · {amount}", []).append((file, positions[file["field_key"]]))
+    for label, matches in same.items():
+        fields = {file["field_key"] for file, _ in matches}
+        for file, position in matches:
+            field = f"「{_clean(file['field_name'])}」" if len(fields) > 1 else "栏内"
+            file["display_name"] = label if len(matches) == 1 else f"{label} · 提交时{field}第 {position} 份"
+
+
+def attachment_label(material: Mapping) -> str:
+    return _clean(material.get("display_name") or material.get("name"))
+
+
 def attachment_targets(materials: Sequence[Mapping] | None) -> dict[str, str]:
-    """The sheet names files. A repeated name, even in one field, cannot identify one original."""
+    """Never guess when a sheet label still matches more than one original."""
     targets: dict[str, str] = {}
     for material in materials or ():
-        name = _clean(material.get("name"))
+        name = attachment_label(material)
         if name:
             targets[name] = "" if name in targets or material.get("reference") else str(material.get("field_key") or "")
     return {name: key for name, key in targets.items() if key}

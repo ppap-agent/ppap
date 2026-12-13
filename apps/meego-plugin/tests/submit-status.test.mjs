@@ -91,7 +91,12 @@ test('replacement and loss of evidence hide the result while preserving applicab
   assert.equal(moving(replaced), false);
   const running = { ...replaced, can_submit: false, block: { code: 'work_item_audit_in_progress' } };
   assert.equal(show(running).action, null);
+  assert.match(show(running).text, /资料已变更/);
+  assert.doesNotMatch(show(running).text, /正在审核/);
   assert.equal(moving(running), true);
+  const ended = { ...replaced, can_submit: false, block: { code: 'work_item_ended' } };
+  assert.equal(show(ended, { unconfirmed: true }).action, null);
+  assert.match(show(ended).text, /已结束/);
   const limited = { ...old, evidence_limited: true, can_submit: false, round: null, submission: submission('accepted') };
   assert.equal(show(limited).tag, null);
   assert.equal(show(limited).showItems, false);

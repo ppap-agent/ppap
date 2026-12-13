@@ -378,6 +378,17 @@ def test_a_changed_basis_clears_the_conclusion_and_keeps_the_original_opinion():
     assert Steps(host, ITEM, ROUND, "result").text("admin", opinion, 1) == {"state": "kept"}
 
 
+def test_voiding_an_in_progress_round_replaces_the_placeholder_even_on_retry():
+    host = WorkItem()
+    host.values["f_opinion"] = open_text(1)
+    steps = Steps(host, ITEM, ROUND, "materials")
+    saved = {}
+    for _ in range(2):
+        assert steps.notice("admin", 1, "changed", remember=saved.setdefault)["state"] in DONE
+        assert void_text(1) in host.values["f_opinion"] and "审核中" not in host.values["f_opinion"]
+    assert len(host.writes) == 1
+
+
 def test_an_audit_checks_its_whole_basis_again_on_each_attempt():
     host = WorkItem()
     host.materials = [("f_plan", "a1"), ("f_drawing", "d0")]

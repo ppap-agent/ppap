@@ -331,7 +331,7 @@ class SubmissionPreparer:
             if str(exc) == "intake_paused":
                 raise
             self._end(sid, str(exc) or "no_auditable_files")
-        if not submissions.record(self.store, sid, draft_id=task_id):
+        if not submissions.record(self.store, sid, draft_id=task_id, materials=files, versions=versions):
             # Replaced while preparing: what it prepared is closed with it.
             with self.store._conn() as conn, conn.transaction():
                 submissions.close_draft(conn, who.tenant_id, task_id)
