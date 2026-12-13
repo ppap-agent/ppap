@@ -20,7 +20,7 @@ from product.identity import Principal, Session
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
 from product.meego_configuration import REFERENCE_KINDS, MeegoConfiguration, suggest
-from product.meego_feedback import attachment_notes, checks_notice, expanded_checks, overflow_notice
+from product.meego_feedback import attachment_notes, attachment_notices, check_groups, checks_notices, opinion_notices
 from product.meego_fields import CHECKS
 from product.meego_installations import Registration, record_removal, registrations
 from product.meego_writeback import (
@@ -557,7 +557,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                         with store._conn() as conn:
                             kept = meego_writebacks.kept_items(conn, round_id)
                         if kept and kept[1] == result["round"]["number"]:
-                            result["checks"] = expanded_checks(sheet_from_json(kept[0]), result["round"]["number"], native)
+                            groups = check_groups(sheet_from_json(kept[0]), result["round"]["number"], native)
+                            if groups:
+                                result.update(checks=native, check_groups=groups)
             except MeegoError:
                 pass
         return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
@@ -825,14 +827,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         def opinion_text(user_key: str) -> dict:
             text = f"**{void_text(number)}**" if changed() else markdown
             current = None if changed() else sheet
-            count = sum(group.count for group in current.groups) if current else 0
             return steps.text(
                 user_key,
                 text,
                 number,
                 notes=attachment_notes(number, plan["materials"], sheet=current),
-                note_notices=attachment_notes(number, plan["materials"], sheet=current, summaries=True),
-                notice=overflow_notice(job["opinion"]["summary"], count) if count else "",
+                note_notices=attachment_notices(number, plan["materials"], current),
+                notices=opinion_notices(job["opinion"]["summary"], current) if current else (),
                 reader_key=None if changed() else plan["submitter_key"],
                 materials=plan["materials"],
             )
@@ -841,8 +842,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # A work item without 「PPAP 核对项」 (「补齐字段」 adds it) gets nothing here: the step counts as done and
             # 「PPAP 审核意见」 stays the supplier's record.
             text = f"**{void_text(number)}**" if changed() else checks
-            notice = checks_notice(number, len(sheet.checks)) if not changed() and sheet and sheet.checks else ""
-            return steps.text(user_key, text, number, CHECKS, "checks", notice=notice)
+            notices = checks_notices(number, sheet) if not changed() and sheet else ()
+            return steps.text(user_key, text, number, CHECKS, "checks", notices=notices)
 
         def conclude(user_key: str) -> dict:
             # A conclusion speaks for the files the round read, and only once it ran to its end.

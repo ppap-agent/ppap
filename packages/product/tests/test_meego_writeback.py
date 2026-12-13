@@ -479,7 +479,7 @@ def test_what_the_sqe_checks_has_its_own_field_written_and_read_back_by_its_own_
 
 
 def test_native_capacity_refusal_preserves_the_full_record_for_the_authorized_control():
-    from product.meego_feedback import attachment_notes, checks_notice, expanded_checks, overflow_notice
+    from product.meego_feedback import attachment_notes, attachment_notices, check_groups, checks_notices, opinion_notices
     from product.opinion_sheet import Check, Group, Row, Sheet, render, render_checks
 
     class Limited(WorkItem):
@@ -509,21 +509,26 @@ def test_native_capacity_refusal_preserves_the_full_record_for_the_authorized_co
     sheet = Sheet((Group("file", "file", "控制计划", "cp.xlsx", rows, 2),), checks)
     title = "PPAP 第 2 轮意见 · 需修改 2 处"
     for expected in ("written", "unchanged"):
-        result = steps.text(
-            "writer", render(sheet, title), 2, notes=attachment_notes(2, files, sheet=sheet), note_notices=attachment_notes(2, files, sheet=sheet, summaries=True), notice=overflow_notice(title, 2)
-        )
+        result = steps.text("writer", render(sheet, title), 2, notes=attachment_notes(2, files, sheet=sheet), note_notices=attachment_notices(2, files, sheet), notices=opinion_notices(title, sheet))
         assert result["state"] == result["attachments"] == expected
-        receipt = steps.text("writer", render_checks(2, sheet), 2, CHECKS, "checks", notice=checks_notice(2, 2))
+        receipt = steps.text("writer", render_checks(2, sheet), 2, CHECKS, "checks", notices=checks_notices(2, sheet))
         assert receipt["state"] == expected and receipt["notice_field"] == "f_checks"
     for key in ("f_opinion", "feedback", "f_checks"):
-        assert "未列出 2 项" in host.values[key] and "PPAP 审核" in host.values[key]
+        assert "cp.xlsx" in host.values[key] and "2 项" in host.values[key] and "PPAP 审核" in host.values[key]
     assert len(host.writes) == 2 and sheet.groups[0].rows == rows
     native = host.field_text("reader", ITEM, "f_checks")
-    text = expanded_checks(sheet, 2, native)
-    assert text and all(c.number in text and c.check in text for c in checks) and "G9" in text
-    assert expanded_checks(sheet, 2, "") is None
-    assert expanded_checks(sheet, 2, checks_notice(1, 2)) is None
-    assert expanded_checks(sheet, 2, native + "已失效") is None
+    groups = check_groups(sheet, 2, native)
+    assert [g["file"] for g in groups] == ["cp.xlsx", None]
+    assert [(r["number"], r["location"], r["check"]) for g in groups for r in g["rows"]] == [(c.number, c.location, c.check) for c in checks]
+    assert not check_groups(sheet, 2, "")
+    assert not check_groups(sheet, 2, checks_notices(1, sheet)[0])
+    assert not check_groups(sheet, 2, native + "已失效")
+    single = Sheet((), checks[:1])
+    assert all(value in checks_notices(2, single)[0] for value in ("2-S1", "cp.xlsx", "G9"))
+    many = Sheet((), tuple(Check(f"2-S{i}", "控制计划", f"cp-{i}.xlsx", "G9", "待核对") for i in range(50)))
+    host.values["f_checks"] = ""
+    assert steps.text("writer", render_checks(2, many), 2, CHECKS, "checks", notices=checks_notices(2, many))["state"] == "written"
+    assert len(check_groups(many, 2, host.field_text("reader", ITEM, "f_checks"))) == 50
 
 
 def test_compact_delivery_never_replaces_a_permission_error_or_an_unknown_write():
@@ -533,10 +538,10 @@ def test_compact_delivery_never_replaces_a_permission_error_or_an_unknown_write(
             raise MeegoError("meego_access_denied", refusal="permission", platform=50006)
 
     with pytest.raises(MeegoError, match="meego_access_denied"):
-        Steps(Denied(), ITEM, ROUND, "result").text("writer", "原始意见", 1, notice="查看完整意见")
+        Steps(Denied(), ITEM, ROUND, "result").text("writer", "原始意见", 1, notices=("查看完整意见",))
     host = WorkItem()
     host.drop.add("opinion")
-    assert Steps(host, ITEM, ROUND, "result").text("writer", "原始意见", 1, notice="查看完整意见")["state"] == "unknown"
+    assert Steps(host, ITEM, ROUND, "result").text("writer", "原始意见", 1, notices=("查看完整意见",))["state"] == "unknown"
     assert len(host.keys["opinion"]) == 1
 
 

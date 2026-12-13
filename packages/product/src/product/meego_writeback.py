@@ -183,16 +183,17 @@ class Steps:
         adjacent: dict[str, str],
         *,
         seen: str = "",
-        notice: str = "",
-        note_notices: Mapping[str, str] | None = None,
+        notices: tuple[str, ...] = (),
+        note_notices: Mapping[str, tuple[str, ...]] | None = None,
         reader_key: str | None = None,
         materials: Sequence[Mapping] | None = None,
     ) -> dict:
         def pending() -> dict[str, str]:
             held = self.client.field_values(user_key, self.item, list(adjacent))
-            for target, short in (note_notices or {}).items():
-                if _plain(held.get(target)) == _body(short):
-                    adjacent[target] = short
+            for target, choices in (note_notices or {}).items():
+                for short in choices:
+                    if _plain(held.get(target)) == _body(short):
+                        adjacent[target] = short
             return {target: text for target, text in adjacent.items() if _plain(held.get(target)) != _body(text.replace("**", ""))}
 
         def send_notes(updates: dict[str, str]) -> None:
@@ -204,22 +205,24 @@ class Steps:
         if reader_key is not None and not self._reader_sees(reader_key, materials, {key: _body(current)}):
             return {"state": "unknown"}
         if _body(current) != expected:
-            try:
-                self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, step, seen))
-            except MeegoError as exc:
-                if notice and exc.refusal == "request" and exc.platform in _TOO_LONG and not exc.unknown:
-                    # A different payload needs a different idempotency key. A lost reply never permits substitution.
+            for index, content in enumerate((markdown, *notices)):
+                expected = _body(content.replace("**", ""))
+                detail = seen if index == 0 else hashlib.sha256(content.encode()).hexdigest()
+                try:
+                    self.client.set_markdown(user_key, self.item, key, content, self._key(user_key, step, detail))
+                    break
+                except MeegoError as exc:
+                    if exc.unknown:
+                        break
+                    if index == len(notices) or exc.refusal != "request" or exc.platform not in _TOO_LONG:
+                        raise
                     if _body(self.client.field_text(user_key, self.item, key)) != _body(current):
                         return {"state": "unknown"}
-                    expected = _body(notice)
-                    self.client.set_markdown(user_key, self.item, key, notice, self._key(user_key, step, "notice"))
-                elif not exc.unknown:
-                    raise
             if _body(self.client.field_text(user_key, self.item, key)) != expected:
                 return {"state": "unknown"}
             state = "written"
         receipt = {"state": state}
-        if notice and expected == _body(notice):
+        if any(expected == _body(notice) for notice in notices):
             receipt["notice_field"] = key
         if adjacent:
             updates = pending()
@@ -228,12 +231,22 @@ class Steps:
                     send_notes(updates)
                 except MeegoError as exc:
                     if note_notices and exc.refusal == "request" and exc.platform in _TOO_LONG and not exc.unknown:
-                        remaining = pending()
-                        shorter = {k: note_notices.get(k, v) for k, v in remaining.items()}
-                        if remaining and remaining == shorter:
-                            raise
-                        if remaining:
-                            send_notes(shorter)
+                        # A batch failure does not identify which field was too large.
+                        for target, full in pending().items():
+                            choices = note_notices.get(target, ())
+                            if len(updates) == 1 and not choices:
+                                raise
+                            for index, content in enumerate((full, *choices)):
+                                if not index and len(updates) == 1:
+                                    continue
+                                try:
+                                    send_notes({target: content})
+                                    break
+                                except MeegoError as err:
+                                    if err.unknown:
+                                        break
+                                    if index == len(choices) or err.refusal != "request" or err.platform not in _TOO_LONG:
+                                        raise
                     elif not exc.unknown:
                         raise
                 if pending():
@@ -254,8 +267,8 @@ class Steps:
         step: str = "opinion",
         *,
         notes: Mapping[str, str] | None = None,
-        notice: str = "",
-        note_notices: Mapping[str, str] | None = None,
+        notices: tuple[str, ...] = (),
+        note_notices: Mapping[str, tuple[str, ...]] | None = None,
         reader_key: str | None = None,
         materials: Sequence[Mapping] | None = None,
     ) -> dict:
@@ -274,8 +287,7 @@ class Steps:
         current = self.client.field_text(user_key, self.item, key)
         if _later_round(current, number):
             return {"state": "unknown"}
-        if notice and _body(current) == _body(notice):
-            markdown = notice
+        markdown = next((notice for notice in notices if _body(current) == _body(notice)), markdown)
         expected = markdown.replace("**", "")
         if _body(current) != _body(expected):
             heading = current.lstrip().partition("\n")[0]
@@ -288,7 +300,7 @@ class Steps:
             # Same stage with different content: wait for a complete read, never overwrite a different record.
             if any(heading.startswith(mark) and expected.startswith(mark) for mark in (invalid, *result, open_mark(number))):
                 return {"state": "unknown"}
-        return self._write_text(user_key, key, markdown, step, current, adjacent, reader_key=reader_key, materials=materials, notice=notice, note_notices=note_notices)
+        return self._write_text(user_key, key, markdown, step, current, adjacent, reader_key=reader_key, materials=materials, notices=notices, note_notices=note_notices)
 
     def clear(self, user_key: str, before: Callable[[str | None], str | None]) -> dict:
         """Open: clear 「PPAP 审核结论」, after recording what it held, so the round's result can tell a person's change from it.

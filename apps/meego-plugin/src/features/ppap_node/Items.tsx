@@ -13,10 +13,10 @@ const large = (groups: ItemGroup[]) => groups.length > MANY_GROUPS || groups.red
 
 function Heading({ group }: { group: ItemGroup }) {
   if (group.kind === 'missing') return <><Text strong>缺少的文件</Text><Text type="tertiary" className="ppap-nowrap">{'\u00a0'}· {group.count} 份</Text></>;
-  const name = group.file ? `${group.document}（${group.file}）` : group.document;
+  const name = !group.document ? group.file : group.file ? `${group.document}（${group.file}）` : group.document;
   return <span>
     <Text strong>{name}</Text>
-    {group.count > 0 && <Text type="tertiary" className="ppap-nowrap">{group.file ? '' : '\u00a0'}·{'\u00a0'}{group.count}{'\u00a0'}处</Text>}
+    {group.count > 0 && <Text type="tertiary" className="ppap-nowrap">{group.file ? '' : '\u00a0'}·{'\u00a0'}{group.count}{'\u00a0'}{group.kind === 'check' ? '项' : '处'}</Text>}
     {group.field_name && <Text type="tertiary">{'\u00a0'}· 附件栏「{group.field_name}」</Text>}
   </span>;
 }
@@ -28,15 +28,17 @@ function listed(row: ShownRow) {
       <Text type="secondary" className="ppap-nowrap">{row.number}</Text>
       {row.location && <Paragraph type="secondary">{row.location}</Paragraph>}
     </div>
-    {row.problem && <Text>{row.problem}</Text>}
-    {row.fix && <Text strong>{row.fix}</Text>}
-    {row.basis && <Text type="tertiary" size="small">{row.basis}</Text>}
+    {row.kind === 'check' ? <Text>{row.check}</Text> : <>
+      {row.problem && <Text>{row.problem}</Text>}
+      {row.fix && <Text strong>{row.fix}</Text>}
+      {row.basis && <Text type="tertiary" size="small">{row.basis}</Text>}
+    </>}
   </div>} />;
 }
 
 /** The original attachments stay in the native work-item form. */
 function ItemList({ groups, round }: { groups: ItemGroup[]; round: number }) {
-  return <div className="ppap-item-list" aria-label={`第 ${round} 轮要改的地方`} role="group">
+  return <div className="ppap-item-list" aria-label={`第 ${round} 轮${groups[0]?.kind === 'check' ? '核对项' : '要改的地方'}`} role="group">
     <Collapse defaultActiveKey={!large(groups) ? groups.map(group => group.key) : []}>
       {groups.map(group => <Collapse.Panel key={group.key} itemKey={group.key} header={<Heading group={group} />}>
         <List size="small" split dataSource={shownRows(group)} renderItem={listed} />
@@ -105,7 +107,9 @@ export function AuditDetails({ item, summary, current, showItems, reload, onRefu
     {round && <RoundDetails key={round} where={itemPath(item)} round={round} recorded={summary.writeback === 'done'} reload={reload} onRefused={onRefused} />}
     {(checks || missingChecks) && <section aria-label="PPAP 核对项">
       <strong>核对项</strong>
-      <p className="ppap-native-note">{checks || '当前未读到核对项，请刷新或在飞书核对查看权限。'}</p>
+      {checks && summary.round && summary.check_groups?.length
+        ? <ItemList key={summary.round.id} groups={summary.check_groups} round={summary.round.number} />
+        : <p className="ppap-native-note">{checks || '当前未读到核对项，请刷新或在飞书核对查看权限。'}</p>}
     </section>}
     {!!outside?.length && <section aria-label="未纳入审核的附件">
       <strong>未纳入审核的附件</strong>
