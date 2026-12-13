@@ -395,7 +395,12 @@ def test_first_paint_reads_only_the_session_and_the_summary_of_this_node(browser
         page.close()
 
 
-def test_the_field_is_the_only_conclusion_and_focus_rereads_it(browser, dist):
+def change_field(page, field):
+    page.wait_for_function("key => window.watchers.some(w => w.keys.includes(key))", arg=field)
+    page.evaluate("key => window.watchers.find(w => w.keys.includes(key)).callback({ [key]: [] })", field)
+
+
+def test_field_notifications_update_the_conclusion_without_focus_queries(browser, dist):
     page = host_page(browser, 375)
     try:
         page.clock.install()
@@ -405,12 +410,11 @@ def test_the_field_is_the_only_conclusion_and_focus_rereads_it(browser, dist):
         expect(card.get_by_text("不符合", exact=True)).to_be_visible()
         # A person set the field to 人工放行 on the work item: the node is then theirs to complete.
         case.summary.update(field_conclusion="人工放行", field_conclusion_color="blue-3", can_complete=True)
-        # Every click in the node form focuses the control's frame: within five seconds of a read it is not read again.
+        page.clock.run_for(6000)
         page.evaluate("window.dispatchEvent(new Event('focus'))")
         page.clock.run_for(1000)
         assert case.count("GET", ITEM + "/summary") == 1
-        page.clock.run_for(5000)
-        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        change_field(page, "field_conclusion")
         page.clock.run_for(1000)
         expect(card.get_by_text("人工放行", exact=True)).to_be_visible()
 
@@ -660,8 +664,7 @@ def test_a_lost_receipt_is_settled_once_the_control_shows_the_submission(browser
         assert lost == [f"{ITEM}/submissions/{first}"]
         # The supplier adds a missing file: the submission that waits will not start, a new one is needed.
         case.summary["materials"] = {"count": 4, "submission_changed": True}
-        page.wait_for_function("window.watchers.length === 1")
-        page.evaluate("window.watchers[0].callback({ field_trace: [] })")
+        change_field(page, "field_trace")
         expect(card.get_by_role("status")).to_have_text(CHANGED)
         submit_button(card).click()
         eventually(page, lambda: len(case.posts) == 2)
@@ -669,7 +672,7 @@ def test_a_lost_receipt_is_settled_once_the_control_shows_the_submission(browser
         assert second != first and UUID.match(second)
         assert case.summary["submission"]["request_id"] == second
         case.summary["materials"] = {"count": 4}
-        page.evaluate("window.watchers[0].callback({ field_trace: [] })")
+        change_field(page, "field_trace")
         expect(card.get_by_role("status")).to_have_text(WAITING)
         assert case.count("GET", f"{ITEM}/submissions/{first}") == 1
         assert not any(path == f"{ITEM}/submissions/{second}" for _method, path in case.calls)
@@ -830,11 +833,9 @@ def test_new_attachments_refresh_the_control_where_the_host_reports_them(browser
         expect(card.get_by_role("status")).to_have_text("将审核 3 份文件。")
         expect(submit_button(card)).to_be_enabled()
         # Every attachment field is watched: the files are in the form's own fields, whichever the space bound.
-        page.wait_for_function("window.watchers.length === 1")
-        assert page.evaluate("window.watchers[0].keys") == ["field_trace", "field_conclusion"]
         # Files only compared against are read with the round but are not audited themselves.
         case.summary["materials"] = {"count": 4, "references": 2}
-        page.evaluate("window.watchers[0].callback({ field_trace: [] })")
+        change_field(page, "field_trace")
         expect(card.get_by_role("status")).to_have_text("将审核 4 份文件，另有 2 份只用来比对。")
         case.checked()
     finally:
@@ -1144,7 +1145,7 @@ def test_a_refreshed_node_drops_historical_evidence_and_reads_it_again_after_acc
             can_complete=False,
         )
         page.clock.run_for(6000)
-        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        change_field(page, "field_trace")
         page.clock.run_for(1000)
         expect(card.get_by_role("status")).to_have_text("当前账号无法核对历史意见所依据的全部资料。")
         expect(card.get_by_role("group")).to_have_count(0)
@@ -1173,7 +1174,7 @@ def test_refresh_after_access_ends_removes_previous_round_and_actions(browser, d
         expect(items_box(control(page))).to_be_visible()
         case.handlers.append(lambda method, path, body: (status, {"error": code}) if path == ITEM + "/summary" else None)
         page.clock.run_for(6000)
-        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        change_field(page, "field_trace")
         page.clock.run_for(1000)
         expect(page.get_by_role("alert")).to_be_visible()
         expect(page.get_by_role("button")).to_have_count(0)
@@ -1334,7 +1335,7 @@ def test_the_phone_keeps_the_failure_and_retry_visible_together(browser, dist):
         card = control(page)
         alert = card.get_by_role("alert")
         expect(alert).to_be_visible()
-        retry = card.get_by_role("button", name="重试")
+        retry = card.get_by_role("button", name="刷新")
         expect(alert).to_be_in_viewport(ratio=1)
         expect(retry).to_be_in_viewport(ratio=1)
         retry.click(trial=True)
@@ -2397,6 +2398,29 @@ def test_whoever_does_not_own_the_review_node_sees_the_conclusion_and_the_counts
         expected = [("POST", "/integrations/meego/session"), ("GET", ITEM + "/summary")] + ([] if told == "by the summary" else [("GET", ITEM + "/review")])
         assert Counter(case.calls) == Counter(expected)
         case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_role_change_hides_private_review_until_manual_refresh(browser, dist):
+    page = host_page(browser, 1280)
+    try:
+        case = at_review(page, dist)
+        case.open()
+        card = control(page)
+        stance(card, "2-S1", "认可")
+        case.summary["mode"] = "readonly"
+        reads = case.count("GET", ITEM + "/summary")
+        change_field(page, "role_owners")
+        expect(page.get_by_role("alert")).to_contain_text("角色已变更")
+        expect(page.get_by_role("radio")).to_have_count(0)
+        expect(page.get_by_text(FOR_SQE)).to_have_count(0)
+        assert case.count("GET", ITEM + "/summary") == reads
+        page.get_by_role("button", name="刷新").click()
+        expect(card.get_by_role("status")).to_contain_text("等评审节点的负责人确认")
+        expect(card).not_to_contain_text(FOR_SQE)
+        assert case.count("POST", ITEM + "/review") == 0
         case.checked()
     finally:
         page.close()

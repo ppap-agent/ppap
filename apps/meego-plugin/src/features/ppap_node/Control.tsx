@@ -4,7 +4,6 @@
 import { Button, Spin, Typography } from '@douyinfe/semi-ui';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useReturn } from '../../shared/feedback';
 import { itemPath, workItem, type Item } from '../../shared/host';
 import { call, lostAccess, PpapError, refused, say, startSession } from '../../shared/ppap';
 import Confirm from './Confirm';
@@ -77,7 +76,7 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
 
   const beforeWrite = useCallback(async () => {
     try {
-      if (await checkContext() && !denied.current) return;
+      if (await checkContext() && !closed.current && !denied.current) return;
     } catch {
       setBehind(true);
     }
@@ -91,7 +90,7 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
   }, []);
 
   const load = useCallback(async () => {
-    if (closed.current) return;
+    if (closed.current || denied.current) return;
     const current = ++turn.current;
     try {
       if (!item.current) {
@@ -154,8 +153,6 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
       clearTimeout(queued.current);
     };
   }, [load, checkContext]);
-  // Clicking in the node form focuses this frame too: at most one read every five seconds.
-  useReturn(() => void load());
 
   const ready = screen.kind === 'ready' ? screen : null;
   const active = ready ? moving(ready.summary) : false;
@@ -181,6 +178,10 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
     if (!where || !target || !watch) return;
     let live = true;
     const stops: Off[] = [];
+    // A role notification invalidates this view. Only the server can grant access again.
+    void watch({ watchKeys: [{ key: 'role_owners', type: 'control' }] }, () => {
+      if (live && !denied.current) refuse('工作项角色已变更，请刷新后继续。', true);
+    }).then(stop => { if (live) stops.push(stop); else stop(); }).catch(() => undefined);
     void (async () => {
       const kind = await window.JSSDK.WorkObject.load({ spaceId: target.project_key, workObjectId: target.work_item_type_key });
       const keys = kind.fieldList
@@ -197,7 +198,7 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
       live = false;
       stops.forEach(stop => stop());
     };
-  }, [where, watch, soon]);
+  }, [where, watch, soon, refuse]);
 
   const patch = useCallback((change: (summary: Summary) => Summary) => {
     setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: change(previous.summary) } : previous));
@@ -213,7 +214,7 @@ function NodeForm({ context, watch, layout: at = 'web', reopen }: Props & { reop
   }
   if (screen.kind === 'error') {
     const line = <Text className="ppap-submit-text" role="alert">{screen.text}</Text>;
-    const retry = screen.retry && <Button type="tertiary" block={at === 'full'} onClick={() => { denied.current = false; setScreen({ kind: 'loading' }); void load(); }}>重试</Button>;
+    const retry = screen.retry && <Button type="tertiary" block={at === 'full'} onClick={reopen}>刷新</Button>;
     return at === 'full' ? <Frame at={at} action={retry}><div className="ppap-submit">{line}</div></Frame> : <section className="ppap-submit" aria-label="PPAP 预审">{line}{retry}</section>;
   }
 
