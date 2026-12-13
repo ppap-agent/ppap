@@ -30,15 +30,15 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 
 ### 插件接口
 
-- `POST /integrations/meego/configuration` 每次用新授权码鉴权。管理员可以核对并补齐三个 PPAP 字段，按工作项类型保存标准与原生附件栏映射。
-- 工作项接口位于 `/integrations/meego/work-items/{空间}/{类型}/{工作项}/`。 `GET …/summary` 返回当前附件范围、用点上限、提交、轮次、写回及可用操作。 `block` 给出不能提交的原因。当前结论来自冻结意见，被审数量及比对数量来自入审输入。核对项仅从本人可读且本轮已写入的原生字段返回。
+- `POST /integrations/meego/configuration` 每次用新授权码鉴权。用 `operation` 区分 `read`、`create_outputs`、`save` 和 `disable`。管理员明确选择工作项表单或流程模板中的资料节点，绑定标准、送审及比对原件、结论选项、意见、核对项和可选的逐栏反馈。创建原生字段不启用绑定。保存与停用须带 `expected_revision`，首次为 0。完整定义见[插件契约](../meego-plugin/README.md)。
+- 工作项接口位于 `/integrations/meego/work-items/{空间}/{类型}/{工作项}/`。 `GET …/summary` 返回当前附件范围、用点上限、提交、轮次、写回及可用操作。 `block` 给出不能提交的原因。当前结论来自冻结意见，被审数量及比对数量来自入审输入。摘要返回标准和可监听的字段键，不含核对项原文。
 - `POST …/submissions` 接收 `request_id` 和 `expected_basis`，后者使用摘要返回的 `submission_basis`。依据变化返回 409。回执不明时用 `GET …/submissions/{request_id}` 读回原请求。 `audit_points` 是按所列被审附件数计算的上限，正式受理按冻结后去重的文件数计点。
-- `GET …/items` 从冻结投影返回按原件分组的整改明细，保留编号、依据、定位和交叉引用。轮次以摘要的 `items_round` 为准。无法核实本人仍可读取原件和比对资料时，隐藏结论、计数及明细。该接口只交付意见数据。
+- `GET …/items?round_id=…` 从冻结投影返回按原件分组的整改明细，保留编号、依据、定位和交叉引用。轮次以摘要的 `items_round` 为准。无法核实本人仍可读取原件和比对资料时，隐藏结论、计数及明细。核对项要求本人可读本轮已写入的原生栏，内容吻合时返回结构化分组，人工修改后只返回可见原文。
 - `/integrations/meego/spaces/{空间}/approvals` 读写批准计划。批准和撤回需要本人签字。计划显示企业可用点数、批准上限、已用量、待受理提交和待处理写回。批准响应的 `settled` 记录本次覆盖的等待请求的处理结果。
 
 ### 写回和作废
 
-- API 进程从 `engine.jobs` 执行 `meego_writeback`。轮次受理时清除旧结论，标记审核中。完成时分别写意见、核对项和结论。审核未完成时写明重提要求，结论留空。用已记录的写入前值保护审核期间由他人设置的结论。只有最新轮次可以写入。
+- API 进程从 `engine.jobs` 执行 `meego_writeback`。轮次受理时清除旧结论，标记审核中。完成时分别写意见、核对项和结论。审核未完成时写明重提要求，结论留空。用已记录的写入前值保护审核期间由他人设置的结论。只有最新轮次可以写入。提交时冻结配置和原件。更换输出后暂停交付，管理员在保存时显式设置 `confirm_delivery` 才能向新目标补写仍有效的结果，不另发起审核。
 - 意见与核对项来自同一份已保存的 `opinion_sheet.Sheet`。`payload.sheet` 保存条目，`payload.opinion` 保存结论和计数。重试和明细接口复用冻结结果。富文本省略长内容时标明未列数量。明确对应单份原件的整改意见可以写入该附件栏旁的专用字段。
 - 写回按轮次、步骤和写入人使用 `X-IDEM-UUID`。按批准人和其他已核实空间管理员的顺序尝试。平台明确拒绝个人权限时可换人，拒绝参数时记录失败。回执未知时先读回。管理员可以从批准计划继续待处理的写回。
 - `POST /integrations/meego/events` 接收字段变更（1009），用插件 ID、`request_time` 和 `PPAP_MEEGO_EVENT_TOKENS` 对应 token 的 SHA-256 验签，时间窗口为 20 分钟。字段事件按插件和 `idempotent_key` 去重，保留三天。事件只定位工作项，摘要读取也可安排复核。 [验签说明](https://project.feishu.cn/b/helpcenter/1p8d7djs/kztn7qno)

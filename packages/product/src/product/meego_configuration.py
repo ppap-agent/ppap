@@ -1,83 +1,38 @@
-"""Configure standard field definitions and the conclusion field's options, never instance values, layouts, or a PPAP activation record.
-
-Also what the configuration page shows of a work item type's own fields (``catalog``) and which of them it proposes for
-the space's field mappings (``suggest``): a proposal is only shown, and nothing takes effect before a person saves it.
-"""
+"""Read native form boundaries as the current administrator and provision result fields on request."""
 
 from __future__ import annotations
 
-import re
 import uuid
 from collections.abc import Mapping, Sequence
 
 import httpx
 
-from product.customers import type_aliases
 from product.meego import TIMEOUT, MeegoClient, MeegoError, _safe_segment
-from product.meego_fields import STANDARDS, StandardField, missing_options, own
-
-# What an attachment field marked "only compared against" may hold, by the code stored as its type: drawings (bubble
-# drawings among them), the purchased-part quality plan and the deviation approval list. Checkers look these up beside
-# the files they audit; none is audited or charged on its own, and one kind may sit in several fields (ADR 0003).
-REFERENCE_KINDS = {"图纸": "图纸", "E12": "采购件质量计划", "E11A": "偏差认可汇总清单"}
-# A form numbers its fields (「17.4.1 样品阶段变更履历」) and adds remarks in brackets, half or full width, even mixed
-# (「8. 测量系统分析(确认结果）」): neither says what the field holds.
-_NUMBER = re.compile(r"^\s*\d+(?:[.．]\d+)*(?:[.．、]\s*|\s+)")
-_BRACKETED = re.compile(r"[（(][^（()）]*[)）]")
+from product.meego_fields import CHECKS, CONCLUSION, OPINION, STANDARDS, StandardField, active_options, missing_options
+from product.opinion_sheet import CONCLUSION_LABELS
 
 
-def catalog(fields: Sequence[Mapping]) -> list[dict]:
-    """The native attachment fields available for mapping."""
+def catalog(fields: Sequence[Mapping], allowed: set[str] | None = None) -> list[dict]:
+    """Only native attachment fields on this form. An empty node form stays empty."""
     return [
-        {
-            "field_key": str(field["field_key"]),
-            "name": str(field.get("field_name") or ""),
-            "type": "attachment",
-        }
+        {"field_key": field["field_key"], "name": field.get("field_name") or field["field_key"], "type": "attachment"}
         for field in fields
-        if field.get("field_type_key") == "multi_file" and not field.get("is_obsoleted") and not own(dict(field))
+        if field.get("field_type_key") == "multi_file" and not field.get("is_obsoleted") and (allowed is None or field["field_key"] in allowed)
     ]
 
 
-def _plain(text: str) -> str:
-    """Words as they are compared: without bracketed remarks and spaces, letters in one case."""
-    while (shorter := _BRACKETED.sub("", text)) != text:
-        text = shorter
-    return "".join(text.split()).casefold()
-
-
-def _keywords(name: str, aliases: Sequence[str]) -> set[str]:
-    """What names a type in a field's name: the type's name, with and without its bracketed part, and the customer's own words for it."""
-    return {word for word in ("".join(name.split()).casefold(), _plain(name), *(_plain(alias) for alias in aliases)) if word}
-
-
-def _type_fields(attachments: Sequence[Mapping], customer: Mapping) -> list[dict]:
-    """Which attachment field holds which of one customer's types, proposed by the fields' names.
-
-    A field is hit by a type when its name, less its leading number and bracketed remarks, contains one of the type's
-    keywords. Type names alone rarely match a customer's form, so the customer's aliases count too. Nothing is proposed
-    where the names do not decide: a type hitting several fields, or a field hit by several types or kinds. A kind only
-    compared against may sit in several fields.
-    """
-    aliases = type_aliases(customer["code"])
-    subjects = {field["field_key"]: _plain(_NUMBER.sub("", field["name"])) for field in attachments}
-    targets = [(str(kind["code"]), False, _keywords(str(kind["name"]), aliases.get(str(kind["code"]), ()))) for kind in customer["types"]]
-    targets += [(code, True, _keywords(name, aliases.get(code, ()))) for code, name in REFERENCE_KINDS.items()]
-    hits = {code: [key for key, subject in subjects.items() if any(word in subject for word in words)] for code, _reference, words in targets}
-    claims: dict[str, int] = {}
-    for keys in hits.values():
-        for key in keys:
-            claims[key] = claims.get(key, 0) + 1
-    return [{"field_key": key, "type_code": code, "reference": reference} for code, reference, _words in targets if reference or len(hits[code]) == 1 for key in hits[code] if claims[key] == 1]
-
-
-def suggest(catalog: Sequence[Mapping], customers: Sequence[Mapping]) -> dict:
-    """What the configuration page pre-fills, from the fields' names alone: ``{"type_fields": {customer code: [{"field_key",
-    "type_code", "reference"}]}}``.
-
-    ``catalog`` is ``catalog()``'s; ``customers`` are the offered ones, each ``{"code", "types": [{"code", "name"}]}``.
-    """
-    return {"type_fields": {str(customer["code"]): _type_fields(catalog, customer) for customer in customers}}
+def output_catalog(fields: Sequence[Mapping]) -> list[dict]:
+    """Output readers are determined by Feishu field permissions, independent of the source form."""
+    return [
+        {
+            "field_key": field["field_key"],
+            "name": field.get("field_name") or field["field_key"],
+            "type": field["field_type_key"],
+            "options": [{"name": label, "key": value} for label, value in active_options(dict(field)).items()] if field["field_type_key"] == "select" else [],
+        }
+        for field in fields
+        if field.get("field_type_key") in ("select", "multi_text") and not field.get("is_obsoleted")
+    ]
 
 
 class MeegoConfiguration:
@@ -86,42 +41,113 @@ class MeegoConfiguration:
     def __init__(self, client: MeegoClient, user_key: str, project_key: str):
         self.client, self.user_key, self.project_key = client, user_key, project_key
 
-    def space(self) -> tuple[str, list[dict]]:
-        # The context supplied by the UI locates the target; the server asks Feishu who administers THAT target.
-        p = self.project_key
-        project = self.client.administered_space(self.user_key, p)
+    def _get(self, path: str):
         try:
             response = self.client.http.get(
-                self.client.base + f"/open_api/{p}/work_item/all-types",
+                self.client.base + f"/open_api/{self.project_key}/{path}",
                 headers=self.client.person_headers(self.user_key),
                 timeout=TIMEOUT,
             )
         except httpx.HTTPError:
             raise MeegoError("meego_types_failed") from None
-        types = self.client._json(response, "types").get("data")
+        return self.client._json(response, "types").get("data")
+
+    def space(self) -> tuple[str, list[dict]]:
+        project = self.client.administered_space(self.user_key, self.project_key)
+        types = self._get("work_item/all-types")
         if not isinstance(types, list) or any(not isinstance(t, dict) or not isinstance(t.get("type_key"), str) or not _safe_segment(t["type_key"]) for t in types):
             raise MeegoError("meego_types_failed")
         available = [{"key": t["type_key"], "name": t.get("name") or t["type_key"]} for t in types if t.get("is_disable") == 2]
-        return str(project.get("name") or p), available
+        return str(project.get("name") or self.project_key), available
 
-    def prepare(self, type_key: str | None, *, apply: bool) -> dict:
+    def _templates(self, type_key: str) -> list[dict]:
+        data = self._get(f"template_list/{type_key}")
+        if not isinstance(data, list) or any(not isinstance(t, dict) or not t.get("template_id") or not _safe_segment(str(t["template_id"])) for t in data):
+            raise MeegoError("meego_types_failed")
+        return [{"key": str(t["template_id"]), "name": t.get("template_name") or str(t["template_id"])} for t in data if t.get("is_disabled") != 1]
+
+    def _nodes(self, type_key: str, template_id: str) -> list[dict]:
+        detail = self._get(f"template_detail/{template_id}")
+        if not isinstance(detail, dict) or str(detail.get("template_id")) != template_id or detail.get("work_item_type_key") != type_key or detail.get("is_disabled") == 1:
+            raise MeegoError("meego_types_failed")
+        nodes = detail.get("workflow_confs", [])
+        if not isinstance(nodes, list) or any(not isinstance(n, dict) or not isinstance(n.get("state_key"), str) or not n["state_key"] for n in nodes):
+            raise MeegoError("meego_types_failed")
+        return nodes
+
+    def prepare(self, type_key: str | None, *, apply: bool, scope: dict | None = None) -> dict:
         name, types = self.space()
-        result: dict = {"project_key": self.project_key, "project_name": name, "types": types, "work_item_type_key": type_key, "fields": [], "catalog": []}
+        result: dict = {
+            "project_key": self.project_key,
+            "project_name": name,
+            "types": types,
+            "work_item_type_key": type_key,
+            "templates": [],
+            "nodes": [],
+            "fields": [],
+            "catalog": [],
+            "output_catalog": [],
+            "created_outputs": None,
+        }
         if type_key is None:
-            if apply:
+            if apply or scope is not None:
                 raise ValueError("missing_work_item_type")
             return result
         if type_key not in {t["key"] for t in types}:
             raise ValueError("invalid_work_item_type")
+
+        # Until the administrator selects a source explicitly, no input fields are available.
+        allowed: set[str] | None = set()
+        if scope == {"kind": "work_item"}:
+            allowed = None
+        elif scope is not None:
+            if not isinstance(scope, dict) or scope.get("kind") != "node" or set(scope) - {"kind", "template_id", "node_id"}:
+                raise ValueError("invalid_scope")
+            result["templates"] = self._templates(type_key)
+            template, node = scope.get("template_id"), scope.get("node_id")
+            if template:
+                if template not in [t["key"] for t in result["templates"]]:
+                    raise ValueError("invalid_scope")
+                nodes = self._nodes(type_key, template)
+                result["nodes"] = [{"key": n["state_key"], "name": n.get("name") or n["state_key"]} for n in nodes]
+                if node:
+                    matches = [n for n in nodes if n["state_key"] == node]
+                    if len(matches) != 1:
+                        raise ValueError("invalid_scope")
+                    fields = matches[0].get("fields") or []
+                    if not isinstance(fields, list) or any(not isinstance(f, dict) or not isinstance(f.get("field_key"), str) for f in fields):
+                        raise MeegoError("meego_types_failed")
+                    allowed = {f["field_key"] for f in fields}
+            elif node:
+                raise ValueError("invalid_scope")
+
         definitions = self.client.field_catalog(self.user_key, self.project_key, type_key)
         for standard in STANDARDS:
             row = standard.inspect(definitions)
             if apply and row["state"] in {"missing", "options_missing"}:
                 definitions, row = self._apply(standard, type_key, definitions, row)
             result["fields"].append(row)
-        # The type's own fields as last read, for validating and suggesting mappings.
-        result["catalog"] = catalog(definitions)
+        result["catalog"] = catalog(definitions, allowed)
+        result["output_catalog"] = output_catalog(definitions)
+        if apply and all(row["state"] in {"ready", "created"} for row in result["fields"]):
+            result["created_outputs"] = self._provisioned(definitions)
         return result
+
+    @staticmethod
+    def _provisioned(definitions: list[dict]) -> dict | None:
+        """Return the read-back keys for the administrator to confirm, never a saved binding."""
+        conclusion, opinion, checks = (standard.resolve(definitions)[0] for standard in (CONCLUSION, OPINION, CHECKS))
+        if not conclusion or not opinion or not checks:
+            return None
+        options = active_options(conclusion)
+        if not all(name in options for name in CONCLUSION_LABELS.values()):
+            return None
+        return {
+            "conclusion": {"field_key": conclusion["field_key"], "options": {state: options[name] for state, name in CONCLUSION_LABELS.items()}},
+            "opinion": opinion["field_key"],
+            "checks": checks["field_key"],
+            "feedback": {},
+        }
 
     def _apply(self, standard: StandardField, type_key: str, definitions: list[dict], row: dict) -> tuple[list[dict], dict]:
         """Create the field or add its missing options once, then judge only by what Feishu reads back.
@@ -151,8 +177,11 @@ class MeegoConfiguration:
         field, _ = standard.resolve(definitions)
         if after["state"] == "ready" and not creating:
             after.update(detail="已补齐选项，并已在飞书项目中核实。")
-        elif after["state"] == "ready" and field and receipt == field["field_key"]:
-            after.update(state="created", detail="已创建，并已在飞书项目中核实。")
+        elif after["state"] == "ready" and field and receipt is not None:
+            if receipt == field["field_key"]:
+                after.update(state="created", detail="已创建，并已在飞书项目中核实。")
+            else:
+                after.update(state="conflict", detail="创建回执与读取的字段不一致，请手动核对字段。")
         elif after["state"] == row["state"]:
             if failure and not failure.unknown:
                 after.update(state="failed", detail="飞书项目没有接受这次修改，请检查插件权限和字段配置。")

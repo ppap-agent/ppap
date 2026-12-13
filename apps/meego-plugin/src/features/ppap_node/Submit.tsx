@@ -4,6 +4,7 @@ import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
 import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
+import { ReadButton } from './Reader';
 import { AuditDetails } from './Items';
 import { REFRESH, view, type Submission, type Summary } from './status';
 
@@ -112,8 +113,14 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
     block={at === 'full'} disabled={busy} loading={busy}
     onClick={() => void (action.reload ? reload() : submit())}>{action.label}</Button>
     : refresh ? <Button type="tertiary" block={at === 'full'} onClick={() => void reload()}>{REFRESH}</Button> : null;
+  const read = at === 'web' && !behind && shown.tag && summary.round && !summary.evidence_limited
+    && !summary.checking_materials && shown.showItems && ((summary.pending ?? 0) > 0 || summary.round.supplier_items !== 0)
+    && typeof window.JSSDK.modal?.open === 'function';
   return <Frame at={at} action={at === 'full' ? button : null}>
-    <Head shown={shown} behind={behind}>{at !== 'full' && button}</Head>
-    <AuditDetails item={item} summary={summary} current={Boolean(shown.tag)} showItems={shown.showItems} reload={reload} onRefused={onRefused} />
+    <Head shown={shown} standard={summary.standard} behind={behind}>
+      {read && summary.round ? <ReadButton key={summary.round.id} item={item} round={summary.round.id} /> : null}
+      {at !== 'full' && button}
+    </Head>
+    <AuditDetails item={item} summary={summary} showItems={shown.showItems} reload={reload} onRefused={onRefused} />
   </Frame>;
 }

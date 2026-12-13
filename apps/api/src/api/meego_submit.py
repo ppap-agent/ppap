@@ -25,8 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
 from typing import NoReturn
 
-from audit.customer_leaves import LEAVES
-from product.customers import find
+from product.customers import declared_validation_scope, find
 from product.files import READY
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef
@@ -47,16 +46,6 @@ class _Ended(Exception):
     """The submission ended without being accepted; the reason is recorded."""
 
 
-def validation_scope(customer_key: str, file: Mapping) -> dict:
-    """Use the declared attachment type. An audit target bound to the standard's photo leaf needs its preset receipt."""
-    declared_type = file["type_code"]
-    if not file["reference"]:
-        for leaf in LEAVES.get(customer_key, ()):
-            if leaf.source_type == declared_type and leaf.clauses == "PHOTO":
-                return {"customer_preference": customer_key, "preset_key": leaf.entry}
-    return {"declared_type": declared_type}
-
-
 def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[Mapping], settings: Callable[[], dict]) -> Callable[[str, set[str]], None]:
     """Re-read all source identities, types and roles under the submitting person's rights before charging."""
 
@@ -64,7 +53,7 @@ def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[
         chosen = settings()
         try:
             item = WorkItemRef.parse(target)
-            listed = client.work_item_files(user_key, item, submissions.bound_fields(chosen))
+            listed = client.work_item_files(user_key, item, submissions.bound_fields(chosen), scope=chosen["scope"])
         except MeegoError as exc:
             if exc.unknown or exc.code not in NO_ACCESS:
                 raise
@@ -183,8 +172,11 @@ class SubmissionPreparer:
         """The fields the submission's space binds now for its work item type."""
         item = WorkItemRef.parse(row["object_ref"])
         space = Space(str(row["tenant_id"]), row["plugin_id"], row["meego_tenant_key"], item.project_key)
-        chosen = submissions.space_settings(self.store, space, item.work_item_type_key)
-        if not chosen or chosen["customer"] != row["customer"]:
+        contract = row["contract"]
+        if not contract:
+            raise ValueError("submission_changed")
+        chosen = submissions.space_settings(self.store, space, item.work_item_type_key, contract["scope"].get("template_id", ""))
+        if not chosen or chosen != contract:
             raise ValueError("submission_changed")
         return chosen
 
@@ -198,20 +190,20 @@ class SubmissionPreparer:
             self._end(sid, "meego_space_not_configured")
         files = claimed.get("files")
         if files is None:
-            # Older queued submissions have no saved selection until their first preparation.
             try:
-                bound = submissions.bound_fields(self._settings(row))
+                chosen = self._settings(row)
+                bound = submissions.bound_fields(chosen)
             except ValueError as exc:
                 self._end(sid, str(exc))
             if not bound:
                 self._end(sid, "no_bound_fields")
-            listed = client.work_item_files(user_key, item, bound)
+            listed = client.work_item_files(user_key, item, bound, scope=chosen["scope"])
             if not listed["audit_fields_available"]:
                 self._end(sid, "audit_fields_unavailable")
             if not listed["bound_field_keys"]:
                 self._end(sid, "no_bound_fields")
             files = [{key: file[key] for key in (*submissions.MATERIAL_KEYS, "content_type")} for file in listed["files"]]
-            if row["materials"] is not None and material_selection(row["materials"]) != material_selection(files):
+            if row["materials"] is None or material_selection(row["materials"]) != material_selection(files):
                 self._end(sid, "meego_material_changed")
             if all(file["reference"] for file in files):
                 self._end(sid, "materials_empty")
@@ -268,7 +260,9 @@ class SubmissionPreparer:
         # One submission checks an attachment once, as what its field says it is: the check's id needs no more than
         # the submission and the attachment.
         checks = {
-            file["uid"]: self.store.accept_file_validation(who, _id(sid, "validate", file["uid"]), versions[file["uid"]].file_id, versions[file["uid"]].id, validation_scope(customer.key, file))
+            file["uid"]: self.store.accept_file_validation(
+                who, _id(sid, "validate", file["uid"]), versions[file["uid"]].file_id, versions[file["uid"]].id, declared_validation_scope(customer.key, file["type_code"], reference=file["reference"])
+            )
             for file in entries
         }
         if any(check["status"] in {"queued", "leased", "unknown"} for check in checks.values()):

@@ -42,8 +42,8 @@ export type Summary = {
   voided?: { cause: 'materials' } | null;
   pending?: number;
   unaudited_fields?: { name: string; count: number }[];
-  checks?: string | null;
-  check_groups?: ItemGroup[];
+  standard: string | null;
+  watch_field_keys: string[];
 };
 
 /** One row of a file's group: an item numbered k-n, or a pointer to an item numbered in another file's group. */
@@ -84,8 +84,12 @@ export function shownRows(group: ItemGroup): ShownRow[] {
   const seen = group.rows.filter((row): row is SeeAlso => row.kind === 'see_also');
   return seen.length ? [...items, { kind: 'see_also', number: seen[0].number, line: seeAlsoLine(seen) }] : items;
 }
-/** GET …/items: the round's items as written into 「PPAP 审核意见」. */
-export type RoundItems = { state: 'shown' | 'none' | 'unavailable'; round: { id: string; number: number } | null; groups: ItemGroup[] };
+/** Only one round of authorized detail, including any changes to the native checks field. */
+export type RoundItems = { state: 'shown' | 'none' | 'unavailable'; round: { id: string; number: number } | null; groups: ItemGroup[];
+  checks_state: 'none' | 'shown' | 'native' | 'unavailable';
+  checks?: string;
+  check_groups?: ItemGroup[];
+};
 
 export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
 export type Action = { label: string; primary: boolean; reload?: boolean };
@@ -178,12 +182,12 @@ function auditStatus(summary: Summary, reason: Reason): View {
       reference_count ? `${reference_count} 份仅用于比对` : ''];
     const decision = [fixes ? `需修改 ${fixes} 处` : '', pending ? `${pending} 项需人工判断` : ''];
     const written = writeback === 'pending' ? '正在将结果写入飞书。' : writeback === 'failed' ? '结果未写入飞书，请联系空间管理员。' : '';
-    const detailsUnavailable = fixes > 0 && summary.items_round !== round.id;
-    const details = detailsUnavailable ? '当前未读到整改明细，请刷新。' : '';
+    const detailsUnavailable = (fixes > 0 || pending > 0) && summary.items_round !== round.id;
+    const details = detailsUnavailable ? '暂时无法读取审核明细，请刷新。' : '';
     return describe(line('', {
       tag, spinning: writeback === 'pending', tone: writeback === 'failed' ? 'warning' : 'normal',
-      showItems: summary.items_round === round.id && round.supplier_items !== 0,
-      action: detailsUnavailable || (pending > 0 && !summary.checks) ? again : null,
+      showItems: summary.items_round === round.id,
+      action: detailsUnavailable ? again : null,
     }), { text: decision.filter(Boolean).join(' · '), emphasis: 'decision' },
     { text: context.filter(Boolean).join(' · '), emphasis: 'meta' },
     { text: written + details, emphasis: 'note' });

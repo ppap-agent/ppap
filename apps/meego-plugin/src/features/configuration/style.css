@@ -1,90 +1,45 @@
 body:has(.ppap-configuration) { overflow: visible; }
-.ppap-configuration {
-  container: configuration / inline-size;
-  font-size: 14px;
-  line-height: 1.55;
-}
-.ppap-configuration :is(h1, h2, h3) {
-  margin: 0;
-  font-weight: 600;
-  line-height: 24px;
-  color: var(--semi-color-text-0);
-}
+.ppap-configuration { font-size: 14px; }
+.ppap-configuration :is(h1, h2, p, ul) { margin: 0; }
+.ppap-configuration :is(h1, h2) { font-weight: 600; line-height: 24px; }
 .ppap-configuration h1 { font-size: 18px; }
 .ppap-configuration h2 { font-size: 15px; }
-.ppap-configuration h3 { font-size: 14px; }
-.configuration-head, .configuration-heading, .configuration-choice {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-}
-.configuration-head { justify-content: space-between; }
-.configuration-heading .semi-button { margin-inline-start: auto; }
-.configuration-choice { color: var(--semi-color-text-1); min-width: 0; }
-.configuration-choice .semi-select { flex: 1 1 13em; }
-.configuration-head .configuration-choice { display: grid; grid-template-columns: auto minmax(0, 1fr); max-width: 100%; }
-.configuration-head .semi-select { min-width: min(13em, 100%); }
-.configuration-context { margin: 10px 0 18px; }
-.ppap-configuration .semi-banner { margin-top: 12px; }
-.configuration-sections, .configuration-excluded { list-style: none; margin: 0; padding: 0; }
-.configuration-sections > li {
+.ppap-configuration p, .configuration-cell > span { color: var(--semi-color-text-1); }
+.ppap-configuration > p { margin-block: 6px 16px; }
+.ppap-configuration section, .configuration-actions, .configuration-source {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-  padding: 18px 0;
+  gap: 12px;
+  padding-block: 16px;
   border-top: 1px solid var(--semi-color-border);
 }
-.configuration-status, .configuration-empty { padding-block: 48px; text-align: center; }
-.configuration-lines, .configuration-form, .configuration-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-.configuration-form { gap: 16px; margin-top: 4px; }
-.configuration-form .semi-banner, .configuration-form .semi-typography { margin: 0; }
-.configuration-form .configuration-choice, .configuration-mapping {
+.configuration-grid, .configuration-excluded {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-  align-items: center;
-  gap: 6px 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14em), 1fr));
+  gap: 12px 16px;
 }
-.configuration-mappings > .semi-typography { display: block; margin: 2px 0 10px; }
-.configuration-mapping {
-  border-top: 1px solid var(--semi-color-border);
-  padding: 9px 0;
-  scroll-margin-block-end: 72px;
-}
-.ppap-configuration .semi-select { min-width: 0; max-width: 100%; height: auto; min-height: 32px; }
-.ppap-configuration .semi-select-selection-text, .configuration-options .semi-select-option-text,
-.ppap-configuration .semi-select-multiple .semi-tag-content {
+.configuration-cell, .configuration-select { min-width: 0; }
+.configuration-cell { display: grid; gap: 4px; grid-template-columns: minmax(0, 1fr); align-content: start; }
+.configuration-cell strong { font-weight: 500; }
+.configuration-source { gap: 4px; padding-block: 10px 0; }
+.configuration-source > .ppap-row p { flex: 1 1 12em; font-size: 13px; }
+.ppap-configuration .semi-select { min-width: 0; width: 100%; height: auto; min-height: 32px; }
+.ppap-configuration .semi-select-selection-text, .configuration-options .semi-select-option-text {
   white-space: normal;
   overflow-wrap: anywhere;
   line-height: 1.5;
 }
-.ppap-configuration .semi-select-multiple .semi-tag { height: auto; min-height: 22px; max-width: 100%; }
 .configuration-options .semi-select-option { height: auto; min-height: 32px; }
 .configuration-actions {
   position: sticky;
   bottom: 0;
   z-index: 1;
-  padding: 12px 0;
   background: var(--semi-color-bg-0);
-  border-top: 1px solid var(--semi-color-border);
 }
+.configuration-actions:empty { display: none; }
+.configuration-actions > .semi-button { justify-self: start; }
 .ppap-configuration summary { cursor: pointer; color: var(--semi-color-primary); width: fit-content; padding: 4px 0; }
-.configuration-excluded {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16em), 1fr));
-  gap: 6px 20px;
-  padding-block: 8px;
-  color: var(--semi-color-text-1);
-}
-.configuration-native { padding-top: 12px; border-top: 1px solid var(--semi-color-border); }
-.configuration-native summary { color: var(--semi-color-text-1); }
-@container configuration (width < 34rem) {
-  .configuration-choice { width: 100%; }
-  .configuration-form .configuration-choice, .configuration-mapping { grid-template-columns: minmax(0, 1fr); }
-  .configuration-actions .semi-button { flex: 1; }
-}
+.configuration-excluded { padding: 8px 0; list-style: none; color: var(--semi-color-text-1); }
+.ppap-configuration [role="alert"] { color: var(--semi-color-danger); }
+.configuration-scope.semi-button { max-width: 100%; height: auto; min-height: 32px; white-space: normal; }
+.configuration-scope .semi-button-content { min-width: 0; white-space: normal; overflow-wrap: anywhere; }

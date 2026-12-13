@@ -53,7 +53,7 @@ test('an unknown receipt offers to check and retry that application', () => {
 test('the current round uses frozen counts and distinguishes finding, check and writeback states', () => {
   const audited = summary({
     audit_conclusion: '不符合', round, items_round: round.id, pending: 2, audited_count: 2, reference_count: 1,
-    checks: '核对控制计划', can_submit: false, block: { code: 'audit_current', message: null },
+    can_submit: false, block: { code: 'audit_current', message: null },
   });
   const result = show(audited);
   assert.equal(result.tag?.text, '不符合');
@@ -61,7 +61,7 @@ test('the current round uses frozen counts and distinguishes finding, check and 
   assert.equal(result.action, null);
   assert.equal(result.showItems, true);
   assert.equal(show({ ...audited, items_round: 'another-round' }).showItems, false);
-  assert.equal(show({ ...audited, checks: null }).action.reload, true);
+  assert.equal(show({ ...audited, items_round: null }).action.reload, true);
   const writing = { ...audited, writeback: 'pending' };
   assert.match(show(writing).text, /正在将结果写入飞书/);
   assert.equal(moving(writing), true);
@@ -69,7 +69,7 @@ test('the current round uses frozen counts and distinguishes finding, check and 
   assert.equal(show(unsynced).tag?.text, '不符合');
   assert.match(show(unsynced).text, /未写入飞书/);
   assert.equal(moving(unsynced), false);
-  assert.equal(show({ ...audited, round: { ...round, supplier_items: 0 } }).showItems, false);
+  assert.equal(show({ ...audited, round: { ...round, supplier_items: 0 } }).showItems, true);
 });
 
 test('replacement and loss of evidence hide the result while preserving applicable recovery', () => {

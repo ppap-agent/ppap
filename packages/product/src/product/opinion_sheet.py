@@ -40,7 +40,7 @@ from audit.fact_questions import shares_batch_answer
 from documents.diagnostic_actions import SQE_ACTIONS, diagnostic_is_complete
 from documents.location import location_label
 
-from product.customers import by_key, find, type_names
+from product.customers import by_key, find, input_type, type_names
 from product.precheck import type_code
 
 CONCLUSION_LABELS = {"NG": "不符合", "UNKNOWN": "待审核", "PASS": "符合"}
@@ -90,6 +90,7 @@ class Group:
     file: str | None
     rows: tuple[Row | SeeAlso, ...]
     count: int
+    file_version_id: str | None
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,7 @@ class Check:
     file: str | None
     location: str
     check: str
+    file_version_id: str | None
 
 
 @dataclass(frozen=True)
@@ -259,6 +261,7 @@ class _Round:
     def __init__(self, audits: Mapping[str, dict], files: Sequence[dict], round_inputs: Sequence[dict], customer: str):
         registered = by_key(customer) or find(customer)
         self.customer = registered.key if registered else customer
+        self.registered = registered
         self.rows = [row for row in files if isinstance(row, dict) and isinstance(row.get("file"), dict)]
         self.inputs = {item["file_version_id"]: item for item in round_inputs}
         self.targets = [item["file_version_id"] for item in round_inputs if item.get("role") == "target"]
@@ -279,6 +282,9 @@ class _Round:
     def document(self, fid: str) -> str:
         """The name people read for the file's document type."""
         code = self.codes.get(fid)
+        # Li Auto and NIO use one rule label for two distinct input types.
+        if code in {"T01", "T01a"} and self.registered and self.registered.type_set and code in self.registered.type_set.types:
+            return input_type(self.registered, code)["name"]
         if code and code in type_names():
             return type_names()[code]
         rule = (self.inputs.get(fid) or {}).get("rule") or {}
@@ -742,7 +748,7 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item
         rows: list[Row | SeeAlso] = [_row(round, numbers[id(item)][0], item, owner) for item in items]
         seen = sorted(also.get(owner, []) if owner else [], key=lambda item: int(numbers[id(item)][0].rsplit("-", 1)[1]))
         rows += [SeeAlso(numbers[id(item)][0], numbers[id(item)][1], targets[numbers[id(item)][1]]) for item in seen]
-        groups.append(Group(key, "file" if owner else "missing", documents[key], round.name(owner) if owner else None, tuple(rows), len(items)))
+        groups.append(Group(key, "file" if owner else "missing", documents[key], round.name(owner) if owner else None, tuple(rows), len(items), owner))
 
     def check_key(item: _Item) -> tuple:
         fid = item.fids[0] if item.fids else None
@@ -774,6 +780,7 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item
             round.name(item.fids[0]) if item.fids else None,
             check_location(item),
             _prose(_clean(_join(item.actions) or SQE_CHECKS)),
+            item.fids[0] if item.fids else None,
         )
         for index, item in enumerate(sorted_checks, 1)
     )
@@ -790,9 +797,21 @@ def sheet_json(sheet: Sheet) -> dict:
 
     return {
         "groups": [
-            {"key": group.key, "kind": group.kind, "document": group.document, "file": group.file, "count": group.count, "rows": [row(value) for value in group.rows]} for group in sheet.groups
+            {
+                "key": group.key,
+                "kind": group.kind,
+                "document": group.document,
+                "file": group.file,
+                "file_version_id": group.file_version_id,
+                "count": group.count,
+                "rows": [row(value) for value in group.rows],
+            }
+            for group in sheet.groups
         ],
-        "checks": [{"number": check.number, "document": check.document, "file": check.file, "location": check.location, "check": check.check} for check in sheet.checks],
+        "checks": [
+            {"number": check.number, "document": check.document, "file": check.file, "file_version_id": check.file_version_id, "location": check.location, "check": check.check}
+            for check in sheet.checks
+        ],
     }
 
 
@@ -802,8 +821,10 @@ def sheet_from_json(data: Mapping) -> Sheet:
             return SeeAlso(value["number"], value["target"], value["target_document"])
         return Row(value["number"], value["location"], value["problem"], value["fix"], value["basis"])
 
-    groups = tuple(Group(group["key"], group["kind"], group["document"], group["file"], tuple(row(value) for value in group["rows"]), group["count"]) for group in data["groups"])
-    return Sheet(groups, tuple(Check(check["number"], check["document"], check["file"], check["location"], check["check"]) for check in data["checks"]))
+    groups = tuple(
+        Group(group["key"], group["kind"], group["document"], group["file"], tuple(row(value) for value in group["rows"]), group["count"], group["file_version_id"]) for group in data["groups"]
+    )
+    return Sheet(groups, tuple(Check(check["number"], check["document"], check["file"], check["location"], check["check"], check["file_version_id"]) for check in data["checks"]))
 
 
 def _supplier_line(row: Row) -> str:

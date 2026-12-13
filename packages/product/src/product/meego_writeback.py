@@ -19,12 +19,12 @@ from collections.abc import Callable, Mapping, Sequence
 
 from product.logs import emit
 from product.meego import MeegoError, WorkItemRef, sources_visible
-from product.meego_feedback import note_fields
-from product.meego_fields import CONCLUSION, OPINION, StandardField, active_options
-from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title
+from product.meego_feedback import text_digest
+from product.meego_fields import active_options
+from product.opinion_sheet import incomplete_title
 
 # A step in one of these states is not sent again.
-DONE = frozenset({"written", "unchanged", "not_configured", "kept", "withheld"})
+DONE = frozenset({"written", "unchanged", "kept", "withheld"})
 _TOO_LONG = {50006, 1000053603}
 # A PPAP transport budget, not a platform limit. Very large requests can fail without a size error.
 _NATIVE_BYTES = 128 * 1024
@@ -42,6 +42,7 @@ _REFUSED = (
 # What each step writes to, as people know it.
 _TARGETS = {
     "materials": "读取工作项里的文件",
+    "retire": "撤回原字段中的本轮结果",
     "clear": "清空「PPAP 审核结论」",
     "conclusion": "写入「PPAP 审核结论」",
     "clear_conclusion": "清空「PPAP 审核结论」",
@@ -77,9 +78,9 @@ def material_selection(files: Sequence[Mapping]) -> list[tuple[str, str, str, bo
     return sorted((file["field_key"], file["uid"], file["type_code"], file["reference"]) for file in files)
 
 
-def basis_key(customer: str | None, files: Sequence[Mapping]) -> str:
+def basis_key(customer: str | None, files: Sequence[Mapping], scope: Mapping | None = None) -> str:
     """The standard and full input selection of an audit."""
-    return hashlib.sha256(json.dumps([customer, material_selection(files)], separators=(",", ":")).encode()).hexdigest()[:32]
+    return hashlib.sha256(json.dumps([customer, scope, material_selection(files)], sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
 def void_text(number: int) -> str:
@@ -91,12 +92,6 @@ def refused_reason(step: str, platform: int | None) -> str:
     """Why a step stopped because Feishu Project refused the request, in plain words without its codes."""
     why = next((text for codes, text in _REFUSED if platform in codes), "飞书项目没有收下这次写入")
     return f"{_TARGETS.get(step, '写入工作项')}时，{why}。"
-
-
-def conclusion_option(options: dict[str, str], conclusion: str) -> tuple[str, str] | None:
-    """The option label and ID for the current PPAP conclusion."""
-    label = CONCLUSION_LABELS[conclusion]
-    return (label, value) if (value := options.get(label)) else None
 
 
 def step_id(round_id: str, phase: str, step: str, writer: str, detail: str = "") -> str:
@@ -113,11 +108,10 @@ def _settle(write: Callable[[], object], landed: Callable[[], bool]) -> str:
     except MeegoError as exc:
         if not exc.unknown:
             raise
-        try:
-            return "written" if landed() else "unknown"
-        except MeegoError:
-            return "unknown"
-    return "written"
+    try:
+        return "written" if landed() else "unknown"
+    except MeegoError:
+        return "unknown"
 
 
 def _body(text: str) -> str:
@@ -146,40 +140,67 @@ def _later_round(current: str, number: int) -> bool:
 class Steps:
     """The writes of one round to one work item, each as one person (``user_key``) through the plugin's client."""
 
-    def __init__(self, client, item: WorkItemRef, round_id: str, phase: str):
+    def __init__(self, client, item: WorkItemRef, round_id: str, phase: str, contract: Mapping, delivery: Mapping | None = None):
+        self.contract = contract
+        self.delivery = delivery
+        self.outputs = delivery["outputs"] if delivery else contract["outputs"]
+        self._catalogs: dict[str, list[dict]] = {}
         self.client, self.item, self.round_id, self.phase = client, item, round_id, phase
 
     def _key(self, user_key: str, step: str, detail: str = "") -> str:
+        if self.delivery:
+            detail = f"{self.delivery['revision']}:{detail}"
         return step_id(self.round_id, self.phase, step, user_key, detail)
 
-    def materials(self, user_key: str, kept: Sequence[Mapping] | None, bound: Mapping[str, Mapping], *, standards: tuple[str, str | None]) -> dict:
-        """Read the work item again and compare the full basis under the frozen and current standards."""
-        original, current_standard = standards
-        listed = self.client.work_item_files(user_key, self.item, bound)
-        # A field absent from this writer's catalogue does not establish that its attachment changed.
-        omitted = bound.keys() - set(listed["bound_field_keys"])
-        if not listed["audit_fields_available"] or any(file["field_key"] in omitted for file in kept or ()):
+    def materials(self, kept: Sequence[Mapping], current: Mapping | None, listed: Mapping) -> dict:
+        """Compare genuine changes to the submission separately from changes to its delivery targets."""
+        if current is None:
+            return {"state": "checked", "changed": True, "basis": basis_key(None, [])}
+        bound = {row["field_key"] for row in current["type_fields"]}
+        omitted = bound.difference(listed["bound_field_keys"])
+        if not listed["audit_fields_available"] or any(file["field_key"] in omitted for file in kept):
+            # A writer's limited view cannot invalidate the round.
             raise MeegoError("meego_audit_fields_unavailable", refusal="permission")
-        basis = basis_key(current_standard, listed["files"])
-        return {"state": "checked", "changed": kept is not None and basis != basis_key(original, kept), "basis": basis}
+        basis = basis_key(current["customer"], listed["files"], current["scope"])
+        return {
+            "state": "checked",
+            "changed": basis != basis_key(self.contract["customer"], kept, self.contract["scope"]),
+            "basis": basis,
+            "paused": self.outputs != current["outputs"],
+        }
 
-    def _supplier_fields(self, user_key: str) -> tuple[dict | None, dict[str, str]]:
-        catalog = self.client.field_catalog(user_key, self.item.project_key, self.item.work_item_type_key)
-        field, _ = OPINION.resolve(catalog)
-        return field, note_fields(catalog)
+    def _field(self, user_key: str, key: str, kind: str) -> dict:
+        if user_key not in self._catalogs:
+            self._catalogs[user_key] = self.client.field_catalog(user_key, self.item.project_key, self.item.work_item_type_key)
+        matches = [field for field in self._catalogs[user_key] if field["field_key"] == key]
+        if not matches:
+            raise MeegoError("meego_output_unavailable", refusal="permission")
+        if len(matches) != 1 or matches[0].get("is_obsoleted") or matches[0]["field_type_key"] != kind:
+            raise MeegoError("meego_output_invalid", refusal="request", platform=30009)
+        return matches[0]
+
+    def _result_field(self, user_key: str) -> dict:
+        return self._field(user_key, self.outputs["conclusion"]["field_key"], "select")
+
+    def _text_key(self, user_key: str, role: str) -> str:
+        key = self.outputs[role]
+        self._field(user_key, key, "multi_text")
+        return key
 
     def _reader_sees(self, reader_key: str, materials: Sequence[Mapping] | None, expected: Mapping[str, str]) -> bool:
         """Check the submitter, never the writer, against the original field/file pairs and visible text."""
         if not reader_key or not materials:
             return False
-        fields = {file["field_key"] for file in materials}
+        bound = {row["field_key"]: row for row in self.contract["type_fields"]}
         try:
-            held = self.client.field_values(reader_key, self.item, [*fields, *expected])
+            listed = self.client.work_item_files(reader_key, self.item, bound, scope=self.contract["scope"])
+            if not sources_visible(materials, listed["visible_sources"]):
+                return False
+            held = self.client.field_values(reader_key, self.item, list(expected))
         except MeegoError:
             # A different writer cannot grant the submitter access.
             return False
-        visible = {(key, str(file["uid"])) for key in fields if isinstance(held.get(key), list) for file in held[key] if isinstance(file, Mapping) and file.get("uid") and file.get("name")}
-        return sources_visible(materials, visible) and all(_plain(held.get(key)) == text for key, text in expected.items())
+        return all(_plain(held.get(key)) == text for key, text in expected.items())
 
     def _write_text(
         self,
@@ -245,7 +266,7 @@ class Steps:
             if _body(self.client.field_text(user_key, self.item, key)) != expected:
                 return {"state": "unknown"}
             state = "written"
-        receipt = {"state": state}
+        receipt: dict = {"state": state, "digest": text_digest(expected)}
         if any(expected == _body(notice) for notice in notices):
             receipt["notice_field"] = key
         if adjacent:
@@ -265,6 +286,7 @@ class Steps:
                 if pending():
                     return {"state": "unknown", "attachments": "unknown"}
             receipt["attachments"] = "written" if updates else "unchanged"
+            receipt["feedback"] = {target: text_digest(text.replace("**", "")) for target, text in adjacent.items() if text}
         if reader_key is not None and (state == "written" or adjacent):
             delivered = {target: _body(text.replace("**", "")) for target, text in adjacent.items() if text}
             if not self._reader_sees(reader_key, materials, {key: expected, **delivered}):
@@ -276,7 +298,6 @@ class Steps:
         user_key: str,
         markdown: str,
         number: int,
-        standard: StandardField = OPINION,
         step: str = "opinion",
         *,
         notes: Mapping[str, str] | None = None,
@@ -286,16 +307,14 @@ class Steps:
         materials: Sequence[Mapping] | None = None,
     ) -> dict:
         """Verify the complete record. Never replace a later decision or invalidation on a retry."""
+        key = self._text_key(user_key, step)
         adjacent: dict[str, str] = {}
-        if standard is OPINION:
-            field, destinations = self._supplier_fields(user_key)
-            adjacent = {target: (notes or {}).get(source, "") for source, target in destinations.items()}
+        if step == "opinion":
+            destinations = self.outputs["feedback"]
+            for source, target in destinations.items():
+                self._field(user_key, target, "multi_text")
+                adjacent[target] = (notes or {}).get(source, "")
             note_notices = {target: note_notices[source] for source, target in destinations.items() if note_notices and source in note_notices}
-        else:
-            field = self.client.standard_field(user_key, self.item, standard)
-        if field is None:
-            return {"state": "not_configured"}
-        key = str(field["field_key"])
 
         current = self.client.field_text(user_key, self.item, key)
         if _later_round(current, number):
@@ -322,15 +341,13 @@ class Steps:
         gives what was recorded. Tried again later, a value other than that was set by a person since the round was
         accepted (PPAP writes nothing else there meanwhile): it stays, as the round's result will leave it too.
         """
-        field = self.client.standard_field(user_key, self.item, CONCLUSION)
-        if field is None:
-            return {"state": "not_configured"}
+        field = self._result_field(user_key)
         key = str(field["field_key"])
         current = self.client.field_option(user_key, self.item, key)
         start = before(current)
         if current is None:
             return {"state": "unchanged"}
-        if current != start:
+        if current != start or current not in self.outputs["conclusion"]["options"].values():
             return {"state": "kept", "label": next((label for label, option in active_options(field).items() if option == current), None)}
         return {"state": _settle(lambda: self.client.set_field(user_key, self.item, key, None, self._key(user_key, "conclusion")), lambda: self.client.field_option(user_key, self.item, key) is None)}
 
@@ -340,19 +357,19 @@ class Steps:
         ``baseline`` gives what the field held when this round began as PPAP saw it (None once cleared); told what the
         field holds now, it records that as the baseline when nothing was known yet.
         """
-        field = self.client.standard_field(user_key, self.item, CONCLUSION)
-        if field is None:
-            return {"state": "not_configured"}
-        key, options = str(field["field_key"]), active_options(field)
-        target = conclusion_option(options, conclusion)
-        if target is None:
-            return {"state": "not_configured", "reason": "option_missing"}
+        field = self._result_field(user_key)
+        key = field["field_key"]
+        labels = {value: label for label, value in active_options(field).items()}
+        option = self.outputs["conclusion"]["options"][conclusion]
+        if option not in labels:
+            raise MeegoError("meego_option_unavailable", refusal="request", platform=20050)
+        target = (labels[option], option)
         current = self.client.field_option(user_key, self.item, key)
         if current == target[1]:
             return {"state": "unchanged", "label": target[0]}
         before = baseline(current)
-        if current is not None and current != before:
-            return {"state": "kept", "label": next((label for label, option in options.items() if option == current), None)}
+        if current is not None and (current != before or current not in self.outputs["conclusion"]["options"].values()):
+            return {"state": "kept", "label": labels.get(current)}
         state = _settle(lambda: self.client.set_field(user_key, self.item, key, target, self._key(user_key, "conclusion")), lambda: self.client.field_option(user_key, self.item, key) == target[1])
         return {"state": state, "label": target[0]}
 
@@ -360,26 +377,26 @@ class Steps:
         """Result of a round whose materials changed since it was submitted, or that did not run to its end: no
         conclusion is written. A value the field held as the round began is cleared, so it is not taken for this round's;
         one a person set since stays."""
-        field = self.client.standard_field(user_key, self.item, CONCLUSION)
-        if field is None:
-            return {"state": "not_configured"}
+        field = self._result_field(user_key)
         key = str(field["field_key"])
         current = self.client.field_option(user_key, self.item, key)
         if current is None:
             return {"state": "withheld"}
-        if current != baseline(current):
+        if current != baseline(current) or current not in self.outputs["conclusion"]["options"].values():
             return {"state": "kept", "label": next((label for label, option in active_options(field).items() if option == current), None)}
         state = _settle(lambda: self.client.set_field(user_key, self.item, key, None, self._key(user_key, "withhold")), lambda: self.client.field_option(user_key, self.item, key) is None)
         return {"state": "withheld" if state == "written" else state}
 
-    def clear_conclusion(self, user_key: str, seen: str) -> dict:
+    def clear_conclusion(self, user_key: str, seen: str, expected: str | None) -> dict:
         """Clear a stale conclusion with an idempotency key for the changed basis."""
-        field = self.client.standard_field(user_key, self.item, CONCLUSION)
-        if field is None:
-            return {"state": "not_configured"}
-        key = str(field["field_key"])
-        if self.client.field_option(user_key, self.item, key) is None:
+        if expected is None:
+            return {"state": "kept"}
+        key = self._result_field(user_key)["field_key"]
+        current = self.client.field_option(user_key, self.item, key)
+        if current is None:
             return {"state": "unchanged"}
+        if current != expected:
+            return {"state": "kept"}
         return {
             "state": _settle(
                 lambda: self.client.set_field(user_key, self.item, key, None, self._key(user_key, "clear_conclusion", seen)),
@@ -387,34 +404,77 @@ class Steps:
             )
         }
 
+    def rebind_receipts(self, receipts: Mapping, target: Mapping) -> dict:
+        keep = {"materials": {**receipts["materials"], "paused": False}}
+        for role in ("opinion", "checks", "conclusion"):
+            if role == "opinion" and self.outputs["feedback"] != target["feedback"]:
+                continue
+            if role in receipts and self.outputs[role] == target[role]:
+                keep[role] = receipts[role]
+        return keep
+
+    def retire(self, user_key: str, delivered: Mapping, confirmation: Mapping) -> dict:
+        """Only withdraw exact receipts from fields no longer used for the same purpose."""
+        target = confirmation["outputs"]
+        revision = str(confirmation["revision"])
+        if self.outputs["conclusion"] != target["conclusion"] and delivered.get("conclusion"):
+            key = self.outputs["conclusion"]["field_key"]
+            if self.client.field_option(user_key, self.item, key) == delivered["conclusion"]:
+                result = self.clear_conclusion(user_key, revision, delivered["conclusion"])
+                if result["state"] == "unknown":
+                    return result
+        obsolete = {}
+        for role in ("opinion", "checks"):
+            if self.outputs[role] != target[role] and (digest := delivered.get(role, {}).get("digest")):
+                obsolete[self.outputs[role]] = digest
+        feedback = delivered.get("opinion", {}).get("feedback", {})
+        for source, key in self.outputs["feedback"].items():
+            if key != target["feedback"].get(source) and key in feedback:
+                obsolete[key] = feedback[key]
+        if not obsolete:
+            return {"state": "unchanged"}
+        held = self.client.field_values(user_key, self.item, list(obsolete))
+        remove = {key: "" for key, digest in obsolete.items() if text_digest(_plain(held.get(key))) == digest}
+        if not remove:
+            return {"state": "kept"}
+        detail = revision + ":" + ",".join(sorted(remove))
+        state = _settle(
+            lambda: self.client.set_rich_fields(user_key, self.item, remove, self._key(user_key, "retire", detail)),
+            lambda: not any(_plain(value) for value in self.client.field_values(user_key, self.item, list(remove)).values()),
+        )
+        return {"state": state}
+
     def notice(
         self,
         user_key: str,
         number: int,
         seen: str,
-        standard: StandardField = OPINION,
         step: str = "notice",
         *,
+        delivered: Mapping,
         remember: Callable[[str, str], str],
     ) -> dict:
         """Mark the written opinion or checks as stale while preserving the original text."""
-        adjacent: dict[str, str] = {}
-        if standard is OPINION:
-            field, destinations = self._supplier_fields(user_key)
-            adjacent = dict.fromkeys(destinations.values(), "")
-        else:
-            field = self.client.standard_field(user_key, self.item, standard)
-        if field is None:
-            return {"state": "not_configured"}
-        key, line = str(field["field_key"]), void_text(number)
+        if not delivered.get("digest"):
+            return {"state": "kept"}
+        key = self._text_key(user_key, "opinion" if step == "notice" else "checks")
+        line = void_text(number)
         current = self.client.field_markdown(user_key, self.item, key)
-        if _later_round(current, number):
-            return {"state": "unknown"}
+        plain = current.replace("**", "")
+        adjacent: dict[str, str] = {}
+        if feedback := delivered.get("feedback"):
+            held = self.client.field_values(user_key, self.item, list(feedback))
+            adjacent = {target: "" for target, digest in feedback.items() if text_digest(_plain(held.get(target))) == digest}
+        if text_digest(plain) != delivered["digest"] and not _body(plain).startswith(line):
+            # A manual edit is not ours to relabel. Independently withdraw our unmodified attachment notes.
+            if not adjacent:
+                return {"state": "kept"}
+            return self._write_text(user_key, key, current, step, plain, adjacent, seen=seen)
         # A progress marker has no evidence to retain. Never strip a phrase inside a real opinion.
         prior = "" if _body(current.replace("**", "")) == open_mark(number) else current
         markdown = prior if line in prior.partition("\n")[0] else f"**{line}**\n" + (f"\n{prior}" if prior.strip() else "")
         # Preserve evidence across lost replies. A truncated notice cannot become its own baseline.
-        digest = hashlib.sha256(_body(markdown.replace("**", "")).encode()).hexdigest()
+        digest = text_digest(markdown.replace("**", ""))
         if remember(step, digest) != digest:
             return {"state": "unknown"}
         return self._write_text(user_key, key, markdown, step, current.replace("**", ""), adjacent, seen=seen)

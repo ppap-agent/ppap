@@ -17,7 +17,6 @@ from datetime import datetime
 
 import httpx
 
-from product.meego_fields import StandardField, own
 from product.settings import MeegoConfigurationInstallation, Settings
 
 TIMEOUT = httpx.Timeout(20.0)
@@ -292,31 +291,34 @@ class MeegoClient:
             raise MeegoError("meego_field_failed")
         return data
 
-    def work_item_files(self, user_key: str, item: WorkItemRef, bound: Mapping[str, Mapping]) -> dict:
-        """The files this work item holds in the attachment fields the space bound, and a count of those in the others.
+    def work_item_row(self, user_key: str, item: WorkItemRef, *, workflow: bool) -> dict:
+        query: dict = {"work_item_ids": [int(item.work_item_id)]}
+        if workflow:
+            query["expand"] = {"need_workflow": True}
+        payload = self._post(f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/query", query, user_key, "work_item")
+        return _item_row(payload, item)
 
-        ``bound`` is the space's choice per field key: ``{"type_code", "reference"}``. The field decides what a file is,
-        so every file carries its field's key and name, the type and whether it is only compared against. Fields come in
-        ``bound``'s order, files in the field's. ``bound_field_keys`` are the bound fields this work item type still has
-        as attachment fields. An empty field may be absent from the item's values even when the catalogue lists it.
-        ``audit_fields_available`` checks the definitions of fields bound for audit; references are optional.
-        ``others`` counts, without reading any, the files in attachment fields that are neither
-        bound nor PPAP's own, so a reviewer is told which fields nobody audited.
-        """
-        payload = self._post(
-            f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/query",
-            {"work_item_ids": [int(item.work_item_id)]},
-            user_key,
-            "work_item",
-        )
-        row = _item_row(payload, item)
-        # Work-item values need not repeat a field's name; the type's definitions give it, and say which fields are
-        # attachments and which are PPAP's own.
-        definitions = {
-            f["field_key"]: f for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key) if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted") and not own(f)
-        }
+    def work_item_files(self, user_key: str, item: WorkItemRef, bound: Mapping[str, Mapping], *, scope: Mapping, row: dict | None = None) -> dict:
+        """Read only the chosen form. The instance defines its form fields, the catalog their types."""
+        node_scope = scope["kind"] == "node"
+        if row is None:
+            row = self.work_item_row(user_key, item, workflow=node_scope)
+        fields = row["fields"]
+        if node_scope:
+            workflow = row.get("workflow_infos")
+            nodes = workflow.get("workflow_nodes") if isinstance(workflow, dict) else None
+            if str(row.get("template_id")) != scope["template_id"] or not isinstance(nodes, list):
+                raise MeegoError("meego_work_item_failed")
+            matches = [node for node in nodes if isinstance(node, dict) and str(node.get("id")) == scope["node_id"]]
+            if len(matches) != 1 or not isinstance(matches[0].get("fields"), list):
+                raise MeegoError("meego_work_item_failed")
+            fields = matches[0]["fields"]
+        definitions = {f["field_key"]: f for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key) if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted")}
+        if node_scope:
+            included = {f.get("field_key") for f in fields if isinstance(f, dict)}
+            definitions = {key: f for key, f in definitions.items() if key in included}
         held: dict[str, list[dict]] = {}
-        for field in row["fields"]:
+        for field in fields:
             if not isinstance(field, dict) or field.get("field_key") not in definitions:
                 continue
             key, values = field["field_key"], field.get("field_value")
@@ -350,6 +352,7 @@ class MeegoClient:
             "name": str(row.get("name") or ""),
             "files": files,
             "bound_field_keys": present,
+            "watch_field_keys": list(definitions),
             "visible_sources": {(key, str(file["uid"])) for key, values in held.items() for file in values},
             "audit_fields_available": audit_fields_available,
             "others": others,
@@ -420,11 +423,6 @@ class MeegoClient:
         except httpx.HTTPError:
             raise MeegoError(f"meego_{stage}_failed", unknown=True) from None
         return self._json(response, stage)
-
-    def standard_field(self, user_key: str, item: WorkItemRef, standard: StandardField) -> dict | None:
-        """The space's field for one PPAP role on this work item type, or None when the space has no usable one."""
-        chosen, _ = standard.resolve(self.field_catalog(user_key, item.project_key, item.work_item_type_key))
-        return chosen
 
     def update_field_options(self, user_key: str, project_key: str, type_key: str, field_key: str, changes: list[dict], idempotency: str) -> None:
         """Add or rename options of a select field: /b/helpcenter/1p8d7djs/tcu33puw (action 0 adds, 1 renames keeping the ID).

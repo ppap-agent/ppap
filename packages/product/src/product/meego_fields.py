@@ -1,17 +1,12 @@
-"""PPAP field roles shared by the installer and the server's writeback (ADR 0003).
-
-A space has three standard fields on a work item type: the round's 「PPAP 审核结论」 (a single select PPAP writes 符合 /
-不符合 / 待审核), 「PPAP 审核意见」 (rich text holding the latest round's record for the
-supplier) and 「PPAP 核对项」 (rich text for items requiring human judgment). Files come from
-the work item's attachment fields, each bound to a document type in the space's settings. PPAP output attachments use
-a ``ppap_`` alias and per-attachment feedback uses ``ppap_fix_``.
-"""
+"""Field definitions for explicit provisioning. Runtime delivery uses saved IDs."""
 
 from collections import Counter
 from dataclasses import dataclass
 
+from product.opinion_sheet import CONCLUSION_LABELS
+
 # CreateField accepts custom labels; Feishu assigns option IDs. Writeback uses the IDs in the read-back definition.
-CONCLUSION_OPTIONS = ("符合", "不符合", "待审核")
+CONCLUSION_OPTIONS = tuple(CONCLUSION_LABELS[state] for state in ("PASS", "NG", "UNKNOWN"))
 # Each option's colour when PPAP creates it (颜色名-1 light, -3 deep: /b/helpcenter/1p8d7djs/3ywaejjy). A space's own
 # colours stand: an existing option is never recoloured.
 CONCLUSION_COLORS = {"符合": "green-1", "不符合": "red-1", "待审核": "orange-1"}
@@ -27,13 +22,6 @@ def active_options(field: dict) -> dict[str, str]:
     labels = Counter(o["label"] for o in candidates)
     ids = Counter(o["value"] for o in candidates if isinstance(o.get("value"), str))
     return {o["label"]: o["value"] for o in candidates if labels[o["label"]] == 1 and o.get("is_disabled") == 2 and isinstance(o.get("value"), str) and o["value"].strip() and ids[o["value"]] == 1}
-
-
-def option_color(field: dict, value: str | None) -> str | None:
-    """The colour Feishu Project keeps for the option ``value`` names (such as "red-1"), from the field's definition."""
-    options = field.get("options")
-    found = [o.get("color") for o in options if isinstance(o, dict) and o.get("value") == value] if value and isinstance(options, list) else []
-    return found[0] if len(found) == 1 and isinstance(found[0], str) and found[0] else None
 
 
 def _labelled(field: dict) -> set[str]:
@@ -69,25 +57,21 @@ class StandardField:
             body.update(value_type=0, field_value=[{"label": label, "color": CONCLUSION_COLORS[label]} for label in CONCLUSION_OPTIONS])
         return body
 
-    def matches(self, field: dict) -> bool:
-        return field.get("field_alias") == self.alias or field.get("field_name") == self.name
-
     def resolve(self, fields: list[dict]) -> tuple[dict | None, str | None]:
-        matches = [f for f in fields if self.matches(f)]
+        """Only reconcile the unique creation alias. A matching title proves nothing."""
+        matches = [f for f in fields if f.get("field_alias") == self.alias]
         if not matches:
+            if any(f.get("field_name") == self.name for f in fields):
+                return None, "已有同名字段，请检查类型并手动选择。"
             return None, None
         if len(matches) != 1:
-            return None, "字段名称或对接标识匹配到多个字段，请在飞书字段管理中核对。"
-        f = matches[0]
-        if any(other != self and other.matches(f) for other in STANDARDS):
-            return None, "同一字段的名称和对接标识属于不同 PPAP 用途。"
-        if f.get("is_obsoleted") or not f.get("field_key"):
+            return None, "对接标识不唯一，请在飞书字段管理中核对。"
+        field = matches[0]
+        if field.get("is_obsoleted") or not field.get("field_key"):
             return None, "字段已停用或无可用标识。"
-        if f.get("field_type_key") != self.kind:
+        if field.get("field_type_key") != self.kind:
             return None, "现有字段的类型不是" + KINDS[self.kind]
-        if f.get("field_alias") not in (None, "", self.alias):
-            return None, f"现有字段的对接标识不符，需要 {self.alias}。"
-        return f, None
+        return field, None
 
     def inspect(self, fields: list[dict]) -> dict:
         def row(state: str, detail: str) -> dict:
@@ -109,11 +93,3 @@ CONCLUSION = StandardField("ppap_conclusion", "PPAP 审核结论", "select")
 OPINION = StandardField("ppap_opinion", "PPAP 审核意见", "multi_text")
 CHECKS = StandardField("ppap_checks", "PPAP 核对项", "multi_text")
 STANDARDS = (CONCLUSION, OPINION, CHECKS)
-
-
-def own(field: dict) -> bool:
-    """Identify the standard fields, PPAP output attachments, and attachment feedback."""
-    alias = field.get("field_alias") or ""
-    return any(standard.matches(field) for standard in STANDARDS) or (
-        isinstance(alias, str) and (alias.startswith("ppap_fix_") or (field.get("field_type_key") == "multi_file" and alias.startswith("ppap_")))
-    )

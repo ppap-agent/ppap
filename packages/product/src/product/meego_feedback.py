@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from collections.abc import Mapping, Sequence
 
@@ -30,15 +31,32 @@ def checks_notices(number: int, sheet: Sheet) -> tuple[str, ...]:
     return _notices(checks_title(number, len(sheet.checks)), [(c.file or c.document or "其他核对项", c.number, c.location) for c in sheet.checks])
 
 
-def check_groups(sheet: Sheet, number: int, native: str, *, notice: bool = False) -> list[dict]:
+def text_digest(text: str) -> str:
+    """Feishu normalizes rich-text paragraph spacing. Preserve all words, numbers and punctuation."""
+    return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
+
+
+def check_groups(
+    sheet: Sheet,
+    number: int,
+    native: str,
+    *,
+    digest: str | None,
+    notice: bool = False,
+    materials: Sequence[Mapping] | None = None,
+    files: Sequence[Mapping] = (),
+) -> list[dict]:
     """Only expand the written representation still visible to this reader."""
+    if not digest or text_digest(native) != digest:
+        return []
     expected = checks_notices(number, sheet) if notice else (render_checks(number, sheet).replace("**", ""),)
     if not any(native.split() == text.split() for text in expected):
         return []
-    groups: dict[tuple[str | None, str | None], dict] = {}
+    names = attachment_names(materials, files)
+    groups: dict[str | None, dict] = {}
     for entry in sheet.checks:
         group = groups.setdefault(
-            (entry.document, entry.file),
+            entry.file_version_id,
             {
                 "key": entry.number,
                 "kind": "check",
@@ -48,6 +66,8 @@ def check_groups(sheet: Sheet, number: int, native: str, *, notice: bool = False
                 "rows": [],
             },
         )
+        if entry.file_version_id and (name := names.get(entry.file_version_id)):
+            group["field_name"] = name
         group["rows"].append({"kind": "check", "number": entry.number, "location": entry.location, "check": entry.check})
         group["count"] += 1
     return list(groups.values())
@@ -62,13 +82,15 @@ def identify_originals(materials: list[dict], versions: Mapping[str, FileVersion
         positions[file["field_key"]] += 1
         name = _clean(file["name"])
         version = versions.get(file["uid"])
-        if names[name] < 2 or version is None:
+        if version is None:
+            continue
+        file["file_version_id"] = version.id
+        if names[name] < 2:
             continue
         size = version.byte_size
         amount = f"{size / 1024:.1f} KB" if size < 1024**2 else f"{size / 1024**2:.1f} MB"
         if size < 1024:
             amount = f"{size} B"
-        file["file_version_id"] = version.id
         same.setdefault(f"{name} · {amount}", []).append((file, positions[file["field_key"]]))
     for label, matches in same.items():
         fields = {file["field_key"] for file, _ in matches}
@@ -77,18 +99,19 @@ def identify_originals(materials: list[dict], versions: Mapping[str, FileVersion
             file["display_name"] = label if len(matches) == 1 else f"{label} · 提交时{field}第 {position} 份"
 
 
-def attachment_label(material: Mapping) -> str:
-    return _clean(material.get("display_name") or material.get("name"))
-
-
 def attachment_targets(materials: Sequence[Mapping] | None) -> dict[str, str]:
-    """Never guess when a sheet label still matches more than one original."""
+    """Only an unambiguous audited version can address an attachment field."""
     targets: dict[str, str] = {}
     for material in materials or ():
-        name = attachment_label(material)
-        if name:
-            targets[name] = "" if name in targets or material.get("reference") else str(material.get("field_key") or "")
-    return {name: key for name, key in targets.items() if key}
+        if version := material.get("file_version_id"):
+            targets[version] = "" if version in targets or material.get("reference") else material["field_key"]
+    return {version: key for version, key in targets.items() if key}
+
+
+def attachment_names(materials: Sequence[Mapping] | None, files: Sequence[Mapping]) -> dict[str, str]:
+    """Use the accepted version to select the field and the current reader's view to name it."""
+    names = {file["field_key"]: file["field_name"] for file in files}
+    return {version: names[key] for version, key in attachment_targets(materials).items() if names.get(key)}
 
 
 def attachment_notices(number: int, materials: Sequence[Mapping] | None, sheet: Sheet | None) -> dict[str, tuple[str, ...]]:
@@ -96,7 +119,7 @@ def attachment_notices(number: int, materials: Sequence[Mapping] | None, sheet: 
     entries: dict[str, list[tuple[str, str, str]]] = {}
     if sheet:
         for group in sheet.groups:
-            if group.kind == "file" and group.file and (key := targets.get(group.file)):
+            if group.kind == "file" and group.file and (key := targets.get(group.file_version_id or "")):
                 for row in group.rows:
                     entries.setdefault(key, []).append((group.file, row.number, row.location if isinstance(row, Row) else row.target_document))
     return {key: _notices(f"第 {number} 轮附件意见", rows) for key, rows in entries.items()}
@@ -109,7 +132,7 @@ def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet:
     if sheet:
         owners = {(group.key, row.number): (group.file, row) for group in sheet.groups for row in group.rows if isinstance(row, Row)}
         for group in sheet.groups:
-            key = targets.get(group.file or "")
+            key = targets.get(group.file_version_id or "")
             if not key or group.kind != "file" or not group.rows:
                 continue
             lines = parts.setdefault(key, [])
@@ -135,15 +158,3 @@ def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet:
                 if row.basis:
                     lines.append(inert(row.basis))
     return {key: "\n\n".join(lines) + "\n" for key, lines in parts.items()}
-
-
-def note_fields(catalog: Sequence[Mapping]) -> dict[str, str]:
-    """Only explicit, unambiguous aliases. Never discover a write target by its translated name."""
-    active = [f for f in catalog if f.get("field_key") and not f.get("is_obsoleted")]
-    attachments = {f["field_key"] for f in active if f.get("field_type_key") == "multi_file"}
-    aliases: dict[str, list[Mapping]] = {}
-    for field in active:
-        alias = field.get("field_alias") or ""
-        if alias.startswith("ppap_fix_"):
-            aliases.setdefault(alias.removeprefix("ppap_fix_"), []).append(field)
-    return {source: fields[0]["field_key"] for source, fields in aliases.items() if source in attachments and len(fields) == 1 and fields[0]["field_type_key"] == "multi_text"}

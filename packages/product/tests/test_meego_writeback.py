@@ -5,13 +5,13 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from product.meego import MeegoClient, MeegoError, WorkItemRef, work_item, work_item_url
-from product.meego_fields import CHECKS, CONCLUSION_OPTIONS
+from product.meego_feedback import text_digest
+from product.meego_fields import CONCLUSION_OPTIONS
 from product.meego_writeback import (
     DONE,
     Steps,
     basis_key,
     checks_marks,
-    conclusion_option,
     open_text,
     run,
     step_id,
@@ -27,12 +27,13 @@ OPTIONS = [{"label": label, "value": str(701 + index), "is_disabled": 2} for ind
 IDS = {option["label"]: option["value"] for option in OPTIONS}
 # What the space binds: one attachment field audited as a document type, one only compared against.
 BOUND = {"f_plan": {"type_code": "T11", "reference": False}, "f_drawing": {"type_code": "图纸", "reference": True}}
+OUTPUTS = {"conclusion": {"field_key": "f_conclusion", "options": {"PASS": "701", "NG": "702", "UNKNOWN": "703"}}, "opinion": "f_opinion", "checks": "f_checks", "feedback": {}}
+CONTRACT = {"customer": "uaes", "scope": {"kind": "work_item"}, "type_fields": [{"field_key": key, **row} for key, row in BOUND.items()], "outputs": OUTPUTS}
+WITH_FEEDBACK = {**CONTRACT, "outputs": {**OUTPUTS, "feedback": {"f_plan": "feedback"}}}
 DEFINITIONS = [
     {"field_key": "f_plan", "field_name": "7. 控制计划", "field_type_key": "multi_file"},
     {"field_key": "f_conclusion", "field_alias": "ppap_conclusion", "field_name": "PPAP 审核结论", "field_type_key": "select", "options": OPTIONS},
     {"field_key": "f_opinion", "field_alias": "ppap_opinion", "field_name": "PPAP 审核意见", "field_type_key": "multi_text"},
-    # Left from an earlier version: never written.
-    {"field_key": "f_sheet", "field_alias": "ppap_opinion_sheet", "field_name": "PPAP 意见表", "field_type_key": "multi_file"},
 ]
 
 
@@ -64,9 +65,6 @@ class WorkItem:
     def field_catalog(self, user_key, project_key, type_key):
         return self.definitions
 
-    def standard_field(self, user_key, item, standard):
-        return standard.resolve(self.definitions)[0]
-
     def field_option(self, user_key, item, key):
         return self.values.get(key)
 
@@ -82,12 +80,13 @@ class WorkItem:
     def field_markdown(self, user_key, item, key):
         return self.values.get(key) or ""
 
-    def work_item_files(self, user_key, item, bound):
+    def work_item_files(self, user_key, item, bound, *, scope=None):
         hidden = self.hidden_fields.get(user_key, set())
         present = bound.keys() - hidden
         files = [{"uid": uid, "name": uid + ".xlsx", "field_key": key, **bound[key]} for key, uid in self.materials if key in present]
         return {
             "files": files,
+            "visible_sources": {(file["field_key"], file["uid"]) for file in files},
             "bound_field_keys": list(present),
             "audit_fields_available": all(details["reference"] or key in present for key, details in bound.items()),
         }
@@ -104,7 +103,7 @@ class WorkItem:
 
 def result_steps(host: WorkItem, opinion, number: int, baseline):
     """The result writeback's steps in order, as the API runs them."""
-    steps = Steps(host, ITEM, ROUND, "result")
+    steps = Steps(host, ITEM, ROUND, "result", CONTRACT)
 
     incomplete = opinion.conclusion == "INCOMPLETE"
 
@@ -144,13 +143,13 @@ def test_open_clears_the_conclusion_and_a_person_s_later_value_is_kept_by_the_re
     host = WorkItem()
     host.values["f_conclusion"] = IDS["不符合"]
     remembered, before = remembering()
-    opened = Steps(host, ITEM, ROUND, "open")
+    opened = Steps(host, ITEM, ROUND, "open", CONTRACT)
     assert opened.clear("approver", before) == {"state": "written"} and host.values["f_conclusion"] is None
-    assert opened.text("approver", open_text(2), 2) == {"state": "written"}
+    assert opened.text("approver", open_text(2), 2)["state"] == "written"
     assert host.values["f_opinion"] == "**PPAP 第 2 轮审核中**\n" and remembered == {"before": IDS["不符合"]}
     # While the round runs an SQE lets the work item pass.
     host.values["f_conclusion"] = IDS["符合"]
-    kept = Steps(host, ITEM, ROUND, "result").conclusion("approver", "NG", lambda current: None)
+    kept = Steps(host, ITEM, ROUND, "result", CONTRACT).conclusion("approver", "NG", lambda current: None)
     assert kept == {"state": "kept", "label": "符合"} and host.values["f_conclusion"] == IDS["符合"]
 
 
@@ -160,15 +159,15 @@ def test_a_clear_taken_up_again_leaves_what_a_person_set_since_the_round_began()
     host.refuse = {"approver": {"conclusion"}}
     remembered, before = remembering()
     with pytest.raises(MeegoError):
-        Steps(host, ITEM, ROUND, "open").clear("approver", before)
+        Steps(host, ITEM, ROUND, "open", CONTRACT).clear("approver", before)
     assert remembered == {"before": IDS["不符合"]}
     # Before it is tried again a person sets 符合 for this round: it stays.
     host.refuse, host.values["f_conclusion"] = {}, IDS["符合"]
-    assert Steps(host, ITEM, ROUND, "open").clear("approver", before) == {"state": "kept", "label": "符合"}
+    assert Steps(host, ITEM, ROUND, "open", CONTRACT).clear("approver", before) == {"state": "kept", "label": "符合"}
     assert host.values["f_conclusion"] == IDS["符合"] and host.writes == []
     # Still what the round began with: cleared as usual.
     host.values["f_conclusion"] = IDS["不符合"]
-    assert Steps(host, ITEM, ROUND, "open").clear("approver", before) == {"state": "written"} and host.values["f_conclusion"] is None
+    assert Steps(host, ITEM, ROUND, "open", CONTRACT).clear("approver", before) == {"state": "written"} and host.values["f_conclusion"] is None
 
 
 def test_feishu_project_not_answering_stops_the_writeback_without_trying_other_writers():
@@ -193,13 +192,13 @@ def test_without_an_open_clear_the_value_found_first_stands_for_the_round_s_star
         noted.setdefault("baseline", current)
         return noted["baseline"]
 
-    steps = Steps(host, ITEM, ROUND, "result")
+    steps = Steps(host, ITEM, ROUND, "result", CONTRACT)
     assert steps.conclusion("approver", "PASS", baseline) == {"state": "written", "label": "符合"} and host.values["f_conclusion"] == IDS["符合"]
     assert steps.conclusion("approver", "PASS", baseline) == {"state": "unchanged", "label": "符合"}
     assert noted == {"baseline": IDS["不符合"]}
     # An empty field is noted too, so a value a person sets later is not mistaken for the round's start.
     host, noted = WorkItem(), {}
-    Steps(host, ITEM, ROUND, "result").conclusion("approver", "NG", baseline)
+    Steps(host, ITEM, ROUND, "result", CONTRACT).conclusion("approver", "NG", baseline)
     assert noted == {"baseline": None}
 
 
@@ -245,23 +244,27 @@ def test_a_round_that_did_not_run_to_its_end_writes_no_conclusion_and_asks_for_a
     assert host.values["f_conclusion"] is None and receipts["conclusion"]["state"] == "withheld"
     assert host.values["f_opinion"] == "**PPAP 第 2 轮没有审完，请重新提交**\n\n没有审完的文件：控制计划.xlsx。\n"
     # Read again, the opinion is the one: nothing is written twice.
-    assert Steps(host, ITEM, ROUND, "result").text("admin", opinion.markdown, 2) == {"state": "unchanged"}
+    assert Steps(host, ITEM, ROUND, "result", CONTRACT).text("admin", opinion.markdown, 2)["state"] == "unchanged"
 
 
-def test_a_space_without_a_ppap_field_skips_that_step_only():
-    host = WorkItem([definition for definition in DEFINITIONS if definition.get("field_alias") != "ppap_conclusion"])
-    opinion = opinion_of(frozen_round(findings=[]))
+def test_a_missing_delivery_field_cannot_be_replaced_by_a_field_with_the_same_name():
+    host = WorkItem([dict(field, field_key="new") if field["field_key"] == "f_conclusion" else field for field in DEFINITIONS])
     receipts: dict = {}
-    assert run(result_steps(host, opinion, 1, lambda current: None), ["approver"], receipts, lambda done: None)["state"] == "written"
-    assert (receipts["opinion"]["state"], receipts["conclusion"]["state"]) == ("written", "not_configured")
-    # A field of an earlier version is left as it is.
-    assert [what for _, what in host.writes] == ["opinion"] and "f_sheet" not in host.values
+    result = run(result_steps(host, opinion_of(frozen_round()), 1, lambda current: None), ["approver"], receipts, lambda done: None)
+    assert result["state"] == "waiting_writer" and result["step"] == "conclusion"
+    assert "new" not in host.values and "conclusion" not in receipts
 
 
-def test_an_unknown_conclusion_uses_the_standard_option():
-    assert conclusion_option({"符合": "a", "不符合": "b", "待审核": "c"}, "UNKNOWN") == ("待审核", "c")
-    assert conclusion_option({"符合": "a", "不符合": "b", "尚有未确定项": "old"}, "UNKNOWN") is None
-    assert conclusion_option({"尚有未确定项": "old"}, "NG") is None
+def test_decisions_use_the_saved_option_id_despite_renamed_fields_and_options():
+    options = [{"label": "需要复核", "value": "703", "is_disabled": 2}, {"label": "待审核", "value": "other", "is_disabled": 2}]
+    host = WorkItem([{"field_key": "f_conclusion", "field_name": "复核结果", "field_type_key": "select", "options": options}])
+    steps = Steps(host, ITEM, ROUND, "result", CONTRACT)
+    assert steps.conclusion("writer", "UNKNOWN", lambda current: None)["state"] == "written"
+    assert host.values["f_conclusion"] == "703"
+    options[0]["is_disabled"] = 1
+    with pytest.raises(MeegoError, match="meego_option_unavailable"):
+        steps.conclusion("writer", "UNKNOWN", lambda current: None)
+    assert len(host.writes) == 1
 
 
 def test_work_item_references_reject_paths_and_open_at_their_address():
@@ -318,7 +321,7 @@ def test_a_plugin_token_feishu_project_no_longer_takes_or_its_credentials_refuse
     client = MeegoClient(httpx.Client(transport=httpx.MockTransport(reply)), Settings(meego_plugin_id="MII_TOKEN", meego_plugin_secret="secret"))
 
     def read() -> dict:
-        return run([("materials", lambda user_key: Steps(client, ITEM, ROUND, "materials").materials(user_key, None, BOUND))], ["approver", "admin"], {}, lambda done: None)
+        return run([("materials", lambda user_key: client.work_item_files(user_key, ITEM, BOUND, scope=CONTRACT["scope"]))], ["approver", "admin"], {}, lambda done: None)
 
     try:
         # The token it no longer takes is dropped, so the next call fetches another.
@@ -354,7 +357,7 @@ def test_a_refused_request_stops_the_writeback_as_failed_with_a_plain_reason_and
 
 def test_the_idempotency_key_of_a_write_names_its_writer():
     host = WorkItem()
-    steps = Steps(host, ITEM, ROUND, "result")
+    steps = Steps(host, ITEM, ROUND, "result", CONTRACT)
     host.lose = {"opinion"}
     for writer in ("approver", "admin"):
         assert steps.text(writer, "第 2 轮意见", 2)["state"] == "written"
@@ -364,27 +367,27 @@ def test_the_idempotency_key_of_a_write_names_its_writer():
 
 def test_a_changed_basis_clears_the_conclusion_and_keeps_the_original_opinion():
     host = WorkItem()
-    steps = Steps(host, ITEM, ROUND, "materials")
+    steps = Steps(host, ITEM, ROUND, "materials", CONTRACT)
     host.values["f_conclusion"] = IDS["符合"]
-    assert steps.clear_conclusion("admin", "v2") == {"state": "written"} and host.values["f_conclusion"] is None
-    assert steps.clear_conclusion("admin", "v2") == {"state": "unchanged"}
+    assert steps.clear_conclusion("admin", "v2", IDS["符合"]) == {"state": "written"} and host.values["f_conclusion"] is None
+    assert steps.clear_conclusion("admin", "v2", IDS["符合"]) == {"state": "unchanged"}
 
     opinion = "**PPAP 第 1 轮意见 · 需修改 1 处（1 个文件）**\n\n**控制计划.xlsx**\n\n1）件号栏为空 → 按依据条款修改后重新提交。\n"
     host.values["f_opinion"] = opinion
     remembered = {}
-    assert steps.notice("admin", 1, "v2", remember=remembered.setdefault) == {"state": "written"}
+    assert steps.notice("admin", 1, "v2", delivered={"digest": text_digest(opinion.replace("**", ""))}, remember=remembered.setdefault)["state"] == "written"
     assert host.values["f_opinion"] == "**审核依据在第 1 轮之后改过，需要重新提交**\n\n" + opinion
-    assert steps.notice("admin", 1, "v2", remember=remembered.setdefault) == {"state": "unchanged"}
-    assert Steps(host, ITEM, ROUND, "result").text("admin", opinion, 1) == {"state": "kept"}
+    assert steps.notice("admin", 1, "v2", delivered={"digest": text_digest(opinion.replace("**", ""))}, remember=remembered.setdefault)["state"] == "unchanged"
+    assert Steps(host, ITEM, ROUND, "result", CONTRACT).text("admin", opinion, 1) == {"state": "kept"}
 
 
 def test_voiding_an_in_progress_round_replaces_the_placeholder_even_on_retry():
     host = WorkItem()
     host.values["f_opinion"] = open_text(1)
-    steps = Steps(host, ITEM, ROUND, "materials")
+    steps = Steps(host, ITEM, ROUND, "materials", CONTRACT)
     saved = {}
     for _ in range(2):
-        assert steps.notice("admin", 1, "changed", remember=saved.setdefault)["state"] in DONE
+        assert steps.notice("admin", 1, "changed", delivered={"digest": text_digest(open_text(1).replace("**", ""))}, remember=saved.setdefault)["state"] in DONE
         assert void_text(1) in host.values["f_opinion"] and "审核中" not in host.values["f_opinion"]
     assert len(host.writes) == 1
 
@@ -393,17 +396,22 @@ def test_an_audit_checks_its_whole_basis_again_on_each_attempt():
     host = WorkItem()
     host.materials = [("f_plan", "a1"), ("f_drawing", "d0")]
     frozen = host.work_item_files("admin", ITEM, BOUND)["files"]
-    steps = Steps(host, ITEM, ROUND, "result")
+    steps = Steps(host, ITEM, ROUND, "result", CONTRACT)
     receipts = {}
 
     def check(customer, bound):
-        return run([("materials", lambda writer: steps.materials(writer, frozen, bound, standards=("uaes", customer)))], ["admin"], receipts, lambda done: None)
+        return run([("materials", lambda writer: steps.materials(frozen, {**CONTRACT, "customer": customer}, host.work_item_files(writer, ITEM, bound)))], ["admin"], receipts, lambda done: None)
 
     host.materials.reverse()
     check("uaes", BOUND)
     assert receipts["materials"]["changed"] is False
     original = receipts["materials"]["basis"]
-    assert original == basis_key("uaes", frozen)
+    assert original == basis_key("uaes", frozen, CONTRACT["scope"])
+    assert original != basis_key("uaes", frozen, {"kind": "node", "template_id": "1", "node_id": "source"})
+    current = {**CONTRACT, "outputs": {**OUTPUTS, "checks": "new"}}
+    read = steps.materials(frozen, current, host.work_item_files("admin", ITEM, BOUND))
+    assert read["paused"] and not read["changed"] and read["basis"] == original
+    assert steps.materials(frozen, None, {})["changed"]
 
     check("li", BOUND)
     assert receipts["materials"]["changed"] is True and receipts["materials"]["basis"] != original
@@ -425,8 +433,8 @@ def test_a_writer_missing_a_frozen_attachment_field_cannot_void_the_conclusion(h
     host.materials = [("f_plan", "a1"), ("f_drawing", "d0")]
     frozen = host.work_item_files("admin", ITEM, BOUND)["files"]
     host.hidden_fields = {"first": {hidden}}
-    steps = Steps(host, ITEM, ROUND, "materials")
-    writes = [("materials", lambda writer: steps.materials(writer, frozen, BOUND, standards=("uaes", "uaes")))]
+    steps = Steps(host, ITEM, ROUND, "materials", CONTRACT)
+    writes = [("materials", lambda writer: steps.materials(frozen, CONTRACT, host.work_item_files(writer, ITEM, BOUND)))]
     receipts = {}
 
     assert run(writes, ["first"], receipts, lambda done: None)["state"] == "waiting_writer"
@@ -438,7 +446,7 @@ def test_a_writer_missing_a_frozen_attachment_field_cannot_void_the_conclusion(h
 
 def test_a_result_for_changed_materials_writes_no_conclusion_and_leaves_one_a_person_set():
     host = WorkItem()
-    steps = Steps(host, ITEM, ROUND, "result")
+    steps = Steps(host, ITEM, ROUND, "result", CONTRACT)
     assert steps.withhold("approver", lambda current: None) == {"state": "withheld"} and host.writes == []
     # What the field held as the round began is not taken for this round's.
     host.values["f_conclusion"] = IDS["不符合"]
@@ -461,21 +469,23 @@ def test_what_the_sqe_checks_has_its_own_field_written_and_read_back_by_its_own_
     assert opinion.checks_markdown.startswith("**第 2 轮有 1 项待判断。**\n\n2-S1）控制计划（控制计划.xlsx）：")
 
     # Under way, it says so as 「PPAP 审核意见」 does; then the round's own text replaces it, read back by its marks.
-    opened = Steps(host, ITEM, ROUND, "open")
-    assert opened.text("approver", open_text(2), 2, CHECKS, "checks") == {"state": "written"} and host.values["f_checks"] == "**PPAP 第 2 轮审核中**\n"
-    result = Steps(host, ITEM, ROUND, "result")
-    assert result.text("approver", opinion.checks_markdown, 2, CHECKS, "checks") == {"state": "written"}
-    assert host.values["f_checks"] == opinion.checks_markdown and result.text("admin", opinion.checks_markdown, 2, CHECKS, "checks") == {"state": "unchanged"}
+    opened = Steps(host, ITEM, ROUND, "open", CONTRACT)
+    assert opened.text("approver", open_text(2), 2, "checks")["state"] == "written" and host.values["f_checks"] == "**PPAP 第 2 轮审核中**\n"
+    result = Steps(host, ITEM, ROUND, "result", CONTRACT)
+    assert result.text("approver", opinion.checks_markdown, 2, "checks")["state"] == "written"
+    assert host.values["f_checks"] == opinion.checks_markdown and result.text("admin", opinion.checks_markdown, 2, "checks")["state"] == "unchanged"
     # A later round's text is not taken for this one's, nor a round that did not run to its end for another's.
     assert not any(mark in opinion.checks_markdown for mark in checks_marks(12))
     heading = "第 2 轮没有待核对项。"
     assert any(mark in heading for mark in checks_marks(2)) and not any(mark in heading for mark in checks_marks(1))
     assert {what for _, what in host.writes} == {"checks"} and host.keys["checks"].isdisjoint(host.keys.get("opinion", set()))
     # The files change: it opens with the same line as 「PPAP 审核意见」, all it said stays.
-    assert Steps(host, ITEM, ROUND, "materials").notice("admin", 2, "v2", CHECKS, "checks_notice", remember={}.setdefault) == {"state": "written"}
+    withdrawal = Steps(host, ITEM, ROUND, "materials", CONTRACT)
+    delivered = {"digest": text_digest(opinion.checks_markdown.replace("**", ""))}
+    assert withdrawal.notice("admin", 2, "v2", "checks_notice", delivered=delivered, remember={}.setdefault)["state"] == "written"
     assert host.values["f_checks"] == "**审核依据在第 2 轮之后改过，需要重新提交**\n\n" + opinion.checks_markdown
-    # A space that has no such field yet skips the step.
-    assert Steps(WorkItem(), ITEM, ROUND, "result").text("approver", opinion.checks_markdown, 2, CHECKS, "checks") == {"state": "not_configured"}
+    with pytest.raises(MeegoError, match="meego_output_unavailable"):
+        Steps(WorkItem(), ITEM, ROUND, "result", CONTRACT).text("approver", opinion.checks_markdown, 2, "checks")
 
 
 def test_native_capacity_refusal_preserves_the_full_record_for_the_authorized_control():
@@ -499,52 +509,58 @@ def test_native_capacity_refusal_preserves_the_full_record_for_the_authorized_co
         [
             *DEFINITIONS,
             {"field_key": "f_checks", "field_alias": "ppap_checks", "field_type_key": "multi_text"},
-            {"field_key": "feedback", "field_alias": "ppap_fix_f_plan", "field_type_key": "multi_text"},
+            {"field_key": "feedback", "field_type_key": "multi_text"},
         ]
     )
-    steps = Steps(host, ITEM, ROUND, "result")
-    files = [{"field_key": "f_plan", "name": "cp.xlsx"}]
+    steps = Steps(host, ITEM, ROUND, "result", WITH_FEEDBACK)
+    files = [{"field_key": "f_plan", "name": "cp.xlsx", "file_version_id": "plan"}]
     rows = (Row("2-1", "G7", "问题" * 100, "补充", "依据甲"), Row("2-2", "G8", "第二项", "修正", "依据乙"))
-    checks = (Check("2-S1", "控制计划", "cp.xlsx", "G9", "待核对" * 100), Check("2-S2", None, None, "", "确认 [G] < 5%"))
-    sheet = Sheet((Group("file", "file", "控制计划", "cp.xlsx", rows, 2),), checks)
+    checks = (Check("2-S1", "控制计划", "cp.xlsx", "G9", "待核对" * 100, "plan"), Check("2-S2", None, None, "", "确认 [G] < 5%", None))
+    sheet = Sheet((Group("file", "file", "控制计划", "cp.xlsx", rows, 2, "plan"),), checks)
     title = "PPAP 第 2 轮意见 · 需修改 2 处"
     for expected in ("written", "unchanged"):
         result = steps.text("writer", render(sheet, title), 2, notes=attachment_notes(2, files, sheet=sheet), note_notices=attachment_notices(2, files, sheet), notices=opinion_notices(title, sheet))
         assert result["state"] == result["attachments"] == expected
-        receipt = steps.text("writer", render_checks(2, sheet), 2, CHECKS, "checks", notices=checks_notices(2, sheet))
+        receipt = steps.text("writer", render_checks(2, sheet), 2, "checks", notices=checks_notices(2, sheet))
         assert receipt["state"] == expected and receipt["notice_field"] == "f_checks"
     for key in ("f_opinion", "feedback", "f_checks"):
         assert "cp.xlsx" in host.values[key] and "2 项" in host.values[key] and "PPAP 审核" in host.values[key]
     assert len(host.writes) == 2 and sheet.groups[0].rows == rows
     native = host.field_text("reader", ITEM, "f_checks")
-    groups = check_groups(sheet, 2, native, notice=True)
+    groups = check_groups(sheet, 2, native, notice=True, digest=receipt["digest"])
     assert [g["file"] for g in groups] == ["cp.xlsx", None]
     assert [(r["number"], r["location"], r["check"]) for g in groups for r in g["rows"]] == [(c.number, c.location, c.check) for c in checks]
-    assert not check_groups(sheet, 2, "", notice=True)
-    assert not check_groups(sheet, 2, checks_notices(1, sheet)[0], notice=True)
-    assert not check_groups(sheet, 2, native + "已失效", notice=True)
+    assert not check_groups(sheet, 2, "", notice=True, digest=receipt["digest"])
+    assert not check_groups(sheet, 2, checks_notices(1, sheet)[0], notice=True, digest=receipt["digest"])
+    assert not check_groups(sheet, 2, native + "已失效", notice=True, digest=receipt["digest"])
     single = Sheet((), checks[:1])
     assert all(value in checks_notices(2, single)[0] for value in ("2-S1", "cp.xlsx", "G9"))
-    many = Sheet((), tuple(Check(f"2-S{i}", "控制计划", f"cp-{i}.xlsx", "G9", "待核对") for i in range(50)))
+    many = Sheet((), tuple(Check(f"2-S{i}", "控制计划", f"cp-{i}.xlsx", "G9", "待核对", f"plan-{i}") for i in range(50)))
     host.values["f_checks"] = ""
-    assert steps.text("writer", render_checks(2, many), 2, CHECKS, "checks", notices=checks_notices(2, many))["state"] == "written"
-    assert len(check_groups(many, 2, host.field_text("reader", ITEM, "f_checks"), notice=True)) == 50
+    receipt = steps.text("writer", render_checks(2, many), 2, "checks", notices=checks_notices(2, many))
+    assert receipt["state"] == "written"
+    assert len(check_groups(many, 2, host.field_text("reader", ITEM, "f_checks"), notice=True, digest=receipt["digest"])) == 50
 
 
 def test_only_the_visible_unedited_check_can_be_presented_as_structured_data():
     from product.meego_feedback import check_groups, checks_notices
     from product.opinion_sheet import Check, Sheet
 
-    check = Check("1-S1", "追溯说明", "同名.pdf · 444 KB", "第 1 页", "请确认：甲、乙")
+    check = Check("1-S1", "追溯说明", "同名.pdf · 444 KB", "第 1 页", "请确认：甲、乙", "trace")
     sheet = Sheet((), (check,))
     visible = "第 1 轮有 1 项待判断。\n1-S1）追溯说明（同名.pdf · 444 KB）第 1 页：请确认：甲、乙"
-    (group,) = check_groups(sheet, 1, visible)
+    digest = text_digest(visible)
+    assert not check_groups(sheet, 1, visible, digest=None)
+    materials = [{"file_version_id": "trace", "field_key": "trace-source"}]
+    files = [{"field_key": "trace-source", "field_name": "追溯资料"}]
+    (group,) = check_groups(sheet, 1, visible, digest=digest, materials=materials, files=files)
+    assert group["field_name"] == "追溯资料"
     assert group["file"] == check.file and group["document"] == check.document
     assert group["rows"] == [{"kind": "check", "number": check.number, "location": check.location, "check": check.check}]
-    assert not check_groups(sheet, 1, visible.replace("乙", "丙"))
-    assert not check_groups(sheet, 2, visible)
-    assert not check_groups(sheet, 1, checks_notices(1, sheet)[0])
-    assert not check_groups(sheet, 1, visible, notice=True)
+    assert not check_groups(sheet, 1, visible.replace("乙", "丙"), digest=digest)
+    assert not check_groups(sheet, 2, visible, digest=digest)
+    assert not check_groups(sheet, 1, checks_notices(1, sheet)[0], digest=digest)
+    assert not check_groups(sheet, 1, visible, notice=True, digest=digest)
 
 
 def test_large_result_delivers_the_file_index_before_the_host_can_lose_the_request():
@@ -560,12 +576,12 @@ def test_large_result_delivers_the_file_index_before_the_host_can_lose_the_reque
             assert "长原文" not in markdown
             super().set_markdown(user_key, item, key, markdown, idempotency)
 
-    host = Host([*DEFINITIONS, {"field_key": "feedback", "field_alias": "ppap_fix_f_plan", "field_type_key": "multi_text"}])
-    files = [{"field_key": "f_plan", "name": "cp.xlsx"}]
+    host = Host([*DEFINITIONS, {"field_key": "feedback", "field_type_key": "multi_text"}])
+    files = [{"field_key": "f_plan", "name": "cp.xlsx", "file_version_id": "plan"}]
     row = Row("2-1", "G7", "长原文" * 50000, "补充", "依据甲")
-    sheet = Sheet((Group("file", "file", "控制计划", "cp.xlsx", (row,), 1),), ())
+    sheet = Sheet((Group("file", "file", "控制计划", "cp.xlsx", (row,), 1, "plan"),), ())
     title = "PPAP 第 2 轮意见 · 需修改 1 处"
-    steps = Steps(host, ITEM, ROUND, "result")
+    steps = Steps(host, ITEM, ROUND, "result", WITH_FEEDBACK)
     for expected in ("written", "unchanged"):
         receipt = steps.text("writer", render(sheet, title), 2, notes=attachment_notes(2, files, sheet=sheet), note_notices=attachment_notices(2, files, sheet), notices=opinion_notices(title, sheet))
         assert receipt["state"] == receipt["attachments"] == expected
@@ -580,10 +596,10 @@ def test_compact_delivery_never_replaces_a_permission_error_or_an_unknown_write(
             raise MeegoError("meego_access_denied", refusal="permission", platform=50006)
 
     with pytest.raises(MeegoError, match="meego_access_denied"):
-        Steps(Denied(), ITEM, ROUND, "result").text("writer", "原始意见", 1, notices=("查看完整意见",))
+        Steps(Denied(), ITEM, ROUND, "result", CONTRACT).text("writer", "原始意见", 1, notices=("查看完整意见",))
     host = WorkItem()
     host.drop.add("opinion")
-    assert Steps(host, ITEM, ROUND, "result").text("writer", "原始意见", 1, notices=("查看完整意见",))["state"] == "unknown"
+    assert Steps(host, ITEM, ROUND, "result", CONTRACT).text("writer", "原始意见", 1, notices=("查看完整意见",))["state"] == "unknown"
     assert len(host.keys["opinion"]) == 1
 
 
@@ -591,16 +607,20 @@ def test_attachment_notes_match_only_unique_originals_and_resolve_cross_file_num
     from product.meego_feedback import attachment_notes
     from product.opinion_sheet import Check, Group, Row, SeeAlso, Sheet
 
-    files = [{"field_key": "plan", "name": "cp.xlsx"}, {"field_key": "flow", "name": "pf.xlsx"}, {"field_key": "plan", "name": "other.pdf"}]
+    files = [
+        {"field_key": "plan", "name": "same.xlsx", "file_version_id": "plan"},
+        {"field_key": "flow", "name": "same.xlsx", "file_version_id": "flow"},
+        {"field_key": "plan", "name": "other.pdf", "file_version_id": "other"},
+    ]
     row = Row("2-1", "行 18", "未注明尺寸", "补足直径", "依据甲")
     second = Row("2-2", "第七页", "未注明来源", "补足名称", "依据乙")
     sheet = Sheet(
         (
-            Group("first", "file", "控制计划", "cp.xlsx", (row,), 1),
-            Group("also", "file", "流程图", "pf.xlsx", (SeeAlso("2-1", "first", "控制计划"),), 0),
-            Group("other", "file", "补充文件", "other.pdf", (second,), 1),
+            Group("first", "file", "控制计划", "cp.xlsx", (row,), 1, "plan"),
+            Group("also", "file", "流程图", "pf.xlsx", (SeeAlso("2-1", "first", "控制计划"),), 0, "flow"),
+            Group("other", "file", "补充文件", "other.pdf", (second,), 1, "other"),
         ),
-        (Check("2-S1", None, None, "", "内部问题"),),
+        (Check("2-S1", None, None, "", "内部问题", None),),
     )
     notes = attachment_notes(2, files, sheet=sheet)
     assert set(notes) == {"plan", "flow"}
@@ -610,7 +630,7 @@ def test_attachment_notes_match_only_unique_originals_and_resolve_cross_file_num
     assert "另见 2-1" in notes["flow"] and "2-2" not in notes["flow"]
     assert notes["plan"].index("cp.xlsx") < notes["plan"].index("2-1") < notes["plan"].index("other.pdf") < notes["plan"].index("2-2")
     for duplicate in ("plan", "other"):
-        ambiguous = attachment_notes(2, [*files, {"field_key": duplicate, "name": "cp.xlsx"}], sheet=sheet)
+        ambiguous = attachment_notes(2, [*files, {"field_key": duplicate, "name": "any.xlsx", "file_version_id": "plan"}], sheet=sheet)
         assert "cp.xlsx" not in ambiguous["plan"] and "2-1" not in ambiguous["plan"]
     assert not attachment_notes(2, None, sheet=sheet)
 
@@ -619,21 +639,23 @@ def test_attachment_notes_never_present_a_prefix_as_a_complete_instructions_list
     from product.meego_feedback import attachment_notes
     from product.opinion_sheet import Group, Row, Sheet
 
-    files = [{"field_key": "plan", "name": "copy.pdf"}]
+    files = [{"field_key": "plan", "name": "copy.pdf", "file_version_id": "plan"}]
     rows = (Row("2-1", "", "甲" * 35000, "", ""), Row("2-2", "", "尾条", "", ""))
-    sheet = Sheet((Group("plan", "file", "控制计划", "copy.pdf", rows, 2),), ())
+    sheet = Sheet((Group("plan", "file", "控制计划", "copy.pdf", rows, 2, "plan"),), ())
     notes = attachment_notes(2, files, sheet=sheet)
     assert all(row.problem in notes["plan"] for row in rows)
 
 
-def test_attachment_notes_need_a_unique_active_rich_text_destination():
-    from product.meego_feedback import note_fields
-
-    slot = {"field_key": "feedback", "field_alias": "ppap_fix_f_plan", "field_type_key": "multi_text"}
-    assert note_fields(DEFINITIONS + [slot]) == {"f_plan": "feedback"}
-    assert not note_fields(DEFINITIONS + [slot, dict(slot, field_key="second")])
-    for change in ({"field_type_key": "multi_file"}, {"is_obsoleted": True}, {"field_alias": "ppap_fix_f_unknown"}):
-        assert not note_fields(DEFINITIONS + [slot | change])
+def test_a_feedback_field_must_be_explicitly_bound_and_usable():
+    slot = {"field_key": "feedback", "field_type_key": "multi_text"}
+    host = WorkItem([*DEFINITIONS, slot])
+    Steps(host, ITEM, ROUND, "result", CONTRACT).text("writer", "意见", 1, notes={"f_plan": "单栏意见"})
+    assert host.values == {"f_opinion": "意见"}
+    for change in ({"field_type_key": "multi_file"}, {"is_obsoleted": True}):
+        host = WorkItem([*DEFINITIONS, slot | change])
+        with pytest.raises(MeegoError, match="meego_output_invalid"):
+            Steps(host, ITEM, ROUND, "result", WITH_FEEDBACK).text("writer", "意见", 1, notes={"f_plan": "单栏意见"})
+        assert not host.writes
 
 
 def test_lost_feedback_receipt_checks_the_whole_note_and_repairs_only_missing_fields():
@@ -644,8 +666,8 @@ def test_lost_feedback_receipt_checks_the_whole_note_and_repairs_only_missing_fi
             self.values.update(values)
             raise MeegoError("meego_unavailable", unknown=True)
 
-    host = Native(DEFINITIONS + [{"field_key": "feedback", "field_alias": "ppap_fix_f_plan", "field_type_key": "multi_text"}])
-    steps = Steps(host, ITEM, ROUND, "result")
+    host = Native(DEFINITIONS + [{"field_key": "feedback", "field_type_key": "multi_text"}])
+    steps = Steps(host, ITEM, ROUND, "result", WITH_FEEDBACK)
 
     def write():
         return steps.text("writer", "PPAP 第 2 轮意见", 2, notes={"f_plan": "第 2 轮\n\n末条"})
@@ -655,7 +677,7 @@ def test_lost_feedback_receipt_checks_the_whole_note_and_repairs_only_missing_fi
     host.values["feedback"] = "第 2 轮"
     assert write()["attachments"] == "written" and host.sent == {"feedback": "第 2 轮\n\n末条"}
     assert len(host.writes) == 3
-    assert steps.notice("writer", 2, "changed", remember={}.setdefault)["attachments"] == "written"
+    assert steps.notice("writer", 2, "changed", delivered=write(), remember={}.setdefault)["attachments"] == "written"
     assert host.values["feedback"] == ""
 
 
@@ -664,8 +686,8 @@ def test_locked_attachment_note_leaves_a_partial_opinion_unconfirmed():
         def set_rich_fields(self, user_key, item, values, idempotency):
             raise MeegoError("meego_access_denied", refusal="permission")
 
-    host = Locked(DEFINITIONS + [{"field_key": "feedback", "field_alias": "ppap_fix_f_plan", "field_type_key": "multi_text"}])
-    steps = Steps(host, ITEM, ROUND, "result")
+    host = Locked(DEFINITIONS + [{"field_key": "feedback", "field_type_key": "multi_text"}])
+    steps = Steps(host, ITEM, ROUND, "result", WITH_FEEDBACK)
     receipts = {}
     result = run(
         [("opinion", lambda user: steps.text(user, "PPAP 第 2 轮意见", 2, notes={"f_plan": "内容"})), ("conclusion", lambda user: steps.conclusion(user, "NG", lambda current: None))],
@@ -687,7 +709,7 @@ def test_same_title_and_tail_cannot_hide_a_missing_instruction(lost):
                 raise MeegoError("meego_unavailable", unknown=True)
 
     host = Truncated()
-    steps = Steps(host, ITEM, ROUND, "result")
+    steps = Steps(host, ITEM, ROUND, "result", WITH_FEEDBACK)
     text = "**PPAP 第 2 轮意见**\n\n1）首条\n\n2）保留公差 ±0.02 mm\n\n3）末条"
     for _ in range(2):
         assert steps.text("writer", text, 2)["state"] == "unknown"
@@ -699,19 +721,20 @@ def test_same_title_and_tail_cannot_hide_a_missing_instruction(lost):
 def test_void_notice_retry_cannot_adopt_a_truncated_record_as_the_original():
     host = WorkItem()
     host.values["f_opinion"] = "**PPAP 第 2 轮意见**\n\n首条\n\n" + "中间项" * 12000 + "\n\n末条"
-    steps = Steps(host, ITEM, ROUND, "materials")
+    steps = Steps(host, ITEM, ROUND, "materials", CONTRACT)
     saved = {}
-    assert steps.notice("writer", 2, "changed", remember=saved.setdefault)["state"] == "written"
+    delivered = {"digest": text_digest(host.field_text("writer", ITEM, "f_opinion"))}
+    assert steps.notice("writer", 2, "changed", delivered=delivered, remember=saved.setdefault)["state"] == "written"
     original = host.values["f_opinion"]
     assert original.count("中间项") == 12000
     host.values["f_opinion"] = original.replace("中间项", "")
-    assert steps.notice("writer", 2, "changed", remember=saved.setdefault)["state"] == "unknown"
+    assert steps.notice("writer", 2, "changed", delivered=delivered, remember=saved.setdefault)["state"] == "unknown"
     assert len(host.writes) == 1
 
 
 def test_a_result_can_add_the_void_warning_and_cannot_remove_it_on_retry():
     host = WorkItem()
-    steps = Steps(host, ITEM, ROUND, "result")
+    steps = Steps(host, ITEM, ROUND, "result", CONTRACT)
     opinion = "PPAP 第 2 轮意见\n\n请补频次"
     host.values["f_opinion"] = opinion
     void = void_text(2) + "\n\n" + opinion
@@ -719,3 +742,52 @@ def test_a_result_can_add_the_void_warning_and_cannot_remove_it_on_retry():
     assert host.values["f_opinion"] == void
     assert steps.text("writer", opinion, 2)["state"] == "kept"
     assert host.values["f_opinion"] == void and len(host.writes) == 1
+
+
+def test_withdrawal_never_clears_a_changed_option_or_relabels_a_manual_opinion():
+    host = WorkItem()
+    host.values.update(f_conclusion=IDS["不符合"], f_opinion="人工签署")
+    steps = Steps(host, ITEM, ROUND, "materials", CONTRACT)
+    assert steps.clear_conclusion("writer", "change", IDS["符合"])["state"] == "kept"
+    assert steps.notice("writer", 2, "change", delivered={"digest": text_digest("原意见")}, remember={}.setdefault)["state"] == "kept"
+    assert not host.writes
+
+
+def test_reader_must_see_the_original_in_the_configured_node_before_feedback_is_published():
+    scope = {"kind": "node", "template_id": "mechanical", "node_id": "files"}
+
+    class Native(WorkItem):
+        def work_item_files(self, user_key, item, bound, *, scope):
+            visible = {("f_plan", "a1")} if scope["node_id"] == "other" else set()
+            return {"visible_sources": visible}
+
+        def field_values(self, user_key, item, field_keys):
+            return {**super().field_values(user_key, item, field_keys), "f_plan": [{"uid": "a1", "name": "plan.xlsx"}]}
+
+    host = Native()
+    steps = Steps(host, ITEM, ROUND, "result", {**CONTRACT, "scope": scope})
+    receipt = steps.text("writer", "本轮意见", 2, reader_key="supplier", materials=[{"field_key": "f_plan", "uid": "a1"}])
+    assert receipt["state"] not in DONE and not host.writes
+
+
+def test_rebinding_withdraws_only_the_owned_text_and_keeps_the_other_delivery_receipts():
+    class Native(WorkItem):
+        def set_rich_fields(self, user_key, item, values, idempotency):
+            self.values.update(values)
+
+    host = Native([*DEFINITIONS, {"field_key": "f_checks", "field_type_key": "multi_text"}, {"field_key": "new_checks", "field_type_key": "multi_text"}])
+    previous = Steps(host, ITEM, ROUND, "result", CONTRACT)
+    proof = previous.text("writer", "原核对项", 1, "checks")
+    receipts = {"materials": {"paused": True}, "opinion": previous.text("writer", "原意见", 1), "checks": proof}
+    host.values["f_opinion"] = "保留人工修改"
+    confirmation = {"outputs": {**OUTPUTS, "checks": "new_checks"}, "revision": 2}
+    assert previous.retire("writer", receipts, confirmation)["state"] == "written"
+    assert host.values["f_checks"] == ""
+    kept = previous.rebind_receipts(receipts, confirmation["outputs"])
+    assert kept["opinion"] == receipts["opinion"] and "checks" not in kept
+    active = Steps(host, ITEM, ROUND, "result", CONTRACT, confirmation)
+    assert active.text("writer", "原核对项", 1, "checks")["state"] == "written"
+    assert host.values["new_checks"] == "原核对项" and host.values["f_opinion"] == "保留人工修改"
+    host.values["f_checks"] = "旧字段已修改"
+    previous.retire("writer", receipts, confirmation)
+    assert host.values["f_checks"] == "旧字段已修改"

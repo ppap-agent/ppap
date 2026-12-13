@@ -5,8 +5,8 @@ import type { Summary, Tone, View } from './status';
 
 const { Text } = Typography;
 
-/** web: the native work-item form on a computer. full: the whole page a phone opens from the host's 「查看详情」. */
-export type Layout = 'web' | 'full';
+/** Desktop form, mobile detail page, or the desktop read-only modal. */
+export type Layout = 'web' | 'full' | 'reader';
 /** What the entry hands each face: where it is, the server's latest summary, and how to read it again. */
 export type Face = {
   at: Layout;
@@ -34,7 +34,7 @@ export function Frame({ at, children, action = null }: { at: Layout; children: R
   return <section className="ppap-node" aria-label="PPAP 审核">{children}</section>;
 }
 
-export function Head({ shown, behind, children = null }: { shown: View; behind: boolean; children?: ReactNode }) {
+export function Head({ shown, standard, behind, children = null }: { shown: View; standard: string | null; behind: boolean; children?: ReactNode }) {
   const { tag } = shown;
   return <div className="ppap-submit">
     <div className="ppap-status" role="status">
@@ -46,6 +46,7 @@ export function Head({ shown, behind, children = null }: { shown: View; behind: 
             type={emphasis === 'meta' ? 'secondary' : emphasis === 'note' ? toneType[shown.tone] : undefined}
             strong={emphasis === 'cost' || emphasis === 'decision'}>{text}</Text>
         ) ?? <Text type={toneType[shown.tone]}>{shown.text}</Text>}
+        {standard && <Text className="ppap-meta" type="secondary">{standard}</Text>}
         {behind && <Text type="warning">暂未刷新，显示的是上次读取的内容。</Text>}
       </div>
     </div>

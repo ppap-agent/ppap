@@ -2,15 +2,22 @@ import React, { Suspense } from 'react';
 import ReactDOM from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { isMobileHost } from './host';
+import { ClientUI } from './client-ui';
 import './base.css';
 
 /** Mobile resources bundle React; desktop may opt in to host-supplied modules and the host's Semi theme. */
-export async function mountEntry(view: React.ReactNode) {
+export async function mountEntry(view: React.ReactNode, clientUI = false) {
   const mobile = isMobileHost();
   if (!mobile) {
     // LPM can share React in Web; the mobile runtime doesn't offer this API.
     try {
-      await window.JSSDK.shared?.setSharedModules({ React, ReactDOM });
+      if (window.JSSDK.shared) {
+        await window.JSSDK.shared.setSharedModules({ React, ReactDOM });
+        if (clientUI) {
+          const kit = await import('@lark-project/ui-kit-plugin');
+          view = <ClientUI.Provider value={kit}>{view}</ClientUI.Provider>;
+        }
+      }
     } catch {
       // The bundle can still use its own React and default Semi theme.
     }

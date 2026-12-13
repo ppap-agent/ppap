@@ -1,10 +1,11 @@
-// 「PPAP 批准计划」: the space's navigation page where a space admin decides which submissions are audited, up to how
+// 「PPAP 用点授权」: the space's navigation page where a space admin decides which submissions are audited, up to how
 // many PPAP points. What needs the admin comes first: submissions waiting for approval and results not written into
 // their work items. The entry is visible to every member; PPAP shows the plan to space admins only.
 import { Banner, Button, Empty, InputNumber, Progress, Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { confirm, toast, useReturn } from '../../shared/feedback';
+import { Help } from '../../shared/client-ui';
 import { mountEntry } from '../../shared/mount-entry';
 import { call, PpapError, refused, say, startSession } from '../../shared/ppap';
 import { beijingDay, beijingMinute } from '../../shared/time';
@@ -95,6 +96,7 @@ function SpaceBalance({ approval, balance, step }: { approval: Approval; balance
     <div className="plan-balance">
       <strong>{left === null ? '不设上限' : <>{number(left)} <span>点</span></>}</strong>
       <Text type={files ? 'secondary' : 'warning'}>{summary}</Text>
+      <Help label="计点规则" text="按企业与空间可用点数的较小值估算。同栏相同文件只计一次，比对资料免费。" />
     </div>
     <div className="plan-usage">
       {cap !== null && <Progress aria-label="空间额度使用比例" aria-valuetext={usage(approval)}
@@ -241,7 +243,7 @@ function ApprovalPlan() {
   }
 
   const page = (body: ReactNode) => <main ref={panel} className="ppap-page ppap-plan">
-    <h1 className="ppap-hidden">PPAP 批准计划</h1>
+    <h1 className="ppap-hidden">PPAP 用点授权</h1>
     {body}
   </main>;
   if (screen.kind === 'loading') return page(<div className="plan-status" role="status" aria-label="正在读取"><Spin /></div>);
@@ -375,5 +377,5 @@ function ApprovalPlan() {
 }
 
 export default function main() {
-  return mountEntry(<ApprovalPlan />);
+  return mountEntry(<ApprovalPlan />, true);
 }

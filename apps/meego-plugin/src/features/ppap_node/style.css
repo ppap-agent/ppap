@@ -16,23 +16,25 @@
 }
 .ppap-submit, .ppap-items-failed, .ppap-message { flex-wrap: wrap; }
 .ppap-submit { min-height: 32px; justify-content: space-between; }
-.ppap-status { flex: 1 1 18em; align-items: flex-start; }
+.ppap-status { flex: 1 1 15em; align-items: flex-start; }
 .ppap-status > :is(.semi-tag, .semi-spin) { flex: none; margin-top: 1px; }
 .ppap-message { gap: 3px 12px; align-items: baseline; }
 .ppap-message .ppap-meta { font-size: 13px; text-wrap: pretty; }
 .ppap-message .ppap-note { flex-basis: 100%; }
 .ppap-message .ppap-cost { color: var(--semi-color-text-0); }
 .ppap-submit > .semi-button { margin-inline-start: auto; }
-.ppap-items-area, .ppap-items-area section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
-.ppap-items-area { gap: 16px; margin-top: 12px; }
+.ppap-submit .ppap-read { padding-inline: 6px; }
+.ppap-items-area, .ppap-items-area section, .ppap-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.ppap-items-area { gap: 18px; margin-top: 8px; }
 .ppap-items-area h3 { font-size: 14px; line-height: 22px; font-weight: 600; margin: 0; }
 .ppap-node ul { list-style: none; margin: 0; padding: 0; }
-.ppap-item-list > .semi-collapse { margin-inline: -12px; }
-.ppap-single { border-top: 1px solid var(--semi-color-border); }
-.ppap-single .ppap-item { padding-block: 12px 2px; }
-.ppap-check-text { line-height: 1.7; text-wrap: pretty; }
-.ppap-item-list .semi-collapse-header {
-  padding: 10px 12px;
+.ppap-single, .ppap-entries li + li { border-top: 1px solid var(--semi-color-border); }
+.ppap-item-list > .ppap-file, .ppap-item-list .semi-collapse-header {
+  padding: 9px 12px;
   margin: 0;
   gap: 8px;
   align-items: baseline;
@@ -42,45 +44,81 @@
 .ppap-item-list .semi-collapse-content { padding: 0; }
 .ppap-item-list .semi-collapse-header-icon { flex: none; }
 .ppap-item-list .semi-collapse-header:focus-visible { outline: 2px solid var(--semi-color-primary); outline-offset: -2px; }
-.ppap-file, .ppap-source, .ppap-location {
+.ppap-file, .ppap-file-name, .ppap-source, .ppap-location {
   display: flex;
   align-items: baseline;
-  flex-wrap: wrap;
   min-width: 0;
   gap: 4px 12px;
 }
-.ppap-file { flex: 1 1 auto; }
-.ppap-file > *, .ppap-location > * { min-width: 0; }
+.ppap-file { flex: 1 1 auto; justify-content: space-between; }
+.ppap-source, .ppap-file-name, .ppap-location { flex-wrap: wrap; }
+.ppap-file-name > *, .ppap-location > * { min-width: 0; }
 .ppap-file strong { font-size: 14px; color: var(--semi-color-text-0); font-weight: 600; }
-.ppap-file .ppap-count { margin-inline-start: auto; }
 .ppap-single .ppap-file { flex: 0 1 auto; }
 .ppap-location { column-gap: 8px; }
+.ppap-count { white-space: nowrap; font-size: 13px; font-weight: 400; color: var(--semi-color-text-1); }
+.ppap-file-meta, .ppap-basis, .ppap-related, .ppap-source, .ppap-opinion dt {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--semi-color-text-1);
+  line-height: 1.6;
+}
+.ppap-node .ppap-entries { padding-inline: 12px; }
+.ppap-item, .ppap-related { padding-block: 14px; white-space: pre-wrap; }
+.ppap-single .ppap-item { padding-block: 10px 2px; gap: 6px; }
+.ppap-number { font-weight: 600; color: var(--semi-color-text-0); }
+.ppap-opinion {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px 16px;
+  margin: 0;
+}
+.ppap-opinion dd { margin: 0; }
+.ppap-fix { font-weight: 500; }
+.ppap-check-text, .ppap-native-note { white-space: pre-wrap; line-height: 1.7; text-wrap: pretty; }
+.ppap-items-area .ppap-excluded {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  align-items: baseline;
+  padding-block: 8px;
+  border-block: 1px solid var(--semi-color-border);
+}
+.ppap-excluded h3 { font-weight: 500; color: var(--semi-color-text-1); }
+.ppap-outside { display: flex; flex-wrap: wrap; gap: 4px 20px; min-width: 0; }
 .ppap-outside li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
-  gap: 12px;
+  min-width: 0;
+  gap: 6px;
 }
-.ppap-count { white-space: nowrap; font-weight: 400; color: var(--semi-color-text-1); }
-.ppap-file-meta, .ppap-basis, .ppap-related, .ppap-source {
-  font-size: 13px;
-  font-weight: 400;
-  color: var(--semi-color-text-1);
-  line-height: 1.55;
+/* Let the modal viewport own scrolling so sticky file headers follow it. */
+body:has(.ppap-reading) { overflow: visible; }
+.ppap-reading {
+  margin-inline: auto;
+  max-inline-size: 74em;
+  padding: 0 clamp(16px, 5vw, 64px) 8vh;
 }
-.ppap-node .ppap-entries { padding: 0 12px 6px; }
-.ppap-item, .ppap-related { padding-block: 12px; white-space: pre-wrap; }
-.ppap-item { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
-.ppap-entries li + li { border-top: 1px solid var(--semi-color-border); }
-.ppap-number {
+.ppap-reading h1 {
+  margin: 0;
+  padding: 18px 36px 14px 0;
+  font-size: 18px;
   font-weight: 600;
-  font-size: 13px;
-  color: var(--semi-color-text-0);
-  flex-shrink: 0;
+  border-bottom: 1px solid var(--semi-color-border);
 }
-.ppap-fix { font-weight: 500; }
-.ppap-native-note { white-space: pre-wrap; line-height: 1.7; }
-.ppap-outside { display: grid; gap: 6px; color: var(--semi-color-text-1); }
+.ppap-reading .ppap-node { padding: 16px 0; }
+.ppap-reading .ppap-item-list > .ppap-file {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--semi-color-bg-1);
+  border-bottom: 1px solid var(--semi-color-border);
+  border-radius: 0;
+  padding-inline-end: 48px;
+}
+.ppap-reading .ppap-item { scroll-margin-block-start: 4em; }
 .ppap-full { padding: 12px 16px 16px; }
 .ppap-full-action {
   position: sticky;
@@ -94,8 +132,10 @@
 .ppap-full .semi-button { min-height: 44px; }
 .ppap-full .semi-collapse-header { scroll-margin-block-end: 76px; }
 @container audit (width < 26rem) {
-  .ppap-submit > .semi-button { width: 100%; }
+  .ppap-submit > .semi-button:not(.ppap-read) { width: 100%; }
   .ppap-message .ppap-meta { flex-basis: 100%; }
-  .ppap-file { column-gap: 8px; }
+  .ppap-file-name { column-gap: 8px; }
   .ppap-single .ppap-location { flex-basis: 100%; }
+  .ppap-opinion { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .ppap-opinion dd + dt { margin-top: 6px; }
 }

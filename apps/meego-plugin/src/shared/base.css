@@ -4,3 +4,18 @@ body { margin: 0; background: transparent; color: var(--semi-color-text-0); }
 .ppap-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; }
 /* Named for assistive technology only. */
 .ppap-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.ppap-help {
+  font: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--semi-color-text-1);
+  text-align: start;
+}
+button.ppap-help, .ppap-help summary {
+  cursor: pointer;
+  color: var(--semi-color-primary);
+  border: none;
+  background: transparent;
+  padding: 3px 0;
+}
+button.ppap-help:hover { text-decoration: underline; }

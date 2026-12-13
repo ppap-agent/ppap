@@ -32,6 +32,7 @@ class RegisteredCustomer:
     # The one name people read.
     name: str
     type_set: TypeSet | None
+    references: tuple[str, ...] = ()
 
 
 _V3_33 = "2026-11-18"
@@ -43,6 +44,7 @@ CUSTOMERS: tuple[RegisteredCustomer, ...] = (
         "UAES",
         "联电科技/UAES",
         TypeSet("V3.33", _V3_33, ("T04", "T07", "T08", "T09", "T10", "T11", "T12", "T17", *(f"E{index:02d}" for index in range(1, 12)))),
+        ("图纸", "E12", "E11A"),
     ),
     RegisteredCustomer("li", "理想", "理想/Li Auto", TypeSet("V3.33", _V3_33, _T)),
     RegisteredCustomer("nio", "蔚来", "蔚来/Nio", TypeSet("V3.33", _V3_33, ("T01a", "T09", "T10", "T11", "T12"))),
@@ -54,41 +56,76 @@ COUNTERPARTS = {"E12": "采购件质量计划（PGQP1）", "E11A": "偏差认可
 # What a counterpart holds, for recognition to tell it from the documents it is compared with.
 COUNTERPART_CONTENTS = {"E11A": "顾客工程批准偏差认可的比对清单：逐行列零件号、偏差项、UAES 评估确认、是否需要偏差"}
 
-# What a customer's own forms call a document type or a counterpart, by code, where its name there is not the type's
-# name: 联电's 飞书项目 form reads 「6. 过程FMEA (版本确认）」 「12.2 合格的实验室文件」 「17.2 分供方清单」 「1. 设计记录」. Only for
-# proposing which of a space's attachment fields holds which type (``type_aliases``); a person confirms every proposal,
-# and nothing is audited or recognised by these words.
-_TYPE_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
+# Input descriptions explain which original to put in an explicitly bound field.
+# These names do not participate in recognition or in the rule dictionary.
+_INPUT_TYPES = {
+    "li": {
+        "T01": ("全功能检验报告", "完整功能检验表，保留实测记录和表尾信息"),
+        "T02": ("设计验证计划和报告（DVP&R）", "计划与验证结果总表，保留所引用的报告编号"),
+        "T03": ("DV、PV 及试验报告", "实际试验报告，可多份，与设计验证计划和报告分栏"),
+        "T04": ("材料、产品及分供方清单", "零件、材料和分供信息的完整清单"),
+        "T05": ("检具验收报告", "保留检具清单及检具认可报告"),
+        "T06": ("模具验收报告", "模具验收记录及原件内的实物确认内容"),
+        "T07": ("测量系统分析（MSA）", "理想要求的评价资料，包括量具分析记录"),
+        "T08": ("过程能力研究", "保留特性清单、研究页和控制图"),
+        "T09": ("过程流程图（PFD）", "工序、制造与检验流程"),
+        "T10": ("过程 FMEA（PFMEA）", "过程风险分析，与设计 FMEA 分开"),
+        "T11": ("控制计划（CP）", "保留生产阶段、表头和过程控制内容"),
+        "T12": ("过程特殊特性清单", "零件 CCSC 特性管理及相应措施"),
+        "T13": ("设备清单", "设备开发和验收内容"),
+        "T14": ("生产系统产能评估报告", "产线、工序与总体产能结论"),
+        "T15": ("APQP 项目问题清单", "项目问题与处理记录"),
+        "T16": ("零部件年度试验要求", "年度试验要求文件"),
+        "T17": ("零件提交保证书（PSW）", "提交包含交付物清单的完整原件"),
+    },
+    "nio": {
+        "T01a": ("测量报告", "保留测点、坐标、方向及测量值"),
+        "T09": ("过程流程图（PFD）", "工序与特性信息"),
+        "T10": ("过程 FMEA（PFMEA）", "与过程流程图同批核对"),
+        "T11": ("控制计划（CP）", "与过程流程图、过程 FMEA、特殊特性清单同批核对"),
+        "T12": ("特殊特性清单", "产品与过程特殊特性"),
+    },
     "uaes": {
-        "T04": ("分供方清单",),
-        "T07": ("测量系统分析",),
-        "T08": ("过程能力",),
-        "T09": ("过程流程图",),
-        "T10": ("过程FMEA",),
-        "T11": ("控制计划",),
-        "T12": ("特殊特性清单",),
-        "T17": ("零件提交保证书",),
-        "E01": ("初始样品检验报告",),
-        "E02": ("测量对比", "测量比较"),
-        "E03": ("包装认可", "包装方案"),
-        "E04": ("实验室",),
-        "E05": ("材料规范",),
-        "E06": ("样品阶段变更履历", "样品阶段履历"),
-        "E07": ("生产件样品",),
-        "E08": ("订货规范",),
-        "E09": ("试装单",),
-        "E10": ("追溯说明",),
-        "E11": ("顾客工程批准",),
-        "图纸": ("设计记录", "图纸", "气泡图"),
-        "E12": ("PGQP",),
+        "T04": ("材料、产品及分供方清单", "包含原材料、子件、外协和分供明细。供应商名册不能替代"),
+        "T07": ("测量系统分析（MSA）", "计划、GR&R、Kappa 等同栏多文件，需独立提交的报告保留独立原件"),
+        "T08": ("过程能力研究", "保留目录、汇总和各特性研究页"),
+        "T09": ("过程流程图（PFD）", "完整流程图"),
+        "T10": ("过程 FMEA（PFMEA）", "仅过程风险分析，设计 FMEA 按原业务收取"),
+        "T11": ("控制计划（CP）", "和流程图、PFMEA、图纸、PGQP1 同批核对"),
+        "T12": ("过程特殊特性清单", "清单本身有审核规则，也参与比对"),
+        "T17": ("零件提交保证书（PSW）", "提交已签署的零件提交保证书原件"),
+        "E01": ("初始样品检验报告（ISIR）", "尺寸、材料、功能、可靠性保留在完整报告中，适用的豁免保留原文"),
+        "E02": ("测量比较报告", "各方签署的测量比较报告，与 MSA 分开"),
+        "E03": ("包装方案", "取方案原件，不能仅凭包装会签记录代替"),
+        "E04": ("实验室资质证书", "证书与说明分开，保留有效期及认可信息"),
+        "E05": ("材料规范", "受控材料规范，与材料及性能试验结果分开"),
+        "E06": ("样品阶段变更履历", "工程更改一览表与送样记录"),
+        "E07": ("生产件样品照片", "原始 JPEG、PNG、BMP、TIFF 图片。富文本内嵌图片不作为此输入"),
+        "E08": ("订货规范", "供需双方确认的受控文件"),
+        "E09": ("试装单", "保留流转记录、试装与检验结论及签字"),
+        "E10": ("零件追溯说明", "完整追溯表，保留分供、生产和交付记录"),
+        "E11": ("顾客工程批准", "批准原件，涉及偏差时保留具体范围"),
+        "图纸": ("零件图纸与气泡图", "为图纸身份、尺寸和特性提供原件。ISIR 中已有可定位的气泡图时，无需为同一用途再交。其他规则需要的独立图纸仍保留"),
+        "E12": ("采购件质量计划（PGQP1）", "支持控制计划、PFMEA、MSA、过程能力等同批核对"),
+        "E11A": ("偏差认可汇总清单", "偏差认可需要明细时与顾客工程批准配合"),
     },
 }
 
 
-def type_aliases(customer: object) -> dict[str, tuple[str, ...]]:
-    """What the customer's own forms call each document type or counterpart, by code; the customer by its id or its key."""
-    registered = next((known for known in CUSTOMERS if customer in (known.id, known.key)), None)
-    return _TYPE_ALIASES.get(registered.id, {}) if registered else {}
+def declared_validation_scope(customer_key: str, declared_type: str, *, reference: bool) -> dict:
+    """Resolve a declared document into the validation receipt required by its audit entry."""
+    from audit.customer_leaves import LEAVES
+
+    if not reference:
+        for leaf in LEAVES.get(customer_key, ()):
+            if leaf.source_type == declared_type and leaf.clauses == "PHOTO":
+                return {"customer_preference": customer_key, "preset_key": leaf.entry}
+    return {"declared_type": declared_type}
+
+
+def input_type(customer: RegisteredCustomer, code: str) -> dict[str, str]:
+    name, detail = _INPUT_TYPES[customer.id][code]
+    return {"code": code, "name": name, "detail": detail}
 
 
 def find(customer_id: str) -> RegisteredCustomer | None:

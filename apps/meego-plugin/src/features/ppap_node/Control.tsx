@@ -2,10 +2,11 @@ import { Button, Spin, Typography } from '@douyinfe/semi-ui';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { itemPath, workItem, type Item } from '../../shared/host';
-import { call, lostAccess, PpapError, refused, say, startSession } from '../../shared/ppap';
-import { Frame, type Layout } from './Frame';
+import { call, explain, lostAccess, PpapError, refused, say, startSession } from '../../shared/ppap';
+import { AuditDetails } from './Items';
+import { Frame, Head, type Layout } from './Frame';
 import Submit from './Submit';
-import { moving, type Summary } from './status';
+import { moving, view, type Summary } from './status';
 import './style.css';
 
 const { Text } = Typography;
@@ -20,6 +21,7 @@ export type Props = {
   /** The host's listener for work item field changes. */
   watch?: (options: { watchKeys: WatchKey[] }, callback: () => void) => Promise<Off>;
   layout?: Layout;
+  readerRound?: string;
 };
 type Screen = { kind: 'loading' } | { kind: 'error'; text: string; retry: boolean } | { kind: 'new' } | { kind: 'ready'; item: Item; summary: Summary };
 
@@ -29,8 +31,12 @@ export default function Control(props: Props) {
   // A host may reuse the iframe. Mount a fresh form, including a new session and empty inputs.
   const [visit, setVisit] = useState(0);
   const reopen = useCallback(() => setVisit(previous => previous + 1), []);
-  const panel = useVisiblePanel<HTMLDivElement>(props.layout !== 'full');
+  const panel = useVisiblePanel<HTMLDivElement>(props.layout === 'web');
   const form = <AuditForm key={visit} {...props} reopen={reopen} />;
+  if (props.layout === 'reader') return <main className="ppap-reading">
+    <h1>PPAP 审核结果</h1>
+    {form}
+  </main>;
   return props.layout === 'full' ? form : <div ref={panel}>{form}</div>;
 }
 
@@ -40,7 +46,7 @@ async function viewerKey() {
   return JSON.stringify([loginUser?.tenantId, loginUser?.id]);
 }
 
-function AuditForm({ context, watch, layout: at = 'web', reopen }: Props & { reopen: () => void }) {
+function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: Props & { reopen: () => void }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [behind, setBehind] = useState(false);
   const item = useRef<Item | null>(null);
@@ -161,11 +167,11 @@ function AuditForm({ context, watch, layout: at = 'web', reopen }: Props & { reo
     };
   }, [active, load]);
 
-  // Reload after changes to the work item's attachments.
+  // A different template can have different attachment fields on the same work-item type.
+  const watched = JSON.stringify(ready?.summary.watch_field_keys ?? []);
   const where = ready ? itemPath(ready.item) : '';
   useEffect(() => {
-    const target = item.current;
-    if (!where || !target || !watch) return;
+    if (!where || !watch) return;
     let live = true;
     const stops: Off[] = [];
     // A role notification invalidates this view. Only the server can grant access again.
@@ -173,10 +179,7 @@ function AuditForm({ context, watch, layout: at = 'web', reopen }: Props & { reo
       if (live && !denied.current) refuse('工作项角色已变更，请刷新后继续。', true);
     }).then(stop => { if (live) stops.push(stop); else stop(); }).catch(() => undefined);
     void (async () => {
-      const kind = await window.JSSDK.WorkObject.load({ spaceId: target.project_key, workObjectId: target.work_item_type_key });
-      const keys: WatchKey[] = kind.fieldList
-        .filter(field => field.type === 'multi_file')
-        .map(field => ({ key: field.id, type: field.type }));
+      const keys: WatchKey[] = JSON.parse(watched).map((key: string) => ({ key, type: 'multi_file' }));
       // The host accepts at most ten fields per listener.
       for (let i = 0; i < keys.length && live; i += 10) {
         const stop = await watch({ watchKeys: keys.slice(i, i + 10) }, soon);
@@ -188,7 +191,7 @@ function AuditForm({ context, watch, layout: at = 'web', reopen }: Props & { reo
       live = false;
       stops.forEach(stop => stop());
     };
-  }, [where, watch, soon, refuse]);
+  }, [where, watched, watch, soon, refuse]);
 
   const patch = useCallback((change: (summary: Summary) => Summary) => {
     setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: change(previous.summary) } : previous));
@@ -208,6 +211,15 @@ function AuditForm({ context, watch, layout: at = 'web', reopen }: Props & { reo
   }
 
   const { summary } = screen;
+  if (at === 'reader') {
+    const shown = view(summary, { reason: explain });
+    if (!shown.tag || !readerRound || summary.round?.id !== readerRound || behind)
+      return <p role="alert">无法确认本轮结果，请关闭后在工作项中刷新。</p>;
+    return <Frame at={at}>
+      <Head shown={shown} standard={summary.standard} behind={false} />
+      <AuditDetails item={screen.item} summary={summary} showItems={shown.showItems} reload={load} onRefused={refuse} />
+    </Frame>;
+  }
   return <Submit at={at} item={screen.item} summary={summary} behind={behind} reload={load}
     beforeWrite={beforeWrite} patch={patch} onRefused={refuse} />;
 }

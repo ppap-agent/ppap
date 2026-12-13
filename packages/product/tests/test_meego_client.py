@@ -9,6 +9,7 @@ from product.settings import Settings
 
 ITEM = work_item("space", "story", "42")
 OWNER = "7700000000000000001"
+WORK_ITEM_SCOPE = {"kind": "work_item"}
 
 
 def client(reply) -> tuple[MeegoClient, list[httpx.Request]]:
@@ -68,7 +69,7 @@ def attachment(key: str, name: str, **more) -> dict:
 def test_an_incomplete_bound_attachment_response_cannot_stand_for_a_smaller_submission(invalid):
     adapter, _ = client(work_item_answers({"field_cp": invalid}, [attachment("field_cp", "控制计划")]))
     with pytest.raises(MeegoError) as raised:
-        adapter.work_item_files(OWNER, ITEM, {"field_cp": {"type_code": "T11", "reference": False}})
+        adapter.work_item_files(OWNER, ITEM, {"field_cp": {"type_code": "T11", "reference": False}}, scope=WORK_ITEM_SCOPE)
     assert raised.value.code == "meego_work_item_failed"
 
 
@@ -79,7 +80,6 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         attachment("field_pfd", "5. 过程流程图"),
         attachment("field_tests", "10.2  材料、性能试验结果"),
         attachment("field_empty", "16. 检查辅具清单"),
-        attachment("field_legacy", "PPAP 资料", field_alias="ppap_files"),
         attachment("field_report", "PPAP 审核报告", field_alias="ppap_reports"),
         attachment("field_old", "旧附件", is_obsoleted=True),
         {"field_key": "field_note", "field_name": "备注", "field_type_key": "text"},
@@ -90,7 +90,6 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         "field_pfd": None,
         "field_tests": [file("u4", "tests.pdf")],
         "field_empty": [],
-        "field_legacy": [file("u5", "package.zip"), file("u6", "more.pdf")],
         "field_report": [file("u7", "report.pdf")],
         "field_old": [file("u8", "old.pdf")],
         "field_note": "text",
@@ -102,10 +101,9 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         # Bound once, no longer an attachment field of the type: not read, and not among the fields it still has.
         "field_gone": {"type_code": "T17", "reference": False},
         "field_note": {"type_code": "E05", "reference": False},
-        "field_legacy": {"type_code": "T17", "reference": False},
     }
     adapter, sent = client(work_item_answers(values, definitions))
-    package = adapter.work_item_files(OWNER, ITEM, bound)
+    package = adapter.work_item_files(OWNER, ITEM, bound, scope=WORK_ITEM_SCOPE)
     assert package["name"] == "测试资料审核" and package["ended"] is False
     assert package["bound_field_keys"] == ["field_pfd", "field_cp", "field_design"]
     assert not package["audit_fields_available"]
@@ -133,20 +131,49 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         {"uid": "u3", "name": "drawing.pdf", "size": "1024", "content_type": "application/pdf", "field_key": "field_design", "field_name": "1. 设计记录", "type_code": "图纸", "reference": True},
     ]
     # Count the other active input fields with files.
-    assert package["others"] == [{"field_key": "field_tests", "name": "10.2  材料、性能试验结果", "count": 1}]
+    assert {row["field_key"]: row["count"] for row in package["others"]} == {"field_tests": 1, "field_report": 1}
     # Nothing was downloaded: one read of the work item, one of the type's fields.
     assert sorted(request.url.path for request in sent) == ["/open_api/space/field/all", "/open_api/space/work_item/story/query"]
     only_reference_missing = {"field_cp": bound["field_cp"], "field_gone": {"type_code": "图纸", "reference": True}}
-    assert adapter.work_item_files(OWNER, ITEM, only_reference_missing)["audit_fields_available"]
+    assert adapter.work_item_files(OWNER, ITEM, only_reference_missing, scope=WORK_ITEM_SCOPE)["audit_fields_available"]
     # Nothing bound: nothing read, every attachment field with files counted.
-    unbound = adapter.work_item_files(OWNER, ITEM, {})
-    assert (unbound["files"], unbound["bound_field_keys"]) == ([], []) and [other["field_key"] for other in unbound["others"]] == ["field_cp", "field_design", "field_tests", "field_legacy"]
+    unbound = adapter.work_item_files(OWNER, ITEM, {}, scope=WORK_ITEM_SCOPE)
+    assert (unbound["files"], unbound["bound_field_keys"]) == ([], []) and [other["field_key"] for other in unbound["others"]] == ["field_cp", "field_design", "field_tests", "field_report"]
+
+
+def test_only_the_selected_node_supplies_files_counts_visibility_and_refresh_keys():
+    scope = {"kind": "node", "template_id": "71", "node_id": "state_1"}
+    bound = {"field_cp": {"type_code": "T11", "reference": False}}
+    definitions = [attachment("field_cp", "控制计划"), attachment("extra", "附件"), attachment("other", "其他节点")]
+    fields = [{"field_key": "field_cp", "field_value": [file("inside", "控制计划.xlsx")]}, {"field_key": "extra", "field_value": [file("extra-file", "备注.pdf")]}]
+    other = [{"field_key": "field_cp", "field_value": [file("outside", "控制计划.xlsx")]}, {"field_key": "other", "field_value": [{"name": "不完整的范围外文件"}]}]
+    nodes = [{"id": "state_2", "name": "资料", "fields": other}, {"id": "state_1", "name": "资料", "fields": fields}]
+    row = {"id": 42, "template_id": 71, "fields": other, "workflow_infos": {"workflow_nodes": nodes}}
+
+    def reply(request):
+        if request.url.path == "/open_api/space/field/all":
+            return httpx.Response(200, json={"data": definitions})
+        assert json.loads(request.content)["expand"]["need_workflow"]
+        return httpx.Response(200, json={"data": [row]})
+
+    adapter, _sent = client(reply)
+    read = adapter.work_item_files(OWNER, ITEM, bound, scope=scope)
+    assert [f["uid"] for f in read["files"]] == ["inside"]
+    assert {f["field_key"] for f in read["others"]} == {"extra"}
+    assert read["visible_sources"] == {("field_cp", "inside"), ("extra", "extra-file")}
+    assert set(read["watch_field_keys"]) == {"field_cp", "extra"}
+    nodes[1]["fields"] = []
+    empty = adapter.work_item_files(OWNER, ITEM, bound, scope=scope)
+    assert empty["files"] == [] and not empty["audit_fields_available"]
+    for unavailable in ({**row, "template_id": 72}, {**row, "workflow_infos": {}}, {**row, "workflow_infos": {"workflow_nodes": nodes[:1]}}):
+        with pytest.raises(MeegoError):
+            adapter.work_item_files(OWNER, ITEM, bound, scope=scope, row=unavailable)
 
 
 def test_a_work_item_the_person_cannot_see_is_not_read():
     adapter, _sent = client(lambda request: httpx.Response(200, json={"data": []}))
     with pytest.raises(MeegoError) as raised:
-        adapter.work_item_files(OWNER, ITEM, {"field_cp": {"type_code": "T11", "reference": False}})
+        adapter.work_item_files(OWNER, ITEM, {"field_cp": {"type_code": "T11", "reference": False}}, scope=WORK_ITEM_SCOPE)
     assert (raised.value.code, raised.value.refusal) == ("meego_work_item_not_found", "permission")
 
 

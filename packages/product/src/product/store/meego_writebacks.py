@@ -9,6 +9,7 @@ retries.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import timedelta
 from uuid import UUID, uuid5
 
@@ -31,7 +32,7 @@ LONGEST_WAIT = timedelta(hours=1)
 MAX_WRITERS = 8
 _FOREVER = "infinity"
 _TARGET = "w.provider = 'meego' AND w.object_kind = 'work_item'"
-_KNOWN_PHASE = f"COALESCE(payload->>'phase', '{RESULT}') IN ('{OPEN}', '{RESULT}', '{MATERIALS}')"
+_KNOWN_PHASE = f"payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')"
 
 
 def work_item_rounds(tenant: str, meego_tenant: str, object_ref: str) -> str:
@@ -44,8 +45,7 @@ def work_item_rounds(tenant: str, meego_tenant: str, object_ref: str) -> str:
 
 
 def job_id(round_id: str, phase: str) -> str:
-    # The result writeback keeps the id rounds were written back under before there was an open one.
-    return str(uuid5(UUID(round_id), KIND if phase == RESULT else f"{KIND}:{phase}"))
+    return str(uuid5(UUID(round_id), f"{KIND}:{phase}"))
 
 
 def _insert(conn, tenant_id: str, round_id: str, object_ref: str, phase: str) -> None:
@@ -108,7 +108,7 @@ def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: l
                 f"""SELECT r.id, r.tenant_id, ({only}) FROM product.meego_submissions s
                    JOIN product.audit_rounds r ON r.id = s.round_id
                    JOIN product.tenants t ON t.id = s.tenant_id AND t.provider = %s AND t.external_key = %s
-                   WHERE s.state = 'accepted' AND s.plugin_id = %s AND s.meego_tenant_key = %s
+                   WHERE s.state = 'accepted' AND s.contract IS NOT NULL AND s.plugin_id = %s AND s.meego_tenant_key = %s
                      AND split_part(s.object_ref, '/', 1) = %s AND split_part(s.object_ref, '/', 3) = %s
                    ORDER BY r.created_at DESC, r.id DESC LIMIT 1""",
                 (*params, PROVIDER_FEISHU, space.ppap_tenant_key, plugin_id, space.meego_tenant_key, space.project_key, number),
@@ -123,30 +123,49 @@ def materials_changed(store, plugin_id: str, event_key: str, space, work_item_id
     """Check a change to an original or currently bound attachment field, including reference fields."""
     if field_keys is None:
         return _event_rounds(store, plugin_id, event_key, space, work_item_ids, "TRUE")
-    kept = "jsonb_array_elements(CASE WHEN jsonb_typeof(s.materials) = 'array' THEN s.materials ELSE '[]'::jsonb END) m"
+    kept = "jsonb_array_elements(s.materials) m"
     affected = f"""(EXISTS (SELECT 1 FROM {kept} WHERE m->>'field_key' = ANY(%s))
                     OR EXISTS (SELECT 1 FROM product.meego_type_fields f
                                WHERE f.tenant_id = s.tenant_id AND f.plugin_id = s.plugin_id AND f.meego_tenant_key = s.meego_tenant_key
                                  AND f.project_key = split_part(s.object_ref, '/', 1) AND f.work_item_type_key = split_part(s.object_ref, '/', 2)
+                                 AND f.template_id = COALESCE(s.contract #>> '{{scope,template_id}}', '')
                                  AND f.field_key = ANY(%s)))"""
     return _event_rounds(store, plugin_id, event_key, space, work_item_ids, affected, (field_keys, field_keys))
 
 
-def queue_settings_changed(conn, space, type_key: str) -> None:
+def queue_settings_changed(conn, space, type_key: str, template_id: str, confirmation: dict | None = None) -> None:
     """Check the latest round of each affected work item in the settings save transaction."""
     rows = conn.execute(
-        """SELECT latest.id FROM (
-                SELECT DISTINCT ON (s.object_ref) r.id, s.materials, s.customer, s.voided_at
+        """SELECT latest.id, latest.contract FROM (
+                SELECT DISTINCT ON (s.object_ref) r.id, s.contract, s.voided_at
                 FROM product.meego_submissions s JOIN product.audit_rounds r ON r.id = s.round_id
                 WHERE s.tenant_id = %s AND s.plugin_id = %s AND s.meego_tenant_key = %s AND s.state = 'accepted'
                   AND split_part(s.object_ref, '/', 1) = %s AND split_part(s.object_ref, '/', 2) = %s
                 ORDER BY s.object_ref, r.created_at DESC, r.id DESC
             ) latest
-            WHERE latest.customer IS NOT NULL AND jsonb_typeof(latest.materials) = 'array' AND latest.voided_at IS NULL""",
-        (*space.key, type_key),
+            WHERE latest.voided_at IS NULL AND latest.contract IS NOT NULL AND COALESCE(latest.contract #>> '{scope,template_id}', '') = %s""",
+        (*space.key, type_key, template_id),
     ).fetchall()
-    for (round_id,) in rows:
+    for round_id, contract in rows:
         queue_void(conn, space.tenant_id, str(round_id))
+        # A restored binding can resume the frozen delivery, never the paid audit.
+        conn.execute(
+            """UPDATE engine.jobs SET status = 'queued', lease_until = NULL, attempt = 0, updated_at = now()
+               WHERE id = ANY(%s::uuid[]) AND status = 'failed' AND result->>'reason' = 'writeback_outputs_changed'""",
+            ([job_id(str(round_id), phase) for phase in (OPEN, RESULT)],),
+        )
+        if confirmation:
+            # An in-flight audit has no frozen sheet and cannot be redirected by a later save.
+            conn.execute(
+                """UPDATE engine.jobs SET
+                       status = CASE WHEN status = 'leased' THEN status ELSE 'queued' END,
+                       lease_until = CASE WHEN status = 'leased' THEN lease_until END,
+                       payload = payload || %s || CASE WHEN status = 'leased' THEN '{"again":true}'::jsonb ELSE '{}'::jsonb END,
+                       updated_at = now()
+                   WHERE id = %s AND kind = %s AND payload ? 'sheet'
+                     AND COALESCE(payload #> '{delivery,outputs}', %s) <> %s""",
+                (Jsonb({"pending_delivery": confirmation}), job_id(str(round_id), RESULT), KIND, Jsonb(contract["outputs"]), Jsonb(confirmation["outputs"])),
+            )
 
 
 def queue(conn, round_id: str) -> None:
@@ -183,8 +202,7 @@ def claim(store, worker_ident: str) -> dict | None:
                result = '{"state":"writing","reason":null}'::jsonb, updated_at = now() WHERE id = %s""",
             (worker_ident, row[0]),
         )
-        # Rounds queued before open writebacks existed are results.
-        return {"phase": RESULT, **row[2], "id": str(row[0]), "tenant_id": str(row[1]), "worker": worker_ident, "attempt": row[3] + 1}
+        return {**row[2], "id": str(row[0]), "tenant_id": str(row[1]), "worker": worker_ident, "attempt": row[3] + 1}
 
 
 def note(store, claimed: dict, patch: dict) -> None:
@@ -230,7 +248,8 @@ def finish(store, claimed: dict, result: dict) -> None:
             # again from the start, as a change told of now would be (``queue_void``).
             conn.execute(
                 f"""UPDATE engine.jobs SET status = 'queued', result = '{{"state":"queued","reason":null}}'::jsonb, attempt = 0, lease_until = NULL, updated_at = now(),
-                   payload = payload - 'again' - 'steps' - 'preferred' WHERE id = %s AND kind = '{KIND}' AND payload ? 'again'""",
+                   payload = (CASE WHEN payload->>'phase' = '{MATERIALS}' THEN payload - 'steps' ELSE payload END) - 'again' - 'preferred'
+                   WHERE id = %s AND kind = '{KIND}' AND payload ? 'again'""",
                 (claimed["id"],),
             )
 
@@ -239,7 +258,7 @@ def _superseded(job: str, round: str) -> str:
     """SQL: what writeback ``job`` of round ``round`` (both SQL aliases) did not write no longer stands for anything on
     its work item: a later round was opened or written there since, or this round's own result was written after it.
     A writeback that only checked whether the conclusion still stands and wrote nothing does not count."""
-    phase = f"COALESCE(k.payload->>'phase', '{RESULT}')"
+    phase = "k.payload->>'phase'"
     return f"""EXISTS (SELECT 1 FROM engine.jobs k JOIN product.audit_rounds kr ON kr.id = (k.payload->>'round_id')::uuid
                        WHERE k.kind = '{KIND}' AND k.tenant_id = {job}.tenant_id AND k.status = 'succeeded' AND k.payload->>'object_ref' = {job}.payload->>'object_ref'
                          AND (({phase} IN ('{OPEN}', '{RESULT}') AND (kr.created_at, kr.id) > ({round}.created_at, {round}.id))
@@ -289,22 +308,22 @@ def stored_opinion(conn, round_id: str) -> dict | None:
     return row[0] if row and isinstance(row[0], dict) else None
 
 
-def kept_items(conn, round_id: str) -> tuple[dict, int | None] | None:
+def kept_items(conn, round_id: str) -> tuple[dict, int] | None:
     """The frozen sheet and its round number, once stored by the result job."""
     row = conn.execute(
         "SELECT payload->'sheet', payload->'opinion'->'number' FROM engine.jobs WHERE id = %s AND kind = %s AND payload ? 'sheet'",
         (job_id(round_id, RESULT), KIND),
     ).fetchone()
-    return (row[0], row[1] if isinstance(row[1], int) else None) if row and isinstance(row[0], dict) else None
+    return (row[0], row[1]) if row and isinstance(row[0], dict) and isinstance(row[1], int) else None
 
 
 def kept_materials(conn, round_id: str, *, tenant_id: str | None = None) -> dict | None:
     """The accepted basis and its validity. A former installation cannot provide originals to the current one."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """SELECT s.round_id::text AS round_id, s.customer, s.materials, s.voided_at IS NOT NULL AS voided
+            """SELECT s.round_id::text AS round_id, s.customer, s.materials, s.contract, s.voided_at IS NOT NULL AS voided
                FROM product.meego_submissions s
-               WHERE s.round_id = %s AND s.state = 'accepted'
+               WHERE s.round_id = %s AND s.state = 'accepted' AND s.contract IS NOT NULL
                  AND (%s::uuid IS NULL OR s.tenant_id = %s)
                  AND NOT EXISTS (SELECT 1 FROM product.meego_installations i
                                   WHERE i.plugin_id = s.plugin_id AND i.project_key = split_part(s.object_ref, '/', 1)
@@ -313,19 +332,6 @@ def kept_materials(conn, round_id: str, *, tenant_id: str | None = None) -> dict
             (round_id, tenant_id, tenant_id),
         )
         return cur.fetchone()
-
-
-def type_fields(conn, tenant_id: str, plugin_id: str, meego_tenant_key: str, project_key: str, type_key: str) -> list[dict]:
-    """What a space bound for one work item type: ``[{"field_key", "type_code", "reference"}]``, the fields audited
-    before those only compared against. Empty when it bound none."""
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            """SELECT field_key, type_code, reference FROM product.meego_type_fields
-               WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s AND work_item_type_key = %s
-               ORDER BY reference, type_code, field_key""",
-            (tenant_id, plugin_id, meego_tenant_key, project_key, type_key),
-        )
-        return cur.fetchall()
 
 
 def bound_of(rows: list[dict]) -> dict[str, dict]:
@@ -352,21 +358,20 @@ def conclusion_standing(conn, round_id: str, finished: bool, basis: str) -> dict
     """Report which conclusion and checks were delivered, and whether the current basis was already cleared."""
     jobs = jobs_of(conn, round_id)
     opened, result, materials = jobs[OPEN], jobs[RESULT], jobs[MATERIALS]
-    established = (
-        _step(opened, "clear") in {"written", "unchanged", "kept"}
-        or _step(result, "conclusion") in {"written", "unchanged", "kept", "withheld"}
-        or (opened is None and finished and result is not None and result["status"] == "succeeded")
-    )
+    established = _step(opened, "clear") in {"written", "unchanged", "kept"} or _step(result, "conclusion") in {"written", "unchanged", "kept", "withheld"}
     read = (((result or {}).get("payload") or {}).get("steps") or {}).get("materials") or {}
     cleared = (materials is not None and materials["payload"].get("cleared") == basis) or (_step(result, "conclusion") == "withheld" and read.get("basis") == basis)
     settled = finished and (stored_opinion(conn, round_id) is not None or (result is not None and result["status"] in {"succeeded", "cancelled", "failed"}))
-    checks = (((result or {}).get("payload") or {}).get("steps") or {}).get("checks") or {}
+    payload = (result or {}).get("payload") or {}
+    checks = payload.get("steps", {}).get("checks", {})
     return {
         "established": established,
         "cleared_for_current": cleared,
         "settled": settled,
         "checks_written": checks.get("state") in {"written", "unchanged"},
         "checks_notice_field": checks.get("notice_field"),
+        "checks_digest": checks.get("digest"),
+        "delivery_outputs": payload.get("delivery", {}).get("outputs"),
     }
 
 
@@ -441,17 +446,14 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
     with store._conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """SELECT s.tenant_id, s.created_at, s.submitted_by, s.plugin_id, s.meego_tenant_key, s.user_key,
-                      s.customer, s.materials, s.voided_at IS NOT NULL AS voided, cfg.customer AS current_customer,
+                      s.customer, s.materials, s.contract,
                       split_part(s.object_ref, '/', 1) AS project_key, split_part(s.object_ref, '/', 2) AS work_item_type_key,
                       (SELECT d.user_key FROM product.meego_space_admins d
                        WHERE d.tenant_id = s.tenant_id AND d.plugin_id = s.plugin_id AND d.meego_tenant_key = s.meego_tenant_key
                          AND d.project_key = split_part(s.object_ref, '/', 1) AND d.user_id = a.approved_by
                        ORDER BY d.verified_at DESC LIMIT 1) AS approver_key
                FROM product.meego_submissions s LEFT JOIN product.meego_approvals a ON a.id = s.approval_id
-               LEFT JOIN product.meego_space_settings cfg
-                 ON cfg.tenant_id = s.tenant_id AND cfg.plugin_id = s.plugin_id AND cfg.meego_tenant_key = s.meego_tenant_key
-                   AND cfg.project_key = split_part(s.object_ref, '/', 1) AND cfg.work_item_type_key = split_part(s.object_ref, '/', 2)
-               WHERE s.round_id = %s AND s.tenant_id = %s AND s.state = 'accepted'""",
+               WHERE s.round_id = %s AND s.tenant_id = %s AND s.state = 'accepted' AND s.contract IS NOT NULL""",
             (round_id, tenant_id),
         )
         head = cur.fetchone()
@@ -467,7 +469,6 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
         order = [preferred, head["approver_key"], *(row["user_key"] for row in cur.fetchall())]
         writers = list(dict.fromkeys(key for key in order if key))[:MAX_WRITERS]
         reader = submitter_of(conn, head)
-        bound = bound_of(type_fields(conn, tenant_id, head["plugin_id"], head["meego_tenant_key"], head["project_key"], head["work_item_type_key"]))
         return {
             "submitted_at": head["created_at"],
             "plugin_id": head["plugin_id"],
@@ -475,21 +476,50 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
             "project_key": head["project_key"],
             "work_item_type_key": head["work_item_type_key"],
             "submitter_key": head["user_key"],
-            # The customer the round was submitted under; None for submissions made before that was kept.
-            "customer": head["customer"],
-            "current_customer": head["current_customer"],
+            "contract": head["contract"],
             "reader": reader,
             "writers": writers,
-            "voided": head["voided"],
             "materials": head["materials"],
-            # The fields the space binds now: what ``Steps.materials`` reads to compare.
-            "bound": bound,
         }
 
 
-def _bundle(store, reader: Principal, round_id: str, answers: int | None) -> tuple[dict, dict, int] | None:
-    """One round's frozen result as the opinion reads it, with the fact answers it counted: the first ``answers``
-    of them, or all it has now when None."""
+@contextmanager
+def delivery_lock(store, round_id: str):
+    """Serialize output rebinding with delivery. Different work items can still write in parallel."""
+    with store._conn() as conn, conn.transaction():
+        row = conn.execute(
+            """SELECT s.voided_at IS NOT NULL, j.payload->'delivery' FROM product.meego_submissions s
+               LEFT JOIN engine.jobs j ON j.id = %s
+               JOIN product.meego_space_settings cfg
+                 ON cfg.tenant_id = s.tenant_id AND cfg.plugin_id = s.plugin_id AND cfg.meego_tenant_key = s.meego_tenant_key
+                AND cfg.project_key = split_part(s.object_ref, '/', 1) AND cfg.work_item_type_key = split_part(s.object_ref, '/', 2)
+                AND cfg.template_id = COALESCE(s.contract #>> '{scope,template_id}', '')
+               WHERE s.round_id = %s AND s.state = 'accepted' FOR SHARE OF cfg""",
+            (job_id(round_id, RESULT), round_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("missing_delivery_scope")
+        yield row
+
+
+def delivered(conn, round_id: str, outputs: dict) -> dict:
+    """What this round actually delivered. A manual decision is never a withdrawal target."""
+    jobs = jobs_of(conn, round_id)
+    delivered = {}
+    redirected = (jobs[RESULT] or {}).get("payload", {}).get("delivery")
+    for phase in (RESULT,) if redirected else (OPEN, RESULT):
+        payload = (jobs[phase] or {}).get("payload", {})
+        steps = payload.get("steps", {})
+        for role in ("opinion", "checks"):
+            if steps.get(role, {}).get("digest"):
+                delivered[role] = steps[role]
+        if phase == RESULT and _step(jobs[RESULT], "conclusion") in {"written", "unchanged"}:
+            delivered["conclusion"] = outputs["conclusion"]["options"].get(payload["opinion"]["conclusion"])
+    return delivered
+
+
+def _bundle(store, reader: Principal, round_id: str) -> tuple[dict, dict, int] | None:
+    """Read one round with all fact answers known when the opinion is frozen."""
     from product.store.fact_answers import answer_count, confirmed_results
     from product.store.task_view import round_file_audits
 
@@ -498,28 +528,22 @@ def _bundle(store, reader: Principal, round_id: str, answers: int | None) -> tup
         return None
     with store._conn() as conn:
         # Counted first: an answer confirmed meanwhile is left out of both.
-        answers = answer_count(conn, round_id) if answers is None else answers
+        answers = answer_count(conn, round_id)
         round["fact_results"] = confirmed_results(conn, round_id, answers=answers)
     task = store.get_audit_task(reader, round["source_draft_id"])
     audits = round_file_audits(round, {item["file_version_id"] for item in round["inputs"]}, for_report=True)
     return round, {"audits": audits, "files": task["files"], "round_inputs": round["inputs"]}, answers
 
 
-def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int, kept: dict | None = None):
-    """The round's opinion (``product.opinion_sheet``) and the facts kept about it.
-
-    ``head`` is the round's ``plan``. Once kept, the same facts are used again, so the same round always gives the same
-    opinion: the fact answers it counted are those it had when first computed, and an answer confirmed later (on the
-    web) does not change it. Its conclusion is INCOMPLETE for a round that did not run to its end.
-    """
+def round_opinion(store, round_id: str, head: dict, number: int):
+    """Compute once. Retries use the stored sheet, even if a fact was later answered elsewhere."""
     from product.opinion_sheet import build_opinion
 
-    counted = (kept or {}).get("answers") or {}
-    current = _bundle(store, head["reader"], round_id, counted.get("round"))
+    current = _bundle(store, head["reader"], round_id)
     if current is None:
         raise ValueError("round_without_task")
     round, bundle, answers = current
-    customer = head["customer"] or store.round_customer(round_id)
+    customer = head["contract"]["customer"]
     labels = {file["file_version_id"]: file["display_name"] for file in head["materials"] or () if file.get("display_name")}
     for row in bundle["files"]:
         if label := labels.get(row["file"]["id"]):

@@ -477,6 +477,7 @@ def test_the_sheet_kept_as_json_renders_the_same_records():
                 "kind": "file",
                 "document": "控制计划",
                 "file": "CP-1.xlsx",
+                "file_version_id": "plan",
                 "count": 1,
                 "rows": [
                     {
@@ -494,6 +495,7 @@ def test_the_sheet_kept_as_json_renders_the_same_records():
                 "kind": "file",
                 "document": "潜在过程失效模式及后果分析",
                 "file": "PFMEA.xlsx",
+                "file_version_id": "fmea",
                 "count": 0,
                 "rows": [{"kind": "see_also", "number": "3-1", "target": "g1", "target_document": "控制计划"}],
             },
@@ -502,11 +504,12 @@ def test_the_sheet_kept_as_json_renders_the_same_records():
                 "kind": "file",
                 "document": "零件提交保证书",
                 "file": "PSW.pdf",
+                "file_version_id": "psw",
                 "count": 0,
                 "rows": [{"kind": "see_also", "number": "3-1", "target": "g1", "target_document": "控制计划"}],
             },
         ],
-        "checks": [{"number": "3-S1", "document": "零件提交保证书", "file": "PSW.pdf", "location": "第 1 页", "check": "核对《零件提交保证书》第 1 条"}],
+        "checks": [{"number": "3-S1", "document": "零件提交保证书", "file": "PSW.pdf", "file_version_id": "psw", "location": "第 1 页", "check": "核对《零件提交保证书》第 1 条"}],
     }
 
 
@@ -1113,3 +1116,12 @@ def test_ng_clause_with_both_supplier_defect_and_sqe_gap_emits_both_lists():
     assert built.conclusion == "NG"
     assert [row.problem for row in items(built)] == ["“件号”没有填写"]
     assert [check.check for check in built.sheet.checks] == ["重新取证：签署栏签字。未读到的原因：扫描页模糊未核实。"]
+
+
+def test_a_shared_rule_name_keeps_the_document_type_of_the_selected_customer():
+    source = "全功能检验报告"
+    files = [file_row("input", "report.pdf", source)]
+    batch = frozen([target("input", source, [("IR:1", "填写测量值")])], [result("input", "IR:1", "NG", suggestions="填写测量值")])
+    for customer, name in (("li", "全功能检验报告"), ("nio", "测量报告")):
+        (group,) = opinion(batch, files, customer=customer).sheet.groups
+        assert group.document == name and group.file_version_id == "input"

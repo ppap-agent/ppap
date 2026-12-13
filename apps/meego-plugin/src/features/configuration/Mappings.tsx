@@ -1,160 +1,139 @@
-import { Banner, Button, Select, Tag, Typography } from '@douyinfe/semi-ui';
-import { useId, useState, type ReactNode } from 'react';
-import {
-  audited, forStandard, halves, problems, same, settingsOf, unavailableTypes, uses,
-  type CatalogField, type Customer, type Draft, type Named, type Saved, type Seed, type Settings, type Suggested, type Use,
-} from './settings';
+import { Button } from '@douyinfe/semi-ui';
+import { useId } from 'react';
+import { Select } from './Select';
+import { conclusions, type Input, type Option, type Outputs, type Plan, type Settings, type Verdict } from './settings';
 
-const { Text } = Typography;
-
-export type Sources = {
-  customers: Customer[]; reference_kinds?: Named[]; catalog?: CatalogField[];
-  settings: Saved | null; suggested?: Suggested | null;
+type ChoiceProps = {
+  label: string;
+  options: Option[];
+  selected?: string;
+  busy: boolean;
+  readOnly?: boolean;
+  optional?: boolean;
+  onChange: (key: string) => void;
 };
-type State = { draft: Draft; seed: Seed };
-type Option = { value: string; label: string };
-type Row = { key: string; name: ReactNode; cell: ReactNode };
 
-/** The saved rows when the customer is the saved one; else PPAP's guess for that customer, marked as a guess. */
-function withCustomer(sources: Sources, state: State, code: string): State {
-  const kinds = sources.reference_kinds ?? [];
-  const types = audited(sources.customers.find(row => row.code === code), kinds);
-  const saved = sources.settings;
-  const proposals = saved?.customer === code ? [] : sources.suggested?.type_fields?.[code] ?? [];
-  const { retained, guesses } = forStandard(saved, proposals, types, kinds);
-  const rows = halves([...retained, ...guesses], types, kinds);
-  return { draft: { ...state.draft, customer: code, ...rows }, seed: { ...state.seed, ...halves(guesses, types, kinds) } };
+function title(option: Option, options: Option[]) {
+  return options.some(o => o.key !== option.key && o.name === option.name)
+    ? option.name + ' · ' + option.key : option.name;
 }
 
-function opening(sources: Sources): State {
-  const blank: State = {
-    draft: { customer: '', bound: {}, refs: {} },
-    seed: { bound: {}, refs: {} },
-  };
-  const customer = sources.settings?.customer;
-  return customer && sources.customers.some(row => row.code === customer) ? withCustomer(sources, blank, customer) : blank;
-}
-
-const alike = (a: string[] = [], b: string[] = []) => a.length === b.length && a.every(value => b.includes(value));
-
-/** A searchable choice of fields or options, with what is wrong about it underneath. */
-function Choice({ label, value, multiple, options, placeholder, none, disabled, errors, onChange }: {
-  label: string; value: string | string[] | null | undefined; multiple?: boolean; options: Option[]; placeholder: string;
-  /** What choosing nothing means, as the first entry of a single choice: the clear mark only shows under a mouse. */
-  none?: string; disabled?: boolean; errors?: string[]; onChange: (value: string[]) => void;
-}) {
-  // Semi names a Select only through aria-labelledby.
+export function Choice({ label, options, selected, busy, readOnly, optional, onChange }: ChoiceProps) {
   const id = useId();
-  const chosen = ([] as string[]).concat(value || []);
-  // Keep the saved choice visible until the admin replaces or clears it.
-  const gone = chosen.filter(key => !options.some(option => option.value === key)).map(key => ({ value: key, label: '原选择当前不可用' }));
+  const current = options.find(o => o.key === selected);
+  const unavailable = !!selected && !current;
+  const missing = selected + '（已不可用）';
   return <div className="configuration-cell">
-    <span id={id} className="ppap-hidden">{label}</span>
-    <Select aria-labelledby={id} filter showClear multiple={multiple} dropdownClassName="configuration-options" value={multiple ? chosen : chosen[0]}
-      optionList={[...(none && !multiple ? [{ value: '', label: none }] : []), ...options, ...gone]} placeholder={placeholder} emptyContent="没有可选的" disabled={disabled}
-      validateStatus={errors?.length ? 'error' : 'default'} style={{ width: '100%' }}
-      onChange={next => onChange(([] as string[]).concat((next as string | string[] | undefined) || []).filter(Boolean))} />
-    {errors?.map(text => <Text key={text} type="danger" size="small">{text}</Text>)}
+    <span id={id}>{label}</span>
+    {readOnly ? <strong>{current ? title(current, options) : unavailable ? missing : '未设置'}</strong> :
+      <Select aria-labelledby={id} placeholder={optional ? '不单独写入' : '请选择'} value={selected || undefined}
+        disabled={busy} filter showClear={optional} invalid={unavailable}
+        optionList={options.map(o => ({ value: o.key, label: title(o, options) }))}
+        onChange={value => { if (value || optional) onChange(String(value ?? '')); }} />}
+    {!readOnly && unavailable && <span role="alert">{missing}</span>}
   </div>;
 }
 
-function Mapping({ row }: { row: Row }) {
-  const id = useId();
-  return <div className="configuration-mapping" role="group" aria-labelledby={id}>
-    <div id={id}>{row.name}</div>
-    {row.cell}
-  </div>;
-}
+type Props = { plan: Plan; draft: Settings; busy: boolean; readOnly: boolean; change: (settings: Settings) => void };
 
-export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
-  sources: Sources; busy: boolean; refusal: string;
-  onEdit: () => void; onSave: (settings: Settings) => void; onCancel?: () => void;
-}) {
-  const [{ draft, seed }, setState] = useState(() => opening(sources));
-  const kinds = sources.reference_kinds ?? [];
-  const source = sources.catalog ?? [];
-  const catalog = source.map(field => source.some(other => other.field_key !== field.field_key && other.name.trim() === field.name.trim())
-    ? { ...field, name: `${field.name}（${field.field_key}）` } : field);
-  const customer = sources.customers.find(row => row.code === draft.customer);
-  const types = audited(customer, kinds);
-  const settings = settingsOf(draft, types, kinds);
-  const used = uses(settings, types, kinds);
-  const wrong = problems(used, catalog);
-  const messages = [...new Set([...wrong.values()].flat())];
-  const retired = sources.settings ? unavailableTypes(sources.settings, types, kinds) : [];
-  const change = (next: Partial<Draft>) => { onEdit(); setState(state => ({ ...state, draft: { ...state.draft, ...next } })); };
-  const guessed = Object.keys(seed.bound).length + Object.keys(seed.refs).length > 0;
+const column = ({ field_key, name }: { field_key: string; name: string }) => ({ key: field_key, name });
+const purposeKey = (row: Input) => row.type_code && (row.reference ? 'reference/' : 'audit/') + row.type_code;
 
-  // In the order of their numbers, as the form lists them: 「2. …」 before 「10. …」.
-  const attachments = [...catalog].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
-  /** Attachment fields for one row; a field another row already has says whose it is. */
-  const free = (row: string): Option[] => attachments.map(field => {
-    const others = (used.get(field.field_key) ?? []).filter((use: Use) => use.row !== row);
-    return { value: field.field_key, label: others.length ? `${field.name}（已选给${others.map(use => use.label).join('、')}）` : field.name };
-  });
-  const mark = (yes: unknown) => yes ? <Tag color="blue" type="light" size="small">预填</Tag> : null;
-  const without = types.filter(type => !draft.bound[type.code]);
-  const unread = attachments.filter(field => !used.has(field.field_key));
-  const fileRows: Row[] = [
-    ...types.map(type => ({
-      key: `type:${type.code}`,
-      name: <span className="ppap-row">{type.name}
-        {draft.bound[type.code] && mark(seed.bound[type.code] === draft.bound[type.code])}
-      </span>,
-      cell: <Choice label={`${type.name}的栏`} value={draft.bound[type.code]} options={free(`type:${type.code}`)} placeholder="不送审" none="不选（不审这类文件）"
-        disabled={busy} errors={wrong.get(`type:${type.code}`)}
-        onChange={([field]) => { const { [type.code]: _, ...rest } = draft.bound; change({ bound: field ? { ...rest, [type.code]: field } : rest }); }} />,
-    })),
-    ...kinds.map(kind => ({
-      key: `ref:${kind.code}`,
-      name: <span className="ppap-row">{kind.name}
-        {mark(seed.refs[kind.code]?.length && alike(seed.refs[kind.code], draft.refs[kind.code]))}
-      </span>,
-      cell: <Choice multiple label={`${kind.name}（只用来比对）的栏`} value={draft.refs[kind.code]} options={free(`ref:${kind.code}`)} placeholder="可选多个附件栏"
-        disabled={busy} errors={wrong.get(`ref:${kind.code}`)}
-        onChange={chosen => { const { [kind.code]: _, ...rest } = draft.refs; change({ refs: chosen.length ? { ...rest, [kind.code]: chosen } : rest }); }} />,
-    })),
-  ];
+export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
+  const { customer, type_fields: rows, outputs } = draft;
+  const standard = plan.customers.find(c => c.code === customer);
+  const purposes = [
+    ...(standard?.types ?? []).map(t => ({ ...t, reference: false })),
+    ...(standard?.reference_kinds ?? []).map(t => ({ ...t, reference: true })),
+  ].map(t => ({ ...t, key: purposeKey({ field_key: '', type_code: t.code, reference: t.reference }),
+    name: (t.reference ? '仅比对 · ' : '送审 · ') + t.name }));
+  const all = plan.catalog.map(column);
+  const fields = all.map(option => ({ ...option, name: title(option, all) }));
+  const available = fields.filter(field => !rows.some(row => row.field_key === field.key));
+  const texts = plan.output_catalog.filter(f => f.type === 'multi_text').map(column);
+  const shared = { busy, readOnly };
+  const remaining = purposes.filter(t => t.reference || !rows.some(row => purposeKey(row) === t.key));
 
-  return <div className="configuration-form">
-    <div className="configuration-choice">
-      <span id="configuration-customer">审核标准</span>
-      <Select aria-labelledby="configuration-customer" dropdownClassName="configuration-options"
-        placeholder="选择审核标准" value={draft.customer || undefined} disabled={busy}
-        optionList={sources.customers.map(row => ({ value: row.code, label: row.name }))}
-        onChange={code => { onEdit(); setState(state => withCustomer(sources, state, String(code))); }} />
-    </div>
-    {customer && <>
-      {retired.length > 0 && <Banner type="warning" fullMode={false} closeIcon={null}
-        description={`保存后，以下附件栏不再用于原来的资料类型：${retired.map(({ field_key }) => {
-          const name = catalog.find(field => field.field_key === field_key)?.name ?? field_key;
-          const next = used.get(field_key);
-          return next?.length ? `${name}（改为${next.map(use => use.label).join('、')}）` : `${name}（不读取）`;
-        }).join('、')}。`} />}
-      {guessed && <Banner type="info" fullMode={false} closeIcon={null} description="按栏名预填，保存后生效。请逐行核对，改掉不对的再保存。" />}
-      <div className="configuration-mappings">
-        <h3>送审资料　{types.length - without.length} / {types.length} 种</h3>
-        <Text type="secondary">一个附件栏只能对应一种资料。未选择附件栏的资料不送审。</Text>
-        {fileRows.slice(0, types.length).map(row => <Mapping key={row.key} row={row} />)}
-      </div>
-      {kinds.length > 0 && <div className="configuration-mappings">
-        <h3>比对资料</h3>
-        <Text type="secondary">只用于比对，不单独出结论，不计点。</Text>
-        {fileRows.slice(types.length).map(row => <Mapping key={row.key} row={row} />)}
-      </div>}
-      {unread.length > 0 && <details>
-        <summary>查看未读取的 {unread.length} 个附件栏</summary>
-        <ul className="configuration-excluded">{unread.map(field => <li key={field.field_key}>{field.name}</li>)}</ul>
-      </details>}
-    </>}
-    {messages.length > 0 && <div className="configuration-lines" role="alert">
-      {messages.map(text => <Text key={text} type="danger">{text}</Text>)}
+  function update(index: number, next?: Input) {
+    const feedback = { ...outputs.feedback };
+    const source = rows[index].field_key;
+    if (next?.field_key !== source || next.reference) delete feedback[source];
+    const type_fields = rows.slice();
+    if (next) type_fields[index] = next;
+    else type_fields.splice(index, 1);
+    change({ ...draft, type_fields, outputs: { ...outputs, feedback } });
+  }
+
+  return <section>
+    <h2>送审资料</h2>
+    {!readOnly && (fields.length ? <p>仅接入已选附件栏。每栏可上传多份同类原件。{standard?.reference_kinds.length ? '仅比对的资料不单独计点。' : ''}</p> :
+      <p role="alert">当前范围没有可用的附件栏。请先在飞书项目表单中添加附件字段。</p>)}
+    {rows.map((row, index) => {
+      const purpose = purposes.find(t => t.key === purposeKey(row));
+      const choices = purposes.filter(t => t === purpose || remaining.includes(t));
+      const target = outputs.feedback[row.field_key];
+      return <div className="configuration-source" key={index}>
+        <div className="configuration-grid">
+          <Choice {...shared} label="原生附件栏" selected={row.field_key}
+            options={fields.filter(f => f.key === row.field_key || available.includes(f))}
+            onChange={field_key => update(index, { ...row, field_key })} />
+          <Choice {...shared} label="资料用途" selected={purposeKey(row)} options={choices}
+            onChange={key => {
+              const chosen = choices.find(t => t.key === key);
+              if (chosen) update(index, { ...row, type_code: chosen.code, reference: chosen.reference });
+            }} />
+          {row.field_key && !row.reference && (!readOnly || target) &&
+            <Choice {...shared} label="附件旁反馈（可选）" selected={target} options={texts} optional
+              onChange={key => {
+                const feedback = { ...outputs.feedback };
+                if (key) feedback[row.field_key] = key;
+                else delete feedback[row.field_key];
+                change({ ...draft, outputs: { ...outputs, feedback } });
+              }} />}
+        </div>
+        {!readOnly && <div className="ppap-row">
+          <p>{purpose?.detail}</p>
+          <Button theme="borderless" type="tertiary" disabled={busy} onClick={() => update(index)}>移除</Button>
+        </div>}
+      </div>;
+    })}
+    {!readOnly && remaining.length > 0 && available.length > 0 && <div>
+      <Button disabled={busy || rows.some(row => !row.field_key || !row.type_code)}
+        onClick={() => change({ ...draft, type_fields: [...rows, { field_key: '', type_code: '', reference: false }] })}>
+        添加资料
+      </Button>
     </div>}
-    {refusal && <Banner type="danger" fullMode={false} closeIcon={null} description={refusal} />}
-    <div className="ppap-row configuration-actions">
-      <Button theme="solid" type="primary" loading={busy} disabled={busy || !customer || messages.length > 0 || same(settings, sources.settings)}
-        onClick={() => onSave(settings)}>保存</Button>
-      {onCancel && <Button disabled={busy} onClick={onCancel}>取消</Button>}
+    {available.length > 0 && <details>
+      <summary>未接入的附件栏（{available.length}）</summary>
+      <ul className="configuration-excluded">{available.map(field => <li key={field.key}>{field.name}</li>)}</ul>
+    </details>}
+  </section>;
+}
+
+export function Destinations({ plan, draft, busy, readOnly, change, create }: Props & { create: () => void }) {
+  const { outputs } = draft;
+  const { conclusion, checks, opinion } = outputs;
+  const selects = plan.output_catalog.filter(f => f.type === 'select');
+  const texts = plan.output_catalog.filter(f => f.type === 'multi_text').map(column);
+  const options = selects.find(f => f.field_key === conclusion.field_key)?.options ?? [];
+  const shared = { busy, readOnly };
+  const set = (values: Partial<Outputs>) => change({ ...draft, outputs: { ...outputs, ...values } });
+  return <section>
+    <div className="ppap-row">
+      <h2>审核结果</h2>
+      {!readOnly && <Button disabled={busy} onClick={create}>创建标准结果字段</Button>}
     </div>
-  </div>;
+    {!readOnly && <p>结论写入单选字段。审核意见和核对项分别写入富文本字段。请在飞书项目限制核对项的可见范围。</p>}
+    <div className="configuration-grid">
+      <Choice {...shared} label="审核结论" selected={conclusion.field_key} options={selects.map(column)}
+        onChange={key => { if (key !== conclusion.field_key) set({ conclusion: { field_key: key, options: { PASS: '', NG: '', UNKNOWN: '' } } }); }} />
+      <Choice {...shared} label="审核意见" selected={opinion} options={texts} onChange={opinion => set({ opinion })} />
+      <Choice {...shared} label="核对项" selected={checks} options={texts} onChange={checks => set({ checks })} />
+    </div>
+    {conclusion.field_key && <div className="configuration-grid">
+      {(Object.keys(conclusions) as Verdict[]).map(code => <Choice key={code} {...shared}
+        label={'「' + conclusions[code] + '」写为'} options={options} selected={conclusion.options[code]}
+        onChange={key => set({ conclusion: { ...conclusion, options: { ...conclusion.options, [code]: key } } })} />)}
+    </div>}
+  </section>;
 }
