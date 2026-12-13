@@ -2695,6 +2695,35 @@ class UsageAcceptanceTests(AuditDatabaseCase):
         self.assertEqual({row["channel"] for row in files.values()}, {"meego"})
         self.assertEqual([(row["name"], row["file_count"], row["points"]) for row in detail["initiators"]], [(own["entries"][0]["initiator"], 2, 1000)])
 
+    def test_an_operator_of_another_enterprise_sees_initiators_named_as_their_own_enterprise_names_them(self):
+        from types import SimpleNamespace
+
+        import httpx
+        from api.audit_routes import register_audit_routes
+        from api.ops import register_ops_routes
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        rule_id = self.install_release("L08")["L08"]["id"]
+        self.accepted({self.checked_upload("发起人核对.xlsx").id: rule_id})
+        carol = self.store.principal_for_fixture("carol")
+        self.assertNotEqual(carol.tenant_key, self.alice.tenant_key)
+        self.settings.platform_operators = f"{carol.tenant_key}:{carol.subject}"
+        own_app = FastAPI()
+        register_audit_routes(own_app, self.store, lambda request: self.alice, Mock())
+        ops_app = FastAPI()
+        offline = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(404, json={"code": 1})))
+        register_ops_routes(ops_app, self.store, self.settings, lambda request: SimpleNamespace(principal=carol), offline)
+        with TestClient(own_app) as own_client, TestClient(ops_app) as ops_client:
+            own = own_client.get("/audit-usage?range=all").json()
+            detail = ops_client.get(f"/ops/usage/{self.alice.tenant_key}").json()
+        offline.close()
+        named = {entry["initiator"] for entry in own["entries"]}
+        self.assertEqual(len(named), 1)
+        self.assertNotIn("发起人信息不可用", named)
+        self.assertEqual([row["name"] for row in detail["initiators"]], sorted(named))
+        self.assertEqual({row["initiator"] for row in detail["files"]}, named)
+
     def test_operator_states_follow_each_settlement_as_the_usage_page_does(self):
         from collections import Counter
 
