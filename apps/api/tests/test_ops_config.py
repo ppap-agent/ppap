@@ -1,5 +1,6 @@
 """Live configuration in the back office (/ops/config, #390): import, reading, changing, reverting, the switch gate,
-the operator list and hot reload. Secrets never come back in a response or a log line."""
+the operator list and hot reload, and the accepted work the switch waits for (/ops/running, #420). Secrets never come
+back in a response or a log line."""
 
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ import httpx
 import pytest
 from api import create_app
 from api.ops_config import OpsConfig as ConfigRoutes
-from api.web_contract import OpsConfig, OpsConfigHistory
+from api.web_contract import OpsConfig, OpsConfigHistory, OpsRunning
 from fastapi.testclient import TestClient
 from product import runtime_config as rc
 from product.db import connect
@@ -21,6 +22,7 @@ from product.feishu import UserTokens
 from product.fixtures import APP_ID
 from product.identity import SESSION_COOKIE
 from product.settings import Settings
+from psycopg.types.json import Jsonb
 from pydantic import TypeAdapter
 
 TEXT_KEY = "sk-text-" + "x" * 24  # pragma: allowlist secret
@@ -93,7 +95,7 @@ def _no_plaintext(*texts: str) -> None:
 
 def test_every_config_route_is_for_an_operators_own_web_sign_in(ops):
     client, sign_in, _, _, _, _ = ops
-    reads = ("/ops/config", "/ops/config/revisions", "/ops/operators", "/ops/operators/candidates?q=a")
+    reads = ("/ops/config", "/ops/config/revisions", "/ops/operators", "/ops/operators/candidates?q=a", "/ops/running")
     writes = (("PUT", "/ops/config", {"base_revision": 1}), ("POST", "/ops/config/revert", {"base_revision": 1, "target_revision": 1}))
     for path in reads:
         assert client.get(path).json() == {"error": "unauthenticated"}
@@ -170,6 +172,80 @@ def test_revert_restores_an_earlier_revision_as_a_new_one(ops):
     history = TypeAdapter(OpsConfigHistory).validate_python(client.get("/ops/config/revisions").json())
     assert [row["id"] for row in history["revisions"]] == [3, 2, 1]
     assert client.post("/ops/config/revert", json={"base_revision": 2, "target_revision": 1}).json()["error"] == "config_revision_conflict"
+
+
+def _file(conn, principal, name: str) -> str:
+    file_id, version_id = str(uuid.uuid4()), str(uuid.uuid4())
+    conn.execute("INSERT INTO product.resources(id, tenant_id, kind) VALUES (%s, %s, 'file')", (file_id, principal.tenant_id))
+    conn.execute("INSERT INTO product.files(id, tenant_id, created_by, original_filename) VALUES (%s, %s, %s, %s)", (file_id, principal.tenant_id, principal.user_id, name))
+    conn.execute(
+        """INSERT INTO product.file_versions(id, file_id, tenant_id, original_filename, content_type, byte_size, sha256, object_key, status)
+        VALUES (%s, %s, %s, %s, 'application/octet-stream', 1, %s, %s, 'ready')""",
+        (version_id, file_id, principal.tenant_id, name, "0" * 64, version_id),
+    )
+    return version_id
+
+
+def _audit(conn, principal, execution: str, files: tuple[str, ...], *, minutes_ago: int, deep: bool = False, job: str | None = None) -> str:
+    round_id, rule_id = str(uuid.uuid4()), str(uuid.uuid4())
+    conn.execute("INSERT INTO product.resources(id, tenant_id, kind) VALUES (%s, %s, 'audit_round')", (round_id, principal.tenant_id))
+    conn.execute(
+        """INSERT INTO product.audit_rounds(id, tenant_id, created_by, idempotency_key, request_fingerprint, execution, deep_mode, created_at)
+        VALUES (%s, %s, %s, %s, 'ops-running', %s, %s, now() - make_interval(mins => %s))""",
+        (round_id, principal.tenant_id, principal.user_id, round_id, execution, deep, minutes_ago),
+    )
+    conn.execute("INSERT INTO product.rule_versions(id, tenant_id, title, body) VALUES (%s, %s, '规则', '{}')", (rule_id, principal.tenant_id))
+    for name in files:
+        conn.execute(
+            "INSERT INTO product.round_inputs(round_id, file_version_id, role, rule_version_id, rule_title, rule_body) VALUES (%s, %s, 'target', %s, '规则', '{}')",
+            (round_id, _file(conn, principal, name), rule_id),
+        )
+    if job:
+        conn.execute(
+            "INSERT INTO engine.jobs(id, tenant_id, audit_round_id, kind, payload, status) VALUES (%s, %s, %s, 'audit', %s, %s)",
+            (str(uuid.uuid4()), principal.tenant_id, round_id, Jsonb({"model_identity": {}}), job),
+        )
+    return round_id
+
+
+def _model_job(conn, principal, status: str, file: str, *, minutes_ago: int) -> str:
+    job_id = str(uuid.uuid4())
+    payload = {"model_identity": {}, "initiating_user_id": principal.user_id, "source_file_version_id": _file(conn, principal, file)}
+    conn.execute(
+        "INSERT INTO engine.jobs(id, tenant_id, kind, payload, status, created_at) VALUES (%s, %s, 'file_validation', %s, %s, now() - make_interval(mins => %s))",
+        (job_id, principal.tenant_id, Jsonb(payload), status, minutes_ago),
+    )
+    return job_id
+
+
+def test_the_work_a_model_switch_waits_for_is_listed_across_enterprises_and_counted_once(ops):
+    client, sign_in, _, store, settings, _ = ops
+    alice, carol = store.principal_for_fixture("alice"), store.principal_for_fixture("carol")
+    with connect(settings, "migrator") as conn:
+        running = _audit(conn, carol, "running", ("控制计划.xlsx", "PFMEA.xlsx"), minutes_ago=30, deep=True, job="leased")
+        queued = _audit(conn, alice, "queued", ("尺寸报告.xlsx",), minutes_ago=5, job="queued")
+        check = _model_job(conn, carol, "queued", "材料报告.pdf", minutes_ago=1)
+        # Ended work, and work that runs on no frozen model, are not waited for.
+        _audit(conn, alice, "completed", ("已审完.xlsx",), minutes_ago=60, job="succeeded")
+        _audit(conn, alice, "failed", ("没审成.xlsx",), minutes_ago=50)
+        _model_job(conn, alice, "succeeded", "已检查.pdf", minutes_ago=40)
+        conn.execute("INSERT INTO engine.jobs(id, tenant_id, kind, payload, status) VALUES (%s, %s, 'report_pdf', '{}', 'queued')", (str(uuid.uuid4()), alice.tenant_id))
+        # An audit's own model job that outlives it is still listed, as that audit.
+        ended = _audit(conn, alice, "completed", ("收尾中.xlsx",), minutes_ago=20, job="leased")
+    sign_in("alice")
+    body = TypeAdapter(OpsRunning).validate_python(client.get("/ops/running").json())
+    rows = [(row["id"], row["kind"], row["tenant_key"], row["state"], row["deep_mode"], row["initiator"], row["channel"], row["files"]) for row in body["items"]]
+    assert rows[0] == (running, "audit", "isolated-dev-b", "running", True, "carol", "other", ["PFMEA.xlsx", "控制计划.xlsx"])
+    assert rows[1][1:] == ("audit", "isolated-dev-a", "running", False, "alice", "other", ["收尾中.xlsx"]) and rows[1][0] != ended
+    assert rows[2] == (queued, "audit", "isolated-dev-a", "queued", False, "alice", "other", ["尺寸报告.xlsx"])
+    assert rows[3] == (check, "file_validation", "isolated-dev-b", "queued", False, "carol", None, ["材料报告.pdf"])
+    assert len(rows) == 4 and [row["accepted_at"] for row in body["items"]] == sorted(row["accepted_at"] for row in body["items"])
+    # The configuration page counts these rows, and nothing else.
+    assert client.get("/ops/config").json()["intake"]["unfinished"] == 4
+    with connect(settings, "migrator") as conn:
+        conn.execute("UPDATE product.audit_rounds SET execution = 'completed' WHERE execution IN ('queued', 'running')")
+        conn.execute("UPDATE engine.jobs SET status = 'succeeded' WHERE status IN ('queued', 'leased')")
+    assert client.get("/ops/running").json()["items"] == [] and client.get("/ops/config").json()["intake"]["unfinished"] == 0
 
 
 def test_a_model_switch_waits_for_paused_intake_no_open_work_and_current_instances(ops):

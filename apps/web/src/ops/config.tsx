@@ -20,7 +20,7 @@ import {Disclosure} from '../components/disclosure'
 import {ReadSkeleton} from '../components/read-skeleton'
 import {showToast} from '../components/toast'
 import {usageTime} from '../audit/usage-contract'
-import {Refresh, useOpsRead} from './usage'
+import {Refresh, go, plainClick, useOpsRead} from './usage'
 
 type Config = components['schemas']['OpsConfig']
 type Item = components['schemas']['OpsConfigItem']
@@ -220,7 +220,7 @@ export function OpsConfig({onDenied}: {onDenied: () => void}) {
       <Section title="受理" action={revision && <Button size="sm" variant="outline" onClick={() => setIntake(true)}>{data.intake.paused ? '恢复受理' : '暂停受理'}</Button>}>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md bg-muted px-3.5 py-3 text-sm">
           {data.intake.paused ? <Badge variant="warning">已暂停受理</Badge> : <Badge variant="success">正常受理</Badge>}
-          <span>已受理还没处理完的审核 <span className="font-medium tabular-nums">{data.intake.unfinished}</span> 项</span>
+          <span>已受理还没处理完的审核和文件检查 <span className="font-medium tabular-nums">{data.intake.unfinished}</span> 项{data.intake.unfinished > 0 && <> · <a href="/ops/running" className="text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go('/ops/running')}}}>查看</a></>}</span>
           <span className="text-muted-foreground">改模型、端点或推理强度前先暂停受理，等它变成 0。</span>
         </div>
       </Section>

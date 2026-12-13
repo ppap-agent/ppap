@@ -36,8 +36,8 @@ export function go(url: string, replace = false) {
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 // Back-office pages whose address would otherwise read as an enterprise.
-const reserved = new Set(['config', 'changes', 'operators'])
-const tenantAddress = (key: string) => `/ops/${encodeURIComponent(key)}`
+const reserved = new Set(['config', 'changes', 'operators', 'running'])
+export const tenantAddress = (key: string) => `/ops/${encodeURIComponent(key)}`
 function readTenant() {
   const match = /^\/ops\/([^/]+)\/?$/.exec(location.pathname)
   return match && !reserved.has(match[1]) ? decodeURIComponent(match[1]) : null
@@ -95,7 +95,7 @@ function TenantKey({tenant}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>}) {
 }
 
 /** The enterprise's Feishu name, or that none was found, linking to its usage. */
-function TenantName({tenant, href}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>; href: string}) {
+export function TenantName({tenant, href}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>; href: string}) {
   const name = tenantName(tenant)
   return <span className="inline-flex min-w-0 items-center gap-0.5">
     <a href={href} title={name} className={cn('min-w-0 truncate text-primary hover:underline', !tenant.name && 'text-muted-foreground')} onClick={event => {if (plainClick(event)) {event.preventDefault(); go(href)}}}>{name}</a>

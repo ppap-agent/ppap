@@ -15,17 +15,19 @@ import {DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, 
 import {Toaster} from '../components/toast'
 import {OpsUsage, go, plainClick} from './usage'
 import {OpsChanges, OpsConfig, OpsOperators} from './config'
+import {OpsRunning} from './running'
 
-type Page = 'usage' | 'config' | 'changes' | 'operators'
+type Page = 'usage' | 'running' | 'config' | 'changes' | 'operators'
 const pages: {page: Page; href: string; label: string}[] = [
   {page: 'usage', href: '/ops', label: '用量与扣费'},
+  {page: 'running', href: '/ops/running', label: '进行中'},
   {page: 'config', href: '/ops/config', label: '配置'},
   {page: 'changes', href: '/ops/changes', label: '修改记录'},
   {page: 'operators', href: '/ops/operators', label: '运营人员'},
 ]
 function readPage(): Page {
   const path = location.pathname.replace(/\/+$/, '')
-  return path === '/ops/config' ? 'config' : path === '/ops/changes' ? 'changes' : path === '/ops/operators' ? 'operators' : 'usage'
+  return path === '/ops/running' ? 'running' : path === '/ops/config' ? 'config' : path === '/ops/changes' ? 'changes' : path === '/ops/operators' ? 'operators' : 'usage'
 }
 function usePage() {
   const [page, setPage] = useState(readPage)
@@ -113,7 +115,7 @@ function OpsApp() {
   if (state === 'ready' && principal) {
     if (denied) return <Frame principal={principal} onLogout={() => void logout()} navigation={false}><Gate title="只有平台运营人员可以打开运营后台"><p className="text-sm text-muted-foreground">当前登录的飞书账号不在运营人员名单里。需要查看时，请退出后用运营人员的账号登录。</p><Button variant="outline" onClick={() => void logout()}>退出登录</Button></Gate></Frame>
     const onDenied = () => setDenied(true)
-    return <Frame principal={principal} onLogout={() => void logout()} page={page}>{page === 'config' ? <OpsConfig onDenied={onDenied}/> : page === 'changes' ? <OpsChanges onDenied={onDenied}/> : page === 'operators' ? <OpsOperators onDenied={onDenied}/> : <OpsUsage onDenied={onDenied}/>}</Frame>
+    return <Frame principal={principal} onLogout={() => void logout()} page={page}>{page === 'running' ? <OpsRunning onDenied={onDenied}/> : page === 'config' ? <OpsConfig onDenied={onDenied}/> : page === 'changes' ? <OpsChanges onDenied={onDenied}/> : page === 'operators' ? <OpsOperators onDenied={onDenied}/> : <OpsUsage onDenied={onDenied}/>}</Frame>
   }
   return <Frame>{state === 'reading' ? <ReadSkeleton label="正在确认登录状态…" kind="inline" className="m-auto"/> : <Gate title="登录 PPAP 运营后台">
     {state === 'failed' ? <><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>{canSignIn && signIn}<Button variant={canSignIn ? 'outline' : 'default'} onClick={() => setRevision(value => value + 1)}>重试</Button></>

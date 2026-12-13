@@ -344,11 +344,30 @@ def switches_execution(before: Revision, values: Mapping[str, str], touched: Ite
     return False
 
 
+# Accepted work that still runs on its frozen execution environment, one row each: an audit queued or running (its own
+# model jobs belong to it), and any other model job queued or running. The back office lists these rows (#420) and the
+# model switch waits until there are none.
+UNFINISHED_WORK = """
+    WITH audits AS (SELECT id FROM product.audit_rounds WHERE execution IN ('queued', 'running')),
+    work AS (
+        SELECT 'audit' AS kind, a.id, a.tenant_id, a.created_by AS user_id, a.created_at, a.execution = 'queued' AS queued,
+               a.deep_mode, a.id AS round_id, NULL::uuid AS file_version_id
+        FROM product.audit_rounds a JOIN audits USING (id)
+        UNION ALL
+        SELECT CASE WHEN j.audit_round_id IS NOT NULL THEN 'audit' WHEN j.kind IN ('file_validation', 'file_analysis') THEN j.kind ELSE 'other' END,
+               j.id, j.tenant_id,
+               COALESCE(r.created_by, CASE WHEN j.payload->>'initiating_user_id' ~* '^[0-9a-f-]{36}$' THEN (j.payload->>'initiating_user_id')::uuid END),
+               COALESCE(r.created_at, j.created_at), j.status = 'queued', COALESCE(r.deep_mode, false), j.audit_round_id,
+               CASE WHEN j.payload->>'source_file_version_id' ~* '^[0-9a-f-]{36}$' THEN (j.payload->>'source_file_version_id')::uuid END
+        FROM engine.jobs j LEFT JOIN product.audit_rounds r ON r.id = j.audit_round_id
+        WHERE j.status IN ('queued', 'leased') AND j.payload ? 'model_identity'
+          AND (j.audit_round_id IS NULL OR j.audit_round_id NOT IN (SELECT id FROM audits))
+    )"""
+
+
 def unfinished_work(conn) -> int:
-    """Accepted work that still runs on its frozen execution environment: rounds and model jobs queued or running."""
-    rounds = conn.execute("SELECT count(*) FROM product.audit_rounds WHERE execution IN ('queued', 'running')").fetchone()
-    jobs = conn.execute("SELECT count(*) FROM engine.jobs WHERE status IN ('queued', 'leased') AND payload ? 'model_identity'").fetchone()
-    return int(rounds[0]) + int(jobs[0])  # type: ignore[index]
+    """How many pieces of accepted work still run on their frozen execution environment (`UNFINISHED_WORK`)."""
+    return int(conn.execute(UNFINISHED_WORK + " SELECT count(*) FROM work").fetchone()[0])  # type: ignore[index]
 
 
 def report(conn, pod: str, container: str, revision_id: int, started_at: datetime, failure: str | None) -> None:

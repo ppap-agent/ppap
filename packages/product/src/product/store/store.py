@@ -5049,6 +5049,15 @@ class AuthStore:
             "free_remaining": {"value": remaining_trial_points(total, self._trial_ledger_consumed(conn, tenant_id, item_id)), "reason": None},
         }
 
+    def operator_running(self) -> dict:
+        """Every enterprise's accepted work that still runs, for platform operators (#420). Read-only."""
+        from .operator_running import operator_running
+
+        with self._conn() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            as_of = conn.execute("SELECT now()").fetchone()[0]  # type: ignore[index]
+            return operator_running(conn, self.settings.feishu_app_id or None, as_of)
+
     def operator_usage(self, keys: list[str] | None = None, *, detail: bool = False) -> dict:
         """Enterprises' usage for platform operators (#390): every listed one, or the named ones (with initiators and
         files when `detail`). Read-only."""

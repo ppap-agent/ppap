@@ -1,4 +1,5 @@
-"""The operators' back office (`/ops`, #390): every enterprise's usage, read-only, for platform operators only.
+"""The operators' back office (`/ops`, #390): every enterprise's usage and the work still running (#420), read-only, for
+platform operators only.
 
 Only a person's own web sign-in reaches it: delegated MCP calls, the Docs add-on, the Feishu Project plugin and card
 clicks are refused, and the signed-in person must be on the platform operator list. Enterprise isolation is lifted for
@@ -169,6 +170,16 @@ def register_ops_routes(app: FastAPI, store: Any, settings: Settings, session_of
         rows.sort(key=lambda row: (-row["points"], -(row["legacy"]["paid_points"] or 0), row["name"] or "￿", row["tenant_key"]))
         unassigned = None if records is None else sum(1 for row in records if not row["tenant_key"])
         return JSONResponse({"as_of": current["as_of"], "timezone": "Asia/Shanghai", "legacy": {"available": records is not None, "unassigned_count": unassigned}, "tenants": rows})
+
+    @app.get("/ops/running", response_model=wc.OpsRunning)
+    async def ops_running(request: Request) -> JSONResponse:
+        refused = await asyncio.to_thread(operator_refusal, request, session_of, settings)
+        if refused:
+            return refused
+        current = await asyncio.to_thread(store.operator_running)
+        found = await asyncio.to_thread(names, sorted({item["tenant_key"] for item in current["items"]}))
+        items = [{**item, "name": found.get(item["tenant_key"])} for item in current["items"]]
+        return JSONResponse({"as_of": current["as_of"], "timezone": "Asia/Shanghai", "items": items})
 
     @app.get("/ops/usage/{tenant_key}", response_model=wc.OpsTenantUsageDetail)
     async def ops_tenant_usage(request: Request, tenant_key: str) -> JSONResponse:

@@ -1511,6 +1511,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ops/running": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Running */
+        get: operations["ops_running_ops_running_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ops/usage": {
         parameters: {
             query?: never;
@@ -4470,6 +4487,47 @@ export interface components {
             identity: string;
             /** Name */
             name: string;
+        };
+        /** OpsRunning */
+        OpsRunning: {
+            /** As Of */
+            as_of: string;
+            /** Items */
+            items: components["schemas"]["OpsRunningItem"][];
+            /** Timezone */
+            timezone: string;
+        };
+        /**
+         * OpsRunningItem
+         * @description One piece of accepted work still queued or running (#420): an audit with its own model jobs, or another model job.
+         */
+        OpsRunningItem: {
+            /** Accepted At */
+            accepted_at: string;
+            /** Channel */
+            channel: ("meego" | "other") | null;
+            /** Deep Mode */
+            deep_mode: boolean;
+            /** Files */
+            files: string[];
+            /** Id */
+            id: string;
+            /** Initiator */
+            initiator: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "audit" | "file_validation" | "file_analysis" | "other";
+            /** Name */
+            name: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "queued" | "running";
+            /** Tenant Key */
+            tenant_key: string;
         };
         /**
          * OpsTenantUsage
@@ -9442,6 +9500,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_running_ops_running_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsRunning"];
                 };
             };
         };

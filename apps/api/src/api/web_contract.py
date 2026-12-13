@@ -1695,6 +1695,28 @@ class OpsTenantUsageDetail(TypedDict):
     legacy_records: list[OpsLegacyRecord] | None
 
 
+class OpsRunningItem(TypedDict):
+    """One piece of accepted work still queued or running (#420): an audit with its own model jobs, or another model job."""
+
+    id: str
+    kind: Literal["audit", "file_validation", "file_analysis", "other"]
+    tenant_key: str
+    name: str | None
+    state: Literal["queued", "running"]
+    deep_mode: bool
+    accepted_at: str
+    initiator: str
+    # The entrance of an audit: accepted as a Feishu Project submission, or any other; None for other work.
+    channel: Literal["meego", "other"] | None
+    files: list[str]
+
+
+class OpsRunning(TypedDict):
+    as_of: str
+    timezone: str
+    items: list[OpsRunningItem]
+
+
 class OpsConfigChange(TypedDict):
     name: str
     secret: bool
