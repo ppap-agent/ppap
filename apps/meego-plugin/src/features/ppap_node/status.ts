@@ -211,7 +211,7 @@ function items(summary: Summary, wanted: 'collapsed' | 'expanded'): Items {
 /** The value of 「PPAP 审核结论」 in its own option colour; none while the field is empty. */
 export function tagOf(summary: Summary, review: { state: string | null; decision: Decision | null } | null | undefined = summary.review): View['tag'] {
   if (!summary.field_conclusion) return null;
-  const afterReview = review?.state === 'done' && Boolean(review.decision);
+  const afterReview = review?.state === 'native_completed_only' || (review?.state === 'done' && Boolean(review.decision));
   return { text: summary.field_conclusion, ...tagColor(summary.field_conclusion_color), afterReview };
 }
 /** How many items wait for SQE in the latest round. */
@@ -402,7 +402,7 @@ export function glance(summary: Summary, reason: Reason): View {
   const quiet = (text: string, extra: Partial<View> = {}) => line(text, { tone: 'muted', ...extra });
   if (summary.checking_materials) return quiet('正在核对当前资料。', { spinning: true });
   if (summary.evidence_limited) return quiet('当前账号无法核对历史意见所依据的全部资料。', { action: again });
-  if (review?.state === 'native_completed_only' && !filesChanged(summary)) return quiet(reviewNotice(review)!);
+  if (review?.state === 'native_completed_only' && !filesChanged(summary)) return quiet(reviewNotice(review)!, { tag: tagOf(summary) });
   if (summary.work_item?.ended || code === 'work_item_ended') return quiet('工作项已结束。', { tag: tagOf(summary) });
   if (code && UNREADABLE.has(code)) return line(reason(code, block?.message) || NOT_READ, { tone: 'warning', action: again });
   // PPAP's sentence for a node not started speaks to whoever uploads and submits there. Here nobody does: the node is

@@ -2129,6 +2129,7 @@ def test_native_completion_does_not_claim_a_ppap_decision(browser, dist, mode):
         card = control(page)
         expect(card.get_by_role("status")).to_contain_text("评审节点已完成")
         expect(card.get_by_role("status")).to_contain_text("未收到本轮评审决定")
+        expect(card).to_contain_text(re.compile(r"预审结论\s*待审核"))
         expect(actions(card)).to_have_count(0)
         assert not case.confirmations
         case.checked()
