@@ -26,6 +26,8 @@ from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title
 # A step in one of these states is not sent again.
 DONE = frozenset({"written", "unchanged", "not_configured", "kept", "withheld"})
 _TOO_LONG = {50006, 1000053603}
+# A PPAP transport budget, not a platform limit. Very large requests can fail without a size error.
+_NATIVE_BYTES = 128 * 1024
 # Why Feishu Project refused a request, in words a space administrator can act on, by its error code
 # (/b/helpcenter/1p8d7djs/5aueo3jr and each interface's own table).
 _REFUSED = (
@@ -123,6 +125,12 @@ def _body(text: str) -> str:
     return " ".join(text.split())
 
 
+def _delivery(text: str, notices: tuple[str, ...]) -> tuple[str, ...]:
+    """Keep the richest usable representation first and always retain the smallest one."""
+    choices = (text, *notices)
+    return tuple(value for value in choices[:-1] if len(value.encode()) <= _NATIVE_BYTES) + choices[-1:]
+
+
 def _plain(value: object) -> str:
     if isinstance(value, Mapping):
         value = value.get("doc_text")
@@ -191,30 +199,46 @@ class Steps:
         def pending() -> dict[str, str]:
             held = self.client.field_values(user_key, self.item, list(adjacent))
             for target, choices in (note_notices or {}).items():
-                for short in choices:
-                    if _plain(held.get(target)) == _body(short):
-                        adjacent[target] = short
+                actual = _plain(held.get(target))
+                full = adjacent[target]
+                if actual != _body(full.replace("**", "")):
+                    adjacent[target] = next((short for short in choices if actual == _body(short)), _delivery(full, choices)[0])
             return {target: text for target, text in adjacent.items() if _plain(held.get(target)) != _body(text.replace("**", ""))}
 
         def send_notes(updates: dict[str, str]) -> None:
             detail = hashlib.sha256(json.dumps([seen, updates], sort_keys=True).encode()).hexdigest()
             self.client.set_rich_fields(user_key, self.item, updates, self._key(user_key, "attachments", detail))
 
+        def send_individually(updates: dict[str, str]) -> None:
+            for target, value in updates.items():
+                choices = (note_notices or {}).get(target, ())
+                options = choices[choices.index(value) :] if value in choices else _delivery(value, choices)
+                for index, content in enumerate(options):
+                    try:
+                        send_notes({target: content})
+                        break
+                    except MeegoError as exc:
+                        if exc.unknown:
+                            return
+                        if index + 1 == len(options) or exc.refusal != "request" or exc.platform not in _TOO_LONG:
+                            raise
+
         state = "unchanged"
         expected = _body(markdown.replace("**", ""))
         if reader_key is not None and not self._reader_sees(reader_key, materials, {key: _body(current)}):
             return {"state": "unknown"}
         if _body(current) != expected:
-            for index, content in enumerate((markdown, *notices)):
+            candidates = _delivery(markdown, notices)
+            for index, content in enumerate(candidates):
                 expected = _body(content.replace("**", ""))
-                detail = seen if index == 0 else hashlib.sha256(content.encode()).hexdigest()
+                detail = seen if content == markdown else hashlib.sha256(content.encode()).hexdigest()
                 try:
                     self.client.set_markdown(user_key, self.item, key, content, self._key(user_key, step, detail))
                     break
                 except MeegoError as exc:
                     if exc.unknown:
                         break
-                    if index == len(notices) or exc.refusal != "request" or exc.platform not in _TOO_LONG:
+                    if index + 1 == len(candidates) or exc.refusal != "request" or exc.platform not in _TOO_LONG:
                         raise
                     if _body(self.client.field_text(user_key, self.item, key)) != _body(current):
                         return {"state": "unknown"}
@@ -227,28 +251,17 @@ class Steps:
         if adjacent:
             updates = pending()
             if updates:
-                try:
-                    send_notes(updates)
-                except MeegoError as exc:
-                    if note_notices and exc.refusal == "request" and exc.platform in _TOO_LONG and not exc.unknown:
-                        # A batch failure does not identify which field was too large.
-                        for target, full in pending().items():
-                            choices = note_notices.get(target, ())
-                            if len(updates) == 1 and not choices:
+                if len(updates) == 1 or sum(len(value.encode()) for value in updates.values()) > _NATIVE_BYTES:
+                    send_individually(updates)
+                else:
+                    try:
+                        send_notes(updates)
+                    except MeegoError as exc:
+                        if not exc.unknown:
+                            if exc.refusal != "request" or exc.platform not in _TOO_LONG:
                                 raise
-                            for index, content in enumerate((full, *choices)):
-                                if not index and len(updates) == 1:
-                                    continue
-                                try:
-                                    send_notes({target: content})
-                                    break
-                                except MeegoError as err:
-                                    if err.unknown:
-                                        break
-                                    if index == len(choices) or err.refusal != "request" or err.platform not in _TOO_LONG:
-                                        raise
-                    elif not exc.unknown:
-                        raise
+                            # A batch refusal does not identify which field was too large.
+                            send_individually(pending())
                 if pending():
                     return {"state": "unknown", "attachments": "unknown"}
             receipt["attachments"] = "written" if updates else "unchanged"
