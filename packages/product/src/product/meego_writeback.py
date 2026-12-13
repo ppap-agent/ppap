@@ -15,11 +15,10 @@ parameters, a missing field, a limit) ends the writeback with the reason, as no 
 A node is different: it is completed or rolled back in one person's name only (the submitter's), so a
 refusal there is an outcome to tell people about (``node_refusal_text``), never a reason to try someone else.
 
-Only the work item's latest round speaks for its fields: a round that ends after a later one was accepted adds its
-comment and nothing else. And a round's conclusion speaks only for the files it audited, each in the field it was read
-from (``changed_since``; a file only compared against may change): when those fields no longer hold exactly those, or
-the node it was handed in from is under way again, the conclusion no longer stands: it is cleared and the opinion
-opens by saying why (``void_text``). Nothing of this touches a round whose review was carried to its end.
+Only the work item's latest round speaks for its fields. An independent round's conclusion depends on its files,
+their assigned types and roles, and the selected standard (``basis_key``). A hand-in compares the audited files in
+their original fields (``changed_since``). When the basis changes or the hand-in node reopens, the conclusion is
+cleared and the opinion says why (``void_text``). Material changes do not affect a completed native review.
 """
 
 from __future__ import annotations
@@ -137,10 +136,22 @@ def seen_key(files: Iterable[Sequence[str]]) -> str:
     return hashlib.sha256("\n".join(sorted("\t".join(pair) for pair in files)).encode()).hexdigest()[:32]
 
 
-def void_text(number: int, cause: str) -> str:
+def material_selection(files: Sequence[Mapping]) -> list[tuple[str, str, str, bool]]:
+    """File identities, their bound fields and their role, independent of listing order."""
+    return sorted((file["field_key"], file["uid"], file["type_code"], file["reference"]) for file in files)
+
+
+def basis_key(customer: str | None, files: Sequence[Mapping]) -> str:
+    """The standard and full input selection of an independent audit."""
+    return hashlib.sha256(json.dumps([customer, material_selection(files)], separators=(",", ":")).encode()).hexdigest()[:32]
+
+
+def void_text(number: int, cause: str, *, independent: bool = False) -> str:
     """The line 「PPAP 审核意见」 and 「PPAP 核对项」 open with, and the comment says, once round ``number``'s conclusion
     no longer stands: its files changed after it was submitted ("materials"), or the node it was handed in from is
     under way again ("reopened")."""
+    if independent and cause == "materials":
+        return f"审核依据在第 {number} 轮之后改过，需要重新提交"
     return _VOID_TEXTS[cause].format(number=number)
 
 
@@ -149,9 +160,9 @@ def void_marks(number: int) -> tuple[str, ...]:
     return f"在第 {number} 轮之后改过", f"在第 {number} 轮之后被退回"
 
 
-def void_comment(number: int, who: str, cause: str) -> str:
+def void_comment(number: int, who: str, cause: str, *, independent: bool = False) -> str:
     """That comment, mentioning the round's submitter (``who``), who has to submit again."""
-    return " ".join(part for part in (who, void_text(number, cause)) if part)
+    return " ".join(part for part in (who, void_text(number, cause, independent=independent)) if part)
 
 
 def refused_reason(step: str, platform: int | None) -> str:
@@ -204,14 +215,15 @@ def mention(user_key: str, name: str, email: str, fallback: str = "提交人") -
     return f"@{inert(name) or fallback}<!-- mention:{data} -->"
 
 
-def comment_text(number: int, who: str, case: str, fixes: int = 0, *, native: bool = True, pending: int = 0) -> str:
+def comment_text(number: int, who: str, case: str, fixes: int = 0, *, native: bool = True, pending: int = 0, independent: bool = False) -> str:
     """The round's one comment, one line by how it ended ("result", "changed", "incomplete" or "later"), mentioning the
     submitter (``who``) unless a later round speaks for the work item. Whatever it says, a comment of the round found
     on the work item is the one (``comment_marks``)."""
     if case == "later":
         return f"第 {number} 轮已结束，之后已有新的一轮，以「PPAP 审核意见」为准"
     if case == "changed":
-        return f"{who} 第 {number} 轮：文件在审核期间改过，请重新提交"
+        subject = "审核依据" if independent else "文件"
+        return f"{who} 第 {number} 轮：{subject}在审核期间改过，请重新提交"
     if case == "incomplete":
         return f"{who} 第 {number} 轮没有审完，请重新提交"
     where = "「PPAP 审核意见」" if native else "此工作项的 PPAP 插件"
@@ -232,6 +244,7 @@ def comment_marks(number: int) -> tuple[str, ...]:
         f"第 {number} 轮：有 ",
         f"第 {number} 轮：文件在审核期间改过",
         f"第 {number} 轮：资料在审核期间改过",
+        f"第 {number} 轮：审核依据在审核期间改过",
         f"第 {number} 轮没有审完",
         f"第 {number} 轮已结束，之后已有新的一轮",
         legacy_mark(number),
@@ -311,7 +324,7 @@ def _plain(value: object) -> str:
 
 def _later_round(current: str, number: int) -> bool:
     """Only PPAP headings identify a newer record. A reference inside an instruction is not a heading."""
-    header = re.match(r"(?:PPAP |文件在|节点在)?第 ([0-9]{1,19}) 轮", current.lstrip().removeprefix("**"))
+    header = re.match(r"(?:PPAP |文件在|审核依据在|节点在)?第 ([0-9]{1,19}) 轮", current.lstrip().removeprefix("**"))
     return bool(header and int(header[1]) > number)
 
 
@@ -324,13 +337,15 @@ class Steps:
     def _key(self, user_key: str, step: str, detail: str = "") -> str:
         return step_id(self.round_id, self.phase, step, user_key, detail)
 
-    def materials(self, user_key: str, kept: Sequence[Mapping] | None, bound: Mapping[str, Mapping]) -> dict:
-        """Read the work item now, as this person: do the fields the round audited still hold exactly the files it
-        read, each in its field (``changed_since``)? ``kept`` is what the round's submission kept
-        (``meego_submissions.materials``); None (a round kept before that was) is never taken for changed. The fields
-        the round read are read whatever the space binds now (``bound``, as ``MeegoClient.work_item_files`` takes it),
-        and files only compared against are not looked at. Never kept as done: each attempt reads again, so a later
-        write never speaks for files that changed meanwhile. ``files`` are the (field key, uid) pairs found, sorted."""
+    def materials(self, user_key: str, kept: Sequence[Mapping] | None, bound: Mapping[str, Mapping], *, standards: tuple[str, str | None] | None = None) -> dict:
+        """Read the work item again on each attempt. Independent audits compare the full basis under the frozen and
+        current standards. Hand-ins compare the files in the original audited fields under their frozen roles.
+        """
+        if standards is not None:
+            original, current_standard = standards
+            listed = self.client.work_item_files(user_key, self.item, bound)
+            basis = basis_key(current_standard, listed["files"])
+            return {"state": "checked", "changed": kept is not None and basis != basis_key(original, kept), "basis": basis}
         asked = {str(file["field_key"]): {"type_code": file["type_code"], "reference": bool(file["reference"])} for file in kept or ()}
         listed = self.client.work_item_files(user_key, self.item, {**asked, **bound})
         current = sorted(current_pairs(listed["files"], kept))
@@ -516,7 +531,7 @@ class Steps:
         expected = markdown.replace("**", "")
         if _body(current) != _body(expected):
             heading = current.lstrip().partition("\n")[0]
-            invalid = (void_text(number, "materials"), void_text(number, "reopened"))
+            invalid = (void_text(number, "materials"), void_text(number, "materials", independent=True), void_text(number, "reopened"))
             result = (*opinion_marks(number), *checks_marks(number))
             if heading.startswith(invalid) and not expected.startswith(invalid):
                 return {"state": "kept"}
@@ -600,7 +615,18 @@ class Steps:
             )
         }
 
-    def notice(self, user_key: str, number: int, seen: str, standard: StandardField = OPINION, step: str = "notice", cause: str = "materials", *, remember: Callable[[str, str], str]) -> dict:
+    def notice(
+        self,
+        user_key: str,
+        number: int,
+        seen: str,
+        standard: StandardField = OPINION,
+        step: str = "notice",
+        cause: str = "materials",
+        *,
+        remember: Callable[[str, str], str],
+        independent: bool = False,
+    ) -> dict:
         """Round ``number``'s conclusion no longer stands, for ``cause`` (``void_text``): the rich-text field
         (「PPAP 审核意见」 unless ``standard`` says otherwise) opens with a line saying so; all it said stays."""
         adjacent: dict[str, str] = {}
@@ -610,7 +636,7 @@ class Steps:
             field = self.client.standard_field(user_key, self.item, standard)
         if field is None:
             return {"state": "not_configured"}
-        key, line = str(field["field_key"]), void_text(number, cause)
+        key, line = str(field["field_key"]), void_text(number, cause, independent=independent)
         current = self.client.field_markdown(user_key, self.item, key)
         if _later_round(current, number):
             return {"state": "unknown"}

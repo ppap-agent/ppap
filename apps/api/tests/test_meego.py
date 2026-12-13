@@ -1882,7 +1882,8 @@ def test_an_independent_audit_delivers_checks_without_a_review_node_or_a_second_
         assert shown["block"]["code"] == "audit_current"
         assert shown["handin"] is None and shown["review"] is None
         assert host.node("handin")["status"] == 2 and host.node_calls == []
-        assert len(host.comments) == 1 and "待判断" in host.comments[0]
+        assert shown["audited_count"] == 1 and shown["reference_count"] == 0
+        assert not host.comments
         assert space.submit(space.supplier, str(uuid.uuid4()), "node_handin").status_code == 409
         assert space.charged()[0] == 1
         host.files.append({**host.files[0], "uid": "new-file", "name": "new.xlsx"})

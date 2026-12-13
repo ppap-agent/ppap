@@ -12,6 +12,7 @@ from product.meego_fields import CHECKS, CONCLUSION_OPTIONS
 from product.meego_writeback import (
     DONE,
     Steps,
+    basis_key,
     checks_marks,
     comment_marks,
     comment_text,
@@ -105,7 +106,7 @@ class WorkItem:
         return self.values.get(key) or ""
 
     def work_item_files(self, user_key, item, bound):
-        files = [{"uid": uid, "name": uid + ".xlsx", "field_key": key, "reference": bool(bound[key]["reference"])} for key, uid in self.materials if key in bound]
+        files = [{"uid": uid, "name": uid + ".xlsx", "field_key": key, **bound[key]} for key, uid in self.materials if key in bound]
         return {"files": files, "bound_field_keys": [key for key in bound if key not in self.gone]}
 
     def workflow(self, user_key, item):
@@ -551,6 +552,36 @@ def test_files_that_changed_after_the_round_are_read_again_and_clear_what_speaks
     for cause in ("materials", "reopened"):
         text = void_comment(1, "@甲", cause)
         assert any(mark in text for mark in void_marks(1)) and not any(mark in text for mark in (*void_marks(12), *comment_marks(1)))
+
+
+def test_an_independent_audit_checks_its_whole_basis_again_on_each_attempt():
+    host = WorkItem()
+    host.materials = [("f_plan", "a1"), ("f_drawing", "d0")]
+    frozen = host.work_item_files("admin", ITEM, BOUND)["files"]
+    steps = Steps(host, ITEM, ROUND, "result")
+    receipts = {}
+
+    def check(customer, bound):
+        return run([("materials", lambda writer: steps.materials(writer, frozen, bound, standards=("uaes", customer)))], ["admin"], receipts, lambda done: None)
+
+    host.materials.reverse()
+    check("uaes", BOUND)
+    assert receipts["materials"]["changed"] is False
+    original = receipts["materials"]["basis"]
+    assert original == basis_key("uaes", frozen)
+
+    check("li", BOUND)
+    assert receipts["materials"]["changed"] is True and receipts["materials"]["basis"] != original
+    rebound = {**BOUND, "f_plan": {"type_code": "T05", "reference": False}}
+    check("uaes", rebound)
+    assert receipts["materials"]["changed"] is True and receipts["materials"]["basis"] != original
+    compare_only = {**BOUND, "f_plan": {"type_code": "T11", "reference": True}}
+    check("uaes", compare_only)
+    assert receipts["materials"]["changed"] is True and receipts["materials"]["basis"] != original
+
+    host.materials = [("f_plan", "a1"), ("f_drawing", "d1")]
+    check("uaes", BOUND)
+    assert receipts["materials"]["changed"] is True and receipts["materials"]["basis"] != original
 
 
 def test_a_result_for_changed_materials_writes_no_conclusion_and_leaves_one_a_person_set():

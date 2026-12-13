@@ -27,7 +27,7 @@ from product.identity import PROVIDER_MEEGO, Principal
 from product.meego import node as flow_node
 from product.meego import sources_visible
 from product.meego_configuration import REFERENCE_KINDS, REVIEW_FIELDS
-from product.meego_writeback import changed_since, current_pairs, node_refusal_text
+from product.meego_writeback import changed_since, current_pairs, material_selection, node_refusal_text
 from product.opinion_sheet import _clean
 from product.store.meego_approvals import Space, close_other_drafts, in_flight, lock_space
 from product.store.meego_writebacks import (
@@ -39,6 +39,7 @@ from product.store.meego_writebacks import (
     jobs_of,
     kept_items,
     kept_materials,
+    queue_settings_changed,
     queue_void,
     stored_opinion,
     type_fields,
@@ -274,6 +275,7 @@ def save_space_settings(product, principal: Principal, space: Space, type_key: s
                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (*space.key, type_key, row["field_key"], row["type_code"], row["reference"], principal.user_id),
             )
+        queue_settings_changed(conn, space, type_key)
         return _settings_public(conn, product, _settings_row(conn, space, type_key)) or {}
 
 
@@ -314,11 +316,6 @@ def _row(conn, submission_id: str, *, lock: bool = False) -> dict | None:
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute("SELECT * FROM product.meego_submissions WHERE id = %s" + (" FOR UPDATE" if lock else ""), (submission_id,))
         return cur.fetchone()
-
-
-def material_selection(files: Sequence[Mapping]) -> list[tuple[str, str, str, bool]]:
-    """File identities, their bound fields and their role in this submission, independent of listing order."""
-    return sorted((file["field_key"], file["uid"], file["type_code"], file["reference"]) for file in files)
 
 
 def submit(
@@ -561,13 +558,19 @@ def round_summary(product, conn, tenant_id: str, object_ref: str) -> dict | None
     """The work item's latest accepted round as its PPAP control reads it. ``outcome``: "incomplete" for a finished round
     that did not run to its end (no conclusion is written for it), "complete" for any other finished one. ``settled``:
     what the round decided is kept, or its result writeback ended; until then a finished round's figures may change.
-    ``check_items``: how many items wait for the SQE's stance, once the round's opinion is kept. The conclusion itself
-    is the field's alone."""
+    ``check_items``: how many items wait for the SQE's stance, once the round's opinion is kept. ``materials`` counts
+    the frozen audit targets and references."""
     row = latest_round(conn, tenant_id, object_ref)
     if row is None:
         return None
+    count, references = conn.execute(
+        """SELECT count(*) FILTER (WHERE role = 'target'), count(*) FILTER (WHERE role = 'reference')
+           FROM product.round_inputs WHERE round_id = %s""",
+        (row["id"],),
+    ).fetchone()
     state = {"completed": "completed", "failed": "failed"}.get(row["execution"], "running")
     summary = {"id": str(row["id"]), "number": row["number"], "state": state, "outcome": None, "supplier_items": None, "check_items": None, "finished_at": None, "settled": False}
+    summary["materials"] = {"count": count, "references": references}
     if state != "running":
         outcome = round_outcome(product, conn, tenant_id, str(row["id"]))
         # A round that failed is incomplete also when an earlier version kept another conclusion for it.
@@ -577,19 +580,25 @@ def round_summary(product, conn, tenant_id: str, object_ref: str) -> dict | None
     return summary
 
 
-def items_round(conn, round: dict | None) -> str | None:
-    """The latest round (``round_summary``) when the node control can list its items: they are kept, and its result is
-    written to the work item, so 「PPAP 审核意见」 holds this round. None otherwise (still running, not written, did not run
-    to its end, or ended before items were kept)."""
-    return round["id"] if round is not None and round["state"] != "running" and items_kept(conn, round["id"]) else None
+def items_round(conn, round: dict | None, *, written: bool = True) -> str | None:
+    """The latest finished round whose kept items the control can list. Independent audits can list them before writeback."""
+    if round is None or round["state"] == "running":
+        return None
+    round_id = round["id"]
+    ready = items_kept(conn, round_id) if written else kept_items(conn, round_id, written=False) is not None
+    return round_id if ready else None
 
 
-def round_items(conn, tenant_id: str, object_ref: str, visible: set[tuple[str, str]], files: Sequence[Mapping]) -> dict:
-    """The supplier's items of the work item's latest round as the node control lists them, by the same test as
-    ``items_round``. Nothing is computed again: they are the copy the round's records were written from. What the SQE
-    takes a stance on is not listed: Feishu controls visibility of the review field."""
+def round_items(conn, tenant_id: str, object_ref: str, visible: set[tuple[str, str]], files: Sequence[Mapping], *, customer: str | None = None) -> dict:
+    """Read the frozen supplier items. Internal checks require separate host field access."""
     row = latest_round(conn, tenant_id, object_ref)
-    kept = kept_items(conn, str(row["id"])) if row is not None and row["execution"] in {"completed", "failed"} else None
+    kept = None
+    if row is not None and row["execution"] in {"completed", "failed"}:
+        accepted = handoff(conn, tenant_id, object_ref)
+        if accepted and accepted["round_id"] == str(row["id"]):
+            independent = accepted["node_key"] is None and accepted["materials"] is not None and accepted["customer"] is not None
+            if not independent or (not accepted["voided"] and accepted["customer"] == customer and material_selection(accepted["materials"]) == material_selection(files)):
+                kept = kept_items(conn, str(row["id"]), written=not independent)
     if row is None or kept is None:
         return {"state": "none", "round": None, "groups": []}
     materials = kept_materials(conn, str(row["id"]))
@@ -624,7 +633,7 @@ def writeback_state(conn, round: dict | None) -> str | None:
     return "pending"
 
 
-def materials_standing(conn, round: dict | None, files: Sequence[Mapping], fields: Sequence[str], visible: set[tuple[str, str]]) -> dict:
+def materials_standing(conn, round: dict | None, files: Sequence[Mapping], fields: Sequence[str], visible: set[tuple[str, str]], *, basis: str | None = None) -> dict:
     """The files in the work item's bound fields (``files``, as ``MeegoClient.work_item_files`` lists them; ``fields``
     its ``bound_field_keys``) against its latest accepted round (``round_summary``), which this completes.
 
@@ -638,7 +647,7 @@ def materials_standing(conn, round: dict | None, files: Sequence[Mapping], field
         return {"sources_visible": True, "changed": False, "current": [], "established": True, "cleared_for_current": False}
     kept = kept_materials(conn, round["id"])
     current = current_pairs(files, kept)
-    standing = conclusion_standing(conn, round["id"], round["state"] != "running", current)
+    standing = conclusion_standing(conn, round["id"], round["state"] != "running", current, basis=basis)
     round["settled"] = standing.pop("settled")
     return {"sources_visible": sources_visible(kept, visible), "changed": changed_since(kept, files, fields), "current": [list(pair) for pair in sorted(current)], **standing}
 

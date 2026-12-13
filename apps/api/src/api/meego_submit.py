@@ -30,6 +30,7 @@ from product.customers import find
 from product.files import READY
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, audit_only, node, submission_node
+from product.meego_writeback import material_selection
 from product.store import meego_submissions as submissions
 from product.store.meego_approvals import MeegoApprovals, Space, SubmissionGate, close_other_drafts
 from product.writeback_targets import MeegoFirstTaskExists
@@ -73,7 +74,7 @@ def materials_unchanged(
     the fields the space binds now, read as this person, still hold exactly the files to audit that
     preparing read (``materials``), each in its field: the files the round's conclusion will speak for. One added,
     removed or moved is a change, as when the round's result is written (``changed_since``); a file only compared
-    against may have changed meanwhile. Every audited file of the round is one of them. A submission prepared before
+    against is also checked for an independent audit. Every audited file of the round is one of them. A submission prepared before
     those were kept (None) only checks the files of the round. When a source node was recorded, it must still be
     the same visit. Node completion requirements apply only if this submission configured a handover (``node_key``).
 
@@ -94,13 +95,14 @@ def materials_unchanged(
             raise ValueError("work_item_ended")
         if not listed["audit_fields_available"]:
             raise ValueError("audit_fields_unavailable")
-        held = {f"{target}/{file['uid']}" for file in listed["files"]} | {f"{target}/{file['uid']}" for file in materials or () if file["reference"]}
+        held = {f"{target}/{file['uid']}" for file in listed["files"]}
+        if node_key:
+            held.update(f"{target}/{file['uid']}" for file in materials or () if file["reference"])
 
-        # A role or declared type can change without moving or replacing any file.
-        def audited(files):
-            return submissions.material_selection([file for file in files if not file["reference"]])
+        def selected(files):
+            return material_selection([file for file in files if not node_key or not file["reference"]])
 
-        if not source_refs <= held or (materials is not None and audited(materials) != audited(listed["files"])):
+        if not source_refs <= held or (materials is not None and selected(materials) != selected(listed["files"])):
             raise ValueError("meego_material_changed")
         source_key = node_key or (visit or {}).get("node")
         if not source_key:
@@ -249,7 +251,7 @@ class SubmissionPreparer:
             if not listed["bound_field_keys"]:
                 self._end(sid, "no_bound_fields")
             files = [{key: file[key] for key in (*submissions.MATERIAL_KEYS, "content_type")} for file in listed["files"]]
-            if row["materials"] is not None and submissions.material_selection(row["materials"]) != submissions.material_selection(files):
+            if row["materials"] is not None and material_selection(row["materials"]) != material_selection(files):
                 self._end(sid, "meego_material_changed")
             if all(file["reference"] for file in files):
                 self._end(sid, "materials_empty")

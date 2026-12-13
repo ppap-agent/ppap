@@ -27,12 +27,14 @@ from product.meego_fields import CHECKS, CONCLUSION, active_options, option_colo
 from product.meego_installations import Registration, record_removal, registrations
 from product.meego_writeback import (
     Steps,
+    basis_key,
     comment_marks,
     comment_text,
     handed_marks,
     handed_text,
     held_marks,
     held_text,
+    material_selection,
     mention,
     open_text,
     refusal_of,
@@ -607,7 +609,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             round = submissions.round_summary(store, conn, tenant_id, object_ref)
             running = in_flight(conn, tenant_id, object_ref)
             # The bound fields against what the latest round read; completes the round with whether it is settled.
-            facts = submissions.materials_standing(conn, round, listed["files"], covered, listed["visible_sources"])
+            standalone_round = handed and handed["node_key"] is None and handed["materials"] is not None and handed["customer"] is not None
+            basis = basis_key((seen.settings or {}).get("customer"), listed["files"]) if standalone_round else None
+            facts = submissions.materials_standing(conn, round, listed["files"], covered, listed["visible_sources"], basis=basis)
             rounds_match = (handed or {}).get("round_id") == (round or {}).get("id")
             if not rounds_match:
                 # A new acceptance landed between reads. No facts from two different rounds are shown together.
@@ -616,6 +620,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             checking_materials = False
             target = review_target(flow, (handed or {}).get("node_key"), active=False)
             if handed is not None and rounds_match:
+                if basis and handed["materials"] is not None:
+                    facts["changed"] |= basis != basis_key(handed["customer"], handed["materials"])
                 hand_in = flow_node(flow, handed["node_key"]) if handed["node_key"] else None
                 if (
                     facts["sources_visible"]
@@ -638,7 +644,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 if facts["changed"] and handed["voided"] is None and (not target or target["state"] != "done"):
                     # No event told of it (or none came yet): the check it would have queued is queued here, once for
                     # what this person read. The check reads the work item as the round's writers and decides.
-                    meego_writebacks.queue_void(conn, tenant_id, handed["round_id"], meego_writebacks.MATERIALS, asked=seen_key(facts["current"]))
+                    meego_writebacks.queue_void(conn, tenant_id, handed["round_id"], meego_writebacks.MATERIALS, asked=basis or seen_key(facts["current"]))
                     if not facts["sources_visible"]:
                         checking_materials = (
                             conn.execute(
@@ -647,9 +653,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                             ).fetchone()
                             is not None
                         )
-        # The same files can have a new meaning after changing the standard, their type or the reference set.
-        if independent and handed and rounds_match and handed["materials"] is not None:
-            facts["changed"] |= handed["customer"] != (seen.settings or {}).get("customer") or submissions.material_selection(handed["materials"]) != submissions.material_selection(listed["files"])
         missing_flow = flow is None and bool(client.review_paths(item))
         mode = "submit" if not missing_flow and submission_node(flow, node_id, (handed or {}).get("node_key")) else "readonly"
         limited = not facts["sources_visible"]
@@ -729,7 +732,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             (seen.settings or {}).get("customer"),
             (found["round"] or {}).get("id"),
             (found["submission"] or {}).get("request_id"),
-            submissions.material_selection(seen.listed["files"]),
+            material_selection(seen.listed["files"]),
         ]
         return hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest()
 
@@ -782,7 +785,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                         "return_reason": None,
                         "review": None,
                         "handin": None,
-                        "voided": None,
+                        "voided": {"cause": "materials"} if found["audit_only"] and handed and handed["voided"] == meego_writebacks.MATERIALS and round and handed["round_id"] == round["id"] else None,
                         "field_conclusion": None,
                         "field_conclusion_color": None,
                         "field_stale": False,
@@ -790,9 +793,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     headers=headers,
                 )
             writeback = submissions.writeback_state(conn, round)
-            items_round = submissions.items_round(conn, round)
+            items_round = submissions.items_round(conn, round, written=not found["audit_only"])
             on_its_way = (round or {}).get("state") == "running" or (submission or {}).get("state") == "preparing"
             measured = audit_duration_estimate(conn, principal.tenant_id) if on_its_way else None
+        frozen = round.pop("materials") if round else None
         shown = found["label"]
         ended = round is not None and round["outcome"] == "complete" and found["opinion"] is not None
         review = None
@@ -802,12 +806,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             review = native_review(seen, target, bool(me and me["key"] == target["key"]))
         current = ended and handed is not None and not handed["voided"] and not facts["changed"]
         if current:
+            if frozen:
+                standing.update(audited_count=frozen["count"], reference_count=frozen["references"])
             standing["pending"] = to_sqe(found["opinion"]["counts"])
             if found["audit_only"]:
                 standing["audit_conclusion"] = CONCLUSION_LABELS.get(found["opinion"]["conclusion"])
         if found["audit_only"] or (review and review["here"]):
             standing["unaudited_fields"] = [{"name": f["name"] or f["field_key"], "count": f["count"]} for f in listed["others"]]
-            if current and writeback == "done":
+            if current and (writeback == "done" or (found["audit_only"] and facts.get("checks_written"))):
                 # The host enforces the viewer's access to internal checks separately from attachment access.
                 try:
                     field = seen.client.standard_field(seen.user_key, item, CHECKS)
@@ -843,7 +849,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if isinstance(seen, JSONResponse):
             return seen
         with store._conn() as conn:
-            listed = submissions.round_items(conn, seen.principal.tenant_id, seen.item.object_ref(), seen.listed["visible_sources"], seen.listed["files"])
+            listed = submissions.round_items(
+                conn, seen.principal.tenant_id, seen.item.object_ref(), seen.listed["visible_sources"], seen.listed["files"], customer=(seen.settings or {}).get("customer")
+            )
         return JSONResponse(listed, headers={"Cache-Control": "private, no-store"})
 
     @contextmanager
@@ -1116,14 +1124,19 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if target["state"] == "done":
                 return {"state": "written", "reason": "review_done"}
         if cause == meego_writebacks.MATERIALS:
-            checked = run([("materials", lambda user_key: steps.materials(user_key, plan["materials"], plan["bound"]))], plan["writers"], receipts, save)
+            checked = run(
+                [("materials", lambda user_key: steps.materials(user_key, plan["materials"], plan["bound"], standards=(plan["customer"], plan["current_customer"]) if plan["independent"] else None))],
+                plan["writers"],
+                receipts,
+                save,
+            )
             if checked["state"] != "written":
                 return checked
             # A read that found them changed already made the round void and queued this to say so on the work item.
             if not receipts["materials"]["changed"] and plan["voided"] != cause:
                 return {"state": "written", "reason": "materials_unchanged"}
-            cleared: object = receipts["materials"]["files"]
-            seen = seen_key(receipts["materials"]["files"])
+            cleared: object = receipts["materials"].get("basis") or receipts["materials"]["files"]
+            seen = receipts["materials"].get("basis") or seen_key(receipts["materials"]["files"])
         else:
             # Whoever may read the workflow says where the hand-in node stands: the writers, then the submitter.
             flow = next((flow for flow in (client.workflow(reader, item) for reader in dict.fromkeys([*plan["writers"], plan["submitter_key"]])) if flow is not None), None)
@@ -1160,10 +1173,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         done = run(
             [
                 ("clear_conclusion", lambda user_key: steps.clear_conclusion(user_key, seen)),
-                ("notice", lambda user_key: steps.notice(user_key, number, seen, cause=cause, remember=remember_notice)),
-                ("checks_notice", lambda user_key: steps.notice(user_key, number, seen, CHECKS, "checks_notice", cause, remember=remember_notice)),
+                ("notice", lambda user_key: steps.notice(user_key, number, seen, cause=cause, remember=remember_notice, independent=plan["independent"])),
+                ("checks_notice", lambda user_key: steps.notice(user_key, number, seen, CHECKS, "checks_notice", cause, remember=remember_notice, independent=plan["independent"])),
                 # A round still being audited says so in the comment its result ends with.
-                *([("comment", comment)] if state["finished"] else []),
+                *([("comment", comment)] if state["finished"] and not plan["independent"] else []),
             ],
             plan["writers"],
             receipts,
@@ -1269,14 +1282,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return steps.comment(user_key, comment_text(number, submitter() if case != "later" else "", case, fixes, native=native, pending=to_sqe(counts)), comment_marks(number))
 
         def opinion_text(user_key: str) -> dict:
-            text = f"**{void_text(number, meego_writebacks.MATERIALS)}**" if changed() else markdown
+            text = f"**{void_text(number, meego_writebacks.MATERIALS, independent=plan['independent'])}**" if changed() else markdown
             notes = attachment_notes(number, plan["materials"], sheet=sheet) if not changed() else {}
             return steps.text(user_key, text, number, notes=notes, reader_key=None if changed() else plan["submitter_key"], materials=plan["materials"])
 
         def checks_text(user_key: str) -> dict:
             # A work item without 「PPAP 核对项」 (「补齐字段」 adds it) gets nothing here: the step counts as done and
             # 「PPAP 审核意见」 stays the supplier's record.
-            text = f"**{void_text(number, meego_writebacks.MATERIALS)}**" if changed() else checks
+            text = f"**{void_text(number, meego_writebacks.MATERIALS, independent=plan['independent'])}**" if changed() else checks
             return steps.text(user_key, text, number, CHECKS, "checks")
 
         def conclude(user_key: str) -> dict:
@@ -1285,6 +1298,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
         if not latest:
             # A round that ends after a later one was accepted adds its comment as the record, and touches nothing else.
+            if plan["independent"]:
+                return {"state": "written", "reason": "older_round"}
             return run([("comment", comment)], plan["writers"], receipts, save)
         visit = submissions.submission_visit(store, plan["submission_id"]) if plan["node_key"] else None
         if plan["voided"]:
@@ -1302,7 +1317,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return {"state": "unavailable", "reason": "meego_unreadable", "step": "workflow"}
         written = run(
             [
-                ("materials", lambda user_key: steps.materials(user_key, plan["materials"], plan["bound"])),
+                ("materials", lambda user_key: steps.materials(user_key, plan["materials"], plan["bound"], standards=(plan["customer"], plan["current_customer"]) if plan["independent"] else None)),
                 ("opinion", opinion_text),
                 ("checks", checks_text),
                 ("conclusion", conclude),
@@ -1317,6 +1332,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # Its conclusion never stood for these files: the control says so until the supplier submits again.
             with store._conn() as conn, conn.transaction():
                 submissions.void(conn, round_id, meego_writebacks.MATERIALS)
+                if plan["independent"]:
+                    meego_writebacks.queue_void(conn, tenant_id, round_id, meego_writebacks.MATERIALS, asked=receipts["materials"]["basis"])
+        if plan["independent"]:
+            return written
         tail = [("comment", comment)]
         passed = conclusion in {"PASS", "UNKNOWN"} and not changed() and (receipts.get("conclusion") or {}).get("state") in {"written", "unchanged"}
         if passed and plan["node_key"]:

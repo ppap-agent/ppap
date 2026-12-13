@@ -1,13 +1,10 @@
 """The server's writebacks to Feishu Project work items, as durable jobs (ADR 0003).
 
 Nobody has to open the work item. Accepting a round queues its "open" writeback in the same transaction; the Worker
-that finishes the round queues its "result" writeback in the transaction that finishes it. A round's conclusion stops
-standing when the files in the bound fields are no longer those it read, or when the node it was handed in from is
-under way again: Feishu Project telling PPAP that a bound field changed, or that a node was rolled back, queues a check
-of the work item's latest round for that cause ("materials", "reopened": ``queue_void``), which reads the work item
-and, when it is so, clears the conclusion and says why. The API process, which holds the plugin's credentials, carries
-them out (``product.meego_writeback``) and records each step's receipt on the job, so a step that landed is never sent
-again.
+that finishes the round queues its "result" writeback in the transaction that finishes it. Bound field changes,
+independent audit settings changes and native rollbacks queue a check of the latest round for that cause
+("materials", "reopened": ``queue_void``). The API process reads the work item, clears any invalid conclusion and
+says why (``product.meego_writeback``). It holds the plugin's credentials and records each step's receipt on the job.
 
 Feishu Project accepts a write only in a person's name: first the approver of the approval the round was accepted
 under, then the other administrators of the space PPAP has seen (``product.meego_space_admins``), most recently seen
@@ -52,6 +49,7 @@ LONGEST_WAIT = timedelta(hours=1)
 MAX_WRITERS = 8
 _FOREVER = "infinity"
 _TARGET = "w.provider = 'meego' AND w.object_kind = 'work_item'"
+_INDEPENDENT = "s.node_key IS NULL AND s.customer IS NOT NULL AND jsonb_typeof(s.materials) = 'array'"
 
 
 def work_item_rounds(tenant: str, meego_tenant: str, object_ref: str) -> str:
@@ -87,7 +85,7 @@ def queue_void(conn, tenant_id: str, round_id: str, cause: str, asked: str | Non
     what no longer speaks for it. Nothing is queued for a round that came from no work item.
     The writer reads the native node before withdrawing a hand-in.
 
-    ``asked`` names what made a reader ask (``meego_writeback.seen_key`` of the files they read): asked for the same
+    ``asked`` names what made a reader ask (``meego_writeback.seen_key`` or ``basis_key``): asked for the same
     again, nothing is queued, so someone who reads other files than the round's writers do (their rights differ) sets
     one check off, not one per read.
 
@@ -150,11 +148,8 @@ def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: l
 
 
 def materials_changed(store, plugin_id: str, event_key: str, space, work_item_ids: list[str], field_keys: list[str] | None) -> int:
-    """A Feishu Project event says these work items' fields ``field_keys`` changed: where one of them is a field the
-    latest round audited (as its submission kept it, whatever the space binds now), or one the space binds to a
-    document type now that the round read nothing from, check the round (``queue_void``). A field only compared
-    against is not one of them: the conclusion speaks for the audited files alone. ``field_keys`` None is an event
-    that does not say which fields: the round is checked whichever they were.
+    """Queue a check for changes to fields the latest round audited or newly bound audit fields. For independent
+    rounds also check original and currently bound comparison fields. An event without field keys checks the round.
 
     ``space`` is the registered space they are in (``MeegoConfigurationInstallation``): its Feishu Project tenant and
     the enterprise it belongs to. A work item is named by its space and its number, so its type is read from the round
@@ -163,13 +158,29 @@ def materials_changed(store, plugin_id: str, event_key: str, space, work_item_id
     if field_keys is None:
         return _event_rounds(store, plugin_id, event_key, space, work_item_ids, MATERIALS, "TRUE")
     kept = "jsonb_array_elements(CASE WHEN jsonb_typeof(s.materials) = 'array' THEN s.materials ELSE '[]'::jsonb END) m"
-    audited = f"""(EXISTS (SELECT 1 FROM {kept} WHERE m->>'field_key' = ANY(%s) AND m->>'reference' = 'false')
+    audited = f"""(EXISTS (SELECT 1 FROM {kept} WHERE m->>'field_key' = ANY(%s) AND (({_INDEPENDENT}) OR m->>'reference' = 'false'))
                   OR EXISTS (SELECT 1 FROM product.meego_type_fields f
                              WHERE f.tenant_id = s.tenant_id AND f.plugin_id = s.plugin_id AND f.meego_tenant_key = s.meego_tenant_key
                                AND f.project_key = split_part(s.object_ref, '/', 1) AND f.work_item_type_key = split_part(s.object_ref, '/', 2)
-                               AND f.field_key = ANY(%s) AND NOT f.reference
-                               AND NOT EXISTS (SELECT 1 FROM {kept} WHERE m->>'field_key' = f.field_key)))"""
+                               AND f.field_key = ANY(%s) AND (({_INDEPENDENT}) OR (NOT f.reference
+                               AND NOT EXISTS (SELECT 1 FROM {kept} WHERE m->>'field_key' = f.field_key)))))"""
     return _event_rounds(store, plugin_id, event_key, space, work_item_ids, MATERIALS, audited, (list(field_keys), list(field_keys)))
+
+
+def queue_settings_changed(conn, space, type_key: str) -> None:
+    """Check the latest independent round of each affected work item in the settings save transaction."""
+    rows = conn.execute(
+        f"""SELECT latest.id FROM (
+                SELECT DISTINCT ON (s.object_ref) r.id, ({_INDEPENDENT}) AS independent, s.voided_at
+                FROM product.meego_submissions s JOIN product.audit_rounds r ON r.id = s.round_id
+                WHERE s.tenant_id = %s AND s.plugin_id = %s AND s.meego_tenant_key = %s AND s.state = 'accepted'
+                  AND split_part(s.object_ref, '/', 1) = %s AND split_part(s.object_ref, '/', 2) = %s
+                ORDER BY s.object_ref, r.created_at DESC, r.id DESC
+            ) latest WHERE latest.independent AND latest.voided_at IS NULL""",
+        (*space.key, type_key),
+    ).fetchall()
+    for (round_id,) in rows:
+        queue_void(conn, space.tenant_id, str(round_id), MATERIALS)
 
 
 def node_rolled_back(store, plugin_id: str, event_key: str, space, work_item_ids: list[str]) -> int:
@@ -372,10 +383,10 @@ def _step(job: dict | None, step: str) -> str | None:
     return (((job or {}).get("payload") or {}).get("steps") or {}).get(step, {}).get("state")
 
 
-def conclusion_standing(conn, round_id: str, finished: bool, current: frozenset[tuple[str, str]]) -> dict:
+def conclusion_standing(conn, round_id: str, finished: bool, current: frozenset[tuple[str, str]], *, basis: str | None = None) -> dict:
     """Whether what 「PPAP 审核结论」 holds can be taken for the round's: ``established`` once the round cleared it as it
     began, or wrote (or knowingly left) its own; ``cleared_for_current`` once it was cleared for the files as they are
-    now (``current``: ``meego_writeback.current_pairs`` of what the audited fields hold), so anything set since is a person's.
+    now (the audited files or, for an independent audit, its full ``basis``), so anything set since is a person's.
     ``settled``: the round's conclusion and counts are kept, or its result writeback ended."""
     jobs = jobs_of(conn, round_id)
     opened, result, materials = jobs[OPEN], jobs[RESULT], jobs[MATERIALS]
@@ -388,15 +399,17 @@ def conclusion_standing(conn, round_id: str, finished: bool, current: frozenset[
     read = (((result or {}).get("payload") or {}).get("steps") or {}).get("materials") or {}
 
     def these(kept: object) -> bool:
+        if basis is not None:
+            return kept == basis
         # As ``Steps.materials`` gives them: [field key, uid] pairs. What earlier versions kept (uids alone) is never these.
         return isinstance(kept, list) and all(isinstance(pair, list) and len(pair) == 2 for pair in kept) and frozenset((str(pair[0]), str(pair[1])) for pair in kept) == current
 
     cleared = (materials is not None and these(materials["payload"].get("cleared"))) or (
         # The result itself found these files changed and wrote no conclusion for them.
-        _step(result, "conclusion") == "withheld" and these(read.get("files"))
+        _step(result, "conclusion") == "withheld" and these(read.get("basis" if basis is not None else "files"))
     )
     settled = finished and (stored_opinion(conn, round_id) is not None or result is None or result["status"] in {"succeeded", "cancelled", "failed"})
-    return {"established": established, "cleared_for_current": cleared, "settled": settled}
+    return {"established": established, "cleared_for_current": cleared, "settled": settled, "checks_written": _step(result, "checks") in {"written", "unchanged"}}
 
 
 # A waiting writeback goes first as whoever opens the approval plan; a refused one is tried again then (``nudge_space``).
@@ -469,12 +482,16 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
 
     with store._conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """SELECT s.*, a.approved_by, split_part(s.object_ref, '/', 1) AS project_key, split_part(s.object_ref, '/', 2) AS work_item_type_key,
+            f"""SELECT s.*, a.approved_by, split_part(s.object_ref, '/', 1) AS project_key, split_part(s.object_ref, '/', 2) AS work_item_type_key,
+                      ({_INDEPENDENT}) AS independent, cfg.customer AS current_customer,
                       (SELECT d.user_key FROM product.meego_space_admins d
                        WHERE d.tenant_id = s.tenant_id AND d.plugin_id = s.plugin_id AND d.meego_tenant_key = s.meego_tenant_key
                          AND d.project_key = split_part(s.object_ref, '/', 1) AND d.user_id = a.approved_by
                        ORDER BY d.verified_at DESC LIMIT 1) AS approver_key
                FROM product.meego_submissions s LEFT JOIN product.meego_approvals a ON a.id = s.approval_id
+               LEFT JOIN product.meego_space_settings cfg
+                 ON cfg.tenant_id = s.tenant_id AND cfg.plugin_id = s.plugin_id AND cfg.meego_tenant_key = s.meego_tenant_key
+                   AND cfg.project_key = split_part(s.object_ref, '/', 1) AND cfg.work_item_type_key = split_part(s.object_ref, '/', 2)
                WHERE s.round_id = %s AND s.tenant_id = %s AND s.state = 'accepted'""",
             (round_id, tenant_id),
         )
@@ -505,6 +522,8 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
             "submitter": store._display_name(conn, tenant_id, str(head["submitted_by"])),
             # The customer the round was submitted under; None for submissions made before that was kept.
             "customer": head["customer"],
+            "current_customer": head["current_customer"],
+            "independent": bool(head["independent"]),
             "reader": reader,
             "writers": writers,
             # The node the round was submitted from (its state key; None on rounds kept before that was), and what
