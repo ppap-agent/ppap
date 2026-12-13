@@ -35,7 +35,7 @@ ppap-web 仍是未选择版本时的默认界面，不能把 edition proxy 的 `
 
 ## Apply current stack
 
-Secret `ppap-current` is not in git. Create it when absent, then update its managed keys from the confirmed production configuration on each release; creating it once is insufficient. It also contains passwords, Feishu secret and S3 keys, so never replace the entire Secret to update one capability. Host fields in the ConfigMap already point at in-cluster Services. Models are configured once per model, named after it (`PPAP_MODEL_CODEX_*`, `PPAP_MODEL_DEEPSEEK_*`); each container points its `PPAP_MODEL_TEXT_*` / `PPAP_MODEL_VISION_*` variables at a model through explicit `configMapKeyRef` / `secretKeyRef` entries, and the code reads only those. Changing a model's key or endpoint is one edit; switching a use to another model changes its references. Direct calls and the Deep gateway use streaming Responses for the Codex endpoint and identify PPAP with the same User-Agent.
+Secret `ppap-current` is not in git. Create it when absent, then update its managed keys from the confirmed production configuration on each release; creating it once is insufficient. It also contains passwords, Feishu secret and S3 keys, so never replace the entire Secret to update one capability. Host fields in the ConfigMap already point at in-cluster Services. Models, the endpoint whitelist, billing, Feishu Project credentials and the people lists are not in the deployment: they are back-office items, changed at `/ops` and loaded by API, Worker and Deep every minute (see [配置与模型来源](#配置与模型来源)). Direct calls and the Deep gateway use streaming Responses for the Codex endpoint and identify PPAP with the same User-Agent.
 
 API reads only its API database password; Worker and Deep read only the Worker password. Runtime containers must use explicit `secretKeyRef` entries, not `envFrom` for the whole Secret. Bootstrap and migrator credentials belong to database initialization, not application processes. Adding a new secret setting requires an explicit reference in its owning container.
 
@@ -57,11 +57,10 @@ is needed. Only preview caches are ephemeral; originals remain in PPAP storage.
 ## 配置与模型来源
 
 - **线上配置以运营后台为准**（`/ops` 的「配置」，#390）：API 和 Worker（`worker`、`deep` 容器）读的配置，除下面的引导项和发布信息外，都取自库里的当前配置修订（`product.config_revisions`），改动在后台做，不改 `current.yaml` 或 Secret。每次改动存一份完整修订，记下修改人、时间和改了哪几项（密钥只记指纹），可撤回到任一旧修订；保存时带上打开页面时的修订号，期间已有别的修订就拒绝。以 `PPAP_SERVICE` 启动的进程先加载当前修订再建 Settings，之后每分钟检查一次新修订、原地刷新（不重启，执行中的审核照常跑完），并把已加载的修订号报到 `product.config_loads`，后台按 Pod 和容器列出。修订里没有的配置名在进程里视为未设置，不回退到部署清单里的值。定时任务和一次性任务（`legacy-ticket-sync`、`seed-suites`）启动时同样从当前修订取值（它们不持有配置加密主密钥，取不到密钥项）。还没有任何修订时，部署里的值就是配置：API 启动时把它们按容器里的名称导入为修订 1（修改人记为「导入」）。
-- **配置项名单**（以第 2 步之前最后部署的 `current.yaml` 在 API、Worker 容器里注入的名称为准；镜像自带的、集群注入的服务发现变量、`HOSTNAME`、`KUBERNETES_*` 不算；之后新增的名称随实现归入一类，代码里的名单是 `product.runtime_config`，合同测试核对清单里的每个名称都已归类）：
+- **配置项名单**（代码里的名单是 `product.runtime_config`；合同测试核对 `current.yaml` 注入 API、Worker 容器的每个名称都已归类，镜像自带的、集群注入的服务发现变量、`HOSTNAME`、`KUBERNETES_*` 不算；新增配置名时随实现归入一类）：
   - **引导项**，留在部署清单或部署 Secret，后台只列名称和位置：数据库连接 `PPAP_PG_HOST`、`PPAP_PG_PORT`、`PPAP_PG_DATABASE`、`PPAP_PG_{BOOTSTRAP,MIGRATOR,API,WORKER}_USER`、`PPAP_PG_API_PASSWORD`、`PPAP_PG_WORKER_PASSWORD`；对象存储 `PPAP_S3_ENDPOINT`、`PPAP_S3_REGION`、`PPAP_S3_BUCKET`、`PPAP_S3_ACCESS_KEY`、`PPAP_S3_SECRET_KEY`；配置加密主密钥 `PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY`；飞书应用与登录 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_VERIFICATION_TOKEN` 和企业准入名单 `PPAP_CURRENT_TENANT_ALLOWLIST`；签名与共享密钥 `PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY`、`PPAP_ONLYOFFICE_SECRET`；兜底运营人员 `PPAP_PLATFORM_OPERATORS`。
   - **发布与运行环境信息**，由部署清单记录，不进后台：`PPAP_BUILD_SHA`、`PPAP_DEEP_EXECUTOR_REVISION`、`PPAP_PROFILE`、`PPAP_SERVICE`、`PPAP_WEB_URL`、`PPAP_PUBLIC_API_URL`、`PPAP_ONLYOFFICE_URL`、`PPAP_ONLYOFFICE_API_URL`、`PPAP_DEEP_CONTROLLER_SOCKET`、`PPAP_DEEP_RUNTIME`、`PPAP_DEEP_SANDBOX_PROFILE`、`LOG_FORMAT`、`LOG_LEVEL`，以及进程启动时就定型、改了要重启的 `PPAP_DEEP_REVIEW_SECONDS`、`PPAP_DEEP_REVIEW_CONCURRENCY`（Deep 运行时的时限和并发槽）和 `PPAP_MCP_ENABLED`（是否装上 MCP 服务）。
-  - **废弃项**，不进后台：只作别名注入、代码不读的 `PPAP_MODEL_CODEX_*`、`PPAP_MODEL_DEEPSEEK_*`。
-  - **后台配置项**：其余名称，以及后台新增的 `PPAP_INTAKE_PAUSED`（暂停受理）、`PPAP_OPS_OPERATORS`（后台添加的运营人员）和深度模式单独模型 `PPAP_MODEL_CODING_{BASE_URL,MODEL,API_KEY}`（代码读取、[Deep 部署](../deep/README.md)支持，现网清单没有注入，未设置时深度模式用文本模型）。迁移前取自部署 Secret 的是**密钥项**（`PPAP_MODEL_{TEXT,VISION}_API_KEY`、`PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`、`PPAP_MEEGO_PLUGINS`、`PPAP_MEEGO_EVENT_TOKENS`、`PPAP_CLAUSE_REVIEWERS`），`PPAP_MODEL_CODING_API_KEY` 也是：用配置加密主密钥加密存储，后台只能写、不能读，只显示「已设置」或「未设置」和指纹（值按 UTF-8 编码后 SHA-256 的前 12 位十六进制），接口和日志里都没有明文。飞书项目插件的四项和 `PPAP_CLAUSE_REVIEWERS` 只有 API 读：它们存在 Worker 数据库角色读不到的单独一列，也不下发到 Worker 容器。
+  - **后台配置项**，不在部署清单里，只在后台查看和修改：暂停受理 `PPAP_INTAKE_PAUSED`；文本、识图、深度模式模型的端点、模型、密钥和推理强度 `PPAP_MODEL_{TEXT,VISION,CODING}_{BASE_URL,MODEL,API_KEY,REASONING_EFFORT}`（深度模式的端点、模型和密钥未设置时用文本模型，见 [Deep 部署](../deep/README.md)）；模型端点白名单 `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS`；计费与额度 `FEISHU_AI_ITEM_ID`、`PPAP_USAGE_CHARGE_ENABLED`、`FEISHU_FREE_TRIAL_QUOTA_POINTS`、`FEISHU_TRIAL_QUOTA_OVERRIDES`、`PPAP_LEGACY_USAGE_SEARCH_URL`；飞书 `PPAP_FEISHU_NOTIFICATIONS_ENABLED`、`PPAP_MEEGO_CONFIGURATION_INSTALLATIONS`（格式见[插件说明](../../apps/meego-plugin/README.md#3-登记空间)）、`PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`、`PPAP_MEEGO_PLUGINS`、`PPAP_MEEGO_EVENT_TOKENS`；人员 `PPAP_CLAUSE_REVIEWERS`、`PPAP_OPS_OPERATORS`（后台添加的运营人员）。**密钥项**（`PPAP_MODEL_{TEXT,VISION,CODING}_API_KEY`、飞书项目插件四项、`PPAP_CLAUSE_REVIEWERS`）用配置加密主密钥加密存储，后台只能写、不能读，只显示「已设置」或「未设置」和指纹（值按 UTF-8 编码后 SHA-256 的前 12 位十六进制），接口和日志里都没有明文。飞书项目插件的四项和 `PPAP_CLAUSE_REVIEWERS` 只有 API 读：它们存在 Worker 数据库角色读不到的单独一列，也不下发到 Worker 容器。
 - **改动的限制**：端点地址须是合法的 HTTPS 地址并列在模型端点白名单 `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS` 里（与企业自带模型同一套检查）；改模型的端点、模型或密钥时，先用新配置各调用一次文本、结构化和识图，失败就不保存。改模型、端点或推理强度（`PPAP_MODEL_{TEXT,VISION,CODING}_{BASE_URL,MODEL,REASONING_EFFORT}`），或从模型端点白名单里删掉地址（用它的企业自带模型随之不可用），会改变已受理轮次冻结的执行环境，后台按[发布门禁](#执行环境切换的发布门禁)把关：先暂停受理，等已受理还没处理完的审核和模型任务归零、各实例都加载了当前修订才能保存；各实例都加载了切换后的修订才能恢复受理。暂停期间新的审核、文件检查和识别在受理时就被拒绝（`intake_paused`），已受理的照常处理完；飞书项目的递交不结束，每分钟再试一次，恢复受理后接着准备。受理和切换用同一把数据库咨询锁：保存切换的那一笔事务等在途的受理提交后，再核对一次未处理完的工作。
 - **运营人员**：能进运营后台的人 = 部署 Secret 里的兜底运营人员 + 后台添加的运营人员。后台只能添加用飞书登录过 PPAP 的人，删不掉兜底运营人员，也不允许删到一位不剩。增删、改配置和撤回只接受本人网页登录会话、登录不超过 30 分钟（超过先重新登录），改密钥另需二次确认。
 - **本地与测试**：isolated-dev Compose 从仓库根的可选 `.env` 和 Compose 环境取配置，同样在 API 首次启动时导入为修订 1，之后在本地 `/ops` 修改；没有配置加密主密钥时用固定的开发密钥。测试和命令行工具（没有 `PPAP_SERVICE`）直接读进程环境，按显式 `Settings(...)` 参数、进程环境、默认值依次取值。新增配置项前先确认它是独立运行决策；可选能力缺配置只影响该能力：Deep 由 `PPAP_DEEP_CONTROLLER_SOCKET` 表示是否配置，未配置时审核执行明确失败。放行企业用 `PPAP_CURRENT_TENANT_ALLOWLIST`（飞书 tenant_key，空即不限）。
@@ -112,19 +111,10 @@ export KUBECONFIG="$HOME/Projects/work/hax/runtime/tke-cls-6e71r2cz/headscale-ip
 
 | 配置项 | 存放位置 | 容器引用 |
 |---|---|---|
-| `PPAP_MODEL_CODEX_MODEL`、`PPAP_MODEL_CODEX_BASE_URL` | ConfigMap `ppap-current` | API、Worker、Deep Controller 的 `PPAP_MODEL_TEXT_MODEL`、`PPAP_MODEL_TEXT_BASE_URL` |
-| `PPAP_MODEL_CODEX_API_KEY` | Secret `ppap-current` | API、Worker、Deep Controller 的 `PPAP_MODEL_TEXT_API_KEY`（Suite 程序的文本调用经本地网关）|
-| `PPAP_MODEL_CODING_*` | 地址、模型和密钥沿用文本模型，推理强度单独设置 | 见下文「Deep 配置」 |
-| `PPAP_MODEL_DEEPSEEK_MODEL`、`PPAP_MODEL_DEEPSEEK_BASE_URL`（`deepseek-flash`、`https://api.deepseek.com`，DeepSeek 官方 OpenAI 兼容接口；集群出口在中国大陆，OpenRouter 拒绝对话请求） | ConfigMap `ppap-current` | API、Worker、Deep 的 `PPAP_MODEL_VISION_MODEL`、`PPAP_MODEL_VISION_BASE_URL` |
-| `PPAP_MODEL_DEEPSEEK_API_KEY` | Secret `ppap-current` | API、Worker、Deep Controller 的 `PPAP_MODEL_VISION_API_KEY`；不向 Deep guest 注入 |
-| `PPAP_MODEL_{TEXT,VISION,CODING}_REASONING_EFFORT` | ConfigMap `ppap-current` | 各用途的推理强度，取值见 `current.yaml`，含义见 [配置与模型来源](#配置与模型来源) |
-| `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS`、`PPAP_DEEP_REVIEW_SECONDS`、`PPAP_DEEP_REVIEW_CONCURRENCY` | ConfigMap `ppap-current` | API、Worker、Deep（企业 Key 的允许地址；深度复核单份时限，秒；一轮同时复核的文件数，1–8；改后重启即可）|
+| 后台配置项：模型（端点、模型、密钥、推理强度）、模型端点白名单、计费与额度、飞书和飞书项目、条文审阅人、后台添加的运营人员；名单见[配置与模型来源](#配置与模型来源) | 配置库 `product.config_revisions`（密钥用配置加密主密钥加密；只给 API 的密钥单独一列，Worker 读不到） | 在 `/ops` 修改；API、Worker、Deep 每分钟加载当前修订，部署清单不再注入 |
+| `PPAP_DEEP_REVIEW_SECONDS`、`PPAP_DEEP_REVIEW_CONCURRENCY` | ConfigMap `ppap-current` | API、Worker、Deep（深度复核单份时限，秒；一轮同时复核的文件数，1–8；改后重启即可）|
 | 企业 Key（企业 BYOK） | 表 `product.tenant_model_credentials`（密文） | 运营用 `python -m product.tenant_models` 设置；无客户接口 |
 | `PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`；与旧版 UAC 签名用的是同一把） | API（飞书用量对账查询的响应签名）|
-| `PPAP_LEGACY_USAGE_SEARCH_URL` | ConfigMap `ppap-current` | API（对账查询转查旧版 UAC；旧版退役时删除）|
-| `PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`、`PPAP_MEEGO_PLUGINS` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`） | API（飞书项目插件：默认插件、客户企业自建插件的凭证表）|
-| `PPAP_MEEGO_EVENT_TOKENS` | Secret `ppap-current`（同上） | API（各插件「监听事件」的回调 token，插件 ID → token；验「资料变更事件」的签名，见 [API 合同](../../apps/api/README.md)）|
-| `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` | ConfigMap `ppap-current` | API（飞书项目的登记：插件 → 它登记的各个空间及付点数的企业。只有登记的空间能用，成员以本人飞书项目身份提交，空间管理员批准，扣企业 PPAP 点数，结果由服务端写回工作项；格式和含义见[插件说明](../../apps/meego-plugin/README.md#3-登记空间)）|
 
 已有 Secret 使用按 key 合并更新，保留其余数据。例如，`PPAP_SECRET_ENV_FILE` 指向权限为 `0600`、不入 Git 的生产文件，且**只包含本次已确认要更新到 `ppap-current` 的 key**。下面的管道自动更新这些 key，不将密钥放入命令参数或输出：
 
@@ -137,12 +127,12 @@ kubectl -n ppap-test create secret generic ppap-current \
   | kubectl -n ppap-test patch secret ppap-current --type=merge --patch-file=/dev/stdin
 ```
 
-值记在仓库根目录 `.env`（`0600`、不入 Git）里的 key，按前缀只取本次要同步的那几个，不把整份开发 `.env` 当作生产配置。例如同步飞书项目插件的凭证和回调 token：
+Secret 只放引导项；模型密钥、飞书项目插件凭据等后台配置项的密钥在 `/ops` 设置，不写进 Secret。值记在仓库根目录 `.env`（`0600`、不入 Git）里的 key，按名称只取本次要同步的那几个，不把整份开发 `.env` 当作生产配置。例如同步飞书用量对账的签名密钥：
 
 ```sh
 set -euo pipefail
 set +x
-grep -E '^PPAP_MEEGO_(PLUGIN_ID|PLUGIN_SECRET|PLUGINS|EVENT_TOKENS)=' .env \
+grep -E '^PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY=' .env \
   | kubectl -n ppap-test create secret generic ppap-current --from-env-file=/dev/stdin --dry-run=client -o json \
   | python3 -c 'import json, sys; json.dump({"data": json.load(sys.stdin)["data"]}, sys.stdout)' \
   | kubectl -n ppap-test patch secret ppap-current --type=merge --patch-file=/dev/stdin

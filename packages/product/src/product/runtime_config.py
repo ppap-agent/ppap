@@ -140,8 +140,6 @@ RELEASE = frozenset(
         "LOG_LEVEL",
     }
 )
-# Injected only as aliases no code reads; they are not configuration and the trimmed manifest drops them.
-DEPRECATED = frozenset({"PPAP_MODEL_CODEX_BASE_URL", "PPAP_MODEL_CODEX_MODEL", "PPAP_MODEL_DEEPSEEK_BASE_URL", "PPAP_MODEL_DEEPSEEK_MODEL"})
 WHITELIST = "PPAP_TENANT_MODEL_ALLOWED_BASE_URLS"
 EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 # Taken shared by every acceptance that freezes an execution environment, and alone by a revision that switches it, so

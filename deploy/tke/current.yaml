@@ -22,37 +22,11 @@ data:
   PPAP_S3_ENDPOINT: http://ppap-current-silo:9000
   PPAP_S3_REGION: us-east-1
   PPAP_S3_BUCKET: ppap-objects
-  # Each model is written once; containers point their TEXT / VISION / CODING variables at a model.
-  # Keys are in Secret ppap-current. Vision uses DeepSeek's own API: ppap-test egresses from mainland
-  # China, where OpenRouter refuses chat requests ("Request path cannot be relayed", 2026-11-25).
-  PPAP_MODEL_CODEX_MODEL: gpt-6-luna
-  PPAP_MODEL_CODEX_BASE_URL: https://api.trustedtunnel.app/v1
-  PPAP_MODEL_DEEPSEEK_MODEL: deepseek-flash
-  PPAP_MODEL_DEEPSEEK_BASE_URL: https://api.deepseek.com
-  PPAP_MODEL_CODING_REASONING_EFFORT: xhigh
-  PPAP_MODEL_VISION_REASONING_EFFORT: "none"
-  PPAP_TENANT_MODEL_ALLOWED_BASE_URLS: https://grok.trustedtunnel.app/v1
   PPAP_DEEP_REVIEW_SECONDS: "700"
   PPAP_DEEP_REVIEW_CONCURRENCY: "4"
-  PPAP_MODEL_TEXT_REASONING_EFFORT: xhigh
   FEISHU_APP_ID: cli_a961a27719b81cc9
-  FEISHU_AI_ITEM_ID: OpenApp_Lcoastline_PPAPAuditAgent
-  FEISHU_FREE_TRIAL_QUOTA_POINTS: "10000"
-  # Task notifications (待确认 / 开始审核 / 审核完成) go out from the API; the queued backlog is sent too (decided 2026-11-21).
-  PPAP_FEISHU_NOTIFICATIONS_ENABLED: "true"
-  # 海岸线 (PPAP's own developer tenant) gets a larger trial for acceptance runs; isv测试企业1 has none, so its
-  # acceptance charges its purchased Feishu AI package (paid-usage verification). Meego大厂 (the Feishu Project demo
-  # enterprise hosting our plugin spaces) uses PPAP trial points for the independent Feishu Project route.
-  FEISHU_TRIAL_QUOTA_OVERRIDES: '{"2caeb428f08e175d": 200000, "15ffabcb65275758": 0, "135d2ce1c08fd75e": 200000}'
   # Released tenants: coastline's four, 联合汽车电子 (联电), the ISV test tenant isv测试企业1 and Meego大厂. Acceptance charges points.
   PPAP_CURRENT_TENANT_ALLOWLIST: 2caeb428f08e175d,16e7179eb1abd75d,16fad24b7282175e,175b8362d5ce575f,11c1ad08115b175e,15ffabcb65275758,135d2ce1c08fd75e,12495bc8fd8f1758
-  # Registered installations, plugin -> its spaces: the UAES enterprise plugin in its vendor UAT space,
-  # and our own plugin in our two demo spaces, which spend Meego大厂's PPAP points (#388). A registered plugin works
-  # only in its listed spaces.
-  PPAP_MEEGO_CONFIGURATION_INSTALLATIONS: '{"MII_6B16571583C0CD0B":[{"meego_tenant_key":"saas_c80605d7-5212-4794-af0d-b5dc4d627562","project_key":"6a1d4e43174ec8f181ea8c0c","ppap_tenant_key":"11c1ad08115b175e","allow_initialized_tab":true}],"MII_6AFA8A48B3C04D11":[{"meego_tenant_key":"saas_6e9c856b-8700-4ab3-b722-0c71ea9b3380","project_key":"6afa8c695111c30e59b3bd22","ppap_tenant_key":"135d2ce1c08fd75e","allow_initialized_tab":true,"review_paths":[{"work_item_type_key":"6b1ba32895c05ff04e347be4","template_id":11633961,"versions":[14,16,17,18],"handin":"state_12","review":"state_35"},{"work_item_type_key":"6b1c37f0ef4d5c21e5c9134f","template_id":11646488,"versions":[5],"handin":"9a1a21d036eac80519bd4f1e0c5355a7","precheck":"231795aee60edbcfb60df06f4b2eb474","review":"b07be7827bb9f853806e08eb749a1434"}]},{"meego_tenant_key":"saas_6e9c856b-8700-4ab3-b722-0c71ea9b3380","project_key":"6afa750a25e5f475d94d142a","ppap_tenant_key":"135d2ce1c08fd75e","allow_initialized_tab":true}]}'
-  PPAP_USAGE_CHARGE_ENABLED: "true"
-  # Feishu's usage reconciliation query also answers legacy UAC's records until legacy retires.
-  PPAP_LEGACY_USAGE_SEARCH_URL: http://uac/feishu/partner_ai/ai_item_uses/search
   PPAP_MCP_ENABLED: "true"
   PPAP_DEEP_CONTROLLER_SOCKET: /run/ppap-deep/controller.sock
   PPAP_DEEP_EXECUTOR_REVISION: ppap-deep-v2
@@ -441,21 +415,6 @@ spec:
             - configMapRef:
                 name: ppap-current
           env:
-            - name: PPAP_MODEL_VISION_BASE_URL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_DEEPSEEK_BASE_URL
-            - name: PPAP_MODEL_VISION_MODEL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_DEEPSEEK_MODEL
-            - name: PPAP_MODEL_VISION_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_DEEPSEEK_API_KEY
             - name: PPAP_PG_API_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -471,21 +430,6 @@ spec:
                 secretKeyRef:
                   name: ppap-current
                   key: PPAP_S3_SECRET_KEY
-            - name: PPAP_MODEL_TEXT_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_API_KEY
-            - name: PPAP_MODEL_TEXT_BASE_URL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_BASE_URL
-            - name: PPAP_MODEL_TEXT_MODEL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_MODEL
             - name: FEISHU_APP_SECRET
               valueFrom:
                 secretKeyRef:
@@ -503,44 +447,12 @@ spec:
                 secretKeyRef:
                   name: ppap-current
                   key: PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY
-            - name: PPAP_MEEGO_PLUGIN_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MEEGO_PLUGIN_SECRET
-                  optional: true
-            - name: PPAP_MEEGO_PLUGIN_ID
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MEEGO_PLUGIN_ID
-                  optional: true
-            # Customer enterprises that run their own copy of the plugin: plugin ID -> plugin secret (JSON).
-            - name: PPAP_MEEGO_PLUGINS
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MEEGO_PLUGINS
-                  optional: true
-            # Field-change event callbacks: plugin ID -> callback token (JSON).
-            - name: PPAP_MEEGO_EVENT_TOKENS
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MEEGO_EVENT_TOKENS
-                  optional: true
             # Who may confirm rule clarification and publish rules, and who may prepare clarifications (tenant_key:open_id).
             - name: PPAP_PLATFORM_OPERATORS
               valueFrom:
                 secretKeyRef:
                   name: ppap-current
                   key: PPAP_PLATFORM_OPERATORS
-                  optional: true
-            - name: PPAP_CLAUSE_REVIEWERS
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_CLAUSE_REVIEWERS
                   optional: true
             - name: PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY
               valueFrom:
@@ -604,16 +516,6 @@ spec:
             - configMapRef:
                 name: ppap-current
           env:
-            - name: PPAP_MODEL_VISION_BASE_URL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_DEEPSEEK_BASE_URL
-            - name: PPAP_MODEL_VISION_MODEL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_DEEPSEEK_MODEL
             - name: PPAP_PG_WORKER_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -629,28 +531,6 @@ spec:
                 secretKeyRef:
                   name: ppap-current
                   key: PPAP_S3_SECRET_KEY
-            # The trusted Controller holds the platform text and vision keys for checker
-            # trials; guests receive only a local grant.
-            - name: PPAP_MODEL_TEXT_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_API_KEY
-            - name: PPAP_MODEL_VISION_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_DEEPSEEK_API_KEY
-            - name: PPAP_MODEL_TEXT_BASE_URL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_BASE_URL
-            - name: PPAP_MODEL_TEXT_MODEL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_MODEL
             - name: PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -681,21 +561,6 @@ spec:
             - configMapRef:
                 name: ppap-current
           env:
-            - name: PPAP_MODEL_VISION_BASE_URL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_DEEPSEEK_BASE_URL
-            - name: PPAP_MODEL_VISION_MODEL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_DEEPSEEK_MODEL
-            - name: PPAP_MODEL_VISION_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_DEEPSEEK_API_KEY
             - name: PPAP_PG_WORKER_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -711,21 +576,6 @@ spec:
                 secretKeyRef:
                   name: ppap-current
                   key: PPAP_S3_SECRET_KEY
-            - name: PPAP_MODEL_TEXT_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_API_KEY
-            - name: PPAP_MODEL_TEXT_BASE_URL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_BASE_URL
-            - name: PPAP_MODEL_TEXT_MODEL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_MODEL
             - name: PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -842,17 +692,6 @@ spec:
                 - configMapRef:
                     name: ppap-current
               env:
-                # Settings validate the text model for any production process; this job never calls it.
-                - name: PPAP_MODEL_TEXT_BASE_URL
-                  valueFrom:
-                    configMapKeyRef:
-                      name: ppap-current
-                      key: PPAP_MODEL_CODEX_BASE_URL
-                - name: PPAP_MODEL_TEXT_MODEL
-                  valueFrom:
-                    configMapKeyRef:
-                      name: ppap-current
-                      key: PPAP_MODEL_CODEX_MODEL
                 - name: PPAP_PG_API_PASSWORD
                   valueFrom:
                     secretKeyRef:
@@ -931,17 +770,6 @@ spec:
             - configMapRef:
                 name: ppap-current
           env:
-            # Production settings require the text model's identity; the seed calls no model and holds no key.
-            - name: PPAP_MODEL_TEXT_BASE_URL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_BASE_URL
-            - name: PPAP_MODEL_TEXT_MODEL
-              valueFrom:
-                configMapKeyRef:
-                  name: ppap-current
-                  key: PPAP_MODEL_CODEX_MODEL
             - name: PPAP_PG_MIGRATOR_PASSWORD
               valueFrom:
                 secretKeyRef:

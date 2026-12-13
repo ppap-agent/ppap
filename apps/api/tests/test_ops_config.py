@@ -338,5 +338,5 @@ def test_every_injected_name_is_classified():
             for container in doc["spec"]["template"]["spec"]["containers"]:
                 names |= {entry["name"] for entry in container.get("env", [])}
                 names |= set(data) if any("configMapRef" in source for source in container.get("envFrom", [])) else set()
-    classified = {item.name for item in rc.ITEMS} | {name for name, _ in rc.BOOTSTRAP} | rc.RELEASE | rc.DEPRECATED
+    classified = {item.name for item in rc.ITEMS} | {name for name, _ in rc.BOOTSTRAP} | rc.RELEASE
     assert names - classified == set()

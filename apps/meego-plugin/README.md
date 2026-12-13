@@ -102,17 +102,17 @@ CLI 使用固定版本。`lpm publish` 不传 `--project-key` 时沿用上一版
 
 ### 3. 登记空间
 
-API 进程的配置（见 `.env.example`；值记在仓库根目录不入 Git 的 `.env`，按 [发布 SOP](../../deploy/tke/README.md#发布-sop) 只同步本次的 key 到 Secret `ppap-current`，再整套部署）：
+下面几项是运营后台的配置，现网在 `/ops` 配置页的「飞书」组修改，保存后约一分钟生效，不用部署（见[配置与模型来源](../../deploy/tke/README.md#配置与模型来源)）；本地写在仓库根目录不入 Git 的 `.env`，格式见 `.env.example`：
 
 - `PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`：默认插件。
 - `PPAP_MEEGO_PLUGINS`：客户自建插件的凭据，JSON 的“插件 ID → Secret”。删掉插件条目，这一份插件随即不可用。
-- `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS`：登记，JSON 的“插件 ID → 它登记的各个空间”，每个空间一条 `{"meego_tenant_key":"saas_…","project_key":"…","ppap_tenant_key":"…"}`：飞书项目租户、空间和为它付点数的 PPAP 企业。一个插件可以登记多个空间和多个租户；同一插件下一个飞书项目租户只对应一个 PPAP 企业，一个空间只登记一次，否则 API 启动即报错。登记的企业在 PPAP 里还不存在时，第一个人进入时创建。换登记企业后，成员下次进入即归到新企业。静态登记来自 `ppap-current` ConfigMap。支持核实安装信息的插件也可直接登记新空间。
+- `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS`：登记，JSON 的“插件 ID → 它登记的各个空间”，每个空间一条 `{"meego_tenant_key":"saas_…","project_key":"…","ppap_tenant_key":"…"}`：飞书项目租户、空间和为它付点数的 PPAP 企业。一个插件可以登记多个空间和多个租户；同一插件下一个飞书项目租户只对应一个 PPAP 企业，一个空间只登记一次，否则后台拒绝保存。登记的企业在 PPAP 里还不存在时，第一个人进入时创建。换登记企业后，成员下次进入即归到新企业。支持核实安装信息的插件也可直接登记新空间。
   - 交接前，在对应空间的 `review_paths` 列表登记已核实的工作项类型、模板、版本和节点键。例如 `{"work_item_type_key":"story","template_id":123,"versions":[5],"handin":"submit","review":"quality"}`。有独立预审节点时加 `"precheck":"check"`，此路径不接受插件重复提交。认可状态、个人意见和节点操作均使用客户原生评审。登记本身不启用原生自动受理。
   - 以目标工作项的工作流详情核实节点键和连线，按实际审批责任确定资料评审节点。新版本核实后才加入 `versions`。登记缺失、冲突、失效或连线无法核实时，暂停依赖该路径的插件操作和交接提醒。业务权限仍由飞书项目裁决。
 - `PPAP_CURRENT_TENANT_ALLOWLIST` 非空时，登记的企业也必须在名单中；不在名单时日志事件 `meego_tenant_not_allowed` 带有飞书项目租户和企业 key，加进名单即放行。
 - 企业的 PPAP 点数用 `FEISHU_TRIAL_QUOTA_OVERRIDES` 单独配，没配时用默认试用点数。
 
-Secret 只注入 API。插件宿主域 `https://projectplg.feishupkg.com`（`PPAP_MEEGO_PLUGIN_ORIGINS`）在插件开启时加入 CORS。
+插件的四项密钥只有 API 读得到。插件宿主域 `https://projectplg.feishupkg.com`（`PPAP_MEEGO_PLUGIN_ORIGINS`）在插件开启时加入 CORS。
 
 我们自己的演示空间在飞书账号“Meego大厂”的工作区“1104商业版测试环境”里，空间名「PPAP 插件开发测试」，地址 `/ppap-plugin-dev`，登记到 Meego大厂 自己的 PPAP 企业。
 
