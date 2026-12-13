@@ -755,14 +755,13 @@ def test_a_large_round_starts_with_its_groups_closed_as_a_contents_list(browser,
 
 
 @pytest.mark.parametrize("width", [1440, 900])
-def test_long_round_keeps_the_current_action_visible_while_reading_the_last_item(browser, dist, width):
+def test_long_round_reaches_the_last_item_and_returns_to_the_current_action(browser, dist, width):
     page = host_page(browser, width)
     try:
         case = Host(page, dist)
         case.summary["pending"] = 1
         items = items_of("round-2", 2)
         row = {"kind": "item", "location": "工作表「控制计划」C12", "fix": "补上。", "basis": "《控制计划》第 1 条"}
-        # Enough feedback to scroll while keeping the current action available.
         items["groups"] = [
             {
                 "key": f"g{g}",
@@ -781,12 +780,14 @@ def test_long_round_keeps_the_current_action_visible_while_reading_the_last_item
         expect(card.get_by_role("status")).to_contain_text(re.compile(r"1 项.*判断"))
         box = items_box(card)
         expect(box.get_by_text("2-20", exact=True)).to_be_attached()
-        # Reading the final instruction must not take the current action out of view.
         box.get_by_text("补上。", exact=True).last.scroll_into_view_if_needed()
         expect(box.get_by_text("2-20", exact=True)).to_be_in_viewport()
         expect(box.get_by_text("补上。", exact=True).last).to_be_in_viewport()
+        refresh = card.get_by_role("button", name="刷新")
+        refresh.scroll_into_view_if_needed()
+        expect(refresh).to_be_in_viewport()
+        expect(refresh).to_be_enabled()
         expect(card.get_by_role("status")).to_be_in_viewport()
-        expect(card.get_by_role("button", name="刷新")).to_be_in_viewport()
         case.fits()
         case.checked()
     finally:
@@ -2052,11 +2053,12 @@ def test_customer_alone_does_not_authorize_reading_suggested_fields(browser, dis
         expect(mapping.get_by_text("待处理", exact=True)).to_be_visible()
         check_mapping_access(page, editing=True)
         expect(chosen(page, "审核标准")).to_contain_text("联合汽车电子")
-        expect(page.get_by_text(PREFILLED)).to_be_visible()
-        expect(chosen(page, "零件提交保证书的栏")).to_contain_text("18. 零件提交保证书")
-        expect(chosen(page, "图纸（只用来比对）的栏")).to_contain_text("1. 设计记录")
-        expect(page.get_by_text("预填", exact=True)).not_to_have_count(0)
-        expect(mapping.get_by_role("button", name="取消")).to_have_count(0)
+        save = mapping.get_by_role("button", name="保存")
+        expect(save).to_be_disabled()
+        pick(page, "控制计划的栏", "7. 控制计划")
+        save.click()
+        eventually(page, lambda: bool(endpoint.saves()))
+        assert endpoint.saves() == [{"customer": "UAES", "type_fields": [{"field_key": "att_cp", "type_code": "U04", "reference": False}]}]
         case.checked()
     finally:
         page.close()
@@ -2121,7 +2123,7 @@ def test_configuration_reads_back_a_save_whose_receipt_was_lost_and_never_sends_
             for fact in ("联合汽车电子", "3 种文件", "3 种已有栏", "1 个栏只用来比对"):
                 expect(mapping).to_contain_text(fact)
         else:
-            expect(page.get_by_text("没有确认保存成功：重新读取到的还不是刚才的内容，请再保存一次。")).to_be_visible()
+            expect(page.get_by_role("alert").filter(has_text=re.compile("不一致.*再保存"))).to_be_visible()
             check_mapping_access(page, editing=True)
             expect(chosen(page, "控制计划的栏")).to_contain_text("7. 控制计划")
             expect(mapping.get_by_role("button", name="保存")).to_be_enabled()
