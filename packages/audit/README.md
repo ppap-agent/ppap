@@ -6,8 +6,8 @@
 
 - **条文**只有一个来源：客户的规则主线（`assets/<客户>/rulebook/` 最高版本最高的 `m<N>`，有 `工作稿/条文/` 用它，否则用 `m<N>/条文/`；解析只在 `scripts/compile_preset_rules.py` 的 `rulebook_source`）。每条的 `id`、`category`、`rule_to_check`、`priority`、`type_of_rule` 都在条文文件里；`severity` 仅在有定级时填写。`python -m scripts.compile_preset_rules` 把它们编译进随包发布的 `src/audit/preset_rules.json`，CI 用 `--check` 防漂移。
 - **登记处** [`src/audit/customer_leaves.py`](src/audit/customer_leaves.py)：每个客户有哪些叶子、每个叶子的文件类型代码、层级、标题、读哪个条文文件、关联哪些叶子（`related`），以及还没有程序的条款（`unchecked`）。
-- **叶子**统一只有单文件 `src/audit/checkers/<公司>/<叶子>/checker.py`。程序检查哪几条只由它自己通过 `@clause("<条款ID>")` 登记（如 `@clause("CP:5")`、`@clause("L08:1")`、`@clause("N03:1")`）。加载时由登记处和编译产物合成 Suite 的 `rules.json`，再附上程序登记得出的 `checker_binding`（所有客户统一直接绑定 `Clause` 入口，禁止 `resources.py` 或工厂入口）。
-- 同步由加载器守住：程序不能登记条文里没有的条款号；条文里的每条要么有 `@clause` 程序，要么在登记处列为 `unchecked`（审核里显示暂未检查）。改条文时同步核对程序是否仍适用；从仓库到实际生效须按[部署标准](../../docs/rules.md#部署标准)读回，不能用加载成功代替。
+- **叶子**统一只有单文件 `src/audit/checkers/<公司>/<叶子>/checker.py`。程序检查哪几条只由它自己通过 `@clause("<条款ID>", obligations=...)` 登记。加载时由登记处和编译产物合成 Suite 的 `rules.json`，再附上程序登记得出的 `checker_binding`（所有客户统一直接绑定 `Clause` 入口，禁止 `resources.py` 或工厂入口）。
+- 同步由加载器守住：程序不能登记条文里没有的条款号；条文里的每条要么有 `@clause` 程序，要么在登记处列为 `unchecked`（审核里显示暂未检查）。正式发布的主线另须通过 `Audit Type System Gate`，每条均须有绑定，不能用 `unchecked` 代替程序。改条文时同步核对程序是否仍适用；从仓库到实际生效须按[部署标准](../../docs/rules.md#部署标准)读回，不能用加载成功代替。
 
 ## 检查程序的验收目标
 
@@ -23,12 +23,13 @@
 
 ### 检查器应交出什么诊断（`ClauseProof`）
 
-按[审核诊断与整改反馈](../../docs/audit.md#审核诊断与整改反馈)验收：所有客户的 `@clause` 函数统一从零赋值读取事实（[`RawFact` / 版式提取算子](src/audit/tools/README.md)）返回 [`ClauseProof`](src/audit/proofs.py)（或附带转换回执的 `PreparedProof`），涵盖四类供应商缺陷（`SupplyDefect`、`TargetDefect`、`ConflictDefect`、`ScopeDefect`）与三类证据缺口（`UnreadGap`、`RuleGap`、`BlockedGap`）。宿主 `ProofChecker` 对照冻结原件与冻结条文逐项核验原件摘录、条文引文与比较谓词，未能提供有效 `ClauseProof` 的非 `ERR` 执行结果一律由宿主判为 `ERR`（`execution_failed`）；核验通过后由 `documents.diagnostic_actions` 一次投影到四端。
+按[审核诊断与整改反馈](../../docs/audit.md#审核诊断与整改反馈)验收：内核依据各客户的 `@clause` 声明读取原件事实（[`RawFact` / 版式提取算子](src/audit/tools/README.md)）返回 [`ClauseProof`](src/audit/proofs.py)（或附带转换回执的 `PreparedProof`），涵盖四类供应商缺陷（`SupplyDefect`、`TargetDefect`、`ConflictDefect`、`ScopeDefect`）与三类证据缺口（`UnreadGap`、`RuleGap`、`BlockedGap`）。宿主 `ProofChecker` 对照冻结原件与冻结条文逐项核验原件摘录、条文引文与比较谓词，未能提供有效 `ClauseProof` 的非 `ERR` 执行结果一律由宿主判为 `ERR`（`execution_failed`）；核验通过后由 `documents.diagnostic_actions` 一次投影到四端。
 
 - **冲突指出两端，权威指出方向。** 条文指定权威来源（如图纸或批准件）时用 `TargetDefect(..., expect=EqualsExpect(...))`；条文没有指定哪一端为准时用 `ConflictDefect` 并列两端，请核实，不建议把一端改成另一端，更不改实测值。复用强类型 [`EvidenceSource` 与 `Locator`](src/audit/models.py)。
 - **读不全与确实缺失分开。** 只把原件已证实的问题交供应商整改。未读用 `UnreadGap`，等待前置条款用 `BlockedGap`。`RuleGap` 按冻结条文区分两种后续动作。条文明定人工核对本件时用 `review`，SQE 取得原件位置与核对问题。条文缺少判准时用 `clarify`，由规则负责人澄清。缺件与错件用 `SupplyDefect(mode="missing" | "wrong_part")`，区域缺项用 `ScopeDefect`，附上覆盖该区域的完整 `ReadScope` 和原件位置。例如理想 L16 的频率格有未计算公式时，报告标出原格待核实。另一行明写的错误频率仍有独立的整改项。关联表读不全时，缺口指向该关联表。独立缺陷照报，不因同表、同位置或理由相似就认作同一原因。 UAES 控制计划要求采购件质量计划含 PGQP1 表。整份计划未交时要求补件。已提交计划并查实缺表时，整改指向该计划内查过的工作表。
-- **规则产生类型化证明。** 读取层只返回零赋值的 `Read` / `MissingSlot` / `Unread` 与 `ReadScope`（`""`、`"/"`、`0`、`False` 均按原样保留，不在提取层判空）；空白策略、允许集合、上下界或相等关系在条款层经 `check_non_empty` / `check_in_set` / `check_in_bounds` / `check_equals` 及 `proof_all` / `proof_any` 组合为 `ClauseProof`。析取由任一满足的分支证明通过。若分支有字段或关系判准，宿主按保存的分支重新求值。已有反例的分支即使另有未读项，也可以排除。全部备选都已排除才生成一项整改。仍有可能满足的备选、或备选查找范围不完整时，保留缺口。
-- **先声明每项必须存在的对象。** 对多个彼此独立的存在性要求，使用 `@clause(read=..., obligations=SearchCriterion(...))`。读取函数只返回 `SearchFacts`。每个 `SearchRole` 绑定检查点、冻结条文原句和要求。每个角色都须给出一组能共同证明它的原件位置（`SearchHit`）、查完的范围与缺失事实（`ClosedSearch`），或明确的未读原因。宿主按角色重新查找，拒绝漏项和错配。UAES PFMEA:1 的经验教训引用和修改履历分别搜索。引用只查失效分析正文以外的区域，履历须在同一行找到版本号、日期、修改内容和修改人。一项未读不影响另一项已查实的缺陷。理想 L03:5 的三个阶段分别找图片。PDF 取文字所在原页，普通工作表取同表图片，逐项表格还须核实图片列和项目行。UAES PFD:4 由宿主从本轮表格、页面和关联说明重新选取节点。图形连接用 `DiagramPage` 保留实际观察页、起点、终点和区域，宿主核对关系与出处，不重复调用模型。模型对图像内容的识读仍需用原件检验。
+- **内核生成证明。** 叶子声明对象域、条件、量词和判准。读取层返回带来源的事实。内核枚举对象并求值，生成 `ClauseProof` 和结论。读取器不能提交结论、证明或完成标志。
+- **以同版条文与义务为准。** 宿主在执行前将整份冻结规则、入口和程序逐项对照已安装目录。每个入口必须绑定表格、搜索或文件格式义务。`ProofChecker.check_evidence` 只核对证据和子表达式。正式结论必须经 `verify_clause_proof` 对照绑定义务复算。搜索重读只接收冻结的文本、图像及页内观察，不能接收候选结论。对有编号的角色清单，用 `SearchCriterion.group(..., numbered=True)` 核对条文中的编号标题。明细规则优先给 `DetailRows` 提供表头布局，由框架枚举原件行。
+- **先声明每项必须存在的对象。** 对多个彼此独立的存在性要求，使用 `RequiredSearch` 和 `SearchCriterion`。读取函数只返回 `SearchFacts`。每个 `SearchRole` 绑定检查点、冻结条文原句和要求。每个角色都须给出一组能共同证明它的原件位置（`SearchHit`）、查完的范围与缺失事实（`ClosedSearch`），或明确的未读原因。宿主按角色重新查找，拒绝漏项和错配。UAES PFMEA:1 的经验教训引用和修改履历分别搜索。引用只查失效分析正文以外的区域，履历须在同一行找到版本号、日期、修改内容和修改人。一项未读不影响另一项已查实的缺陷。理想 L03:5 的三个阶段分别找图片。PDF 取文字所在原页，普通工作表取同表图片，逐项表格还须核实图片列和项目行。UAES PFD:4 由宿主从本轮表格、页面和关联说明重新选取节点。图形连接的整页定位和局部识读分别绑定到原件的 `ImageReading`。内核逐页检索，从定位框还原局部范围，核对箭头、起点和终点。宿主复用观察，不重复调用模型。模型对图像内容的识读仍需用原件检验。
 - **在指定区域查找时用 `CellSearch`。** 声明字段和匹配条件。选择器返回 `CellValues`，包含查找范围和区域内的原件读数。拼接相邻单元格时须保留两处原件位置。宿主按原件重选。一个命中即可证明存在，其他列里的相同文字无效。未命中且仍有未读项时保留待核。
 - **模型只能提供输入事实。** 文本操作由 `audit.tools.text.read_facts` 用同一输出类型生成请求并核验返回内容。读取函数核对原文、行号、角色和覆盖。图像转写用 `ModelObservation` 声明固定字段。按原件动态生成的字段清单用对应的 JSON Schema 校验。按范围读取的视觉字段须核对观察范围及来源。未读、读不清、已查明不存在和技术故障分别处理。模型不能填写判准、判定或整改。
 - **字段判准由条款声明。** 在叶子用 `@clause(obligations=...)` 声明选择范围和判准。字段约束从这份义务推导。数值字段用同一份 `BoundsCriterion` 调用 `check_scalar`。理想 L02:6 用同一份 `InSetExpect` 检查每个编号行的“实际试验结果”。本条只允许忽略空格，所以“合 格”通过，“合格：”在该行产生整改。宿主核对检查程序绑定的字段、原件位置和判准。PDF 字段可定位到原格或四边确定的文字区域。`Read.inline_label` 指定同一原件位置内的取值方式。字段名可定位同行值，`FollowingLine` 可定位条款指定的下一行。普通审核和深度复核都从该位置重读完整字段值。理想 L15:3 和蔚来 N15:3 用 `DeadlineCriterion` 检查原格内的每个日期。宿主用本次执行时刻绑定判准，理想按审核日比较，蔚来按审核时刻比较。按报告类型生效的阈值用 `ConditionalCriterion`，保留适用条文。蔚来 N01 的公差、中性值和极差来自本行的原件操作数，宿主按冻结公式重算。理想 L07:6/7 和蔚来 N02:4/5 的 PFMEA 评分也由宿主重算。两家条款各自选定分值写法。分值是否填写与能否计算极值是同一字段的两项义务。说明可读时，严重度取同一行各维度的最大值，探测度取各措施的最小值。
@@ -55,9 +56,15 @@
 
 `TextReading` 绑定操作和原文输入，`ImageReading` 绑定转写操作和原件位置。扫描表按原件和页码保存两次读取。宿主用同一对读取逐格比对，分歧保留为未读；同轮共享重建的可读副本，不把副本坐标当成原件位置。复核按相同的操作、范围和输出类型读取冻结观察，不能再调用模型来决定同一事实。类型和位置核验无法判别 OCR 是否看错，仍需对照原件验收。模型服务失败归技术错误，无法辨认的事实按条文处理。
 
-在 `checkers/<公司>/<叶子>/checker.py` 按条款号找 `@clause`。叶子只负责声明 `@clause` 条款与组合判定，不直接导入 `fitz`、`openpyxl`、`xlrd`、`zipfile` 或 `documents.ai`；格式打开、坐标回映与共享读取放在 `audit.tools`（如 `carrier_proofs.open_carrier_workbook`、`layout_extractors`）和本公司 `src/audit/checker_lib/<公司>/` 下（公司实现互不跨引）。理想与蔚来用 `clause_rule_text` 读取本轮检查点的冻结条文。单文件运行时读取随包发布的客户预设。
+在 `checkers/<公司>/<叶子>/checker.py` 按条款号找 `@clause`。叶子只声明静态义务和版式，不直接导入 `fitz`、`openpyxl`、`xlrd`、`zipfile` 或 `documents.ai`；格式打开、坐标回映与共享读取放在 `audit.tools`（如 `carrier_proofs.open_carrier_workbook`、`layout_extractors`）和本公司 `src/audit/checker_lib/<公司>/` 下（公司实现互不跨引）。理想与蔚来用 `clause_rule_text` 读取本轮检查点的冻结条文。单文件运行时读取随包发布的客户预设。
 
-维护单条规则时，可以直接传入本地原件，不用构建审核任务：
+每个 `@clause` 函数无参数，只返回一个版式声明。义务自带版式时返回 `None`。装饰器在打开原件前编译计划。执行端和宿主使用同一份已安装声明，提交的程序文件只用于核对版本。普通审核、Deep 补读和事实确认沿同一个判准求值。运行 `uv run --no-sync python -m pytest -q tests/test_audit_types.py` 检查登记、权限、对象覆盖及证据约束。条文到义务的翻译仍须独立评审。
+
+[审核内核](src/audit/kernel/)按义务类型枚举对象、决定适用条件和需要补读的字段。读取器不得导入内核、取得运行时或执行判准。以 MSA 为例，是否需要客户批准、整改说明或豁免由同一份指标义务决定。文本算子只读取指定角色的原文。新增义务类型时，须在[计划解释器](src/audit/clauses.py)及对应领域的分派中处理所有分支。
+
+Deep 确认或拒绝订正时保留已核验的条款。宿主只复算订正涉及的条款，并按内核顺序输出证明。已读的检查点不能替换为同址未读，重复证据不能顶替其他检查点。
+
+可直接对本地原件运行单条计划。
 
 ```python
 from pathlib import Path
@@ -72,18 +79,18 @@ print(result.status, result.suggestions, result.proof)
 1. **多载体与版式提取：原件上要找什么、如何取证。**
    - 理想、蔚来及通用多载体表格通过 [`open_carrier_workbook`](src/audit/tools/carrier_proofs.py) 统一打开 `.xlsx` / `.xls` / `.xlsm` / `.pdf` / `.docx`，配合 [`select_sheets`、`bind_fields`、`scan_detail_rows`、`observe_checkbox`](src/audit/tools/layout_extractors.py) 提取零赋值 `RawFact` 并自动回映到原件真实坐标（PDF 页区、Word 单元格/段落、Excel 单元格）。
    - UAES 专用表区也可复用 [UAES 资源声明](src/audit/checker_lib/uaes/resources/) 与 [`Table → Sheet → Section → Row`](src/audit/engine/rule_engine/fluent.py)。资源只描述表、区、字段角色和定位别名，不存阈值、适用条件或条款映射。
-2. **Audit IR 与证明代数：什么算满足。** 用 `audit.tools.audit_ir`（`check_non_empty`、`check_in_set`、`check_in_bounds`、`check_equals`）、`audit.tools.quantity_ir`（跨客户物理量纲与单边规格解析）及 `audit.proofs`（`Met`、`NotApplicable`、`Violated`、`Undetermined`、`proof_all`、`proof_any`）在条款层组合 `ClauseProof`。状态 `status` 和说明 `suggestions` 由 `ClauseProof` 确定性导出。
+2. **Audit IR 与证明代数：什么算满足。** 用 `audit.tools.audit_ir`（`check_scalar`、`check_each`）、`audit.tools.quantity_ir`（跨客户物理量纲与单边规格解析）及 `audit.proofs`（`Met`、`NotApplicable`、`Violated`、`Undetermined`、`proof_all`、`proof_any`）在内核中组合 `ClauseProof`。状态 `status` 和说明 `suggestions` 由 `ClauseProof` 确定性导出。
 
 | 层 | 输入与输出 | 不做什么 |
 |---|---|---|
 | 版式与资源声明 | 页签锚点、标签别名、字段角色、表头单位列、PDF 版式配置 | 不写阈值、合格条件或条款映射 |
 | 零赋值提取层 | 原件/区域 → `Read` / `MissingSlot` / `Unread`、原件坐标与 `ReadScope` | 不在提取层把 `""` 或 `"/"` 判为空，不跨文件补值 |
 | Audit IR | 已定位的事实 → 可比较的标识、量值、规格和覆盖状态；保留原文 | 不知道客户名、条款号、PASS/NG 或报告文案 |
-| 条款证明层（`@clause`） | 按冻结条文组合谓词、跨文件关联、量词和例外 → `ClauseProof` | 不直接读底层文件格式，不让模型决定合格 |
+| 审核内核 | 按冻结条文组合谓词、跨文件关联、量词和例外 → `ClauseProof` | 不直接读底层文件格式，不让模型决定合格 |
 | 宿主核验与投影 | `ProofChecker` 核对原件摘录与条文引文 → `diagnostic_actions` 四端整改动作 | 不从自由文本反推字段，不为展示重判或抹掉独立缺陷 |
 
 共享库维护约定：
-- `src/audit/checker_lib/<公司>/` 只保留已安装叶子正在使用的共享读取与证明构建辅助，被替换的实现连同其专属测试一并删除，不为假想消费者保留兼容层。
+- `src/audit/checker_lib/<公司>/` 只保留已安装叶子正在使用的共享读取及版式声明，被替换的实现连同其专属测试一并删除，不为假想消费者保留兼容层。
 - 模块名、函数名和注释里不写版本号或修订号（`v1`、`R4` 等），直接表达文件类型与检查职责。
 
 ## 候选与转正

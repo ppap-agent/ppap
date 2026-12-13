@@ -10,7 +10,6 @@ from audit.checkers.li.L07 import checker as pfmea
 from audit.checkers.li.L08 import checker as cp
 from audit.checkers.li.L11 import checker as flow
 from audit.checkers.li.L12 import checker as characteristic
-from audit.clauses import PreparedProof, UnreadableOriginal
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.engine.runtime import bind_runtime
@@ -537,8 +536,7 @@ def test_independent_defects_survive_unread_cells(tmp_path):
 def test_corrupt_original_is_a_read_error(tmp_path):
     path = tmp_path / "bad.xlsx"
     path.write_bytes(b"invalid workbook")
-    with pytest.raises(UnreadableOriginal):
-        flow.clause_4.check(Original("bad", path), GroupContextInput())
+    assert flow.clause_4(Original("bad", path), GroupContextInput()).status == "ERR"
 
 
 def test_adjacent_pdf_clauses_reuse_conversion_with_separate_temp_files(tmp_path, native_table_pdf):
@@ -559,11 +557,10 @@ def test_adjacent_pdf_clauses_reuse_conversion_with_separate_temp_files(tmp_path
     doc = Original("target", pdf)
     with bind_runtime(runtime):
         for number in (3, 4):
-            result = getattr(flow, f"clause_{number}").check(doc, GroupContextInput())
-            assert isinstance(result, PreparedProof)
+            result = getattr(flow, f"clause_{number}")(doc, GroupContextInput())
             assert result.proof.status == "PASS"
             rule_text = leaf_rules("理想", "L11")["rules"][number - 1]["rule_to_check"]
-            verified = ProofChecker.verify_clause_proof(result.proof, target_version="target", allowed_versions={"target"}, rule_text=rule_text, text_reader=_proof_text_reader({"target": pdf}))
+            verified = ProofChecker.check_evidence(result.proof, target_version="target", allowed_versions={"target"}, rule_text=rule_text, text_reader=_proof_text_reader({"target": pdf}))
             assert verified.ok, verified.errors
     assert runtime.calls == 1
     assert not converted.exists()

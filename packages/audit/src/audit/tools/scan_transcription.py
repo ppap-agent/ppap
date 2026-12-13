@@ -118,6 +118,20 @@ class ScanPair(Artifact):
     dpis: tuple[int, int]
     readings: tuple[_Reading, _Reading]
 
+    def header_tokens(self, label: re.Pattern[str]) -> tuple[str, ...] | None:
+        """A repeated or bilingual label may span lines. Compare the entire role, never its common subset."""
+
+        def values(reading: _Reading) -> tuple[str, ...] | None:
+            fields = [field.value for field in reading.header if label.fullmatch(field.label or "")]
+            if not fields:
+                return None
+            if any(not value for value in fields):
+                return ()
+            return tuple(token for value in fields if value for token in value.split())
+
+        first, second = map(values, self.readings)
+        return first if first == second else ()
+
     @model_validator(mode="after")
     def comparable(self) -> Self:
         first, second = self.readings
@@ -221,9 +235,16 @@ def page_span(pages: Sequence[int]) -> str:
 
 
 def _default_read(images: list[bytes], prompt: str, schema: dict, name: str) -> dict:
-    from audit.tools.visual import transcribe
+    from documents.ai import AIError
+    from jsonschema import Draft202012Validator
 
-    return transcribe(images, prompt, schema, name=name)
+    from audit.tools.visual import _request_image
+
+    # The receipt is the pair of readings bound to this page, not an individual orientation vote.
+    raw = _request_image(images, prompt, {"name": name, "schema": schema})
+    if not Draft202012Validator(schema).is_valid(raw):
+        raise AIError("invalid_output")
+    return raw
 
 
 def _failure(error: BaseException) -> str:
@@ -303,12 +324,19 @@ class _Page:
 def _outside(first: _Reading, second: _Reading, unreadable: list[str]) -> tuple[str, tuple[tuple[str, str], ...]]:
     """Confirm complete label/value pairs. Ordering may change, but a value cannot migrate between labels."""
     title = _agreed(first.title, second.title, "标题", unreadable) if first.title or second.title else ""
+
+    def header_label(text: str | None) -> str | None:
+        if text is None:
+            return None
+        return re.sub(rf"(?<=[{_CJK}])[:：]\s*[/／]?\s*(?=[A-Za-z])", "", text.rstrip(" :："))
+
     remaining = list(second.header)
     header = []
     for field in first.header:
         label = field.label
-        candidates = [other for other in remaining if same_text(label, other.label)]
-        match = next((other for other in candidates if same_text(field.value, other.value)), None)
+        candidates = [other for other in remaining if same_text(header_label(label), header_label(other.label))]
+        # Preserve token boundaries and case in identifiers, including those split across lines.
+        match = next((other for other in candidates if field.value is not None and other.value is not None and field.value.split() == other.value.split()), None)
         if match:
             remaining.remove(match)
             header.append((label or "", field.value or ""))
@@ -385,7 +413,7 @@ def _draw(original: fitz.Rect, page: _Page, landscape: bool) -> fitz.Document:
     width = min(_MAX_WIDTH, max([width, *(sum(natural) + 2 * _MARGIN for _title, _grid, natural in tables)]))
     usable = width - 2 * _MARGIN
     above = [(_wrap(font, page.title, usable, _TITLE_SIZE), _TITLE_SIZE)] if page.title else []
-    above += [(_wrap(font, f"{label.rstrip(':：')}：{value}" if value else label, usable, _SIZE), _SIZE) for label, value in page.header]
+    above += [(_wrap(font, f"{label.rstrip(':：')}：{' '.join(value.splitlines())}" if value else label, usable, _SIZE), _SIZE) for label, value in page.header]
     laid = []
     for title, grid, natural in tables:
         scale = min(1.0, usable / sum(natural))

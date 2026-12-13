@@ -12,7 +12,6 @@ from audit.checkers.uaes.U06.checker import (
     minimum_count_and_value,
     row_targets_or_plan,
 )
-from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap
@@ -21,23 +20,7 @@ from documents.original import Original
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill
 
-
-@pytest.fixture(autouse=True)
-def frozen_proofs(monkeypatch):
-    """Every proof a clause here returns passes the host's checks against the frozen rule text, whatever the test asserts."""
-    produce = Clause._proof_result
-
-    def verified(self, proof, *, doc, **kwargs):
-        item = produce(self, proof, doc=doc, **kwargs)
-        text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U06")["rules"] if rule["id"] == self.identifier)
-        versions = {doc.file_version_id, *(source.file_version_id for source in item.proof.cited_sources())}
-        versions.update(version for point in item.proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
-        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text, field_criteria=self.field_criteria)
-        assert checked.ok, (self.identifier, checked.errors)
-        assert item.status == item.proof.status
-        return item
-
-    monkeypatch.setattr(Clause, "_proof_result", verified)
+pytestmark = pytest.mark.usefixtures("frozen_uaes_proofs")
 
 
 @pytest.mark.parametrize(("baseline", "other_label", "observed"), [(70, "", "1.50"), (88, "", None), (70, "Cp=", None)])
@@ -54,7 +37,7 @@ def test_pdf_ppk_uses_the_value_beside_its_label(tmp_path, baseline, other_label
     doc = Original("report", path)
     group = GroupContextInput(by_audit_id={"report": AuditInput(audit_id="report", file_url=str(path))})
     report = Report("第1页")
-    with read_report_tables(doc, group) as (read, _finish), fitz.open(path) as pdf:
+    with read_report_tables(doc, group) as read, fitz.open(path) as pdf:
         read.page_metric(report, pdf[0], "Ppk")
     if observed is None:
         assert "Ppk" not in report.originals and "Ppk" in report.gaps
@@ -66,7 +49,8 @@ def test_pdf_ppk_uses_the_value_beside_its_label(tmp_path, baseline, other_label
 
 
 def test_every_passage_the_checker_quotes_is_in_its_clause():
-    from audit.checkers.uaes.U06 import checker
+    from audit.checker_lib.uaes import process_capability_rules as policy
+    from audit.kernel import process_capability as checker
 
     text = {rule["id"]: rule["rule_to_check"] for rule in leaf_rules("UAES", "U06")["rules"]}
     quoted = {
@@ -79,7 +63,7 @@ def test_every_passage_the_checker_quotes_is_in_its_clause():
     }
     for clause_id, names in quoted.items():
         for name in names:
-            assert getattr(checker, name) in text[clause_id], (clause_id, name)
+            assert getattr(policy if name in {"SPECIAL_IN_DIRECTORY", "PROCESS_IN_DIRECTORY"} else checker, name) in text[clause_id], (clause_id, name)
 
 
 def found(result, *kinds):
@@ -159,7 +143,7 @@ def test_statistics_checkpoints_follow_the_published_metric_and_source_cell(tmp_
         proof = entry(path).proof
         assert proof.status == expected
         assert {(check.locator.sheet, check.field, check.locator.cell) for check in proof.target_checks} == {(sheet, field, cell) for sheet in ("OP10", "OP20") for field, cell in fields.items()}
-        result = ProofChecker.verify_clause_proof(
+        result = ProofChecker.check_evidence(
             proof, target_version=path.name, allowed_versions=[path.name], rule_text=clauses[entry.identifier], text_reader=proof_text_reader({path.name: path}), field_criteria=entry.field_criteria
         )
         assert result.ok, result.errors
@@ -579,7 +563,7 @@ def test_reaction_evidence_must_exist_not_be_an_error_and_can_settle_the_branch(
 
 def _review_ppk(path, baseline, *outcomes):
     rule = next(row["rule_to_check"] for row in leaf_rules("UAES", "U06")["rules"] if row["id"] == "PCE:2")
-    return ProofChecker.verify_clause_proof(
+    return ProofChecker.check_evidence(
         ClauseProof(outcomes=outcomes), target_version=path.name, allowed_versions={path.name}, rule_text=rule, text_reader=proof_text_reader({path.name: path}), review_of=baseline
     )
 
@@ -657,25 +641,34 @@ def test_a_missing_local_study_is_not_hidden_by_another_volumes_open_study(tmp_p
     assert outcome.status == "NG" and "外径" in outcome.suggestions
 
 
+@pytest.fixture
+def related_plan(tmp_path, native_table_pdf, monkeypatch):
+    from documents.contracts import ConversionArtifact
+    from openpyxl.utils.cell import coordinate_to_tuple
+
+    def make(rows, complete):
+        original = tmp_path / "plan.pdf"
+        regions = native_table_pdf(original, rows, continuation="PGQP1 continued")
+        cells = {(0, *coordinate_to_tuple(address)): (page, list(bounds)) for address, (page, bounds) in regions.items()}
+        diagnostics = {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}, {"page": 2, "success": complete}]}}
+
+        def convert(*args, **kwargs):
+            table = source(tmp_path / "prepared.xlsx", {"PGQP1": rows})
+            return ConversionArtifact(success=True, xlsx_path=str(table), diagnostics=diagnostics)
+
+        monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", convert)
+        monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_: (cells, 1.0))
+        return original
+
+    return make
+
+
 @pytest.mark.parametrize("clause_entry", [directory_marked_records, directory_and_record_coverage])
 @pytest.mark.parametrize(("complete", "entry", "expected"), [(True, "阀芯外径", "PASS"), (False, "阀芯外径", "UNABLE"), (False, "阀芯长度", "NG")])
-def test_partial_related_pgqp1_cannot_close_coverage_or_erase_a_witness(tmp_path, monkeypatch, clause_entry, complete, entry, expected):
-    import fitz
-    from documents.contracts import ConversionArtifact
-
+def test_partial_related_pgqp1_cannot_close_coverage_or_erase_a_witness(tmp_path, related_plan, clause_entry, complete, entry, expected):
     target = source(tmp_path / "study.xlsx", {"目录": [["零件号", "Valve-X"], ["特性名称", "过程", "特性类型"], ["阀芯外径", "√", "定量"]], "研究记录": report()})
-    table = source(
-        tmp_path / "prepared.xlsx",
-        {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], [entry, "√", "√", "定量"]]},
-    )
-    original = tmp_path / "plan.pdf"
-    with fitz.open() as pdf:
-        for caption in ("PGQP1", "PGQP1 continued"):
-            pdf.new_page().insert_text((25, 50), caption)
-        pdf.save(original)
-    diagnostics = {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}, {"page": 2, "success": complete}]}}
-    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(table), diagnostics=diagnostics))
-    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({(0, r, c): (1, [10, 10, 30, 30]) for r in range(1, 6) for c in range(1, 6)}, 1.0))
+    rows = [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], [entry, "√", "√", "定量"]]
+    original = related_plan(rows, complete)
     outcome = clause_entry(target, audit_batch(E12=original))
     assert outcome.status == expected, outcome.suggestions
     assert not found(outcome, SupplyDefect)
@@ -694,23 +687,12 @@ def test_wholly_missing_pgqp1_names_no_part_for_both_clauses(tmp_path):
 
 
 @pytest.mark.parametrize(("complete", "reaction", "expected"), [(True, None, "PASS"), (False, None, "UNABLE"), (False, "隔离复验", "PASS")])
-def test_unread_customer_targets_are_not_absent_targets(tmp_path, monkeypatch, complete, reaction, expected):
-    import fitz
-    from documents.contracts import ConversionArtifact
-
+def test_unread_customer_targets_are_not_absent_targets(tmp_path, related_plan, complete, reaction, expected):
     target = source(tmp_path / "summary.xlsx", {"汇总": [["零件号", "Valve-X"], ["特性名称", "结果CPK", "结果PPK", "备注"], ["阀芯外径", 1.50, 1.80, reaction]]})
     rows = [["零件号", "Valve-X"], ["特性名称", "目标CPK", "结果CPK", "目标PPK", "结果PPK"]]
     stricter = source(tmp_path / "full.xlsx", {"PGQP1": [*rows, ["阀芯外径", 1.9, 1.5, 2.0, 1.8]]})
     assert row_targets_or_plan(target, audit_batch(E12=stricter)).status == ("PASS" if reaction else "NG")
-    visible = source(tmp_path / "visible.xlsx", {"PGQP1": [*rows, ["另一特性", 1.33, 1.5, 1.67, 1.8]]})
-    original = tmp_path / "source.pdf"
-    with fitz.open() as pdf:
-        for caption in ("PGQP1", "PGQP1 continued"):
-            pdf.new_page().insert_text((25, 50), caption)
-        pdf.save(original)
-    receipt = {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}, {"page": 2, "success": complete}]}}
-    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(visible), diagnostics=receipt))
-    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({(0, r, c): (1, [10, 10, 30, 30]) for r in range(1, 6) for c in range(1, 6)}, 1.0))
+    original = related_plan([*rows, ["另一特性", 1.33, 1.5, 1.67, 1.8]], complete)
     result = row_targets_or_plan(target, audit_batch(E12=original))
     assert result.status == expected, result.suggestions
     if not complete:
@@ -736,6 +718,8 @@ def test_authored_uncomputed_capability_target_is_not_blank(tmp_path, plan, targ
     else:
         outcome = row_targets_or_plan(report_path)
     assert outcome.status == expected, outcome.suggestions
+    if reaction:
+        assert {s.locator.cell for s in outcome.proof.outcomes[0].witnesses} == {"A3", "F3"}
     if target is not None:
         assert any(getattr(item.locator, "sheet", None) == ("PGQP1" if plan else "汇总") and getattr(item.locator, "cell", None) == "B3" for item in outcome.evidence.sources)
 
@@ -789,7 +773,7 @@ def test_pdf_remark_is_read_under_its_printed_header_row_by_row(tmp_path, monkey
     from documents.contracts import ConversionArtifact
 
     # The conversion keeps the name and Ppk columns but folds the 备注 header and its cells away (574).
-    table = source(tmp_path / "converted.xlsx", {"Table_1_p1-1": [["零件号", "Valve-X"], ["尺寸编号", "实测能力值"], ["113#", 1.978]]})
+    rows = [["零件号", "Valve-X"], ["尺寸编号", "实测能力值"], ["113#", 1.978]]
     boxes = {(0, row, column): [left, top, left + 100, top + 20] for row, top in ((1, 80), (2, 100), (3, 120)) for column, left in ((1, 50), (2, 150))}
     original = tmp_path / "summary.pdf"
     with fitz.open() as pdf:
@@ -798,6 +782,9 @@ def test_pdf_remark_is_read_under_its_printed_header_row_by_row(tmp_path, monkey
             page.draw_line((x, 80), (x, 140))
         for y in (80, 100, 120, 140):
             page.draw_line((50, y), (400, y))
+        for (_, row, column), (left, top, _, _) in boxes.items():
+            value = str(rows[row - 1][column - 1])
+            page.insert_text((left + 4, top + 14), value, fontname="helv" if value.isascii() else "china-s", fontsize=9)
         page.insert_text((335, 114), "备注", fontname="china-s", fontsize=9)
         pixel = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
         pixel.clear_with(180)
@@ -809,7 +796,12 @@ def test_pdf_remark_is_read_under_its_printed_header_row_by_row(tmp_path, monkey
             page.insert_image(fitz.Rect(320, 124, 340, 136), pixmap=pixel)  # inside the row: an unread mark
         pdf.save(original)
     receipt = {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}]}}
-    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(table), diagnostics=receipt))
+
+    def convert(*args, **kwargs):
+        table = source(tmp_path / "converted.xlsx", {"Table_1_p1-1": rows})
+        return ConversionArtifact(success=True, xlsx_path=str(table), diagnostics=receipt)
+
+    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", convert)
     monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({key: (1, box) for key, box in boxes.items()}, 1.0))
     outcome = row_targets_or_plan(original)
     assert outcome.status == status, outcome.suggestions

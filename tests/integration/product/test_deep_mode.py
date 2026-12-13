@@ -49,27 +49,7 @@ def _workbook(value: str) -> bytes:
     return stream.getvalue()
 
 
-# Built once, so the checker can name these exact bytes.
 TARGET_BYTES = _workbook("target-bytes")
-
-# This source checks only the exact synthetic fixture bytes. It is deliberately
-# not a PPAP business checker or a replacement for provider-semantic acceptance.
-FIXTURE_CHECKER = f"""from audit.clauses import clause, clause_rule_text, quote_clause
-from audit.contracts import EvidenceSource
-from audit.models import FileSpan
-from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Violated
-
-def check(doc, batch):
-    matches = doc.path.read_bytes() == {TARGET_BYTES!r}
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
-    if matches:
-        return ClauseProof(outcomes=(Met(witnesses=(source,), summary="Synthetic byte check"),))
-    quote = quote_clause(clause_rule_text(doc, batch))
-    defect = ScopeDefect(point_id="bytes", scope=ReadScope(total=1, checked=1), requirement="Fixture bytes", observation="Synthetic byte check", rule_quote=quote, sources=(source,))
-    return ClauseProof(outcomes=(Violated(defect=defect),))
-
-check_presence = clause("presence", title="Fixture bytes")(check)
-"""
 
 
 class ControlledCoreGuest:
@@ -101,15 +81,21 @@ class ControlledCoreGuest:
     ids=["platform-unconfigured", "tenant-key"],
 )
 def test_controlled_guests_bind_full_frozen_model_identity(tmp_path, core_system, identity):
-    sources = {"target": TARGET_BYTES}
-    programs = {"checker.py": FIXTURE_CHECKER.encode()}
+    from audit.standard_suites import predefined_directory_suites
+    from PIL import Image
+
+    raw = BytesIO()
+    Image.new("RGB", (2, 2)).save(raw, "PNG")
+    sources = {"target": raw.getvalue()}
+    suite = next(s for s in predefined_directory_suites() if s.source_path == "uaes/U13")
+    programs = suite.program_files
     digest = checker_digest(programs)
-    rules = {"type": "控制计划", "rules": [{"id": "presence", "rule_to_check": "Fixture bytes"}]}
+    rules = json.loads(suite.files["rules.json"])
     snapshot = ExecutionSnapshot(
         "tenant",
         "initiator",
-        (FrozenInput("target", hashlib.sha256(sources["target"]).hexdigest(), "target", "target.txt"),),
-        (FrozenTarget("target", "suite-revision", "fixture", "b" * 64, rules, RuleBinding("fixture", digest, {"presence": "checker:check_presence"})),),
+        (FrozenInput("target", hashlib.sha256(sources["target"]).hexdigest(), "target", "target.png"),),
+        (FrozenTarget("target", suite.revision_digest, suite.suite_key, suite.revision_digest, rules, RuleBinding(suite.suite_key, digest, suite.entrypoints)),),
         "runtime",
         "library",
         identity,
@@ -172,8 +158,8 @@ class CoreControllerTests(unittest.TestCase):
         self.settings = Settings(usage_charge_enabled=False)
         self.store = self.auth_store(self.settings)
         self.store.seed_isolated_dev()
-        self.released_rule = self.core.release_presence(self.store, checker_source=FIXTURE_CHECKER)
-        self.other_rule = self.core.release_presence(self.store, checker_source=FIXTURE_CHECKER, subject="carol")
+        self.released_rule = self.core.release_presence(self.store)
+        self.other_rule = self.core.release_presence(self.store, subject="carol")
         self.client = TestClient(create_app(self.settings, lambda _s: {"state": "ok"}, lambda _s: {"state": "ok"}, self.store))
         self._controllers = {}
 

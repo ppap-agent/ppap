@@ -3,34 +3,14 @@
 from decimal import Decimal
 
 import pytest
-from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U05.checker import clause_2, clause_3, clause_5
 from audit.checkers.uaes.U06.checker import directory_and_record_coverage, row_targets_or_plan
-from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
-from audit.customer_leaves import leaf_rules
 from audit.proofs import ScopeDefect, SupplyDefect, TargetDefect
 from documents.original import Original
 from openpyxl import Workbook
 
-
-@pytest.fixture(autouse=True)
-def frozen_proofs(monkeypatch):
-    """Every proof a clause here returns passes the host's checks against the frozen rule text, whatever the test asserts."""
-    produce = Clause._proof_result
-
-    def verified(self, proof, *, doc, **kwargs):
-        item = produce(self, proof, doc=doc, **kwargs)
-        leaf = "U05" if self.identifier.startswith("MSA") else "U06"
-        text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", leaf)["rules"] if rule["id"] == self.identifier)
-        versions = {doc.file_version_id, *(source.file_version_id for source in item.proof.cited_sources())}
-        versions.update(version for point in item.proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
-        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
-        assert checked.ok, (self.identifier, checked.errors)
-        assert item.status == item.proof.status
-        return item
-
-    monkeypatch.setattr(Clause, "_proof_result", verified)
+pytestmark = pytest.mark.usefixtures("frozen_uaes_proofs")
 
 
 def found(result, *kinds):

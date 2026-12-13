@@ -8,6 +8,7 @@ host cannot keep never changes the call.
 import base64
 import http.client
 import json
+import ssl
 from contextlib import contextmanager
 from io import BytesIO
 from threading import Thread
@@ -61,11 +62,12 @@ class Log:
 
 
 @contextmanager
-def gateway(log):
+def gateway(log, *, grants=None):
     access = ModelAccess(api_key=SecretStr(PROVIDER_KEY), model="text-m", base_url="https://text.example.test/v1", revision="a" * 64, reasoning_effort="medium")
     with patch("agent.execution.gateway.http.client.HTTPSConnection") as upstream:
         upstream.return_value.getresponse.side_effect = lambda: type("R", (), {"status": 200, "read1": BytesIO(json.dumps(REPLY).encode()).read1})()
-        grants = Grants("unconfigured", require_binding=True)
+        if grants is None:
+            grants = Grants("unconfigured", require_binding=True)
         server = Gateway(("127.0.0.1", 0), grants, "https://unconfigured.invalid", lambda: "")
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -101,6 +103,16 @@ def agent_request(base_url, token):
         client.close()
 
 
+def test_direct_call_recovers_before_post_without_repeating_the_model_request():
+    log = Log()
+    with gateway(log) as (base_url, token, upstream):
+        upstream.return_value.connect.side_effect = [ssl.SSLEOFError(), None]
+        assert guest_call(base_url, token).output == {"relation": "supports"}
+    assert upstream.return_value.connect.call_count == 2
+    upstream.return_value.request.assert_called_once()
+    assert len(log.records) == 1
+
+
 def test_each_model_call_is_recorded_once_without_key_or_grant():
     log = Log()
     with gateway(log) as (base_url, token, upstream):
@@ -120,10 +132,31 @@ def test_each_model_call_is_recorded_once_without_key_or_grant():
     assert sent["request"]["store"] is False and sent["response"] == REPLY and sent["code"] == "ok"
     assert sent["identity"]["host"] == "text.example.test"
     # The call's name never leaves the gateway, and no record holds the provider key or the grant.
-    assert all(set(call.args[3]) == {"Authorization", "Content-Type", "X-Client-Request-Id"} for call in upstream.return_value.request.call_args_list)
+    assert all(set(call.args[3]) == {"Authorization", "Content-Type", "User-Agent", "X-Client-Request-Id"} for call in upstream.return_value.request.call_args_list)
     assert CALL_HEADER not in json.dumps([call.args[3] for call in upstream.return_value.request.call_args_list])
     stored = json.dumps([record for record, _images, _exchange in log.records], ensure_ascii=False)
     assert PROVIDER_KEY not in stored and token not in stored
+
+
+@pytest.mark.parametrize(
+    ("method", "error", "phase"),
+    [("request", ssl.SSLEOFError, "provider_request"), ("getresponse", http.client.RemoteDisconnected, "provider_headers")],
+)
+def test_provider_disconnect_before_headers_is_reported_once_without_replay(method, error, phase):
+    log = Log()
+    grants = Grants("unconfigured", require_binding=True)
+    with gateway(log, grants=grants) as (base_url, token, upstream):
+        execution_id = grants.current(token).execution_id
+        getattr(upstream.return_value, method).side_effect = error
+        status, _ = agent_request(base_url, token)
+    assert status == 502
+    upstream.return_value.request.assert_called_once()
+    [(record, _, exchange)] = log.records
+    assert exchange and log.begun == 1
+    assert (record["code"], record["provider_status"], record["usage"]) == (error.__name__, 0, None)
+    usage = grants.usage(execution_id)
+    assert not usage["in_flight"] and not usage["usage_known"] and usage["completed_requests"] == 0
+    assert usage["transport_failure"]["phase"] == phase
 
 
 def test_a_record_the_host_cannot_keep_never_changes_the_call():

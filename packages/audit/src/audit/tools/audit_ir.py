@@ -1,6 +1,7 @@
 """Source-bound operands for composing audit checks. These types do not make business decisions."""
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Generic, Literal, TypeAlias, TypeVar
@@ -137,19 +138,31 @@ def _text_value(fact: Read[Any]) -> str:
     return "" if fact.raw is None else str(scalar(fact.raw))
 
 
+def serial_is_data(value: object) -> bool:
+    return re.fullmatch(r"\d+(?:\.\d+)?", "".join(str(value).split())) is not None
+
+
 @dataclass(frozen=True)
 class RowFilter:
-    """Only a known discriminator can exclude a row. Unrelated cells do not determine membership."""
+    """A row can only be excluded by a read discriminator."""
 
     roles: tuple[str, ...]
-    accepts: Callable[[Read[Any]], bool]
+    criterion: NonEmptyExpect | Literal["numbered"]
 
     def includes(self, fields: Mapping[str, RawFact[Any]]) -> bool:
-        return any(not isinstance(value := fields[role], Read) or self.accepts(value) for role in self.roles)
+        for role in self.roles:
+            fact = fields[role]
+            if not isinstance(fact, Read):
+                return True
+            if self.criterion == "numbered":
+                if serial_is_data(fact.raw):
+                    return True
+            elif not self.criterion.is_violated_by(_text_value(fact)):
+                return True
+        return False
 
 
-def rows_with_value(roles: tuple[str, ...], required: NonEmptyExpect) -> RowFilter:
-    return RowFilter(roles, lambda value: not required.is_violated_by(_text_value(value)))
+NUMBERED_ROWS = RowFilter(("序号",), "numbered")
 
 
 def _bound_check(
@@ -176,34 +189,6 @@ def _bound_check(
     )
     record_checkpoint(check)
     return (check,)
-
-
-def check_non_empty(
-    fact: RawFact[Any],
-    *,
-    point_id: str,
-    field: str,
-    rule_quote: str,
-    blank_tokens: Collection[str] = (),
-    merge_scope: Literal["clause", "file", "batch"] = "clause",
-) -> ClauseProof:
-    return check_scalar(fact, NonEmptyExpect(blank_tokens=tuple(blank_tokens)), point_id=point_id, field=field, rule_quote=rule_quote, merge_scope=merge_scope)
-
-
-def check_in_set(
-    fact: RawFact[Any],
-    *,
-    point_id: str,
-    field: str,
-    allowed: Sequence[str],
-    rule_quote: str,
-    blank_tokens: Collection[str] = (),
-    exempt_tokens: Collection[str] = (),
-    case_insensitive: bool = False,
-    compact_match: bool = True,
-) -> ClauseProof:
-    expect = InSetExpect(allowed=tuple(allowed), blank_tokens=tuple(blank_tokens), exempt_tokens=tuple(exempt_tokens), case_insensitive=case_insensitive, compact_match=compact_match)
-    return check_scalar(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)
 
 
 def check_scalar(
@@ -258,32 +243,6 @@ def check_each(selected: Sequence[tuple[str, RawFact[Any]]], expect: ScalarExpec
     return proof
 
 
-def check_in_bounds(
-    fact: RawFact[Any],
-    *,
-    point_id: str,
-    field: str,
-    unit: str,
-    rule_quote: str,
-    lower: Decimal | None = None,
-    upper: Decimal | None = None,
-    lower_inclusive: bool = True,
-    upper_inclusive: bool = True,
-    allowed_tokens: Sequence[str] = (),
-    require_number: bool = False,
-) -> ClauseProof:
-    criterion = BoundsCriterion(
-        unit=unit.strip(),
-        lower=lower,
-        upper=upper,
-        lower_inclusive=lower_inclusive,
-        upper_inclusive=upper_inclusive,
-        allowed_tokens=tuple(allowed_tokens),
-        require_number=require_number,
-    )
-    return check_scalar(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
-
-
 def check_pfmea_score(fact: Read[Any], operands: ScoreOperands, *, point_id: str, field: str, rule_quote: str) -> ClauseProof:
     if not operands.belongs_to(fact.source.file_version_id, fact.source.locator):
         gap = UnreadGap(point_id=point_id, scope_label=field, reason="无法定位同一行的评分说明及对应分值", sources=(operands.description, fact.source))
@@ -291,19 +250,3 @@ def check_pfmea_score(fact: Read[Any], operands: ScoreOperands, *, point_id: str
     expected = Decimal(operands.formula.expected(operands.scores))
     criterion = BoundsCriterion(unit="原值", lower=expected, upper=expected, require_number=True, operands=operands)
     return check_scalar(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
-
-
-def check_equals(
-    fact: RawFact[Any],
-    *,
-    point_id: str,
-    field: str,
-    authority_value: str,
-    authority_source: EvidenceSource,
-    authority_role: str,
-    rule_quote: str,
-    case_insensitive: bool = False,
-    compact_match: bool = True,
-) -> ClauseProof:
-    expect = EqualsExpect(authority_value=authority_value, authority_source=authority_source, authority_role=authority_role, case_insensitive=case_insensitive, compact_match=compact_match)
-    return check_scalar(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)

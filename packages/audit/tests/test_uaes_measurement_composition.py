@@ -5,46 +5,17 @@ from pathlib import Path
 import pytest
 from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checkers.uaes.U05.checker import clause_1, clause_2, clause_4, clause_5
-from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.proofs import BlockedGap, RuleGap, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook
 
-
-@pytest.fixture(autouse=True)
-def frozen_proofs(monkeypatch):
-    """Every proof a clause here returns passes the host's checks against the frozen rule text, whatever the test asserts."""
-    produce = Clause.__call__
-
-    def verified(self, source, batch=None, **kwargs):
-        group = batch or GroupContextInput()
-        item = produce(self, source, group, **kwargs)
-        if item.proof is None:
-            assert item.status == "ERR"
-            return item
-        doc = Original(source.name, source) if isinstance(source, Path) else source
-        paths = {key: Path(value.file_url) for key, value in group.by_audit_id.items()}
-        paths[doc.file_version_id] = doc.path
-        text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == self.identifier)
-        checked = ProofChecker.verify_clause_proof(
-            item.proof,
-            target_version=doc.file_version_id,
-            allowed_versions=set(paths) | set(group.unavailable_files),
-            rule_text=text,
-            text_reader=proof_text_reader(paths, group=group),
-            field_criteria=self.criteria_at(group.audit_at),
-        )
-        assert checked.ok, (self.identifier, checked.errors)
-        assert item.status == item.proof.status
-        return item
-
-    monkeypatch.setattr(Clause, "__call__", verified)
+pytestmark = pytest.mark.usefixtures("frozen_uaes_proofs")
 
 
 def test_every_passage_the_checker_quotes_is_in_its_clause():
-    from audit.checkers.uaes.U05 import checker
+    from audit.kernel import measurement_system as checker
 
     text = {rule["id"]: rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"]}
     quoted = {
@@ -265,6 +236,33 @@ def test_ndc_uses_all_readings_and_attributes_the_waiver_to_its_own_study(tmp_pa
         assert {src.locator.cell for src in report.proof.cited_sources() if getattr(src.locator, "sheet", None) == "研究"} >= {"B6", "B7", "B9", "B10"}
     else:
         assert any(isinstance(point, ScopeDefect) and "公差带豁免说明" in point.requirement for point in report.proof.proof_points())
+
+
+def test_a_failed_metric_does_not_close_another_studys_approval_requirement(tmp_path, monkeypatch):
+    observed = []
+    statement = "已申请批准，等待客户回复"
+
+    import json
+    from types import SimpleNamespace
+
+    def read_support(_task, *, prompt, **kwargs):
+        sources = json.loads(prompt)
+        observed.extend(sources.values())
+        return SimpleNamespace(output={key: {"quote": value, "state": "absent"} for key, value in sources.items()})
+
+    monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
+    monkeypatch.setattr("documents.ai.run_json", read_support)
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"]]
+    sheets = [("计划", plan)]
+    for i, (feature, grr) in enumerate((("壁厚", 45), ("步距", 20)), 1):
+        plan.append([i, "AB-4", feature, "卡尺", f"S{i}", "GR&R"])
+        study = [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["量具编号", f"S{i}"], ["测量参数", feature], ["结论", "合格"], ["%GRR", grr], ["ndc", 6]]
+        study.append(["客户批准", statement if i == 2 else "不适用的说明"])
+        sheets.append((feature, study))
+    result = clause_2(source(tmp_path, "studies", sheets))
+    assert observed == [statement]
+    assert result.status == "NG"
+    assert "大于30%" in result.suggestions and "未附客户批准或整改说明" in result.suggestions
 
 
 def notes_pdf(tmp_path):
@@ -708,6 +706,8 @@ def test_a_plan_header_part_number_serves_a_table_without_a_part_column(tmp_path
         assert "计划的零件号定不下来" in outcome.suggestions
     if status == "NG":
         assert "报告零件号与每一个都不同" in outcome.suggestions
+        point = next(p for p in found(outcome, ScopeDefect) if p.point_id.endswith("/part"))
+        assert {(s.locator.sheet, s.excerpt) for s in point.sources} >= {("计划", header), ("统计", code)}
     assert clause_1(target).status == "UNABLE"  # 零件号/适用范围 is written either way; no control plan in the batch
 
 
@@ -1213,7 +1213,7 @@ def test_kappa_values_apply_to_the_study_and_only_its_conclusion_to_counting_gau
 
 @pytest.mark.parametrize(("overall", "status", "cells"), [(None, "NG", {"B6", "C6"}), (0.75, "PASS", {"B7"}), (0.74, "NG", {"B7"})])
 def test_kappa_points_follow_overall_precedence_and_individual_source_positions(tmp_path, monkeypatch, overall, status, cells):
-    from audit.checkers.uaes.U05 import checker
+    from audit.kernel import measurement_system as checker
 
     rows = [["Kappa分析"], ["零件号", "AB-4"], ["量具名称", "塞规"], ["测量参数", "壁厚"], ["结论", "Acceptable"], ["Kappa", 0.7, 0.7]]
     if overall is not None:
@@ -1227,12 +1227,12 @@ def test_kappa_points_follow_overall_precedence_and_individual_source_positions(
         assert {d.source.locator.cell for d in found(result, TargetDefect)} == cells
     rule_text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == "MSA:2")
     verify = dict(target_version="study", allowed_versions={"study"}, rule_text=rule_text, text_reader=proof_text_reader({"study": study.path}), field_criteria=clause_2.field_criteria)
-    assert ProofChecker.verify_clause_proof(result.proof, **verify).ok
+    assert ProofChecker.check_evidence(result.proof, **verify).ok
 
     first, *rest = result.proof.target_checks
     wrong_quote = first.model_copy(update={"rule_quote": checker.GRR_LIMIT})
     changed = result.proof.model_copy(update={"target_checks": (wrong_quote, *rest)})
-    assert "field_criterion_mismatch" in ProofChecker.verify_clause_proof(changed, **verify).errors
+    assert "field_criterion_mismatch" in ProofChecker.check_evidence(changed, **verify).errors
 
     finish = checker._with_study_checks
 
@@ -1261,7 +1261,7 @@ def test_percent_format_distinguishes_scaling_from_literal_percent_and_binds_raw
     check = next(check for check in report.proof.target_checks if check.field == field)
     assert (check.locator.cell, check.expect.upper) == ("B6", Decimal(bound))
     text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == "MSA:2")
-    assert ProofChecker.verify_clause_proof(
+    assert ProofChecker.check_evidence(
         report.proof, target_version="study", allowed_versions={"study"}, rule_text=text, field_criteria=clause_2.field_criteria, text_reader=proof_text_reader({"study": study.path})
     ).ok
 
@@ -1282,7 +1282,7 @@ def test_grr_percentage_points_require_one_percent_sign(tmp_path, raw, status):
     baseline = check_scalar(Read(raw, observed), limit.criterion, point_id="GRR", field="%GRR", rule_quote=limit.rule_quote)
     claimed = ClauseProof(outcomes=(Met(witnesses=(observed,)),), target_checks=baseline.target_checks)
     text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == clause_2.identifier)
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         claimed, target_version="study", allowed_versions={"study"}, rule_text=text, text_reader=proof_text_reader({"study": original.path}), field_criteria=clause_2.field_criteria, review_of=baseline
     )
     if status == "PASS":

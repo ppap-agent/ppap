@@ -838,15 +838,16 @@ def test_n14_yield_needs_a_known_row_but_not_an_unrelated_row(tmp_path, anchor, 
         assert {s.locator.cell for s in defect.sources} == {"A2", "B2", "C2", "D2"}
 
 
-def test_n17_a_project_after_the_scan_limit_is_not_an_empty_delivery_list(tmp_path):
+@pytest.mark.parametrize(("attachment", "status"), [("报告.xlsx", "PASS"), (None, "NG")])
+def test_n17_checks_a_project_beyond_the_first_5000_rows(tmp_path, attachment, status):
     path = psw(tmp_path, delivery=[])
     workbook = load_workbook(path)
     sheet = workbook["生产件批准交付物文件清单"]
     sheet["A5001"] = "尺寸报告"
-    sheet["B5001"] = "报告.xlsx"
+    sheet["B5001"] = attachment
     item = run(n17.deliverables_have_attachments, save(tmp_path, workbook))
-    assert item.status == "UNABLE"
-    assert not any(outcome.kind == "violated" for outcome in item.proof.outcomes)
+    assert item.status == status
+    assert any(check.locator.cell == "B5001" for check in item.proof.target_checks)
 
 
 def test_n15_an_open_issue_requires_one_read_description(tmp_path):

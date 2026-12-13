@@ -10,6 +10,7 @@ from audit.checker_lib.uaes.resources import PER_PAGE, combine
 from audit.checker_lib.uaes.tables import open_tables
 from audit.engine.rule_engine import Sheet
 from audit.engine.runtime import bind_runtime
+from audit.kernel.table_receipts import finish_table
 from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Violated
 from audit.tools import scan_transcription as st
 from documents.conversion import convert_pdf_to_excel_auto
@@ -164,7 +165,7 @@ def cell(facts, text):
 def test_a_transcribed_cell_is_cited_by_its_page_and_the_conclusion_says_so(transcribed_tables):
     with transcribed_tables() as facts:
         source = facts.cite(*cell(facts, "G-01"))
-        prepared = facts.finish_proof(ClauseProof(outcomes=(Met(witnesses=(source,), summary="编号已填写。"),)))
+        prepared = finish_table(facts, ClauseProof(outcomes=(Met(witnesses=(source,), summary="编号已填写。"),)))
     assert source.file_version_id == "v1"
     assert source.kind == "visual"
     assert source.locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 1}
@@ -178,28 +179,28 @@ def test_a_transcribed_cell_is_cited_by_its_page_and_the_conclusion_says_so(tran
 
 def test_other_branch_can_prove_an_alternative_after_the_selected_scan_read_fails(transcribed_tables):
     from audit.checker_core import ProofChecker
-    from audit.proofs import proof_any
-    from audit.tools.audit_ir import Read, check_non_empty
+    from audit.proofs import NonEmptyExpect, proof_any
+    from audit.tools.audit_ir import Read, check_scalar
 
     rule = "填写量具编号或使用地点"
     with transcribed_tables() as facts:
         unclear = facts.cite(*cell(facts, st.UNREADABLE))
         known = facts.cite(*cell(facts, "G-01"))
-        shop = check_non_empty(Read(st.UNREADABLE, unclear), point_id="shop", field="使用地点", rule_quote=rule)
-        gauge = check_non_empty(Read("G-01", known), point_id="gauge", field="量具编号", rule_quote=rule)
+        shop = check_scalar(Read(st.UNREADABLE, unclear), NonEmptyExpect(), point_id="shop", field="使用地点", rule_quote=rule)
+        gauge = check_scalar(Read("G-01", known), NonEmptyExpect(), point_id="gauge", field="量具编号", rule_quote=rule)
         observations = proof_any(shop, gauge, point_id="identity", requirement=rule, rule_quote=rule)
         assert observations.target_checks == shop.target_checks
-        proof = facts.finish_proof(observations).proof
+        proof = finish_table(facts, observations).proof
     assert proof.status == "PASS" and proof.target_checks == gauge.target_checks
     assert proof.fact_evaluation is None and proof.fact_questions == ()
     assert [branch.status for branch in proof.composition.branches] == ["UNABLE", "PASS"]
-    assert ProofChecker.verify_clause_proof(proof, target_version="v1", allowed_versions={"v1"}, rule_text=rule).ok
+    assert ProofChecker.check_evidence(proof, target_version="v1", allowed_versions={"v1"}, rule_text=rule).ok
 
 
 def test_a_conclusion_read_from_an_unreadable_cell_is_not_reached(transcribed_tables):
     with transcribed_tables() as facts:
         unclear = facts.cite(*cell(facts, st.UNREADABLE))
-        prepared = facts.finish_proof(ClauseProof(outcomes=(Met(witnesses=(unclear,), summary="使用地点已填写。"),)))
+        prepared = finish_table(facts, ClauseProof(outcomes=(Met(witnesses=(unclear,), summary="使用地点已填写。"),)))
     assert prepared.proof.status == "UNABLE"
     reason = prepared.proof.derive_reason()
     assert "第1页扫描页" in reason and "有看不清的格（机器两次转写不一致），需对照原件" in reason
@@ -234,15 +235,15 @@ def test_only_a_defect_depending_on_an_unreadable_scan_becomes_a_gap(transcribed
             )
         )
         outcomes = tuple(o for o, included in ((missing, legible_defect), (wrong_shop, unclear_defect)) if included)
-        proof = facts.finish_proof(ClauseProof(outcomes=outcomes)).proof
+        proof = finish_table(facts, ClauseProof(outcomes=outcomes)).proof
         if legible_defect and unclear_defect:
             signature = ClauseProof(
                 outcomes=(Undetermined(gap=UnreadGap(point_id="signature", scope_label="签字栏", reason="签字待核对", sources=(legible,))),),
                 fact_questions=(FactQuestion(file_version_id="v1", field="signature", prompt="是否已签字？", answer_type="boolean", locator=legible.locator),),
                 fact_evaluation=BooleanFactEvaluation(file_version_id="v1", resolves_point="signature", facts={"signature": None}, description="签字属实"),
             )
-            pending = facts.finish_proof(proof_all(ClauseProof(outcomes=outcomes), signature)).proof
-            assert ProofChecker.verify_clause_proof(pending, target_version="v1", allowed_versions={"v1"}, rule_text="量具清单和使用地点").ok
+            pending = finish_table(facts, proof_all(ClauseProof(outcomes=outcomes), signature)).proof
+            assert ProofChecker.check_evidence(pending, target_version="v1", allowed_versions={"v1"}, rule_text="量具清单和使用地点").ok
             answered = pending.with_confirmed_facts("v1", {"signature": True})
             assert answered.proof_points() == proof.proof_points()
 
@@ -250,7 +251,7 @@ def test_only_a_defect_depending_on_an_unreadable_scan_becomes_a_gap(transcribed
     assert [o for o in proof.outcomes if isinstance(o, Violated)] == ([missing] if legible_defect else [])
     gaps = [p for p in proof.proof_points() if p.kind == "unread_gap"]
     assert [(g.point_id, g.sources) for g in gaps] == ([("wrong-shop", (unclear,))] if unclear_defect else [])
-    assert ProofChecker.verify_clause_proof(proof, target_version="v1", allowed_versions={"v1"}, rule_text="量具清单和使用地点").ok
+    assert ProofChecker.check_evidence(proof, target_version="v1", allowed_versions={"v1"}, rule_text="量具清单和使用地点").ok
 
 
 def test_repeated_ragged_rows_cannot_confirm_a_table(tmp_path):
@@ -277,6 +278,40 @@ def test_header_confirmation_cannot_borrow_a_value_from_a_different_label(second
     page, gaps = st.compare(reading([("编制", "甲"), ("复核", "乙")]), reading(second))
     assert gaps
     assert ("编制", st.UNREADABLE) in page.header
+
+
+def test_bilingual_header_preserves_each_identity_across_line_breaks(tmp_path):
+    def reading(label, value):
+        return {**READING, "header": [dict(label=label, value=value)]}
+
+    first = reading("产品编号：Product No.", "AA-01\nBB-02")
+    second = reading("产品编号：/Product No.", "AA-01 BB-02")
+    source = scanned_pdf(tmp_path / "plan.pdf")
+    output = tmp_path / "copy.pdf"
+    st.transcribe_scanned_pages(source, output, read=reader(source, readings={150: first, 200: second}))
+    with fitz.open(output) as document:
+        assert any("AA-01 BB-02" in line for line in document[0].get_text().splitlines())
+    for changed in ("AA-01", "AA-01BB-02", "AA-01 bb-02"):
+        page, gaps = st.compare(st._Reading.of(first), st._Reading.of(reading("产品编号：Product No.", changed)))
+        assert gaps and page.header[0][1] == st.UNREADABLE
+
+
+@pytest.mark.parametrize("second_label", ["产品编号：Product No.", "Product No.", "量具编号"])
+def test_split_header_requires_two_complete_readings_of_the_same_role(second_label):
+    from audit.checker_lib.uaes.msa import _HEADER_PART_ROLE
+
+    def read(*fields):
+        return st._Reading.of({**READING, "header": [dict(label=k, value=v) for k, v in fields]})
+
+    pair = st.ScanPair(
+        rotation=0,
+        dpis=(150, 200),
+        readings=(
+            read(("产品编号：/Product No.", "AA-01 BB-02")),
+            read(("产品编号：", "AA-01"), (second_label, "BB-02")),
+        ),
+    )
+    assert pair.header_tokens(_HEADER_PART_ROLE) == (() if second_label == "量具编号" else ("AA-01", "BB-02"))
 
 
 def test_reordered_complete_header_pairs_are_accepted():

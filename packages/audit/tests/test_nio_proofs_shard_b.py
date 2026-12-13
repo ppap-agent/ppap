@@ -624,6 +624,7 @@ def test_n11_3_pdf_missing_logic_sections_is_a_business_failure(tmp_path, conver
 
 
 def test_n11_pdf_with_every_section_but_no_graphic_facts_is_unable(tmp_path, conversion_failed, monkeypatch):
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.can_observe_images", lambda: False)
     monkeypatch.setattr("documents.ai.run_json", lambda *args, **kwargs: pytest.fail("the model must not give a verdict"))
     path = write_pdf(tmp_path / "fixture.pdf", "检具认可报告\n所附文件\n不合格\n结论")
 

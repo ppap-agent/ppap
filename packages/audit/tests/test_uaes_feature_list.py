@@ -16,7 +16,7 @@ def checked_proof(result, target_version, *peer_versions):
     proof = result.proof
     assert isinstance(proof, ClauseProof)
     text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U12")["rules"] if rule["id"] == result.clause_id)
-    checked = ProofChecker.verify_clause_proof(proof, target_version=target_version, allowed_versions=(target_version, *peer_versions), rule_text=text)
+    checked = ProofChecker.check_evidence(proof, target_version=target_version, allowed_versions=(target_version, *peer_versions), rule_text=text)
     assert checked.ok, checked.errors
     assert proof.status == result.status
     return proof
@@ -176,7 +176,7 @@ def test_drawing_feature_needs_two_independent_observations_of_the_same_mark(tmp
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", provider)
     source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "3"]])
-    with read_feature_list(Original("list", source), GroupContextInput()) as (form, _):
+    with read_feature_list(Original("list", source), GroupContextInput()) as form:
         result, pending = form.drawing_marks(AuditInput(audit_id="drawing", file_url=str(path)))
         assert any(p.file_version_id == "drawing" for p in form.tables.reads.sources)
     assert observed == [1, 2]

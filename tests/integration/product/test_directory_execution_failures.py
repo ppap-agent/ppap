@@ -60,7 +60,7 @@ def test_u08_api_worker_keeps_selected_source_under_failures(auth_store_factory,
     install_keys = [key for key in order if not (key == "UAES:U08" and fault == "uninstalled")]
     installed = install_official_sources(suites, [available[key] for key in install_keys])
     revisions = {row["suite_key"]: row["revision_id"] for row in installed}
-    core_system.install(admin, guest_process=True)
+    core_system.install(admin, guest_process=fault != "no-reader")
     worker = build_product_store(settings, objects=v4_objects, role="worker")
     captured = []
     original_run = core_system.run

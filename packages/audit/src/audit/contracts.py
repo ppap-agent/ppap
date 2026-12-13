@@ -318,7 +318,7 @@ def reviewed_finding_reason(reason: str, status: str, review: object) -> str:
     return f"深度复核订正（程序原结论 {labels[previous]}{detail}）：{reason}"
 
 
-def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: str | None = None) -> dict[str, Any]:
+def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: str | None = None, prepared: AuditEvidence | Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Derive the existing result fields from the same typed proof."""
     sources = proof.cited_sources()
     kinds = {source.kind for source in sources}
@@ -340,6 +340,12 @@ def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: st
         if source_format in _EVIDENCE_FORMATS or sources
         else None
     )
+    if prepared is not None and evidence is not None:
+        # The conversion receipt owns format and diagnostics. All witnesses come from the verified proof.
+        receipt = prepared.model_dump() if isinstance(prepared, AuditEvidence) else prepared
+        for key in ("required", "source_format", "prepared_format", "conversion_strategies", "diagnostics"):
+            if key in receipt:
+                evidence[key] = receipt[key]
     return {
         "status": proof.status,
         "suggestions": proof.derive_reason(),

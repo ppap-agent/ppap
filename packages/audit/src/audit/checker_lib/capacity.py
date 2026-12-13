@@ -2,8 +2,9 @@
 
 from decimal import Decimal
 
-from audit.proofs import InSetExpect, RowCondition
-from audit.tools.carrier_proofs import ColumnLayout
+from audit.kinds import PpapDocumentType
+from audit.proofs import BoundsCriterion, InSetExpect, RowCondition
+from audit.tools.carrier_proofs import ColumnLayout, SectionLayout
 from audit.tools.row_calculation import Ratio, RoundedProduct
 
 YIELD = Ratio("良率", "合格品数", ("产出数量",), Decimal("0.0001"))
@@ -16,5 +17,15 @@ FOLLOW_UP = "后续措施"
 RISK_PHRASES = ("条件通过", "未通过")
 
 
+def _cpk(*allowed: str) -> BoundsCriterion:
+    return BoundsCriterion(unit="无量纲", lower=Decimal("1.33"), lower_inclusive=False, require_number=True, allowed_tokens=allowed)
+
+
+CHART_CPK = _cpk()
+PHASE_CPK = _cpk("NA")
+PHASE_DECISION = InSetExpect(allowed=("达标",))
 _PHASE_COLUMNS = ("工序流程编号", "P阶段Cpk结果", "P阶段结果判定")
-CCSC = ColumnLayout("产品过程CCSC特性管理清单", _PHASE_COLUMNS, (("工序/流程编号", "工序流程编号"),), exclude=("模板",))
+CAPACITY_CHARTS = ("I-MR单值移动控制图", "Xbar-R控制图", "Xbar-S控制图")
+_STUDY = PpapDocumentType.INITIAL_PROCESS_CAPACITY_STUDY
+SHORT_TERM = SectionLayout(_STUDY, "短期过程能力", "长期过程能力", 6)
+CCSC = ColumnLayout(_STUDY, "产品过程CCSC特性管理清单", _PHASE_COLUMNS, (("工序/流程编号", "工序流程编号"),), exclude=("模板",))

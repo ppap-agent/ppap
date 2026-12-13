@@ -4,12 +4,51 @@ from __future__ import annotations
 
 import itertools
 import json
+from dataclasses import replace
 from typing import Any
 
 import fitz
 import pytest
 from documents.contracts import ConversionArtifact
 from documents.table.address import ref
+
+
+@pytest.fixture
+def frozen_uaes_proofs(monkeypatch):
+    """Every proof a clause here returns passes the host's checks against the frozen rule text, whatever the test asserts."""
+    from pathlib import Path
+
+    from audit.checker_core import ProofChecker, proof_text_reader
+    from audit.clauses import Clause
+    from audit.contracts import GroupContextInput
+    from audit.presets import preset_clause_text
+    from documents.original import Original
+
+    produce = Clause.__call__
+
+    def verified(self, source, batch=None, **kwargs):
+        group = batch or GroupContextInput()
+        item = produce(self, source, group, **kwargs)
+        if item.proof is None:
+            assert item.status == "ERR"
+            return item
+        doc = Original(source.name, source) if isinstance(source, Path) else source
+        paths = {key: Path(value.file_url) for key, value in group.by_audit_id.items()}
+        paths[doc.file_version_id] = doc.path
+        text = preset_clause_text("UAES", self.identifier)
+        checked = ProofChecker.verify_clause_proof(
+            item.proof,
+            target_version=doc.file_version_id,
+            allowed_versions=set(paths) | set(group.unavailable_files),
+            rule_text=text,
+            text_reader=proof_text_reader(paths, group=group),
+            field_criteria=self.criteria_at(group.audit_at),
+        )
+        assert checked.ok, (self.identifier, checked.errors)
+        assert item.status == item.proof.status
+        return item
+
+    monkeypatch.setattr(Clause, "__call__", verified)
 
 
 @pytest.fixture
@@ -36,7 +75,6 @@ def run_checks():
     from pathlib import Path
     from urllib.parse import unquote, urlparse
 
-    from audit.clauses import rebind_clause
     from audit.contracts import AuditResultItem, GroupContextInput
     from audit.standard_suites import predefined_directory_suites
     from documents.files import download_file_sync, get_file_extension_from_url
@@ -89,7 +127,7 @@ def run_checks():
                 if source_id not in suite.entrypoints and index <= len(suite.entrypoints):
                     source_id = list(suite.entrypoints)[index - 1]
                 fn_name = suite.entrypoints[source_id].split(":", 1)[1]
-                clause_fn = rebind_clause(getattr(checker_module, fn_name), raw_id)
+                clause_fn = replace(getattr(checker_module, fn_name), identifier=raw_id)
                 results.append(
                     clause_fn(
                         doc,
@@ -107,7 +145,7 @@ def run_checks():
 def native_table_pdf():
     """Write a ruled original PDF and return the converted cells' page bounds."""
 
-    def write(path, rows):
+    def write(path, rows, *, continuation=None):
         with fitz.open() as pdf:
             rows = list(rows)
             bottom = 50 + 30 * len(rows)
@@ -125,6 +163,8 @@ def native_table_pdf():
                         text = str(value)
                         page.insert_text((x + 5, y + 15), text, fontname="helv" if text.isascii() else "china-s", fontsize=min(10, 75 / len(text)))
                     regions[ref(r + 1, c + 1)] = (1, (x, y, x + 90, y + 30))
+            if continuation:
+                pdf.new_page().insert_text((25, 50), continuation)
             pdf.save(path)
         return regions
 

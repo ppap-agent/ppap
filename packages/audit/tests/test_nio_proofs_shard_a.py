@@ -8,7 +8,6 @@ import fitz
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
-from audit.clauses import UnreadableOriginal
 from audit.contracts import GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.kinds import PpapDocumentType
@@ -245,7 +244,7 @@ def test_n09_proof_cannot_change_the_completion_cell_or_frozen_predicate(tmp_pat
         first = first.model_copy(update={"expect": first.expect.model_copy(update={"case_insensitive": True})})
         error = "field_criterion_mismatch"
     forged = proof.model_copy(update={"outcomes": (first_met, second_met), "target_checks": (first, second)})
-    verified = ProofChecker.verify_clause_proof(
+    verified = ProofChecker.check_evidence(
         forged,
         target_version=original.file_version_id,
         allowed_versions={original.file_version_id},
@@ -378,7 +377,7 @@ def test_measurement_formula_is_bound_to_the_row_and_the_complete_original_input
     assert set(operands.sources()) <= set(proof.cited_sources())
 
     def verify(candidate, **kwargs):
-        return ProofChecker.verify_clause_proof(candidate, target_version="target", allowed_versions={"target"}, rule_text=check.rule_quote, text_reader=_proof_text_reader({"target": path}), **kwargs)
+        return ProofChecker.check_evidence(candidate, target_version="target", allowed_versions={"target"}, rule_text=check.rule_quote, text_reader=_proof_text_reader({"target": path}), **kwargs)
 
     other_row = operands.upper.model_copy(update={"locator": ExcelCell(sheet=sheet.title, cell="F3")})
     wrong_basis = operands.model_copy(update={"upper": other_row})
@@ -521,8 +520,7 @@ def test_n13_corrupt_original_is_a_read_error(tmp_path):
     path = tmp_path / "equipment.docx"
     path.write_bytes(b"not a Word archive")
     clause = import_module("audit.checkers.nio.N13.checker").clause_1
-    with pytest.raises(UnreadableOriginal):
-        clause.check(Original("target", path), GroupContextInput())
+    assert clause(Original("target", path), GroupContextInput()).status == "ERR"
 
 
 @pytest.mark.parametrize(
@@ -556,7 +554,7 @@ def test_n10_binds_only_the_requested_phase(tmp_path, stage, expected):
 def test_n10_published_cpk_requirement_and_checker_agree(tmp_path, number, cpk, expected):
     from decimal import Decimal
 
-    from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
+    from audit.checker_lib.capacity import CAPACITY_CHARTS
 
     clause_id = f"N10:{number}"
     wording = next(rule["rule_to_check"] for rule in leaf_rules("蔚来", "N10")["rules"] if rule["id"] == clause_id)
@@ -580,7 +578,7 @@ def test_n10_published_cpk_requirement_and_checker_agree(tmp_path, number, cpk, 
 
 
 def test_n10_binds_cpk_within_short_term_capability_block_and_only_the_frozen_window(tmp_path):
-    from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
+    from audit.checker_lib.capacity import CAPACITY_CHARTS
 
     # 1. A long-term capability Cpk (1.80) above "短期过程能力" must not mask a failing short-term Cpk (1.00).
     wb = Workbook()
@@ -609,7 +607,7 @@ def test_n10_binds_cpk_within_short_term_capability_block_and_only_the_frozen_wi
 
 @pytest.mark.parametrize("sibling", [False, True])
 def test_n10_chart_checks_every_cell_in_the_frozen_window_and_allows_separate_chart_sheets(tmp_path, sibling):
-    from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
+    from audit.checker_lib.capacity import CAPACITY_CHARTS
 
     book = Workbook()
     book.remove(book.active)
@@ -627,7 +625,7 @@ def test_n10_chart_checks_every_cell_in_the_frozen_window_and_allows_separate_ch
 
 
 def test_n10_chart_uses_the_first_written_value_even_if_it_is_not_numeric(tmp_path):
-    from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
+    from audit.checker_lib.capacity import CAPACITY_CHARTS
 
     book = Workbook()
     _capacity(book, None)
@@ -662,7 +660,7 @@ def test_n01_readable_header_cannot_make_a_bound_centering_value_unread(tmp_path
     gap = UnreadGap(point_id=first.point_id, scope_label=first.field, reason="第一行 Centering 无法读取", sources=(header,))
     proposed = ClauseProof(outcomes=(Undetermined(gap=gap), Met(witnesses=(last_value, *second.unit_sources), summary="第二行 Centering 符合要求")))
     rule = next(rule["rule_to_check"] for rule in leaf_rules("蔚来", "N01")["rules"] if rule["id"] == "N01:9")
-    checked = ProofChecker.verify_clause_proof(proposed, target_version="target", allowed_versions={"target"}, rule_text=rule, text_reader=proof_text_reader({"target": path}), review_of=baseline)
+    checked = ProofChecker.check_evidence(proposed, target_version="target", allowed_versions={"target"}, rule_text=rule, text_reader=proof_text_reader({"target": path}), review_of=baseline)
     assert not checked.ok
 
 

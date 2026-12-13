@@ -170,9 +170,6 @@ class _RecordMixin:
             compact=compact,
         )
 
-    def count_present(self, *column_names: str) -> int:
-        return sum(1 for name in column_names if self.is_present(name))
-
     def missing(self, *column_names: str) -> list[str]:
         return [name for name in column_names if not self.is_present(name)]
 
@@ -573,16 +570,6 @@ class Sheet:
             source_path=self.ctx.source_path,
         )
 
-    def images_base64(self) -> list[str]:
-        return self.ctx.ops.get_sheet_images_base64(self.ws)
-
-    def stamp_signals(self) -> tuple[bool, bool]:
-        return self.ctx.ops.detect_sheet_stamp_signals(self.ws)
-
-    def has_seal(self) -> bool:
-        has_seal, _has_signature_or_stamp = self.stamp_signals()
-        return has_seal
-
     def scan_non_empty(
         self,
         *,
@@ -708,14 +695,5 @@ class Table:
         block = self._ctx.field_block(block_name)
         return FieldBlock(self._ctx, block)
 
-    def find_sheets(
-        self,
-        sheet_name: str,
-        *,
-        on_missing: Decision = Decision.NG,
-    ) -> list[Sheet]:
-        resolved = self._ctx.find_sheets(
-            sheet_name,
-            on_missing=on_missing,
-        )
-        return [Sheet(self._ctx, ws) for ws in resolved]
+    def find_sheets(self, sheet_name: str) -> list[Sheet]:
+        return [Sheet(self._ctx, ws) for ws in self._ctx.find_sheets(sheet_name)]

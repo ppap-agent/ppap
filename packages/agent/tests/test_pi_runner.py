@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from agent.execution.guest_model import ModelProtocolError, PiRunner
+from agent.execution.guest_model import InvalidModelArtifact, ModelProtocolError, PiRunner
 from pydantic import BaseModel
 
 GRANT = {"base_url": "http://127.0.0.1:12345/v1", "token": "x" * 48, "model": "test-model", "coding_effort": "medium", "wall_seconds": 10}
@@ -93,8 +93,18 @@ def test_pi_rejects_missing_failed_or_invalid_completion(tmp_path, guest, events
 
 
 def test_failed_pi_output_is_not_accepted_even_when_written(tmp_path, guest):
-    with patch("agent.execution.guest_model.subprocess.Popen", side_effect=launch([terminal(is_error=True)], write_output=True)):
-        with pytest.raises(ModelProtocolError):
+    failure = {"type": "message_end", "message": {"stopReason": "error", "errorMessage": "private provider response"}}
+    with patch("agent.execution.guest_model.subprocess.Popen", side_effect=launch([failure, terminal(is_error=True)], write_output=True)):
+        with pytest.raises(ModelProtocolError) as rejected:
+            PiRunner(GRANT).run(tmp_path, "review", Receipt, 10**12)
+    assert not isinstance(rejected.value, InvalidModelArtifact)
+    assert "private provider response" not in str(rejected.value)
+
+
+@pytest.mark.parametrize("result,write_output", [(terminal(result="invalid receipt"), True), (terminal(), False)])
+def test_a_successful_pi_run_can_correct_its_receipt_or_missing_file(tmp_path, guest, result, write_output):
+    with patch("agent.execution.guest_model.subprocess.Popen", side_effect=launch([result], write_output=write_output)):
+        with pytest.raises(InvalidModelArtifact):
             PiRunner(GRANT).run(tmp_path, "review", Receipt, 10**12)
 
 

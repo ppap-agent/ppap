@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Collection
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from typing import Any, TypeVar, overload
@@ -16,21 +15,9 @@ from documents.table.address import ref
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.clauses import ClauseReadError, read_failure
 from audit.contracts import AuditInput
-from audit.engine.rule_engine import ReadAbort
 from audit.engine.rule_engine.context import unable as unread_field
 from audit.models import Locator, ModelObservation, PdfPage
-from audit.tools.visual import Presence, VisualReadError, VisualReading, observe, visual_frame
-
-
-def read_visual_fields(item: AuditInput, fields: dict[str, str], *, native: bool, existential_fields: Collection[str] = ()) -> tuple[VisualReading, ReadAbort | None]:
-    """Keep located facts when a visual read stops or the model is unavailable."""
-    try:
-        reading = observe(item, fields, operation="uaes_original_visual_facts", existential_fields=existential_fields)
-    except VisualReadError as exc:
-        cause = exc.cause
-        reading = VisualReading(dict.fromkeys(fields), frozenset(), exc.sources)
-        return reading, read_failure(cause, native=native)
-    return reading, unread_field(reading.unavailable_reason) if reading.unavailable_reason is not None else None
+from audit.tools.visual import Presence, read_visual_fields, visual_frame
 
 
 def controlled_label(text: str) -> bool:
@@ -88,19 +75,15 @@ def picture_png(data: bytes | None) -> bytes | None:
 
 
 @overload
-def transcribe_field(
-    image: bytes, prompt: str, schema: dict[str, Any], subject: str, *, location: Locator | None = None, version: str | None = None, output_correction: str | None = None
-) -> dict[str, Any]: ...
+def transcribe_field(image: bytes, prompt: str, schema: dict[str, Any], subject: str, *, location: Locator, version: str | None = None, output_correction: str | None = None) -> dict[str, Any]: ...
 
 
 @overload
-def transcribe_field(
-    image: bytes, prompt: str, schema: type[_Reading], subject: str, *, location: Locator | None = None, version: str | None = None, output_correction: str | None = None
-) -> _Reading: ...
+def transcribe_field(image: bytes, prompt: str, schema: type[_Reading], subject: str, *, location: Locator, version: str | None = None, output_correction: str | None = None) -> _Reading: ...
 
 
 def transcribe_field(
-    image: bytes, prompt: str, schema: dict[str, Any] | type[_Reading], subject: str, *, location: Locator | None = None, version: str | None = None, output_correction: str | None = None
+    image: bytes, prompt: str, schema: dict[str, Any] | type[_Reading], subject: str, *, location: Locator, version: str | None = None, output_correction: str | None = None
 ) -> dict[str, Any] | _Reading:
     """One image of an original transcribed into `schema` by the image model; the model transcribes, code decides."""
     from documents.model_access import ModelUnavailable
@@ -108,7 +91,7 @@ def transcribe_field(
     from audit.tools.visual import VisualFactsUnavailable, transcribe
 
     try:
-        return transcribe([image], prompt, schema, frames=(visual_frame(location, version=version),) if location else (), output_correction=output_correction)
+        return transcribe([image], prompt, schema, frames=(visual_frame(location, version=version),), output_correction=output_correction)
     except VisualFactsUnavailable:
         raise unread_field(f"当前运行环境不提供原件图像转写，{subject}尚未核实，需人工复核。") from None
     except Exception as exc:

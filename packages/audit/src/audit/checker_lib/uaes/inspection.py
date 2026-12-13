@@ -21,9 +21,8 @@ from audit.checker_lib.uaes.diagnostic_sites import native_pdf_locator
 from audit.checker_lib.uaes.resources.inspection import CUSTOMER_MARKERS, OK_VALUES, REJECT_VALUES, SIGNATURE_MARKERS
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell_text, filled_cells, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import picture_png
-from audit.clauses import Finish
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, Sheet, Table
+from audit.engine.rule_engine import Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import ExcelRange, ModelObservation
@@ -155,9 +154,9 @@ PICTURE_PROMPT = (
 
 
 @contextmanager
-def read_inspection(doc: Original, batch: GroupContextInput, *, resource: RuleResource, layouts: tuple[PdfSpec, ...], reports: dict[str, str]) -> Iterator[tuple[InspectionReports, Finish]]:
+def read_inspection(doc: Original, batch: GroupContextInput, *, resource: RuleResource, layouts: tuple[PdfSpec, ...], reports: dict[str, str]) -> Iterator[InspectionReports]:
     with open_tables(doc, resource, layouts, tuple(reports)) as tables:
-        yield InspectionReports(doc, batch, tables, reports), tables.finish
+        yield InspectionReports(doc, batch, tables, reports)
 
 
 @dataclass
@@ -229,7 +228,7 @@ class InspectionReports:
         if ctx.workbook is None:
             return []
         found = []
-        for sheet in Table(ctx).find_sheets(title, on_missing=Decision.IGNORE):
+        for sheet in Table(ctx).find_sheets(title):
             # The four forms share the same columns. Their headers alone cannot identify a report.
             kinds = {name for name, english in self.report_titles.items() if compact(name) in compact(sheet.title) or english in compact(sheet.title)}
             if not kinds:
@@ -365,7 +364,7 @@ class InspectionReports:
         if ctx.workbook is None:
             raise unable("原件未能读出表格，无法核实物料编号与名称。")
         for title in self.report_titles:
-            for sheet in Table(ctx).find_sheets(title, on_missing=Decision.IGNORE):
+            for sheet in Table(ctx).find_sheets(title):
                 for cell in filled_cells(sheet, row_max=6):
                     match = re.match(r"\s*(.+?)\s*[:：]\s*(.+)", cell_text(cell), re.S)
                     # "零件号/Subject Number" is the same field on the F-PU-207 form (product owner, 2026-12-04).
@@ -419,7 +418,7 @@ class InspectionReports:
                         signature = re.search(r"批准\s*[:：]\s*([^\s:：]+\s+\d{4}[-/.]\d{1,2}[-/.]\d{1,2})", label or "")
                         if signature and (box := table.rows[index].cells[col]):
                             # A bilingual cell's extracted row order can differ from its native PDF text.
-                            original = page.get_text(clip=fitz.Rect(box))
+                            original = page.get_text(clip=fitz.Rect(box)).rstrip("\n")
                             if "批准" in original and compact(signature[1]) in compact(original):
                                 approved = True
                                 self.tables.reads.record(native_pdf_locator(page, box), original, version_of(item))

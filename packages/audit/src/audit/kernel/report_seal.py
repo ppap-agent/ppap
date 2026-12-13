@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Sequence
 from typing import Any, cast
-
-from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.checker_lib.report_headers import TEST_REPORT
 from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal, read_failure
@@ -14,10 +11,10 @@ from audit.contracts import AuditInput
 from audit.engine.checkers.pdf_presence import read_pdf_presence
 from audit.models import EvidenceSource, ExcelSheet, FileSpan
 from audit.proofs import ClauseProof, Met, ReadScope, ReportSeal, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.carrier_proofs import CarrierWorkbook, issue_proof
+from audit.tools.carrier_proofs import issue_proof
 
 
-def report_seal(query: SearchInput[ReportSeal], sheets: Callable[[CarrierWorkbook], Sequence[Worksheet]]) -> ClauseProof | PreparedProof:
+def report_seal(query: SearchInput[ReportSeal]) -> ClauseProof | PreparedProof:
     doc = query.doc
     fallback = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan())
     sites: list[EvidenceSource] = []
@@ -38,7 +35,10 @@ def report_seal(query: SearchInput[ReportSeal], sheets: Callable[[CarrierWorkboo
             if carrier.issue:
                 return issue_proof(carrier, rule_text=query.rule, requirement="试验报告印章检查")
             present = False
-            for sheet in sheets(carrier):
+            from audit.kernel import numbered_reports, summary_reports
+
+            sheets = numbered_reports.select_dpvr_sheets(carrier)[0] if query.obligation.customer == "蔚来" else summary_reports.open_dpvr(carrier).sheets
+            for sheet in sheets:
                 site = EvidenceSource(file_version_id=doc.file_version_id, kind="visual", locator=ExcelSheet(sheet=sheet.title))
                 sites.append(site)
                 for image in getattr(sheet, "_images", ()):

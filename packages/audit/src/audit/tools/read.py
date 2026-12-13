@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, cast
 
 from documents.contracts import FileRef
 from documents.conversion import convert_pdf_to_excel_auto
@@ -17,11 +17,12 @@ from documents.files.text_rows import has_word_headers_or_media
 from documents.original import Original, scalar
 from documents.pdf import PdfSpec
 from documents.table.address import col_number, ref
+from openpyxl import Workbook
 from openpyxl.utils.cell import coordinate_to_tuple
 
 from audit.checker_lib.source_facts import UnknownFact
 from audit.clauses import UnreadableOriginal
-from audit.contracts import AuditEvidence, EvidenceSource
+from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
 from audit.engine.checkers.pdf_evidence import conversion_limitation, evidence_from_conversion
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.runtime import get_runtime
@@ -36,37 +37,50 @@ class FormInputError(OSError):
 
 
 @contextmanager
+def native_workbook(path: str) -> Iterator[Workbook]:
+    """Borrow a runtime workbook, or own and close the local read."""
+    runtime = get_runtime()
+    try:
+        book = runtime.load_workbook_auto(FileRef(location=path)) if runtime else load_excel_workbook(path)
+    except Exception as exc:
+        raise FormInputError("cannot_read_original") from exc
+    if not isinstance(book, Workbook):
+        raise FormInputError("invalid_workbook")
+    try:
+        yield book
+    finally:
+        if runtime is None:
+            book.close()
+
+
+@contextmanager
 def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvidence | None, str]]:
     """Open the native workbook or prepared PDF tables. Release only workbooks owned by this call.
 
     A PDF is read from its readable copy: scanned table pages the vision model transcribed are read like native
     pages, at the same page numbers (`audit.tools.scan_transcription`).
     """
-    suffix = doc.path.suffix.lower()
+    if doc.path.suffix.lower() != ".pdf":
+        with native_workbook(str(doc.path)) as workbook:
+            yield workbook, None, ""
+        return
     runtime = get_runtime()
-    file = FileRef(location=str(doc.path))
-    book: Any = None
-    conversion = None
-    gap = ""
-    own_book = suffix == ".pdf" or runtime is None
+    book = None
     try:
-        if suffix == ".pdf":
-            readable, manifest = readable_pdf(doc.path, version=doc.file_version_id)
-            file = FileRef(location=readable)
-            artifact = runtime.convert_pdf_to_excel(file, spec=layout, doc_type=None) if runtime else convert_pdf_to_excel_auto(file, spec=layout, doc_type=None)
-            with closing(artifact):
-                conversion = _page_only(evidence_from_conversion(artifact, file_version_id=doc.file_version_id), set(manifest.pages), doc.file_version_id)
-                _, gap = conversion_limitation(artifact, doc.file_version_id)
-                if artifact.success and artifact.xlsx_path:
-                    book = load_excel_workbook(artifact.xlsx_path)
-        else:
-            book = runtime.load_workbook_auto(file) if runtime else load_excel_workbook(str(doc.path))
+        readable, manifest = readable_pdf(doc.path, version=doc.file_version_id)
+        file = FileRef(location=readable)
+        artifact = runtime.convert_pdf_to_excel(file, spec=layout, doc_type=None) if runtime else convert_pdf_to_excel_auto(file, spec=layout, doc_type=None)
+        with closing(artifact):
+            conversion = _page_only(evidence_from_conversion(artifact, file_version_id=doc.file_version_id), set(manifest.pages), doc.file_version_id)
+            _, gap = conversion_limitation(artifact, doc.file_version_id)
+            if artifact.success and artifact.xlsx_path:
+                book = load_excel_workbook(artifact.xlsx_path)
     except Exception as exc:
         raise FormInputError("cannot_read_original") from exc
     try:
         yield book, conversion, gap
     finally:
-        if own_book and book is not None:
+        if book is not None:
             book.close()
 
 
@@ -273,3 +287,27 @@ def retain_source(sources: list[EvidenceSource], source: EvidenceSource) -> None
 def worksheets(ctx: RuleContext) -> list[Sheet]:
     """Read each worksheet in source order, using the same evidence scope."""
     return [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
+
+
+def original_evidence(source_format: str, sources: Sequence[EvidenceSource], *, prepared_format: str | None = None) -> AuditEvidence:
+    kinds = {item.kind for item in sources}
+    return AuditEvidence(
+        required="structure_or_visual",
+        used="both" if len(kinds) > 1 else sources[0].kind if sources else "none",
+        source_format=cast(Any, source_format),
+        prepared_format=cast(Any, prepared_format or ("docx" if source_format == "doc" else source_format)),
+        sources=tuple(sources),
+        diagnostics=(EvidenceDiagnostic(code="uaes_source_fact", stage="evaluation", severity="info", message="客户原始条款的实际执行结果；未知事实未转为通过。"),),
+    )
+
+
+def add_sources(evidence: AuditEvidence, observed: Sequence[EvidenceSource]) -> AuditEvidence:
+    """Attach newly read locations to the evidence."""
+    if not observed:
+        return evidence
+    sources = list(evidence.sources)
+    for item in observed:
+        if item not in sources:
+            sources.append(item)
+    kinds = {item.kind for item in sources}
+    return evidence.model_copy(update={"sources": tuple(sources), "used": "both" if len(kinds) > 1 else sources[0].kind})

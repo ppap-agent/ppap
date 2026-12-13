@@ -21,6 +21,7 @@ import re
 import secrets
 import socket
 import socketserver
+import ssl
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -531,14 +532,27 @@ class Handler(BaseHTTPRequestHandler):
                 raise ModelUnavailable()
             # A guest cannot know that its model answers only as a stream. Stream upstream and
             # return the completed response object, as a non-streaming request expects.
+            # Pi owns its stream retries. A non-streaming guest gets one reconnect before the POST.
+            attempts = 1 if body.get("stream") else 2
             collapse = streams_only(url.geturl()) and not body.get("stream")
             if collapse:
                 body["stream"] = True
             completed_response: Any = None
-            phase = "provider_request"
-            # The 3.12 typeshed types this port as str. Runtime still needs an int.
-            upstream = http.client.HTTPSConnection(str(url.hostname), port=cast(Any, url.port or 443), timeout=min(300, max(1, lease.expires - time.monotonic())))
+            phase = "provider_connect"
+            for attempt in range(attempts):
+                upstream = http.client.HTTPSConnection(str(url.hostname), port=cast(Any, url.port or 443), timeout=min(300, max(1, lease.expires - time.monotonic())))
+                self.server.grants.bind_upstream(lease, upstream)
+                try:
+                    upstream.connect()
+                    break
+                except OSError as exc:
+                    if attempt + 1 == attempts or isinstance(exc, ssl.SSLCertVerificationError):
+                        raise
+                    self.server.grants.release_upstream(lease, upstream)
+                    upstream.close()
+            assert upstream is not None
             self.server.grants.bind_upstream(lease, upstream)
+            phase = "provider_request"
             # This local identifier correlates one authorized send attempt;
             # it is not evidence that the provider received it.
             client_request_id = str(uuid4())
@@ -555,7 +569,9 @@ class Handler(BaseHTTPRequestHandler):
             provider_status = response.status
             if response.status != 200:
                 error_type = "ProviderStatus"
-                self.send_error(502, "Provider request failed")
+                # Preserve permanent client errors and rate limits without forwarding the provider body.
+                status = provider_status if 400 <= provider_status < 500 and provider_status != 408 else 502
+                self.send_error(status, "Provider request failed")
                 return
             phase = "client_headers"
             self.send_response(200)
@@ -610,6 +626,9 @@ class Handler(BaseHTTPRequestHandler):
                         client_connected = False
                         client_write_failed = True
                 phase = "provider_read"
+            # HTTPResponse.read1 returns EOF even when Content-Length promised more bytes.
+            if remaining := getattr(response, "length", None):
+                raise http.client.IncompleteRead(b"", remaining)
             if not body.get("stream"):
                 try:
                     answered = json.loads(pending)
@@ -619,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 answered = completed_response
             if collapse:
-                if not isinstance(completed_response, dict):
+                if not isinstance(completed_response, dict) or completed_response.get("status") != "completed":
                     raise ValueError("Incomplete provider stream")
                 answer = json.dumps(completed_response).encode()
                 if client_connected:
@@ -641,7 +660,16 @@ class Handler(BaseHTTPRequestHandler):
             # request headers, or credentials. The client sees only a failure.
             error_type = type(error).__name__
             if not started:
-                self.send_error(403, "Execution request rejected")
+                # Revoking a grant also interrupts upstream I/O. Only a live grant can retry.
+                if (
+                    phase in {"provider_connect", "provider_request", "provider_headers"}
+                    and isinstance(error, (OSError, http.client.HTTPException))
+                    and lease is not None
+                    and self.server.grants.active(lease)
+                ):
+                    self.send_error(502, "Provider request failed")
+                else:
+                    self.send_error(403, "Execution request rejected")
         finally:
             if lease is not None and not settled:
                 finished_at = time.monotonic()

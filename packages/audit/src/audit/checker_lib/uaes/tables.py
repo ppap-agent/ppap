@@ -3,7 +3,7 @@
 import unicodedata
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -15,19 +15,18 @@ from documents.table.address import ref
 
 from audit.checker_lib.uaes.evidence import OriginalReads, Place
 from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
-from audit.clauses import CheckResult, PreparedProof, UnreadableOriginal
-from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource
-from audit.engine.rule_engine import Cell, Decision, ReadAbort, RuleContext, Sheet
+from audit.clauses import UnreadableOriginal
+from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
+from audit.engine.rule_engine import Cell, ReadAbort, RuleContext, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.evidence import native_pdf_cells
-from audit.models import PdfBlock, PdfCell, PdfPage
-from audit.proofs import ClauseProof, PointOutcome, Undetermined, UnreadGap, Violated
+from audit.models import PdfCell
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, table_view
-from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, Manifest, page_span, readable_pdf
+from audit.tools.scan_transcription import TRANSCRIBED, Manifest, TranscribedPage, readable_pdf
 
 
 def sheet_extent(sheet: Sheet) -> tuple[int, int]:
@@ -133,8 +132,8 @@ class TableFacts:
         self._note_read(version, path, name)
         return self._readable_of(version, path)[0]
 
-    def transcribed_page(self, version: str, page: int) -> bool:
-        return bool(version in self._readable and self._readable[version][1].page(page))
+    def transcribed_page(self, version: str, page: int) -> TranscribedPage | None:
+        return self._readable[version][1].page(page) if version in self._readable else None
 
     def _copy_cell(self, ws: Any, row: int, column: int) -> tuple[tuple[int, list[float]] | None, float]:
         """The cell's page and area in the PDF the workbook was converted from (the readable copy)."""
@@ -252,79 +251,6 @@ class TableFacts:
         self.reads.include((source,))
         return source
 
-    def _transcription_proof(self, proof: ClauseProof, branch: str = "scan") -> ClauseProof:
-        """Keep each conclusion tied to the transcribed cells that actually support it."""
-        if pending := proof.branch_proof():
-            branches = tuple(self._transcription_proof(child, f"{branch}-{i}") for i, child in enumerate(pending.branches))
-            if branches == pending.branches:
-                return proof
-            return proof.recompose(pending, branches)
-
-        outcomes: list[PointOutcome] = []
-        for index, outcome in enumerate(proof.outcomes):
-            if isinstance(outcome, Undetermined):
-                outcomes.append(outcome)
-                continue
-            point = ClauseProof(outcomes=(outcome,))
-            reason = point.derive_reason()
-            cited: list[EvidenceSource] = []
-            pages: dict[str, set[int]] = {}
-            for source in point.cited_sources():
-                if not isinstance(source.locator, (PdfPage, PdfBlock, PdfCell)) or source.file_version_id not in self._transcribed:
-                    continue
-                page = self._readable[source.file_version_id][1].page(source.locator.page)
-                if page and page.unreadable and (UNREADABLE in source.excerpt or UNREADABLE in reason):
-                    pages.setdefault(source.file_version_id, set()).add(page.page)
-                    cited.append(source)
-            if not cited:
-                outcomes.append(outcome)
-                continue
-            where = "；".join(f"{self._where(version)}第{page_span(sorted(numbers))}页" for version, numbers in pages.items())
-            if isinstance(outcome, Violated):
-                point_id = outcome.defect.point_id
-            else:
-                locations = {source.location_key for source in cited}
-                affected = [check.point_id for check in proof.target_checks if check.location_key in locations]
-                point_id = affected[0] if len(affected) == 1 else f"{branch}-unreadable-{index}"
-            gap = UnreadGap(point_id=point_id, scope_label=f"{where}扫描页", reason=f"有看不清的格（机器两次转写不一致），需对照原件。程序读到的情况：{reason}", sources=tuple(cited))
-            outcomes.append(Undetermined(gap=gap))
-        return proof.model_copy(update={"outcomes": tuple(outcomes)})
-
-    def finish_proof(self, proof: ClauseProof, *, priority: str | None = None) -> PreparedProof:
-        evidence = self.reads.evidence
-        diagnostics = list(self.conversion.diagnostics if self.conversion else ())
-        strategies = list(self.conversion.conversion_strategies if self.conversion else ())
-        prepared_format = self.conversion.prepared_format if self.conversion else evidence.prepared_format
-        for coverage in self.related_reads:
-            if receipt := coverage.conversion:
-                for item in receipt.diagnostics:
-                    note = item.model_copy(update={"message": f"《{coverage.name}》：{item.message}", "blocks_pass": False})
-                    if note not in diagnostics:
-                        diagnostics.append(note)
-                strategies.extend(backend for backend in receipt.conversion_strategies if backend not in strategies)
-        if proof.status == "PASS" and self.limitation:
-            gap = UnreadGap(point_id="table-conversion-limitation", scope_label="原件表格转换", reason=self.limitation, sources=proof.cited_sources()[:5])
-            proof = proof.model_copy(update={"outcomes": (Undetermined(gap=gap),)})
-        if self._transcribed:
-            proof = self._transcription_proof(proof)
-            notes = [f"{self._where(version)}第{page_span(self._readable[version][1].pages)}页是扫描页，内容由机器转写，请对照原件核实。" for version in self._transcribed]
-            proof = proof.model_copy(update={"notes": (*proof.notes, *notes)})
-            diagnostics.extend(EvidenceDiagnostic(code="scanned_page_transcribed", stage="visual", severity="info", message=text, blocks_pass=False) for text in notes)
-        prepared = evidence.model_copy(
-            update={
-                "prepared_format": prepared_format,
-                "diagnostics": tuple(diagnostics),
-                "conversion_strategies": tuple(strategies),
-            }
-        )
-        return PreparedProof(proof=proof, evidence=prepared, priority=priority)
-
-    def finish(self, decision: CheckResult) -> PreparedProof:
-        if isinstance(decision, PreparedProof):
-            finished = self.finish_proof(decision.proof, priority=decision.priority)
-            return finished if decision.evidence is None else replace(finished, evidence=decision.evidence)
-        return self.finish_proof(decision)
-
     def _where(self, version: str) -> str:
         name = self._transcribed.get(version, "")
         return f"《{name}》" if name else ""
@@ -345,7 +271,7 @@ def open_tables(doc: Original, resource: RuleResource, layouts: tuple[PdfSpec, .
                     scope = RuleContext(None, workbook, resource, str(doc.path), file_version_id=doc.file_version_id)
                     scope.bind_workbook(workbook, doc.file_version_id)
                     facts = TableFacts(scope, OriginalReads(doc), gap, conversion, {doc.file_version_id: (doc, layout)})
-                    if doc.path.suffix.lower() != ".pdf" or not names or any(scope.find_sheets(name, on_missing=Decision.IGNORE) for name in names):
+                    if doc.path.suffix.lower() != ".pdf" or not names or any(scope.find_sheets(name) for name in names):
                         break
             if facts is None:
                 scope = RuleContext(None, None, resource, str(doc.path), file_version_id=doc.file_version_id)
@@ -359,6 +285,6 @@ def required_section(sheet: Sheet, name: str) -> Any:
     try:
         return sheet.section(name)
     except ReadAbort as stop:
-        if stop.decision != Decision.NG:
+        if not stop.missing:
             raise
         raise unable(f"工作表“{sheet.title}”中未能定位{name}的表头，检查程序未能读取，需人工复核。") from None

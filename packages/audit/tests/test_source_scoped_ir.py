@@ -2,15 +2,12 @@
 
 import fitz
 import pytest
-from audit.checker_core import ProofChecker
 from audit.checker_lib.uaes.capability import DRAWING, combine
 from audit.checker_lib.uaes.resources import PER_PAGE
 from audit.checker_lib.uaes.resources.capability import DRAWING_SECTION, DRAWING_TABLE
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checkers.uaes.U05.checker import clause_4
-from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
-from audit.customer_leaves import leaf_rules
 from audit.engine.rule_engine import Table
 from audit.proofs import SupplyDefect, UnreadGap
 from audit.tools.table_layout import strict_section
@@ -18,23 +15,7 @@ from documents.contracts import ConversionArtifact
 from documents.original import Original
 from openpyxl import Workbook
 
-
-@pytest.fixture(autouse=True)
-def frozen_proofs(monkeypatch):
-    """Every proof a clause here returns passes the host's checks against the frozen rule text, whatever the test asserts."""
-    produce = Clause._proof_result
-
-    def verified(self, proof, *, doc, **kwargs):
-        item = produce(self, proof, doc=doc, **kwargs)
-        text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == self.identifier)
-        versions = {doc.file_version_id, *(source.file_version_id for source in item.proof.cited_sources())}
-        versions.update(version for point in item.proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
-        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
-        assert checked.ok, (self.identifier, checked.errors)
-        assert item.status == item.proof.status
-        return item
-
-    monkeypatch.setattr(Clause, "_proof_result", verified)
+pytestmark = pytest.mark.usefixtures("frozen_uaes_proofs")
 
 
 def original(tmp_path, version, title, rows):
@@ -57,7 +38,7 @@ def submitted(**kinds):
 def test_declared_header_unit_belongs_to_its_own_operand(tmp_path):
     doc = original(tmp_path, "new-layout", "图纸全部特殊特性", [["备注", "用 cm 填写"], [], ["名义值（µm）", "特性名称", "下公差"], [0, "质量", -5]])
     read = read_tables(TableRead, combine(DRAWING), (PER_PAGE,))
-    with read(doc, submitted(图纸=[doc])) as (reader, _finish):
+    with read(doc, submitted(图纸=[doc])) as reader:
         sheet = Table(reader.scope).sheet(DRAWING_TABLE)
         assert strict_section(sheet, DRAWING_SECTION, "图纸:name", "图纸:nom") is None
         section, columns = strict_section(sheet, DRAWING_SECTION, "图纸:name", "图纸:nom", "图纸:low", unit_roles=("图纸:nom", "图纸:low"))
@@ -73,7 +54,7 @@ def test_declared_header_unit_belongs_to_its_own_operand(tmp_path):
 @pytest.mark.parametrize(("raw", "state"), [(None, "blank"), ("#REF!", "unresolved"), ("=2+3", "unresolved"), (False, "known")])
 def test_cited_unread_or_empty_is_not_missing(tmp_path, raw, state):
     doc = original(tmp_path, "reading", "图纸全部特殊特性", [["特性名称", "名义值(mm)"], ["检测项目", raw]])
-    with read_tables(TableRead, combine(DRAWING), (PER_PAGE,))(doc, submitted(图纸=[doc])) as (reader, _finish):
+    with read_tables(TableRead, combine(DRAWING), (PER_PAGE,))(doc, submitted(图纸=[doc])) as reader:
         section, columns = strict_section(Table(reader.scope).sheet(DRAWING_TABLE), DRAWING_SECTION, "图纸:name", "图纸:nom", unit_roles=("图纸:nom",))
         row = next(iter(section.rows_from(columns)))
         observed = reader.field(row, "图纸:nom")
@@ -85,7 +66,7 @@ def test_cited_unread_or_empty_is_not_missing(tmp_path, raw, state):
 
 def test_changed_unit_on_repeated_header_is_not_silently_inherited(tmp_path):
     doc = original(tmp_path, "repeat", "图纸全部特殊特性", [["特性名称", "名义值(mm)"], ["第一项", 1], ["特性名称", "名义值(µm)"], ["第二项", 2]])
-    with read_tables(TableRead, combine(DRAWING), (PER_PAGE,))(doc, submitted(图纸=[doc])) as (reader, _finish):
+    with read_tables(TableRead, combine(DRAWING), (PER_PAGE,))(doc, submitted(图纸=[doc])) as reader:
         section, columns = strict_section(Table(reader.scope).sheet(DRAWING_TABLE), DRAWING_SECTION, "图纸:name", "图纸:nom", unit_roles=("图纸:nom",))
         facts = [reader.field(row, "图纸:nom") for row in section.rows_from(columns)]
         assert [(fact.value, fact.unit, fact.header.locator.cell) for fact in facts] == [(1, "mm", "B1"), (2, "µm", "B3")]
@@ -181,7 +162,7 @@ def test_prepared_layouts_of_one_pdf_keep_separate_cell_locations(tmp_path, monk
     monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", map_cells)
     batch = submitted(图纸=[primary], 附件=[attachment])
     item = batch.by_audit_id["related"]
-    with read_tables(TableRead, combine(DRAWING), (PER_PAGE,))(primary, batch) as (reader, _):
+    with read_tables(TableRead, combine(DRAWING), (PER_PAGE,))(primary, batch) as reader:
         with reader.reading(item, (PER_PAGE,)) as ctx:
             first = ctx.workbook.active
         with reader.reading(item, (STITCHED,)) as ctx:

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextlib import ExitStack
-from typing import TypeVar
 
 import fitz
 
@@ -13,7 +11,7 @@ from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal, quote_
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.models import PdfPage
 from audit.proofs import AttachmentConclusion, ClauseProof, FixtureList, Met, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.carrier_proofs import CarrierWorkbook, issue_proof
+from audit.tools.carrier_proofs import issue_proof
 from audit.tools.visual import VisualReadError, observe
 
 _LIST = "fixture_list_present"
@@ -52,10 +50,7 @@ _MISSING = {
 }
 
 
-_Fixture = TypeVar("_Fixture", FixtureList, AttachmentConclusion)
-
-
-def fixture_proof(query: SearchInput[_Fixture], evaluate: Callable[[CarrierWorkbook, str, _Fixture], PreparedProof | ClauseProof]) -> PreparedProof | ClauseProof:
+def fixture_proof(query: SearchInput[FixtureList | AttachmentConclusion]) -> PreparedProof | ClauseProof:
     with ExitStack() as stack:
         try:
             carrier = stack.enter_context(FIXTURE_REPORT(query.doc))
@@ -64,13 +59,20 @@ def fixture_proof(query: SearchInput[_Fixture], evaluate: Callable[[CarrierWorkb
                 raise
         else:
             if not carrier.issue:
-                return evaluate(carrier, query.rule, query.obligation)
+                from audit.kernel import numbered_reports, summary_reports
+
+                policy = query.obligation
+                if isinstance(policy, FixtureList):
+                    check = numbered_reports.fixture_completeness if policy.require_numbered_row else summary_reports.fixture_completeness
+                    return check(carrier, query.rule, policy)
+                link = numbered_reports.fixture_conclusion_link if policy.mark == "same_cell" else summary_reports.fixture_conclusion_link
+                return link(carrier, query.rule, policy)
             if carrier.source_format != "pdf":
                 return issue_proof(carrier, rule_text=query.rule, requirement="检具验收报告表格读取")
         return fixture_pdf_proof(query)
 
 
-def fixture_pdf_proof(query: SearchInput[_Fixture]) -> PreparedProof | ClauseProof:
+def fixture_pdf_proof(query: SearchInput[FixtureList | AttachmentConclusion]) -> PreparedProof | ClauseProof:
     doc, batch, rule_text = query.doc, query.batch, query.rule
     requirement_type = query.obligation
     attachments = isinstance(requirement_type, AttachmentConclusion)

@@ -59,6 +59,3 @@ OFFICE_FIELDS = {
     "supplier": "明确的供方负责人签署栏有实际签字（不是内部修订会签人）。",
     "customer": "明确的需方负责人签署栏有实际签字（不是内部修订会签人）。",
 }
-
-IMPRINT_ROLES = ("controlled", "contract")
-SIGNATURE_ROLES = ("supplier", "customer")

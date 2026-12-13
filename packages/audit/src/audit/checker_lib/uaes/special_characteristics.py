@@ -7,7 +7,7 @@ import unicodedata
 import zipfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple
@@ -28,9 +28,8 @@ from audit.checker_lib.uaes.resources import combine, control_plan
 from audit.checker_lib.uaes.resources import special_list as resources
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
-from audit.clauses import CheckResult, Finish
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
+from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
@@ -52,7 +51,7 @@ NO_PART_COLUMN = "（表体没有件号列，表体全部行按本件号的行�
 def characteristic_rows(ctx: RuleContext) -> list[tuple[str, Any, dict]]:
     """(sheet title, row, resolved columns) of every row that numbers, names or values a characteristic."""
     found = []
-    for sheet in Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE):
+    for sheet in Table(ctx).find_sheets("特殊特性清单"):
         section = required_section(sheet, "特殊特性区")
         columns = section.columns(optional=("特性编号", "零件", *NAMES, "特性值", "特性类别"))
         for row in section.rows_from(columns):
@@ -451,35 +450,36 @@ def written_parts(path: str, *, below: bool = False):
         return
     if suffix not in {".xlsx", ".xlsm", ".xls"}:
         return
-    from audit.checker_lib.excel import load_workbook_auto
+    from audit.tools.read import native_workbook
 
-    book, ops = load_workbook_auto(path), DefaultExcelOps()
-    for sheet in book.worksheets:
-        positions = ops.iter_filled_cell_positions(sheet, row_min=1, row_max=sheet.max_row, col_min=1, col_max=sheet.max_column)
-        for r, c in positions:
-            cell = sheet.cell(r, c)
-            text = str(cell.value or "").strip()
-            # Bilingual labels often print a colon after each language.
-            label, _, inline = re.sub(r"[:：]\s*\n", "\n", text).replace("：", ":").partition(":")
-            if not (number_label(label) or below and bilingual_number_label(label)):
-                continue
-            source = cell
-            merge = ops.get_detailed_merge_info(sheet, r, c)
-            if not inline.strip():
-                edge = merge.max_col if merge else c
-                source = sheet.cell(r, edge + 1) if edge < sheet.max_column else None
-            written = inline.strip() or (str(source.value or "").strip() if source is not None else "")
-            if below and not labelled_number(written):
-                bottom = merge.max_row if merge else r
-                source = sheet.cell(bottom + 1, c) if bottom < sheet.max_row else None
-                written = str(source.value or "").strip() if source is not None else ""
-                # Under a label a part number has digits; a word there (a customer's name) is none.
-                if not any(char.isdigit() for char in written):
+    ops = DefaultExcelOps()
+    with native_workbook(path) as book:
+        for sheet in book.worksheets:
+            positions = ops.iter_filled_cell_positions(sheet, row_min=1, row_max=sheet.max_row, col_min=1, col_max=sheet.max_column)
+            for r, c in positions:
+                cell = sheet.cell(r, c)
+                text = str(cell.value or "").strip()
+                # Bilingual labels often print a colon after each language.
+                label, _, inline = re.sub(r"[:：]\s*\n", "\n", text).replace("：", ":").partition(":")
+                if not (number_label(label) or below and bilingual_number_label(label)):
                     continue
-            if source is None:
-                continue
-            for number in labelled_number(written):
-                yield number, {"kind": "xlsx_cell", "sheet": sheet.title, "cell": source.coordinate}, written
+                source = cell
+                merge = ops.get_detailed_merge_info(sheet, r, c)
+                if not inline.strip():
+                    edge = merge.max_col if merge else c
+                    source = sheet.cell(r, edge + 1) if edge < sheet.max_column else None
+                written = inline.strip() or (str(source.value or "").strip() if source is not None else "")
+                if below and not labelled_number(written):
+                    bottom = merge.max_row if merge else r
+                    source = sheet.cell(bottom + 1, c) if bottom < sheet.max_row else None
+                    written = str(source.value or "").strip() if source is not None else ""
+                    # Under a label a part number has digits; a word there (a customer's name) is none.
+                    if not any(char.isdigit() for char in written):
+                        continue
+                if source is None:
+                    continue
+                for number in labelled_number(written):
+                    yield number, {"kind": "xlsx_cell", "sheet": sheet.title, "cell": source.coordinate}, written
 
 
 def _typed_parts(item: AuditInput, batch: GroupContextInput) -> list[tuple[str, EvidenceSource]]:
@@ -578,13 +578,9 @@ FORMATS = frozenset({".xlsx", ".xls", ".xlsm", ".pdf"})
 
 
 @contextmanager
-def read_feature_list(doc: Original, batch: GroupContextInput) -> Iterator[tuple[FeatureList, Finish]]:
+def read_feature_list(doc: Original, batch: GroupContextInput) -> Iterator[FeatureList]:
     with open_tables(doc, LAYOUT, resources.PDF_SPECS, ("特殊特性清单",)) as tables:
-
-        def finish(decision: CheckResult) -> CheckResult:
-            return replace(tables.finish(decision), priority="P1")
-
-        yield FeatureList(doc, batch, tables), finish
+        yield FeatureList(doc, batch, tables)
 
 
 def labelled_cells(sheet: Sheet, aliases: tuple[str, ...], *, last_row: int | None = None):
@@ -674,7 +670,7 @@ class FeatureList:
                 with ocr_observation_scope(reading):
                     result = transcribe_field(image, _DRAWING_PROMPT, DrawingTile, at, location=PdfPage(page=p, region=tuple(box)), version=version)
             except ReadAbort as stop:
-                errors += stop.decision == Decision.ERR
+                errors += stop.failed
                 pending.append(f"{at}未取得转写：{stop.message}")
                 continue
             if not result.complete:
@@ -697,7 +693,7 @@ class FeatureList:
                     native = bool(f.name and f.spec and agrees and native_spec in {tolerance_key(f.spec), tolerance_key(f.name + f.spec)} and characteristic_name(f.name) in native_spec)
                 sights.append(Sight(p, b, tile, reading, f, frame, native, located))
         if jobs and errors == len(jobs):
-            raise ReadAbort(Decision.ERR, "图纸原件转写请求均失败，尚未取得业务结论。")
+            raise ReadAbort.failure("图纸原件转写请求均失败，尚未取得业务结论。")
         groups = []
         for s in sights:
             overlaps = [g for g in groups if g[0].page == s.page and any(same_box(t.bbox, s.bbox) for t in g)]
@@ -784,7 +780,7 @@ class FeatureList:
 
     def header_parts(self, ctx, *, places=None):
         found = set()
-        for sheet in Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE):
+        for sheet in Table(ctx).find_sheets("特殊特性清单"):
             end = required_section(sheet, "特殊特性区").resolved.header_row
             if end < 2:
                 continue
@@ -846,7 +842,7 @@ class FeatureList:
         unread = False
         for plan in self.peers("E12"):
             with self.tables.reading(plan, PGQP1_LAYOUTS, ("PGQP1",)):
-                sheets = Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE)
+                sheets = Table(ctx).find_sheets("PGQP1")
                 located = [(sheet, at, labelled_number(value)) for sheet in sheets for value, at in labelled_cells(sheet, ("Part No/零件号",))]
                 numbers = set().union(*(nums for _, _, nums in located))
                 if len(numbers) == 1:
@@ -860,7 +856,7 @@ class FeatureList:
             try:
                 kind, numbers, _basis = self.drawing_identity(item, typed)
             except ReadAbort as stop:
-                if stop.decision == Decision.ERR:
+                if stop.failed:
                     raise
                 unread = True
                 continue

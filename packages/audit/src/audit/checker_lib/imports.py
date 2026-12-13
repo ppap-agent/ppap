@@ -7,14 +7,108 @@ import ast
 from audit.standard_suites import CUSTOMER_DIRECTORIES
 
 _DYNAMIC = frozenset({"import_module", "__import__"})
-_LEGACY_FACADES = frozenset({"audit.engine"})
+_DECLARATION_MODULES = {
+    "__future__",
+    "dataclasses",
+    "decimal",
+    "re",
+    "types",
+    "audit.clauses",
+    "audit.kinds",
+    "audit.proofs",
+    "audit.engine.checkers.dimension_measurement_policy",
+    "audit.tools.audit_ir",
+    "audit.tools.carrier_proofs",
+    "audit.tools.layout_extractors",
+    "audit.tools.measurement_formula",
+    "audit.tools.pfmea_scores",
+    "audit.tools.signatures",
+}
 _LIBRARY = "audit.checker_lib"
+# Pure data, file and layout libraries. Model clients and application services are not reader dependencies.
+_READER_PACKAGES = frozenset(
+    """
+    audit documents __future__ ast collections contextlib dataclasses datetime decimal functools hashlib io json
+    logging math pathlib posixpath re struct tempfile typing unicodedata weakref xml zipfile
+    fitz pymupdf PIL olefile openpyxl pydantic xlrd
+""".split()
+)
 # A reader may consume typed observations and report provider errors. Only
 # the framework owns transport, runtime permissions and response decoding.
 _MODEL_IMPORTS = {
+    "audit.engine.runtime": set(),
+    "audit.clause_execution": set(),
+    "documents.model_access": {"ModelUnavailable"},
+    "documents.ocr.env": {"ocr_policy_identity"},
+    "documents.ocr.observation": {"ocr_observation_scope"},
     "documents.ai": {"AIError"},
     "audit.engine.checkers.ocr_visual_facts": {"OcrImage", "observe_ocr_images", "observe_ocr_scopes", "unreadable_facts"},
 }
+
+
+# The public reader contract ends at facts and layout. Import aliases must not confer authority.
+KERNEL_ONLY = {
+    "get_runtime",
+    "active_clause",
+    "_default_read",
+    "_request_image",
+    "bind_runtime",
+    "evaluate",
+    "verify_plan",
+    "prove",
+    "accepts",
+    "is_violated_by",
+    "evaluate_table",
+    "request_ocr_visual_facts",
+    "review_observations",
+    "_derive",
+    "read_ocr_visual_facts",
+    "run_json",
+    "run_json_async",
+    "validate_results",
+    "verify_clause_proof",
+    "ProofChecker",
+    "PointOutcome",
+    "OperationTable",
+    "RowFilter",
+    "NUMBERED_ROWS",
+    "observed_defect",
+    "check_scalar",
+    "check_pfmea_score",
+    "check_each",
+    "met_outcome",
+    "issue_proof",
+    "ClauseProof",
+    "PreparedProof",
+    "AuditResultItem",
+    "Decision",
+    "Met",
+    "Violated",
+    "NotApplicable",
+    "Undetermined",
+    "TargetDefect",
+    "ScopeDefect",
+    "ConflictDefect",
+    "SupplyDefect",
+    "proof_result_fields",
+    "proof_all",
+    "proof_any",
+}
+FINAL_SELECTIONS = {"SelectedSheets", "SelectedFields", "SelectedRows", "SelectedSeries", "SelectedOperations", "SelectedReferences", "SelectedSteps"}
+
+
+def _kernel_imports(tree: ast.AST) -> list[str]:
+    failures = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names = {alias.name for alias in node.names}
+        elif isinstance(node, ast.Attribute):
+            names = {node.attr}
+        else:
+            continue
+        for name in sorted(names & (KERNEL_ONLY | FINAL_SELECTIONS)):
+            failures.append(f"{node.lineno}: {name}")
+    return failures
 
 
 def _transport(node: ast.AST) -> str | None:
@@ -26,54 +120,6 @@ def _transport(node: ast.AST) -> str | None:
     if isinstance(node, ast.Import):
         return next((item.name for item in node.names if item.name in _MODEL_IMPORTS), None)
     return None
-
-
-# A declared clause leaf may import its own company's readers, never another company's or audit.engine.
-_IMPLEMENTATIONS = tuple(f"{_LIBRARY}.{company}" for company in CUSTOMER_DIRECTORIES)
-
-
-def _forbidden(module: str, reader_company: str | None = None) -> bool:
-    if reader_company and module.startswith(f"{_LIBRARY}.{reader_company}."):
-        return False
-    return module == "audit.checkers" or module.startswith("audit.checkers.") or module in _LEGACY_FACADES or any(module == name or module.startswith(name + ".") for name in _IMPLEMENTATIONS)
-
-
-def _call_name(node: ast.Call) -> str:
-    if isinstance(node.func, ast.Name):
-        return node.func.id
-    if isinstance(node.func, ast.Attribute):
-        return node.func.attr
-    return ""
-
-
-def import_violations(tree: ast.AST, *, reader_company: str | None = None) -> tuple[str, ...]:
-    """Static imports and literal ``import_module`` / ``__import__`` calls.
-
-    A non-literal dynamic import is reported too: the target is not visible.
-    Comments are not imports. ``lineno: detail`` has no file path.
-    """
-    found: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)) and (transport := _transport(node)):
-            found.append(f"{node.lineno}: {transport}")
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if _forbidden(alias.name, reader_company):
-                    found.append(f"{node.lineno}: {alias.name}")
-        elif isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            if _forbidden(module, reader_company):
-                found.append(f"{node.lineno}: {module}")
-            if module == "audit":
-                for alias in node.names:
-                    if _forbidden("audit." + alias.name):
-                        found.append(f"{node.lineno}: audit.{alias.name}")
-        elif isinstance(node, ast.Call) and _call_name(node) in _DYNAMIC:
-            if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
-                found.append(f"{node.lineno}: non_literal_import")
-            elif node.args[0].value in _MODEL_IMPORTS or _forbidden(node.args[0].value):
-                found.append(f"{node.lineno}: {node.args[0].value}")
-    return tuple(found)
 
 
 def _company(module: str) -> str | None:
@@ -88,22 +134,27 @@ def _absolute(node: ast.ImportFrom, package: str) -> str:
     return ".".join(base + ([node.module] if node.module else []))
 
 
-def company_import_violations(tree: ast.AST, package: str) -> tuple[str, ...]:
-    """Imports that cross a company boundary inside ``audit.checker_lib``.
+def import_violations(tree: ast.AST, *, reader_company: str | None = None) -> tuple[str, ...]:
+    """A leaf can declare data using the DSL and its own or shared reader library."""
+    return _violations(tree, reader_company, package=None)
 
-    ``package`` is the importing module's package: ``audit.checker_lib`` for the shared
-    layer, ``audit.checker_lib.<company>[...]`` for a company. A company imports its own
-    code, the shared layer, the audit engine, documents and third parties; never another
-    company or a leaf. The shared layer imports no company. Relative imports and literal
-    ``import_module`` / ``__import__`` targets are resolved; a non-literal target is the
-    declared-carrier loader and is not judged here. ``lineno: module`` has no file path.
-    """
-    own = _company(package)
-    found: list[str] = []
+
+def company_import_violations(tree: ast.AST, package: str) -> tuple[str, ...]:
+    """Reader helpers may read originals but cannot import a leaf or a different company."""
+    return _violations(tree, _company(package), package=package)
+
+
+def _violations(tree: ast.AST, own: str | None, package: str | None) -> tuple[str, ...]:
+    found = _kernel_imports(tree)
 
     def judge(lineno: int, module: str) -> None:
         company = _company(module)
-        if (company is not None and company != own) or module == "audit.checkers" or module.startswith("audit.checkers."):
+        reader = module == _LIBRARY or module.startswith(_LIBRARY + ".")
+        if (company and company != own) or ".".join(module.split(".")[:2]) in {"audit.checkers", "audit.kernel", "audit.checker_core"}:
+            found.append(f"{lineno}: {module}")
+        elif package is not None and module.split(".")[0] not in _READER_PACKAGES:
+            found.append(f"{lineno}: {module}")
+        elif package is None and not reader and module not in _DECLARATION_MODULES:
             found.append(f"{lineno}: {module}")
 
     for node in ast.walk(tree):
@@ -113,14 +164,18 @@ def company_import_violations(tree: ast.AST, package: str) -> tuple[str, ...]:
             for alias in node.names:
                 judge(node.lineno, alias.name)
         elif isinstance(node, ast.ImportFrom):
-            module = _absolute(node, package)
+            module = _absolute(node, package or "")
             judge(node.lineno, module)
-            if _company(module) is None:
-                for alias in node.names:
+            for alias in node.names:
+                if alias.name == "*":
+                    found.append(f"{node.lineno}: wildcard_import")
+                elif module in {"audit", _LIBRARY}:
                     judge(node.lineno, f"{module}.{alias.name}")
-        elif isinstance(node, ast.Call) and _call_name(node) in _DYNAMIC and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-            if node.args[0].value in _MODEL_IMPORTS:
-                found.append(f"{node.lineno}: {node.args[0].value}")
-            else:
-                judge(node.lineno, node.args[0].value)
+        elif isinstance(node, ast.Call):
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name in _DYNAMIC:
+                value = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else None
+                found.append(f"{node.lineno}: {value if isinstance(value, str) else 'non_literal_import'}")
+            elif name == "model_construct" or (package is None and name == "model_copy"):
+                found.append(f"{node.lineno}: {name}")
     return tuple(found)

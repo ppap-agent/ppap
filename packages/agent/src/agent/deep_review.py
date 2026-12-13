@@ -1,6 +1,6 @@
 """Deep review: after the Suite programs ran, Pi checks each clause result against the originals.
 
-Pi confirms a result, amends evidence, or proposes typed outcomes. The guest
+Pi confirms a result, amends evidence, or quotes observations at frozen checkpoints. The guest
 checks the proof against the frozen originals. The host checks it again
 against the frozen inputs and rules before merging a correction.
 """
@@ -20,22 +20,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from audit.checker_core import ExecutionSnapshot, FrozenTarget, ProofChecker, proof_text_reader
+from audit.checker_core import ExecutionSnapshot, FrozenTarget, PairObservation, ProofChecker, ScalarObservation, proof_text_reader, review_observations
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, Locator, coerce_locator, public_locator
 from audit.proofs import (
     BlockedGap,
-    ClauseCriteria,
+    BoundObligation,
     ClauseProof,
-    Met,
-    NotApplicable,
-    PointOutcome,
-    ReadScope,
     RuleGap,
     TargetDefect,
     Undetermined,
     Violated,
 )
-from documents.original import Original
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 logger = logging.getLogger(__name__)
@@ -48,15 +43,6 @@ MAX_EVIDENCE = 12
 _IMAGES = frozenset({"png", "jpg", "jpeg", "webp"})
 # Review structural citations use the same original coordinates as the program.
 _REVIEW_LOCATOR_KINDS = frozenset({"xlsx_cell", "xlsx_range", "pdf_page", "pdf_cell", "docx_paragraph", "docx_cell"})
-
-
-class CitedEvidence(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    file_version_id: str = Field(min_length=1, max_length=128)
-    kind: Literal["structure", "visual"] = "structure"
-    locator: dict[str, Any]
-    excerpt: str = Field(min_length=1, max_length=500)
 
 
 class PointEdit(BaseModel):
@@ -78,8 +64,7 @@ class ClauseReview(BaseModel):
     base_receipt: str | None = None
     patches: list[PointEdit] = Field(default_factory=list)
     reason: str = Field(min_length=1, max_length=2000)
-    outcomes: list[PointOutcome] = Field(default_factory=list, max_length=MAX_EVIDENCE)
-    scope: ReadScope | None = None
+    observations: list[ScalarObservation | PairObservation] = Field(default_factory=list, max_length=MAX_EVIDENCE)
 
 
 class DeepReview(BaseModel):
@@ -92,7 +77,7 @@ class DeepReview(BaseModel):
 
     @field_validator("reviews", mode="before")
     @classmethod
-    def isolate_invalid_proofs(cls, rows: Any) -> Any:
+    def isolate_invalid_proposals(cls, rows: Any) -> Any:
         if not isinstance(rows, list):
             return rows
         parsed = []
@@ -103,24 +88,11 @@ class DeepReview(BaseModel):
                 if not isinstance(row, dict) or not isinstance(row.get("clause_id"), str) or row.get("decision") not in {"corrected", "amend_evidence"}:
                     raise
                 # Keep the clause identity. An empty proposal is rejected, never interpreted as agreement.
-                parsed.append(ClauseReview(clause_id=row["clause_id"], decision="corrected", reason="条款证明格式无效"))
+                parsed.append(ClauseReview(clause_id=row["clause_id"], decision="corrected", reason="原件读数格式无效"))
         return parsed
 
 
 # ---------------------------------------------------------------- guest side
-
-
-def _normalize(value: object) -> str:
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
-    return re.sub(r"\s+", "", "" if value is None else str(value))
-
-
-def _same_number(left: str, right: str) -> bool:
-    try:
-        return float(left) == float(right)
-    except ValueError:
-        return False
 
 
 def _suffix(filename: str) -> str:
@@ -151,12 +123,7 @@ class OriginalReader:
         with self._lock:
             for identity in self.inputs:
                 self._stage(identity)
-            return Original(version, self._paths[version]), original_group(self.snapshot, self._paths, self._audit_at)
-
-    def table_original(self, version: str) -> Original | None:
-        with self._lock:
-            self._stage(version)
-            return self._read.table_original(version)
+            return self._read.original(version), original_group(self.snapshot, self._paths, self._audit_at)
 
     def excel_error(self, version: str, locator: Locator) -> str | None:
         with self._lock:
@@ -186,13 +153,6 @@ class OriginalReader:
         values = self(version, coerce_locator(area))
         return values is not None and values.split("\0").count(operand) == 1 and self(version, ExcelCell(sheet=area["sheet"], cell=cell)) == operand
 
-    def text_at(self, version: str, locator: Mapping[str, Any], *, verbatim: bool = False) -> str | None:
-        typed = coerce_locator(locator)
-        text = self(version, typed)
-        if text is None or verbatim:
-            return text
-        return _normalize(text.replace("\0", "") if isinstance(typed, ExcelRange) else text)
-
 
 def _typed_locator(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     kind = raw.get("kind")
@@ -201,39 +161,6 @@ def _typed_locator(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     if raw.get("region") is not None and (not isinstance(raw["region"], (list, tuple)) or None in raw["region"]):
         return None
     return public_locator(dict(raw))
-
-
-def check_evidence(item: CitedEvidence, reader: OriginalReader, unavailable: frozenset[str], *, verbatim: bool = False) -> tuple[dict[str, Any] | None, str]:
-    """A product EvidenceSource for one cited excerpt, or why it does not check out."""
-    version = item.file_version_id
-    if version not in reader.inputs or version in unavailable:
-        return None, "file_not_in_round"
-    locator = _typed_locator(item.locator)
-    if locator is None:
-        return None, "locator_invalid"
-    kind = _suffix(reader.inputs[version].filename)
-    if item.kind == "visual":
-        # A visual fact (seal, signature, picture) is read by Pi; its locator must still exist.
-        # A scanned PDF page has no text layer and stays UNABLE (no visual reading of scans).
-        if kind in _IMAGES:
-            if locator != {"kind": "pdf_page", "page": 1}:
-                return None, "locator_invalid"
-        elif kind != "pdf" or locator["kind"] != "pdf_page" or not reader.text_at(version, locator):
-            return None, "visual_needs_image_or_text_page"
-    else:
-        try:
-            original = reader.text_at(version, locator, verbatim=verbatim)
-        except Exception as exc:  # A damaged original is an unverifiable citation, not a crash.
-            logger.warning("deep_review_original_unreadable %s: %s", type(exc).__name__, str(exc)[:200])
-            return None, "original_unreadable"
-        if original is None:
-            return None, "locator_not_in_original"
-        if locator["kind"] == "pdf_page" and not original:
-            return None, "scanned_page"
-        excerpt = item.excerpt if verbatim else _normalize(item.excerpt)
-        if not excerpt or "\0" in excerpt or excerpt not in original and (verbatim or not (locator["kind"] == "xlsx_cell" and _same_number(excerpt, original))):
-            return None, "excerpt_not_in_original"
-    return {"file_version_id": version, "kind": item.kind, "locator": locator, "excerpt": item.excerpt[:500]}, ""
 
 
 def _receipt(finding: Mapping[str, Any], snapshot_digest: str) -> str:
@@ -266,16 +193,6 @@ def _point_operand(point: Mapping[str, Any], source_index: int) -> str | None:
     return None
 
 
-def _editable_points(finding: Mapping[str, Any]) -> list[dict[str, Any]]:
-    if (raw_proof := finding.get("proof")) is not None:
-        try:
-            proof = ClauseProof.model_validate(raw_proof)
-        except ValidationError as exc:
-            raise ValueError("point_missing_or_ambiguous") from exc
-        return [point.model_dump(mode="json") for point in proof.proof_points()]
-    return []
-
-
 def _supports_source_edit(point: Mapping[str, Any], edit: PointEdit, old: Mapping[str, str], location: Mapping[str, Any]) -> bool:
     # An existing quote may be expanded, never replaced with another sentence on the same
     # page just because that sentence is real. A misquote can be corrected outright when
@@ -301,12 +218,16 @@ def _narrowed(area: dict, cell: str | None) -> dict:
     return {k: v for k, v in area.items() if k not in {"start", "end"}} | {"kind": "xlsx_cell", "cell": cell}
 
 
-def _source_edits(finding: Mapping[str, Any], patches: Sequence[PointEdit], snapshot: ExecutionSnapshot):
-    points = _editable_points(finding)
+def _check_source_edits(finding: Mapping[str, Any], patches: Sequence[PointEdit], reader: OriginalReader, allowed_versions: frozenset[str]) -> ClauseProof:
+    """Check each verbatim excerpt at its frozen point before applying the edits."""
+    try:
+        baseline = ClauseProof.model_validate(finding.get("proof"))
+    except ValidationError as exc:
+        raise ValueError("point_missing_or_ambiguous") from exc
+    points = [point.model_dump(mode="json") for point in baseline.proof_points()]
     indexed = {p["point_id"]: p for p in points}
     if len(indexed) != len(points) or not patches:
         raise ValueError("point_missing_or_ambiguous")
-    originals = {f.file_version_id: f.sha256 for f in snapshot.inputs}
     cited = (finding.get("evidence") or {}).get("sources") or []
     visited = set()
     for patch in patches:
@@ -323,9 +244,9 @@ def _source_edits(finding: Mapping[str, Any], patches: Sequence[PointEdit], snap
         location = old.get("locator")
         if not isinstance(location, dict):
             raise ValueError("point_source_not_verifiable")
-        version = old.get("file_version_id")
+        version = old["file_version_id"]
         digest = old.get("source_sha256")
-        if version not in originals or digest is not None and digest != originals[version] or _typed_locator(location) is None:
+        if version not in reader.inputs or digest is not None and digest != reader.inputs[version].sha256 or _typed_locator(location) is None:
             raise ValueError("point_source_not_verifiable")
         if patch.action == "narrow_to_cell":
             operand = _point_operand(point, patch.source_index)
@@ -334,11 +255,25 @@ def _source_edits(finding: Mapping[str, Any], patches: Sequence[PointEdit], snap
             location = _narrowed(location, patch.cell)
         elif patch.cell is not None:
             raise ValueError("unexpected_point_location")
-        elif not _normalize(patch.excerpt) or patch.excerpt == old.get("excerpt"):
+        elif not patch.excerpt.strip() or patch.excerpt == old.get("excerpt"):
             raise ValueError("point_evidence_unchanged")
         elif not _supports_source_edit(point, patch, old, location):
             raise ValueError("point_evidence_not_supported")
-        yield patch, old, CitedEvidence(file_version_id=version, locator=location, excerpt=patch.excerpt)
+        if version not in allowed_versions:
+            raise ValueError("file_not_in_round")
+        try:
+            original = reader(version, coerce_locator(location))
+        except Exception as exc:
+            raise ValueError("original_unreadable") from exc
+        if original is None:
+            raise ValueError("locator_not_in_original")
+        if location["kind"] == "pdf_page" and not original.strip():
+            raise ValueError("scanned_page")
+        if "\0" in patch.excerpt or patch.excerpt not in original:
+            raise ValueError("excerpt_not_in_original")
+        if patch.action == "narrow_to_cell" and not reader.unique_operand_cell(version, old["locator"], location["cell"], patch.excerpt):
+            raise ValueError("operand_cell_not_unique")
+    return baseline
 
 
 def _patched_proof(baseline: ClauseProof, patches: Sequence[Mapping[str, Any]]) -> tuple[ClauseProof, list[dict[str, Any]]]:
@@ -462,7 +397,7 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
     if len(set(cited).difference(retained)) > MAX_EVIDENCE:
         return "too_many_sources"
     unread_locations = proof.unread_locations()
-    placeholders = proof.placeholder_counterexamples()
+    error_sources = proof.displayed_error_sources()
     blank_sources = {point.source for point in proof.proof_points() if isinstance(point, TargetDefect) and not point.source.excerpt.strip()}
     for source in cited:
         version = source.file_version_id
@@ -484,7 +419,7 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
             if file_kind in _IMAGES:
                 if locator != {"kind": "pdf_page", "page": 1}:
                     return "locator_invalid"
-            elif file_kind != "pdf" or locator["kind"] != "pdf_page" or not reader.text_at(version, locator):
+            elif file_kind != "pdf" or locator["kind"] != "pdf_page" or not (reader(version, source.locator) or "").strip():
                 return "visual_needs_image_or_text_page"
             continue
         if isinstance(source.locator, ExcelRange) and not source.excerpt:
@@ -492,14 +427,14 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
                 return "locator_not_in_original"
             continue
         try:
-            original = reader.text_at(version, locator, verbatim=True)
+            original = reader(version, source.locator)
         except Exception:
             return "original_unreadable"
         if original is None:
-            if source in placeholders and reader.excel_error(version, source.locator) == source.excerpt:
+            if source in error_sources and reader.excel_error(version, source.locator) == source.excerpt:
                 continue
             return "locator_not_in_original"
-        if locator["kind"] == "pdf_page" and not _normalize(original):
+        if locator["kind"] == "pdf_page" and not original.strip():
             return "scanned_page"
         if source not in blank_sources and not source.excerpt.strip() and locator["kind"] != "xlsx_range":
             return "evidence_missing"
@@ -530,27 +465,18 @@ def check_review(
         record: dict[str, Any] = {"clause_id": clause, "program_status": finding["status"], "reason": item.reason.strip()}
         if item.decision == "amend_evidence":
             try:
-                if item.outcomes or item.scope is not None:
+                if item.observations:
                     raise ValueError("point_edit_cannot_change_verdict")
                 if item.base_receipt != _receipt(finding, snapshot_digest):
                     raise ValueError("stale_baseline")
-                for edit, old, citation in _source_edits(finding, item.patches, reader.snapshot):
-                    _, error = check_evidence(citation, reader, unavailable, verbatim=True)
-                    if error:
-                        raise ValueError(error)
-                    if edit.action == "narrow_to_cell" and not reader.unique_operand_cell(citation.file_version_id, old["locator"], citation.locator["cell"], edit.excerpt):
-                        raise ValueError("operand_cell_not_unique")
+                baseline = _check_source_edits(finding, item.patches, reader, allowed_versions)
                 patch_dicts = [p.model_dump(exclude_none=True) for p in item.patches]
-                if finding.get("proof") is not None:
-                    baseline = ClauseProof.model_validate(finding["proof"])
-                    patched, _ = _patched_proof(baseline, patch_dicts)
-                    if source_error := _check_proof_sources(patched, reader, allowed_versions, retained=baseline.cited_sources()):
-                        raise ValueError(source_error)
-                    checked = ProofChecker.verify_clause_proof(
-                        patched, target_version=target.file_version_id, allowed_versions=allowed_versions, rule_text=rules_by_id.get(clause, ""), text_reader=reader
-                    )
-                    if not checked.ok:
-                        raise ValueError(checked.errors[0])
+                patched, _ = _patched_proof(baseline, patch_dicts)
+                if source_error := _check_proof_sources(patched, reader, allowed_versions, retained=baseline.cited_sources()):
+                    raise ValueError(source_error)
+                checked = ProofChecker.check_evidence(patched, target_version=target.file_version_id, allowed_versions=allowed_versions, rule_text=rules_by_id.get(clause, ""), text_reader=reader)
+                if not checked.ok:
+                    raise ValueError(checked.errors[0])
             except ValueError as exc:
                 records.append({**record, "decision": "rejected", "proposed_status": None, "rejection": str(exc)})
                 continue
@@ -559,70 +485,39 @@ def check_review(
         if item.decision == "confirmed":
             if item.patches or item.base_receipt is not None:
                 records.append({**record, "decision": "rejected", "proposed_status": None, "rejection": "unexpected_point_edit"})
-            elif item.outcomes or item.scope is not None:
+            elif item.observations:
                 records.append({**record, "decision": "rejected", "proposed_status": None, "rejection": "confirmation_cannot_amend"})
             else:
                 records.append({**record, "decision": "confirmed"})
             continue
 
-        proof = ClauseProof(outcomes=tuple(item.outcomes), scope=item.scope)
-        proposed_status = None if proof.status == "ERR" else proof.status
-        problem: str | None
-        if item.patches or item.base_receipt is not None:
-            problem = "unexpected_point_edit"
-        elif not item.outcomes or proof.status == "ERR":
-            problem = "outcomes_missing"
-        elif proof.status == finding["status"]:
-            problem = "point_edit_required"
-        elif reason := _protected_reason(finding):
-            problem = reason
-        else:
-            baseline = ClauseProof.model_validate(finding["proof"]) if finding.get("proof") is not None else ClauseProof(outcomes=())
-            submitted = proof
-            if proof.scope is not None and baseline.scope is not None:
-                # A saved correction includes the program's original search receipt. Only new citations are review evidence.
-                fresh = tuple(s for s in proof.scope.searched_sources if s not in baseline.scope.searched_sources)
-                submitted = proof.model_copy(update={"scope": proof.scope.model_copy(update={"searched_sources": fresh})})
-            # A reviewer only supplies the changed cells. Reuse successful witnesses of other
-            # frozen checks, then verify the entire set again against the same originals.
-            slots = {c.location_key for c in baseline.target_checks}
-            retained = tuple(s for o in baseline.outcomes if isinstance(o, (Met, NotApplicable)) for s in o.witnesses if s.location_key in slots)
-            problem = _check_proof_sources(submitted, reader, allowed_versions, retained=retained)
-            if problem is None and baseline.target_checks and proof.status == "PASS":
-                supplied = {s.location_key for s in submitted.cited_sources()}
-                outcomes = list(proof.outcomes)
-                for prior in baseline.outcomes:
-                    if isinstance(prior, (Met, NotApplicable)):
-                        # Keep the original headings and unit labels as well as unchanged cell values.
-                        kept = tuple(s for s in prior.witnesses if s.location_key not in supplied)
-                        if kept:
-                            outcomes.append(prior.model_copy(update={"witnesses": kept}))
-                proof = proof.model_copy(update={"outcomes": tuple(outcomes)})
-            if problem is None:
-                # A correction may add witnesses, but only the host supplies the original model readings.
-                proof = proof.model_copy(
-                    update={
-                        "image_readings": baseline.image_readings,
-                        "text_readings": baseline.text_readings,
-                        "optical_fields": baseline.optical_fields,
-                        "diagram_pages": baseline.diagram_pages,
-                    }
-                )
-                checked = ProofChecker.verify_clause_proof(
-                    proof,
-                    target_version=target.file_version_id,
-                    allowed_versions=allowed_versions,
-                    rule_text=rules_by_id.get(clause, ""),
-                    text_reader=reader,
-                    review_of=baseline,
-                )
-                if checked.ok and checked.proof is not None:
-                    effective = submitted if send_delta else checked.proof
-                    records.append({**record, "decision": "corrected", "status": checked.proof.status, "proof": effective.model_dump(mode="json")})
-                    continue
-                else:
-                    problem = checked.errors[0]
-        records.append({**record, "decision": "rejected", "proposed_status": proposed_status, "rejection": problem})
+        proposed_status = None
+        try:
+            if item.patches or item.base_receipt is not None:
+                raise ValueError("unexpected_point_edit")
+            if not item.observations or finding.get("proof") is None:
+                raise ValueError("observations_missing")
+            if reason := _protected_reason(finding):
+                raise ValueError(reason)
+            baseline = ClauseProof.model_validate(finding["proof"])
+            proof = review_observations(baseline, item.observations, reader)
+            proposed_status = proof.status
+            if proposed_status == finding["status"]:
+                raise ValueError("point_edit_required")
+            checked = ProofChecker.check_evidence(
+                proof,
+                target_version=target.file_version_id,
+                allowed_versions=allowed_versions,
+                rule_text=rules_by_id.get(clause, ""),
+                text_reader=reader,
+                review_of=baseline,
+            )
+            if not checked.ok or checked.proof is None:
+                raise ValueError(checked.errors[0])
+            result = {"observations": [o.model_dump(mode="json") for o in item.observations]} if send_delta else {"status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")}
+            records.append({**record, "decision": "corrected", **result})
+        except ValueError as exc:
+            records.append({**record, "decision": "rejected", "proposed_status": proposed_status, "rejection": "invalid_observation" if isinstance(exc, ValidationError) else str(exc)})
     return records
 
 
@@ -740,7 +635,7 @@ def _review_target(
     review_seconds: int,
     started: Callable[[int], None],
 ) -> dict[str, Any]:
-    from agent.execution.guest_model import ModelProtocolError
+    from agent.execution.guest_model import InvalidModelArtifact, ModelProtocolError
 
     target = snapshot.targets[index]
     started(index)
@@ -768,20 +663,22 @@ def _review_target(
             review = runner.run(stage, prompt, DeepReview, deadline)
             state = {"state": "completed", "reviews": check_review(review, target=target, program=program, reader=reader, unavailable=unavailable, send_delta=True)}
             break
-        except (ValidationError, ValueError) as exc:
-            # ModelProtocolError is a ValueError; a schema or clause-set problem gets one more try.
-            feedback = str(exc)[:1500]
+        except ValueError as exc:
             timed_out = time.monotonic() >= deadline
             state = {
                 "state": "degraded",
                 "reason": "deep_timeout" if timed_out else ("deep_review_failed" if isinstance(exc, ModelProtocolError) else "deep_review_invalid"),
-                "detail": f"{type(exc).__name__}: {exc}"[:300],
+                "detail": type(exc).__name__,
             }
-        except TimeoutError as exc:
-            state = {"state": "degraded", "reason": "deep_timeout", "detail": str(exc)[:300]}
+            # Pi owns transport retries. Only a completed review can correct its output.
+            if isinstance(exc, ModelProtocolError) and not isinstance(exc, InvalidModelArtifact):
+                break
+            feedback = str(exc)[:1500]
+        except TimeoutError:
+            state = {"state": "degraded", "reason": "deep_timeout"}
             break
         except Exception as exc:
-            state = {"state": "degraded", "reason": "deep_review_failed", "detail": f"{type(exc).__name__}: {exc}"[:300]}
+            state = {"state": "degraded", "reason": "deep_review_failed", "detail": type(exc).__name__}
             break
     state["usage"] = {"seconds": round(time.monotonic() - began, 1), "input_tokens": runner.input_tokens, "output_tokens": runner.output_tokens}
     return state
@@ -807,11 +704,8 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
         return {**base, "decision": "rejected", "proposed_status": raw["proposed_status"], "rejection": str(raw["rejection"])[:100]}
     if decision == "amended" and set(raw) == {"clause_id", "decision", "program_status", "reason", "base_receipt", "patches"}:
         proposal = ClauseReview(clause_id=base["clause_id"], reason=base["reason"], decision="amend_evidence", base_receipt=raw["base_receipt"], patches=raw["patches"])
-    elif decision == "corrected" and set(raw) == {"clause_id", "decision", "program_status", "reason", "status", "proof"}:
-        proof = ClauseProof.model_validate(raw["proof"])
-        if proof.status != raw["status"]:
-            raise ValueError("record")
-        proposal = ClauseReview(clause_id=base["clause_id"], reason=base["reason"], decision="corrected", outcomes=list(proof.outcomes), scope=proof.scope)
+    elif decision == "corrected" and set(raw) == {"clause_id", "decision", "program_status", "reason", "observations"}:
+        proposal = ClauseReview(clause_id=base["clause_id"], reason=base["reason"], decision="corrected", observations=raw["observations"])
     else:
         raise ValueError("record")
 
@@ -834,7 +728,7 @@ def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[st
 
 
 def merge_reviews(
-    snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object, reader: OriginalReader, *, criteria: Mapping[str, Mapping[str, ClauseCriteria]] | None = None
+    snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object, reader: OriginalReader, *, criteria: Mapping[str, Mapping[str, BoundObligation]]
 ) -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, Any]]]:
     """Apply checked corrections to the validated program result.
 
@@ -843,12 +737,12 @@ def merge_reviews(
     A target whose review output is malformed keeps its program result and is
     reported as not deep-reviewed.
     """
-    from audit.checker_core import validate_results
+    from audit.checker_core import validate_finding
 
     targets = {target.file_version_id: target for target in snapshot.targets}
     if not isinstance(raw, dict) or set(raw) != set(targets):
         raise ValueError("deep_output_invalid")
-    filenames = {item.file_version_id: item.filename for item in snapshot.inputs}
+    originals = {item.file_version_id: item for item in snapshot.inputs}
     unavailable = frozenset(result.get("unavailable_sources", ()))
     states: dict[str, dict[str, str]] = {}
     records: dict[tuple[str, str], dict[str, Any]] = {}
@@ -876,7 +770,6 @@ def merge_reviews(
             reviews = state["reviews"]
             if any(not isinstance(item, dict) for item in reviews) or sorted(item["clause_id"] for item in reviews) != sorted(by_clause):
                 raise ValueError("clauses")
-            merged = []
             for item in reviews:
                 finding = by_clause[item["clause_id"]]
                 try:
@@ -893,7 +786,7 @@ def merge_reviews(
                         "rejection": "invalid_proof",
                     }
                 if record["decision"] == "corrected":
-                    if _evidence_format(filenames[version]) is None:
+                    if _evidence_format(originals[version].filename) is None:
                         record = {key: record[key] for key in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record["status"], "rejection": "evidence_format"}
                     else:
                         if finding["status"] != "ERR":
@@ -901,16 +794,14 @@ def merge_reviews(
                         finding = {key: finding[key] for key in ("clause_id", "classification", "item", "priority")} | {"proof": record["proof"]}
                 elif record["decision"] == "amended":
                     finding = _amended_item(finding, record)
-                merged.append(finding)
+                if record["decision"] in {"corrected", "amended"}:
+                    finding = validate_finding(finding, target=target, originals=originals, text_reader=reader, clause_field_criteria=criteria[version])
+                    if finding["status"] != record.get("status", record["program_status"]):
+                        record = {k: record[k] for k in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record.get("status"), "rejection": "invalid_proof"}
+                        finding = by_clause[record["clause_id"]]
+                by_clause[record["clause_id"]] = finding
                 records[(version, record["clause_id"])] = {key: value for key, value in record.items() if key != "proof"}
-            validated = validate_results(merged, target=target, inputs=snapshot.inputs, text_reader=reader, clause_field_criteria=criteria.get(version) if criteria else None)
-            for row in validated["findings"]:
-                key = (version, row["clause_id"])
-                receipt = records[key]
-                if receipt["decision"] in {"corrected", "amended"} and row["status"] != receipt.get("status", receipt["program_status"]):
-                    records[key] = {k: receipt[k] for k in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": receipt.get("status"), "rejection": "invalid_proof"}
-                    row = by_clause[row["clause_id"]]
-                findings.append(row)
+            findings.extend(by_clause.values())
             states[version] = {"state": "completed"}
         except (ValueError, KeyError, TypeError) as exc:
             logger.warning("deep_review_invalid %s: %s", version, str(exc)[:200])

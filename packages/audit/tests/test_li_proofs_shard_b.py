@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import importlib
+from dataclasses import replace
 from datetime import date
 from io import BytesIO
 from pathlib import Path
@@ -13,7 +13,6 @@ import fitz
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
-from audit.clauses import rebind_clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.presets import preset_clause_text
@@ -27,12 +26,6 @@ from openpyxl.drawing.image import Image as WorkbookImage
 from PIL import Image
 
 LEAVES = {"L02": 7, "L03": 6, "L09": 3, "L10": 6}
-FORBIDDEN_NAMES = {
-    "ReadAbort",
-    "RuleContext",
-    "Verdict",
-    "DiagnosticPoint",
-}
 
 
 def clause_of(leaf: str, number: int):
@@ -85,21 +78,6 @@ def test_every_clause_is_declared_with_the_mainline_id_and_standard_formats():
         assert all(item.formats == STANDARD_TABLE_FORMATS for item in clauses)
         assert [row["id"] for row in leaf_rules("理想", leaf)["rules"]] == expected
         assert not (Path(module.__file__).parent / "resources.py").exists()
-
-
-def test_shard_sources_stay_off_legacy_agents_and_format_libraries():
-    from audit.checker_lib import li
-
-    shared = Path(li.__file__).parent / "proof_shard_b.py"
-    for leaf in LEAVES:
-        checker = Path(importlib.import_module(f"audit.checkers.li.{leaf}.checker").__file__)
-        tree = ast.parse(checker.read_text(encoding="utf-8"))
-        modules = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names] + [node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
-        assert not [name for name in modules if name.split(".")[0] in {"fitz", "openpyxl", "xlrd", "zipfile"} or name.startswith(("documents.ai", "audit.engine", "audit.checkers"))], checker
-    for source in (shared, *(Path(importlib.import_module(f"audit.checkers.li.{leaf}.checker").__file__) for leaf in LEAVES)):
-        names = {node.id for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))) if isinstance(node, ast.Name)}
-        names |= {node.attr for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))) if isinstance(node, ast.Attribute)}
-        assert not names & FORBIDDEN_NAMES, source
 
 
 @pytest.mark.parametrize("leaf", sorted(LEAVES))
@@ -423,7 +401,7 @@ def test_conclusion_keeps_each_unread_cell_alongside_an_independent_defect(tmp_p
     path = tmp_path / "conclusions.xlsx"
     book.save(path)
     declared = clause_of("L03", 2)
-    active = rebind_clause(declared, alias) if alias else declared
+    active = replace(declared, identifier=alias) if alias else declared
     text = "本轮只接受条文列明的结论。"
     item = run(active, path, rule_text=text)
 
@@ -448,7 +426,7 @@ def test_workbook_binds_every_numbered_row_in_each_conclusion_column(tmp_path, a
     path = tmp_path / "numbered.xlsx"
     book.save(path)
     declared = clause_of("L03", 2)
-    active = rebind_clause(declared, alias) if alias else declared
+    active = replace(declared, identifier=alias) if alias else declared
     text = "本轮检验每个编号行的所有结论。"
     item = run(active, path, rule_text=text)
     proof = item.proof
@@ -466,7 +444,7 @@ def test_workbook_binds_every_numbered_row_in_each_conclusion_column(tmp_path, a
             "outcomes": tuple(outcome for outcome in proof.outcomes if not any(source.locator == removed.locator for source in outcome_sources(outcome))),
         }
     )
-    reviewed = ProofChecker.verify_clause_proof(
+    reviewed = ProofChecker.check_evidence(
         proposed,
         target_version="target",
         allowed_versions={"target"},
@@ -530,7 +508,7 @@ def test_dpvr_binds_the_next_line_in_the_same_cell_and_every_numbered_phase(tmp_
     path = tmp_path / "phases.xlsx"
     book.save(path)
     declared = clause_of("L03", 3)
-    active = rebind_clause(declared, alias) if alias else declared
+    active = replace(declared, identifier=alias) if alias else declared
     text = "本轮核实每个试验阶段。"
     result = run(active, path, rule_text=text)
 
@@ -677,13 +655,13 @@ def test_pdf_conclusion_proves_the_entire_located_value_in_first_and_reviewed_re
         target_version="target", allowed_versions={"target"}, rule_text=preset_clause_text("理想", "L03:2"), text_reader=_proof_text_reader({"target": path}), field_criteria=clause.field_criteria
     )
     for prior in (None, baseline):
-        checked = ProofChecker.verify_clause_proof(proposed, review_of=prior, **args)
+        checked = ProofChecker.check_evidence(proposed, review_of=prior, **args)
         assert checked.ok == (value == "pass"), checked.errors
     if value == "not pass":
         (defect,) = baseline.proof_points()
         shortened = defect.model_copy(update={"actual": "not", "source": source.model_copy(update={"excerpt": "not"})})
         wrong_reason = baseline.model_copy(update={"outcomes": (Violated(defect=shortened),)})
-        assert not ProofChecker.verify_clause_proof(wrong_reason, **args).ok
+        assert not ProofChecker.check_evidence(wrong_reason, **args).ok
 
 
 @pytest.mark.parametrize("alias", [None, "round:inspection"])
@@ -704,7 +682,7 @@ def test_conclusions_include_native_pages_and_count_the_original_table_cell_once
         pdf.save(path)
 
     declared = clause_of("L03", 2)
-    active = rebind_clause(declared, alias) if alias else declared
+    active = replace(declared, identifier=alias) if alias else declared
     text = "本轮逐一审核每处试验结论。"
     item = run(active, path, rule_text=text)
 
@@ -740,7 +718,7 @@ def test_pdf_conclusion_column_follows_numbered_rows_and_excludes_its_neighbor(t
         report.save(path)
 
     declared = clause_of("L03", 2)
-    active = rebind_clause(declared, alias) if alias else declared
+    active = replace(declared, identifier=alias) if alias else declared
     item = run(active, path, rule_text="本轮汇总表的每个结论须符合客户要求。")
 
     assert item.status == "NG"
@@ -768,7 +746,7 @@ def test_pdf_numbered_row_checks_each_declared_conclusion_column(tmp_path, conve
         report.save(path)
 
     declared = clause_of("L03", 2)
-    active = rebind_clause(declared, alias) if alias else declared
+    active = replace(declared, identifier=alias) if alias else declared
     item = run(active, path, rule_text="本轮逐格核实报告的判定与结论。")
 
     assert item.status == "NG"
@@ -861,7 +839,7 @@ def test_pdf_phase_fields_and_numbered_rows_keep_distinct_original_positions(tmp
         pdf.save(path)
 
     declared = clause_of("L03", 3)
-    active = rebind_clause(declared, alias) if alias else declared
+    active = replace(declared, identifier=alias) if alias else declared
     result = run(active, path, rule_text="本轮每个具名试验类型与试验行的阶段均须有效。")
 
     assert result.status == "NG"

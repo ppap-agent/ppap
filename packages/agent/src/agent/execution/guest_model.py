@@ -34,6 +34,10 @@ class ModelProtocolError(ValueError):
     """The model CLI did not return a valid terminal protocol message."""
 
 
+class InvalidModelArtifact(ModelProtocolError):
+    """Pi finished successfully but its receipt or output file needs correction."""
+
+
 class ModelGrant(Artifact):
     """A short-lived local capability. It names one model per use and holds no provider key."""
 
@@ -173,11 +177,11 @@ class ModelRunner:
         except (ValueError, TypeError):
             receipt = None
         if not isinstance(receipt, dict) or receipt.get("completed") is not True or receipt != {"completed": True, "artifact": artifact}:
-            raise ModelProtocolError("Invalid artifact completion receipt")
+            raise InvalidModelArtifact("Invalid artifact completion receipt")
         try:
             output = read_json(work, (artifact,), 16 * 1024 * 1024)
         except (OSError, ValueError) as error:
-            raise ModelProtocolError("Missing or invalid stage artifact") from error
+            raise InvalidModelArtifact("Missing or invalid stage artifact") from error
         return schema.model_validate(output)
 
     def _run(self, work: Path, prompt: str, deadline: float, *, reasoning_effort: ReasoningEffort) -> dict[str, Any]:
@@ -275,7 +279,6 @@ class PiRunner(ModelRunner):
                     process.kill()
                 process.wait()
         terminal = None
-        last_assistant: dict[str, Any] = {}
         try:
             output = read_regular(logs, ("stdout.jsonl",), 16 * 1024 * 1024)
         except ValueError:
@@ -287,19 +290,12 @@ class PiRunner(ModelRunner):
                 event = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
             except ValueError:
                 raise ModelProtocolError("Invalid Pi event") from None
-            if isinstance(event, dict) and event.get("type") == "message_end" and isinstance(event.get("message"), dict):
-                last_assistant = event["message"]
             if isinstance(event, dict) and event.get("type") == "result":
                 if terminal is not None:
                     raise ModelProtocolError("Duplicate terminal model result")
                 terminal = event
         if terminal is None:
-            # A crashed runtime (for example V8 out of memory) leaves no result; its last stderr says why.
-            try:
-                tail = read_regular(logs, ("stderr.log",), 1024 * 1024).decode("utf-8", "replace").strip()[-200:]
-            except ValueError:
-                tail = ""
-            raise ModelProtocolError(f"Missing terminal model result (exit {process.returncode}){': ' + tail if tail else ''}")
+            raise ModelProtocolError(f"Missing terminal model result (exit {process.returncode})")
         # Usage and tool counts are observations. Missing counts never reject a stage.
         usage = terminal.get("usage")
         counts = [usage.get(name) if isinstance(usage, dict) else None for name in ("input_tokens", "output_tokens")]
@@ -313,8 +309,5 @@ class PiRunner(ModelRunner):
             if type(value) is int and value >= 0:
                 setattr(self, name, getattr(self, name) + value)
         if process.returncode != 0 or terminal.get("stop_reason") != "end_turn" or terminal.get("is_error") is not False or terminal.get("subtype") != "success":
-            # Provider error text is bounded and never carries the grant token (the runner redacts it).
-            reason = str(last_assistant.get("stopReason") or "")
-            error = str(last_assistant.get("errorMessage") or "")[:160]
-            raise ModelProtocolError(f"Model stage failed (turns {terminal.get('num_turns')}, last stop {reason or '-'}{': ' + error if error else ''})")
+            raise ModelProtocolError(f"Model stage failed (exit {process.returncode})")
         return terminal

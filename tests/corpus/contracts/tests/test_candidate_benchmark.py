@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
-from corpus_contracts import candidate_run
+from corpus_contracts import candidate_run, uaes_samples
 from corpus_contracts.benchmark_diff import BLOCKED, INCOMPLETE, NO_TARGET, READY, batch_recognition, category, compare, main
 from corpus_contracts.candidate_run import benchmark_batches
 from corpus_contracts.uaes_samples import Batch
@@ -108,13 +108,31 @@ def test_a_failed_comparison_file_does_not_turn_a_trial_into_an_accepted_supply_
         captured = [{**row, "batch": "submitted"} for row in [*receipts, trial]]
     else:
         batch = Batch("opaque", (tmp_path / target,), references=(tmp_path / reference,))
-        monkeypatch.setattr(candidate_run, "REPO_ROOT", tmp_path)
+        for path in (*batch.files, *batch.references):
+            path.touch()
+        monkeypatch.setattr(uaes_samples, "REPO_ROOT", tmp_path)
+        monkeypatch.setattr("worker.intake.file_validation.validate_file", lambda *_: {"state": "valid"})
+
+        def recognize(name, *_args, **_kwargs):
+            row = next(item for item in receipts if item["source"] == name)
+            return {**row, "matching_status": row["state"], "matched_rule_id": "U08" if name == target else None}
+
+        monkeypatch.setattr("worker.intake.file_analysis.analyze_file", recognize)
+        monkeypatch.setattr("product.precheck_content.precheck_content", lambda *_args, **_kwargs: [])
+        monkeypatch.setattr("agent.execution.audit_runtime.run_audit", lambda *_args, **_kwargs: pytest.fail("blocked intake started an audit"))
+        report = uaes_samples.run_batch(batch)
+        assert {(row["kind"], row["source"]) for row in report} == {("recognition", target), ("recognition", reference), ("precheck", target)}
+
+        def run_trial(snapshot, *_args, on_task):
+            on_task(0)
+            return {"findings": [{"file_version_id": snapshot.targets[0].file_version_id, "clause_id": trial["clause"], "status": trial["status"], "suggestions": trial["reason"]}]}
+
+        monkeypatch.setattr("agent.execution.audit_runtime.run_audit", run_trial)
         monkeypatch.setattr(candidate_run, "benchmark_batches", lambda _: [("submitted", batch)])
-        monkeypatch.setattr(candidate_run, "run_batch", lambda *_args: [*receipts, trial])
         leaf = BENCHMARK.parents[6] / "packages/audit/src/audit/checkers/uaes/U08"
         assert candidate_run.main([str(leaf), "--benchmark", str(tmp_path), "--json"]) == 0
         captured = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-        assert {row["kind"] for row in captured} == {"recognition", "checker_trial"}
+        assert {row["kind"] for row in captured} == {"recognition", "timing", "checker_trial"}
     report = compare(tmp_path, [write("run.jsonl", captured)])
     assert report["batches"] == {"submitted": BLOCKED}
     assert report["summary"][BLOCKED] == 1 and report["summary"]["一致"] == 0

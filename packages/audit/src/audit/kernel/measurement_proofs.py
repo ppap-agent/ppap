@@ -1,6 +1,6 @@
 """Check same-table references and variable-width measurement series."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -21,7 +21,7 @@ from audit.proofs import (
     is_blank_token,
 )
 from audit.tools.audit_ir import RawFact, Read, Unread, check_scalar
-from audit.tools.carrier_proofs import CarrierWorkbook, issue_proof, met_outcome, undetermined_unread, violated_scope
+from audit.tools.carrier_proofs import CarrierWorkbook, met_outcome, undetermined_unread, violated_scope
 from audit.tools.layout_extractors import DetailRow
 from audit.tools.measurement_formula import MeasurementFormula, MeasurementOperands
 
@@ -44,10 +44,7 @@ def _token(raw: object) -> str:
     return "".join(str(raw).split()).upper()
 
 
-def prove_references(carrier: CarrierWorkbook, rule: str, each: ColumnReferences, select: Callable[[CarrierWorkbook, str, ColumnReferences], SelectedReferences]) -> ClauseProof:
-    if carrier.issue:
-        return issue_proof(carrier, rule_text=rule, requirement=f"核对{each.field}与{each.key}")
-    selected = select(carrier, rule, each)
+def prove_references(carrier: CarrierWorkbook, rule: str, each: ColumnReferences, selected: SelectedReferences) -> ClauseProof:
     outcomes = list(selected.layout)
     for index, table in enumerate(selected.tables, 1):
         keys = {}
@@ -125,10 +122,7 @@ def _formula(
     return check_scalar(actual, criterion, point_id=point, field=field, rule_quote=rule)
 
 
-def prove_series(carrier: CarrierWorkbook, rule: str, each: RowMeasurements, select: Callable[[CarrierWorkbook, str, RowMeasurements], SelectedSeries]) -> ClauseProof:
-    if carrier.issue:
-        return issue_proof(carrier, rule_text=rule, requirement="核对测点实测列")
-    selection = select(carrier, rule, each)
+def prove_series(carrier: CarrierWorkbook, rule: str, each: RowMeasurements, selection: SelectedSeries) -> ClauseProof:
     outcomes = list(selection.layout)
     checkpoints: list[TargetCheckpoint] = []
 

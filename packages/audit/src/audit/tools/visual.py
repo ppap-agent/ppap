@@ -12,7 +12,10 @@ from typing import Any, Literal, TypeAlias, TypeVar, overload
 from documents.original import Original
 
 from audit.clause_execution import active_clause
+from audit.clauses import read_failure
 from audit.contracts import AuditInput, EvidenceSource
+from audit.engine.rule_engine.context import ReadAbort
+from audit.engine.rule_engine.context import unable as unread_field
 from audit.models import Locator, ModelObservation
 from audit.proofs import ImageReading, OpticalField
 from audit.tools.audit_ir import Read, Unread
@@ -72,23 +75,33 @@ def visual_frame(locator: Locator, *, version: str | None = None) -> EvidenceSou
     return EvidenceSource(file_version_id=version or (run.target if run else "original"), kind="visual", locator=locator)
 
 
-@overload
-def transcribe(images: list[bytes], prompt: str, schema: type[_Reading], *, name: str = "transcription", frames: tuple[EvidenceSource, ...] = (), output_correction: str | None = None) -> _Reading: ...
+def _request_image(images: list[bytes], prompt: str, response_schema: dict) -> dict:
+    from audit.engine.checkers.ocr_visual_facts import request_ocr_visual_facts
+    from audit.engine.runtime import get_runtime
+
+    runtime = get_runtime()
+    request = getattr(runtime, "read_ocr_visual_facts", None) if runtime is not None else request_ocr_visual_facts
+    if not callable(request):
+        raise VisualFactsUnavailable("当前运行环境不能读取原件图像。")
+    return request(images=images, prompt=prompt, response_schema=response_schema)
 
 
 @overload
-def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "transcription", frames: tuple[EvidenceSource, ...] = (), output_correction: str | None = None) -> dict: ...
+def transcribe(images: list[bytes], prompt: str, schema: type[_Reading], *, name: str = "transcription", frames: tuple[EvidenceSource, ...], output_correction: str | None = None) -> _Reading: ...
+
+
+@overload
+def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "transcription", frames: tuple[EvidenceSource, ...], output_correction: str | None = None) -> dict: ...
 
 
 def transcribe(
-    images: list[bytes], prompt: str, schema: dict | type[_Reading], *, name: str = "transcription", frames: tuple[EvidenceSource, ...] = (), output_correction: str | None = None
+    images: list[bytes], prompt: str, schema: dict | type[_Reading], *, name: str = "transcription", frames: tuple[EvidenceSource, ...], output_correction: str | None = None
 ) -> dict | _Reading:
     """Transcribe the supplied original images. Only an invalid answer can trigger a supplied correction."""
     from documents.ai import AIError
 
-    from audit.engine.checkers.ocr_visual_facts import request_ocr_visual_facts
-    from audit.engine.runtime import get_runtime
-
+    if not frames or len(frames) != len(images) or any(frame.kind != "visual" for frame in frames):
+        raise VisualFactsUnavailable("每幅图像都须绑定原件位置。")
     run = active_clause.get()
     operation = name if isinstance(schema, dict) else schema.__name__
     if run and run.supplied is not None:
@@ -96,19 +109,15 @@ def transcribe(
         if index >= len(run.supplied.image_readings):
             raise VisualFactsUnavailable("该原件范围没有已核实的转写。")
         reading = run.supplied.image_readings[index]
-        if reading.operation != operation or reading.frames != frames or len(frames) != len(images):
+        if reading.operation != operation or reading.frames != frames:
             raise VisualFactsUnavailable("图像范围或转写角色与本次请求不符。")
 
         def response(instructions: str):
             return reading.facts
     else:
-        runtime = get_runtime()
-        request = getattr(runtime, "read_ocr_visual_facts", None) if runtime is not None else request_ocr_visual_facts
-        if not callable(request):
-            raise VisualFactsUnavailable("当前运行环境不能读取原件图像。")
 
         def response(instructions: str):
-            return request(images=images, prompt=instructions, response_schema=response_schema)
+            return _request_image(images, instructions, response_schema)
 
     from jsonschema import Draft202012Validator
     from pydantic import ValidationError
@@ -130,7 +139,7 @@ def transcribe(
                 raise AIError("invalid_output")
             result = raw
             data = raw
-        if run and frames:
+        if run:
             run.image_readings.append(ImageReading(operation=operation, frames=frames, facts=data))
         return result
 
@@ -270,3 +279,14 @@ class OpticalReads:
         if item.value is None:
             return Unread("原件位置未证实该字段的读取值", item.source)
         return Read(item.value, item.source)
+
+
+def read_visual_fields(item: AuditInput, fields: dict[str, str], *, native: bool, existential_fields: Collection[str] = ()) -> tuple[VisualReading, ReadAbort | None]:
+    """Keep located facts when a visual read stops or the model is unavailable."""
+    try:
+        reading = observe(item, fields, operation="uaes_original_visual_facts", existential_fields=existential_fields)
+    except VisualReadError as exc:
+        cause = exc.cause
+        reading = VisualReading(dict.fromkeys(fields), frozenset(), exc.sources)
+        return reading, read_failure(cause, native=native)
+    return reading, unread_field(reading.unavailable_reason) if reading.unavailable_reason is not None else None

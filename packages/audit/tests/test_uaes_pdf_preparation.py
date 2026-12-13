@@ -14,7 +14,7 @@ def verified(item, original):
     proof = item.proof
     assert isinstance(proof, ClauseProof) and proof.status == item.status and not item.diagnostic_points
     rule_text = next(clause.text for clause in preset_rule("UAES", "U08").clauses if clause.id == item.clause_id)
-    checked = ProofChecker.verify_clause_proof(proof, target_version=original.file_version_id, allowed_versions={original.file_version_id}, rule_text=rule_text)
+    checked = ProofChecker.check_evidence(proof, target_version=original.file_version_id, allowed_versions={original.file_version_id}, rule_text=rule_text)
     assert checked.ok, checked.errors
     return proof
 
@@ -135,7 +135,7 @@ def test_unresolved_graphic_control_cell_does_not_hide_plain_row_without_spc(tmp
     (unread,) = gap.sources
     assert unread.locator == PdfPage(page=1, region=(770, 140, 895, 180)) and not unread.excerpt
     rule = next(clause.text for clause in preset_rule("UAES", "U08").clauses if clause.id == "CP:5")
-    checked = ProofChecker.verify_clause_proof(proof, target_version="cp-proof", allowed_versions={"cp-proof"}, rule_text=rule, text_reader=proof_text_reader({"cp-proof": path}))
+    checked = ProofChecker.check_evidence(proof, target_version="cp-proof", allowed_versions={"cp-proof"}, rule_text=rule, text_reader=proof_text_reader({"cp-proof": path}))
     assert checked.ok, checked.errors
     assert "其中1行" in item.suggestions and "另有待核实项" in item.suggestions
     assert any(source.excerpt == "卡尺检查" and source.file_version_id == "cp-proof" for source in item.evidence.sources)
@@ -170,9 +170,7 @@ def test_only_a_readable_native_heading_can_rule_out_the_other_resource_column(t
     result = clause_1(Original("plan", path))
     assert result.status == expected, result.suggestions
     proof = verified(result, Original("plan", path))
-    checked = ProofChecker.verify_clause_proof(
-        proof, target_version="plan", allowed_versions={"plan"}, rule_text=preset_rule("UAES", "U08").clauses[0].text, text_reader=proof_text_reader({"plan": path})
-    )
+    checked = ProofChecker.check_evidence(proof, target_version="plan", allowed_versions={"plan"}, rule_text=preset_rule("UAES", "U08").clauses[0].text, text_reader=proof_text_reader({"plan": path}))
     assert checked.ok, checked.errors
     if expected == "NG":
         (failure,) = [outcome.defect for outcome in proof.outcomes if isinstance(outcome, Violated)]

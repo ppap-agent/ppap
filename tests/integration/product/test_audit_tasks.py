@@ -353,28 +353,14 @@ def matched_task(task_system, released_control_plan):
     return client, worker, f"/audit-tasks/{task['id']}", body, rule
 
 
-PART_NUMBER_CHECKER = """from openpyxl import load_workbook
-from audit.clauses import clause, clause_rule_text, quote_clause
-from audit.contracts import EvidenceSource
-from audit.models import ExcelCell
-from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Violated
+PART_NUMBER_CHECKER = """from audit.clauses import clause
+from audit.proofs import FilledGrid
+from audit.tools.carrier_proofs import GridLayout
+from audit.kinds import PpapDocumentType
 
-@clause("1", title="必须填写零件号")
-def check(doc, batch):
-    book = load_workbook(doc.path, read_only=True)
-    try:
-        sheet = book.active
-        header = str(sheet["C1"].value or "").strip()
-        val = str(sheet["C2"].value or "").strip()
-        present = header == "零件号" and bool(val)
-        source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet.title, cell="C1"), excerpt=header)
-        if present:
-            return ClauseProof(outcomes=(Met(witnesses=(source,), summary="已核对C1零件号表头与C2必填字段"),))
-        quote = quote_clause(clause_rule_text(doc, batch))
-        defect = ScopeDefect(point_id="part-number", scope=ReadScope(total=1, checked=1), requirement="必须填写零件号", observation="未填写零件号", rule_quote=quote, sources=(source,))
-        return ClauseProof(outcomes=(Violated(defect=defect),))
-    finally:
-        book.close()
+@clause("1", title="必须填写零件号", obligations=FilledGrid("理想","零件号",(("零件号",range(1,3)),),range(3,4),"all"))
+def check():
+    return GridLayout(PpapDocumentType.CONTROL_PLAN,("Sheet",))
 """
 
 

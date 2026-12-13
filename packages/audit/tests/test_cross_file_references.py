@@ -2,13 +2,13 @@
 
 import fitz
 import pytest
-from audit.checker_lib.nio.proof_shard_c import cross_rows
 from audit.contracts import (
     AuditInput,
     GroupContextInput,
     RuleInput,
 )
 from audit.customer_leaves import leaf_rules
+from audit.kernel.process_register import cross_rows
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, PdfCell
 from audit.tools.carrier_proofs import open_carrier_workbook

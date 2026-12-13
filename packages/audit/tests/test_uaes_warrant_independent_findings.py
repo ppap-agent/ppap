@@ -20,7 +20,7 @@ def checked_proof(result, doc, *peers):
     assert isinstance(proof, ClauseProof)
     text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U17")["rules"] if rule["id"] == result.clause_id)
     versions = (doc.file_version_id, *(peer.audit_id for peer in peers))
-    checked = ProofChecker.verify_clause_proof(proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
+    checked = ProofChecker.check_evidence(proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
     assert checked.ok, checked.errors
     assert proof.status == result.status
     return proof

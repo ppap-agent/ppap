@@ -25,7 +25,7 @@ def test_the_material_number_is_transcribed_only_from_its_own_field(tmp_path, mo
         return {**dict.fromkeys(response_schema["schema"]["required"]), "part": part, "name": "机加工壳体", "version": "01"}
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", transcribe)
-    with read_plan(Original("plan", cp), batch) as (read, _):
+    with read_plan(Original("plan", cp), batch) as read:
         facts = read._drawing_pdf(item)
         assert facts["part"] == ({part} if part else set())
         assert facts["name"] == {"机加工壳体"}

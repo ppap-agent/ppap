@@ -19,7 +19,6 @@ from audit.checker_lib.uaes.resources.traceability import (
     UNFILLED_MARKS,
 )
 from audit.checker_lib.uaes.tables import PLACEHOLDERS
-from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import ReadAbort
 from audit.evidence import cell_locator
@@ -28,6 +27,7 @@ from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.compare import compact
 from audit.tools.label_binding import bind_label
 from audit.tools.read import FormText
+from audit.tools.visual import read_visual_fields
 
 NUMBERING = re.compile(r"^[\(（]?\d+[\.．、\)）]?")
 
@@ -95,6 +95,7 @@ class AreaFinding:
 
 @dataclass
 class AreaFindings:
+    values: dict[str, list[EvidenceSource]] = field(default_factory=dict)
     missing: list[AreaFinding] = field(default_factory=list)
     untitled: list[AreaFinding] = field(default_factory=list)
     holes: list[AreaFinding] = field(default_factory=list)
@@ -210,7 +211,7 @@ class TraceTable:
                 self.cell(reads, point)
             elif not _title(raw) and _substance(value, self.headers, self.areas_spec[area]):
                 data.append(point)
-                self.cell(reads, point)
+                result.values.setdefault(area, []).extend(self.cell(reads, point))
             else:
                 labels.append(point)
         drawings = [visual_region(shape) for shape in self.data.get("visual_evidence", [])]

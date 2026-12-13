@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 
 import pytest
-from audit.checker_lib.psw import open_warrant, warrant_fields
+from audit.checker_lib.psw import WARRANT, warrant_fields
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell
 from audit.tools.audit_ir import Read
+from audit.tools.carrier_proofs import open_carrier_workbook
 from corpus_contracts.core_round import bind_suite, leaf_suite
 from corpus_contracts.psw_cross_format_regression import (
     DifferenceKind,
@@ -77,9 +78,15 @@ def _controlled_visual_facts(response_schema, image_count, prompt=""):
 
 def _key_fields(path: Path) -> dict[str, str]:
     roles = {"part_number": "理想汽车零件号", "supplier": "供应商名称/供应商代码", "weight": "重量(kg)"}
-    with open_warrant(Original("key-fields", path)) as carrier:
-        fields = warrant_fields(carrier, tuple(roles.values()))
-        return {key: str(fact.raw).strip() if isinstance(fact := fields[role], Read) else "" for key, role in roles.items()}
+    with open_carrier_workbook(Original("key-fields", path), doc_type=PpapDocumentType.PSW) as carrier:
+        sheets, _ = carrier.select_sheets(include=WARRANT.titles, exclude=WARRANT.exclude, fallback_all=True)
+        forms = [warrant_fields(carrier, sheet, tuple(roles.values())) for sheet in sheets]
+        result = {}
+        for key, role in roles.items():
+            values = {str(fact.raw).strip() for form in forms if isinstance(fact := form[role], Read) and fact.raw is not None and str(fact.raw).strip()}
+            assert len(values) == 1, f"{role} 应能从原件唯一确定"
+            result[key] = values.pop()
+        return result
 
 
 def test_real_xlsx_pdf_pair_runs_extraction_and_audit_before_comparison(monkeypatch: pytest.MonkeyPatch) -> None:

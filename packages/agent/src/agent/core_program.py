@@ -300,6 +300,7 @@ class CoreRuntime:
             work, inputs = root / "work", root / "inputs"
             work.mkdir()
             audit_at = datetime.now()
+            criteria = _host_criteria(snapshot, programs, audit_at)
             job = write_audit_manifest(
                 inputs, snapshot, sources, programs, audit_at=audit_at, analysis_mode=analysis_mode, allow_model_calls=allow_model_calls, unavailable_sources=context.unavailable_sources
             )
@@ -326,7 +327,6 @@ class CoreRuntime:
                 raise DeepError("deep_output_invalid")
             # The program result is validated exactly as in a standard audit, then checked corrections apply.
             reader = OriginalReader(snapshot, sources, root, audit_at=audit_at)
-            criteria = _host_criteria(snapshot, programs, audit_at)
             validated = _validate_output(snapshot, result, reader=reader, criteria=criteria, unavailable_sources=context.unavailable_sources)
             if raw_deep is None:
                 return validated, None, {}

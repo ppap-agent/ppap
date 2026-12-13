@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from corpus_contracts.benchmark_diff import READY, batch_recognition
 from corpus_contracts.oracle import REPO_ROOT, customer_rules, suite_sources
 
 SAMPLES = REPO_ROOT / "assets/uaes/samples"
@@ -106,10 +107,11 @@ def precheck_actual(precheck: dict[str, Any], metadata: dict[str, Any], file_ver
     }
 
 
-def run_batch(batch: Batch, suites: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def run_batch(batch: Batch, suites: dict[str, Any] | None = None, *, allow_partial_trial: bool = False) -> list[dict[str, Any]]:
     """按产品路径提交一批，返回报告行：每份提交文件一行识别；本批 ``files`` 每份一行预检、一行检查用时，每个条款一行审核结论。
 
-    ``suites`` 按目录叶子路径给出要运行的检查程序；不给时用人工真值所对应的冻结版本。"""
+    ``suites`` 按目录叶子路径给出要运行的检查程序；不给时用人工真值所对应的冻结版本。
+    识别未齐备时仅返回识别和预检。基准可显式试跑已匹配文件，结果只记为 ``checker_trial``。"""
     from agent.execution.audit_runtime import run_audit
     from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
     from audit.standard_suites import library_revision
@@ -182,6 +184,10 @@ def run_batch(batch: Batch, suites: dict[str, Any] | None = None) -> list[dict[s
         for identity in sorted(reported)
     ]
 
+    trial = batch_recognition([row["state"] for row in recognitions]) != READY
+    if trial and not allow_partial_trial:
+        return report
+
     suites = suites if suites is not None else suite_sources()
     inputs: list[FrozenInput] = []
     targets: list[FrozenTarget] = []
@@ -237,7 +243,7 @@ def run_batch(batch: Batch, suites: dict[str, Any] | None = None) -> list[dict[s
     for finding in result["findings"]:
         identity, clause = finding["file_version_id"], str(finding["clause_id"])
         if identity in reported:
-            where: dict[str, Any] = {"kind": "finding", "batch": batch.label, "source": str(sources[identity].relative_to(REPO_ROOT)), "clause": clause}
+            where: dict[str, Any] = {"kind": "checker_trial" if trial else "finding", "batch": batch.label, "source": str(sources[identity].relative_to(REPO_ROOT)), "clause": clause}
             status, reason = finding.get("status"), str(finding.get("suggestions") or "")
             report.append({**where, "status": status, "severity": severity.get((identity, clause)), "reason": reason})
     return report

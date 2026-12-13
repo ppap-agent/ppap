@@ -21,7 +21,7 @@ def verified(result, target, **peers):
     rule_text = next(clause.text for clause in preset_rule("UAES", "U10").clauses if clause.id == result.clause_id)
 
     originals = {target.name: target, **peers}
-    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=proof_text_reader(originals))
+    checked = ProofChecker.check_evidence(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=proof_text_reader(originals))
     assert checked.ok, checked.errors
     return proof
 
@@ -289,7 +289,7 @@ def test_review_cannot_reopen_a_matching_grade_by_citing_one_readable_operand(sp
     proposed = ClauseProof(outcomes=(Undetermined(gap=gap),))
     files = {specification.name: specification, "drawing-version": drawing}
     rule = next(rule for rule in preset_rule("UAES", "U10").clauses if rule.id == "MSPEC:1")
-    reviewed = ProofChecker.verify_clause_proof(proposed, target_version=specification.name, allowed_versions=set(files), rule_text=rule.text, text_reader=proof_text_reader(files), review_of=baseline)
+    reviewed = ProofChecker.check_evidence(proposed, target_version=specification.name, allowed_versions=set(files), rule_text=rule.text, text_reader=proof_text_reader(files), review_of=baseline)
     assert not reviewed.ok
 
 
@@ -320,5 +320,5 @@ def test_one_proven_material_conflict_cannot_hide_a_second_counterpart(specifica
     files = {specification.name: specification, **peers}
     text = next(r.text for r in preset_rule("UAES", "U10").clauses if r.id == "MSPEC:1")
     for prior in (None, baseline):
-        checked = ProofChecker.verify_clause_proof(reduced, target_version=specification.name, allowed_versions=set(files), rule_text=text, text_reader=proof_text_reader(files), review_of=prior)
+        checked = ProofChecker.check_evidence(reduced, target_version=specification.name, allowed_versions=set(files), rule_text=text, text_reader=proof_text_reader(files), review_of=prior)
         assert not checked.ok, checked.errors

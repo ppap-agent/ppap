@@ -127,7 +127,10 @@ class _Requests:
                 body = sent.pop("body")
                 sent.pop("lease"), sent.pop("thread")
                 reasoning = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
-                status = (failure or {}).get("provider_status") or (failure or {}).get("error_type") if failure else None
+                status = None
+                if failure:
+                    status = failure["provider_status"] if failure.get("error_type") == "ProviderStatus" else failure.get("error_type")
+                    sent["transport_failure"] = failure
                 requests.done.append({**sent, "seconds": round(time.monotonic() - sent["at"], 1), "failure": status, "model": body.get("model"), "effort": reasoning.get("effort"), "usage": usage})
 
         def on_usage(grants, lease, usage):
@@ -166,6 +169,7 @@ class _Requests:
                     # From sending to settling, including time queued for one of the gateway's slots; a failure names the provider status or error.
                     "seconds": request["seconds"],
                     "failure": request["failure"],
+                    **({"transport_failure": request["transport_failure"]} if "transport_failure" in request else {}),
                 }
             )
         return out
@@ -177,6 +181,7 @@ def run_batches(revision: str, names: list[str], shard: tuple[int, int], out: Pa
     from agent.execution.isolation import ContainerRuntime, RuntimeConfig, local_gateway
     from agent.run import ExecutionContext
     from audit.standard_suites import predefined_directory_suites
+    from corpus_contracts.benchmark_diff import READY, batch_recognition
     from corpus_contracts.candidate_run import benchmark_batches
     from corpus_contracts.replay import Recorder, install
     from corpus_contracts.uaes_samples import run_batch
@@ -291,6 +296,9 @@ def run_batches(revision: str, names: list[str], shard: tuple[int, int], out: Pa
                 patch.setattr(audit_runtime, "run_audit", deep_audit)
                 with model_access_scope(selection.access):
                     found = run_batch(batch, suites)
+                readiness = batch_recognition([row["state"] for row in found if row["kind"] == "recognition"])
+                if readiness != READY:
+                    line["error"] = readiness
                 for row in found:
                     row = {**row, "batch": name}
                     if row["kind"] == "finding":
@@ -310,13 +318,13 @@ def run_batches(revision: str, names: list[str], shard: tuple[int, int], out: Pa
                     if row["kind"] in {"finding", "recognition", "timing"}:
                         rows.append(row)
             except Exception as exc:  # noqa: BLE001 — one batch never stops the others; its rows stay "没有输出".
-                failures += 1
                 requests.take(_Timeline())
                 line.update(error=f"{type(exc).__name__}: {str(exc)[:300]}", trace=traceback.format_exc()[-2000:])
             finally:
                 patch.undo()
                 line["recognition_live_calls"] = len(recorder.pending)
                 recorder.finish(keep=False)
+            failures += int("error" in line)
             line.update(seconds=round(time.monotonic() - started, 1), **{key: current[key] for key in ("audit_seconds", "targets", "requests") if key in current})
             with (out / "results.jsonl").open("a", encoding="utf-8") as stream:
                 stream.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in [*rows, line])
@@ -369,16 +377,25 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
 
 def summarize(lines: list[dict], benchmark: Path, prices: dict) -> dict:
     """The program's and the reviewed verdicts beside the reference judgments, over the benchmark's fixed expected rows."""
-    from corpus_contracts.benchmark_diff import CATEGORIES, category
+    from corpus_contracts.benchmark_diff import CATEGORIES, INCOMPLETE, READY, batch_readiness, category
 
     expected = _jsonl(benchmark / "expected-rows.jsonl")
     reference = {(row["batch"], row["file"], row["clause"]): row for row in _jsonl(benchmark / "reference-judgments.jsonl")}
     findings = {(row["batch"], row["source"], row["clause"]): row for row in lines if row.get("kind") == "finding"}
-    deep_lines = [line for line in lines if line.get("kind") == "deep"]
+    recognition = {(row["batch"], row["source"]): row for row in lines if row.get("kind") == "recognition"}
+    readiness = batch_readiness(_jsonl(benchmark / "file-inventory.jsonl"), recognition)
+    deep_lines = []
+    for line in lines:
+        if line.get("kind") != "deep":
+            continue
+        intake = readiness.get(line["batch"], INCOMPLETE)
+        if not line.get("error") and intake != READY:
+            line = {**line, "error": intake}
+        deep_lines.append(line)
     failed = [line for line in deep_lines if line.get("error")]
     # A failed round has no verdicts to compare; its rows are counted apart, its spend stays in the totals.
     ran = {line["batch"] for line in deep_lines if not line.get("error")}
-    targets = [target for line in deep_lines for target in line.get("targets", [])]
+    targets = [target for line in deep_lines if not line.get("error") for target in line.get("targets", [])]
     requests = [request for line in deep_lines for request in line.get("requests", [])]
     totals: Counter[str] = Counter()
     program_categories: Counter[str] = Counter()

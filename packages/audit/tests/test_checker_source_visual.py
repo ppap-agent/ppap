@@ -316,18 +316,22 @@ def test_any_detected_seal_cannot_prove_an_undeclared_complete_predicate(tmp_pat
 
 
 def test_visual_operation_binds_output_type_and_retries_only_invalid_data():
-    from audit.models import ModelObservation
-    from audit.tools.visual import transcribe
+    from audit.models import ModelObservation, PdfPage
+    from audit.tools.visual import VisualFactsUnavailable, transcribe, visual_frame
+
+    frames = (visual_frame(PdfPage(page=1)),)
 
     class Stamp(ModelObservation):
         present: bool | None
 
     reader = Mock(side_effect=[{"present": "false"}, {"present": None}, {"present": False, "verdict": "PASS"}])
     with bind_runtime(SimpleNamespace(read_ocr_visual_facts=reader)):
-        result = transcribe([b"page"], "只读印章", Stamp, output_correction="重读")
+        with pytest.raises(VisualFactsUnavailable):
+            transcribe([b"page"], "只读印章", Stamp, frames=())
+        result = transcribe([b"page"], "只读印章", Stamp, frames=frames, output_correction="重读")
         assert result.present is None
         assert reader.call_count == 2
         assert reader.call_args.kwargs["response_schema"]["schema"] == Stamp.model_json_schema()
         with pytest.raises(AIError, match="invalid_output"):
-            transcribe([b"page"], "只读印章", Stamp)
+            transcribe([b"page"], "只读印章", Stamp, frames=frames)
     assert reader.call_count == 3

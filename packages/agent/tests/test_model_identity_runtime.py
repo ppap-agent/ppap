@@ -148,12 +148,13 @@ def test_configuration_change_after_grant_is_known_no_send(change):
         assert receipt["transport_failure"]["error_type"] == "ModelUnavailable"
 
 
-def test_redirect_does_not_send_any_request_to_another_endpoint():
+@pytest.mark.parametrize(("status", "expected"), [(307, 502), (401, 401), (402, 402), (403, 403), (429, 429), (500, 502)])
+def test_provider_errors_do_not_redirect_or_disguise_permanent_rejections_as_transient(status, expected):
     chosen = access("alice")
     with patch("agent.execution.gateway.http.client.HTTPSConnection") as upstream, gateway() as server:
-        upstream.return_value.getresponse.return_value = response(status=307)
+        upstream.return_value.getresponse.return_value = response(status=status)
         execution, token = issue(server.grants, chosen, lambda purpose: chosen)
-        assert post(server, token, chosen.model)[0] == 502
+        assert post(server, token, chosen.model)[0] == expected
         assert upstream.call_count == upstream.return_value.request.call_count == 1
         assert server.grants.usage(execution)["usage_known"] is False
 

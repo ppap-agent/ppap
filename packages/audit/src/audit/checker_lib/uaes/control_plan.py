@@ -29,12 +29,11 @@ from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import DrawnDimension, dimension_text, read_dimension, shown_number, transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
-from audit.clauses import Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
+from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.models import ModelObservation, PdfCell, PdfPage
-from audit.proofs import ClauseProof, ReadScope, RelationCheckpoint, RelationCriterion, ScopeDefect, Undetermined, UnreadGap, ValueComparison, Violated
+from audit.proofs import RelationCriterion, UnreadGap, ValueComparison
 from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, original_name, related_files, version_of
 from audit.tools.compare import compact, same_unique
@@ -449,7 +448,7 @@ def _read_rows(task, rows, instruction, model):
             i, k, _ = keys[f.source]
             output[i].append(f.model_copy(update={"source": k}))
     except ReadAbort as exc:
-        if exc.decision != Decision.UNABLE:
+        if not exc.unread:
             raise
         return [None] * len(rows)
     return [output[indices[tuple(row.items())]] for row in rows]
@@ -622,18 +621,27 @@ FORMATS = frozenset({".docx", ".pdf", ".xls", ".xlsm", ".xlsx"})
 
 
 @contextmanager
-def read_plan(doc: Original, batch: GroupContextInput) -> Iterator[tuple[PlanFacts, Finish] | PreparedProof]:
-    # DOCX is a recognized original, but this reader cannot obtain a table from it.
-    if doc.path.suffix.lower() == ".docx":
-        gap = UnreadGap(point_id="docx-unsupported", scope_label="DOCX原件", reason="检查程序不能按本条款读取DOCX格式的原件，需人工复核。")
-        yield PreparedProof(proof=ClauseProof(outcomes=(Undetermined(gap=gap),)), priority="P1")
-        return
+def read_plan(doc: Original, batch: GroupContextInput) -> Iterator[PlanFacts]:
     with open_tables(doc, PLAN_LAYOUT, resources.PDF_SPECS, ("控制计划",)) as tables:
         read = PlanFacts(doc, batch, tables)
         try:
-            yield read, read.finish
+            yield read
         finally:
             read.close()
+
+
+class PartPair(NamedTuple):
+    point_id: str
+    document: str
+    left: Read[str]
+    right: Read[str]
+
+
+class PlanTableSearch(NamedTuple):
+    point_id: str
+    quote: str
+    total: int
+    regions: tuple[EvidenceSource, ...]
 
 
 class PlanFacts(TableRead):
@@ -645,7 +653,7 @@ class PlanFacts(TableRead):
         self._drawn_dimensions: dict[bytes, DrawnDimension] = {}
         self._pdf_dimensions: dict[tuple[str, int, tuple], tuple[str, str, str, str | None] | None] = {}
         self._pdf_pictures: dict[tuple[str, int], list] = {}
-        self.peer_checks: list[RelationCheckpoint | Violated | Undetermined] = []
+        self.peers: list[PartPair | PlanTableSearch | UnreadGap] = []
 
     section = staticmethod(required_section)
     transcribe = staticmethod(transcribe_field)
@@ -724,7 +732,7 @@ class PlanFacts(TableRead):
         return ()
 
     def plan_sheets(self, ctx: RuleContext) -> list[Sheet]:
-        sheets = Table(ctx).find_sheets("控制计划", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
+        sheets = Table(ctx).find_sheets("控制计划") if ctx.workbook is not None else []
         if not sheets:
             if unread := self.unread_pages():
                 raise unable(f"原件第{'、'.join(map(str, unread))}页没有文字层，检查程序未能读取控制计划表格，需人工复核。")
@@ -838,11 +846,9 @@ class PlanFacts(TableRead):
             right = next((s for part, s in anchors if part == value and value in s.excerpt), None)
             if left is None or right is None:
                 sources = tuple(dict.fromkeys((*own, *(s for _, s in anchors))))
-                self.peer_checks.append(
-                    Undetermined(gap=UnreadGap(point_id=point_id, merge_scope="batch", scope_label="零件号", reason=f"控制计划与《{label}》的零件号未能在两份原件中分别定位。", sources=sources))
-                )
+                self.peers.append(UnreadGap(point_id=point_id, merge_scope="batch", scope_label="零件号", reason=f"控制计划与《{label}》的零件号未能在两份原件中分别定位。", sources=sources))
             else:
-                self.peer_checks.append(PART_IDENTITY[label].checkpoint(point_id, "零件号", left=Read(mine, left), right=Read(value, right)))
+                self.peers.append(PartPair(point_id, label, Read(mine, left), Read(value, right)))
 
     def counterpart(self, ctx: RuleContext, kind: str, label: str, document: Any, mine: str, *, required: bool = True) -> tuple[Any | None, str]:
         """Select the original for this part. Record supply or identity findings only for required files."""
@@ -880,7 +886,7 @@ class PlanFacts(TableRead):
         """Only the document's explicit identity role establishes its submitted part."""
         aliases = dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"]
         with self.reading(item, document.PDF_SPECS, tuple(sheet.canonical_name for sheet in document.DOCUMENT[0])):
-            sheets = [s for layout in document.DOCUMENT[0] for s in Table(ctx).find_sheets(layout.canonical_name, on_missing=Decision.IGNORE)]
+            sheets = [s for layout in document.DOCUMENT[0] for s in Table(ctx).find_sheets(layout.canonical_name)]
             # A purchase plan without the optional PGQP1 sheet can still identify itself on its cover.
             sheets = sheets or [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
             parts = set()
@@ -891,7 +897,7 @@ class PlanFacts(TableRead):
                     try:
                         ends.append(sheet.section(section.canonical_name).resolved.header_row)
                     except ReadAbort as stop:
-                        if stop.decision not in (Decision.NG, Decision.UNABLE):
+                        if not (stop.missing or stop.unread):
                             raise
                 # Without a readable detail table retain explicit header facts; never scan unlabelled IDs.
                 end = min(ends) - 1 if ends else None
@@ -1004,7 +1010,7 @@ class PlanFacts(TableRead):
         return [name for name in dict.fromkeys(row.operation for row in self.plan(ctx)) if name]
 
     def counterpart_sheets(self, ctx: RuleContext, name: str, label: str) -> list[Sheet]:
-        sheets = Table(ctx).find_sheets(name, on_missing=Decision.IGNORE)
+        sheets = Table(ctx).find_sheets(name)
         if not sheets:
             raise unable(f"同批次{label}未能读出表格（未定位到其表头），检查程序未能比对，需人工复核。")
         return sheets
@@ -1027,7 +1033,7 @@ class PlanFacts(TableRead):
     def important(self, ctx, plan):
         items = []
         with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
-            for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
+            for sheet in Table(ctx).find_sheets("PGQP1"):
                 for row in self.characteristic_rows(self.section(sheet, "重要特性区")):
                     name, spec, op, grade = self.characteristic(row)
                     if name:
@@ -1042,24 +1048,7 @@ class PlanFacts(TableRead):
         sheets = [Sheet(self.scope, ws) for ws in self.scope.workbook.worksheets]
         regions = [checked_text_range(self, sheet, 1, 1, *sheet_extent(sheet)) for sheet in sheets if sheet_extent(sheet) == (sheet.ws.max_row, sheet.ws.max_column)]
         searched = tuple(s for s in regions if s is not None)
-        if not searched or len(searched) != len(sheets):
-            self.peer_checks.append(
-                Undetermined(gap=UnreadGap(point_id=key, merge_scope="batch", scope_label="采购件质量计划中的 PGQP1 表", reason="原件的表格范围未能完整定位，无法确认缺表。", sources=searched))
-            )
-            return
-        self.peer_checks.append(
-            Violated(
-                defect=ScopeDefect(
-                    point_id=key,
-                    merge_scope="batch",
-                    requirement="在已提交的采购件质量计划中提供 PGQP1 表",
-                    observation="已提交的采购件质量计划中没有 PGQP1 表",
-                    rule_quote=quote,
-                    scope=ReadScope(total=len(sheets), checked=len(searched), searched_sources=searched),
-                    sources=searched,
-                )
-            )
-        )
+        self.peers.append(PlanTableSearch(key, quote, len(sheets), searched))
 
     def plan_only(self, ctx: RuleContext, *, table_quote: str) -> tuple[Any | None, str]:
         files = self.batch_files(_PGQP1)
@@ -1071,7 +1060,7 @@ class PlanFacts(TableRead):
         if item is None:
             return None, why
         with self.reading(item, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
-            if not Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
+            if not Table(ctx).find_sheets("PGQP1"):
                 if gap := self.facts.coverage_gap(item):
                     raise unable(gap)
                 self.missing_plan_table(item, table_quote)
@@ -1175,7 +1164,7 @@ class PlanFacts(TableRead):
         """(name, spec, place, sampling text) of each PGQP1 important characteristic: its process control cells."""
         items = []
         with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
-            for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
+            for sheet in Table(ctx).find_sheets("PGQP1"):
                 section = self.section(sheet, "重要特性区")
                 header = section.resolved.header_row
                 _height, width = sheet_extent(sheet)
@@ -1214,7 +1203,7 @@ class PlanFacts(TableRead):
         rows = []
         found_table = False
         with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
-            for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
+            for sheet in Table(ctx).find_sheets("PGQP1"):
                 height, width = sheet_extent(sheet)
                 cells = sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)
 
@@ -1288,7 +1277,7 @@ class PlanFacts(TableRead):
         try:
             mine = self.part_number(ctx)
         except ReadAbort as stop:
-            if stop.decision == Decision.UNABLE and missing:
+            if stop.unread and missing:
                 return {}, missing, notes, []
             raise
         found, unknown = {}, []
@@ -1298,7 +1287,7 @@ class PlanFacts(TableRead):
             try:
                 item, why = self.counterpart(ctx, kind, label, layout, mine, required=kind in required)
             except ReadAbort as stop:
-                if stop.decision != Decision.UNABLE:
+                if not stop.unread:
                     raise
                 unknown.append(stop.message.removesuffix("，需人工复核。").rstrip("。"))
                 continue
@@ -1310,7 +1299,7 @@ class PlanFacts(TableRead):
                 continue
             if heading := tables.get(kind):
                 with self.reading(item, layout.PDF_SPECS, tuple(sheet.canonical_name for sheet in layout.DOCUMENT[0])):
-                    if not Table(ctx).find_sheets(heading, on_missing=Decision.IGNORE):
+                    if not Table(ctx).find_sheets(heading):
                         if gap := self.facts.coverage_gap(item):
                             unknown.append(gap)
                         elif table_quote and kind in required:
@@ -1514,7 +1503,7 @@ class PlanFacts(TableRead):
                     cache[key] = ("open", set(), f"{original_name(item)}不是可读取标题栏的格式")
             except ReadAbort as stop:
                 # A technical read failure stays one; only an unread identity leaves the drawing open.
-                if stop.decision != Decision.UNABLE:
+                if not stop.unread:
                     raise
                 cache[key] = ("open", set(), stop.message)
         return cache[key]

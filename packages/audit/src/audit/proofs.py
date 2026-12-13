@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from enum import IntEnum, StrEnum
+from enum import Enum, IntEnum, StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
@@ -16,7 +16,8 @@ from pydantic import Field, JsonValue, StrictBool, StrictStr, field_validator, m
 
 from audit.clause_execution import record_checkpoint
 from audit.engine.checkers.date_utils import deadline_values, normalize_excel_date
-from audit.models import Artifact, EvidenceSource, ExcelRange, Locator, _Text
+from audit.kinds import PpapDocumentType
+from audit.models import Artifact, EvidenceSource, ExcelCell, ExcelRange, Locator, _Text
 from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width, split_tokens
 from audit.tools.measurement_formula import BoundFormula, BoundOperands, MeasurementFormula
 from audit.tools.pfmea_scores import PfmeaScoreFormula
@@ -24,13 +25,12 @@ from audit.tools.quantity_ir import same_spec_text
 from audit.tools.row_calculation import Ratio, RoundedProduct
 
 if TYPE_CHECKING:
-    from documents.original import Original
-
-    from audit.contracts import GroupContextInput
     from audit.engine.checkers.psw_visual_evidence import PswPolicy
     from audit.kinds import PpapDocumentType
     from audit.tools.audit_ir import Read
     from audit.tools.binary import FileHeader
+    from audit.tools.carrier_proofs import ColumnLayout, DetailTableLayout, GridLayout, KeyTableLayout, LabelLayout, NumberedLayout, ReportLayout, SectionLayout, WarrantLayout
+    from audit.tools.signatures import FormLayout
 
 
 MergeScope = Literal["clause", "file", "batch"]
@@ -591,10 +591,6 @@ class BooleanFactEvaluation(Artifact):
             data.pop("when_false", None)
         return data
 
-    def resolve(self, answers: Mapping[str, bool | str | None]) -> dict[str, bool | None]:
-        """Only a Boolean answer may fill a previously unknown Boolean observation."""
-        return {field: observed if observed is not None else answer if isinstance(answer := answers.get(field), bool) else None for field, observed in self.facts.items()}
-
 
 class AllOf(Artifact):
     kind: Literal["all"] = "all"
@@ -744,29 +740,6 @@ def _outcome_reason(outcome: PointOutcome) -> str:
     return f"{defect.field}实际为{actual}，{required}"
 
 
-class DiagramLink(Artifact):
-    """A traced arrow on a rendered page, with verbatim labels at both ends."""
-
-    origin: _Text
-    destination: _Text
-    box: tuple[int, int, int, int]
-
-    @model_validator(mode="after")
-    def in_image(self) -> Self:
-        left, top, right, bottom = self.box
-        if not (0 <= left < right <= 1000 and 0 <= top < bottom <= 1000):
-            raise ValueError("invalid_diagram_box")
-        return self
-
-
-class DiagramPage(Artifact):
-    """An observed page. A missing page and a page searched without a link are distinct."""
-
-    sheet: str | None
-    page: int = Field(ge=1)
-    link: DiagramLink | None
-
-
 class OpticalField(Artifact):
     """One field observed at a visual source, independent of the clause verdict."""
 
@@ -795,7 +768,6 @@ class ClauseProof(Artifact):
     image_readings: tuple[ImageReading, ...] = Field(default=(), exclude_if=lambda items: not items)
     text_readings: tuple[TextReading, ...] = Field(default=(), exclude_if=lambda items: not items)
     optical_fields: tuple[OpticalField, ...] = Field(default=(), exclude_if=lambda fields: not fields)
-    diagram_pages: tuple[DiagramPage, ...] = Field(default=(), exclude_if=lambda pages: not pages)
     relation_checks: tuple[RelationCheckpoint, ...] = ()
     target_checks: tuple[TargetCheckpoint, ...] = ()
     outcomes: tuple[PointOutcome, ...]
@@ -925,21 +897,24 @@ class ClauseProof(Artifact):
         sources = (source for outcome in self.outcomes for source in outcome_sources(outcome))
         return tuple(dict.fromkeys((*sources, *self._comparison_sources(), *_scope_sources(self.scope))))
 
-    def placeholder_counterexamples(self) -> set[EvidenceSource]:
-        """Only these sources can show a displayed error without also attesting a regular value."""
-        placeholders: set[EvidenceSource] = set()
+    def displayed_error_sources(self) -> set[EvidenceSource]:
+        """An exact Excel error can document a search or a defect, never a measured value."""
+        error_sources = {s for s in _scope_sources(self.scope) if isinstance(s.locator, ExcelCell) and s.excerpt}
         other = set(self._comparison_sources())
         for outcome in self.outcomes:
+            if isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect):
+                error_sources.update(s for s in outcome_sources(outcome) if isinstance(s.locator, ExcelCell) and s.excerpt)
+                continue
             if isinstance(outcome, Violated) and isinstance(point := outcome.defect, TargetDefect):
                 expect = point.expect
                 blank = isinstance(expect, NonEmptyExpect) and point.actual in expect.blank_tokens
                 invalid_number = isinstance(expect, InBoundsExpect) and expect.require_number and expect.value is None
                 if point.inline_label is None and point.actual == point.source.excerpt and (blank or invalid_number):
-                    placeholders.add(point.source)
+                    error_sources.add(point.source)
                     other.update(point.unit_sources)
                     continue
             other.update(outcome_sources(outcome))
-        return placeholders - other
+        return error_sources - other
 
     def unread_locations(self) -> set[EvidenceSource]:
         """An unread fact or a search window locates an area without asserting its contents."""
@@ -947,7 +922,7 @@ class ClauseProof(Artifact):
         if self.scope is not None:
             # Finding a witness inside a search window does not require reading unrelated cells.
             # A range also used as a witness or a counterexample must still be readable.
-            unresolved.update(s for s in self.scope.searched_sources if isinstance(s.locator, ExcelRange) and not s.excerpt.strip())
+            unresolved.update(s for s in self.scope.searched_sources if isinstance(s.locator, (ExcelCell, ExcelRange)) and not s.excerpt.strip())
         if unresolved:
             for outcome in self.outcomes:
                 if not (isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap)):
@@ -1109,7 +1084,6 @@ SearchResult = SearchHit | ClosedSearch | tuple[UnreadGap, ...]
 @dataclass(frozen=True)
 class SearchFacts:
     results: Mapping[str, SearchResult]
-    diagram_pages: tuple[DiagramPage, ...] = ()
     scope: ReadScope | None = None
 
 
@@ -1152,6 +1126,7 @@ class SearchCriterion:
 
     roles: Mapping[str, SearchRole]
     one_of: SearchRole | None = None
+    numbered: bool = False
 
     def __post_init__(self) -> None:
         if not self.roles or len({r.point_id for r in self.roles.values()}) != len(self.roles):
@@ -1159,8 +1134,17 @@ class SearchCriterion:
         object.__setattr__(self, "roles", MappingProxyType(dict(self.roles)))
 
     @classmethod
-    def group(cls, prefix: str, quote: str, requirements: Mapping[str, str]) -> Self:
-        return cls({key: SearchRole(f"{prefix}:{key}", quote, label) for key, label in requirements.items()})
+    def group(cls, prefix: str, quote: str, requirements: Mapping[str, str], *, numbered: bool = False) -> Self:
+        return cls({key: SearchRole(f"{prefix}:{key}", quote, label) for key, label in requirements.items()}, numbered=numbered)
+
+    def matches_rule(self, rule: str) -> bool:
+        if any(role.rule_quote not in rule for role in self.roles.values()) or (self.one_of and self.one_of.rule_quote not in rule):
+            return False
+        if self.numbered:
+            # Numbered headings are the domain. Their explanatory examples are not additional roles.
+            headings = re.findall(r"(?m)^[ \t]*[0-9]+[.、][ \t]*([^（(\n]+)", rule)
+            return tuple(heading.strip() for heading in headings) == tuple(self.roles)
+        return True
 
     def prove(self, facts: SearchFacts) -> ClauseProof:
         if facts.results.keys() != self.roles.keys():
@@ -1170,7 +1154,7 @@ class SearchCriterion:
             return proof_any(*proofs, point_id=self.one_of.point_id, requirement=self.one_of.requirement, rule_quote=self.one_of.rule_quote, scope=facts.scope)
         outcomes = tuple(dict.fromkeys(item for proof in proofs for item in proof.outcomes))
         notes = tuple(dict.fromkeys(note for proof in proofs for note in proof.notes))
-        return ClauseProof(outcomes=outcomes, notes=notes, diagram_pages=facts.diagram_pages)
+        return ClauseProof(outcomes=outcomes, notes=notes)
 
     @staticmethod
     def _role(role: SearchRole, result: SearchResult) -> ClauseProof:
@@ -1192,6 +1176,9 @@ class OperationCoverage:
     customer: str
     target: Literal["控制计划", "PFMEA"]
     marks: tuple[frozenset[str], frozenset[str]] | None = None
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
 
 
 class WarrantCheck(IntEnum):
@@ -1295,10 +1282,17 @@ class PfmeaCoverage:
 @dataclass(frozen=True)
 class ListCoverage:
     customer: str
+    target: Literal["控制计划", "流程图"]
     comparison: RelationCriterion | None = None
 
 
-ObservedSearch = FollowingStep | StageSelection | PfmeaCoverage | ListCoverage | Warrant | ManualComparison | ReportSeal | SingleMark | PhasePictures | FixtureList | AttachmentConclusion
+@dataclass(frozen=True)
+class PhaseEvidence:
+    customer: str
+    criterion: SearchCriterion
+
+
+ObservedSearch = PhaseEvidence | FollowingStep | StageSelection | PfmeaCoverage | ListCoverage | ManualComparison | ReportSeal | SingleMark | PhasePictures | FixtureList | AttachmentConclusion
 
 
 @dataclass(frozen=True)
@@ -1307,6 +1301,22 @@ class ReportLimits:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
+
+
+@dataclass(frozen=True)
+class ProcessLimits(ReportLimits):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.fields.keys() != {"读数次数", "Cpk"}:
+            raise ValueError("process_limits_require_sample_count_and_cpk")
+
+
+@dataclass(frozen=True)
+class PerformanceLimit(ReportLimits):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.fields.keys() != {"Ppk"}:
+            raise ValueError("performance_requires_ppk")
 
 
 @dataclass(frozen=True)
@@ -1338,6 +1348,8 @@ class PlanCoverage:
     control_plan: str
 
     def __post_init__(self) -> None:
+        if self.fields.keys() != {"零件号", "特性名称", "量具名称", "量具编号", "计划分析类型"}:
+            raise ValueError("incomplete_gauge_plan_roles")
         object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
 
 
@@ -1346,6 +1358,11 @@ class StudyCoverage:
     fields: Mapping[str, ConditionalCriterion]
 
     def __post_init__(self) -> None:
+        required = {"%GRR", "无需批准的%GRR", "ndc", "%GRR（百分比单元格原值）", "无需批准的%GRR（百分比单元格原值）"}
+        if not isinstance(self, FeatureStudies):
+            required.update(("Kappa", "总体 Kappa"))
+        if self.fields.keys() != required:
+            raise ValueError("incomplete_study_limits")
         object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
 
     def bound(self, role: str) -> BoundsCriterion:
@@ -1363,9 +1380,13 @@ class FeatureStudies(StudyCoverage):
 
 
 @dataclass(frozen=True)
-class IndependentStudy:
+class PlanStudy:
     source: str
-    cardinality: Literal["one", "all"]
+
+
+@dataclass(frozen=True)
+class OutgoingStudy:
+    source: str
 
 
 @dataclass(frozen=True)
@@ -1375,26 +1396,46 @@ class ApprovalRoute:
 
 
 @dataclass(frozen=True)
-class WarrantFields:
+class SubmissionIdentity:
     required: tuple[tuple[str, str], ...]
     exclusive: tuple[str, str]
+    weight: tuple[str, str]
+    when_present: tuple[tuple[str, str], ...]
+    explanation: tuple[str, str]
+
+
+@dataclass(frozen=True)
+class SubmissionParties:
+    supplier: tuple[str, str]
+    supplier_name: tuple[str, str]
+    customer_area: tuple[str, str]
+    required: tuple[tuple[str, str], ...]
+    exclusive: tuple[str, str]
+    declaration: tuple[str, str]
 
 
 @dataclass(frozen=True)
 class Endorsement:
     signature: tuple[str, str]
+    seal: tuple[str, str]
     advisory: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
-class SelectedOptions:
+class SubmissionReasons:
     field: tuple[str, str]
-    count: Literal["one", "at_least_one"]
+    other: tuple[str, str]
+
+
+@dataclass(frozen=True)
+class SubmissionLevel:
+    field: tuple[str, str]
 
 
 @dataclass(frozen=True)
 class WarrantResults:
     area: tuple[str, str]
+    conclusion: tuple[str, str]
     results: tuple[tuple[str, str], ...]
 
 
@@ -1440,6 +1481,17 @@ class IndexedDrawing:
 class SignedForm:
     title: str
     roles: tuple[str, ...]
+    signoff_quote: str
+    imprint_quote: str
+    seal_role: str
+
+    def __post_init__(self) -> None:
+        if not self.roles or len(set(self.roles)) != len(self.roles) or self.seal_role not in self.roles:
+            raise ValueError("invalid_signature_roles")
+
+    def matches_rule(self, rule: str) -> bool:
+        named = tuple(compact(label) for label in re.findall(r"“([^”]+)”", self.signoff_quote))
+        return self.signoff_quote in rule and self.imprint_quote in rule and tuple(map(compact, self.roles)) == named and self.title in self.signoff_quote and self.seal_role in self.imprint_quote
 
 
 @dataclass(frozen=True)
@@ -1482,8 +1534,17 @@ class RiskScores:
 
 
 @dataclass(frozen=True)
-class FeatureSources:
+class FeatureLists:
     documents: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.documents:
+            raise ValueError("feature_list_source_required")
+
+
+@dataclass(frozen=True)
+class PlanFeatures:
+    document: str
 
 
 @dataclass(frozen=True)
@@ -1523,6 +1584,7 @@ class RevisionHistory:
 
 @dataclass(frozen=True)
 class PlanCounterparts:
+    subject: Literal["operations", "features"]
     required: tuple[str, str, str]
     identity: tuple[RelationCriterion, ...]
 
@@ -1541,9 +1603,13 @@ class AuditTests:
 
 
 @dataclass(frozen=True)
+class SpcDimensions:
+    columns: tuple[str, ...] = ("name", "specification", "cpk")
+
+
+@dataclass(frozen=True)
 class DrawingFeatures:
-    columns: tuple[str, ...]
-    unique: bool
+    columns: tuple[str, ...] = ("name", "specification")
 
 
 @dataclass(frozen=True)
@@ -1556,6 +1622,13 @@ class SamplingPlan:
 class PackagingContent:
     sections: tuple[str, ...]
     signers: tuple[str, ...]
+    content_quote: str
+    sign_quote: str
+
+    def matches_rule(self, rule: str) -> bool:
+        labels = tuple(re.findall(r"“([^”]+)”", self.content_quote))
+        roles = tuple(self.sign_quote.removeprefix("代表供应商的").partition("签署栏")[0].split("、"))
+        return self.content_quote in rule and self.sign_quote in rule and labels == ("包装方案", *self.sections) and roles == self.signers
 
 
 @dataclass(frozen=True)
@@ -1577,6 +1650,9 @@ class DeliveryRecord:
     columns: tuple[str, ...]
     required: NonEmptyExpect
     condition: str
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return dict.fromkeys(self.columns, ConditionalCriterion(self.required, self.condition))
 
 
 @dataclass(frozen=True)
@@ -1600,8 +1676,11 @@ class FeatureMatching:
 
 @dataclass(frozen=True)
 class OrderSignatures:
-    imprints: tuple[str, ...]
-    signers: tuple[str, ...]
+    imprint_quote: str
+    signoff_quote: str
+
+    def matches_rule(self, rule: str) -> bool:
+        return self.imprint_quote in rule and self.signoff_quote in rule
 
 
 @dataclass(frozen=True)
@@ -1637,65 +1716,56 @@ class ControlledImprint:
 class TraceableAreas:
     areas: tuple[tuple[str, tuple[str, ...]], ...]
     marks: Mapping[str, str]
+    table_quote: str
+    content_quote: str
+    sign_quote: str
 
-
-FactCriterion = (
-    SampleColumns
-    | ReportResults
-    | ReportSignatures
-    | IndexedDrawing
-    | SignedForm
-    | Accreditation
-    | RequiredColumns
-    | RequiredSignatures
-    | DrawingIdentity
-    | ProcessTrace
-    | RiskScores
-    | FeatureSources
-    | OperationSources
-    | StageTrace
-    | ProductionPlan
-    | CapabilityControl
-    | RevisionHistory
-    | PlanCounterparts
-    | OutgoingInspection
-    | AuditTests
-    | DrawingFeatures
-    | SamplingPlan
-    | PackagingContent
-    | MaterialSources
-    | FormColumns
-    | DeliveryRecord
-    | SignedHeader
-    | FeatureRecords
-    | FeatureMatching
-    | OrderSignatures
-    | TrialApproval
-    | FeatureLegend
-    | InspectionSymbols
-    | ControlledImprint
-    | TraceableAreas
-    | WarrantFields
-    | Endorsement
-    | SelectedOptions
-    | WarrantResults
-    | PartIdentity
-    | ApprovalRoute
-    | IndependentStudy
-    | PlanCoverage
-    | StudyCoverage
-    | ReportLimits
-    | ResultsOrPlan
-    | DirectoryCoverage
-    | DrawingCoverage
-)
+    def matches_rule(self, rule: str) -> bool:
+        labels = tuple(re.findall(r"“([^”]+)”", self.table_quote))
+        return (
+            all(q and q in rule for q in (self.table_quote, self.content_quote, self.sign_quote))
+            and labels == ("供应商零件追溯", *(name for name, _ in self.areas))
+            and self.marks.keys() == {"supplier_signature", "supplier_seal"}
+        )
 
 
 @dataclass(frozen=True)
-class BoundSearch:
-    criterion: SearchCriterion | OperationCoverage | ObservedSearch | FactCriterion
-    reselect: Callable[[Original, GroupContextInput, ClauseProof], ClauseProof | None]
-    fields: Mapping[str, FieldCriterion] | None = None
+class RequiredSearch:
+    domain: Literal["history", "resources", "marks", "nodes"]
+    criterion: SearchCriterion
+
+
+@dataclass(frozen=True)
+class GaugeCapability(ReportLimits):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.fields.keys() != {"Cg", "Cgk"}:
+            raise ValueError("gauge_capability_requires_both_indices")
+
+
+Inspection = SampleColumns | ReportResults | ReportSignatures | IndexedDrawing
+MaterialListChecks = RequiredColumns | RequiredSignatures | DrawingIdentity | ProcessTrace
+MeasurementSystem = PlanCoverage | StudyCoverage | PlanStudy | OutgoingStudy | GaugeCapability
+ProcessCapability = ProcessLimits | PerformanceLimit | ResultsOrPlan | DirectoryCoverage | DrawingCoverage
+RiskAnalysis = RiskScores | FeatureLists | PlanFeatures | OperationSources
+ControlPlan = StageTrace | ProductionPlan | CapabilityControl | RevisionHistory | PlanCounterparts | OutgoingInspection | AuditTests | SpcDimensions | DrawingFeatures | SamplingPlan
+FeatureListChecks = SignedHeader | FeatureRecords | FeatureMatching
+ProcessFlow = FeatureLegend | InspectionSymbols | ControlledImprint
+
+OriginalObligation = (
+    Inspection
+    | MaterialListChecks
+    | MeasurementSystem
+    | ProcessCapability
+    | RiskAnalysis
+    | ControlPlan
+    | FeatureListChecks
+    | ProcessFlow
+    | RequiredSearch
+    | Accreditation
+    | MaterialSources
+    | TrialApproval
+)
 
 
 FieldCriterion = ScalarCriterion | RelationCriterion | tuple[ScalarCriterion | RelationCriterion, ...]
@@ -1810,7 +1880,7 @@ class HistoryDate:
 
 
 @dataclass(frozen=True)
-class FormFields:
+class _FormSpec:
     """One or more occurrences per declared role. The reader cannot shrink the set of fields."""
 
     customer: str
@@ -1823,6 +1893,16 @@ class FormFields:
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
         return {key: value for key, value in self.fields.items() if isinstance(value, (NonEmptyExpect, InSetExpect))}
+
+
+@dataclass(frozen=True)
+class FormFields(_FormSpec):
+    """Fields located by a form reader."""
+
+
+@dataclass(frozen=True)
+class ReportHeader(_FormSpec):
+    """One form per matching worksheet, with all fields read by the kernel."""
 
 
 @dataclass(frozen=True)
@@ -2137,6 +2217,7 @@ class RowFields:
     customer: str
     key: str
     fields: Mapping[str, NonEmptyExpect | InSetExpect | DeadlineCriterion | FutureDatesExpect]
+    written: NonEmptyExpect
 
     def __post_init__(self) -> None:
         if not self.fields or self.key in self.fields:
@@ -2148,7 +2229,7 @@ class RowFields:
         return self.key, *self.fields
 
     def bind(self, audit_at: datetime) -> RowFields:
-        return RowFields(self.customer, self.key, {role: value.bind(audit_at) if isinstance(value, DeadlineCriterion) else value for role, value in self.fields.items()})
+        return RowFields(self.customer, self.key, {role: value.bind(audit_at) if isinstance(value, DeadlineCriterion) else value for role, value in self.fields.items()}, self.written)
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
         return {role: ConditionalCriterion(value) for role, value in self.fields.items()}
@@ -2232,21 +2313,49 @@ class RowDimensions:
         return {}
 
 
-RowCriterion = RowDimensions | RowRating | RowSummary | RowCalculation | EachRow | RowFields | RowDateOrder | RowPresence | FilledRow | RowChoice
+@dataclass(frozen=True)
+class WrittenColumn:
+    customer: str
+    field: str
+    written: NonEmptyExpect
+    predicate: ContainsDigit | Marked
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return (self.field,)
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
+
+
+ReportCriterion = ReportHeader | TriggeredColumn | RowFields | FilledRow | RowChoice | WrittenColumn
+KeyTableCriterion = EachRow | RowCalculation | RowSummary | ReportHeader
+RowCriterion = RowDimensions | RowRating | EachRow | RowDateOrder | RowPresence
 
 
 @dataclass(frozen=True)
 class DetailRows:
     """Bind the row predicate to a source domain. Merged keys apply to every physical row."""
 
-    row: EachRow
+    row: EachRow | RowPresence
     blanks: tuple[str, ...]
     stops: tuple[str, ...]
     continuation: Literal["keyed", "after_first", "anchor_only"] = "keyed"
     reject_orphans: NonEmptyExpect | None = None
     notes: tuple[str, ...] = ()
     spanning_notes: tuple[str, ...] = ()
-    nonempty: Literal["sheet", "workbook"] = "sheet"
+    nonempty: Literal["sheet", "workbook", "optional"] = "sheet"
+    stop_in: Literal["lead", "row"] = "lead"
+    section_headers: bool = False
+    fallback_key: str | None = None
+
+    @property
+    def key(self) -> str:
+        if isinstance(self.row, EachRow):
+            return self.row.key
+        if self.row.when is None:
+            raise ValueError("detail_anchor_required")
+        return self.row.when[0]
 
     @property
     def customer(self) -> str:
@@ -2256,45 +2365,176 @@ class DetailRows:
         return self.row.declarations()
 
 
-TableCriterion = DetailRows | KeyedColumn | ColumnReferences | InspectionRows | RowMeasurements | StepMarks | CellSearch | EachCriterion | RowCriterion | FilledGrid | FormFields | TriggeredColumn
+class SheetDomain(Enum):
+    """Object families in structured reports. No program can supply an enumerator."""
+
+    INSPECTION = PpapDocumentType.DIMENSION_MEASUREMENT_REPORT, FormFields | InspectionRows
+    MEASUREMENTS = PpapDocumentType.DIMENSION_MEASUREMENT_REPORT, FormFields | EachRow | RowMeasurements | ColumnReferences
+    TESTS = PpapDocumentType.DPVR, EachCriterion
+    TEST_RESULTS = PpapDocumentType.DPVR, EachRow, ("实际试验结果",)
+    TEST_TYPES = PpapDocumentType.DPVR, EachRow, ("试验类型",)
+    TEST_QUANTITY = PpapDocumentType.DPVR, EachCriterion, ("样品数量",)
+    FIXTURES = PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT, CellSearch
+    TOOLING = PpapDocumentType.TOOLING_APPROVAL_REPORT, FormFields | EachRow | EachCriterion
+    RISKS = PpapDocumentType.PFMEA, FormFields | RowDimensions | RowRating | OperationCoverage
+    PROCESS = PpapDocumentType.PROCESS_FLOW_CHART, FormFields | RowPresence | EachRow | StepMarks | CellSearch
+    CONTROL = PpapDocumentType.CONTROL_PLAN, FormFields | DetailRows | OperationCoverage
+    CHARACTERISTICS = PpapDocumentType.CONTROL_PLAN, RowPresence, ("特殊特性分类", "产品", "过程")
+    METHODS = PpapDocumentType.CONTROL_PLAN, RowPresence, ("特殊特性分类", "控制方法")
+    FREQUENCY = PpapDocumentType.CONTROL_PLAN, RowPresence, ("频率/频次",)
+    FEATURES = PpapDocumentType.PROCESS_SPECIAL_CHARACTERISTIC_LIST, FormFields | EachRow | CellSearch
+
+    @property
+    def doc_type(self) -> PpapDocumentType:
+        return self.value[0]
+
+    def accepts(self, criterion: TableCriterion) -> bool:
+        if not isinstance(criterion, self.value[1]):
+            return False
+        if isinstance(criterion, RowPresence):
+            if self is SheetDomain.PROCESS:
+                return criterion.customer == "蔚来" and criterion.fields in (("产品特殊特性",), ("过程特殊特性",))
+            return criterion.customer == "蔚来" and criterion.columns == self.value[2] and bool(criterion.when) == (self is not SheetDomain.FREQUENCY)
+        if isinstance(criterion, EachRow) and self in (SheetDomain.TEST_RESULTS, SheetDomain.TEST_TYPES):
+            return criterion.customer == "蔚来" and criterion.key == "序号" and criterion.fields == self.value[2]
+        if isinstance(criterion, FormFields):
+            kinds = {type(predicate) for predicate in criterion.fields.values()}
+            if self is SheetDomain.INSPECTION:
+                return criterion.customer == "理想" and (kinds == {NonEmptyExpect} or (tuple(criterion.fields) == ("报告标题",) and kinds == {InSetExpect}))
+            if self is SheetDomain.TOOLING:
+                return len(kinds) == 1 and kinds <= {NonEmptyExpect, Signature, PictureColumn}
+            if self is SheetDomain.RISKS:
+                return kinds in ({NonEmptyExpect}, {HistoryDate})
+            if self is SheetDomain.FEATURES:
+                return criterion.customer == "理想"
+        if isinstance(criterion, OperationCoverage):
+            return criterion.target == ("PFMEA" if self is SheetDomain.RISKS else "控制计划")
+        if isinstance(criterion, EachCriterion):
+            if self is SheetDomain.TOOLING:
+                return criterion.subjects == ("实物确认",)
+            if self is SheetDomain.TEST_QUANTITY:
+                return criterion.customer == "蔚来" and criterion.subjects == self.value[2]
+            allowed = {"报告编号", "样品数量", "判定或结论", "试验类型"} if criterion.customer == "理想" else {"报告编号"}
+            return len(criterion.subjects) == 1 and criterion.subjects[0] in allowed
+        return True
+
+
+TableCriterion = (
+    RowCriterion
+    | StepMarks
+    | CellSearch
+    | OperationCoverage
+    | RowMeasurements
+    | ColumnReferences
+    | InspectionRows
+    | ReportCriterion
+    | KeyTableCriterion
+    | KeyedColumn
+    | EachCriterion
+    | FilledGrid
+    | DetailRows
+    | RowDateOrder
+    | FormFields
+)
+
+
+if TYPE_CHECKING:
+    type ReportBinding = SheetDomain | ReportLayout | KeyTableLayout | ColumnLayout | SectionLayout | DetailTableLayout | GridLayout | LabelLayout | NumberedLayout | WarrantLayout
 
 
 @dataclass(frozen=True)
-class BoundEach:
+class BoundReport:
     criterion: TableCriterion
-    select: Callable[[Original, str, TableCriterion], ClauseProof]
+    layout: ReportBinding
 
-    def at(self, audit_at: datetime) -> BoundEach:
-        return BoundEach(self.criterion.bind(audit_at), self.select) if isinstance(self.criterion, RowFields) else self
+    def __post_init__(self) -> None:
+        from audit.tools.carrier_proofs import ColumnLayout, DetailTableLayout, GridLayout, KeyTableLayout, LabelLayout, NumberedLayout, ReportLayout, SectionLayout, WarrantLayout
 
-    def covers(self, doc: Original, rule: str, proof: ClauseProof) -> bool:
-        expected = self.select(doc, rule, self.criterion)
-        # Layout-only subclasses become UnreadGap when a proof crosses the host boundary.
-        if expected.model_dump(exclude={"outcomes"}) != proof.model_dump(exclude={"outcomes"}):
-            return False
-        # A review may submit the corrected reading first and omit generated summaries.
-        # Preserve every occurrence and its witnesses, including on partially read rows.
-        selected = ClauseProof.model_validate(expected.model_dump()).outcomes
-        if not any(isinstance(item, Met) and item.summary for item in proof.outcomes):
-            selected = tuple(item.model_copy(update={"summary": ""}) if isinstance(item, Met) else item for item in selected)
-        # A later read can succeed after the program's original read failed.
-        # Only that same checkpoint may remain open in place of its positive witness.
-        expected_points, received = Counter(selected), Counter(proof.outcomes)
-        if expected_points == received:
-            return True
-        missing = expected_points - received
-        if any(not isinstance(item, Met) for item in missing):
-            return False
-        open_sites = Counter(item.witnesses[0].location_key for item in missing.elements() if isinstance(item, Met))
-        checks = {check.point_id: check for check in proof.target_checks}
-        for item in (received - expected_points).elements():
-            if not isinstance(item, Undetermined) or not isinstance(item.gap, UnreadGap):
-                return False
-            check = checks.get(item.gap.point_id)
-            if check is None or len(item.gap.sources) != 1 or item.gap.sources[0].location_key != check.location_key:
-                return False
-            open_sites[check.location_key] -= 1
-        return not any(open_sites.values())
+        match self.layout:
+            case SheetDomain():
+                valid = self.layout.accepts(self.criterion)
+            case ReportLayout():
+                valid = isinstance(self.criterion, ReportCriterion)
+            case KeyTableLayout():
+                if isinstance(self.criterion, ReportHeader):
+                    valid = set(self.criterion.fields) <= dict(self.layout.header).keys()
+                else:
+                    valid = isinstance(self.criterion, (EachRow, RowSummary, RowCalculation)) and set(self.criterion.columns) <= dict(self.layout.columns).keys()
+            case ColumnLayout():
+                valid = isinstance(self.criterion, KeyedColumn) and {self.criterion.key, self.criterion.field} <= set(self.layout.columns)
+            case WarrantLayout():
+                from audit.checker_lib.psw import required_warrant, supplier_format
+
+                valid = (
+                    self.criterion in (required_warrant(self.criterion.customer), supplier_format(self.criterion.customer))
+                    or isinstance(self.criterion, EachCriterion)
+                    and self.criterion.subjects == ("重量",)
+                )
+            case NumberedLayout():
+                if isinstance(self.criterion, FormFields):
+                    valid = set(self.criterion.fields) == dict(self.layout.header).keys()
+                else:
+                    valid = isinstance(self.criterion, (EachRow, RowDateOrder)) and self.criterion.key == self.layout.key and set(self.criterion.columns) <= dict(self.layout.columns).keys()
+            case DetailTableLayout():
+                roles = dict(self.layout.columns).keys()
+                valid = (
+                    isinstance(self.criterion, DetailRows)
+                    and set(self.criterion.row.columns) <= roles
+                    and len(dict(self.layout.adjacent)) == len(self.layout.adjacent)
+                    and all(role != left and {role, left} <= roles for role, left in self.layout.adjacent)
+                )
+            case GridLayout():
+                valid = isinstance(self.criterion, FilledGrid) and bool(self.layout.titles)
+            case LabelLayout():
+                valid = isinstance(self.criterion, EachCriterion) and set(self.criterion.subjects) == dict(self.layout.aliases).keys() and bool(self.criterion.subjects)
+            case SectionLayout():
+                valid = isinstance(self.criterion, EachCriterion) and bool(self.criterion.subjects) and self.criterion.field is not None
+            case _:
+                valid = False
+        if not valid:
+            raise TypeError("incompatible_report_layout")
+
+    def at(self, audit_at: datetime) -> BoundReport:
+        return BoundReport(self.criterion.bind(audit_at), self.layout) if isinstance(self.criterion, RowFields) else self
 
 
-ClauseCriteria = Mapping[str, FieldCriterion] | BoundSearch | BoundEach | FileFormat
+@dataclass(frozen=True)
+class BoundForm:
+    criterion: SignedForm
+    layout: FormLayout
+
+
+Submission = SubmissionIdentity | SubmissionParties | Endorsement | SubmissionLevel | SubmissionReasons | WarrantResults | PartIdentity
+Standalone = ObservedSearch | OriginalObligation | Submission | FileFormat | OrderSignatures | Warrant | PackagingContent | TraceableAreas | FormColumns | DeliveryRecord | ApprovalRoute
+
+
+@dataclass(frozen=True)
+class UnsupportedCarrier:
+    """Only binding to an actual input can produce this plan."""
+
+    formats: frozenset[str]
+
+
+DeclaredObligation = BoundReport | BoundForm | Standalone
+BoundObligation = DeclaredObligation | UnsupportedCarrier
+ClauseCriteria = Mapping[str, FieldCriterion] | BoundObligation
+
+
+def declared_fields(plan: BoundObligation) -> Mapping[str, FieldCriterion] | None:
+    if isinstance(plan, BoundReport):
+        return plan.criterion.declarations()
+    if isinstance(plan, ListCoverage) and plan.comparison is not None:
+        return {plan.comparison.left_role: plan.comparison}
+    if isinstance(plan, DeliveryRecord):
+        return plan.declarations()
+    if isinstance(plan, (ReportLimits, StudyCoverage)):
+        return plan.fields
+    if isinstance(plan, IndexedDrawing) and plan.comparison is not None:
+        return {plan.comparison.left_role: plan.comparison}
+    if isinstance(plan, RiskScores):
+        return {f"初始{letter}": plan.bounds for letter in plan.roles.values()}
+    if isinstance(plan, PlanCounterparts):
+        return {plan.identity[0].left_role: plan.identity}
+    if isinstance(plan, (OutgoingInspection, AuditTests)):
+        return {plan.identity.left_role: plan.identity}
+    return None

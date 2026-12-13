@@ -427,7 +427,7 @@ def test_native_pfmea_step_cites_each_operand_in_its_own_cell(tmp_path):
     path = write_flow_pdf(tmp_path / "study.pdf", [["工序号", "项目/功能", "失效模式"], ["57", "压接", "端子脱出"], ["68", "研磨", "尺寸偏差"]])
     doc = Original("study", path)
     submission = AuditInput(audit_id="study", file_url=str(path))
-    with TABLES(doc, GroupContextInput(by_audit_id={"study": submission})) as (read, _finish):
+    with TABLES(doc, GroupContextInput(by_audit_id={"study": submission})) as read:
         steps, gaps = read.pdf_step_items()
         assert not gaps
         (item,) = steps["57"]

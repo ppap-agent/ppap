@@ -17,7 +17,7 @@ RULE_TEXT = next(item["text"] for entry in json.loads((Path(audit.__file__).pare
 def verified(result, path):
     """The host accepts the typed proof against the frozen clause text and this one original."""
     assert result.proof is not None
-    checked = ProofChecker.verify_clause_proof(result.proof, target_version=path.name, allowed_versions={path.name}, rule_text=RULE_TEXT)
+    checked = ProofChecker.check_evidence(result.proof, target_version=path.name, allowed_versions={path.name}, rule_text=RULE_TEXT)
     assert checked.ok, checked.errors
     return result.proof
 
