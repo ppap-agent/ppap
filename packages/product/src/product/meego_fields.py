@@ -2,8 +2,8 @@
 
 A space has three standard fields on a work item type: the round's 「PPAP 审核结论」 (a single select PPAP writes 符合 /
 不符合 / 待审核), 「PPAP 审核意见」 (rich text holding the latest round's record for the
-supplier) and 「PPAP 核对项」 (rich text holding what the SQE checks at approval in it). The supplier's files are read from
-the flow's own attachment fields, each bound to a document type in the space's settings. PPAP output attachments use
+supplier) and 「PPAP 核对项」 (rich text for items requiring human judgment). Files come from
+the work item's attachment fields, each bound to a document type in the space's settings. PPAP output attachments use
 a ``ppap_`` alias and per-attachment feedback uses ``ppap_fix_``.
 """
 

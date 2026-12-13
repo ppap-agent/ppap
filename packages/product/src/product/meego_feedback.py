@@ -35,7 +35,7 @@ def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet:
                 else:
                     linked = owners.get((entry.target, entry.number))
                     if linked is None:
-                        lines.append(f"另见 {inert(entry.number)}（{inert(entry.target_document)}），请在递交节点「PPAP 预审」核对关联意见。")
+                        lines.append(f"另见 {inert(entry.number)}（{inert(entry.target_document)}）。")
                         continue
                     origin, row = linked
                     label = entry.target_document

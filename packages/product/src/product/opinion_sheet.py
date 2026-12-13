@@ -8,13 +8,13 @@ decides the round's one conclusion for 「PPAP 审核结论」:
 - anything the supplier must fix (an NG clause) is 不符合 (NG). PPAP keeps no list of documents that must be handed in
   (ADR 0003): a document type nobody handed in is no item, and only a checker whose clause needs another document says
   that one is missing;
-- otherwise anything an SQE checks at approval (无法判断, 未覆盖, a single check PPAP could not finish) is 待审核 (UNKNOWN);
+- otherwise anything that needs human judgment (无法判断, 未覆盖, a single check PPAP could not finish) is 待审核 (UNKNOWN);
 - otherwise 符合 (PASS).
 
 The projection is one ``Sheet``: what the supplier fixes, in one group per file that has something to fix (files of one
 document type together, types as they first come up, then frozen file order; the documents a checker found missing
 last), each item numbered ``k-n`` once across groups with where, what, how and on which clause; and, apart, what the
-SQE checks at approval, numbered ``k-Sn``. Within a file items follow their place in the original (sheet, row, column;
+reader needs to judge, numbered ``k-Sn``. Within a file items follow their place in the original (sheet, row, column;
 page; paragraph before table), not their level. An item is numbered in the file that raised it (the first, when several
 did) with that file's places first; every other audited file it raised or has a place in says 「另见」. Supplier items
 are only the verified diagnostic actions (``documents.diagnostic_actions``, which words their ``problem`` and ``fix``
@@ -26,7 +26,7 @@ finding), once, in the first file; the same goes for the SQE's checks, never on 
 group's 「另见」 are read as one line.
 
 The ``Sheet`` is kept with the round's result writeback the first time it is computed, and everything after reads that
-copy: 「PPAP 审核意见」 (the supplier's record), 「PPAP 核对项」 (the SQE's) and the node control. Keep every item and its original number in both records.
+copy: 「PPAP 审核意见」 (the supplier's record), 「PPAP 核对项」 (the SQE's) and the work item control. Keep every item and its original number in both records.
 """
 
 from __future__ import annotations
@@ -94,7 +94,7 @@ class Group:
 
 @dataclass(frozen=True)
 class Check:
-    """One thing the SQE checks at approval; ``document`` and ``file`` are None when it concerns no one file."""
+    """One item requiring human judgment; ``document`` and ``file`` are None when it concerns no one file."""
 
     number: str
     document: str | None

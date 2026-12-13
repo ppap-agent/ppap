@@ -43,10 +43,10 @@ MATERIAL_KEYS = ("field_key", "field_name", "uid", "name", "type_code", "referen
 # What a person reads when a submission cannot be made or ends without its audit starting: what happened, and what to
 # do or whom to ask.
 REASONS = {
-    "meego_space_not_configured": "空间管理员还没有为这类工作项设置 PPAP 预审，请联系空间管理员。",
+    "meego_space_not_configured": "请联系空间管理员为这类工作项配置 PPAP 审核。",
     "no_bound_fields": "空间管理员还没有选定从哪些栏读文件，请联系空间管理员。",
-    "audit_fields_unavailable": "有用于预审的附件栏当前不可用，请联系空间管理员核对「客户与对照表」后再提交。",
-    "submission_changed": "递交状态或资料已有变化。这次操作没有执行，请核对最新状态后再决定。",
+    "audit_fields_unavailable": "审核所需的附件栏当前不可用，请联系空间管理员核对附件栏映射。",
+    "submission_changed": "审核申请或资料已变更。本次未提交，请刷新后重试。",
     "meego_evidence_unavailable": "当前账号无法核对这份意见所依据的全部资料。",
     "materials_empty": "要审的栏里还没有文件，请先上传文件。",
     "work_item_ended": "工作项已结束，不能再提交。",
@@ -478,14 +478,14 @@ def round_outcome(product, conn, tenant_id: str, round_id: str) -> dict:
     history = product._round_histories(conn, [round_id])[0]
     if opinion := stored_opinion(conn, round_id):
         counts = opinion["counts"]
-        # A round that did not run to its end lists nothing for the SQE, whatever its checks counted.
+        # A round that did not run to its end lists no checks, whatever its checks counted.
         checks = 0 if opinion["conclusion"] == "INCOMPLETE" else counts.get("customer", 0) + counts.get("technical", 0)
         return {"conclusion": opinion["conclusion"], "supplier_items": counts["supplier"], "check_items": checks, "finished_at": history["updated_at"]}
     counts = history["result_counts"]
     supplier = counts["NG"]
     undecided = counts["UNABLE"] + history["uncovered_count"] or history["has_execution_error"] or counts["ERR"] > 0
     conclusion = "INCOMPLETE" if history["execution"] == "failed" else "NG" if supplier else "UNKNOWN" if undecided else "PASS"
-    # How many items the SQE checks is known only from the round's own opinion.
+    # The frozen opinion determines the number of items that need human judgment.
     return {"conclusion": conclusion, "supplier_items": supplier, "check_items": None, "finished_at": history["updated_at"]}
 
 
@@ -493,7 +493,7 @@ def round_summary(product, conn, tenant_id: str, object_ref: str) -> dict | None
     """The work item's latest accepted round as its PPAP control reads it. ``outcome``: "incomplete" for a finished round
     that did not run to its end (no conclusion is written for it), "complete" for any other finished one. ``settled``:
     what the round decided is kept, or its result writeback ended; until then a finished round's figures may change.
-    ``check_items``: how many items wait for the SQE's stance, once the round's opinion is kept. ``materials`` counts
+    ``check_items``: how many items need human judgment, once the round's opinion is kept. ``materials`` counts
     the frozen audit targets and references."""
     row = latest_round(conn, tenant_id, object_ref)
     if row is None:
