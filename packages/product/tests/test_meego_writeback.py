@@ -517,18 +517,34 @@ def test_native_capacity_refusal_preserves_the_full_record_for_the_authorized_co
         assert "cp.xlsx" in host.values[key] and "2 项" in host.values[key] and "PPAP 审核" in host.values[key]
     assert len(host.writes) == 2 and sheet.groups[0].rows == rows
     native = host.field_text("reader", ITEM, "f_checks")
-    groups = check_groups(sheet, 2, native)
+    groups = check_groups(sheet, 2, native, notice=True)
     assert [g["file"] for g in groups] == ["cp.xlsx", None]
     assert [(r["number"], r["location"], r["check"]) for g in groups for r in g["rows"]] == [(c.number, c.location, c.check) for c in checks]
-    assert not check_groups(sheet, 2, "")
-    assert not check_groups(sheet, 2, checks_notices(1, sheet)[0])
-    assert not check_groups(sheet, 2, native + "已失效")
+    assert not check_groups(sheet, 2, "", notice=True)
+    assert not check_groups(sheet, 2, checks_notices(1, sheet)[0], notice=True)
+    assert not check_groups(sheet, 2, native + "已失效", notice=True)
     single = Sheet((), checks[:1])
     assert all(value in checks_notices(2, single)[0] for value in ("2-S1", "cp.xlsx", "G9"))
     many = Sheet((), tuple(Check(f"2-S{i}", "控制计划", f"cp-{i}.xlsx", "G9", "待核对") for i in range(50)))
     host.values["f_checks"] = ""
     assert steps.text("writer", render_checks(2, many), 2, CHECKS, "checks", notices=checks_notices(2, many))["state"] == "written"
-    assert len(check_groups(many, 2, host.field_text("reader", ITEM, "f_checks"))) == 50
+    assert len(check_groups(many, 2, host.field_text("reader", ITEM, "f_checks"), notice=True)) == 50
+
+
+def test_only_the_visible_unedited_check_can_be_presented_as_structured_data():
+    from product.meego_feedback import check_groups, checks_notices
+    from product.opinion_sheet import Check, Sheet
+
+    check = Check("1-S1", "追溯说明", "同名.pdf · 444 KB", "第 1 页", "请确认：甲、乙")
+    sheet = Sheet((), (check,))
+    visible = "第 1 轮有 1 项待判断。\n1-S1）追溯说明（同名.pdf · 444 KB）第 1 页：请确认：甲、乙"
+    (group,) = check_groups(sheet, 1, visible)
+    assert group["file"] == check.file and group["document"] == check.document
+    assert group["rows"] == [{"kind": "check", "number": check.number, "location": check.location, "check": check.check}]
+    assert not check_groups(sheet, 1, visible.replace("乙", "丙"))
+    assert not check_groups(sheet, 2, visible)
+    assert not check_groups(sheet, 1, checks_notices(1, sheet)[0])
+    assert not check_groups(sheet, 1, visible, notice=True)
 
 
 def test_large_result_delivers_the_file_index_before_the_host_can_lose_the_request():

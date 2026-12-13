@@ -552,12 +552,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     native = seen.client.field_text(seen.user_key, seen.item, field["field_key"])
                     if not notice_field:
                         result["checks"] = native
-                    elif native and field["field_key"] == notice_field and round_id:
-                        # The notice must still be readable by this viewer in the original field.
+                    if native and round_id and result["pending"] and (not notice_field or field["field_key"] == notice_field):
                         with store._conn() as conn:
                             kept = meego_writebacks.kept_items(conn, round_id)
                         if kept and kept[1] == result["round"]["number"]:
-                            groups = check_groups(sheet_from_json(kept[0]), result["round"]["number"], native)
+                            groups = check_groups(sheet_from_json(kept[0]), result["round"]["number"], native, notice=bool(notice_field))
                             if groups:
                                 result.update(checks=native, check_groups=groups)
             except MeegoError:
