@@ -1748,7 +1748,6 @@ class Configuration:
             "configured_scopes": [{key: self.saved[key] for key in ("scope", "customer", "revision")}] if self.saved else [],
             "catalog": CATALOG if scope in (NODE, {"kind": "work_item"}) else [],
             "output_catalog": DESTINATIONS,
-            "created_outputs": OUTPUTS if operation == "create_outputs" else None,
             "settings": self.saved if self.saved and self.saved["scope"] == scope else None,
         }
 
@@ -1777,7 +1776,7 @@ def choose_source(page, *, node=False):
 
 
 @pytest.mark.parametrize("node", [True, False])
-def test_admin_selects_one_source_and_confirms_created_outputs_before_enabling(browser, dist, node):
+def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist, node):
     page = host_page(browser, 1000)
     try:
         case = Host(page, dist)
@@ -1790,15 +1789,19 @@ def test_admin_selects_one_source_and_confirms_created_outputs_before_enabling(b
         pick(page, "附件旁反馈（可选）", "就地整改")
         save = page.get_by_role("button", name="保存并启用")
         expect(save).to_be_disabled()
-        page.get_by_role("button", name="创建标准结果字段").click()
-        page.get_by_role("button", name="确认创建").click()
+        pick(page, "审核结论", "预审结论")
+        pick(page, "「符合」写为", re.compile("(?<!不)符合"))
+        pick(page, "「不符合」写为", "不符合")
+        pick(page, "「待审核」写为", "待审核")
+        pick(page, "审核意见", "供应商意见")
+        pick(page, "核对项", "评审依据")
         expect(save).to_be_enabled()
         assert not api.saved
         expect(page.get_by_role("checkbox")).to_have_count(0)
         save.click()
         # The receipt was lost. Only the configuration read back from PPAP may appear as active.
         expect(page.get_by_role("button", name="修改配置")).to_be_visible()
-        assert [request["operation"] for request in api.requests if request["operation"] != "read"] == ["create_outputs", "save"]
+        assert [request["operation"] for request in api.requests if request["operation"] != "read"] == ["save"]
         assert api.requests[-1]["operation"] == "read"
         assert api.requests[-2]["expected_revision"] == 0 and "confirm_delivery" not in api.requests[-2]
         assert api.saved == {
@@ -1841,7 +1844,8 @@ def test_delivery_to_new_fields_needs_consent_for_the_exact_bindings(browser, di
         edit.click()
         consent = page.get_by_role("checkbox", name=re.compile("补写"))
         expect(consent).not_to_be_checked()
-        consent.check()
+        page.get_by_text("补写到所选字段", exact=False).click()
+        expect(consent).to_be_checked()
         pick(page, "审核意见", "就地整改")
         expect(consent).not_to_be_checked()
         save = page.get_by_role("button", name="保存并启用")
@@ -1849,13 +1853,15 @@ def test_delivery_to_new_fields_needs_consent_for_the_exact_bindings(browser, di
         edit.click()
         assert "confirm_delivery" not in api.requests[-1]
         expect(save).to_be_disabled()
-        consent.check()
+        page.get_by_text("补写到所选字段", exact=False).click()
+        expect(consent).to_be_checked()
         save.click()
         expect(edit).to_be_visible()
         assert api.requests[-1]["confirm_delivery"] is True and api.requests[-1]["expected_revision"] == 3
         edit.click()
         expect(consent).not_to_be_checked()
-        consent.check()
+        page.get_by_text("补写到所选字段", exact=False).click()
+        expect(consent).to_be_checked()
         pick(page, "审核标准", "蔚来")
         expect(consent).to_have_count(0)
         pick(page, "审核标准", "联合汽车电子")
@@ -1880,34 +1886,6 @@ def test_changing_standards_does_not_reuse_matching_input_names_or_writeback_fie
             expect(page.get_by_text("项目控制文件", exact=True)).to_be_hidden()
             expect(page.get_by_text("预审结论", exact=True)).to_be_hidden()
         assert all(r["operation"] == "read" for r in api.requests)
-        case.checked()
-    finally:
-        page.close()
-
-
-def test_lost_creation_receipt_requires_explicit_output_selection(browser, dist):
-    page = host_page(browser, 920)
-    try:
-        case = Host(page, dist)
-        api = Configuration(lost="create_outputs")
-        case.handlers.append(api)
-        case.open("configuration")
-        choose_source(page)
-        page.get_by_role("button", name="创建标准结果字段").click()
-        page.get_by_role("button", name="确认创建").click()
-        expect(page.get_by_text("未确认创建结果", exact=False)).to_be_visible()
-        save = page.get_by_role("button", name="保存并启用")
-        expect(save).to_be_disabled()
-        pick(page, "审核结论", "预审结论")
-        pick(page, "「符合」写为", re.compile("(?<!不)符合"))
-        pick(page, "「不符合」写为", "不符合")
-        pick(page, "「待审核」写为", "待审核")
-        pick(page, "审核意见", "供应商意见")
-        pick(page, "核对项", "评审依据")
-        save.click()
-        expect(page.get_by_role("button", name="修改配置")).to_be_visible()
-        assert api.saved["outputs"] == OUTPUTS
-        assert [r["operation"] for r in api.requests if r["operation"] != "read"] == ["create_outputs", "save"]
         case.checked()
     finally:
         page.close()

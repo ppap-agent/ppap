@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Barrier, Lock
+from threading import Barrier
 from typing import Any
 
 import httpx
@@ -259,18 +259,13 @@ def test_acceptance_rejects_frozen_files_that_are_not_current_meego_attachments(
 
 
 class FieldDefinitionHost(FakeMeego):
-    """Feishu's field-definition boundary. It assigns option IDs and enforces per-type alias uniqueness."""
+    """Feishu exposes the administrator's field catalog and accepts work item values."""
 
     def __init__(self):
         super().__init__("feishu-config-uat")
         self.space_admin = True
         self.definitions: list[dict] = []
-        self.writes: list[dict] = []
-        self.lose_ack = False
-        self.reject_alias = ""
         self.scope_reads = []
-        self.create_barrier: Barrier | None = None
-        self.field_lock = Lock()
         # Work item 42's values of the space's fields, by field key: an option id, Markdown, a date's timestamp or text.
         self.values: dict[str, str | None] = {}
         # What its attachment fields hold, by field key; ``files`` are those of "field_files".
@@ -357,16 +352,6 @@ class FieldDefinitionHost(FakeMeego):
             for update in updates:
                 self.put(update)
             return httpx.Response(200, json={"err_code": 0, "err": {}})
-        if request.method == "PUT" and path == "/open_api/A/field/story":
-            assert request.headers["X-User-Key"] == self.user_key
-            definition = next(f for f in self.definitions if f["field_key"] == body["field_key"])
-            for change in body["field_value"]:
-                assert change["action"] == 0
-                definition["options"].append({"label": change["label"], "value": str(701 + len(definition["options"])), "is_disabled": 2, "color": change.get("color")})
-            # Only the options: who may change the field stays the space administrator's, never sent.
-            assert set(body) == {"field_key", "field_value"}
-            self.writes.append({"options": [(change["label"], change.get("color"), change.get("config_order")) for change in body["field_value"]]})
-            return httpx.Response(200, json={"err_code": 0, "data": {}})
         if path == "/open_api/projects/detail":
             project = body["project_keys"][0]
             assert body["user_key"] == self.user_key == request.headers["X-User-Key"]
@@ -380,28 +365,6 @@ class FieldDefinitionHost(FakeMeego):
             assert request.headers["X-User-Key"] in {self.user_key, *self.others} and body == {"work_item_type_key": "story"}
             self.scope_reads.append(body)
             return httpx.Response(200, json={"data": self.definitions})
-        if path == "/open_api/A/field/story/create":
-            assert request.headers["X-Plugin-Token"] == self.plugin_token and request.headers["X-User-Key"] == self.user_key
-            self.writes.append(body)
-            alias = body["field_alias"]
-            if alias == self.reject_alias:
-                return httpx.Response(200, json={"err_code": 20006})
-            if self.create_barrier and alias == "ppap_conclusion":
-                self.create_barrier.wait(timeout=15)
-            with self.field_lock:
-                if any(f["field_alias"] == alias for f in self.definitions):
-                    return httpx.Response(200, json={"err_code": 1000051468})
-                key = "field_" + str(len(self.definitions) + 1)
-                definition = {"field_key": key, "field_name": body["field_name"], "field_type_key": body["field_type_key"], "field_alias": alias}
-                if definition["field_type_key"] == "select":
-                    assert body["value_type"] == 0
-                    colors = [{"label": "符合", "color": "green-1"}, {"label": "不符合", "color": "red-1"}, {"label": "待审核", "color": "orange-1"}]
-                    assert body["field_value"] == colors
-                    definition["options"] = [{**o, "value": str(i + 701), "is_disabled": 2} for i, o in enumerate(body["field_value"])]
-                self.definitions.append(definition)
-            if self.lose_ack:
-                raise httpx.ReadTimeout("lost create response", request=request)
-            return httpx.Response(200, json={"data": key})
         return super().__call__(request)
 
 
@@ -439,7 +402,7 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
         return host(request)
 
     path = "/integrations/meego/configuration"
-    body = {"plugin_id": CUSTOMER_PLUGIN, "code": "good-code", "project_key": "A", "work_item_type_key": "story", "operation": "create_outputs"}
+    body = {"plugin_id": CUSTOMER_PLUGIN, "code": "good-code", "project_key": "A", "work_item_type_key": "story", "operation": "read"}
     with httpx.Client(transport=httpx.MockTransport(route)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         # Another Feishu Project tenant of the same plugin is not registered, whatever enterprise the request names.
         host.tenant = other_installation
@@ -456,19 +419,19 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
             host.user_status = status
             refused = client.post(path, json=body)
             assert (refused.status_code, refused.json()["error"]) == (403, "meego_access_denied")
-        assert project_reads == [] and host.writes == [] and host.scope_reads == []
+        assert project_reads == [] and host.scope_reads == []
 
         host.user_status = "initialized"
         host.space_admin = False
         refused = client.post(path, json=body)
         assert (refused.status_code, refused.json()["error"]) == (403, "meego_space_admin_required")
-        assert project_reads == [["A"]] and host.writes == [] and host.scope_reads == []
+        assert project_reads == [["A"]] and host.scope_reads == []
 
         host.space_admin = True
         configured = client.post(path, json=body)
         assert configured.status_code == 200, configured.text
-        assert [field["state"] for field in configured.json()["fields"]] == ["created"] * 3
-        assert project_reads == [["A"], ["A"]] and len(host.writes) == 3 and set(host.code_tokens) == {"c-token"}
+        assert configured.json()["output_catalog"] == [] and host.scope_reads == [{"work_item_type_key": "story"}]
+        assert project_reads == [["A"], ["A"]] and set(host.code_tokens) == {"c-token"}
 
 
 def form_fields(host: FieldDefinitionHost) -> None:
@@ -523,31 +486,30 @@ def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type(auth_stor
     store = auth_store_factory(registered(host), reset=False, role="api")
     path = "/integrations/meego/configuration"
     auth = {"operation": "read", "code": "good-code", "project_key": "A"}
-    apply = {**auth, "work_item_type_key": "story", "operation": "create_outputs"}
+    story = {**auth, "work_item_type_key": "story"}
     with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         host.user_status = "frozen"
-        assert client.post(path, json=apply).status_code == 403 and not host.writes
+        assert client.post(path, json=story).status_code == 403
         host.user_status = "activated"
-        assert client.post(path, json={**apply, "code": "bad"}).status_code == 401
-        assert client.post(path, json={**apply, "project_key": "B", "user_key": "fake-admin"}).status_code == 403
-        assert client.post(path, json={**apply, "plugin_id": "MII_UNKNOWN"}).status_code == 403
-        assert client.post(path, json={**auth, "operation": "create_outputs"}).status_code == 400
+        assert client.post(path, json={**story, "code": "bad"}).status_code == 401
+        assert client.post(path, json={**story, "project_key": "B", "user_key": "fake-admin"}).status_code == 403
+        assert client.post(path, json={**story, "plugin_id": "MII_UNKNOWN"}).status_code == 403
+        assert client.post(path, json={**story, "operation": "unknown"}).status_code == 400
         assert client.post(path, json={**auth, "operation": "save", "settings": {"customer": "uaes", "type_fields": []}}).status_code == 400
         for kind in ("retired", "not-in-A", "../issue"):
-            assert client.post(path, json={**apply, "work_item_type_key": kind}).status_code == 400
+            assert client.post(path, json={**story, "work_item_type_key": kind}).status_code == 400
         index = client.post(path, json=auth).json()
         assert index["work_item_type_key"] is None and [t["key"] for t in index["work_item_types"]] == ["story", "issue"]
         assert index["space"] == {"name": "测试空间"} and index["settings"] is None and "token" not in index
         assert (index["catalog"], host.scope_reads) == ([], [])
-        preview = client.post(path, json={**auth, "work_item_type_key": "story"}).json()
-        assert [f["state"] for f in preview["fields"]] == ["missing"] * 3 and not host.writes and preview["settings"] is None
-        # PPAP adds three fields of its own; where the files go is the customer's own form.
-        assert [f["name"] for f in preview["fields"]] == ["PPAP 审核结论", "PPAP 审核意见", "PPAP 核对项"]
+        preview = client.post(path, json=story).json()
+        assert preview["output_catalog"] == [] and preview["settings"] is None
 
 
 def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(auth_store_factory):
     host = FieldDefinitionHost()
     form_fields(host)
+    ppap_fields(host)
     store = auth_store_factory(registered(host), reset=False, role="api")
     path = "/integrations/meego/configuration"
     story = {"operation": "read", "code": "good-code", "project_key": "A", "work_item_type_key": "story", "scope": {"kind": "work_item"}}
@@ -555,14 +517,14 @@ def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(au
     drawing = {"field_key": "f_drawing", "type_code": "图纸", "reference": True}
     with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         preview = client.post(path, json=story).json()
-        assert preview["settings"] is None and preview["created_outputs"] is None
+        assert preview["settings"] is None
         assert {f["field_key"] for f in preview["catalog"]} == {"f_plan", "f_material", "f_drawing", "f_other"}
         modes = {c["code"]: c for c in preview["customers"]}
         assert {c: len(m["types"]) for c, m in modes.items()} == {"uaes": 19, "li": 17, "nio": 5}
         assert {row["code"] for row in modes["uaes"]["reference_kinds"]} == {"图纸", "E12", "E11A"}
         assert not modes["li"]["reference_kinds"] and not modes["nio"]["reference_kinds"]
         assert next(row["name"] for row in modes["nio"]["types"] if row["code"] == "T01a") == "测量报告"
-        outputs = client.post(path, json={**story, "operation": "create_outputs"}).json()["created_outputs"]
+        outputs = output_bindings()
         assert client.post(path, json=story).json()["settings"] is None
         chosen = {"customer": "uaes", "type_fields": [plan], "outputs": outputs}
         save = {**story, "operation": "save", "expected_revision": 0}
@@ -605,6 +567,7 @@ def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(au
 def test_node_forms_share_a_type_but_never_an_input_scope(auth_store_factory):
     host = FieldDefinitionHost()
     form_fields(host)
+    ppap_fields(host)
     store = auth_store_factory(registered(host), reset=False, role="api")
 
     def route(request):
@@ -619,7 +582,7 @@ def test_node_forms_share_a_type_but_never_an_input_scope(auth_store_factory):
     path = "/integrations/meego/configuration"
     story = {"code": "good-code", "project_key": "A", "work_item_type_key": "story"}
     with httpx.Client(transport=httpx.MockTransport(route)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
-        outputs = client.post(path, json={**story, "operation": "create_outputs"}).json()["created_outputs"]
+        outputs = output_bindings()
         binding = {"field_key": "f_plan", "type_code": CONTROL_PLAN, "reference": False}
         for template, customer in [("10", "li"), ("20", "nio")]:
             scope = {"kind": "node", "template_id": template, "node_id": "node"}
@@ -635,71 +598,6 @@ def test_node_forms_share_a_type_but_never_an_input_scope(auth_store_factory):
         assert conflict.status_code == 409 and conflict.json()["error"] == "scope_conflict"
 
 
-def test_output_creation_reconciles_lost_replies_and_partial_failure_before_returning_ids(auth_store_factory):
-    host = FieldDefinitionHost()
-    store = auth_store_factory(registered(host), reset=False, role="api")
-    path = "/integrations/meego/configuration"
-    command = {"code": "good-code", "project_key": "A", "work_item_type_key": "story", "operation": "create_outputs"}
-    with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
-        host.lose_ack = True
-        host.reject_alias = "ppap_conclusion"
-        first = client.post(path, json=command).json()
-        assert first["created_outputs"] is None and first["settings"] is None
-        host.lose_ack, host.reject_alias = False, ""
-        second = client.post(path, json=command).json()
-        assert second["created_outputs"] == {
-            "conclusion": {"field_key": "field_3", "options": {"PASS": "701", "NG": "702", "UNKNOWN": "703"}},
-            "opinion": "field_1",
-            "checks": "field_2",
-            "feedback": {},
-        }
-        assert sorted(f["field_alias"] for f in host.writes) == ["ppap_checks", "ppap_conclusion", "ppap_conclusion", "ppap_opinion"]
-        assert client.post(path, json=command).json()["created_outputs"] == second["created_outputs"]
-        assert len(host.writes) == 4
-
-
-def test_configuration_adds_the_missing_standard_option_alongside_existing_options(auth_store_factory):
-    host = FieldDefinitionHost()
-    existing = [{"label": label, "value": str(701 + index), "is_disabled": 2} for index, label in enumerate(["符合", "不符合", "尚有未确定项"])]
-    host.definitions = [{"field_key": "field_ppap", "field_alias": "ppap_conclusion", "field_type_key": "select", "field_name": "PPAP 审核结论", "options": existing}]
-    store = auth_store_factory(registered(host), reset=False, role="api")
-    path = "/integrations/meego/configuration"
-    command = {"operation": "read", "code": "good-code", "project_key": "A", "work_item_type_key": "story"}
-    with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
-        preview = client.post(path, json=command).json()["fields"][0]
-        assert preview["state"] == "options_missing" and not host.writes
-        applied = client.post(path, json={**command, "operation": "create_outputs"}).json()["fields"]
-        assert applied[0]["state"] == "ready"
-        assert [(o["label"], o["value"]) for o in host.definitions[0]["options"]] == [("符合", "701"), ("不符合", "702"), ("尚有未确定项", "703"), ("待审核", "704")]
-        assert {"options": [("待审核", "orange-1", 4)]} in host.writes
-        writes = len(host.writes)
-        # Nothing is left to add: applying again writes nothing.
-        assert [f["state"] for f in client.post(path, json={**command, "operation": "create_outputs"}).json()["fields"]] == ["ready"] * 3 and len(host.writes) == writes
-
-
-def test_provisioning_never_claims_an_unrelated_field_with_the_same_title(auth_store_factory):
-    host = FieldDefinitionHost()
-    host.definitions = [{"field_key": "customer", "field_name": "PPAP 审核意见", "field_alias": "customer_opinion", "field_type_key": "multi_file"}]
-    store = auth_store_factory(registered(host), reset=False, role="api")
-    command = {"code": "good-code", "project_key": "A", "work_item_type_key": "story", "scope": {"kind": "work_item"}, "operation": "create_outputs"}
-    with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
-        plan = client.post("/integrations/meego/configuration", json=command).json()
-        assert plan["created_outputs"] is None and plan["settings"] is None
-        assert {w["field_alias"] for w in host.writes} == {"ppap_conclusion", "ppap_checks"}
-        assert [f["field_key"] for f in plan["catalog"]] == ["customer"]
-
-
-def test_simultaneous_admins_create_one_copy_of_each_field(auth_store_factory):
-    host = FieldDefinitionHost()
-    host.create_barrier = Barrier(2)
-    store = auth_store_factory(registered(host), reset=False, role="api")
-    command = {"code": "good-code", "project_key": "A", "work_item_type_key": "story", "operation": "create_outputs"}
-    with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client, ThreadPoolExecutor(max_workers=2) as pool:
-        answers = list(pool.map(lambda _: client.post("/integrations/meego/configuration", json=command), range(2)))
-        assert all(a.status_code == 200 and all(r["state"] in ("ready", "created") for r in a.json()["fields"]) for a in answers)
-        assert len(host.definitions) == 3 and len({r["field_alias"] for r in host.definitions}) == 3
-
-
 # The native flow: a supplier asks for a pre-audit, the server prepares it, a space administrator approves.
 
 ITEM = "/integrations/meego/work-items/A/story/42"
@@ -712,6 +610,15 @@ CONTROL_PLAN, MATERIAL, PHOTO = "T11", "T04", "E07"
 CONCLUSION_OPTIONS = [
     {"label": label, "value": str(701 + index), "is_disabled": 2, "color": color} for index, (label, color) in enumerate([("符合", "green-1"), ("不符合", "red-1"), ("待审核", "orange-1")])
 ]
+
+
+def output_bindings(*, opinion="field_opinion", checks="field_checks", feedback=None):
+    return {
+        "conclusion": {"field_key": "field_ppap", "options": {"PASS": "701", "NG": "702", "UNKNOWN": "703"}},
+        "opinion": opinion,
+        "checks": checks,
+        "feedback": feedback or {},
+    }
 
 
 def ppap_fields(host: FieldDefinitionHost) -> None:
@@ -871,12 +778,7 @@ class NativeSpace:
     ) -> dict:
         self.acting(self.admin_key)
         rows = [{"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False}] if type_fields is None else type_fields
-        outputs = {
-            "conclusion": {"field_key": "field_ppap", "options": {"PASS": "701", "NG": "702", "UNKNOWN": "703"}},
-            "opinion": opinion,
-            "checks": checks,
-            "feedback": feedback or {},
-        }
+        outputs = output_bindings(opinion=opinion, checks=checks, feedback=feedback)
         path = "/integrations/meego/configuration"
         body = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN, "project_key": "A", "work_item_type_key": "story", "scope": {"kind": "work_item"}}
         current = self.client.post(path, json={**body, "operation": "read"}).json()["settings"]

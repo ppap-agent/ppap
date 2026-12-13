@@ -23,9 +23,7 @@ export type Plan = {
   nodes: Option[];
   configured_scopes: SavedScope[];
   catalog: Field[];
-  fields: { name: string; state: string; detail?: string }[];
   output_catalog: (Field & { type: 'multi_text' | 'select'; options?: Option[] })[];
-  created_outputs: Outputs | null;
   settings: (Settings & SavedScope) | null;
 };
 

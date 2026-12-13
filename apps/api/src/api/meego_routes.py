@@ -188,7 +188,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         deliver = body.get("confirm_delivery", False)
         if type(deliver) is not bool or ("confirm_delivery" in body and op != "save"):
             return refuse("invalid_configuration_request", 400)
-        if op not in ("read", "create_outputs", "save", "disable") or "apply" in body or (op == "save") != (chosen is not None):
+        if op not in ("read", "save", "disable") or "apply" in body or (op == "save") != (chosen is not None):
             return refuse("invalid_configuration_request", 400)
         if (kind is not None and (not isinstance(kind, str) or not _safe_segment(kind))) or (op != "read" and not kind):
             return refuse("invalid_work_item_type", 400)
@@ -204,7 +204,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if kind and not installation.allows_type(kind):
                 return refuse("invalid_work_item_type", 403)
             # Feishu Project confirms the person administers this space before anything is read or changed.
-            result = MeegoConfiguration(client, user.user_key, project).prepare(kind, apply=op == "create_outputs", scope=None if op == "disable" else scope)
+            result = MeegoConfiguration(client, user.user_key, project).prepare(kind, scope=None if op == "disable" else scope)
             admin = store.upsert_meego_member(installation.ppap_tenant_key, plugin, user.user_key, user.name)
             space = Space(admin.tenant_id, plugin, user.tenant_key, project)
             saved: dict | None = None
@@ -234,9 +234,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "space": {"name": result["project_name"], **({"allowance": approvals.space_allowance(admin, space)} if kind else {})},
                 "work_item_types": [t for t in result["types"] if installation.allows_type(t["key"])],
                 "work_item_type_key": result["work_item_type_key"],
-                "fields": result["fields"],
                 "customers": customers,
-                **{key: result[key] for key in ("catalog", "templates", "nodes", "output_catalog", "created_outputs")},
+                **{key: result[key] for key in ("catalog", "templates", "nodes", "output_catalog")},
                 "settings": saved,
                 "configured_scopes": configured,
             },

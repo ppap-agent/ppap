@@ -424,15 +424,6 @@ class MeegoClient:
             raise MeegoError(f"meego_{stage}_failed", unknown=True) from None
         return self._json(response, stage)
 
-    def update_field_options(self, user_key: str, project_key: str, type_key: str, field_key: str, changes: list[dict], idempotency: str) -> None:
-        """Add or rename options of a select field: /b/helpcenter/1p8d7djs/tcu33puw (action 0 adds, 1 renames keeping the ID).
-
-        Never sends ``authorized_roles``: the field's permission is the space administrator's, set in 字段管理. On the demo
-        space (2026-12-11) roles set through the OpenAPI stayed after adding an option without it; a permission set in
-        字段管理 and a rename (action 1) were not tested separately.
-        """
-        self._put(f"/open_api/{project_key}/field/{type_key}", {"field_key": field_key, "field_value": changes}, user_key, "field_options", idempotency=idempotency)
-
     def _field_value(self, user_key: str, item: WorkItemRef, field_key: str, *, markdown: bool = False) -> dict | None:
         """One field of this work item as Feishu Project returns it now, or None when the work item has no value there."""
         body: dict = {"work_item_ids": [int(item.work_item_id)], "fields": [field_key]}

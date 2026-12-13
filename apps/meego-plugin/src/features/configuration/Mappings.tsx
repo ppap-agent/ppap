@@ -110,7 +110,7 @@ export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
   </section>;
 }
 
-export function Destinations({ plan, draft, busy, readOnly, change, create }: Props & { create: () => void }) {
+export function Destinations({ plan, draft, busy, readOnly, change }: Props) {
   const { outputs } = draft;
   const { conclusion, checks, opinion } = outputs;
   const selects = plan.output_catalog.filter(f => f.type === 'select');
@@ -119,11 +119,8 @@ export function Destinations({ plan, draft, busy, readOnly, change, create }: Pr
   const shared = { busy, readOnly };
   const set = (values: Partial<Outputs>) => change({ ...draft, outputs: { ...outputs, ...values } });
   return <section>
-    <div className="ppap-row">
-      <h2>审核结果</h2>
-      {!readOnly && <Button disabled={busy} onClick={create}>创建标准结果字段</Button>}
-    </div>
-    {!readOnly && <p>结论写入单选字段。审核意见和核对项分别写入富文本字段。请在飞书项目限制核对项的可见范围。</p>}
+    <h2>审核结果</h2>
+    {!readOnly && <p>请选择已有的单选字段和两个富文本字段。缺少字段或选项时，请在飞书项目的字段管理中设置，并限制核对项的可见范围。</p>}
     <div className="configuration-grid">
       <Choice {...shared} label="审核结论" selected={conclusion.field_key} options={selects.map(column)}
         onChange={key => { if (key !== conclusion.field_key) set({ conclusion: { field_key: key, options: { PASS: '', NG: '', UNKNOWN: '' } } }); }} />

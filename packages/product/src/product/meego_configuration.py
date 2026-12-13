@@ -1,15 +1,13 @@
-"""Read native form boundaries as the current administrator and provision result fields on request."""
+"""Read native form boundaries as the current administrator."""
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Mapping, Sequence
 
 import httpx
 
 from product.meego import TIMEOUT, MeegoClient, MeegoError, _safe_segment
-from product.meego_fields import CHECKS, CONCLUSION, OPINION, STANDARDS, StandardField, active_options, missing_options
-from product.opinion_sheet import CONCLUSION_LABELS
+from product.meego_fields import active_options
 
 
 def catalog(fields: Sequence[Mapping], allowed: set[str] | None = None) -> list[dict]:
@@ -36,7 +34,7 @@ def output_catalog(fields: Sequence[Mapping]) -> list[dict]:
 
 
 class MeegoConfiguration:
-    """Read and supplement one target using the current Feishu admin's identity."""
+    """Read available fields and forms using the current Feishu admin's identity."""
 
     def __init__(self, client: MeegoClient, user_key: str, project_key: str):
         self.client, self.user_key, self.project_key = client, user_key, project_key
@@ -75,7 +73,7 @@ class MeegoConfiguration:
             raise MeegoError("meego_types_failed")
         return nodes
 
-    def prepare(self, type_key: str | None, *, apply: bool, scope: dict | None = None) -> dict:
+    def prepare(self, type_key: str | None, *, scope: dict | None = None) -> dict:
         name, types = self.space()
         result: dict = {
             "project_key": self.project_key,
@@ -84,13 +82,11 @@ class MeegoConfiguration:
             "work_item_type_key": type_key,
             "templates": [],
             "nodes": [],
-            "fields": [],
             "catalog": [],
             "output_catalog": [],
-            "created_outputs": None,
         }
         if type_key is None:
-            if apply or scope is not None:
+            if scope is not None:
                 raise ValueError("missing_work_item_type")
             return result
         if type_key not in {t["key"] for t in types}:
@@ -122,69 +118,6 @@ class MeegoConfiguration:
                 raise ValueError("invalid_scope")
 
         definitions = self.client.field_catalog(self.user_key, self.project_key, type_key)
-        for standard in STANDARDS:
-            row = standard.inspect(definitions)
-            if apply and row["state"] in {"missing", "options_missing"}:
-                definitions, row = self._apply(standard, type_key, definitions, row)
-            result["fields"].append(row)
         result["catalog"] = catalog(definitions, allowed)
         result["output_catalog"] = output_catalog(definitions)
-        if apply and all(row["state"] in {"ready", "created"} for row in result["fields"]):
-            result["created_outputs"] = self._provisioned(definitions)
         return result
-
-    @staticmethod
-    def _provisioned(definitions: list[dict]) -> dict | None:
-        """Return the read-back keys for the administrator to confirm, never a saved binding."""
-        conclusion, opinion, checks = (standard.resolve(definitions)[0] for standard in (CONCLUSION, OPINION, CHECKS))
-        if not conclusion or not opinion or not checks:
-            return None
-        options = active_options(conclusion)
-        if not all(name in options for name in CONCLUSION_LABELS.values()):
-            return None
-        return {
-            "conclusion": {"field_key": conclusion["field_key"], "options": {state: options[name] for state, name in CONCLUSION_LABELS.items()}},
-            "opinion": opinion["field_key"],
-            "checks": checks["field_key"],
-            "feedback": {},
-        }
-
-    def _apply(self, standard: StandardField, type_key: str, definitions: list[dict], row: dict) -> tuple[list[dict], dict]:
-        """Create the field or add its missing options once, then judge only by what Feishu reads back.
-
-        Two admins may click at the same time. Both send the SAME alias, unique per Feishu type: one can create; the
-        other re-reads it. Never change the alias or send a second write after an uncertain receipt.
-        """
-        creating = row["state"] == "missing"
-        receipt, failure = None, None
-        try:
-            if creating:
-                receipt = self.client._post(f"/open_api/{self.project_key}/field/{type_key}/create", standard.creation(), self.user_key, "field_create").get("data")
-            else:
-                field, _ = standard.resolve(definitions)
-                assert field is not None
-                changes = missing_options(field)
-                # The same change to the same field sends the same key, so a repeated click is not a second write.
-                key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"meego-field-options:{self.project_key}/{type_key}/{field['field_key']}:{changes}"))
-                self.client.update_field_options(self.user_key, self.project_key, type_key, str(field["field_key"]), changes, key)
-        except MeegoError as exc:
-            if exc.code == "meego_access_denied":
-                raise
-            failure = exc
-        # Even a success or a duplicate error is not proof that type, options and key are compatible.
-        definitions = self.client.field_catalog(self.user_key, self.project_key, type_key)
-        after = standard.inspect(definitions)
-        field, _ = standard.resolve(definitions)
-        if after["state"] == "ready" and not creating:
-            after.update(detail="已补齐选项，并已在飞书项目中核实。")
-        elif after["state"] == "ready" and field and receipt is not None:
-            if receipt == field["field_key"]:
-                after.update(state="created", detail="已创建，并已在飞书项目中核实。")
-            else:
-                after.update(state="conflict", detail="创建回执与读取的字段不一致，请手动核对字段。")
-        elif after["state"] == row["state"]:
-            if failure and not failure.unknown:
-                after.update(state="failed", detail="飞书项目没有接受这次修改，请检查插件权限和字段配置。")
-            else:
-                after.update(state="unknown", detail="还没有确认这次修改是否生效，请稍后再看，不要另建同名字段或选项。")
-        return definitions, after

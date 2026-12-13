@@ -6,7 +6,6 @@ import httpx
 import pytest
 from product.meego import MeegoClient, MeegoError, WorkItemRef, work_item, work_item_url
 from product.meego_feedback import text_digest
-from product.meego_fields import CONCLUSION_OPTIONS
 from product.meego_writeback import (
     DONE,
     Steps,
@@ -23,7 +22,7 @@ from product.store.task_view import round_file_audits
 
 ROUND = "929f35fe-38ba-4e01-a2ae-fe5c1f2cf51b"
 ITEM = work_item("A", "story", "42")
-OPTIONS = [{"label": label, "value": str(701 + index), "is_disabled": 2} for index, label in enumerate(CONCLUSION_OPTIONS)]
+OPTIONS = [{"label": label, "value": str(701 + index), "is_disabled": 2} for index, label in enumerate(["符合", "不符合", "待审核"])]
 IDS = {option["label"]: option["value"] for option in OPTIONS}
 # What the space binds: one attachment field audited as a document type, one only compared against.
 BOUND = {"f_plan": {"type_code": "T11", "reference": False}, "f_drawing": {"type_code": "图纸", "reference": True}}
@@ -709,7 +708,7 @@ def test_same_title_and_tail_cannot_hide_a_missing_instruction(lost):
                 raise MeegoError("meego_unavailable", unknown=True)
 
     host = Truncated()
-    steps = Steps(host, ITEM, ROUND, "result", WITH_FEEDBACK)
+    steps = Steps(host, ITEM, ROUND, "result", CONTRACT)
     text = "**PPAP 第 2 轮意见**\n\n1）首条\n\n2）保留公差 ±0.02 mm\n\n3）末条"
     for _ in range(2):
         assert steps.text("writer", text, 2)["state"] == "unknown"

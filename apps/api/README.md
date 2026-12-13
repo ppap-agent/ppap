@@ -30,7 +30,7 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 
 ### 插件接口
 
-- `POST /integrations/meego/configuration` 每次用新授权码鉴权。用 `operation` 区分 `read`、`create_outputs`、`save` 和 `disable`。管理员明确选择工作项表单或流程模板中的资料节点，绑定标准、送审及比对原件、结论选项、意见、核对项和可选的逐栏反馈。创建原生字段不启用绑定。保存与停用须带 `expected_revision`，首次为 0。完整定义见[插件契约](../meego-plugin/README.md)。
+- `POST /integrations/meego/configuration` 每次用新授权码鉴权。用 `operation` 区分 `read`、`save` 和 `disable`。管理员明确选择工作项表单或流程模板中的资料节点，绑定标准、送审及比对原件、结论选项、意见、核对项和可选的逐栏反馈。该接口只读飞书字段目录，保存和停用仅变更 PPAP 绑定。保存与停用须带 `expected_revision`，首次为 0。完整定义见[插件契约](../meego-plugin/README.md)。
 - 工作项接口位于 `/integrations/meego/work-items/{空间}/{类型}/{工作项}/`。 `GET …/summary` 返回当前附件范围、用点上限、提交、轮次、写回及可用操作。 `block` 给出不能提交的原因。当前结论来自冻结意见，被审数量及比对数量来自入审输入。摘要返回标准和可监听的字段键，不含核对项原文。
 - `POST …/submissions` 接收 `request_id` 和 `expected_basis`，后者使用摘要返回的 `submission_basis`。依据变化返回 409。回执不明时用 `GET …/submissions/{request_id}` 读回原请求。 `audit_points` 是按所列被审附件数计算的上限，正式受理按冻结后去重的文件数计点。
 - `GET …/items?round_id=…` 从冻结投影返回按原件分组的整改明细，保留编号、依据、定位和交叉引用。轮次以摘要的 `items_round` 为准。无法核实本人仍可读取原件和比对资料时，隐藏结论、计数及明细。核对项要求本人可读本轮已写入的原生栏，内容吻合时返回结构化分组，人工修改后只返回可见原文。

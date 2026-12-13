@@ -2,23 +2,8 @@ import httpx
 import pytest
 from product.meego import MeegoClient
 from product.meego_configuration import MeegoConfiguration, catalog
-from product.meego_fields import STANDARDS, missing_options
+from product.meego_fields import active_options
 from product.settings import Settings
-
-conclusion, opinion, checks = STANDARDS
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        {"field_type_key": "multi_text", "field_name": "PPAP 审核意见"},
-        {"field_type_key": "multi_text", "field_name": "PPAP 审核意见", "field_alias": "other"},
-        {"field_type_key": "text", "field_alias": "ppap_opinion"},
-        {"field_type_key": "multi_text", "field_alias": "ppap_opinion", "is_obsoleted": True},
-    ],
-)
-def test_provisioning_never_claims_a_title_collision_or_an_incompatible_field(field):
-    assert opinion.inspect([{"field_key": "key", **field}])["state"] == "conflict"
 
 
 @pytest.mark.parametrize("change", ["disable", "ambiguous", "id-collision", "no-id", "unknown-enabled", "none"])
@@ -33,28 +18,11 @@ def test_conclusion_requires_distinct_active_addressable_options(change):
     if change == "id-collision":
         options[1]["value"] = "1"
     if change == "no-id":
-        del options[1]["value"]
-    field = {"field_key": "existing", "field_alias": "ppap_conclusion", "field_name": "PPAP 审核结论", "field_type_key": "select", "options": options}
-    assert conclusion.inspect([field])["state"] == ("ready" if change == "none" else "conflict")
-
-
-def test_missing_conclusion_options_are_appended_after_existing_options():
-    legacy = [{"label": label, "value": str(i), "is_disabled": 2} for i, label in enumerate(["符合", "不符合", "尚有未确定项"], 1)]
-    field = {"field_key": "existing", "field_alias": "ppap_conclusion", "field_name": "PPAP 审核结论", "field_type_key": "select", "options": legacy}
-    row = conclusion.inspect([field])
-    assert row["state"] == "options_missing"
-    assert missing_options(field) == [{"label": "待审核", "color": "orange-1", "action": 0, "config_order": 4}]
-    # The order Feishu Project reads back counts, a disabled option's included.
-    field["options"] = [{**legacy[0], "order": 4}, {**legacy[1], "order": "7", "is_disabled": 1}]
-    assert [change["config_order"] for change in missing_options(field)] == [9]
-
-
-def test_a_new_conclusion_field_gives_each_option_its_colour():
-    assert conclusion.creation()["field_value"] == [
-        {"label": "符合", "color": "green-1"},
-        {"label": "不符合", "color": "red-1"},
-        {"label": "待审核", "color": "orange-1"},
-    ]
+        del options[0]["value"]
+    available = active_options({"options": options})
+    assert available.get("不符合") == (None if change == "id-collision" else "2")
+    assert available.get("符合") == ("1" if change == "none" else None)
+    assert available["待审核"] == "3"
 
 
 def options(*labels: str) -> list[dict]:
@@ -110,16 +78,15 @@ def test_the_selected_node_bounds_inputs_not_outputs_and_missing_nodes_never_wid
 
     client = MeegoClient(httpx.Client(transport=httpx.MockTransport(reply)), Settings(meego_plugin_id="MII_CONFIGURATION", meego_plugin_secret="secret"))
     configuration = MeegoConfiguration(client, "admin", "space")
-    assert configuration.prepare("story", apply=False)["catalog"] == []
+    assert configuration.prepare("story")["catalog"] == []
     partial = {"kind": "node", "template_id": template}
-    assert configuration.prepare("story", apply=False, scope=partial)["catalog"] == []
-    result = configuration.prepare("story", apply=False, scope={**partial, "node_id": "state_1"})
+    assert configuration.prepare("story", scope=partial)["catalog"] == []
+    result = configuration.prepare("story", scope={**partial, "node_id": "state_1"})
     assert [f["field_key"] for f in result["catalog"]] == ["field_plan"]
     assert {f["field_key"] for f in result["output_catalog"]} == {"field_conclusion", "field_opinion", "field_checks"}
-    assert result["created_outputs"] is None
-    assert configuration.prepare("story", apply=False, scope={**partial, "node_id": "state_3"})["catalog"] == []
+    assert configuration.prepare("story", scope={**partial, "node_id": "state_3"})["catalog"] == []
     with pytest.raises(ValueError, match="invalid_scope"):
-        configuration.prepare("story", apply=False, scope={**partial, "node_id": "unknown"})
+        configuration.prepare("story", scope={**partial, "node_id": "unknown"})
 
 
 def test_installation_access_requires_both_provider_records(monkeypatch):

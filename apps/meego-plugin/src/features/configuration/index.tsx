@@ -11,7 +11,7 @@ import { Choice, Destinations, Mappings } from './Mappings';
 import './style.css';
 
 type Target = { work_item_type_key?: string; scope?: Scope };
-type Operation = 'read' | 'save' | 'disable' | 'create_outputs';
+type Operation = 'read' | 'save' | 'disable';
 type Change = { operation: Operation; expected_revision?: number; settings?: Settings; confirm_delivery?: true };
 const allowanceText = {
   none: '本空间未统一授权用点。',
@@ -58,7 +58,7 @@ function Configuration() {
   const [busy, setBusy] = useState<Operation | null>('read');
   const [failure, setFailure] = useState('');
   const [notice, setNotice] = useState('');
-  const [confirm, setConfirm] = useState<'disable' | 'create_outputs' | null>(null);
+  const [confirmDisable, setConfirmDisable] = useState(false);
   const [final, setFinal] = useState(false);
   const latest = useRef(0);
   const writing = useRef(false);
@@ -79,14 +79,14 @@ function Configuration() {
   const canDeliver = saved && draft && !issue && sameInputs(saved, draft);
 
   function change(next: Settings | null) {
-    setDeliver(false); setConfirm(null); setDraft(next); setFailure(''); setNotice('');
+    setDeliver(false); setConfirmDisable(false); setDraft(next); setFailure(''); setNotice('');
   }
 
   async function run(next: Target, operation: Operation = 'read') {
     if (writing.current) return;
     const id = ++latest.current;
     writing.current = operation !== 'read';
-    setConfirm(null); setFailure(''); setNotice(''); setBusy(operation);
+    setConfirmDisable(false); setFailure(''); setNotice(''); setBusy(operation);
     const command: Change = { operation };
     if (operation === 'save' && draft) {
       command.settings = edit(draft);
@@ -112,19 +112,10 @@ function Configuration() {
       if (latest.current !== id) return;
       setTarget(next); setPlan(result);
       const current = result.settings && next.scope && sameScope(result.settings.scope, next.scope) ? result.settings : null;
-      if (stale || (operation === 'create_outputs' && (configured(result)?.revision ?? 0) !== revision)) {
-        setDraft(null);
+      setDraft(null);
+      if (stale) {
         setNotice('生效配置已变更，请核对重新读取的内容后再修改。');
-      } else if (operation === 'create_outputs' && draft) {
-        if (result.created_outputs) {
-          setDraft({ ...draft, outputs: { ...result.created_outputs, feedback: draft.outputs.feedback } });
-          setNotice('已读取标准结果字段，请核对写入位置和结论选项后保存。');
-        } else {
-          const issues = result.fields?.filter(f => f.detail && !['created', 'ready'].includes(f.state)) ?? [];
-          setNotice(issues.length ? issues.map(f => f.name + ' · ' + f.detail).join(' ') : '未确认创建结果。请从当前字段中手动选择，不要重复创建。');
-        }
       } else {
-        setDraft(null);
         if (command.settings) {
           if (current && current.revision > revision && same(current, command.settings)) toast('success', '已保存');
           else setNotice('当前生效的配置与提交内容不一致，已重新读取。请核对后再修改。');
@@ -197,7 +188,7 @@ function Configuration() {
       </section>
       {props && <>
         <Mappings {...props} />
-        <Destinations {...props} create={() => { setDeliver(false); setConfirm('create_outputs'); }} />
+        <Destinations {...props} />
       </>}
     </>}
     <div className="configuration-actions">
@@ -206,12 +197,10 @@ function Configuration() {
       {failure && !final && <Button disabled={locked} onClick={() => void run(target)}>重新读取</Button>}
       {plan && selected && <>
         {issue && <p role="status">{issue}</p>}
-        {confirm ? <div className="ppap-row">
-          <span>{confirm === 'disable' ? '停用后，此范围将不能发起新审核。' : '在飞书项目创建或补齐标准字段，并填入三个结果位置。'}</span>
-          <Button disabled={locked} type={confirm === 'disable' ? 'danger' : 'primary'} onClick={() => void run(target, confirm)}>
-            {confirm === 'disable' ? '确认停用' : '确认创建'}
-          </Button>
-          <Button disabled={locked} type="tertiary" onClick={() => setConfirm(null)}>取消</Button>
+        {confirmDisable ? <div className="ppap-row">
+          <span>停用后，此范围将不能发起新审核。</span>
+          <Button disabled={locked} type="danger" onClick={() => void run(target, 'disable')}>确认停用</Button>
+          <Button disabled={locked} type="tertiary" onClick={() => setConfirmDisable(false)}>取消</Button>
         </div> : <div className="ppap-row">
           {draft ? <>
             {canDeliver && <Checkbox checked={deliver} disabled={locked} onChange={event => setDeliver(!!event.target.checked)}>
@@ -221,7 +210,7 @@ function Configuration() {
             <Button disabled={locked} type="tertiary" onClick={reset}>取消</Button>
           </> : saved && <>
             <Button disabled={locked} onClick={() => change(edit(saved))}>修改配置</Button>
-            <Button disabled={locked} theme="borderless" type="danger" onClick={() => setConfirm('disable')}>停用</Button>
+            <Button disabled={locked} theme="borderless" type="danger" onClick={() => setConfirmDisable(true)}>停用</Button>
           </>}
         </div>}
       </>}
