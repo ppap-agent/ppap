@@ -83,7 +83,7 @@ REASONS = {
     "meego_material_changed": "提交后文件改过，请重新提交。",
     "meego_material_unavailable": "暂时读不到工作项里的文件，请稍后重新提交。",
     "preparation_timeout": "准备时间过长，请重新提交。",
-    "recognition_failed": "文件没有读完，请稍后重新提交。",
+    "recognition_failed": "已收到文件，系统暂时无法完成资料识别。本次未开始审核，未计点。请稍后重新提交。",
     "declared_type_unavailable": "有一个栏对应的文件类型现在没有可用的规则，这次没有开始审核，请联系空间管理员。",
 }
 FALLBACK_REASON = "提交没有完成，请重新提交。"

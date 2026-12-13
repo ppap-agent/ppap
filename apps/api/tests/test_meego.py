@@ -1032,7 +1032,7 @@ class NativeSpace:
         shown = self.client.get(ITEM + "/summary", params=node, headers=headers).json()
         return {"request_id": request_id or str(uuid.uuid4()), **node, "intent": "complete_node" if shown.get("can_complete") else "audit", "expected_basis": shown.get("submission_basis")}
 
-    def prepare(self) -> None:
+    def prepare(self, *, rule_ai: Callable | None = None) -> None:
         """Take the preparation up until it ends, doing the Worker's file checks and recognition as they come."""
         from documents.ai import AIResult
         from worker import process_claimed
@@ -1050,7 +1050,7 @@ class NativeSpace:
             while self.preparing_jobs():
                 job = self.worker.claim_job("test-worker")
                 assert job is not None and job.kind in {"file_validation", "file_analysis"}, job
-                process_claimed(self.worker, job, "test-worker", rule_ai=recognize)
+                process_claimed(self.worker, job, "test-worker", rule_ai=rule_ai or recognize)
         raise AssertionError("the preparation did not end")
 
     def reads(self) -> list[dict]:
@@ -1808,6 +1808,34 @@ class HandoverSpace(WrittenSpace):
 
 
 HANDIN_NODE = {"key": "handin", "name": "递交 PPAP 资料"}
+
+
+def test_a_declared_file_can_be_resubmitted_after_recognition_fails_without_charging(auth_store_factory, monkeypatch):
+    def unavailable_model(*args, **kwargs):
+        request = httpx.Request("POST", "https://model.example.test")
+        response = httpx.Response(402, request=request)
+        raise httpx.HTTPStatusError("Model account unavailable", request=request, response=response)
+
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        request_id = str(uuid.uuid4())
+        assert space.submit(space.supplier, request_id, "node_handin").status_code == 202
+        space.prepare(rule_ai=unavailable_model)
+
+        receipt_path = f"{ITEM}/submissions/{request_id}"
+        refused = space.client.get(receipt_path, headers=space.supplier).json()["submission"]
+        assert (refused["state"], refused["reason_code"]) == ("blocked", "recognition_failed")
+        assert space.charged() == (0, [])
+        assert space.summary("node_handin")["can_submit"]
+
+        # Resubmit the same attachment after the model becomes available.
+        next_request = str(uuid.uuid4())
+        assert space.submit(space.supplier, next_request, "node_handin").status_code == 202
+        space.prepare()
+        accepted = space.client.get(f"{ITEM}/submissions/{next_request}", headers=space.supplier).json()["submission"]
+        assert accepted["state"] == "accepted"
+        rounds, usage = space.charged()
+        assert rounds == 1 and [points for _, points, _, _ in usage] == [500]
+        assert space.client.get(receipt_path, headers=space.supplier).json()["submission"]["reason_code"] == "recognition_failed"
 
 
 def test_a_passing_round_completes_its_node_as_the_submitter_and_tells_the_reviewers(auth_store_factory, monkeypatch):

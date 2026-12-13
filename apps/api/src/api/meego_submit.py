@@ -369,10 +369,9 @@ class SubmissionPreparer:
         if task["state"] == "matching":
             return keep
         targets = set(((task.get("confirmation_scope") or {}).get("target_file_version_ids")) or [])
-        if task["state"] != "pending_confirm" or not targets:
-            self._end(sid, "no_auditable_files")
-        if not task.get("confirmation_basis_digest"):
-            # No type is inferred, so only a file that could not be read leaves the task unconfirmable.
+        # Selection already contains an audit target. A failed read must not look like a missing attachment.
+        failed = any(f["selection"] == "selected" and (f.get("match") or {}).get("state") == "failed" for f in task["files"])
+        if failed or task["state"] != "pending_confirm" or not targets or not task.get("confirmation_basis_digest"):
             self._end(sid, "recognition_failed")
         if holds := self._precheck_holds(who, task, targets):
             self._end(sid, "precheck_blocked", precheck_reason(holds))
