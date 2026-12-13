@@ -5,6 +5,7 @@ from audit.checker_lib.uaes.visual import transcribe_field
 from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.rule_engine.contracts import Decision
 from audit.engine.runtime import bind_runtime
+from audit.models import PdfPage
 from documents.ai import AIError
 
 
@@ -19,14 +20,14 @@ class _Runtime:
 @pytest.mark.parametrize("code", ["timeout", "invalid_output", "provider_status"])
 def test_failed_model_answer_is_a_failed_model_request(code):
     with bind_runtime(_Runtime(AIError(code))), pytest.raises(ReadAbort) as stop:  # type: ignore[arg-type]
-        transcribe_field(b"png", "prompt", {"type": "object"}, "尺寸图片")
+        transcribe_field(b"png", "prompt", {"type": "object"}, "尺寸图片", location=PdfPage(page=1))
     assert stop.value.decision == Decision.ERR
     assert "模型请求失败" in stop.value.message
 
 
 def test_other_read_failure_stays_an_unreadable_original():
     with bind_runtime(_Runtime(ValueError("broken image"))), pytest.raises(ReadAbort) as stop:  # type: ignore[arg-type]
-        transcribe_field(b"png", "prompt", {"type": "object"}, "尺寸图片")
+        transcribe_field(b"png", "prompt", {"type": "object"}, "尺寸图片", location=PdfPage(page=1))
     assert stop.value.decision == Decision.ERR
     assert "原件读取失败" in stop.value.message
 
@@ -43,7 +44,7 @@ def test_warrant_recovers_the_embedded_picture_observation(monkeypatch) -> None:
         return {**actual, "seal": "false"} if len(prompts) == 1 else actual
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", provider)
-    result = transcribe_field(b"embedded picture", EMBEDDED_READ, EmbeddedMarks, "零件提交保证书上的图片", output_correction=_EMBEDDED_CORRECTION)
+    result = transcribe_field(b"embedded picture", EMBEDDED_READ, EmbeddedMarks, "零件提交保证书上的图片", location=PdfPage(page=1), output_correction=_EMBEDDED_CORRECTION)
     assert result.model_dump() == actual
     assert prompts == [EMBEDDED_READ, EMBEDDED_READ + "\n" + _EMBEDDED_CORRECTION]
 
@@ -61,7 +62,7 @@ def test_untrusted_ocr_cannot_replace_the_requested_facts(monkeypatch, change):
         del answer["handwriting"]
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: answer)
     with pytest.raises(ReadAbort) as stop:
-        transcribe_field(b"picture", EMBEDDED_READ, EmbeddedMarks, "保证书")
+        transcribe_field(b"picture", EMBEDDED_READ, EmbeddedMarks, "保证书", location=PdfPage(page=1))
     assert stop.value.decision == Decision.ERR
 
 
@@ -141,17 +142,16 @@ def test_warrant_region_only_accepts_located_fields_missing_from_native_text(mon
     fact = {"present": True, "value": "1.20 kg", "precision_as_written": "0.00", "bbox": [20, 90, 110, 150]}
     answer = {WEIGHT[0]: fact}
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: answer)
-    assert transcribe_field(b"warrant", prompt, schema, "保证书正文") == answer
+    assert transcribe_field(b"warrant", prompt, schema, "保证书正文", location=PdfPage(page=1)) == answer
     del fact["bbox"]
     with pytest.raises(ReadAbort) as error:
-        transcribe_field(b"warrant", prompt, schema, "保证书正文")
+        transcribe_field(b"warrant", prompt, schema, "保证书正文", location=PdfPage(page=1))
     assert error.value.decision == Decision.ERR
 
 
 def test_located_image_reading_cannot_move_to_another_original_page_or_region(monkeypatch):
     from audit.checker_lib.uaes.resources.warrant import EmbeddedMarks
     from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
-    from audit.models import PdfPage
     from audit.tools.visual import VisualFactsUnavailable, transcribe, visual_frame
 
     observed = {"seal": True, "seal_text": "生产专用章", "handwriting": False, "detail": "圆形印迹"}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -11,17 +12,16 @@ import fitz
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
-from audit.clauses import PreparedProof, clause, clause_rule_text, quote_clause, rebind_clause
+from audit.clauses import PreparedProof, quote_clause
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.kinds import PpapDocumentType
-from audit.proofs import SupplyDefect, Violated
-from audit.tools.audit_ir import Read, check_equals, check_in_bounds, check_in_set
+from audit.proofs import BoundsCriterion, EqualsExpect, InSetExpect, SupplyDefect, Violated
+from audit.tools.audit_ir import Read, check_scalar
 from audit.tools.carrier_proofs import (
     DOCX_TABLE_FORMATS,
     EQUIPMENT_DOCX_CONTRACT,
     STANDARD_TABLE_FORMATS,
     finish_carrier,
-    issue_proof,
     met_outcome,
     open_carrier_workbook,
     open_related_carriers,
@@ -89,13 +89,15 @@ def test_xlsx_datetime_float_and_rightmost_blank_verify_under_proof_checker(tmp_
                 preferred_quotes=("编制日期必填",),
                 scope=field_scope,
             ),
-            check_in_bounds(carrier.translate_fact(cpk_fact), point_id=unique_point_id(seen, "cpk"), field="Cpk", rule_quote="Cpk≥1.33", unit="无量纲", lower=Decimal("1.33")).outcomes[0],
-            check_in_set(verdict_fact, point_id=unique_point_id(seen, "verdict"), field="结论", allowed=("OK",), rule_quote="结论须为OK").outcomes[0],
+            check_scalar(carrier.translate_fact(cpk_fact), BoundsCriterion(unit="无量纲", lower=Decimal("1.33")), point_id=unique_point_id(seen, "cpk"), field="Cpk", rule_quote="Cpk≥1.33").outcomes[
+                0
+            ],
+            check_scalar(verdict_fact, InSetExpect(allowed=("OK",)), point_id=unique_point_id(seen, "verdict"), field="结论", rule_quote="结论须为OK").outcomes[0],
         ]
         result = finish_carrier(carrier, outcomes, scope=row_scope)
         proof = result.proof if isinstance(result, PreparedProof) else result
 
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         proof,
         target_version="target",
         allowed_versions={"target"},
@@ -176,7 +178,7 @@ def test_pdf_blank_and_filled_cells_verify_under_proof_checker_and_cleanup_temps
         assert isinstance(finished, PreparedProof)
         assert finished.evidence is not None and finished.evidence.conversion_strategies == ("mock_pdf",)
 
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         finished.proof,
         target_version="pdf-target",
         allowed_versions={"pdf-target"},
@@ -214,7 +216,7 @@ def test_docx_primary_table_maps_word_cells_and_verifies_under_proof_checker(tmp
         finished = finish_carrier(carrier, (met_outcome(carrier, res_fact.source),), scope=scope)
         proof = finished.proof if isinstance(finished, PreparedProof) else finished
 
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         proof,
         target_version="docx-target",
         allowed_versions={"docx-target"},
@@ -225,28 +227,8 @@ def test_docx_primary_table_maps_word_cells_and_verifies_under_proof_checker(tmp
     assert proof.status == "PASS"
 
 
-def test_rebind_clause_resolves_custom_rule_text_and_unsupported_format_carries_proof(tmp_path: Path) -> None:
-    @clause("N05:6", formats=STANDARD_TABLE_FORMATS)
-    def check_n05_6(doc: Original, batch: GroupContextInput):
-        text = clause_rule_text(doc, batch, default="默认条文")
-        with open_carrier_workbook(doc) as carrier:
-            if carrier.issue is not None:
-                return issue_proof(carrier, rule_text=text, requirement="表格读取")
-            src = carrier.file_scope()
-            return finish_carrier(
-                carrier,
-                (
-                    violated_scope(
-                        carrier,
-                        point_id="p1",
-                        requirement="入料工序",
-                        observation="未找到入料工序",
-                        rule_text=text,
-                        preferred_quotes=("不存在的候选短语",),
-                        sources=(src,),
-                    ),
-                ),
-            )
+def test_aliased_clause_resolves_custom_rule_text_and_unsupported_format_carries_proof(tmp_path: Path) -> None:
+    from audit.checkers.nio.N05.checker import clause_6 as check_n05_6
 
     txt_path = tmp_path / "note.txt"
     txt_path.write_text("plain text", encoding="utf-8")
@@ -261,7 +243,7 @@ def test_rebind_clause_resolves_custom_rule_text_and_unsupported_format_carries_
     wb.close()
 
     custom_rule = "客户自定义条文：必须包含进料检验"
-    aliased = rebind_clause(check_n05_6, "custom-start")
+    aliased = replace(check_n05_6, identifier="custom-start")
     batch = GroupContextInput(
         rules_by_id={
             "flow-v": RuleInput(
@@ -273,7 +255,7 @@ def test_rebind_clause_resolves_custom_rule_text_and_unsupported_format_carries_
     )
     item = aliased(Original("flow-v", xlsx_path), batch)
     assert item.clause_id == "custom-start" and item.status == "NG" and item.proof is not None
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         item.proof,
         target_version="flow-v",
         allowed_versions={"flow-v"},
@@ -319,13 +301,17 @@ def test_related_carriers_supply_defect_and_equality_verify(tmp_path: Path) -> N
             pfd_fields, _ = related[0].bind_fields(related[0].workbook.active, {"零件号": FieldBindSpec(("零件号",))})
             cp_part, pfd_part = cp_fields["零件号"], pfd_fields["零件号"]
             assert isinstance(cp_part, Read) and isinstance(pfd_part, Read)
-            eq = check_equals(
-                cp_part, point_id="eq", field="零件号", authority_value=str(pfd_part.raw), authority_source=pfd_part.source, authority_role="过程流程图", rule_quote="零件号须与过程流程图一致"
+            eq = check_scalar(
+                cp_part,
+                EqualsExpect(authority_value=str(pfd_part.raw), authority_source=pfd_part.source, authority_role="过程流程图"),
+                point_id="eq",
+                field="零件号",
+                rule_quote="零件号须与过程流程图一致",
             )
             finished = finish_carrier(carrier, eq.outcomes, target_checks=eq.target_checks)
             proof = finished.proof if isinstance(finished, PreparedProof) else finished
 
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         proof,
         target_version="cp",
         allowed_versions={"cp", "pfd"},
@@ -414,8 +400,6 @@ def test_a_converted_pdf_cell_cannot_borrow_words_from_another_record(tmp_path, 
 @pytest.mark.parametrize("customer", ["li", "nio"])
 @pytest.mark.parametrize("fault", [None, "drop_outcomes", "repeat_cell", "repeat_instead_of_last"])
 def test_physical_process_rows_determine_the_stage_check(tmp_path, monkeypatch, customer, fault):
-    from dataclasses import replace
-
     from audit.checkers.li.L06.checker import clause_1 as li_stage
     from audit.checkers.nio.N10.checker import clause_1 as nio_stage
     from audit.proofs import Met
@@ -433,10 +417,12 @@ def test_physical_process_rows_determine_the_stage_check(tmp_path, monkeypatch, 
 
     entry = li_stage if customer == "li" else nio_stage
     if fault in {"drop_outcomes", "repeat_instead_of_last"}:
-        check = entry.check
+        from audit import clauses
 
-        def only_first_passing(doc, batch):
-            result = check(doc, batch)
+        check = clauses._derive
+
+        def only_first_passing(*args):
+            result = check(*args)
             proof = result.proof if isinstance(result, PreparedProof) else result
             passing = next(outcome for outcome in proof.outcomes if isinstance(outcome, Met))
             if fault == "repeat_instead_of_last":
@@ -444,7 +430,7 @@ def test_physical_process_rows_determine_the_stage_check(tmp_path, monkeypatch, 
                 return proof.model_copy(update={"outcomes": (*proof.outcomes[:-1], passing), "target_checks": checks})
             return proof.model_copy(update={"outcomes": (passing,), "target_checks": proof.target_checks[:1]})
 
-        entry = replace(entry, check=only_first_passing)
+        monkeypatch.setattr(clauses, "_derive", only_first_passing)
     elif fault == "repeat_cell":
         read = WorksheetFacts.read
 
@@ -645,8 +631,8 @@ def test_selector_must_account_for_exactly_the_declared_roles(tmp_path, returned
     form = required("理想", ("零件号", "名称"))
     with open_carrier_workbook(Original("target", path)) as carrier:
         with pytest.raises(ClauseReadError, match="字段与条款声明不一致"):
-            prove_form(carrier, "零件号及名称必填", form, lambda book, _: absent_header(book, returned))
-        assert prove_form(carrier, "零件号及名称必填", form, absent_header).status == "NG"
+            prove_form(carrier, "零件号及名称必填", form, absent_header(carrier, returned))
+        assert prove_form(carrier, "零件号及名称必填", form, absent_header(carrier, tuple(form.fields))).status == "NG"
 
 
 @pytest.mark.parametrize("leaf", ["L02", "L07", "L10", "L11", "L12", "L14", "L15", "N02", "N05", "N14", "N15"])
@@ -717,9 +703,18 @@ def test_one_actual_value_cannot_prove_the_whole_header(tmp_path, leaf):
     assert "selected_field_mismatch" in verify(incomplete).errors
 
 
+def test_printed_guide_continues_until_the_next_business_form():
+    from audit.tools.carrier_proofs import PrintedForm
+
+    form = PrintedForm(("零件提交保证书",), ("重量填写为", "签字必须手签"), ("检验附件",))
+    pages = ("零件提交保证书", "续页", "零件提交保证书 重量填写为…签字必须手签", "说明续页", "零件提交保证书 重量填写为", "检验附件", "附件续页", "零件提交保证书")
+    assert form.business_pages(pages) == {1, 2, 5, 8}
+
+
 @pytest.mark.parametrize("customer", ["理想", "蔚来"])
 @pytest.mark.parametrize("number", [3, 4])
-def test_issue_proof_must_cover_later_described_rows(tmp_path, customer, number):
+@pytest.mark.parametrize("next_sheet", [False, True])
+def test_issue_proof_must_cover_later_described_rows(tmp_path, customer, number, next_sheet):
     from importlib import import_module
 
     from audit.presets import preset_clause_text
@@ -738,6 +733,8 @@ def test_issue_proof_must_cover_later_described_rows(tmp_path, customer, number)
     book.save(path)
     initial = check(Original("target", path), batch)
     assert initial.status == "PASS", initial.suggestions
+    if next_sheet:
+        sheet = book.copy_worksheet(sheet)
     sheet.append(["毛刺", None, None, None, "未评估"])
     book.save(path)
     book.close()

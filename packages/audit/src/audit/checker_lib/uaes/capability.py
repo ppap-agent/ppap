@@ -21,7 +21,7 @@ from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.contracts import AuditInput, EvidenceSource
-from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
+from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
 from audit.tools.batch import has_unavailable_counterpart
@@ -248,7 +248,7 @@ class ReportTableReads(TableRead):
 
     def record_page(self, page: int, excerpt: str) -> EvidenceSource:
         """A fact read off a PDF page's text; a machine-transcribed page's excerpt says so."""
-        visual = self.facts.transcribed_page(self.doc.file_version_id, page)
+        visual = self.facts.transcribed_page(self.doc.file_version_id, page) is not None
         source = evidence_source(self.doc.file_version_id, {"kind": "pdf_page", "page": page}, f"{TRANSCRIBED}{excerpt}" if visual else excerpt, visual=visual)
         self.facts.reads.include((source,))
         return source
@@ -260,7 +260,7 @@ class ReportTableReads(TableRead):
             try:
                 return self.facts.cite(*ref)
             except ReadAbort as stop:
-                if stop.decision != Decision.UNABLE:
+                if not stop.unread:
                     raise
         return None
 
@@ -276,12 +276,12 @@ class ReportTableReads(TableRead):
         region = self.page_region(sheet, row, column)
         return f"第{region[0]}页" if region else "PDF汇总表"
 
-    def pdf_column_marks(self, sheet: Sheet, header_row: int, columns: dict[str, int], rows: list[int], aliases: tuple[str, ...]) -> dict[int, bool | None] | None:
+    def pdf_column_marks(self, sheet: Sheet, header_row: int, columns: dict[str, int], rows: list[int], aliases: tuple[str, ...]) -> dict[int, EvidenceSource | None] | None:
         """Per summary row, whether the column printed under one of `aliases` is written there, read in the PDF text layer.
 
         For a column the table conversion did not keep (574 folds 日期, the 备注 header and every remark cell into R9:R23).
         The column spans the vertical rulings around its printed header; each row spans its own name cell. Text inside is
-        written (True); a picture or a drawn mark inside one row is unread (None); otherwise blank (False). A picture that
+        cited; a picture or a drawn mark inside one row is unread (None); otherwise an observed blank. A picture that
         crosses a row's ruling, such as the company seal over the header and two rows, is no row's remark; a speck under
         1pt both ways carries nothing. None as a whole: no such header is printed above these rows.
         """
@@ -323,7 +323,7 @@ class ReportTableReads(TableRead):
         self.facts.reads.record({"kind": "pdf_page", "page": page_number}, heads[0][4])
         if left is None or right is None:
             return dict.fromkeys(rows)
-        marks: dict[int, bool | None] = {}
+        marks: dict[int, EvidenceSource | None] = {}
         for r in rows:
             region = self.page_region(sheet, r, name)
             if region is None or region[0] != page_number:
@@ -332,17 +332,16 @@ class ReportTableReads(TableRead):
             low, high = region[1][1], region[1][3]
             cell = (left, low, right, high)
             written = " ".join(w[4] for w in words if left < (w[0] + w[2]) / 2 < right and low < (w[1] + w[3]) / 2 < high).strip()
-            if written:
-                self.facts.reads.record({"kind": "pdf_page", "page": page_number}, written)
-                marks[r] = True
-                continue
             inside = [
                 box
                 for box in images
                 if (box[2] - box[0] >= 1 or box[3] - box[1] >= 1) and box[0] < right and box[2] > left and box[1] < high and box[3] > low and box[1] >= low - 1 and box[3] <= high + 1
             ]
             drawn = any(_inside(drawing["rect"], cell) for drawing in drawings)
-            marks[r] = None if inside or drawn else False
+            if not written and (inside or drawn):
+                marks[r] = None
+            else:
+                marks[r] = self.facts.reads.record({"kind": "pdf_region", "page": page_number, "bbox": list(cell), "coordinate_system": "pdf_points_unrotated"}, written)
         return marks
 
     def unavailable(self, *kinds: str) -> bool:
@@ -383,7 +382,7 @@ class ReportTableReads(TableRead):
         if ctx.workbook is None:
             return []
         found = []
-        for sheet in Table(ctx).find_sheets("能力报告", on_missing=Decision.IGNORE):
+        for sheet in Table(ctx).find_sheets("能力报告"):
             if (statistics := self._optional_section(sheet, "能力统计区")) is not None:
                 found.append(self.statistics_report(sheet, statistics))
             elif self._optional_section(sheet, "实测数据区") is not None:
@@ -612,7 +611,7 @@ class ReportTableReads(TableRead):
             try:
                 report = self.statistics_in_sheet(sheet)
             except ReadAbort as stop:
-                if stop.decision != Decision.UNABLE:
+                if not stop.unread:
                     raise
                 yield sheet, Report(f"“{sheet.title}”", gaps=dict.fromkeys(("Cpk", "Ppk", "读数次数"), stop.message))
                 continue
@@ -775,7 +774,7 @@ class ReportTableReads(TableRead):
                     refs.append(self.facts.cite(sheet, index, column))
             return tuple(refs) if len(refs) > 1 else ()
         except ReadAbort as stop:
-            if stop.decision != Decision.UNABLE:
+            if not stop.unread:
                 raise
             return ()
 
@@ -896,7 +895,7 @@ def counted_fields(ctx):
     if ctx.workbook is None:
         return
     wanted = {compact(label) for label in _PLANNED}
-    for sheet in Table(ctx).find_sheets("能力报告", on_missing=Decision.IGNORE):
+    for sheet in Table(ctx).find_sheets("能力报告"):
         rows, columns = sheet_extent(sheet)
         plans = {}
         for cells in sheet.ws.iter_rows(min_row=1, max_row=rows, max_col=columns):

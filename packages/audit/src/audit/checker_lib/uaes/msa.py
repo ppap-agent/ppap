@@ -22,12 +22,12 @@ from audit.checker_lib.uaes.resources import capability, combine, control_plan, 
 from audit.checker_lib.uaes.resources import msa as resources
 from audit.checker_lib.uaes.special_characteristics import number_label
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
-from audit.checker_lib.uaes.tables import required_section, sheet_extent
+from audit.checker_lib.uaes.tables import PLACEHOLDERS, required_section, sheet_extent
 from audit.contracts import AuditInput, EvidenceSource
-from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
+from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.fact_questions import PROMPT_LIMIT, FactQuestion
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator
-from audit.proofs import BoundsCriterion, ReadScope, UnreadGap
+from audit.proofs import ReadScope, UnreadGap
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
@@ -40,13 +40,7 @@ _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", (
 
 
 # The placeholder list of MSA:1/MSA:2, compared after width folding, spaces removed and case folded.
-_PLACEHOLDER_WORDS = (
-    *("见附表", "见附件", "待定", "TBD", "NA", "N/A", "—", "-", "/", "同上", "见上", "略", "*", "待补", "后续提供", "XX", "XXXX", "123456"),
-    *("#N/A", "#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#NUM!", "#NULL!", "□", "■"),
-)
-
-
-_PLACEHOLDERS = {compact(word) for word in _PLACEHOLDER_WORDS}
+_PLACEHOLDERS = PLACEHOLDERS | {"□", "■"}
 
 
 # MSA:1: on core fields 1–4 these four are declared "not applicable" marks, not blanks.
@@ -54,9 +48,6 @@ _DECLARED_NA = {compact(word) for word in ("/", "N/A", "—", "无")}
 
 # A plan heading naming a part number (not a scope or product-name column), compared compact.
 _PART_NUMBER_HEADING = ("零件号", "零件编号", "件号", "partno", "partnumber", "productnumber")
-
-
-_CORE = ("零件号", "特性名称", "量具名称", "量具编号", "计划分析类型")
 
 
 _CORE_LABEL = {"零件号": "零件号/适用范围", "特性名称": "特性名称", "量具名称": "量具名称", "量具编号": "量具编号", "计划分析类型": "计划分析类型"}
@@ -325,10 +316,7 @@ class PlanRow:
     values: dict[str, str]
     place: Any = None
     fields: dict[str, Place] = field(default_factory=dict)
-    part_number: str = ""
-    # The numbers a plan header writes when it writes several: the row's part is undetermined among them
-    # (product owner, 2026-12-04); `part_number` is then empty.
-    part_candidates: tuple[str, ...] = ()
+    part_sites: tuple[tuple[str, EvidenceSource], ...] = ()
     # The row as a supplier finds it: "第12行" on a spreadsheet, "第1页序号8" on a PDF page.
     where: str = ""
     # When copies of the plan in several suite files write different gauge numbers on this row: each number written
@@ -338,6 +326,20 @@ class PlanRow:
     copy_places: dict[str, tuple[Place, ...]] = field(default_factory=dict)
     # The 零件号 fields of this row's copies in the suite's other files: a part number is changed in every copy.
     copy_parts: tuple[Place, ...] = ()
+
+    @property
+    def part_numbers(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(value for value, _ in self.part_sites))
+
+    @property
+    def part_number(self) -> str:
+        numbers = self.part_numbers
+        return numbers[0] if len(numbers) == 1 else ""
+
+    @property
+    def part_candidates(self) -> tuple[str, ...]:
+        numbers = self.part_numbers
+        return numbers if len(numbers) > 1 else ()
 
     @property
     def gauge(self) -> str:
@@ -441,19 +443,14 @@ def _serial_order(serial: str) -> tuple[int, str]:
     return (int(serial), "") if serial.isdigit() else (10**9, serial)
 
 
-_HEADER_PART_LABEL = re.compile(
-    r"^[\s:：/／]*(?:" + "|".join(r"\s*".join(map(re.escape, label.replace(" ", ""))) for label in sorted(resources.PLAN_HEADER_PART_LABELS, key=len, reverse=True)) + r")[\s.:：/／]*",
-    re.IGNORECASE,
-)
+_PART_LABELS = "|".join(r"\s*".join(map(re.escape, label.replace(" ", ""))) for label in sorted(resources.PLAN_HEADER_PART_LABELS, key=len, reverse=True))
+_HEADER_PART_ROLE = re.compile(rf"^[\s:：/／]*(?:(?:{_PART_LABELS})[\s.:：/／]*)+", re.IGNORECASE)
 
 
 def header_part_value(text: str) -> str | None:
-    """What a header line writes after its part-number labels ("产品编号: Product No.：F01R20Y574"); "" when it writes
-    only labels, None when it is not a part-number line."""
-    rest, labelled = str(text or ""), False
-    while match := _HEADER_PART_LABEL.match(rest):
-        rest, labelled = rest[match.end() :], True
-    return rest.strip() if labelled else None
+    """A bilingual label may precede the value. None means this line names another role."""
+    match = _HEADER_PART_ROLE.match(text)
+    return text[match.end() :].strip() if match else None
 
 
 @dataclass(frozen=True)
@@ -547,24 +544,19 @@ def literal_support(role: str, value: str) -> str | None:
     return None
 
 
-def read_statements(reports: list[Report], *, approved_grr: BoundsCriterion, reject_grr: BoundsCriterion, minimum_ndc: BoundsCriterion) -> dict[tuple[str, str], str]:
-    """Read each unresolved statement once per role, retaining its original wording."""
+SupportRole = Literal["approval", "correction", "waiver"]
+Statement = tuple[Literal["conclusion"] | SupportRole, str]
+
+
+def read_statements(requests: Iterable[Statement]) -> dict[tuple[str, str], str]:
+    """Only transcribe the exact fields requested by the metric obligations."""
     candidates: dict[tuple[str, str], type[QuotedState]] = {}
-    for report in reports:
-        if not isinstance(report, Report):
-            continue
-        for value in report.conclusions:
+    for role, value in requests:
+        if role == "conclusion":
             if literal_rating(value) is None:
-                candidates["conclusion", value] = _Conclusion
-        roles: list[str] = []
-        if report.grr is not None and not approved_grr.accepts(str(report.grr)) and reject_grr.accepts(str(report.grr)):
-            roles.extend(("approval", "correction"))
-        if report.ndc is not None and not minimum_ndc.accepts(str(report.ndc)):
-            roles.append("waiver")
-        for role in roles:
-            for value in report.supports.get(role, []):
-                if literal_support(role, value) is None:
-                    candidates[role, value] = _Support
+                candidates[role, value] = _Conclusion
+        elif literal_support(role, value) is None:
+            candidates[role, value] = _Support
     return read_cells(
         "uaes_msa_statements",
         candidates,
@@ -644,26 +636,7 @@ class MsaFacts(TableRead):
 
     def located_fields(self, row: PlanRow, *roles: str) -> tuple[EvidenceSource, ...]:
         """A returned location must be a field the reader actually bound, never a default column."""
-        result = []
-        for role in roles:
-            place = row.fields.get(role)
-            if place is None:
-                continue
-            if place.source is not None:
-                source = place.source
-            elif place.cell is not None:
-                try:
-                    source = self.facts.cite(*place.cell)
-                except ReadAbort as stop:
-                    if stop.status != "UNABLE":
-                        raise
-                    continue
-            else:
-                continue
-            if source not in result:
-                result.append(source)
-        self.facts.reads.include(result)
-        return tuple(result)
+        return self.place_sources(row.fields[role] for role in roles if role in row.fields)
 
     def feature_witness(self, where: str, name: str, mark: str, gauge: str) -> tuple[EvidenceSource, ...]:
         """Use the very PGQP1 row that introduced this obligation, not a same-number row on a different sheet."""
@@ -680,15 +653,7 @@ class MsaFacts(TableRead):
     def plan_part_sites(self, ctx: RuleContext) -> list[tuple[str, EvidenceSource]]:
         """The part numbers this file's plan rows write (what its own clauses take as each row's 零件号) with their cells:
         what another document says this file writes."""
-        found: list[tuple[str, EvidenceSource]] = []
-        for row in self.plans(ctx, self.target)[0]:
-            place = row.fields.get("零件号")
-            if place is None or place.cell is None:
-                continue
-            for number in (row.part_number, *row.part_candidates):
-                if _c(number) and _c(number) not in _PLACEHOLDERS | _DECLARED_NA:
-                    found.append((number.strip(), self.facts.cite(*place.cell)))
-        return found
+        return list(dict.fromkeys(site for row in self.plans(ctx, self.target)[0] for site in row.part_sites))
 
     def plan_part(self, ctx: RuleContext, plan) -> str | None:
         """The one part number the same-round control plan states; None when it is not legible."""
@@ -703,14 +668,14 @@ class MsaFacts(TableRead):
         """Read this labelled table column, possibly spanning several sheets: each written value with the cell it is in."""
         values: list[tuple[str, Place]] = []
         with self.open_item(item, layout) as ctx:
-            for sheet in Table(ctx).find_sheets(sheet_name, on_missing=Decision.IGNORE):
+            for sheet in Table(ctx).find_sheets(sheet_name):
                 try:
                     section = self.section(sheet, section_name)
                     for row in section.rows(column):
                         if text := _text(row.value(column)):
                             values.append((text, Place.of(f"“{sheet.title}”第{row.row_index}行", sheet, row.row_index, row.columns[column].header_col)))
                 except ReadAbort as stop:
-                    if stop.decision != Decision.UNABLE:
+                    if not stop.unread:
                         raise
                     self.facts.unread_section(item, sheet, section_name)
         return values
@@ -788,13 +753,13 @@ class MsaFacts(TableRead):
         observed: list[LocatedMethod] = []
         count, has_owner = 0, False
         with self.open_item(item, layout) as ctx:
-            for sheet in Table(ctx).find_sheets(sheet_name, on_missing=Decision.IGNORE):
+            for sheet in Table(ctx).find_sheets(sheet_name):
                 try:
                     section = sheet.section(section_name)
                     columns = section.columns(optional=(owner,))
                     rows = list(section.rows(method))
                 except ReadAbort as stop:
-                    if stop.decision == Decision.ERR:
+                    if stop.failed:
                         raise
                     self.facts.unread_section(item, sheet, section_name)
                     continue
@@ -1037,7 +1002,7 @@ class MsaFacts(TableRead):
         with self.open_item(item, pgqp1, allow_empty_pdf=True):
             if ctx.workbook is None:
                 return rows, parts, sheets
-            for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
+            for sheet in Table(ctx).find_sheets("PGQP1"):
                 sheets = True
                 parts |= {(value.strip() if exact_part else _c(value).upper()) for value in self.glabel(self.grid(ctx, sheet.ws), capability.PGQP1_PART) if _c(value) not in _PLACEHOLDERS}
                 for row in self.section(sheet, "重要特性区").rows("特性项目", "特殊特性", "测量设备"):
@@ -1379,20 +1344,17 @@ class MsaFacts(TableRead):
             return UnreadGap(point_id=f"{where}/join", scope_label="计划表配对", reason=f"{where}有序号或量具编号未读清，尚不能确认两表能否逐行合并。", sources=tuple(unread))
         return _Joined(other, pairs) if pairs else _Separate("")
 
-    def _header_parts(self, item: Any, segments: list[_Segment]) -> tuple[list[str], list[Place], bool]:
+    def _header_parts(self, item: Any, segments: list[_Segment]) -> tuple[list[tuple[str, EvidenceSource]], list[Place], bool]:
         """(the part numbers a plan's header writes above the table, where, whether a label was found): after a part-number label in a cell (or
         the cell right of it) above the heading on its sheet, and on a PDF in the text above the table on its page.
 
-        A PDF header is outside the converted table, so its readable page text is read (the transcribed copy writes
-        each header label and value on a line above the tables)."""
-        numbers: dict[str, None] = {}
+        Use both source readings for a scan. A typeset copy may wrap or split the values."""
+        sites: list[tuple[str, EvidenceSource]] = []
         places: list[Place] = []
         labelled = False
 
-        def take(value: str) -> bool:
-            found = [atom for atom in sorted(parts_in(value)) if pair_identity(atom)]
-            numbers.update(dict.fromkeys(found))
-            return bool(found)
+        def numbers(value: str) -> list[str]:
+            return [atom for atom in sorted(parts_in(value)) if pair_identity(atom)]
 
         for segment in segments:
             for (row, column), text in sorted(segment.grid.items()):
@@ -1402,10 +1364,12 @@ class MsaFacts(TableRead):
                 if not value:
                     column = next((c for c in range(column + 1, column + 9) if segment.grid.get((row, c))), 0)
                     value = segment.grid.get((row, column), "")
-                if column and take(value):
+                if column and (parts := numbers(value)):
+                    cell = self.facts.cite(segment.ws, row, column)
+                    sites.extend((part, cell) for part in parts)
                     places.append(Place.of(f"“{segment.ws.title}”第{row}行表头", segment.ws, row, column))
         if not str(item.file_url).lower().endswith(".pdf"):
-            return list(numbers), places, labelled
+            return sites, places, labelled
         import fitz
 
         # Every page the table runs over repeats its header (a converted sheet can hold rows of two pages).
@@ -1417,6 +1381,16 @@ class MsaFacts(TableRead):
         version = version_of(item)
         with fitz.open(self.facts.readable_path(item)) as document:
             for page_number, heading in tops.items():
+                if scanned := self.facts.transcribed_page(version, page_number):
+                    tokens = scanned.pair.header_tokens(_HEADER_PART_ROLE)
+                    if tokens is not None:
+                        labelled = True
+                        value = " ".join(tokens)
+                        if parts := numbers(value):
+                            source = evidence_source(version, {"kind": "pdf_page", "page": page_number}, f"{TRANSCRIBED}{value}", visual=True)
+                            sites.extend((part, source) for part in parts)
+                            places.append(Place.at(f"第{page_number}页表头", source))
+                    continue
                 page = document[page_number - 1]
                 matrix = page.rotation_matrix
                 top = (fitz.Rect(heading) * matrix).y0
@@ -1438,14 +1412,12 @@ class MsaFacts(TableRead):
                             continue
                         _shown, value, bbox = min(beside, key=lambda entry: entry[0].x0)
                         text = f"{text}{value}"
-                    if not take(value):
+                    if not (parts := numbers(value)):
                         continue
-                    if self.facts.transcribed_page(version, page_number):
-                        source = evidence_source(version, {"kind": "pdf_page", "page": page_number}, f"{TRANSCRIBED}{text}", visual=True)
-                    else:
-                        source = evidence_source(version, {"kind": "pdf_region", "page": page_number, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}, value)
+                    source = evidence_source(version, {"kind": "pdf_region", "page": page_number, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}, value)
+                    sites.extend((part, source) for part in parts)
                     places.append(Place.at(f"第{page_number}页表头", source))
-        return list(numbers), places, labelled
+        return sites, places, labelled
 
     def _read_list(
         self,
@@ -1469,7 +1441,8 @@ class MsaFacts(TableRead):
         # a scope or name column (适用范围, 产品名称) is not one.
         scope_headings = [_c(segment.headings.get(segment.columns["零件号"], "")) for segment in segments if "零件号" in segment.columns]
         in_table = any(id_columns.values()) or any(word in heading for heading in scope_headings for word in _PART_NUMBER_HEADING)
-        header_parts, header_places, header_labelled = ([], [], False) if in_table else self._header_parts(item, segments)
+        header_sites, header_places, header_labelled = ([], [], False) if in_table else self._header_parts(item, segments)
+        header_parts = list(dict.fromkeys(value for value, _ in header_sites))
         # A list continued over pages repeats its heading: a heading cell one page's transcription could not read is
         # spelled by the same column on another page of that list.
         spelled: dict[int, dict[int, str]] = {}
@@ -1503,26 +1476,23 @@ class MsaFacts(TableRead):
             segment, row = cells[0]
             basis, where = self._row_where(segment, row)
             place = Place.of(basis, segment.ws, row, segment.columns.get("量具名称") or segment.columns.get("序号") or 1)
-            numbers: set[str] = set()
+            sites = header_sites.copy()
             for segment_, row_ in cells:
                 own = id_columns[id(segment_)]
-                numbers |= {segment_.grid.get((row_, c), "").strip() for c in own} | {atom for c in name_columns[id(segment_)] for atom in parts_in(segment_.grid.get((row_, c), ""))}
-                for c in (*own, *(name_columns[id(segment_)] if numbers else ())):
+                for c in (*own, *name_columns[id(segment_)]):
+                    raw = segment_.grid.get((row_, c), "").strip()
+                    atoms = [raw] if c in own else sorted(parts_in(raw))
+                    if not atoms:
+                        continue
                     self.cite(segment_.ws, segment_.header, c)
                     observed = self.facts.cite(segment_.ws, row_, c)
+                    sites.extend((value, observed) for value in atoms if _c(value) and _c(value) not in _PLACEHOLDERS | _DECLARED_NA and UNREADABLE not in value)
                     part_place = fields.get("零件号")
                     if part_place is not None and part_place.cell == (segment_.ws, row_, c):
                         part_place.source = observed
-            part = next(iter(numbers)) if len(numbers) == 1 else ""
-            part = part if _c(part) not in _PLACEHOLDERS | _DECLARED_NA else ""
-            candidates: tuple[str, ...] = ()
-            if header_parts:
-                if not values.get("零件号", "").strip():
-                    values["零件号"], fields["零件号"] = "、".join(header_parts), header_places[0]
-                # A product-name column's number and the header's both write the row's part: when they differ, it is undetermined.
-                every = list(dict.fromkeys([*header_parts, *sorted(number for number in numbers if _c(number) not in _PLACEHOLDERS | _DECLARED_NA)]))
-                part, candidates = (every[0], ()) if len(every) == 1 else ("", tuple(every))
-            found.append(PlanRow(item, segment.ws.title, row, values, place, fields, part, candidates, where))
+            if header_parts and not values.get("零件号", "").strip():
+                values["零件号"], fields["零件号"] = "、".join(header_parts), header_places[0]
+            found.append(PlanRow(item, segment.ws.title, row, values, place, fields, tuple(sites), where))
         notes = list(apart)
         if partner:
             notes.insert(0, f"{self._list_where(plan)}与{self._list_where(partner)}两张量具表的序号和量具编号逐行一致，合起来按一张计划表读")
@@ -1926,6 +1896,7 @@ class MsaFacts(TableRead):
                             target, value = (box, inline.strip()) if inline.strip() else adjacent[0]
                             report.subject_codes |= {value.strip()}
                             cite_value(report, target, label, value)
+                            report.observations.setdefault("part", []).append((value.strip(), report.pdf_evidence[-1]))
                     report.names = [after("Gage Name", 3)] if after("Gage Name", 3) else []
                     gauge_number = after("Gage Number", 3)
                     report.numbers = [gauge_number] if _c(gauge_number) not in _PLACEHOLDERS else []

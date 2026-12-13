@@ -8,10 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 from audit.checker_core import ProofChecker, proof_text_reader
-from audit.checker_lib.uaes.control_plan import Application, AuditItem
+from audit.checker_lib.uaes import control_plan_rules
+from audit.checker_lib.uaes.control_plan import Application, AuditItem, PlanFacts
 from audit.checkers.uaes.U08 import checker as cp
 from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
+from audit.kernel import control_plan as plan_proofs
 from audit.presets import preset_rule
 from audit.proofs import ClauseProof, ConflictDefect, RuleGap, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
 from openpyxl import Workbook
@@ -91,19 +93,19 @@ def every_proof_is_sound(monkeypatch):
 
 def test_every_quote_is_a_verbatim_part_of_its_frozen_clause():
     for clause_id, quotes in {
-        "CP:1": (cp.CP1_QUOTE,),
-        "CP:2": (cp.CP2_TRACE_QUOTE, cp.CP2_FIFO_QUOTE),
-        "CP:3": (cp.CP3_TYPE_QUOTE, cp.CP3_STAMP_QUOTE),
-        "CP:4": (cp.CP4_QUOTE,),
-        "CP:5": (cp.CP5_QUOTE,),
-        "CP:6": (cp.CP6_HEADER_QUOTE, cp.CP6_EMPTY_QUOTE, cp.CP6_NUMBER_QUOTE, cp.CP6_HISTORY_QUOTE, cp.CP6_DATE_QUOTE),
-        "CP:7": (*cp.CP7_QUOTES.values(),),
-        "CP:8": (cp.CP8_UNPAIRED_QUOTE, cp.CP8_MARK_QUOTE),
-        "CP:9": (cp.CP9_QUOTE,),
-        "CP:10": (cp.CP10_QUOTE,),
-        "CP:11": (cp.CP11_QUOTE, cp.CP11_FREQUENCY_QUOTE),
-        "CP:12": (cp.CP12_QUOTE,),
-        "CP:13": (cp.CP13_QUOTE, cp.CP13_UNPAIRED_QUOTE),
+        "CP:1": (control_plan_rules.CP1_QUOTE,),
+        "CP:2": (plan_proofs.CP2_TRACE_QUOTE, plan_proofs.CP2_FIFO_QUOTE),
+        "CP:3": (plan_proofs.CP3_TYPE_QUOTE, plan_proofs.CP3_STAMP_QUOTE),
+        "CP:4": (control_plan_rules.CP4_QUOTE,),
+        "CP:5": (plan_proofs.CP5_QUOTE,),
+        "CP:6": (plan_proofs.CP6_HEADER_QUOTE, plan_proofs.CP6_EMPTY_QUOTE, plan_proofs.CP6_NUMBER_QUOTE, plan_proofs.CP6_HISTORY_QUOTE, plan_proofs.CP6_DATE_QUOTE),
+        "CP:7": (*plan_proofs.CP7_QUOTES.values(),),
+        "CP:8": (plan_proofs.CP8_UNPAIRED_QUOTE, plan_proofs.CP8_MARK_QUOTE),
+        "CP:9": (plan_proofs.CP9_QUOTE,),
+        "CP:10": (plan_proofs.CP10_QUOTE,),
+        "CP:11": (plan_proofs.CP11_QUOTE, plan_proofs.CP11_FREQUENCY_QUOTE),
+        "CP:12": (plan_proofs.CP12_QUOTE,),
+        "CP:13": (plan_proofs.CP13_QUOTE, plan_proofs.CP13_UNPAIRED_QUOTE),
     }.items():
         assert all(quote in rule_text(clause_id) for quote in quotes), clause_id
 
@@ -683,7 +685,7 @@ def test_observations_name_only_the_words_looked_for(tmp_path):
     assert item.status == "NG"
     proof = item.proof
     (point,) = [point for point in defects(proof) if point.point_id == "stage:出货"]
-    assert point.observation.startswith(cp.PLAN_ROWS_READ + "中，工序名称都不含“出货”")
+    assert point.observation.startswith(plan_proofs.PLAN_ROWS_READ + "中，工序名称都不含“出货”")
     assert not complete(proof)
     # A row with only the operation's name is not among the rows read: it is not called absent, the diagnosis stays open.
     path = plan(tmp_path, *rows, ("车削", "量规", "", ""), ("发运",))
@@ -697,7 +699,7 @@ def test_observations_name_only_the_words_looked_for(tmp_path):
     assert item.status == "NG" and not complete(proof)
     assert not [point for point in proof.proof_points() if point.point_id == "stage:出货"]
     (unsettled,) = [point for point in defects(proof) if point.point_id == "stage-unsettled:出货"]
-    assert "工序名称都不含" not in unsettled.observation and unsettled.observation.startswith(cp.PLAN_ROWS_READ + "中，未读到单独归入出货环节的行")
+    assert "工序名称都不含" not in unsettled.observation and unsettled.observation.startswith(plan_proofs.PLAN_ROWS_READ + "中，未读到单独归入出货环节的行")
 
 
 def test_header_and_history_observations_name_the_labels_searched(tmp_path):
@@ -759,7 +761,7 @@ def test_a_proved_header_failure_opens_no_drawing(tmp_path, monkeypatch):
     def opened(*args):
         raise AssertionError("drawing read after a proved failure")
 
-    monkeypatch.setattr(cp.PlanFacts, "drawing_identity", opened)
+    monkeypatch.setattr(PlanFacts, "drawing_identity", opened)
     p = plan(tmp_path, ("控制计划编号", "CP-1"), ("供方名称", "甲公司"), ("零件名称", "壳"), PART, (OP, MEASURE), ("车削", "量规"))
     d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("零件名称", "壳"), ("审核日期", "2025-05-18")])
     item = cp.clause_6(p, batch(图纸=d))
@@ -769,16 +771,16 @@ def test_a_proved_header_failure_opens_no_drawing(tmp_path, monkeypatch):
 def _opened_after_selection(monkeypatch):
     """Counterparts the clause opens once the same-part files are selected (selection reads each file's identity)."""
     seen: list[str] = []
-    reading, important, select = cp.PlanFacts.reading, cp.PlanFacts.important, cp.PlanFacts.sources_by_identity
+    reading, important, select = PlanFacts.reading, PlanFacts.important, PlanFacts.sources_by_identity
 
     def selected(self, *args, **kwargs):
         found = select(self, *args, **kwargs)
         seen.clear()
         return found
 
-    monkeypatch.setattr(cp.PlanFacts, "sources_by_identity", selected)
-    monkeypatch.setattr(cp.PlanFacts, "reading", lambda self, item, *a, **k: seen.append(Path(str(item.file_url)).stem) or reading(self, item, *a, **k))
-    monkeypatch.setattr(cp.PlanFacts, "important", lambda self, ctx, item: seen.append(Path(str(item.file_url)).stem) or important(self, ctx, item))
+    monkeypatch.setattr(PlanFacts, "sources_by_identity", selected)
+    monkeypatch.setattr(PlanFacts, "reading", lambda self, item, *a, **k: seen.append(Path(str(item.file_url)).stem) or reading(self, item, *a, **k))
+    monkeypatch.setattr(PlanFacts, "important", lambda self, ctx, item: seen.append(Path(str(item.file_url)).stem) or important(self, ctx, item))
     return seen
 
 
@@ -791,7 +793,7 @@ def test_missing_operation_checks_all_independent_counterparts(tmp_path, monkeyp
     assert set(seen) == {"flow", "risk", "notes"}
     points = [point for point in defects(proof) if point.point_id.startswith("operation:")]
     assert len(points) >= 2
-    assert all(point.observation.startswith("控制计划" + cp.PLAN_ROWS_READ + "中") for point in points)
+    assert all(point.observation.startswith("控制计划" + plan_proofs.PLAN_ROWS_READ + "中") for point in points)
 
 
 def test_an_unpaired_characteristic_does_not_hide_later_counterparts(tmp_path, monkeypatch):
@@ -843,7 +845,7 @@ def test_missing_purchase_plan_remains_one_package_need_in_all_three_required_cl
 
 def test_unlocated_control_plan_type_does_not_create_a_defect_from_other_cells(tmp_path, monkeypatch):
     target = plan(tmp_path, ("控制计划类型", "样件"), (OP, MEASURE), ("车削", "量规"))
-    monkeypatch.setattr(cp.PlanFacts, "plan_type", lambda self, ctx: (["样件"], [], "类型复选框", ()))
+    monkeypatch.setattr(PlanFacts, "plan_type", lambda self, ctx: (["样件"], [], "类型复选框", ()))
     proof = cp.clause_3(target).proof
     assert proof.status == "UNABLE"
     assert not defects(proof)
@@ -866,13 +868,13 @@ def test_each_wrong_peer_version_keeps_its_own_relation_even_with_the_same_uploa
 def test_unlocated_peer_number_produces_a_gap_instead_of_a_supplier_correction(tmp_path, monkeypatch):
     p = plan(tmp_path, PART, (OP, MEASURE), ("出货检验", "量规"))
     pg = purchase(tmp_path, ("零件号", "Zb-28"), PG_HEADER, ("孔径", "12±0.2", "量规"))
-    read = cp.PlanFacts.parts_of
+    read = PlanFacts.parts_of
 
     def unmapped(reader, ctx, item, layout):
         parts, _ = read(reader, ctx, item, layout)
         return parts, []
 
-    monkeypatch.setattr(cp.PlanFacts, "parts_of", unmapped)
+    monkeypatch.setattr(PlanFacts, "parts_of", unmapped)
     result = cp.clause_9(p, batch(E12=pg))
     assert result.status == "UNABLE", result.suggestions
     assert all(isinstance(point, UnreadGap) for point in result.proof.proof_points())

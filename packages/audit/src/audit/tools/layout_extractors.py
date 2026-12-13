@@ -126,6 +126,7 @@ def select_sheets(
     *,
     file_version_id: str,
     include: Sequence[str] = (),
+    exact_title: bool = False,
     exclude: Sequence[str] = (),
     content_anchors: Sequence[str] = (),
     fallback_all: bool = False,
@@ -143,7 +144,7 @@ def select_sheets(
     included = [key for term in include if (key := compact(term))]
     anchors = [key for term in content_anchors if (key := compact(term))]
 
-    selected = [sheet for sheet in eligible if any(key in compact(sheet.title) for key in included)] if included else []
+    selected = [sheet for sheet in eligible if any((key == compact(sheet.title) if exact_title else key in compact(sheet.title)) for key in included)] if included else []
     scan_content = not selected and bool(anchors)
     if scan_content:
         for sheet in eligible:
@@ -163,6 +164,9 @@ def select_sheets(
         )
         for sheet in eligible
     )
+    if not eligible:
+        # The names of excluded sheets witness that there was no eligible sheet.
+        searched = tuple(EvidenceSource(file_version_id=file_version_id, kind="structure", locator=ExcelSheet(sheet=sheet.title)) for sheet in workbook.worksheets)
     scope = ReadScope(total=len(eligible), checked=len(eligible), unread=(), empty_basis=None if selected else empty_basis, searched_sources=searched)
     return tuple(selected), scope
 
@@ -333,6 +337,7 @@ class ColumnBindSpec:
     exact: bool = False
     unit_header: bool = False
     exclude: tuple[str, ...] = ()
+    adjacent_to: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,15 +388,17 @@ def header_failure(scope: ReadScope) -> HeaderGap | None:
 
 
 class MissingTableHeader(HeaderGap):
-    """Rows cannot bind because the complete header search proved that a required column is absent."""
+    """An independently missing column is still absent if another heading is ambiguous."""
+
+    missing: tuple[str, ...] = ()
 
 
 def _failure(
-    grid: WorksheetFacts, reason: str, searched: EvidenceSource, headers: dict[str, EvidenceSource], *, ambiguous: bool = False
+    grid: WorksheetFacts, reason: str, searched: EvidenceSource, headers: dict[str, EvidenceSource], *, missing: tuple[str, ...]
 ) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
     sources = (searched,)
-    kind = HeaderGap
-    if not ambiguous:
+    gap: HeaderGap
+    if missing:
         loc = searched.locator
         assert isinstance(loc, ExcelRange)
         area = CellRange(f"{loc.start}:{loc.end}")
@@ -402,8 +409,9 @@ def _failure(
                 sources = (fact.source,) if fact.source else (searched,)
                 break
         else:
-            kind = MissingTableHeader
-    gap = kind(point_id=f"{grid.sheet.title}!表头", scope_label="明细表表头", reason=reason, sources=sources)
+            gap = MissingTableHeader(point_id=f"{grid.sheet.title}!表头", scope_label="明细表表头", reason=reason, sources=sources, missing=missing)
+            return (), headers, ReadScope(total=0, checked=0, unread=(gap,), searched_sources=(searched,))
+    gap = HeaderGap(point_id=f"{grid.sheet.title}!表头", scope_label="明细表表头", reason=reason, sources=sources)
     return (), headers, ReadScope(total=0, checked=0, unread=(gap,), searched_sources=(searched,))
 
 
@@ -421,7 +429,8 @@ def scan_detail_rows(
     inherit_merged: Collection[str] = (),
     anchor_columns: Collection[str] = (),
     row_filter: RowFilter | None = None,
-    skip_pattern: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
+    skip_merged_heading: bool = False,
+    resolve_key: Callable[[RawFact[Any]], RawFact[Any]] | None = None,
     stop_tokens: Collection[str] = (),
     stop_before_field: str | None = None,
     stop_after_empty: int | None = None,
@@ -463,6 +472,14 @@ def scan_detail_rows(
                 hit, unit = _header_match(grid, labels, spec, *compiled[role])
                 if hit:
                     found[role].setdefault(labels[-1][:2], (col, labels[-1][2], unit))
+        # Repeated captions can denote different roles. Bind by the declared
+        # neighbouring header, never by the first matching value in a data row.
+        for role, spec in columns.items():
+            if spec.adjacent_to and found[role]:
+                neighbours = found[spec.adjacent_to]
+                if len(neighbours) == 1:
+                    col = next(iter(neighbours.values()))[0]
+                    found[role] = {pos: hit for pos, hit in found[role].items() if hit[0] == col + 1}
         satisfied = all(len(found.get(role, {})) == 1 for role in required_columns)
         score = (satisfied, sum(1 for hits in found.values() if hits), -start)
         if any(found.values()) and (best is None or score > best[0]):
@@ -473,7 +490,7 @@ def scan_detail_rows(
 
     if best is None:
         searched = grid.region(1, 1, min(grid.max_row, header_max_row + band - 1), last_col)
-        return _failure(grid, f"工作表“{title}”前{header_max_row}行未找到明细表头", searched, {})
+        return _failure(grid, f"工作表“{title}”前{header_max_row}行未找到明细表头", searched, {}, missing=tuple(required_columns))
     _, start, found = best
     searched_header = grid.region(start, 1, start + band - 1, last_col)
 
@@ -494,7 +511,7 @@ def scan_detail_rows(
     if missing or duplicated:
         parts = [f"缺少必需列{'、'.join(missing)}"] if missing else []
         parts += [f"必需列{'、'.join(duplicated)}在表头出现多处"] if duplicated else []
-        return _failure(grid, f"工作表“{title}”表头未能确定：" + "；".join(parts), searched_header, header_sources, ambiguous=bool(duplicated))
+        return _failure(grid, f"工作表“{title}”表头未能确定：" + "；".join(parts), searched_header, header_sources, missing=tuple(missing))
 
     data_start = start + band
     header_scope = ReadScope(total=1, checked=1, unread=(), searched_sources=(searched_header,))
@@ -541,12 +558,14 @@ def scan_detail_rows(
                 fields[role] = Unread(f"列“{role}”在工作表“{title}”表头出现多处，无法确定取哪一列", ambiguous[role])
             else:
                 fields[role] = MissingSlot(header_scope)
-        if skip_pattern is not None and skip_pattern(fields):
+        if skip_merged_heading and len(bound) > 1 and len({grid.anchor(row, col.col) for col in bound.values()}) == 1 and all(isinstance(fields[role], Read) for role in bound):
             continue
         if anchor_columns and all(isinstance(fact := fields.get(role), Read) and isinstance(fact.raw, str) and not fact.raw.strip() for role in anchor_columns):
             continue
         if row_filter is not None and not row_filter.includes(fields):
-            continue
+            # A conversion can lose a key. Exclusion requires a readable original.
+            if resolve_key is None or not row_filter.includes({role: resolve_key(fields[role]) for role in row_filter.roles}):
+                continue
         detail.append(DetailRow(row, fields, units))
         unread = [fact for fact in fields.values() if isinstance(fact, Unread)]
         if unread:

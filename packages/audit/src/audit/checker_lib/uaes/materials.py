@@ -22,10 +22,9 @@ from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, n
 from audit.checker_lib.uaes.resources import DATE_HEAD, PREPARED, REVISION_HEAD, SIGN_PHRASES, VERSION_FIELD, drawing_for_materials
 from audit.checker_lib.uaes.resources.material_list import PART_NUMBER, SIGNATURES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
-from audit.checker_lib.uaes.visual import read_visual_fields, transcribe_field
-from audit.clauses import Finish
+from audit.checker_lib.uaes.visual import transcribe_field
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
+from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import PdfPage
@@ -33,6 +32,7 @@ from audit.tools.batch import original_name, unidentified_files, version_of
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source
 from audit.tools.scan_transcription import TRANSCRIBED
+from audit.tools.visual import read_visual_fields
 
 
 def placeholder(value: str) -> bool:
@@ -448,22 +448,23 @@ def stated_identity(path: str) -> dict[str, list[tuple[str, dict[str, Any]]]]:
                         if title_key(label):
                             take(label, value, native_pdf_locator(page, [round(v, 2) for v in bounds]))
     elif suffix in {".xlsx", ".xlsm", ".xls"}:
-        from audit.checker_lib.excel import load_workbook_auto
         from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+        from audit.tools.read import native_workbook
 
-        book, ops = load_workbook_auto(path), DefaultExcelOps()
-        for sheet in book.worksheets:
-            for r, c in ops.iter_filled_cell_positions(sheet, row_min=1, row_max=sheet.max_row, col_min=1, col_max=sheet.max_column):
-                cell = sheet.cell(r, c)
-                # Bilingual labels often print a colon after each language ("Part Number\n零件号:").
-                label, _, inline = re.sub(r"[:：]\s*\n", "\n", str(cell.value or "").strip()).replace("：", ":").partition(":")
-                if not title_key(label):
-                    continue
-                source = cell
-                if not inline.strip():
-                    merge = ops.get_detailed_merge_info(sheet, r, c)
-                    source = sheet.cell(r, (merge.max_col if merge else c) + 1)
-                take(label, inline.strip() or source.value, {"kind": "xlsx_cell", "sheet": sheet.title, "cell": source.coordinate})
+        ops = DefaultExcelOps()
+        with native_workbook(path) as book:
+            for sheet in book.worksheets:
+                for r, c in ops.iter_filled_cell_positions(sheet, row_min=1, row_max=sheet.max_row, col_min=1, col_max=sheet.max_column):
+                    cell = sheet.cell(r, c)
+                    # Bilingual labels often print a colon after each language ("Part Number\n零件号:").
+                    label, _, inline = re.sub(r"[:：]\s*\n", "\n", str(cell.value or "").strip()).replace("：", ":").partition(":")
+                    if not title_key(label):
+                        continue
+                    source = cell
+                    if not inline.strip():
+                        merge = ops.get_detailed_merge_info(sheet, r, c)
+                        source = sheet.cell(r, (merge.max_col if merge else c) + 1)
+                    take(label, inline.strip() or source.value, {"kind": "xlsx_cell", "sheet": sheet.title, "cell": source.coordinate})
     return found
 
 
@@ -477,7 +478,7 @@ def untyped_drawings(batch: GroupContextInput | None, own: str, *, read_image, w
         try:
             pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
         except ReadAbort as stop:
-            if stop.decision != Decision.UNABLE:
+            if not stop.unread:
                 raise
             pages = [{"kind": "unknown", "where": stop.message}]
         kinds = {page["kind"] for page in pages}
@@ -511,7 +512,7 @@ def own_drawings(items: list[Any], original: str, *, read_image, witness, versio
         try:
             pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
         except ReadAbort as stop:
-            if stop.decision != Decision.UNABLE:
+            if not stop.unread:
                 raise
             kept.append(item)
             continue
@@ -786,7 +787,7 @@ def _pdf_entries(agent, item, read_row: Callable, known=None):
     with fitz.open(agent.tables.readable_path(item)) as doc:
         for page in doc:
             seen = False
-            transcribed = agent.tables.transcribed_page(version, page.number + 1)
+            transcribed = agent.tables.transcribed_page(version, page.number + 1) is not None
             if page.get_text().strip() and not any(abs(fitz.Rect(img["bbox"]) & page.rect) >= 0.8 * abs(page.rect) for img in page.get_image_info()):
                 for table in page.find_tables().tables:
                     rows = table.extract()
@@ -875,9 +876,9 @@ def complete_designations(value: str) -> tuple[set[str], bool]:
 
 
 @contextmanager
-def read_material_list(doc: Original, batch: GroupContextInput, *, resource: RuleResource, layouts: tuple[PdfSpec, ...]) -> Iterator[tuple[MaterialList, Finish]]:
+def read_material_list(doc: Original, batch: GroupContextInput, *, resource: RuleResource, layouts: tuple[PdfSpec, ...]) -> Iterator[MaterialList]:
     with open_tables(doc, resource, layouts, ("材料清单",)) as tables:
-        yield MaterialList(doc, batch, tables), tables.finish
+        yield MaterialList(doc, batch, tables)
 
 
 @dataclass
@@ -906,7 +907,7 @@ class MaterialList:
         return reading
 
     def lists(self, ctx: RuleContext) -> list[Sheet]:
-        sheets = Table(ctx).find_sheets("材料清单", on_missing=Decision.IGNORE)
+        sheets = Table(ctx).find_sheets("材料清单")
         if not sheets:
             if ctx.workbook is None or scanned_pages(self.tables.readable_path(self.doc)):
                 raise unable("PDF原件未能读出表格，检查程序未能读取材料及分供方清单，需人工复核。")

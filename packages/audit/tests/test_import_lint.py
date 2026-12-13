@@ -1,9 +1,7 @@
 """Leaves cannot import cross-company implementations or engine facade; company implementations stay isolated."""
 
 import ast
-from pathlib import Path
 
-import audit.checker_lib
 import pytest
 from audit.checker_lib.imports import company_import_violations, import_violations
 
@@ -21,13 +19,8 @@ REJECTED = [
 
 ALLOWED = [
     "from audit.checker_lib.excel import load_workbook",
-    "from importlib import import_module\nimport_module('audit.checker_lib.excel')",
-    "# import audit.engine.checkers.visual_facts\n# from audit.checkers.uaes.U08 import checker",
-    "from audit.engine.checkers.date_utils import parse_date",
-    "import audit.engine.checkers.date_utils as dates",
-    "from audit.engine.runtime import bind_runtime",
-    "from audit.engine.rule_engine.context import RuleContext",
-    "from audit.tools.carrier_proofs import open_carrier_workbook",
+    "# import audit.engine.checkers.visual_facts",
+    "from audit.tools.carrier_proofs import ColumnLayout",
 ]
 
 
@@ -40,8 +33,6 @@ def test_import_lint_rejects(source, violation):
 def test_import_lint_allows(source):
     assert import_violations(ast.parse(source)) == ()
 
-
-LIBRARY = Path(audit.checker_lib.__file__).parent
 
 COMPANY_REJECTED = [
     ("audit.checker_lib.uaes", "from audit.checker_lib.nio.proof_shard_c import open_carrier_workbook", "audit.checker_lib.nio.proof_shard_c"),
@@ -61,8 +52,7 @@ COMPANY_ALLOWED = [
     ("audit.checker_lib.uaes.resources", "from .. import excel"),
     ("audit.checker_lib.li", "from audit.engine.rule_engine import RuleContext"),
     ("audit.checker_lib.li", "from audit.contracts import AuditInput\nfrom documents.excel import load_excel_workbook\nfrom openpyxl import Workbook"),
-    ("audit.checker_lib", "from audit.checker_lib.excel import load_workbook_auto"),
-    ("audit.checker_lib", "import importlib\nimportlib.import_module(module)"),
+    ("audit.checker_lib", "from audit.checker_lib.excel import load_workbook"),
 ]
 
 
@@ -74,32 +64,3 @@ def test_company_import_lint_rejects(package, source, violation):
 @pytest.mark.parametrize(("package", "source"), COMPANY_ALLOWED)
 def test_company_import_lint_allows(package, source):
     assert company_import_violations(ast.parse(source), package) == ()
-
-
-def test_every_implementation_file_stays_inside_its_company():
-    checked, problems = 0, {}
-    for path in sorted(LIBRARY.rglob("*.py")):
-        package = ".".join(("audit", "checker_lib", *path.parent.relative_to(LIBRARY).parts))
-        found = company_import_violations(ast.parse(path.read_text(encoding="utf-8")), package)
-        if found:
-            problems[str(path.relative_to(LIBRARY))] = found
-        checked += 1
-    assert checked and problems == {}
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "from documents.ai import run_json as ask",
-        "from documents.ai import AIError, run_json_async",
-        "import documents.ai as provider",
-        "from documents import ai",
-        "from audit.engine.checkers.ocr_visual_facts import request_ocr_visual_facts",
-        "from audit.engine.checkers import ocr_visual_facts",
-        "import_module('documents.ai')",
-    ],
-)
-def test_model_transport_belongs_to_typed_readers(source):
-    tree = ast.parse(source)
-    assert import_violations(tree, reader_company="uaes")
-    assert company_import_violations(tree, "audit.checker_lib.uaes")

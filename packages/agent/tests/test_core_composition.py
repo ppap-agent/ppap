@@ -16,15 +16,9 @@ from agent.protocol import ExecuteRequest, FrozenFile
 from agent.run import Controller, ExecutionContext
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
 
-CODE = b"""from audit.clauses import clause
-from audit.proofs import ClauseProof, Undetermined, UnreadGap
+pytestmark = pytest.mark.usefixtures("controlled_host")
 
-def check(doc, batch):
-    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
-
-check_a = clause("A")(check)
-check_b = clause("B")(check)
-"""
+CODE = b"unread"
 
 
 def setup(unbound=False):
@@ -126,7 +120,7 @@ def test_execution_id_derivation_is_unchanged_for_existing_executions():
     assert AuditJobSpec.from_snapshot(snapshot, unavailable_sources=frozenset({"file-a"})).execution_id == missing
 
 
-def test_model_job_reads_visual_facts_through_its_grant(tmp_path, monkeypatch):
+def test_model_job_reads_visual_facts_through_its_grant(stage_reads, tmp_path, monkeypatch):
     from dataclasses import replace
 
     calls = []
@@ -136,27 +130,25 @@ def test_model_job_reads_visual_facts_through_its_grant(tmp_path, monkeypatch):
         return {}
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", ocr)
-    code = b"""from audit.clauses import PreparedProof, clause
-from audit.contracts import AuditEvidence, EvidenceSource
-from audit.engine.runtime import get_runtime
-from audit.models import FileSpan
-from audit.proofs import ClauseProof, Met
+    from audit.clauses import PreparedProof
+    from audit.contracts import AuditEvidence, EvidenceSource
+    from audit.engine.runtime import get_runtime
+    from audit.models import FileSpan
+    from audit.proofs import ClauseProof, Met
 
-def proof(doc, reason, *, kind="structure"):
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
-    fmt = doc.path.suffix[1:]
-    return PreparedProof(
-        ClauseProof(outcomes=(Met(witnesses=(source,), summary=reason),)),
-        evidence=AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)),
-    )
+    def proof(doc, reason, *, kind="structure"):
+        source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
+        fmt = doc.path.suffix[1:]
+        return PreparedProof(
+            ClauseProof(outcomes=(Met(witnesses=(source,), summary=reason),)),
+            evidence=AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)),
+        )
 
-def check(doc, batch):
-    get_runtime().read_ocr_visual_facts(images=[b'original'], prompt='Read', response_schema={})
-    return proof(doc, 'Controlled visual observation', kind='visual')
+    def check(doc, batch, requirement):
+        get_runtime().read_ocr_visual_facts(images=[b"original"], prompt="Read", response_schema={})
+        return proof(doc, "Controlled visual observation", kind="visual")
 
-check_a = clause("A")(check)
-check_b = clause("B")(check)
-"""
+    code = stage_reads(check)
     snapshot, sources, *_ = setup()
     digest = checker_digest({"checker.py": code})
     snapshot = replace(snapshot, targets=tuple(replace(target, binding=replace(target.binding, checker_digest=digest)) for target in snapshot.targets))
@@ -174,7 +166,7 @@ def test_standard_missing_target_never_imports_its_program_and_keeps_other_resul
     from audit.storage_errors import ObjectMissing
 
     snapshot, sources, _, spec, suite = setup(unbound=True)
-    broken_code = {"checker.py": b"raise AssertionError('Missing original must never import its checker')\n"}
+    broken_code = {"checker.py": b"unread"}
     missing = snapshot.targets[0]
     snapshot = replace(snapshot, targets=(replace(missing, suite_revision_id="missing-revision", binding=replace(missing.binding, checker_digest=checker_digest(broken_code))), snapshot.targets[1]))
     spec = spec.model_copy(update={"checker_snapshot_digest": snapshot.input_digest})
@@ -203,37 +195,34 @@ def test_standard_missing_target_never_imports_its_program_and_keeps_other_resul
 
 
 @pytest.mark.parametrize("kind", ["reference-kind", None])
-def test_missing_reference_blocks_dependent_clause_but_not_independent_clause(tmp_path, kind):
+def test_missing_reference_blocks_dependent_clause_but_not_independent_clause(stage_reads, tmp_path, kind):
     from dataclasses import replace
 
     snapshot, sources, _, spec, _ = setup()
-    code = b"""from audit.clauses import PreparedProof, clause
-from audit.contracts import AuditEvidence, EvidenceSource
-from audit.engine.runtime import get_runtime
-from audit.models import FileSpan
-from audit.proofs import ClauseProof, Met
+    from audit.clauses import PreparedProof
+    from audit.contracts import AuditEvidence, EvidenceSource
+    from audit.models import FileSpan
+    from audit.proofs import ClauseProof, Met
 
-def proof(doc, reason, *, kind="structure"):
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
-    fmt = doc.path.suffix[1:]
-    return PreparedProof(
-        ClauseProof(outcomes=(Met(witnesses=(source,), summary=reason),)),
-        evidence=AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)),
-    )
+    def proof(doc, reason, *, kind="structure"):
+        source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
+        fmt = doc.path.suffix[1:]
+        return PreparedProof(
+            ClauseProof(outcomes=(Met(witnesses=(source,), summary=reason),)),
+            evidence=AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)),
+        )
 
-def check(doc, batch):
-    assert 'reference' not in batch.by_audit_id
-    assert 'reference' in batch.unavailable_files
-    assert doc.path.read_bytes() in {b'a', b'b'}
-    return proof(doc, 'Independent native check')
+    def check(doc, batch, requirement):
+        assert "reference" not in batch.by_audit_id
+        assert "reference" in batch.unavailable_files
+        assert doc.path.read_bytes() in {b"a", b"b"}
+        return proof(doc, "Independent native check")
 
-@clause("A")
-def check_a(doc, batch):
-    batch.get_files_by_type('reference-kind')
-    return check(doc, batch)
+    def check_a(doc, batch, requirement):
+        batch.get_files_by_type("reference-kind")
+        return check(doc, batch, requirement)
 
-check_b = clause("B")(check)
-"""
+    code = stage_reads(check_a, check)
     digest = checker_digest({"checker.py": code})
     snapshot = replace(
         snapshot,
@@ -310,41 +299,42 @@ def test_unavailable_sources_are_explicit_disjoint_and_change_attempt_identity(t
         snapshot.validate_sources({**reduced, "file-b": b"changed"}, unavailable=missing)
 
 
-def test_files_share_the_round_context_and_each_has_its_own_check_time():
+def test_files_share_the_round_context_and_each_has_its_own_check_time(
+    stage_reads,
+):
     from dataclasses import replace
 
     from agent.execution.audit_runtime import run_audit
 
     snapshot, sources, *_ = setup()
-    code = b"""import time
-from audit.clauses import PreparedProof, clause
-from audit.contracts import AuditEvidence, EvidenceSource
-from audit.engine.runtime import get_runtime
-from audit.models import FileSpan
-from audit.proofs import ClauseProof, Met
+    import time
 
-def proof(doc, reason, *, kind="structure"):
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
-    fmt = doc.path.suffix[1:]
-    return PreparedProof(
-        ClauseProof(outcomes=(Met(witnesses=(source,), summary=reason),)),
-        evidence=AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)),
-    )
+    from audit.clauses import PreparedProof
+    from audit.contracts import AuditEvidence, EvidenceSource
+    from audit.engine.runtime import get_runtime
+    from audit.models import FileSpan
+    from audit.proofs import ClauseProof, Met
 
-def check(doc, batch, *, wait=False):
-    seen = get_runtime()._cache.setdefault('files', [])
-    if doc.file_version_id not in seen:
-        seen.append(doc.file_version_id)
-    if doc.file_version_id == 'file-a' and wait:
-        time.sleep(2)
-    return proof(doc, ','.join(seen))
+    def proof(doc, reason, *, kind="structure"):
+        source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
+        fmt = doc.path.suffix[1:]
+        return PreparedProof(
+            ClauseProof(outcomes=(Met(witnesses=(source,), summary=reason),)),
+            evidence=AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)),
+        )
 
-@clause("A")
-def check_a(doc, batch):
-    return check(doc, batch, wait=True)
+    def check(doc, batch, requirement, *, wait=False):
+        seen = get_runtime()._cache.setdefault("files", [])
+        if doc.file_version_id not in seen:
+            seen.append(doc.file_version_id)
+        if doc.file_version_id == "file-a" and wait:
+            time.sleep(2)
+        return proof(doc, ",".join(seen))
 
-check_b = clause("B")(check)
-"""
+    def check_a(doc, batch, requirement):
+        return check(doc, batch, requirement, wait=True)
+
+    code = stage_reads(check_a, check)
     digest = checker_digest({"checker.py": code})
     snapshot = replace(snapshot, targets=tuple(replace(target, binding=replace(target.binding, checker_digest=digest)) for target in snapshot.targets))
     started = []

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import logging
 import os
 import posixpath
@@ -21,8 +20,6 @@ class DefaultExcelOps:
         self._merged_range_lookup_cache: dict[int, dict[tuple[int, int], Any]] = {}
         self._effective_row_columns_cache: dict[int, dict[int, tuple[int, ...]] | None] = {}
         self._checkbox_controls_cache: dict[str, list[tuple[int, int, bool]]] = {}
-        self._sheet_images_base64_cache: dict[int, list[str]] = {}
-        self._sheet_stamp_signal_cache: dict[int, tuple[bool, bool]] = {}
 
     def _build_merged_range_lookup(self, ws: Worksheet) -> dict[tuple[int, int], Any]:
         cache_key = id(ws)
@@ -279,65 +276,3 @@ class DefaultExcelOps:
         except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
             logger.warning("Failed to read checkbox labels from %s[%s]: %s", xlsx_path, ws.title, exc)
             return None
-
-    def get_sheet_images_base64(self, ws: Worksheet) -> list[str]:
-        cache_key = id(ws)
-        cached = self._sheet_images_base64_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        encoded_images: list[str] = []
-        images = getattr(ws, "_images", []) or []
-        for image in images:
-            data = getattr(image, "_ppap_cached_data", None)
-            if not data:
-                data_getter = getattr(image, "_data", None)
-                if callable(data_getter):
-                    try:
-                        data = data_getter()
-                        if data:
-                            setattr(image, "_ppap_cached_data", data)
-                    except Exception as exc:
-                        data = getattr(image, "_ppap_cached_data", None)
-                        if not data:
-                            logger.warning("Failed to read worksheet image bytes [%s]: %s", ws.title, exc)
-                            data = None
-            if not data:
-                continue
-            encoded = base64.b64encode(data).decode("utf-8")
-            encoded_images.append(f"data:image/jpeg;base64,{encoded}")
-
-        self._sheet_images_base64_cache[cache_key] = encoded_images
-        return encoded_images
-
-    def detect_sheet_stamp_signals(self, ws: Worksheet) -> tuple[bool, bool]:
-        cache_key = id(ws)
-        cached = self._sheet_stamp_signal_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        has_seal = False
-        has_signature_or_stamp = False
-        images = self.get_sheet_images_base64(ws)
-        if images:
-            try:
-                from documents.images.detectors import detect_seal, detect_signature_or_stamp
-
-                for image in images:
-                    if not has_seal and detect_seal(image):
-                        has_seal = True
-                    if not has_signature_or_stamp and detect_signature_or_stamp(image):
-                        has_signature_or_stamp = True
-                    if has_seal and has_signature_or_stamp:
-                        break
-            except Exception as exc:
-                # A failed detection is not an absent stamp.
-                from .context import ReadAbort
-                from .contracts import Decision
-
-                logger.warning("Worksheet stamp detection failed [%s]: %s", ws.title, exc)
-                raise ReadAbort(Decision.UNABLE, f"工作表“{ws.title}”的图片未能完成印章与签名识别，尚不能确认是否有印章，需人工复核。") from exc
-
-        result = (has_seal, has_signature_or_stamp)
-        self._sheet_stamp_signal_cache[cache_key] = result
-        return result

@@ -6,8 +6,9 @@ import fitz
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
-from audit.checkers.uaes.U01.checker import READ, clause_1, clause_2, clause_3, clause_4
+from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
 from audit.contracts import AuditInput, GroupContextInput
+from audit.kernel.inspection import READ
 from audit.presets import customer_presets
 from audit.proofs import ConflictDefect, InSetExpect, Met, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, ValueComparison
 from documents.original import Original
@@ -102,7 +103,7 @@ def test_release_quotes_the_native_text_of_the_bilingual_signature_field(tmp_pat
         page.insert_text((95, 200), "Lee 2026-12-01")
         pdf.save(path)
     item = AuditInput(audit_id="release", file_url=str(path))
-    with READ(Original(report.name, report), GroupContextInput()) as (inspection, _finish):
+    with READ(Original(report.name, report), GroupContextInput()) as inspection:
         assert inspection.release(item, "A1") == ("A1", "", "", True)
         (signature,) = (source for source in inspection.tables.reads.sources if "Approved by" in source.excerpt)
     text = _proof_text_reader({"release": path})("release", signature.locator)
@@ -328,7 +329,7 @@ def test_drawing_comparison_cannot_drop_the_tolerances_from_the_original_operand
     forged = proof.model_copy(update={"relation_checks": (truncated,), "outcomes": (Met(witnesses=(truncated.left_source, right)),)})
     assert forged.status == "PASS"
     paths = {report.name: report, "drawing": drawing}
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         forged, target_version=report.name, allowed_versions=paths, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(paths), field_criteria=clause_4.field_criteria
     )
     assert checked.errors == (("relation_comparison_mismatch",) if substitute_comparison else ("relation_operand_mismatch",))

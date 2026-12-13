@@ -8,8 +8,7 @@ from uuid import uuid4
 
 import fitz
 import pytest
-from audit.clauses import clause
-from audit.contracts import AuditInput, GroupContextInput
+from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, proof_result_fields
 from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.models import EvidenceSource
@@ -20,7 +19,6 @@ from product.settings import Settings
 from psycopg.types.json import Jsonb
 
 
-@clause("R1")
 def _check_sop_checkbox(doc: Original, batch: GroupContextInput) -> ClauseProof:
     audit = batch.by_audit_id[doc.file_version_id]
     pages: list[int] = []
@@ -64,7 +62,8 @@ def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch, *, note=False)
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.observe_ocr_images", observe)
     doc = Original(version["id"], path)
     batch = GroupContextInput(by_audit_id={version["id"]: AuditInput(audit_id=version["id"], file_url=str(path))})
-    machine = _check_sop_checkbox(doc, batch)
+
+    machine = AuditResultItem(clause_id="R1", classification="SOP", item="SOP", priority="P0", **proof_result_fields(_check_sop_checkbox(doc, batch), source_format="pdf", clause_id="R1"))
     if note:
         original_question = machine.proof.fact_questions[0]
         note_question = original_question.model_copy(update={"field": "note", "prompt": "此处的原件备注是什么？", "answer_type": "text", "when_false": None})

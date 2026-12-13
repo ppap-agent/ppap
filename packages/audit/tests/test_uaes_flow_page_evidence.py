@@ -113,4 +113,6 @@ def test_disposition_search_requires_all_pages_only_for_absence(tmp_path, monkey
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **kwargs: next(observed))
     result = cover_groups(path)
     assert result.status == expected, result.suggestions
-    assert [(p.page, p.link.destination) for p in result.proof.diagram_pages if p.link] == ([(7, "隔离")] if last_arrow else [])
+    readings = result.proof.image_readings
+    assert [r.frames[0].locator.page for r in readings if r.operation == "BranchSearch"] == list(range(1, 8))
+    assert [(r.frames[0].locator.page, r.facts["destination"]) for r in readings if r.operation == "ArrowReading"] == ([(7, "隔离")] if last_arrow else [])

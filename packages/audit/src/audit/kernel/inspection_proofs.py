@@ -11,13 +11,13 @@ from typing import Any, Literal
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.engine.checkers.dimension_measurement_policy import classify_quality_standard, comparable_unit, contains_strict_ok_token, in_unit, is_strict_ok_text, measurement_quantities, quantity_unit
-from audit.models import EvidenceSource
+from audit.kernel.measurement_proofs import SampleRow
+from audit.models import EvidenceSource, PdfPage
 from audit.proofs import ClauseProof, ExplicitMethod, InSetExpect, InspectionRows, PointOutcome, QualitativeTools, ReadScope, TargetCheckpoint, Undetermined, Violated
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_each
-from audit.tools.carrier_proofs import CarrierWorkbook, issue_proof, met_outcome, undetermined_unread, unique_point_id, violated_scope
+from audit.tools.carrier_proofs import CarrierWorkbook, met_outcome, undetermined_unread, unique_point_id, violated_scope
 from audit.tools.compare import compact, split_tokens
 from audit.tools.layout_extractors import DetailRow, WorksheetFacts
-from audit.tools.measurement_proofs import SampleRow
 
 _DATA = "检查数据"
 _METHOD = "供方检查方法/检查工具"
@@ -77,10 +77,12 @@ class _Row:
             return False
         sources = tuple(f.source for f in known)
         if check == "distinct":
+            if len(known) != len(self.entry.samples):
+                return False  # Whether the entire row is numeric is still unknown.
             numbers = [n for cell in known for n, _ in measurement_quantities(cell.raw) or ()]
             if len(set(numbers)) < len(numbers):
                 self.defect(_DATA, "同行的数值检查数据不得重复", "同行检查数据存在重复值", *sources)
-            elif len(known) == len(self.entry.samples):
+            else:
                 self.met(*sources)
             return False
         if isinstance(check, QualitativeTools):
@@ -121,7 +123,7 @@ class _Row:
         if ok:
             if len(ok) != len(known):
                 self.defect(_DATA, "定性检查数据须全为 OK 或合格", "同行混有 OK 或合格与其他检查数据", *sources)
-            elif len(known) == len(self.entry.samples):
+            else:
                 method = self.read(_METHOD, fields[_METHOD])
                 if method:
                     if method.raw is None or not str(method.raw).strip():
@@ -183,8 +185,10 @@ class _Row:
                         lower = f"{'[' if bounds.lower_inclusive else '('}{bounds.lower}"
                     if bounds.upper is not None:
                         upper = f"{bounds.upper}{']' if bounds.upper_inclusive else ')'}"
-                    observation = f"检查数据{measured}{target}超出公差范围{lower}, {upper}{target}，原件判定标准为{standard_read.raw}"
-                    self.defect(_DATA, "尺寸检查数据应在判定标准的公差范围内", observation, *sources, cell.source)
+                    locator = cell.source.locator
+                    record = f"原PDF第{locator.page}页序号{self.entry.key.raw}，" if isinstance(locator, PdfPage) else ""
+                    observation = f"{record}检查数据{measured}{target}超出公差范围{lower}, {upper}{target}，原件判定标准为{standard_read.raw}"
+                    self.defect(_DATA, "尺寸检查数据应在判定标准的公差范围内", observation, self.entry.key.source, *sources, cell.source)
         if len(self.outcomes) == before and len(known) == len(self.entry.samples):
             self.met(*sources, *data_sources)
             return True
@@ -261,10 +265,7 @@ def _records(carrier: CarrierWorkbook, layout: InspectionLayout, each: Inspectio
             yield SampleRow(point, serial, DetailRow(row, fields, {}), cells)
 
 
-def prove_inspections(carrier: CarrierWorkbook, rule: str, each: InspectionRows, select: Callable[[CarrierWorkbook, str, InspectionRows], InspectionLayout]) -> ClauseProof:
-    if carrier.issue:
-        return issue_proof(carrier, rule_text=rule, requirement="原件应有可读的全功能检验报告主表")
-    selected = select(carrier, rule, each)
+def prove_inspections(carrier: CarrierWorkbook, rule: str, each: InspectionRows, selected: InspectionLayout) -> ClauseProof:
     outcomes = list(selected.layout)
     checks: list[TargetCheckpoint] = []
     checked = False

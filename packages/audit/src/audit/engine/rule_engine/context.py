@@ -34,6 +34,22 @@ class ReadAbort(Exception):
         self.message = message
 
     @property
+    def unread(self) -> bool:
+        return self.decision == Decision.UNABLE
+
+    @property
+    def failed(self) -> bool:
+        return self.decision == Decision.ERR
+
+    @property
+    def missing(self) -> bool:
+        return self.decision == Decision.NG
+
+    @classmethod
+    def failure(cls, message: str) -> ReadAbort:
+        return cls(Decision.ERR, message)
+
+    @property
     def status(self) -> str:
         if self.decision == Decision.UNABLE:
             return "UNABLE"
@@ -117,10 +133,6 @@ class ExcelOps(Protocol):
     ) -> list[tuple[int, int, bool]]: ...
 
     def get_checkbox_labels(self, ws: Worksheet, source_path: str | None = None) -> list[tuple[str, bool]] | None: ...
-
-    def get_sheet_images_base64(self, ws: Worksheet) -> list[str]: ...
-
-    def detect_sheet_stamp_signals(self, ws: Worksheet) -> tuple[bool, bool]: ...
 
 
 class RuleContext:
@@ -277,16 +289,9 @@ class RuleContext:
         self._sheet_cache[canonical_name] = ws
         return ws
 
-    def find_sheets(
-        self,
-        canonical_name: str,
-        *,
-        on_missing: Decision = Decision.NG,
-    ) -> list[Worksheet]:
-        return self._resolve_sheet_candidates(
-            canonical_name,
-            on_missing=on_missing,
-        )
+    def find_sheets(self, canonical_name: str) -> list[Worksheet]:
+        """Enumerate candidates. An empty set carries no verdict."""
+        return self._resolve_sheet_candidates(canonical_name, on_missing=Decision.IGNORE)
 
     def section(
         self,

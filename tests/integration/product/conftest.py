@@ -301,7 +301,7 @@ def core_system(monkeypatch, tmp_path, install_workflow_checker):
             book.close()
             return stream.getvalue()
 
-        def release_presence(self, store, *, subject="alice", checker_source=None, preset_clauses=None):
+        def release_presence(self, store, *, subject="alice", preset_clauses=None):
             """Install a controlled repository release for workflow tests."""
             from dataclasses import replace
 
@@ -318,30 +318,17 @@ def core_system(monkeypatch, tmp_path, install_workflow_checker):
             monkeypatch.setattr(presets, "customer_presets", lambda: entries)
             bindings = {item.id: f"checker:check_{index}" for index, item in enumerate(preset_clauses or (clause,))}
             rules = {**json.loads(leaf.files["rules.json"]), **presets.preset_rule_body(leaf.customer, leaf.source_entry), "checker_binding": bindings}
-            code = (
-                checker_source
-                or """from openpyxl import load_workbook
-from audit.clauses import clause
-from audit.contracts import EvidenceSource
-from audit.models import ExcelCell
-from audit.proofs import ClauseProof, Met, NonEmptyExpect, TargetDefect, Violated
-
-def check(doc, batch):
-    book = load_workbook(doc.path, read_only=True)
-    try:
-        sheet = book.active
-        raw = "" if sheet["A1"].value is None else str(sheet["A1"].value).strip()
-        source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet.title, cell="A1"), excerpt=raw)
-        if raw:
-            return ClauseProof(outcomes=(Met(witnesses=(source,), summary="已核对冻结原件A1"),))
-        rule_input = batch.rules_by_id.get(doc.file_version_id)
-        quote = str(rule_input.rules[0].get("rule_to_check") or "") if rule_input and rule_input.rules else "资料"
-        return ClauseProof(outcomes=(Violated(defect=TargetDefect(point_id="a1", field="A1", source=source, actual="", expect=NonEmptyExpect(), rule_quote=quote)),))
-    finally:
-        book.close()
+            code = """from audit.clauses import clause
+from audit.proofs import FilledGrid
+from audit.tools.carrier_proofs import GridLayout
+from audit.kinds import PpapDocumentType
 """
-            )
-            code += "".join(f"\ncheck_{index} = clause({item.id!r}, title={item.text!r})(check)\n" for index, item in enumerate(preset_clauses or (clause,)))
+            for index, item in enumerate(preset_clauses or (clause,)):
+                code += f"""
+@clause({item.id!r}, title={item.text!r}, obligations=FilledGrid("理想","资料",(("A1",range(1,2)),),range(1,2),"all"))
+def check_{index}():
+    return GridLayout(PpapDocumentType.CONTROL_PLAN,("Sheet",))
+"""
             files = {"checker.py": code.encode(), "rules.json": json.dumps(rules, ensure_ascii=False).encode()}
             shipped = replace(leaf, files=files, entrypoints=rules["checker_binding"])
             install_workflow_checker(shipped)

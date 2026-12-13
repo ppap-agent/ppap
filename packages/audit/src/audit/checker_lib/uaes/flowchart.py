@@ -18,7 +18,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from audit.checker_lib.uaes.tables import sheet_extent
-from audit.engine.rule_engine import Decision, RuleContext, Sheet, Table
+from audit.engine.rule_engine import RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.tools.compare import compact
 
@@ -74,7 +74,7 @@ class Drawing:
 class FlowChart:
     def __init__(self, ctx: RuleContext, path: str, sheet: Sheet | None = None):
         self.ctx, self.path = ctx, path
-        sheets = [sheet] if sheet is not None else Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE)
+        sheets = [sheet] if sheet is not None else Table(ctx).find_sheets("过程流程图")
         if len(sheets) != 1:
             found = "、".join(f"“{sheet.title}”" for sheet in sheets) or "没有"
             raise unable(f"检查程序未能确定唯一的过程流程图表格（同时有工序号/步骤与过程描述表头的工作表：{found}），需人工复核。")

@@ -100,6 +100,8 @@ def psw_document(*, images=True, checkboxes=True, nested_submission=False, gener
 
 
 class WordVisualRuntime:
+    read_ocr_visual_facts = None
+
     def __init__(self):
         self.unexpected_calls = []
 

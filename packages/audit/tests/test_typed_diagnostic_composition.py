@@ -108,13 +108,13 @@ def test_proof_kernel_guards_percent_scale_incomplete_scope_and_visual_or_bounda
     reader = proof_text_reader({"v1": wb_path, "p1": pdf_path})
 
     bad_visual_pdf = ClauseProof(outcomes=(Met(witnesses=(EvidenceSource(file_version_id="p1", kind="visual", locator=PdfPage(page=2), excerpt="印章"),)),))
-    assert ProofChecker.verify_clause_proof(bad_visual_pdf, target_version="p1", allowed_versions={"p1"}, rule_text="印章", text_reader=reader).errors == ("locator_not_in_original",)
+    assert ProofChecker.check_evidence(bad_visual_pdf, target_version="p1", allowed_versions={"p1"}, rule_text="印章", text_reader=reader).errors == ("locator_not_in_original",)
 
     bad_visual_sheet = ClauseProof(outcomes=(Met(witnesses=(EvidenceSource(file_version_id="v1", kind="visual", locator=ExcelCell(sheet="不存在", cell="A1"), excerpt="印章"),)),))
-    assert ProofChecker.verify_clause_proof(bad_visual_sheet, target_version="v1", allowed_versions={"v1"}, rule_text="印章", text_reader=reader).errors == ("locator_not_in_original",)
+    assert ProofChecker.check_evidence(bad_visual_sheet, target_version="v1", allowed_versions={"v1"}, rule_text="印章", text_reader=reader).errors == ("locator_not_in_original",)
 
     cross_cell_concat = ClauseProof(outcomes=(Met(witnesses=(EvidenceSource(file_version_id="v1", kind="structure", locator=ExcelRange(sheet="S", start="A1", end="B1"), excerpt="A12B"),)),))
-    assert ProofChecker.verify_clause_proof(cross_cell_concat, target_version="v1", allowed_versions={"v1"}, rule_text="要求", text_reader=reader).errors == ("excerpt_mismatch",)
+    assert ProofChecker.check_evidence(cross_cell_concat, target_version="v1", allowed_versions={"v1"}, rule_text="要求", text_reader=reader).errors == ("excerpt_mismatch",)
 
     leading_zero_conflict = ClauseProof(
         outcomes=(
@@ -132,7 +132,7 @@ def test_proof_kernel_guards_percent_scale_incomplete_scope_and_visual_or_bounda
             ),
         )
     )
-    assert ProofChecker.verify_clause_proof(leading_zero_conflict, target_version="v1", allowed_versions={"v1"}, rule_text="零件号一致", text_reader=reader).errors == ("excerpt_mismatch",)
+    assert ProofChecker.check_evidence(leading_zero_conflict, target_version="v1", allowed_versions={"v1"}, rule_text="零件号一致", text_reader=reader).errors == ("excerpt_mismatch",)
 
     # 4. freeze_published_finding preserves Schema v2 when public sources had source_sha256 stripped after digest validation.
     sha = "a" * 64

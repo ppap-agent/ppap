@@ -51,8 +51,7 @@ REVISION = "checker-test-revision"
 
 def test_pdf_page_keeps_a_related_file_cell(tmp_path: Path) -> None:
     import fitz
-    from audit.clauses import clause
-    from audit.contracts import EvidenceSource, GroupContextInput
+    from audit.contracts import AuditResultItem, EvidenceSource, proof_result_fields
     from audit.models import ExcelCell, PdfPage
     from audit.proofs import ClauseProof, Met
     from documents.original import Original
@@ -66,15 +65,12 @@ def test_pdf_page_keeps_a_related_file_cell(tmp_path: Path) -> None:
     related_path = tmp_path / "list.xlsx"
     save_workbook(related_path, lambda: _sheet("特殊特性清单", ["特性描述", "特性值"], ["长度", "10mm"]))
 
-    @clause("P1")
-    def check_pdf_with_related(doc: Original, batch: GroupContextInput) -> ClauseProof:
-        del batch
-        primary = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=PdfPage(page=3, region=(0, 12, 400, 700)), excerpt="焊接")
-        related = EvidenceSource(file_version_id="related-version", kind="structure", locator=ExcelCell(sheet="特殊特性清单", cell="B2"), excerpt="10mm")
-        return ClauseProof(outcomes=(Met(witnesses=(primary, related), summary="已读取原件和关联清单"),))
+    doc = Original("pdf-version", pdf_path)
+    primary = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=PdfPage(page=3, region=(0, 12, 400, 700)), excerpt="焊接")
+    related = EvidenceSource(file_version_id="related-version", kind="structure", locator=ExcelCell(sheet="特殊特性清单", cell="B2"), excerpt="10mm")
+    proof = ClauseProof(outcomes=(Met(witnesses=(primary, related), summary="已读取原件和关联清单"),))
 
-    result = check_pdf_with_related(Original("pdf-version", pdf_path))
-
+    result = AuditResultItem(clause_id="P1", classification="转换结果", item="转换结果", priority="P0", **proof_result_fields(proof, source_format="pdf", clause_id="P1"))
     assert result.status == "PASS"
     assert result.evidence is not None
     primary, related = result.evidence.sources

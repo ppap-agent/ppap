@@ -22,37 +22,37 @@ from agent.execution import audit_runtime
 from agent.run import Controller, ExecutionContext
 from audit.audits import RoundInput, RoundWork
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest, runtime_revision
+from audit.clauses import Clause
+from audit.proofs import FormColumns
 from audit.standard_suites import library_revision
 from product.storage import ObjectMissing
 from worker import process_claimed
 
-CHECKER = b"""from audit.clauses import clause, clause_rule_text, quote_clause
-from audit.contracts import EvidenceSource
-from audit.models import FileSpan
-from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+CHECKER = b"controlled-worker-input"
 
-def result(doc, batch, status="PASS", suggestions=""):
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
-    if status == "PASS":
-        return ClauseProof(outcomes=(Met(witnesses=(source,), summary=suggestions or "checked"),))
-    if status == "UNABLE":
-        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason=suggestions or "unable")),))
-    defect = ScopeDefect(
-        point_id="defect", scope=ReadScope(total=1, checked=1),
-        requirement="requirement", observation=suggestions or "failed",
-        rule_quote=quote_clause(clause_rule_text(doc, batch)), sources=(source,),
-    )
+
+def fixture_plans(snapshot, programs):
+    return {
+        t.file_version_id: {row["id"]: Clause(row["id"], row["rule_to_check"], None, FormColumns("worker", (row["id"],))) for row in t.rules["rules"] if row["id"] in t.binding.entrypoints}
+        for t in snapshot.targets
+    }
+
+
+def fixture_read(plan, doc, batch, rule):
+    from audit.contracts import EvidenceSource
+    from audit.models import FileSpan
+    from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Violated
+
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan())
+    (identifier,) = plan.columns
+    if identifier == "local":
+        failure = "Local column is absent"
+    elif identifier == "cross" and not batch.get_files_by_type("过程流程图"):
+        failure = "Missing associated document"
+    else:
+        return ClauseProof(outcomes=(Met(witnesses=(source,), summary="checked"),))
+    defect = ScopeDefect(point_id="defect", scope=ReadScope(total=1, checked=1), requirement="requirement", observation=failure, rule_quote=rule, sources=(source,))
     return ClauseProof(outcomes=(Violated(defect=defect),))
-
-def check(doc, batch, identifier):
-    return result(doc, batch)
-
-def bind(identifier, title):
-    @clause(identifier, title=title)
-    def entry(doc, batch):
-        return check(doc, batch, identifier)
-    return entry
-"""
 
 
 class _ControlledGuest:
@@ -89,13 +89,14 @@ class CoreRoundTests(unittest.TestCase):
         self.targets = []
         self.suites = {}
         self.clause_inputs = []
+        self.failures = {}
         self.events = []
         self.completed = []
         self.guest = _ControlledGuest(Path(self.temp.name))
         self.revision = runtime_revision("test-policy", library_revision())
         self.settings = SimpleNamespace(deep_controller_socket="/not-opened-controlled-transport", deep_execution_revision=lambda identity=None: "test-policy")
 
-    def add_input(self, filename, *, role="target", document_type="控制计划", rules=None, code=CHECKER, missing=False, entrypoints=None):
+    def add_input(self, filename, *, role="target", document_type="控制计划", rules=None, missing=False, entrypoints=None):
         identity = f"version-{len(self.inputs) + 1}"
         body = filename.encode()
         digest = hashlib.sha256(body).hexdigest()
@@ -107,9 +108,7 @@ class CoreRoundTests(unittest.TestCase):
             self.bodies[identity] = body
         if role == "target":
             bindings = entrypoints if entrypoints is not None else {row["id"]: f"checker:check_{row['id']}" for row in rules["rules"]}
-            if b"def bind(" in code:
-                code += "".join(f"\n{bindings[row['id']].split(':')[1]} = bind({row['id']!r}, {row['rule_to_check']!r})\n" for row in rules["rules"] if row["id"] in bindings).encode()
-            programs = {"checker.py": code}
+            programs = {"checker.py": CHECKER}
             program_digest = checker_digest(programs)
             binding = RuleBinding(f"suite-{identity}", program_digest, bindings)
             self.targets.append(FrozenTarget(identity, revision, binding.suite_key, "a" * 64, rules, binding))
@@ -167,9 +166,19 @@ class CoreRoundTests(unittest.TestCase):
 
         def observe(clause, doc, batch, **kwargs):
             self.clause_inputs.append((doc.file_version_id, batch))
+            if doc.file_version_id in self.failures:
+                problem = self.failures[doc.file_version_id]
+                if problem is None:
+                    return None
+                raise problem
             return run_clause(clause, doc, batch, **kwargs)
 
-        with patch("agent.client.DeepClient") as client, patch.object(audit_runtime.Clause, "__call__", observe):
+        with (
+            patch("agent.client.DeepClient") as client,
+            patch.object(audit_runtime.Clause, "__call__", observe),
+            patch.object(audit_runtime, "_installed_clauses", fixture_plans),
+            patch("audit.clauses._derive", fixture_read),
+        ):
             client.return_value.execute.side_effect = transport
             result = process_claimed(store, claimed, "test-worker")
         self.assertEqual(len(self.completed), 1)
@@ -178,18 +187,8 @@ class CoreRoundTests(unittest.TestCase):
         return result
 
     def test_unreadable_frozen_reference_is_unknown_not_a_missing_document_ng(self):
-        code = (
-            CHECKER
-            + rb"""
-def check(doc, batch, identifier):
-    if identifier == "local":
-        return result(doc, batch, "NG", "Local column is absent")
-    peers = batch.get_files_by_type("\u8fc7\u7a0b\u6d41\u7a0b\u56fe")
-    return result(doc, batch, "PASS" if peers else "NG", "" if peers else "Missing associated document")
-"""
-        )
         rules = {"type": "控制计划", "rules": [{"id": "cross", "rule_to_check": "关联工序"}, {"id": "local", "rule_to_check": "本文件列"}]}
-        self.add_input("控制计划.xlsx", rules=rules, code=code)
+        self.add_input("控制计划.xlsx", rules=rules)
         absent = self.execute()
         self.assertEqual([row["status"] for row in absent["findings"]], ["NG", "NG"])
         self.assertIn("Missing associated document", absent["findings"][0]["suggestions"])
@@ -212,11 +211,10 @@ def check(doc, batch, identifier):
 
     def test_all_unavailable_targets_keep_individual_errors_without_checker_import(self):
         for index in (1, 2):
-            self.add_input(f"missing-{index}.xlsx", missing=True, code=b'raise AssertionError("Missing targets must not import checkers")')
-        with patch.object(audit_runtime, "_load_program", side_effect=AssertionError("Missing targets must not execute")) as load:
-            result = self.execute()
+            self.add_input(f"missing-{index}.xlsx", missing=True)
+        result = self.execute()
         self.assertEqual([(row["item_key"], row["status"]) for row in result["findings"]], [("version-1:rule:check", "ERR"), ("version-2:rule:check", "ERR")])
-        load.assert_not_called()
+        self.assertFalse(self.clause_inputs)
         self.assertEqual(result["coverage"]["checked"], [])
         self.assertTrue(result["coverage"]["locator_gap"])
 
@@ -267,8 +265,9 @@ def check(doc, batch, identifier):
 
     def test_rule_and_checker_failures_keep_prior_and_later_results_in_one_worker_commit(self):
         first = self.add_input("first.xlsx")
-        unknown = self.add_input("unknown.xlsx", code=CHECKER + b"\ndef check(doc, batch, identifier):\n    return None\n")
-        broken = self.add_input("checker-broken.xlsx", code=CHECKER + b'\ndef check(doc, batch, identifier):\n    raise RuntimeError("private checker details")\n')
+        unknown = self.add_input("unknown.xlsx")
+        broken = self.add_input("checker-broken.xlsx")
+        self.failures = {unknown: None, broken: RuntimeError("private checker details")}
         last = self.add_input("last.xlsx")
         result = self.execute()
         self.assertEqual({row["locator"]["file_version_id"]: row["status"] for row in result["findings"]}, {first: "PASS", unknown: "ERR", broken: "ERR", last: "PASS"})
@@ -381,15 +380,15 @@ def check(doc, batch, identifier):
     def test_wrong_result_clause_cannot_publish_prior_healthy_results(self):
         from audit.clauses import Clause
 
-        original = Clause._proof_result
+        original = Clause.__call__
         self.add_input("first.xlsx")
-        self.add_input("wrong-clause.xlsx", code=CHECKER + b'\ndef check(doc, batch, identifier):\n    return result(doc, batch, suggestions="wrong-clause fixture")\n')
+        wrong = self.add_input("wrong-clause.xlsx")
 
-        def wrong_clause(clause, proof, **kwargs):
-            item = original(clause, proof, **kwargs)
-            return item.model_copy(update={"clause_id": "foreign"}) if "wrong-clause fixture" in proof.derive_reason() else item
+        def wrong_clause(clause, doc, *args, **kwargs):
+            item = original(clause, doc, *args, **kwargs)
+            return item.model_copy(update={"clause_id": "foreign"}) if doc.file_version_id == wrong else item
 
-        with patch.object(Clause, "_proof_result", wrong_clause):
+        with patch.object(Clause, "__call__", wrong_clause):
             result = self.execute()
         self.assertEqual(result["findings"], [])
         self.assertEqual(result["coverage"]["checked"], [])

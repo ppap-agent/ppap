@@ -253,7 +253,6 @@ def _load_leaf(root: Path, directory: str, group: Path, rules_of: LeafRules | No
             _json_list(files[name])
     if not declared:
         raise ValueError("predefined_checker_entrypoint_missing")
-    # Every leaf registers its clauses directly via @clause("ID") entrypoints.
     binding, clause_ids = _binding(rules, declared)
     files["rules.json"] = _json({**rules, "checker_binding": binding})
     suite_key = f"{customer}:{group.name}"
@@ -360,20 +359,46 @@ def _validate_python(source: bytes, syntax_code: str, *, company: str | None = N
 def declared_clause_entrypoints(tree: ast.Module) -> dict[str, str]:
     """Read top-level @clause("ID") entries without importing the checker."""
     binding: dict[str, str] = {}
-    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
-    names = [node.name for node in functions]
-    for function in functions:
-        for decorator in function.decorator_list:
-            if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Name) or decorator.func.id != "clause":
-                continue
-            if (
-                any(arg.arg not in {"title", "formats", "read", "field_criteria", "obligations", "on_unread"} for arg in decorator.keywords)
-                or len(decorator.args) != 1
-                or not isinstance(decorator.args[0], ast.Constant)
-            ):
-                raise ValueError("predefined_invalid_binding")
-            identifier = decorator.args[0].value
-            if not isinstance(identifier, str) or identifier in binding or names.count(function.name) != 1 or len(function.decorator_list) != 1:
-                raise ValueError("predefined_invalid_binding")
-            binding[identifier] = f"checker:{function.name}"
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                if name in names:
+                    raise ValueError("predefined_invalid_binding")
+                names.add(name)
+            continue
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        elif isinstance(node, ast.FunctionDef):
+            name = node.name
+        else:
+            raise ValueError("predefined_invalid_binding")
+        if name in names:
+            raise ValueError("predefined_invalid_binding")
+        names.add(name)
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        if len(node.body) != 1 or not isinstance(node.body[0], ast.Return):
+            raise ValueError("predefined_invalid_binding")
+        if name.startswith("_") and not node.decorator_list:
+            continue
+        if len(node.decorator_list) != 1 or node.args.posonlyargs or node.args.args or node.args.kwonlyargs or node.args.vararg or node.args.kwarg:
+            raise ValueError("predefined_invalid_binding")
+        declaration = node.decorator_list[0]
+        if not (
+            isinstance(declaration, ast.Call)
+            and isinstance(declaration.func, ast.Name)
+            and declaration.func.id == "clause"
+            and len(declaration.args) == 1
+            and isinstance(declaration.args[0], ast.Constant)
+            and isinstance(identifier := declaration.args[0].value, str)
+            and identifier not in binding
+            and any(arg.arg == "obligations" and not isinstance(arg.value, ast.Constant) for arg in declaration.keywords)
+            and all(arg.arg in {"title", "formats", "obligations"} for arg in declaration.keywords)
+        ):
+            raise ValueError("predefined_invalid_binding")
+        binding[identifier] = f"checker:{name}"
     return binding

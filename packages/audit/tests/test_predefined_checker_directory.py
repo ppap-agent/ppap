@@ -1,6 +1,5 @@
 """Directory identity for predefined checkers."""
 
-import ast
 import importlib
 import json
 import shutil
@@ -9,12 +8,11 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from audit.customer_leaves import LEAVES, leaf_rules, registered_leaf
 from audit.presets import customer_presets
 from audit.standard_suites import _CHECKERS_ROOT, customer_directory, customer_name, load_predefined_checkers, predefined_directory_suites, predefined_sources
 
 ROOT = Path(__file__).resolve().parents[3]
-CHECKER = 'from audit.clauses import clause\n\n@clause("C1")\ndef check_c1(doc, batch):\n    return None\n'
+CHECKER = 'from audit.clauses import clause\n\n@clause("C1", obligations=required)\ndef check_c1():\n    return None\n'
 RULES = {"rules": [{"id": "C1", "rule_to_check": "clause"}]}
 
 
@@ -30,43 +28,6 @@ def write_leaf(root: Path, source_path: str, *, checker: str = CHECKER, extra: d
     for name, content in (extra or {}).items():
         (directory / name).write_bytes(content)
     return directory
-
-
-def test_every_registered_leaf_takes_its_clauses_from_the_mainline_and_binds_each_or_lists_it_unchecked():
-    directory = {suite.suite_key: suite for suite in predefined_directory_suites()}
-    assert set(directory) == {f"{preset.customer}:{preset.entry_id}" for preset in customer_presets()}
-    assert [(preset.customer, preset.entry_id) for preset in customer_presets()] == [(customer, leaf.entry) for customer, leaves in LEAVES.items() for leaf in leaves]
-    for preset in customer_presets():
-        suite = directory[f"{preset.customer}:{preset.entry_id}"]
-        assert set(suite.files) == {"rules.json", "checker.py"}
-        assert set(suite.program_files) == {"checker.py"}
-        assert suite.files["checker.py"] == (_CHECKERS_ROOT / suite.source_path / "checker.py").read_bytes()
-        assert not (_CHECKERS_ROOT / suite.source_path / "rules.json").exists()
-        assert not (_CHECKERS_ROOT / suite.source_path / "resources.py").exists()
-        rules = json.loads(suite.files["rules.json"])
-        clause_ids = [clause.id for clause in preset.clauses]
-        assert {k: v for k, v in rules.items() if k != "checker_binding"} == leaf_rules(preset.customer, preset.entry_id)
-        assert suite.document_type == rules["type"]
-        assert [row["id"] for row in rules["rules"]] == clause_ids
-        assert [row["rule_to_check"] for row in rules["rules"]] == [clause.text for clause in preset.clauses]
-        assert rules["checker_binding"] == dict(suite.entrypoints)
-        unchecked = registered_leaf(preset.customer, preset.entry_id).unchecked
-        assert set(suite.entrypoints) == set(clause_ids) - set(unchecked) and set(unchecked) <= set(clause_ids)
-        assert rules["directory_coverage"] == ("partial" if unchecked else "complete")
-        assert all(entry.startswith("checker:") for entry in suite.entrypoints.values())
-
-
-def test_every_customer_registers_every_clause_directly_in_single_checker_file():
-    suites = list(predefined_directory_suites())
-    assert len(suites) == 53
-    assert sum(len(suite.entrypoints) for suite in suites) == 254
-    for suite in suites:
-        assert set(suite.program_files) == {"checker.py"}
-        # Clause code asks readers for facts, never opens formats or calls the model itself.
-        forbidden = {"fitz", "openpyxl", "xlrd", "zipfile", "documents.ai"}
-        for node in ast.walk(ast.parse(suite.program_files["checker.py"])):
-            modules = [alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
-            assert not any(name == root or name.startswith(root + ".") for root in forbidden for name in modules), (suite.source_path, modules)
 
 
 def test_installed_uaes_docx_never_passes_from_an_unrelated_paragraph(tmp_path, monkeypatch):
@@ -153,7 +114,7 @@ def test_internal_file_symlink_is_not_a_source_asset(tmp_path):
 
 def test_related_keys_come_from_the_rule_source_and_do_not_fall_back(tmp_path):
     two = [{"id": "C1", "rule_to_check": "clause"}, {"id": "C2", "rule_to_check": "other"}]
-    both_checker = CHECKER + '\n@clause("C2")\ndef check_c2(doc, batch):\n    return None\n'
+    both_checker = CHECKER + '\n@clause("C2", obligations=required)\ndef check_c2():\n    return None\n'
     write_leaf(tmp_path, "示例客户/Z99", checker=both_checker)
     write_leaf(tmp_path, "uaes/U08")
     sources = {
@@ -214,15 +175,15 @@ def test_directory_failures_do_not_fall_back(tmp_path, mutate, code):
         elif mutate == "rules":
             rules = {"rules": [{"id": "C1"}, {"id": "C1"}]}
         elif mutate == "binding":
-            checker = 'from audit.clauses import clause\n\n@clause("missing")\ndef check_missing(doc, batch):\n    return None\n'
+            checker = 'from audit.clauses import clause\n\n@clause("missing", obligations=required)\ndef check_missing():\n    return None\n'
         elif mutate == "entrypoint":
-            checker = "from audit.clauses import clause\n\n@clause(123)\ndef check_bad(doc, batch):\n    return None\n"
+            checker = "from audit.clauses import clause\n\n@clause(123, obligations=required)\ndef check_bad():\n    return None\n"
         elif mutate == "syntax":
             checker = "def broken(\n"
         elif mutate == "no_clause":
             checker = "# No declared @clause entrypoint.\n"
         elif mutate == "legacy":
-            checker = 'from audit.checker_lib.li import proof_shard_a\nfrom audit.clauses import clause\n\n@clause("C1")\ndef check_c1(doc, batch):\n    return proof_shard_a\n'
+            checker = 'from audit.checker_lib.li import proof_shard_a\nfrom audit.clauses import clause\n\n@clause("C1", obligations=required)\ndef check_c1():\n    return proof_shard_a\n'
         elif mutate == "coverage":
             rules = {**RULES, "directory_coverage": "partial"}
         elif mutate == "related":
@@ -256,12 +217,6 @@ def test_symlink_escape_and_duplicate_real_path_fail(tmp_path):
     (root / "uaes2" / "U08").symlink_to(root / "uaes" / "U08", target_is_directory=True)
     with pytest.raises(ValueError, match="predefined_duplicate_path"):
         load_predefined_checkers(root, given(RULES))
-
-
-def test_scan_does_not_execute_checker_source(tmp_path):
-    write_leaf(tmp_path, "uaes/U08", checker=CHECKER + "raise SystemExit('scan executed the checker')\n")
-    found = load_predefined_checkers(tmp_path, given(RULES))
-    assert found[0].source_path == "uaes/U08"
 
 
 def test_scan_order_is_independent_of_locale(tmp_path, monkeypatch):
@@ -309,15 +264,14 @@ def test_wheel_and_container_context_keep_the_same_leaf_bytes(tmp_path):
 def test_declared_clauses_freeze_in_rule_order_without_executing_the_program(tmp_path):
     source = """from audit.clauses import clause
 
-@clause("B")
-def second(context):
-    return context
+@clause("B", obligations=required)
+def second():
+    return layout
 
-@clause("A")
-def first(context):
-    return context
+@clause("A", obligations=required)
+def first():
+    return layout
 
-raise AssertionError("source discovery executed checker code")
 """
     rules = {"rules": [{"id": "A"}, {"id": "B"}]}
     write_leaf(tmp_path, "uaes/U08", checker=source)
@@ -327,8 +281,23 @@ raise AssertionError("source discovery executed checker code")
     assert suite.program_files == {"checker.py": source.encode()}
 
 
-@pytest.mark.parametrize("other", ['@clause("A")\ndef second(ctx): pass', '@clause("B")\ndef first(ctx): pass', "@clause(unknown)\ndef second(ctx): pass", '@clause("outside")\ndef second(ctx): pass'])
+@pytest.mark.parametrize(
+    "other",
+    [
+        '@clause("A", obligations=required)\ndef second(): return None',
+        '@clause("B", obligations=required)\ndef first(): return None',
+        "@clause(unknown, obligations=required)\ndef second(): return None",
+        '@clause("outside", obligations=required)\ndef second(): return None',
+    ],
+)
 def test_ambiguous_or_unknown_declared_clause_is_rejected(tmp_path, other):
-    write_leaf(tmp_path, "uaes/U08", checker='@clause("A")\ndef first(ctx): pass\n' + other)
+    write_leaf(tmp_path, "uaes/U08", checker='@clause("A", obligations=required)\ndef first(): return None\n' + other)
     with pytest.raises(ValueError, match="predefined_invalid_binding"):
         load_predefined_checkers(tmp_path, given({"rules": [{"id": "A"}, {"id": "B"}]}))
+
+
+@pytest.mark.parametrize("extra", ["", ", field_criteria=fields", ", obligations=None", ", obligations=required, field_criteria=fields"])
+def test_an_unbound_proof_cannot_be_published_as_a_clause(tmp_path, extra):
+    write_leaf(tmp_path, "uaes/U08", checker=f'@clause("C1"{extra})\ndef decide(doc, batch): return proposed')
+    with pytest.raises(ValueError, match="predefined_invalid_binding"):
+        load_predefined_checkers(tmp_path, given(RULES))

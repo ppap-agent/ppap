@@ -7,9 +7,8 @@ import re
 import struct
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
@@ -59,7 +58,6 @@ from audit.checker_lib.uaes.resources.warrant import (
 )
 from audit.checker_lib.uaes.tables import cell_text, filled_cells, open_tables, sheet_extent
 from audit.checker_lib.uaes.visual import picture_png, transcribe_field
-from audit.clauses import CheckResult, Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import ReadAbort, Sheet
 from audit.engine.rule_engine.context import unable
@@ -1037,15 +1035,3 @@ class WarrantFacts:
                 yield values, cite
             finally:
                 self.reads.include(table.reads.sources)
-
-
-@contextmanager
-def read_form(doc: Original, batch: GroupContextInput) -> Iterator[tuple[WarrantFacts, Finish]]:
-    source = WarrantFacts(doc, batch)
-
-    def finish(result: CheckResult) -> CheckResult:
-        if isinstance(result, PreparedProof):
-            return replace(result, evidence=result.evidence or source.reads.evidence, priority=result.priority or "P1")
-        return PreparedProof(proof=result, evidence=source.reads.evidence, priority="P1")
-
-    yield source, finish

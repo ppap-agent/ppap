@@ -22,11 +22,11 @@ from audit.checker_lib.uaes.identity import other_project, pair_identity, parts_
 from audit.checker_lib.uaes.resources import combine, flowchart, pgqp1, special_list
 from audit.checker_lib.uaes.resources import pfmea as resources
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
-from audit.checker_lib.uaes.tables import required_section, sheet_extent
+from audit.checker_lib.uaes.tables import PLACEHOLDER_WORDS, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import DrawnDimension, dimension_text, read_dimension, shown_number
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.contracts import AuditInput, EvidenceSource, UnavailableSourceError
-from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
+from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
 from audit.proofs import SearchHit
@@ -101,40 +101,7 @@ def _norm(value: Any) -> str:
 
 
 # The placeholder words PFMEA:2 lists; "□" and a black redaction block read as unfilled.
-PLACEHOLDERS = {
-    _norm(word)
-    for word in (
-        "见附表",
-        "见附件",
-        "待定",
-        "TBD",
-        "NA",
-        "N/A",
-        "—",
-        "-",
-        "/",
-        "同上",
-        "见上",
-        "略",
-        "*",
-        "待补",
-        "后续提供",
-        "XX",
-        "XXXX",
-        "123456",
-        "#N/A",
-        "#REF!",
-        "#DIV/0!",
-        "#VALUE!",
-        "#NAME?",
-        "#NUM!",
-        "#NULL!",
-        "□",
-        "☐",
-        "■",
-        "█",
-    )
-}
+PLACEHOLDERS = {_norm(word) for word in (*PLACEHOLDER_WORDS, "□", "☐", "■", "█")}
 
 
 # Step-6 cells PFMEA:2 counts as not substantive for a high-risk item: blank, "无", "N/A" (and the placeholders).
@@ -142,26 +109,6 @@ NOT_SUBSTANTIVE = PLACEHOLDERS | {_norm(word) for word in ("无", "None", "none|
 
 
 _DATE = re.compile(r"\d{2,4}\s*[./\-年]\s*\d{1,2}(?:\s*[./\-月]\s*\d{1,2})?|\d{1,2}\s*[./月]\s*\d{1,2}\s*日?|\bW\d{1,2}\b|第\d+周", re.I)
-
-
-# AIAG-VDA PFMEA action priority (AP) by S, O, D bands; used only where a table writes AP instead of RPN.
-_O_BANDS, _D_BANDS = ((8, 10), (6, 7), (4, 5), (2, 3), (1, 1)), ((7, 10), (5, 6), (2, 4), (1, 1))
-
-
-_AP = {
-    (9, 10): ("HHHH", "HHHH", "HHHM", "HMLL", "LLLL"),
-    (7, 8): ("HHHH", "HHHM", "HMMM", "MMLL", "LLLL"),
-    (4, 6): ("HHMM", "MMML", "MLLL", "LLLL", "LLLL"),
-    (2, 3): ("MMLL", "LLLL", "LLLL", "LLLL", "LLLL"),
-    (1, 1): ("LLLL", "LLLL", "LLLL", "LLLL", "LLLL"),
-}
-
-
-def action_priority(s: int, o: int, d: int) -> str:
-    row = next(value for (low, high), value in _AP.items() if low <= s <= high)
-    band = next(index for index, (low, high) in enumerate(_O_BANDS) if low <= o <= high)
-    column = next(index for index, (low, high) in enumerate(_D_BANDS) if low <= d <= high)
-    return row[band][column]
 
 
 def placeholder(value: Any) -> bool:
@@ -368,7 +315,7 @@ class Rows(TableRead):
         return None
 
     def sheets(self, ctx: RuleContext) -> list[Sheet]:
-        sheets = Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
+        sheets = Table(ctx).find_sheets("PFMEA") if ctx.workbook is not None else []
         if not sheets:
             reason = self.unreadable()
             raise unable(f"{reason + '，' if reason else ''}未能定位PFMEA失效分析表（失效模式、失效起因、严重度、频度、探测度表头），检查程序未能读取，需人工复核。")
@@ -390,7 +337,7 @@ class Rows(TableRead):
                     try:
                         cells[name] = row.cell(name)
                     except ReadAbort as stop:
-                        if stop.decision != Decision.UNABLE or name not in allow_unresolved:
+                        if not stop.unread or name not in allow_unresolved:
                             raise
                         unresolved.add(name)
                 own = {name for name, cell in cells.items() if cell.row == row.row_index}
@@ -539,7 +486,7 @@ class Rows(TableRead):
     @staticmethod
     def failure_area(sheet: Sheet) -> tuple[range, frozenset[int]]:
         """The failure table's header through its last scored row, and its identified columns."""
-        if not any(candidate.ws is sheet.ws for candidate in Table(sheet.ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE)):
+        if not any(candidate.ws is sheet.ws for candidate in Table(sheet.ctx).find_sheets("PFMEA")):
             return range(0), frozenset()
         try:
             section = sheet.section("PFMEA失效区")
@@ -857,7 +804,7 @@ class Rows(TableRead):
                 unread.extend(gaps)
                 continue
             with self.reading(item, flowchart.PDF_SPECS, ("过程流程图",)):
-                sheets = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE)
+                sheets = Table(ctx).find_sheets("过程流程图")
                 if not sheets:
                     unread.append(f"{name}（未定位工序表）")
                 if gap := self.facts.coverage_gap(item):
@@ -1107,7 +1054,7 @@ class Rows(TableRead):
             with self.reading(item, special_list.PDF_SPECS, ("特殊特性清单",)):
                 if gap := self.facts.coverage_gap(item):
                     unresolved.append(f"{label}（{gap}）")
-                sheets = Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE)
+                sheets = Table(ctx).find_sheets("特殊特性清单")
                 if not sheets:
                     unresolved.append(f"{label}的清单表格未能完整读取")
                 for sheet in sheets:

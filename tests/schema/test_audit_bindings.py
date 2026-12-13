@@ -1222,7 +1222,8 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         from audit.audits import DEEP_PROTOCOL_REVISION
         from audit.contracts import AuditResultItem, EvidenceSource, proof_result_fields
         from audit.models import ExcelCell
-        from audit.tools.audit_ir import Read, check_non_empty
+        from audit.proofs import NonEmptyExpect
+        from audit.tools.audit_ir import Read, check_scalar
         from openpyxl import Workbook
 
         versions = []
@@ -1244,7 +1245,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         executed = []
         for target, (_filename, value) in zip((item for item in spec.files if item.role == "target"), documents, strict=True):
             source = EvidenceSource(file_version_id=target.file_version_id, kind="structure", locator=ExcelCell(sheet="Sheet", cell="A2"), excerpt=value)
-            proof = check_non_empty(Read(value, source), point_id="part-number", field="零件号", rule_quote=target.rule_body["rules"][0]["rule_to_check"])
+            proof = check_scalar(Read(value, source), NonEmptyExpect(), point_id="part-number", field="零件号", rule_quote=target.rule_body["rules"][0]["rule_to_check"])
             item = AuditResultItem(classification="基本信息", item="必须填写零件号", priority="P0", clause_id="1", **proof_result_fields(proof, source_format="xlsx", clause_id="1"))
             executed.append((target, [item]))
         result = product_result(checker_response(spec, executed, usage={"input_tokens": 1, "output_tokens": 1}, usage_source="controlled"), work)

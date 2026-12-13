@@ -57,7 +57,7 @@ def test_offline_replay_keeps_the_configured_ocr_effort_without_a_provider_crede
 
 
 @pytest.mark.parametrize("tampered", [False, True])
-def test_official_guest_sends_the_granted_ocr_effort_and_rejects_a_changed_grant(tampered):
+def test_official_guest_uses_the_granted_ocr_effort_and_rejects_a_changed_grant(tampered):
     from agent.execution.audit_runtime import run_audit_process
     from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
     from corpus_contracts.official_models import LiveModels
@@ -65,32 +65,29 @@ def test_official_guest_sends_the_granted_ocr_effort_and_rejects_a_changed_grant
 
     # The guest writes each request itself: the grant gives it the configured effort, never the key.
     access = ModelAccess(SecretStr("host-only-key"), model="controlled", base_url="https://controlled.invalid/v1", revision="provider-revision", reasoning_effort="none")
-    code = b"""from audit.clauses import PreparedProof, clause
-from audit.contracts import AuditEvidence, EvidenceSource
-from audit.models import FileSpan
-from audit.proofs import ClauseProof, Met
-from documents.ocr.env import ocr_request_options
+    import io
 
-@clause("a")
-def check(doc, batch):
-    assert ocr_request_options() == {'reasoning': {'effort': 'none'}}
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan())
-    return PreparedProof(
-        ClauseProof(outcomes=(Met(witnesses=(source,), summary="Frozen request options"),)),
-        evidence=AuditEvidence(required="structure", used="structure", source_format="txt", prepared_format="txt", sources=(source,)),
-    )
-"""
-    files = {"checker.py": code}
+    from agent.execution.guest_model import ModelGrant
+    from audit.standard_suites import predefined_directory_suites
+    from PIL import Image
+
+    stream = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(stream, "PNG")
+    data = stream.getvalue()
+    suite = next(s for s in predefined_directory_suites() if s.source_path == "uaes/U13")
+    files = suite.program_files
     digest = checker_digest(files)
-    source = FrozenInput("target", hashlib.sha256(b"synthetic").hexdigest(), "target", "synthetic.txt")
-    target = FrozenTarget("target", "revision", "suite", "a" * 64, {"rules": [{"id": "a", "rule_to_check": "synthetic"}]}, RuleBinding("suite", digest, {"a": "checker:check"}))
+    source = FrozenInput("target", hashlib.sha256(data).hexdigest(), "target", "photo.png")
+    target = FrozenTarget("target", suite.revision_digest, suite.suite_key, suite.revision_digest, json.loads(suite.files["rules.json"]), RuleBinding(suite.suite_key, digest, suite.entrypoints))
     models = LiveModels(access)
     snapshot = ExecutionSnapshot("tenant", "initiator", (source,), (target,), "runtime", "library", models.identity(), round_id="round")
     with models.session() as grant:
         if tampered:
             grant["api_key"] = "smuggled"
             with pytest.raises(ValidationError):
-                run_audit_process(snapshot, {"target": b"synthetic"}, {digest: files}, model_grant=grant)
+                run_audit_process(snapshot, {"target": data}, {digest: files}, model_grant=grant)
         else:
-            result = run_audit_process(snapshot, {"target": b"synthetic"}, {digest: files}, model_grant=grant)
+            with ModelGrant.model_validate(grant).access_scope():
+                assert ocr_request_options() == {"reasoning": {"effort": "none"}}
+            result = run_audit_process(snapshot, {"target": data}, {digest: files}, model_grant=grant)
             assert result["findings"][0]["status"] == "PASS"

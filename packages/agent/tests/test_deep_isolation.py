@@ -279,6 +279,9 @@ class GatewayGrantTests(unittest.TestCase):
             def __init__(self, *_args, **_kwargs) -> None:
                 self.index = -1
 
+            def connect(self) -> None:
+                pass
+
             def request(self, method: str, path: str, body: str, headers: dict) -> None:
                 self.index = len(upstream_calls)
                 upstream_calls.append({"method": method, "path": path, "body": json.loads(body), "headers": headers})

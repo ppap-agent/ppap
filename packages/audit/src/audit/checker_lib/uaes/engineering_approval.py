@@ -20,10 +20,8 @@ from pydantic import Field
 
 from audit.checker_lib.uaes.resources.engineering_approval import CATEGORIES, FORMATS, LABEL_WORDS, PART_NAME, PART_NUMBER, REMARK, ROLES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, sheet_extent
-from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import Finish
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
+from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import ModelObservation, PdfPage
@@ -32,7 +30,7 @@ from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source, table_view
 from audit.tools.text import read_facts, read_indexed
-from audit.tools.visual import Presence, transcribe, visual_frame
+from audit.tools.visual import Presence, read_visual_fields, transcribe, visual_frame
 
 _DATE = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
 
@@ -145,7 +143,7 @@ def promise_reading(remarks: str, promise: Promise) -> str:
         fact = read_facts("cea_promised_date", sources=prompt, instructions=_PROMISE_INSTRUCTIONS, result=PromiseReading, seconds=60)
         return fact.reading if fact.date_text == promise.text and fact.quote == promise.clause else "unread"
     except ReadAbort as exc:
-        if exc.decision != Decision.UNABLE:
+        if not exc.unread:
             raise
         return "unread"
 
@@ -292,7 +290,7 @@ class ApprovalReport:
             raise unable(f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。")
         if ctx.workbook is None:
             raise unable("PDF原件未能读出表格，检查程序未能读取认可报告封面，需人工复核。")
-        found = [(sheet, section) for sheet in Table(ctx).find_sheets("认可封面", on_missing=Decision.IGNORE) for section in [_section(sheet, "认可区")] if section]
+        found = [(sheet, section) for sheet in Table(ctx).find_sheets("认可封面") for section in [_section(sheet, "认可区")] if section]
         if len(found) != 1:
             raise unable(f"检查程序{'未能定位' if not found else f'定位到{len(found)}处'}封面“报告内容/批准/带条件批准/否决”表格，需人工复核。")
         return found[0]
@@ -437,7 +435,7 @@ class ApprovalReport:
         unread: list[str] = []
 
         def inspect(item: AuditInput | None) -> None:
-            for sheet in Table(ctx).find_sheets("偏差认可汇总", on_missing=Decision.IGNORE):
+            for sheet in Table(ctx).find_sheets("偏差认可汇总"):
                 if _section(sheet, "偏差区") is None:
                     continue
                 origin = f"《{original_name(item)}》" if item is not None else "本文件"
@@ -603,6 +601,6 @@ class ApprovalReport:
 
 
 @contextmanager
-def read_approval(doc: Original, batch: GroupContextInput, *, resource: RuleResource, layouts: tuple[PdfSpec, ...]) -> Iterator[tuple[ApprovalReport, Finish]]:
+def read_approval(doc: Original, batch: GroupContextInput, *, resource: RuleResource, layouts: tuple[PdfSpec, ...]) -> Iterator[ApprovalReport]:
     with open_tables(doc, resource, layouts) as tables, ExitStack() as opened:
-        yield ApprovalReport(doc, batch, tables, opened, layouts), tables.finish
+        yield ApprovalReport(doc, batch, tables, opened, layouts)

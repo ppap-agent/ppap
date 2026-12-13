@@ -12,7 +12,6 @@ from documents.pdf import PdfSpec
 from documents.table.address import ref
 
 from audit.checker_lib.source_facts import MissingFact, UnknownFact
-from audit.checker_lib.uaes.evidence import add_sources, original_evidence
 from audit.checker_lib.uaes.native import NativeFacts
 from audit.checker_lib.uaes.resources import combine
 from audit.clauses import ClauseReadError, UnreadableOriginal
@@ -21,7 +20,7 @@ from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.checkers.excel_field_evidence import native_cell_evidence
 from audit.engine.rule_engine import RuleContext
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
-from audit.tools.read import FormInputError, evidence_source, labelled_values, retain_source, table_view, worksheets
+from audit.tools.read import FormInputError, add_sources, evidence_source, labelled_values, original_evidence, retain_source, table_view, worksheets
 
 
 @dataclass(frozen=True)

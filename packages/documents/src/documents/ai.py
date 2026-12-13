@@ -25,7 +25,7 @@ os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 import httpx2  # noqa: E402
 from openai import AsyncOpenAI  # noqa: E402
 from pydantic_ai import Agent, BinaryContent, NativeOutput, PromptedOutput, StructuredDict  # noqa: E402
-from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior  # noqa: E402
+from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError, TransportPhase, UnexpectedModelBehavior  # noqa: E402
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings  # noqa: E402
 from pydantic_ai.providers.openai import OpenAIProvider  # noqa: E402
 
@@ -44,9 +44,10 @@ class AIError(RuntimeError):
     ``status`` is the provider's HTTP status for ``provider_status`` (tells a rate limit from an outage); it is a number only.
     """
 
-    def __init__(self, code: str, status: int | None = None) -> None:
+    def __init__(self, code: str, status: int | None = None, *, phase: TransportPhase | None = None) -> None:
         self.code = code
         self.status = status
+        self.phase = phase if phase in ("pool", "connect", "write", "read") else None
         super().__init__(code)
 
 
@@ -81,21 +82,23 @@ def _streams(access: ModelAccess) -> bool:
     return streams_only(access.base_url)
 
 
-def _model(access: ModelAccess, timeout: float, call_id: str | None = None) -> OpenAIResponsesModel:
+def _model(access: ModelAccess, timeout: float) -> OpenAIResponsesModel:
     client = AsyncOpenAI(
         api_key=access.api_key.get_secret_value(),
         base_url=access.base_url,
         max_retries=0,
         timeout=timeout,
-        # The SDK's own HTTP client type; never follow a redirect or an environment proxy.
-        http_client=httpx2.AsyncClient(follow_redirects=False, trust_env=False, timeout=timeout),
-        default_headers={"User-Agent": MODEL_USER_AGENT, **({CALL_HEADER: call_id} if call_id else {})},
+        # Retry only TCP/TLS setup, before any POST bytes can reach the provider.
+        http_client=httpx2.AsyncClient(transport=httpx2.AsyncHTTPTransport(retries=1, trust_env=False), follow_redirects=False, trust_env=False, timeout=timeout),
     )
     return OpenAIResponsesModel(access.model, provider=OpenAIProvider(openai_client=client))
 
 
-def _settings(access: ModelAccess, max_tokens: int, timeout: float, reasoning_effort: str | None = None) -> OpenAIResponsesModelSettings:
-    settings = OpenAIResponsesModelSettings(openai_store=False, max_tokens=max_tokens, timeout=timeout)
+def _settings(access: ModelAccess, max_tokens: int, timeout: float, reasoning_effort: str | None, call_id: str | None) -> OpenAIResponsesModelSettings:
+    headers = {"User-Agent": MODEL_USER_AGENT}
+    if call_id:
+        headers[CALL_HEADER] = call_id
+    settings = OpenAIResponsesModelSettings(openai_store=False, max_tokens=max_tokens, timeout=timeout, extra_headers=headers)
     # A task that only reformats text may ask for less reasoning than the deployment default.
     effort = reasoning_effort or access.reasoning_effort
     if effort:
@@ -120,10 +123,10 @@ async def _run(
     # Vision keeps the provider's native JSON Schema contract; text asks for JSON in the
     # prompt, which every Responses-compatible endpoint we use accepts.
     output = NativeOutput(output_type) if purpose == "vision" and schema else PromptedOutput(output_type)
-    model = _model(access, timeout, call_id)
+    model = _model(access, timeout)
     agent: Agent[None, dict[str, Any]] = Agent(model, output_type=output, instructions=instructions or None, retries=OUTPUT_RETRIES)
     content: list[Any] = [prompt, *(BinaryContent(image, media_type="image/png") for image in images)]
-    settings = _settings(access, max_tokens, timeout, reasoning_effort)
+    settings = _settings(access, max_tokens, timeout, reasoning_effort, call_id)
     try:
         if _streams(access):
             async with agent.run_stream(content, model_settings=settings) as run:
@@ -178,18 +181,19 @@ async def run_json_async(
     started = time.monotonic()
     observer = _OBSERVER.get()
     try:
-        result = await _run(
-            access,
-            purpose=purpose,
-            instructions=instructions or "",
-            prompt=prompt,
-            images=images,
-            schema=schema,
-            max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
-            timeout=timeout,
-            reasoning_effort=reasoning_effort,
-            call_id=call_id,
-        )
+        async with asyncio.timeout(timeout):
+            result = await _run(
+                access,
+                purpose=purpose,
+                instructions=instructions or "",
+                prompt=prompt,
+                images=images,
+                schema=schema,
+                max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
+                timeout=timeout,
+                reasoning_effort=reasoning_effort,
+                call_id=call_id,
+            )
     except BaseException as exc:
         seconds = time.monotonic() - started
         if observer is not None:
@@ -201,7 +205,9 @@ async def run_json_async(
             _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, None, seconds, code)
         if interrupted:
             raise
-        raise AIError(code, exc.status_code if isinstance(exc, ModelHTTPError) else None) from None
+        status = exc.status_code if isinstance(exc, ModelHTTPError) else None
+        phase = exc.phase if isinstance(exc, ModelConnectionError) else None
+        raise AIError(code, status, phase=phase) from None
     seconds = time.monotonic() - started
     if observer is not None:
         observer(task, result, seconds)

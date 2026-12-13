@@ -295,17 +295,23 @@ def test_external_recognition_failure_is_distinct_from_a_definitive_rule_miss(op
     assert "private_external_error" not in caplog.text
 
 
-def test_a_model_error_code_is_logged_for_a_failed_recognition_step(caplog) -> None:
+@pytest.mark.parametrize("phase", ["connect", "private_external_error", None])
+def test_recognition_logs_only_a_known_transport_phase(phase, caplog) -> None:
     import documents.ai
 
     def failing(operation, **kwargs):
-        raise documents.ai.AIError("timeout")
+        raise documents.ai.AIError("timeout", phase=phase)
 
     with caplog.at_level("WARNING", logger="worker.intake.file_analysis"):
         result = analyze_file("控制计划.xlsx", workbook_bytes(("客户", "甲客户")), [rule("customer-rule", ["甲客户"])], ai=failing, customer_preference="甲客户")
 
     assert "metadata_extraction_failed" in result["notices"]
     assert "recognition step document_metadata_extraction failed: code=timeout" in caplog.text
+    if phase == "connect":
+        assert "phase=connect" in caplog.text
+    else:
+        assert "phase=" not in caplog.text
+    assert "private_external_error" not in caplog.text
     assert "timeout=240" in caplog.text
 
 

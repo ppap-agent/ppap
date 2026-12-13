@@ -36,18 +36,8 @@ def bind_suite(suite: StandardSuite, rules: dict, aliases: dict[str, str]) -> St
     sources = {alias: source if source in suite.entrypoints else f"{suite.source_entry}:{source}" for alias, source in aliases.items()}
     if set(sources.values()) - set(suite.entrypoints):
         raise ValueError("fixture_unknown_source_clause")
-    lines = ["\nfrom audit.clauses import rebind_clause as _rebind_clause\n"]
-    binding: dict[str, str] = {}
-    for index, (alias, source) in enumerate(sources.items()):
-        target_fn = suite.entrypoints[source].split(":", 1)[1]
-        if alias == source:
-            binding[alias] = suite.entrypoints[source]
-        else:
-            wrapper = f"_bound_alias_{index}"
-            lines.append(f"{wrapper} = _rebind_clause({target_fn}, {alias!r})\n")
-            binding[alias] = f"checker:{wrapper}"
-    checker_bytes = suite.files["checker.py"] + ("".join(lines).encode() if len(lines) > 1 else b"")
-    files = {**suite.files, "checker.py": checker_bytes, "rules.json": json.dumps({**rules, "checker_binding": binding}, ensure_ascii=False).encode()}
+    binding = {alias: suite.entrypoints[source] for alias, source in sources.items()}
+    files = {**suite.files, "rules.json": json.dumps({**rules, "checker_binding": binding}, ensure_ascii=False).encode()}
     return replace(suite, files=files, entrypoints=binding)
 
 
@@ -93,7 +83,23 @@ def freeze_suite_round(work: RoundWork, blobs: dict[str, bytes], *, suites: dict
 def run_suite_round(work: RoundWork, blobs: dict[str, bytes], *, suites: dict[str, StandardSuite], document_types: dict[str, str] | None = None) -> dict:
     snapshot, programs, spec = freeze_suite_round(work, blobs, suites=suites, document_types=document_types)
     unavailable = frozenset(item.file_version_id for item in snapshot.inputs if item.file_version_id not in blobs)
-    result = run_audit(snapshot, blobs, programs, unavailable_sources=unavailable)
+    # Tests with an authored subset keep the installed obligations and change only their fixture identifiers.
+    from importlib import import_module
+    from unittest.mock import patch
+
+    catalog = {item.suite_key: item for item in predefined_directory_suites()}
+    if all(catalog[t.suite_key].entrypoints == t.binding.entrypoints and json.loads(catalog[t.suite_key].files["rules.json"]) == t.to_dict()["rules"] for t in snapshot.targets):
+        result = run_audit(snapshot, blobs, programs, unavailable_sources=unavailable)
+    else:
+        entries = {}
+        for target in snapshot.targets:
+            source = catalog[target.suite_key]
+            if source.program_files != programs[target.binding.checker_digest]:
+                raise ValueError("fixture_program_mismatch")
+            module = import_module(f"audit.checkers.{source.source_path.replace('/', '.')}.checker")
+            entries[target.file_version_id] = {key: replace(getattr(module, name.split(":")[1]), identifier=key) for key, name in target.binding.entrypoints.items()}
+        with patch("agent.execution.audit_runtime._installed_clauses", return_value=entries):
+            result = run_audit(snapshot, blobs, programs, unavailable_sources=unavailable)
     projected = core_response(spec, snapshot, result).model_dump(mode="json")
     # The complete SDK receipt remains an independent runtime assertion, not a
     # claim that the product's customer charge projection uses this receipt.

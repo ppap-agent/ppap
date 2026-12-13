@@ -51,10 +51,11 @@ def preset_rule(customer: object, entry_id: object) -> CustomerPreset:
 
 
 def preset_clause_text(customer: str, clause_id: str) -> str:
-    preset = preset_rule(customer, clause_id.partition(":")[0])
-    for clause in preset.clauses:
-        if clause.id == clause_id:
-            return clause.text
+    for preset in customer_presets():
+        if preset.customer == customer:
+            for clause in preset.clauses:
+                if clause.id == clause_id:
+                    return clause.text
     raise ValueError(f"unknown preset clause {clause_id}")
 
 

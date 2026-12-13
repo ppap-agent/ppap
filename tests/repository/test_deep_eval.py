@@ -20,8 +20,16 @@ def _ng_rows() -> tuple[str, list[dict], list[dict]]:
     by_batch: dict[str, list[dict]] = {}
     for row in _lines("expected-rows.jsonl"):
         by_batch.setdefault(row["batch"], []).append(row)
-    batch, rows = next((batch, rows) for batch, rows in by_batch.items() if sum(reference[(r["batch"], r["file"], r["clause"])] == "NG" for r in rows) >= 3)
+    batch, rows = next((batch, rows) for batch, rows in by_batch.items() if len({r["file"] for r in rows}) > 1 and sum(reference[(r["batch"], r["file"], r["clause"])] == "NG" for r in rows) >= 3)
     return batch, rows, [row for row in rows if reference[(row["batch"], row["file"], row["clause"])] == "NG"]
+
+
+def _receipts(batch: str) -> list[dict]:
+    return [
+        {"kind": "recognition", "batch": batch, "source": row["file"], "state": "matched" if row["expected_role"] == "target" else "reference"}
+        for row in _lines("file-inventory.jsonl")
+        if row["batch"] == batch
+    ]
 
 
 def _finding(row: dict, program: str, deep: str, *, state: str = "completed", decision: str = "confirmed") -> dict:
@@ -38,6 +46,7 @@ def _report(tmp_path, lines, meta=None, *, check=True):
 def test_review_outcomes_are_set_against_the_reference_over_every_expected_row(tmp_path):
     batch, rows, ng = _ng_rows()
     lines = [
+        *_receipts(batch),
         _finding(ng[0], "NG", "NG"),
         _finding(ng[1], "UNABLE", "NG", decision="corrected"),
         _finding(ng[2], "NG", "PASS", decision="corrected"),
@@ -58,6 +67,7 @@ def test_failed_rounds_are_counted_apart_and_their_spend_is_kept(tmp_path):
     failed = next(row["batch"] for row in _lines("expected-rows.jsonl") if row["batch"] != batch)
     request = {"stage": "review", "target": "", "model": "grok-4.7", "effort": "medium", "input_tokens": 1000, "cached_tokens": 0, "output_tokens": 100, "reasoning_tokens": 0}
     lines = [
+        *_receipts(batch),
         _finding(ng[0], "NG", "NG", state="degraded"),
         {"kind": "deep", "batch": batch, "seconds": 5, "targets": [], "requests": []},
         {"kind": "deep", "batch": failed, "seconds": 9, "error": "DeepError: deep_budget_exhausted", "targets": [], "requests": [request]},
@@ -71,10 +81,22 @@ def test_failed_rounds_are_counted_apart_and_their_spend_is_kept(tmp_path):
     assert summary["usage"]["failed_batches"]["usd"] > 0
 
 
+def test_partial_round_cannot_confirm_a_pass_even_when_the_review_reported_success(tmp_path):
+    batch, rows, ng = _ng_rows()
+    receipts = _receipts(batch)
+    other = next(row for row in receipts if row["source"] != ng[0]["file"])
+    other["state"] = "failed"
+    lines = [*receipts, _finding(ng[0], "NG", "PASS"), {"kind": "deep", "batch": batch, "seconds": 5}]
+    summary = _report(tmp_path, lines)
+    assert summary["rows"] == summary["batches"] == summary["new_pass_against_reference"] == 0
+    assert summary["failed_batch_rows"] == len(rows)
+    assert summary["batch_errors"][batch]["error"] == "批次文件识别受阻"
+
+
 def test_summary_names_the_run_and_the_revision_it_is_read_against(tmp_path):
     batch, _rows, ng = _ng_rows()
     meta = {"name": "trial", "revision": "m4", "commit": "abc"}
-    _report(tmp_path, [_finding(ng[0], "NG", "NG"), {"kind": "deep", "batch": batch, "seconds": 3, "targets": [], "requests": []}], meta)
+    _report(tmp_path, [*_receipts(batch), _finding(ng[0], "NG", "NG"), {"kind": "deep", "batch": batch, "seconds": 3, "targets": [], "requests": []}], meta)
     text = (tmp_path / "summary.md").read_text(encoding="utf-8")
     assert "深度审核评估 trial" in text and "commit：abc" in text and "对照修订 m4 的基准" in text
 

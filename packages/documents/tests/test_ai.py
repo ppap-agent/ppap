@@ -1,11 +1,14 @@
 """The direct model layer: key and model from the current scope, bounded calls, codes only."""
 
 import json
+from unittest.mock import AsyncMock, Mock
 
+import httpcore2
 import httpx2 as httpx
 import pytest
 from documents.ai import AIError, run_json, usage_observer
 from documents.model_access import ModelAccess, ModelUnavailable, model_access_scope
+from documents.model_calls import model_call_recorder
 from pydantic import SecretStr
 
 
@@ -73,16 +76,17 @@ def test_no_scope_key_means_no_call(wire):
 
 
 @pytest.mark.parametrize(
-    ("answer", "code", "status"),
+    ("answer", "code", "status", "phase"),
     [
-        (httpx.Response(500, json={"error": {"message": "private provider body scoped-key"}}), "provider_status", 500),
-        (httpx.Response(429, json={"error": {"message": "private provider body scoped-key"}}), "provider_status", 429),
-        (httpx.Response(307, headers={"Location": "https://elsewhere.example.test/v1/responses"}), "request_failed", None),
-        (httpx.ConnectError("private transport detail"), "request_failed", None),
-        (httpx.ReadTimeout("slow"), "timeout", None),
+        (httpx.Response(500, json={"error": {"message": "private provider body scoped-key"}}), "provider_status", 500, None),
+        (httpx.Response(429, json={"error": {"message": "private provider body scoped-key"}}), "provider_status", 429, None),
+        (httpx.Response(307, headers={"Location": "https://elsewhere.example.test/v1/responses"}), "request_failed", None, None),
+        (httpx.WriteError("private transport detail"), "request_failed", None, "write"),
+        (httpx.ReadTimeout("slow"), "timeout", None, "read"),
+        (httpx.PoolTimeout("pool busy"), "timeout", None, "pool"),
     ],
 )
-def test_failures_are_codes_without_provider_text_retry_or_redirect(wire, answer, code, status):
+def test_sdk_errors_are_not_retried_or_redirected_and_hide_provider_text(wire, answer, code, status, phase):
     sent, answers = wire
     answers.append(answer)
     calls = []
@@ -90,7 +94,35 @@ def test_failures_are_codes_without_provider_text_retry_or_redirect(wire, answer
         with pytest.raises(AIError) as failure:
             run_json("probe", prompt="x")
     assert failure.value.code == code and str(failure.value) == code and failure.value.status == status
+    assert failure.value.phase == phase
     assert len(sent) == 1 and calls == [None]
+
+
+@pytest.mark.parametrize(("scenario", "attempts", "code"), [("recover", 2, "ok"), ("exhausted", 2, "request_failed"), ("response_lost", 1, "request_failed")])
+def test_only_connection_setup_can_retry_and_the_call_is_recorded_once(monkeypatch, scenario, attempts, code):
+    # Exercise the real transport. The wire fixture replaces send() above its connection handling.
+    body = json.dumps(reply('{"ok":true}')).encode()
+    response = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+    connections = {
+        "recover": [httpcore2.ConnectTimeout(), httpcore2.AsyncMockStream([response])],
+        "exhausted": [httpcore2.ConnectError(), httpcore2.ConnectError()],
+        "response_lost": [httpcore2.AsyncMockStream([])],
+    }
+    connect = AsyncMock(side_effect=connections[scenario])
+    monkeypatch.setattr(httpcore2.AnyIOBackend, "connect_tcp", connect)
+    local = ModelAccess(SecretStr("scoped-key"), model="controlled-model", base_url="http://127.0.0.1/v1")
+    kept, observed = Mock(), Mock()
+    with model_access_scope(local), model_call_recorder(kept), usage_observer(observed):
+        if code == "ok":
+            assert run_json("probe", prompt="x").output == {"ok": True}
+        else:
+            with pytest.raises(AIError, match=code) as failure:
+                run_json("probe", prompt="x")
+            assert failure.value.phase == ("connect" if scenario == "exhausted" else "read")
+    assert connect.await_count == attempts
+    observed.assert_called_once()
+    kept.write.assert_called_once()
+    assert kept.write.call_args.args[0]["code"] == code
 
 
 def test_one_bounded_correction_of_an_unparsable_answer(wire):

@@ -1,9 +1,10 @@
 """Source failures and checker bugs have different contracts at a bound clause entry."""
 
-from contextlib import contextmanager
+from dataclasses import replace
 
 import pytest
-from audit.clauses import PreparedProof, UnreadableOriginal, clause
+from audit.checkers.uaes.U01.checker import clause_1
+from audit.clauses import UnreadableOriginal
 from audit.contracts import AuditEvidence
 from audit.engine.rule_engine import Decision, ReadAbort
 from audit.engine.rule_engine.context import unable
@@ -16,20 +17,18 @@ def proof():
     return AuditEvidence(required="structure", used="none", source_format="xlsx", prepared_format="xlsx")
 
 
-@contextmanager
-def reading(doc, batch):
-    yield doc, lambda result: PreparedProof(proof=result.proof if isinstance(result, PreparedProof) else result, evidence=proof())
+def fail(monkeypatch, error):
+    def read(*args):
+        raise error
+
+    monkeypatch.setattr("audit.clauses._derive", read)
 
 
 @pytest.mark.parametrize("bug", [KeyError, AttributeError])
-def test_checker_bug_reaches_executor_as_original_exception_without_logging_its_payload(tmp_path, caplog, bug):
-    @clause("sample:1", read=reading)
-    def check(doc):
-        raise bug("customer-original-or-secret")
-
+def test_checker_bug_reaches_executor_as_original_exception_without_logging_its_payload(tmp_path, caplog, bug, monkeypatch):
+    fail(monkeypatch, bug("customer-original-or-secret"))
     with pytest.raises(bug):
-        check(tmp_path / "source.xlsx")
-    assert [record.getMessage() for record in caplog.records if record.name == "audit.clauses"] == [f"Clause sample:1: {bug.__name__}"]
+        clause_1(tmp_path / "source.xlsx")
     assert "customer-original-or-secret" not in caplog.text
 
 
@@ -43,25 +42,19 @@ def test_checker_bug_reaches_executor_as_original_exception_without_logging_its_
         (ReadAbort(Decision.NG, "关联控制计划未定位表头"), "UNABLE"),
     ],
 )
-def test_known_reading_outcomes_keep_status_and_finished_evidence(tmp_path, exception, status, caplog):
-    @clause("sample:2", read=reading)
-    def check(doc):
-        raise exception
+def test_read_failure_separates_unavailable_facts_from_technical_errors(exception, status):
+    from audit.clauses import read_failure
 
-    result = check(tmp_path / "source.xlsx")
-    assert (result.status, result.evidence) == (status, proof())
+    failure = read_failure(exception)
+    assert ("ERR" if failure.failed else "UNABLE") == status
     if status == "ERR":
-        assert f"Clause sample:2: {type(exception).__name__}" in caplog.text
-        assert str(exception) not in result.suggestions + caplog.text
+        assert str(exception) not in failure.message
 
 
 @pytest.mark.parametrize(("decision", "status"), [(Decision.NG, "UNABLE"), (Decision.ERR, "ERR")])
-def test_standalone_clause_distinguishes_a_read_gap_from_a_technical_failure(tmp_path, decision, status):
-    @clause("sample:4", title="控制计划量具覆盖")
-    def check(doc, batch):
-        raise ReadAbort(decision, "关联控制计划未能读取")
-
-    result = check(tmp_path / "original.xlsx", priority="P2")
+def test_standalone_clause_distinguishes_a_read_gap_from_a_technical_failure(tmp_path, decision, status, monkeypatch):
+    fail(monkeypatch, ReadAbort(decision, "关联控制计划未能读取"))
+    result = clause_1(tmp_path / "original.xlsx", priority="P2")
     assert (result.status, result.priority) == (status, "P2")
     if decision == Decision.ERR:
         assert result.proof is None and result.diagnostic_points[0].kind == "execution_failed"
@@ -71,14 +64,12 @@ def test_standalone_clause_distinguishes_a_read_gap_from_a_technical_failure(tmp
 
 
 @pytest.mark.parametrize(("extension", "expected"), [(".txt", "UNABLE"), (".xlsx", "ERR")])
-def test_early_exits_keep_bound_metadata_and_report_no_executed_checks(tmp_path, extension, expected):
-    @clause("sample:3", title="供方签字", formats=frozenset({".xlsx"}))
-    def check(doc, batch):
-        assert doc.path.suffix == ".xlsx", "unsupported formats must not enter the checker"
-        raise UnreadableOriginal("原件无法打开。", proof())
-
+def test_early_exits_keep_bound_metadata_and_report_no_executed_checks(tmp_path, extension, expected, monkeypatch):
+    check = replace(clause_1, title="供方签字", formats=frozenset({".xlsx"}))
+    if extension == ".xlsx":
+        fail(monkeypatch, UnreadableOriginal("原件无法打开。", proof()))
     result = check(tmp_path / ("original" + extension), category="签署信息", priority="P2")
-    assert (result.clause_id, result.classification, result.item, result.priority) == ("sample:3", "签署信息", "供方签字", "P2")
+    assert (result.clause_id, result.classification, result.item, result.priority) == (clause_1.identifier, "签署信息", "供方签字", "P2")
     assert (result.status, result.checks_performed) == (expected, None)
     if extension == ".xlsx":
         assert result.evidence == proof()

@@ -16,21 +16,20 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from audit.contracts import AuditResultItem, EvidenceSource, GroupContextInput, proof_result_fields, reviewed_finding_reason
-from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfBlock, PdfCell, PdfPage, WordCell, WordParagraph, public_locator
+from audit.models import Artifact, ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfBlock, PdfCell, PdfPage, WordCell, WordParagraph, public_locator
 from audit.proofs import (
     AllOf,
     AnyOf,
     BlockedGap,
     BooleanFactEvaluation,
-    BoundEach,
+    BoundObligation,
+    BoundReport,
     BoundsCriterion,
-    BoundSearch,
     ClauseCriteria,
     ClauseProof,
     ConditionalCriterion,
     ConflictDefect,
     EqualsExpect,
-    FileFormat,
     FutureDatesExpect,
     InBoundsExpect,
     InSetExpect,
@@ -43,8 +42,6 @@ from audit.proofs import (
     RelationCriterion,
     RuleGap,
     ScopeDefect,
-    SearchCriterion,
-    StepMarks,
     SupplyDefect,
     TargetCheckpoint,
     TargetDefect,
@@ -357,7 +354,7 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
         cited: list[dict] = []
         try:
             candidate = ClauseProof.model_validate(semantic["clause_proof"])
-            result = ProofChecker.verify_clause_proof(
+            result = ProofChecker.check_evidence(
                 candidate,
                 target_version=target if isinstance(target, str) else "",
                 allowed_versions=set(references),
@@ -414,10 +411,6 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
         "suggestions": finding.get("suggestions") if finding.get("status") == "ERR" else "检查程序产出的证明未通过宿主核验。",
         "locator": {**locator, "semantic": failed_semantic},
     }
-
-
-class ProofVerificationError(ValueError):
-    """A proof could not be verified against the frozen execution inputs."""
 
 
 @dataclass(frozen=True)
@@ -512,7 +505,7 @@ class _ProofTextReader:
                     clip = page.rect & rect
                     if clip.is_empty:
                         return None
-                return str(page.get_text(clip=clip)) if read_text else ""
+                return str(page.get_text(clip=clip)).rstrip("\n") if read_text else ""
         except (OSError, fitz.FileDataError):
             return None
 
@@ -822,9 +815,131 @@ def _review_coverage(
     return frozen.model_copy(update={"checked": min(frozen.total, frozen.checked + len(completed)), "unread": remaining}), covered
 
 
+class ScalarObservation(Artifact):
+    point_id: str
+    excerpt: str
+
+
+class PairObservation(Artifact):
+    point_id: str
+    left_excerpt: str
+    right_excerpt: str
+
+
+def review_observations(
+    baseline: ClauseProof,
+    observations: Sequence[ScalarObservation | PairObservation],
+    read: Callable[[str, Locator], str | None],
+) -> ClauseProof:
+    """Only the frozen checkpoint supplies the site, roles and comparison."""
+    from audit.tools.audit_ir import Read, check_scalar
+
+    targets = {c.point_id: c for c in baseline.required_target_checks()}
+    relations = {c.point_id: c for c in baseline.relation_checks}
+    for point in baseline.proof_points():
+        if isinstance(point, ConflictDefect):
+            relations.setdefault(point.point_id, point.checkpoint())
+    changed = {o.point_id for o in observations}
+    if not changed or len(changed) != len(observations):
+        raise ValueError("invalid_observation_set")
+
+    def original(site: tuple[str, str, Locator], excerpt: str) -> EvidenceSource:
+        version, kind, locator = site
+        if kind != "structure" or not _scalar_location(locator):
+            raise ValueError("unbound_review_obligation")
+        value = read(version, locator)
+        if value is None and isinstance(locator, ExcelCell) and (error := getattr(read, "excel_error", None)):
+            value = error(version, locator)
+        if value is None:
+            raise ValueError("locator_not_in_original")
+        if value != excerpt:
+            raise ValueError("excerpt_mismatch")
+        return EvidenceSource(file_version_id=version, kind="structure", locator=locator, excerpt=excerpt)
+
+    outcomes: list[PointOutcome] = []
+    replaced: set[tuple[str, str, Locator]] = set()
+    for observation in observations:
+        key = observation.point_id
+        if isinstance(observation, ScalarObservation) and key in targets and key not in relations:
+            target = targets[key]
+            source = original(target.location_key, observation.excerpt)
+            actual = _field_value(observation.excerpt, target.inline_label)
+            if actual is None:
+                raise ValueError("unread_operand")
+            result = check_scalar(
+                Read(actual, source, next(iter(target.unit_sources), None), target.inline_label),
+                target.expect,
+                point_id=key,
+                field=target.field,
+                rule_quote=target.rule_quote,
+                merge_scope=target.merge_scope,
+            )
+            outcomes.extend(result.outcomes)
+            replaced.add(target.location_key)
+        elif isinstance(observation, PairObservation) and key in relations and key not in targets:
+            relation = relations[key]
+            left, right = relation.left_source, relation.right_source
+            for excerpt, (value, frozen, label) in zip((observation.left_excerpt, observation.right_excerpt), relation.operands(), strict=True):
+                if frozen.kind != "structure" or frozen.excerpt != excerpt:
+                    raise ValueError("relation_operand_mismatch")
+                raw = read(frozen.file_version_id, frozen.locator)
+                if raw is None or not _contains_excerpt(excerpt, raw) or not _relation_operand_matches(relation.comparison, value, frozen, label, {frozen: raw}):
+                    raise ValueError("relation_operand_mismatch")
+            match = relation.evaluate()
+            if match is None:
+                raise ValueError("unread_operand")
+            if match:
+                outcomes.append(Met(witnesses=(left, right)))
+            else:
+                outcomes.append(Violated(defect=relation.violation()))
+            replaced.update((left.location_key, right.location_key))
+        else:
+            raise ValueError("unbound_review_obligation")
+
+    for prior in baseline.outcomes:
+        if isinstance(prior, (Met, NotApplicable)):
+            keep = tuple(s for s in prior.witnesses if s.location_key not in replaced)
+            if keep:
+                outcomes.append(prior.model_copy(update={"witnesses": keep}))
+        elif isinstance(prior, Violated):
+            if prior.defect.point_id not in changed:
+                outcomes.append(prior)
+        elif prior.gap.point_id not in changed:
+            outcomes.append(prior)
+    proof = baseline.model_copy(update={"outcomes": tuple(outcomes), "notes": (), "scope": None})
+    scope, covered = _review_coverage(baseline, proof, targets, relations)
+    if not covered:
+        raise ValueError("unresolved_review_obligation")
+    return proof.model_copy(update={"scope": scope})
+
+
 class ProofChecker:
     @staticmethod
     def verify_clause_proof(
+        proof: ClauseProof,
+        *,
+        target_version: str,
+        allowed_versions: Collection[str],
+        rule_text: str,
+        text_reader: Callable[[str, Locator], str | None] | None = None,
+        review_of: ClauseProof | None = None,
+        field_criteria: BoundObligation,
+    ) -> ProofCheckResult:
+        """Admit a whole clause only against its bound, executable obligation."""
+        if not isinstance(field_criteria, BoundObligation):
+            return ProofCheckResult(False, ("clause_obligation_required",))
+        return ProofChecker.check_evidence(
+            proof,
+            target_version=target_version,
+            allowed_versions=allowed_versions,
+            rule_text=rule_text,
+            text_reader=text_reader,
+            review_of=review_of,
+            field_criteria=field_criteria,
+        )
+
+    @staticmethod
+    def check_evidence(
         proof: ClauseProof,
         *,
         target_version: str,
@@ -844,12 +959,7 @@ class ProofChecker:
         errors: list[str] = []
         if proof.status == "ERR":
             errors.append("invalid_proof_outcomes")
-        if review_of is not None and (
-            proof.image_readings != review_of.image_readings
-            or proof.text_readings != review_of.text_readings
-            or proof.optical_fields != review_of.optical_fields
-            or proof.diagram_pages != review_of.diagram_pages
-        ):
+        if review_of is not None and (proof.image_readings != review_of.image_readings or proof.text_readings != review_of.text_readings or proof.optical_fields != review_of.optical_fields):
             errors.append("review_changed_frozen_observation")
         pending = proof.branch_proof() or proof.fact_evaluation
         if isinstance(pending, (AllOf, AnyOf)):
@@ -871,7 +981,7 @@ class ProofChecker:
                 if branch.status == "ERR":
                     continue
                 # Each child proves one branch. Only the whole-clause PASS must cover every mandatory field criterion.
-                child = ProofChecker.verify_clause_proof(
+                child = ProofChecker.check_evidence(
                     branch, target_version=target_version, allowed_versions=allowed_versions, rule_text=rule_text, text_reader=text_reader, field_criteria=field_criteria, _whole_clause=False
                 )
                 errors.extend(child.errors)
@@ -897,7 +1007,7 @@ class ProofChecker:
         supporting = tuple(source for check in checks for source in check.supporting_sources())
         comparisons = dict.fromkeys([c.expect for c in checks if isinstance(c.expect, EqualsExpect)] + [p.expect for p in points if isinstance(p, TargetDefect) and isinstance(p.expect, EqualsExpect)])
         location_only = proof.unread_locations().difference(conditional_sources, supporting)
-        placeholders = proof.placeholder_counterexamples().difference(conditional_sources, supporting)
+        error_sources = proof.displayed_error_sources().difference(conditional_sources, supporting)
         exists_fn = getattr(text_reader, "locator_exists", None)
         error_fn = getattr(text_reader, "excel_error", None)
         for source in dict.fromkeys((*proof.cited_sources(), *conditional_sources, *supporting)):
@@ -922,13 +1032,15 @@ class ProofChecker:
                 if isinstance(locator, ExcelRange) and not source.excerpt and source not in location_only:
                     window = getattr(text_reader, "text_window", None)
                     if window is not None:
-                        written_only = isinstance(field_criteria, BoundEach) and isinstance(field_criteria.criterion, StepMarks) and field_criteria.criterion.written_only
+                        from audit.proofs import StepMarks
+
+                        written_only = isinstance(field_criteria, BoundReport) and isinstance(field_criteria.criterion, StepMarks) and field_criteria.criterion.written_only
                         if not window(version, locator, written_only=written_only):
                             errors.append("locator_not_in_original")
                         continue
                 original = text_reader(version, locator)
                 if original is None:
-                    if source in placeholders and callable(error_fn) and error_fn(version, locator) == source.excerpt:
+                    if source in error_sources and callable(error_fn) and error_fn(version, locator) == source.excerpt:
                         continue
                     if source not in location_only or not callable(exists_fn) or not exists_fn(version, locator):
                         errors.append("locator_not_in_original")
@@ -988,47 +1100,26 @@ class ProofChecker:
                     errors.append("measurement_formula_operand_mismatch")
                 if text_reader is not None and operands.bounds(originals_by_source) != (check.expect.lower, check.expect.upper):
                     errors.append("measurement_formula_bounds_mismatch")
-        if isinstance(field_criteria, FileFormat):
-            from audit.tools.batch import original_name
-            from audit.tools.binary import read_header
+        if isinstance(field_criteria, BoundObligation):
+            from audit.clauses import verify_plan
+            from audit.proofs import declared_fields
 
-            load = getattr(text_reader, "search_inputs", None)
-            inputs = load(target_version) if load else None
-            if not inputs:
-                errors.append("file_original_required")
-            else:
-                doc, batch = inputs
-                if any(role.rule_quote not in rule_text for role in (field_criteria.incomplete, field_criteria.unsupported)):
-                    errors.append("file_format_rule_mismatch")
-                if field_criteria.prove(read_header(doc), original_name(batch.by_audit_id[target_version])) != proof:
-                    errors.append("file_format_evidence_mismatch")
-            field_criteria = None
-        if isinstance(field_criteria, BoundSearch):
-            search = field_criteria.criterion
-            # A read failure alone makes no claim. Partial results still have to prove each hit.
-            unread_only = all(isinstance(o, Undetermined) and isinstance(o.gap, UnreadGap) for o in proof.outcomes)
-            if isinstance(search, SearchCriterion) and (any(role.rule_quote not in rule_text for role in search.roles.values()) or (search.one_of and search.one_of.rule_quote not in rule_text)):
-                errors.append("search_obligation_mismatch")
-            elif _whole_clause and (not unread_only or proof != ClauseProof(outcomes=proof.outcomes)):
+            if _whole_clause:
+                table = isinstance(field_criteria, BoundReport)
                 load = getattr(text_reader, "search_inputs", None)
                 inputs = load(target_version) if load else None
+                if inputs is None and table:
+                    original = getattr(text_reader, "table_original", None)
+                    doc = original(target_version) if original else None
+                    if doc is not None:
+                        inputs = (doc, GroupContextInput())
                 if inputs is None:
-                    errors.append("search_original_required")
+                    errors.append("table_original_required" if table else "search_original_required")
+                elif (derived := verify_plan(field_criteria, inputs[0], inputs[1], rule_text, proof)) is None:
+                    errors.append("selected_field_mismatch" if table else "search_evidence_mismatch")
                 else:
-                    doc, batch = inputs
-                    if field_criteria.reselect(doc, batch, proof) != proof:
-                        errors.append("search_evidence_mismatch")
-            field_criteria = field_criteria.fields
-        if isinstance(field_criteria, BoundEach):
-            if _whole_clause:
-                load = getattr(text_reader, "table_original", None)
-                doc = load(target_version) if load else None
-                if doc is None:
-                    if proof.status != "UNABLE":
-                        errors.append("table_original_required")
-                elif not field_criteria.covers(doc, rule_text, proof):
-                    errors.append("selected_field_mismatch")
-            field_criteria = field_criteria.criterion.declarations()
+                    proof = derived
+            field_criteria = declared_fields(field_criteria)
         if field_criteria is not None:
             declarations = {field: value if isinstance(value, tuple) else (value,) for field, value in field_criteria.items()}
             if any(isinstance(item, RelationCriterion) for values in declarations.values() for item in values):
@@ -1181,7 +1272,7 @@ def verify_fact_answer_proof(
                 return ProofCheckResult(False, ("ambiguous_fact_question",))
 
     def verify(proof: ClauseProof) -> ProofCheckResult:
-        return ProofChecker.verify_clause_proof(proof, target_version=target_version, allowed_versions=allowed_versions, rule_text=rule_text, text_reader=text_reader)
+        return ProofChecker.check_evidence(proof, target_version=target_version, allowed_versions=allowed_versions, rule_text=rule_text, text_reader=text_reader)
 
     errors: list[str] = []
 
@@ -1217,7 +1308,7 @@ def _validate_proof_result(
     target: FrozenTarget,
     originals: Mapping[str, FrozenInput],
     rule_text: str,
-    field_criteria: ClauseCriteria | None,
+    field_criteria: BoundObligation,
     text_reader: Callable[[str, Locator], str | None] | None,
 ) -> list[str]:
     references = {target.file_version_id}
@@ -1244,18 +1335,53 @@ def _validate_proof_result(
         if isinstance(point, SupplyDefect):
             references.update(point.checked_versions)
     file_format = originals[target.file_version_id].filename.rsplit(".", 1)[-1].lower()
-    existing_evidence = data.get("evidence")
-    clause_id = data.get("clause_id") if isinstance(data.get("clause_id"), str) else None
-    fields = proof_result_fields(proof, source_format=file_format, clause_id=clause_id)
-    if isinstance(existing_evidence, Mapping):
-        for key in ("required", "source_format", "prepared_format", "conversion_strategies", "diagnostics"):
-            if key in existing_evidence:
-                fields["evidence"][key] = existing_evidence[key]
-    data.update(
-        fields,
-        diagnostic_points=[],
-    )
+    fields = proof_result_fields(proof, source_format=file_format, clause_id=data["clause_id"], prepared=data.get("evidence"))
+    data.update(fields, diagnostic_points=[])
     return sorted(references)
+
+
+def validate_finding(
+    raw: AuditResultItem | dict,
+    *,
+    target: FrozenTarget,
+    originals: Mapping[str, FrozenInput],
+    text_reader: Callable[[str, Locator], str | None] | None,
+    clause_field_criteria: Mapping[str, BoundObligation],
+) -> dict:
+    """Recompute a single bound finding. The caller owns batch coverage."""
+    data = raw.model_dump(mode="json") if isinstance(raw, AuditResultItem) else dict(raw)
+    clause = data.get("clause_id")
+    if not isinstance(clause, str) or clause not in target.binding.entrypoints:
+        raise ValueError("result_unknown_clause")
+    if data.get("proof") is None and data.get("status") not in {"PASS", "NG", "UNABLE", "ERR", "NA"}:
+        raise ValueError("invalid_result_status")
+    if data.get("file_version_id", target.file_version_id) != target.file_version_id:
+        raise ValueError("result_wrong_target")
+    rule = next(row for row in target.rules["rules"] if row.get("id") == clause)
+    rule_text = rule.get("rule_to_check") or ""
+    if data.get("proof") is not None:
+        if clause not in clause_field_criteria:
+            raise ValueError("checker_obligation_mismatch")
+        references = _validate_proof_result(data, target=target, originals=originals, rule_text=rule_text, text_reader=text_reader, field_criteria=clause_field_criteria[clause])
+    else:
+        references = data.get("evidence_file_version_ids", [target.file_version_id])
+    if not isinstance(references, (list, tuple)) or not references or any(value not in originals for value in references) or len(references) != len(set(references)):
+        raise ValueError("result_invalid_file_reference")
+    if data.get("proof") is None and data.get("status") != "ERR":
+        _failed_proof(data)
+        references = [target.file_version_id]
+    override = data.pop("severity_override", None)
+    if isinstance(override, Mapping) and not data.get("severity_reason"):
+        data["severity_reason"] = override.get("reason")
+    checked = AuditResultItem.model_validate({**data, "diagnostic_points": ()}).model_dump(mode="json")
+    for source in (checked.get("evidence") or {}).get("sources") or []:
+        if source["file_version_id"] not in references:
+            raise ValueError("result_invalid_file_reference")
+    checked = _graded(checked, rule)
+    if checked["status"] == "ERR":
+        checked["proof"] = None
+        checked["diagnostic_points"] = [{"kind": "execution_failed", "point_id": "execution", "sources": []}]
+    return {**checked, "file_version_id": target.file_version_id, "evidence_file_version_ids": list(references)}
 
 
 def validate_results(
@@ -1264,50 +1390,23 @@ def validate_results(
     target: FrozenTarget,
     inputs: Sequence[FrozenInput],
     text_reader: Callable[[str, Locator], str | None] | None = None,
-    clause_field_criteria: Mapping[str, ClauseCriteria] | None = None,
+    clause_field_criteria: Mapping[str, BoundObligation],
 ) -> dict:
     """Results are attributed by explicit clause ID and verified via ProofChecker."""
+    if target.rules.get("checker_binding", target.binding.entrypoints) != target.binding.entrypoints:
+        raise ValueError("checker_clause_binding_mismatch")
+    if clause_field_criteria and clause_field_criteria.keys() != target.binding.entrypoints.keys():
+        raise ValueError("checker_obligation_mismatch")
     originals = {item.file_version_id: item for item in inputs}
     if target.file_version_id not in {item.file_version_id for item in inputs if item.role == "target"}:
         raise ValueError("result_target_missing")
     by_clause: dict[str, dict] = {}
     for raw in results:
-        data = raw.model_dump(mode="json") if isinstance(raw, AuditResultItem) else dict(raw)
-        clause = data.get("clause_id")
-        if not isinstance(clause, str) or clause not in target.binding.entrypoints:
-            raise ValueError("result_unknown_clause")
+        finding = validate_finding(raw, target=target, originals=originals, text_reader=text_reader, clause_field_criteria=clause_field_criteria)
+        clause = finding["clause_id"]
         if clause in by_clause:
             raise ValueError("duplicate_clause_result")
-        if data.get("proof") is None and data.get("status") not in {"PASS", "NG", "UNABLE", "ERR", "NA"}:
-            raise ValueError("invalid_result_status")
-        if data.get("file_version_id", target.file_version_id) != target.file_version_id:
-            raise ValueError("result_wrong_target")
-        rule = next(row for row in target.rules["rules"] if row.get("id") == clause)
-        rule_text = rule.get("rule_to_check") or ""
-        if data.get("proof") is not None:
-            field_criteria = clause_field_criteria.get(clause) if clause_field_criteria else None
-            references = _validate_proof_result(data, target=target, originals=originals, rule_text=rule_text, text_reader=text_reader, field_criteria=field_criteria)
-        else:
-            references = data.get("evidence_file_version_ids", [target.file_version_id])
-            if not isinstance(references, (list, tuple)) or not references or any(value not in originals for value in references) or len(references) != len(set(references)):
-                raise ValueError("result_invalid_file_reference")
-            if data.get("status") != "ERR":
-                _failed_proof(data)
-                references = [target.file_version_id]
-        if not isinstance(references, (list, tuple)) or not references or any(value not in originals for value in references) or len(references) != len(set(references)):
-            raise ValueError("result_invalid_file_reference")
-        override = data.pop("severity_override", None)
-        if isinstance(override, Mapping) and not data.get("severity_reason"):
-            data["severity_reason"] = override.get("reason")
-        checked = AuditResultItem.model_validate({**data, "diagnostic_points": ()}).model_dump(mode="json")
-        for source in (checked.get("evidence") or {}).get("sources") or []:
-            if source["file_version_id"] not in references:
-                raise ValueError("result_invalid_file_reference")
-        checked = _graded(checked, rule)
-        if checked["status"] == "ERR":
-            checked["proof"] = None
-            checked["diagnostic_points"] = [{"kind": "execution_failed", "point_id": "execution", "sources": []}]
-        by_clause[clause] = {**checked, "file_version_id": target.file_version_id, "evidence_file_version_ids": list(references)}
+        by_clause[clause] = finding
     findings, coverage = [], []
     for clause in clause_ids(target.rules):
         mapped = clause in target.binding.entrypoints

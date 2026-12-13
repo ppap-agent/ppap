@@ -1,50 +1,34 @@
-"""Original reads and proof helpers shared by N01, N08, N09, N10 and N13."""
+"""Measurement grid layout, roles and original observations."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
 
 from documents.table.address import ref
-from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.models import EvidenceSource, ExcelCell, ExcelRange
-from audit.proofs import PointOutcome, ReadScope
+from audit.models import EvidenceSource, ExcelRange
 from audit.tools.audit_ir import RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
-    DetailBand,
-    met_outcome,
-    undetermined_unread,
-    unique_point_id,
-    violated_scope,
 )
-from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, IncompleteTable, MissingTableHeader, header_failure, scan_detail_rows
 
 WORKBOOK_BLANKS = ("none", "nan")
 
 MEASUREMENT_SHEETS = ("主表", "主数据页", "尺寸检验报告", "pointlist", "datum", "gap&flush", "hole&slot", "surface", "trim", "subdatum", "mothersheet", "测量报告")
+
 MEASUREMENT_EXCLUDE = ("说明", "dashboard", "cover", "cmm", "history", "macro", "更新记录", "封面页")
-MEASUREMENT_TARGETS = ("hole&slot", "surface", "trim", "subdatum", "gap&flush")
+
 COVER_SHEETS = ("coversheet", "cover sheet", "封面")
-COVER_FIELDS = {
-    "零件号": ("零件号", "part no", "part number", "partno", "partnumber"),
-    "零件名": ("零件名", "零件名称", "part name", "partname"),
-    "项目": ("项目", "project"),
-    "项目阶段": ("项目阶段", "timing", "phase"),
-    "日期": ("日期", "date"),
-}
 
 SUPPLIER_SHEETS = ("主表", "清单", "总成", "电机")
+
 SUPPLIER_EXCLUDE = ("更新履历", "修订历史", "版本", "说明", "template", "模板", "备注")
+
 SUPPLIER_MATERIAL_FIELDS = ("材料执行标准", "材料类型", "材料牌号", "材料规格/尺寸", "材料供应商名称", "通过何种质量管理体系认证")
+
 SUPPLIER_STATUS_FIELDS = ("自制", "外协-国产", "外协-进口", "领用件")
 
-MSA_PLAN_SHEETS = ("测量系统分析计划", "msa")
-MSA_SUMMARY_SHEETS = ("汇总页", "summary", "任务状态汇总")
-CAPACITY_CHARTS = ("I-MR单值移动控制图", "Xbar-R控制图", "Xbar-S控制图")
 MEASUREMENT_ALIASES = {
     "测点号": ("测点号", "pointno", "point no", "mp name", "mpname"),
     "类型": ("类型", "type"),
@@ -96,8 +80,6 @@ SUPPLIER_ALIASES = {
     "完成PPAP": ("完成PPAP",),
 }
 
-Fact = RawFact[object]
-
 
 def region(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int, end_row: int, end_col: int) -> EvidenceSource:
     return EvidenceSource(
@@ -114,147 +96,18 @@ def label_cells(sheet: Worksheet, predicate: Callable[[object], bool], *, max_ro
                 yield cell.row, cell.column
 
 
-def text(raw: object) -> str:
-    """Match written values without folding punctuation or letter case."""
-    return "".join(str(raw if raw is not None else "").split())
+MEASUREMENT_TARGETS = ("hole&slot", "surface", "trim", "subdatum", "gap&flush")
 
+COVER_FIELDS = {
+    "零件号": ("零件号", "part no", "part number", "partno", "partnumber"),
+    "零件名": ("零件名", "零件名称", "part name", "partname"),
+    "项目": ("项目", "project"),
+    "项目阶段": ("项目阶段", "timing", "phase"),
+    "日期": ("日期", "date"),
+}
 
-def aliases_match(raw: object, aliases: Sequence[str]) -> bool:
-    return compact(raw) in {compact(alias) for alias in aliases}
-
-
-@dataclass(frozen=True, slots=True)
-class ScannedTable:
-    sheet: Worksheet
-    rows: tuple[DetailRow, ...]
-    headers: Mapping[str, EvidenceSource]
-    scope: ReadScope
-    header_band: int
-
-    @property
-    def incomplete(self) -> tuple[IncompleteTable, ...]:
-        return tuple(gap for gap in self.scope.unread if isinstance(gap, IncompleteTable))
-
-    @property
-    def data_start(self) -> int:
-        locator = self.scope.searched_sources[0].locator
-        assert isinstance(locator, ExcelRange)
-        return coordinate_to_tuple(locator.start)[0] + self.header_band
-
-    def column(self, role: str) -> int:
-        locator = self.headers[role].locator
-        assert isinstance(locator, ExcelCell)
-        return coordinate_to_tuple(locator.cell)[1]
-
-    def band(self, key_labels: tuple[str, ...]) -> DetailBand:
-        positions = {}
-        for role, source in self.headers.items():
-            assert isinstance(source.locator, ExcelCell)
-            positions[role] = coordinate_to_tuple(source.locator.cell)
-        return DetailBand(self.sheet, self.data_start - 1, positions, key_labels)
-
-    def present(self, required: Sequence[str]) -> bool:
-        return all(role in self.headers for role in required)
-
-
-def read_table(
-    carrier: CarrierWorkbook,
-    sheet: Worksheet,
-    aliases: Mapping[str, tuple[str, ...]],
-    required: Sequence[str],
-    *,
-    max_header_row: int,
-    max_col: int = 80,
-    exact: Collection[str] = (),
-    inherit: Sequence[str] = (),
-    stop: Sequence[str] = (),
-    header_only: bool = False,
-) -> ScannedTable:
-    columns = {role: ColumnBindSpec(names, exact=role in exact) for role, names in aliases.items()}
-    # Try a two-line heading as well as an ordinary header. Prefer the
-    # one-line heading on a tie so the first data row remains in scope.
-    candidates = []
-    for band in (1, 2):
-        rows, headers, scope = scan_detail_rows(
-            sheet,
-            file_version_id=carrier.file_version_id,
-            columns=columns,
-            required_columns=required,
-            header_max_row=max_header_row,
-            header_band=band,
-            header_only=header_only,
-            max_cols=max_col,
-            inherit_merged=inherit,
-            stop_tokens=stop,
-            uncomputed=carrier.uncomputed,
-        )
-        candidates.append(ScannedTable(sheet, rows, headers, scope, band))
-    complete = [table for table in candidates if table.present(required)]
-    if complete:
-        return min(complete, key=lambda table: (table.data_start, -len(table.headers)))
-    return max(candidates, key=lambda table: (not isinstance(header_failure(table.scope), MissingTableHeader), len(table.headers)))
-
-
-def same_row_header(sheets: Sequence[Worksheet], aliases: Mapping[str, tuple[str, ...]], *, min_hits: int, max_rows: int, max_cols: int) -> tuple[Worksheet, ...]:
-    alias_sets = {role: {compact(term) for term in terms} for role, terms in aliases.items()}
-    matched = []
-    for sheet in sheets:
-        for row in sheet.iter_rows(max_row=min(max_rows, sheet.max_row), max_col=min(max_cols, sheet.max_column), values_only=True):
-            keys = {compact(value) for value in row if value is not None}
-            if sum(not keys.isdisjoint(terms) for terms in alias_sets.values()) >= min_hits:
-                matched.append(sheet)
-                break
-    return tuple(matched)
+Fact = RawFact[object]
 
 
 def fact_sources(*facts: Fact) -> tuple[EvidenceSource, ...]:
     return tuple(dict.fromkeys(fact.source for fact in facts if isinstance(fact, (Read, Unread)) and fact.source is not None))
-
-
-@dataclass
-class ClauseEvidence:
-    carrier: CarrierWorkbook
-    rule_text: str
-    outcomes: list[PointOutcome] = field(default_factory=list)
-    _ids: set[str] = field(default_factory=set)
-
-    def gap(self, field: str, reason: str, sources: Sequence[EvidenceSource] = ()) -> None:
-        self.outcomes.append(undetermined_unread(self.carrier, point_id=unique_point_id(self._ids, field), scope_label=field, reason=reason, sources=sources))
-
-    def unread(self, field: str, fact: Fact) -> bool:
-        if not isinstance(fact, Unread):
-            return False
-        self.outcomes.append(undetermined_unread(self.carrier, point_id=unique_point_id(self._ids, field), scope_label=field, reason=fact.reason, sources=fact_sources(fact)))
-        return True
-
-    def fail(self, field: str, requirement: str, observation: str, sources: Sequence[EvidenceSource], *, scope: ReadScope | None = None) -> None:
-        self.outcomes.append(
-            violated_scope(self.carrier, point_id=unique_point_id(self._ids, field), requirement=requirement, observation=observation, rule_text=self.rule_text, sources=sources, scope=scope)
-        )
-
-    def missing(self, field: str, observation: str, sources: Sequence[EvidenceSource], *, labels: Sequence[str] = ()) -> None:
-        # Missing conversion structure is weaker than a missing original field.
-        if self.carrier.source_format == "pdf":
-            written = compact("".join(self.carrier.page_texts()))
-            if not written or any(compact(label) in written for label in labels):
-                self.gap(field, observation + "，转换结果不足以确认原件缺项", sources)
-                return
-        self.fail(field, f"应提供{field}", observation, sources)
-
-    def table_ready(self, table: ScannedTable, required: Sequence[str], aliases: Mapping[str, tuple[str, ...]]) -> bool:
-        if table.present(required):
-            # A rule consumes individual unread cell facts only when they apply.
-            for gap in table.incomplete:
-                self.gap(gap.scope_label, gap.reason, gap.sources)
-            return True
-        missing = [role for role in required if role not in table.headers]
-        failure = table.scope.unread[0]
-        if not isinstance(failure, MissingTableHeader):
-            self.gap("明细表表头", failure.reason, failure.sources)
-        else:
-            labels = tuple(alias for role in missing for alias in aliases[role])
-            self.missing("“" + "、".join(missing) + "”列", failure.reason, table.scope.searched_sources, labels=labels)
-        return False
-
-    def met(self, *sources: EvidenceSource, summary: str = "") -> None:
-        self.outcomes.append(met_outcome(self.carrier, *sources, summary=summary, points=self._ids))

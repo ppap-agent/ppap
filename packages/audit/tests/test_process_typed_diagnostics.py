@@ -111,7 +111,7 @@ def test_score_verified_cells_and_distinct_arithmetic_operands(tmp_path):
     rows = [head, ["变形", "安全", "偏移", 11, 4, 10, "无探测措施", 1, "改造夹具", "郑 2026-04-30"], ["扭曲", "安全", "错位", 9, 4, 10, "无探测措施", 359, "增加销钉", "郑 2026-04-30"]]
     result = compare_row_values(book(path, "PFMEA A", rows))
     rule = next(row for row in preset_rule("UAES", "U07").clauses if row.id == "PFMEA:2")
-    verified = ProofChecker.verify_clause_proof(_proof(result), target_version=path.name, allowed_versions={path.name}, rule_text=rule.text)
+    verified = ProofChecker.check_evidence(_proof(result), target_version=path.name, allowed_versions={path.name}, rule_text=rule.text)
     assert verified.ok, verified.errors
     first = points(result)
     limit = next(p for p in first if isinstance(p, TargetDefect))
@@ -332,7 +332,7 @@ def test_flow_feature_quote_starts_at_the_label(tmp_path):
 
 def test_flow_stamp_unread_by_the_image_reader_has_an_illegibility_defect(tmp_path, monkeypatch):
     monkeypatch.setattr("audit.checker_lib.uaes.flowchart.carries_pictures", lambda _path: True)
-    monkeypatch.setattr("audit.checkers.uaes.U16.checker.controlled_stamp", lambda *_a, **_k: ("unreadable", "印记模糊"))
+    monkeypatch.setattr("audit.kernel.process_flow.controlled_stamp", lambda *_a, **_k: ("unreadable", "印记模糊"))
     result = require_imprint(book(tmp_path / "logo.xlsx", "过程流程图", [["STP工序号", "过程描述"], ["10", "压接"]]))
     (imprint,) = points(result)
     assert isinstance(imprint, ScopeDefect) and imprint.point_id.startswith("unreadable-imprint")
@@ -353,8 +353,8 @@ def test_flow_marks_failure_asks_for_no_further_reading(tmp_path, monkeypatch):
     def refuse(*_args, **_kwargs):
         raise AssertionError("a proved failure needs no visual read")
 
-    monkeypatch.setattr("audit.checkers.uaes.U16.checker.read_visual_fields", refuse)
-    monkeypatch.setattr("audit.checker_lib.uaes.visual.observe", refuse)
+    monkeypatch.setattr("audit.kernel.process_flow.read_visual_fields", refuse)
+    monkeypatch.setattr("audit.tools.visual.transcribe", refuse)
     # No key-operation mark and an unmarked special characteristic: both proved; the legend is not settled.
     rows = [["STP工序号", "加工", "过程描述\nProcess description", "产品特性"], ["10", "○", "压接", "关键特性：耐压值"], ["注释Notes", "SC 特殊特性"]]
     result = require_marks_and_legend(book(tmp_path / "native.xlsx", "过程流程图", rows))
@@ -371,8 +371,8 @@ def test_flow_marks_failure_reads_no_batch_drawings(tmp_path, monkeypatch):
         raise AssertionError("a proved failure needs no batch drawings read")
 
     for name in ("read_visual_fields", "untyped_drawings", "own_drawings"):
-        monkeypatch.setattr(f"audit.checkers.uaes.U16.checker.{name}", refuse)
-    monkeypatch.setattr("audit.checker_lib.uaes.visual.observe", refuse)
+        monkeypatch.setattr(f"audit.kernel.process_flow.{name}", refuse)
+    monkeypatch.setattr("audit.tools.visual.transcribe", refuse)
     # No key-operation mark; the characteristic column is headed but blank while the batch holds a control plan.
     rows = [["STP工序号", "加工", "过程描述\nProcess description", "产品特性"], ["10", "○", "压接", None], ["注释Notes", "SC 特殊特性"]]
     plan = book(tmp_path / "plan.xlsx", "控制计划", [["零件号", "P-943"]])
@@ -406,7 +406,7 @@ def test_flow_symbols_proved_on_one_sheet_read_no_other_files_for_the_next(tmp_p
     def refuse(*_args, **_kwargs):
         raise AssertionError("a proved failure needs no other files read")
 
-    monkeypatch.setattr("audit.checkers.uaes.U16.checker.match_related_rows", refuse)
+    monkeypatch.setattr("audit.kernel.process_flow.match_related_rows", refuse)
     first = [["STP工序号", "符号", "过程描述\nProcess description"], ["10", "○", "压接"], ["20", None, "装配"], ["注释Notes", "○加工", "□检验", "△搬运"]]
     second = [["STP工序号", "符号", "过程描述\nProcess description"], ["30", "□", "最终检验"], ["40", "△", "气密测试"]]
     path = tmp_path / "two.xlsx"
@@ -426,7 +426,7 @@ def test_flow_symbols_proved_on_a_later_sheet_read_no_other_files_for_an_earlier
     def refuse(*_args, **_kwargs):
         raise AssertionError("every sheet is compared before the other files are read")
 
-    monkeypatch.setattr("audit.checkers.uaes.U16.checker.match_related_rows", refuse)
+    monkeypatch.setattr("audit.kernel.process_flow.match_related_rows", refuse)
     first = [["STP工序号", "符号", "过程描述\nProcess description"], ["10", "○", "压接"], ["30", "△", "气密测试"], ["注释Notes", "○加工", "□检验", "△搬运"]]
     second = [["STP工序号", "符号", "过程描述\nProcess description"], ["40", "□", "最终检验"], ["50", None, "装配"]]
     path = tmp_path / "later.xlsx"
@@ -446,7 +446,7 @@ def test_flow_symbol_conflict_reads_no_other_files_for_a_test_station(tmp_path, 
     def refuse(*_args, **_kwargs):
         raise AssertionError("a proved symbol conflict needs no other files read")
 
-    monkeypatch.setattr("audit.checkers.uaes.U16.checker.match_related_rows", refuse)
+    monkeypatch.setattr("audit.kernel.process_flow.match_related_rows", refuse)
     # The "加工" lane holds ○ and □: the conflict is proved from the chart, so the test station stays unchecked.
     rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "压接"], ["20", "□", "装配"], ["30", "△", "气密测试"]]
     rows.append(["注释Notes", "○加工", "□检验", "△搬运"])
@@ -627,7 +627,7 @@ def test_early_numeric_failure_does_not_claim_the_deferred_description_was_check
     def not_called(*_):
         raise AssertionError("a decisive numerical defect must not add model reads")
 
-    monkeypatch.setattr("audit.checkers.uaes.U07.checker.read_categories", not_called)
+    monkeypatch.setattr("audit.kernel.risk_analysis.read_categories", not_called)
     rows = [["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "RPN"], ["变形", "乘员受伤", "偏移", 5, 4, 4, 79]]
     result = compare_row_values(book(tmp_path / "risk.xlsx", "PFMEA", rows))
     (arithmetic,) = points(result)
@@ -772,7 +772,8 @@ def _book_with_shape(plain, path, anchor):
 
 
 @pytest.mark.parametrize(("dash", "label", "geometry", "expected"), [("solid", "", "line", "NG"), ("dash", "", "line", "UNABLE"), ("solid", "K1", "line", "UNABLE"), ("solid", "", "", "UNABLE")])
-def test_key_operation_distinguishes_plain_flow_lines_from_unread_marks(tmp_path, dash, label, geometry, expected):
+def test_key_operation_distinguishes_plain_flow_lines_from_unread_marks(tmp_path, dash, label, geometry, expected, monkeypatch):
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.can_observe_images", lambda: False)
     from audit.checker_core import ProofChecker, proof_text_reader
     from audit.presets import preset_rule
 
@@ -789,7 +790,7 @@ def test_key_operation_distinguishes_plain_flow_lines_from_unread_marks(tmp_path
     result = require_marks_and_legend(path)
     assert result.status == expected
     rule = next(rule for rule in preset_rule("UAES", "U16").clauses if rule.id == "PFD:1")
-    verified = ProofChecker.verify_clause_proof(result.proof, target_version=path.name, allowed_versions=(path.name,), rule_text=rule.text, text_reader=proof_text_reader({path.name: path}))
+    verified = ProofChecker.check_evidence(result.proof, target_version=path.name, allowed_versions=(path.name,), rule_text=rule.text, text_reader=proof_text_reader({path.name: path}))
     assert verified.ok, verified.errors
     if expected == "NG":
         (failure,) = points(result)
@@ -960,7 +961,7 @@ class _PageRead:
 
 
 def test_flow_page_symbols_keep_every_unmarked_operation_across_pages():
-    from audit.checkers.uaes.U16.checker import compare_page_observations
+    from audit.kernel.process_flow import compare_page_observations
 
     def pages():
         from audit.tools.read import evidence_source
@@ -980,12 +981,12 @@ def test_flow_page_symbols_keep_every_unmarked_operation_across_pages():
     assert len({point.point_id for point in defects}) == 3
     assert sorted(point.sources[0].locator.page for point in defects) == [1, 1, 2]
     rule = next(row for row in preset_rule("UAES", "U16").clauses if row.id == "PFD:2")
-    verified = ProofChecker.verify_clause_proof(result, target_version="v1", allowed_versions={"v1"}, rule_text=rule.text)
+    verified = ProofChecker.check_evidence(result, target_version="v1", allowed_versions={"v1"}, rule_text=rule.text)
     assert verified.ok, verified.errors
 
 
 def test_flow_page_tick_without_symbol_is_said_as_read():
-    from audit.checkers.uaes.U16.checker import compare_page_observations
+    from audit.kernel.process_flow import compare_page_observations
 
     def pages():
         from audit.tools.read import evidence_source
@@ -1003,7 +1004,7 @@ def test_flow_page_tick_without_symbol_is_said_as_read():
 
 
 def test_flow_page_tick_without_symbol_keeps_reading_for_a_located_failure():
-    from audit.checkers.uaes.U16.checker import compare_page_observations
+    from audit.kernel.process_flow import compare_page_observations
 
     def pages():
         from audit.tools.read import evidence_source
@@ -1021,7 +1022,7 @@ def test_flow_page_tick_without_symbol_keeps_reading_for_a_located_failure():
 
 def test_flow_page_repeated_mark_is_one_point():
     from audit.checker_lib.uaes.process_flow import DefinitionRegion
-    from audit.checkers.uaes.U16.checker import compare_page_observations
+    from audit.kernel.process_flow import compare_page_observations
 
     def pages():
         page = _symbol_page(("10", "车削", ["○"], "glyph"), ("30", "装配", ["Z", "Z"], "glyph"))
@@ -1033,7 +1034,7 @@ def test_flow_page_repeated_mark_is_one_point():
 
 
 def test_flow_page_legend_completed_from_the_text_layer_has_no_page_scope():
-    from audit.checkers.uaes.U16.checker import compare_page_observations
+    from audit.kernel.process_flow import compare_page_observations
 
     def pages():
         yield _symbol_page(("10", "压接", ["○"], "glyph"), ("20", "最终检验", ["□"], "glyph"), ("30", "装配", ["P"], "classification_code"), legend_read=False), "第1页"
@@ -1049,7 +1050,7 @@ def test_flow_page_legend_completed_from_the_text_layer_has_no_page_scope():
 
 def test_flow_page_undefined_symbol_leaves_the_diagnosis_open():
     from audit.checker_lib.uaes.process_flow import DefinitionRegion
-    from audit.checkers.uaes.U16.checker import compare_page_observations
+    from audit.kernel.process_flow import compare_page_observations
 
     def pages():
         page = _symbol_page(("10", "车削", ["☆"], "glyph"), ("20", "铣削", ["○"], "glyph"), ("30", "最终检验", ["△"], "glyph"))

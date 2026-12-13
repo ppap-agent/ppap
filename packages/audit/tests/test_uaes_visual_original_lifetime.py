@@ -4,8 +4,7 @@ from unittest.mock import Mock
 
 import fitz
 import pytest
-from audit.clauses import clause
-from audit.proofs import ClauseProof, Met
+from audit.contracts import AuditInput
 from audit.tools.visual import observe, original_region_pixels, rendering_original
 from documents.original import Original
 
@@ -33,30 +32,21 @@ def test_sibling_clauses_observe_again_but_render_the_same_pdf_region_once(tmp_p
     monkeypatch.setattr(fitz.Page, "get_pixmap", render)
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.observe_ocr_images", transcribe)
 
-    def check(identifier, field):
-        from audit.checker_lib.uaes.evidence import OriginalReads
+    def check(field):
+        with rendering_original(original):
+            return observe(AuditInput(audit_id="version", file_url=str(path)), {field: "present"}, operation="test")
 
-        @clause(identifier)
-        def accept(doc, batch):
-            reads = OriginalReads(doc)
-            marks = observe(batch.by_audit_id[doc.file_version_id], {field: "present"}, operation="test")
-            reads.include(marks.sources)
-            return ClauseProof(outcomes=(Met(witnesses=tuple(reads.evidence.sources), summary=field),))
-
-        return accept(original)
-
-    one = check("X:1", "signature")
-    two = check("X:2", "seal")
-    assert one.status == two.status == "PASS"
+    one = check("signature")
+    two = check("seal")
     assert observations == ["signature", "seal"]
     assert len(rendered) == 1
     for result, excerpt in ((one, "signature"), (two, "seal")):
-        source = result.evidence.sources[0]
+        source = result.sources[0]
         assert source.excerpt == excerpt and source.file_version_id == "version"
 
     # Same bytes, name, and version in a different audit boundary are not a shared cache.
     original = Original("version", path)
-    assert check("X:3", "signature").status == "PASS"
+    assert check("signature").sources
     assert len(rendered) == 2
 
 

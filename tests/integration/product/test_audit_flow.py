@@ -401,26 +401,10 @@ class AuditFlowTests(unittest.TestCase):
             {"id": "keep", "category": mapped_text, "priority": "P1", "rule_to_check": mapped_text},
             {"id": "extra", "category": "customer-only", "priority": None, "rule_to_check": "arbitrary customer requirement"},
         ]
-        checker_source = """from audit.clauses import PreparedProof, clause
-from audit.contracts import AuditEvidence, EvidenceSource
-from audit.models import ExcelCell
-from audit.proofs import ClauseProof, Met
-from openpyxl import load_workbook
-
-def check(doc, batch):
-    book = load_workbook(doc.path)
-    try:
-        assert book.active["A1"].value == "target-bytes"
-    finally:
-        book.close()
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="Sheet", cell="A1"), excerpt="target-bytes")
-    evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
-    return PreparedProof(ClauseProof(outcomes=(Met(witnesses=(source,), summary="已核对受控原件"),)), evidence=evidence)
-"""
         from audit.presets import PresetClause
 
         clauses = tuple(PresetClause(row["id"], row["id"], row["category"], row["rule_to_check"], "原件:A1", row["priority"] or "P0") for row in clauses_in_order)
-        released_rule = self.core.release_presence(self.store, checker_source=checker_source, preset_clauses=clauses)
+        released_rule = self.core.release_presence(self.store, preset_clauses=clauses)
         target = self._upload("plan.xlsx", b"target-bytes")
         accepted = self._accept({target["id"]: released_rule})
         frozen = self._scalar(

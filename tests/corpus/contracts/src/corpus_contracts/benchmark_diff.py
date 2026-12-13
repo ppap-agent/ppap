@@ -51,6 +51,15 @@ def batch_recognition(states: Collection[str | None]) -> str:
     return READY if "matched" in states else NO_TARGET
 
 
+def batch_readiness(inventory: list[dict[str, Any]], recognition: dict[tuple[str, str], dict[str, Any]]) -> dict[str, str]:
+    """Check every submitted file, including references with no clause rows."""
+    receipt_states = defaultdict(list)
+    for item in inventory:
+        receipt = recognition.get((item["batch"], item["file"]), {})
+        receipt_states[item["batch"]].append(receipt.get("state"))
+    return {batch: batch_recognition(states) for batch, states in receipt_states.items()}
+
+
 def category(program: str | None, reference: str) -> str:
     """Where one row falls; `program` is None when the run gave the row no conclusion."""
     if program is None:
@@ -119,11 +128,8 @@ def compare(benchmark: Path, runs: list[Path], *, rows_file: Path | None = None)
     expected_keys = {(row["batch"], row["file"], row["clause"]) for row in expected}
     scope = _selected_keys(rows_file, expected_keys) if rows_file is not None else {key for key in expected_keys if key[0] in ran}
 
-    receipt_states = defaultdict(list)
-    for item in inventory:
-        receipt = recognition.get((item["batch"], item["file"]), {})
-        receipt_states[item["batch"]].append(receipt.get("state"))
-    batches = {batch: batch_recognition(receipt_states[batch]) for batch in sorted({key[0] for key in scope})}
+    readiness = batch_readiness(inventory, recognition)
+    batches = {batch: readiness.get(batch, INCOMPLETE) for batch in sorted({key[0] for key in scope})}
 
     aligned = []
     trials: Counter[str] = Counter()

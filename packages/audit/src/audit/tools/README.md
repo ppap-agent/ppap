@@ -38,7 +38,7 @@
 | 读取 | `audit.tools.layout_extractors` | `bind_fields(sheet, specs, file_version_id=...)` | 按 `FieldBindSpec` 绑定表头内联、右侧或下方字段值，返回 `Read` / `MissingSlot` / `Unread` 与 `ReadScope`（`""`、`"/"`、`0`、`False` 原样保留为 `Read`）。 |
 | 读取 | `audit.tools.layout_extractors` | `scan_detail_rows(sheet, file_version_id=..., columns=..., required_columns=...)` | 定位单行或多行合并表头，逐行提取 `DetailRow`（含声明单位列的表头单位及完整 `ReadScope`）。 |
 | 读取 | `audit.tools.layout_extractors` | `observe_checkbox(options, file_version_id=..., cell_texts=..., visual_reading=...)` | 先读原生勾选符号，再按映射回退视觉观察；裸文字标签从不默认未勾选，保持 `Unread`。 |
-| 证明 | `audit.tools.audit_ir` | `check_non_empty` / `check_in_set` / `check_scalar` / `check_in_bounds` / `check_equals` | 在条款层对零赋值 `RawFact` 施加空白策略、允许集合、上下界或权威一致性谓词，产出可由宿主 `ProofChecker` 逐项核验的 `ClauseProof`。 |
+| 证明 | `audit.tools.audit_ir` | `check_scalar` / `check_each` | 在审核内核对零赋值 `RawFact` 施加空白策略、允许集合、上下界或权威一致性谓词，产出可由宿主 `ProofChecker` 逐项核验的 `ClauseProof`。 |
 | 证明 | `audit.proofs` | `proof_all(*proofs)` / `proof_any(*alternatives, ...)` | 组合合取与析取条款证明，保留全部已证缺陷（4 类 `Defect`）与证据缺口（3 类 `Gap`）；析取有一支已证满足即可通过。事实待确认时保存各支证明和组合条件。确认后按原算子复算，全部备选均已证失败才生成一项整改。 |
 | 读取 | `audit.tools.audit_ir` | `read_field(row, role, cite=..., uncomputed=...)` | `FieldFact` 保留字段值和表头各自的位置、状态及单位声明；`SourceCoverage` 保留被选原件的读取限制。只携带事实。 |
 | 定位 | `audit.tools.label_binding` | `bind_label(...).located(sheet, cell)` | 绑定显式标签，原格内联值或合并标签紧邻格；不跳到另一个字段。 |
@@ -57,7 +57,7 @@
 | 比对 | `audit.tools.records` | `single(records)` | 只有一条记录时返回该记录，否则返回未知。 |
 | 比对 | `audit.tools.records` | `matching_indices(row, peers, key=primary, tie_break=secondary)` | 比对完整主键；只有次键完整且唯一时才解歧。 |
 
-多载体打开与证明构建：`audit.tools.carrier_proofs.open_carrier_workbook(doc, ...)` 统一打开 Excel、PDF 与 Word 原件并把单元格/图形回映到冻结原件坐标；条款层用 `audit.tools.audit_ir` 的谓词算子与 `audit.proofs` 的 `proof_all` / `proof_any` 组合为 `ClauseProof`（`TargetDefect`、`ConflictDefect`、`ScopeDefect`、`SupplyDefect` 与 `UnreadGap`、`RuleGap`、`BlockedGap`），经宿主 `ProofChecker` 逐字核验原件摘录与条文引文，不从中文原因反推字段。
+多载体打开与证明构建：`audit.tools.carrier_proofs.open_carrier_workbook(doc, ...)` 统一打开 Excel、PDF 与 Word 原件并把单元格/图形回映到冻结原件坐标；审核内核用 `audit.tools.audit_ir` 的谓词算子与 `audit.proofs` 的 `proof_all` / `proof_any` 组合为 `ClauseProof`（`TargetDefect`、`ConflictDefect`、`ScopeDefect`、`SupplyDefect` 与 `UnreadGap`、`RuleGap`、`BlockedGap`），经宿主 `ProofChecker` 逐字核验原件摘录与条文引文，不从中文原因反推字段。
 
 UAES 表单在 `audit.checker_lib.uaes.tables` 中共用 `filled_cells(sheet)`、`cell_text(cell)` 和 `cited_cell(ctx, ws, row, column)`。它们分别用于筛选候选单元格、比较候选文本、取得合并区域的原件锚点与值。
 

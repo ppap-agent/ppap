@@ -6,7 +6,6 @@ import fitz
 import pytest
 from audit.checker_lib.source_facts import UnknownFact
 from audit.checker_lib.uaes.native import NativeFacts
-from audit.clauses import clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
@@ -15,7 +14,6 @@ from documents.original import Original
 from openpyxl import Workbook
 
 
-@clause("R1")
 def check_checkbox(doc: Original, batch: GroupContextInput) -> ClauseProof:
     audit = batch.by_audit_id[doc.file_version_id]
     pages: list[int] = []
@@ -43,6 +41,7 @@ def check_checkbox(doc: Original, batch: GroupContextInput) -> ClauseProof:
     evaluation = BooleanFactEvaluation(
         file_version_id=doc.file_version_id,
         description="SOP勾选及签字",
+        resolves_point="sop-checkbox",
         facts=facts,
     )
     return ClauseProof(
@@ -75,8 +74,8 @@ def test_located_checkbox_question_preserves_machine_and_recomputes_frozen_facts
     assert question.field == "visual.sop_checked"
     assert question.locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 1}
     assert question.file_version_id == "source-version"
-    recovered = BooleanFactEvaluation.model_validate(original.fact_evaluation.model_dump())
-    assert all(value is True for value in recovered.resolve({question.field: True}).values())
+    recovered = ClauseProof.model_validate(before).with_confirmed_facts(question.file_version_id, {question.field: True})
+    assert recovered.status == "PASS" and not recovered.fact_questions
     assert original.model_dump(mode="json") == before
     assert calls == ["observe"]
 

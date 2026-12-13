@@ -6,32 +6,34 @@ import re
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
-from functools import partial
 from typing import Any, cast
 
 from documents.excel.visual import has_region_graphics, renderable_xlsx
-from documents.model_access import ModelUnavailable
 from documents.original import Original
 from openpyxl.utils import get_column_letter, range_boundaries
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal
-from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource
+from audit.clauses import UnreadableOriginal
+from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.checkers.excel_field_evidence import _SIGNATURE_LABELS, _SIGNATURE_STOPS, _STAMP_LABELS, _STAMP_STOPS, _field_region, observe_excel_region
 from audit.engine.checkers.psw_docx_evidence import _no_opaque_docx_graphics, read_psw_word_images
-from audit.engine.checkers.psw_evidence_trace import required_psw_evidence
-from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswPolicy, prove_psw_company_stamp, prove_psw_observation
+from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswPolicy
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan, coerce_locator
-from audit.proofs import ClauseProof, DecimalPlaces, DelimitedPair, EachCriterion, EachRow, FormFields, NonEmptyExpect, PointOutcome, ReadScope, Undetermined, UnreadGap, Warrant
+from audit.proofs import DecimalPlaces, DelimitedPair, DetailRows, EachCriterion, EachRow, FormFields, NonEmptyExpect, ReadScope
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
-from audit.tools.carrier_proofs import PSW_DOCX_CONTRACT, CarrierWorkbook, DocxTableContract, SelectedFields, SelectedRows, issue_proof, open_carrier_workbook, violated_scope
+from audit.tools.carrier_proofs import (
+    CarrierWorkbook,
+    DetailTableLayout,
+    DocxTableContract,
+    PrintedForm,
+    WarrantLayout,
+)
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec, IncompleteTable, WorksheetFacts
+from audit.tools.layout_extractors import FieldBindSpec, WorksheetFacts
 from audit.tools.read import evidence_source
-from audit.tools.visual import OpticalReads, VisualFactsUnavailable
+from audit.tools.visual import OpticalReads
 
 Fact = Read[Any] | Unread
 Facts = dict[str, Fact]
@@ -144,7 +146,7 @@ def _typed_signature(form: Form, region: str) -> Fact:
     return Read(False, form.region(form.sheet, region))
 
 
-def _stamp_and_signature(form: Form, rule_no: int, typed_signature: bool, rule_text: str) -> Facts:
+def stamp_and_signature(form: Form, rule_no: int, typed_signature: bool) -> Facts:
     if form.carrier.docx_map is not None:
         dmap = form.carrier.docx_map
         word_facts: Facts = {}
@@ -199,7 +201,7 @@ def _stamp_and_signature(form: Form, rule_no: int, typed_signature: bool, rule_t
         facts.update(read(form.sheet, _SIGNATURE_LABELS, _SIGNATURE_STOPS, ("authorized_signature_present",), signature=True))
     required = tuple(field for field in PSW_RULE_FIELDS[rule_no] if field in {"psw_stamp_present", "psw_stamp_ends_with_company"})
     facts.update(read(form.sheet, _STAMP_LABELS, _STAMP_STOPS, required))
-    if rule_no == 3 and prove_psw_company_stamp(facts, rule_text=rule_text, point_id="psw").status == "NG":
+    if rule_no == 3:
         assert form.carrier.workbook is not None
         declarations = [sheet for sheet in form.carrier.workbook.worksheets if sheet.sheet_state == "visible" and "部门章授权声明" in compact(sheet.title)]
         if len(declarations) == 1:
@@ -227,7 +229,7 @@ def _checked_reason(form: Form, row: int, col: int, left: int, right: int) -> Fa
     return control if col >= left else None
 
 
-def _submission_reason(form: Form) -> Facts:
+def submission_reason(form: Form) -> Facts:
     labels = ("提交原因", "reason for submission")
     region = _field_region(form.sheet, labels, _REASON_STOPS, block=True)
     if not region:
@@ -380,7 +382,7 @@ def _option_cells(form: Form, rows: range, aliases: Mapping[str, tuple[str, ...]
     return facts
 
 
-def _approval_details(form: Form, rule_no: int, *, comment_below: bool, filled_disposition: bool) -> Facts:
+def approval_details(form: Form, rule_no: int, *, comment_below: bool, filled_disposition: bool) -> Facts:
     sheet = form.sheet
     cells = [cell for line in sheet.iter_rows(max_row=min(sheet.max_row, 120), max_col=min(sheet.max_column, 45)) for cell in line if cell.value is not None]
     disposition = next((cell for cell in cells if "认可情况" in compact(cell.value) or "warrantdisposition" in compact(cell.value)), None)
@@ -418,174 +420,31 @@ def _approval_details(form: Form, rule_no: int, *, comment_below: bool, filled_d
     return facts
 
 
-def _prepared(proof: ClauseProof, rule_no: int, *, source: str, prepared: str, strategies: Sequence[str] = (), diagnostics: Sequence[EvidenceDiagnostic] = ()) -> PreparedProof:
-    sources = proof.cited_sources()
-    kinds = {s.kind for s in sources}
-    return PreparedProof(
-        proof=proof,
-        evidence=AuditEvidence(
-            required=required_psw_evidence(rule_no),
-            used=cast(Any, "both" if len(kinds) > 1 else next(iter(kinds), "none")),
-            source_format=cast(Any, source),
-            prepared_format=cast(Any, prepared),
-            conversion_strategies=tuple(strategies),
-            sources=sources,
-            diagnostics=tuple(diagnostics),
-        ),
-    )
-
-
-def unlocated_warrant(carrier: CarrierWorkbook, rule_no: int) -> PreparedProof:
-    reason = carrier.issue.reason if carrier.issue is not None else "尚未定位本次实际提交的保证书主表"
-    source = carrier.file_scope()
-    gap = UnreadGap(point_id=f"psw-{rule_no}", scope_label="零件提交保证书主表", reason=reason, sources=(source,))
-    proof = ClauseProof(outcomes=(Undetermined(gap=gap),))
-    return PreparedProof(proof=proof, evidence=carrier.prepared_evidence(proof))
-
-
-def prove_carrier(form: Form, rule_no: int, *, rule_text: str, policy: PswPolicy, today: date | None = None) -> PreparedProof:
-    try:
-        facts = (
-            _stamp_and_signature(form, rule_no, policy.typed_signature, rule_text)
-            if rule_no in {3, 5}
-            else _submission_reason(form)
-            if rule_no == 7
-            else _approval_details(form, rule_no, comment_below=policy.comment_below, filled_disposition=policy.filled_disposition)
-        )
-    except VisualFactsUnavailable:
-        facts = {}
-    except ModelUnavailable as exc:
-        if exc.code not in ModelUnavailable.UNGRANTED:
-            raise UnreadableOriginal("原件模型请求失败或结果尚未确认，尚未取得业务结论。", None) from exc
-        facts = {}
-    proof = prove_psw_observation(rule_no, facts, rule_text=rule_text, date_policy=policy.date, today=today)
-    evidence = form.carrier.prepared_evidence(proof)
-    if evidence is not None:
-        return PreparedProof(proof=proof, evidence=evidence.model_copy(update={"required": required_psw_evidence(rule_no)}))
-    source = form.carrier.source_format
-    return _prepared(
-        proof,
-        rule_no,
-        source=source,
-        prepared="png" if form.rendered_observation and any(s.kind == "visual" for s in proof.cited_sources()) else source,
-        strategies=("docx_ooxml",) if source == "docx" else (),
-    )
-
-
-def prove_pdf(doc: Original, audit: AuditInput, rule_no: int, *, optical: OpticalReads, rule_text: str, policy: PswPolicy, today: date | None = None) -> PreparedProof:
-    from audit.engine.checkers import psw_scope
-
-    cache = cast(dict[Any, Any], doc.read_cache)
-    try:
-        proof = psw_scope.prove_psw_pdf_rule(audit, rule_no, optical=optical, rule_text=rule_text, cache=cache, policy=policy, today=today)
-    except VisualFactsUnavailable:
-        proof = prove_psw_observation(rule_no, {}, rule_text=rule_text, date_policy=policy.date, today=today)
-    except ModelUnavailable as exc:
-        if exc.code not in ModelUnavailable.UNGRANTED:
-            raise UnreadableOriginal("原件模型请求失败或结果尚未确认，尚未取得业务结论。", None) from exc
-        proof = prove_psw_observation(rule_no, {}, rule_text=rule_text, date_policy=policy.date, today=today)
-    visual = any(s.kind == "visual" for s in proof.cited_sources())
-    diagnostics = (
-        (EvidenceDiagnostic(code="psw.visual.fact_unconfirmed", stage="visual", severity="warning", message="原件视觉事实尚未定位或无法核实。", blocks_pass=True),) if proof.status == "UNABLE" else ()
-    )
-    return _prepared(proof, rule_no, source="pdf", prepared="pdf", strategies=("native_pdf", "ocr_llm") if visual else ("native_pdf",), diagnostics=diagnostics)
-
-
 _DELIVERY = "生产件批准交付物文件清单"
-_DELIVERY_COLUMNS = {
-    "项目": ColumnBindSpec(("项目", "项目item", "item"), exact=True),
-    "附件": ColumnBindSpec(("附件", "附件attachment", "attachment"), exact=True),
-}
-open_delivery = partial(open_carrier_workbook, doc_type=PpapDocumentType.PSW, docx_contract=DocxTableContract(title=_DELIVERY, anchors=(_DELIVERY, "项目", "附件")))
+DELIVERY = DetailTableLayout(
+    PpapDocumentType.PSW,
+    _DELIVERY,
+    (_DELIVERY,),
+    (("项目", ("项目", "项目item", "item")), ("附件", ("附件", "附件attachment", "attachment"))),
+    exact=True,
+    docx=DocxTableContract(title=_DELIVERY, anchors=(_DELIVERY, "项目", "附件")),
+)
 
 
-def delivery_attachments(customer: str) -> EachRow:
-    return EachRow(customer, "项目", ("附件",), NonEmptyExpect())
-
-
-def delivery_rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
-    """A project is excluded only by its own readable value. Keep unread keys for the row proof."""
-
-    def missing(point: str, reason: str, scope: ReadScope) -> PointOutcome:
-        return violated_scope(
-            carrier, point_id=point, requirement="“生产件批准交付物文件清单”须有项目及对应的附件列", observation=reason, rule_text=rule, preferred_quotes=("对应的“附件”列内容是否为空",), scope=scope
-        )
-
-    sheets, search = carrier.select_sheets(include=(_DELIVERY,), content_anchors=(_DELIVERY,))
-    if not sheets:
-        return SelectedRows((), (missing("delivery", "未找到“生产件批准交付物文件清单”表", search),))
-    rows = []
-    layout: list[PointOutcome] = []
-    scopes = []
-    for sheet in sheets:
-        table = carrier.required_table(sheet, _DELIVERY_COLUMNS, columns, stop_tokens=("备注", "remarks"), empty_basis="没有项目行")
-        if not table.found:
-            layout.append(missing(f"{sheet.title}!header", table.header_failure or "缺少项目或附件列", table.scope))
-            continue
-        scopes.append(table.scope)
-        layout.extend(Undetermined(gap=UnreadGap.model_validate(gap.model_dump())) for gap in table.scope.unread if isinstance(gap, IncompleteTable))
-        for row in table.rows:
-            item = row.fields["项目"]
-            if isinstance(item, Read) and (item.raw is None or str(item.raw).strip() in {"", "零件认证相关"}):
-                continue
-            rows.append((f"{sheet.title}!R{row.row_index}", row))
-    if not rows and not layout:
-        layout.append(missing("delivery!rows", "清单中没有任何需检查的项目行", ReadScope.combine(*scopes) or search))
-    return SelectedRows(tuple(rows), tuple(layout))
+def delivery_attachments(customer: str) -> DetailRows:
+    return DetailRows(EachRow(customer, "项目", ("附件",), NonEmptyExpect()), ("", "零件认证相关"), ("备注", "remarks"), nonempty="workbook")
 
 
 WEIGHT_ALIASES = ("重量(kg):", "重量(kg)", "weight (kg）", "weight (kg)", "weight(kg)", "重量")
-open_warrant = partial(open_carrier_workbook, doc_type=PpapDocumentType.PSW, docx_contract=PSW_DOCX_CONTRACT)
+WARRANT = WarrantLayout(("PSW", "零件提交保证书", "Part Submission Warrant"), ("指南", "清单"), WEIGHT_ALIASES, PrintedForm(("零件提交保证书",), ("重量填写为", "供应商名称填写为", "日期必须手签")))
 
 
 LI_PSW = PswPolicy(customer="理想", typed_signature=True, date="written_ymd", comment_below=False, filled_disposition=False)
 NIO_PSW = PswPolicy(customer="蔚来", typed_signature=False, date="required_date", comment_below=True, filled_disposition=True)
 
 
-def _main_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
-    return carrier.select_sheets(include=("PSW", "零件提交保证书", "Part Submission Warrant"), exclude=("指南", "清单"), fallback_all=True)
-
-
-def visual_warrant(query: SearchInput[Warrant]) -> ClauseProof | PreparedProof:
-    doc, batch, rule, optical = query.doc, query.batch, query.rule, query.optical
-    policy, check = query.obligation.policy, query.obligation.requirement
-    audit = batch.by_audit_id.get(doc.file_version_id) or AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
-
-    def from_form() -> ClauseProof | PreparedProof:
-        with open_warrant(doc) as carrier:
-            if carrier.issue:
-                if carrier.source_format == "docx" and (check in {3, 5} or carrier.issue.kind == "ambiguous_table"):
-                    return unlocated_warrant(carrier, check)
-                return issue_proof(carrier, rule_text=rule, requirement="零件提交保证书读取")
-            sheets, _ = _main_sheets(carrier)
-            if not sheets:
-                return unlocated_warrant(carrier, check)
-            return prove_carrier(Form(doc, audit, carrier, sheets[0], optical), check, rule_text=rule, policy=policy, today=batch.audit_date)
-
-    if doc.path.suffix.lower() != ".pdf":
-        return from_form()
-    if check == 7:
-        try:
-            structured = from_form()
-        except UnreadableOriginal:
-            pass
-        else:
-            if (structured.proof if isinstance(structured, PreparedProof) else structured).status == "PASS":
-                return structured
-    return prove_pdf(doc, audit, check, optical=optical, rule_text=rule, policy=policy, today=batch.audit_date)
-
-
 def warrant_precision(customer: str) -> EachCriterion:
     return EachCriterion(customer, ("重量",), DecimalPlaces(4, "printed_number"))
-
-
-def warrant_weight(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
-    sheets, scope = _main_sheets(carrier)
-    if not sheets:
-        return SelectedFields((("weight", MissingSlot(scope)),))
-    spec = FieldBindSpec(WEIGHT_ALIASES, directions=("inline", "right"), max_offset=10)
-    facts, _ = carrier.bind_fields(sheets[0], {field: spec})
-    return SelectedFields((("weight", facts[field]),))
 
 
 _PSW_FIELDS: dict[str, tuple[str, ...]] = {
@@ -685,11 +544,7 @@ def required_warrant(customer: str) -> FormFields:
     return FormFields(customer, dict.fromkeys((*_PSW_FIELDS, _SUPPLIER_FIELD), required))
 
 
-def warrant_fields(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
-    sheets, scope = _main_sheets(carrier)
-    if not sheets:
-        return dict.fromkeys(roles, MissingSlot(scope))
-    sheet = sheets[0]
+def warrant_fields(carrier: CarrierWorkbook, sheet: Worksheet, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
     facts: dict[str, RawFact[Any]] = {}
     specs = {
         role: FieldBindSpec(

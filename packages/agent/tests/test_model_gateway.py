@@ -5,6 +5,7 @@ import json
 from contextlib import contextmanager
 from io import BytesIO
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -49,8 +50,7 @@ def test_gateway_uses_the_selected_key_and_real_sdk_tool_shape(receipt):
         return key
 
     with patch("agent.execution.gateway.http.client.HTTPSConnection") as upstream:
-        upstream.return_value.getresponse.return_value.status = 200
-        upstream.return_value.getresponse.return_value.read1 = body.read1
+        upstream.return_value.getresponse.return_value = SimpleNamespace(status=200, read1=body.read1, length=0)
         with key_gateway(resolve_key) as gateway:
             execution_id = uuid4()
             grant = {"token": gateway.grants.issue(execution_id), "base_url": f"http://127.0.0.1:{gateway.server_address[1]}/v1"}
@@ -207,16 +207,17 @@ def test_bound_grant_sends_each_request_unchanged_to_its_models_endpoint():
     assert token not in json.dumps(requests)
 
 
-def test_a_stream_only_model_answers_a_non_streaming_guest_request_with_the_completed_response():
+@pytest.mark.parametrize(("terminal", "remaining"), [("completed", 0), ("incomplete", 0), ("failed", 0), ("completed", 9)])
+def test_a_stream_only_model_answers_a_non_streaming_guest_request_only_with_a_complete_response(terminal, remaining):
     from documents.model_access import ModelAccess
     from pydantic import SecretStr
 
     identity = {"source": "platform", "provider": "responses-compatible", "model": "m", "vision_model": "m", "coding_model": "m", "revision": "r" * 64, "deployment": "d" * 64}
     access = ModelAccess(api_key=SecretStr("coding-key"), model="m", base_url="https://models.example.test/backend-api/codex")
-    completed = {"id": "r", "object": "response", "status": "completed", "output": [], "usage": {"input_tokens": 3, "output_tokens": 2}}
-    stream = b'data: {"type":"response.created","response":{"id":"r"}}\n\n' + b"data: " + json.dumps({"type": "response.completed", "response": completed}).encode() + b"\n\n"
+    completed = {"id": "r", "object": "response", "status": terminal, "output": [], "usage": {"input_tokens": 3, "output_tokens": 2}}
+    stream = b'data: {"type":"response.created","response":{"id":"r"}}\n\n' + b"data: " + json.dumps({"type": f"response.{terminal}", "response": completed}).encode() + b"\n\n"
     with patch("agent.execution.gateway.http.client.HTTPSConnection") as upstream:
-        upstream.return_value.getresponse.return_value = type("R", (), {"status": 200, "read1": BytesIO(stream).read1})()
+        upstream.return_value.getresponse.return_value = type("R", (), {"status": 200, "read1": BytesIO(stream).read1, "length": remaining})()
         grants = Grants("unconfigured", require_binding=True)
         server = Gateway(("127.0.0.1", 0), grants, "https://unconfigured.invalid", lambda: "")
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -230,7 +231,14 @@ def test_a_stream_only_model_answers_a_non_streaming_guest_request_with_the_comp
                 client.request("POST", "/v1/responses", json.dumps({"input": "x", "model": "m"}), {"Authorization": "Bearer " + token})
                 response = client.getresponse()
                 assert response.status == 200 and response.getheader("Content-Type") == "application/json"
-                assert json.loads(response.read()) == completed
+                if terminal == "completed" and not remaining:
+                    assert json.loads(response.read()) == completed
+                else:
+                    with pytest.raises(http.client.IncompleteRead):
+                        response.read()
+                    assert grants.usage(execution)["completed_requests"] == 0
+                    upstream.return_value.request.assert_called_once()
+                    return
             finally:
                 client.close()
             assert grants.usage(execution)["input_tokens"] == 3

@@ -39,7 +39,7 @@ def checked_proof(result, target, *peers):
     leaf = "U12" if result.clause_id.startswith("SCL:") else "U17"
     text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", leaf)["rules"] if rule["id"] == result.clause_id)
     paths = {target.file_version_id: target.path, **{peer.audit_id: Path(peer.file_url) for peer in peers}}
-    checked = ProofChecker.verify_clause_proof(proof, target_version=target.file_version_id, allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths))
+    checked = ProofChecker.check_evidence(proof, target_version=target.file_version_id, allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths))
     assert checked.ok, checked.errors
     assert result.evidence and tuple(result.evidence.sources) == proof.cited_sources()
     assert result.status == proof.status

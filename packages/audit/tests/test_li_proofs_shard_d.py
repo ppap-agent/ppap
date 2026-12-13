@@ -45,7 +45,7 @@ def run_file(leaf: str, number: int, path: Path, *, audit_at: datetime | None = 
             allowed_versions={"target"},
             rule_text=row["rule_to_check"],
             text_reader=_proof_text_reader({"target": path}, group=batch),
-            field_criteria=clause.criteria_at(batch.audit_at),
+            field_criteria=clause.criteria_at(batch.audit_at, path.suffix),
         )
         assert checked.ok, (item.status, item.suggestions, checked.errors)
     return item
@@ -94,6 +94,14 @@ def capacity(**overrides: object) -> Workbook:
     values.update(overrides)
     sheet.append([values[name] for name in CAPACITY_HEADERS])
     return workbook
+
+
+@pytest.mark.parametrize(("bad_sheet", "expected"), [(0, "NG"), (1, "PASS")])
+def test_capacity_checks_the_first_matching_sheet(tmp_path, bad_sheet, expected):
+    book = capacity()
+    book.copy_worksheet(book.active)
+    book.worksheets[bad_sheet]["I5"] = None
+    assert run("L14", 2, book, tmp_path).status == expected
 
 
 @pytest.mark.parametrize("number", range(1, 7))
@@ -333,7 +341,7 @@ def test_annual_requirements_pass_every_clause_with_a_verified_proof(tmp_path, n
         (2, lambda: annual({11: [1, "ELV试验", "x", "y", "3", "每年"]}), "每两年"),
         (2, lambda: annual({11: [1, "禁限用物质", "x", "y", "3", "每两年"]}), "每年"),
         (2, lambda: annual({11: [1, "盐雾试验", "x", "y", "3", "每2年"]}), "每年"),
-        (2, lambda: annual({}), "没有任何试验频率数据行"),
+        (2, lambda: annual({}), "没有任何测试频率数据行"),
         (4, lambda: annual({11: [1, "盐雾试验", "48h", "GB", "若干", "每年"]}), "阿拉伯数字"),
         (4, lambda: annual({11: [1, "盐雾试验", "48h", "GB", "NA", "每年"]}), "没有任何填写内容"),
         (5, lambda: annual({11: [1, "盐雾试验", None, "GB", "3", "每年"]}), "试验要求"),

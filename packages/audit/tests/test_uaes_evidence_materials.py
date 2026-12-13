@@ -18,7 +18,7 @@ def sound(result, name):
     assert proof is not None and not result.diagnostic_points
     versions = {name, *(source.file_version_id for source in proof.cited_sources())}
     versions.update(version for point in proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
-    checked = ProofChecker.verify_clause_proof(proof, target_version=name, allowed_versions=versions, rule_text=rule_text(result.clause_id))
+    checked = ProofChecker.check_evidence(proof, target_version=name, allowed_versions=versions, rule_text=rule_text(result.clause_id))
     assert checked.ok, checked.errors
     assert all(point.sources for point in proof.proof_points() if isinstance(point, ScopeDefect))
     return proof
@@ -64,7 +64,7 @@ def test_embedded_picture_can_fill_its_own_field_but_does_not_prove_an_adjacent_
     book.close()
 
     result = clause_1(path)
-    checked = ProofChecker.verify_clause_proof(result.proof, target_version=path.name, allowed_versions={path.name}, rule_text=rule_text("MSL:1"), text_reader=proof_text_reader({path.name: path}))
+    checked = ProofChecker.check_evidence(result.proof, target_version=path.name, allowed_versions={path.name}, rule_text=rule_text("MSL:1"), text_reader=proof_text_reader({path.name: path}))
     assert checked.ok, checked.errors
     assert result.status == "NG"
     points = result.proof.proof_points()

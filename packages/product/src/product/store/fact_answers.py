@@ -206,7 +206,7 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
                 defects.extend(d for field, d in evaluation.when_false.items() if field in false)
             proof = None
             if defects:
-                checked = ProofChecker.verify_clause_proof(
+                checked = ProofChecker.check_evidence(
                     ClauseProof(outcomes=tuple(Violated(defect=d) for d in dict.fromkeys(defects))),
                     target_version=version,
                     allowed_versions=allowed_versions or {version},

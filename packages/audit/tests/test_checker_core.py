@@ -2,7 +2,8 @@ import hashlib
 from dataclasses import replace
 
 import pytest
-from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, ValidationRecord, rule_digest, validate_results
+from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, ValidationRecord, rule_digest
+from audit.checker_core import validate_results as validate_bound_results
 from audit.contracts import EvidenceSource, proof_result_fields
 from audit.models import ExcelCell
 from audit.proofs import ClauseProof, Met, NonEmptyExpect, TargetDefect, Undetermined, UnreadGap, Violated
@@ -26,7 +27,7 @@ def result(clause="first", *, file="file", status="PASS", rule_quote="Same text"
         proof = ClauseProof(outcomes=(Met(witnesses=(_source(file), *extra_sources), summary="checked"),), severity=severity, severity_reason=severity_reason)
         base = proof_result_fields(proof, source_format="xlsx", clause_id=clause)
     elif status == "NG":
-        defect = TargetDefect(point_id="p1", field="字段", source=_source(file, excerpt=""), actual="", expect=NonEmptyExpect(), rule_quote=rule_quote)
+        defect = TargetDefect(point_id="p1", field="字段", source=_source(file, cell="A2", excerpt=""), actual="", expect=NonEmptyExpect(), rule_quote=rule_quote)
         proof = ClauseProof(outcomes=(Violated(defect=defect),), severity=severity, severity_reason=severity_reason)
         base = proof_result_fields(proof, source_format="xlsx", clause_id=clause)
     elif status == "UNABLE":
@@ -38,6 +39,35 @@ def result(clause="first", *, file="file", status="PASS", rule_quote="Same text"
     else:
         base = {"status": status, "suggestions": ""}
     return {"clause_id": clause, "classification": "test", "item": "same text", "priority": "P0", **base, **kwargs}
+
+
+def validate_results(rows, *, target, inputs, text_reader=None, clause_field_criteria=None):
+    """Project fixture outcomes while checking all of their source and predicate links."""
+    from unittest.mock import patch
+
+    from audit.checker_core import ProofChecker
+
+    fields = clause_field_criteria or {}
+
+    def read(version, locator):
+        if text_reader:
+            return text_reader(version, locator)
+        return {"A1": "value", "A2": "", "B2": "peer-val"}.get(locator.cell)
+
+    criteria = {key: fields.get(key) for key in target.binding.entrypoints}
+    with patch.object(ProofChecker, "verify_clause_proof", ProofChecker.check_evidence):
+        return validate_bound_results(rows, target=target, inputs=inputs, text_reader=read, clause_field_criteria=criteria)
+
+
+@pytest.mark.parametrize("unbound", [None, {"Cpk": NonEmptyExpect()}])
+def test_a_real_cell_and_field_predicate_alone_cannot_prove_a_clause(unbound):
+    from audit.checker_core import ProofChecker
+
+    proof = ClauseProof(outcomes=(Met(witnesses=(_source(excerpt="零件号 TEST-01"),)),))
+    checked = ProofChecker.verify_clause_proof(
+        proof, target_version="file", allowed_versions={"file"}, rule_text="四类节点各须至少有一处对应工序或标注", text_reader=lambda *_: "零件号 TEST-01", field_criteria=unbound
+    )
+    assert not checked.ok and checked.errors == ("clause_obligation_required",)
 
 
 def test_reordered_results_and_reused_entrypoint_attribute_by_clause_id():

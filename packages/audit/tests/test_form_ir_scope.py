@@ -384,7 +384,7 @@ def test_named_release_covers_warrant_result_only_for_the_customer_and_part(tmp_
 
         return {"release": [_Decision(issuer=field(customer), part=field("P-Q"), supplier=None, item=field("Dimensional"), specification=None, statement=field("approved"), action="accepted")]}
 
-    monkeypatch.setattr(warrant, "read_releases", release)
+    monkeypatch.setattr("audit.kernel.submission.read_releases", release)
     result = warrant.clause_6(doc, batch)
     assert result.status == status, result.suggestions
 

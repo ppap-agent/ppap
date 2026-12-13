@@ -1,0 +1,207 @@
+"""Evaluate signature and imprint obligations over every page of the frozen original."""
+
+from __future__ import annotations
+
+from documents.original import Original
+
+from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal
+from audit.contracts import AuditInput, EvidenceSource
+from audit.engine.rule_engine.context import ReadAbort
+from audit.models import PdfPage
+from audit.proofs import ClauseProof, Met, OrderSignatures, PointOutcome, ReadScope, SignedForm, Undetermined, UnreadGap, Violated, observed_defect
+from audit.tools.audit_diagnostics import visual_field_defect
+from audit.tools.locate import form_labels
+from audit.tools.read import FormInputError, add_sources, original_evidence
+from audit.tools.signatures import FormLayout, SignatureFacts
+from audit.tools.visual import VisualReading, read_visual_fields
+
+
+def pages_text(numbers) -> str:
+    """Every page, consecutive pages as a range: 第1–5、9、17页."""
+    runs: list[list[int]] = []
+    for n in sorted(set(numbers)):
+        if runs and n == runs[-1][-1] + 1:
+            runs[-1].append(n)
+        else:
+            runs.append([n])
+    return "第" + "、".join(f"{run[0]}–{run[-1]}" if len(run) > 2 else "、".join(map(str, run)) for run in runs) + "页"
+
+
+def prove_signatures(doc: Original, rule: OrderSignatures, facts: SignatureFacts) -> PreparedProof:
+    reading = facts.reading
+    sources = tuple(facts.evidence.sources)
+    outcomes: list[PointOutcome] = []
+
+    def gap(key: str, role: str, reason: str) -> None:
+        outcomes.append(Undetermined(gap=UnreadGap(point_id=key, scope_label=role, reason=reason, sources=sources)))
+
+    def finish() -> PreparedProof:
+        unread = tuple(o.gap for o in outcomes if isinstance(o, Undetermined) and isinstance(o.gap, UnreadGap))
+        extent = ReadScope(total=len(sources), checked=len(sources), unread=unread, searched_sources=sources)
+        return PreparedProof(ClauseProof(outcomes=tuple(outcomes), scope=extent), evidence=facts.evidence, priority="P1")
+
+    if isinstance(reading, ReadAbort):
+        if reading.status == "ERR":
+            raise ClauseReadError(reading.message, facts.evidence, checks_performed=len(sources), priority="P1")
+        gap("order-read", "签署与印章", reading.message)
+        return finish()
+
+    roles = {"supplier": "供方", "customer": "需方"}
+    absent: dict[str, tuple[EvidenceSource, ...]] = {}
+    signature_basis = "未见供需双方均有负责人签字"
+    seal_basis = "原件未见受控章或供方签署栏合同章。"
+    blank_basis = "存在已设但空白未签的供需责任签署栏，签署不闭环。"
+    if isinstance(reading, VisualReading):
+        if doc.path.suffix.lower() == ".pdf":
+            raise ClauseReadError("PDF 缺少逐页观察。", facts.evidence)
+        blanks = reading.witnesses("blank", True)
+        illegible = reading.witnesses("unreadable_imprint", True)
+        absent = {key: reading.witnesses(key, False) for key in roles if reading.state(key) == "absent"}
+        missing_signatures = any(reading.state(key) in ("unknown", "unreadable") for key in (*roles, "blank"))
+        alternatives = ("controlled", "contract")
+        no_seal = all(reading.state(key) == "absent" for key in alternatives)
+        negative = tuple(s for key in alternatives for s in reading.witnesses(key, False)) if no_seal else ()
+        missing_seals = (not no_seal and not any(reading.state(key) == "present" for key in alternatives)) or reading.state("unreadable_imprint") in ("unknown", "unreadable")
+        reason = "原件印迹尚未核实。"
+    else:
+        import fitz
+
+        with fitz.open(doc.path) as pdf:
+            count = len(pdf)
+        pages = {row.page: row for row in reading}
+        if len(pages) != len(reading) or any(n < 1 or n > count for n in pages):
+            raise ClauseReadError("页码与原件不一致。", facts.evidence)
+        for row in reading:
+            for source in (row.slots, row.seals, *(mark.source for mark in row.marks)):
+                if source is not None and (source not in sources or not isinstance(source.locator, PdfPage) or source.locator.page != row.page):
+                    raise ClauseReadError("签署或印迹来源与原件页不一致。", facts.evidence)
+        unread = [n for n in range(1, count + 1) if n not in pages]
+        slots = tuple(row.slots for row in reading if row.slots)
+        seals = tuple(row.seals for row in reading if row.seals)
+        marks = [m for row in reading for m in row.marks]
+        blanks = tuple(m.source for m in marks if m.state == "blank")
+        if blanks:
+            blank_basis = "；".join(f"第{row.page}页责任签署栏空白未签" for row in reading if any(m.state == "blank" for m in row.marks))
+        illegible = tuple(m.source for m in marks if m.kind == "unreadable_stamp")
+        missing_signatures = len(slots) != count
+        missing_seals = len(seals) != count
+        if not missing_signatures:
+            absent = {key: slots for key in roles if not any(m.kind == key + "_slot" for m in marks)}
+            signature_basis = f"已逐页看过原件全部{count}页，未见{'、'.join(roles[key] for key in absent)}责任签署栏的负责人签字（未见设栏）"
+        negative = seals if not missing_seals and not any(m.kind in ("controlled_stamp", "contract_seal") for m in marks) else ()
+        unclear = [row.page for row in reading if row.slots is None]
+        reason = "；".join(
+            part for part in (pages_text(unread) + "未能看过" if unread else "", pages_text(unclear) + "有未能核实的责任签署栏" if unclear else "", "印迹尚未全部核实" if missing_seals else "") if part
+        )
+
+    if blanks:
+        outcomes.append(observed_defect("blank-slot", "供需双方已设的责任签署栏都由对应负责人签字", blank_basis, rule.signoff_quote, blanks))
+    if illegible or negative:
+        observation = "原件存在疑似印迹但章内标识不可辨，请人工复核。" if illegible else seal_basis
+        outcomes.append(observed_defect("imprint", "盖受控章，或在供方签署栏盖合同章；章内文字和受控标识清晰可辨", observation, rule.imprint_quote, illegible or negative))
+    if missing_seals:
+        gap("imprint-coverage", "印迹可辨性", reason)
+    for key, witnesses in absent.items():
+        name = roles[key]
+        outcomes.append(observed_defect(f"signature:{key}", f"设{name}责任签署栏，并由{name}负责人签字", f"没有{name}负责人签字。{signature_basis}", rule.signoff_quote, witnesses))
+    if missing_signatures:
+        gap("signature-coverage", "供需双方责任签署栏", reason if isinstance(reading, tuple) else "供需双方责任签署栏尚未全部核实。")
+    if facts.failure:
+        if not any(isinstance(o, Violated) for o in outcomes):
+            raise ClauseReadError(facts.failure, facts.evidence, checks_performed=len(sources), priority="P1")
+        gap("read-error", "后续图像读取", facts.failure)
+    if not outcomes:
+        if sources:
+            outcomes.append(Met(witnesses=sources, summary="受控章或供方签署栏合同章已核实，供需双方均签字且无空白责任栏。"))
+        else:
+            gap("original-facts", "原件事实", "未取得可追溯的原件事实。")
+    return finish()
+
+
+def prove_form_signatures(doc: Original, item: AuditInput, selection: SignedForm, layout: FormLayout) -> PreparedProof:
+    try:
+        labels = form_labels(doc, selection.title, selection.roles, layout=layout.pdf, rows=layout.rows, columns=layout.columns)
+    except FormInputError as exc:
+        suffix = doc.path.suffix.lower()[1:]
+        carrier = "PDF" if suffix == "pdf" else "Excel"
+        raise UnreadableOriginal(f"无法读取{carrier}原件，未取得审核结论。", original_evidence(suffix, ())) from exc
+    except Exception as exc:
+        if doc.path.suffix.lower() == ".docx":
+            raise ClauseReadError("原件读取或检查执行失败，尚未取得业务结论。", original_evidence("docx", ()), priority="P0") from exc
+        raise
+
+    evidence = original_evidence(doc.path.suffix[1:].lower(), labels.sources)
+    if labels.conversion:
+        evidence = add_sources(labels.conversion, labels.sources)
+    elif not labels.inline_labels and labels.sources:
+        evidence = evidence.model_copy(update={"required": "structure", "diagnostics": ()})
+    priority = "P0" if labels.inline_labels else "P1"
+
+    def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...]) -> Undetermined:
+        return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
+
+    def finish(outcomes: tuple[PointOutcome, ...], visual: tuple[EvidenceSource, ...] = ()) -> PreparedProof:
+        read = tuple(dict.fromkeys((*labels.sources, *visual, *labels.searched)))
+        return PreparedProof(ClauseProof(outcomes=outcomes, scope=ReadScope(total=len(read), checked=len(read), searched_sources=read)), evidence=evidence, priority=priority)
+
+    if labels.missing:
+        if labels.unread_reason:
+            if labels.inline_labels:
+                quoted = "”“".join(labels.missing)
+                return finish((_gap("missing-label", f"“{quoted}”", "未能从可读取原件确认，图像或未知内容仍需核对", labels.searched),))
+            absent = selection.title if labels.missing == (selection.title,) else "报告底部签署区的" + "、".join(f"“{name}”" for name in labels.missing) + "字段"
+            return finish((_gap("missing-label", absent, f"原件文字中未读到；{labels.unread_reason}，需人工复核", labels.searched),))
+        located = labels.searched or labels.sources
+        return finish(
+            tuple(
+                observed_defect(
+                    f"missing-label:{label}",
+                    f"文件中有{selection.title}，标题写明“{selection.title}”"
+                    if label == selection.title
+                    else f"报告底部有“{label}”字段，对应区域有签字" + ("并加盖供应商有效印章" if label == selection.seal_role else ""),
+                    f"没有“{selection.title}”标题" if label == selection.title else f"报告底部没有“{label}”字段",
+                    selection.signoff_quote,
+                    located,
+                )
+                for label in labels.missing
+            )
+        )
+
+    questions = {f"sign_{index}": f"{selection.title}底部“{name}”字段对应区域有真实签字；预印姓名、其他位置的签字或空白为false。" for index, name in enumerate(selection.roles)}
+    questions["supplier_seal"] = f"{selection.title}底部“{selection.seal_role}”签署区盖有{selection.seal_role}的有效印章；只有“盖章”文字或空白为false。"
+    reading, error = read_visual_fields(item, questions, native=labels.inline_labels)
+    if error:
+        if error.status == "ERR":
+            observed = (*reading.sources, *labels.searched)
+            count = labels.checks_performed + len(observed) if labels.checks_performed is not None else None
+            raise ClauseReadError(error.message, add_sources(evidence, observed), checks_performed=count, priority=priority)
+        return finish((_gap("visual-read", "签署区的签字和印章", error.message, reading.sources),), reading.sources)
+    if not reading.sources:
+        return finish((_gap("visual-read", f"{selection.title}签署区", "没有可定位的目视依据，需人工复核", ()),))
+
+    checks = [*((f"sign_{index}", name, "签字") for index, name in enumerate(selection.roles)), ("supplier_seal", selection.seal_role, "供应商有效印章")]
+    outcomes: list[Violated | Undetermined | Met] = []
+    for key, role, mark in checks:
+        state = reading.state(key)
+        if state == "absent":
+            quote = selection.imprint_quote if key == "supplier_seal" else selection.signoff_quote
+            outcomes.append(
+                visual_field_defect(
+                    point_id=key,
+                    requirement=f"“{role}”区域有{mark}",
+                    observation=f"“{role}”区域没有{mark}",
+                    rule_quote=quote,
+                    witnesses=reading.witnesses(key, False),
+                    fallback=reading.sources,
+                )
+            )
+        elif state != "present":
+            outcomes.append(_gap(key, f"“{role}”区域的{mark}", "尚未能从原件核实，需人工复核", reading.sources))
+    if not outcomes:
+        parties = "”“".join(selection.roles)
+        passed = f"{selection.title}底部“{parties}”均已签字，{selection.seal_role}签署区有{selection.seal_role}印章"
+        if labels.conversion_gap:
+            outcomes.append(_gap("conversion-gap", "PDF转换后的签署区表格", labels.conversion_gap, reading.sources))
+        else:
+            outcomes.append(Met(witnesses=reading.sources, summary=passed))
+    return finish(tuple(outcomes), reading.sources)

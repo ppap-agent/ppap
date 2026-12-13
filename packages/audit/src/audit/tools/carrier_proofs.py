@@ -24,7 +24,7 @@ from documents.excel import ExcelLoader, load_excel_workbook
 from documents.original import Original
 from documents.pdf.observations import graphic_inside, valid_pdf_bbox
 from documents.table.address import ref
-from documents.table.reader import visual_region
+from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableReader, visual_region
 from documents.word import (
     WordDocument,
     WordImageEvidence,
@@ -47,6 +47,7 @@ from audit.evidence import TextWindow, inspect_text_window, native_pdf_cells, re
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
+    BoundReport,
     CellSearch,
     ClauseProof,
     ContainsDigit,
@@ -64,6 +65,7 @@ from audit.proofs import (
     HistoryDate,
     InSetExpect,
     KeyedColumn,
+    KeyTableCriterion,
     LineItems,
     MagnitudeLimit,
     Marked,
@@ -75,6 +77,8 @@ from audit.proofs import (
     PointOutcome,
     ReadScope,
     RelationCheckpoint,
+    ReportCriterion,
+    ReportHeader,
     RowCalculation,
     RowChoice,
     RowCriterion,
@@ -96,6 +100,7 @@ from audit.proofs import (
     Undetermined,
     UnreadGap,
     Violated,
+    WrittenColumn,
     WrittenValue,
     bound_value,
     is_blank_token,
@@ -109,6 +114,7 @@ from audit.tools.layout_extractors import (
     ColumnBindSpec,
     DetailRow,
     FieldBindSpec,
+    HeaderGap,
     IncompleteTable,
     MissingTableHeader,
     WorksheetFacts,
@@ -416,10 +422,7 @@ class SelectedSteps:
     bands: Mapping[int, EvidenceSource] = field(default_factory=dict)
 
 
-def prove_steps(carrier: CarrierWorkbook, rule: str, each: StepMarks, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedSteps]) -> ClauseProof:
-    if carrier.issue:
-        return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的工序图例")
-    selected = select(carrier, rule, each.columns)
+def prove_steps(carrier: CarrierWorkbook, rule: str, each: StepMarks, selected: SelectedSteps) -> ClauseProof:
     outcomes = list(selected.layout)
     if not selected.rows and not any(isinstance(o, (Violated, Undetermined)) for o in outcomes):
         raise ClauseReadError("未取得工序行或查找范围。", None)
@@ -801,17 +804,260 @@ class DetailLayout:
     layout: tuple[PointOutcome, ...]
 
 
-def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, locate: Callable[[CarrierWorkbook, str, DetailRows], DetailLayout]) -> ClauseProof:
+@dataclass(frozen=True, slots=True)
+class ScannedTable:
+    sheet: Worksheet
+    rows: tuple[DetailRow, ...]
+    headers: Mapping[str, EvidenceSource]
+    scope: ReadScope
+    header_band: int
+
+    @property
+    def incomplete(self) -> tuple[IncompleteTable, ...]:
+        return tuple(gap for gap in self.scope.unread if isinstance(gap, IncompleteTable))
+
+    @property
+    def data_start(self) -> int:
+        locator = self.scope.searched_sources[0].locator
+        assert isinstance(locator, ExcelRange)
+        return _coord_to_row_col(locator.start)[0] + self.header_band
+
+    def column(self, role: str) -> int:
+        locator = self.headers[role].locator
+        assert isinstance(locator, ExcelCell)
+        return _coord_to_row_col(locator.cell)[1]
+
+    def band(self, key_labels: tuple[str, ...]) -> DetailBand:
+        positions = {}
+        for role, source in self.headers.items():
+            assert isinstance(source.locator, ExcelCell)
+            positions[role] = _coord_to_row_col(source.locator.cell)
+        return DetailBand(self.sheet, self.data_start - 1, positions, key_labels)
+
+    def present(self, required: Sequence[str]) -> bool:
+        return all(role in self.headers for role in required)
+
+
+def read_table(
+    carrier: CarrierWorkbook,
+    sheet: Worksheet,
+    aliases: Mapping[str, tuple[str, ...]],
+    required: Sequence[str],
+    *,
+    max_header_row: int,
+    max_col: int = 80,
+    exact: Collection[str] = (),
+    inherit: Sequence[str] = (),
+    stop: Sequence[str] = (),
+    header_only: bool = False,
+    adjacent: tuple[tuple[str, str], ...] = (),
+) -> ScannedTable:
+    left = dict(adjacent)
+    columns = {role: ColumnBindSpec(names, exact=role in exact, adjacent_to=left.get(role)) for role, names in aliases.items()}
+    # Try a two-line heading as well as an ordinary header. Prefer the
+    # one-line heading on a tie so the first data row remains in scope.
+    candidates = []
+    for band in (1, 2):
+        rows, headers, scope = scan_detail_rows(
+            sheet,
+            file_version_id=carrier.file_version_id,
+            columns=columns,
+            required_columns=required,
+            header_max_row=max_header_row,
+            header_band=band,
+            header_only=header_only,
+            max_cols=max_col,
+            inherit_merged=inherit,
+            stop_tokens=stop,
+            uncomputed=carrier.uncomputed,
+        )
+        candidates.append(ScannedTable(sheet, rows, headers, scope, band))
+    complete = [table for table in candidates if table.present(required)]
+    if complete:
+        return min(complete, key=lambda table: (table.data_start, -len(table.headers)))
+    return max(candidates, key=lambda table: (not isinstance(header_failure(table.scope), MissingTableHeader), len(table.headers)))
+
+
+def same_row_header(sheets: Sequence[Worksheet], aliases: Mapping[str, tuple[str, ...]], *, min_hits: int, max_rows: int, max_cols: int) -> tuple[Worksheet, ...]:
+    alias_sets = {role: {compact(term) for term in terms} for role, terms in aliases.items()}
+    matched = []
+    for sheet in sheets:
+        for row in sheet.iter_rows(max_row=min(max_rows, sheet.max_row), max_col=min(max_cols, sheet.max_column), values_only=True):
+            keys = {compact(value) for value in row if value is not None}
+            if sum(not keys.isdisjoint(terms) for terms in alias_sets.values()) >= min_hits:
+                matched.append(sheet)
+                break
+    return tuple(matched)
+
+
+@dataclass(frozen=True)
+class NumberedLayout:
+    doc_type: PpapDocumentType
+    titles: tuple[str, ...]
+    key: str
+    anchors: tuple[str, ...]
+    header: tuple[tuple[str, FieldBindSpec], ...]
+    columns: tuple[tuple[str, ColumnBindSpec], ...]
+    stops: tuple[str, ...]
+    fallback_all: bool = False
+
+
+def _numbered(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder | FormFields, layout: NumberedLayout) -> ClauseProof:
+    from audit.checker_lib.report_headers import absent_header
+
+    if carrier.issue:
+        return issue_proof(carrier, rule_text=rule, requirement=layout.titles[0])
+    eligible, scope = carrier.select_sheets(fallback_all=True)
+    columns = dict(layout.columns)
+    aliases = {key: columns[key].aliases for key in layout.anchors}
+    found = same_row_header(eligible, aliases, min_hits=2, max_rows=80, max_cols=80)
+    sheets = tuple(sheet for sheet in eligible if sheet in found or any(compact(term) in compact(sheet.title) for term in layout.titles))
+    if not sheets and layout.fallback_all:
+        sheets = eligible
+    if not sheets:
+        return ClauseProof(outcomes=(_missing_table(carrier, rule, layout.titles[0], scope),))
+    if isinstance(each, FormFields):
+        # A field belongs to its first label, including a blank or unread value.
+        bound: dict[str, RawFact[Any]] = {}
+        searches = []
+        for sheet in sheets:
+            end = sheet.max_row
+            if sheet in found:
+                heading = read_table(carrier, sheet, aliases, (), max_header_row=80, header_only=True)
+                end = heading.data_start - heading.header_band - 1
+            if end < 1:
+                continue
+            fields, searched = carrier.bind_fields(sheet, {key: spec for key, spec in layout.header if key not in bound}, max_rows=end, max_cols=sheet.max_column, search_area="header")
+            searches.append(searched)
+            bound.update((key, value) for key, value in fields.items() if not isinstance(value, MissingSlot))
+            if len(bound) == len(each.fields):
+                break
+        return prove_form(carrier, rule, each, {**absent_header(carrier, tuple(each.fields), ReadScope.combine(*searches) or scope), **bound})
+
+    proofs = []
+    for sheet in sheets:
+        table = carrier.required_table(
+            sheet,
+            {role: columns[role] for role in each.columns},
+            each.columns,
+            header_max_row=80,
+            inherit_merged=each.columns,
+            anchor_columns=(layout.key,),
+            row_filter=RowFilter((layout.key,), "numbered"),
+            stop_tokens=layout.stops,
+        )
+        if table.header_failure is not None or not table.rows:
+            reason = table.header_failure or f"没有{layout.key}为数字的数据行"
+            outcome = violated_scope(carrier, point_id=f"{sheet.title}/明细", requirement="应有明细列" + "、".join(each.columns), observation=reason, rule_text=rule, scope=table.scope)
+            proofs.append(ClauseProof(outcomes=(outcome,)))
+        else:
+            rows = tuple((f"{sheet.title}!R{row.row_index}", row) for row in table.rows)
+            proofs.append(_prove_selected_rows(carrier, rule, each, SelectedRows(rows, scope=table.scope)))
+    return proof_all(*proofs, scope=ReadScope.combine(*(part.scope for part in proofs)))
+
+
+@dataclass(frozen=True)
+class DetailTableLayout:
+    doc_type: PpapDocumentType
+    title: str
+    titles: tuple[str, ...]
+    columns: tuple[tuple[str, tuple[str, ...]], ...]
+    exclude: tuple[str, ...] = ()
+    group: str | None = None
+    exact: bool = False
+    header_rows: int = 80
+    header_cols: int = 80
+    docx: DocxTableContract | None = None
+    adjacent: tuple[tuple[str, str], ...] = ()
+
+
+def _detail_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout: DetailTableLayout) -> DetailLayout:
+    required = domain.row.columns
+    aliases = dict(layout.columns)
+    sheets, scope = carrier.select_sheets(exclude=layout.exclude, fallback_all=True)
+    bands = []
+    failures: list[PointOutcome] = []
+    searched: list[EvidenceSource] = []
+    incomplete: list[tuple[HeaderGap, tuple[EvidenceSource, ...]]] = []
+    for sheet in sheets:
+        # Titles alone miss renamed continuation sheets. Independently recognise the column pattern.
+        table = read_table(
+            carrier, sheet, aliases, required, max_header_row=layout.header_rows, max_col=layout.header_cols, exact=aliases.keys() if layout.exact else (), header_only=True, adjacent=layout.adjacent
+        )
+        named = any(compact(t) in compact(sheet.title) for t in layout.titles)
+        searched.extend(table.scope.searched_sources)
+        if not named and not (domain.key in table.headers and any(role in table.headers for role in required if role != domain.key)):
+            gap = header_failure(table.scope)
+            if gap is not None and not isinstance(gap, MissingTableHeader):
+                incomplete.append((gap, table.scope.searched_sources))
+            continue
+        missing = [role for role in required if role not in table.headers]
+        if missing:
+            failure = header_failure(table.scope)
+            point = f"{sheet.title}/表头"
+            if isinstance(failure, MissingTableHeader):
+                failures.append(
+                    violated_scope(carrier, point_id=point, requirement="应包括" + "、".join(failure.missing), observation=failure.reason, rule_text=rule, sources=table.scope.searched_sources)
+                )
+            else:
+                failures.append(undetermined_unread(carrier, point_id=point, scope_label=layout.title, reason=failure.reason if failure else "表头无法定位", sources=table.scope.searched_sources))
+            continue
+        band = table.band(aliases[domain.key])
+        if layout.group and not any(
+            compact(layout.group) in compact(value) for row in sheet.iter_rows(max_row=band.header, max_col=min(sheet.max_column, layout.header_cols), values_only=True) for value in row
+        ):
+            failures.append(
+                violated_scope(
+                    carrier,
+                    point_id=f"{sheet.title}/{layout.group}",
+                    requirement=f"表头应包含{layout.group}",
+                    observation=f"未找到{layout.group}列组",
+                    rule_text=rule,
+                    sources=table.scope.searched_sources,
+                )
+            )
+            continue
+        for issue in table.incomplete:
+            failures.append(undetermined_unread(carrier, point_id=f"{sheet.title}/{issue.scope_label}", scope_label=issue.scope_label, reason=issue.reason, sources=issue.sources))
+        if carrier.source_format == "pdf":
+            labels: dict[str, Read[Any] | Unread] = {}
+            for role in required:
+                source = table.headers[role]
+                if isinstance(source.locator, ExcelCell) and (printed := carrier.printed_cell(source.locator)) and any(compact(alias) in compact(printed.excerpt) for alias in aliases[role]):
+                    labels[role] = Read(printed.excerpt, printed)
+            band = DetailBand(sheet, band.header, band.columns, band.key_labels, labels)
+        bands.append(band)
+    for gap, area in incomplete:
+        failures.append(undetermined_unread(carrier, point_id=gap.point_id, scope_label=layout.title, reason=gap.reason, sources=area))
+    if not bands and not failures:
+        failures.append(
+            violated_scope(carrier, point_id=layout.title, requirement=f"应提供{layout.title}", observation=f"未找到{layout.title}", rule_text=rule, sources=searched or scope.searched_sources)
+        )
+    return DetailLayout(tuple(bands), tuple(failures))
+
+
+def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, spec: DetailTableLayout) -> ClauseProof:
     each = domain.row
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.columns))
-    layout = locate(carrier, rule, domain)
+    return prove_bands(carrier, rule, domain, _detail_bands(carrier, rule, domain, spec))
+
+
+def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout: DetailLayout) -> ClauseProof:
+    from audit.engine.checkers.control_plan_section_headers import detail_section_header_merge, detail_table_bounds
+
+    each = domain.row
     rows: list[tuple[str, DetailRow]] = []
     outcomes = list(layout.layout)
     for band in layout.bands:
         grid = WorksheetFacts(band.sheet, carrier.file_version_id, carrier.uncomputed)
-        headings = {name: band.labels.get(name) or grid.read(*band.columns[name]) for name in each.columns}
-        header, col = band.columns[each.key]
+        columns = dict(band.columns)
+        if domain.fallback_key and domain.key not in columns:
+            columns[domain.key] = columns[domain.fallback_key]
+        headings = {name: band.labels.get(name) or grid.read(*columns[name]) for name in each.columns}
+        header, col = columns[domain.key]
+        if domain.section_headers:
+            left, right = detail_table_bounds(band.sheet, header_row=band.header, columns=(columns[name][1] for name in each.columns))
         merged = grid.merges.get((header, col))
         first = max(band.header, merged.max_row if merged else header) + 1
         labels = {compact(token).casefold() for token in (*band.key_labels, grid.text(header, col))}
@@ -821,8 +1067,10 @@ def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, locat
             point = f"{band.sheet.title}!R{r}"
             cells = (grid.text(r, c).strip().casefold() for c in range(1, grid.max_col + 1))
             lead = next((v for v in cells if v), "")
-            if any(stop in lead for stop in domain.stops):
+            if any(stop in lead for stop in domain.stops) or (domain.stop_in == "row" and any(stop in cell for cell in cells for stop in domain.stops)):
                 break
+            if domain.section_headers and detail_section_header_merge(band.sheet, r, table_left=left, table_right=right) is not None:
+                continue
             if lead.startswith(domain.notes):
                 if domain.continuation == "after_first":
                     break
@@ -841,13 +1089,13 @@ def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, locat
                     continue
                 if grid.text(r, col).strip().casefold() in domain.blanks:
                     if domain.continuation == "after_first" and previous is not None:
-                        if not lead and not any(grid.is_filled(r, band.columns[name][1]) for name in each.fields):
+                        if not lead and not any(grid.is_filled(r, columns[name][1]) for name in each.fields):
                             continue
                         key = previous
                     elif domain.reject_orphans:
                         orphans = []
                         for name in each.columns[1:]:
-                            value = grid.read(r, band.columns[name][1])
+                            value = grid.read(r, columns[name][1])
                             if isinstance(value, Unread):
                                 outcomes.append(undetermined_unread(carrier, point_id=f"{point}/{name}", scope_label=name, reason=value.reason, sources=(value.source,) if value.source else ()))
                             elif not domain.reject_orphans.is_violated_by(str(value.raw)):
@@ -857,8 +1105,8 @@ def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, locat
                                 violated_scope(
                                     carrier,
                                     point_id=point,
-                                    requirement=f"未填写{each.key}的行应留空相关列",
-                                    observation=f"{each.key}为空，同行仍填写了相关信息",
+                                    requirement=f"未填写{domain.key}的行应留空相关列",
+                                    observation=f"{domain.key}为空，同行仍填写了相关信息",
                                     rule_text=rule,
                                     sources=(key.source, *orphans),
                                 )
@@ -870,7 +1118,7 @@ def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, locat
                     previous = key
             fields: dict[str, RawFact[Any]] = {}
             for name in each.columns:
-                fact = key if name == each.key else grid.read(r, band.columns[name][1])
+                fact = key if name == domain.key else grid.read(r, columns[name][1])
                 label = headings[name]
                 if isinstance(label, Unread):
                     fact = label
@@ -882,9 +1130,9 @@ def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, locat
             outcomes.append(
                 violated_scope(
                     carrier,
-                    point_id=f"{band.sheet.title}/{each.key}",
+                    point_id=f"{band.sheet.title}/{domain.key}",
                     requirement="主数据区应至少有一条有效记录",
-                    observation=f"未识别到有效{each.key}数据行",
+                    observation=f"未识别到有效{domain.key}数据行",
                     rule_text=rule,
                     sources=(grid.region(band.header, 1, grid.max_row, grid.max_col),),
                 )
@@ -896,17 +1144,16 @@ def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, locat
             )
             for band in layout.bands
         )
-        outcomes.append(violated_scope(carrier, point_id=each.key, requirement=f"至少应有一条有效的{each.key}记录", observation=f"没有找到{each.key}有内容的数据行", rule_text=rule, sources=regions))
+        if domain.nonempty == "optional" and regions:
+            scope = ReadScope(total=0, checked=0, empty_basis=f"没有填写{domain.key}的数据行", searched_sources=regions)
+            return _prove_selected_rows(carrier, rule, each, SelectedRows((), scope=scope))
+        outcomes.append(
+            violated_scope(carrier, point_id=domain.key, requirement=f"至少应有一条有效的{domain.key}记录", observation=f"没有找到{domain.key}有内容的数据行", rule_text=rule, sources=regions)
+        )
     return _prove_selected_rows(carrier, rule, each, SelectedRows(tuple(rows), tuple(outcomes)))
 
 
-def prove_rows(carrier: CarrierWorkbook, rule: str, each: RowCriterion, select: Callable[[CarrierWorkbook, str, tuple[str, ...]], SelectedRows]) -> ClauseProof:
-    if carrier.issue:
-        return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.columns))
-    return _prove_selected_rows(carrier, rule, each, select(carrier, rule, each.columns))
-
-
-def _prove_selected_rows(carrier: CarrierWorkbook, rule: str, each: RowCriterion, selection: SelectedRows) -> ClauseProof:
+def _prove_selected_rows(carrier: CarrierWorkbook, rule: str, each: RowCriterion | RowFields | FilledRow | RowChoice | RowSummary | RowCalculation, selection: SelectedRows) -> ClauseProof:
     if isinstance(each, RowDimensions):
         return _dimensions(carrier, rule, each, selection)
     if isinstance(each, RowRating):
@@ -1038,15 +1285,172 @@ def _precision(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact:
 
 
 @dataclass(frozen=True)
-class SelectedSheets:
-    sheets: tuple[Worksheet, ...]
-    layout: tuple[PointOutcome, ...] = ()
+class GridLayout:
+    doc_type: PpapDocumentType
+    titles: tuple[str, ...]
+    exclude: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
-class FormColumn:
-    statuses: Mapping[str, RawFact[Any]]
-    detail: Callable[[str], RequiredTable]
+class LabelLayout:
+    doc_type: PpapDocumentType
+    titles: tuple[str, ...]
+    aliases: tuple[tuple[str, tuple[str, ...]], ...]
+    exclude: tuple[str, ...] = ()
+    summary_titles: tuple[str, ...] = ()
+    occurrence: Literal["first", "all"] = "all"
+
+
+@dataclass(frozen=True)
+class KeyTableLayout:
+    """One report in the first matching worksheet, including all applicable keyed rows."""
+
+    doc_type: PpapDocumentType
+    title: str
+    key: str
+    exclude: tuple[str, ...]
+    header: tuple[tuple[str, FieldBindSpec], ...]
+    columns: tuple[tuple[str, ColumnBindSpec], ...]
+    written_key_only: bool
+    header_cols: int | None = None
+    fallback: Literal["eligible", "first"] = "eligible"
+
+
+def _empty_line_scope(carrier: CarrierWorkbook, sheet: Worksheet, scope: ReadScope, key: str, column: ColumnBindSpec) -> ReadScope | None:
+    """An empty converted sheet proves no applicable row only when the original table's process column is empty."""
+    _, headers, _ = scan_detail_rows(sheet, file_version_id=carrier.file_version_id, columns={key: column}, required_columns=(key,), header_only=True, uncomputed=carrier.uncomputed)
+    raw_header = headers.get(key)
+    header = carrier.try_translate_source(raw_header) if raw_header else None
+    if header is None:
+        return None
+    loc = header.locator
+    snapshot = carrier.doc.snapshot
+    if isinstance(loc, ExcelCell):
+        table = next(t for t in snapshot["tables"] if t["id"] == loc.sheet)
+        start, col = _coord_to_row_col(loc.cell)
+        try:
+            reader = TableReader(table, EvidenceBudget())
+            for row in range(start + 1, table["rows"] + 1):
+                cell = reader.cell(row, col)
+                if cell["state"] != "known" or (cell.get("value") is not None and str(cell["value"]).strip()):
+                    return None
+        except EvidenceLimitError:
+            return None
+        area = ExcelRange(sheet=loc.sheet, start=loc.cell, end=ref(table["rows"], col))
+        sources = [header.model_copy(update={"locator": area, "excerpt": ""})]
+    elif isinstance(loc, PdfCell) and len(snapshot.get("pages", ())) == 1:
+        native = next((t for t in snapshot.get("tables", ()) if t["id"] == f"page-{loc.page}"), None)
+        if native is None:
+            return None
+        sources = [header]
+        for row in range(loc.row + 1, native["rows"] + 1):
+            target = PdfCell(page=loc.page, row=row, column=loc.column)
+            try:
+                observation = resolve(snapshot, target)
+            except ValueError:
+                return None
+            if not observation.known or any(value.strip() for value in observation.values):
+                return None
+            sources.append(EvidenceSource(file_version_id=carrier.file_version_id, locator=target, kind="structure"))
+    else:
+        return None
+    return scope.model_copy(update={"searched_sources": tuple(sources)})
+
+
+def prove_key_table(carrier: CarrierWorkbook, rule: str, each: KeyTableCriterion, layout: KeyTableLayout) -> ClauseProof:
+    if carrier.issue:
+        return issue_proof(carrier, rule_text=rule, requirement=layout.title)
+    sheets, scope = carrier.select_sheets(include=(layout.title,), exclude=layout.exclude, fallback_all=layout.fallback == "eligible")
+    if not sheets and layout.fallback == "first":
+        sheets, scope = carrier.select_sheets(fallback_all=True)
+    if not sheets:
+        return ClauseProof(outcomes=(violated_scope(carrier, point_id="sheet", requirement=layout.title, observation="未找到所需工作表", rule_text=rule, scope=scope),))
+    sheet = sheets[0]
+    header: dict[str, RawFact[Any]] = {}
+    if isinstance(each, (ReportHeader, RowSummary)):
+        header, _ = carrier.bind_fields(sheet, dict(layout.header), max_rows=20, max_cols=layout.header_cols or sheet.max_column or 1, search_area="header")
+        if isinstance(each, ReportHeader):
+            return prove_form(carrier, rule, each, {role: header[role] for role in each.fields})
+    key = layout.key
+    summary = isinstance(each, RowSummary)
+    pdf = carrier.source_format == "pdf"
+    extra: tuple[str, ...] = ()
+    if pdf and isinstance(each, RowCalculation) and isinstance(each.formula, RoundedProduct) and each.formula.cross_check:
+        extra = each.formula.cross_check.operands
+    specs = dict(layout.columns)
+    columns = {name: specs[name] for name in (key, *each.columns, *extra)}
+    required = each.columns[1:] if layout.written_key_only and isinstance(each, RowCalculation) else each.columns
+    anchors = (key, *each.columns) if summary and pdf and each.key is None else (key,) if summary or not layout.written_key_only else ()
+
+    table = carrier.required_table(
+        sheet,
+        columns,
+        required,
+        anchor_columns=anchors,
+        inherit_merged=(key,),
+        row_filter=RowFilter((key,), NonEmptyExpect()) if layout.written_key_only and not summary else None,
+        empty_basis=f"没有“{key}”有内容的行" if layout.written_key_only else None,
+    )
+    scope = table.scope
+    issues: list[PointOutcome] = []
+    if table.header_failure is not None:
+        issues.append(violated_scope(carrier, point_id=f"{sheet.title}/columns", requirement="表中须有" + "、".join(required) + "列", observation=table.header_failure, rule_text=rule, scope=scope))
+    elif not table.rows and not (summary and layout.written_key_only):
+        empty = _empty_line_scope(carrier, sheet, scope, key, columns[key]) if layout.written_key_only and scope.is_complete else None
+        if not scope.is_complete or (layout.written_key_only and empty is None) or (pdf and not layout.written_key_only):
+            issues.append(undetermined_unread(carrier, point_id=f"{sheet.title}/rows", scope_label=key, reason=f"无法核实原件的{key}列是否为空", sources=scope.searched_sources))
+        else:
+            scope = empty or scope
+            if not isinstance(each, RowCalculation) or not layout.written_key_only:
+                issues.append(violated_scope(carrier, point_id=f"{sheet.title}/rows", requirement=f"{key}列须有数据行", observation=f"没有任何“{key}”有内容的行", rule_text=rule, scope=scope))
+    rows = tuple((f"{sheet.title}!R{row.row_index}", row) for row in table.rows)
+    return _prove_selected_rows(carrier, rule, each, SelectedRows(rows, tuple(issues), scope, header))
+
+
+@dataclass(frozen=True)
+class PrintedForm:
+    """Converted sheet names may repeat the first title on every page.
+    Only the printed guide or another named section closes the business form.
+    """
+
+    headings: tuple[str, ...]
+    instructions: tuple[str, ...]
+    appendices: tuple[str, ...] = ()
+
+    def business_pages(self, texts: Sequence[str]) -> set[int]:
+        pages = set()
+        business = True
+        for page_no, text in enumerate(texts, 1):
+            page = compact(text)
+            if any(compact(heading) in page for heading in self.headings):
+                business = not (self.instructions and all(compact(label) in page for label in self.instructions))
+            elif any(compact(heading) in page for heading in self.appendices):
+                business = False
+            if business:
+                pages.add(page_no)
+        return pages
+
+
+@dataclass(frozen=True)
+class ReportLayout:
+    doc_type: PpapDocumentType
+    title: str
+    anchors: tuple[str, ...]
+    header_rows: int | None
+    stops: tuple[str, ...]
+    status_stops: tuple[str, ...]
+    printed: PrintedForm | None = None
+    aliases: tuple[tuple[str, str], ...] = ()
+    exclude: tuple[str, ...] = ()
+    fallback_all: bool = False
+    adjacent: bool = False
+    exact_title: bool = False
+    empty_run: int | None = None
+    below: bool = False
+    header_stops: tuple[str, ...] = ()
+
+    def names(self, role: str) -> tuple[str, ...]:
+        return (role, *(alias for field, alias in self.aliases if field == role))
 
 
 @dataclass(frozen=True)
@@ -1055,10 +1459,7 @@ class CellValues:
     cells: tuple[Read[str] | Unread, ...]
 
 
-def prove_cell_search(carrier: CarrierWorkbook, rule: str, search: CellSearch, select: Callable[[CarrierWorkbook, str], CellValues]) -> ClauseProof:
-    if carrier.issue:
-        return issue_proof(carrier, rule_text=rule, requirement=search.requirement)
-    column = select(carrier, search.field)
+def prove_cell_search(carrier: CarrierWorkbook, rule: str, search: CellSearch, column: CellValues) -> ClauseProof:
     unread = []
     for cell in column.cells:
         if isinstance(cell, Unread):
@@ -1074,44 +1475,117 @@ def prove_cell_search(carrier: CarrierWorkbook, rule: str, search: CellSearch, s
     return ClauseProof(outcomes=(outcome,))
 
 
-def prove_trigger(carrier: CarrierWorkbook, rule: str, when: TriggeredColumn, select: Callable[[CarrierWorkbook, tuple[str, ...]], FormColumn | MissingSlot]) -> ClauseProof:
-    requirement = "、".join(when.statuses)
+def prove_report(carrier: CarrierWorkbook, rule: str, each: ReportCriterion, layout: ReportLayout) -> ClauseProof:
     if carrier.issue:
-        return issue_proof(carrier, rule_text=rule, requirement=requirement)
-    form = select(carrier, when.statuses)
-    if isinstance(form, MissingSlot):
-        return ClauseProof(outcomes=(violated_scope(carrier, point_id="sheet", requirement=requirement, observation="未找到所需工作表", rule_text=rule, scope=form.searched),))
+        return issue_proof(carrier, rule_text=rule, requirement=layout.title)
+    sheets, scope = carrier.select_sheets(
+        include=(layout.title,), exclude=layout.exclude, content_anchors=layout.anchors, fallback_all=layout.fallback_all, exact_title=layout.exact_title, printed=layout.printed
+    )
+    if not sheets:
+        return ClauseProof(outcomes=(violated_scope(carrier, point_id="sheet", requirement=layout.title, observation="未找到所需工作表", rule_text=rule, scope=scope),))
+    if isinstance(each, ReportHeader):
+        forms = []
+        for sheet in sheets:
+            specs = {
+                name: FieldBindSpec(
+                    layout.names(name),
+                    directions=("below",),
+                    max_offset=sheet.max_row or 1,
+                    stop_labels=layout.status_stops,
+                    stop_rows=layout.header_stops,
+                    any_written=expected if isinstance(expected, NonEmptyExpect) else None,
+                )
+                if layout.below
+                else FieldBindSpec(layout.names(name), directions=("right",), max_offset=8)
+                for name, expected in each.fields.items()
+            }
+            forms.append(carrier.bind_fields(sheet, specs, max_rows=layout.header_rows or sheet.max_row or 1, max_cols=sheet.max_column or 1)[0])
+        return prove_form(carrier, rule, each, {role: tuple(form[role] for form in forms) for role in each.fields})
+
+    def table(sheet: Worksheet) -> RequiredTable:
+        roles = (each.column,) if isinstance(each, TriggeredColumn) else each.columns
+        key = each.column if isinstance(each, TriggeredColumn) else each.key if isinstance(each, RowFields) else None
+        columns = {role: ColumnBindSpec(layout.names(role), exact=key is None) for role in roles}
+        return carrier.required_table(
+            sheet,
+            columns,
+            roles,
+            anchor_columns=(key,) if key else (),
+            inherit_merged=roles if not key and len(roles) > 1 else (),
+            stop_tokens=layout.stops,
+            stop_before_field=key,
+            stop_after_empty=layout.empty_run,
+            row_filter=RowFilter((key,) if key else roles, each.written),
+            empty_basis=f"没有“{key}”不为空的行" if key else None,
+            header_max_row=layout.header_rows or sheet.max_row or 1,
+        )
+
+    if isinstance(each, TriggeredColumn):
+        return proof_all(*(_triggered_sheet(carrier, rule, each, layout, sheet, table) for sheet in sheets))
+    rows: list[tuple[str, DetailRow]] = []
+    issues: list[PointOutcome] = []
+    scopes: list[ReadScope] = []
+    for sheet in sheets:
+        detail = table(sheet)
+        scopes.append(detail.scope)
+        if not detail.found or (not detail.rows and not isinstance(each, RowFields)):
+            empty = "该列没有任何填写内容" if isinstance(each, WrittenColumn) else f"没有任何{each.columns[1]}数据行" if len(each.columns) > 1 else "没有任何数据行"
+            issues.append(
+                violated_scope(
+                    carrier,
+                    point_id=f"{sheet.title}/columns",
+                    requirement="须含" + "、".join(each.columns) + "列",
+                    observation=detail.header_failure or empty,
+                    rule_text=rule,
+                    scope=detail.scope,
+                )
+            )
+        else:
+            rows.extend((f"{sheet.title}!R{row.row_index}", row) for row in detail.rows)
+    combined = ReadScope.combine(*scopes)
+    if isinstance(each, WrittenColumn):
+        issues.extend(_characters(carrier, rule, point, each.field, row.fields[each.field], each.predicate) for point, row in rows)
+        return ClauseProof(outcomes=tuple(issues), scope=combined)
+    return _prove_selected_rows(carrier, rule, each, SelectedRows(tuple(rows), tuple(issues), combined))
+
+
+def _triggered_sheet(carrier: CarrierWorkbook, rule: str, when: TriggeredColumn, layout: ReportLayout, sheet: Worksheet, read: Callable[[Worksheet], RequiredTable]) -> ClauseProof:
+    requirement = "、".join(when.statuses)
+    specs = {role: FieldBindSpec((role, role.rstrip("？")), directions=("below",), max_offset=1 if layout.adjacent else sheet.max_row or 1, stop_labels=layout.status_stops) for role in when.statuses}
+    statuses, _ = carrier.bind_fields(sheet, specs, max_rows=sheet.max_row or 1, max_cols=sheet.max_column or 1)
     outcomes: list[PointOutcome] = []
     values: list[Read[Any]] = []
     for role in when.statuses:
-        fact = form.statuses[role]
+        fact = statuses[role]
         if isinstance(fact, MissingSlot):
-            outcomes.append(violated_scope(carrier, point_id=role, requirement=f"须有{role}字段", observation=f"缺少{role}", rule_text=rule, scope=fact.searched))
+            outcomes.append(violated_scope(carrier, point_id=f"{sheet.title}/{role}", requirement=f"须有{role}字段", observation=f"缺少{role}", rule_text=rule, scope=fact.searched))
         elif isinstance(fact, Unread):
-            outcomes.append(undetermined_unread(carrier, point_id=role, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ()))
+            outcomes.append(undetermined_unread(carrier, point_id=f"{sheet.title}/{role}", scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ()))
         else:
             values.append(fact)
             if when.require_each and is_blank_token(fact.raw):
-                outcomes.append(violated_scope(carrier, point_id=role, requirement=f"填写{role}", observation=f"{role}为空", rule_text=rule, sources=(fact.source,)))
+                outcomes.append(violated_scope(carrier, point_id=f"{sheet.title}/{role}", requirement=f"填写{role}", observation=f"{role}为空", rule_text=rule, sources=(fact.source,)))
     sites = tuple(fact.source for fact in values)
     if not outcomes and all(is_blank_token(fact.raw) for fact in values):
-        outcomes.append(violated_scope(carrier, point_id="status", requirement=f"{requirement}至少填写一项", observation="所有状态均为空", rule_text=rule, sources=sites))
+        outcomes.append(violated_scope(carrier, point_id=f"{sheet.title}/status", requirement=f"{requirement}至少填写一项", observation="所有状态均为空", rule_text=rule, sources=sites))
     triggers = tuple(fact.source for fact in values if not when.trigger.is_violated_by(str(fact.raw)))
     if not triggers:
         return ClauseProof(outcomes=tuple(outcomes) or (met_outcome(carrier, *sites, summary=f"未触发{when.column}要求"),))
 
-    table = form.detail(when.column)
+    table = read(sheet)
     cells = [row.fields[when.column] for row in table.rows]
     witness = next((cell.source for cell in cells if isinstance(cell, Read) and not is_blank_token(cell.raw, blank_tokens=when.written.blank_tokens)), None)
     if witness:
         outcomes.append(met_outcome(carrier, *sites, witness, summary=f"已找到非空{when.column}"))
     elif unread := [cell for cell in cells if isinstance(cell, Unread)]:
-        outcomes.append(undetermined_unread(carrier, point_id=when.column, scope_label=when.column, reason=unread[0].reason, sources=tuple(cell.source for cell in unread if cell.source)))
+        outcomes.append(
+            undetermined_unread(carrier, point_id=f"{sheet.title}/{when.column}", scope_label=when.column, reason=unread[0].reason, sources=tuple(cell.source for cell in unread if cell.source))
+        )
     else:
         outcomes.append(
             violated_scope(
                 carrier,
-                point_id=when.column,
+                point_id=f"{sheet.title}/{when.column}",
                 requirement=f"存在“{'、'.join(when.trigger.allowed)}”时须填写{when.column}",
                 observation=table.header_failure or f"未找到非空{when.column}",
                 rule_text=rule,
@@ -1235,10 +1709,7 @@ def _form_value(
     return ClauseProof(outcomes=(outcome,))
 
 
-def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields, select: Callable[[CarrierWorkbook, tuple[str, ...]], Mapping[str, FormValue]]) -> ClauseProof:
-    if carrier.issue:
-        return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(form.fields))
-    facts = select(carrier, tuple(form.fields))
+def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields | ReportHeader, facts: Mapping[str, FormValue]) -> ClauseProof:
     if facts.keys() != form.fields.keys():
         raise ClauseReadError("读取的字段与条款声明不一致。未找到的字段须给出查找范围。", None)
     outcomes: list[PointOutcome] = []
@@ -1263,18 +1734,66 @@ def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields, select: Ca
     return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks), scope=scope)
 
 
-def prove_grid(carrier: CarrierWorkbook, rule: str, grid: FilledGrid, select: Callable[[CarrierWorkbook, str], SelectedSheets]) -> ClauseProof:
+def _missing_table(carrier: CarrierWorkbook, rule: str, role: str, scope: ReadScope) -> PointOutcome:
+    if carrier.source_format == "pdf":
+        return undetermined_unread(carrier, point_id=role, scope_label=role, reason=f"未能从原件确认{role}", sources=scope.searched_sources)
+    return violated_scope(carrier, point_id=role, requirement=f"应提供{role}", observation=f"未找到{role}", rule_text=rule, scope=scope)
+
+
+def _label_values(carrier: CarrierWorkbook, rule: str, role: str, layout: LabelLayout) -> SelectedFields:
+    from audit.checker_lib.excel import read_cell
+    from audit.checker_lib.msa import UnreadOwner, task_status
+
+    sheets, scope = carrier.select_sheets(include=layout.summary_titles, exact_title=True) if layout.summary_titles else ((), None)
+    summary = bool(sheets)
+    if not sheets:
+        sheets, scope = carrier.select_sheets(include=layout.titles, exclude=layout.exclude)
+    assert scope is not None
+    aliases = dict(layout.aliases)[role]
+    if layout.summary_titles and not summary:
+        aliases = aliases[:1]
+    labels = {compact(alias) for alias in aliases}
+    entries: list[tuple[str, RawFact[Any]]] = []
+    gaps: list[PointOutcome] = []
+    for sheet in sheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if not cell.value or compact(cell.value) not in labels:
+                    continue
+                label = read_cell(carrier, sheet, cell.row, cell.column)
+                fact: RawFact[Any]
+                if isinstance(label, Unread):
+                    fact = UnreadOwner(label.reason, label.source)
+                elif layout.summary_titles:
+                    fact = task_status(carrier, sheet, (cell.row, cell.column), summary=summary)
+                elif cell.column == 1:
+                    fact = MissingSlot(ReadScope(total=1, checked=1, searched_sources=(label.source,)))
+                else:
+                    fact = read_cell(carrier, sheet, cell.row, cell.column - 1, inherit_merge=True)
+                if isinstance(label, Read) and isinstance(fact, Read):
+                    fact = Read(fact.raw, fact.source, label.source)
+                point = f"{sheet.title}!{cell.coordinate}/{role}"
+                if isinstance(fact, UnreadOwner):
+                    gaps.append(undetermined_unread(carrier, point_id=point, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ()))
+                else:
+                    entries.append((point, fact))
+                if layout.occurrence == "first":
+                    return SelectedFields(tuple(entries), tuple(gaps))
+    if not entries and not gaps:
+        return SelectedFields((), (_missing_table(carrier, rule, role, scope),))
+    return SelectedFields(tuple(entries), tuple(gaps))
+
+
+def prove_grid(carrier: CarrierWorkbook, rule: str, grid: FilledGrid, layout: GridLayout) -> ClauseProof:
     from audit.checker_lib.excel import read_cell
 
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement=grid.role)
-    selection = select(carrier, rule)
-    if not selection.sheets:
-        if not any(isinstance(item, (Violated, Undetermined)) for item in selection.layout):
-            raise ClauseReadError("未取得应查工作表或范围证据。", None)
-        return ClauseProof(outcomes=selection.layout)
+    sheets, scope = carrier.select_sheets(include=layout.titles, exclude=layout.exclude)
+    if not sheets:
+        return ClauseProof(outcomes=(_missing_table(carrier, rule, grid.role, scope),))
     alternatives = []
-    for sheet in selection.sheets:
+    for sheet in sheets:
         outcomes: list[PointOutcome] = []
         seen = set()
         for role, rows in grid.groups:
@@ -1304,8 +1823,8 @@ def prove_grid(carrier: CarrierWorkbook, rule: str, grid: FilledGrid, select: Ca
         alternatives.append(ClauseProof(outcomes=tuple(outcomes)))
     if grid.sheets == "any":
         proof = proof_any(*alternatives, point_id=grid.role, requirement=f"至少一张{grid.role}的所有读数均须填写", rule_quote=rule)
-        return ClauseProof(outcomes=(*selection.layout, *proof.outcomes), scope=proof.scope)
-    return ClauseProof(outcomes=(*selection.layout, *(item for branch in alternatives for item in branch.outcomes)))
+        return proof
+    return ClauseProof(outcomes=tuple(item for branch in alternatives for item in branch.outcomes))
 
 
 def _characters(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact: RawFact[Any], predicate: Marked | ContainsDigit) -> PointOutcome:
@@ -1327,6 +1846,7 @@ def _characters(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact
 
 @dataclass(frozen=True)
 class ColumnLayout:
+    doc_type: PpapDocumentType
     title: str
     columns: tuple[str, ...]
     aliases: tuple[tuple[str, str], ...] = ()
@@ -1437,14 +1957,13 @@ def prove_column(carrier: CarrierWorkbook, rule: str, each: KeyedColumn, layout:
     return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks))
 
 
-def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select: Callable[[CarrierWorkbook, str, str], SelectedFields]) -> ClauseProof:
+def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, values: tuple[SelectedFields, ...]) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.fields))
     outcomes: list[PointOutcome] = []
     checks: list[TargetCheckpoint] = []
     scopes = []
-    for subject, role in zip(each.subjects, each.fields, strict=True):
-        selected = select(carrier, rule, subject)
+    for subject, role, selected in zip(each.subjects, each.fields, values, strict=True):
         scopes.append(selected.scope)
         if not selected.entries:
             if not any(isinstance(item, (Violated, Undetermined)) for item in selected.layout):
@@ -1794,18 +2313,21 @@ class CarrierWorkbook:
         self,
         *,
         include: Sequence[str] = (),
+        exact_title: bool = False,
         exclude: Sequence[str] = (),
         content_anchors: Sequence[str] = (),
         fallback_all: bool = False,
         max_anchor_rows: int = 30,
         max_anchor_cols: int = 20,
         empty_basis: str | None = None,
+        printed: PrintedForm | None = None,
     ) -> tuple[tuple[Worksheet, ...], ReadScope]:
         assert self.workbook is not None
         sheets, scope = select_sheets(
             self.workbook,
             file_version_id=self.file_version_id,
             include=include,
+            exact_title=exact_title,
             exclude=exclude,
             content_anchors=content_anchors,
             fallback_all=fallback_all,
@@ -1813,6 +2335,14 @@ class CarrierWorkbook:
             max_anchor_cols=max_anchor_cols,
             empty_basis=empty_basis,
         )
+        if printed and self.source_format == "pdf" and sheets:
+            pages = printed.business_pages(self.page_texts())
+
+            def in_scope(sheet: Worksheet) -> bool:
+                locations = self._pdf_scope(ExcelSheet(sheet=sheet.title))
+                return not locations or any(isinstance(item.locator, PdfPage) and item.locator.page in pages for item in locations)
+
+            sheets = tuple(sheet for sheet in sheets if in_scope(sheet))
         return sheets, self.translate_scope(scope)
 
     def bind_fields(
@@ -1900,7 +2430,7 @@ class CarrierWorkbook:
         inherit_merged: Collection[str] = (),
         anchor_columns: Collection[str] = (),
         row_filter: RowFilter | None = None,
-        skip_pattern: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
+        skip_merged_heading: bool = False,
         stop_tokens: Collection[str] = (),
         stop_before_field: str | None = None,
         stop_after_empty: int | None = None,
@@ -1918,7 +2448,8 @@ class CarrierWorkbook:
             inherit_merged=inherit_merged,
             anchor_columns=anchor_columns,
             row_filter=row_filter,
-            skip_pattern=skip_pattern,
+            skip_merged_heading=skip_merged_heading,
+            resolve_key=self.translate_fact,
             stop_tokens=stop_tokens,
             stop_before_field=stop_before_field,
             stop_after_empty=stop_after_empty,
@@ -2092,22 +2623,14 @@ def open_carrier_workbook(
     carrier: CarrierWorkbook | None = None
     try:
         if suffix in {"xlsx", "xls", "xlsm"}:
-            runtime = get_runtime()
-            owned = False
+            from audit.tools.read import FormInputError, native_workbook
+
             try:
-                if runtime is not None:
-                    wb = runtime.load_workbook_auto(FileRef(location=str(doc.path)))
-                else:
-                    wb = load_excel_workbook(str(doc.path))
-                    owned = True
-            except Exception as exc:
+                with native_workbook(str(doc.path)) as wb:
+                    carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format=suffix)
+                    yield carrier
+            except FormInputError as exc:
                 raise UnreadableOriginal("原件读取失败，尚未取得业务结论。", None) from exc
-            if not isinstance(wb, Workbook):
-                raise UnreadableOriginal("原件不是有效的工作簿。", None)
-            carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format=suffix)
-            if owned:
-                carrier._owned_books.append(wb)
-            yield carrier
             return
 
         if suffix == "pdf":
@@ -2478,3 +3001,131 @@ def finish_carrier(
     proof = ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(target_checks), relation_checks=tuple(relation_checks), notes=clean_notes, scope=translated_scope)
     prepared = carrier.prepared_evidence(proof, extra_diagnostics=extra_diagnostics)
     return PreparedProof(proof=proof, evidence=prepared) if prepared is not None else proof
+
+
+@dataclass(frozen=True)
+class SectionLayout:
+    doc_type: PpapDocumentType
+    start: str
+    end: str
+    width: int
+    window: tuple[int, int] | None = None
+    continuation: bool = False
+
+
+@dataclass(frozen=True)
+class WarrantLayout:
+    titles: tuple[str, ...]
+    exclude: tuple[str, ...]
+    weight: tuple[str, ...]
+    printed: PrintedForm
+    doc_type: PpapDocumentType = field(default=PpapDocumentType.PSW, init=False)
+
+
+def _warrant_values(carrier: CarrierWorkbook, rule: str, each: EachCriterion | FormFields, layout: WarrantLayout) -> ClauseProof:
+    from audit.checker_lib.psw import warrant_fields
+
+    if carrier.issue:
+        return issue_proof(carrier, rule_text=rule, requirement="零件提交保证书")
+    sheets, scope = carrier.select_sheets(include=layout.titles, exclude=layout.exclude, fallback_all=True, printed=layout.printed)
+    if not sheets:
+        return ClauseProof(outcomes=(_missing_table(carrier, rule, "零件提交保证书", scope),))
+    if isinstance(each, FormFields):
+        forms = [warrant_fields(carrier, sheet, tuple(each.fields)) for sheet in sheets]
+        return prove_form(carrier, rule, each, {role: tuple(form[role] for form in forms) for role in each.fields})
+    spec = FieldBindSpec(layout.weight, directions=("inline", "right"), max_offset=10)
+
+    def weight(book: CarrierWorkbook, text: str, role: str) -> SelectedFields:
+        return SelectedFields(tuple((f"{sheet.title}/重量", book.bind_fields(sheet, {role: spec})[0][role]) for sheet in sheets))
+
+    return prove_each(carrier, rule, each, tuple(weight(carrier, rule, role) for role in each.subjects))
+
+
+def evaluate_table(plan: BoundReport, doc: Original, rule: str, batch: GroupContextInput) -> ClauseProof | PreparedProof:
+    from audit.proofs import SheetDomain
+
+    layout, each = plan.layout, plan.criterion
+    contract = layout.docx if isinstance(layout, DetailTableLayout) else PSW_DOCX_CONTRACT if isinstance(layout, WarrantLayout) else None
+    with open_carrier_workbook(doc, doc_type=layout.doc_type, docx_contract=contract) as carrier:
+        if isinstance(layout, SheetDomain):
+            from audit.kernel.report_domains import evaluate_sheet
+
+            proof = issue_proof(carrier, rule_text=rule, requirement="读取原件表格") if carrier.issue else evaluate_sheet(layout, each, carrier, rule, batch)
+        elif isinstance(layout, KeyTableLayout) and isinstance(each, KeyTableCriterion):
+            proof = prove_key_table(carrier, rule, each, layout)
+        elif isinstance(layout, ReportLayout) and isinstance(each, ReportCriterion):
+            proof = prove_report(carrier, rule, each, layout)
+        elif isinstance(layout, ColumnLayout) and isinstance(each, KeyedColumn):
+            proof = prove_column(carrier, rule, each, layout)
+        elif isinstance(layout, SectionLayout) and isinstance(each, EachCriterion):
+            proof = prove_each(carrier, rule, each, tuple(_section_field(carrier, rule, each, subject, layout) for subject in each.subjects))
+        elif isinstance(layout, WarrantLayout) and isinstance(each, (EachCriterion, FormFields)):
+            proof = _warrant_values(carrier, rule, each, layout)
+        elif isinstance(layout, NumberedLayout) and isinstance(each, (EachRow, RowDateOrder, FormFields)):
+            proof = _numbered(carrier, rule, each, layout)
+        elif isinstance(layout, DetailTableLayout) and isinstance(each, DetailRows):
+            proof = prove_details(carrier, rule, each, layout)
+        elif isinstance(layout, GridLayout) and isinstance(each, FilledGrid):
+            proof = prove_grid(carrier, rule, each, layout)
+        elif isinstance(layout, LabelLayout) and isinstance(each, EachCriterion):
+            proof = prove_each(carrier, rule, each, tuple(_label_values(carrier, rule, role, layout) for role in each.subjects))
+        else:
+            raise TypeError("incompatible_report_layout")
+        return finish_carrier(carrier, proof.outcomes, target_checks=proof.target_checks, scope=proof.scope, notes=proof.notes)
+
+
+def _section_field(carrier: CarrierWorkbook, rule: str, each: EachCriterion, subject: str, layout: SectionLayout) -> SelectedFields:
+    """Search the declared section, then bind the first value to the right of its label."""
+    sheets, scope = carrier.select_sheets(include=(subject,))
+    field = each.field
+    if field is None:
+        raise ValueError("section_requires_field")
+    point = f"{subject}/{field}"
+    searched = []
+    markers: list[EvidenceSource] = []
+    operand: tuple[WorksheetFacts, int, int] | None = None
+    for sheet in sheets:
+        grid = WorksheetFacts(sheet, carrier.file_version_id, carrier.uncomputed)
+        height, width = layout.window or (grid.max_row, grid.max_col)
+        height, width = min(height, grid.max_row), min(width, grid.max_col)
+        searched.append(grid.region(1, 1, height, width))
+        labels = [(cell.row, cell.column, compact(cell.value).casefold().rstrip(":：")) for row in sheet.iter_rows(max_row=height, max_col=width) for cell in row if cell.value is not None]
+        active = layout.continuation and not any(label in (layout.start, layout.end) for _, _, label in labels)
+        for r, c, label in labels:
+            if label == layout.start:
+                active = True
+                markers.append(grid.source(r, c, str(grid.physical(r, c))))
+            elif label == layout.end:
+                active = False
+            elif active and label == field.casefold() and operand is None:
+                operand = grid, r, c
+        if operand is not None and markers:
+            break
+    if operand is None or not markers:
+        locations = tuple(searched) or scope.searched_sources
+        return SelectedFields(
+            (),
+            (
+                violated_scope(
+                    carrier, point_id=point, requirement=f"{subject}须有{layout.start}的{field}字段", observation=f"未找到{subject}的{layout.start} {field}", rule_text=rule, sources=locations
+                ),
+            ),
+        )
+    grid, r, c = operand
+    label_fact = grid.read(r, c)
+    if isinstance(label_fact, Unread):
+        return SelectedFields(((point, carrier.translate_fact(label_fact)),))
+    _, _, _, edge = grid.bounds(r, c)
+    fact: RawFact[Any] = MissingSlot(ReadScope(total=1, checked=1, searched_sources=(grid.region(r, c, r, min(edge + layout.width, grid.max_col)),)))
+    for col in range(edge + 1, min(edge + layout.width, grid.max_col) + 1):
+        cell = grid.read(r, col)
+        if isinstance(cell, Read):
+            if compact(cell.raw).casefold().rstrip(":：") in (layout.start, layout.end, field.casefold()):
+                break
+            if is_blank_token(cell.raw):
+                continue
+        fact = cell
+        break
+    if isinstance(fact, MissingSlot) and carrier.source_format == "pdf":
+        fact = Unread(f"转换表未找到{field}数值，需核对原页。", label_fact.source)
+    return SelectedFields(((point, carrier.translate_fact(fact)),), (met_outcome(carrier, markers[0], label_fact.source),))

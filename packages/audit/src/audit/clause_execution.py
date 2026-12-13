@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from audit.proofs import Checkpoint, ImageReading, TextReading
+    from audit.proofs import Checkpoint, ImageReading, OpticalField, TextReading
     from audit.tools.scan_transcription import Manifest
 
 
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 class FrozenObservations:
     text_readings: tuple[TextReading, ...]
     image_readings: tuple[ImageReading, ...]
+    optical_fields: tuple[OpticalField, ...] = ()
 
 
 @dataclass

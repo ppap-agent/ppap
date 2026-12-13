@@ -7,11 +7,13 @@ from typing import Any
 import pytest
 from audit.contracts import EvidenceSource
 from audit.models import ExcelCell, ExcelRange, ExcelSheet
+from audit.proofs import NonEmptyExpect
 from audit.tools.audit_ir import RowFilter
 from audit.tools.layout_extractors import (
     ColumnBindSpec,
     FieldBindSpec,
     MissingSlot,
+    MissingTableHeader,
     Read,
     Unread,
     bind_fields,
@@ -391,6 +393,15 @@ def test_scan_required_column_missing_or_duplicated_returns_a_header_gap() -> No
     assert rows == () and not scope.is_complete
 
 
+def test_an_ambiguous_heading_cannot_mask_a_separate_missing_column() -> None:
+    ws = Workbook().active
+    assert ws is not None
+    ws.append(["序号", "序号", "项目"])
+    _, _, scope = scan_detail_rows(ws, file_version_id=FV, columns=PLAN_COLUMNS, required_columns=("no", "item", "tol"))
+    (gap,) = scope.unread
+    assert isinstance(gap, MissingTableHeader) and gap.missing == ("tol",)
+
+
 def test_scan_a_header_merged_across_columns_is_one_column() -> None:
     ws = Workbook().active
     assert ws is not None
@@ -436,12 +447,8 @@ def test_scan_dvpr_sections_blank_template_rows_and_footer() -> None:
     ws["A9"], ws["B9"] = 3, "不应读到"
     columns = {"no": ColumnBindSpec(aliases=("序号",), exact=True), "item": ColumnBindSpec(aliases=("试验项目",)), "req": ColumnBindSpec(aliases=("要求",))}
 
-    def section(fields: Any) -> bool:
-        no = fields["no"]
-        return isinstance(no, Read) and isinstance(no.raw, str) and no.raw[:1] in "一二三"
-
     rows, _, scope = scan_detail_rows(
-        ws, file_version_id=FV, columns=columns, required_columns=("no", "item"), skip_pattern=section, anchor_columns=("no", "item"), stop_tokens=("编制", "批准", "合计")
+        ws, file_version_id=FV, columns=columns, required_columns=("no", "item"), row_filter=RowFilter(("no",), "numbered"), anchor_columns=("no", "item"), stop_tokens=("编制", "批准", "合计")
     )
     assert [row.row_index for row in rows] == [3, 5]
     assert read(rows[0].fields["req"]).raw == "/"
@@ -477,15 +484,15 @@ def test_scan_blank_physical_rows_are_skipped_but_merged_rows_are_not() -> None:
     assert read(rows[1].fields["no"]).raw == 0 and read(rows[1].fields["item"]).raw is False
 
 
-def test_scan_row_filter_drops_rows_without_counting_them() -> None:
+def test_identical_fields_do_not_make_a_merged_heading() -> None:
     ws = Workbook().active
     assert ws is not None
-    ws["A1"], ws["B1"] = "序号", "项目"
-    ws["A2"], ws["B2"] = 1, "keep"
-    ws["A3"], ws["B3"] = 2, "drop"
-    columns = {"no": ColumnBindSpec(aliases=("序号",), exact=True), "item": ColumnBindSpec(aliases=("项目",), exact=True)}
-    rows, _, scope = scan_detail_rows(ws, file_version_id=FV, columns=columns, required_columns=("no",), row_filter=RowFilter(("item",), lambda item: item.raw == "keep"))
-    assert [row.row_index for row in rows] == [2] and scope.total == 1
+    ws.append(["序号", "项目"])
+    ws.append(["备注"])
+    ws.merge_cells("A2:B2")
+    ws.append(["相同", "相同"])
+    rows, _, scope = scan_detail_rows(ws, file_version_id=FV, columns=PLAN_COLUMNS, required_columns=("no", "item"), skip_merged_heading=True)
+    assert [row.row_index for row in rows] == [3] and scope.total == 1
 
 
 def test_scan_error_uncomputed_and_unreadable_cells_are_unread_and_gap_the_row() -> None:
@@ -729,6 +736,6 @@ def test_a_filter_cannot_infer_non_applicability_from_an_unread_key() -> None:
     ws.append(["序号", "项目"])
     ws.append(["#DIV/0!", "拉伸"])
     ws.append([None, "#DIV/0!"])
-    rows, _, scope = scan_detail_rows(ws, file_version_id=FV, columns=PLAN_COLUMNS, required_columns=("no", "item"), row_filter=RowFilter(("no",), lambda key: bool(key.raw)))
+    rows, _, scope = scan_detail_rows(ws, file_version_id=FV, columns=PLAN_COLUMNS, required_columns=("no", "item"), row_filter=RowFilter(("no",), NonEmptyExpect()))
     assert [row.row_index for row in rows] == [2]
     assert not scope.is_complete

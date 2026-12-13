@@ -479,7 +479,7 @@ def test_flow_legend_distinguishes_crossing_connectors_from_row_content(chain, t
 def test_matching_cp_steps_does_not_confuse_step_10_with_110():
     from types import SimpleNamespace
 
-    from audit.checker_lib.nio.proof_shard_c import matching_cp_steps
+    from audit.kernel.process_register import matching_cp_steps
 
     def fake_row(op_no: str, op_name: str):
         data = {"operation_no": op_no, "operation_name": op_name}
@@ -525,8 +525,8 @@ def test_registered_score_clause_recomputes_the_same_row_and_frozen_extremum(cha
             ),
         ),
     )
-    assert "measurement_formula_bounds_mismatch" in ProofChecker.verify_clause_proof(forged, **options).errors
-    assert not ProofChecker.verify_clause_proof(forged, **options, review_of=baseline).ok
+    assert "measurement_formula_bounds_mismatch" in ProofChecker.check_evidence(forged, **options).errors
+    assert not ProofChecker.check_evidence(forged, **options, review_of=baseline).ok
     if identifier == "N02:4":
         # The detection rule would select 4 from the very same original scores.
         switched = ops.model_copy(update={"formula": PfmeaScoreFormula.MIN_DETECTION})
@@ -534,11 +534,11 @@ def test_registered_score_clause_recomputes_the_same_row_and_frozen_extremum(cha
         changed_check = point.model_copy(update={"expect": reversed_bound})
         changed_defect = forged.proof_points()[0].model_copy(update={"expect": InBoundsExpect(value=correct, **reversed_bound.model_dump())})
         rewritten = ClauseProof(target_checks=(changed_check,), outcomes=(Violated(defect=changed_defect),))
-        assert "field_criterion_mismatch" in ProofChecker.verify_clause_proof(rewritten, **options).errors
+        assert "field_criterion_mismatch" in ProofChecker.check_evidence(rewritten, **options).errors
         next_row = ops.description.model_copy(update={"locator": ops.description.locator.model_copy(update={"cell": "D12"})})
         adjacent = ops.model_copy(update={"description": next_row})
         misplaced = point.model_copy(update={"expect": point.expect.model_copy(update={"operands": adjacent})})
-        assert "measurement_formula_operand_mismatch" in ProofChecker.verify_clause_proof(baseline.model_copy(update={"target_checks": (misplaced,)}), **options).errors
+        assert "measurement_formula_operand_mismatch" in ProofChecker.check_evidence(baseline.model_copy(update={"target_checks": (misplaced,)}), **options).errors
     _change(chain, "N02", {column: wrong})
     failed = _verify(identifier, chain, "NG")
     assert failed.proof_points()[0].source.locator == point.locator
@@ -658,25 +658,28 @@ def test_n03_containment_uses_the_complete_field_from_each_original(chain, side,
     paths = {item.file_version_id: item.path for item in originals.values()}
     rule = next(row["rule_to_check"] for row in leaf_rules("蔚来", "N03")["rules"] if row["id"] == "N03:10")
     assert forged.status == "PASS"
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         forged, target_version=originals["N03"].file_version_id, allowed_versions=paths, rule_text=rule, text_reader=proof_text_reader(paths), field_criteria=_checker("N03:10").field_criteria
     )
     assert checked.errors == (("relation_comparison_mismatch",) if side == "both" else ("relation_operand_mismatch",))
 
 
-def test_n03_carries_every_performed_comparison_into_its_proof(chain):
-    from dataclasses import replace
-
+def test_n03_carries_every_performed_comparison_into_its_proof(chain, monkeypatch):
     originals, batch = chain
     registered = _checker("N03:10")
 
-    def drop_one_pair(doc, group):
-        proof = registered.check(doc, group)
+    from audit import clauses
+
+    derive = clauses._derive
+
+    def drop_one_pair(*args):
+        proof = derive(*args)
         assert isinstance(proof, ClauseProof) and proof.status == "PASS" and len(proof.relation_checks) == 3
         return proof.model_copy(update={"relation_checks": proof.relation_checks[:-1]})
 
     assert registered(originals["N03"], batch).status == "PASS"
-    incomplete = replace(registered, check=drop_one_pair)(originals["N03"], batch)
+    monkeypatch.setattr(clauses, "_derive", drop_one_pair)
+    incomplete = registered(originals["N03"], batch)
     assert incomplete.status == "ERR"
 
 

@@ -157,7 +157,7 @@ def test_comparison_read_error_retains_the_actual_read_count(tmp_path, monkeypat
     # Reading a previously located cell a second time adds a read, but not a second source.
     source = evidence_source(path.name, {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}, TITLE)
     reading = VisualReading({}, frozenset(), (source,))
-    monkeypatch.setattr("audit.checkers.uaes.U02.checker.read_visual_fields", lambda *args, **kwargs: (reading, ReadAbort(Decision.ERR, "读取中断")))
+    monkeypatch.setattr("audit.kernel.signatures.read_visual_fields", lambda *args, **kwargs: (reading, ReadAbort(Decision.ERR, "读取中断")))
     result = comparison(path)
     assert (result.status, result.checks_performed) == ("ERR", 6)
     assert len(result.evidence.sources) == 5
@@ -214,8 +214,10 @@ def test_unlocated_measurement_cannot_borrow_its_requirement(tmp_path, monkeypat
     book.active["D3"] = 28
     book.save(path)
     book.close()
-    original = inspection.cell_site
-    monkeypatch.setattr(inspection, "cell_site", lambda tables, sheet, row, column: None if (row, column) == (3, 4) else original(tables, sheet, row, column))
+    from audit.kernel import inspection as inspection_proofs
+
+    original = inspection_proofs.cell_site
+    monkeypatch.setattr(inspection_proofs, "cell_site", lambda tables, sheet, row, column: None if (row, column) == (3, 4) else original(tables, sheet, row, column))
     result = inspection.clause_2(path)
     assert result.status == "UNABLE"
     (gap,) = points_with(result, "measurement-outside")

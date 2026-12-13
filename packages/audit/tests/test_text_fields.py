@@ -5,14 +5,13 @@ from types import SimpleNamespace
 
 import documents.ai as ai
 import pytest
-from audit.checker_lib.uaes.msa import Report, read_statements
+from audit.checker_lib.uaes.msa import read_statements
 from audit.checker_lib.uaes.score_descriptions import EFFECT, _read_descriptions
-from audit.checkers.uaes.U05.checker import _GRR_MAX, _GRR_WITHOUT_APPROVAL, _NDC_MIN
 from audit.engine.runtime import bind_runtime
 
 
 def _studies(texts):
-    return read_statements([Report("GRR", None, "study", conclusions=texts)], approved_grr=_GRR_WITHOUT_APPROVAL, reject_grr=_GRR_MAX, minimum_ndc=_NDC_MIN)
+    return read_statements(("conclusion", text) for text in texts)
 
 
 @pytest.mark.parametrize("role,number", [("conclusion", 25), (EFFECT, 33)])

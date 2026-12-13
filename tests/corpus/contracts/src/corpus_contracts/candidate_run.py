@@ -29,10 +29,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from audit.standard_suites import _load_leaf, predefined_directory_suites
 from documents.model_access import model_access_scope, platform_model_access
@@ -67,6 +70,31 @@ def candidates(directory: Path) -> tuple[list[Any], dict[str, Any]]:
         raise SystemExit(f"不是检查程序目录：{directory}")
     found = [candidate(leaf) for leaf in leaves]
     return [suite for suite, _ in found], found[0][1]
+
+
+@contextmanager
+def _local_catalog(directory: Path, suites, installed):
+    """Install reviewed local declarations in this CLI process only, never from a submitted round."""
+    catalog = dict(installed)
+    modules = {}
+    for suite in suites:
+        key = suite.source_path
+        catalog[key] = suite
+        if suite.program_files == installed[key].program_files:
+            continue
+        leaf = directory if (directory / "checker.py").is_file() else directory / suite.source_entry
+        name = f"audit.checkers.{key.replace('/', '.')}.checker"
+        spec = importlib.util.spec_from_file_location(name, leaf / "checker.py")
+        if spec is None or spec.loader is None:
+            raise ValueError("candidate_module_unavailable")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        modules[name] = module
+    if modules:
+        with patch.dict(sys.modules, modules), patch("audit.standard_suites.predefined_directory_suites", return_value=tuple(catalog.values())):
+            yield catalog
+    else:
+        yield catalog
 
 
 def benchmark_batches(directory: Path) -> list[tuple[str, Batch]]:
@@ -112,7 +140,6 @@ def main(argv: list[str] | None = None) -> int:
 
         pymupdf.set_messages(stream=sys.stderr)
     suites, installed = candidates(args.leaf.resolve())
-    replaced = {**installed, **{suite.source_path: suite for suite in suites}}
     if args.benchmark:
         runs = benchmark_batches(args.benchmark.resolve())
         unknown = set(args.batch) - {name for name, _ in runs}
@@ -130,20 +157,21 @@ def main(argv: list[str] | None = None) -> int:
     clauses = {row["id"] for suite in suites for row in json.loads(suite.files["rules.json"])["rules"]}
     for name, batch in runs:
         # The audit runs under the platform model, as a frozen run does; recognition reads it from the environment either way.
-        with model_access_scope(platform_model_access):
-            found = [{**row, "batch": name} for row in run_batch(batch, replaced)]
-        rows = [row for row in found if row["kind"] == "finding" and row["clause"] in clauses]
+        with _local_catalog(args.leaf.resolve(), suites, installed) as replaced, model_access_scope(platform_model_access):
+            found = [{**row, "batch": name} for row in run_batch(batch, replaced, allow_partial_trial=args.benchmark is not None)]
+        rows = [row for row in found if row["kind"] in {"finding", "checker_trial"} and row["clause"] in clauses]
         # Files recognition left out of the audit go to stderr, so stdout stays the findings alone.
         for row in found:
             if row["kind"] == "recognition" and row["state"] not in {"matched", "reference"}:
                 print(f"未进入审核：{row['source']}\t{row['state']}\t类型 {row['document_type'] or '未知'}\t{'、'.join(row['notices']) or '无提示'}", file=sys.stderr)
+        readiness = batch_recognition([row["state"] for row in found if row["kind"] == "recognition"])
+        if readiness != READY:
+            note = "已匹配文件的检查仅计入逐文件试跑" if rows else "未执行整批审核"
+            print(f"{name}：{readiness}；{note}。", file=sys.stderr)
+        elif not rows:
+            print(f"{name}：候选检查程序没有对这批文件给出结论。", file=sys.stderr)
         if args.benchmark:
             # A benchmark run keeps how each file was taken and how long it was checked, to read against the expected rows.
-            receipts = {row["source"]: row["state"] for row in found if row["kind"] == "recognition"}
-            readiness = batch_recognition([receipts.get(str(path.relative_to(REPO_ROOT))) for path in (*batch.files, *batch.others, *batch.references)])
-            if readiness != READY:
-                print(f"{name}：{readiness}；已匹配文件的检查仅计入逐文件试跑。", file=sys.stderr)
-                rows = [{**row, "kind": "checker_trial"} for row in rows]
             rows += [row for row in found if row["kind"] in {"recognition", "timing"}]
         if args.json:
             sys.stdout.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
@@ -153,8 +181,6 @@ def main(argv: list[str] | None = None) -> int:
                 if row["kind"] in {"finding", "checker_trial"}:
                     label = "逐文件试跑 " if row["kind"] == "checker_trial" else ""
                     print(f"{label}{row['source']}\t{row['clause']}\t{row['status']}\t{row['reason'][:200]}")
-        if not any(row["kind"] in {"finding", "checker_trial"} for row in rows):
-            print(f"{name}：候选检查程序没有对这批文件给出结论，没有文件识别为它们的文件类型。", file=sys.stderr)
     return 0
 
 

@@ -160,7 +160,7 @@ def test_dimension_footer_binds_all_six_first_values_and_stops_at_the_next_label
     assert {c.field: c.locator.cell for c in proof.target_checks} == {"车型": "B9", "零件名称": "D9", "零件号": "F9", "供应商": "B10", "责任人": "D10", "日期": "Q401"}
     assert all(c.expect == NonEmptyExpect() for c in proof.target_checks)
     without_date = proof.model_copy(update={"target_checks": tuple(c for c in proof.target_checks if c.field != "日期")})
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         without_date, target_version="target", allowed_versions={"target"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"target": path}), review_of=proof
     )
     assert not checked.ok
@@ -266,6 +266,21 @@ def test_status_belongs_to_its_task_not_its_header_or_the_next_task(tmp_path, ne
     assert len(defects) == 1 and defects[0].kind == expected_kind
     if not next_row:
         assert defects[0].source.locator.cell == "B2"
+
+
+@pytest.mark.parametrize(("material", "component", "expected"), [("ISO9001", None, "PASS"), (None, "ISO9001", "NG")])
+def test_certification_belongs_to_the_material_supplier(tmp_path, material, component, expected):
+    book = Workbook()
+    _supplier(book, 0)
+    sheet = book.active
+    sheet["N1"], sheet["O1"] = "部件供应商名称", sheet["H1"].value
+    sheet["H2"], sheet["N2"], sheet["O2"] = material, "供应商B", component
+    path = tmp_path / "supplier.xlsx"
+    book.save(path)
+    book.close()
+    rule = next(r for r in leaf_rules("理想", "L04")["rules"] if r["id"] == "L04:2")
+    proof = _proof(Original("original", path), "L04:2", rule["rule_to_check"])
+    assert proof.status == expected
 
 
 @pytest.mark.parametrize(("clause_id", "cell"), [("L04:2", "H2"), ("L04:4", "M2")])
@@ -414,7 +429,7 @@ def test_l06_each_printed_header_binds_its_own_rows(tmp_path, index, role, other
     assert defect.source.locator.cell == "B2"
     assert gap.sources[0].locator.cell == "A3"
     omitted = proof.model_copy(update={"target_checks": proof.target_checks[2:]})
-    assert not ProofChecker.verify_clause_proof(
+    assert not ProofChecker.check_evidence(
         omitted, target_version="target", allowed_versions={"target"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"target": path}), review_of=proof
     ).ok
 
@@ -563,9 +578,7 @@ def test_l06_one_proved_failure_cannot_hide_another_row(tmp_path):
     incomplete = proof.model_copy(update={"outcomes": proof.outcomes[:1]})
     assert incomplete.status == "NG"
 
-    checked = ProofChecker.verify_clause_proof(
-        incomplete, target_version="original", allowed_versions={"original"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"original": source})
-    )
+    checked = ProofChecker.check_evidence(incomplete, target_version="original", allowed_versions={"original"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"original": source}))
     assert "checkpoint_not_satisfied" in checked.errors
 
 
@@ -649,9 +662,7 @@ def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, mo
     assert not converted.exists() and not auxiliary.exists()
 
 
-def test_l04_approval_cannot_redefine_the_allowed_status_or_omit_a_checked_row(tmp_path):
-    from dataclasses import replace
-
+def test_l04_approval_cannot_redefine_the_allowed_status_or_omit_a_checked_row(tmp_path, monkeypatch):
     from audit.checkers.li.L04.checker import clause_4
     from audit.proofs import InSetExpect, Met, TargetDefect, Violated
 
@@ -676,20 +687,25 @@ def test_l04_approval_cannot_redefine_the_allowed_status_or_omit_a_checked_row(t
     changed = first.model_copy(update={"expect": wrong})
     defect = TargetDefect(point_id=first.point_id, field=first.field, source=source, actual="Y", expect=wrong, rule_quote=first.rule_quote)
     forged = ClauseProof(target_checks=(changed,), outcomes=(Violated(defect=defect),))
-    assert not ProofChecker.verify_clause_proof(forged, **options, field_criteria=clause_4.field_criteria).ok
-    assert not ProofChecker.verify_clause_proof(forged, **options, review_of=baseline).ok
+    assert not ProofChecker.check_evidence(forged, **options, field_criteria=clause_4.field_criteria).ok
+    assert not ProofChecker.check_evidence(forged, **options, review_of=baseline).ok
     missing_witness = baseline.model_copy(update={"outcomes": tuple(o for o in baseline.outcomes if isinstance(o, Violated))})
-    assert not ProofChecker.verify_clause_proof(missing_witness, **options, review_of=baseline).ok
+    assert not ProofChecker.check_evidence(missing_witness, **options, review_of=baseline).ok
 
     # The checker read both target cells. Discarding a row during assembly must not publish a result.
-    def dropping_row(doc, group):
-        current = clause_4.check(doc, group)
+    from audit import clauses
+
+    derive = clauses._derive
+
+    def dropping_row(*args):
+        current = derive(*args)
         proof = current.proof if isinstance(current, PreparedProof) else current
         kept = next(c for c in proof.target_checks if c.locator.cell == "M2")
         good = next(o for o in proof.outcomes if isinstance(o, Met) and any(s.locator == kept.locator for s in o.witnesses))
         return ClauseProof(target_checks=(kept,), outcomes=(good,))
 
-    assert replace(clause_4, check=dropping_row)(original, batch).status == "ERR"
+    monkeypatch.setattr(clauses, "_derive", dropping_row)
+    assert clause_4(original, batch).status == "ERR"
 
 
 @pytest.mark.parametrize("claim", ["extra_unread_row", "replace_threshold_with_question", "reconfirm_readable_value"])
@@ -721,7 +737,7 @@ def test_review_cannot_reopen_two_verified_l06_processes_without_a_frozen_obliga
         proposed = ClauseProof(outcomes=(first, second), fact_questions=(question,))
 
     assert proposed.status == "UNABLE"
-    checked = ProofChecker.verify_clause_proof(
+    checked = ProofChecker.check_evidence(
         proposed, target_version="target", allowed_versions={"target"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"target": path}), review_of=baseline
     )
     assert not checked.ok

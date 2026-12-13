@@ -49,7 +49,7 @@ def verified(item, target, batch=None):
     versions = {*originals, *(source.file_version_id for source in proof.cited_sources())}
     versions.update(version for point in proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
     rule_text = next(clause.text for clause in preset_rule("UAES", "U08").clauses if clause.id == item.clause_id)
-    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions=versions, rule_text=rule_text, text_reader=original_text)
+    checked = ProofChecker.check_evidence(proof, target_version=target.name, allowed_versions=versions, rule_text=rule_text, text_reader=original_text)
     assert checked.ok, checked.errors
     return proof
 

@@ -27,7 +27,7 @@ def verified(result, target, **peers):
         observed = resolve(originals[version], locator)
         return "\n".join(observed.values) if observed.known else None
 
-    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=original_text)
+    checked = ProofChecker.check_evidence(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=original_text)
     assert checked.ok, checked.errors
     return proof
 

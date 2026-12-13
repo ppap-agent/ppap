@@ -55,7 +55,7 @@ def _missing_form(point_id: str, label: str, rule_text: str, sources: tuple[Evid
 class _Objects:
     """One execution-local projection; original files and business rules stay fixed."""
 
-    def __init__(self, audit: AuditInput, digest: str, cache: dict, policy: PswPolicy, optical: OpticalReads):
+    def __init__(self, audit: AuditInput, digest: str, cache: dict, policy: PswPolicy, optical: OpticalReads | None = None):
         self.policy = policy
         from documents.pdf.observations import valid_pdf_bbox
 
@@ -71,7 +71,7 @@ class _Objects:
         self.authorization_ambiguous: set[int] = set()
         self.roles: dict[int, bool | None] = {}
         self.facts: dict[int, dict[str, object]] = {}
-        self.optical = optical
+        self.optical = optical or OpticalReads(audit.audit_id, None)
         self.known: dict[tuple[int, str], Read[Any] | Unread | Exception] = cache.setdefault(("psw_fields", audit.audit_id, policy), {})
         self.page_bounds: dict[int, fitz.Rect] = {}
         self.sources: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
@@ -438,8 +438,8 @@ def prove_psw_pdf_rule(audit: AuditInput, rule_no: int, *, rule_text: str, cache
     if path.suffix.lower() != ".pdf" or not path.is_file():
         raise VisualFactsUnavailable("未取得本轮 PDF 原件。")
     digest = _source_identity(audit, cache)
-    objects = _Objects(audit, digest, cache, policy, optical or OpticalReads(audit.audit_id, None))
-    if optical is not None and optical.supplied is not None:
+    objects = _Objects(audit, digest, cache, policy, optical)
+    if objects.optical.supplied is not None:
         return objects.evaluate(rule_no, rule_text, today=today)
     from documents.ocr.env import ocr_policy_identity
 

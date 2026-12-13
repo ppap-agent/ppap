@@ -1,37 +1,12 @@
-"""Sheet and field selectors for capacity, issue and annual reports."""
+"""生产系统产能评估表的列名与表头版式。"""
 
-from __future__ import annotations
+from typing import Literal
 
-from collections.abc import Sequence
-from typing import Any, Literal
-
-from openpyxl.worksheet.worksheet import Worksheet
-
-from audit.checker_lib.capacity import CONCLUSION, FOLLOW_UP, RISK
-from audit.checker_lib.report_headers import ANNUAL_ANCHORS, absent_header
-from audit.proofs import (
-    ReadScope,
-)
-from audit.tools.audit_ir import RawFact
-from audit.tools.carrier_proofs import (
-    CarrierWorkbook,
-    SelectedRows,
-    undetermined_unread,
-    violated_scope,
-)
-from audit.tools.compare import compact
+from audit.kinds import PpapDocumentType
+from audit.tools.carrier_proofs import KeyTableLayout
 from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec
 
 CAPACITY_BLANK = ("none", "nan")
-ISSUE_BLANK = ("none", "na", "nan")
-
-
-def first_sheet(carrier: CarrierWorkbook, include: Sequence[str], exclude: Sequence[str] = ()) -> tuple[Worksheet | None, ReadScope]:
-    sheets, scope = carrier.select_sheets(include=include, exclude=exclude)
-    if sheets:
-        return sheets[0], scope
-    assert carrier.workbook is not None
-    return (carrier.workbook.worksheets[0] if carrier.workbook.worksheets else None), scope
 
 
 def _spec(*aliases: str) -> ColumnBindSpec:
@@ -81,51 +56,14 @@ CAPACITY_HEADER = {
     "产能评估总体结论": field_spec("产能评估总体结论：", "产能评估总体结论", max_offset=12),
     "后续措施": field_spec("后续措施：", "后续措施", max_offset=20),
 }
-_NO_CAPACITY_ROWS = "产能数据区没有任何“线体/工序类别”数据行"
-
-
-def capacity_fields(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
-    sheet, scope = first_sheet(carrier, ("产能测试及评估",), _CAPACITY_SHEET_EXCLUDE)
-    if sheet is None:
-        return absent_header(carrier, roles, scope)
-    facts, _ = carrier.bind_fields(sheet, CAPACITY_HEADER, max_rows=20, max_cols=40, search_area="header")
-    return {role: facts[role] for role in roles}
-
-
-def capacity_rows(carrier: CarrierWorkbook, rule: str, roles: tuple[str, ...]) -> SelectedRows:
-    sheet, scope = first_sheet(carrier, ("产能测试及评估",), _CAPACITY_SHEET_EXCLUDE)
-    if sheet is None:
-        return SelectedRows((), (violated_scope(carrier, point_id="sheet", requirement="须有零件产能评估表", observation="未找到产能评估表", rule_text=rule, scope=scope),))
-    header = capacity_fields(carrier, (CONCLUSION, FOLLOW_UP)) if roles[1:] == RISK.fields else {}
-    table = carrier.required_table(sheet, {role: CAPACITY_COLUMNS[role] for role in roles}, roles, inherit_merged=(CAPACITY_ANCHOR,), anchor_columns=(CAPACITY_ANCHOR,))
-    scope = table.scope
-    if table.header_failure is not None:
-        defect = violated_scope(carrier, point_id="columns", requirement="表中须有" + "、".join(roles) + "列", observation=table.header_failure, rule_text=rule, scope=scope)
-        return SelectedRows((), (defect,), header=header)
-    if not table.rows:
-        if carrier.source_format == "pdf" or not scope.is_complete:
-            gap = undetermined_unread(carrier, point_id="rows", scope_label=CAPACITY_ANCHOR, reason="未能确认产能数据行", sources=scope.searched_sources)
-            return SelectedRows((), (gap,), header=header)
-        outcome = violated_scope(carrier, point_id="rows", requirement="产能数据区须有线体/工序类别数据行", observation=_NO_CAPACITY_ROWS, rule_text=rule, scope=scope)
-        return SelectedRows((), (outcome,), header=header)
-    return SelectedRows(tuple((f"{sheet.title}!R{row.row_index}", row) for row in table.rows), scope=scope, header=header)
-
-
-# ── N15 项目问题清单 ──────────────────────────────────────────────────────────────────────────────
-
-ISSUE_SHEET = "项目问题清单汇总"
-
-
-def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
-    sheets, scope = carrier.select_sheets(include=(ISSUE_SHEET,), content_anchors=(ISSUE_SHEET,), fallback_all=carrier.source_format == "pdf")
-    return (sheets[0] if sheets else None), scope
-
-
-# ── N16 零部件年度试验要求 ────────────────────────────────────────────────────────────────────────
-
-
-def annual_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
-    assert carrier.workbook is not None
-    named = tuple(sheet for sheet in carrier.workbook.worksheets if compact(sheet.title) == "表格")
-    sheets, scope = carrier.select_sheets(content_anchors=ANNUAL_ANCHORS)
-    return named or sheets, scope
+LAYOUT = KeyTableLayout(
+    PpapDocumentType.PLANT_CAPACITY_EVALUATION_REPORT,
+    "产能测试及评估",
+    CAPACITY_ANCHOR,
+    _CAPACITY_SHEET_EXCLUDE,
+    tuple(CAPACITY_HEADER.items()),
+    tuple(CAPACITY_COLUMNS.items()),
+    written_key_only=False,
+    header_cols=40,
+    fallback="first",
+)
