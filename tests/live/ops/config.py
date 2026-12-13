@@ -32,6 +32,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import run as o1
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 NAMESPACE = "ppap-test"
@@ -217,16 +219,10 @@ def _running() -> list[tuple[str, str]]:
 
 
 def _identity(commit: str) -> dict:
-    sys.path.insert(0, str(HERE))
-    import run as o1  # the O1 runner's version and image check
-
     return o1._deployed(commit)
 
 
 def _contracts(run: Path, commit: str) -> dict:
-    sys.path.insert(0, str(HERE))
-    import run as o1
-
     o1.TEST_FILES, o1.CONTRACT_TESTS = TEST_FILES + ("apps/api/tests/test_ops_usage.py",), CONTRACT_TESTS
     return o1._contract_tests(run, commit, commit)
 

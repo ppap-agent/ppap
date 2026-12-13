@@ -316,6 +316,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(HERE))
     os.umask(0o077)
     main()

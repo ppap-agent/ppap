@@ -32,11 +32,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import config as o3
+import run as o1
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-sys.path.insert(0, str(HERE))
-import config as o3  # noqa: E402  the O3 runner: identity, cluster reads, plaintext check
-import run as o1  # noqa: E402  the O1 runner: contract tests on the tested commit
 
 NAME = "FEISHU_TRIAL_QUOTA_OVERRIDES"
 # A round still queued or running this long after it was created is stuck, not in progress (no round runs this long).
