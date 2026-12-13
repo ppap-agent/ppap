@@ -356,9 +356,9 @@ UNFINISHED_WORK = """
         UNION ALL
         SELECT CASE WHEN j.audit_round_id IS NOT NULL THEN 'audit' WHEN j.kind IN ('file_validation', 'file_analysis') THEN j.kind ELSE 'other' END,
                j.id, j.tenant_id,
-               COALESCE(r.created_by, CASE WHEN j.payload->>'initiating_user_id' ~* '^[0-9a-f-]{36}$' THEN (j.payload->>'initiating_user_id')::uuid END),
+               COALESCE(r.created_by, CASE WHEN j.payload->>'initiating_user_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (j.payload->>'initiating_user_id')::uuid END),
                COALESCE(r.created_at, j.created_at), j.status = 'queued', COALESCE(r.deep_mode, false), j.audit_round_id,
-               CASE WHEN j.payload->>'source_file_version_id' ~* '^[0-9a-f-]{36}$' THEN (j.payload->>'source_file_version_id')::uuid END
+               CASE WHEN j.payload->>'source_file_version_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (j.payload->>'source_file_version_id')::uuid END
         FROM engine.jobs j LEFT JOIN product.audit_rounds r ON r.id = j.audit_round_id
         WHERE j.status IN ('queued', 'leased') AND j.payload ? 'model_identity'
           AND (j.audit_round_id IS NULL OR j.audit_round_id NOT IN (SELECT id FROM audits))

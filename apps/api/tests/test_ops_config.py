@@ -248,6 +248,66 @@ def test_the_work_a_model_switch_waits_for_is_listed_across_enterprises_and_coun
     assert client.get("/ops/running").json()["items"] == [] and client.get("/ops/config").json()["intake"]["unfinished"] == 0
 
 
+def _from_meego(conn, principal, round_id: str) -> None:
+    """Accept the round as a Feishu Project submission of the space."""
+    draft_id, approval_id = str(uuid.uuid4()), str(uuid.uuid4())
+    conn.execute("INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s, %s, 'audit_draft')", (draft_id, principal.tenant_id))
+    conn.execute(
+        """INSERT INTO product.audit_drafts (id, tenant_id, created_by, status, task_fingerprint, task_day, task_sequence, customer_preference)
+        VALUES (%s, %s, %s, 'accepted', 'fingerprint', current_date, 901, 'UAES')""",
+        (draft_id, principal.tenant_id, principal.user_id),
+    )
+    conn.execute(
+        "INSERT INTO product.meego_approvals (id, tenant_id, plugin_id, meego_tenant_key, project_key, scope, approved_by) VALUES (%s, %s, 'plugin', 'space-tenant', 'space', 'space', %s)",
+        (approval_id, principal.tenant_id, principal.user_id),
+    )
+    conn.execute(
+        """INSERT INTO product.meego_submissions (id, tenant_id, draft_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref,
+            input_revision, confirmation_basis_digest, target_count, state, approval_id, round_id, closed_at)
+        VALUES (%s, %s, %s, %s, 'plugin', 'space-tenant', 'member', 'work-item', 1, 'digest', 1, 'accepted', %s, %s, now())""",
+        (str(uuid.uuid4()), principal.tenant_id, draft_id, principal.user_id, approval_id, round_id),
+    )
+
+
+def test_feishu_project_work_names_its_member_and_entrance_and_nameless_work_still_shows(ops):
+    client, sign_in, _, store, settings, _ = ops
+    member = store.upsert_meego_member("isolated-dev-a", "plugin", "member", "王工")
+    nameless = store.upsert_meego_member("isolated-dev-a", "plugin", "someone")
+    with connect(settings, "migrator") as conn:
+        submitted = _audit(conn, member, "running", ("零件提交保证书.pdf",), minutes_ago=3, job="leased")
+        _from_meego(conn, member, submitted)
+        recognition = str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO engine.jobs(id, tenant_id, kind, payload, status) VALUES (%s, %s, 'file_analysis', %s, 'leased')",
+            (
+                recognition,
+                member.tenant_id,
+                Jsonb(
+                    {
+                        "model_identity": {},
+                        "task_id": str(uuid.uuid4()),
+                        "task_revision": 1,
+                        "candidate_rules": [],
+                        "initiating_user_id": nameless.user_id,
+                        "source_file_version_id": _file(conn, member, "控制计划.xlsx"),
+                    }
+                ),
+            ),
+        )
+        # A job whose payload names no person or file, of an enterprise this version does not know.
+        stray, unknown = str(uuid.uuid4()), str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO engine.jobs(id, tenant_id, kind, payload, status) VALUES (%s, %s, 'analysis', %s, 'queued')",
+            (stray, unknown, Jsonb({"model_identity": {}, "initiating_user_id": "not-a-uuid"})),
+        )
+    sign_in("alice")
+    items = {row["id"]: row for row in TypeAdapter(OpsRunning).validate_python(client.get("/ops/running").json())["items"]}
+    assert (items[submitted]["channel"], items[submitted]["initiator"], items[submitted]["files"]) == ("meego", "王工", ["零件提交保证书.pdf"])
+    assert (items[recognition]["kind"], items[recognition]["initiator"], items[recognition]["channel"], items[recognition]["files"]) == ("file_analysis", "发起人信息不可用", None, ["控制计划.xlsx"])
+    assert (items[stray]["kind"], items[stray]["tenant_key"], items[stray]["initiator"], items[stray]["files"]) == ("other", unknown, "发起人信息不可用", [])
+    assert client.get("/ops/config").json()["intake"]["unfinished"] == len(items) == 3
+
+
 def test_a_model_switch_waits_for_paused_intake_no_open_work_and_current_instances(ops):
     client, sign_in, put, store, settings, runtime = ops
     sign_in("alice")

@@ -35,12 +35,13 @@ TEST_FILES = ("apps/api/tests/test_ops_config.py",)
 CONTRACT_TESTS = (
     "apps/api/tests/test_ops_config.py::test_every_config_route_is_for_an_operators_own_web_sign_in",
     "apps/api/tests/test_ops_config.py::test_the_work_a_model_switch_waits_for_is_listed_across_enterprises_and_counted_once",
+    "apps/api/tests/test_ops_config.py::test_feishu_project_work_names_its_member_and_entrance_and_nameless_work_still_shows",
     "apps/api/tests/test_ops_config.py::test_a_model_switch_waits_for_paused_intake_no_open_work_and_current_instances",
 )
 SHOWN_SECONDS = 30
 STATES = {True: "排队中", False: "执行中"}
 # Work accepted and still queued or running, one row each: an audit (its own model jobs belong to it), or another model
-# job. Files and initiators as the enterprise's own pages name them.
+# job. Files by their original names; initiators as the enterprise names them (Feishu first, then Feishu Project).
 REFERENCE = r"""
 WITH active AS (SELECT id FROM product.audit_rounds WHERE execution IN ('queued', 'running')),
 x AS (
@@ -56,21 +57,22 @@ x AS (
     AND (j.audit_round_id IS NULL OR j.audit_round_id NOT IN (SELECT id FROM active))
 )
 SELECT json_build_object('rows', COALESCE(json_agg(json_build_object(
-  'id', x.id, 'kind', x.kind, 'tenant_key', t.external_key, 'queued', x.queued, 'deep_mode', x.deep_mode,
+  'id', x.id, 'kind', x.kind, 'tenant_key', COALESCE(t.external_key, x.tenant_id::text), 'queued', x.queued, 'deep_mode', x.deep_mode,
   'created_at', extract(epoch FROM x.created_at),
   'files', COALESCE((SELECT json_agg(fv.original_filename ORDER BY fv.original_filename) FROM product.round_inputs i
                      JOIN product.file_versions fv ON fv.id = i.file_version_id WHERE i.round_id = x.round_id AND i.role = 'target'),
                     (SELECT json_build_array(fv.original_filename) FROM product.file_versions fv WHERE fv.id::text = x.version AND fv.tenant_id = x.tenant_id),
                     '[]'::json),
   'initiator', COALESCE((SELECT NULLIF(i.display_name, '') FROM product.identities i
-                         WHERE i.user_id::text = x.user_id AND i.provider = t.provider AND (:'app' = '' OR i.app_id = :'app') AND i.tenant_key = t.external_key
-                         ORDER BY i.created_at, i.id LIMIT 1), '发起人信息不可用'),
+                         WHERE i.user_id::text = x.user_id AND i.tenant_key = t.external_key
+                         ORDER BY (i.provider = t.provider AND (:'app' = '' OR i.app_id = :'app')) DESC, i.display_name <> '' DESC, i.created_at, i.id
+                         LIMIT 1), '发起人信息不可用'),
   'channel', CASE WHEN x.round_id IS NULL THEN NULL
                   WHEN EXISTS (SELECT 1 FROM product.meego_submissions m WHERE m.round_id = x.round_id AND m.state = 'accepted') THEN 'meego'
                   ELSE 'other' END)), '[]'::json),
   'points_since', (SELECT COALESCE(sum(u.consumed_points), 0) FROM product.usage_events u JOIN product.tenants o ON o.id = u.tenant_id
                    WHERE o.external_key = :'own' AND u.created_at >= to_timestamp(:'since'::double precision)))
-FROM x JOIN product.tenants t ON t.id = x.tenant_id;
+FROM x LEFT JOIN product.tenants t ON t.id = x.tenant_id;
 """
 LIST = r"""(await (async () => {
   const end = Date.now() + 31000

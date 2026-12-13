@@ -62,7 +62,7 @@ function failureText(failure: Failure, items?: Item[]): ReactNode {
     case 'config_invalid': return `这些配置的值不能用：${names}。没有保存。`
     case 'config_name_unknown': return `后台不管理这些配置：${names}。`
     case 'model_check_failed': return `用新配置调用${(failure.models || []).map(model => ({text: '文本模型', vision: '识图模型', coding: '深度模式模型'} as Record<string, string>)[model] || model).join('、')}没有成功，没有保存。请核对端点、模型和密钥。`
-    case 'execution_switch_not_ready': return <>改模型、端点或推理强度会改变已受理审核的执行环境，需要先暂停受理、等已受理的审核处理完、各服务都加载了当前修订。现在：{failure.paused ? '已暂停受理' : '还在受理'}，未处理完的审核 {failure.unfinished ?? 0} 项，未加载当前修订的服务 {failure.behind ?? 0} 个。</>
+    case 'execution_switch_not_ready': return <>改模型、端点或推理强度会改变已受理审核的执行环境，需要先暂停受理、等已受理的审核和文件检查处理完、各服务都加载了当前修订。现在：{failure.paused ? '已暂停受理' : '还在受理'}，未处理完的审核和文件检查 {failure.unfinished ?? 0} 项{failure.unfinished ? <>（<a href="/ops/running" className="text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go('/ops/running')}}}>查看</a>）</> : null}，未加载当前修订的服务 {failure.behind ?? 0} 个。</>
     case 'instances_not_current': return `还有 ${failure.behind ?? 0} 个服务没加载当前修订。各服务约 1 分钟内会加载，加载后再恢复受理。`
     case 'secret_confirmation_required': return '替换密钥需要再确认一次。'
     case 'web_session_required': case 'platform_operator_required': return '只有平台运营人员在网页登录后可以修改配置。'
