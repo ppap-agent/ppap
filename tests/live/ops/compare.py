@@ -128,7 +128,7 @@ def compare(run: Path) -> dict:
     keys = ("version_matches", "manifest_build_matches", "pods_match", "scripts_unchanged", "api_pod_running")
     evidence["前置"] = {key: (pre or {}).get(key) for key in (*keys, "contract_tests_pass", "contract_tests_on_tested_code", "pods_checked")}
     ready = bool(pre) and all(pre.get(key) for key in keys)
-    both(stories, "前置：版本、镜像、脚本、内存余量", ready, UNCLEAR)
+    both(stories, "前置：版本、镜像、脚本、API Pod 在运行", ready, UNCLEAR)
     both(stories, "前提合同测试", bool(pre) and bool(pre.get("contract_tests_pass")), OURS)
     if ready and pre.get("contract_tests_pass"):
         reached.append("前置")
@@ -273,7 +273,8 @@ def compare(run: Path) -> dict:
         o1.check("本企业按用户", _people(C["people"], detail.get("people") or []))
         row = next((row for row in (overview or {}).get("rows", []) if row["enterprise"] == own_mac), None)
         name_same = bool(name) and (row or detail).get("name") == name["name"]
-        o1.check("本企业名称与飞书客户端一致", name_same)
+        # Without the name the operator reads in Feishu nothing was compared: that is no product fault.
+        o1.check("本企业名称与飞书客户端一致", name_same, OURS if name else UNCLEAR)
         usage_ok = bool(usage) and usage.get("edition") and usage.get("current") and usage.get("terminal")
         o1.check("本企业 /usage 是新版且显示完", bool(usage_ok), UNCLEAR)
         free_same = False

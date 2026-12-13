@@ -1,7 +1,9 @@
 """Runner of the /ops live acceptance (apps/web/README.md「运营后台验收」O1, O1b); not part of CI.
 
-Run only after the tested commit is deployed and the owner has approved this one run. The page scripts are loaded from
-this repository on GitHub at the commit that holds them (it must be pushed) and checked against their SHA-256.
+Run only after the tested commit is deployed, the owner has approved this one run, and nothing else is deployed until
+`post`. In the built-in browser the operator is signed in to both /ops and the main site (open the site's root, not
+/usage). The page scripts are loaded from this repository on GitHub at the commit that holds them (it must be pushed)
+and checked against their SHA-256.
 One run, in order (DIR is a new folder; JS means: run what `snippet` prints with the browser tool's javascript call):
 
     run.py init --run DIR --commit TESTED     # run folder (0700), one-off HMAC key, the scripts' commit and digests
@@ -9,8 +11,8 @@ One run, in order (DIR is a new folder; JS means: run what `snippet` prints with
     run.py name --run DIR < name              # the enterprise name the operator sees in Feishu, kept as its HMAC
     (tab A) open https://ppap.icoastline.com/ops/runtime-config.json; JS first -> run.py own --run DIR <the answer>
     run.py ref --run DIR --mode A
-    (tab A) front it; one batch: navigate to https://ppap.icoastline.com/ops, then JS overview; while the answer is
-            'paused', call `await window.__opsLive.run('overview')` again
+    (tab A) front it and set its window to 1440x900; one batch: navigate to https://ppap.icoastline.com/ops, then JS
+            overview; while the answer is 'paused', call `await window.__opsLive.run('overview')` again
     run.py ref --run DIR --mode C; (tab A) JS own; (tab B, new, in the background) open /usage, JS usage; run.py ref D
     run.py ref --run DIR --mode E; (tab A) front it, JS foreign; run.py ref --run DIR --mode F
     run.py ref --run DIR --mode B
@@ -19,7 +21,7 @@ One run, in order (DIR is a new folder; JS means: run what `snippet` prints with
             run.py take --run DIR NAME <that file> (NAME usage for tab B)
     run.py post --run DIR
     run.py compare --run DIR                  # verdicts and the evidence to record, without names or keys
-    run.py clean --run DIR                    # once the verdicts are recorded
+    run.py clean --run DIR                    # once the verdicts are recorded; then reset tab A's window size
 
 No step is repeated: a failed step stops what depends on it and the run records it. Nothing prints names or keys.
 The contract tests need the schema database of tests/README.md「Schema」.
@@ -252,7 +254,11 @@ def take(run: Path, name: str, answer: Path) -> None:
     if name not in PAGE_RESULTS:
         sys.exit("take names one page result")
     content = json.loads(answer.read_text())
-    value = json.loads(json.loads(content[0]["text"]))
+    # The tool appends a line naming the page's origin after the answer; nothing else may follow it.
+    answer_text, end = json.JSONDecoder().raw_decode(content[0]["text"])
+    if content[0]["text"][end:].strip() not in ("", f"(captured at origin {SITE})"):
+        sys.exit("the saved answer has unexpected text after it")
+    value = json.loads(answer_text)
     if hashlib.sha256(value["text"].encode()).hexdigest() != value["sha256"]:
         sys.exit("the saved answer does not match its digest")
     (run / f"{name}.json").write_text(value["text"])
