@@ -157,8 +157,8 @@ function auditStatus(summary: Summary, reason: Reason): View {
     const tag = { text: conclusion, color: conclusionColors[conclusion] };
     const fixes = round.supplier_items ?? 0;
     const pending = summary.pending ?? 0;
-    const parts = [`第 ${round.number} 轮审核已完成`, audited_count == null ? '' : `已审核 ${audited_count} 份文件`,
-      reference_count ? `${reference_count} 份仅用于比对` : '', fixes ? `需修改 ${fixes} 处` : '', pending ? `有 ${pending} 项待判断` : ''];
+    const parts = [`第 ${round.number} 轮`, audited_count == null ? '' : `已检查 ${audited_count} 份文件`,
+      reference_count ? `${reference_count} 份仅用于比对` : '', fixes ? `需修改 ${fixes} 处` : '', pending ? `${pending} 项需人工判断` : ''];
     const written = writeback === 'pending' ? '正在将结果写入飞书。' : writeback === 'failed' ? '结果未写入飞书，请联系空间管理员。' : '';
     const detailsUnavailable = fixes > 0 && summary.items_round !== round.id;
     const details = detailsUnavailable ? '当前未读到整改明细，请刷新。' : '';

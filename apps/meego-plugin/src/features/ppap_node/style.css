@@ -9,10 +9,6 @@
 /* Audit status and details in the work-item form. */
 .ppap-node { box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; }
 .ppap-node > .ppap-submit { padding: 0; }
-/* Keep the action visible within the host frame while long feedback scrolls. */
-.ppap-web { max-height: 640px; }
-.ppap-web > *, .ppap-items-area > * { flex-shrink: 0; }
-.ppap-web > .ppap-items-area { flex-shrink: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
 .ppap-items-area { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
 .ppap-item-list .semi-list-item-body-main { min-width: 0; flex: 1; }
 .ppap-source { display: flex; align-items: baseline; gap: 8px; }
@@ -32,4 +28,4 @@
 .ppap-full-action { position: sticky; bottom: 0; margin-top: auto; padding: 8px 0; background: var(--semi-color-bg-0); border-top: 1px solid var(--semi-color-border); }
 .ppap-item { display: flex; flex-direction: column; gap: 2px; }
 
-.ppap-native-note { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.ppap-native-note { line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }

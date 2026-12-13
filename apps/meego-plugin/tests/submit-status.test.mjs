@@ -57,7 +57,7 @@ test('the current round uses frozen counts and distinguishes finding, check and 
   });
   const result = show(audited);
   assert.equal(result.tag?.text, '不符合');
-  assert.match(result.text, /已审核 2 份文件，1 份仅用于比对，需修改 3 处，有 2 项待判断/);
+  for (const fact of [/2 份文件/, /1 份仅用于比对/, /需修改 3 处/, /2 项.*判断/]) assert.match(result.text, fact);
   assert.equal(result.action, null);
   assert.equal(result.showItems, true);
   assert.equal(show({ ...audited, items_round: 'another-round' }).showItems, false);

@@ -31,7 +31,7 @@ export function Frame({ at, children, action = null }: { at: Layout; children: R
       {action && <div className="ppap-full-action">{action}</div>}
     </section>;
   }
-  return <section className="ppap-node ppap-web" aria-label="PPAP 审核">{children}</section>;
+  return <section className="ppap-node" aria-label="PPAP 审核">{children}</section>;
 }
 
 export function Head({ shown, behind, children = null }: { shown: View; behind: boolean; children?: ReactNode }) {

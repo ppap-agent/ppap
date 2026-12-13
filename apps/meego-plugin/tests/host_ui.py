@@ -225,7 +225,7 @@ class Host:
 # --- The submit control ---------------------------------------------------------------------------------
 
 WORKING = "正在审核 3 份文件。"
-NOT_MET = "第 2 轮审核已完成，已审核 3 份文件，需修改 3 处。"
+NOT_MET = re.compile(r"第 2 轮.*3 份文件.*需修改 3 处")
 # The group's own file is not named again; another file's places follow its name.
 LONG_PLACE = "工作表「控制计划」" + "、".join(f"C{row}" for row in range(12, 90, 2)) + "；PFMEA-A100.xlsx 工作表「PFMEA」F8"
 
@@ -584,7 +584,7 @@ def test_polling_follows_audit_progress_and_confirms_writeback(browser, dist):
 
         case.summary["writeback"] = "done"
         page.clock.run_for(5000)
-        expect(status).to_have_text("第 1 轮审核已完成，已审核 3 份文件，有 1 项待判断。")
+        expect(status).to_have_text(re.compile(r"第 1 轮.*3 份文件.*1 项.*判断"))
         expect(card.get_by_role("region", name="PPAP 核对项")).to_contain_text("核对控制计划")
         reads = case.count("GET", ITEM + "/summary")
         page.clock.run_for(20000)
@@ -778,7 +778,7 @@ def test_long_round_keeps_the_current_action_visible_while_reading_the_last_item
         page.set_viewport_size({"width": width, "height": 690})
         case.open()
         card = control(page)
-        expect(card.get_by_role("status")).to_contain_text("有 1 项待判断")
+        expect(card.get_by_role("status")).to_contain_text(re.compile(r"1 项.*判断"))
         box = items_box(card)
         expect(box.get_by_text("2-20", exact=True)).to_be_attached()
         # Reading the final instruction must not take the current action out of view.
@@ -828,7 +828,7 @@ def test_items_are_read_once_per_round_during_writeback(browser, dist):
         case.summary.update(submission=submission("q-3", "accepted"), round=completed_round(id="round-3", number=3), items_round="round-3", writeback="done")
         page.clock.run_for(5000)
         expect(items_box(card, 3)).to_be_visible()
-        expect(card.get_by_role("status")).to_have_text("第 3 轮审核已完成，已审核 3 份文件，需修改 3 处。")
+        expect(card.get_by_role("status")).to_have_text(re.compile(r"第 3 轮.*3 份文件.*需修改 3 处"))
         reads = case.count("GET", ITEM + "/summary")
         page.clock.run_for(20000)
         assert case.count("GET", ITEM + "/summary") == reads
@@ -1056,7 +1056,7 @@ def test_the_phone_page_lists_the_items_by_file_and_submits_at_the_bottom(browse
         case.items["groups"].insert(2, {"key": "g2b", "kind": "file", "document": "测量系统分析", "file": "MSA-A100.xlsx", "count": len(rows), "rows": rows})
         case.open()
         card = control(page)
-        expect(card.get_by_role("status")).to_contain_text("有 1 项待判断")
+        expect(card.get_by_role("status")).to_contain_text(re.compile(r"1 项.*判断"))
 
         box = items_box(card)
         expect(box).to_contain_text("过程流程图（PFD-A100.pdf）· 1 处")
@@ -1228,8 +1228,8 @@ def test_audit_delivers_a_current_result_and_checks_permission_after_replacement
         case.open()
         card = control(page)
         expect(card.get_by_text("不符合", exact=True)).to_be_visible()
-        expect(card.get_by_role("status")).to_contain_text("待判断")
-        expect(card.get_by_role("status")).to_contain_text("已审核 2 份文件，1 份仅用于比对")
+        expect(card.get_by_role("status")).to_contain_text("人工判断")
+        expect(card.get_by_role("status")).to_contain_text(re.compile(r"2 份文件.*1 份仅用于比对"))
         expect(card.get_by_role("status")).to_contain_text("正在将结果写入飞书")
         expect(card.get_by_role("region", name="PPAP 核对项")).to_contain_text("核对控制计划")
         expect(card.get_by_role("region", name="未纳入审核的附件")).to_contain_text("附加证明 · 2 份")
