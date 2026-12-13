@@ -66,6 +66,7 @@ export type Summary = {
     here: boolean;
     label?: string;
     label_key?: string;
+    unaudited_fields?: { name: string; count: number }[];
     opinion?: string;
     conclusion?: string;
     checks?: string;

@@ -567,6 +567,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             except MeegoError:
                 pass
         if here:
+            if others := seen.listed["others"]:
+                result["unaudited_fields"] = [{"name": field["name"] or field["field_key"], "count": field["count"]} for field in others]
             try:
                 result.update(client.native_opinion(user, item, target["key"]))
             except MeegoError:

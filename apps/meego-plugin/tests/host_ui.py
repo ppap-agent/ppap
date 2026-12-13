@@ -1669,12 +1669,13 @@ def test_native_review_refreshes_recognition_and_preserves_the_finished_opinion(
             mode="readonly",
             node={"id": "node_review", "state": "ongoing"},
             field_conclusion="待审核",
-            review={"pending": 1, "state": "ongoing", "here": True, "label_key": "native_approval"},
+            review={"pending": 1, "state": "ongoing", "here": True, "label_key": "native_approval", "unaudited_fields": [{"name": "附加证明", "count": 2}]},
         )
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_contain_text("进行中")
         expect(card).to_contain_text("未读到 PPAP 核对项")
+        expect(card.get_by_role("region", name="未纳入预审的附件")).to_contain_text("附加证明 · 2 份")
 
         case.summary["review"].update(label="有条件接受", checks="核对控制计划")
         change_field(page, "native_approval")
