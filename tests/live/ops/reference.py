@@ -25,7 +25,8 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 DEADLINE_SECONDS, STATEMENT_MS = 780, 120000
 # Memory: this run starts only with 256 MiB free in the container, keeps 128 MiB of that for the service, and ends
 # itself when its resident memory passes the rest (a limit on virtual memory would refuse loading the product code).
-HEADROOM, SPARE, UNLIMITED = 256 * 2**20, 128 * 2**20, 2**30
+# The container itself must also keep 64 MiB: a full container may be restarted as a whole (memory.oom.group).
+HEADROOM, SPARE, UNLIMITED, FLOOR = 256 * 2**20, 128 * 2**20, 2**30, 64 * 2**20
 
 
 def _headroom() -> int:
@@ -44,11 +45,12 @@ def _resident() -> int:
 
 
 def _watch(cap: int) -> None:
-    """End this run as soon as its resident memory passes `cap`; the kernel also kills it first (oom_score_adj)."""
+    """End this run as soon as its resident memory passes `cap` or the container has less than FLOOR left; the kernel
+    would also kill it first (oom_score_adj)."""
 
     def loop() -> None:
         while True:
-            if _resident() > cap:
+            if _resident() > cap or _headroom() < FLOOR:
                 sys.stdout.write(json.dumps({"ok": False, "stage": "memory", "error": "over_cap"}))
                 sys.stdout.flush()
                 os._exit(0)
@@ -306,4 +308,9 @@ def run(config: dict) -> dict:
 if __name__ == "__main__":
     answer = run(CONFIG)  # noqa: F821 - the runner's first line
     answer["peak_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    try:
+        with open("/sys/fs/cgroup/memory.oom.group") as handle:
+            answer["oom_group"] = handle.read().strip()
+    except OSError:
+        answer["oom_group"] = None
     sys.stdout.write(json.dumps(answer, ensure_ascii=False, sort_keys=True))
