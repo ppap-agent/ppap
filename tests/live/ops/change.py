@@ -141,7 +141,7 @@ SNIPPETS = {
   const read = async path => { const r = await fetch(api + path, {credentials: 'include', cache: 'no-store'}); return {status: r.status, body: await r.text()}; };
   const [me, current, revisions] = await Promise.all(['/me', '/ops/config', '/ops/config/revisions'].map(read));
   const page = location.pathname === '/ops/config' ? document.body.innerText : '';
-  return JSON.stringify({me, current, revisions, page, asked_to_sign_in: page.includes('修改配置要在 30 分钟内登录过'), captured_at: Date.now() / 1000});
+  return JSON.stringify({me, current, revisions, page, asked_to_sign_in: page.includes('请重新登录后再保存'), captured_at: Date.now() / 1000});
 })()
 """,
     # In an /ops tab: the overview's free points of every enterprise.
@@ -365,6 +365,14 @@ def leak(run: Path, name: str) -> None:
     text = data["revisions"]["body"] + "\n" + data["current"]["body"]
     deployments, configmaps, _ = o3._live()
     names, from_secret = o3._injected(deployments, configmaps)
+    # The check reads secret values from the containers' injected environment: every secret set in the configuration
+    # must be injected there, or the check would pass without looking for it (as once the deployment stops injecting them).
+    current = json.loads(data["current"]["body"]) if data["current"]["status"] == 200 else {}
+    unseen = {item["name"] for item in current.get("items", []) if item.get("secret") and item.get("set")} - from_secret
+    if not current or unseen:
+        _write(run / f"leak-{name}.json", {"checked": 0, "hits": 0, "unseen_secrets": len(unseen)})
+        print(json.dumps({"plaintext_checked_in": 0, "unseen_secrets": len(unseen)}))
+        return
     hits = checked = 0
     for target in ("api", "worker"):
         pod = next((p for p, c in sorted(o3._running()) if c == target), None)
