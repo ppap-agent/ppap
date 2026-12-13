@@ -1,25 +1,28 @@
 """Runner of the /ops live acceptance (apps/web/README.md「运营后台验收」O1, O1b); not part of CI.
 
-Run only after the tested commit is deployed and the owner has approved this one run. One run, in order:
+Run only after the tested commit is deployed and the owner has approved this one run. The page scripts are loaded from
+this repository on GitHub at the commit that holds them (it must be pushed) and checked against their SHA-256.
+One run, in order (DIR is a new folder; JS means: run what `snippet` prints with the browser tool's javascript call):
 
-    run.py init --run DIR --commit SHA        # run folder (0700) and a one-off HMAC key
-    run.py pre --run DIR                      # version, every pod's image, contract tests, one API pod and its headroom
-                                              # (the contract tests need the schema database of tests/README.md「Schema」)
+    run.py init --run DIR --commit TESTED     # run folder (0700), one-off HMAC key, the scripts' commit and digests
+    run.py pre --run DIR                      # version and every pod's image; contract tests on TESTED; API pod headroom
     run.py name --run DIR < name              # the enterprise name the operator sees in Feishu, kept as its HMAC
-    (page) inject capture.js into the signed-in /ops tab, no reload; run.py own --run DIR <__opsLive.ownMac>
+    (tab A) open https://ppap.icoastline.com/ops/runtime-config.json; JS first -> run.py own --run DIR <the answer>
     run.py ref --run DIR --mode A
-    (page) reload /ops and inject capture.js in one batch, start 'overview'; take 'overview'
-    run.py ref --run DIR --mode C; (page) 'own', take 'own'; /usage tab with usage-own.js, take 'usage'; ref D
-    run.py ref --run DIR --mode E; (page) 'foreign', take 'foreign' and 'page-state'; ref F
+    (tab A) front it; one batch: navigate to https://ppap.icoastline.com/ops, then JS overview; while the answer is
+            'paused', call `await window.__opsLive.run('overview')` again
+    run.py ref --run DIR --mode C; (tab A) JS own; (tab B, new, in the background) open /usage, JS usage; run.py ref D
+    run.py ref --run DIR --mode E; (tab A) front it, JS foreign; run.py ref --run DIR --mode F
     run.py ref --run DIR --mode B
+    (tab A) `await window.__opsLive.dump(NAME)` for overview, own, foreign and page-state; (tab B)
+            `await window.__opsLiveUsageDump()`: each answer is long, so the browser tool keeps it in a file;
+            run.py take --run DIR NAME <that file> (NAME usage for tab B)
     run.py post --run DIR
     run.py compare --run DIR                  # verdicts and the evidence to record, without names or keys
     run.py clean --run DIR                    # once the verdicts are recorded
 
-No step is repeated: a failed step stops what depends on it. Everything stays in DIR; nothing prints names or keys.
-A page cannot send to this machine, so each page result comes back as the text `__opsLive.dump(name)` returns: write
-it to DIR/<name>.json exactly, then `run.py take --run DIR <name> <sha256>`. A wrong copy is caught there and copied
-again from the page; the page is not read again.
+No step is repeated: a failed step stops what depends on it and the run records it. Nothing prints names or keys.
+The contract tests need the schema database of tests/README.md「Schema」.
 """
 
 from __future__ import annotations
@@ -41,11 +44,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 NAMESPACE = "ppap-test"
-VERSION_URL = "https://ppap.icoastline.com/ppap/version"
+SITE = "https://ppap.icoastline.com"
+VERSION_URL = f"{SITE}/ppap/version"
+RAW = "https://raw.githubusercontent.com/ppap-agent/ppap/{commit}/tests/live/ops/{name}"
 MODES = ("A", "B", "C", "D", "E", "F")
+PAGE_RESULTS = ("overview", "own", "foreign", "page-state", "usage")
 HEADROOM = 256 * 2**20
 SPARE = 128 * 2**20
-# The contract tests the Stories leave their preconditions to (apps/web/README.md「运营后台验收」).
+# The contract tests the Stories leave their preconditions to (apps/web/README.md「运营后台验收」), run on the tested
+# commit's code with these files as the scripts' commit has them.
+TEST_FILES = ("apps/api/tests/test_ops_usage.py", "tests/schema/test_audit_bindings.py")
 CONTRACT_TESTS = (
     "apps/api/tests/test_ops_usage.py::test_only_a_platform_operators_own_web_sign_in_reads_the_overview",
     "apps/api/tests/test_ops_usage.py::test_delegated_and_card_calls_are_refused_even_for_an_operator",
@@ -57,8 +65,6 @@ CONTRACT_TESTS = (
     "tests/schema/test_audit_bindings.py::UsageAcceptanceTests::test_operator_states_follow_each_settlement_as_the_usage_page_does",
     "tests/schema/test_audit_bindings.py::UsageAcceptanceTests::test_an_operator_of_another_enterprise_sees_initiators_named_as_their_own_enterprise_names_them",
 )
-# Product code the contract tests exercise; HEAD may add only tests or deploy pins beyond the tested commit.
-PRODUCT_PATHS = ("apps/api/src", "apps/web/src", "packages", "migrations", "deploy/tke/edition-proxy.conf", "pyproject.toml", "uv.lock")
 PODS = {"ppap-current-api-": {"api": "current-app"}, "ppap-current-worker-": {"worker": "current-app", "deep": "current-deep"}, "ppap-current-web-": {"web": "current-web"}}
 
 
@@ -69,6 +75,10 @@ def _write(path: Path, value) -> None:
 
 def _read(path: Path):
     return json.loads(path.read_text()) if path.exists() else None
+
+
+def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, check=check)
 
 
 def _kubectl(*args: str, stdin: str | None = None, timeout: int = 60) -> subprocess.CompletedProcess:
@@ -87,7 +97,9 @@ def _deployed(commit: str) -> dict:
     """Whether the public version and every pod of the three deployments run the tested commit's build."""
     with urllib.request.urlopen(VERSION_URL, timeout=15) as response:
         version = json.load(response).get("git_sha")
-    manifest = (ROOT / "deploy/tke/current.yaml").read_text()
+    # The deployment record is the latest one on main, written after the tested commit was deployed.
+    _git("fetch", "-q", "origin", "main")
+    manifest = _git("show", "origin/main:deploy/tke/current.yaml").stdout.decode()
     build = re.search(r"PPAP_BUILD_SHA:\s*\"?([0-9a-f]{40})", manifest)
     images = {name: sorted(set(re.findall(rf"\S*/{name}@sha256:[0-9a-f]{{64}}", manifest))) for name in ("current-app", "current-deep", "current-web")}
     pods = json.loads(_kubectl("get", "pods", "-o", "json").stdout)["items"]
@@ -119,62 +131,148 @@ def _headroom(pod: str) -> int:
 
 
 def init(run: Path, commit: str) -> None:
+    scripts = _git("rev-parse", "HEAD").stdout.decode().strip()
+    _git("fetch", "-q", "origin", "main")
+    if _git("merge-base", "--is-ancestor", scripts, "origin/main", check=False).returncode != 0:
+        sys.exit("push the scripts' commit first: the page loads them from GitHub")
+    if _git("diff", "--quiet", "HEAD", "--", "tests/live/ops", check=False).returncode != 0:
+        sys.exit("commit tests/live/ops first: the run uses the scripts as committed")
+    digests = {name: hashlib.sha256(_git("show", f"{scripts}:tests/live/ops/{name}").stdout).hexdigest() for name in ("capture.js", "usage-own.js")}
     run.mkdir(mode=0o700, parents=True, exist_ok=False)
     (run / "key").write_text(secrets.token_hex(32))
     (run / "key").chmod(0o600)
-    _write(run / "run.json", {"commit": commit})
+    _write(run / "run.json", {"commit": commit, "scripts": scripts, "digests": digests})
     print("ready")
 
 
-def pre(run: Path) -> None:
-    commit = _read(run / "run.json")["commit"]
-    result = _deployed(commit)
-    head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    same = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", commit, "HEAD", "--", *PRODUCT_PATHS]).returncode == 0
-    clean = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--", *PRODUCT_PATHS, "apps/api/tests", "tests/schema"]).returncode == 0
-    result["product_code_same_as_tested"] = same and clean
-    result["tests_at"] = head
-    tests = subprocess.run(["uv", "run", "--no-sync", "pytest", "-q", "-p", "no:cacheprovider", "-rA", *CONTRACT_TESTS], cwd=ROOT, capture_output=True, text=True, timeout=1800)
+def _contract_tests(run: Path, commit: str, scripts: str) -> dict:
+    """The contract tests on the tested commit's code, with the test files as the scripts' commit has them."""
+    tree = run / "tested"
+    _git("worktree", "add", "--detach", "-q", str(tree), commit)
+    try:
+        for name in TEST_FILES:
+            (tree / name).write_bytes(_git("show", f"{scripts}:{name}").stdout)
+        sources = [tree / "apps/api/src", tree / "apps/worker/src", *sorted((tree / "packages").glob("*/src"))]
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(str(path) for path in sources)}
+        python = str(ROOT / ".venv/bin/python")
+        where = subprocess.run([python, "-c", "import api, product; print(api.__file__); print(product.__file__)"], cwd=tree, env=env, capture_output=True, text=True)
+        tests = subprocess.run([python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rA", *CONTRACT_TESTS], cwd=tree, env=env, capture_output=True, text=True, timeout=1800)
+    finally:
+        _git("worktree", "remove", "--force", str(tree), check=False)
     passed = {line.split()[1] for line in tests.stdout.splitlines() if line.startswith("PASSED ")}
-    result["contract_tests"] = {node: node in passed for node in CONTRACT_TESTS}
-    result["contract_tests_pass"] = all(result["contract_tests"].values()) and "SKIPPED" not in tests.stdout
+    on_tested = bool(where.stdout) and all(line.startswith(str(tree)) for line in where.stdout.splitlines())
+    each = {node: node in passed for node in CONTRACT_TESTS}
+    return {"contract_tests": each, "contract_tests_on_tested_code": on_tested, "contract_tests_pass": on_tested and tests.returncode == 0 and all(each.values()) and "SKIPPED" not in tests.stdout}
+
+
+def pre(run: Path) -> None:
+    config = _read(run / "run.json")
+    result = _deployed(config["commit"])
+    result["scripts_unchanged"] = _git("diff", "--quiet", config["scripts"], "--", "tests/live/ops", check=False).returncode == 0
+    result |= _contract_tests(run, config["commit"], config["scripts"])
     pods = json.loads(_kubectl("get", "pods", "-o", "json").stdout)["items"]
     api = sorted(p["metadata"]["name"] for p in pods if p["metadata"]["name"].startswith("ppap-current-api-") and p["status"].get("phase") == "Running")
     result["pod"] = api[0] if api else None
     result["headroom_ok"] = bool(api) and _headroom(api[0]) >= HEADROOM
     result["at"] = time.time()
     _write(run / "pre.json", result)
-    ready = (
-        result["version_matches"] and result["manifest_build_matches"] and result["pods_match"] and result["product_code_same_as_tested"] and result["contract_tests_pass"] and result["headroom_ok"]
-    )
-    print(json.dumps({key: value for key, value in result.items() if key not in ("contract_tests", "pod")}, sort_keys=True))
-    print("may start" if ready else "do not start")
+    keys = ("version_matches", "manifest_build_matches", "pods_match", "scripts_unchanged", "contract_tests_pass", "headroom_ok")
+    print(json.dumps({key: result[key] for key in (*keys, "pods_checked", "contract_tests_on_tested_code")}, sort_keys=True))
+    print("may start" if all(result[key] for key in keys) else "do not start")
+
+
+def _pick(run: Path) -> dict:
+    return ((_read(run / "A.json") or {}).get("output") or {}).get("pick") or {}
 
 
 def ref(run: Path, mode: str) -> None:
-    if (run / f"{mode}.json").exists():
-        sys.exit(f"{mode} already ran; a run never repeats a step")
+    path = run / f"{mode}.json"
+    if path.exists():
+        sys.exit(f"{mode} already started once; a run never repeats a step")
     prior = _read(run / "pre.json")
     own = (run / "own").read_text().strip() if (run / "own").exists() else None
     if not prior or not own:
         sys.exit("pre and own first")
+    pick = _pick(run) if mode != "A" else None
+    if mode in ("E", "F") and not (pick or {}).get("foreign"):
+        sys.exit("no other enterprise was chosen; E and F do not run")
     pod = prior["pod"]
     headroom = _headroom(pod)
     if headroom < HEADROOM:
-        _write(run / f"{mode}.json", {"started": None, "ended": None, "output": {"ok": False, "stage": "headroom", "error": "too_little_memory"}})
+        _write(path, {"started": None, "ended": None, "output": {"ok": False, "stage": "headroom", "error": "too_little_memory"}})
         sys.exit("too little memory headroom; this step is not proven")
-    pick = (_read(run / "A.json") or {}).get("output", {}).get("pick")
     config = {"key": (run / "key").read_text().strip(), "mode": mode, "own": own, "pick": pick, "legacy": mode in ("A", "B"), "memory_bytes": headroom - SPARE}
-    script = f"CONFIG = {config!r}\n" + (HERE / "reference.py").read_text()
+    script = f"CONFIG = {config!r}\n" + _git("show", f"{_read(run / 'run.json')['scripts']}:tests/live/ops/reference.py").stdout.decode()
     started = time.time()
+    # Written before the exec: whatever happens next, this step has been spent.
+    _write(path, {"started": started, "ended": None, "pod": pod, "output": {"ok": False, "stage": "runner", "error": "incomplete"}})
     try:
         done = _kubectl("exec", "-i", pod, "-c", "api", "--", "python", "-I", "-B", "-", stdin=script, timeout=900)
         output = json.loads(done.stdout) if done.returncode == 0 and done.stdout.strip().startswith("{") else {"ok": False, "stage": "exec", "error": f"exit_{done.returncode}"}
     except subprocess.TimeoutExpired:
         output = {"ok": False, "stage": "exec", "error": "timeout"}
+    except Exception as exc:  # noqa: BLE001 - recorded, never retried
+        output = {"ok": False, "stage": "runner", "error": type(exc).__name__}
     ended = time.time()
-    _write(run / f"{mode}.json", {"started": started, "ended": ended, "pod": pod, "output": output})
+    _write(path, {"started": started, "ended": ended, "pod": pod, "output": output})
     print(json.dumps({"mode": mode, "ok": output.get("ok"), "stage": output.get("stage"), "error": output.get("error"), "seconds": round(ended - started, 1)}))
+
+
+def snippet(run: Path, step: str) -> str:
+    """The JavaScript for one browser step. It holds the run's key and the plan, never a name."""
+    config = _read(run / "run.json")
+    key = (run / "key").read_text().strip()
+    pick = _pick(run)
+    load = "const sha = async t => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)))].map(v => v.toString(16).padStart(2, '0')).join('');"
+    if step == "first":
+        url = RAW.format(commit=config["scripts"], name="capture.js")
+        return (
+            f"{load} const code = await (await fetch('{url}', {{cache: 'no-store'}})).text();"
+            f" if (await sha(code) !== '{config['digests']['capture.js']}') throw new Error('capture.js differs');"
+            " sessionStorage.setItem('ops-live-capture', code);"
+            " const runtime = await (await fetch('/ops/runtime-config.json')).json();"
+            " const me = await (await fetch(String(runtime.api_url).replace(/\\/$/, '') + '/me', {credentials: 'include'})).json();"
+            f" const k = await crypto.subtle.importKey('raw', new Uint8Array('{key}'.match(/../g).map(p => parseInt(p, 16))), {{name: 'HMAC', hash: 'SHA-256'}}, false, ['sign']);"
+            " const tenant = me?.identity?.tenant_key; if (!tenant) throw new Error('not signed in');"
+            " [...new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(tenant)))].slice(0, 8).map(v => v.toString(16).padStart(2, '0')).join('')"
+        )
+    if step == "overview":
+        plan = {"foreign": (pick.get("foreign") or {}).get("enterprise"), "legacy": pick.get("legacy")}
+        return (
+            f"{load} const code = sessionStorage.getItem('ops-live-capture'); sessionStorage.removeItem('ops-live-capture');"
+            f" if (!code || await sha(code) !== '{config['digests']['capture.js']}') throw new Error('capture.js differs');"
+            f" window.__opsLiveKey = '{key}'; (0, eval)(code);"
+            f" await window.__opsLive.run('overview', {json.dumps(plan)})"
+        )
+    if step == "own":
+        return f"await window.__opsLive.run('own', {json.dumps({'legacy': pick.get('legacy')})})"
+    if step == "foreign":
+        foreign = pick.get("foreign")
+        if not foreign:
+            sys.exit("no other enterprise was chosen; this step does not run")
+        return f"await window.__opsLive.run('foreign', {json.dumps({'foreign': foreign['enterprise'], 'initiator': foreign['initiator'], 'legacy': pick.get('legacy')})})"
+    if step == "usage":
+        url = RAW.format(commit=config["scripts"], name="usage-own.js")
+        return (
+            f"{load} const code = await (await fetch('{url}', {{cache: 'no-store'}})).text();"
+            f" if (await sha(code) !== '{config['digests']['usage-own.js']}') throw new Error('usage-own.js differs');"
+            " (0, eval)(code); await window.__opsLiveUsage.done"
+        )
+    sys.exit("unknown step")
+
+
+def take(run: Path, name: str, answer: Path) -> None:
+    """Keep one page result from the file the browser tool saved its long answer in; that file is removed."""
+    if name not in PAGE_RESULTS:
+        sys.exit("take names one page result")
+    content = json.loads(answer.read_text())
+    value = json.loads(json.loads(content[0]["text"]))
+    if hashlib.sha256(value["text"].encode()).hexdigest() != value["sha256"]:
+        sys.exit("the saved answer does not match its digest")
+    (run / f"{name}.json").write_text(value["text"])
+    (run / f"{name}.json").chmod(0o600)
+    answer.unlink()
+    print("kept")
 
 
 def post(run: Path) -> None:
@@ -187,9 +285,9 @@ def post(run: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("init", "pre", "own", "name", "ref", "take", "post", "compare", "clean"))
+    parser.add_argument("command", choices=("init", "pre", "own", "name", "ref", "snippet", "take", "post", "compare", "clean"))
     parser.add_argument("value", nargs="?")
-    parser.add_argument("digest", nargs="?")
+    parser.add_argument("answer", nargs="?", type=Path)
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--commit")
     parser.add_argument("--mode", choices=MODES)
@@ -207,17 +305,12 @@ def main() -> None:
         name = sys.stdin.read().strip()
         _write(run / "name.json", {"name": hmac.new(bytes.fromhex((run / "key").read_text().strip()), name.encode(), hashlib.sha256).hexdigest()[:16]})
         print("kept")
-    elif args.command == "take":
-        if args.value not in ("overview", "own", "usage", "foreign", "page-state"):
-            sys.exit("take names one page result")
-        path = run / f"{args.value}.json"
-        if hashlib.sha256(path.read_bytes()).hexdigest() != args.digest:
-            path.rename(run / f"{args.value}.wrong")
-            sys.exit("the copy differs from the page; copy it again")
-        path.chmod(0o600)
-        print("kept")
     elif args.command == "ref":
         ref(run, args.mode or sys.exit("--mode"))
+    elif args.command == "snippet":
+        print(snippet(run, args.value or sys.exit("snippet takes a step")))
+    elif args.command == "take":
+        take(run, args.value or sys.exit("take NAME FILE"), args.answer or sys.exit("take NAME FILE"))
     elif args.command == "post":
         post(run)
     elif args.command == "compare":

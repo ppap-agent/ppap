@@ -10,6 +10,7 @@ import hmac
 import json
 import os
 import resource
+import signal
 import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -18,6 +19,8 @@ UNNAMED = "发起人信息不可用"
 STATES = ("charged", "pending", "processing", "unknown", "trial")
 LEGACY_PAGES, LEGACY_PAGE_SIZE = 100, 100
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+# The runner stops waiting after 900 s; the container ends this run before that, so no transaction outlives it.
+DEADLINE_SECONDS, STATEMENT_MS = 780, 120000
 
 
 def _states() -> dict:
@@ -63,11 +66,12 @@ def _legacy_row(row: dict) -> tuple[str | None, int | None, str | None]:
 def run(config: dict) -> dict:
     stage = "setup"
     try:
+        signal.alarm(DEADLINE_SECONDS)
         with open("/proc/self/oom_score_adj", "w") as handle:
             handle.write("1000")
         limit = int(config["memory_bytes"])
         resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
-        os.environ["PGOPTIONS"] = "-c default_transaction_read_only=on"
+        os.environ["PGOPTIONS"] = f"-c default_transaction_read_only=on -c statement_timeout={STATEMENT_MS}"
         key = bytes.fromhex(config["key"])
 
         def mac(text: str) -> str:
@@ -204,6 +208,7 @@ def run(config: dict) -> dict:
                 enterprises[mac(tenant_key)] = {**figures, "legacy": legacy_by_key.get(tenant_key, {"count": 0, "points": 0, "points_known": True})}
             result["enterprises"] = enterprises
             result["unassigned_legacy"] = sum(1 for row in legacy["rows"] if _legacy_row(row)[0] is None)
+            result["legacy_without_time"] = sum(1 for row in legacy["rows"] if _legacy_row(row)[2] is None)
 
             def qualifies(tenant_key: str, name_mac: str | None = None) -> list[str]:
                 """The initiators of this enterprise that may be the one chosen: named, and one person by that name."""
@@ -225,6 +230,7 @@ def run(config: dict) -> dict:
                 with_legacy = sorted(mac(tenant_key) for tenant_key, entry in legacy_by_key.items() if entry["count"] > 0)
                 pick = {"foreign": foreign, "legacy": with_legacy[0] if with_legacy else None}
                 result["pick"] = pick
+                result["foreign_candidates"] = len(candidates)
             else:
                 foreign = pick.get("foreign")
                 result["pick_holds"] = {

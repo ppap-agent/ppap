@@ -1,14 +1,22 @@
-// The page side of the /ops live acceptance (apps/web/README.md「运营后台验收」O1, O1b), injected into the operator's
-// signed-in /ops tab after `window.__opsLiveKey = '<hex>'`. It reads only what the page shows and keeps names, keys
+// The page side of the /ops live acceptance (apps/web/README.md「运营后台验收」O1, O1b), loaded into the operator's
+// signed-in /ops tab by the snippet `run.py snippet` prints. It reads only what the page shows and keeps names, keys
 // and file names inside the page: results hold HMACs, numbers, booleans and local times (Date.now()).
-// Stages: __opsLive.start('overview', plan) right after the reload, then 'own', then 'foreign'; read __opsLive.state().
+// Stages, in order: 'overview' right after the reload, 'own', 'foreign'. `await __opsLive.run(stage, plan)` works for
+// one tool call at most and returns 'paused' between two enterprises; call it again until 'done' or 'failed'. Every
+// call ends with /ops in the address bar, so no enterprise key or initiator name is echoed by the browser tool.
 (() => {
   if (window.__opsLive) return 'loaded'
   const LABELS = {charged: '已扣费', pending: '待扣费', processing: '扣费处理中', unknown: '待确认', trial: '免费额度已扣'}
   const FILTERS = ['view', 'q', 'sort', 'order', 'page', 'initiator', 'settlement', 'channel']
-  const LIMIT = 30000, PATIENCE = 90000
-  const live = {methods: {}, results: {}, status: {}, plain: new Map(), own: null, ownMac: null}
+  // An opening is waited for 31 s at most (the Story allows 30). A call works 38 s at most and starts an opening only
+  // when the opening and what follows it still fit; a guard ends the call at 41 s, before the tool gives up at 45 s.
+  const LIMIT = 30000, PATIENCE = 31000, CALL = 38000, GUARD = 41000
+  const ORIGIN = Math.round(performance.timeOrigin)
+  const live = {methods: {}, results: {}, status: {}, progress: {}, plain: new Map(), own: null, ownMac: null, hidden: document.hidden ? 1 : 0, opened: [], busy: false}
   window.__opsLive = live
+  let aborted = false
+  // A tab in the background is throttled; every time this one goes there is counted and marks the openings it touched.
+  document.addEventListener('visibilitychange', () => {if (document.hidden) live.hidden += 1})
 
   // Every request the page sends from now on, counted by method only.
   const count = method => {live.methods[method] = (live.methods[method] || 0) + 1}
@@ -32,7 +40,7 @@
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
   async function until(test, ms = PATIENCE) {
     const end = Date.now() + ms
-    for (;;) {const value = test(); if (value) return value; if (Date.now() > end) return null; await sleep(40)}
+    for (;;) {const value = test(); if (value) return value; if (aborted || Date.now() > end) return null; await sleep(40)}
   }
   const num = text => Number(String(text).replace(/,/g, ''))
   const text = node => (node?.textContent || '').trim()
@@ -77,7 +85,7 @@
     const root = await until(done)
     const terminalAt = Date.now()
     if (!root) return {checks, terminal: false}
-    const result = {checks, terminal: !alertTitled(root, '用量读取未完成'), opened: Math.round(performance.timeOrigin), terminalAt, observedLate: already && terminalAt - performance.timeOrigin > LIMIT}
+    const result = {checks, terminal: !alertTitled(root, '用量读取未完成'), opened: ORIGIN, terminalAt, observedLate: already && terminalAt - performance.timeOrigin > LIMIT, hidden: live.hidden > 0}
     result.legacyUnreadable = alertTitled(root, '旧版记录暂时读不到')
     result.columnLegacy = [...root.querySelectorAll('table[aria-label="各企业用量"] thead th')].some(th => text(th) === '旧版付费')
     const tab = [...root.querySelectorAll('[aria-label="企业范围"] [role=tab]')].find(node => text(node).startsWith('全部企业'))
@@ -124,7 +132,8 @@
     let sawSkeleton = false
     const watch = new MutationObserver(() => {if (skeleton()) sawSkeleton = true})
     watch.observe(document.body, {childList: true, subtree: true})
-    const since = performance.now(), requested = Date.now()
+    const since = performance.now(), requested = Date.now(), hiddenBefore = live.hidden + (document.hidden ? 1 : 0)
+    live.opened.push(path)
     go('/ops/' + encodeURIComponent(key))
     const answered = () => performance.getEntriesByType('resource').some(entry => entry.startTime >= since && entry.responseEnd > 0 && new URL(entry.name).pathname.endsWith(path))
     const root = await until(() => {
@@ -133,7 +142,7 @@
     })
     watch.disconnect()
     const terminalAt = Date.now()
-    const result = {enterprise, requested, terminalAt}
+    const result = {enterprise, requested, terminalAt, hidden: live.hidden + (document.hidden ? 1 : 0) > hiddenBefore}
     if (!root) return {...result, terminal: false}
     const title = text(root.querySelector('#ops-tenant-title'))
     const legacySection = root.querySelector('section[aria-labelledby=ops-legacy]')
@@ -233,40 +242,78 @@
     return {...result, ...listed}
   }
 
-  async function stage(name, plan) {
-    await live.ready
+  // What each stage opens: the overview and every other enterprise; the operator's own; the chosen other enterprise.
+  async function begin(name, plan) {
     if (name === 'overview') {
       const view = await overview()
       const skip = new Set([live.ownMac, plan.foreign].filter(Boolean))
-      const others = []
-      if (view.terminal) for (const row of view.rows) if (!skip.has(row.enterprise)) others.push(await detail(row.enterprise, {legacy: row.enterprise === plan.legacy}))
-      return {...view, details: others}
+      const queue = view.terminal ? view.rows.filter(row => !skip.has(row.enterprise)).map(row => ({enterprise: row.enterprise, options: {legacy: row.enterprise === plan.legacy}})) : []
+      return {view, queue, details: []}
     }
-    if (name === 'own') return {detail: await detail(live.ownMac, {legacy: live.ownMac === plan.legacy})}
-    if (name === 'foreign') return {detail: plan.foreign ? await detail(plan.foreign, {legacy: plan.foreign === plan.legacy, initiator: plan.initiator}) : null}
+    if (name === 'own') return {queue: [{enterprise: live.ownMac, options: {legacy: live.ownMac === plan.legacy}}], details: []}
+    if (name === 'foreign') return {queue: plan.foreign ? [{enterprise: plan.foreign, options: {legacy: plan.foreign === plan.legacy, initiator: plan.initiator}}] : [], details: []}
     fail('unknown_stage')
   }
-
-  live.start = (name, plan) => {
-    if (live.status[name]) return live.status[name]
-    live.status[name] = 'running'
-    // A settled stage leaves /ops in the address bar, so no enterprise key or initiator name stays in view.
-    stage(name, plan).then(value => {live.results[name] = value; live.status[name] = 'done'}, error => {live.results[name] = {error: error?.code || error?.name || 'error'}; live.status[name] = 'failed'})
-      .finally(() => history.replaceState(null, '', '/ops'))
-    return 'started'
+  // Room an opening needs inside one call: the opening itself, and expanding legacy records or an initiator's files.
+  const room = options => PATIENCE + (options.legacy ? 5000 : 0) + (options.initiator ? 7000 : 0)
+  function finish(name, progress) {
+    if (name === 'overview') return {...progress.view, details: progress.details, origin: ORIGIN}
+    return {detail: progress.details[0] || null, origin: ORIGIN}
   }
-  /** A stage's result as the exact text the runner keeps, with its SHA-256 so a wrong copy is caught. */
+
+  live.run = async (name, plan) => {
+    if (live.status[name] === 'done' || live.status[name] === 'failed') return live.status[name]
+    if (live.busy) return 'busy'
+    live.busy = true
+    aborted = false
+    const started = Date.now()
+    const guard = setTimeout(() => {aborted = true; history.replaceState(null, '', '/ops')}, GUARD)
+    try {
+      await live.ready
+      if (!live.progress[name]) {
+        live.status[name] = 'running'
+        live.progress[name] = await begin(name, plan)
+      }
+      const progress = live.progress[name]
+      // An opening starts only when it still fits in this call, except the first one of a call that has just begun
+      // (otherwise it would never start). The guard stops anything that overruns; the stage then fails.
+      for (let first = true; progress.queue.length && !aborted; first = false) {
+        const elapsed = Date.now() - started
+        if (!(first && elapsed < 2000) && elapsed + room(progress.queue[0].options) > CALL) break
+        const item = progress.queue.shift()
+        progress.details.push(await detail(item.enterprise, item.options))
+      }
+      if (aborted) fail('call_budget')
+      if (progress.queue.length) live.status[name] = 'paused'
+      else {
+        live.results[name] = finish(name, progress)
+        live.status[name] = 'done'
+      }
+    } catch (error) {
+      live.results[name] = {error: error?.code || error?.name || 'error', origin: ORIGIN}
+      live.status[name] = 'failed'
+    } finally {
+      clearTimeout(guard)
+      history.replaceState(null, '', '/ops')
+      live.busy = false
+    }
+    return live.status[name]
+  }
+  /** A stage's result for the runner: the exact text and its SHA-256, padded so the browser tool keeps the answer in a
+   * file instead of the conversation (`run.py take` reads that file). */
   live.dump = async name => {
     const text = JSON.stringify(name === 'page-state' ? live.state() : live.results[name] ?? null)
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
-    return {sha256: [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join(''), text}
+    return JSON.stringify({pad: '.'.repeat(120000), sha256: [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join(''), text})
   }
-  /** Wait up to `ms` for a stage to settle; its status either way. */
-  live.wait = async (name, ms = 25000) => {
-    const end = Date.now() + ms
-    while (live.status[name] === 'running' && Date.now() < end) await sleep(200)
-    return live.status[name]
+  live.state = () => {
+    const entries = performance.getEntriesByType('resource')
+    const reads = path => entries.filter(entry => new URL(entry.name).pathname.endsWith(path)).length
+    return {
+      status: live.status, methods: live.methods, ownMac: live.ownMac, origin: ORIGIN, hidden: live.hidden,
+      overviewReads: reads('/ops/usage'),
+      detailReads: {opened: live.opened.length, once: live.opened.filter(path => reads(path) === 1).length},
+    }
   }
-  live.state = () => ({status: live.status, methods: live.methods, ownMac: live.ownMac, overviewReads: performance.getEntriesByType('resource').filter(entry => new URL(entry.name).pathname.endsWith('/ops/usage')).length})
   return 'loaded'
 })()
