@@ -45,7 +45,7 @@ data:
   # enterprise hosting our plugin spaces) uses PPAP trial points for the independent Feishu Project route.
   FEISHU_TRIAL_QUOTA_OVERRIDES: '{"2caeb428f08e175d": 200000, "15ffabcb65275758": 0, "135d2ce1c08fd75e": 200000}'
   # Released tenants: coastline's four, 联合汽车电子 (联电), the ISV test tenant isv测试企业1 and Meego大厂. Acceptance charges points.
-  PPAP_CURRENT_TENANT_ALLOWLIST: 2caeb428f08e175d,16e7179eb1abd75d,16fad24b7282175e,175b8362d5ce575f,11c1ad08115b175e,15ffabcb65275758,135d2ce1c08fd75e
+  PPAP_CURRENT_TENANT_ALLOWLIST: 2caeb428f08e175d,16e7179eb1abd75d,16fad24b7282175e,175b8362d5ce575f,11c1ad08115b175e,15ffabcb65275758,135d2ce1c08fd75e,12495bc8fd8f1758
   # Registered installations, plugin -> its spaces: the UAES enterprise plugin in its vendor UAT space,
   # and our own plugin in our two demo spaces, which spend Meego大厂's PPAP points (#388). A registered plugin works
   # only in its listed spaces.
