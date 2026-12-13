@@ -56,6 +56,7 @@ def test_text_and_vision_use_the_scoped_key_model_and_options(wire, monkeypatch)
     assert text.output == {"capital": "北京"} and vision.output == {"number": "P-204"}
     assert text.usage() == {"input_tokens": 11, "output_tokens": 7, "source": "provider"}
     first, second = (json.loads(request.content) for request in sent)
+    assert all(request.headers["User-Agent"] == "PPAP/1.0" for request in sent)
     assert all(request.headers["Authorization"] == "Bearer scoped-key" for request in sent)
     assert all(str(request.url) == "https://models.example.test/v1/responses" for request in sent)
     assert (first["model"], first["store"], first["max_output_tokens"], first["reasoning"]["effort"]) == ("text-model", False, 50, "low")

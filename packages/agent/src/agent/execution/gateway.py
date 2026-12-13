@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from audit.checker_core import MODEL_IDENTITY_KEYS
-from documents.model_access import ModelAccess, ModelPurpose, ModelUnavailable, streams_only
+from documents.model_access import MODEL_USER_AGENT, ModelAccess, ModelPurpose, ModelUnavailable, streams_only
 from documents.model_calls import CALL_HEADER, FORMAT, image_sha256
 
 from agent.execution.budget import REVIEW_CONCURRENCY, TASK_SECONDS
@@ -546,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                 "POST",
                 url.path.rstrip("/") + "/responses",
                 json.dumps(body),
-                {"Authorization": "Bearer " + provider_key, "Content-Type": "application/json", "X-Client-Request-Id": client_request_id},
+                {"Authorization": "Bearer " + provider_key, "Content-Type": "application/json", "User-Agent": MODEL_USER_AGENT, "X-Client-Request-Id": client_request_id},
             )
             self.server.grants.bind_upstream(lease, upstream)
             phase = "provider_headers"

@@ -29,7 +29,7 @@ from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior  # no
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings  # noqa: E402
 from pydantic_ai.providers.openai import OpenAIProvider  # noqa: E402
 
-from documents.model_access import ModelAccess, ModelPurpose, ModelUnavailable, current_model_access, streams_only  # noqa: E402
+from documents.model_access import MODEL_USER_AGENT, ModelAccess, ModelPurpose, ModelUnavailable, current_model_access, streams_only  # noqa: E402
 from documents.model_calls import CALL_HEADER, FORMAT, CallRecorder, current_recorder, current_scope, image_sha256, recording, text_request  # noqa: E402
 
 # One correction of an unparsable answer; an operation never loops on the model.
@@ -89,7 +89,7 @@ def _model(access: ModelAccess, timeout: float, call_id: str | None = None) -> O
         timeout=timeout,
         # The SDK's own HTTP client type; never follow a redirect or an environment proxy.
         http_client=httpx2.AsyncClient(follow_redirects=False, trust_env=False, timeout=timeout),
-        default_headers={CALL_HEADER: call_id} if call_id else None,
+        default_headers={"User-Agent": MODEL_USER_AGENT, **({CALL_HEADER: call_id} if call_id else {})},
     )
     return OpenAIResponsesModel(access.model, provider=OpenAIProvider(openai_client=client))
 

@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from pydantic import SecretStr
 
 MODEL_PROVIDER = "responses-compatible"
+MODEL_USER_AGENT = "PPAP/1.0"
 # Uses of a model. Coding is the Deep agent; text and vision are direct calls.
 ModelPurpose = Literal["text", "vision", "coding"]
 PURPOSES: tuple[ModelPurpose, ...] = ("text", "vision", "coding")
@@ -68,7 +69,7 @@ class ModelAccess:
 
 def streams_only(base_url: str) -> bool:
     """The Codex Responses endpoint answers only as a stream and rejects sampling options."""
-    return urlsplit(base_url).path.rstrip("/").endswith("/backend-api/codex")
+    return base_url.rstrip("/") == ISOLATED_DEV_LLM_BASE_URL or urlsplit(base_url).path.rstrip("/").endswith("/backend-api/codex")
 
 
 ModelResolver = Callable[[ModelPurpose], ModelAccess]

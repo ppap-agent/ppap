@@ -239,4 +239,5 @@ def test_a_stream_only_model_answers_a_non_streaming_guest_request_with_the_comp
             thread.join()
             server.server_close()
     sent = json.loads(upstream.return_value.request.call_args.args[2])
+    assert upstream.return_value.request.call_args.args[3]["User-Agent"] == "PPAP/1.0"
     assert sent["stream"] is True and upstream.return_value.request.call_args.args[1] == "/backend-api/codex/responses"

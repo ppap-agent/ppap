@@ -25,16 +25,16 @@ data:
   # Each model is written once; containers point their TEXT / VISION / CODING variables at a model.
   # Keys are in Secret ppap-current. Vision uses DeepSeek's own API: ppap-test egresses from mainland
   # China, where OpenRouter refuses chat requests ("Request path cannot be relayed", 2026-11-25).
-  PPAP_MODEL_GROK_4_7_MODEL: grok-4.7
-  PPAP_MODEL_GROK_4_7_BASE_URL: https://grok.trustedtunnel.app/v1
+  PPAP_MODEL_CODEX_MODEL: gpt-6-luna
+  PPAP_MODEL_CODEX_BASE_URL: https://api.trustedtunnel.app/v1
   PPAP_MODEL_DEEPSEEK_MODEL: deepseek-flash
   PPAP_MODEL_DEEPSEEK_BASE_URL: https://api.deepseek.com
-  PPAP_MODEL_CODING_REASONING_EFFORT: medium
+  PPAP_MODEL_CODING_REASONING_EFFORT: xhigh
   PPAP_MODEL_VISION_REASONING_EFFORT: "none"
   PPAP_TENANT_MODEL_ALLOWED_BASE_URLS: https://grok.trustedtunnel.app/v1
   PPAP_DEEP_REVIEW_SECONDS: "700"
   PPAP_DEEP_REVIEW_CONCURRENCY: "4"
-  PPAP_MODEL_TEXT_REASONING_EFFORT: low
+  PPAP_MODEL_TEXT_REASONING_EFFORT: xhigh
   FEISHU_APP_ID: cli_a961a27719b81cc9
   FEISHU_AI_ITEM_ID: OpenApp_Lcoastline_PPAPAuditAgent
   FEISHU_FREE_TRIAL_QUOTA_POINTS: "10000"
@@ -475,17 +475,17 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_API_KEY
+                  key: PPAP_MODEL_CODEX_API_KEY
             - name: PPAP_MODEL_TEXT_BASE_URL
               valueFrom:
                 configMapKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_BASE_URL
+                  key: PPAP_MODEL_CODEX_BASE_URL
             - name: PPAP_MODEL_TEXT_MODEL
               valueFrom:
                 configMapKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_MODEL
+                  key: PPAP_MODEL_CODEX_MODEL
             - name: FEISHU_APP_SECRET
               valueFrom:
                 secretKeyRef:
@@ -635,7 +635,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_API_KEY
+                  key: PPAP_MODEL_CODEX_API_KEY
             - name: PPAP_MODEL_VISION_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -645,12 +645,12 @@ spec:
               valueFrom:
                 configMapKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_BASE_URL
+                  key: PPAP_MODEL_CODEX_BASE_URL
             - name: PPAP_MODEL_TEXT_MODEL
               valueFrom:
                 configMapKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_MODEL
+                  key: PPAP_MODEL_CODEX_MODEL
             - name: PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -715,17 +715,17 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_API_KEY
+                  key: PPAP_MODEL_CODEX_API_KEY
             - name: PPAP_MODEL_TEXT_BASE_URL
               valueFrom:
                 configMapKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_BASE_URL
+                  key: PPAP_MODEL_CODEX_BASE_URL
             - name: PPAP_MODEL_TEXT_MODEL
               valueFrom:
                 configMapKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_MODEL
+                  key: PPAP_MODEL_CODEX_MODEL
             - name: PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -847,12 +847,12 @@ spec:
                   valueFrom:
                     configMapKeyRef:
                       name: ppap-current
-                      key: PPAP_MODEL_GROK_4_7_BASE_URL
+                      key: PPAP_MODEL_CODEX_BASE_URL
                 - name: PPAP_MODEL_TEXT_MODEL
                   valueFrom:
                     configMapKeyRef:
                       name: ppap-current
-                      key: PPAP_MODEL_GROK_4_7_MODEL
+                      key: PPAP_MODEL_CODEX_MODEL
                 - name: PPAP_PG_API_PASSWORD
                   valueFrom:
                     secretKeyRef:
@@ -936,12 +936,12 @@ spec:
               valueFrom:
                 configMapKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_BASE_URL
+                  key: PPAP_MODEL_CODEX_BASE_URL
             - name: PPAP_MODEL_TEXT_MODEL
               valueFrom:
                 configMapKeyRef:
                   name: ppap-current
-                  key: PPAP_MODEL_GROK_4_7_MODEL
+                  key: PPAP_MODEL_CODEX_MODEL
             - name: PPAP_PG_MIGRATOR_PASSWORD
               valueFrom:
                 secretKeyRef:
