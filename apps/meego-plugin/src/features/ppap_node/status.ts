@@ -261,6 +261,8 @@ function submissionScope(materials: Summary['materials']): string {
   return `将审核 ${count} 份文件${references > 0 ? `，另有 ${references} 份只用来比对` : ''}。`;
 }
 
+const syncing = () => line('正在同步审核结果，无需重新提交。', { tone: 'muted', spinning: true });
+
 /** Where things stand in the node the files are submitted from, by priority: the first state that holds is shown. */
 function standing(summary: Summary, reason: Reason): View {
   const { submission, round, materials, block, field_conclusion: conclusion, handin, voided } = summary;
@@ -314,8 +316,7 @@ function standing(summary: Summary, reason: Reason): View {
       returned: (summary.returned?.items.length ?? 0) > 0,
     });
   }
-  // The result still being written into the work item is the audit finishing, not a failure.
-  if (summary.writeback === 'pending') return auditing();
+  if (summary.writeback === 'pending') return syncing();
   if (round?.state === 'failed' || round?.outcome === 'incomplete') {
     return empty ? upload : line(`第 ${round.number} 轮没有审完，请重新提交。`, { tone: 'warning', action: submit(true) });
   }
@@ -414,8 +415,9 @@ export function glance(summary: Summary, reason: Reason): View {
   }
   if (code && !WORDED_LATER.has(code)) return quiet(reason(code, block?.message) || '现在看不到预审的情况，请联系空间管理员。');
   const busy = submission?.state === 'preparing' || submission?.state === 'accepted' && !round || round?.state === 'running'
-    || round?.settled === false || summary.writeback === 'pending';
+    || round?.settled === false;
   if (busy) return quiet(round && round.state === 'running' ? `第 ${round.number} 轮正在审核。` : '正在审核。', { spinning: true });
+  if (summary.writeback === 'pending') return syncing();
   if (!round) return quiet(submission?.state === 'waiting' ? '已提交，等待空间管理员批准后开始审核。' : '还没有提交过。');
   const k = `第 ${round.number} 轮`;
   if (round.state === 'failed' || round.outcome === 'incomplete') return quiet(`${k}没有审完，等供应商重新提交。`);

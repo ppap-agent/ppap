@@ -54,7 +54,6 @@ test('each state is one sentence with at most one action, first match wins', () 
     ['waiting', summary({ round, submission: submission('waiting'), materials: { count: 3, changed: true } }), '已提交，等待空间管理员批准后开始审核。', null, null],
     ['refused', summary({ submission: submission('blocked', { reason: '企业的 PPAP 点数不足，请联系空间管理员。' }) }), '企业的 PPAP 点数不足，请联系空间管理员。', secondary(), null],
     ['refused without a reason', summary({ submission: submission('blocked') }), '这次提交没有开始审核，请重新提交。', secondary(), null],
-    ['still being written', summary({ round, writeback: 'pending', field_conclusion: '不符合' }), '正在审核 3 份文件，结果出来后列在这里。', null, null],
     ['not written', summary({ round, writeback: 'failed', field_conclusion: '不符合' }), '结果还没写进工作项，请联系空间管理员。', null, null],
     ['not written, files changed since', summary({ round, writeback: 'failed', materials: { count: 4, changed: true } }), CHANGED, primary(), null],
     ['incomplete', summary({ round: { ...round, outcome: 'incomplete' } }), '第 2 轮没有审完，请重新提交。', primary(), null],
@@ -104,6 +103,12 @@ test('what SQE sent back is listed only when the control sent it back; 「放行
   assert.equal(show(summary({ round, voided: { cause: 'reopened' }, returned: null })).returned, false);
   assert.equal(show(summary({ round, voided: { cause: 'materials' } })).returned, false);
   assert.equal(show(summary({ round, field_conclusion: '不符合' })).returned, false);
+  const syncing = summary({ round, writeback: 'pending', field_conclusion: '不符合' });
+  for (const shown of [show(syncing), glance(syncing, reason)]) {
+    assert.match(shown.text, /同步/);
+    assert.equal(shown.action, null);
+    assert.equal(shown.tag, null);
+  }
   const denied = show(summary({ round, field_conclusion: '符合', can_complete: true, handin: handin('refused', { code: 'permission', message: null }) }));
   assert.match(denied.text, /权限.*飞书.*完成/);
   assert.equal(denied.action, null);

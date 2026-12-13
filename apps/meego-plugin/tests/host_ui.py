@@ -705,11 +705,12 @@ def test_polling_follows_the_submission_until_the_field_has_the_conclusion(brows
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 3)
         expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核|人工放行)$"))).to_have_count(0)
         expect(status).to_contain_text("正在审核")
-        # Its opinion is kept and the rest is still being written into the work item: still the audit, never 「请联系」.
+        # Its opinion is kept and the rest is still being written into the work item: show delivery progress without asking for another submission.
         case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0), writeback="pending")
         page.clock.run_for(5000)
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 4)
-        expect(status).to_contain_text("正在审核")
+        expect(status).to_contain_text("同步")
+        expect(actions(card)).to_have_count(0)
 
         # The round passed and PPAP asked Feishu Project to complete the node; what became of it is not known yet.
         case.summary.update(writeback="done", field_conclusion="待审核", field_conclusion_color="orange-1")
