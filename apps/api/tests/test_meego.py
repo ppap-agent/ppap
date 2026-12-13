@@ -2102,7 +2102,7 @@ def test_reopened_handin_invalidates_old_release_even_for_the_same_round(auth_st
 
 
 @pytest.mark.parametrize("change", ["owner", "connection"])
-def test_release_stops_if_responsibility_changes_between_the_field_and_node(auth_store_factory, monkeypatch, change):
+def test_release_follows_the_same_path_even_if_the_reviewer_changes(auth_store_factory, monkeypatch, change):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         host = space.host
         space.handed_round(ng=1)
@@ -2117,7 +2117,12 @@ def test_release_stops_if_responsibility_changes_between_the_field_and_node(auth
             return result
 
         monkeypatch.setattr(host, "write", change_path)
-        assert space.release(space.sqe, space.sqe_key).status_code == 409
+        result = space.release(space.sqe, space.sqe_key)
+        if change == "owner":
+            assert result.status_code == 200 and result.json()["handin"]["state"] == "done"
+            assert host.node_calls == [(space.sqe_key, "handin", {"action": "confirm"})]
+            return
+        assert result.status_code == 409
         assert not host.node_calls and not space.summary("node_handin")["can_complete"]
         assert not any("资料已递交" in c for c in host.comments)
 
@@ -2476,6 +2481,10 @@ def test_approval_checks_the_visit_again_and_cannot_strand_a_waiting_submission(
         else:
             space.unreachable.add("/workflow/query")
         space.approve()
+        if change == "reassign":
+            space.prepare()
+            assert space.submission(request)[0] == "accepted" and space.charged()[0] == 1
+            return
         if change == "recovered":
             assert space.submission(request)[0] == "waiting" and space.charged() == charged
             space.unreachable.clear()
@@ -3257,7 +3266,7 @@ def test_a_late_rollback_is_observed_without_a_new_decision_or_another_automatic
 
 
 @pytest.mark.parametrize("changed", ["owner", "visit", "disconnected", "template"])
-def test_pending_rollback_cannot_move_a_reassigned_or_reopened_review(auth_store_factory, monkeypatch, changed):
+def test_pending_rollback_uses_the_original_actor_and_same_review_visit(auth_store_factory, monkeypatch, changed):
     from product.store import meego_writebacks
 
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
@@ -3277,6 +3286,10 @@ def test_pending_rollback_cannot_move_a_reassigned_or_reopened_review(auth_store
             host.node("sqe_review")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
         calls = len(host.node_calls)
         assert space.writeback()
+        if changed == "owner":
+            assert host.node_calls[calls:][0][0] == space.sqe_key
+            assert host.node("handin")["status"] == 2 and space.stored_review(round_id)["state"] == "returned"
+            return
         assert len(host.node_calls) == calls and host.node("handin")["status"] == 3
         assert space.stored_review(round_id)["state"] == "writing"
         assert space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"

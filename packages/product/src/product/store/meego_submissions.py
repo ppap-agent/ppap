@@ -314,7 +314,11 @@ def submission_visit(product, submission_id: str) -> dict | None:
     """Both immediate acceptance and approval after a wait consult the same original click."""
     with product._conn() as conn:
         job = conn.execute("SELECT payload->'visit' FROM engine.jobs WHERE id = %s AND kind = %s", (_job_id(submission_id), KIND)).fetchone()
-    return job[0] if job else None
+    visit = job[0] if job else None
+    if isinstance(visit, dict):
+        # In-flight jobs may include the submitter’s assignment. It does not identify a node visit.
+        visit.pop("owner", None)
+    return visit
 
 
 def public(conn, product, row: dict, visible: set[tuple[str, str]]) -> dict:

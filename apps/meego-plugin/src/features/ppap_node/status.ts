@@ -226,7 +226,6 @@ const sentence = (text: string) => (/[。！？.!?]$/.test(text) ? text : `${tex
 // Why Feishu Project did not complete the node, when PPAP sends a code without its own sentence.
 const NOT_COMPLETED: Record<string, string> = {
   required: '表单里还有必填的栏没填',
-  permission: '你没有完成本节点的权限',
   conditions: '本节点的流转条件还没满足',
 };
 
@@ -236,9 +235,7 @@ function held(summary: Summary, reason: Reason): string {
   const why = summary.handin?.state === 'refused' ? summary.handin.reason : null;
   if (!why) return `${passed}，本节点还没完成。点「完成递交」，不会重新审核。`;
   const said = sentence(reason(why.code, why.message) || NOT_COMPLETED[why.code] || '飞书项目没有让本节点完成');
-  // Someone without the permission cannot help it by clicking again.
-  const next = why.code === 'permission' ? '请本节点的负责人点「完成递交」，不会重新审核。' : '补好后点「完成递交」，不会重新审核。';
-  return `${passed}，但本节点还没完成：${said}${next}`;
+  return `${passed}，但本节点还没完成：${said}补好后点「完成递交」，不会重新审核。`;
 }
 
 /** The node the files were handed in from, completed: where the round stands with SQE. */
@@ -363,6 +360,10 @@ function standing(summary: Summary, reason: Reason): View {
   if (conclusion && SETTLED.has(conclusion)) {
     const released = conclusion === '人工放行' && (round?.supplier_items ?? 0) > 0;
     const drawn = released ? earlier() : 'hidden';
+    if (handin?.state === 'refused' && handin.reason?.code === 'permission') {
+      const passed = conclusion === '人工放行' ? '已放行' : '预审已通过';
+      return line(`${passed}。上次递交因权限不足未完成，请有权限的人在飞书节点点「完成」，无需重新审核。`, { tag, items: drawn });
+    }
     if (summary.can_complete) return line(held(summary, reason), { tag, completesNode: true, action: { label: COMPLETE_NODE, primary: true, disabled: false }, items: drawn });
     const pending = waiting(summary);
     return line(`${conclusion === '人工放行' ? '已放行' : '预审已通过'}，可以完成本节点。${pending > 0 ? `有 ${pending} 项待 SQE 判断。` : ''}`, { tag, items: drawn });

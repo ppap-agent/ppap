@@ -1595,8 +1595,8 @@ def test_the_review_nodes_owner_lets_a_round_through_only_after_confirming(brows
             expect(actions(card)).to_have_count(0)
             assert case.toasts() == [("success", "已放行，资料已递交")]
         else:
-            expect(card.get_by_role("status")).to_have_text("已放行，但本节点还没完成：你没有完成本节点的权限。请本节点的负责人点「完成递交」，不会重新审核。")
-            expect(actions(card)).to_have_text(["完成递交"])
+            expect(card.get_by_role("status")).to_contain_text(re.compile("已放行.*权限.*飞书.*完成"))
+            expect(actions(card)).to_have_count(0)
             assert case.toasts() == [("error", "你没有完成本节点的权限")]
         assert not case.posts and len(case.confirms()) == 2
         case.checked()

@@ -233,7 +233,7 @@ def personal_signature(node: Mapping, reviewer: str, since: datetime, kept: Mapp
         return None
     statuses = node.get("sub_status")
     entries = [entry for entry in statuses if isinstance(entry, dict) and entry.get("owner") == reviewer] if isinstance(statuses, list) else []
-    if len(entries) != 1 or reviewer not in (node.get("owners") or []):
+    if len(entries) != 1:
         return {"state": "unverified"}
     entry = entries[0]
     status, stamp = entry.get("status"), entry.get("checked_time")

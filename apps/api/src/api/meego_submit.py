@@ -57,14 +57,13 @@ def validation_scope(customer_key: str, file: Mapping) -> dict:
     return {"declared_type": file["type_code"]}
 
 
-def current_visit(flow: Mapping | None, handin: Mapping | None, user_key: str) -> dict | None:
+def current_visit(flow: Mapping | None, handin: Mapping | None) -> dict | None:
     if not handin or not handin.get("began_at"):
         return None
     return {
         "node": handin["key"],
         "began_at": handin["began_at"].astimezone(timezone.utc).isoformat(),
         "binding": (flow or {}).get("review_binding"),
-        "owner": user_key in handin["owners"],
     }
 
 
@@ -111,7 +110,7 @@ def materials_unchanged(
         if flow is None:
             raise MeegoError("meego_unavailable")
         handin = node(flow, node_key)
-        if not visit or not handin or handin["state"] != "ongoing" or current_visit(flow, handin, user_key) != visit or mode(flow, node_key, user_key, None) != "submit":
+        if not visit or not handin or handin["state"] != "ongoing" or current_visit(flow, handin) != visit or mode(flow, node_key, user_key, None) != "submit":
             raise ValueError("submission_changed")
         if client.missing_attachments(user_key, item, handin, listed, chosen["review_fields"].get("list_field_key")):
             raise ValueError("required_attachments")

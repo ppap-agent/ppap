@@ -656,10 +656,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 authorized = review_target(flow, handed["node_key"], active=False)
                 release = handed.get("release") or {}
                 release_valid = label != RELEASE_LABEL or (
-                    authorized is not None
-                    and release.get("by") in authorized["owners"]
-                    and release.get("binding") == (flow or {}).get("review_binding")
-                    and same_node_visit(hand_in, release.get("began_at"))
+                    authorized is not None and bool(release.get("by")) and release.get("binding") == (flow or {}).get("review_binding") and same_node_visit(hand_in, release.get("began_at"))
                 )
                 if (
                     facts["sources_visible"]
@@ -824,7 +821,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             seen.item.object_ref(),
             seen.user_key,
             node_id,
-            current_visit(found["flow"], found["me"], seen.user_key),
+            current_visit(found["flow"], found["me"]),
             (seen.settings or {}).get("customer"),
             (found["round"] or {}).get("id"),
             (found["submission"] or {}).get("request_id"),
@@ -1009,7 +1006,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "confirm",
                 attempt=request_id,
                 handin_visit=found["me"]["began_at"],
-                released_by=release["by"] if release else None,
                 expected_binding=found["flow"].get("review_binding"),
             )
         except MeegoError as exc:
@@ -1087,7 +1083,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 seen.settings,
                 seen.listed["name"],
                 node_key,
-                current_visit(found["flow"], found["me"], seen.user_key),
+                current_visit(found["flow"], found["me"]),
                 seen.listed["files"],
                 (found["round"] or {}).get("id"),
                 seen.listed["visible_sources"],
@@ -1148,8 +1144,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     return refuse("meego_field_update_failed", 502)
                 receipt = steps.node(seen.user_key, handed["node_key"], "confirm", attempt=request_id, handin_visit=found["me"]["began_at"], expected_binding=found["flow"]["review_binding"])
             except MeegoError as exc:
-                if exc.code in {"release_not_allowed", "meego_unreadable"}:
-                    return refuse("release_changed", 409, "放行字段已写入，评审流程或权限无法核实，PPAP 没有执行递交。")
+                if exc.code == "meego_unreadable":
+                    return refuse("release_changed", 409, "放行字段已写入，评审流程无法核实，PPAP 没有执行递交。")
                 if exc.refusal == "permission":
                     return refuse("release_not_allowed", 403, "你不能修改「PPAP 审核结论」，这一轮没有放行。")
                 return meego_failure(exc)
@@ -1727,7 +1723,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         try:
             flow = client.workflow(reviewer, item)
             target = review_target(flow, handed["node_key"], active=False)
-            if not flow or not target or target["key"] != row["node_key"] or reviewer not in target["owners"]:
+            if not flow or not target or target["key"] != row["node_key"]:
                 return {"state": "unavailable", "reason": "meego_unreadable", "step": "review"}
             setup = review_setup(client, reviewer, item, submissions.space_settings(store, space, item.work_item_type_key))
             try:
@@ -1928,7 +1924,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if not same_node_visit(source, visit.get("began_at")):
                 record_handin(tenant_id, job["object_ref"], round_id, {"state": "reopened"}, plan["submitter_key"])
                 return {"state": "written", "reason": "reopened"}
-            if current_visit(flow, source, plan["submitter_key"]) != visit or (visit.get("binding") and not review_target(flow, plan["node_key"], active=False)):
+            if current_visit(flow, source) != visit or (visit.get("binding") and not review_target(flow, plan["node_key"], active=False)):
                 return {"state": "unavailable", "reason": "meego_unreadable", "step": "workflow"}
         written = run(
             [

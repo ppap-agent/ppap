@@ -72,8 +72,6 @@ test('each state is one sentence with at most one action, first match wins', () 
     ['passed, the node still to complete', summary({ round, field_conclusion: '符合', can_complete: true }), '预审已通过，本节点还没完成。点「完成递交」，不会重新审核。', complete, '符合'],
     ['passed, a required field empty', summary({ round, field_conclusion: '待审核', can_complete: true, handin: handin('refused', { code: 'required', message: '必填的「2.1 工程更改附件」还没填' }) }),
       '预审已通过，但本节点还没完成：必填的「2.1 工程更改附件」还没填。补好后点「完成递交」，不会重新审核。', complete, '待审核'],
-    ['passed, no permission to complete', summary({ round, field_conclusion: '符合', can_complete: true, handin: handin('refused', { code: 'permission', message: null }) }),
-      '预审已通过，但本节点还没完成：你没有完成本节点的权限。请本节点的负责人点「完成递交」，不会重新审核。', complete, '符合'],
     // 「提交」 then only completes the node, whatever else holds a new submission up.
     ['passed, completing is not submitting', summary({ round, field_conclusion: '符合', can_complete: true, can_submit: false }), '预审已通过，本节点还没完成。点「完成递交」，不会重新审核。', complete, '符合'],
     ['released, the node still to complete', summary({ round, field_conclusion: '人工放行', can_complete: true, handin: handin('refused', { code: 'required', message: '「2. 工程更改」还没填。' }) }),
@@ -106,6 +104,10 @@ test('what SQE sent back is listed only when the control sent it back; 「放行
   assert.equal(show(summary({ round, voided: { cause: 'reopened' }, returned: null })).returned, false);
   assert.equal(show(summary({ round, voided: { cause: 'materials' } })).returned, false);
   assert.equal(show(summary({ round, field_conclusion: '不符合' })).returned, false);
+  const denied = show(summary({ round, field_conclusion: '符合', can_complete: true, handin: handin('refused', { code: 'permission', message: null }) }));
+  assert.match(denied.text, /权限.*飞书.*完成/);
+  assert.equal(denied.action, null);
+  assert.equal(denied.tag?.text, '符合');
   // The supplier's summary says nothing of letting the round through.
   assert.equal(show(summary({ round, field_conclusion: '不符合' })).release, false);
   assert.equal(show(summary({ round, field_conclusion: '不符合', can_release: false })).release, false);

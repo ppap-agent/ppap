@@ -372,7 +372,7 @@ def test_the_workflow_tells_each_node_s_state_owners_and_times_and_how_the_nodes
     assert node(flow, "state_99") is None and node(flow, None) is None and node(None, "state_12") is None and successors(None, "state_12") is None
 
 
-def test_personal_confirmation_requires_one_current_reviewer_and_a_time_within_the_decided_visit():
+def test_personal_confirmation_requires_one_personal_record_and_a_time_within_the_decided_visit():
     # The native sample reports milliseconds. Its personal signature precedes the whole node's finish by 15 ms.
     began = datetime.fromisoformat("2026-12-11T20:13:39.593+00:00")
     finished = datetime.fromisoformat("2026-12-11T20:18:49.357+00:00")
@@ -386,7 +386,7 @@ def test_personal_confirmation_requires_one_current_reviewer_and_a_time_within_t
     unsigned = {**step, "sub_status": [{**person, "status": 0, "checked_time": 0}]}
     assert personal_signature(unsigned, OWNER, began) == {"state": "pending"}
     assert personal_signature(unsigned, OWNER, began, expected) == {"state": "unverified"}
-    assert personal_signature({**step, "owners": []}, OWNER, began, expected) == {"state": "unverified"}
+    assert personal_signature({**step, "owners": ["peer"]}, OWNER, began, expected) == expected
 
 
 def test_a_node_is_found_by_its_id_or_its_state_key_only_when_one_node_answers_to_it():

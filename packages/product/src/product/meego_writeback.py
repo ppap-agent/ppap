@@ -254,7 +254,7 @@ def held_text(number: int, who: str, code: str | None, fields: Sequence[str] = (
     """The comment once round ``number`` passed and its node could not be completed, mentioning the submitter: which
     required field is empty, or that they may not complete the node, and what to do. Submitting again then only
     completes the node."""
-    then = "请节点负责人点「完成」" if code == "permission" else "处理好后可完成递交，不会重新审核"
+    then = "请有权限的人在飞书节点点「完成」" if code == "permission" else "处理好后可完成递交，不会重新审核"
     return " ".join(part for part in (who, f"第 {number} 轮预审已通过，节点还没完成：{node_refusal_text(code, fields)}。{then}") if part)
 
 
@@ -360,7 +360,6 @@ class Steps:
         handin_visit: datetime | None = None,
         review_visit: tuple[str | None, datetime] | None = None,
         review_from: str | None = None,
-        released_by: str | None = None,
         expected_binding: Sequence | None = None,
         rollback_from: tuple[str, str | None] | None = None,
         signature: Mapping | None = None,
@@ -435,20 +434,17 @@ class Steps:
             raise MeegoError("meego_unreadable")
         if action == "confirm" and not review_visit:
             target_node = review_target(flow, node_key, active=False)
-            authorizer = user_key if self.phase == "release" else released_by
             if not target_node or not flow or flow["review_path"].precheck or not before or before["state"] != "ongoing":
                 raise MeegoError("meego_unreadable")
-            if authorizer is not None and authorizer not in target_node["owners"]:
-                raise MeegoError("release_not_allowed", refusal="permission")
         if review_visit:
             assigned = review_target(flow, review_from)
-            if not assigned or assigned["key"] != node_key or user_key not in assigned["owners"]:
+            if not assigned or assigned["key"] != node_key:
                 return {"state": "command_unverified"}
         if rollback_from:
             review = review_target(flow, node_key)
             if not review or review["key"] != rollback_from[0]:
                 return {"state": "command_unverified"}
-            if before is None or before["state"] != "done" or user_key not in review["owners"] or not same_node_visit(review, rollback_from[1]):
+            if before is None or before["state"] != "done" or not same_node_visit(review, rollback_from[1]):
                 return {"state": "command_unverified"}
         if attempt is None:
             # An older ambiguous receipt did not keep the command id. Only a native read can settle it.
