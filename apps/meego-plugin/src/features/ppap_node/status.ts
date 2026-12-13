@@ -90,7 +90,9 @@ export type RoundItems = { state: 'shown' | 'none' | 'unavailable'; round: { id:
 export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
 export type Action = { label: string; primary: boolean; reload?: boolean };
 export const REFRESH = '刷新';
+type Phrase = { text: string; emphasis?: 'cost' | 'note' | 'scope' | 'decision' | 'meta' };
 export type View = {
+  phrases?: Phrase[];
   tag: { text: string; color: 'green' | 'red' | 'orange' } | null;
   text: string;
   tone: Tone;
@@ -133,6 +135,10 @@ function submissionScope(materials: Summary['materials']): string {
   return `将审核 ${count} 份文件${references > 0 ? `，另有 ${references} 份只用来比对` : ''}。`;
 }
 
+function describe(shown: View, ...phrases: Phrase[]): View {
+  return { ...shown, text: phrases.map(part => part.text).join(''), phrases: phrases.filter(part => part.text) };
+}
+
 const syncing = () => line('正在同步审核结果，无需重新提交。', { tone: 'muted', spinning: true });
 const workItemEnded = ({ work_item, block }: Summary) => work_item?.ended || block?.code === 'work_item_ended';
 
@@ -168,16 +174,19 @@ function auditStatus(summary: Summary, reason: Reason): View {
     const tag = { text: conclusion, color: conclusionColors[conclusion] };
     const fixes = round.supplier_items ?? 0;
     const pending = summary.pending ?? 0;
-    const parts = [`第 ${round.number} 轮`, audited_count == null ? '' : `已检查 ${audited_count} 份文件`,
-      reference_count ? `${reference_count} 份仅用于比对` : '', fixes ? `需修改 ${fixes} 处` : '', pending ? `${pending} 项需人工判断` : ''];
+    const context = [`第 ${round.number} 轮`, audited_count == null ? '' : `已检查 ${audited_count} 份文件`,
+      reference_count ? `${reference_count} 份仅用于比对` : ''];
+    const decision = [fixes ? `需修改 ${fixes} 处` : '', pending ? `${pending} 项需人工判断` : ''];
     const written = writeback === 'pending' ? '正在将结果写入飞书。' : writeback === 'failed' ? '结果未写入飞书，请联系空间管理员。' : '';
     const detailsUnavailable = fixes > 0 && summary.items_round !== round.id;
     const details = detailsUnavailable ? '当前未读到整改明细，请刷新。' : '';
-    return line(`${parts.filter(Boolean).join('，')}。${written}${details}`, {
+    return describe(line('', {
       tag, spinning: writeback === 'pending', tone: writeback === 'failed' ? 'warning' : 'normal',
       showItems: summary.items_round === round.id && round.supplier_items !== 0,
       action: detailsUnavailable || (pending > 0 && !summary.checks) ? again : null,
-    });
+    }), { text: decision.filter(Boolean).join(' · '), emphasis: 'decision' },
+    { text: context.filter(Boolean).join(' · '), emphasis: 'meta' },
+    { text: written + details, emphasis: 'note' });
   }
 
   if (round?.settled === false && round.state === 'completed') return quiet('正在整理审核结果。', { spinning: true });
@@ -194,15 +203,20 @@ function auditStatus(summary: Summary, reason: Reason): View {
 }
 
 export function view(summary: Summary, { unconfirmed = false, reason }: { unconfirmed?: boolean; reason: Reason }): View {
-  const shown = auditStatus(summary, reason);
-  if (unconfirmed && !workItemEnded(summary)) {
-    return { ...shown, text: '暂未确认是否收到审核申请。重试会先核对此次申请。', tone: 'warning', spinning: false,
-      action: { label: '重试审核申请', primary: true } };
-  }
-  if (shown.action && !shown.action.reload && summary.audit_points) {
+  const shown = unconfirmed && !workItemEnded(summary)
+    ? line('暂未确认是否收到审核申请。重试会先核对记录，查不到时会重新发送同一申请。', {
+        tone: 'warning', action: { label: '重试审核申请', primary: true },
+      })
+    : auditStatus(summary, reason);
+  if (shown.action && !shown.action.reload) {
     const scope = submissionScope(summary.materials);
-    const quote = `${scope}受理时最多计 ${summary.audit_points} 点。`;
-    return { ...shown, text: shown.text === scope ? quote : shown.text + quote };
+    const outside = !summary.evidence_limited && !summary.checking_materials
+      ? summary.unaudited_fields?.reduce((total, field) => total + field.count, 0) : 0;
+    const cost = summary.audit_points;
+    return describe(shown, { text: shown.text === scope ? '' : shown.text, emphasis: 'note' },
+      { text: scope, emphasis: 'scope' },
+      { text: outside ? `${outside} 份附件未纳入审核。` : '', emphasis: 'scope' },
+      { text: cost == null ? '' : `受理时最多计 ${cost} 点。`, emphasis: 'cost' });
   }
   return shown;
 }

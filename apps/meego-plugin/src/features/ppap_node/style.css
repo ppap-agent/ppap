@@ -1,31 +1,100 @@
-/* Layout only. The first line is as tall as a field value. Baselines line up: a
-   sentence that wraps keeps its tag and its button on its first line. A line without a button sits in the middle of
-   the same height, so the words do not move when a state brings or takes the button. */
-.ppap-submit { box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: baseline; align-content: center; gap: 4px 8px; min-height: 32px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; font-size: 14px; line-height: 22px; }
-.ppap-submit-text { flex: 1 1 220px; min-width: 0; }
-/* The action stays at the end of the line, also when it wraps below the sentence. */
-.ppap-submit > .semi-button { margin-left: auto; }
-
-/* Audit status and details in the work-item form. */
-.ppap-node { box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; }
-.ppap-node > .ppap-submit { padding: 0; }
-.ppap-items-area { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
-.ppap-item-list .semi-list-item-body-main { min-width: 0; flex: 1; }
-.ppap-source { display: flex; align-items: baseline; gap: 8px; }
-.ppap-source > .semi-typography { min-width: 0; margin: 0; }
-.ppap-source > .ppap-nowrap { flex: none; }
-.ppap-nowrap { white-space: nowrap; }
-.ppap-items-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-
-/* The phone's page (the host's 「查看详情」 opens it), in every state: the line, the items by file,
-   the action in a bar kept at the bottom of the screen. Tag, group titles, items and the action share one left edge. */
-.ppap-full { padding: 12px 16px 16px; gap: 12px; }
-.ppap-item-list { min-width: 0; }
-.ppap-item-list .semi-list-header, .ppap-item-list .semi-list-item { padding-left: 0; padding-right: 0; }
-/* Groups shown closed open from their titles, on the same left edge. */
-.ppap-item-list .semi-collapse-header { margin: 0; padding-left: 0; padding-right: 0; }
+.ppap-node {
+  container: audit / inline-size;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 4px 12px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+.ppap-submit, .ppap-items-failed, .ppap-status, .ppap-message, .ppap-file-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.ppap-submit, .ppap-items-failed, .ppap-message, .ppap-file-meta { flex-wrap: wrap; }
+.ppap-submit { min-height: 32px; justify-content: space-between; }
+.ppap-status { flex: 1 1 18em; align-items: flex-start; }
+.ppap-status > :is(.semi-tag, .semi-spin) { flex: none; margin-top: 1px; }
+.ppap-message { gap: 3px 12px; align-items: baseline; }
+.ppap-message .ppap-meta { font-size: 13px; text-wrap: pretty; }
+.ppap-message .ppap-note { flex-basis: 100%; }
+.ppap-message .ppap-cost { color: var(--semi-color-text-0); }
+.ppap-submit > .semi-button { margin-inline-start: auto; }
+.ppap-items-area, .ppap-items-area section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.ppap-items-area { gap: 16px; margin-top: 12px; }
+.ppap-items-area h3 { font-size: 14px; line-height: 22px; font-weight: 600; margin: 0; }
+.ppap-node ul { list-style: none; margin: 0; padding: 0; }
+.ppap-item-list > .semi-collapse { margin-inline: -12px; }
+.ppap-single { border-top: 1px solid var(--semi-color-border); padding-top: 12px; }
+.ppap-single .ppap-file { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+.ppap-single .ppap-file-name { display: block; }
+.ppap-single .ppap-file > span { min-width: 0; }
+.ppap-node .ppap-single .ppap-entries { padding: 0; }
+.ppap-single .ppap-item { padding-block: 6px 0; }
+.ppap-check-text { line-height: 1.7; text-wrap: pretty; }
+.ppap-item-list .semi-collapse-header {
+  padding: 10px 12px;
+  margin: 0;
+  gap: 8px;
+  align-items: baseline;
+  background: var(--semi-color-fill-0);
+  border-radius: var(--semi-border-radius-medium, 6px);
+}
 .ppap-item-list .semi-collapse-content { padding: 0; }
-.ppap-full-action { position: sticky; bottom: 0; margin-top: auto; padding: 8px 0; background: var(--semi-color-bg-0); border-top: 1px solid var(--semi-color-border); }
-.ppap-item { display: flex; flex-direction: column; gap: 2px; }
+.ppap-item-list .semi-collapse-header-icon { flex: none; }
+.ppap-item-list .semi-collapse-header:focus-visible { outline: 2px solid var(--semi-color-primary); outline-offset: -2px; }
+.ppap-file { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.ppap-file-name, .ppap-outside li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 12px;
+}
+.ppap-count { white-space: nowrap; font-weight: 400; color: var(--semi-color-text-1); }
+.ppap-file-meta, .ppap-basis, .ppap-related, .ppap-source {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--semi-color-text-1);
+  line-height: 1.55;
+}
+.ppap-file-meta { gap: 0 14px; }
+.ppap-file-name strong { font-weight: 600; }
+.ppap-node .ppap-entries { padding: 0 12px 6px; }
+.ppap-item, .ppap-related { padding-block: 12px; white-space: pre-wrap; }
+.ppap-item { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.ppap-entries li + li { border-top: 1px solid var(--semi-color-border); }
+.ppap-source, .ppap-fix { display: flex; align-items: baseline; gap: 8px; }
+.ppap-source > span, .ppap-fix > span { min-width: 0; }
+.ppap-number {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--semi-color-text-0);
+  flex-shrink: 0;
+}
+.ppap-fix strong { flex: none; font-weight: 600; }
+.ppap-native-note { white-space: pre-wrap; line-height: 1.7; }
+.ppap-outside { display: grid; gap: 6px; color: var(--semi-color-text-1); }
+.ppap-full { padding: 12px 16px 16px; }
+.ppap-full-action {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin-top: 12px;
+  padding: 10px 0 max(10px, env(safe-area-inset-bottom));
+  background: var(--semi-color-bg-0);
+  border-top: 1px solid var(--semi-color-border);
+}
+.ppap-full .semi-button { min-height: 44px; }
+.ppap-full .semi-collapse-header { scroll-margin-block-end: 76px; }
+@container audit (width < 26rem) {
+  .ppap-submit > .semi-button { width: 100%; }
+  .ppap-message .ppap-meta { flex-basis: 100%; }
+  .ppap-file-meta { column-gap: 8px; }
+}
 
-.ppap-native-note { line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+@container audit (width < 20rem) {
+  .ppap-fix { flex-direction: column; gap: 2px; }
+}

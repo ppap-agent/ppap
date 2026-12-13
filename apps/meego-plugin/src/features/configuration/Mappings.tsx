@@ -5,7 +5,7 @@ import {
   type CatalogField, type Customer, type Draft, type Named, type Saved, type Seed, type Settings, type Suggested, type Use,
 } from './settings';
 
-const { Text, Paragraph } = Typography;
+const { Text } = Typography;
 
 export type Sources = {
   customers: Customer[]; reference_kinds?: Named[]; catalog?: CatalogField[];
@@ -50,7 +50,7 @@ function Choice({ label, value, multiple, options, placeholder, none, disabled, 
   const gone = chosen.filter(key => !options.some(option => option.value === key)).map(key => ({ value: key, label: '原选择当前不可用' }));
   return <div className="configuration-cell">
     <span id={id} className="ppap-hidden">{label}</span>
-    <Select aria-labelledby={id} filter showClear multiple={multiple} maxTagCount={3} value={multiple ? chosen : chosen[0]}
+    <Select aria-labelledby={id} filter showClear multiple={multiple} dropdownClassName="configuration-options" value={multiple ? chosen : chosen[0]}
       optionList={[...(none && !multiple ? [{ value: '', label: none }] : []), ...options, ...gone]} placeholder={placeholder} emptyContent="没有可选的" disabled={disabled}
       validateStatus={errors?.length ? 'error' : 'default'} style={{ width: '100%' }}
       onChange={next => onChange(([] as string[]).concat((next as string | string[] | undefined) || []).filter(Boolean))} />
@@ -93,17 +93,13 @@ export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
     return { value: field.field_key, label: others.length ? `${field.name}（已选给${others.map(use => use.label).join('、')}）` : field.name };
   });
   const mark = (yes: unknown) => yes ? <Tag color="blue" type="light" size="small">预填</Tag> : null;
-  const title = (name: string, note: string, count?: ReactNode) => <div className="configuration-lines">
-    <Text strong>{name}</Text><Text type="tertiary" size="small">{note}</Text>{count && <Text>{count}</Text>}
-  </div>;
-
   const without = types.filter(type => !draft.bound[type.code]);
   const unread = attachments.filter(field => !used.has(field.field_key));
   const fileRows: Row[] = [
     ...types.map(type => ({
       key: `type:${type.code}`,
       name: <span className="ppap-row">{type.name}
-        {draft.bound[type.code] ? mark(seed.bound[type.code] === draft.bound[type.code]) : <Tag color="orange" type="light" size="small">还没有栏</Tag>}
+        {draft.bound[type.code] && mark(seed.bound[type.code] === draft.bound[type.code])}
       </span>,
       cell: <Choice label={`${type.name}的栏`} value={draft.bound[type.code]} options={free(`type:${type.code}`)} placeholder="不送审" none="不选（不审这类文件）"
         disabled={busy} errors={wrong.get(`type:${type.code}`)}
@@ -111,7 +107,7 @@ export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
     })),
     ...kinds.map(kind => ({
       key: `ref:${kind.code}`,
-      name: <span className="ppap-row">{kind.name}<Tag color="grey" type="light" size="small">只用来比对</Tag>
+      name: <span className="ppap-row">{kind.name}
         {mark(seed.refs[kind.code]?.length && alike(seed.refs[kind.code], draft.refs[kind.code]))}
       </span>,
       cell: <Choice multiple label={`${kind.name}（只用来比对）的栏`} value={draft.refs[kind.code]} options={free(`ref:${kind.code}`)} placeholder="可选多个附件栏"
@@ -121,9 +117,13 @@ export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
   ];
 
   return <div className="configuration-form">
-    <Select aria-labelledby="configuration-customer" insetLabelId="configuration-customer" insetLabel="审核标准" placeholder="选择审核标准" value={draft.customer || undefined} disabled={busy} style={{ width: 280, maxWidth: '100%' }}
-      optionList={sources.customers.map(row => ({ value: row.code, label: row.name }))}
-      onChange={code => { onEdit(); setState(state => withCustomer(sources, state, String(code))); }} />
+    <div className="configuration-choice">
+      <span id="configuration-customer">审核标准</span>
+      <Select aria-labelledby="configuration-customer" dropdownClassName="configuration-options"
+        placeholder="选择审核标准" value={draft.customer || undefined} disabled={busy}
+        optionList={sources.customers.map(row => ({ value: row.code, label: row.name }))}
+        onChange={code => { onEdit(); setState(state => withCustomer(sources, state, String(code))); }} />
+    </div>
     {customer && <>
       {retired.length > 0 && <Banner type="warning" fullMode={false} closeIcon={null}
         description={`保存后，以下附件栏不再用于原来的资料类型：${retired.map(({ field_key }) => {
@@ -132,18 +132,26 @@ export function Mappings({ sources, busy, refusal, onEdit, onSave, onCancel }: {
           return next?.length ? `${name}（改为${next.map(use => use.label).join('、')}）` : `${name}（不读取）`;
         }).join('、')}。`} />}
       {guessed && <Banner type="info" fullMode={false} closeIcon={null} description="按栏名预填，保存后生效。请逐行核对，改掉不对的再保存。" />}
-      {title('文件放在哪个栏', '每个附件栏只放一类文件。未选栏的文件不送审。只用来比对的资料不单独出结论、不计点。',
-          <>{types.length} 种文件里 {types.length - without.length} 种已有栏{without.length > 0 && <>，其余 {without.length} 种不送审</>}。</>)}
-      {fileRows.map(row => <Mapping key={row.key} row={row} />)}
-      {unread.length > 0 && <Paragraph type="tertiary" size="small" ellipsis={{ rows: 2, expandable: true, collapsible: true }}>
-        其余 {unread.length} 个附件栏不读：{unread.map(field => field.name).join('、')}
-      </Paragraph>}
+      <div className="configuration-mappings">
+        <h3>送审资料　{types.length - without.length} / {types.length} 种</h3>
+        <Text type="secondary">一个附件栏只能对应一种资料。未选择附件栏的资料不送审。</Text>
+        {fileRows.slice(0, types.length).map(row => <Mapping key={row.key} row={row} />)}
+      </div>
+      {kinds.length > 0 && <div className="configuration-mappings">
+        <h3>比对资料</h3>
+        <Text type="secondary">只用于比对，不单独出结论，不计点。</Text>
+        {fileRows.slice(types.length).map(row => <Mapping key={row.key} row={row} />)}
+      </div>}
+      {unread.length > 0 && <details>
+        <summary>查看未读取的 {unread.length} 个附件栏</summary>
+        <ul className="configuration-excluded">{unread.map(field => <li key={field.field_key}>{field.name}</li>)}</ul>
+      </details>}
     </>}
     {messages.length > 0 && <div className="configuration-lines" role="alert">
       {messages.map(text => <Text key={text} type="danger">{text}</Text>)}
     </div>}
     {refusal && <Banner type="danger" fullMode={false} closeIcon={null} description={refusal} />}
-    <div className="ppap-row">
+    <div className="ppap-row configuration-actions">
       <Button theme="solid" type="primary" loading={busy} disabled={busy || !customer || messages.length > 0 || same(settings, sources.settings)}
         onClick={() => onSave(settings)}>保存</Button>
       {onCancel && <Button disabled={busy} onClick={onCancel}>取消</Button>}

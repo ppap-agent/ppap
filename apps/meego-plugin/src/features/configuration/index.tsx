@@ -1,5 +1,5 @@
 // Configuration uses a fresh auth code per request and never creates a host session.
-import { Banner, Button, Empty, List, Select, Spin, Tag, Typography } from '@douyinfe/semi-ui';
+import { Banner, Button, Empty, Select, Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { pluginId, PPAP_API_URL } from '../../shared/config';
 import { useVisiblePanel } from '../../shared/visible-panel';
@@ -10,7 +10,7 @@ import { audited, problems, same, tabled, unavailableTypes, uses, type Settings 
 import { Mappings, type Sources } from './Mappings';
 import './style.css';
 
-const { Title, Text } = Typography;
+const { Text } = Typography;
 
 type FieldRow = { key?: string; name: string; state: string; detail?: string | null };
 type Allowance = 'none' | 'available' | 'exhausted';
@@ -28,14 +28,14 @@ type Status = 'done' | 'todo' | 'configured' | 'editing';
 const READY = new Set(['ready', 'created']);
 const FIXABLE = new Set(['missing', 'options_missing']);
 const allowanceText: Record<Allowance, string> = {
-  none: '尚未批准整空间用点。可在「PPAP 批准计划」按工作项或单次提交批准。',
-  available: '整空间已批准用点。提交时，PPAP 按文件数核对可用点数。授权范围和上限见「PPAP 批准计划」。',
-  exhausted: '整空间批准的点数已用完。可在「PPAP 批准计划」查看单项批准或调整上限。',
+  none: '本空间尚未统一批准用点。可在「PPAP 批准计划」按工作项或单次提交批准。',
+  available: '本空间已批准用点。额度和使用情况见「PPAP 批准计划」。',
+  exhausted: '本空间额度已用完。可在「PPAP 批准计划」查看单项批准或调整上限。',
 };
 const statusTag: Record<Status, ReactNode> = {
   configured: <Tag color="green" type="light">已配置</Tag>,
   editing: <Tag color="blue" type="light">编辑中</Tag>,
-  done: <Tag color="green" type="light">已完成</Tag>,
+  done: <Tag color="green" type="light">已就绪</Tag>,
   todo: <Tag color="orange" type="light">待处理</Tag>,
 };
 
@@ -86,6 +86,7 @@ function mappingProblem(plan: Plan, saved: Settings): string {
   const fields = uses(saved, types, kinds);
   if (unavailableTypes(saved, types, kinds).length || problems(fields, plan.catalog ?? []).size)
     return '部分已保存的映射当前不可用，请核对后修改。';
+  if (!saved.type_fields.some(row => !row.reference)) return '目前只有比对资料。请至少关联一个送审附件栏。';
   return '';
 }
 
@@ -95,10 +96,10 @@ function savedSummary(plan: Plan, saved: Settings) {
   const without = types.filter(type => !saved.type_fields.some(row => !row.reference && row.type_code === type.code));
   const references = saved.type_fields.filter(row => row.reference).length;
   return <div className="configuration-lines">
-    <Text>{customer?.name} · {types.length} 种文件里 {types.length - without.length} 种已有栏{references > 0 && ` · ${references} 个栏只用来比对`}</Text>
+    <Text>{customer?.name} · 已关联 {types.length - without.length} / {types.length} 种资料{references > 0 && ` · ${references} 个附件栏仅用于比对`}</Text>
     {without.length > 0 && <details>
       <summary>查看未送审的 {without.length} 种资料</summary>
-      <Text type="secondary">{without.map(type => type.name).join('、')}</Text>
+      <ul className="configuration-excluded">{without.map(type => <li key={type.code}>{type.name}</li>)}</ul>
     </details>}
   </div>;
 }
@@ -106,7 +107,9 @@ function savedSummary(plan: Plan, saved: Settings) {
 /** The fields item: ready, what is missing (PPAP adds it), or one sentence per field PPAP cannot fix. */
 function fieldsItem(fields: FieldRow[]): { status: Status; text: ReactNode; fixable: boolean } {
   const names = (rows: FieldRow[]) => rows.map(field => `「${field.name}」`).join('');
-  if (fields.every(field => READY.has(field.state))) return { status: 'done', text: `${names(fields)}已就绪。`, fixable: false };
+  if (fields.every(field => READY.has(field.state))) return {
+    status: 'done', text: <Text type="secondary">{fields.map(field => field.name).join('、')}</Text>, fixable: false,
+  };
   const missing = fields.filter(field => field.state === 'missing');
   const options = fields.filter(field => field.state === 'options_missing');
   const other = fields.filter(field => !READY.has(field.state) && !FIXABLE.has(field.state));
@@ -114,7 +117,7 @@ function fieldsItem(fields: FieldRow[]): { status: Status; text: ReactNode; fixa
     status: 'todo',
     fixable: missing.length + options.length > 0,
     text: <span className="configuration-lines">
-      {missing.length > 0 && <Text type="tertiary">缺少{names(missing)}。</Text>}
+      {missing.length > 0 && <Text type="secondary">缺少{names(missing)}。</Text>}
       {options.map(field => <Text key={field.name} type="tertiary">「{field.name}」{field.detail || '缺少选项。'}</Text>)}
       {other.map(field => <Text key={field.name} type="tertiary">「{field.name}」：{field.detail || '需要在飞书项目里核对。'}</Text>)}
     </span>,
@@ -170,7 +173,7 @@ function Configuration() {
       if (confirmed && change.settings) { toast('success', '已保存'); setEditing(false); }
       if (confirmed && change.apply) {
         if (result.fields.length && result.fields.every(field => READY.has(field.state))) toast('success', '字段已补齐');
-        else toast('warning', '有字段没有补齐，原因见「字段」一项');
+        else toast('warning', '有字段没有补齐，请检查结果写回字段');
       }
     } catch (error) {
       if (latest.current !== id) return;
@@ -193,11 +196,14 @@ function Configuration() {
   useReturn(() => { if (plan && !busy) void run(failure ? failure.type : plan.work_item_type_key); });
 
   const head = (types?: Plan['work_item_types'], selected?: string | null) => <div className="configuration-head">
-    <Title heading={5}>PPAP 审核设置</Title>
-    {types && types.length > 1 && <span id="configuration-type" className="ppap-hidden">工作项类型</span>}
-    {types && types.length > 1 && <Select aria-labelledby="configuration-type" value={selected ?? undefined} disabled={busy !== null}
-      optionList={types.map(type => ({ value: type.key, label: type.name }))}
-      onChange={value => { setEditing(false); setNotice(''); setRefusal(''); void run(String(value)); }} style={{ minWidth: 180, maxWidth: '100%' }} />}
+    <h1>PPAP 审核设置</h1>
+    {!!types?.length && <div className="configuration-choice">
+      <span id="configuration-type">工作项类型</span>
+      {types.length === 1 ? <Text strong>{types[0].name}</Text> :
+        <Select aria-labelledby="configuration-type" value={selected ?? undefined} disabled={busy !== null}
+          dropdownClassName="configuration-options" optionList={types.map(type => ({ value: type.key, label: type.name }))}
+          onChange={value => { setEditing(false); setNotice(''); setRefusal(''); void run(String(value)); }} />}
+    </div>}
   </div>;
 
   if (!plan) {
@@ -217,27 +223,7 @@ function Configuration() {
   const issue = saved ? mappingProblem(plan, saved) : '';
   const open = editing || !saved;
   const allowance = plan.space.allowance && allowanceText[plan.space.allowance];
-  const items: { title: string; status: Status; text: ReactNode; action?: ReactNode; body?: ReactNode }[] = [
-    {
-      title: '字段',
-      status: fields.status,
-      text: fields.text,
-      action: fields.fixable && <Button theme="solid" type="primary" loading={busy === 'apply'} disabled={busy !== null}
-        onClick={() => void run(plan.work_item_type_key, { apply: true })}>补齐字段</Button>,
-    },
-    {
-      title: '审核标准与字段',
-      status: editing ? 'editing' : saved && !issue ? 'configured' : 'todo',
-      text: issue || (saved
-        ? !open && savedSummary(plan, saved)
-        : '选择审核标准，核对每类文件放在哪个栏，然后保存。'),
-      action: !open && <Button disabled={busy !== null} onClick={() => setEditing(true)}>修改</Button>,
-      body: open && <Mappings key={plan.work_item_type_key} sources={plan} busy={busy !== null} refusal={refusal} onEdit={() => setRefusal('')}
-        onSave={settings => void run(plan.work_item_type_key, { settings })}
-        onCancel={saved ? () => { setEditing(false); setRefusal(''); } : undefined} />,
-    },
-  ];
-
+  const status = editing ? 'editing' : saved && !issue ? 'configured' : 'todo';
   return <main ref={panel} className="ppap-page ppap-configuration">
     {head(plan.work_item_types, plan.work_item_type_key)}
     {notice && <Banner type="info" description={notice} onClose={() => setNotice('')} />}
@@ -246,20 +232,36 @@ function Configuration() {
     </Empty>}
     <div hidden={Boolean(failure)}>
       <div className="configuration-context">
-        <Text>{allowance ?? '整空间用点授权待核对，请查看「PPAP 批准计划」。'}</Text>
+        <Text type={plan.space.allowance === 'available' ? 'secondary' : 'warning'}>
+          {allowance ?? '请在「PPAP 批准计划」核对本空间的用点授权。'}
+        </Text>
       </div>
-      <List aria-label="审核设置清单" dataSource={items} renderItem={item => <List.Item
-        header={statusTag[item.status]}
-        main={<div className="configuration-item">
-          <Text strong>{item.title}</Text>
-          {typeof item.text === 'string' ? <Text type="tertiary">{item.text}</Text> : item.text}
-          {item.body}
-        </div>}
-        extra={item.action || undefined} />} />
-      <section className="configuration-native" aria-label="审核入口与权限">
-        <Text strong>审核入口与权限</Text>
-        <Text type="secondary">将审核控件放在附件栏附近。用实际办理人的账号核对附件、发起权限和结果的可读范围。</Text>
-      </section>
+      <ul className="configuration-sections" aria-label="审核设置清单">
+        <li>
+          <div className="configuration-heading">
+            <h2>结果写回字段</h2>{statusTag[fields.status]}
+            {fields.fixable && <Button theme="solid" type="primary" loading={busy === 'apply'} disabled={busy !== null}
+              onClick={() => void run(plan.work_item_type_key, { apply: true })}>补齐字段</Button>}
+          </div>
+          {fields.text}
+        </li>
+        <li>
+          <div className="configuration-heading">
+            <h2>审核标准与附件栏</h2>{statusTag[status]}
+            {!open && <Button disabled={busy !== null} onClick={() => setEditing(true)}>修改</Button>}
+          </div>
+          {issue && <Text type="warning">{issue}</Text>}
+          {open ? <Mappings key={plan.work_item_type_key} sources={plan} busy={busy !== null} refusal={refusal}
+            onEdit={() => { setRefusal(''); setNotice(''); }}
+            onSave={settings => void run(plan.work_item_type_key, { settings })}
+            onCancel={saved ? () => { setEditing(false); setRefusal(''); setNotice(''); } : undefined} />
+            : savedSummary(plan, saved)}
+        </li>
+      </ul>
+      <details className="configuration-native">
+        <summary>审核入口与权限</summary>
+        <Text type="secondary">把审核控件放在工作项附件栏附近。用实际办理人的账号确认能看到相应附件、发起审核并读取结果。</Text>
+      </details>
     </div>
   </main>;
 }

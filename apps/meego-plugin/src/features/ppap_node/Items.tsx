@@ -1,49 +1,63 @@
-import { Button, Collapse, List, Spin, Typography } from '@douyinfe/semi-ui';
+import { Button, Collapse, Spin, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useState } from 'react';
 import { itemPath, type Item } from '../../shared/host';
 import { call, evidenceUnavailable, lostAccess, PpapError, say } from '../../shared/ppap';
 import { shownRows, type ItemGroup, type RoundItems, type ShownRow, type Summary } from './status';
 
-const { Text, Paragraph } = Typography;
+const { Text } = Typography;
 
 // A round this large starts with its groups closed, so their titles read as a contents list of the files.
 const MANY_GROUPS = 8;
 const MANY_ITEMS = 30;
 const large = (groups: ItemGroup[]) => groups.length > MANY_GROUPS || groups.reduce((sum, group) => sum + group.count, 0) > MANY_ITEMS;
 
-function Heading({ group }: { group: ItemGroup }) {
-  if (group.kind === 'missing') return <><Text strong>缺少的文件</Text><Text type="tertiary" className="ppap-nowrap">{'\u00a0'}· {group.count} 份</Text></>;
-  const name = !group.document ? group.file : group.file ? `${group.document}（${group.file}）` : group.document;
-  return <span>
-    <Text strong>{name}</Text>
-    {group.count > 0 && <Text type="tertiary" className="ppap-nowrap">{group.file ? '' : '\u00a0'}·{'\u00a0'}{group.count}{'\u00a0'}{group.kind === 'check' ? '项' : '处'}</Text>}
-    {group.field_name && <Text type="tertiary">{'\u00a0'}· 附件栏「{group.field_name}」</Text>}
+function Heading({ group, compact = false }: { group: ItemGroup; compact?: boolean }) {
+  const missing = group.kind === 'missing';
+  const unit = missing ? '份' : group.kind === 'check' ? '项' : '处';
+  const title = missing ? '缺少的文件' : group.file || group.document;
+  const document = group.file && group.document !== group.field_name ? group.document : null;
+  return <span className="ppap-file">
+    <span className="ppap-file-name">
+      <strong>{title}</strong>
+      {!compact && group.count > 0 && <span className="ppap-count">{group.count} {unit}</span>}
+    </span>
+    {(group.field_name || document) && <span className="ppap-file-meta">
+      {document && <span>{document}</span>}
+      {group.field_name && <span>附件栏「{group.field_name}」</span>}
+    </span>}
   </span>;
 }
 
-function listed(row: ShownRow) {
-  if (row.kind === 'see_also') return <List.Item main={<Text type="tertiary">{row.line}</Text>} />;
-  return <List.Item main={<div className="ppap-item">
+function Entry({ row }: { row: ShownRow }) {
+  if (row.kind === 'see_also') return <li className="ppap-related">{row.line}</li>;
+  return <li className="ppap-item">
     <div className="ppap-source">
-      <Text type="secondary" className="ppap-nowrap">{row.number}</Text>
-      {row.location && <Paragraph type="secondary">{row.location}</Paragraph>}
+      <span className="ppap-number">{row.number}</span>
+      {row.location && <span>{row.location}</span>}
     </div>
-    {row.kind === 'check' ? <Text>{row.check}</Text> : <>
-      {row.problem && <Text>{row.problem}</Text>}
-      {row.fix && <Text strong>{row.fix}</Text>}
-      {row.basis && <Text type="tertiary" size="small">{row.basis}</Text>}
+    {row.kind === 'check' ? <div className="ppap-check-text">{row.check}</div> : <>
+      {row.problem && <div>{row.problem}</div>}
+      {row.fix && <div className="ppap-fix"><strong>整改要求</strong><span>{row.fix}</span></div>}
+      {row.basis && <div className="ppap-basis">依据　{row.basis}</div>}
     </>}
-  </div>} />;
+  </li>;
 }
 
 /** The original attachments stay in the native work-item form. */
 function ItemList({ groups, round }: { groups: ItemGroup[]; round: number }) {
+  const single = groups.length === 1 && groups[0].rows.length === 1 ? groups[0] : null;
+  const entries = (group: ItemGroup) => <ul className="ppap-entries">
+    {shownRows(group).map((row, index) => <Entry row={row} key={index} />)}
+  </ul>;
   return <div className="ppap-item-list" aria-label={`第 ${round} 轮${groups[0]?.kind === 'check' ? '核对项' : '要改的地方'}`} role="group">
-    <Collapse defaultActiveKey={!large(groups) ? groups.map(group => group.key) : []}>
+    {single ? <div className="ppap-single">
+      <Heading group={single} compact />
+      {entries(single)}
+    </div> : <Collapse defaultActiveKey={!large(groups) ? groups.map(group => group.key) : []}>
       {groups.map(group => <Collapse.Panel key={group.key} itemKey={group.key} header={<Heading group={group} />}>
-        <List size="small" split dataSource={shownRows(group)} renderItem={listed} />
+        {entries(group)}
       </Collapse.Panel>)}
-    </Collapse>
+    </Collapse>}
   </div>;
 }
 
@@ -81,12 +95,12 @@ function RoundDetails({ where, round, recorded, reload, onRefused }: {
     return () => { live = false; };
   }, [round, retries, where, onRefused]);
 
-  if (!read || read.round !== round || read.state === 'reading') return <Spin size="small" />;
+  if (!read || read.round !== round || read.state === 'reading') return <div role="status" aria-label="读取整改意见"><Spin size="small" /></div>;
   if (read.state === 'read') {
     return <ItemList key={round} groups={read.groups} round={read.number} />;
   }
-  return <div className="ppap-items-failed">
-    <Text type="tertiary">{read.state === 'failed' && recorded
+  return <div className="ppap-items-failed" role="alert">
+    <Text type="secondary">{read.state === 'failed' && recorded
       ? '条目暂时读不到。可在飞书查看已写入的「PPAP 审核意见」。' : '当前未读到整改明细。'}</Text>
     <Button type="tertiary" size="small" onClick={async () => {
       if (read.state === 'stale') await reload();
@@ -98,22 +112,29 @@ function RoundDetails({ where, round, recorded, reload, onRefused }: {
 export function AuditDetails({ item, summary, current, showItems, reload, onRefused }: { item: Item; summary: Summary; current: boolean; showItems: boolean; reload: () => Promise<void>; onRefused: Refuse }) {
   if (summary.evidence_limited || summary.checking_materials) return null;
   const checks = current && summary.checks;
+  const groups = checks && summary.round && summary.check_groups?.length ? summary.check_groups : null;
   const missingChecks = current && (summary.pending ?? 0) > 0 && !checks;
   const outside = summary.unaudited_fields;
   const round = showItems ? summary.items_round : null;
 
   if (!round && !outside?.length && !checks && !missingChecks) return null;
   return <div className="ppap-items-area">
-    {round && <RoundDetails key={round} where={itemPath(item)} round={round} recorded={summary.writeback === 'done'} reload={reload} onRefused={onRefused} />}
+    {round && <section aria-label="整改意见">
+      <h3>整改意见</h3>
+      <RoundDetails key={round} where={itemPath(item)} round={round} recorded={summary.writeback === 'done'} reload={reload} onRefused={onRefused} />
+    </section>}
     {(checks || missingChecks) && <section aria-label="PPAP 核对项">
-      <strong>核对项</strong>
-      {checks && summary.round && summary.check_groups?.length
-        ? <ItemList key={summary.round.id} groups={summary.check_groups} round={summary.round.number} />
-        : <p className="ppap-native-note">{checks || '当前未读到核对项，请刷新或在飞书核对查看权限。'}</p>}
+      {(round || (groups && groups.length > 1)) && <h3>核对项</h3>}
+      {groups && summary.round
+        ? <ItemList key={summary.round.id} groups={groups} round={summary.round.number} />
+        : checks ? <div className="ppap-native-note">{checks}</div>
+        : <Text type="warning">当前未读到核对项，请刷新或在飞书核对查看权限。</Text>}
     </section>}
     {!!outside?.length && <section aria-label="未纳入审核的附件">
-      <strong>未纳入审核的附件</strong>
-      {outside.map(({ name, count }, index) => <p key={index} className="ppap-native-note">{name} · {count} 份</p>)}
+      <h3>未纳入审核的附件</h3>
+      <ul className="ppap-outside">
+        {outside.map(({ name, count }, index) => <li key={index}><span>{name}</span><span className="ppap-count">{count} 份</span></li>)}
+      </ul>
     </section>}
   </div>;
 }

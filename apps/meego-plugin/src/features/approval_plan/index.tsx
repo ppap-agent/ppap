@@ -1,16 +1,16 @@
 // 「PPAP 批准计划」: the space's navigation page where a space admin decides which submissions are audited, up to how
 // many PPAP points. What needs the admin comes first: submissions waiting for approval and results not written into
 // their work items. The entry is visible to every member; PPAP shows the plan to space admins only.
-import { Banner, Button, Empty, InputNumber, Spin, Table, Tag, Typography } from '@douyinfe/semi-ui';
+import { Banner, Button, Empty, InputNumber, Progress, Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { labeled } from '../../shared/column';
+import { useVisiblePanel } from '../../shared/visible-panel';
 import { confirm, toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { call, PpapError, refused, say, startSession } from '../../shared/ppap';
 import { beijingDay, beijingMinute } from '../../shared/time';
 import './style.css';
 
-const { Title, Text } = Typography;
+const { Text } = Typography;
 
 type Scope = 'submission' | 'work_item' | 'space';
 type WorkItemLink = { ref?: string; name: string; url: string; project_key?: string; work_item_type_key?: string; work_item_id?: string };
@@ -27,7 +27,7 @@ type Approval = {
 /** A round's result PPAP could not write into its work item: waiting for someone who may write it, or stopped. */
 type Writeback = { work_item: WorkItemLink; round_number: number; state: 'waiting' | 'failed'; reason: string | null };
 type Plan = {
-  waiting: Waiting[]; waiting_points: number; approvals: Approval[];
+  waiting: Waiting[]; approvals: Approval[];
   points: { total: number; used: number; remaining: number }; points_per_file?: number; suggested_max_points: number | null;
   writebacks?: Writeback[];
 };
@@ -38,12 +38,11 @@ type Body = { scope: Scope; target?: string; max_points: number | null };
 
 const MAX_POINTS = 100_000_000;
 const number = (value: number) => value.toLocaleString('zh-CN');
-const CAP_RULE = '上限请填 500 的整数倍，或清空表示不设上限。';
-const APPROVAL_UNSURE = '不确定是否已批准，已重新读取，请核对。';
+const APPROVAL_UNSURE = '未收到批准回执，请核对当前批准范围后再操作。';
 const exhausted = (approval: Approval) => approval.exhausted ?? (approval.max_points !== null && approval.used_points >= approval.max_points);
 const usage = (approval: Approval) => approval.max_points === null
   ? `已用 ${number(approval.used_points)} 点 · 不设上限` : `已用 ${number(approval.used_points)} / ${number(approval.max_points)} 点`;
-const approvedBy = (approval: Approval) => `${approval.approved_by || '空间管理员'} ${beijingDay(approval.approved_at)}`;
+
 const nameOf = (item: WorkItemLink | null | undefined) => item?.name || '工作项';
 
 /** What a decision did to the submissions that waited and that it covers, as PPAP answered it. */
@@ -78,20 +77,57 @@ function WorkItemName({ item }: { item: WorkItemLink }) {
   } }}>{nameOf(item)}</Text>;
 }
 
+function Attribution({ approval }: { approval: Approval }) {
+  return <div className="plan-attribution">
+    <span>批准人</span>
+    <span>{approval.approved_by || '空间管理员'}{' '}<time dateTime={approval.approved_at}>{beijingDay(approval.approved_at)}</time></span>
+  </div>;
+}
+
+function SpaceBalance({ approval, balance, step }: { approval: Approval; balance: number; step: number }) {
+  const cap = approval.max_points;
+  const left = cap === null ? null : Math.max(0, cap - approval.used_points);
+  const files = Math.floor(Math.max(0, Math.min(left ?? balance, balance)) / step);
+  const used = cap ? approval.used_points / cap * 100 : 0;
+  const summary = files > 0 ? `约可审核 ${number(files)} 份文件`
+    : balance < step ? '企业点数不足，暂时无法审核' : '剩余额度不足一份文件';
+  return <>
+    <div className="plan-balance">
+      <strong>{left === null ? '不设上限' : <>{number(left)} <span>点</span></>}</strong>
+      <Text type={files ? 'secondary' : 'warning'}>{summary}</Text>
+    </div>
+    <div className="plan-usage">
+      {cap !== null && <Progress aria-label="空间额度使用比例" aria-valuetext={usage(approval)}
+        percent={Math.min(100, used)} showInfo={false} stroke={exhausted(approval) ? 'var(--semi-color-warning)' : 'var(--semi-color-primary)'} />}
+      <div className="plan-line">
+        <span>{cap === null ? `已用 ${number(approval.used_points)} 点` : usage(approval)}</span>
+        {cap !== null && <span>{Number(used.toFixed(1))}%</span>}
+      </div>
+    </div>
+    <div className="plan-line plan-meta">
+      <div className="plan-rate">
+        <span>企业可用点数 <b>{number(balance)} 点</b></span>
+        <span>每份文件 {number(step)} 点</span>
+      </div>
+      <Attribution approval={approval} />
+    </div>
+  </>;
+}
+
 function Cap({ value, step, onChange }: { value: number | null; step: number; onChange: (cap: number | null) => void }) {
   return <InputNumber aria-label="上限（点）" value={value ?? ''} placeholder="不设上限" min={step} max={MAX_POINTS} step={step} precision={0}
-    showClear hideButtons suffix="点" style={{ width: 180 }}
+    showClear hideButtons suffix="点" className="plan-input"
     formatter={value => String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',')} parser={value => value.replace(/,/g, '')}
     onChange={next => onChange(next === '' || next === null || next === undefined ? null : Number(next))} />;
 }
 
 function ApprovalPlan() {
+  const panel = useVisiblePanel<HTMLElement>();
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [space, setSpace] = useState('');
   const [spaceCap, setSpaceCap] = useState<number | null>(null);
   // An approval whose limit is being changed in place, and the new limit.
   const [editing, setEditing] = useState<{ id: string; cap: number | null } | null>(null);
-  const [capError, setCapError] = useState('');
   const [busy, setBusy] = useState(false);
   const [lost, setLost] = useState('');
   const latest = useRef(0);
@@ -112,7 +148,7 @@ function ApprovalPlan() {
     } catch (error) {
       if (turn !== latest.current) return;
       if (error instanceof PpapError && error.code === 'meego_space_admin_required') setScreen({ kind: 'admins_only' });
-      else setScreen(previous => (previous.kind === 'plan' ? previous : { kind: 'error', text: say(error) }));
+      else setScreen({ kind: 'error', text: say(error) });
     }
   }
 
@@ -136,6 +172,7 @@ function ApprovalPlan() {
   useReturn(() => { if (space && !busy) void read(space); });
 
   const step = screen.kind === 'plan' ? screen.plan.points_per_file || 500 : 500;
+  const capRule = `上限请填 ${number(step)} 的整数倍，或清空表示不设上限。`;
   const validCap = (cap: number | null) => cap === null || (Number.isInteger(cap) && cap >= step && cap <= MAX_POINTS && cap % step === 0);
 
   /** Send one decision. An unknown outcome is settled by reading the plan again, never by sending it twice. */
@@ -149,14 +186,13 @@ function ApprovalPlan() {
       else setLost(unsure);
       return !refused(error);
     } finally {
-      setBusy(false);
       await read(space);
+      setBusy(false);
     }
   }
 
   async function approveSpace() {
-    if (!validCap(spaceCap)) return setCapError(CAP_RULE);
-    setCapError('');
+    if (!validCap(spaceCap)) return;
     const limit = spaceCap === null ? '不设上限。' : `上限 ${number(spaceCap)} 点（约 ${number(Math.floor(spaceCap / step))} 份文件）。`;
     if (!await confirm({ title: '批准本空间', content: `${limit}批准后，符合条件的审核申请可以直接开始。每份文件扣 ${number(step)} 点。`, confirmText: '批准' })) return;
     await send({ scope: 'space', max_points: spaceCap }, '已批准', APPROVAL_UNSURE);
@@ -164,7 +200,7 @@ function ApprovalPlan() {
 
   async function approveOnce(row: Waiting) {
     const points = number(row.points);
-    if (!await confirm({ title: '只批准这一次', content: `「${nameOf(row.work_item)}」这次提交 ${row.target_count} 份文件，扣 ${points} 点。`, confirmText: `批准并扣 ${points} 点` })) return;
+    if (!await confirm({ title: '只批准这一次', content: `「${nameOf(row.work_item)}」这次提交 ${row.target_count} 份文件，受理时扣 ${points} 点。`, confirmText: `批准 ${points} 点` })) return;
     await send({ scope: 'submission', target: row.submission_id, max_points: null }, '已批准', APPROVAL_UNSURE);
   }
 
@@ -172,23 +208,24 @@ function ApprovalPlan() {
     const cap = plan.suggested_max_points ?? null;
     const limit = cap === null ? '不设上限' : `上限 ${number(cap)} 点`;
     const points = number(row.points);
-    // The waiting submission starts now and is the first charge against the cap.
-    if (!await confirm({ title: '批准这个工作项', content: `「${nameOf(row.work_item)}」这次提交 ${row.target_count} 份文件，现在扣 ${points} 点；之后的提交都直接审核，${limit}，可在下方修改。`, confirmText: `批准并扣 ${points} 点` })) return;
+    if (!await confirm({ title: '批准这个工作项', content: `「${nameOf(row.work_item)}」这次提交 ${row.target_count} 份文件，受理时扣 ${points} 点。工作项${limit}。额度充足时，后续提交自动审核。`, confirmText: `批准 ${points} 点` })) return;
     await send({ scope: 'work_item', target: row.work_item.ref, max_points: cap }, '已批准', APPROVAL_UNSURE);
   }
 
   async function saveCap(approval: Approval, cap: number | null) {
-    if (!validCap(cap)) return setCapError(CAP_RULE);
-    setCapError('');
+    if (!validCap(cap)) return;
     const used = number(approval.used_points);
-    const content = cap === null ? `改为不设上限？已用的 ${used} 点照算。` : `上限改为 ${number(cap)} 点？已用的 ${used} 点照算。`;
+    const scope = approval.scope === 'space' ? '本空间' : `工作项「${nameOf(approval.work_item)}」`;
+    const limit = cap === null ? '不设上限' : `上限改为 ${number(cap)} 点`;
+    const content = `${scope}${limit}，已用 ${used} 点。保存后，符合条件的等待申请将自动受理，每份文件扣 ${number(step)} 点。`;
     if (!await confirm({ title: '修改上限', content, confirmText: '保存' })) return;
-    if (await send({ scope: approval.scope, ...(approval.target ? { target: approval.target } : {}), max_points: cap }, '已修改上限', '不确定上限是否已改好，已重新读取，请核对。')) setEditing(null);
+    if (await send({ scope: approval.scope, ...(approval.target ? { target: approval.target } : {}), max_points: cap }, '已修改上限', '未收到修改回执，请核对当前上限后再操作。')) setEditing(null);
   }
 
   async function withdraw(approval: Approval) {
-    const which = approval.scope === 'space' ? '本空间' : `「${nameOf(approval.work_item)}」`;
-    if (!await confirm({ title: '撤回批准', content: `撤回${which}的批准？已开始的审核不受影响，之后的提交要重新批准。`, confirmText: '撤回', danger: true })) return;
+    const which = approval.scope === 'space' ? '本空间'
+      : `「${nameOf(approval.work_item)}」${approval.scope === 'submission' ? '本次提交' : ''}`;
+    if (!await confirm({ title: '撤回批准', content: `撤回${which}的批准？已开始的审核不受影响。其他有效批准仍可用于后续提交。`, confirmText: '撤回', danger: true })) return;
     setBusy(true); setLost('');
     try {
       await call(path(space, approval.id), { method: 'DELETE' });
@@ -196,19 +233,22 @@ function ApprovalPlan() {
       setEditing(null);
     } catch (error) {
       if (refused(error)) toast('error', say(error));
-      else setLost('不确定是否已撤回，已重新读取，请核对。');
+      else setLost('未收到撤回回执，请核对当前批准范围后再操作。');
     } finally {
-      setBusy(false);
       await read(space);
+      setBusy(false);
     }
   }
 
-  const head = <Title heading={5}>PPAP 批准计划</Title>;
-  const page = (body: ReactNode) => <main className="ppap-page ppap-plan">{head}{body}</main>;
+  const page = (body: ReactNode) => <main ref={panel} className="ppap-page ppap-plan">
+    <h1 className="ppap-hidden">PPAP 批准计划</h1>
+    {body}
+  </main>;
   if (screen.kind === 'loading') return page(<div className="plan-status" role="status" aria-label="正在读取"><Spin /></div>);
   if (screen.kind === 'admins_only') return page(<Empty className="plan-empty" description="只有本空间管理员可以查看和批准。" />);
   if (screen.kind === 'error') return page(<Empty className="plan-empty" description={<span role="alert">{screen.text}</span>}>
-    <Button onClick={() => void load()}>重试</Button>
+    {lost && <Text type="warning">{lost}</Text>}
+    <Button onClick={() => void load()}>重新读取</Button>
   </Empty>);
 
   const { plan } = screen;
@@ -217,94 +257,119 @@ function ApprovalPlan() {
   const writebacks = plan.writebacks ?? [];
   const itemApproved = (ref: string | undefined) => Boolean(ref) && others.some(approval => approval.scope === 'work_item' && approval.target === ref);
 
-  // Changing a limit in place: the field, 保存 and 取消.
-  const capEditor = (approval: Approval) => editing?.id === approval.id && <div className="ppap-row">
-    <Cap value={editing.cap} step={step} onChange={cap => setEditing({ id: approval.id, cap })} />
-    <Button theme="solid" type="primary" disabled={busy} onClick={() => void saveCap(approval, editing.cap)}>保存</Button>
-    <Button disabled={busy} onClick={() => { setEditing(null); setCapError(''); }}>取消</Button>
+  const pending = plan.waiting.filter(row => !row.covered);
+  const automatic = plan.waiting.length - pending.length;
+  const perItem = others.some(approval => approval.scope === 'work_item');
+  const single = others.some(approval => approval.scope === 'submission');
+  const scopeNote = [
+    ...(single ? ['单次'] : []),
+    ...(perItem ? ['工作项'] : []),
+    ...(spaceApproval ? ['空间'] : []),
+  ];
+  const capEditor = (approval: Approval) => editing?.id === approval.id && <div className="plan-edit">
+    <div className="ppap-row">
+      <Text>上限</Text>
+      <Cap value={editing.cap} step={step} onChange={cap => setEditing({ id: approval.id, cap })} />
+      <Button theme="solid" type="primary" disabled={busy || !validCap(editing.cap)} onClick={() => void saveCap(approval, editing.cap)}>保存</Button>
+      <Button disabled={busy} onClick={() => setEditing(null)}>取消</Button>
+    </div>
+    {!validCap(editing.cap) ? <Text type="danger" size="small" role="alert">{capRule}</Text> : <Text type="secondary" size="small">{capRule}</Text>}
   </div>;
-  const startEditing = (approval: Approval) => { setCapError(''); setEditing({ id: approval.id, cap: approval.max_points }); };
+  const startEditing = (approval: Approval) => { setEditing({ id: approval.id, cap: approval.max_points }); };
+
+  const actions = (approval: Approval) => editing?.id !== approval.id && <div className="plan-controls">
+    {approval.scope !== 'submission' &&
+      <Button size="small" theme={exhausted(approval) ? 'solid' : 'light'} disabled={busy} onClick={() => startEditing(approval)}>
+        {exhausted(approval) ? '提高上限' : '修改上限'}
+      </Button>}
+    <Button size="small" theme="borderless" type="tertiary" disabled={busy} onClick={() => void withdraw(approval)}>撤回</Button>
+  </div>;
 
   return page(<>
     {lost && <Banner type="warning" description={lost} onClose={() => setLost('')} />}
 
-    {plan.waiting.length > 0 && <section aria-label="等待批准">
-      <Text strong>等待批准 · {plan.waiting.length} 条提交，共 {number(plan.waiting_points)} 点</Text>
-      <Table className="ppap-reflow" size="small" pagination={false} rowKey="submission_id" dataSource={plan.waiting} columns={[
-        { title: '工作项', dataIndex: 'work_item', render: (_: unknown, row: Waiting) => <div className="plan-cell">
-          <WorkItemName item={row.work_item} />
-          {row.covered && <Text type="tertiary" size="small">即将开始审核</Text>}
-          {row.covered === false && row.reason && <Text type="warning" size="small">{row.reason}</Text>}
-        </div> },
-        // Who and when in one cell, as in 其他批准: the work item keeps room for its name.
-        { ...labeled('提交人 / 时间'), dataIndex: 'submitted_at', width: 150, render: (_: unknown, row: Waiting) => <div className="plan-cell">
-          <Text>{row.submitted_by || '—'}</Text>
-          <Text type="tertiary" size="small">{beijingMinute(row.submitted_at)}</Text>
-        </div> },
-        { title: '文件', dataIndex: 'points', width: 140, render: (_: unknown, row: Waiting) => <span>{row.target_count} 份 · {number(row.points)} 点</span> },
-        // One that an approval in force covers starts on its own: nothing to decide.
-        { title: '', dataIndex: 'submission_id', width: 280, align: 'right', render: (_: unknown, row: Waiting) => !row.covered && <div className="ppap-row plan-actions">
-          <Button size="small" type="tertiary" disabled={busy} onClick={() => void approveOnce(row)}>只批准这一次</Button>
-          {row.work_item.ref && !itemApproved(row.work_item.ref) && <Button size="small" type="tertiary" disabled={busy} onClick={() => void approveItem(plan, row)}>批准这个工作项</Button>}
-        </div> },
-      ]} />
-    </section>}
-
-    {writebacks.length > 0 && <section aria-label="没写进工作项的结果">
-      <Text strong>没写进工作项的结果</Text>
-      <Table className="ppap-reflow" size="small" pagination={false} rowKey={(row?: Writeback) => `${row?.work_item.ref ?? row?.work_item.name}:${row?.round_number}`} dataSource={writebacks} columns={[
-        { title: '工作项', dataIndex: 'work_item', width: '36%', render: (item: WorkItemLink) => <WorkItemName item={item} /> },
-        { title: '轮次', dataIndex: 'round_number', width: 90, render: (value: number) => <span>第 {value} 轮</span> },
-        { title: '状态', dataIndex: 'state', width: 100, render: (value: Writeback['state']) => value === 'failed'
-          ? <Tag color="red" type="light">没写进去</Tag> : <Tag color="orange" type="light">等待写入</Tag> },
-        { ...labeled('原因'), dataIndex: 'reason', render: (value: string | null) => value ? <Text type="tertiary">{value}</Text> : '—' },
-      ]} />
-    </section>}
-
-    <section aria-label="本空间批准">
-      <Text strong>本空间批准</Text>
-      {spaceApproval ? <>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))', gap: '12px 24px', overflowWrap: 'anywhere' }}>
-          <div><Text type="secondary">企业可用点数</Text><div>{number(plan.points.remaining)} 点</div></div>
-          <div><Text type="secondary">本空间批准剩余</Text>
-            <div>{spaceApproval.max_points == null ? '不设上限' : number(Math.max(0, spaceApproval.max_points - spaceApproval.used_points)) + ' 点'}</div>
-            <Text type="tertiary">{usage(spaceApproval)}</Text>
+    {plan.waiting.length > 0 && <section className="plan-section" aria-label="等待批准">
+      <div className="plan-line">
+        {pending.length > 0 && <h2>等待批准 · {pending.length} 条提交，共 {number(pending.reduce((sum, row) => sum + row.points, 0))} 点</h2>}
+        {automatic > 0 && <Text type="secondary">{automatic} 条提交即将自动开始审核</Text>}
+      </div>
+      <ul className="plan-records">
+        {plan.waiting.map(row => <li key={row.submission_id} className="plan-line">
+          <div className="plan-cell">
+            <div className="ppap-row">
+              <WorkItemName item={row.work_item} />
+              <Text>{row.target_count} 份文件 · {number(row.points)} 点</Text>
+            </div>
+            <div className="plan-attribution">
+              <span>{row.submitted_by || '—'} 提交</span>
+              <time dateTime={row.submitted_at}>{beijingMinute(row.submitted_at)}</time>
+            </div>
+            {row.covered && <Text type="secondary">即将开始审核</Text>}
+            {row.covered === false && row.reason && <Text type="warning">{row.reason}</Text>}
           </div>
-          <div><Text type="secondary">批准人</Text><div>{approvedBy(spaceApproval)}</div></div>
-        </div>
-        {capEditor(spaceApproval) || <div className="ppap-row">
-          {exhausted(spaceApproval)
-            ? <Button theme="solid" type="primary" disabled={busy} onClick={() => startEditing(spaceApproval)}>提高上限</Button>
-            : <Button disabled={busy} onClick={() => startEditing(spaceApproval)}>修改上限</Button>}
-          <Button type="danger" disabled={busy} onClick={() => void withdraw(spaceApproval)}>撤回</Button>
-        </div>}
+          {!row.covered && <div className="ppap-row">
+            <Button size="small" disabled={busy} onClick={() => void approveOnce(row)}>只批准这一次</Button>
+            {row.work_item.ref && !itemApproved(row.work_item.ref) &&
+              <Button size="small" type="tertiary" disabled={busy} onClick={() => void approveItem(plan, row)}>批准这个工作项</Button>}
+          </div>}
+        </li>)}
+      </ul>
+    </section>}
+
+    {writebacks.length > 0 && <section className="plan-section" aria-label="没写进工作项的结果">
+      <h2>尚未写入工作项的结果 · {writebacks.length} 条</h2>
+      <ul className="plan-records">
+        {writebacks.map(row => <li key={`${row.work_item.ref ?? row.work_item.name}:${row.round_number}`} className="plan-cell">
+          <div className="ppap-row">
+            <WorkItemName item={row.work_item} />
+            <Text type="secondary">第 {row.round_number} 轮</Text>
+            {row.state === 'failed' ? <Tag color="red" type="light">写入失败</Tag> : <Tag color="orange" type="light">等待写入</Tag>}
+          </div>
+          {row.reason && <Text type="secondary">{row.reason}</Text>}
+        </li>)}
+      </ul>
+    </section>}
+
+    <section className="plan-section plan-space" aria-label="本空间批准">
+      <div className="plan-line">
+        <h2>{spaceApproval ? '本空间剩余额度' : '本空间审核额度'}</h2>
+        {spaceApproval && actions(spaceApproval)}
+      </div>
+      {spaceApproval ? <>
+        <SpaceBalance approval={spaceApproval} balance={plan.points.remaining} step={step} />
+        {capEditor(spaceApproval)}
       </> : <>
-        <Text>批准后，本空间的提交直接开始审核，每份文件扣 {number(step)} 点。剩余 {number(plan.points.remaining)} 点。</Text>
+        <Text type="secondary">企业可用点数 {number(plan.points.remaining)} 点，每份文件 {number(step)} 点。批准后，额度内的提交自动开始审核。</Text>
         <div className="ppap-row">
+          <Text>上限</Text>
           <Cap value={spaceCap} step={step} onChange={setSpaceCap} />
-          <Button theme="solid" type="primary" loading={busy} disabled={busy} onClick={() => void approveSpace()}>批准本空间</Button>
+          <Button theme="solid" type="primary" loading={busy} disabled={busy || !validCap(spaceCap)} onClick={() => void approveSpace()}>批准本空间</Button>
         </div>
+        {!validCap(spaceCap) ? <Text type="danger" size="small" role="alert">{capRule}</Text> : <Text type="secondary" size="small">{capRule}</Text>}
       </>}
-      {capError && (!editing || editing.id === spaceApproval?.id) && <Text type="danger" size="small" role="alert">{capError}</Text>}
     </section>
 
-    {others.length > 0 && <section aria-label="其他批准">
-      <Text strong>其他批准</Text>
-      <Table className="ppap-reflow" size="small" pagination={false} rowKey="id" dataSource={others} columns={[
-        { title: '范围', dataIndex: 'work_item', render: (_: unknown, approval: Approval) => <div className="plan-cell">
-          {approval.work_item ? <WorkItemName item={approval.work_item} /> : <Text>{nameOf(null)}</Text>}
-          <Text type="tertiary" size="small">{approval.scope === 'submission' ? '只这一次' : '这个工作项'}</Text>
-        </div> },
-        { ...labeled('已用 / 上限'), dataIndex: 'used_points', width: 180, render: (_: unknown, approval: Approval) => approval.scope === 'submission' ? '—' : usage(approval).replace('已用 ', '') },
-        { ...labeled('批准'), dataIndex: 'approved_at', width: 220, render: (_: unknown, approval: Approval) => <span>{approvedBy(approval)}</span> },
-        { title: '', dataIndex: 'id', width: 200, align: 'right', render: (_: unknown, approval: Approval) => <div className="plan-cell plan-actions">
-          {capEditor(approval) || <div className="ppap-row">
-            {approval.scope === 'work_item' && <Button size="small" type="tertiary" disabled={busy} onClick={() => startEditing(approval)}>修改上限</Button>}
-            <Button size="small" type="danger" disabled={busy} onClick={() => void withdraw(approval)}>撤回</Button>
-          </div>}
-          {capError && editing?.id === approval.id && <Text type="danger" size="small" role="alert">{capError}</Text>}
-        </div> },
-      ]} />
+    {others.length > 0 && <section className="plan-section plan-grants" aria-label="其他批准">
+      <h2>{single && perItem ? '单次与工作项批准' : single ? '单次批准' : '工作项批准'}</h2>
+      {scopeNote.length > 1 && <Text type="secondary" size="small">
+        {scopeNote.length === 2 && !single ? '优先使用工作项额度。额度不足时，改用空间额度支付整次审核。'
+          : `按${scopeNote.join('、')}的顺序，使用能覆盖本次全部点数的第一项批准。`}
+      </Text>}
+      <ul className="plan-records">
+        {others.map(approval => <li key={approval.id}>
+          <div className="plan-grant">
+            <div className="plan-cell">
+              {approval.work_item ? <WorkItemName item={approval.work_item} /> : <Text>{nameOf(null)}</Text>}
+              <Attribution approval={approval} />
+            </div>
+            <div className="plan-grant-usage">
+              {approval.scope === 'submission' ? <Tag>仅本次提交</Tag> : usage(approval)}
+            </div>
+            {actions(approval)}
+          </div>
+          {capEditor(approval)}
+        </li>)}
+      </ul>
     </section>}
   </>);
 }

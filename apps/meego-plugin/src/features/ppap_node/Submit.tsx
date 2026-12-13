@@ -106,7 +106,7 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
     }
   }
 
-  const { action } = shown;
+  const action = behind && !doubt ? null : shown.action;
   const refresh = !action && behind;
   const button = action ? <Button theme={action.primary ? 'solid' : 'light'} type={action.primary ? 'primary' : 'tertiary'}
     block={at === 'full'} disabled={busy} loading={busy}

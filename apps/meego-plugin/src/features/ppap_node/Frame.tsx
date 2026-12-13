@@ -37,12 +37,18 @@ export function Frame({ at, children, action = null }: { at: Layout; children: R
 export function Head({ shown, behind, children = null }: { shown: View; behind: boolean; children?: ReactNode }) {
   const { tag } = shown;
   return <div className="ppap-submit">
-    {tag && <Tag color={tag.color} type="light">{tag.text}</Tag>}
-    {shown.spinning && <Spin size="small" />}
-    <Text className="ppap-submit-text" type={toneType[shown.tone]} role="status">
-      {shown.text}
-      {behind && <Text type="quaternary"> · 暂未刷新</Text>}
-    </Text>
+    <div className="ppap-status" role="status">
+      {tag && <Tag color={tag.color} type="light">{tag.text}</Tag>}
+      {shown.spinning && <Spin size="small" />}
+      <div className="ppap-message">
+        {shown.phrases?.map(({ text, emphasis }, index) =>
+          <Text key={index} className={emphasis && `ppap-${emphasis}`}
+            type={emphasis === 'meta' ? 'secondary' : emphasis === 'note' ? toneType[shown.tone] : undefined}
+            strong={emphasis === 'cost' || emphasis === 'decision'}>{text}</Text>
+        ) ?? <Text type={toneType[shown.tone]}>{shown.text}</Text>}
+        {behind && <Text type="warning">暂未刷新，显示的是上次读取的内容。</Text>}
+      </div>
+    </div>
     {children}
   </div>;
 }

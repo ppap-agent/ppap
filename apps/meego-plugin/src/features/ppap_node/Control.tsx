@@ -194,18 +194,17 @@ function AuditForm({ context, watch, layout: at = 'web', reopen }: Props & { reo
     setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: change(previous.summary) } : previous));
   }, []);
 
-  if (screen.kind === 'loading') {
-    const spin = <div className="ppap-submit" role="status" aria-label="正在读取"><Spin size="small" /></div>;
-    return at === 'full' ? <Frame at={at}>{spin}</Frame> : spin;
-  }
-  if (screen.kind === 'new') {
-    const line = <Text type="tertiary">工作项创建后才能发起审核。</Text>;
-    return at === 'full' ? <Frame at={at}><div className="ppap-submit">{line}</div></Frame> : <section className="ppap-submit" aria-label="PPAP 审核">{line}</section>;
-  }
-  if (screen.kind === 'error') {
-    const line = <Text className="ppap-submit-text" role="alert">{screen.text}</Text>;
-    const retry = screen.retry && <Button type="tertiary" block={at === 'full'} onClick={reopen}>刷新</Button>;
-    return at === 'full' ? <Frame at={at} action={retry}><div className="ppap-submit">{line}</div></Frame> : <section className="ppap-submit" aria-label="PPAP 审核">{line}{retry}</section>;
+  if (screen.kind !== 'ready') {
+    const retry = screen.kind === 'error' && screen.retry &&
+      <Button type="tertiary" block={at === 'full'} onClick={reopen}>刷新</Button>;
+    return <Frame at={at} action={at === 'full' && retry}>
+      <div className="ppap-submit">
+        {screen.kind === 'loading' ? <div className="ppap-status" role="status" aria-label="正在读取"><Spin size="small" /></div>
+          : screen.kind === 'new' ? <Text type="secondary">工作项创建后才能发起审核。</Text>
+          : <Text className="ppap-status" role="alert">{screen.text}</Text>}
+        {at !== 'full' && retry}
+      </div>
+    </Frame>;
   }
 
   const { summary } = screen;
