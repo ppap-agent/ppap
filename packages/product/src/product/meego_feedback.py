@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 
 from product.files import FileVersion
-from product.opinion_sheet import Row, Sheet, _clean, checks_title, inert
+from product.opinion_sheet import Row, Sheet, _clean, checks_title, inert, render_checks
 
 
 def _notices(title: str, entries: Sequence[tuple[str, str, str]]) -> tuple[str, ...]:
@@ -30,9 +30,10 @@ def checks_notices(number: int, sheet: Sheet) -> tuple[str, ...]:
     return _notices(checks_title(number, len(sheet.checks)), [(c.file or c.document or "其他核对项", c.number, c.location) for c in sheet.checks])
 
 
-def check_groups(sheet: Sheet, number: int, native: str) -> list[dict]:
-    """Only expand the exact notice still visible to this reader."""
-    if not any(native.split() == text.split() for text in checks_notices(number, sheet)):
+def check_groups(sheet: Sheet, number: int, native: str, *, notice: bool = False) -> list[dict]:
+    """Only expand the written representation still visible to this reader."""
+    expected = checks_notices(number, sheet) if notice else (render_checks(number, sheet).replace("**", ""),)
+    if not any(native.split() == text.split() for text in expected):
         return []
     groups: dict[tuple[str | None, str | None], dict] = {}
     for entry in sheet.checks:
