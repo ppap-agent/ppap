@@ -679,7 +679,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 if (
                     item_locked
                     and reviewing
-                    and (review_target(flow, handed["node_key"], active=False) or {}).get("key") == reviewing["node_key"]
+                    and authorized
+                    and authorized["key"] == reviewing["node_key"]
+                    and (not handed["review_binding"] or handed["review_binding"] == (flow or {}).get("review_binding"))
                     and before
                     and before["round_id"] == handed["round_id"]
                     and hand_in
@@ -690,7 +692,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     and facts["sources_visible"]
                     and not facts["changed"]
                 ):
-                    observed = meego_reviews.observe_node(conn, reviewing, flow_node(flow, reviewing["node_key"]))
+                    observed = meego_reviews.observe_node(conn, reviewing, authorized)
                     if observed == "done":
                         handed["review_state"] = "done"
                         reviewing = None
@@ -1277,6 +1279,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 {
                     "round": {"id": view["handed"]["round_id"]},
                     "node_began_at": visit,
+                    **({} if receipt_only else {"review_scope": meego_review.review_scope(seen.listed, view, seen.user_key)}),
                     "items": [],
                     "previous_rejected": [],
                     "unaudited_fields": [],
@@ -1297,7 +1300,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "round": {"id": view["handed"]["round_id"], "number": view["number"], "conclusion": CONCLUSION_LABELS.get(view["found"]["conclusion"]), "released": view["released"]},
                 "node_began_at": visit,
                 "overview": {"audited": len(inputs["audited"]), "pending": len(view["items"])},
-                **({} if view["stale"] else {"input_files": inputs, "review_scope": meego_review.review_scope(seen.listed, view)}),
+                "personal_confirmation": "sub_status" in me,
+                "review_scope": meego_review.review_scope(seen.listed, view, seen.user_key),
+                **({} if view["stale"] else {"input_files": inputs}),
                 # Attachment fields holding files that no rule was bound to; the list PPAP itself uploads is not one.
                 "unaudited_fields": [{"name": other["name"], "count": other["count"]} for other in seen.listed["others"] if other["field_key"] != own_list],
                 "items": view["items"],
@@ -1374,8 +1379,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("review_visit_changed", 409, "当前插件版本无法核对本次评审节点。请让空间管理员更新 PPAP 插件，再打开评审表。")
             if not same_node_visit(me, body.get("expected_node_began_at")):
                 return refuse("review_visit_changed", 409, "评审表对应的节点已变化或无法核对。请刷新评审表，核对后再决定。")
-            if not view["stale"] and body.get("expected_review_scope") != meego_review.review_scope(seen.listed, view):
-                return refuse("review_scope_changed", 409, "本次评审的资料范围或评审设置无法核对，请重新打开评审表。本次未签字。")
             if not view["stale"] and "items" not in body and "note" in body:
                 # Written for a round whose files had changed; they are as handed in after all, so every item needs a stance.
                 return refuse("review_items_changed", 409, SAID["review_items_changed"])
@@ -1383,6 +1386,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 content = meego_review.validate(body, view["items"], view["form"], view["stale"])
             except meego_review.Refused as exc:
                 return refuse(exc.code, 400 if exc.code == meego_review.INVALID else 409, SAID.get(exc.code))
+            if body.get("expected_review_scope") != meego_review.review_scope(seen.listed, view, seen.user_key):
+                return refuse("review_scope_changed", 409, "资料或评审流程已变化，请重新打开评审表核对。本次未保存决定。")
             try:
                 with store._conn() as conn, conn.transaction():
                     row, created = meego_reviews.open(

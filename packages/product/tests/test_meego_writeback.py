@@ -727,6 +727,24 @@ def test_a_node_operation_whose_outcome_is_unknown_is_read_back_and_never_sent_b
     assert host.keys["node"] == attempts
 
 
+def test_an_acknowledgement_without_field_readback_does_not_authorize_completion():
+    class Delayed(WorkItem):
+        unavailable = True
+
+        def field_values(self, *args):
+            if self.writes and self.unavailable:
+                raise MeegoError("meego_unreadable")
+            return super().field_values(*args)
+
+    host = Delayed()
+    steps = Steps(host, ITEM, ROUND, "review")
+    wanted = [{"field_key": "f_approval", "field_value": "opt_2"}]
+    assert steps.fields("sqe", wanted)["state"] == "unknown"
+    host.unavailable = False
+    assert steps.fields("sqe", wanted)["state"] == "unchanged"
+    assert len(host.writes) == 1
+
+
 def test_fields_that_already_hold_their_value_are_not_written():
     host = WorkItem()
     steps = Steps(host, ITEM, ROUND, "review")

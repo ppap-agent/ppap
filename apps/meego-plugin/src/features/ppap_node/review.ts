@@ -30,6 +30,7 @@ export type Outcome = { decision: Stance | null; state: ReviewState; reason: { c
 export type ReviewRead = {
   node_began_at: string | null;
   review_scope?: string;
+  personal_confirmation?: boolean;
   /** Fields with files PPAP has no rules for: theirs to look at. */
   input_files?: { audited: string[]; references: string[] };
   unaudited_fields: { name: string; count: number }[];
@@ -118,12 +119,13 @@ export function payload(keys: string[], draft: Draft, form: Form, stale = false)
 }
 
 /** What clicking 「确认」 will do, said before it is clicked. */
-export function forecast(decision: Stance | null, form: Form, stale = false): string {
+export function forecast(decision: Stance | null, form: Form, stale = false, personal = false): string {
   if (stale) return '确认后资料退回给供应商：他在递交节点看到你写的这句话，要重新提交。';
   if (decision === 'rejected') return '确认后资料退回给供应商：他在递交节点看到所在的栏和你写的话，改好后重新提交。';
-  if (decision === 'conditional') return `确认后写入评审结果${form.list ? '和条件认可清单' : ''}，并以你的身份提交本次评审。节点按飞书的审批规则流转。`;
-  if (decision === 'approved') return '确认后写入评审结果，并以你的身份提交本次评审。节点按飞书的审批规则流转。';
-  return '';
+  if (!decision) return '';
+  const list = decision === 'conditional' && form.list ? '和条件认可清单' : '';
+  const effect = personal ? '本次只代表你个人确认，会签进度以飞书为准。' : '节点按飞书的审批规则流转。';
+  return `确认后写入评审结果${list}，并以你的身份提交本次评审。${effect}`;
 }
 
 type FileGroup = Pick<ReviewItem, 'document' | 'file' | 'field_name'> & { key: string; ambiguous: boolean; items: ReviewItem[] };

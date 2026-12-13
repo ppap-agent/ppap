@@ -1857,7 +1857,7 @@ class HandoverSpace(WrittenSpace):
         self.acting(self.sqe_key)
         payload = {"request_id": request_id or str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": (self.handed() or {}).get("round_id")}
         payload["expected_node_began_at"] = self.host.node("sqe_review")["actual_begin_time"]
-        if ("items" in body or "added" in body) and "expected_review_scope" not in body:
+        if body.keys() & {"items", "added", "note"} and "expected_review_scope" not in body:
             payload["expected_review_scope"] = self.review().json().get("review_scope")
         return self.client.post(ITEM + "/review", json={**payload, **body}, headers=self.sqe)
 
@@ -2763,7 +2763,7 @@ def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_
         assert {what for _, what in host.item_writes[writes:]} == {"field_approval", "field_checks", "field_opinion", "comment"}
         kept = space.stored_review(round_id)
         assert (kept["id"], kept["state"], kept["decision"], kept["node_key"], kept["reviewer_key"]) == (request_id, "returned", "rejected", "sqe_review", space.sqe_key)
-        assert {name: receipt["state"] for name, receipt in kept["steps"].items()} == {
+        assert {name: receipt["state"] for name, receipt in kept["steps"].items() if "state" in receipt} == {
             "node": "bound",
             "rollback": "written",
             "release": "unchanged",
@@ -2853,7 +2853,7 @@ def test_conditional_approval_writes_status_category_deadline_and_list_then_comp
         assert {writer for writer, _ in host.item_writes[writes:]} == {space.sqe_key} and host.values["field_ppap"] == "703"
         kept = space.stored_review(round_id)
         assert (kept["id"], kept["state"], kept["decision"], kept["category"], kept["deadline"]) == (request_id, "done", "conditional", "B 类", "2027-01-15")
-        assert {name: receipt["state"] for name, receipt in kept["steps"].items()} == {"fields": "written", "upload": "written", "checks": "written", "node": "written"}
+        assert {name: receipt["state"] for name, receipt in kept["steps"].items() if "state" in receipt} == {"fields": "written", "upload": "written", "checks": "written", "node": "written"}
 
         shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
         assert (shown["mode"], shown["review"], shown["voided"]) == ("readonly", {"pending": 2, "decision": "conditional", "state": "done"}, None)
@@ -2889,6 +2889,27 @@ def test_a_conditional_approval_names_its_category_by_one_of_the_fields_own_opti
         assert (host.values["field_approval"], host.values["field_category"]) == ("802", "901")
 
 
+def test_same_node_and_start_cannot_transfer_a_decision_between_registered_versions(auth_store_factory, monkeypatch):
+    path = {"work_item_type_key": "story", "template_id": 700, "versions": [1, 2], "handin": "handin", "review": "sqe_review"}
+    with HandoverSpace(auth_store_factory, monkeypatch, review_paths=[path]) as space:
+        host = space.host
+        round_id = space.handed_round(passed=True)
+        form = space.review().json()
+        host.template["version"] = 2
+        calls = len(host.node_calls)
+        old = space.confirm(items=[], expected_review_scope=form["review_scope"])
+        assert (old.status_code, old.json()["error"]) == (409, "review_scope_changed")
+        assert space.stored_review(round_id) is None and len(host.node_calls) == calls
+
+        host.node_refusals[("sqe_review", "confirm")] = (400, 20038, "Param missing", "评审结论(field_r1) required")
+        assert space.confirm(items=[]).json()["review"]["state"] == "node_pending"
+        host.template["version"] = 1
+        host.node("sqe_review").update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
+        assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
+        assert space.stored_review(round_id)["state"] == "node_pending"
+        assert len(host.node_calls) == calls + 1
+
+
 def test_a_round_with_nothing_left_to_the_sqe_is_confirmed_without_a_single_item(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         host = space.host
@@ -2917,11 +2938,15 @@ def test_a_round_with_nothing_left_to_the_sqe_is_confirmed_without_a_single_item
         assert (len(host.item_writes), len(host.node_calls), space.charged()) == saved_counts
         assert space.review().json()["node_began_at"] == host.node("sqe_review")["actual_begin_time"]
         # No item, so nothing to disagree with: approved.
-        done = space.confirm()
+        done = space.confirm(items=[])
         assert (done.status_code, done.json()) == (200, {"review": {"decision": "approved", "state": "done", "reason": None}})
         assert host.values.get("field_approval") is None and host.uploads == [] and host.node("sqe_review")["status"] == 3
         assert host.values["field_checks"] == "**第 1 轮评审结果：完全认可**\n\n第 1 轮没有要 SQE 核对的项。\n"
-        assert {name: receipt["state"] for name, receipt in space.stored_review(round_id)["steps"].items()} == {"fields": "not_configured", "checks": "written", "node": "written"}
+        assert {name: receipt["state"] for name, receipt in space.stored_review(round_id)["steps"].items() if "state" in receipt} == {
+            "fields": "not_configured",
+            "checks": "written",
+            "node": "written",
+        }
 
 
 def test_a_refused_completion_leaves_the_node_to_feishu_without_replaying_the_decision(auth_store_factory, monkeypatch):
@@ -3056,6 +3081,7 @@ def test_one_native_signature_is_never_repeated_and_does_not_complete_the_whole_
         mine = {"owner": space.sqe_key, "status": 0, "checked_time": 0}
         peer = {"owner": space.supplier_key, "status": 0, "checked_time": 0}
         node["sub_status"] = [mine, peer]
+        assert space.review().json()["personal_confirmation"] is True
         host.inert_nodes.add(("sqe_review", "confirm"))
         operate = host.operate
 
@@ -3217,6 +3243,11 @@ def test_a_round_whose_files_changed_after_it_was_handed_in_can_only_be_rejected
         assert space.stored_review(round_id) is None and host.node("handin")["status"] == 3
 
         note = "递交后又换了文件，请确认后重新提交"
+        host.files[-1]["uid"] = "same-name-new-original"
+        calls = len(host.node_calls)
+        old = space.confirm(note=note, expected_review_scope=view["review_scope"])
+        assert (old.status_code, old.json()["error"]) == (409, "review_scope_changed")
+        assert space.stored_review(round_id) is None and len(host.node_calls) == calls
         done = space.confirm(note=note, items=stances)
         assert done.json() == {"review": {"decision": "rejected", "state": "returned", "reason": None}}
         assert host.node_calls[-1][2]["rollback_reason"] == note and host.node("handin")["status"] == 2 and host.values["field_ppap"] is None

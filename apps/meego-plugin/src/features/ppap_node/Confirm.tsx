@@ -29,7 +29,7 @@ type Line = Pick<View, 'tag' | 'text' | 'tone' | 'spinning'>;
 const confirmLabel = { approved: '确认完全认可', conditional: '确认条件认可', rejected: '确认退回供应商' };
 const STALE = '递交之后文件改过，这一轮的结论已作废。只能不认可，把资料退回给供应商重新提交。';
 const UNSETTLED = '尚未核实签字结果。再次确认只会提交原决定。';
-const SCOPE_CHANGED = '评审范围或要求已变化，请核对未审资料和当前要求后重新决定。';
+const SCOPE_CHANGED = '资料或评审流程已变化，请重新核对后再决定。';
 
 /** One item's three stances, none chosen at first, and the sentence a reservation or a rejection goes with. */
 function StanceInput({ name, choice, disabled, onChange }: { name: string; choice: Choice | undefined; disabled: boolean; onChange: (change: Partial<Choice>) => void }) {
@@ -153,7 +153,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   async function send(again: boolean) {
     if (busy) return;
     const body = unresolved ?? { request_id: newId(), expected_round_id: got.round.id, ...(node ? { node_id: node } : {}),
-      ...(!again && !stale && got.review_scope ? { expected_review_scope: got.review_scope } : {}),
+      ...(!again && got.review_scope ? { expected_review_scope: got.review_scope } : {}),
       ...(again ? {} : { expected_node_began_at: got.node_began_at, ...payload(keys, draft, form, stale) }) };
     setBusy(true);
     setNotice('');
@@ -253,7 +253,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   const foot = <div className="ppap-review-foot">
     <div className="ppap-review-result" role="group" aria-label="这一次的整体结果">
       <Text strong>{unresolved ? '签字结果待核实' : roundLabel}</Text>
-      {decision && <Text type="tertiary">{forecast(decision, form, stale)}</Text>}
+      {decision && <Text type="tertiary">{forecast(decision, form, stale, got.personal_confirmation)}</Text>}
       {lacking && <Text type={decision ? 'warning' : 'tertiary'}>{lacking}</Text>}
     </div>
     {conditional && category === 'select' && <RadioGroup aria-label="条件认可的分类" value={draft.category || undefined} disabled={locked}

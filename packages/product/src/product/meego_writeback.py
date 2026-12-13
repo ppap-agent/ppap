@@ -390,8 +390,13 @@ class Steps:
         """
         _verb, target, moment = _NODE_ACTIONS[action]
 
-        def read() -> dict | None:
-            return flow_node(self.client.workflow(user_key, self.item), node_key)
+        def matches(flow: Mapping | None) -> bool:
+            if expected_binding is None:
+                return True
+            if not flow or flow.get("review_binding") != expected_binding:
+                return False
+            target_node = review_target(flow, review_from if review_visit else node_key, active=False)
+            return bool(target_node and target_node["key"] == expected_binding[-1])
 
         def observed(row: dict | None, state: str, *, sent: bool) -> dict | None:
             # A release writes the field before requesting completion. Rollback can reuse this key in between.
@@ -426,12 +431,12 @@ class Steps:
         before = flow_node(flow, node_key)
         if review_visit and before and "sub_status" in before and signature is None:
             signature = {"state": "pending"}
-        if found := observed(before, "unchanged", sent=False):
-            return found
-        if expected_binding is not None and (flow or {}).get("review_binding") != expected_binding:
+        if not matches(flow):
             if review_visit or rollback_from:
                 return {"state": "command_unverified"}
             raise MeegoError("meego_unreadable")
+        if found := observed(before, "unchanged", sent=False):
+            return found
         if action == "confirm" and not review_visit:
             target_node = review_target(flow, node_key, active=False)
             if not target_node or not flow or flow["review_path"].precheck or not before or before["state"] != "ongoing":
@@ -467,7 +472,10 @@ class Steps:
             if review_visit or refusal:
                 state = "unchanged"
         try:
-            found = observed(read(), state, sent=True)
+            after = self.client.workflow(user_key, self.item)
+            if not matches(after):
+                return {"state": "unverified", "command_sent": True} if review_visit else {"state": "unknown"}
+            found = observed(flow_node(after, node_key), state, sent=True)
         except MeegoError:
             if refusal:
                 raise
@@ -493,8 +501,8 @@ class Steps:
             try:
                 missing = left()
             except MeegoError:
-                # Answered as written and not readable now: taken as written, as every other step is.
-                missing = []
+                # An acknowledgement alone cannot authorize the subsequent node operation.
+                return {"state": "unknown"}
             if missing:
                 raise MeegoError("meego_field_update_failed", refusal="request")
         return {"state": state}

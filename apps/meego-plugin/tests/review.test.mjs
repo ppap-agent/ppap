@@ -114,6 +114,8 @@ test('what 「确认」 will do is said before the click', () => {
   assert.doesNotMatch(forecast('conditional', plain), /清单/);
   assert.match(forecast('rejected', customer), /退回给供应商/);
   assert.match(forecast('rejected', customer, true), /退回给供应商.*这句话/);
+  assert.match(forecast('conditional', customer, false, true), /清单.*个人确认/);
+  assert.doesNotMatch(forecast('rejected', customer, false, true), /个人确认/);
   assert.equal(forecast(null, customer), '');
 });
 

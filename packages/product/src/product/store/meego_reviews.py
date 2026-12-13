@@ -19,7 +19,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from product.meego import node as flow_node
-from product.meego import node_time, personal_signature, same_node_visit, sources_visible
+from product.meego import node_time, personal_signature, review_target, same_node_visit, sources_visible
 from product.meego_review import returned_items
 from product.meego_writeback import DONE
 from product.store.meego_writebacks import kept_materials
@@ -150,6 +150,8 @@ def visit_status(handed: dict | None, flow: dict | None) -> str | None:
     node = flow_node(flow, handed["review_node_key"])
     if not node:
         return "visit_unverified"
+    if handed.get("review_binding") and (handed["review_binding"] != (flow or {}).get("review_binding") or review_target(flow, handed["node_key"], active=False) is not node):
+        return "completion_unverified" if node["state"] == "done" else "visit_unverified"
     began = node_time(handed["review_began_at"])
     finished = node_time(handed["review_finished_at"])
     if node["state"] == "done":

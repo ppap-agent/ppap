@@ -109,7 +109,7 @@ def overall(stances: Iterable[str]) -> str:
     return max(stances, key=STANCES.index, default="approved")
 
 
-def review_scope(listed: Mapping, view: Mapping) -> str:
+def review_scope(listed: Mapping, view: Mapping, user_key: str) -> str:
     """A replacement in an unaudited field can leave the round, file count and file names unchanged.
     Bind a new decision to those originals and the actual judgments and destinations, regardless of field order."""
     chosen = view["chosen"]
@@ -117,8 +117,13 @@ def review_scope(listed: Mapping, view: Mapping) -> str:
     form = view["form"]
     category = form["category"]
     scope = {
+        "reviewer": user_key,
+        "binding": view["found"]["flow"]["review_binding"],
+        "personal": "sub_status" in view["found"]["me"],
+        "return_only": view["found"]["return_only"],
+        "stale": view["stale"],
         "unaudited": other,
-        "originals": sorted((key, uid) for key, uid in listed["visible_sources"] if key in other),
+        "originals": sorted(listed["visible_sources"]),
         "released": view["released"],
         "items": view["items"],
         "targets": chosen,
