@@ -20,7 +20,7 @@ from product.identity import Principal, Session
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
 from product.meego_configuration import REFERENCE_KINDS, MeegoConfiguration, suggest
-from product.meego_feedback import attachment_notes
+from product.meego_feedback import attachment_notes, checks_notice, expanded_checks, overflow_notice
 from product.meego_fields import CHECKS
 from product.meego_installations import Registration, record_removal, registrations
 from product.meego_writeback import (
@@ -528,6 +528,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 frozen = latest["materials"]
                 result.update(
                     checks_written=facts.get("checks_written"),
+                    checks_notice_field=facts.get("checks_notice_field"),
                     audit_conclusion=CONCLUSION_LABELS.get(opinion["conclusion"]),
                     pending=int(counts.get("customer", 0)) + int(counts.get("technical", 0)),
                     audited_count=frozen["count"],
@@ -542,12 +543,21 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if isinstance(seen, JSONResponse):
             return seen
         emit("meego_item_read", read="summary", work_item=seen.item.object_ref())
-        result, _ = audit_state(seen)
+        result, round_id = audit_state(seen)
+        notice_field = result.pop("checks_notice_field", None)
         if result.pop("checks_written", False):
             try:
                 field = seen.client.standard_field(seen.user_key, seen.item, CHECKS)
                 if field:
-                    result["checks"] = seen.client.field_text(seen.user_key, seen.item, field["field_key"])
+                    native = seen.client.field_text(seen.user_key, seen.item, field["field_key"])
+                    if not notice_field:
+                        result["checks"] = native
+                    elif native and field["field_key"] == notice_field and round_id:
+                        # The notice must still be readable by this viewer in the original field.
+                        with store._conn() as conn:
+                            kept = meego_writebacks.kept_items(conn, round_id)
+                        if kept and kept[1] == result["round"]["number"]:
+                            result["checks"] = expanded_checks(sheet_from_json(kept[0]), result["round"]["number"], native)
             except MeegoError:
                 pass
         return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
@@ -814,14 +824,25 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
         def opinion_text(user_key: str) -> dict:
             text = f"**{void_text(number)}**" if changed() else markdown
-            notes = attachment_notes(number, plan["materials"], sheet=sheet) if not changed() else {}
-            return steps.text(user_key, text, number, notes=notes, reader_key=None if changed() else plan["submitter_key"], materials=plan["materials"])
+            current = None if changed() else sheet
+            count = sum(group.count for group in current.groups) if current else 0
+            return steps.text(
+                user_key,
+                text,
+                number,
+                notes=attachment_notes(number, plan["materials"], sheet=current),
+                note_notices=attachment_notes(number, plan["materials"], sheet=current, summaries=True),
+                notice=overflow_notice(job["opinion"]["summary"], count) if count else "",
+                reader_key=None if changed() else plan["submitter_key"],
+                materials=plan["materials"],
+            )
 
         def checks_text(user_key: str) -> dict:
             # A work item without 「PPAP 核对项」 (「补齐字段」 adds it) gets nothing here: the step counts as done and
             # 「PPAP 审核意见」 stays the supplier's record.
             text = f"**{void_text(number)}**" if changed() else checks
-            return steps.text(user_key, text, number, CHECKS, "checks")
+            notice = checks_notice(number, len(sheet.checks)) if not changed() and sheet and sheet.checks else ""
+            return steps.text(user_key, text, number, CHECKS, "checks", notice=notice)
 
         def conclude(user_key: str) -> dict:
             # A conclusion speaks for the files the round read, and only once it ran to its end.

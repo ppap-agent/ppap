@@ -6,7 +6,27 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 
 from product.files import FileVersion
-from product.opinion_sheet import Row, Sheet, _clean, inert
+from product.opinion_sheet import Row, Sheet, _clean, checks_title, inert
+
+
+def overflow_notice(title: str, count: int) -> str:
+    """Only for a record whose complete entries are available on the work item."""
+    return f"{title}\n\n本栏未列出 {count} 项，请在本工作项的「PPAP 审核」查看完整内容。"
+
+
+def checks_notice(number: int, count: int) -> str:
+    return overflow_notice(checks_title(number, count), count)
+
+
+def expanded_checks(sheet: Sheet, number: int, native: str) -> str | None:
+    """Expand only the matching, readable native notice. The control renders plain text."""
+    if not sheet.checks or native.split() != checks_notice(number, len(sheet.checks)).split():
+        return None
+    lines = [checks_title(number, len(sheet.checks))]
+    for entry in sheet.checks:
+        where = (f"{entry.document or ''}（{entry.file}）" if entry.file else "") + entry.location
+        lines.append(f"{entry.number}）" + (f"{where}：" if where else "") + entry.check)
+    return "\n\n".join(lines)
 
 
 def identify_originals(materials: list[dict], versions: Mapping[str, FileVersion]) -> None:
@@ -47,9 +67,15 @@ def attachment_targets(materials: Sequence[Mapping] | None) -> dict[str, str]:
     return {name: key for name, key in targets.items() if key}
 
 
-def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet: Sheet | None = None) -> dict[str, str]:
+def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet: Sheet | None = None, summaries: bool = False) -> dict[str, str]:
     """Keep the original numbers, including a reference to a row owned by another group."""
     targets = attachment_targets(materials)
+    if summaries and sheet:
+        counts: Counter[str] = Counter()
+        for group in sheet.groups:
+            if group.kind == "file" and group.rows and (key := targets.get(group.file or "")):
+                counts[key] += len(group.rows)
+        return {key: overflow_notice(f"第 {number} 轮附件意见", count) for key, count in counts.items()}
     parts: dict[str, list[str]] = {}
     if sheet:
         owners = {(group.key, row.number): (group.file, row) for group in sheet.groups for row in group.rows if isinstance(row, Row)}
