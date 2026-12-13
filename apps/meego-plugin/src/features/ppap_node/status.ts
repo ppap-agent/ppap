@@ -43,16 +43,18 @@ export type Summary = {
   pending?: number;
   unaudited_fields?: { name: string; count: number }[];
   checks?: string | null;
+  check_groups?: ItemGroup[];
 };
 
 /** One row of a file's group: an item numbered k-n, or a pointer to an item numbered in another file's group. */
 export type ItemRow =
+  | { kind: 'check'; number: string; location: string; check: string }
   | { kind: 'item'; number: string; location: string; problem: string; fix: string; basis: string }
   | { kind: 'see_also'; number: string; target: string; target_document: string };
-export type ItemGroup = { field_name?: string; key: string; kind: 'file' | 'missing'; document: string; file: string | null; count: number; rows: ItemRow[] };
+export type ItemGroup = { field_name?: string; key: string; kind: 'file' | 'missing' | 'check'; document: string; file: string | null; count: number; rows: ItemRow[] };
 type SeeAlso = Extract<ItemRow, { kind: 'see_also' }>;
 /** A group's row as the control draws it: its items, then its 「另见」 as one line. */
-export type ShownRow = Extract<ItemRow, { kind: 'item' }> | { kind: 'see_also'; number: string; line: string };
+export type ShownRow = Exclude<ItemRow, SeeAlso> | { kind: 'see_also'; number: string; line: string };
 
 /** 「1-21～1-25、1-32」: three or more numbers in a row as a span. */
 function spans(numbers: string[]): string {
@@ -78,7 +80,7 @@ export function seeAlsoLine(rows: SeeAlso[]): string {
 
 /** A group's items, then its 「另见」 as one line at the group's end. */
 export function shownRows(group: ItemGroup): ShownRow[] {
-  const items = group.rows.filter((row): row is Extract<ItemRow, { kind: 'item' }> => row.kind === 'item');
+  const items = group.rows.filter((row): row is Exclude<ItemRow, SeeAlso> => row.kind !== 'see_also');
   const seen = group.rows.filter((row): row is SeeAlso => row.kind === 'see_also');
   return seen.length ? [...items, { kind: 'see_also', number: seen[0].number, line: seeAlsoLine(seen) }] : items;
 }

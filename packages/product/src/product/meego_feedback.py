@@ -9,24 +9,47 @@ from product.files import FileVersion
 from product.opinion_sheet import Row, Sheet, _clean, checks_title, inert
 
 
-def overflow_notice(title: str, count: int) -> str:
-    """Only for a record whose complete entries are available on the work item."""
-    return f"{title}\n\n本栏未列出 {count} 项，请在本工作项的「PPAP 审核」查看完整内容。"
+def _notices(title: str, entries: Sequence[tuple[str, str, str]]) -> tuple[str, ...]:
+    """Try a file index, then the total if even the index does not fit."""
+    if not entries:
+        return ()
+    count = len(entries)
+    lines = [f"{inert(name)} · {amount} 项" for name, amount in Counter(name for name, _, _ in entries).items()]
+    if count == 1:
+        name, code, location = entries[0]
+        lines = [" · ".join(inert(part) for part in (code, name, location) if part)]
+    footer = f"共 {count} 项，明细请在本工作项的「PPAP 审核」查看。"
+    return ("\n\n".join([title, *lines, footer]), f"{title}\n\n{footer}")
 
 
-def checks_notice(number: int, count: int) -> str:
-    return overflow_notice(checks_title(number, count), count)
+def opinion_notices(title: str, sheet: Sheet | None) -> tuple[str, ...]:
+    return _notices(title, [(group.file or group.document or "缺少的文件", row.number, row.location) for group in sheet.groups for row in group.rows if isinstance(row, Row)]) if sheet else ()
 
 
-def expanded_checks(sheet: Sheet, number: int, native: str) -> str | None:
-    """Expand only the matching, readable native notice. The control renders plain text."""
-    if not sheet.checks or native.split() != checks_notice(number, len(sheet.checks)).split():
-        return None
-    lines = [checks_title(number, len(sheet.checks))]
+def checks_notices(number: int, sheet: Sheet) -> tuple[str, ...]:
+    return _notices(checks_title(number, len(sheet.checks)), [(c.file or c.document or "其他核对项", c.number, c.location) for c in sheet.checks])
+
+
+def check_groups(sheet: Sheet, number: int, native: str) -> list[dict]:
+    """Only expand the exact notice still visible to this reader."""
+    if not any(native.split() == text.split() for text in checks_notices(number, sheet)):
+        return []
+    groups: dict[tuple[str | None, str | None], dict] = {}
     for entry in sheet.checks:
-        where = (f"{entry.document or ''}（{entry.file}）" if entry.file else "") + entry.location
-        lines.append(f"{entry.number}）" + (f"{where}：" if where else "") + entry.check)
-    return "\n\n".join(lines)
+        group = groups.setdefault(
+            (entry.document, entry.file),
+            {
+                "key": entry.number,
+                "kind": "check",
+                "document": entry.document or ("" if entry.file else "其他核对项"),
+                "file": entry.file,
+                "count": 0,
+                "rows": [],
+            },
+        )
+        group["rows"].append({"kind": "check", "number": entry.number, "location": entry.location, "check": entry.check})
+        group["count"] += 1
+    return list(groups.values())
 
 
 def identify_originals(materials: list[dict], versions: Mapping[str, FileVersion]) -> None:
@@ -67,15 +90,20 @@ def attachment_targets(materials: Sequence[Mapping] | None) -> dict[str, str]:
     return {name: key for name, key in targets.items() if key}
 
 
-def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet: Sheet | None = None, summaries: bool = False) -> dict[str, str]:
+def attachment_notices(number: int, materials: Sequence[Mapping] | None, sheet: Sheet | None) -> dict[str, tuple[str, ...]]:
+    targets = attachment_targets(materials)
+    entries: dict[str, list[tuple[str, str, str]]] = {}
+    if sheet:
+        for group in sheet.groups:
+            if group.kind == "file" and group.file and (key := targets.get(group.file)):
+                for row in group.rows:
+                    entries.setdefault(key, []).append((group.file, row.number, row.location if isinstance(row, Row) else row.target_document))
+    return {key: _notices(f"第 {number} 轮附件意见", rows) for key, rows in entries.items()}
+
+
+def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet: Sheet | None = None) -> dict[str, str]:
     """Keep the original numbers, including a reference to a row owned by another group."""
     targets = attachment_targets(materials)
-    if summaries and sheet:
-        counts: Counter[str] = Counter()
-        for group in sheet.groups:
-            if group.kind == "file" and group.rows and (key := targets.get(group.file or "")):
-                counts[key] += len(group.rows)
-        return {key: overflow_notice(f"第 {number} 轮附件意见", count) for key, count in counts.items()}
     parts: dict[str, list[str]] = {}
     if sheet:
         owners = {(group.key, row.number): (group.file, row) for group in sheet.groups for row in group.rows if isinstance(row, Row)}
