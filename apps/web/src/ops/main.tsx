@@ -10,19 +10,20 @@ import {Button} from '../components/ui/button'
 import {Alert, AlertDescription} from '../components/ui/alert'
 import {ReadSkeleton} from '../components/read-skeleton'
 import {TooltipProvider} from '../components/ui/tooltip'
+import {Tabs, TabsList, TabsTrigger} from '../components/ui/tabs'
 import {DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger} from '../components/ui/dropdown-menu'
 import {Toaster} from '../components/toast'
 import {OpsUsage} from './usage'
 
-const Brand = () => <span className="flex shrink-0 items-center gap-2 text-base font-semibold"><span aria-hidden="true" className="flex size-6.5 items-center justify-center rounded-md bg-linear-135 from-brand-light to-primary text-primary-foreground"><Icon icon={iconWandMagicSparkles} className="size-3.5"/></span>PPAP 运营后台</span>
+const Brand = () => <span className="flex shrink-0 items-center gap-2 text-lg font-semibold"><span aria-hidden="true" className="flex size-6.5 items-center justify-center rounded-md bg-linear-135 from-brand-light to-primary text-primary-foreground"><Icon icon={iconWandMagicSparkles} className="size-3.5"/></span>PPAP 运营后台</span>
 const signInHref = () => `${apiUrl}/login/feishu?return_to=${encodeURIComponent(location.href)}`
 
 function AccountMenu({principal, onLogout}: {principal: PrincipalPublic; onLogout: () => void}) {
   const name = principal.display_name || '运营账号'
   return <DropdownMenu>
-    <DropdownMenuTrigger asChild><Button variant="ghost" size="profile" aria-label={`${name}，账号菜单`}>
-      <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-sm text-foreground">{name.slice(0, 1)}</span>
-      <span className="min-w-0 flex-1 truncate text-left max-xl:sr-only">{name}</span><Icon icon={iconChevronDown}/>
+    <DropdownMenuTrigger asChild><Button variant="ghost" aria-label={`${name}，账号菜单`}>
+      <span aria-hidden="true" className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary-soft text-xs text-primary">{name.slice(0, 1)}</span>
+      <span className="max-w-40 min-w-0 truncate max-xl:sr-only">{name}</span><Icon icon={iconChevronDown}/>
     </Button></DropdownMenuTrigger>
     <DropdownMenuContent align="end"><DropdownMenuLabel>{name}</DropdownMenuLabel><DropdownMenuSeparator/>
       <DropdownMenuItem onSelect={onLogout}><Icon icon={iconRightFromBracket}/>退出登录</DropdownMenuItem>
@@ -33,12 +34,12 @@ function AccountMenu({principal, onLogout}: {principal: PrincipalPublic; onLogou
 function Frame({principal, onLogout, navigation = true, children}: {principal?: PrincipalPublic; onLogout?: () => void; navigation?: boolean; children: ReactNode}) {
   return <TooltipProvider><div className="flex min-h-dvh flex-col bg-canvas text-sm text-foreground">
     <a href="#ops-main" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:p-3 focus-visible:ring-2 focus-visible:ring-ring">跳到主要内容</a>
-    <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-6 border-b bg-card px-6 max-xl:gap-3 max-xl:px-4">
+    <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-7 border-b bg-card px-6 max-xl:gap-3 max-xl:px-4">
       <Brand/>
-      {principal && navigation && <nav aria-label="运营后台导航" className="flex min-w-0 items-center gap-1"><a href="/ops" aria-current="page" className="flex h-8 shrink-0 items-center rounded-md px-3 text-sm text-foreground transition-colors hover:bg-muted aria-[current=page]:bg-secondary-hover aria-[current=page]:font-medium">用量与扣费</a></nav>}
+      {principal && navigation && <nav aria-label="运营后台导航" className="min-w-0"><Tabs value="usage"><TabsList variant="line"><TabsTrigger value="usage" asChild><a href="/ops" aria-current="page">用量与扣费</a></TabsTrigger></TabsList></Tabs></nav>}
       {principal && onLogout && <div className="ml-auto"><AccountMenu principal={principal} onLogout={onLogout}/></div>}
     </header>
-    <main id="ops-main" className="mx-auto flex w-full max-w-[90rem] min-w-0 flex-1 flex-col p-6 max-xl:p-3">{children}</main>
+    <main id="ops-main" className="mx-auto flex w-full max-w-[90rem] min-w-0 flex-1 flex-col p-4 max-xl:p-3">{children}</main>
   </div><Toaster/></TooltipProvider>
 }
 

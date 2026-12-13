@@ -5,9 +5,11 @@ import { cn } from "@/lib/utils"
 
 /**
  * `stack`: a list of records. Below 1280px each row becomes a card and each cell a line named by its `label`
- * (index.css); the record's name cell is `lead`. A grid of data to be read as a grid (an original workbook) does not stack.
+ * (index.css); the record's name cell is `lead`. `stack="phone"` waits until below 768px, for a desktop back office
+ * whose tables stay tables on a laptop. A grid of data to be read as a grid (an original workbook) does not stack.
+ * `bleed`: the table runs to the edges of its card; its first and last cells keep the card's padding (index.css).
  */
-function Table({ className, containerClassName, stack = false, ...props }: React.ComponentProps<"table"> & {containerClassName?: string; stack?: boolean}) {
+function Table({ className, containerClassName, stack = false, bleed = false, ...props }: React.ComponentProps<"table"> & {containerClassName?: string; stack?: boolean | "phone"; bleed?: boolean}) {
   return (
     <div
       data-slot="table-container"
@@ -15,7 +17,8 @@ function Table({ className, containerClassName, stack = false, ...props }: React
     >
       <table
         data-slot="table"
-        data-stack={stack || undefined}
+        data-stack={stack === "phone" ? "phone" : stack ? "" : undefined}
+        data-bleed={bleed || undefined}
         className={cn("w-full caption-bottom text-sm", className)}
         {...props}
       />

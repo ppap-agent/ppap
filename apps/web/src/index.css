@@ -106,18 +106,39 @@
  * A list table that stacks below 1280px (design.md「Viewport」, apps/web/README「窄屏不另起一套」): one card per row, the
  * record's name first, then each cell on its own line with its column's name. Columns are still written once, in the
  * table. Outside the cascade layers so the cells' own desktop utilities (alignment, widths, nowrap) give way.
+ * `stack="phone"` (the operators' back office) stacks the same way, below 768px only.
  */
 @media (width < 80rem) {
-  table[data-stack] > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  table[data-stack], table[data-stack] > tbody { display: block; min-width: 0; }
-  table[data-stack] > tbody > tr { display: flex; flex-direction: column; gap: 0.25rem; margin-bottom: 0.5rem; padding: 0.75rem; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--card); }
-  table[data-stack] > tbody > tr > td { display: block; max-width: none; min-width: 0; padding: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-  table[data-stack] > tbody > tr > td:empty { display: none; }
-  table[data-stack] > tbody > tr > td[data-label]::before { content: attr(data-label) "："; color: var(--muted-foreground); }
-  table[data-stack] > tbody > tr > td[data-lead] { order: -1; font-weight: 500; }
+  table[data-stack=""] > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table[data-stack=""], table[data-stack=""] > tbody { display: block; min-width: 0; }
+  table[data-stack=""] > tbody > tr { display: flex; flex-direction: column; gap: 0.25rem; margin-bottom: 0.5rem; padding: 0.75rem; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--card); }
+  table[data-stack=""] > tbody > tr > td { display: block; max-width: none; min-width: 0; padding: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  table[data-stack=""] > tbody > tr > td:empty { display: none; }
+  table[data-stack=""] > tbody > tr > td[data-label]::before { content: attr(data-label) "："; color: var(--muted-foreground); }
+  table[data-stack=""] > tbody > tr > td[data-lead] { order: -1; font-weight: 500; }
   /* A name cut short for a hover tip (`title`) is written out in full: there is no hover to show it. The Docs add-on's
      sidebar keeps its own single-line layout. */
   [id="app"] .truncate[title] { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
+}
+/* A table run to its card's edges (`bleed`) keeps the card's padding (p-5, p-4 below 1280px) on its outer cells while it
+   is a table; stacked, its rows are cards of their own. */
+@media (width >= 80rem) {
+  table[data-bleed] > :is(thead, tbody) > tr > :first-child { padding-left: 1.25rem; }
+  table[data-bleed] > :is(thead, tbody) > tr > :last-child { padding-right: 1.25rem; }
+}
+@media (48rem <= width < 80rem) {
+  table[data-bleed]:not([data-stack=""]) > :is(thead, tbody) > tr > :first-child { padding-left: 1rem; }
+  table[data-bleed]:not([data-stack=""]) > :is(thead, tbody) > tr > :last-child { padding-right: 1rem; }
+}
+@media (width < 48rem) {
+  table[data-stack="phone"] > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table[data-stack="phone"], table[data-stack="phone"] > tbody { display: block; min-width: 0; }
+  table[data-stack="phone"] > tbody > tr { display: flex; flex-direction: column; gap: 0.25rem; margin-bottom: 0.5rem; padding: 0.75rem; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--card); }
+  table[data-stack="phone"] > tbody > tr > td { display: block; max-width: none; min-width: 0; padding: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  table[data-stack="phone"] > tbody > tr > td:empty { display: none; }
+  table[data-stack="phone"] > tbody > tr > td[data-label]::before { content: attr(data-label) "："; color: var(--muted-foreground); }
+  table[data-stack="phone"] > tbody > tr > td[data-lead] { order: -1; font-weight: 500; }
+  [id="ops"] .truncate[title] { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 }
 
 /* The running label sweeps from foreground to muted and back. */

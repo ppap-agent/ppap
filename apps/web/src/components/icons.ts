@@ -1,14 +1,16 @@
 // Line icons (Lucide, ISC licence) in the thin outlined style of Feishu. The only icon set; pages import from here.
 // Named imports keep the bundle to the icons used.
-import {Archive, ArrowLeft, ArrowRight, Bell, BookOpen, ChartPie, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, CircleAlert, CircleHelp, Cloud, Copy, Download, Eye, File, FileCheck, FileImage, FileSpreadsheet, FileText, FileType, Folder, FolderOpen, Image, Info, Layers, LayoutList, LoaderCircle, LogOut, Maximize, Minimize, Minus, Pencil, Plus, Receipt, RefreshCw, RotateCw, Search, Send, Share2, SlidersHorizontal, SquareArrowOutUpRight, Trash2, TrendingDown, TrendingUp, Upload, WandSparkles, X} from 'lucide'
+import {Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, BookOpen, ChartPie, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, CircleAlert, CircleHelp, Cloud, Copy, Download, Eye, File, FileCheck, FileImage, FileSpreadsheet, FileText, FileType, Folder, FolderOpen, Image, Info, Layers, LayoutList, LoaderCircle, LogOut, Maximize, Minimize, Minus, Pencil, Plus, Receipt, RefreshCw, RotateCw, Search, Send, Share2, SlidersHorizontal, SquareArrowOutUpRight, Trash2, TrendingDown, TrendingUp, Upload, WandSparkles, X} from 'lucide'
 import type {IconDefinition} from './ui/icon'
 
 const line = (name: string, node: unknown): IconDefinition => ({name, node: node as IconDefinition['node']})
 
 export const iconAnglesLeft = line('ChevronsLeft', ChevronsLeft)
 export const iconAnglesRight = line('ChevronsRight', ChevronsRight)
+export const iconArrowDown = line('ArrowDown', ArrowDown)
 export const iconArrowLeft = line('ArrowLeft', ArrowLeft)
 export const iconArrowRight = line('ArrowRight', ArrowRight)
+export const iconArrowUp = line('ArrowUp', ArrowUp)
 export const iconArrowTrendDown = line('TrendingDown', TrendingDown)
 export const iconArrowTrendUp = line('TrendingUp', TrendingUp)
 export const iconArrowUpRightFromSquare = line('SquareArrowOutUpRight', SquareArrowOutUpRight)
