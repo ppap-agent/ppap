@@ -27,7 +27,8 @@ type Group = ReturnType<typeof byFile>[number];
 type Line = Pick<View, 'tag' | 'text' | 'tone' | 'spinning'>;
 
 const confirmLabel = { approved: '确认完全认可', conditional: '确认条件认可', rejected: '确认退回供应商' };
-const STALE = '递交之后文件改过，这一轮的结论已作废。只能不认可，把资料退回给供应商重新提交。';
+const STALE = '递交后文件已变，本轮结论已失效。';
+const RETURN_CHANGED = '资料或流程再次变化，本次未退回。请核对当前附件后重新填写原因。';
 const UNSETTLED = '尚未核实签字结果。再次确认只会提交原决定。';
 const SCOPE_CHANGED = '资料或评审流程已变化，请重新核对后再决定。';
 
@@ -184,7 +185,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
       // What the form was filled in against is no longer so: read it again and start over.
       if (code === 'decision_round_changed' || code === 'review_visit_changed' || code === 'review_scope_changed' || code === 'review_items_changed' || code === 'review_materials_changed' || code === 'review_not_open') {
         if (code === 'review_visit_changed' || code === 'review_scope_changed') {
-          setNotice(code === 'review_scope_changed' ? SCOPE_CHANGED : '评审节点已变化，请核对当前资料后重新决定。');
+          const change = code === 'review_scope_changed' ? SCOPE_CHANGED : '评审节点已变化，请核对当前资料后重新决定。';
+          setNotice(stale ? RETURN_CHANGED : change);
           setDraft(emptyDraft());
           setScreen({ kind: 'reading' });
         }
@@ -240,7 +242,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     ...previous, added: previous.added.map(entry => (entry.id === id ? { ...entry, ...change } : entry)),
   }));
 
-  const roundLabel = stale ? '不认可 · 仅可退回' : `第 ${got.round.number} 轮 · ${decision ? DECISION_LABELS[decision] + '（待确认）' : '尚未签字'}`;
+  const roundLabel = stale ? '不认可（待确认）' : `第 ${got.round.number} 轮 · ${decision ? DECISION_LABELS[decision] + '（待确认）' : '尚未签字'}`;
   const confirm = <Button theme="solid" type="primary" block={at === 'full'} disabled={Boolean(lacking) || busy || !decision} loading={busy} onClick={() => void send(false)}>
     {decision ? confirmLabel[decision] : '确认评审'}
   </Button>;
@@ -254,7 +256,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
     <div className="ppap-review-result" role="group" aria-label="这一次的整体结果">
       <Text strong>{unresolved ? '签字结果待核实' : roundLabel}</Text>
       {decision && <Text type="tertiary">{forecast(decision, form, stale, got.personal_confirmation)}</Text>}
-      {lacking && <Text type={decision ? 'warning' : 'tertiary'}>{lacking}</Text>}
+      {lacking && (!stale || draft.note.trim()) && <Text type={decision ? 'warning' : 'tertiary'}>{lacking}</Text>}
     </div>
     {conditional && category === 'select' && <RadioGroup aria-label="条件认可的分类" value={draft.category || undefined} disabled={locked}
       onChange={event => setDraft(previous => ({ ...previous, category: String(event.target.value) }))}>
@@ -277,9 +279,9 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
 
   if (stale) {
     const body = <>
-      <Head shown={{ tag: null, text: STALE, tone: 'warning', spinning: false }} behind={behind} />
-      {alert}
-      <TextArea autosize rows={2} maxLength={WORDS_LIMIT} aria-label="给供应商的话" placeholder="写一句话，告诉供应商为什么退回" value={draft.note} disabled={locked}
+      <Head shown={{ tag: null, text: notice || STALE, tone: 'normal', spinning: false }} behind={behind} />
+      {!notice && alert}
+      <TextArea autosize rows={2} maxLength={WORDS_LIMIT} aria-label="给供应商的话" placeholder="退回原因（必填）" value={draft.note} disabled={locked}
         onChange={value => setDraft(previous => ({ ...previous, note: value }))} />
       {at !== 'full' && foot}
     </>;

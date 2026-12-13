@@ -120,7 +120,7 @@ export function payload(keys: string[], draft: Draft, form: Form, stale = false)
 
 /** What clicking 「确认」 will do, said before it is clicked. */
 export function forecast(decision: Stance | null, form: Form, stale = false, personal = false): string {
-  if (stale) return '确认后资料退回给供应商：他在递交节点看到你写的这句话，要重新提交。';
+  if (stale) return '确认后退回给供应商，供应商会看到原因，需重新提交资料。';
   if (decision === 'rejected') return '确认后资料退回给供应商：他在递交节点看到所在的栏和你写的话，改好后重新提交。';
   if (!decision) return '';
   const list = decision === 'conditional' && form.list ? '和条件认可清单' : '';

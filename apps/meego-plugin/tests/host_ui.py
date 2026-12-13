@@ -1895,7 +1895,6 @@ REVIEW_NODE = "{ spaceId: 'space', workObjectId: 'story', workItemId: 17, nodeId
 FOR_SQE = "反应计划写的是「隔离」，请核对是否符合客户要求"
 TRACE_FIELD = "17.5 供应商零件追溯说明"
 WORDS = "请在交付追溯一栏补上文字说明后重新提交"
-STALE = "递交之后文件改过，这一轮的结论已作废。只能不认可，把资料退回给供应商重新提交。"
 
 
 def review_of(**extra):
@@ -2209,19 +2208,19 @@ def test_a_round_with_nothing_to_judge_is_still_confirmed_by_a_person_as_a_full_
 def test_files_changed_after_the_hand_in_leave_only_a_rejection_with_one_sentence(browser, dist, width):
     page = host_page(browser, width)
     try:
-        case = at_review(page, dist, stale=True)
+        case = at_review(page, dist, stale=True, review_scope="changed-files")
         case.summary.update(field_conclusion=None, field_conclusion_color=None, voided={"cause": "materials"}, materials={"count": 4, "changed": True})
         sent_back(case)
         case.open()
         card = control(page)
-        expect(card.get_by_role("status")).to_have_text(STALE)
+        expect(card.get_by_role("status")).to_contain_text(re.compile("文件.*(变|改).*(失效|作废)"))
         # No approval of any kind to choose, and no items to go through: the round is no longer about these files.
         expect(card.get_by_role("radio")).to_have_count(0)
         expect(card.get_by_role("group", name="待你表态的项")).to_have_count(0)
         expect(card.get_by_role("button", name="补一项")).to_have_count(0)
         result = result_box(card)
         expect(result).to_contain_text("不认可")
-        expect(result).to_contain_text("写一句话，告诉供应商为什么退回。")
+        expect(result).to_contain_text(re.compile("供应商.*原因.*重新提交"))
         expect(confirm_button(card)).to_be_disabled()
         card.get_by_role("textbox", name="给供应商的话").fill("递交后文件有改动，请重新提交")
         expect(confirm_button(card)).to_be_enabled()
@@ -2232,6 +2231,7 @@ def test_files_changed_after_the_hand_in_leave_only_a_rejection_with_one_sentenc
             "node_id": "node_review",
             "expected_round_id": "round-2",
             "expected_node_began_at": "2026-12-11T09:00:00Z",
+            "expected_review_scope": "changed-files",
             "note": "递交后文件有改动，请重新提交",
         }
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已退回，等供应商重新提交。")
