@@ -25,10 +25,11 @@ from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title
 
 # A step in one of these states is not sent again.
 DONE = frozenset({"written", "unchanged", "not_configured", "kept", "withheld"})
+_TOO_LONG = {50006, 1000053603}
 # Why Feishu Project refused a request, in words a space administrator can act on, by its error code
 # (/b/helpcenter/1p8d7djs/5aueo3jr and each interface's own table).
 _REFUSED = (
-    ({50006, 1000053603}, "内容超过了飞书项目的长度上限"),
+    (_TOO_LONG, "内容超过了飞书项目的长度上限"),
     ({20007}, "工作项已终止，飞书项目不再允许修改"),
     ({30005, 30014, 20014, 1000050244, 1000050255, 30016, 30001, 20003}, "飞书项目里找不到这个工作项，可能已被删除或移走"),
     ({30009, 1000050248, 20025}, "工作项上找不到要写的字段，请空间管理员在插件配置页重新检查字段"),
@@ -154,11 +155,10 @@ class Steps:
         basis = basis_key(current_standard, listed["files"])
         return {"state": "checked", "changed": kept is not None and basis != basis_key(original, kept), "basis": basis}
 
-    def _supplier_fields(self, user_key: str, notes: Mapping[str, str]) -> tuple[dict | None, dict[str, str]]:
+    def _supplier_fields(self, user_key: str) -> tuple[dict | None, dict[str, str]]:
         catalog = self.client.field_catalog(user_key, self.item.project_key, self.item.work_item_type_key)
         field, _ = OPINION.resolve(catalog)
-        fields = note_fields(catalog)
-        return field, {target: notes.get(source, "") for source, target in fields.items()}
+        return field, note_fields(catalog)
 
     def _reader_sees(self, reader_key: str, materials: Sequence[Mapping] | None, expected: Mapping[str, str]) -> bool:
         """Check the submitter, never the writer, against the original field/file pairs and visible text."""
@@ -183,12 +183,21 @@ class Steps:
         adjacent: dict[str, str],
         *,
         seen: str = "",
+        notice: str = "",
+        note_notices: Mapping[str, str] | None = None,
         reader_key: str | None = None,
         materials: Sequence[Mapping] | None = None,
     ) -> dict:
         def pending() -> dict[str, str]:
             held = self.client.field_values(user_key, self.item, list(adjacent))
+            for target, short in (note_notices or {}).items():
+                if _plain(held.get(target)) == _body(short):
+                    adjacent[target] = short
             return {target: text for target, text in adjacent.items() if _plain(held.get(target)) != _body(text.replace("**", ""))}
+
+        def send_notes(updates: dict[str, str]) -> None:
+            detail = hashlib.sha256(json.dumps([seen, updates], sort_keys=True).encode()).hexdigest()
+            self.client.set_rich_fields(user_key, self.item, updates, self._key(user_key, "attachments", detail))
 
         state = "unchanged"
         expected = _body(markdown.replace("**", ""))
@@ -198,18 +207,36 @@ class Steps:
             try:
                 self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, step, seen))
             except MeegoError as exc:
-                if not exc.unknown:
+                if notice and exc.refusal == "request" and exc.platform in _TOO_LONG and not exc.unknown:
+                    # A different payload needs a different idempotency key. A lost reply never permits substitution.
+                    if _body(self.client.field_text(user_key, self.item, key)) != _body(current):
+                        return {"state": "unknown"}
+                    expected = _body(notice)
+                    self.client.set_markdown(user_key, self.item, key, notice, self._key(user_key, step, "notice"))
+                elif not exc.unknown:
                     raise
             if _body(self.client.field_text(user_key, self.item, key)) != expected:
                 return {"state": "unknown"}
             state = "written"
         receipt = {"state": state}
+        if notice and expected == _body(notice):
+            receipt["notice_field"] = key
         if adjacent:
             updates = pending()
             if updates:
-                detail = hashlib.sha256(json.dumps([seen, updates], sort_keys=True).encode()).hexdigest()
-                result = _settle(lambda: self.client.set_rich_fields(user_key, self.item, updates, self._key(user_key, "attachments", detail)), lambda: not pending())
-                if result == "unknown" or pending():
+                try:
+                    send_notes(updates)
+                except MeegoError as exc:
+                    if note_notices and exc.refusal == "request" and exc.platform in _TOO_LONG and not exc.unknown:
+                        remaining = pending()
+                        shorter = {k: note_notices.get(k, v) for k, v in remaining.items()}
+                        if remaining and remaining == shorter:
+                            raise
+                        if remaining:
+                            send_notes(shorter)
+                    elif not exc.unknown:
+                        raise
+                if pending():
                     return {"state": "unknown", "attachments": "unknown"}
             receipt["attachments"] = "written" if updates else "unchanged"
         if reader_key is not None and (state == "written" or adjacent):
@@ -227,13 +254,17 @@ class Steps:
         step: str = "opinion",
         *,
         notes: Mapping[str, str] | None = None,
+        notice: str = "",
+        note_notices: Mapping[str, str] | None = None,
         reader_key: str | None = None,
         materials: Sequence[Mapping] | None = None,
     ) -> dict:
         """Verify the complete record. Never replace a later decision or invalidation on a retry."""
         adjacent: dict[str, str] = {}
         if standard is OPINION:
-            field, adjacent = self._supplier_fields(user_key, notes or {})
+            field, destinations = self._supplier_fields(user_key)
+            adjacent = {target: (notes or {}).get(source, "") for source, target in destinations.items()}
+            note_notices = {target: note_notices[source] for source, target in destinations.items() if note_notices and source in note_notices}
         else:
             field = self.client.standard_field(user_key, self.item, standard)
         if field is None:
@@ -243,6 +274,8 @@ class Steps:
         current = self.client.field_text(user_key, self.item, key)
         if _later_round(current, number):
             return {"state": "unknown"}
+        if notice and _body(current) == _body(notice):
+            markdown = notice
         expected = markdown.replace("**", "")
         if _body(current) != _body(expected):
             heading = current.lstrip().partition("\n")[0]
@@ -255,7 +288,7 @@ class Steps:
             # Same stage with different content: wait for a complete read, never overwrite a different record.
             if any(heading.startswith(mark) and expected.startswith(mark) for mark in (invalid, *result, open_mark(number))):
                 return {"state": "unknown"}
-        return self._write_text(user_key, key, markdown, step, current, adjacent, reader_key=reader_key, materials=materials)
+        return self._write_text(user_key, key, markdown, step, current, adjacent, reader_key=reader_key, materials=materials, notice=notice, note_notices=note_notices)
 
     def clear(self, user_key: str, before: Callable[[str | None], str | None]) -> dict:
         """Open: clear 「PPAP 审核结论」, after recording what it held, so the round's result can tell a person's change from it.
@@ -342,7 +375,8 @@ class Steps:
         """Mark the written opinion or checks as stale while preserving the original text."""
         adjacent: dict[str, str] = {}
         if standard is OPINION:
-            field, adjacent = self._supplier_fields(user_key, {})
+            field, destinations = self._supplier_fields(user_key)
+            adjacent = dict.fromkeys(destinations.values(), "")
         else:
             field = self.client.standard_field(user_key, self.item, standard)
         if field is None:

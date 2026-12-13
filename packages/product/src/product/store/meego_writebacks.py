@@ -360,7 +360,14 @@ def conclusion_standing(conn, round_id: str, finished: bool, basis: str) -> dict
     read = (((result or {}).get("payload") or {}).get("steps") or {}).get("materials") or {}
     cleared = (materials is not None and materials["payload"].get("cleared") == basis) or (_step(result, "conclusion") == "withheld" and read.get("basis") == basis)
     settled = finished and (stored_opinion(conn, round_id) is not None or (result is not None and result["status"] in {"succeeded", "cancelled", "failed"}))
-    return {"established": established, "cleared_for_current": cleared, "settled": settled, "checks_written": _step(result, "checks") in {"written", "unchanged"}}
+    checks = (((result or {}).get("payload") or {}).get("steps") or {}).get("checks") or {}
+    return {
+        "established": established,
+        "cleared_for_current": cleared,
+        "settled": settled,
+        "checks_written": checks.get("state") in {"written", "unchanged"},
+        "checks_notice_field": checks.get("notice_field"),
+    }
 
 
 # A waiting writeback goes first as whoever opens the approval plan; a refused one is tried again then (``nudge_space``).
