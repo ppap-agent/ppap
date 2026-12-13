@@ -39,9 +39,25 @@ test('the application waits for approval, then reports real audit progress', () 
     assert.equal(show(value).action, null);
     assert.equal(moving(value), true);
   }
-  const rejected = summary({ submission: submission('blocked', { reason: '附件无法打开。' }) });
-  assert.equal(show(rejected).text, '附件无法打开。');
+});
+
+test('a blocked application keeps its reason and quotes the current scope only when retry is available', () => {
+  const rejected = summary({
+    submission: submission('blocked', { reason: '附件无法打开。' }),
+    materials: { count: 3, references: 1 }, audit_points: 1500,
+  });
   assert.equal(moving(rejected), false);
+  const retry = show(rejected);
+  assert.ok(retry.action && !retry.action.reload);
+  assert.match(retry.text, /附件无法打开/);
+  assert.match(retry.text, /审核\s*3\s*份/);
+  assert.match(retry.text, /1\s*份.*比对/);
+  assert.match(retry.text, /最多.*1500\s*点/);
+
+  const unavailable = show({ ...rejected, can_submit: false });
+  assert.equal(unavailable.action, null);
+  assert.match(unavailable.text, /附件无法打开/);
+  assert.doesNotMatch(unavailable.text, /3\s*份|1\s*份|1500\s*点/);
 });
 
 test('an unknown receipt offers to check and retry that application', () => {
