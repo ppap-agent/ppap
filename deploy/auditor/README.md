@@ -16,7 +16,7 @@ docker build -f deploy/auditor/Dockerfile -t ppap-auditor:dev .
 
 | 项 | 给法 |
 |---|---|
-| Pi 的模型配置 | 把 Pi 的 agent 目录只读挂到容器里，并设 `AUDITOR_PI_SOURCE` 指向它。启动时复制到容器内的临时目录再用（Pi 要在配置旁写锁文件），并在副本里声明模型接受图片。 |
+| Pi 的模型配置 | 传入 `PPAP_MODEL_CODING_MODEL`、`PPAP_MODEL_CODING_REASONING_EFFORT`、`PPAP_MODEL_CODING_BASE_URL` 和 `PPAP_MODEL_CODING_API_KEY`。启动时生成临时 Pi 配置，仅注册指定模型，结束时删除。 |
 | 转写用的视觉模型 | `PPAP_MODEL_VISION_BASE_URL`、`PPAP_MODEL_VISION_API_KEY`、`PPAP_MODEL_VISION_MODEL`、`PPAP_MODEL_VISION_REASONING_EFFORT`，与产品同名同义。不给则没有转写（准备阶段的预先转写和 `look ocr`），审核代理直接看图。 |
 | 批次目录 | 挂到容器里，作为 `python -m auditor.run` 的参数。 |
 

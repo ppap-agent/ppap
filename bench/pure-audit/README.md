@@ -18,14 +18,16 @@
 
 ## 运行
 
-需要 Docker，主检出里的 `.pi/agent`（Pi 的模型配置）和 `.env`（视觉模型，用于转写）。模型与线上深度复核相同；视觉模型的推理强度取 `deploy/tke/current.yaml`。
+需要 Docker。阅卷、审核、专审、质证和裁决统一使用 `PPAP_MODEL_CODING_MODEL` 和 `PPAP_MODEL_CODING_REASONING_EFFORT`。端点和凭据来自 `PPAP_MODEL_CODING_BASE_URL` 和 `PPAP_MODEL_CODING_API_KEY`。环境变量优先，未设置时读取主检出的 `.env`。缺少任一配置时停止启动。转写仍使用视觉模型。
+
+续跑和复用阅卷要求模型和各阶段推理强度一致。切换配置后请用新名称启动。
 
 ```bash
 uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --batch "F01R10DP4Z_名称待确认" --name trial
 ```
 
 ```bash
-uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --batch "F01R20V040_磁性罩" --thinking high --repeat 3 --name v040-high
+uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --batch "F01R20V040_磁性罩" --repeat 3 --name v040
 ```
 
 ```bash
@@ -40,7 +42,6 @@ uv run --no-sync python bench/pure-audit/eval.py run --corpus nio --all --name n
 | `--rows 文件` | 只审文件里列出的行，每行一个 JSON 数组 `[批次, 原件路径, 条款]`；配 `--all` 时只跑有行的批次。用来重跑上一次有差异的行 |
 | `--reading-from 运行名` | 沿用另一次运行对相同批次的阅卷，不重读 |
 | `--resume` | 接着跑同名运行：已有结论的条款和读完的文件不再做 |
-| `--thinking` / `--hard-thinking` | 阅卷、审核、质证的推理强度 / 专审、裁决的推理强度（默认都是 high） |
 | `--seconds` | 审一条条款的时限（默认 0，不限）；专审和裁决同此，质证取三分之二 |
 | `--read-seconds` | 阅卷一份文件的时限（默认 0，不限） |
 | `--concurrency` | 同时工作的审核代理数，所有批次合计（默认 12）。10 分钟内有 6 次连接断开、超时或过载类的模型错误，就降到约三分之二（12→8→5→3→2→1），正在审的审完、之后少开；一轮里不再升回，降过的记在运行目录的 `concurrency.jsonl`，`status` 给当前并发和降了几次。`resume --concurrency` 可以换并发数接着跑 |
@@ -59,7 +60,7 @@ uv run --no-sync python bench/pure-audit/eval.py report bench/pure-audit/runs/tr
 ```
 
 ```bash
-uv run --no-sync python bench/pure-audit/eval.py report bench/pure-audit/runs/v040-high-r1 bench/pure-audit/runs/v040-high-r2 bench/pure-audit/runs/v040-high-r3
+uv run --no-sync python bench/pure-audit/eval.py report bench/pure-audit/runs/v040-r1 bench/pure-audit/runs/v040-r2 bench/pure-audit/runs/v040-r3
 ```
 
 ```bash

@@ -3,7 +3,7 @@
     prepare    no model: convert, find the tables, have the vision model read scanned pages and pictures once
     read       one reader per file notes cited facts into the dossier every auditor of the batch shares
     audit      one auditor per clause gives that clause a verdict
-    focus      a clause still without a verdict: the same auditor carries on, at the higher effort
+    focus      a clause still without a verdict: the same auditor carries on
     challenge  a second auditor tries to overturn the verdict (off unless asked for)
     arbitrate  a clause the challenger overturned goes to a third, who settles it on the originals
 
@@ -28,7 +28,6 @@ import io
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -41,6 +40,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from auditor.coding import coding_settings
 from auditor.originals import Original, Unreadable, parse_clip, squeeze, transcribe
 from auditor.verdicts import Task
 
@@ -61,28 +61,19 @@ CONCURRENCY = "concurrency.jsonl"
 _printing = threading.Lock()
 
 
-def prepare_pi() -> None:
-    """Give Pi a private copy of its configuration: it writes locks beside it, and the source stays read-only.
-
-    The copy declares that the model takes pictures, so the auditor looks at a rendered page itself
-    instead of only reading another model's transcription of it.
-    """
-    source = os.environ.get("AUDITOR_PI_SOURCE")
-    if not source:
-        return
-    home = Path(tempfile.mkdtemp(prefix="pi-agent-"))
-    for name in ("models.json", "auth.json", "settings.json"):
-        if (Path(source) / name).is_file():
-            shutil.copyfile(Path(source) / name, home / name)
-            (home / name).chmod(0o600)
-    models = home / "models.json"
-    if models.is_file() and os.environ.get("AUDITOR_BLIND") != "1":
-        configured = json.loads(models.read_text(encoding="utf-8"))
-        for provider in configured.get("providers", {}).values():
-            for model in provider.get("models", []):
-                model.setdefault("input", ["text", "image"])
-        models.write_text(json.dumps(configured), encoding="utf-8")
-    os.environ["PI_CODING_AGENT_DIR"] = str(home)
+def prepare_pi(home: Path) -> None:
+    """Register only the selected Coding model. Pi resolves the key from the environment."""
+    model = {
+        "id": os.environ["PPAP_MODEL_CODING_MODEL"],
+        "reasoning": True,
+        # Without an explicit mapping Pi silently limits custom models to high.
+        "thinkingLevelMap": {"xhigh": "xhigh"},
+        "input": ["text"] if os.environ.get("AUDITOR_BLIND") == "1" else ["text", "image"],
+        "contextWindow": 500_000,
+        "maxTokens": 32_768,
+    }
+    provider = {"api": "openai-responses", "baseUrl": os.environ["PPAP_MODEL_CODING_BASE_URL"], "apiKey": "$PPAP_MODEL_CODING_API_KEY", "models": [model]}
+    (home / "models.json").write_text(json.dumps({"providers": {"local": provider}}), encoding="utf-8")
 
 
 def standing_instructions() -> Path:
@@ -102,7 +93,6 @@ def pi(
     prompt: str,
     *,
     options: argparse.Namespace,
-    thinking: str,
     seconds: int,
     closing: bool = False,
     carry_on: bool = False,
@@ -124,7 +114,7 @@ def pi(
     step = f"{phase}-close" if closing else phase
     command = ["pi", "-p", "--mode", "json", "--session-dir", str(kept), *(["--continue"] if closing or carry_on else []), "--no-context-files", "--no-extensions", "--no-skills"]
     command += ["--no-prompt-templates", "--no-themes", "--no-mcp", "--append-system-prompt", str(options.instructions), "--tools", "read,bash,write"]
-    command += ["--model", options.model, "--thinking", thinking]
+    command += ["--model", options.model, "--thinking", options.thinking]
     started = time.monotonic()
     snapshot = batch / SNAPSHOT
     environment = {
@@ -138,6 +128,7 @@ def pi(
         "AUDIT_DOSSIER": str(batch / "dossier.jsonl"),
         # Without a limit nothing counts down: ``look`` tells the time left only when there is a deadline.
         **({"AUDIT_DEADLINE": str(time.time() + seconds - GRACE), "AUDIT_SECONDS": str(seconds - GRACE)} if seconds else {}),
+        "PI_CODING_AGENT_DIR": options.pi_home,
         "PI_OFFLINE": "1",
         "PI_TELEMETRY": "0",
     }
@@ -160,7 +151,7 @@ def pi(
             except ProcessLookupError:
                 pass
             process.wait()
-    cost: dict[str, Any] = {"phase": step, "thinking": thinking, "seconds": round(time.monotonic() - started), "timed_out": timed_out, "exit": process.returncode}
+    cost: dict[str, Any] = {"phase": step, "thinking": options.thinking, "seconds": round(time.monotonic() - started), "timed_out": timed_out, "exit": process.returncode}
     usage = {"input": 0, "output": 0, "cacheRead": 0}
     # Each request's fresh and cached input: whether the beginning it shares with others was found computed.
     asked: list[tuple[int, int]] = []
@@ -310,7 +301,7 @@ def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[s
     if held(batch):
         return {"held": True, "file": item["name"]}
     prompt = desk + "\n\n" + _prompt("read", file=item["name"], seconds=_told(options.read_seconds))
-    step = pi(batch, work, "read", prompt, options=options, thinking=options.thinking, seconds=options.read_seconds)
+    step = pi(batch, work, "read", prompt, options=options, seconds=options.read_seconds)
     kept.write_text(json.dumps({**step, "file": item["name"]}, ensure_ascii=False), encoding="utf-8")
     return {**step, "file": item["name"]}
 
@@ -419,34 +410,34 @@ def audit_clause(
     brief = {"clause": clause, "category": rule.get("category") or "", "rule": rule["rule_to_check"]}
     steps: list[dict[str, Any]] = []
 
-    def sit(phase: str, prompt: str, thinking: str, *, carry_on: bool = False) -> None:
+    def sit(phase: str, prompt: str, *, carry_on: bool = False) -> None:
         """One sitting. Out of time without a verdict, the same auditor closes on what it read:
         most of a sitting is reading, and a fresh auditor would read it all again."""
         nonlocal on_answer
         session = "audit" if carry_on else phase
         answers = ("audit", phase) if carry_on else (phase,)
-        steps.append(pi(batch, work, phase, prompt, options=options, thinking=thinking, seconds=options.seconds, carry_on=carry_on, session=session, answers_for=answers, on_answer=on_answer))
+        steps.append(pi(batch, work, phase, prompt, options=options, seconds=options.seconds, carry_on=carry_on, session=session, answers_for=answers, on_answer=on_answer))
         on_answer = None
         if steps[-1]["timed_out"] and clause not in task.recorded():
-            steps.append(pi(batch, work, phase, _prompt("close", clause=clause), options=options, thinking=thinking, seconds=CLOSE, closing=True, session=session, answers_for=answers))
+            steps.append(pi(batch, work, phase, _prompt("close", clause=clause), options=options, seconds=CLOSE, closing=True, session=session, answers_for=answers))
 
     try:
-        sit("audit", opening + _prompt("audit", **brief, seconds=_told(options.seconds)), options.thinking)
-        # Still no verdict: the same auditor carries on at the higher effort, with all it has read before it.
+        sit("audit", opening + _prompt("audit", **brief, seconds=_told(options.seconds)))
+        # Still no verdict: the same auditor carries on, with all it has read before it.
         if clause not in task.recorded() and not options.no_focus:
             seconds = _told(options.seconds)
             early = seconds // 2 if seconds else None
             if any((work / "logs" / "session-audit").glob("*.jsonl")):
-                sit("focus", _prompt("focus", clause=clause, seconds=seconds, early=early), options.hard_thinking, carry_on=True)
+                sit("focus", _prompt("focus", clause=clause, seconds=seconds, early=early), carry_on=True)
             else:
                 # The first sitting left no session to carry on (it never started): this one starts from the beginning.
-                sit("focus", opening + _prompt("audit", **brief, seconds=seconds) + "\n\n" + _prompt("focus", clause=clause, seconds=seconds, early=early), options.hard_thinking)
+                sit("focus", opening + _prompt("audit", **brief, seconds=seconds) + "\n\n" + _prompt("focus", clause=clause, seconds=seconds, early=early))
         first = task.recorded().get(clause)
         disputed = False
         if first and options.challenge:
             budget = max(180, options.seconds * 2 // 3) if options.seconds else 0
             verdict = json.dumps(first, ensure_ascii=False, indent=1)
-            steps.append(pi(batch, work, "challenge", opening + _prompt("challenge", **brief, verdict=verdict, seconds=_told(budget)), options=options, thinking=options.thinking, seconds=budget))
+            steps.append(pi(batch, work, "challenge", opening + _prompt("challenge", **brief, verdict=verdict, seconds=_told(budget)), options=options, seconds=budget))
             second = task.recorded().get(clause)
             # A changed status is a dispute between two auditors: a third settles it on the originals.
             if second and second.get("phase") == "challenge" and second["status"] != first["status"]:
@@ -458,7 +449,6 @@ def audit_clause(
                         "arbitrate",
                         opening + _prompt("arbitrate", **brief, first=verdict, second=json.dumps(second, ensure_ascii=False, indent=1), seconds=_told(options.seconds)),
                         options=options,
-                        thinking=options.hard_thinking,
                         seconds=options.seconds,
                     )
                 )
@@ -670,7 +660,6 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk) -> dict[st
     outcome = {
         "model": options.model,
         "thinking": options.thinking,
-        "hard_thinking": options.hard_thinking,
         "seconds": options.seconds,
         "concurrency": options.concurrency,
         "wall": {"total": round(time.monotonic() - started), "prepare": prepared["seconds"], "read": reading, "audit": auditing},
@@ -699,9 +688,6 @@ def audit_batches(batches: list[Path], options: argparse.Namespace) -> list[dict
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m auditor.run", description="审核一个或几个批次")
     parser.add_argument("batch", type=Path, nargs="+", help="含 batch.json 和 files/ 的目录；给几个就共用同一组审核代理")
-    parser.add_argument("--model", default="local/grok-4.7")
-    parser.add_argument("--thinking", default="high", help="阅卷、审核、质证的推理强度")
-    parser.add_argument("--hard-thinking", default="high", help="专审、裁决的推理强度")
     # Quality before time: by default nobody is stopped; a limit is for when time matters more.
     parser.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限；专审、裁决同此，质证为三分之二（至少 180）")
     parser.add_argument("--read-seconds", type=int, default=0, help="阅卷一份文件的时限，0 为不限")
@@ -711,9 +697,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--challenge", action="store_true", help="每条结论再由第二个审核代理质证，改判的交第三个裁决")
     parser.add_argument("--no-transcribe", action="store_true", help="准备阶段不预先转写扫描页和图片")
     options = parser.parse_args(argv)
-    prepare_pi()
+    options.model, options.thinking = coding_settings(os.environ)
     started = time.monotonic()
-    outcomes = audit_batches([batch.resolve() for batch in options.batch], options)
+    with tempfile.TemporaryDirectory(prefix="pi-agent-") as home:
+        prepare_pi(Path(home))
+        options.pi_home = home
+        outcomes = audit_batches([batch.resolve() for batch in options.batch], options)
     counts: dict[str, int] = {}
     for outcome in outcomes:
         for target in outcome["targets"]:

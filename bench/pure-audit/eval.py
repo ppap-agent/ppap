@@ -1,6 +1,6 @@
 """Run the auditor over a rulebook revision's benchmark and read its verdicts against the reference.
 
-    eval.py run --revision m6 --batch NAME [--batch NAME ...] [--name RUN] [--thinking medium] [--repeat 3]
+    eval.py run --revision m6 --batch NAME [--batch NAME ...] [--name RUN] [--repeat 3]
     eval.py run --corpus li --all
     eval.py report RUN [RUN ...] [--deep bench/deep-audit/runs/NAME]
 
@@ -32,7 +32,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -40,6 +39,8 @@ from pathlib import Path
 from typing import Any
 
 from audit.presets import customer_presets
+from auditor.coding import CODING_KEYS, coding_settings
+from dotenv import dotenv_values
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -54,7 +55,7 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _main_checkout() -> Path:
-    """Where the untracked .pi and .env live: the main checkout, also when this runs from a worktree."""
+    """Where the untracked .env lives: the main checkout, also when this runs from a worktree."""
     common = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True, check=True).stdout.strip()
     return Path(common).parent
 
@@ -174,17 +175,21 @@ def prepare(given: dict[str, Any], batch: str, out: Path) -> dict[str, str]:
     return names
 
 
-def _environment(main: Path) -> str:
-    """The vision model the tools use, as deployed: endpoint and key from .env, effort from the deployed configuration."""
-    lines = [line for line in (main / ".env").read_text(encoding="utf-8").splitlines() if line.startswith(("PPAP_MODEL_VISION_API_KEY=", "PPAP_MODEL_VISION_BASE_URL=", "PPAP_MODEL_VISION_MODEL="))]
+def _environment(main: Path) -> dict[str, str]:
+    """Pass only Coding and transcription settings to the auditor container."""
+    values = dotenv_values(main / ".env")
+    keys = (*CODING_KEYS, "PPAP_MODEL_VISION_API_KEY", "PPAP_MODEL_VISION_BASE_URL", "PPAP_MODEL_VISION_MODEL")
+    env = {key: os.environ.get(key, values.get(key) or "") for key in keys}
     for line in (ROOT / "deploy" / "tke" / "current.yaml").read_text(encoding="utf-8").splitlines():
         key, _, value = line.strip().partition(":")
         if key == "PPAP_MODEL_VISION_REASONING_EFFORT":
-            lines.append(f"{key}={value.strip().strip(chr(34))}")
-    handle, path = tempfile.mkstemp(prefix="auditor-env-")
-    with os.fdopen(handle, "w") as stream:
-        stream.write("\n".join(lines) + "\n")
-    return path
+            env[key] = value.strip().strip('"')
+    return env
+
+
+def _check_settings(meta: dict[str, Any], model: str, effort: str) -> None:
+    if meta["model"] != model or meta["thinking"] != effort or meta.get("hard_thinking", effort) != effort:
+        sys.exit("已有结果的 Coding 模型或推理强度不同，请另取运行名重新阅卷和审核")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -198,26 +203,27 @@ def run(args: argparse.Namespace) -> None:
     else:
         chosen = [json.loads(line) for line in Path(args.rows).read_text(encoding="utf-8").splitlines() if line.strip()] if args.rows else []
     given = compared({"revision": args.revision, "corpus": args.corpus, "only": args.only, "rows": chosen})
+    env = _environment(_main_checkout())
+    model, effort = coding_settings(env)
     reading: dict[str, Path] = {}
     if args.reading_from:
         # The reading of an earlier run of the same batches (the files, what was derived from them, the dossier) serves again.
         source = HERE / "runs" / args.reading_from
-        listed = json.loads((source / "meta.json").read_text(encoding="utf-8"))["batches"]
+        previous = json.loads((source / "meta.json").read_text(encoding="utf-8"))
+        _check_settings(previous, model, effort)
+        listed = previous["batches"]
         reading = {batch: source / f"batch-{number:0{max(2, len(str(len(listed))))}d}" for number, batch in enumerate(listed, 1)}
     if args.all:
         args.batch = given["batches"]
     if not args.batch:
         sys.exit("用 --batch 指定批次，或 --all 跑全部")
     width = max(2, len(str(len(args.batch))))
-    main = _main_checkout()
-    if not (main / ".pi" / "agent" / "models.json").is_file():
-        sys.exit(f"没有 Pi 配置：{main / '.pi' / 'agent'}")
     image = f"ppap-auditor:{args.image_tag}"
     if args.build or subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode:
         subprocess.run(["docker", "build", "-f", "deploy/auditor/Dockerfile", "-t", image, "."], cwd=ROOT, check=True)
     stamp = time.strftime("%Y%m%d-%H%M")
     for repeat in range(1, args.repeat + 1):
-        name = (args.name or f"{stamp}-{args.thinking}") + (f"-r{repeat}" if args.repeat > 1 else "")
+        name = (args.name or f"{stamp}-{effort}") + (f"-r{repeat}" if args.repeat > 1 else "")
         out = HERE / "runs" / name
         if out.exists() and not args.resume:
             sys.exit(f"已有同名运行：{out}（接着跑用 --resume）")
@@ -227,6 +233,7 @@ def run(args: argparse.Namespace) -> None:
             collect(out, quiet=True)
         if (out / "meta.json").is_file():
             earlier = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            _check_settings(earlier, model, effort)
             if earlier.get("revision") != args.revision:
                 sys.exit(f"{out} 是对照另一修订的基准跑的，不能接着跑；换一个 --name")
             if earlier.get("clauses") and earlier["clauses"] != given["clauses"]:
@@ -242,15 +249,18 @@ def run(args: argparse.Namespace) -> None:
             "reading_from": args.reading_from,
             "corpus": args.corpus,
             "batches": args.batch,
-            "model": args.model,
-            "thinking": args.thinking,
-            "hard_thinking": args.hard_thinking,
+            "model": model,
+            "thinking": effort,
             "seconds": args.seconds,
             "concurrency": args.concurrency,
             "read": not args.no_read,
             "challenge": args.challenge,
             # Everything `resume` needs to start the same run again.
-            "options": {key: value for key, value in vars(args).items() if key not in ("run", "command", "chosen", "rows", "resume", "build", "detach", "repeat", "name", "part")},
+            "options": {
+                key: value
+                for key, value in vars(args).items()
+                if key not in ("run", "command", "chosen", "rows", "resume", "build", "detach", "repeat", "name", "part", "model", "thinking", "hard_thinking")
+            },
             "commit": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
         }
         (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -273,25 +283,23 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"{name} 没有这些批次：{unknown}")
         numbers = [number for number, batch in enumerate(args.batch, 1) if batch in part]
         # One container for the whole run: every batch draws on the same pool of auditors.
-        env_file = _environment(main)
         (out / "hold").unlink(missing_ok=True)
         # Detached and named after the run: it outlives whoever started it, and pause, stop and status find it by name.
-        command = ["docker", "run", "--detach", "--name", _container(name), "--user", "10001:10001", "--env-file", env_file, "-e", "AUDITOR_PI_SOURCE=/pi"]
+        command = ["docker", "run", "--detach", "--name", _container(name), "--user", "10001:10001"]
+        for key in env:
+            command += ["-e", key]
         # A crash in native code (exit 139) leaves no Python traceback otherwise: this prints each thread's stack to the log.
         command += ["-e", "PYTHONFAULTHANDLER=1"]
-        command += ["-v", f"{main / '.pi' / 'agent'}:/pi:ro", "-v", f"{out}:/work/run"]
+        command += ["-v", f"{out}:/work/run"]
         if args.source:
             command += ["-v", f"{ROOT / 'packages' / 'auditor' / 'src'}:/opt/auditor:ro"]
-        options = ["--model", args.model, "--thinking", args.thinking, "--hard-thinking", args.hard_thinking, "--seconds", str(args.seconds), "--concurrency", str(args.concurrency)]
+        options = ["--seconds", str(args.seconds), "--concurrency", str(args.concurrency)]
         options += ["--read-seconds", str(args.read_seconds)]
         options += [flag for flag, on in (("--no-read", args.no_read), ("--challenge", args.challenge), ("--no-focus", args.no_focus), ("--no-transcribe", args.no_transcribe)) if on]
         try:
-            # The container has read the environment file by the time a detached start returns.
-            subprocess.run([*command, image, *(f"/work/run/batch-{number:0{width}d}" for number in numbers), *options], capture_output=True, text=True, check=True)
+            subprocess.run([*command, image, *(f"/work/run/batch-{number:0{width}d}" for number in numbers), *options], env={**os.environ, **env}, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as error:
             sys.exit(f"容器没有起来：{error.stderr.strip()[-500:]}")
-        finally:
-            os.unlink(env_file)
         if args.detach:
             print(f"{name} 已在后台开始；看进度用 status，暂停用 pause 或 stop")
             return
@@ -533,8 +541,8 @@ def _what(meta: dict[str, Any], every: int | None) -> str:
         said
         for said, on in (
             ("审核开头附原件内容", meta.get("file_layer") == "reading"),
-            (f"推理 {meta.get('thinking')}", meta.get("thinking", "high") != "high"),
-            (f"模型 {meta.get('model', '').rsplit('/', 1)[-1]}", meta.get("model", "local/grok-4.7") != "local/grok-4.7"),
+            (f"推理 {meta.get('thinking')}", meta.get("thinking")),
+            (f"模型 {meta.get('model', '').rsplit('/', 1)[-1]}", meta.get("model")),
             ("不阅卷", not meta.get("read", True)),
             ("质证", meta.get("challenge")),
             ("不聚焦", options.get("no_focus")),
@@ -616,7 +624,7 @@ def resume(args: argparse.Namespace) -> None:
 
 
 def _cost(steps: list[dict[str, Any]], prices: dict[str, Any], model: str) -> float:
-    price = prices.get(model.rsplit("/", 1)[-1])
+    price = prices.get(model.removeprefix("local/"))
     if not price:
         return 0.0
     total = 0.0
@@ -634,6 +642,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
     reference = {key: row for key, row in given["reference"].items() if key[0] in ran}
     verdicts = {(row["batch"], row["file"], row["clause"]): row for row in rows if row["kind"] == "verdict"}
     prices = json.loads(PRICES.read_text(encoding="utf-8"))["models"]
+    priced = meta["model"].removeprefix("local/") in prices
     # A reading taken over from another run (--reading-from) was paid for there: it is not this run's time or cost.
     files = [{**row, "steps": [step for step in row["steps"] if not step.get("reused")]} for row in rows if row["kind"] == "file"]
     batches = [{**row, "steps": [step for step in row["steps"] if not step.get("reused")]} for row in rows if row["kind"] == "batch"]
@@ -661,7 +670,8 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         phase["look_seconds"] += step.get("look_seconds", 0)
         phase["cached"] += step["cached_input_tokens"]
         phase["output"] += step["output_tokens"]
-        phase["cents"] += round(_cost([step], prices, meta["model"]) * 100)
+        if priced:
+            phase["cents"] += round(_cost([step], prices, meta["model"]) * 100)
     whole = next((row for row in rows if row["kind"] == "run"), None)
     wall = {key: sum(row["wall"][key] for row in batches) for key in ("total", "prepare", "read", "audit")} if batches else {}
     if wall and whole:
@@ -696,7 +706,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         own = list(mine.values())
         done = [verdict for verdict in own if not verdict.get("unaudited")]
         agree = sum(1 for key, verdict in mine.items() if reference.get(key, {}).get("verdict") == verdict["status"])
-        dollars = round(_cost(row["steps"], prices, meta["model"]), 2)
+        dollars = round(_cost(row["steps"], prices, meta["model"]), 2) if priced else "—"
         per_file.append(f"| {Path(row['file']).name[:40]} | {row['document_type']} | {len(own)} | {len(done)} | {agree} | {sum(step['seconds'] for step in row['steps'])} | {dollars} |")
     summary = {
         "name": meta["name"],
@@ -725,7 +735,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         "prepare": {key: sum(row["prepare"].get(key, 0) for row in batches) for key in ("pages", "pictures", "transcriptions")},
         "notes": sum(row["notes"] for row in batches),
         "clause_seconds": {"median": spent[len(spent) // 2], "max": spent[-1]} if spent else {},
-        "cost_usd": round(_cost(steps, prices, meta["model"]), 3),
+        "cost_usd": round(_cost(steps, prices, meta["model"]), 3) if priced else None,
         "tokens": {key: sum(step[key] for step in steps) for key in ("input_tokens", "cached_input_tokens", "output_tokens")},
         "cache": cache,
         "phases": {phase: dict(counts) for phase, counts in by_phase.items()},
@@ -733,10 +743,13 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         "human": given["human"],
         "types": {kind: dict(counts) for kind, counts in sorted(by_type.items())},
     }
+    hard = meta.get("hard_thinking", meta["thinking"])
+    extra = f"（专审与裁决 {hard}）" if hard != meta["thinking"] else ""
+    cost_label = f"按公开价约 {summary['cost_usd']} 美元" if priced else "模型未定价，费用未知"
     lines = [
         f"# {meta['name']}",
         "",
-        f"{given['label']}，模型 {meta['model']}，推理强度 {meta['thinking']}（专审与裁决 {meta['hard_thinking']}），每条条款审核时限 {meta['seconds']} 秒，"
+        f"{given['label']}，模型 {meta['model']}，推理强度 {meta['thinking']}{extra}，每条条款审核时限 {meta['seconds']} 秒，"
         f"同时 {meta.get('concurrency', '?')} 个审核代理。"
         f"阅卷{'开' if meta.get('read') else '关'}，质证{'开' if meta['challenge'] else '关'}。",
         "对照的是人工判定。" if given["human"] else "参考判定是模型判定，不是人工真值：下面只是差异，不是准确率。",
@@ -758,7 +771,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         f"- 模型请求平均 {summary['seconds_per_request']} 秒一次；会话报错 {sum(errors.values())} 次"
         + ("：" + "；".join(f"{text} ×{count}" for text, count in errors.most_common(5)) if errors else ""),
         f"- 证据：逐字核对通过 {summary['citations']['text']} 项；所见类 {summary['citations']['seen']} 项，其中经视觉模型转写印证 {summary['citations']['seen_transcription_agrees']}/{summary['citations']['seen_checked']} 项",  # noqa: E501
-        f"- 用量：输入 {summary['tokens']['input_tokens']}（另缓存命中 {summary['tokens']['cached_input_tokens']}），输出 {summary['tokens']['output_tokens']}；按公开价约 {summary['cost_usd']} 美元（不含转写）",  # noqa: E501
+        f"- 用量：输入 {summary['tokens']['input_tokens']}（另缓存命中 {summary['tokens']['cached_input_tokens']}），输出 {summary['tokens']['output_tokens']}；{cost_label}（不含转写）",  # noqa: E501
         *(
             [
                 f"- 缓存：会话首个请求 {cache['first_requests']} 次，没命中 {cache['first_missed']} 次；之后的请求 {cache['later_requests']} 次，没命中 {cache['later_missed']} 次，"
@@ -771,7 +784,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         "| 步骤 | 次数 | 合计秒 | 其中工具秒 | 超时 | 模型请求 | 工具调用 | 缓存输入 | 输出 | 约美元 |",
         "|---|---|---|---|---|---|---|---|---|---|",
         *(
-            f"| {phase} | {counts['runs']} | {counts['seconds']} | {counts['look_seconds']} | {counts['timed_out']} | {counts['requests']} | {counts['tool_calls']} | {counts['cached']} | {counts['output']} | {counts['cents'] / 100:.2f} |"  # noqa: E501
+            f"| {phase} | {counts['runs']} | {counts['seconds']} | {counts['look_seconds']} | {counts['timed_out']} | {counts['requests']} | {counts['tool_calls']} | {counts['cached']} | {counts['output']} | {round(counts['cents'] / 100, 2) if priced else '—'} |"  # noqa: E501
             for phase, counts in by_phase.items()
         ),
         "",
@@ -809,7 +822,8 @@ def report(args: argparse.Namespace) -> None:
         summary, lines, verdicts = _summary(run_dir)
         (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
         (run_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"{summary['name']}：{summary['agree']}/{summary['rows']} 与参考一致，未审 {summary['unaudited']}，约 {summary['cost_usd']} 美元 → {run_dir / 'summary.md'}")
+        cost = f"约 {summary['cost_usd']} 美元" if summary["cost_usd"] is not None else "费用未知"
+        print(f"{summary['name']}：{summary['agree']}/{summary['rows']} 与参考一致，未审 {summary['unaudited']}，{cost} → {run_dir / 'summary.md'}")
         every.append((summary["name"], verdicts))
     if args.deep:
         deep = {(row["batch"], row["source"], row["clause"]): row["status"] for row in _jsonl(Path(args.deep) / "results.jsonl") if row.get("kind") == "finding"}
@@ -840,9 +854,6 @@ def main() -> None:
     sub.add_argument("--rows", help="只审这个文件列出的行：每行一个 JSON 数组 [批次, 原件路径, 条款]；配 --all 时只跑有行的批次")
     sub.add_argument("--reading-from", help="沿用另一次运行对相同批次的阅卷（文件、派生物、案卷），不重读")
     sub.add_argument("--name")
-    sub.add_argument("--model", default="local/grok-4.7")
-    sub.add_argument("--thinking", default="high")
-    sub.add_argument("--hard-thinking", default="high")
     sub.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限（默认：质量优先于时间）")
     sub.add_argument("--read-seconds", type=int, default=0, help="阅卷一份文件的时限，0 为不限")
     sub.add_argument("--concurrency", type=int, default=12, help="同时工作的审核代理数，所有批次合计")
