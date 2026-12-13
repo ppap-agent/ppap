@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import posixpath
 import re
 import zipfile
@@ -29,6 +28,7 @@ from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
+from audit.models import PdfPage
 from audit.tools.batch import original_name, unidentified_files, version_of
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source
@@ -286,7 +286,7 @@ def _observed(raw: Any) -> tuple[bool, dict[str, tuple[str, str, tuple[int, int,
     return raw.get("kind") == "drawing", found, printed
 
 
-def title_block(read_image, page: Any, where: str, cites: list) -> dict[str, Any]:
+def title_block(read_image, page: Any, where: str, cites: list, version: str) -> dict[str, Any]:
     """The drawing number, designation, project and status two observations of the title block agree on; each kept
     field's place goes to `cites`."""
     from documents.ocr.observation import ocr_observation_scope
@@ -297,7 +297,7 @@ def title_block(read_image, page: Any, where: str, cites: list) -> dict[str, Any
     seen = []
     for number in (1, 2):
         with ocr_observation_scope(number):
-            seen.append(_observed(read_image(image, PROMPT, SCHEMA, f"{where}的标题栏")))
+            seen.append(_observed(read_image(image, PROMPT, SCHEMA, f"{where}的标题栏", location=PdfPage(page=page.number + 1, region=tuple(area)), version=version)))
         if not ({"number", "part_number"} & seen[0][1].keys()):
             return {"kind": "unknown", "where": f"{where}（标题栏未读出图号）"}
     (drawing_1, first, printed_1), (drawing_2, second, printed_2) = seen
@@ -365,7 +365,7 @@ def _page(read_image, item: Any, page: Any, cites: list) -> dict[str, Any]:
                 record[field] = value
                 cite(box, field, value)
         return record
-    return title_block(read_image, page, where, cites)
+    return title_block(read_image, page, where, cites, version_of(item))
 
 
 def drawing_part(record: dict[str, Any]) -> tuple[str | None, str]:
@@ -398,10 +398,6 @@ def drawing_pages(item: Any, *, read_image, witness, cache: dict, limit: int = P
     path = Path(str(item.file_url))
     if path.suffix.lower() != ".pdf":
         return [{"kind": "unknown", "where": original_name(item)}]
-    metadata = getattr(item, "file_metadata", None) or {}
-    expected = metadata.get("source_sha256") or metadata.get("sha256")
-    if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-        raise ReadAbort(Decision.ERR, "冻结的关联资料已变化，尚未取得业务结论。")
     found = []
     with fitz.open(str(path)) as document:
         for page in document:
@@ -973,11 +969,6 @@ class MaterialList:
         path = Path(str(item.file_url))
         if path.suffix.lower() == ".pdf":
             return drawing_pages(item, read_image=transcribe_field, witness=self.tables.reads.record, cache=self.drawing_cache, located_roles=True)
-        expected = (item.file_metadata or {}).get("source_sha256") or (item.file_metadata or {}).get("sha256")
-        if expected:
-            with path.open("rb") as source:
-                if hashlib.file_digest(source, "sha256").hexdigest() != expected:
-                    raise OSError("冻结的关联资料已变化。")
         if path.suffix.lower() in {".xls", ".xlsx", ".xlsm"}:
             found = []
             with self.tables.reading(item, drawing_for_materials.PDF_SPECS):

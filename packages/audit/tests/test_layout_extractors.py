@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from audit.contracts import EvidenceSource
 from audit.models import ExcelCell, ExcelRange, ExcelSheet
+from audit.tools.audit_ir import RowFilter
 from audit.tools.layout_extractors import (
     ColumnBindSpec,
     FieldBindSpec,
@@ -483,7 +484,7 @@ def test_scan_row_filter_drops_rows_without_counting_them() -> None:
     ws["A2"], ws["B2"] = 1, "keep"
     ws["A3"], ws["B3"] = 2, "drop"
     columns = {"no": ColumnBindSpec(aliases=("序号",), exact=True), "item": ColumnBindSpec(aliases=("项目",), exact=True)}
-    rows, _, scope = scan_detail_rows(ws, file_version_id=FV, columns=columns, required_columns=("no",), row_filter=lambda fields: read(fields["item"]).raw == "keep")
+    rows, _, scope = scan_detail_rows(ws, file_version_id=FV, columns=columns, required_columns=("no",), row_filter=RowFilter(("item",), lambda item: item.raw == "keep"))
     assert [row.row_index for row in rows] == [2] and scope.total == 1
 
 
@@ -706,3 +707,28 @@ def test_unknown_header_cannot_prove_absence(value):
     assert isinstance(facts["part"], Unread)
     assert facts["part"].source.locator == cell(sheet, "C1")
     assert scope.checked == 0 and scope.unread
+
+
+def test_later_optional_header_cannot_hide_an_earlier_required_row() -> None:
+    book = Workbook()
+    ws = book.active
+    assert ws is not None
+    ws.append(["序号", "项目"])
+    ws.append([1, "拉伸"])
+    ws.append(["序号", "项目", "公差"])
+    ws.append([2, "弯曲", 1])
+    rows, headers, _ = scan_detail_rows(ws, file_version_id=FV, columns=PLAN_COLUMNS, required_columns=("no", "item"))
+    assert headers["no"].locator == cell(ws, "A1")
+    assert {2, 4} <= {row.row_index for row in rows}
+
+
+def test_a_filter_cannot_infer_non_applicability_from_an_unread_key() -> None:
+    book = Workbook()
+    ws = book.active
+    assert ws is not None
+    ws.append(["序号", "项目"])
+    ws.append(["#DIV/0!", "拉伸"])
+    ws.append([None, "#DIV/0!"])
+    rows, _, scope = scan_detail_rows(ws, file_version_id=FV, columns=PLAN_COLUMNS, required_columns=("no", "item"), row_filter=RowFilter(("no",), lambda key: bool(key.raw)))
+    assert [row.row_index for row in rows] == [2]
+    assert not scope.is_complete

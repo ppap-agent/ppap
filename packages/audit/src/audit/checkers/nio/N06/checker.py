@@ -1,22 +1,22 @@
 """NIO N06 零部件设计验证计划和报告（DVP&R）: each clause reads the original and returns a proof of its verdict."""
 
 from functools import partial
+from typing import Any
 
-from audit.checker_lib.nio.proof_shard_b import DVPR_HARD_TOOLING, DVPR_PLAN_ROLES, DVPR_SPEC, DVPR_VALID_RESULTS, n06_1, selected_test_rows
-from audit.clauses import clause, clause_rule_text
-from audit.contracts import GroupContextInput
+from audit.checker_lib.nio.proof_shard_b import DVPR_FIELD_SPECS, DVPR_HARD_TOOLING, DVPR_PLAN_ROLES, DVPR_SPEC, DVPR_VALID_RESULTS, dvpr_fields, selected_test_rows
+from audit.checker_lib.report_headers import required
+from audit.clauses import clause
 from audit.kinds import PpapDocumentType
 from audit.proofs import EachRow, InSetExpect, NonEmptyExpect, RowCondition, RowDateOrder
+from audit.tools.audit_ir import RawFact
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, open_carrier_workbook
-from documents.original import Original
 
 _TABLE = partial(open_carrier_workbook, doc_type=PpapDocumentType.DVP_R)
 
 
-@clause("N06:1", title="基础信息字段完整性审核", formats=STANDARD_TABLE_FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput):
-    rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id="N06:1")
-    return n06_1(doc, rule_text)
+@clause("N06:1", title="基础信息字段完整性审核", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=required("蔚来", tuple(DVPR_FIELD_SPECS), ("/", "NA")))
+def clause_1(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    return dvpr_fields(carrier, roles)
 
 
 @clause("N06:2", title="试验计划列完整性审核", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("蔚来", "序号", DVPR_PLAN_ROLES, NonEmptyExpect(blank_tokens=())))

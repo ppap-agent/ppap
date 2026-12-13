@@ -14,20 +14,21 @@ from docx import Document
 from openpyxl import Workbook
 
 
-def verify_original(proof, target, clause, **peers):
+def verify_original(proof, target, clause, group=None):
+    group = group or GroupContextInput()
     rule_text = next(item.text for item in preset_rule("UAES", "U11").clauses if item.id == clause.identifier)
-    originals = {target.name: target, **peers}
+    originals = {target.name: target}
     return ProofChecker.verify_clause_proof(
-        proof, target_version=target.name, allowed_versions=originals, rule_text=rule_text, text_reader=proof_text_reader(originals), field_criteria=clause.field_criteria
+        proof, target_version=target.name, allowed_versions=originals, rule_text=rule_text, text_reader=proof_text_reader(originals, group=group), field_criteria=clause.criteria_at(group.audit_at)
     )
 
 
-def verified(result, target, **peers):
+def verified(result, target, group=None):
     proof = result.proof
     assert isinstance(proof, ClauseProof)
     assert proof.status == result.status
     assert proof.cited_sources() == result.evidence.sources
-    checked = verify_original(proof, target, required_values_and_dates if result.clause_id == "SSH:2" else required_columns, **peers)
+    checked = verify_original(proof, target, required_values_and_dates if result.clause_id == "SSH:2" else required_columns, group)
     assert checked.ok, checked.errors
     return proof
 
@@ -132,7 +133,8 @@ def test_each_unparsed_delivery_date_has_its_own_original_cell(tmp_path, correct
             ["A3", 5, date(2024, 3, 1), "验证", "未设变"],
         ],
     )
-    proof = verified(required_values_and_dates(path, GroupContextInput(audit_date=date(2024, 3, 1))), path)
+    group = GroupContextInput(audit_date=date(2024, 3, 1))
+    proof = verified(required_values_and_dates(path, group), path, group)
     assert proof.status == ("PASS" if corrected == 2 else "UNABLE")
     points = proof.proof_points()
     assert len(points) == 2 - corrected
@@ -147,8 +149,8 @@ def test_each_unparsed_delivery_date_has_its_own_original_cell(tmp_path, correct
 @pytest.mark.parametrize(("audit_day", "expected"), [(date(2020, 12, 31), "NG"), (date(2021, 1, 1), "PASS")])
 def test_delivery_day_cannot_follow_this_audits_date(tmp_path, audit_day, expected):
     path = history(tmp_path, "送样履历", [["批次", "数量", "日期", "目的", "更改状态"], ["B1", 3, date(2021, 1, 1), "验证", "未设变"]])
-    result = required_values_and_dates(path, GroupContextInput(audit_date=audit_day))
-    assert verified(result, path).status == expected
+    group = GroupContextInput(audit_date=audit_day)
+    assert verified(required_values_and_dates(path, group), path, group).status == expected
 
 
 def test_displayed_excel_error_is_a_placeholder_only_when_the_clause_requires_it(tmp_path):
@@ -159,9 +161,9 @@ def test_displayed_excel_error_is_a_placeholder_only_when_the_clause_requires_it
     assert result.status == "NG"
     assert isinstance(point, TargetDefect) and point.actual == "#N/A" and point.source.locator.cell == "D2"
     only_defect = ClauseProof(outcomes=(Violated(defect=point),), target_checks=(TargetCheckpoint.from_defect(point),))
-    assert verify_original(only_defect, path, required_values_and_dates).ok
+    assert "search_evidence_mismatch" in verify_original(only_defect, path, required_values_and_dates).errors
     forged = point.model_copy(update={"actual": "#REF!", "source": point.source.model_copy(update={"excerpt": "#REF!"})})
-    mutated = only_defect.model_copy(update={"outcomes": (Violated(defect=forged),)})
+    mutated = proof.model_copy(update={"outcomes": tuple(Violated(defect=forged) if isinstance(o, Violated) else o for o in proof.outcomes)})
     assert not verify_original(mutated, path, required_values_and_dates).ok
     met = Met(witnesses=(point.source,), summary="另一个字段已填写")
     mixed = only_defect.model_copy(update={"outcomes": (*only_defect.outcomes, met)})

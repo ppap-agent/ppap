@@ -148,7 +148,9 @@ def verify(tmp_path, identifier, book, *, related=None, role="过程流程图", 
         return result
     proof = result.proof
     assert proof is not None
-    validated = ProofChecker.verify_clause_proof(proof, target_version="target", allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths), field_criteria=check.field_criteria)
+    validated = ProofChecker.verify_clause_proof(
+        proof, target_version="target", allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths, group=batch), field_criteria=check.criteria_at(batch.audit_at)
+    )
     assert validated.errors == ((host_error,) if host_error else ())
     return proof
 
@@ -492,6 +494,20 @@ def test_pfmea_comparison_keeps_an_unread_operand_at_its_original_cell(tmp_path,
     assert all(isinstance(point, UnreadGap) and any(src.locator == ExcelCell(sheet=sheet, cell=cell) for src in point.sources) for point in proof.proof_points())
 
 
+@pytest.mark.parametrize("identifier", ["L11:5", "L11:6"])
+@pytest.mark.parametrize(("cell_value", "status"), [(None, "NG"), ("=1/0", "UNABLE")])
+def test_flow_shape_cannot_supply_or_obscure_the_written_mark(tmp_path, identifier, cell_value, status):
+    from openpyxl.drawing.image import Image
+    from PIL import Image as Bitmap
+
+    book = flow_book()
+    book.active["H10"] = cell_value
+    image = tmp_path / "mark.png"
+    Bitmap.new("RGB", (8, 8), "black").save(image)
+    book.active.add_image(Image(image), "H10")
+    assert verify(tmp_path, identifier, book).status == status
+
+
 def test_flow_reports_a_missing_connector_only_when_drawing_is_readable(tmp_path):
     book = flow_book()
     book.active.append(["OP20", "检验", "测量", None, None, None, None, None, None, None, "◇"])
@@ -629,3 +645,92 @@ def test_flow_checks_late_operations_until_the_notes_row(tmp_path):
     assert verify(tmp_path, "L11:3", book).status == "NG"
     sheet["A92"] = "说明"
     assert verify(tmp_path, "L11:3", book).status == "PASS"
+
+
+@pytest.mark.parametrize(("identifier", "column", "value"), [("L08:2", 2, "【G】"), ("L08:3", 5, "NA"), ("L08:4", 3, "NA"), ("L08:5", 4, None)])
+def test_control_plan_blank_rows_do_not_terminate_the_operation_range(tmp_path, identifier, column, value):
+    book = control_book()
+    sheet = book.active
+    sheet.delete_rows(11, 2)
+    for index, text in enumerate(["检验", "G", "目视", "每班", "外观", None], 1):
+        sheet.cell(35, index).value = value if index == column else text
+    assert verify(tmp_path, identifier, book).status == "NG"
+
+
+def test_control_plan_classification_without_operation_column_includes_explicit_na(tmp_path):
+    book = control_book()
+    book.active["A8"] = "序号"
+    book.active["B9"] = "NA"
+    assert verify(tmp_path, "L08:2", book).status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("serials", "names", "description", "status"), [("10\n20", "装配\n检验", "装配", "NG"), ("10\n20", "装配\n检验", "装配\n检验", "PASS"), ("10\n20", "装配\n检验\n包装", "装配\n检验", "NG")]
+)
+def test_grouped_operation_requires_a_description_for_every_step(tmp_path, serials, names, description, status):
+    book = flow_book()
+    book.active["A10"] = serials
+    book.active["B10"] = names
+    book.active["C10"] = description
+    assert verify(tmp_path, "L11:4", book).status == status
+
+
+@pytest.mark.parametrize(("first_description", "later_description", "expected"), [("Finish", None, "PASS"), (None, "Finish", "NG")])
+def test_grouped_flow_checks_only_the_selected_sheet_pages(tmp_path, converted, native_table_pdf, first_description, later_description, expected):
+    def workbook():
+        book = flow_book()
+        book.active["A10"] = "10\n20"
+        return book
+
+    converted["workbook"] = workbook
+    header = list(next(workbook().active.iter_rows(min_row=9, max_row=9, values_only=True)))
+    path = tmp_path / "report.pdf"
+    with fitz.open() as original:
+        for n, desc in enumerate((first_description, later_description), 1):
+            part = tmp_path / f"part{n}.pdf"
+            region = native_table_pdf(part, [header, ["10", "Cut", "Cut"], ["20", "Finish", desc]])
+            if n == 1:
+                converted["cell_regions"] = {0: {"A10": region["A2"], "C10": region["C2"]}}
+            with fitz.open(part) as page:
+                original.insert_pdf(page)
+        original.save(path)
+    result = flow.clause_4(Original("target", path))
+    assert result.status == expected
+    assert {s.locator.page for s in result.proof.cited_sources()} == {1}
+
+
+def test_revision_dates_follow_physical_order_and_skip_na_at_both_ends(tmp_path):
+    book = pfmea_book()
+    history = book["变更履历"]
+    history.insert_rows(2)
+    history["A2"] = "NA"
+    history["A6"] = "NA"
+    proof = verify(tmp_path, "L07:2", book)
+    assert proof.status == "PASS"
+    assert {point.field: point.expect.authority_source.locator.cell for point in proof.target_checks} == {"PFMEA开始日期": "A3", "PFMEA修订日期": "A5"}
+
+
+@pytest.mark.parametrize("identifier", ["L07:3", "L07:5"])
+def test_flow_headers_cannot_discharge_the_required_manual_comparison(tmp_path, identifier):
+    from audit.proofs import ClauseProof, Met
+
+    book = pfmea_book()
+    flow = flow_book()
+    sheet = book.create_sheet(flow.active.title)
+    for row in flow.active.values:
+        sheet.append(row)
+    actual = verify(tmp_path, identifier, book)
+    (gap,) = actual.proof_points()
+    assert isinstance(gap, RuleGap)
+    clause = getattr(pfmea, "clause_" + identifier.split(":")[1])
+    batch = GroupContextInput()
+    forged = ClauseProof(outcomes=(Met(witnesses=gap.sources),))
+    checked = ProofChecker.verify_clause_proof(
+        forged,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=next(r["rule_to_check"] for r in leaf_rules("理想", "L07")["rules"] if r["id"] == identifier),
+        text_reader=_proof_text_reader({"target": tmp_path / "target.xlsx"}, group=batch),
+        field_criteria=clause.criteria_at(batch.audit_at),
+    )
+    assert not checked.ok

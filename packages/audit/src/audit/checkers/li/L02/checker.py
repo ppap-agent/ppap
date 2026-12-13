@@ -1,28 +1,31 @@
 """Li Auto L02 零部件设计验证计划和报告 (DVP&R): each clause reads its own columns from the original and proves its verdict."""
 
 from functools import partial
+from typing import Any
 
 from audit.checker_lib.li.proof_shard_b import (
     DVP_HARD_TOOLING,
+    DVP_HEADER_FIELDS,
     DVP_PLAN_COLUMNS,
     DVP_PV,
     DVP_RESULTS,
-    dvp_header_clause,
+    SLASH_NA,
+    dvp_headers,
     dvp_selected,
 )
+from audit.checker_lib.report_headers import required
 from audit.clauses import clause
-from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.proofs import EachRow, NonEmptyExpect, RowCondition, RowDateOrder
+from audit.tools.audit_ir import RawFact
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, open_carrier_workbook
-from documents.original import Original
 
 _TABLE = partial(open_carrier_workbook, doc_type=PpapDocumentType.DVP_R)
 
 
-@clause("L02:1", title="版本号、修订日期等头部字段", formats=STANDARD_TABLE_FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput):
-    return dvp_header_clause(doc, batch, "L02:1")
+@clause("L02:1", title="版本号、修订日期等头部字段", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=required("理想", tuple(DVP_HEADER_FIELDS), SLASH_NA))
+def clause_1(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    return dvp_headers(carrier, roles)
 
 
 @clause("L02:2", title="试验项目等计划列不为空", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("理想", "序号", DVP_PLAN_COLUMNS, NonEmptyExpect(blank_tokens=())))

@@ -1,16 +1,17 @@
 """Process-flow header, detail, routing and special-characteristic checks."""
 
 import re
+from functools import partial
+from typing import Any
 
 from audit.checker_lib.nio.proof_shard_c import (
-    FINAL_SHIPMENT,
+    BLANKS,
     FLOW,
     FLOW_NAMES,
     PFD_CHARACTERISTIC_FIELDS,
     PFD_LEGENDS,
     PFD_SCL_FIELDS,
     SCL,
-    START_INSPECTION,
     Proof,
     cross_rows,
     cross_witnesses,
@@ -18,6 +19,7 @@ from audit.checker_lib.nio.proof_shard_c import (
     find_label,
     flow_legend_cell,
     flow_process_names,
+    header_fact,
     header_problem,
     named_sheets,
     normalize_key,
@@ -31,15 +33,15 @@ from audit.checker_lib.nio.proof_shard_c import (
     scl_entries,
     scl_sheet,
     span,
-    split_lines,
     table_rows,
     workbook,
 )
-from audit.clauses import Original, PreparedProof, clause
-from audit.contracts import GroupContextInput
-from audit.proofs import ClauseProof
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
-from audit.tools.layout_extractors import ColumnBindSpec
+from audit.checker_lib.report_headers import absent_header, required
+from audit.clauses import PreparedProof, SearchInput, clause
+from audit.proofs import CellSearch, ClauseProof, EachRow, FollowingStep, LineItems, ListCoverage, NonEmptyExpect, ReadScope, RowPresence, StepMarks
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, CellValues, SelectedRows, SelectedSteps, open_carrier_workbook
+from audit.tools.layout_extractors import ColumnBindSpec, DetailRow
 
 _HEADINGS = {
     "零件号字段": ("零件号", "零件号partnumber"),
@@ -56,32 +58,32 @@ _CHARACTERISTIC_ANCHORS = ("工序名称", "产品特性类别", "过程特性�
 _PFD_HEADER_KEYS = {normalize_key(alias) for aliases in PFD_CHARACTERISTIC_FIELDS.values() for alias in aliases}
 
 
-@clause("N05:1", formats=STANDARD_TABLE_FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N05:1", FLOW, "填全过程流程图表头字段") as proof:
-        carrier = proof.carrier
-        if carrier.issue is not None:
-            return proof.finish()
-        sheets, scope = named_sheets(carrier, include=FLOW_NAMES, visible=False)
-        if not sheets:
-            proof.miss("未找到过程流程图工作表", *scope.searched_sources)
-        # A detail table begins at the paired process headings. Its rows are not
-        # part of the metadata search, even if a process name happens to say “版本”.
-        windows = []
-        for sheet in sheets:
-            number = find_label(sheet, ("工序号", "工序编号"), exact=True)
-            name = find_label(sheet, ("工序名称",), exact=True)
-            end = name[0] if name and number and name[0] == number[0] else sheet.max_row
-            windows.append((sheet, end, span(carrier, sheet, end=end)))
-        for label, aliases in _HEADINGS.items() if sheets else ():
-            for sheet, end, _ in windows:
-                pos = find_label(sheet, aliases, rows=end, cols=sheet.max_column, exact=True)
-                if pos is not None:
-                    proof.empty(label, positioned_value(carrier, sheet, *pos, revision=label == "修订日期字段"))
-                    break
-            else:
-                proof.miss(f"缺少“{label}”", *(area for _, _, area in windows), requirement=f"填写“{label}”")
-        return proof.finish()
+_flow_book = partial(open_carrier_workbook, doc_type=FLOW)
+
+
+@clause("N05:1", formats=STANDARD_TABLE_FORMATS, read=_flow_book, obligations=required("蔚来", tuple(_HEADINGS), BLANKS))
+def clause_1(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    sheets, scope = named_sheets(carrier, include=FLOW_NAMES, visible=False)
+    if not sheets:
+        return absent_header(carrier, roles, scope)
+    windows = []
+    for sheet in sheets:
+        number = find_label(sheet, ("工序号", "工序编号"), exact=True)
+        name = find_label(sheet, ("工序名称",), exact=True)
+        end = name[0] if name and number and name[0] == number[0] else sheet.max_row
+        windows.append((sheet, end, span(carrier, sheet, end=end)))
+    area = ReadScope(total=len(windows), checked=len(windows), searched_sources=tuple(window[2] for window in windows))
+    facts: dict[str, RawFact[Any]] = {}
+    for role in roles:
+        for sheet, end, _ in windows:
+            pos = find_label(sheet, _HEADINGS[role], rows=end, cols=sheet.max_column, exact=True)
+            if pos is not None:
+                value = positioned_value(carrier, sheet, *pos, revision=role == "修订日期字段")
+                facts[role] = header_fact(value, role, _HEADINGS, area)
+                break
+        else:
+            facts[role] = MissingSlot(area)
+    return facts
 
 
 def _detail(proof: Proof, *, required: tuple[str, ...], roles: tuple[str, ...], anchors: tuple[str, ...], inherit: tuple[str, ...]):
@@ -108,184 +110,140 @@ def _detail(proof: Proof, *, required: tuple[str, ...], roles: tuple[str, ...], 
     return rows
 
 
-def _characteristics(proof: Proof, category: str) -> ClauseProof | PreparedProof:
-    if proof.carrier.issue is not None:
-        return proof.finish()
-    char_label, type_label = category + "特殊特性", category + "特性类别"
-    required = (char_label, type_label)
-    roles = tuple(dict.fromkeys((*required, *_CHARACTERISTIC_ANCHORS)))
-    for row in _detail(proof, required=required, roles=roles, anchors=_CHARACTERISTIC_ANCHORS, inherit=roles):
-        kind, characteristic = (result_cell(row.fields[key]) for key in (type_label, char_label))
-        assert kind is not None and characteristic is not None
-        if characteristic.present():
-            proof.met(characteristic.source)
-        elif kind.unread:
-            sources = (kind.source, characteristic.source) if characteristic.unread else (kind.source,)
-            proof.gap(f"“{type_label}”无法确认，不能确定同行是否需要填写“{char_label}”", *sources)
-        elif kind.present():
-            proof.empty(char_label, characteristic)
-        else:
-            proof.met(kind.source)
-    return proof.finish()
+_WRITTEN = NonEmptyExpect(blank_tokens=BLANKS)
 
 
-@clause("N05:2", formats=STANDARD_TABLE_FORMATS)
-def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N05:2", FLOW, "每个有产品特性类别的行填写产品特殊特性") as proof:
-        return _characteristics(proof, "产品")
+def _characteristics(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    proof = Proof(carrier, rule, "类别已填写的行须有对应特殊特性")
+    roles = tuple(dict.fromkeys((*columns, *_CHARACTERISTIC_ANCHORS)))
+    rows = _detail(proof, required=columns, roles=roles, anchors=_CHARACTERISTIC_ANCHORS, inherit=roles)
+    return SelectedRows(tuple((f"R{row.row_index}", row) for row in rows), tuple(proof.outcomes))
 
 
-@clause("N05:3", formats=STANDARD_TABLE_FORMATS)
-def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N05:3", FLOW, "每个有过程特性类别的行填写过程特殊特性") as proof:
-        return _characteristics(proof, "过程")
+@clause("N05:2", formats=STANDARD_TABLE_FORMATS, read=_flow_book, obligations=RowPresence("蔚来", ("产品特殊特性",), when=("产品特性类别", _WRITTEN), written=_WRITTEN))
+def clause_2(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _characteristics(carrier, rule, columns)
 
 
-def _operation_rows(proof: Proof, *, legends: bool) -> ClauseProof | PreparedProof:
-    if proof.carrier.issue is not None:
-        return proof.finish()
-    columns = ("工序名称", *PFD_LEGENDS) if legends else ("工序名称", "操作描述")
-    roles = (*columns, "工序号")
-    rows = _detail(proof, required=columns, roles=roles, anchors=("工序名称",), inherit=roles if legends else ("操作描述",))
+@clause("N05:3", formats=STANDARD_TABLE_FORMATS, read=_flow_book, obligations=RowPresence("蔚来", ("过程特殊特性",), when=("过程特性类别", _WRITTEN), written=_WRITTEN))
+def clause_3(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _characteristics(carrier, rule, columns)
+
+
+def _steps(rows: tuple[DetailRow, ...]):
     parents = parent_flow_rows(rows)
     for row in rows:
         process = result_cell(row.fields["工序名称"])
-        assert process is not None
-        if process.unread:
-            proof.gap("工序名称无法确认", process.source)
-        elif not process.present() or row.row_index in parents:
-            proof.met(process.source)
-        elif legends:
-            symbols = tuple(value for label in PFD_LEGENDS if (value := flow_legend_cell(proof.carrier, row.fields[label], row.row_index)) is not None)
-            witness = next((value for value in symbols if value.present()), None)
-            if witness is not None:
-                proof.met(process.source, witness.source)
-            elif any(value.unread for value in symbols):
-                proof.gap("工序图例无法确认", process.source, *(value.source for value in symbols if value.unread))
-            else:
-                proof.miss("制造、运输、存储、检验、返工、报废六栏均未标出本行工序图例", process.source, *(value.source for value in symbols))
-        else:
-            description = result_cell(row.fields["操作描述"])
-            assert description is not None
-            proof.empty("操作描述", description)
-            serial = result_cell(row.fields.get("工序号"))
-            if serial is not None and serial.unread:
-                proof.gap("工序号无法确认", serial.source)
-            if serial is not None and len(serials := split_lines(serial.text)) > 1 and description.present():
-                expected = max(len(serials), len(split_lines(process.text)))
-                if len(split_lines(description.text)) < expected:
-                    proof.miss(f"一格有多道工序，操作描述少于{expected}行", serial.source, process.source, description.source)
-    return proof.finish()
+        if row.row_index not in parents and (process is None or process.unread or process.present()):
+            yield row
 
 
-@clause("N05:4", formats=STANDARD_TABLE_FORMATS)
-def clause_4(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N05:4", FLOW, "填写每道工序的操作描述，多道工序分行填写") as proof:
-        return _operation_rows(proof, legends=False)
+@clause("N05:4", formats=STANDARD_TABLE_FORMATS, read=_flow_book, obligations=EachRow("蔚来", "工序名称", ("操作描述",), LineItems("工序号", _WRITTEN, count_names=True)))
+def clause_4(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    proof = Proof(carrier, rule, "填写每道工序的操作描述，多道工序分行填写")
+    rows = _detail(proof, required=("工序名称", "操作描述"), roles=columns, anchors=("工序名称",), inherit=("操作描述",))
+    selected = ((f"R{row.row_index}", row) for row in _steps(rows))
+    return SelectedRows(tuple(selected), tuple(proof.outcomes))
 
 
-@clause("N05:5", formats=STANDARD_TABLE_FORMATS)
-def clause_5(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N05:5", FLOW, "每道工序至少填写制造、运输、存储、检验、返工、报废中的一种图例") as proof:
-        return _operation_rows(proof, legends=True)
+@clause("N05:5", formats=STANDARD_TABLE_FORMATS, read=_flow_book, obligations=StepMarks("蔚来", "工序名称", tuple(PFD_LEGENDS)))
+def clause_5(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedSteps:
+    proof = Proof(carrier, rule, "每道工序至少填写一种图例")
+    roles = (*columns, "工序号")
+    rows = _detail(proof, required=columns, roles=roles, anchors=("工序名称",), inherit=roles)
+    steps = []
+    for row in _steps(rows):
+        fields = dict(row.fields)
+        for name in PFD_LEGENDS:
+            cell = flow_legend_cell(carrier, fields[name], row.row_index)
+            if cell is not None and not cell.unread:
+                fields[name] = Read(cell.raw, cell.source)
+        steps.append(DetailRow(row.row_index, fields, {}))
+    return SelectedSteps(tuple(steps), tuple(proof.outcomes))
 
 
-def _dense(text: str) -> str:
-    return re.sub(r"\s+", "", text.casefold())
-
-
-def _start(text: str) -> bool:
-    return any(_dense(keyword) in _dense(text) for keyword in START_INSPECTION) or any(
-        re.search(r"(?:原材料|原料|外购件|外协采购件).*?(?:检验|检测)", _dense(part)) is not None for part in re.split(r"[\r\n、，,；;。]+", text)
+def _operations(carrier: CarrierWorkbook, field: str) -> CellValues:
+    sheets, scope = named_sheets(carrier, include=FLOW_NAMES, visible=False)
+    return CellValues(
+        scope, tuple(Unread(f"有{field}无法确认", item.source) if item.unread else Read(item.text, item.source) for sheet in sheets for item in flow_process_names(carrier, sheet, field))
     )
 
 
-def _process_exists(proof: Proof, *, incoming: bool) -> ClauseProof | PreparedProof:
-    carrier = proof.carrier
-    if carrier.issue is not None:
-        return proof.finish()
-    sheets, scope = named_sheets(carrier, include=FLOW_NAMES, visible=False)
-    processes = tuple(value for sheet in sheets for value in flow_process_names(carrier, sheet))
-    for item in processes:
-        valid = _start(item.text) if incoming else any(keyword in _dense(item.text) for keyword in FINAL_SHIPMENT)
-        if not item.unread and valid:
-            proof.met(item.source, summary="找到所需工序")
-            return proof.finish()
-    unread = tuple(item.source for item in processes if item.unread)
-    if unread:
-        proof.gap("有工序名称无法确认", *unread)
-    elif not processes:
-        proof.miss("工序名称列未识别到有效工序", *scope.searched_sources)
-        if incoming:
-            for sheet in sheets:
-                code = find_label(sheet, _HEADINGS["代码字段"], rows=80, cols=80, exact=True)
-                if code is not None:
-                    value = positioned_value(carrier, sheet, *code)
-                    if not value.unread and not value.present():
-                        proof.notes.append("代码字段为空")
-                    break
-    else:
-        proof.miss("工序名称列中缺少进料检验、来料/进货检验或IQC" if incoming else "工序名称列中未包含出货/发运、FQC或OQC", *scope.searched_sources)
-    return proof.finish()
+@clause(
+    "N05:6",
+    formats=STANDARD_TABLE_FORMATS,
+    read=_flow_book,
+    obligations=CellSearch(
+        "蔚来",
+        "工序名称",
+        "工序名称中包含进料检验、IQC或同义写法",
+        re.compile(r"(?:进料|来料|进货)检验|iqc|(?:incoming|receiving)inspection|(?:原材料|原料|材料|外购件|外协采购件)[^、，,；;。]*?(?:检验|检测)", re.I),
+    ),
+)
+def clause_6(carrier: CarrierWorkbook, field: str) -> CellValues:
+    return _operations(carrier, field)
 
 
-@clause("N05:6", formats=STANDARD_TABLE_FORMATS)
-def clause_6(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N05:6", FLOW, "工序名称中包含进料检验、IQC或同义写法") as proof:
-        return _process_exists(proof, incoming=True)
+@clause(
+    "N05:7",
+    formats=STANDARD_TABLE_FORMATS,
+    read=_flow_book,
+    obligations=CellSearch("蔚来", "工序名称", "工序名称中包含出货、FQC、OQC或同义写法", re.compile(r"出货|发运|发货|fqc|oqc|delivery|shipment", re.I)),
+)
+def clause_7(carrier: CarrierWorkbook, field: str) -> CellValues:
+    return _operations(carrier, field)
 
 
-@clause("N05:7", formats=STANDARD_TABLE_FORMATS)
-def clause_7(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N05:7", FLOW, "工序名称中包含出货、FQC、OQC或同义写法") as proof:
-        return _process_exists(proof, incoming=False)
-
-
-@clause("N05:8", formats=STANDARD_TABLE_FORMATS)
-def clause_8(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N05:8", FLOW, "返工或返修工序自身或下一道工序须包含检验或重检") as proof:
+@clause("N05:8", formats=STANDARD_TABLE_FORMATS, obligations=FollowingStep("蔚来", "工序名称", ("返工", "返修"), ("检验", "重检")))
+def clause_8(query: SearchInput[FollowingStep]) -> ClauseProof | PreparedProof:
+    with read_clause(query.doc, query.rule, FLOW, "返工或返修工序自身或下一道工序须包含检验或重检") as proof:
         carrier = proof.carrier
         if carrier.issue is not None:
             return proof.finish()
         sheets, selection = named_sheets(carrier, include=FLOW_NAMES, visible=False)
-        checked = False
+        requirement = query.obligation
+        field = requirement.field
         for sheet in sheets:
             rows, _, scope = table_rows(
                 carrier,
                 sheet,
-                {"工序名称": ColumnBindSpec(("工序名称",), exact=True)},
-                ("工序名称",),
-                anchors=("工序名称",),
+                {field: ColumnBindSpec((field,), exact=True)},
+                (field,),
+                anchors=(field,),
                 stop="说明",
                 header_rows=80,
             )
-            processes = [item for row in rows if (item := result_cell(row.fields["工序名称"])) is not None and (item.unread or item.present())]
+            processes = [item for row in rows if (item := result_cell(row.fields[field])) is not None and (item.unread or item.present())]
+            before = len(proof.outcomes)
             for index, process in enumerate(processes):
                 if process.unread:
                     proof.gap("工序名称无法确认", process.source)
                     continue
-                checked = True
-                if not any(key in process.text for key in ("返工", "返修")) or any(key in process.text for key in ("检验", "重检")):
+                if not requirement.needs_next(process.text):
                     continue
                 following = processes[index + 1] if index + 1 < len(processes) else None
                 if following is None:
                     proof.miss(f"工序“{process.text}”是返工/返修工序，但后面没有接续的工序", process.source, *scope.searched_sources)
                 elif following.unread:
                     proof.gap("返工或返修后的工序名称无法确认", process.source, following.source)
-                elif not any(key in following.text for key in ("检验", "重检")):
+                elif not requirement.satisfied(following.text):
                     proof.miss(f"工序“{process.text}”是返工/返修工序，但下一道不是检验或重检", process.source, following.source)
-        if not checked and not proof.outcomes:
-            proof.miss("工序名称列未识别到有效工序", *selection.searched_sources)
+            if not processes:
+                proof.miss("工序名称列未识别到有效工序", *scope.searched_sources)
+            elif len(proof.outcomes) == before:
+                proof.met(*(item.source for item in processes))
+        if not sheets:
+            proof.miss("未找到过程流程图工作表", *selection.searched_sources)
         return proof.finish(*selection.searched_sources)
 
 
-@clause("N05:9", formats=STANDARD_TABLE_FORMATS)
-def clause_9(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N05:9", FLOW, "特殊特性清单中每个产品或过程特性都须在过程流程图中体现") as proof:
+@clause("N05:9", formats=STANDARD_TABLE_FORMATS, obligations=ListCoverage("蔚来"))
+def clause_9(query: SearchInput[ListCoverage]) -> ClauseProof | PreparedProof:
+    with read_clause(query.doc, query.rule, FLOW, "特殊特性清单中每个产品或过程特性都须在过程流程图中体现") as proof:
         carrier = proof.carrier
         if carrier.issue is not None:
             return proof.finish()
-        with related(proof, batch, SCL, single=False) as references:
+        with related(proof, query.batch, SCL, single=False) as references:
             if not references:
                 return proof.finish()
             sheets = workbook(carrier).worksheets

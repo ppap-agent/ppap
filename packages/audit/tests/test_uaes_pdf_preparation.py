@@ -55,17 +55,20 @@ def test_uaes_reads_all_native_pdf_continuation_pages(tmp_path, heading, last_re
     if expected == "NG":
         # The blank operation is on the continuation page, not the first.
         assert "工序2" in result.suggestions and "工序1" not in result.suggestions
-        # A step can be proved blank on the continuation page even when other steps still need review.
+        # Both rows are readable. The first is filled and only the second is blank.
         (defect,) = [outcome.defect for outcome in proof.outcomes if isinstance(outcome, Violated)]
         assert isinstance(defect, ScopeDefect) and defect.sources and defect.scope.is_complete
-        assert any(isinstance(outcome, Undetermined) for outcome in proof.outcomes)
+        assert not any(isinstance(outcome, Undetermined) for outcome in proof.outcomes)
     if expected == "UNABLE":
         # The drawn circle in the resource cell is not read as a blank: the point stays open, no repair is stated.
         assert [type(point) for point in proof.proof_points()] == [UnreadGap]
     assert path.read_bytes() == original
     assert result.evidence.source_format == "pdf"
     assert result.evidence.prepared_format == "xlsx"
-    assert {(source.file_version_id, source.locator.page) for source in result.evidence.sources if source.locator.kind == "pdf_page"} >= {("frozen-pdf-version", 1), ("frozen-pdf-version", 2)}
+    assert {(source.file_version_id, source.locator.page) for source in result.evidence.sources if source.locator.kind in {"pdf_page", "pdf_cell", "pdf_block"}} >= {
+        ("frozen-pdf-version", 1),
+        ("frozen-pdf-version", 2),
+    }
 
 
 def test_pages_repeating_one_header_row_continue_one_table_after_a_different_form(tmp_path):

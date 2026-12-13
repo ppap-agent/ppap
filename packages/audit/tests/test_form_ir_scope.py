@@ -6,7 +6,7 @@ from pathlib import Path
 import fitz
 import pytest
 from audit.checker_lib.uaes.engineering_approval import RemarkFact
-from audit.checker_lib.uaes.resources.warrant import IDENTITY, RESULTS
+from audit.checker_lib.uaes.resources.warrant import IDENTITY, RESULTS, SignatureCrop, StampSearch
 from audit.checkers.uaes.U01 import checker as inspection
 from audit.checkers.uaes.U02 import checker as comparison
 from audit.checkers.uaes.U11 import checker as history
@@ -282,10 +282,10 @@ def test_only_complete_seal_search_proves_absence(tmp_path, monkeypatch, full):
     facts["supplier_authorized_signature"] = {"present": True, "field_box": [130, 630, 470, 690]}
 
     def read(image, prompt, schema, subject, **kwargs):
-        if subject == "印章全页分区定位":
-            return {"fully_examined": full, "candidates": []}
-        if subject == "供方签署栏局部":
-            return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "handwriting", "detail": "签名"}
+        if schema is StampSearch:
+            return StampSearch(fully_examined=full, candidates=[])
+        if schema is SignatureCrop:
+            return SignatureCrop(label="Supplier Authorized Signature", entire_field=True, mark="handwriting", detail="签名")
         return reply(facts)(image, prompt, schema, subject)
 
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", read)

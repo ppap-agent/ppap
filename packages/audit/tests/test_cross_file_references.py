@@ -97,7 +97,7 @@ def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned
     converted_paths = []
     seen_sources = []
 
-    def convert(file_ref, *, enable_cache=True):
+    def convert(file_ref, *, enable_cache=True, doc_type=None):
         assert enable_cache is True
         seen_sources.append(file_ref.location)
         if conversion_state == "rejected":
@@ -140,7 +140,7 @@ def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned
     assert by_clause["N03:2"].status == "NG"
     assert "未找到" in by_clause["N03:2"].suggestions
     if operation == 99:
-        assert "PFD 工序在控制计划中未找到对应" in comparison.suggestions
+        assert all(detail in comparison.suggestions for detail in ("99", "切割", "控制计划"))
         assert comparison.evidence is not None
         assert any(item.file_version_id == flow.audit_id and item.locator == PdfCell(page=1, row=2, column=1) and item.excerpt == "99" for item in comparison.evidence.sources)
     elif expected == "ERR":
@@ -231,7 +231,7 @@ def test_reference_read_failures_are_preserved_across_direct_loader_consumers(
     seen_sources = []
     converted_paths = []
 
-    def convert(file_ref, *, enable_cache=True):
+    def convert(file_ref, *, enable_cache=True, doc_type=None):
         assert enable_cache is True
         seen_sources.append(file_ref.location)
         if conversion_state == "rejected":

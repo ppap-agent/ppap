@@ -34,7 +34,7 @@ def run(clause: Clause, path: Path, *, verify: bool = True, audit_at: datetime |
             target_version=VERSION,
             allowed_versions={VERSION},
             rule_text=preset_clause_text("蔚来", clause.identifier),
-            text_reader=_proof_text_reader({VERSION: path}),
+            text_reader=_proof_text_reader({VERSION: path}, group=batch),
             field_criteria=clause.criteria_at(batch.audit_at),
         )
         assert checked.ok, (clause.identifier, checked.errors)
@@ -125,6 +125,31 @@ def test_n14_defects_are_proved_and_unreadable_cells_stay_open(tmp_path, clause,
     assert item.status == expected
 
 
+@pytest.mark.parametrize("clause", [CAPACITY[i - 1] for i in (2, 3, 4, 5, 6)], ids=lambda clause: clause.identifier)
+def test_capacity_proof_must_cover_the_next_line_even_when_its_values_are_identical(tmp_path, clause):
+    path = capacity(tmp_path)
+    proof = run(clause, path).proof
+    workbook = load_workbook(path)
+    workbook.active.append(list(CAPACITY_ROW.values()))
+    workbook.save(path)
+    workbook.close()
+    assert run(clause, path).status == "PASS"
+    checked = ProofChecker.verify_clause_proof(
+        proof,
+        target_version=VERSION,
+        allowed_versions={VERSION},
+        rule_text=preset_clause_text("蔚来", clause.identifier),
+        text_reader=_proof_text_reader({VERSION: path}),
+        field_criteria=clause.criteria_at(None),
+    )
+    assert "selected_field_mismatch" in checked.errors
+
+
+@pytest.mark.parametrize(("actual", "status"), [("0.001350", "PASS"), ("0.001350001", "NG"), ("0.125%", "NG")])
+def test_nio_yield_uses_exact_tolerance_and_numeric_cells(tmp_path, actual, status):
+    assert run(n14.yield_is_qualified_over_output, capacity(tmp_path, 良率=actual, 合格品数=1)).status == status
+
+
 def test_n14_high_risk_with_a_conditional_conclusion_passes(tmp_path):
     assert run(n14.risk_matches_conclusion, capacity(tmp_path, **{"SOP+2达成风险": "高风险"})).status == "PASS"
 
@@ -151,10 +176,16 @@ def test_n14_missing_column_and_missing_rows_are_not_pass(tmp_path):
 
 
 @pytest.mark.parametrize("clause", [n14.yield_is_qualified_over_output, n14.jph_is_output_over_time_and_lines, n14.monthly_capacity_is_product], ids=lambda clause: clause.identifier)
-def test_n14_converted_table_rows_that_cannot_be_read_stay_unable(tmp_path, clause):
+def test_n14_non_numeric_input_uses_the_original_format_not_the_sheet_name(tmp_path, clause, monkeypatch, native_table_pdf):
     path = capacity(tmp_path, title="table_1", **{"合格品数": "76O", "产出数量": "8OO", "现有线体数": "l"})
+    assert run(clause, path).status == "NG"
 
-    assert run(clause, path).status == "UNABLE"
+    pdf = tmp_path / "source.pdf"
+    with closing(load_workbook(path)) as book:
+        regions = native_table_pdf(pdf, book.active.values)
+    artifact = ConversionArtifact(success=True, xlsx_path=str(path), cell_regions={0: regions})
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *args, **kwargs: artifact)
+    assert run(clause, pdf).status == "UNABLE"
 
 
 @pytest.mark.parametrize(("line", "expected"), [("注塑", "NG"), (None, "UNABLE")])
@@ -165,7 +196,7 @@ def test_n14_pdf_is_read_through_its_converted_table_and_cites_the_pdf(tmp_path,
     with closing(load_workbook(capacity(tmp_path, title="table_1", **{"良率": 0.5, "线体/工序类别": line}))) as book:
         regions = native_table_pdf(pdf, book.active.values)
 
-    def convert(file_ref, *, enable_cache=True):
+    def convert(file_ref, *, enable_cache=True, doc_type=None):
         fresh = capacity(tmp_path, title="table_1", **{"良率": 0.5, "线体/工序类别": line})
         return ConversionArtifact(success=True, xlsx_path=str(fresh), strategy_used="mock_pdf", cell_regions={0: regions}, temp_files=[])
 
@@ -620,7 +651,7 @@ def test_n17_pdf_uses_the_converted_table_for_field_clauses_and_pages_for_marks(
         regions = native_table_pdf(pdf, book.active.values)
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", cell_regions={0: regions}, temp_files=[]),
+        lambda file_ref, *, enable_cache=True, doc_type=None: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", cell_regions={0: regions}, temp_files=[]),
     )
 
     item = n17.weight_has_four_decimals(Original(VERSION, pdf))
@@ -636,7 +667,7 @@ def test_n17_unreadable_pdf_conversion_is_an_execution_error_for_field_clauses(t
     with fitz.open() as document:
         document.new_page().insert_text((72, 72), "零件提交保证书 重量(kg) 0.12", fontname="china-s")
         document.save(pdf)
-    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda file_ref, *, enable_cache=True: ConversionArtifact(success=False))
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda file_ref, *, enable_cache=True, doc_type=None: ConversionArtifact(success=False))
 
     assert n17.weight_has_four_decimals(Original(VERSION, pdf)).status == "ERR"
 
@@ -917,3 +948,30 @@ def test_warrant_weight_proof_does_not_survive_a_format_change(tmp_path):
         field_criteria=clause.criteria_at(None),
     )
     assert not checked.ok
+
+
+@pytest.mark.parametrize(
+    ("clause", "change"),
+    [
+        (n17.submission_reason_selected, {"reason": "☐ 首次提交"}),
+        (n17.disposition_and_results_marked, {"satisfied": "☐ 是"}),
+        (n17.conditional_approval_date_current, {"disposition": ("☐ 批准", "☒ 条件批准", "☐ 拒绝")}),
+        (n17.conditional_approval_comments_filled, {"disposition": ("☐ 批准", "☒ 条件批准", "☐ 拒绝")}),
+    ],
+)
+def test_host_reselects_native_marks_before_accepting_a_warrant_proof(tmp_path, clause, change):
+    batch = GroupContextInput()
+    original = psw(tmp_path)
+    proof = run(clause, original, audit_at=batch.audit_at).proof
+    assert proof and proof.status in ("PASS", "NA")
+    changed = psw(tmp_path, **change)
+    assert run(clause, changed, audit_at=batch.audit_at).status == "NG"
+    check = ProofChecker.verify_clause_proof(
+        proof,
+        target_version=VERSION,
+        allowed_versions={VERSION},
+        rule_text=preset_clause_text("蔚来", clause.identifier),
+        text_reader=_proof_text_reader({VERSION: changed}, group=batch),
+        field_criteria=clause.criteria_at(batch.audit_at),
+    )
+    assert not check.ok

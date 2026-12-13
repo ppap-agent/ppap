@@ -4,19 +4,20 @@ from audit.checker_lib.uaes.evidence import unread_point
 from audit.checker_lib.uaes.order_spec import read_signatures
 from audit.checker_lib.uaes.resources.order_spec import (
     IMPRINT_ROLES,
+    SIGNATURE_ROLES,
 )
 from audit.clauses import ClauseReadError, PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.engine.rule_engine.context import ReadAbort
-from audit.proofs import ClauseProof, Met, ReadScope, Undetermined, UnreadGap, Violated, observed_defect
+from audit.proofs import ClauseProof, Met, OrderSignatures, ReadScope, Undetermined, UnreadGap, Violated, observed_defect
 from documents.original import Original
 
 _IMPRINT_QUOTE = "订货规范（BV）文件中必须包含受控章；没有受控章即不通过。存在疑似印章图形但章内文字或受控标识无法辨认的，按不通过处理并提示人工复核。"
 _SIGNOFF_QUOTE = "供需双方的责任签署栏均须有对应负责人签字，存在空白未签栏位的按签署不闭环判。"
 
 
-@clause("ORD:1", title="订货规范受控章与供需双方签署闭环", formats=frozenset({".xlsx", ".xlsm", ".xls", ".docx", ".pdf"}))
-def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
+@clause("ORD:1", title="订货规范受控章与供需双方签署闭环", formats=frozenset({".xlsx", ".xlsm", ".xls", ".docx", ".pdf"}), obligations=OrderSignatures(imprints=IMPRINT_ROLES, signers=SIGNATURE_ROLES))
+def clause_1(doc: Original, batch: GroupContextInput, selection: OrderSignatures) -> PreparedProof:
     signed, evidence = read_signatures(doc, batch.by_audit_id[doc.file_version_id])
     read = tuple(evidence.sources)
 
@@ -35,7 +36,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         outcomes.append(observed_defect("blank-slot", "供需双方已设的责任签署栏都由对应负责人签字", signed.blank_basis, _SIGNOFF_QUOTE, signed.witnesses.get("blank", ())))
 
     if signed.illegible or signed.imprint is False:
-        keys = ("unreadable_imprint",) if signed.illegible else IMPRINT_ROLES
+        keys = ("unreadable_imprint",) if signed.illegible else selection.imprints
         witnesses = tuple(s for key in keys for s in signed.witnesses[key]) if all(signed.witnesses.get(key) for key in keys) else ()
         outcomes.append(
             observed_defect("imprint", "盖受控章，或在供方签署栏盖合同章；章内文字和受控标识清晰可辨", signed.illegible_basis if signed.illegible else signed.seal_basis, _IMPRINT_QUOTE, witnesses),
@@ -45,7 +46,9 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     elif signed.illegible is None:
         outcomes.append(unread_point("imprint-coverage", "印迹可辨性", "已找到有效印章，其他印迹尚未全部核实。", read))
 
-    for key, label, signature in (("customer", "需方", signed.customer), ("supplier", "供方", signed.supplier)):
+    by_role = {"customer": ("需方", signed.customer), "supplier": ("供方", signed.supplier)}
+    for key in selection.signers:
+        label, signature = by_role[key]
         if signature == "absent":
             outcomes.append(
                 observed_defect(f"signature:{key}", f"设{label}责任签署栏，并由{label}负责人签字", f"没有{label}负责人签字。{signed.signature_basis}", _SIGNOFF_QUOTE, signed.witnesses.get(key, ()))

@@ -2,8 +2,8 @@
 
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.proofs import FilledRow, InSetExpect, NonEmptyExpect, ReadScope, RowChoice, is_blank_token
-from audit.tools.audit_ir import Read
+from audit.proofs import FilledRow, InSetExpect, NonEmptyExpect, ReadScope, RowChoice
+from audit.tools.audit_ir import rows_with_value
 from audit.tools.carrier_proofs import CarrierWorkbook, SelectedFields, SelectedRows, violated_scope
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow
 
@@ -45,7 +45,7 @@ def details(carrier: CarrierWorkbook, rule: str, roles: tuple[str, ...], sheets:
             stop_tokens=() if stop_after_empty else ("签署栏",),
             stop_after_empty=stop_after_empty,
             header_max_row=sheet.max_row or 1,
-            row_filter=lambda fields: any(not isinstance(fact, Read) or not is_blank_token(fact.raw, blank_tokens=WRITTEN.blank_tokens) for fact in fields.values()),
+            row_filter=rows_with_value(roles, WRITTEN),
         )
         scopes.append(table.scope)
         if not table.rows:

@@ -11,8 +11,11 @@ from typing import Any, Literal, TypeAlias, TypeVar, overload
 
 from documents.original import Original
 
+from audit.clause_execution import active_clause
 from audit.contracts import AuditInput, EvidenceSource
-from audit.models import ModelObservation
+from audit.models import Locator, ModelObservation
+from audit.proofs import ImageReading, OpticalField
+from audit.tools.audit_ir import Read, Unread
 from audit.tools.read import evidence_source, retain_source
 
 Presence: TypeAlias = Literal["present", "absent", "unreadable", "unknown"]
@@ -64,25 +67,49 @@ class VisualFactsUnavailable(ValueError):
 _Reading = TypeVar("_Reading", bound=ModelObservation)
 
 
-@overload
-def transcribe(images: list[bytes], prompt: str, schema: type[_Reading], *, name: str = "transcription", output_correction: str | None = None) -> _Reading: ...
+def visual_frame(locator: Locator, *, version: str | None = None) -> EvidenceSource:
+    run = active_clause.get()
+    return EvidenceSource(file_version_id=version or (run.target if run else "original"), kind="visual", locator=locator)
 
 
 @overload
-def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "transcription", output_correction: str | None = None) -> dict: ...
+def transcribe(images: list[bytes], prompt: str, schema: type[_Reading], *, name: str = "transcription", frames: tuple[EvidenceSource, ...] = (), output_correction: str | None = None) -> _Reading: ...
 
 
-def transcribe(images: list[bytes], prompt: str, schema: dict | type[_Reading], *, name: str = "transcription", output_correction: str | None = None) -> dict | _Reading:
+@overload
+def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "transcription", frames: tuple[EvidenceSource, ...] = (), output_correction: str | None = None) -> dict: ...
+
+
+def transcribe(
+    images: list[bytes], prompt: str, schema: dict | type[_Reading], *, name: str = "transcription", frames: tuple[EvidenceSource, ...] = (), output_correction: str | None = None
+) -> dict | _Reading:
     """Transcribe the supplied original images. Only an invalid answer can trigger a supplied correction."""
     from documents.ai import AIError
 
     from audit.engine.checkers.ocr_visual_facts import request_ocr_visual_facts
     from audit.engine.runtime import get_runtime
 
-    runtime = get_runtime()
-    request = getattr(runtime, "read_ocr_visual_facts", None) if runtime is not None else request_ocr_visual_facts
-    if not callable(request):
-        raise VisualFactsUnavailable("当前运行环境不能读取原件图像。")
+    run = active_clause.get()
+    operation = name if isinstance(schema, dict) else schema.__name__
+    if run and run.supplied is not None:
+        index = len(run.image_readings)
+        if index >= len(run.supplied.image_readings):
+            raise VisualFactsUnavailable("该原件范围没有已核实的转写。")
+        reading = run.supplied.image_readings[index]
+        if reading.operation != operation or reading.frames != frames or len(frames) != len(images):
+            raise VisualFactsUnavailable("图像范围或转写角色与本次请求不符。")
+
+        def response(instructions: str):
+            return reading.facts
+    else:
+        runtime = get_runtime()
+        request = getattr(runtime, "read_ocr_visual_facts", None) if runtime is not None else request_ocr_visual_facts
+        if not callable(request):
+            raise VisualFactsUnavailable("当前运行环境不能读取原件图像。")
+
+        def response(instructions: str):
+            return request(images=images, prompt=instructions, response_schema=response_schema)
+
     from jsonschema import Draft202012Validator
     from pydantic import ValidationError
 
@@ -90,20 +117,27 @@ def transcribe(images: list[bytes], prompt: str, schema: dict | type[_Reading], 
     response_schema = {"name": name, "schema": schema if isinstance(schema, dict) else schema.model_json_schema()}
 
     def observe_image(instructions: str) -> dict | _Reading:
-        answer = request(images=images, prompt=instructions, response_schema=response_schema)
+        raw = response(instructions)
+        result: dict | _Reading
         if not isinstance(schema, dict):
             try:
-                return schema.model_validate(answer)
+                result = schema.model_validate(raw)
             except ValidationError:
                 raise AIError("invalid_output") from None
-        if not isinstance(answer, dict) or not Draft202012Validator(schema).is_valid(answer):
-            raise AIError("invalid_output")
-        return answer
+            data = result.model_dump(mode="json", by_alias=True)
+        else:
+            if not isinstance(raw, dict) or not Draft202012Validator(schema).is_valid(raw):
+                raise AIError("invalid_output")
+            result = raw
+            data = raw
+        if run and frames:
+            run.image_readings.append(ImageReading(operation=operation, frames=frames, facts=data))
+        return result
 
     try:
         return observe_image(prompt)
     except AIError as exc:
-        if exc.code != "invalid_output" or output_correction is None:
+        if (run and run.supplied is not None) or exc.code != "invalid_output" or output_correction is None:
             raise
     return observe_image(prompt + "\n" + output_correction)
 
@@ -194,3 +228,45 @@ def observe(
         except Exception as exc:
             raise VisualReadError(exc, tuple(sources)) from exc
     return VisualReading(values, frozenset(name for name in unreadable if values.get(name) is None), tuple(sources), observations=tuple(item for item in observations if item.source in sources))
+
+
+class OpticalReads:
+    """Rebind only the requested image fields. The native reader owns the search domain."""
+
+    def __init__(self, version: str, supplied: tuple[OpticalField, ...] | None):
+        self.version = version
+        self.supplied = supplied
+        self.used: list[OpticalField] = []
+
+    def page_flag(self, name: str, pages: int, reading: VisualReading | None) -> Read[bool] | None:
+        """Only complete page observations for this field can supply a Boolean."""
+        from audit.models import PdfPage
+
+        def within(loc: Locator) -> bool:
+            return isinstance(loc, PdfPage) and 1 <= loc.page <= pages
+
+        observed = None
+        if reading is not None:
+            value = reading.values.get(name)
+            if isinstance(value, bool):
+                observed = next((Read(value, source) for source in reading.witnesses(name, value) if within(source.locator) and source.file_version_id == self.version), None)
+        item = self.bind(name, within, observed)
+        return item if isinstance(item, Read) and isinstance(item.raw, bool) else None
+
+    def bind(self, name: str, accept: Callable[[Locator], bool], observed: Read[Any] | Unread | None = None, *, version: str | None = None) -> Read[Any] | Unread:
+        from audit.engine.checkers.ocr_visual_facts import optical_value_error
+
+        version = version or self.version
+        item = None
+        if self.supplied is not None:
+            item = next((f for f in self.supplied if f.source.file_version_id == version and f.name == name and accept(f.source.locator)), None)
+        elif observed is not None and observed.source is not None:
+            item = OpticalField(name=name, value=observed.raw if isinstance(observed, Read) else None, source=observed.source)
+        if item is None or item.source.file_version_id != version or item.source.kind != "visual" or not accept(item.source.locator):
+            return Unread("该字段尚无可核对的原件见证")
+        if item.value is not None and optical_value_error(name, item.value):
+            return Unread("该字段不是所请求的观察类型")
+        self.used.append(item)
+        if item.value is None:
+            return Unread("原件位置未证实该字段的读取值", item.source)
+        return Read(item.value, item.source)

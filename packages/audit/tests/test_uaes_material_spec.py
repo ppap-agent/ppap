@@ -145,7 +145,10 @@ def test_drawing_title_cites_the_rendered_region(specification, tmp_path, monkey
         page.insert_text((12, 20), "Drawing")
         drawing.save(path)
 
-    def transcribe(images, prompt, schema):
+    def transcribe(images, prompt, schema, *, frames):
+        (frame,) = frames
+        assert frame.file_version_id == "drawing-version" and frame.locator.page == 1
+        assert frame.locator.region == pytest.approx((110, 210, 200, 300))
         assert len(images) == 1 and images[0].startswith(b"\x89PNG")
         return schema(material=field)
 

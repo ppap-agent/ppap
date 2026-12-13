@@ -1092,3 +1092,32 @@ def test_flow_key_operation_names_a_code_lane_left_of_the_step(tmp_path):
     rows = [["过程分类代码", "STP工序号", "加工", "过程描述\nProcess description"], ["J", "10", "○", "压接"], ["J", "20", "○", "装配"], ["注释Notes", "○加工"]]
     (point,) = points(require_marks_and_legend(book(tmp_path / "left.xlsx", "过程流程图", rows)))
     assert [(s["start"], s["end"]) for s in locs(point)] == [("A2", "D3")] and "“过程分类代码”栏" in point.observation
+
+
+@pytest.mark.parametrize(("links", "expected"), [([(1, 2), (2, 3)], "PASS"), ([(1, 3)], "NG")])
+def test_adjacent_operations_need_their_own_connector(tmp_path, links, expected):
+    from audit.checkers.li.L11.checker import clause_6
+    from documents.original import Original
+
+    plain = book(
+        tmp_path / "plain.xlsx",
+        "过程流程图",
+        [
+            ["工序名称", "制造", "运输", "存储", "检验", "返工", "报废"],
+            ["装配", "○"],
+            ["运输", None, "△"],
+            ["存储", None, None, "◇"],
+        ],
+    )
+
+    def marker(tag, coord):
+        return f"<xdr:{tag}><xdr:col>{coord}</xdr:col><xdr:colOff>295275</xdr:colOff><xdr:row>{coord}</xdr:row><xdr:rowOff>95250</xdr:rowOff></xdr:{tag}>"
+
+    path = tmp_path / "flow.xlsx"
+    anchors = []
+    for i, (start, end) in enumerate(links, 1):
+        line = f'<xdr:cxnSp><xdr:nvCxnSpPr><xdr:cNvPr id="{i}" name="line"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr><a:prstGeom prst="line"/></xdr:spPr></xdr:cxnSp>'
+        anchors.append(f"<xdr:twoCellAnchor>{marker('from', start)}{marker('to', end)}{line}<xdr:clientData/></xdr:twoCellAnchor>")
+    _book_with_shape(plain, path, "".join(anchors))
+    result = clause_6(Original("target", path), GroupContextInput())
+    assert result.status == expected

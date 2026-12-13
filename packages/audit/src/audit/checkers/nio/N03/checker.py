@@ -10,8 +10,7 @@ from audit.checker_lib.nio.proof_shard_c import (
     CP_HEADER_ROWS,
     CP_PFMEA_FIELDS,
     CP_REQUIRED_HEADINGS,
-    FLOW,
-    FLOW_FIELDS,
+    CP_RIGHT_HEADINGS,
     PFMEA,
     PFMEA_HEADER_PATTERNS,
     PFMEA_MEASURE_FIELDS,
@@ -29,13 +28,9 @@ from audit.checker_lib.nio.proof_shard_c import (
     cross_rows,
     cross_witnesses,
     file_source,
-    flow_sheet,
-    is_cp_operation_header,
-    is_flow_header,
     matching_cp_steps,
     normalize_key,
-    operation_key,
-    operation_label,
+    operation_tables,
     part_identity,
     pfmea_sheet,
     read_clause,
@@ -49,12 +44,40 @@ from audit.checker_lib.nio.proof_shard_c import (
     stage_graphic,
     workbook,
 )
-from audit.clauses import Original, PreparedProof, clause
+from audit.clauses import PreparedProof, SearchInput, clause
 from audit.contracts import GroupContextInput
 from audit.models import EvidenceSource, ExcelCell, FileSpan, PdfCell, PdfPage, WordCell
-from audit.proofs import ClauseProof, InSetExpect, NonEmptyExpect, PointOutcome, RelationCriterion, RowPresence, ValueComparison, Violated
-from audit.tools.audit_ir import RawFact, Read, Unread
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedRows, open_carrier_workbook, undetermined_unread, unique_point_id, violated_scope
+from audit.proofs import (
+    ClauseProof,
+    FormFields,
+    InSetExpect,
+    ListCoverage,
+    NonEmptyExpect,
+    OperationCoverage,
+    PfmeaCoverage,
+    PointOutcome,
+    ReadScope,
+    RelationCriterion,
+    RowPresence,
+    SingleOption,
+    StageSelection,
+    ValueComparison,
+    Violated,
+    WrittenValue,
+)
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.tools.carrier_proofs import (
+    STANDARD_TABLE_FORMATS,
+    CarrierWorkbook,
+    CheckedOptions,
+    FormValue,
+    SelectedOperations,
+    SelectedRows,
+    open_carrier_workbook,
+    undetermined_unread,
+    unique_point_id,
+    violated_scope,
+)
 from audit.tools.compare import contains_match, normalized_text_key
 from audit.tools.layout_extractors import DetailRow
 
@@ -75,18 +98,18 @@ _SCL_MEASURES = (
 )
 
 
-@clause("N03:1", formats=STANDARD_TABLE_FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:1", PLAN, "在表头勾选生产、批量生产、量产或SOP") as proof:
+@clause("N03:1", formats=STANDARD_TABLE_FORMATS, obligations=StageSelection("蔚来", "production", 4))
+def clause_1(query: SearchInput[StageSelection]) -> ClauseProof | PreparedProof:
+    with read_clause(query.doc, query.rule, PLAN, "在表头勾选生产、批量生产、量产或SOP") as proof:
         carrier = proof.carrier
         if carrier.issue is not None:
             return proof.finish()
         unpaired: list[EvidenceSource] = []
         for sheet in workbook(carrier).worksheets:
             cells = stage_cells(sheet, range(1, min(CP_HEADER_ROWS, sheet.max_row) + 1), max_columns=CP_HEADER_COLS)
-            chosen, stray, options = selected_stages(cells)
-            if "production" in chosen:
-                proof.met(*(cell(carrier, sheet, row, col).source for row, col in chosen["production"]), summary="生产阶段已勾选")
+            chosen, stray, options = selected_stages(cells, max_distance=query.obligation.max_distance)
+            if query.obligation.stage in chosen:
+                proof.met(*(cell(carrier, sheet, row, col).source for row, col in chosen[query.obligation.stage]), summary="生产阶段已勾选")
                 return proof.finish()
             area = span(carrier, sheet, end=min(CP_HEADER_ROWS, sheet.max_row), right=min(CP_HEADER_COLS, sheet.max_column))
             if chosen:
@@ -96,7 +119,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
                 if stray:
                     unpaired.append(area)
                 continue
-            graphic = stage_graphic(carrier, sheet, options)
+            graphic = stage_graphic(carrier, sheet, options, query.optical)
             if graphic is not None:
                 selected, sources = graphic
                 if selected is True:
@@ -174,88 +197,42 @@ def clause_4(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> S
     return _detail_rows(carrier, rule, columns, "frequency")
 
 
-@clause("N03:5", formats=STANDARD_TABLE_FORMATS)
-def clause_5(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:5", PLAN, "填写控制计划表头字段，并勾选且只勾选一个控制计划类型") as proof:
-        carrier = proof.carrier
-        if carrier.issue is not None:
-            return proof.finish()
-        best_missing = tuple(CP_REQUIRED_HEADINGS)
-        searched: list[EvidenceSource] = []
-        for sheet in workbook(carrier).worksheets:
-            locations = cp_header_locations(sheet)
-            missing = tuple(name for name in CP_REQUIRED_HEADINGS if name not in locations)
-            searched.append(span(carrier, sheet))
-            if missing:
-                if len(missing) < len(best_missing):
-                    best_missing = missing
-                continue
-            for role, fields in locations.items():
-                if role == "控制计划类型":
-                    continue
-                for row, col in fields:
-                    proof.empty(role, cp_header_value(carrier, sheet, role, row, col), blank_tokens=("none",))
-            stage_row, _ = locations["控制计划类型"][0]
-            choices, _, _ = selected_stages(stage_cells(sheet, range(stage_row - 1, stage_row + 3), max_columns=sheet.max_column), header_check=True)
-            choice_area = span(carrier, sheet, start=max(1, stage_row - 1), end=min(sheet.max_row, stage_row + 2))
-            if len(choices) == 1:
-                proof.met(choice_area)
-            else:
-                proof.miss("控制计划类型需有且仅有一个选项被勾选", choice_area)
-            return proof.finish()
-        proof.miss(f"缺少表头关键信息字段：{'、'.join(best_missing)}", *searched)
-        return proof.finish()
+_STAGE = "控制计划类型"
+_STAGES = {"prototype": "样件", "pre_launch": "试生产", "production": "生产"}
+_HEADER = FormFields(
+    "蔚来", {_STAGE: SingleOption(tuple(_STAGES.values())), **{role: NonEmptyExpect() if role in CP_RIGHT_HEADINGS else WrittenValue((), ()) for role in CP_REQUIRED_HEADINGS if role != _STAGE}}
+)
 
 
-@clause("N03:6", formats=STANDARD_TABLE_FORMATS)
-def clause_6(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:6", PLAN, "过程流程图的每道工序在控制计划中应有对应编号和名称") as proof:
-        carrier = proof.carrier
-        if carrier.issue is not None:
-            return proof.finish()
-        with related(proof, batch, FLOW) as references:
-            if not references:
-                return proof.finish()
-            reference = references[0]
-            flow_ws, plan_ws = flow_sheet(reference), cp_sheet(carrier)
-            if flow_ws is None:
-                proof.miss("缺少过程流程图，请补充。过程流程图无法识别必要列结构", file_source(reference))
-                return proof.finish()
-            if plan_ws is None:
-                proof.miss("缺少控制计划，请补充")
-                return proof.finish()
-            if not part_identity(proof, reference, (plan_ws,), (flow_ws,)):
-                return proof.finish()
-            flow = cross_rows(reference, FLOW_FIELDS, _OPERATION_FIELDS, sheets=(flow_ws,))
-            plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS, sheets=(plan_ws,))
-            valid_flow = require_cross_rows(proof, flow, "过程流程图", reference)
-            valid_plan = require_cross_rows(proof, plan, "控制计划", carrier)
-            if valid_flow and valid_plan:
-                _compare_operations(proof, flow, plan)
-            return proof.finish()
-
-
-def _compare_operations(proof: Proof, flow: Rows, plan: Rows) -> None:
-    operations = {operation_key(row) for row in plan.rows if operation_label(row) and not is_cp_operation_header(row)}
-    flow_operations = {operation_key(row): row for row in flow.rows if operation_label(row) and not is_flow_header(row)}
-    if not operations or not flow_operations:
-        if not plan.unread and not flow.unread:
-            proof.miss("过程流程图或控制计划未提取到有效工序数据", *cross_witnesses(flow, plan))
-        return
-    for (number, name, label), row in flow_operations.items():
-        if not name:
-            found = any(number and number == cp_number for cp_number, _, _ in operations)
+@clause("N03:5", formats=STANDARD_TABLE_FORMATS, read=_open_plan, obligations=_HEADER)
+def clause_5(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, FormValue]:
+    sheets = workbook(carrier).worksheets
+    candidates = ((sheet, cp_header_locations(sheet)) for sheet in sheets)
+    sheet, locations = max(candidates, key=lambda item: len(item[1]))
+    scope = ReadScope(total=len(sheets), checked=len(sheets), searched_sources=tuple(span(carrier, s) for s in sheets))
+    result: dict[str, FormValue] = {}
+    for role in roles:
+        if role not in locations:
+            result[role] = MissingSlot(scope)
+        elif role == _STAGE:
+            stage_row, _ = locations[role][0]
+            cells = stage_cells(sheet, range(stage_row - 1, stage_row + 3), max_columns=sheet.max_column)
+            choices, _, _ = selected_stages(cells, header_check=True)
+            area = span(carrier, sheet, start=max(1, stage_row - 1), end=min(sheet.max_row, stage_row + 2))
+            result[role] = CheckedOptions({_STAGES[name]: tuple(cell(carrier, sheet, r, c).source for r, c in positions) for name, positions in choices.items()}, area)
         else:
-            found = any(
-                (not number or not cp_number or number == cp_number) and (label in cp_label or cp_label in label) and (name in cp_name or cp_name in name)
-                for cp_number, cp_name, cp_label in operations
-                if cp_name
-            )
-        if found:
-            continue
-        if not plan.unread and not any(item.unread for item in row.fields.values()):
-            proof.miss(f"PFD 工序在控制计划中未找到对应：{operation_label(row)}", *row.sources(*_OPERATION_FIELDS), *plan.sources)
-    proof.met(*cross_witnesses(flow, plan))
+            facts = []
+            for r, c in locations[role]:
+                value = cp_header_value(carrier, sheet, role, r, c)
+                fact = Unread(f"未读清{role}", value.source) if value.unread else Read(value.raw, value.source)
+                facts.append(carrier.translate_fact(fact) if role in CP_RIGHT_HEADINGS else fact)
+            result[role] = tuple(facts)
+    return result
+
+
+@clause("N03:6", formats=STANDARD_TABLE_FORMATS, read=_open_plan, obligations=OperationCoverage("蔚来", "控制计划"))
+def clause_6(carrier: CarrierWorkbook, batch: GroupContextInput, rule: str, each: OperationCoverage) -> SelectedOperations:
+    return operation_tables(carrier, batch, rule, each)
 
 
 def _pfmea_comparison(proof: Proof, batch: GroupContextInput, *, measures: bool) -> ClauseProof | PreparedProof:
@@ -316,13 +293,13 @@ def _compare_pfmea_special(proof: Proof, pfmea: Rows, plan: Rows) -> None:
     proof.met(*cross_witnesses(pfmea, plan))
 
 
-@clause("N03:7", formats=STANDARD_TABLE_FORMATS)
-def clause_7(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:7", PLAN, "PFMEA标记的特殊特性须与控制计划中对应工序的分类一致") as proof:
-        return _pfmea_comparison(proof, batch, measures=False)
+@clause("N03:7", formats=STANDARD_TABLE_FORMATS, obligations=PfmeaCoverage("蔚来", "classification"))
+def clause_7(query: SearchInput[PfmeaCoverage]) -> ClauseProof | PreparedProof:
+    with read_clause(query.doc, query.rule, PLAN, "PFMEA标记的特殊特性须与控制计划中对应工序的分类一致") as proof:
+        return _pfmea_comparison(proof, query.batch, measures=query.obligation.compare == "measures")
 
 
-def _lists(proof: Proof, batch: GroupContextInput, *, measures: bool) -> ClauseProof | PreparedProof:
+def _lists(proof: Proof, batch: GroupContextInput, comparison: RelationCriterion | None) -> ClauseProof | PreparedProof:
     carrier = proof.carrier
     if carrier.issue is not None:
         return proof.finish()
@@ -334,7 +311,7 @@ def _lists(proof: Proof, batch: GroupContextInput, *, measures: bool) -> ClauseP
             proof.miss("缺少控制计划，请补充")
             return proof.finish()
         plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS, sheets=(sheet,))
-        if not plan.rows or not measures:
+        if not plan.rows or comparison is None:
             if not require_cross_rows(proof, plan, "控制计划", carrier):
                 return proof.finish()
         lists: list[Rows] = []
@@ -355,8 +332,8 @@ def _lists(proof: Proof, batch: GroupContextInput, *, measures: bool) -> ClauseP
             else:
                 proof.miss("特殊特性清单未提取到有效特性项", *cross_witnesses(*lists))
         else:
-            if measures:
-                _compare_scl_measures(proof, plan, lists, entries, {item.file_version_id: item for item in (carrier, *references)})
+            if comparison is not None:
+                _compare_scl_measures(proof, plan, lists, entries, comparison, {item.file_version_id: item for item in (carrier, *references)})
             else:
                 _compare_scl_characteristics(proof, plan, entries)
                 proof.met(*cross_witnesses(plan, *lists))
@@ -384,10 +361,10 @@ def _compare_scl_characteristics(proof: Proof, plan: Rows, entries: tuple[tuple[
         seen.add(key)
 
 
-@clause("N03:8", formats=STANDARD_TABLE_FORMATS)
-def clause_8(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:8", PLAN, "控制计划应覆盖特殊特性清单中的产品和过程特性") as proof:
-        return _lists(proof, batch, measures=False)
+@clause("N03:8", formats=STANDARD_TABLE_FORMATS, obligations=ListCoverage("蔚来"))
+def clause_8(query: SearchInput[ListCoverage]) -> ClauseProof | PreparedProof:
+    with read_clause(query.doc, query.rule, PLAN, "控制计划应覆盖特殊特性清单中的产品和过程特性") as proof:
+        return _lists(proof, query.batch, query.obligation.comparison)
 
 
 def _compare_pfmea_measures(proof: Proof, pfmea: Rows, plan: Rows) -> None:
@@ -413,10 +390,10 @@ def _compare_pfmea_measures(proof: Proof, pfmea: Rows, plan: Rows) -> None:
     proof.met(*cross_witnesses(pfmea, plan))
 
 
-@clause("N03:9", formats=STANDARD_TABLE_FORMATS)
-def clause_9(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:9", PLAN, "在控制计划对应工序的评价测量技术中体现PFMEA的预防和探测措施") as proof:
-        return _pfmea_comparison(proof, batch, measures=True)
+@clause("N03:9", formats=STANDARD_TABLE_FORMATS, obligations=PfmeaCoverage("蔚来", "measures"))
+def clause_9(query: SearchInput[PfmeaCoverage]) -> ClauseProof | PreparedProof:
+    with read_clause(query.doc, query.rule, PLAN, "在控制计划对应工序的评价测量技术中体现PFMEA的预防和探测措施") as proof:
+        return _pfmea_comparison(proof, query.batch, measures=query.obligation.compare == "measures")
 
 
 def _scl_operand(row: LocatedRow, field: str, carriers: dict[str, CarrierWorkbook]) -> Read[str] | Unread | None:
@@ -444,7 +421,7 @@ def _unread_feature_keys(rows: Iterable[LocatedRow], classification: str, names:
     return tuple(dict.fromkeys(gaps))
 
 
-def _compare_scl_measures(proof: Proof, plan: Rows, lists: list[Rows], entries: tuple[tuple[str, LocatedRow], ...], carriers: dict[str, CarrierWorkbook]) -> None:
+def _compare_scl_measures(proof: Proof, plan: Rows, lists: list[Rows], entries: tuple[tuple[str, LocatedRow], ...], comparison: RelationCriterion, carriers: dict[str, CarrierWorkbook]) -> None:
     plan_key_gaps = _unread_feature_keys(plan.rows, "special_characteristic", ("product", "process"))
     list_key_gaps = _unread_feature_keys((row for table in lists for row in table.rows), "char_class", ("char_description",), eligible=("产品", "过程"))
     if plan_key_gaps or list_key_gaps:
@@ -485,7 +462,7 @@ def _compare_scl_measures(proof: Proof, plan: Rows, lists: list[Rows], entries: 
                 if isinstance(left, Unread) or isinstance(right, Unread):
                     proof.gap(f"“{field_name}”的比较值未能核实", *(fact.source for fact in (left, right) if isinstance(fact, Unread) and fact.source is not None))
                     continue
-                relation = _SCL_COMPARISON.checkpoint(unique_point_id(proof.points, cp_field), field_name, left=left, right=right)
+                relation = comparison.checkpoint(unique_point_id(proof.points, cp_field), field_name, left=left, right=right)
                 proof.relation_checks.append(relation)
                 if relation.evaluate():
                     proof.met(left.source, right.source)
@@ -493,7 +470,7 @@ def _compare_scl_measures(proof: Proof, plan: Rows, lists: list[Rows], entries: 
                     proof.outcomes.append(Violated(defect=relation.violation()))
 
 
-@clause("N03:10", formats=STANDARD_TABLE_FORMATS, field_criteria={_SCL_COMPARISON.left_role: _SCL_COMPARISON})
-def clause_10(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with read_clause(doc, batch, "N03:10", PLAN, "对应特性的评价测量技术、数量和频率须与清单中的控制方法、样本数和频次一致") as proof:
-        return _lists(proof, batch, measures=True)
+@clause("N03:10", formats=STANDARD_TABLE_FORMATS, obligations=ListCoverage("蔚来", _SCL_COMPARISON))
+def clause_10(query: SearchInput[ListCoverage]) -> ClauseProof | PreparedProof:
+    with read_clause(query.doc, query.rule, PLAN, "对应特性的评价测量技术、数量和频率须与清单中的控制方法、样本数和频次一致") as proof:
+        return _lists(proof, query.batch, query.obligation.comparison)

@@ -29,7 +29,7 @@ def issue_table(carrier: CarrierWorkbook, sheet: Worksheet, roles: tuple[str, ..
         anchor_columns=(DESCRIPTION,),
         stop_tokens=("理想PTC工程师", "PPAP通过条件"),
         stop_before_field=DESCRIPTION,
-        row_filter=rows_with_value(DESCRIPTION, WRITTEN),
+        row_filter=rows_with_value((DESCRIPTION,), WRITTEN),
         empty_basis="没有“问题描述”不为空的行",
         header_max_row=header_rows,
     )

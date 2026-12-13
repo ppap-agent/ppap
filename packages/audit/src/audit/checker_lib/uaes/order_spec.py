@@ -24,9 +24,10 @@ from audit.checker_lib.uaes.visual import controlled_label, read_visual_fields
 from audit.clauses import ClauseReadError, UnreadableOriginal
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import ReadAbort
+from audit.models import PdfPage
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.compare import all_of, any_of
-from audit.tools.visual import VisualFactsUnavailable, is_present, transcribe
+from audit.tools.visual import VisualFactsUnavailable, is_present, transcribe, visual_frame
 
 
 def label_text(label: str) -> str:
@@ -163,6 +164,7 @@ def confirm_box(page, box, kind, state):
             [image],
             f"只查本局部是否能直接看到：{desc[kind]}，{states[state]}。不清楚填null。",
             CropObservation,
+            frames=(visual_frame(PdfPage(page=page.number + 1, region=tuple(box))),),
         )
     except (ReadAbort, ModelUnavailable, VisualFactsUnavailable) as exc:
         if not _unavailable(exc):
@@ -219,7 +221,13 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                 scale = min(2.2, 1900 / max(p.rect.width, p.rect.height))
                 images.append(p.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("png"))
             try:
-                response = transcribe(images, PAGE_INVENTORY_PROMPT.format(pages="、".join(map(str, numbers))), PageInventory, name="order_fields")
+                response = transcribe(
+                    images,
+                    PAGE_INVENTORY_PROMPT.format(pages="、".join(map(str, numbers))),
+                    PageInventory,
+                    name="order_fields",
+                    frames=tuple(visual_frame(PdfPage(page=page_number)) for page_number in numbers),
+                )
             except Exception as exc:
                 failures.append(exc)
                 # A failed grant or service is not expected to recover within this clause: the rest stays unread.

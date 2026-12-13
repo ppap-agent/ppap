@@ -56,7 +56,11 @@ def _table(snapshot: dict[str, Any], name: str) -> dict[str, Any]:
 class TextWindow(Enum):
     NATIVE = auto()
     MIXED = auto()
+    OVERLAY = auto()
     UNREAD = auto()
+
+    def supports(self, *, written_only: bool = False) -> bool:
+        return self is not TextWindow.UNREAD and (written_only or self is not TextWindow.OVERLAY)
 
 
 def inspect_text_window(snapshot: dict[str, Any], area: ExcelRange) -> TextWindow:
@@ -78,7 +82,7 @@ def inspect_text_window(snapshot: dict[str, Any], area: ExcelRange) -> TextWindo
                     has_text = True
         if not has_picture:
             return TextWindow.NATIVE
-        return TextWindow.MIXED if has_text else TextWindow.UNREAD
+        return TextWindow.MIXED if has_text else TextWindow.OVERLAY
     except (ValueError, EvidenceLimitError):
         return TextWindow.UNREAD
 

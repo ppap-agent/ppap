@@ -25,7 +25,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from audit.contracts import EvidenceSource
 from audit.models import ExcelCell, ExcelRange, ExcelSheet
 from audit.proofs import NonEmptyExpect
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, ReadScope, Unread, UnreadGap
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, ReadScope, RowFilter, Unread, UnreadGap
 from audit.tools.compare import compact
 from audit.tools.row_fields import split_unit_header
 from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE
@@ -420,7 +420,7 @@ def scan_detail_rows(
     max_rows: int = 5000,
     inherit_merged: Collection[str] = (),
     anchor_columns: Collection[str] = (),
-    row_filter: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
+    row_filter: RowFilter | None = None,
     skip_pattern: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
     stop_tokens: Collection[str] = (),
     stop_before_field: str | None = None,
@@ -467,6 +467,9 @@ def scan_detail_rows(
         score = (satisfied, sum(1 for hits in found.values() if hits), -start)
         if any(found.values()) and (best is None or score > best[0]):
             best = (score, start, found)
+            # A later continuation with more optional fields cannot erase an earlier table.
+            if required_columns and satisfied and band == 1:
+                break
 
     if best is None:
         searched = grid.region(1, 1, min(grid.max_row, header_max_row + band - 1), last_col)
@@ -542,7 +545,7 @@ def scan_detail_rows(
             continue
         if anchor_columns and all(isinstance(fact := fields.get(role), Read) and isinstance(fact.raw, str) and not fact.raw.strip() for role in anchor_columns):
             continue
-        if row_filter is not None and not row_filter(fields) and not (stop_after_empty is not None and any(isinstance(f, Unread) for f in fields.values())):
+        if row_filter is not None and not row_filter.includes(fields):
             continue
         detail.append(DetailRow(row, fields, units))
         unread = [fact for fact in fields.values() if isinstance(fact, Unread)]

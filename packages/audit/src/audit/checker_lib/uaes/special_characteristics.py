@@ -36,7 +36,7 @@ from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetM
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.fact_questions import PROMPT_LIMIT, FactQuestion
 from audit.kinds import PpapDocumentType
-from audit.models import ModelObservation
+from audit.models import ModelObservation, PdfPage
 from audit.tools.batch import counterpart_kind_matches, original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.label_binding import LabelBinding, bind_label
@@ -672,7 +672,7 @@ class FeatureList:
             at = f"{docname} p{p}块{tile}读取{reading}"
             try:
                 with ocr_observation_scope(reading):
-                    result = transcribe_field(image, _DRAWING_PROMPT, DrawingTile, at)
+                    result = transcribe_field(image, _DRAWING_PROMPT, DrawingTile, at, location=PdfPage(page=p, region=tuple(box)), version=version)
             except ReadAbort as stop:
                 errors += stop.decision == Decision.ERR
                 pending.append(f"{at}未取得转写：{stop.message}")
@@ -1071,8 +1071,6 @@ class FeatureList:
                     pending.update(wanted)
                     continue
                 facts = NativeFacts(path, version, self.tables.reads.record)
-                if (digest := metadata.get("source_sha256") or metadata.get("sha256")) and facts.data["source"]["sha256"] != digest:
-                    raise UnknownFact("冻结原件不一致")
                 if item.audit_id not in plans and not source_title_location(facts.data, titles):
                     continue  # An untyped attachment is not a control plan just because it cites one.
                 ids = list(labelled_parts(path))

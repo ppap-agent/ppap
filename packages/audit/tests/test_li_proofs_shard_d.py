@@ -44,7 +44,7 @@ def run_file(leaf: str, number: int, path: Path, *, audit_at: datetime | None = 
             target_version="target",
             allowed_versions={"target"},
             rule_text=row["rule_to_check"],
-            text_reader=_proof_text_reader({"target": path}),
+            text_reader=_proof_text_reader({"target": path}, group=batch),
             field_criteria=clause.criteria_at(batch.audit_at),
         )
         assert checked.ok, (item.status, item.suggestions, checked.errors)
@@ -536,10 +536,10 @@ def test_every_shard_d_clause_is_declared_with_its_leaf_formats():
 
 
 def test_l14_merged_process_category_continuation_row_and_comma_display_tolerance(tmp_path):
-    from audit.checker_lib.li.proof_shard_d import display_tolerance
+    from audit.tools.row_calculation import number
 
     # 1. Thousand-separated PDF numbers do not crash display_tolerance.
-    assert display_tolerance("1,200") == display_tolerance("1200")
+    assert number("1,200", grouped=True) == 1200
 
     # 2. A second row under a vertically merged "线体/工序类别" cell is still scanned for yield arithmetic.
     wb = capacity()

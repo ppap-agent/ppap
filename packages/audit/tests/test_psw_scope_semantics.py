@@ -411,3 +411,43 @@ def test_seal_witness_cannot_stand_in_for_signature_and_known_failure_keeps_the_
     first = write_pdf(tmp_path / "only-a-seal-position.pdf", [("business", True, True)])
     one = signature_result(first)
     assert one.status == "UNABLE"
+
+
+@pytest.mark.parametrize("clause", [clause_3, clause_5])
+def test_host_uses_only_warrant_fields_from_the_selected_business_page(tmp_path, controlled_vision, clause):
+    from audit.checker_core import ProofChecker, proof_text_reader
+    from audit.contracts import GroupContextInput
+    from audit.presets import preset_clause_text
+
+    path = write_pdf(tmp_path / "warrant.pdf", [("business", True, True), ("example", True, True)])
+    version = "frozen-scope"
+    batch = GroupContextInput(by_audit_id={version: AuditInput(audit_id=version, file_url=str(path))})
+    proof = clause(Original(version, path), batch).proof
+    assert proof and proof.status == "PASS"
+    count = len(controlled_vision)
+    reader = proof_text_reader({version: path}, group=batch)
+
+    def accepts(fields):
+        return ProofChecker.verify_clause_proof(
+            proof.model_copy(update={"optical_fields": fields}),
+            target_version=version,
+            allowed_versions={version},
+            rule_text=preset_clause_text("理想", clause.identifier),
+            text_reader=reader,
+            field_criteria=clause.criteria_at(batch.audit_at),
+        ).ok
+
+    first, *rest = proof.optical_fields
+    assert accepts(proof.optical_fields)
+    assert not accepts(tuple(rest))
+    assert not accepts((*proof.optical_fields, first))
+    wrong_page = first.source.locator.model_copy(update={"page": 2})
+    for change in (
+        {"name": "comments_present"},
+        {"value": "true"},
+        {"value": False},
+        {"source": first.source.model_copy(update={"locator": wrong_page})},
+        {"source": first.source.model_copy(update={"kind": "structure"})},
+    ):
+        assert not accepts((first.model_copy(update=change), *rest))
+    assert len(controlled_vision) == count

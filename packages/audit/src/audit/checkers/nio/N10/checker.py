@@ -1,77 +1,39 @@
 """初始过程能力研究。"""
 
+from dataclasses import replace
 from decimal import Decimal
 from functools import partial
 
+from audit.checker_lib.capacity import CCSC
 from audit.checker_lib.excel import merge_bounds, read_cell
 from audit.checker_lib.nio.proof_shard_a import (
-    CAPACITY_ALIASES,
     CAPACITY_CHARTS,
-    CAPACITY_SHEET,
     ClauseEvidence,
-    read_table,
     region,
-    same_row_header,
     text,
 )
 from audit.clauses import clause
 from audit.kinds import PpapDocumentType
-from audit.proofs import BoundsCriterion, EachCriterion, InSetExpect, is_blank_token
+from audit.proofs import BoundsCriterion, EachCriterion, InSetExpect, KeyedColumn, is_blank_token
 from audit.tools.audit_ir import Unread
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields, open_carrier_workbook
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, ColumnLayout, SelectedFields, open_carrier_workbook
 
 _CPK = BoundsCriterion(unit="无量纲", lower=Decimal("1.33"), lower_inclusive=False, require_number=True)
 _STAGE_CPK = _CPK.model_copy(update={"allowed_tokens": ("NA",)})
 _STAGE_DECISION = InSetExpect(allowed=("达标",))
 
 
-def _select(evidence: ClauseEvidence, field: str) -> SelectedFields | None:
-    carrier = evidence.carrier
-    sheets, scope = carrier.select_sheets(include=CAPACITY_SHEET, exclude=("模板",), max_anchor_rows=80, max_anchor_cols=80)
-    if not sheets:
-        eligible, _ = carrier.select_sheets(exclude=("模板",), fallback_all=True)
-        sheets = same_row_header(eligible, CAPACITY_ALIASES, min_hits=1, max_rows=80, max_cols=80)
-    if not sheets:
-        evidence.missing("产品过程CCSC特性管理清单", "未找到CCSC清单表", scope.searched_sources, labels=(*CAPACITY_SHEET, "工序流程编号"))
-        return None
-    if len(sheets) != 1:
-        evidence.fail("CCSC清单主表", "应只有一张产品过程CCSC特性管理清单", "有多张工作表符合CCSC清单结构", scope.searched_sources)
-        return None
-
-    required = ("工序流程编号", field)
-    table = read_table(carrier, sheets[0], CAPACITY_ALIASES, required, max_header_row=80, exact=required, header_only=True)
-    if not evidence.table_ready(table, required, CAPACITY_ALIASES):
-        return None
-    selection = carrier.select_column_rows(
-        table.sheet,
-        first_row=table.data_start,
-        key_col=table.column("工序流程编号"),
-        value_col=table.column(field),
-        field=field,
-        stop_at_empty_key=True,
-    )
-    if not selection.entries and not selection.layout:
-        evidence.missing("工序流程编号数据行", "CCSC数据区没有有效的工序流程编号数据行", table.scope.searched_sources, labels=CAPACITY_ALIASES["工序流程编号"])
-    return selection
-
-
-def _stage(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
-    evidence = ClauseEvidence(carrier, rule)
-    selection = _select(evidence, field)
-    return SelectedFields(selection.entries, (*evidence.outcomes, *selection.layout)) if selection else SelectedFields((), tuple(evidence.outcomes))
-
-
 _TABLE = partial(open_carrier_workbook, doc_type=PpapDocumentType.INITIAL_PROCESS_CAPACITY_STUDY)
 
 
-@clause("N10:1", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("蔚来", ("P阶段Cpk结果",), _STAGE_CPK))
-def clause_1(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
-    return _stage(carrier, rule, role)
+@clause("N10:1", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=KeyedColumn("蔚来", "工序流程编号", "P阶段Cpk结果", _STAGE_CPK, "first_blank"))
+def clause_1() -> ColumnLayout:
+    return replace(CCSC, header_limit=80)
 
 
-@clause("N10:2", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("蔚来", ("P阶段结果判定",), _STAGE_DECISION))
-def clause_2(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
-    return _stage(carrier, rule, role)
+@clause("N10:2", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=KeyedColumn("蔚来", "工序流程编号", "P阶段结果判定", _STAGE_DECISION, "first_blank"))
+def clause_2() -> ColumnLayout:
+    return replace(CCSC, header_limit=80)
 
 
 @clause("N10:3", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("蔚来", CAPACITY_CHARTS, _CPK, "Cpk"))

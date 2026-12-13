@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+from typing import Any
 
 import fitz
 import pytest
+from documents.contracts import ConversionArtifact
 from documents.table.address import ref
 
 
@@ -142,3 +145,21 @@ def psw_facts():
         return facts
 
     return located
+
+
+@pytest.fixture
+def converted(monkeypatch, tmp_path):
+    """Make the PDF conversion hand back a workbook, as a recognised table would."""
+    holder: dict[str, Any] = {}
+    counter = itertools.count()
+
+    def convert(file_ref, *, enable_cache=True, doc_type=None):
+        target = holder.get("error")
+        if target is not None:
+            return ConversionArtifact(success=False, diagnostics={"error_code": target})
+        out = tmp_path / f"converted-{next(counter)}.xlsx"
+        holder["workbook"]().save(out)
+        return ConversionArtifact(success=True, xlsx_path=str(out), strategy_used="mock_pdf", cell_regions=holder.get("cell_regions", {}), temp_files=[str(out)])
+
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
+    return holder

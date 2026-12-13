@@ -29,10 +29,6 @@ DOCUMENT = (
         ColumnModel(canonical_name="CP工序号", section_name="控制计划区", aliases=("工序号", "产品/过程编号")),
         # 776/A40 head it "EVALUATION/ MEASUREMENT TECHNIQUE" over three rows with 量具/编号 below.
         ColumnModel(canonical_name="评价测量技术", section_name="控制计划区", aliases=("评价/测量技术", "量具/编号", "评价测量技术")),
-        # 设备/工装 (776/A40), 机器、装置、夹具、工装 (CPO-45), "生产设备\ndevice\njig" (V040).
-        ColumnModel(canonical_name="CP生产资源", section_name="控制计划区", aliases=("设备/工装", "机器、装置、夹具、工装", "生产设备")),
-        # These describe separate headings, not synonyms for one column. Where a requirement
-        # allows alternative headings it compares all candidates, not the resolver's best hit.
         ColumnModel(canonical_name="CP设备工装", section_name="控制计划区", aliases=("设备工装", "机器装置夹具工装")),
         ColumnModel(canonical_name="CP生产资源信息", section_name="控制计划区", aliases=("生产资源", "生产资源信息", "生产设备", "工装设备")),
         # 776/A40 number every characteristic of an operation (序号); CPO-45 and V040 head it 编号.

@@ -8,10 +8,8 @@ asks a model for a verdict.
 
 from __future__ import annotations
 
-import base64
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,30 +18,34 @@ from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_lib.report_headers import NUMBER_LABELS
 from audit.checker_lib.tooling import confirmation_rows
-from audit.clauses import PreparedProof, UnreadableOriginal
-from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.checkers.document_visual_checks import fixture_pdf_proof
+from audit.clauses import PreparedProof, SearchInput
+from audit.contracts import EvidenceSource
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan
 from audit.proofs import (
+    AttachmentConclusion,
     ClauseProof,
+    FixtureList,
     InSetExpect,
-    Met,
+    PhasePictures,
     PointOutcome,
     ReadScope,
-    ScopeDefect,
     TargetCheckpoint,
     Undetermined,
     UnreadGap,
     Violated,
     is_blank_token,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, RowFilter, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
+    FormValue,
+    PictureArea,
     SelectedFields,
     SelectedRows,
+    SignatureBox,
     finish_carrier,
     issue_proof,
     met_outcome,
@@ -76,11 +78,6 @@ _DVPR_SHEET = "没有此类工作表则不通过"
 _DVPR_HEADER = "任一张中找不到上述表头则不通过"
 
 QUOTES: dict[str, Quotes] = {
-    "N06:1": Quotes(
-        rule=("当“版本号”、“修订日期”、“修订部门/姓名”、“零件/总成名称”、“适用车型”、“零件/总成编号”、“供应商名称”内容都不为空则通过，否则不通过",),
-        column=("任一字段不存在则不通过",),
-        sheet=(_DVPR_SHEET,),
-    ),
     "N06:2": Quotes(
         rule=("列下内容均不为空则通过，否则不通过",),
         column=("任一列不存在则不通过", _DVPR_HEADER),
@@ -135,10 +132,6 @@ QUOTES: dict[str, Quotes] = {
         rows=("没有试验项则不通过",),
         sheet=("没有此类工作表则不通过",),
     ),
-    "N07:4": Quotes(
-        rule=("当文件中包含印章则通过，否则不通过",),
-        sheet=("没有此类工作表则不通过",),
-    ),
     "N07:5": Quotes(
         rule=("当文件中包含“试验前”、“试验中”、“试验后”的图片则通过，否则不通过", "三个阶段的图片都须有"),
         column=("任一张中找不到上述表头则不通过",),
@@ -156,10 +149,6 @@ QUOTES: dict[str, Quotes] = {
         column=("“检具清单”须有“序号”、“零件号”、“零件名称”、“检具号”、“检具名称”、“检具数量”列，缺少则不通过",),
         rows=("没有任何“序号”有内容的行时不通过",),
         sheet=("缺任一份，则该项判定为NG",),
-    ),
-    "N11:2": Quotes(
-        rule=("标题中紧挨“项目检具清单”之前须是车型代号",),
-        sheet=("名称含“检具清单”的工作表", "找不到含“项目检具清单”的标题（如只写“W04检具清单”）也不通过"),
     ),
     "N11:3": Quotes(
         rule=("则“结论”区域内容必须不能为空",),
@@ -182,16 +171,6 @@ QUOTES: dict[str, Quotes] = {
         column=("如果不包含则不通过",),
         rows=("没有需检查的行时不通过",),
         sheet=("识别模具验收报告中是否包含“模具设计尺寸”列",),
-    ),
-    "N12:4": Quotes(
-        rule=("“实物照片”列表头以下（到工作表末尾）至少有一张图片即通过，任一张模具验收报告工作表满足即可，否则不通过",),
-        column=("如果不包含则不通过",),
-        sheet=("识别模具验收报告中是否包含“实物照片”列",),
-    ),
-    "N12:5": Quotes(
-        rule=("当“编制”、“审核”内容均不为空则通过，否则不通过", "字段右侧没有文字（即使有签名图片）算空"),
-        column=("如果不包含则不通过",),
-        sheet=("识别模具验收报告中是否包含“编制”、“审核”字段",),
     ),
     "N12:6": Quotes(
         rule=("这些行“实物确认”列下的内容（去掉空格后）为“有”或“无”则通过，为空或其他内容则不通过",),
@@ -218,12 +197,7 @@ def text_of(value: object) -> str:
     return "" if value is None else str(value)
 
 
-def is_test_row(fields: Mapping[str, RawFact[Any]]) -> bool:
-    """A test-item row: its 序号 is a number (1, 2, 1.1). Group titles such as “一、” and blank serials are not."""
-    fact = fields.get("序号")
-    if isinstance(fact, Unread):
-        return True
-    return isinstance(fact, Read) and bool(_SERIAL.fullmatch("".join(text_of(fact.raw).split())))
+_TEST_ROWS = RowFilter(("序号",), lambda serial: bool(_SERIAL.fullmatch("".join(text_of(serial.raw).split()))))
 
 
 def row_tag(row: DetailRow) -> str:
@@ -552,7 +526,7 @@ def read_table(
     header_max_row: int = 120,
     max_cols: int = 80,
     anchor_columns: Sequence[str] = (),
-    row_filter: Callable[[Mapping[str, RawFact[Any]]], bool] | None = is_test_row,
+    row_filter: RowFilter | None = _TEST_ROWS,
     inherit_merged: bool = True,
 ) -> TableRead:
     """Bind the header by column roles (one header row first, then a two-row header) and read every data row beneath it."""
@@ -723,7 +697,6 @@ _SAMPLE_WORDS = ("样品", "样本", "单次")
 
 DVPR_NAME_TERMS = ("dvp&r", "试验项目", "子计划", "工作表", "table")
 DVPR_HEADER_GROUPS = (("序号",), ("试验项目",), ("试验要求",), ("试验类型",))
-DVPR_FIELD_ROLES = ("版本号", "修订日期", "修订部门/姓名", "零件/总成名称", "适用车型", "零件/总成编号", "供应商名称")
 DVPR_FIELD_SPECS: dict[str, FieldBindSpec] = {
     "版本号": FieldBindSpec(("版本号",), directions=("inline", "below"), max_offset=1),
     "修订日期": FieldBindSpec(("修订日期",), directions=("inline", "below"), max_offset=1),
@@ -763,42 +736,26 @@ def select_dvpr_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...],
 DVPR_SPEC = TableSpec(PpapDocumentType.DVP_R, "DVP&R", select_dvpr_sheets, DVPR_COLUMNS, ("职责说明",), "DVP&R")
 
 
-def n06_1(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    quotes = QUOTES["N06:1"]
-    with open_carrier_workbook(doc, doc_type=PpapDocumentType.DVP_R) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="DVP&R表格读取", preferred_quotes=quotes.rule)
-        found = Findings(carrier, rule_text, quotes)
-        sheets, scope = select_dvpr_sheets(carrier)
-        if not sheets:
-            found.defect("sheet", "须有DVP&R工作表", "未找到DVP&R工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
-            return found.finish("")
-        bound: dict[str, RawFact[Any]] = {}
-        searched_headers: list[EvidenceSource] = []
-        locate = {role: DVPR_COLUMNS[role] for role in ("序号", "试验项目", "试验要求", "试验类型")}
-        for sheet in sheets:
-            header_row = read_table(carrier, sheet, locate, (), stop_tokens=DVPR_SPEC.stop_tokens).header_row
-            head_rows = min(80, header_row - 1) if header_row else 80
-            if head_rows < 1:
-                continue
-            fields, searched = carrier.bind_fields(sheet, DVPR_FIELD_SPECS, max_rows=head_rows, max_cols=40, search_area="header")
-            searched_headers.extend(searched.searched_sources)
-            for role, candidate in fields.items():
-                if role not in bound and not isinstance(candidate, MissingSlot):
-                    bound[role] = candidate
-        names = "、".join(f"“{sheet.title}”" for sheet in sheets)
-        for role in DVPR_FIELD_ROLES:
-            fact = bound.get(role)
-            if fact is None:
-                found.defect(f"field!{role}", f"表头区须有“{role}”字段", f"DVP&R工作表{names}的表头区均未找到“{role}”字段", *(searched_headers or scope.searched_sources), kind="column")
-            elif isinstance(fact, Unread):
-                found.gap(f"field!{role}", f"字段“{role}”", fact.reason, (fact.source,) if fact.source is not None else ())
-            elif isinstance(fact, Read):
-                found.checked += 1
-                found.witness(fact.source)
-                if is_blank_token(fact.raw, blank_tokens=_BLANK_PLACEHOLDERS):
-                    found.blank(f"field!{role}", f"“{role}”", fact.source, tokens=_BLANK_PLACEHOLDERS, observation=f"“{role}”字段的内容为空（空白、“/”或“NA”）")
-        return found.finish("DVP&R表头区的各字段均已填写。")
+def dvpr_fields(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    """Each label belongs to its first matching sheet, including a blank or unread value."""
+    from audit.checker_lib.report_headers import absent_header
+
+    sheets, scope = select_dvpr_sheets(carrier)
+    bound: dict[str, RawFact[Any]] = {}
+    searches: list[ReadScope] = []
+    locate = {role: DVPR_COLUMNS[role] for role in ("序号", "试验项目", "试验要求", "试验类型")}
+    for sheet in sheets:
+        header_row = read_table(carrier, sheet, locate, (), stop_tokens=DVPR_SPEC.stop_tokens).header_row
+        end = header_row - 1 if header_row else sheet.max_row
+        if end < 1:
+            continue
+        specs = {role: DVPR_FIELD_SPECS[role] for role in roles if role not in bound}
+        fields, searched = carrier.bind_fields(sheet, specs, max_rows=end, max_cols=sheet.max_column, search_area="header")
+        searches.append(searched)
+        bound.update((key, value) for key, value in fields.items() if not isinstance(value, MissingSlot))
+        if len(bound) == len(roles):
+            return bound
+    return {**absent_header(carrier, roles, ReadScope.combine(*searches) or scope), **bound}
 
 
 def selected_test_rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], spec: TableSpec, clause: str) -> SelectedRows:
@@ -821,12 +778,8 @@ DPVR_HEADER_GROUPS = (
     ("试验类型", "试验阶段", "测试阶段", "项目阶段"),
     ("结论", "试验结果", "结果判定", "判定结果", "判定结论", "检测结论", "判定", "conclusion"),
 )
-DPVR_NUMBER_LABELS = ("试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号", "Report No", "Report No.", "Report Number")
-DPVR_SAMPLE_LABELS = ("样品数量", "样本数量", "样品数", "样本数", "试验样本描述", "数量")
-DPVR_PROSE_HINTS = ("详见", "参见", "说明", "备注", "附件", "附页", "同上")
 DPVR_PASS_CONCLUSIONS = InSetExpect(allowed=("符合", "通过", "合格", "P", "pass"), case_insensitive=True)
 DPVR_TEST_TYPES = InSetExpect(allowed=("DV", "PV", "DV测试", "DV阶段", "PV测试", "PV阶段"), case_insensitive=True)
-DPVR_PHASES = (("前", "试验前图片"), ("中", "试验中图片"), ("后", "试验后图片"))
 DPVR_COLUMNS: dict[str, ColumnBindSpec] = {
     "序号": _SERIAL_COLUMN,
     "试验报告编号": ColumnBindSpec(
@@ -854,145 +807,39 @@ def select_dpvr_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...],
 DPVR_SPEC = TableSpec(PpapDocumentType.DPVR, "试验报告", select_dpvr_sheets, DPVR_COLUMNS, _DPVR_STOP, "试验")
 
 
-def n07_1(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    quotes = QUOTES["N07:1"]
-    with open_carrier_workbook(doc, doc_type=PpapDocumentType.DPVR) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="试验报告表格读取", preferred_quotes=quotes.rule)
-        found = Findings(carrier, rule_text, quotes)
-        sheets, scope = select_dpvr_sheets(carrier)
-        if not sheets:
-            found.defect("sheet", "须有试验报告工作表", "未找到试验报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
-            return found.finish("")
-        required = ("序号", "试验报告编号")
-        columns = {role: DPVR_COLUMNS[role] for role in (*required, "试验类型", "实际试验结果")}
-        tables = [read_table(carrier, sheet, columns, required, stop_tokens=_DPVR_STOP) for sheet in sheets]
-        label_keys = {squash(label) for label in DPVR_NUMBER_LABELS}
-        spec = {"报告编号": FieldBindSpec(DPVR_NUMBER_LABELS, directions=("inline", "right"), max_offset=8)}
-        fields: list[tuple[Worksheet, RawFact[Any]]] = []
-        for table in tables:
-            last_row = table.header_row - 1 if table.header_row else 20
-            if last_row < 1:
-                continue
-            header, _ = carrier.bind_fields(table.sheet, spec, max_rows=last_row, max_cols=40, search_area="header")
-            fact = header["报告编号"]
-            if not isinstance(fact, MissingSlot):
-                fields.append((table.sheet, fact))
-        if fields:
-            # A report-level number above the item table decides the clause; the item table is then not needed.
-            for sheet, fact in fields:
-                if isinstance(fact, Unread):
-                    found.gap(f"{sheet.title}!number", f"工作表“{sheet.title}”报告编号字段", fact.reason, (fact.source,) if fact.source is not None else ())
-                elif isinstance(fact, Read):
-                    found.checked += 1
-                    found.witness(fact.source)
-                    empty = is_blank_token(fact.raw, blank_tokens=_BLANK_PLACEHOLDERS) or squash(fact.raw) in label_keys
-                    if empty:
-                        found.blank(
-                            f"{sheet.title}!number", "报告编号", fact.source, tokens=(*_BLANK_PLACEHOLDERS, *DPVR_NUMBER_LABELS), observation=f"工作表“{sheet.title}”表格上方的报告编号字段内容为空"
-                        )
-            return found.finish("试验报告表格上方的报告编号字段已填写。")
-        tokens = (*_BLANK_PLACEHOLDERS, *DPVR_NUMBER_LABELS)
-        check_tables(found, tables, DPVR_SPEC, scope, filled_check(("试验报告编号",), tokens=tokens), required=required)
-        return found.finish("各试验项的报告编号均已填写。")
+def report_numbers(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    found = Findings(carrier, rule, QUOTES["N07:1"])
+    sheets, scope = select_dpvr_sheets(carrier)
+    if not sheets:
+        return SelectedFields(((role, MissingSlot(scope)),))
+    required = ("序号", "试验报告编号")
+    columns = {role: DPVR_COLUMNS[role] for role in (*required, "试验类型", "实际试验结果")}
+    tables = [read_table(carrier, sheet, columns, required, stop_tokens=_DPVR_STOP) for sheet in sheets]
+    spec = {"报告编号": FieldBindSpec(NUMBER_LABELS, directions=("inline", "right"), max_offset=8)}
+    fields: list[tuple[Worksheet, RawFact[Any]]] = []
+    for table in tables:
+        last_row = table.header_row - 1 if table.header_row else 20
+        if last_row < 1:
+            continue
+        header, _ = carrier.bind_fields(table.sheet, spec, max_rows=last_row, max_cols=40, search_area="header")
+        fact = header["报告编号"]
+        if not isinstance(fact, MissingSlot):
+            fields.append((table.sheet, fact))
+    if fields:
+        return SelectedFields(tuple((f"{sheet.title}!number", fact) for sheet, fact in fields))
+    entries: list[tuple[str, RawFact[Any]]] = []
+
+    def collect(_found: Findings, table: TableRead, row: DetailRow) -> None:
+        entries.append((f"{table.sheet.title}!R{row.row_index}!number", row.fields["试验报告编号"]))
+
+    check_tables(found, tables, DPVR_SPEC, scope, collect, required=required)
+    return SelectedFields(tuple(entries), tuple(found.outcomes))
 
 
-def _image_data(image: Any) -> bytes | None:
-    getter = getattr(image, "_data", None)
-    if not callable(getter):
-        return None
-    try:
-        data = getter()
-    except Exception:
-        return None
-    return bytes(data) if data else None
-
-
-def n07_4(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    quotes = QUOTES["N07:4"]
-    if doc.path.suffix.lower() == ".pdf":
-        from typing import cast
-
-        from documents.model_access import ModelUnavailable
-
-        from audit.clauses import quote_clause
-        from audit.engine.checkers.pdf_presence import read_pdf_presence
-        from audit.tools.read import evidence_source
-
-        audit = AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
-        cache = cast(dict[Any, Any], doc.read_cache).setdefault("nio-dpvr-pdf-seal", {})
-        fallback = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan())
-        witnessed: list[tuple[Any, str, bool]] = []
-
-        def witness(locator: Any, excerpt: str, **kwargs: Any) -> None:
-            witnessed.append((locator, excerpt, bool(kwargs.get("visual", False))))
-
-        try:
-            present = read_pdf_presence(audit, field="seal", description="页面上是否有实际印章（红章、公章、专用章或签章）", witness=witness, operation="dpvr_seal", cache=cache)
-        except Exception as exc:
-            if (isinstance(exc, ModelUnavailable) and exc.code in ModelUnavailable.UNGRANTED) or type(exc).__name__ == "VisualFactsUnavailable" or getattr(exc, "status", None) == "UNABLE":
-                gap = UnreadGap(point_id="seal", scope_label="原PDF印章", reason="原PDF印章尚不能确认，请核对原件", sources=(fallback,))
-                return ClauseProof(outcomes=(Undetermined(gap=gap),))
-            raise UnreadableOriginal("原件模型请求失败或结果尚未确认，尚未取得业务结论。", None) from exc
-        sources: list[EvidenceSource] = []
-        for locator, excerpt, visual in witnessed:
-            if isinstance(locator, Mapping) and (locator.get("observed_value") is True or locator.get("element") == "seal" or present is not True):
-                src = evidence_source(doc.file_version_id, locator, excerpt, visual=visual)
-                if src not in sources:
-                    sources.append(src)
-        cited = tuple(sources) or (fallback,)
-        scope = ReadScope(total=1, checked=1, searched_sources=cited)
-        if present is True:
-            return ClauseProof(outcomes=(Met(witnesses=cited, summary="原PDF检测到实际印章。"),), scope=scope)
-        if present is False:
-            defect = ScopeDefect(
-                point_id="seal",
-                requirement="文件中须包含印章",
-                observation="完整原PDF中未检测到印章",
-                rule_quote=quote_clause(rule_text, *quotes.rule),
-                scope=scope,
-                sources=cited,
-            )
-            return ClauseProof(outcomes=(Violated(defect=defect),), scope=scope)
-        gap = UnreadGap(point_id="seal", scope_label="原PDF印章", reason="原PDF印章尚不能确认，请核对原件", sources=cited)
-        return ClauseProof(outcomes=(Undetermined(gap=gap),), scope=scope)
-    with open_carrier_workbook(doc, doc_type=PpapDocumentType.DPVR) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="试验报告印章检查", preferred_quotes=quotes.rule)
-        found = Findings(carrier, rule_text, quotes)
-        sheets, scope = select_dpvr_sheets(carrier)
-        if not sheets:
-            found.defect("sheet", "须有试验报告工作表", "未找到试验报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
-            return found.finish("")
-        from documents.images.detectors import detect_seal
-
-        failures: list[tuple[Worksheet, str]] = []
-        examined = 0
-        for sheet in sheets:
-            for picture in sheet_pictures(sheet):
-                data = _image_data(picture.image)
-                if data is None:
-                    continue
-                examined += 1
-                try:
-                    present = detect_seal("data:image/jpeg;base64," + base64.b64encode(data).decode("ascii"))
-                except Exception as exc:
-                    failures.append((sheet, type(exc).__name__))
-                    continue
-                if present:
-                    found.checked = 1
-                    found.witness(picture_source(carrier, sheet, picture))
-                    return found.finish(f"工作表“{sheet.title}”检测到印章。")
-        for sheet, reason in failures:
-            found.gap(f"{sheet.title}!seal", f"工作表“{sheet.title}”的图片", f"图片未能完成印章识别（{reason}），尚不能确认是否有印章", (SheetView(carrier, sheet).head(),))
-        if not failures:
-            found.defect("seal", "文件中须包含印章", f"已检查{len(sheets)}个试验报告工作表中的{examined}张图片，未检测到印章", *(SheetView(carrier, sheet).head() for sheet in sheets[:5]))
-        return found.finish("")
-
-
-def n07_5(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
+def n07_5(query: SearchInput[PhasePictures]) -> ClauseProof | PreparedProof:
+    doc, rule_text = query.doc, query.rule
     quotes = QUOTES["N07:5"]
-    phase_roles = tuple(role for _, role in DPVR_PHASES)
+    phase_roles = tuple(role for _, role in query.obligation.phases)
     with open_carrier_workbook(doc, doc_type=PpapDocumentType.DPVR) as carrier:
         if carrier.issue is not None:
             return issue_proof(carrier, rule_text=rule_text, requirement="试验阶段图片检查", preferred_quotes=quotes.rule)
@@ -1016,7 +863,7 @@ def n07_5(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
             row_min = min(row.row_index for row in table.rows)
             row_max = max(sheet.max_row or 1, max(row.row_index for row in table.rows))
             missing: list[str] = []
-            for phase, role in DPVR_PHASES:
+            for phase, role in query.obligation.phases:
                 column = table.columns.get(role)
                 hits = pictures_in(pictures, row_min=row_min, row_max=row_max, col_min=column, col_max=column) if column is not None else []
                 if hits:
@@ -1028,27 +875,12 @@ def n07_5(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
             if not missing:
                 continue
             names = "、".join(f"试验{phase}" for phase in missing)
-            where = tuple(table.headers[role] for phase, role in DPVR_PHASES if phase in missing and role in table.headers) or (table.search or SheetView(carrier, sheet).head(),)
+            where = tuple(table.headers[role] for phase, role in query.obligation.phases if phase in missing and role in table.headers) or (table.search or SheetView(carrier, sheet).head(),)
             if unplaced:
                 found.gap(f"{title}!pictures", f"工作表“{title}”的试验阶段图片", f"缺少{names}阶段图片，且有{unplaced}张图片无法定位到单元格，不能确认试验阶段图片", where)
             else:
                 found.defect(f"{title}!pictures", f"工作表“{title}”须有试验前、试验中、试验后的图片", f"工作表“{title}”缺少{names}阶段图片（该阶段图片列下没有图片）", *where)
         return found.finish("各试验报告工作表均有试验前、试验中、试验后的图片。")
-
-
-def _sample_check(found: Findings, table: TableRead, row: DetailRow) -> None:
-    role = "试验样本描述" if "试验样本描述" in table.columns else "数量"
-    fact = found.fact(table, row, role)
-    if fact is None:
-        return
-    base, label = f"{table.sheet.title}!R{row.row_index}!{role}", f"{row_tag(row)}“{role}”"
-    tokens = (*_BLANK_PLACEHOLDERS, *DPVR_SAMPLE_LABELS)
-    if is_blank_token(fact.raw, blank_tokens=tokens):
-        found.blank(base, label, fact.source, tokens=tokens)
-        return
-    value = "".join(text_of(fact.raw).split())
-    if any(hint in value for hint in DPVR_PROSE_HINTS) and not re.search(r"\d", value):
-        found.defect(base, f"“{role}”须填写样品数量", f"{label}为“{value}”，是说明文字而不是数量", fact.source)
 
 
 def _has_sample_column(found: Findings, table: TableRead) -> bool:
@@ -1065,19 +897,16 @@ def _has_sample_column(found: Findings, table: TableRead) -> bool:
     return False
 
 
-def n07_6(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_table(
-        doc,
-        rule_text,
-        DPVR_SPEC,
-        QUOTES["N07:6"],
-        ("序号",),
-        _sample_check,
-        summary="各试验项的样品数量或样本数量均已填写。",
-        each_sheet_needs_rows=True,
-        optional=("试验样本描述", "数量"),
-        sheet_check=_has_sample_column,
-    )
+def sample_quantities(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    found = Findings(carrier, rule, QUOTES["N07:6"])
+    entries: list[tuple[str, RawFact[Any]]] = []
+
+    def collect(_found: Findings, table: TableRead, row: DetailRow) -> None:
+        column = "试验样本描述" if "试验样本描述" in table.columns else "数量"
+        entries.append((f"{table.sheet.title}!R{row.row_index}!{column}", row.fields[column]))
+
+    _select_table_rows(found, DPVR_SPEC, ("序号",), collect, each_sheet_needs_rows=True, optional=("试验样本描述", "数量"), sheet_check=_has_sample_column)
+    return SelectedFields(tuple(entries), tuple(found.outcomes))
 
 
 # ── N11 检具验收报告 ───────────────────────────────────────────────────────────────────────────────
@@ -1111,12 +940,9 @@ FIXTURE_LIST_COLUMNS: dict[str, ColumnBindSpec] = {
     "检具数量": ColumnBindSpec(("检具数量",)),
     "备注": ColumnBindSpec(("备注", "remark")),
 }
-FIXTURE_NEGATIVE = ("不合格", "未完成", "非完成")
-FIXTURE_SELECTED = ("√", "✔", "☑", "✅")
 FIXTURE_RESPONSIBLE_NAME = re.compile(r"检具(?:认可)?负责人\s*[:：]?\s*([^\s_,，。;；:：]{2,40})", re.IGNORECASE)
 FIXTURE_NAME_PLACEHOLDERS = frozenset({"负责人", "姓名", "签名", "name", "none", "nan"})
 FIXTURE_CONCLUSION_BOILERPLATE = re.compile(r"[（）()]+|认可状态及后续是否有行动措施")
-FIXTURE_MODEL_CODE = re.compile(r"[A-Za-z]{1,5}\d{1,4}项目检具清单")
 
 
 def _select_none(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
@@ -1231,15 +1057,6 @@ def read_conclusion(view: SheetView) -> tuple[Cell | None, list[Cell], str]:
     return label, [cell for cell in candidates if not cell.blank], FIXTURE_CONCLUSION_BOILERPLATE.sub("", merged).strip()
 
 
-def _status_negative_checked(text: str) -> bool:
-    lowered = text.lower()
-    return any(word in lowered for word in FIXTURE_NEGATIVE) and any(mark in lowered for mark in FIXTURE_SELECTED)
-
-
-def _fixture_issue(carrier: CarrierWorkbook, rule_text: str, quotes: Quotes) -> ClauseProof:
-    return issue_proof(carrier, rule_text=rule_text, requirement="检具验收报告表格读取", preferred_quotes=quotes.rule)
-
-
 def _check_report_fields(found: Findings, view: SheetView) -> None:
     for role, aliases in FIXTURE_REPORT_FIELDS.items():
         _check_field(found, view, role, aliases)
@@ -1288,12 +1105,12 @@ def _check_attachment_states(found: Findings, items: Sequence[Attachment]) -> No
             found.witness(entry.status.source)
 
 
-def _check_fixture_list(found: Findings, carrier: CarrierWorkbook, sheet: Worksheet) -> None:
+def _check_fixture_list(found: Findings, carrier: CarrierWorkbook, sheet: Worksheet, obligation: FixtureList) -> None:
     columns = {role: FIXTURE_LIST_COLUMNS[role] for role in (*FIXTURE_LIST_ROLES, "备注")}
     table = read_table(carrier, sheet, columns, FIXTURE_LIST_ROLES, header_max_row=20, max_cols=30, anchor_columns=("序号",), row_filter=None, inherit_merged=False)
     if table_problem(found, table, FIXTURE_LIST_SPEC):
         return
-    if not table.rows:
+    if obligation.require_numbered_row and not table.rows:
         found.defect(f"{sheet.title}!rows", "检具清单须有“序号”有内容的行", f"检具清单“{sheet.title}”中没有任何“序号”有内容的行", table.search or SheetView(carrier, sheet).head(), kind="rows")
         return
     check = filled_check(FIXTURE_LIST_FILLED, tokens=())
@@ -1303,110 +1120,69 @@ def _check_fixture_list(found: Findings, carrier: CarrierWorkbook, sheet: Worksh
     found.witness(*(table.headers[role] for role in FIXTURE_LIST_ROLES if role in table.headers))
 
 
-def n11_1(doc: Original, batch: GroupContextInput, rule_text: str) -> ClauseProof | PreparedProof:
+def n11_1(carrier: CarrierWorkbook, rule_text: str, obligation: FixtureList) -> ClauseProof | PreparedProof:
     quotes = QUOTES["N11:1"]
-    with ExitStack() as stack:
-        carrier = _open_fixture(stack, doc)
-        if carrier is None or carrier.issue is not None:
-            return fixture_pdf_proof(doc, batch, rule_text, attachments=False, customer="nio")
-        found = Findings(carrier, rule_text, quotes)
-        sel = fixture_sheets(carrier)
-        list_sheet = _unique_sheet(found, sel.lists, sel.scope, "检具清单")
-        report_sheet = _unique_sheet(found, sel.reports, sel.scope, "检具认可报告")
-        if report_sheet is not None:
-            view = SheetView(carrier, report_sheet)
-            _check_report_fields(found, view)
-            head, items = read_attachments(view)
-            if head is None or not items:
-                found.defect("report!attachments", "检具认可报告的“所附文件”区域须列有文件", "“所附文件”区域找不到或没有任何文件", head.source if head is not None else view.head(80, 12))
-            else:
-                _check_attachment_states(found, items)
-            label, cells, conclusion = read_conclusion(view)
-            if label is None:
-                found.defect("report!结论", "检具认可报告须有“结论”内容", "检具认可报告中找不到“结论”字段", view.head(80, 12))
-            elif not conclusion or conclusion.lower() in {"na", "n/a", "none", "nan"}:
-                found.defect("report!结论", "“结论”内容不得为空", "检具认可结论为空（只有“NA”或模板提示不算填写）", label.source, *(cell.source for cell in cells))
-            else:
-                found.witness(label.source, *(cell.source for cell in cells))
-        if list_sheet is not None:
-            _check_fixture_list(found, carrier, list_sheet)
-        return found.finish("检具认可报告的各字段、所附文件状态和结论，以及检具清单的各序号行均已填写。")
-
-
-def n11_2(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    quotes = QUOTES["N11:2"]
-    with open_carrier_workbook(doc, doc_type=PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT) as carrier:
-        if carrier.issue is not None:
-            return _fixture_issue(carrier, rule_text, quotes)
-        found = Findings(carrier, rule_text, quotes)
-        sel = fixture_sheets(carrier)
-        sheet = _unique_sheet(found, sel.lists, sel.scope, "检具清单")
-        if sheet is None:
-            return found.finish("")
-        view = SheetView(carrier, sheet)
-        title = next((cell for cell in view.anchors(max_rows=12, max_cols=12) if "项目检具清单" in squash(cell.text)), None)
-        if title is None:
-            found.defect("title", "检具清单须有含“项目检具清单”的标题", "检具清单左上部（前12行、前12列）找不到含“项目检具清单”的标题", view.head(12, 12), kind="sheet")
-            return found.finish("")
-        found.checked = 1
-        found.witness(title.source)
-        row_text = "".join(squash(view.text(title.row, col)) for col in range(1, min(view.max_col, 24) + 1))
-        if not FIXTURE_MODEL_CODE.search(squash(title.text)) and not FIXTURE_MODEL_CODE.search(row_text):
-            found.defect("title", "“项目检具清单”之前须是车型代号（如“W04”）", f"标题“{title.text.strip()}”中“项目检具清单”之前不是车型代号（1至5个英文字母加1至4位数字）", title.source)
-        return found.finish("检具清单标题“项目检具清单”之前是车型代号。")
-
-
-def n11_3(doc: Original, batch: GroupContextInput, rule_text: str) -> ClauseProof | PreparedProof:
-    quotes = QUOTES["N11:3"]
-    with ExitStack() as stack:
-        carrier = _open_fixture(stack, doc)
-        if carrier is None or carrier.issue is not None:
-            return fixture_pdf_proof(doc, batch, rule_text, attachments=True, customer="nio")
-        found = Findings(carrier, rule_text, quotes)
-        sel = fixture_sheets(carrier)
-        report_sheet = _unique_sheet(found, sel.reports, sel.scope, "检具认可报告")
-        if report_sheet is None:
-            return found.finish("")
+    found = Findings(carrier, rule_text, quotes)
+    sel = fixture_sheets(carrier)
+    list_sheet = _unique_sheet(found, sel.lists, sel.scope, "检具清单")
+    report_sheet = _unique_sheet(found, sel.reports, sel.scope, "检具认可报告")
+    if report_sheet is not None:
         view = SheetView(carrier, report_sheet)
+        _check_report_fields(found, view)
         head, items = read_attachments(view)
         if head is None or not items:
-            found.defect("report!attachments", "检具认可报告的“所附文件”区域须列有文件", "“所附文件”区域找不到或没有任何文件", head.source if head is not None else view.head(80, 12), kind="rows")
-            return found.finish("")
-        found.checked = len(items)
-        failing: list[Attachment] = []
-        for entry in items:
-            if entry.status is None:
-                continue
-            if entry.status.unread:
-                found.gap(f"report!attachment!{entry.item.row}", f"所附文件“{entry.item.text.strip()}”的状态", entry.status.unread, (entry.status.source,))
-            elif _status_negative_checked(entry.status.text):
-                failing.append(entry)
-        found.witness(head.source, *(entry.item.source for entry in items[:5]))
-        if not failing:
-            return found.finish("所附文件中没有勾选“不合格”或“未完成”的文件。")
-        label, cells, conclusion = read_conclusion(view)
-        evidence = [*(entry.status.source for entry in failing if entry.status is not None), *([label.source] if label is not None else []), *(cell.source for cell in cells)]
-        if label is None or not conclusion:
-            first = failing[0]
-            found.defect(
-                "report!结论",
-                "所附文件勾选“不合格”或“未完成”时，“结论”内容不得为空",
-                f"所附文件“{first.item.text.strip()}”勾选了不合格或未完成，但“结论”区域没有内容",
-                *evidence,
-            )
+            found.defect("report!attachments", "检具认可报告的“所附文件”区域须列有文件", "“所附文件”区域找不到或没有任何文件", head.source if head is not None else view.head(80, 12))
         else:
-            found.witness(*evidence)
-        return found.finish("所附文件勾选“不合格”或“未完成”的，“结论”区域均有内容。")
+            _check_attachment_states(found, items)
+        label, cells, conclusion = read_conclusion(view)
+        if label is None:
+            found.defect("report!结论", "检具认可报告须有“结论”内容", "检具认可报告中找不到“结论”字段", view.head(80, 12))
+        elif not conclusion or conclusion.lower() in {"na", "n/a", "none", "nan"}:
+            found.defect("report!结论", "“结论”内容不得为空", "检具认可结论为空（只有“NA”或模板提示不算填写）", label.source, *(cell.source for cell in cells))
+        else:
+            found.witness(label.source, *(cell.source for cell in cells))
+    if list_sheet is not None:
+        _check_fixture_list(found, carrier, list_sheet, obligation)
+    return found.finish("检具认可报告的各字段、所附文件状态和结论，以及检具清单的各序号行均已填写。")
 
 
-def _open_fixture(stack: ExitStack, doc: Original) -> CarrierWorkbook | None:
-    """The workbook of an Excel original or a confirmed PDF conversion; a PDF whose conversion failed is read visually instead."""
-    try:
-        return stack.enter_context(open_carrier_workbook(doc, doc_type=PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT))
-    except UnreadableOriginal:
-        if doc.path.suffix.lower() == ".pdf":
-            return None
-        raise
+def n11_3(carrier: CarrierWorkbook, rule_text: str, obligation: AttachmentConclusion) -> ClauseProof | PreparedProof:
+    quotes = QUOTES["N11:3"]
+    found = Findings(carrier, rule_text, quotes)
+    sel = fixture_sheets(carrier)
+    report_sheet = _unique_sheet(found, sel.reports, sel.scope, "检具认可报告")
+    if report_sheet is None:
+        return found.finish("")
+    view = SheetView(carrier, report_sheet)
+    head, items = read_attachments(view)
+    if head is None or not items:
+        found.defect("report!attachments", "检具认可报告的“所附文件”区域须列有文件", "“所附文件”区域找不到或没有任何文件", head.source if head is not None else view.head(80, 12), kind="rows")
+        return found.finish("")
+    found.checked = len(items)
+    failing: list[Attachment] = []
+    for entry in items:
+        if entry.status is None:
+            continue
+        if entry.status.unread:
+            found.gap(f"report!attachment!{entry.item.row}", f"所附文件“{entry.item.text.strip()}”的状态", entry.status.unread, (entry.status.source,))
+        elif obligation.triggered(entry.status.text):
+            failing.append(entry)
+    found.witness(head.source, *(entry.item.source for entry in items[:5]))
+    if not failing:
+        return found.finish("所附文件中没有勾选“不合格”或“未完成”的文件。")
+    label, cells, conclusion = read_conclusion(view)
+    evidence = [*(entry.status.source for entry in failing if entry.status is not None), *([label.source] if label is not None else []), *(cell.source for cell in cells)]
+    if label is None or not conclusion:
+        first = failing[0]
+        found.defect(
+            "report!结论",
+            "所附文件勾选“不合格”或“未完成”时，“结论”内容不得为空",
+            f"所附文件“{first.item.text.strip()}”勾选了不合格或未完成，但“结论”区域没有内容",
+            *evidence,
+        )
+    else:
+        found.witness(*evidence)
+    return found.finish("所附文件勾选“不合格”或“未完成”的，“结论”区域均有内容。")
 
 
 # ── N12 模具验收报告 ───────────────────────────────────────────────────────────────────────────────
@@ -1465,7 +1241,6 @@ TOOLING_FILLED = (
     "模具备件准备充分",
 )
 TOOLING_REQUIRED = ("工艺类型", *TOOLING_FILLED[:4], *TOOLING_GROUPS, *TOOLING_FILLED[4:])
-TOOLING_DIMENSION = re.compile(r"\d+(\.\d+)?×\d+(\.\d+)?×\d+(\.\d+)?")
 
 
 def select_tooling_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
@@ -1556,84 +1331,37 @@ def tooling_rows(layout: ToolingLayout, process_col: int, start_row: int, last_c
         yield row
 
 
-def run_tooling(
-    doc: Original,
-    rule_text: str,
-    quotes: Quotes,
-    roles: Sequence[str],
-    visit: Callable[[Findings, ToolingLayout, int], None],
-    *,
-    summary: str,
-) -> ClauseProof | PreparedProof:
-    """Visit every “工艺类型” row of every tooling sheet; a sheet without the wanted columns or without such a row is a defect."""
-    with open_carrier_workbook(doc, doc_type=PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="模具验收报告表格读取", preferred_quotes=quotes.rule)
-        found = Findings(carrier, rule_text, quotes)
-        sheets, scope = select_tooling_sheets(carrier)
-        if not sheets:
-            found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
-            return found.finish(summary)
-        for sheet in sheets:
-            view = SheetView(carrier, sheet)
-            layout = tooling_layout(view, roles)
-            title = sheet.title
-            if layout.missing:
-                found.defect(
-                    f"{title}!columns", f"模具验收报告须含{'、'.join(f'“{role}”' for role in roles[:3])}等列", f"工作表“{title}”未找到列：{'、'.join(layout.missing)}", view.head(60, 40), kind="column"
-                )
-                continue
-            last_col = max(layout.col(role) for role in roles)
-            rows = list(tooling_rows(layout, layout.col("工艺类型"), layout.start_row(roles), last_col))
-            if not rows:
-                found.defect(f"{title}!rows", f"工作表“{title}”须有“工艺类型”有内容的数据行", f"工作表“{title}”未找到任何有效的工艺类型数据行", view.head(60, 40), kind="rows")
-                continue
-            found.witness(*(layout.header[role].source for role in roles[:6]))
-            for row in rows:
-                found.checked += 1
-                visit(found, layout, row)
-        return found.finish(summary)
+def _tooling_fact(cell: Cell) -> Read[Any] | Unread:
+    return Unread(cell.unread, cell.source) if cell.unread else Read(cell.value, cell.source)
 
 
-def _filled_cells(roles: Sequence[str]) -> Callable[[Findings, ToolingLayout, int], None]:
-    def visit(found: Findings, layout: ToolingLayout, row: int) -> None:
-        view = layout.view
-        process = view.cell(row, layout.col("工艺类型"))
-        found.witness(process.source)
-        for role in roles:
-            cell = view.cell(row, layout.col(role))
-            base = f"{view.ws.title}!R{row}!{role}"
-            label = f"工艺类型“{process.text.strip()}”（第{row}行）“{role}”"
-            if cell.unread:
-                found.gap(base, label, cell.unread, (cell.source,))
-            elif cell.blank:
-                found.blank(base, label, cell.source)
-
-    return visit
-
-
-def n12_2(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_tooling(doc, rule_text, QUOTES["N12:2"], TOOLING_REQUIRED, _filled_cells(TOOLING_FILLED), summary="模具验收报告各工艺类型行的关键列均已填写。")
-
-
-def _dimension_cell(found: Findings, layout: ToolingLayout, row: int) -> None:
-    view = layout.view
-    cell = view.cell(row, layout.col("模具设计尺寸"))
-    process = view.text(row, layout.col("工艺类型")).strip()
-    base = f"{view.ws.title}!R{row}!模具设计尺寸"
-    label = f"工艺类型“{process}”（第{row}行）“模具设计尺寸”"
-    if cell.unread:
-        found.gap(base, label, cell.unread, (cell.source,))
-    elif cell.blank:
-        found.blank(base, label, cell.source)
-    elif not TOOLING_DIMENSION.fullmatch("".join(cell.text.split())):
-        found.defect(base, "“模具设计尺寸”须按“长×宽×高”写数字（乘号为“×”，不带单位）", f"{label}为“{cell.text.strip()}”，不是数字×数字×数字", cell.source)
-    else:
-        found.witness(cell.source)
-
-
-def n12_3(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    return run_tooling(doc, rule_text, QUOTES["N12:3"], ("工艺类型", "模具设计尺寸"), _dimension_cell, summary="模具设计尺寸均按“长×宽×高”填写。")
+def tooling_items(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    dimensions = "模具设计尺寸" in columns
+    roles = columns if dimensions else TOOLING_REQUIRED
+    found = Findings(carrier, rule, QUOTES["N12:3" if dimensions else "N12:2"])
+    entries: list[tuple[str, DetailRow]] = []
+    sheets, scope = select_tooling_sheets(carrier)
+    if not sheets:
+        found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
+        return SelectedRows((), tuple(found.outcomes))
+    for sheet in sheets:
+        view = SheetView(carrier, sheet)
+        layout = tooling_layout(view, roles)
+        title = sheet.title
+        if layout.missing:
+            found.defect(
+                f"{title}!columns", f"模具验收报告须含{'、'.join(f'“{role}”' for role in roles[:3])}等列", f"工作表“{title}”未找到列：{'、'.join(layout.missing)}", view.head(60, 40), kind="column"
+            )
+            continue
+        last_col = max(layout.col(role) for role in roles)
+        rows = list(tooling_rows(layout, layout.col("工艺类型"), layout.start_row(roles), last_col))
+        if not rows:
+            found.defect(f"{title}!rows", f"工作表“{title}”须有“工艺类型”有内容的数据行", f"工作表“{title}”未找到任何有效的工艺类型数据行", view.head(60, 40), kind="rows")
+            continue
+        for row in rows:
+            facts = {role: _tooling_fact(view.cell(row, layout.col(role))) for role in columns}
+            entries.append((f"{title}!R{row}", DetailRow(row, facts, {})))
+    return SelectedRows(tuple(entries), tuple(found.outcomes))
 
 
 def _head_label(carrier: CarrierWorkbook, sheets: Sequence[Worksheet], aliases: Sequence[str], *, max_rows: int = 120, max_cols: int = 40) -> tuple[SheetView, Cell] | None:
@@ -1645,117 +1373,66 @@ def _head_label(carrier: CarrierWorkbook, sheets: Sequence[Worksheet], aliases: 
     return None
 
 
-def n12_1(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    quotes = QUOTES["N12:1"]
-    fields = (("零件供应商名称", ("零件供应商名称(Supplier name)", "零件供应商名称"), 4), ("提交日期", ("提交日期(Submit date)", "提交日期"), 3))
-    with open_carrier_workbook(doc, doc_type=PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="模具验收报告表格读取", preferred_quotes=quotes.rule)
-        found = Findings(carrier, rule_text, quotes)
-        sheets, scope = select_tooling_sheets(carrier)
-        if not sheets:
-            found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
-            return found.finish("")
-        for role, aliases, reach in fields:
-            base = f"head!{role}"
-            hit = _head_label(carrier, sheets, aliases)
-            if hit is None:
-                found.defect(base, f"模具验收报告须有“{role}”字段", f"模具验收报告中找不到“{role}”字段", *scope.searched_sources, kind="column")
-                continue
-            view, label = hit
-            value = first_right(view, label, reach)
-            if value is not None and value.unread:
-                found.gap(base, f"“{role}”字段", value.unread, (value.source,))
-                continue
-            found.checked += 1
-            if value is None:
-                found.blank(base, f"“{role}”", label.source, observation=f"“{role}”字段右侧{reach}格内没有内容")
-            else:
-                found.witness(label.source, value.source)
-        return found.finish("零件供应商名称和提交日期均已填写。")
+TOOLING_FIELDS = {"零件供应商名称": (("零件供应商名称(Supplier name)", "零件供应商名称"), 4), "提交日期": (("提交日期(Submit date)", "提交日期"), 3)}
 
 
-def n12_4(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    quotes = QUOTES["N12:4"]
-    with open_carrier_workbook(doc, doc_type=PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="模具验收报告表格读取", preferred_quotes=quotes.rule)
-        found = Findings(carrier, rule_text, quotes)
-        sheets, scope = select_tooling_sheets(carrier)
-        if not sheets:
-            found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
-            return found.finish("")
-        with_column: list[tuple[Worksheet, SheetView]] = []
-        unplaced = 0
-        for sheet in sheets:
-            view = SheetView(carrier, sheet)
-            layout = tooling_layout(view, ("实物照片",))
-            if layout.missing:
-                continue
-            with_column.append((sheet, view))
-            pictures = sheet_pictures(sheet)
-            start = layout.start_row(("实物照片",))
-            col = layout.col("实物照片")
-            hits = pictures_in(pictures, row_min=start, row_max=max(sheet.max_row or 1, start), col_min=col, col_max=col)
-            if hits:
-                found.checked = 1
-                found.witness(layout.header["实物照片"].source, picture_source(carrier, sheet, hits[0]))
-                return found.finish(f"工作表“{sheet.title}”的“实物照片”列下有图片。")
-            unplaced += sum(1 for picture in pictures if picture.box is None)
-        if not with_column:
-            found.defect("column", "模具验收报告须有“实物照片”列", "模具验收报告各工作表中均未找到“实物照片”列", *scope.searched_sources, kind="column")
-        elif unplaced:
-            found.gap(
-                "pictures", "“实物照片”列下的图片", f"“实物照片”列下没有可定位的图片，且有{unplaced}张图片无法定位到单元格，不能确认列下是否有图片", [view.head(60, 40) for _, view in with_column[:5]]
-            )
+def tooling_header_fields(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
+    sheets, scope = select_tooling_sheets(carrier)
+    facts: dict[str, RawFact[Any]] = {}
+    for role in roles:
+        aliases, reach = TOOLING_FIELDS[role]
+        hit = _head_label(carrier, sheets, aliases)
+        if not hit:
+            facts[role] = MissingSlot(scope)
+            continue
+        view, label = hit
+        value = first_right(view, label, reach)
+        if value is None:
+            facts[role] = MissingSlot(ReadScope(total=1, checked=1, searched_sources=(label.source,)))
+        elif value.unread:
+            facts[role] = Unread(value.unread, value.source)
         else:
-            found.defect("pictures", "“实物照片”列下须至少有一张图片", "各模具验收报告工作表的“实物照片”列表头以下均没有图片", *(view.head(60, 40) for _, view in with_column[:5]))
-        return found.finish("")
+            facts[role] = Read(value.value, value.source, label.source)
+    return facts
 
 
-def _is_signature_placeholder(text: str) -> bool:
-    return "签名" in text and any(word in text for word in ("管理部门", "负责人", "合作伙伴"))
+def _picture_area(view: SheetView, label: Cell, first_row: int, last_row: int, first_col: int, last_col: int) -> PictureArea:
+    pictures = sheet_pictures(view.ws)
+    hits = pictures_in(pictures, row_min=first_row, row_max=last_row, col_min=first_col, col_max=last_col)
+    image = picture_source(view.carrier, view.ws, hits[0]) if hits else None
+    error = "有图片无法定位到单元格" if any(p.box is None for p in pictures) else None
+    return PictureArea(label.source, image, error)
 
 
-def n12_5(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
-    quotes = QUOTES["N12:5"]
-    fields = (("编制", ("编制Edit：", "编制Edit", "编制")), ("审核", ("审核Check：", "审核Check", "审核")))
-    with open_carrier_workbook(doc, doc_type=PpapDocumentType.TOOLING_APPROVAL_REPORT) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="模具验收报告表格读取", preferred_quotes=quotes.rule)
-        found = Findings(carrier, rule_text, quotes)
-        sheets, scope = select_tooling_sheets(carrier)
-        if not sheets:
-            found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
-            return found.finish("")
-        for role, aliases in fields:
-            base = f"head!{role}"
-            hit = _head_label(carrier, sheets, aliases)
-            if hit is None:
-                found.defect(base, f"模具验收报告须有“{role}”字段", f"模具验收报告中找不到“{role}”字段", *scope.searched_sources, kind="column")
-                continue
-            view, label = hit
-            value = first_right(view, label, 8)
-            if value is not None and value.unread:
-                found.gap(base, f"“{role}”字段", value.unread, (value.source,))
-                continue
-            found.checked += 1
-            if value is None:
-                found.blank(base, f"“{role}”", label.source, observation=f"“{role}”字段右侧8格内没有文字（即使有签名图片也算空）")
-                continue
-            if not _is_signature_placeholder(value.text):
-                found.witness(label.source, value.source)
-                continue
-            # A printed “签名” prompt counts only with a signature picture beside this field.
-            pictures = sheet_pictures(view.ws)
-            hits = pictures_in(pictures, row_min=max(1, label.row - 1), row_max=label.row + 1, col_min=label.col, col_max=label.col + 8)
-            if hits:
-                found.witness(label.source, value.source, picture_source(carrier, view.ws, hits[0]))
-            elif any(picture.box is None for picture in pictures):
-                found.gap(base, f"“{role}”的签名", "存在无法定位到单元格的图片，不能确认该栏是否已签名", (label.source, value.source))
-            else:
-                found.defect(base, f"“{role}”须有签名", f"“{role}”字段只有签名提示文字“{value.text.strip()}”，所在栏没有签名图片", label.source, value.source)
-        return found.finish("编制、审核均有内容或签名。")
+def tooling_photos(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, FormValue]:
+    (role,) = roles
+    sheets, scope = select_tooling_sheets(carrier)
+    areas = []
+    for sheet in sheets:
+        view = SheetView(carrier, sheet)
+        layout = tooling_layout(view, roles)
+        if not layout.missing:
+            start, col = layout.start_row(roles), layout.col(role)
+            areas.append(_picture_area(view, layout.header[role], start, max(view.max_row, start), col, col))
+    return {role: tuple(areas) or MissingSlot(scope)}
+
+
+def tooling_signatures(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, FormValue]:
+    sheets, scope = select_tooling_sheets(carrier)
+    aliases = {"编制": ("编制Edit：", "编制Edit", "编制"), "审核": ("审核Check：", "审核Check", "审核"), "批准": ("批准Approve：", "批准Approve", "批准")}
+    labels = {role: hit for role, names in aliases.items() if (hit := _head_label(carrier, sheets, names))}
+    result: dict[str, FormValue] = {}
+    for role in roles:
+        if role not in labels:
+            result[role] = MissingSlot(scope)
+            continue
+        view, label = labels[role]
+        stop = min((other.col - 1 for v, other in labels.values() if v.ws is view.ws and other.row == label.row and other.col > label.col), default=label.col + 8)
+        stop = min(stop, label.col + 8)
+        value = first_right(view, label, stop - view.span(label.row, label.col)[3])
+        area = _picture_area(view, label, max(1, label.row - 1), label.row + 1, label.col, stop)
+        result[role] = SignatureBox(area, _tooling_fact(value) if value else None)
+    return result
 
 
 def tooling_confirmations(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:

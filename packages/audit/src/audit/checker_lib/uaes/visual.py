@@ -18,8 +18,8 @@ from audit.clauses import ClauseReadError, read_failure
 from audit.contracts import AuditInput
 from audit.engine.rule_engine import ReadAbort
 from audit.engine.rule_engine.context import unable as unread_field
-from audit.models import ModelObservation
-from audit.tools.visual import Presence, VisualReadError, VisualReading, observe
+from audit.models import Locator, ModelObservation, PdfPage
+from audit.tools.visual import Presence, VisualReadError, VisualReading, observe, visual_frame
 
 
 def read_visual_fields(item: AuditInput, fields: dict[str, str], *, native: bool, existential_fields: Collection[str] = ()) -> tuple[VisualReading, ReadAbort | None]:
@@ -88,21 +88,27 @@ def picture_png(data: bytes | None) -> bytes | None:
 
 
 @overload
-def transcribe_field(image: bytes, prompt: str, schema: dict[str, Any], subject: str, *, output_correction: str | None = None) -> dict[str, Any]: ...
+def transcribe_field(
+    image: bytes, prompt: str, schema: dict[str, Any], subject: str, *, location: Locator | None = None, version: str | None = None, output_correction: str | None = None
+) -> dict[str, Any]: ...
 
 
 @overload
-def transcribe_field(image: bytes, prompt: str, schema: type[_Reading], subject: str, *, output_correction: str | None = None) -> _Reading: ...
+def transcribe_field(
+    image: bytes, prompt: str, schema: type[_Reading], subject: str, *, location: Locator | None = None, version: str | None = None, output_correction: str | None = None
+) -> _Reading: ...
 
 
-def transcribe_field(image: bytes, prompt: str, schema: dict[str, Any] | type[_Reading], subject: str, *, output_correction: str | None = None) -> dict[str, Any] | _Reading:
+def transcribe_field(
+    image: bytes, prompt: str, schema: dict[str, Any] | type[_Reading], subject: str, *, location: Locator | None = None, version: str | None = None, output_correction: str | None = None
+) -> dict[str, Any] | _Reading:
     """One image of an original transcribed into `schema` by the image model; the model transcribes, code decides."""
     from documents.model_access import ModelUnavailable
 
     from audit.tools.visual import VisualFactsUnavailable, transcribe
 
     try:
-        return transcribe([image], prompt, schema, output_correction=output_correction)
+        return transcribe([image], prompt, schema, frames=(visual_frame(location, version=version),) if location else (), output_correction=output_correction)
     except VisualFactsUnavailable:
         raise unread_field(f"当前运行环境不提供原件图像转写，{subject}尚未核实，需人工复核。") from None
     except Exception as exc:
@@ -165,5 +171,5 @@ def read_dimension(page: Any, area: Any, cache: dict[bytes, DrawnDimension]) -> 
     """Reuse the transcription of identical rendered pixels only, never the first occurrence of an image object."""
     image = page.get_pixmap(clip=area, dpi=min(600, int(1200 * 72 / max(area.width, 1.0)))).tobytes("png")
     if image not in cache:
-        cache[image] = transcribe_field(image, DIMENSION_PROMPT, DrawnDimension, f"第{page.number + 1}页的尺寸图片")
+        cache[image] = transcribe_field(image, DIMENSION_PROMPT, DrawnDimension, f"第{page.number + 1}页的尺寸图片", location=PdfPage(page=page.number + 1, region=tuple(area)))
     return cache[image]

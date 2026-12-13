@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Literal, Optional, Tuple
 
 from documents.original import Original
 from openpyxl.utils.cell import coordinate_to_tuple
@@ -19,15 +19,19 @@ from audit.checker_lib.nio.cross_file_extractors import (
     part_numbers_compatible,
     read_part_number_keys,
 )
-from audit.clauses import PreparedProof, clause_rule_text
+from audit.clauses import PreparedProof
 from audit.contracts import GroupContextInput
 from audit.engine.checkers.control_plan_section_headers import detail_section_header_merge, detail_table_bounds, has_business_text
 from audit.evidence import read_cell
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RelationCheckpoint, TargetCheckpoint
+from audit.proofs import ClauseProof, Met, OperationCoverage, PointOutcome, ReadScope, RelationCheckpoint, TargetCheckpoint
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
+    Operation,
+    OperationTable,
+    SelectedOperations,
     finish_carrier,
     issue_proof,
     met_outcome,
@@ -38,10 +42,11 @@ from audit.tools.carrier_proofs import (
     violated_non_empty,
     violated_scope,
 )
-from audit.tools.compare import normalized_text_key
+from audit.tools.compare import inline_field_value
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, MissingTableHeader, header_failure
 from audit.tools.read import ref
 from audit.tools.scan_transcription import UNREADABLE
+from audit.tools.visual import OpticalReads
 
 BLANKS = ("none", "nan")
 FLOW = PpapDocumentType.PROCESS_FLOW_CHART
@@ -117,10 +122,9 @@ class Proof:
 
 
 @contextmanager
-def read_clause(doc: Original, batch: GroupContextInput, identifier: str, doc_type: PpapDocumentType, requirement: str) -> Iterator[Proof]:
+def read_clause(doc: Original, rule: str, doc_type: PpapDocumentType, requirement: str) -> Iterator[Proof]:
     with open_carrier_workbook(doc, doc_type=doc_type) as carrier:
-        rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id=identifier)
-        yield Proof(carrier, rule_text, requirement)
+        yield Proof(carrier, rule, requirement)
 
 
 @contextmanager
@@ -248,16 +252,16 @@ def pfmea_header_value(carrier: CarrierWorkbook, sheet: Worksheet, aliases: tupl
     return cell(carrier, sheet, row, first)
 
 
-def pfmea_detail_numbers(sheet: Worksheet, heading: tuple[int, int]) -> Iterator[int]:
-    header, column = heading
-    # The first populated anchor locates the data below multi-row headings.
-    start = next((row for row in range(header + 1, sheet.max_row + 1) if normalize_text(sheet.cell(row, column).value)), header + 1)
+def pfmea_detail_numbers(sheet: Worksheet, header: int) -> Iterator[int]:
+    # An occupied record before the first written function is still an obligation.
     empty = 0
-    for number in range(start, sheet.max_row + 1):
+    started = False
+    for number in range(header + 1, sheet.max_row + 1):
         if any(value is not None and str(value).strip() for row in sheet.iter_rows(min_row=number, max_row=number, values_only=True) for value in row):
             empty = 0
+            started = True
             yield number
-        else:
+        elif started:
             empty += 1
             if empty == 40:
                 break
@@ -391,6 +395,7 @@ def table_rows(
     inherit: Sequence[str] = (),
     stop: str,
     header_rows: int,
+    stop_after_empty: int | None = None,
 ) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
     def scan(band: int) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
         return carrier.scan_detail_rows(
@@ -404,6 +409,7 @@ def table_rows(
             inherit_merged=inherit,
             anchor_columns=anchors,
             stop_tokens=(stop,),
+            stop_after_empty=stop_after_empty,
             empty_basis="数据区没有明细行",
         )
 
@@ -644,35 +650,6 @@ PFD_SCL_FIELDS = {
     "special_type": ["特殊特性种类", "特殊特性类别"],
 }
 
-START_INSPECTION = (
-    "进料检验",
-    "来料检验",
-    "进货检验",
-    "iqc",
-    "incoming inspection",
-    "receiving inspection",
-    "原材料检验",
-    "原材料检测",
-    "原料检验",
-    "原料检测",
-    "材料检验",
-    "材料检测",
-    "外购件检验",
-    "外购件检测",
-    "外协采购件检验",
-    "外协采购件检测",
-)
-
-FINAL_SHIPMENT = (
-    "出货",
-    "发运",
-    "发货",
-    "fqc",
-    "oqc",
-    "delivery",
-    "shipment",
-)
-
 
 def is_flow_header(row: LocatedRow) -> bool:
     return normalize_key(row.value("operation_no")) in {"工序号", "工序编号", "序号", "operationno", "processno"} or normalize_key(row.value("operation_name")) in {
@@ -684,6 +661,61 @@ def is_flow_header(row: LocatedRow) -> bool:
         "processname",
         "operationdescription",
     }
+
+
+def _operations(table: Rows, layout: Literal["flow", "plan", "step"], *, special: bool) -> OperationTable:
+    records = []
+    for row in table.rows:
+        if layout == "step":
+            text = normalize_text(row.value("process_step"))
+            code = re.match(r"^\s*((?:OP|工序|序号|[A-Za-z])?\s*\d+(?:[.\-]\d+)*)", text, re.I)
+            number, name = (operation_number_key(code[1]), text[code.end() :].strip()) if code and not special else ("", text)
+            roles: tuple[str, ...] = ("process_step",)
+            mark_fields: tuple[str, ...] = ("special_char",)
+        else:
+            if (is_cp_operation_header if layout == "plan" else is_flow_header)(row):
+                continue
+            number, name = operation_number_key(row.value("operation_no")), row.value("operation_name")
+            roles = ("operation_name",) if special else ("operation_no", "operation_name")
+            mark_fields = ("product_char_type", "process_char_type")
+        if special:
+            roles += mark_fields
+        if not (name or number and not special) or any(row.fields[k].unread for k in roles if k in row.fields):
+            continue
+        marks = frozenset(token.upper() for k in mark_fields for token in re.findall(r"[A-Za-z0-9]+", row.value(k))) if special else frozenset()
+        records.append(Operation(number, name, marks, row.sources(*roles)))
+    return OperationTable(tuple(records), table.scope, table.unread)
+
+
+def operation_tables(carrier: CarrierWorkbook, batch: GroupContextInput, rule: str, each: OperationCoverage) -> SelectedOperations:
+    proof = Proof(carrier, rule, f"核对{each.target}与过程流程图中的工序")
+    plan = each.target == "控制计划"
+    with related(proof, batch, FLOW) as references:
+        if not references:
+            return SelectedOperations(tuple(proof.outcomes))
+        (reference,) = references
+        flow_ws = flow_sheet(reference)
+        target_ws = cp_sheet(carrier) if plan else pfmea_sheet(carrier)
+        if flow_ws is None:
+            proof.miss("缺少过程流程图，请补充。过程流程图无法识别必要列结构", file_source(reference))
+        elif target_ws is None:
+            proof.miss(f"缺少{each.target}，请补充", file_source(carrier))
+        elif not plan or part_identity(proof, reference, (target_ws,), (flow_ws,)):
+            keys = ("operation_no", "operation_name")
+            flow_columns = {name: PFMEA_FLOW_FIELDS[name] for name in ("operation_name", "product_char_type", "process_char_type")} if each.marks else FLOW_FIELDS
+            flow = cross_rows(reference, flow_columns, keys if plan else ("operation_name",), sheets=(flow_ws,))
+            target_columns = {key: CP_FIELDS[key] for key in keys} if plan else PFMEA_SELF_FIELDS if each.marks else {"process_step": PFMEA_SELF_FIELDS["process_step"]}
+            target = cross_rows(carrier, target_columns, keys if plan else ("process_step",), sheets=(target_ws,))
+            first = require_cross_rows(proof, flow, "过程流程图", reference)
+            second = require_cross_rows(proof, target, each.target, carrier)
+            if first and second:
+                left = _operations(flow, "flow", special=bool(each.marks))
+                right = _operations(target, "plan" if plan else "step", special=bool(each.marks))
+                if (left.rows and right.rows) or each.marks:
+                    return SelectedOperations(tuple(proof.outcomes), (left, right))
+                if not flow.unread and not target.unread:
+                    proof.miss(f"过程流程图或{each.target}未提取到有效工序数据", *cross_witnesses(flow, target))
+        return SelectedOperations(tuple(proof.outcomes))
 
 
 def operation_label(row: LocatedRow) -> str:
@@ -699,6 +731,22 @@ def scl_entries(rows: Sequence[LocatedRow]) -> Iterator[tuple[str, LocatedRow]]:
             yield f"【{category}】【{row.value('special_type')}】{description}：{value}".strip("："), row
 
 
+def header_fact(value: Cell, role: str, aliases: Mapping[str, tuple[str, ...]], scope: ReadScope) -> RawFact[Any]:
+    if value.unread:
+        return Unread(f"未读清{role}", value.source)
+    # A neighbouring label cannot supply the preceding field.
+    if any(normalize_key(value.text) == normalize_key(label) for key, names in aliases.items() if key != role for label in names):
+        return MissingSlot(scope)
+    for line in value.source.excerpt.splitlines():
+        label = re.split("[:：]", line, maxsplit=1)[0].strip()
+        if normalize_key(label) in {normalize_key(name) for name in aliases[role]} and label != line.strip():
+            suffix = inline_field_value(value.source.excerpt, label)
+            if suffix is None:
+                return Unread(f"{role}有多个不一致的填写内容", value.source)
+            return Read(suffix, value.source, inline_label=label)
+    return Read(value.raw, value.source)
+
+
 def positioned_value(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int, *, revision: bool = False) -> Cell:
     area = merge_at(sheet, row, col)
     if revision and area and area.min_row == area.max_row:
@@ -708,12 +756,12 @@ def positioned_value(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: 
     return merged_cell(carrier, sheet, row, (area.max_col if area else col) + 1)
 
 
-def flow_process_names(carrier: CarrierWorkbook, sheet: Worksheet) -> tuple[Cell, ...]:
+def flow_process_names(carrier: CarrierWorkbook, sheet: Worksheet, field: str = "工序名称") -> tuple[Cell, ...]:
     """Read process labels below every exact header, including horizontally merged entries."""
     physical = tuple(item for row in sheet.iter_rows() for item in row if item.value is not None)
     columns: dict[int, int] = {}
     for item in physical:
-        if normalize_key(item.value) == "工序名称" and item.data_type != "e":
+        if normalize_key(item.value) == field and item.data_type != "e":
             columns.setdefault(int(item.column), int(item.row))
     found: list[Cell] = []
     for row in range(1, sheet.max_row + 1):
@@ -721,7 +769,7 @@ def flow_process_names(carrier: CarrierWorkbook, sheet: Worksheet) -> tuple[Cell
             if row <= header:
                 continue
             item = merged_cell(carrier, sheet, row, col)
-            if (item.present() and normalize_key(item.text) != "工序名称") or item.unread:
+            if (item.present() and normalize_key(item.text) != field) or item.unread:
                 found.append(item)
     return tuple({item.source: item for item in found}.values())
 
@@ -1263,7 +1311,7 @@ def stage_cells(sheet: Worksheet, rows: Sequence[int], *, max_columns: int) -> t
     )
 
 
-def selected_stages(cells: Sequence[tuple[int, int, str]], *, header_check: bool = False) -> tuple[dict[str, tuple[tuple[int, int], ...]], bool, list[tuple[int, int, str]]]:
+def selected_stages(cells: Sequence[tuple[int, int, str]], *, header_check: bool = False, max_distance: int = 4) -> tuple[dict[str, tuple[tuple[int, int], ...]], bool, list[tuple[int, int, str]]]:
     marks = frozenset("■☑✓√") if header_check else CP_SELECTED_MARKS
     options = [(row, col, text) for row, col, text in cells if classify_stage(text) is not None]
     chosen: dict[str, tuple[tuple[int, int], ...]] = {}
@@ -1277,7 +1325,9 @@ def selected_stages(cells: Sequence[tuple[int, int, str]], *, header_check: bool
         if same and not header_check:
             continue
         candidates = [
-            (abs(col - other_col), other_col, option) for other_row, other_col, raw in options if row == other_row and 0 < abs(col - other_col) <= 4 and (option := classify_stage(raw)) is not None
+            (abs(col - other_col), other_col, option)
+            for other_row, other_col, raw in options
+            if row == other_row and 0 < abs(col - other_col) <= max_distance and (option := classify_stage(raw)) is not None
         ]
         if not candidates and not same:
             stray = True
@@ -1288,7 +1338,7 @@ def selected_stages(cells: Sequence[tuple[int, int, str]], *, header_check: bool
     return chosen, stray, options
 
 
-def stage_graphic(carrier: CarrierWorkbook, sheet: Worksheet, options: Sequence[tuple[int, int, str]]) -> tuple[bool | None, tuple[EvidenceSource, ...]] | None:
+def stage_graphic(carrier: CarrierWorkbook, sheet: Worksheet, options: Sequence[tuple[int, int, str]], optical: OpticalReads) -> tuple[bool | None, tuple[EvidenceSource, ...]] | None:
     """Read actual native checkbox graphics when exported text has no checked marks."""
     from documents.excel.legacy_shapes import option_boxes
     from documents.excel.loader import ExcelLoader
@@ -1298,6 +1348,7 @@ def stage_graphic(carrier: CarrierWorkbook, sheet: Worksheet, options: Sequence[
     from audit.clauses import UnreadableOriginal
     from audit.contracts import AuditInput
     from audit.engine.checkers.excel_field_evidence import observe_excel_region
+    from audit.models import coerce_locator
     from audit.tools.read import evidence_source
 
     if carrier.source_format == "pdf":
@@ -1322,25 +1373,31 @@ def stage_graphic(carrier: CarrierWorkbook, sheet: Worksheet, options: Sequence[
         selected_range = f"{get_column_letter(left)}{min(item[1] for item in ranges)}:{get_column_letter(max(item[2] for item in ranges))}{max(item[3] for item in ranges)}"
         if not has_region_graphics(normalized, sheet_name=sheet.title, cell_range=selected_range):
             return None
-        sources: list[EvidenceSource] = []
-
-        def witness(locator, excerpt, *, visual=False):
-            sources.append(evidence_source(carrier.file_version_id, locator, excerpt, visual=visual))
-
         fact = "production_stage_selected"
-        audit = AuditInput(audit_id=carrier.file_version_id, file_url=str(carrier.doc.path))
-        selection = observe_excel_region(
-            audit,
-            sheet,
-            selected_range,
-            {fact: "生产、批量生产或SOP选项对应的复选框实际被勾选或填充；样件/试生产勾选不算，选项文字存在不代表已勾选。完整区域看清且生产框为空返回false，看不清返回null。"},
-            ("样件", "样品", "试生产", "生产", "SOP", "Prototype", "Production", "Pre-launch"),
-            cache={},
-            witness=witness,
-        )[fact]
-        if selection is True or (selection is False and carrier.source_format != "xls"):
-            return selection, tuple(sources)
-        return None, tuple(sources)
+        expected = coerce_locator({"kind": "xlsx_field", "sheet": sheet.title, "cell_range": selected_range})
+        observed = None
+        if optical.supplied is None:
+            located = []
+
+            def witness(locator, excerpt, *, visual=False):
+                if visual and locator.get("fact") == fact and locator.get("coverage") == "complete":
+                    located.append(Read(locator["observed_value"], evidence_source(carrier.file_version_id, locator, excerpt, visual=True)))
+
+            audit = AuditInput(audit_id=carrier.file_version_id, file_url=str(carrier.doc.path))
+            selection = observe_excel_region(
+                audit,
+                sheet,
+                selected_range,
+                {fact: "生产、批量生产或SOP选项对应的复选框实际被勾选或填充；样件/试生产勾选不算，选项文字存在不代表已勾选。完整区域看清且生产框为空返回false，看不清返回null。"},
+                ("样件", "样品", "试生产", "生产", "SOP", "Prototype", "Production", "Pre-launch"),
+                cache={},
+                witness=witness,
+            )[fact]
+            observed = next((x for x in located if x.raw is selection and x.source.locator == expected), None)
+        bound = optical.bind(fact, lambda loc: loc == expected, observed)
+        if isinstance(bound, Read) and (bound.raw is True or (bound.raw is False and carrier.source_format != "xls")):
+            return bound.raw, (bound.source,)
+        return None, (span(carrier, sheet, end=max(r[3] for r in ranges)),)
     except Exception as exc:
         raise UnreadableOriginal("原件阶段图形读取失败。", None) from exc
 
@@ -1392,13 +1449,11 @@ def cp_header_value(carrier: CarrierWorkbook, sheet: Worksheet, role: str, row: 
         return positioned_value(carrier, sheet, row, col)
     value = cell(carrier, sheet, row, col)
     text = stage_text(value.raw)
-    for prefix in (*CP_REQUIRED_HEADINGS[role], *CP_EXTRA_INLINE.get(role, ())):
-        text = text.replace(prefix, "")
-    return Cell(text.replace("：", "").replace(":", ""), value.source, value.unread)
-
-
-def operation_key(row: LocatedRow) -> tuple[str, str, str]:
-    return operation_number_key(row.value("operation_no")), normalized_text_key(row.value("operation_name")), normalized_text_key(operation_label(row))
+    prefix = next(alias for alias in CP_REQUIRED_HEADINGS[role] if alias in text)
+    tail = text.partition(prefix)[2].lstrip(":：")
+    for extra in CP_EXTRA_INLINE.get(role, ()):
+        tail = tail.removeprefix(extra).lstrip(":：")
+    return Cell(tail, value.source, value.unread)
 
 
 def is_cp_operation_header(row: LocatedRow) -> bool:

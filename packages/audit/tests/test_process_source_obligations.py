@@ -25,6 +25,12 @@ def checked(clause, path, context=None):
     assert isinstance(proof, ClauseProof)
     assert proof.status == result.status
     assert proof.cited_sources() == result.evidence.sources
+    verified = verify(clause, proof, path, context)
+    assert verified.ok, verified.errors
+    return result
+
+
+def verify(clause, proof, path, context):
     leaf = {"PFMEA": "U07", "PFD": "U16"}[clause.identifier.split(":")[0]]
     rule = next(row for row in preset_rule("UAES", leaf).clauses if row.id == clause.identifier)
     paths = {path.name: path}
@@ -33,9 +39,14 @@ def checked(clause, path, context=None):
         if version := (item.file_metadata or {}).get("file_version_id"):
             paths[version] = Path(item.file_url)
 
-    verified = ProofChecker.verify_clause_proof(proof, target_version=path.name, allowed_versions=paths, rule_text=rule.text, text_reader=proof_text_reader(paths))
-    assert verified.ok, verified.errors
-    return result
+    return ProofChecker.verify_clause_proof(
+        proof,
+        target_version=path.name,
+        allowed_versions=paths,
+        rule_text=rule.text,
+        text_reader=proof_text_reader(paths, group=context or GroupContextInput(by_audit_id={path.name: AuditInput(audit_id=path.name, file_url=str(path))})),
+        field_criteria=clause.criteria_at((context or GroupContextInput()).audit_at),
+    )
 
 
 def write_book(path, *sheets):
@@ -282,7 +293,16 @@ def test_flow_symbol_search_reads_beyond_a_note_or_unclassified_step(tmp_path, m
         assert any("第3行" in gap.reason and "注塑" in gap.reason for gap in result.proof.scope.unread)
 
 
-@pytest.mark.parametrize(("note", "expected"), [("不设独立异常处理工序", "PASS"), ("拟不设独立异常处理工序，尚未获准，现行流程正常执行", "NG")])
+@pytest.mark.parametrize(
+    ("note", "expected"),
+    [
+        ("不设独立异常处理工序", "PASS"),
+        ("拟不设独立异常处理工序，尚未获准，现行流程正常执行", "NG"),
+        ("不设独立异常处理工序的申请已被驳回", "UNABLE"),
+        ("参见《不设独立异常处理工序审批流程》", "UNABLE"),
+        ("不同意不设独立异常处理工序", "UNABLE"),
+    ],
+)
 def test_effective_and_proposed_exemptions(tmp_path, note, expected):
     rows = [["来料免检"], ["发运免检"], ["单件试制无成品仓储"], [note]]
     result = checked(cover_groups, write_book(tmp_path / "declarations.xlsx", ("提交说明", rows)))
@@ -306,8 +326,12 @@ def test_pdf_symbols_are_compared_in_code_against_located_legend(tmp_path, monke
         ],
         "legend": [{"mark": mark, "glyph": mark, "activity": name, "quote": f"{mark} {name}", "bbox": [50, y, 300, y + 20]} for mark, name, y in [("□", "检验", 225), ("○", "加工", 250)]],
     }
-    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: receipt)
+    # A degenerate mark cannot prove either a pass or a defect. Re-read the same page once.
+    invalid = {**receipt, "operations": [{**receipt["operations"][0], "bbox": [50, 95, 50, 145]}]}
+    answers = iter([invalid, receipt])
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: next(answers))
     result = checked(compare_symbols, path)
+    assert next(answers, None) is None
     assert result.status == expected, result.suggestions
     assert any(s.excerpt == f"70 最终检验 {used}" and getattr(s.locator, "page", None) == 1 for s in result.evidence.sources)
 
@@ -416,20 +440,18 @@ def test_native_pfmea_step_cites_each_operand_in_its_own_cell(tmp_path):
             assert original_text("study", source.locator).strip() == source.excerpt.strip()
 
 
-def test_native_pdf_cannot_cite_replaced_bytes_as_the_frozen_original(tmp_path):
-    import hashlib
-
+def test_native_pdf_rejects_a_proof_for_another_process_at_the_same_path(tmp_path):
     path = write_flow_pdf(tmp_path / "flow.pdf", [["工序号", "过程描述"], ["68", "研磨"]])
     study = write_book(tmp_path / "analysis.xlsx", ("PFMEA A", [["工序号", *ANALYSIS], [57, "压接", "", "压接脱出", "定位失误", 8, 3, 4, ""]]))
-    item = AuditInput(audit_id="counterpart", file_url=str(path), file_metadata={"source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "file_version_id": "frozen-flow"})
+    item = AuditInput(audit_id="counterpart", file_url=str(path), file_metadata={"file_version_id": "frozen-flow"})
     context = GroupContextInput(by_audit_id={item.audit_id: item}, by_doc_type={"过程流程图": [item]})
     before = checked(cover_by_number_and_name, study, context)
     assert before.status == "NG", before.suggestions
     path.unlink()
     write_flow_pdf(path, [["工序号", "过程描述"], ["57", "压接"]])
     after = checked(cover_by_number_and_name, study, context)
-    assert after.status == "ERR", after.suggestions
-    assert not any(s.file_version_id == "frozen-flow" for s in after.evidence.sources)
+    assert after.status == "PASS", after.suggestions
+    assert not verify(cover_by_number_and_name, before.proof, study, context).ok
 
 
 def test_unreadable_pdf_does_not_erase_a_known_missing_step_in_another_original(tmp_path):
@@ -481,8 +503,29 @@ def test_pfd4_missing_node_depends_on_the_frozen_submission(tmp_path, remaining,
     result = checked(cover_groups, flow, context)
     assert result.status == expected
     if related == "proposed":
-        assert any(s.file_version_id == "other.xlsx" and s.locator.start == "A1" for s in result.proof.outcomes[0].defect.sources)
+        (defect,) = (outcome.defect for outcome in result.proof.outcomes if outcome.kind == "violated")
+        assert defect.point_id == "node:异常处理"
+        assert any(s.file_version_id == "other.xlsx" and s.locator.start == "A1" for s in defect.sources)
     if related in {"declaration", "typed-note"}:
         assert any(s.file_version_id == "other.xlsx" and s.locator.cell == "A1" for s in result.evidence.sources)
     if expected == "UNABLE":
         assert not any(o.kind == "violated" for o in result.proof.outcomes)
+
+
+@pytest.mark.parametrize(("statement", "expected"), [("不设独立异常处理工序", "PASS"), ("不设独立异常处理工序的说法不成立", "UNABLE"), ("拟不设独立异常处理工序", "NG")])
+def test_submission_note_uses_the_same_statement_and_scope_as_the_flow(tmp_path, statement, expected):
+    flow = write_book(tmp_path / "flow.xlsx", ("提交说明", [["来料免检"], ["发运免检"], ["整批直发无独立仓储段"]]))
+    note = tmp_path / "note.pdf"
+    with fitz.open() as doc:
+        doc.new_page().insert_text((20, 60), "提交说明", fontname="china-s")
+        doc.new_page().insert_text((20, 60), statement, fontname="china-s")
+        doc.save(note)
+    primary = AuditInput(audit_id=flow.name, file_url=str(flow))
+    related = AuditInput(audit_id=note.name, file_url=str(note), file_metadata={"original_filename": "提交说明.pdf"})
+    result = checked(cover_groups, flow, GroupContextInput(by_audit_id={flow.name: primary, note.name: related}))
+    assert result.status == expected
+    cited = [source for source in result.evidence.sources if source.file_version_id == note.name]
+    if expected == "PASS":
+        assert [(source.locator.page, source.excerpt) for source in cited] == [(2, statement)]
+    if expected == "NG":
+        assert {source.locator.page for source in cited} == {1, 2}

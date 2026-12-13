@@ -15,16 +15,19 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from tempfile import NamedTemporaryFile
+from typing import Any, Literal, Self
 
 import fitz
 from pydantic import ValidationError, model_validator
 
+from audit.clause_execution import ClauseExecution, active_clause
 from audit.engine.runtime import get_runtime
-from audit.models import ModelObservation
+from audit.models import Artifact, ModelObservation, PdfPage
 from audit.tools.compare import compact
 
 UNREADABLE = "〔看不清〕"
@@ -48,7 +51,8 @@ ORIENTATION_SCHEMA = {
     "properties": {"title": {"type": "string"}, "upright": {"type": "integer", "enum": [1, 2, 3, 4]}},
 }
 # The same four views in different orders: a vote that leans on a position cannot agree with itself.
-ORIENTATION_ORDERS = ((0, 90, 180, 270), (180, 270, 0, 90), (270, 180, 90, 0))
+Rotation = Literal[0, 90, 180, 270]
+ORIENTATION_ORDERS: tuple[tuple[Rotation, ...], ...] = ((0, 90, 180, 270), (180, 270, 0, 90), (270, 180, 90, 0))
 
 TRANSCRIPTION_PROMPT = (
     "图像是一页扫描的表格类文件。逐字转写页面上的文字：不判断、不补全、不翻译、不改写，拼写、大小写、符号和标点照原样。"
@@ -107,16 +111,26 @@ class _Reading(ModelObservation):
 TRANSCRIPTION_SCHEMA = _Reading.model_json_schema()
 
 
+class ScanPair(Artifact):
+    """Two independent readings of the same upright page, before resolving any disputed cell."""
+
+    rotation: Rotation
+    dpis: tuple[int, int]
+    readings: tuple[_Reading, _Reading]
+
+    @model_validator(mode="after")
+    def comparable(self) -> Self:
+        first, second = self.readings
+        if not set(self.dpis) <= set(READING_DPIS) or self.dpis[0] >= self.dpis[1] or first.shape != second.shape or (first.empty and second.empty):
+            raise ValueError("incompatible_scan_readings")
+        return self
+
+
 @dataclass(frozen=True)
 class TranscribedPage:
     page: int
-    # Degrees the page image was turned clockwise to read upright.
-    rotation: int
-    # The cells the two readings disagree on, e.g. 表1第3行“编号”.
+    pair: ScanPair
     unreadable: tuple[str, ...]
-    # The resolutions of the two readings that were compared.
-    dpis: tuple[int, int]
-    # Seconds of each model reading of this page (orientation votes, then transcriptions).
     seconds: tuple[float, ...]
 
 
@@ -142,16 +156,57 @@ class Manifest:
         return tuple(page.page for page in self.transcribed)
 
 
-def readable_pdf(path: str | Path) -> tuple[str, Manifest]:
-    """The file a table or text reader opens for this frozen original, and what was transcribed in it.
+def readable_pdf(path: str | Path, *, version: str | None = None) -> tuple[str, Manifest]:
+    """Use the original version and page as the identity, never the temporary copy's path."""
+    from audit.proofs import ImageReading
+    from audit.tools.visual import visual_frame
 
-    Without a runtime that transcribes (no model, or not a PDF), the original itself with an empty manifest.
-    """
+    run = active_clause.get()
     runtime = get_runtime()
-    prepare = getattr(runtime, "readable_pdf", None) if runtime is not None else None
-    if not callable(prepare) or Path(path).suffix.lower() != ".pdf":
+    prepare = getattr(runtime, "readable_pdf", None)
+    if Path(path).suffix.lower() != ".pdf":
         return str(path), Manifest()
-    return prepare(path)
+    if not (run and run.collect_images and version):
+        return prepare(path) if callable(prepare) else (str(path), Manifest())
+    if version not in run.scans:
+        if run.supplied is not None:
+            frozen = getattr(runtime, "frozen_pdf", None)
+            if callable(frozen):
+                result = frozen(version, lambda resources: _reconstruct(Path(path), version, run, resources))
+            else:
+                result = _reconstruct(Path(path), version, run, run.resources)
+        else:
+            result = prepare(path) if callable(prepare) else (str(path), Manifest())
+        run.scans[version] = result
+        for page in result[1].transcribed:
+            frame = visual_frame(PdfPage(page=page.page), version=version)
+            run.image_readings.append(ImageReading(operation="scanned_table", frames=(frame,), facts=page.pair.model_dump(mode="json")))
+    return run.scans[version]
+
+
+def _reconstruct(path: Path, version: str, run: ClauseExecution, resources: ExitStack) -> tuple[str, Manifest]:
+    from documents.files.text_rows import page_scanned
+
+    assert run.supplied is not None
+    scans = {}
+    for reading in run.supplied.image_readings[len(run.image_readings) :]:
+        frame = reading.frames[0]
+        if reading.operation != "scanned_table" or frame.file_version_id != version:
+            break
+        if not isinstance(frame.locator, PdfPage):
+            break
+        try:
+            scans[frame.locator.page] = ScanPair.model_validate(reading.facts)
+        except ValidationError:
+            break
+    if not scans:
+        return str(path), Manifest()
+    with fitz.open(path) as doc:
+        if any(number > len(doc) or not page_scanned(doc[number - 1]) for number in scans):
+            return str(path), Manifest()
+        output = resources.enter_context(NamedTemporaryFile(suffix=".pdf"))
+        manifest = _draw_scans(doc, Path(output.name), scans, {}, {})
+        return (output.name if manifest.transcribed else str(path)), manifest
 
 
 def page_span(pages: Sequence[int]) -> str:
@@ -203,7 +258,7 @@ def _render(document: fitz.Document, index: int, dpi: int, rotation: int) -> byt
     return document[index].get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72).prerotate(rotation)).tobytes("png")
 
 
-def _vote(answer: Any, order: tuple[int, ...]) -> int | None:
+def _vote(answer: Any, order: tuple[Rotation, ...]) -> Rotation | None:
     if isinstance(answer, dict) and type(answer.get("upright")) is int and 1 <= answer["upright"] <= 4:
         return order[answer["upright"] - 1]
     return None
@@ -395,35 +450,39 @@ def transcribe_scanned_pages(source: Path, output: Path, *, pages: Sequence[int]
             readings = _transcribe(document, rotation, pool, failed, seconds)
         finally:
             pool.close()
-        transcribed = []
-        for number, (pair, dpis) in readings.items():
-            page, unreadable = compare(*pair)
-            try:
-                drawn = _draw(document[number - 1].rect, page, rotation[number] in (90, 270))
-            except Exception:
-                failed[number] = "draw_failed"
-                continue
-            with drawn:
-                document.delete_page(number - 1)
-                document.insert_pdf(drawn, start_at=number - 1)
-            transcribed.append(TranscribedPage(number, rotation[number], tuple(unreadable), dpis, tuple(round(value, 2) for value in seconds[number])))
-        if transcribed:
-            document.subset_fonts()
-            document.save(output, garbage=3, deflate=True)
-    return Manifest(tuple(sorted(transcribed, key=lambda page: page.page)), tuple(FailedPage(number, code) for number, code in sorted(failed.items())))
+        return _draw_scans(document, output, readings, failed, seconds)
 
 
-def _orient(document: fitz.Document, pages: list[int], pool: _Pool, failed: dict[int, str], seconds: dict[int, list[float]]) -> dict[int, int]:
+def _draw_scans(document: fitz.Document, output: Path, readings: dict[int, ScanPair], failed: dict[int, str], seconds: dict[int, list[float]]) -> Manifest:
+    transcribed = []
+    for number, pair in sorted(readings.items()):
+        page, unreadable = compare(*pair.readings)
+        try:
+            drawn = _draw(document[number - 1].rect, page, pair.rotation in (90, 270))
+        except Exception:
+            failed[number] = "draw_failed"
+            continue
+        with drawn:
+            document.delete_page(number - 1)
+            document.insert_pdf(drawn, start_at=number - 1)
+        transcribed.append(TranscribedPage(number, pair, tuple(unreadable), tuple(round(value, 2) for value in seconds.get(number, ()))))
+    if transcribed:
+        document.subset_fonts()
+        document.save(output, garbage=3, deflate=True)
+    return Manifest(tuple(transcribed), tuple(FailedPage(number, code) for number, code in sorted(failed.items())))
+
+
+def _orient(document: fitz.Document, pages: list[int], pool: _Pool, failed: dict[int, str], seconds: dict[int, list[float]]) -> dict[int, Rotation]:
     """The clockwise turn each page needs, agreed by two votes, or by two of three when the first two differ."""
     views = {number: {turn: _render(document, number - 1, ORIENTATION_DPI, turn) for turn in (0, 90, 180, 270)} for number in pages}
 
-    def ask(number: int, order: tuple[int, ...]):
+    def ask(number: int, order: tuple[Rotation, ...]):
         return pool.submit([views[number][turn] for turn in order], ORIENTATION_PROMPT, ORIENTATION_SCHEMA, "page_orientation")
 
-    votes: dict[int, list[int | None]] = {number: [] for number in pages}
+    votes: dict[int, list[Rotation | None]] = {number: [] for number in pages}
     errors: dict[int, str] = {}
 
-    def collect(number: int, future, order: tuple[int, ...]) -> None:
+    def collect(number: int, future, order: tuple[Rotation, ...]) -> None:
         spent, answer = future.result()
         seconds[number].append(spent)
         if isinstance(answer, BaseException):
@@ -449,7 +508,7 @@ def _orient(document: fitz.Document, pages: list[int], pool: _Pool, failed: dict
     return turns
 
 
-def _transcribe(document: fitz.Document, rotation: dict[int, int], pool: _Pool, failed: dict[int, str], seconds: dict[int, list[float]]):
+def _transcribe(document: fitz.Document, rotation: dict[int, Rotation], pool: _Pool, failed: dict[int, str], seconds: dict[int, list[float]]):
     """Two readings of the same table shape for each page: the first two, or a third that agrees with one of them."""
     readings: dict[int, list[tuple[int, _Reading | str]]] = {number: [] for number in rotation}
 
@@ -478,7 +537,7 @@ def _transcribe(document: fitz.Document, rotation: dict[int, int], pool: _Pool, 
         elif all(reading.empty for _dpi, reading in pair):
             failed[number] = "no_text"
         else:
-            out[number] = ((pair[0][1], pair[1][1]), (pair[0][0], pair[1][0]))
+            out[number] = ScanPair(rotation=rotation[number], dpis=(pair[0][0], pair[1][0]), readings=(pair[0][1], pair[1][1]))
     return out
 
 

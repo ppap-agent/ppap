@@ -14,7 +14,7 @@ from audit.clauses import ClauseReadError, PreparedProof, clause
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
 from audit.models import Locator
-from audit.proofs import ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, SupplyDefect, Undetermined, Violated, observed_defect
+from audit.proofs import ApprovalRoute, ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, SupplyDefect, Undetermined, Violated, observed_defect
 from audit.tools.batch import version_of
 
 READ = partial(read_approval, resource=combine(COVER, DEVIATIONS), layouts=PDF_SPECS)
@@ -30,10 +30,10 @@ _LIST_VALIDITY = "清单备注列中“临时偏差至<日期>”的各条有效
 _DEADLINE_AGREEMENT = "封面期限须与清单中的相应期限一致（同一天为一致）"
 
 
-@clause("CEA:1", title="否决前置与完全认可或偏差认可两路判定", formats=FORMATS, read=READ)
-def clause_1(report: ApprovalReport) -> PreparedProof:
+@clause("CEA:1", title="否决前置与完全认可或偏差认可两路判定", formats=FORMATS, read=READ, obligations=ApprovalRoute(CATEGORIES, ROLES))
+def clause_1(report: ApprovalReport, route: ApprovalRoute) -> PreparedProof:
     try:
-        outcomes, notes = _approval_outcomes(report)
+        outcomes, notes = _approval_outcomes(report, route)
     except ReadAbort as stop:
         if stop.status == "ERR":
             raise ClauseReadError(stop.message, report.tables.reads.evidence, priority="P1") from stop
@@ -50,7 +50,7 @@ def clause_1(report: ApprovalReport) -> PreparedProof:
     return PreparedProof(proof, priority="P1")
 
 
-def _approval_outcomes(report: ApprovalReport) -> tuple[list[PointOutcome], tuple[str, ...]]:
+def _approval_outcomes(report: ApprovalReport, route: ApprovalRoute) -> tuple[list[PointOutcome], tuple[str, ...]]:
     sheet, section = report.cover()
     marks, failure = report.read_marks(sheet, section)
     if failure:
@@ -84,7 +84,7 @@ def _approval_outcomes(report: ApprovalReport) -> tuple[list[PointOutcome], tupl
             for name in unreadable
         )
         return points, ()
-    if marks.keys() != set(CATEGORIES) or any(mark.state != "absent" for mark in marks.values()):
+    if marks.keys() != set(route.vetoes) or any(mark.state != "absent" for mark in marks.values()):
         return [unread_point("veto-read", "封面否决栏", "未能从原件核实四项否决栏，需人工复核", tuple(report.tables.reads.sources))], ()
 
     remarks, remark_source = report.remark(sheet)
@@ -112,13 +112,13 @@ def _approval_outcomes(report: ApprovalReport) -> tuple[list[PointOutcome], tupl
             for role, (name, day) in signed.items()
             if not name or day is None
         ]
-        ordered = [(role, *signed[role]) for role in ROLES if role in signed]
-        sites = tuple(dict.fromkeys(source for role in ROLES for source in report.signature_sources.get(role, ())))
+        ordered = [(role, *signed[role]) for role in route.signers if role in signed]
+        sites = tuple(dict.fromkeys(source for role in route.signers for source in report.signature_sources.get(role, ())))
         if points:
             if any(day is None for _, _, day in ordered):
                 points.append(unread_point("sign-off-order", "组长、审核、批准的签署日期次序", "尚未读齐三方日期", sites))
             return [*points, inapplicable], ()
-        if len(ordered) != len(ROLES):
+        if len(ordered) != len(route.signers):
             return [unread_point("sign-off", "组长、审核、批准的签名与日期", "尚未定位全部签署栏", sites), inapplicable], ()
         signature_summary = "，".join(f"{role}{name} {day}" for role, name, day in ordered)
         days = [day for _role, _name, day in ordered if day is not None]

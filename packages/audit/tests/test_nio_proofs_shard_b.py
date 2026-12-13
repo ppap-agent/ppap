@@ -17,7 +17,7 @@ from audit.checkers.nio.N07 import checker as n07
 from audit.checkers.nio.N11 import checker as n11
 from audit.checkers.nio.N12 import checker as n12
 from audit.clauses import Clause
-from audit.contracts import AuditResultItem
+from audit.contracts import AuditResultItem, GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.presets import preset_clause_text
 from documents.contracts import ConversionArtifact
@@ -51,15 +51,16 @@ def run(check: Clause, workbook: Workbook | Path, tmp_path: Path, name: str = "t
         workbook.close()
     else:
         path = workbook
-    item = check(Original("target", path))
+    batch = GroupContextInput()
+    item = check(Original("target", path), batch)
     if item.proof is not None:
         checked = ProofChecker.verify_clause_proof(
             item.proof,
             target_version="target",
             allowed_versions={"target"},
             rule_text=preset_clause_text("蔚来", check.identifier),
-            text_reader=_proof_text_reader({"target": path}),
-            field_criteria=check.field_criteria,
+            text_reader=_proof_text_reader({"target": path}, group=batch),
+            field_criteria=check.criteria_at(batch.audit_at),
         )
         assert checked.ok, (check.identifier, checked.errors)
     return item
@@ -603,7 +604,7 @@ def write_pdf(path: Path, text: str) -> Path:
 
 @pytest.fixture
 def conversion_failed(monkeypatch):
-    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda file_ref, *, enable_cache=True: ConversionArtifact(success=False))
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda file_ref, *, enable_cache=True, doc_type=None: ConversionArtifact(success=False))
 
 
 @pytest.mark.parametrize("text", ["待填写表格", "项目检具清单", "检具认可报告"])
@@ -644,7 +645,7 @@ def test_n11_unreadable_pdf_is_an_execution_error(tmp_path, conversion_failed, c
 def test_n11_2_pdf_whose_table_is_not_confirmed_is_unable(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=False, diagnostics={"error_code": "ocr_table_unconfirmed"}),
+        lambda file_ref, *, enable_cache=True, doc_type=None: ConversionArtifact(success=False, diagnostics={"error_code": "ocr_table_unconfirmed"}),
     )
     path = write_pdf(tmp_path / "fixture.pdf", "项目检具清单")
 
@@ -654,15 +655,10 @@ def test_n11_2_pdf_whose_table_is_not_confirmed_is_unable(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize(("title", "expected"), [("W04项目检具清单", "PASS"), ("项目检具清单 W04", "UNABLE")])
-def test_n11_pdf_title_must_match_the_original(tmp_path, monkeypatch, native_table_pdf, title, expected):
-    converted = tmp_path / "converted.xlsx"
-    fixture_workbook().save(converted)
+def test_n11_pdf_title_must_match_the_original(tmp_path, converted, native_table_pdf, title, expected):
     path = tmp_path / "fixture.pdf"
-    regions = native_table_pdf(path, [[title]])
-    monkeypatch.setattr(
-        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", temp_files=[str(converted)], cell_regions={1: regions}),
-    )
+    converted["workbook"] = fixture_workbook
+    converted["cell_regions"] = {1: native_table_pdf(path, [[title]])}
     item = run(n11.clause_2, path, tmp_path)
     assert item.status == expected
     assert item.proof is not None
@@ -857,13 +853,8 @@ def test_n12_6_merged_confirmation_applies_to_every_row_of_the_block(tmp_path):
     assert run(n12.clause_6, workbook, tmp_path).status == "PASS"
 
 
-def test_n12_pdf_converted_workbook_is_read_like_an_excel(tmp_path, monkeypatch):
-    converted = tmp_path / "converted.xlsx"
-    tooling_workbook(tooling_row()).save(converted)
-    monkeypatch.setattr(
-        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", temp_files=[str(converted)]),
-    )
+def test_n12_pdf_converted_workbook_is_read_like_an_excel(tmp_path, converted):
+    converted["workbook"] = lambda: tooling_workbook(tooling_row())
     path = write_pdf(tmp_path / "tooling.pdf", "模具验收报告 工艺类型 注塑 有")
 
     item = run(n12.clause_6, path, tmp_path)
@@ -876,10 +867,10 @@ def test_n06_pdf_unconfirmed_table_is_unable_and_hard_conversion_failure_is_err(
     path = write_pdf(tmp_path / "dvpr.pdf", "DVP&R")
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=False, diagnostics={"error_code": "native_table_unconfirmed"}),
+        lambda file_ref, *, enable_cache=True, doc_type=None: ConversionArtifact(success=False, diagnostics={"error_code": "native_table_unconfirmed"}),
     )
     assert run(n06.clause_2, path, tmp_path).status == "UNABLE"
-    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda file_ref, *, enable_cache=True: ConversionArtifact(success=False))
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda file_ref, *, enable_cache=True, doc_type=None: ConversionArtifact(success=False))
     assert n06.clause_2(Original("target", path)).status == "ERR"
     assert n07.clause_2(Original("target", path)).status == "ERR"
     assert n12.clause_2(Original("target", path)).status == "ERR"
@@ -980,18 +971,37 @@ def pdf_with_text(path: Path, lines: list[str]) -> Path:
 
 
 @pytest.mark.parametrize(("report_number", "expected"), [("R-001", "PASS"), (None, "NG")])
-def test_n06_pdf_converted_table_cites_pdf_pages_the_host_can_verify(tmp_path, monkeypatch, report_number, expected, native_table_pdf):
-    converted = tmp_path / "converted.xlsx"
-    workbook = dvpr_workbook(dvpr_row(1, 试验报告编号=report_number))
-    workbook.save(converted)
+def test_n06_pdf_converted_table_cites_pdf_pages_the_host_can_verify(tmp_path, converted, report_number, expected, native_table_pdf):
+    converted["workbook"] = lambda: dvpr_workbook(dvpr_row(1, 试验报告编号=report_number))
     path = tmp_path / "dvpr.pdf"
-    regions = native_table_pdf(path, workbook.active.values)
-    monkeypatch.setattr(
-        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", cell_regions={0: regions}, temp_files=[str(converted)]),
-    )
-
+    converted["cell_regions"] = {0: native_table_pdf(path, converted["workbook"]().active.values)}
     item = run(n06.clause_7, path, tmp_path)
 
     assert item.status == expected, item.suggestions
     assert item.evidence is not None and item.evidence.source_format == "pdf" and item.evidence.conversion_strategies == ("mock_pdf",)
+
+
+def test_fixture_title_cannot_borrow_a_code_from_outside_the_header(tmp_path):
+    workbook = fixture_workbook()
+    sheet = workbook["W04项目检具清单"]
+    sheet["A1"] = "项目检具清单"
+    sheet["M1"] = "W04项目检具清单"
+    assert run(n11.clause_2, workbook, tmp_path).status == "NG"
+
+
+@pytest.mark.parametrize("compiler", [None, "管理部门负责人签名"])
+def test_tooling_reviewer_cannot_supply_a_compiler_signature(tmp_path, compiler):
+    book = tooling_workbook(tooling_row(), signature="管理部门负责人签名")
+    book.active["B8"] = compiler
+    book.active.add_image(picture(), "F8")
+    result = run(n12.clause_5, book, tmp_path)
+    assert result.status == "NG" and "编制" in result.suggestions
+
+
+def test_tooling_photo_on_another_report_sheet_satisfies_the_existential(tmp_path):
+    book = tooling_workbook(tooling_row())
+    other = book.copy_worksheet(book.active)
+    other.title = "模具验收文件"
+    column = TOOLING_LABELS.index("实物照片") + 1
+    other.add_image(picture(), other.cell(6, column).coordinate)
+    assert run(n12.clause_4, book, tmp_path).status == "PASS"

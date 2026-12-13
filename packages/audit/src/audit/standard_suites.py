@@ -367,7 +367,7 @@ def declared_clause_entrypoints(tree: ast.Module) -> dict[str, str]:
             if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Name) or decorator.func.id != "clause":
                 continue
             if (
-                any(arg.arg not in {"title", "formats", "read", "field_criteria", "obligations"} for arg in decorator.keywords)
+                any(arg.arg not in {"title", "formats", "read", "field_criteria", "obligations", "on_unread"} for arg in decorator.keywords)
                 or len(decorator.args) != 1
                 or not isinstance(decorator.args[0], ast.Constant)
             ):

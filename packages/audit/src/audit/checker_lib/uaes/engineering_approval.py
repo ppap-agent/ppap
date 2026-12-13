@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 import unicodedata
 from collections.abc import Iterator
@@ -27,13 +26,13 @@ from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
-from audit.models import ModelObservation
+from audit.models import ModelObservation, PdfPage
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
-from audit.tools.read import FormInputError, evidence_source, table_view
-from audit.tools.text import read_facts
-from audit.tools.visual import Presence, transcribe
+from audit.tools.read import evidence_source, table_view
+from audit.tools.text import read_facts, read_indexed
+from audit.tools.visual import Presence, transcribe, visual_frame
 
 _DATE = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
 
@@ -112,7 +111,7 @@ class Promise:
 def promises(remarks: str) -> list[Promise]:
     """The remark's promised-date wordings, found by pattern alone. A clause naming an expected time (预计…) is not a
     promise: the clause takes no expected rectification time."""
-    plain = _plain(remarks)[0]
+    plain = _plain(remarks)
     found: list[Promise] = []
     for pattern in _PROMISES:
         for match in pattern.finditer(plain):
@@ -140,7 +139,7 @@ _PROMISE_INSTRUCTIONS = (
 
 def promise_reading(remarks: str, promise: Promise) -> str:
     """The model reads one promised date in its remark: current_commitment, other, unclear, or unread (no model)."""
-    plain = _plain(remarks)[0]
+    plain = _plain(remarks)
     prompt = f"备注：{plain[: promise.start]}【{promise.text}】{plain[promise.end :]}\n标出日期所在分句：{promise.clause}"
     try:
         fact = read_facts("cea_promised_date", sources=prompt, instructions=_PROMISE_INSTRUCTIONS, result=PromiseReading, seconds=60)
@@ -174,16 +173,19 @@ def _parse(text: Any) -> date | None:
     return found if isinstance(found, date) else None
 
 
-class RemarkFact(ModelObservation):
+class RemarkMeaning(ModelObservation):
     kind: Literal["full_approval", "conditional_approval", "refusal", "deviation", "out_of_tolerance", "rectification_commitment", "no_decision"]
     assertion: Literal["affirmed", "negated", "mentioned", "unclear"]
     scope: Literal["current_approval", "other", "unclear"]
+
+
+class RemarkFact(RemarkMeaning):
     quote: str = Field(min_length=1)
 
 
-class RemarkReading(ModelObservation):
+class SentenceReading(ModelObservation):
     coverage: Literal["complete", "uncertain"]
-    facts: list[RemarkFact]
+    facts: list[RemarkMeaning]
 
 
 _INSTRUCTIONS = (
@@ -191,56 +193,24 @@ _INSTRUCTIONS = (
     "逐项区分：完全认可、条件/偏差认可、拒绝认可、实际偏差、实际超差、整改承诺，以及明确写出尚未作决定（no_decision，不能从没提到认可推断）。"
     "区分明示肯定、否定、仅提及/假设、读不准；区分本次认可与历史、其他对象，不确定时保留unclear。"
     "不完全认可不等于条件认可；转述、表头、否定或假设中的词不证明事实发生。"
-    "quote必须逐字引用完整原句，保留否定、条件、转折及对象，必要时连引上下句；不可只抄关键词。"
-    "coverage仅当能完整读取并解释整段时为complete；不要遗漏后续句子，附带说明、换行或日期可随原句一并引用。不能把未提及改成否定，不得推测。"
+    "按编号顺序结合上下文理解整段备注。每个编号单独列出该句明示的全部事实，不能移用另一句的内容。"
+    "仅有日期、附注等无上述事实的句子返回空列表。能完整理解该句才填complete，读不清填uncertain。"
 )
 
 
-def _sentences(text: str) -> set[str]:
-    # The model may quote several sentences together. Do not cut at commas, line wraps or decimal points.
-    return {s.strip() for s in re.split(r"[。；！？;!?]", text) if s.strip()}
-
-
-def _plain(text: str) -> tuple[str, list[int]]:
-    """The text without layout: width forms unified (NFKC) and whitespace, such as a PDF cell's line wraps, removed.
-    Also, for each character kept, the index of the original character it came from."""
-    kept: list[str] = []
-    origin: list[int] = []
-    for index, char in enumerate(text):
-        for part in unicodedata.normalize("NFKC", char):
-            if not part.isspace():
-                kept.append(part)
-                origin.append(index)
-    return "".join(kept), origin
-
-
-def _original(quote: str, remarks: str) -> str | None:
-    """The remark's own wording that a model quote reproduces, or None when the quote is not the remark's text.
-
-    A quote may join a wrapped line or write a full-width comma half-width; it may not change, drop or add a character."""
-    plain, origin = _plain(remarks)
-    wanted = _plain(quote)[0]
-    at = plain.find(wanted) if wanted else -1
-    return remarks[origin[at] : origin[at + len(wanted) - 1] + 1] if at >= 0 else None
+def _plain(text: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", text).split())
 
 
 def _read(remarks: str) -> list[RemarkFact]:
-    if not remarks or len(remarks) > 4000:
+    # Keep repeated sentences separate. Commas, line wraps and decimal points do not end a statement.
+    spans = {f"s{i}": (sentence.strip(), SentenceReading) for i, sentence in enumerate(re.split(r"[。；！？;!?]", remarks), 1) if sentence.strip()}
+    if not spans or len(remarks) > 4000:
         raise unable("封面备注为空或超出本次完整读取范围，需复核原件。")
-    reading = read_facts("cea_remark_facts", sources=remarks, instructions=_INSTRUCTIONS, result=RemarkReading)
-
-    # Each quote is checked against, and then replaced by, the original wording: later steps read the remark itself.
-    source, covered, facts = _sentences(remarks), set(), []
-    for fact in reading.facts:
-        quote = _original(fact.quote, remarks)
-        quoted = _sentences(quote or "")
-        if quote is None or not quoted or not quoted <= source:
-            raise unable("备注引文无法对应原件完整语句，不能据以分路。")
-        covered.update(quoted)
-        facts.append(fact.model_copy(update={"quote": quote}))
-    if reading.coverage != "complete" or not facts or covered != source:
+    readings = read_indexed("cea_remark_facts", spans, instructions=_INSTRUCTIONS)
+    if any(reading.coverage != "complete" for reading in readings.values()) or not any(reading.facts for reading in readings.values()):
         raise unable("未能逐句核实整段备注；不能把未取得事实当作原件没有认可结论。")
-    return facts
+    return [RemarkFact(quote=spans[key][0], **fact.model_dump()) for key, reading in readings.items() for fact in reading.facts]
 
 
 # The approval statements that decide the route. Deviation, out-of-tolerance and commitment statements only move a
@@ -283,10 +253,6 @@ class ApprovalReport:
         version = version_of(item)
         if version not in self.books:
             doc = Original(version, Path(item.file_url))
-            metadata = item.file_metadata or {}
-            expected = metadata.get("source_sha256") or metadata.get("sha256")
-            if expected and hashlib.sha256(doc.content).hexdigest() != expected:
-                raise FormInputError("source_changed")
             book = None
             layouts = self.layouts if doc.path.suffix.lower() == ".pdf" else self.layouts[:1]
             for layout in layouts:
@@ -441,7 +407,7 @@ class ApprovalReport:
                 sources = read.witnesses(name, read.values.get(name))
                 result[name] = Veto(read.state(name) if sources else "unknown", sources)
             return result, None
-        marks = transcribe([self.page_image()], REJECT_PROMPT, RejectMarks)
+        marks = transcribe([self.page_image()], REJECT_PROMPT, RejectMarks, frames=(visual_frame(PdfPage(page=1), version=self.doc.file_version_id),))
         result = {}
         for name, value in marks.model_dump(by_alias=True).items():
             source = self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": name}, f"{name}否决栏：{value}", visual=True)
@@ -453,7 +419,7 @@ class ApprovalReport:
         if signed is None:
             if not self.pdf():
                 raise unable("封面完全认可；检查程序尚未能从表格原件读取组长、审核、批准的签名与日期，需人工复核。")
-            read = transcribe([self.page_image()], SIGN_PROMPT, Signatures)
+            read = transcribe([self.page_image()], SIGN_PROMPT, Signatures, frames=(visual_frame(PdfPage(page=1), version=self.doc.file_version_id),))
             signed = {}
             for key, entry in read:
                 role = Signatures.model_fields[key].alias or key

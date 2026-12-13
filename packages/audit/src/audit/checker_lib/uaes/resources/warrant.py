@@ -2,32 +2,55 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, Literal
+
+from pydantic import create_model
 
 from audit.checker_lib.uaes.resources import control_plan
-from audit.models import ModelObservation
+from audit.models import ModelObservation, NormalizedBox
 
 OTHER = ("other", "其它", "其他")
 
 
-_TEXT = {"type": ["string", "null"]}
+class WarrantHeading(ModelObservation):
+    heading: str | None
+    bbox: NormalizedBox | None
+    pagination: str | None
 
 
-_MARK = {"type": ["boolean", "null"]}
+class PrintedField(ModelObservation):
+    present: bool | None
+    bbox: NormalizedBox | None
 
 
-# Coordinates in the image supplied to this one request, not the PDF or an earlier view.
-_BOX = {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}
+class WrittenField(PrintedField):
+    value: str | None
 
 
-def _object(**properties: dict) -> dict:
-    return {"type": "object", "additionalProperties": False, "required": list(properties), "properties": properties}
+class Option(ModelObservation):
+    label: str | None
+    checked: bool | None
 
 
-_FIELD = _object(present=_MARK, value=_TEXT)
+class ChoiceField(PrintedField):
+    options: list[Option]
 
 
-_CHOICE = _object(present=_MARK, options={"type": "array", "items": _object(label=_TEXT, checked=_MARK)})
+class ResultField(WrittenField):
+    checked: bool | None
+
+
+class WeightField(WrittenField):
+    precision_as_written: str | None
+
+
+class TitleField(WrittenField):
+    role_as_written: str | None
+
+
+class SignatureField(PrintedField):
+    field_box: NormalizedBox | None
 
 
 IDENTITY = {
@@ -117,49 +140,6 @@ MEETS = ("meets_requirements", "这些结果满足所有图样和规范要求（
 SEAL = ("ink_seal", "页面上用印泥盖的实际印章")
 
 
-# A result: whether it is printed, whether its box is checked, and any value written for it (OK/NG, 合格 …).
-_RESULT = _object(present=_MARK, checked=_MARK, value=_TEXT)
-
-
-SCHEMA = _object(
-    **{name: _FIELD for name in IDENTITY},
-    **{SAFETY[0]: _CHOICE, WEIGHT[0]: _object(present=_MARK, value=_TEXT, precision_as_written=_TEXT), ORDER[0]: _FIELD, TOOLING[0]: _FIELD, EXPLANATION[0]: _FIELD},
-    **{SUPPLIER_AREA[0]: _object(present=_MARK), SUPPLIER_NAME[0]: _FIELD, CUSTOMER_AREA[0]: _object(present=_MARK)},
-    **{name: _FIELD for name in CUSTOMER},
-    **{SUBSTANCES[0]: _CHOICE, IMDS[0]: _FIELD},
-    **{SIGNATURE[0]: _object(present=_MARK, field_box={"anyOf": [_BOX, {"type": "null"}]})},
-    **{name: _object(present=_MARK, value=_TEXT, role_as_written=_TEXT) if name == "title" else _FIELD for name in CONTACT},
-    **{REASON[0]: _CHOICE, REASON_OTHER[0]: _FIELD, LEVEL[0]: _CHOICE},
-    **{RESULTS_AREA[0]: _object(present=_MARK)},
-    **{name: _RESULT for name in RESULTS},
-    **{MEETS[0]: _CHOICE},
-)
-
-
-_LABELS = (
-    *IDENTITY.items(),
-    SAFETY,
-    WEIGHT,
-    ORDER,
-    TOOLING,
-    EXPLANATION,
-    SUPPLIER_AREA,
-    SUPPLIER_NAME,
-    CUSTOMER_AREA,
-    *CUSTOMER.items(),
-    SUBSTANCES,
-    IMDS,
-    SIGNATURE,
-    *CONTACT.items(),
-    REASON,
-    REASON_OTHER,
-    LEVEL,
-    RESULTS_AREA,
-    *RESULTS.items(),
-    MEETS,
-)
-
-
 PROMPT = (
     "这是一页零件提交保证书（PSW）的原件图像。请把图中可见内容按 JSON Schema 转写，只转写，不判断是否合格。\n"
     "present：表单上印有该栏位、区域或选项组的标签为 true，没有为 false，看不清为 null。\n"
@@ -168,31 +148,43 @@ PROMPT = (
     "提交结果的四项（尺寸、材料/性能、外观、统计）：checked 为该项勾选框是否被勾选；value 转写该项旁写出的结论或数值，没有写空字符串。\n"
     "供方代表签字：field_box 只圈出包含供方签字标签及整条填写线的局部区域，不取顾客签字栏。按整张图左、上、右、下各 0–1000 标坐标；无法定位写 null。\n"
     "Title 的 value 照抄；role_as_written 只抄实际表示该人职务的原文字段内容，不从公司名、部门或邮箱推定职务；没有可辨识的职务写 null。\n"
-    "字段与表单标签的对应：\n" + "\n".join(f"{name}: {label}" for name, label in _LABELS)
+)
+
+# Each request fits one region of a single page. Label, output type and membership
+# are declared together so that the prompt and the required fields cannot diverge.
+Region = dict[tuple[str, str], type[PrintedField]]
+PARTS: tuple[Region, ...] = (
+    {**dict.fromkeys(IDENTITY.items(), WrittenField), SAFETY: ChoiceField, WEIGHT: WeightField, ORDER: WrittenField, TOOLING: WrittenField, EXPLANATION: WrittenField},
+    {
+        SUPPLIER_AREA: PrintedField,
+        SUPPLIER_NAME: WrittenField,
+        CUSTOMER_AREA: PrintedField,
+        **dict.fromkeys(CUSTOMER.items(), WrittenField),
+        SUBSTANCES: ChoiceField,
+        IMDS: WrittenField,
+        SIGNATURE: SignatureField,
+        **{pair: TitleField if pair[0] == "title" else WrittenField for pair in CONTACT.items()},
+    },
+    {REASON: ChoiceField, REASON_OTHER: WrittenField, LEVEL: ChoiceField, RESULTS_AREA: PrintedField, **dict.fromkeys(RESULTS.items(), ResultField), MEETS: ChoiceField},
 )
 
 
-# A scanned warrant is transcribed in three requests over the same page image, one per region of the form. The whole
-# schema in one request ran the image model past its fixed output limit (4096 tokens) before it answered.
-PARTS = (
-    (*IDENTITY, SAFETY[0], WEIGHT[0], ORDER[0], TOOLING[0], EXPLANATION[0]),
-    (SUPPLIER_AREA[0], SUPPLIER_NAME[0], CUSTOMER_AREA[0], *CUSTOMER, SUBSTANCES[0], IMDS[0], SIGNATURE[0], *CONTACT),
-    (REASON[0], REASON_OTHER[0], LEVEL[0], RESULTS_AREA[0], *RESULTS, MEETS[0]),
-)
+def part_request(region: Region, native: Mapping[str, object]) -> tuple[str, dict[str, Any]]:
+    """Only fields that still need a visual reading on this page."""
+    fields: dict[str, Any] = {name: (kind, ...) for (name, _), kind in region.items() if name not in native}
+    labels = "\n".join(f"{name}: {label}" for name, label in region if name in fields)
+    prompt = PROMPT + "本次只转写下列字段，字段与表单标签的对应：\n" + labels
+    prompt += (
+        "\n净重照抄数值和该栏自己明确声明的单位，不从其他栏目推断。"
+        "保留显示的小数末尾的零。precision_as_written 照抄本净重栏模板明示的小数位要求；清楚未设要求写空字符串，看不清写null，不按经验猜。"
+        "每个存在的字段用 bbox 圈出它在本页的标签和对应值或整组选项（0–1000坐标），无法定位写null。没有字段时 present=false 仅表示在本页完整核实没有。"
+    )
+    return prompt, create_model("WarrantRegion", __base__=ModelObservation, **fields).model_json_schema()
 
 
-assert sorted(name for part in PARTS for name in part) == sorted(SCHEMA["properties"])
-
-
-def part_request(names: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
-    """The prompt and schema for one region of the form: the shared instructions, only this region's labels."""
-    head = PROMPT[: PROMPT.index("字段与表单标签的对应：")]
-    labels = "\n".join(f"{name}: {label}" for name, label in _LABELS if name in names)
-    return head + "本次只转写下列字段，字段与表单标签的对应：\n" + labels, _object(**{name: SCHEMA["properties"][name] for name in names})
-
-
-# The locator proposes regions, not positive/negative business facts. The crop reader gets only actual local pixels.
-_STAMP_SEARCH = _object(fully_examined=_MARK, candidates={"type": "array", "items": _BOX})
+class StampSearch(ModelObservation):
+    fully_examined: bool | None
+    candidates: list[NormalizedBox]
 
 
 _STAMP_FIND = (
@@ -202,7 +194,9 @@ _STAMP_FIND = (
 )
 
 
-_STAMP_LOCAL = _object(kind={"type": "string", "enum": ["imprint", "printed_logo", "handwriting", "digital_signature", "printed_text", "checkbox", "uncertain"]}, detail=_TEXT)
+class StampCrop(ModelObservation):
+    kind: Literal["imprint", "printed_logo", "handwriting", "digital_signature", "printed_text", "checkbox", "uncertain"]
+    detail: str | None
 
 
 _STAMP_READ = (
@@ -212,7 +206,11 @@ _STAMP_READ = (
 )
 
 
-_SIGN_LOCAL = _object(label=_TEXT, entire_field=_MARK, mark={"type": "string", "enum": ["handwriting", "digital_signature", "printed_text", "blank", "uncertain"]}, detail=_TEXT)
+class SignatureCrop(ModelObservation):
+    label: str | None
+    entire_field: bool | None
+    mark: Literal["handwriting", "digital_signature", "printed_text", "blank", "uncertain"]
+    detail: str | None
 
 
 _SIGN_READ = (

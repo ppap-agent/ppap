@@ -17,9 +17,12 @@ from typing import Any, Callable, Iterator, Literal
 from documents.ocr.observation import current_ocr_observation, ocr_observation_scope
 from pydantic import Field, ValidationError
 
+from audit.clause_execution import active_clause
 from audit.engine.checkers.psw_checkbox_evidence import OPTION_MARK_FIELDS, OPTION_MARKS
 from audit.engine.runtime import get_runtime
-from audit.models import ModelObservation
+from audit.models import ModelObservation, coerce_locator
+from audit.proofs import ImageReading
+from audit.tools.visual import visual_frame
 
 from .psw_evidence_trace import psw_fact_summary
 
@@ -144,7 +147,7 @@ class _Observation(ModelObservation):
 
 def _observations(answer: object, fields: dict[str, str], scope: str, images: list[OcrImage], located: bool) -> dict[str, _Observation] | None:
     """Bind the requested fields before any witness is emitted. A located field gets its scope from the reader."""
-    if not isinstance(answer, dict) or not fields.keys() <= answer.keys():
+    if not isinstance(answer, dict) or fields.keys() != answer.keys():
         return None
     result: dict[str, _Observation] = {}
     try:
@@ -181,6 +184,19 @@ def _observations(answer: object, fields: dict[str, str], scope: str, images: li
     except ValidationError:
         return None
     return result
+
+
+def optical_value_error(field: str, value: str | bool) -> str | None:
+    if isinstance(value, str) != (field in _TEXT_FIELDS):
+        return "OCR visual fact value has an invalid type"
+    if isinstance(value, str):
+        if field in OPTION_MARK_FIELDS and value not in OPTION_MARKS:
+            return "OCR checkbox mark must identify its visible shape"
+        if field == "approval_date" and len(value) > 160:
+            return "OCR approval date field exceeds the observation length"
+        if field == "psw_stamp_ending_text" and (len(value) > 6 or len(value) == 1):
+            return "OCR seal ending must contain two to six original characters"
+    return None
 
 
 def _value_schema(field: str) -> dict[str, Any]:
@@ -397,6 +413,19 @@ def observe_ocr_images(
     return result
 
 
+def can_observe_images() -> bool:
+    """Verification consumes the clause's frozen observations, even on a host without model access."""
+    from documents.ocr.env import ocr_model_name
+
+    run = active_clause.get()
+    if run is not None and run.supplied is not None:
+        return bool(run.supplied.image_readings)
+    try:
+        return bool(ocr_model_name())
+    except ValueError:
+        return False
+
+
 def _observe_ocr_scope(
     images: list[OcrImage],
     fields: dict[str, str],
@@ -410,14 +439,10 @@ def _observe_ocr_scope(
 ) -> dict[str, object]:
     """Read one business scope. The caller combines results across scopes."""
     result: dict[str, object] = dict.fromkeys(fields)
-    from documents.model_access import ModelUnavailable, current_model_access
-
-    try:
-        configured = bool(current_model_access("vision").model)
-    except (ModelUnavailable, ValueError):
-        configured = False
-    if not configured:
+    if not can_observe_images():
         return result
+    run = active_clause.get()
+    supplied = run.supplied if run is not None else None
     indices = range(len(images))
     contexts = {i for i in indices if images[i].locator.get("context") is True}
     selected_scopes = {name: [scope] for name in fields}
@@ -471,7 +496,7 @@ def _observe_ocr_scope(
     )
     runtime = get_runtime()
     hook = getattr(runtime, "read_ocr_visual_facts", None)
-    if runtime is not None and not callable(hook):
+    if supplied is None and runtime is not None and not callable(hook):
         return result
     request = hook if callable(hook) else request_ocr_visual_facts
     from audit.engine.rule_engine import ReadAbort
@@ -519,22 +544,41 @@ def _observe_ocr_scope(
         image_sizes=[[value if type(value) is int and 1 <= value <= 1_000_000 else None for value in (image.width, image.height)] for image in images],
     )
 
-    def ask(text: str) -> dict[str, _Observation] | None:
-        raw = request(images=[image.data for image in images], prompt=text, response_schema=response_schema)
-        return _observations(raw, fields, scope, images, located)
+    def image_positions():
+        return tuple(visual_frame(coerce_locator(frame.locator), version=frame.locator.get("file_version_id")) for frame in images)
 
-    try:
-        answer = ask(prompt)
-        if answer is None:
-            # One output correction; a second answer outside the schema is a failed read.
-            request_info["corrected"] = True
-            answer = ask(prompt + _correction(fields))
-    except ReadAbort as stop:
-        if stop.status == "UNABLE":
+    if supplied is not None:
+        if run is None or not run.collect_images or len(run.image_readings) >= len(supplied.image_readings):
             return result
-        raise
-    if answer is None:
-        raise _invalid("OCR visual fact answer does not match the request schema")
+        stored = supplied.image_readings[len(run.image_readings)]
+        if stored.operation != "located_fields" or stored.frames != image_positions():
+            return result
+        raw = stored.facts
+        answer = _observations(raw, fields, scope, images, located)
+        if answer is None:
+            return result
+        run.image_readings.append(stored)
+    else:
+
+        def ask(text: str):
+            response = request(images=[image.data for image in images], prompt=text, response_schema=response_schema)
+            if isinstance(response, dict):
+                response = {key: value for key, value in response.items() if key in fields}
+            return response, _observations(response, fields, scope, images, located)
+
+        try:
+            raw, answer = ask(prompt)
+            if answer is None:
+                request_info["corrected"] = True
+                raw, answer = ask(prompt + _correction(fields))
+        except ReadAbort as stop:
+            if stop.status == "UNABLE":
+                return result
+            raise
+        if answer is None:
+            raise _invalid("OCR visual fact answer does not match the request schema")
+        if run is not None and run.collect_images:
+            run.image_readings.append(ImageReading(operation="located_fields", frames=image_positions(), facts=raw))
 
     def unconfirmed_company(reason: str, reported: object, coverage: str) -> None:
         for index in indices:
@@ -573,15 +617,8 @@ def _observe_ocr_scope(
             if field == _COMPANY_FACT:
                 unconfirmed_company(reason, value, observation.coverage)
             continue
-        if isinstance(value, str) != (field in _TEXT_FIELDS):
-            raise _invalid("OCR visual fact value has an invalid type")
-        if isinstance(value, str):
-            if field in OPTION_MARK_FIELDS and value not in OPTION_MARKS:
-                raise _invalid("OCR checkbox mark must identify its visible shape")
-            if field == "approval_date" and len(value) > 160:
-                raise _invalid("OCR approval date field exceeds the observation length")
-            if field == "psw_stamp_ending_text" and (len(value) > 6 or len(value) == 1):
-                raise _invalid("OCR seal ending must contain two to six original characters")
+        if invalid := optical_value_error(field, value):
+            raise _invalid(invalid)
         covered = observation.covered_image_indices
         if any(index not in indices for index in covered):
             raise _invalid("OCR visual coverage is invalid")

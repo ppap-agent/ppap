@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from collections.abc import Callable
+from contextlib import ExitStack
+from typing import TypeVar
 
 import fitz
-from documents.original import Original
 
-from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
-from audit.contracts import AuditEvidence, AuditInput, EvidenceSource, GroupContextInput
+from audit.checker_lib.report_headers import FIXTURE_REPORT
+from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal, quote_clause
+from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.models import PdfPage
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import AttachmentConclusion, ClauseProof, FixtureList, Met, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.tools.carrier_proofs import CarrierWorkbook, issue_proof
 from audit.tools.visual import VisualReadError, observe
 
 _LIST = "fixture_list_present"
@@ -49,7 +52,28 @@ _MISSING = {
 }
 
 
-def fixture_pdf_proof(doc: Original, batch: GroupContextInput, rule_text: str, *, attachments: bool, customer: Literal["li", "nio"]) -> PreparedProof | ClauseProof:
+_Fixture = TypeVar("_Fixture", FixtureList, AttachmentConclusion)
+
+
+def fixture_proof(query: SearchInput[_Fixture], evaluate: Callable[[CarrierWorkbook, str, _Fixture], PreparedProof | ClauseProof]) -> PreparedProof | ClauseProof:
+    with ExitStack() as stack:
+        try:
+            carrier = stack.enter_context(FIXTURE_REPORT(query.doc))
+        except UnreadableOriginal:
+            if query.doc.path.suffix.lower() != ".pdf":
+                raise
+        else:
+            if not carrier.issue:
+                return evaluate(carrier, query.rule, query.obligation)
+            if carrier.source_format != "pdf":
+                return issue_proof(carrier, rule_text=query.rule, requirement="检具验收报告表格读取")
+        return fixture_pdf_proof(query)
+
+
+def fixture_pdf_proof(query: SearchInput[_Fixture]) -> PreparedProof | ClauseProof:
+    doc, batch, rule_text = query.doc, query.batch, query.rule
+    requirement_type = query.obligation
+    attachments = isinstance(requirement_type, AttachmentConclusion)
     try:
         with fitz.open(doc.path) as original:
             pages = len(original)
@@ -85,29 +109,28 @@ def fixture_pdf_proof(doc: Original, batch: GroupContextInput, rule_text: str, *
             return prepared(defect("fixture-sections", "缺少必要部分：" + "、".join(missing), inspected))
 
     fields = {field: _FIELDS[field] for field in ((_REPORT, _ATTACHMENTS, _READABLE, _CONCLUSION) if attachments else _REPORT_FIELDS)}
-    if attachments:
-        where = "勾在该选项后的括号内或紧挨该选项" if customer == "li" else "该文件状态栏内同时出现勾选符号和上述状态字样"
+    if isinstance(requirement_type, AttachmentConclusion):
+        where = "勾在该选项后的括号内或紧挨该选项" if requirement_type.mark == "adjacent" else "该文件状态栏内同时出现勾选符号和上述状态字样"
         fields[_NEGATIVE] = "是否有文件勾选“不合格”“非完成”或“未完成”。符号认 √、✔、☑、✅，" + where + "；■、× 不算。"
-    elif customer == "nio":
+    elif requirement_type.require_numbered_row:
         fields["fixture_numbered_row_present"] = _FIELDS["fixture_numbered_row_present"]
-    else:
-        fields[_NUMBERED] += "只查连续五个空序号行之前的清单。"
+    elif requirement_type.stop_after_empty:
+        fields[_NUMBERED] += f"只查连续{requirement_type.stop_after_empty}个空序号行之前的清单。"
     item = batch.by_audit_id.get(doc.file_version_id) or AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
     try:
-        read = observe(item, fields, operation="fixture_original_facts", cache=doc.read_cache)
+        read = observe(item, fields, operation="fixture_original_facts", cache=doc.read_cache) if query.optical.supplied is None else None
     except VisualReadError as exc:
         if getattr(exc.cause, "status", None) == "UNABLE":
             return prepared(gap("fixture-visual", "检具报告原件图形事实未能读清"))
         raise UnreadableOriginal("检具报告原件图形读取失败。", None) from exc
-    if read.unavailable_reason:
+    if read and read.unavailable_reason:
         return prepared(gap("fixture-visual", read.unavailable_reason))
-    witnesses = {}
+    witnesses: dict[str, tuple[EvidenceSource, ...]] = {}
     values = {}
     for field in fields:
-        value = read.values.get(field)
-        sources = tuple(src for src in read.witnesses(field, value) if src.file_version_id == doc.file_version_id and isinstance(src.locator, PdfPage) and 1 <= src.locator.page <= pages)
-        if type(value) is bool and sources:
-            values[field], witnesses[field] = value, sources
+        fact = query.optical.page_flag(field, pages, read)
+        if fact is not None:
+            values[field], witnesses[field] = fact.raw, (fact.source,)
 
     def expect(field: str, expected: bool = True) -> PointOutcome:
         if field not in values:

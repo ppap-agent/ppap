@@ -103,6 +103,44 @@ def test_part_and_operation_numbers_bind_the_corresponding_records(tmp_path, par
         assert "冻结关联资料已变化" in stale.suggestions
 
 
+def test_frozen_excel_observations_follow_their_field_without_model_access(tmp_path, monkeypatch):
+    from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
+    from audit.engine.checkers.excel_field_evidence import observe_excel_region
+    from documents.model_access import model_access_scope
+
+    path = tmp_path / "stamp.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["公司章", None, "公司章"])
+    book.save(path)
+    png = BytesIO()
+    Image.new("RGB", (100, 100), "white").save(png, format="PNG")
+    monkeypatch.setattr("documents.excel.visual.render_xlsx_field", lambda *args, **kwargs: png.getvalue())
+    audit = AuditInput(audit_id="stamp", file_url=str(path))
+
+    def read(cell, run):
+        token = active_clause.set(run)
+        try:
+            return observe_excel_region(audit, sheet, cell, {"psw_stamp_present": "实际盖章"}, ("公司章",), cache={}, witness=lambda *a, **k: None)["psw_stamp_present"]
+        finally:
+            active_clause.reset(token)
+
+    def verify(cell, observations):
+        return read(cell, ClauseExecution("PSW:7", None, audit.audit_id, FrozenObservations((), observations), collect_images=True))
+
+    capture = ClauseExecution("PSW:7", None, audit.audit_id, collect_images=True)
+    with monkeypatch.context() as model, bind_runtime(SimpleNamespace(read_ocr_visual_facts=lambda **kwargs: {"psw_stamp_present": True, "verdict": "NG"})):
+        model.setattr("documents.ocr.env.ocr_model_name", lambda: "controlled")
+        assert read("A1:B1", capture) is True
+    observations = tuple(capture.image_readings)
+    assert [item.facts for item in observations] == [{"psw_stamp_present": True}] * 2
+    with model_access_scope(None):
+        assert verify("A1:B1", observations) is True
+        assert verify("A1:B1", observations[:1]) is None
+        assert verify("C1:D1", observations) is None
+    book.close()
+
+
 @pytest.mark.parametrize("failed", [False, True])
 def test_overlapping_rules_reuse_the_same_located_fact_or_failure(tmp_path, monkeypatch, failed):
     from audit.engine.checkers.excel_field_evidence import observe_excel_region

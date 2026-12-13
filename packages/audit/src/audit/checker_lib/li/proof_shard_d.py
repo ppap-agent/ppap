@@ -1,239 +1,32 @@
-"""Pure readers and proof builders for the Li Auto capacity, issue list, annual test and PSW leaves (L14-L17).
-
-Every function here is a pure function of one frozen original: it opens a ``CarrierWorkbook`` (Excel, PDF converted to a
-workbook, or native DOCX), asks the declarative layout extractors where a field or table is, and turns what it read into
-``PointOutcome`` values. Nothing here mutates global state or keeps a document handle open across clauses.
-"""
+"""Sheet and field selectors for capacity, issue and annual reports."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any
 
-from documents.original import Original
 from documents.table.address import ref
 from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableReader
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_lib.capacity import JPH, MONTHLY, RISK
 from audit.checker_lib.report_headers import absent_header
-from audit.clauses import PreparedProof, UnreadableOriginal
-from audit.contracts import EvidenceDiagnostic, EvidenceSource
+from audit.contracts import EvidenceSource
 from audit.evidence import resolve
-from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, PdfCell
 from audit.proofs import (
-    ClauseProof,
-    PointOutcome,
     ReadScope,
-    Undetermined,
-    Violated,
+    is_blank_token,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.tools.audit_ir import RawFact, Read, RowFilter
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
-    RequiredTable,
-    finish_carrier,
-    issue_proof,
-    met_outcome,
-    open_carrier_workbook,
+    SelectedRows,
     undetermined_unread,
-    unique_point_id,
-    violated_non_empty,
     violated_scope,
 )
-from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec, scan_detail_rows
+from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec, scan_detail_rows
 
-Proof = ClauseProof | PreparedProof
-
-_NA = ("NA",)
-
-
-# ── Shared ledger ─────────────────────────────────────────────────────────────────────────────────
-
-
-class Ledger:
-    """Collects outcomes, witnesses and read scopes of one clause over one carrier, then closes them into one proof."""
-
-    def __init__(self, carrier: CarrierWorkbook, rule_text: str) -> None:
-        self.carrier = carrier
-        self.rule_text = rule_text
-        self.outcomes: list[PointOutcome] = []
-        self.witnesses: list[EvidenceSource] = []
-        self.scopes: list[ReadScope] = []
-        self.diagnostics: list[EvidenceDiagnostic] = []
-        self.notes: list[str] = []
-        self._seen: set[str] = set()
-
-    def point(self, base: str) -> str:
-        return unique_point_id(self._seen, base)
-
-    def usable(self, source: EvidenceSource) -> bool:
-        """A region whose cells the original cannot all state (an uncalculated formula) cannot be cited as read."""
-        locator = source.locator
-        if self.carrier.source_format not in {"xlsx", "xlsm", "xls"} or not isinstance(locator, ExcelRange):
-            return True
-        try:
-            return resolve(self.carrier.doc.snapshot, locator).known
-        except ValueError:
-            return True  # too large to enumerate; the host reads it as a bounded region
-
-    def clean(self, sources: Iterable[EvidenceSource | None]) -> tuple[EvidenceSource, ...]:
-        return tuple(dict.fromkeys(source for source in sources if source is not None and self.usable(source)))
-
-    def clean_scope(self, scope: ReadScope | None) -> ReadScope | None:
-        if scope is None:
-            return None
-        gaps = tuple(gap.model_copy(update={"sources": self.clean(gap.sources)}) for gap in scope.unread)
-        return scope.model_copy(update={"searched_sources": self.clean(scope.searched_sources), "unread": gaps})
-
-    def scope(self, scope: ReadScope) -> None:
-        cleaned = self.clean_scope(scope)
-        assert cleaned is not None
-        self.scopes.append(cleaned)
-
-    def witness(self, *sources: EvidenceSource | None) -> None:
-        self.witnesses.extend(self.clean(sources))
-
-    @property
-    def open(self) -> bool:
-        return any(isinstance(outcome, (Violated, Undetermined)) for outcome in self.outcomes)
-
-    def gap(self, base: str, label: str, reason: str, *sources: EvidenceSource | None) -> None:
-        self.outcomes.append(undetermined_unread(self.carrier, point_id=self.point(base), scope_label=label, reason=reason, sources=self.clean(sources)))
-
-    def unread(self, base: str, label: str, fact: Unread) -> None:
-        self.gap(base, label, fact.reason, fact.source)
-
-    def blank(self, base: str, field: str, source: EvidenceSource, *, quotes: Sequence[str] = (), blank_tokens: Sequence[str] = (), scope: ReadScope | None = None) -> None:
-        self.outcomes.append(
-            violated_non_empty(
-                self.carrier,
-                point_id=self.point(base),
-                field=field,
-                source=source,
-                blank_tokens=blank_tokens,
-                rule_text=self.rule_text,
-                preferred_quotes=quotes,
-                scope=self.clean_scope(scope),
-            )
-        )
-
-    def violate(
-        self,
-        base: str,
-        requirement: str,
-        observation: str,
-        *sources: EvidenceSource | None,
-        quotes: Sequence[str] = (),
-        scope: ReadScope | None = None,
-    ) -> None:
-        self.outcomes.append(
-            violated_scope(
-                self.carrier,
-                point_id=self.point(base),
-                requirement=requirement,
-                observation=observation,
-                rule_text=self.rule_text,
-                preferred_quotes=quotes,
-                sources=self.clean(sources),
-                scope=self.clean_scope(scope),
-            )
-        )
-
-    def finish(self, summary: str, *, empty_basis: str | None = None) -> Proof:
-        outcomes: list[PointOutcome] = list(self.outcomes)
-        scope = ReadScope.combine(*self.scopes)
-        if scope is not None and scope.total == 0 and not scope.empty_basis and empty_basis:
-            scope = scope.model_copy(update={"empty_basis": empty_basis})
-        if not outcomes:
-            outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary, scope=scope))
-        return finish_carrier(self.carrier, outcomes, scope=scope, notes=self.notes, extra_diagnostics=self.diagnostics)
-
-
-def present(raw: object, *, na_blank: bool = True) -> bool:
-    """A written value; ``/`` is written, ``NA`` is optionally an empty marker."""
-    text = "" if raw is None else str(raw).strip()
-    if not text:
-        return False
-    return not (na_blank and compact(text) == "na")
-
-
-def text_of(fact: RawFact[Any]) -> str:
-    return str(fact.raw).strip() if isinstance(fact, Read) and fact.raw is not None else ""
-
-
-def decimal_of(raw: object, *, percent: bool = False) -> Decimal | None:
-    """The number written in a cell. A percentage is only valid where ``percent`` allows it."""
-    if isinstance(raw, bool):
-        return None
-    text = str(raw).strip().replace(",", "") if raw is not None else ""
-    if not text:
-        return None
-    is_percent = text.endswith("%")
-    if is_percent and not percent:
-        return None
-    try:
-        number = Decimal(text.rstrip("%").strip())
-    except InvalidOperation:
-        return None
-    if not number.is_finite():
-        return None
-    return number / 100 if is_percent else number
-
-
-def display_tolerance(reported: str) -> Decimal:
-    """Half a unit of the last displayed decimal: a PDF stores the shown value, not the computed one."""
-    text = reported.strip().rstrip("%").replace(",", "").replace("，", "").strip()
-    exponent = Decimal(text).as_tuple().exponent
-    tolerance = Decimal("0.5").scaleb(int(exponent))
-    return tolerance / 100 if reported.strip().endswith("%") else tolerance
-
-
-def display_interval(reported: str) -> tuple[Decimal, Decimal]:
-    number = decimal_of(reported, percent=True)
-    assert number is not None
-    half = display_tolerance(reported)
-    return max(Decimal(0), number - half), number + half
-
-
-def header_defect(ledger: Ledger, table: RequiredTable, base: str, requirement: str, *, quotes: Sequence[str] = ()) -> None:
-    assert table.header_failure is not None
-    ledger.violate(base, requirement, table.header_failure, *table.scope.searched_sources, quotes=quotes, scope=table.scope)
-
-
-def check_filled(
-    ledger: Ledger,
-    role: str,
-    fact: RawFact[Any],
-    *,
-    base: str,
-    na_blank: bool = False,
-    quotes: Sequence[str] = (),
-    scope: ReadScope | None = None,
-    label: str | None = None,
-) -> bool | None:
-    """True when written, False when a defect was recorded, None when it could not be read."""
-    shown = label or role
-    if isinstance(fact, Unread):
-        ledger.unread(base, f"字段“{shown}”", fact)
-        return None
-    if isinstance(fact, MissingSlot):
-        sources = tuple(fact.searched.searched_sources)
-        ledger.violate(base, f"表中须有“{shown}”字段", f"未找到“{shown}”字段", *sources, quotes=quotes, scope=fact.searched)
-        return False
-    if not present(fact.raw, na_blank=na_blank):
-        ledger.blank(base, shown, fact.source, quotes=quotes, blank_tokens=_NA if na_blank else (), scope=scope)
-        return False
-    ledger.witness(fact.source)
-    return True
-
-
-# ── L14 生产系统产能评估报告 ───────────────────────────────────────────────────────────────────────
-
-CAPACITY_TYPE = PpapDocumentType.PLANT_CAPACITY_EVALUATION_REPORT
 _CAP_SHEET: dict[str, Any] = {"include": ("产能测试及评估",), "exclude": ("封面", "目录", "变更", "填写指南", "指南"), "fallback_all": True}
 _CAP_HEADER_REACH = {"零件名称": 8, "零件号": 8, "供应商名称": 8, "供应商编码": 8, "产能评估总体结论": 12, "后续措施": 20}
 CAPACITY_ROW_COLUMNS = (
@@ -267,7 +60,6 @@ _CAP_ALIASES: dict[str, tuple[str, ...]] = {
     "小时/班（h）": ("小时/班（h）", "小时/班(h)", "小时/班"),
     "每班净利用时间（h）": ("每班净利用时间（h）", "每班净利用时间(h)", "每班净利用时间"),
 }
-_RISKY = frozenset({"中风险", "高风险"})
 
 
 def capacity_columns(*roles: str) -> dict[str, ColumnBindSpec]:
@@ -277,11 +69,6 @@ def capacity_columns(*roles: str) -> dict[str, ColumnBindSpec]:
 def capacity_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
     sheets, scope = carrier.select_sheets(**_CAP_SHEET)
     return (sheets[0] if sheets else None), scope
-
-
-def _no_sheet(ledger: Ledger, scope: ReadScope, requirement: str, quotes: Sequence[str] = ()) -> None:
-    sources = tuple(scope.searched_sources) or (ledger.carrier.file_scope(),)
-    ledger.violate("sheet", requirement, "未找到该表所在的工作表", *sources, quotes=quotes, scope=ReadScope(total=1, checked=1, searched_sources=sources))
 
 
 def capacity_header(carrier: CarrierWorkbook, sheet: Worksheet) -> tuple[dict[str, RawFact[Any]], ReadScope]:
@@ -318,7 +105,7 @@ def _empty_line_scope(carrier: CarrierWorkbook, sheet: Worksheet, scope: ReadSco
             reader = TableReader(table, EvidenceBudget())
             for row in range(start + 1, table["rows"] + 1):
                 cell = reader.cell(row, col)
-                if cell["state"] != "known" or present(cell.get("value"), na_blank=False):
+                if cell["state"] != "known" or (cell.get("value") is not None and str(cell["value"]).strip()):
                     return None
         except EvidenceLimitError:
             return None
@@ -343,317 +130,43 @@ def _empty_line_scope(carrier: CarrierWorkbook, sheet: Worksheet, scope: ReadSco
     return scope.model_copy(update={"searched_sources": tuple(sources)})
 
 
-def _capacity_lines(ledger: Ledger, sheet: Worksheet, columns: Mapping[str, ColumnBindSpec], required: Sequence[str], requirement: str, quotes: Sequence[str]) -> RequiredTable | None:
-    carrier = ledger.carrier
+def capacity_rows(carrier: CarrierWorkbook, rule: str, roles: tuple[str, ...]) -> SelectedRows:
+    sheet, scope = capacity_sheet(carrier)
+    if sheet is None:
+        return SelectedRows((), (violated_scope(carrier, point_id="sheet", requirement="须有零件产能评估表", observation="未找到产能评估表", rule_text=rule, scope=scope),))
+    summary = roles == RISK.fields
+    header = capacity_header(carrier, sheet)[0] if summary else {}
+    extra = JPH.operands if carrier.source_format == "pdf" and roles[1:] == (MONTHLY.result, *MONTHLY.operands) else ()
 
-    def possibly_applicable(fields: Mapping[str, RawFact[Any]]) -> bool:
-        line = fields[CAPACITY_LINE]
-        if isinstance(line, Read) and not present(line.raw, na_blank=False):
-            return not isinstance(carrier.translate_fact(line), Read)
-        return True
+    def applicable(line: Read[Any]) -> bool:
+        return not is_blank_token(line.raw) or not isinstance(carrier.translate_fact(line), Read)
 
-    table = carrier.required_table(sheet, columns, required, row_filter=possibly_applicable, inherit_merged=(CAPACITY_LINE,), empty_basis="没有“线体/工序类别”有内容的行")
-    if not table.found:
-        header_defect(ledger, table, "table:header", requirement, quotes=quotes)
-        return None
+    columns = capacity_columns(CAPACITY_LINE, *roles, *extra)
+    anchors = (CAPACITY_LINE, *roles) if summary and carrier.source_format == "pdf" else (CAPACITY_LINE,) if summary else ()
+    required = roles if summary or roles == CAPACITY_ROW_COLUMNS else roles[1:]
+    table = carrier.required_table(
+        sheet,
+        columns,
+        required,
+        anchor_columns=anchors,
+        row_filter=None if summary else RowFilter((CAPACITY_LINE,), applicable),
+        inherit_merged=(CAPACITY_LINE,),
+        empty_basis="没有“线体/工序类别”有内容的行",
+    )
     scope = table.scope
-    if not table.rows and scope.is_complete:
+    if table.header_failure is not None:
+        defect = violated_scope(carrier, point_id="columns", requirement="表中须有" + "、".join(required) + "列", observation=table.header_failure, rule_text=rule, scope=scope)
+        return SelectedRows((), (defect,), header=header)
+    if not table.rows and not summary and scope.is_complete:
         checked = _empty_line_scope(carrier, sheet, scope)
         if checked is None:
-            ledger.gap("rows", CAPACITY_LINE, "未能从原件核实完整的工序类别列，无法确认没有适用行", *scope.searched_sources)
-            return None
+            gap = undetermined_unread(carrier, point_id="rows", scope_label=CAPACITY_LINE, reason="无法核实原件的工序类别列是否为空", sources=scope.searched_sources)
+            return SelectedRows((), (gap,))
         scope = checked
-    ledger.scope(scope)
-    applicable = []
-    for row in table.rows:
-        line = row.fields[CAPACITY_LINE]
-        if isinstance(line, Unread):
-            ledger.unread(f"r{row.row_index}:{CAPACITY_LINE}", CAPACITY_LINE, line)
-        elif isinstance(line, MissingSlot):
-            ledger.gap(f"r{row.row_index}:{CAPACITY_LINE}", CAPACITY_LINE, "未定位工序类别列，无法确定本行是否适用", *line.searched.searched_sources)
-        else:
-            ledger.witness(line.source)
-            applicable.append(row)
-    if table.rows and not applicable:
-        return None
-    return RequiredTable(tuple(applicable), scope)
-
-
-def capacity_rule_2(doc: Original, rule_text: str) -> Proof:
-    quotes = ("所有列均须不为空", "对应行的所有列均须不为空")
-    with open_carrier_workbook(doc, doc_type=CAPACITY_TYPE) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="产能评估表读取")
-        ledger = Ledger(carrier, rule_text)
-        sheet, sheet_scope = capacity_sheet(carrier)
-        ledger.scope(sheet_scope)
-        if sheet is None:
-            _no_sheet(ledger, sheet_scope, "须有零件产能评估表", quotes)
-            return ledger.finish("")
-        table = _capacity_lines(ledger, sheet, capacity_columns(*CAPACITY_ROW_COLUMNS), CAPACITY_ROW_COLUMNS, "表中须有" + "、".join(f"“{role}”" for role in CAPACITY_ROW_COLUMNS) + "列", quotes)
-        if table is None:
-            return ledger.finish("")
-        if not table.rows:
-            ledger.violate("rows", "“线体/工序类别”列下须有内容的行", "没有任何“线体/工序类别”有内容的行", *table.scope.searched_sources, quotes=quotes, scope=table.scope)
-            return ledger.finish("")
-        for row in table.rows:
-            for role in CAPACITY_ROW_COLUMNS:
-                check_filled(ledger, role, row.fields[role], base=f"r{row.row_index}:{role}", quotes=quotes, scope=table.scope)
-        return ledger.finish("“线体/工序类别”有内容的各行，所有列均已填写")
-
-
-def capacity_rule_3(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“产能评估总体结论”对应内容须不为空",)
-    follow_quotes = ("“后续措施”对应内容须不为空", "“后续措施”")
-    risk_roles = ("SOP+1达成风险", "SOP+2达成风险", "SOP+3达成风险")
-    with open_carrier_workbook(doc, doc_type=CAPACITY_TYPE) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="产能评估表读取")
-        ledger = Ledger(carrier, rule_text)
-        sheet, sheet_scope = capacity_sheet(carrier)
-        ledger.scope(sheet_scope)
-        if sheet is None:
-            _no_sheet(ledger, sheet_scope, "须有零件产能评估表", quotes)
-            return ledger.finish("")
-        header, header_scope = capacity_header(carrier, sheet)
-        ledger.scope(header_scope)
-        conclusion_ok = check_filled(ledger, "产能评估总体结论", header["产能评估总体结论"], base="field:conclusion", quotes=quotes, scope=header_scope)
-        anchors = (CAPACITY_LINE, *risk_roles) if carrier.source_format == "pdf" else (CAPACITY_LINE,)
-        table = carrier.required_table(
-            sheet, capacity_columns(CAPACITY_LINE, *risk_roles), risk_roles, anchor_columns=anchors, inherit_merged=(CAPACITY_LINE,), empty_basis="没有“线体/工序类别”有内容的行"
-        )
-        ledger.scope(table.scope)
-        if not table.found:
-            header_defect(ledger, table, "table:header", "表中须有" + "、".join(f"“{role}”" for role in risk_roles) + "列", quotes=("“SOP+1达成风险”", "达成风险"))
-            return ledger.finish("")
-        risky: list[tuple[DetailRow, str, EvidenceSource]] = []
-        for row in table.rows:
-            for role in risk_roles:
-                fact = row.fields[role]
-                if isinstance(fact, Unread):
-                    ledger.unread(f"r{row.row_index}:{role}", f"第{row.row_index}行“{role}”", fact)
-                elif isinstance(fact, Read):
-                    ledger.witness(fact.source)
-                    if compact(fact.raw) in _RISKY:
-                        risky.append((row, role, fact.source))
-        if risky:
-            conclusion = header["产能评估总体结论"]
-            _row, role, source = risky[0]
-            if conclusion_ok:
-                assert isinstance(conclusion, Read)
-                value = compact(conclusion.raw)
-                if "条件通过" not in value and "未通过" not in value:
-                    ledger.violate(
-                        "conclusion-value",
-                        "存在“中风险”或“高风险”时，“产能评估总体结论”须包含“条件通过”或“未通过”",
-                        f"第{_row.row_index}行“{role}”为“{text_of(_row.fields[role])}”，但“产能评估总体结论”为“{text_of(conclusion)}”",
-                        conclusion.source,
-                        source,
-                        quotes=("须包含“条件通过”或“未通过”", "“条件通过”或“未通过”"),
-                    )
-            follow = check_filled(ledger, "后续措施", header["后续措施"], base="field:follow-up", quotes=follow_quotes, scope=header_scope)
-            del follow
-        return ledger.finish("产能评估总体结论已填写，风险与结论、后续措施相符")
-
-
-def _row_numbers(row: DetailRow, roles: Sequence[str], percent: Iterable[str] = ()) -> tuple[str, dict[str, Decimal] | None, list[str]]:
-    """Classify a row: ``skip`` all blank, ``unread`` a cell is unreadable, ``invalid`` partly blank or non-numeric, ``ok``."""
-    facts = {role: row.fields[role] for role in roles}
-    if any(isinstance(fact, Unread) for fact in facts.values()):
-        return "unread", None, []
-    texts = {role: text_of(fact) for role, fact in facts.items()}
-    if all(not value for value in texts.values()):
-        return "skip", None, []
-    percent_roles = set(percent)
-    numbers: dict[str, Decimal] = {}
-    bad: list[str] = []
-    for role, value in texts.items():
-        number = decimal_of(value, percent=role in percent_roles)
-        if number is None:
-            bad.append(role)
-        else:
-            numbers[role] = number
-    return ("invalid" if bad else "ok"), (numbers if not bad else None), bad
-
-
-def _capacity_sources(row: DetailRow, roles: Sequence[str]) -> list[EvidenceSource]:
-    return [fact.source for role in (CAPACITY_LINE, *roles) if isinstance(fact := row.fields[role], Read)]
-
-
-def _arithmetic(
-    doc: Original,
-    rule_text: str,
-    *,
-    roles: Sequence[str],
-    quotes: Sequence[str],
-    percent: Iterable[str],
-    compute: Callable[[Ledger, CarrierWorkbook, RequiredTable, DetailRow, dict[str, Decimal]], None],
-    summary: str,
-    optional: Sequence[str] = (),
-    missing_requirement: str,
-) -> Proof:
-    with open_carrier_workbook(doc, doc_type=CAPACITY_TYPE) as carrier:
-        if carrier.issue is not None:
-            return issue_proof(carrier, rule_text=rule_text, requirement="产能评估表读取")
-        ledger = Ledger(carrier, rule_text)
-        sheet, sheet_scope = capacity_sheet(carrier)
-        ledger.scope(sheet_scope)
-        if sheet is None:
-            _no_sheet(ledger, sheet_scope, "须有零件产能评估表", quotes)
-            return ledger.finish("")
-        columns = capacity_columns(CAPACITY_LINE, *roles, *optional)
-        table = _capacity_lines(ledger, sheet, columns, roles, missing_requirement, quotes)
-        if table is None:
-            return ledger.finish("")
-        for row in table.rows:
-            kind, numbers, bad = _row_numbers(row, roles, percent)
-            if kind == "skip":
-                continue
-            cells = _capacity_sources(row, roles)
-            if kind == "unread":
-                for role in roles:
-                    fact = row.fields[role]
-                    if isinstance(fact, Unread):
-                        ledger.unread(f"r{row.row_index}:{role}", f"第{row.row_index}行“{role}”", fact)
-                continue
-            if kind == "invalid":
-                ledger.violate(
-                    f"r{row.row_index}:invalid",
-                    "参与计算的各列均须填写数字",
-                    f"第{row.row_index}行" + "、".join(f"“{role}”（{text_of(row.fields[role]) or '空白'}）" for role in bad) + "未填写数字",
-                    *cells,
-                    quotes=quotes,
-                )
-                continue
-            assert numbers is not None
-            ledger.witness(*cells)
-            compute(ledger, carrier, table, row, numbers)
-        return ledger.finish(summary)
-
-
-def _approx(reported: str, calculated: Decimal, pdf: bool) -> bool:
-    tolerance = display_tolerance(reported) if pdf else Decimal("0.0001")
-    value = decimal_of(reported, percent=True)
-    assert value is not None
-    return abs(value - calculated) <= tolerance
-
-
-def capacity_rule_4(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“良率”=“合格品数”÷“产出数量”", "良率")
-    roles = ("良率", "合格品数", "产出数量")
-
-    def compute(ledger: Ledger, carrier: CarrierWorkbook, table: RequiredTable, row: DetailRow, n: dict[str, Decimal]) -> None:
-        sources = _capacity_sources(row, roles)
-        if n["产出数量"] == 0:
-            ledger.violate(f"r{row.row_index}:zero", "“产出数量”不得为0", f"第{row.row_index}行产出数量为0，无法计算良率", *sources, quotes=quotes)
-            return
-        calculated = n["合格品数"] / n["产出数量"]
-        if not _approx(text_of(row.fields["良率"]), calculated, carrier.source_format == "pdf"):
-            ledger.violate(
-                f"r{row.row_index}:yield",
-                "“良率”=“合格品数”÷“产出数量”",
-                f"第{row.row_index}行“良率”为{text_of(row.fields['良率'])}，“合格品数”{n['合格品数']}÷“产出数量”{n['产出数量']}={calculated.quantize(Decimal('0.000001'))}，不一致",
-                *sources,
-                quotes=quotes,
-            )
-
-    return _arithmetic(
-        doc,
-        rule_text,
-        roles=roles,
-        quotes=quotes,
-        percent=("良率",),
-        compute=compute,
-        summary="各行“良率”与“合格品数”÷“产出数量”一致",
-        missing_requirement="表中须有“良率”“合格品数”“产出数量”三列",
-    )
-
-
-def capacity_rule_5(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“单线体/工序总产出JPH”=“产出数量”÷“净利用时间”÷“参与测试线体数量”", "单线体/工序总产出JPH")
-    roles = ("单线体/工序总产出JPH", "产出数量", "净利用时间（h）", "参与测试线体数量")
-
-    def compute(ledger: Ledger, carrier: CarrierWorkbook, table: RequiredTable, row: DetailRow, n: dict[str, Decimal]) -> None:
-        sources = _capacity_sources(row, roles)
-        if n["净利用时间（h）"] == 0 or n["参与测试线体数量"] == 0:
-            ledger.violate(f"r{row.row_index}:zero", "“净利用时间”和“参与测试线体数量”不得为0", f"第{row.row_index}行净利用时间或参与测试线体数量为0，无法计算JPH", *sources, quotes=quotes)
-            return
-        calculated = n["产出数量"] / n["净利用时间（h）"] / n["参与测试线体数量"]
-        if not _approx(text_of(row.fields["单线体/工序总产出JPH"]), calculated, carrier.source_format == "pdf"):
-            ledger.violate(
-                f"r{row.row_index}:jph",
-                "“单线体/工序总产出JPH”=“产出数量”÷“净利用时间”÷“参与测试线体数量”",
-                f"第{row.row_index}行JPH为{text_of(row.fields['单线体/工序总产出JPH'])}，按产出数量÷净利用时间÷线体数量计算为{calculated.quantize(Decimal('0.0001'))}，不一致",
-                *sources,
-                quotes=quotes,
-            )
-
-    return _arithmetic(
-        doc,
-        rule_text,
-        roles=roles,
-        quotes=quotes,
-        percent=(),
-        compute=compute,
-        summary="各行JPH与“产出数量”÷“净利用时间”÷“参与测试线体数量”一致",
-        missing_requirement="表中须有“单线体/工序总产出JPH”“产出数量”“净利用时间”“参与测试线体数量”四列",
-    )
-
-
-def capacity_rule_6(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“线体/工序预估月度产能”在计算值向下取整与向上取整之间即算相等", "线体/工序预估月度产能")
-    roles = ("线体/工序预估月度产能", "单线体/工序总产出JPH", "现有线体数", "班次/天", "每班净利用时间（h）", "每月标准工作天数", "累积良率")
-    optional = ("产出数量", "净利用时间（h）", "参与测试线体数量")
-
-    def compute(ledger: Ledger, carrier: CarrierWorkbook, table: RequiredTable, row: DetailRow, n: dict[str, Decimal]) -> None:
-        sources = _capacity_sources(row, roles)
-        pdf = carrier.source_format == "pdf"
-        jph_text, yield_text = text_of(row.fields["单线体/工序总产出JPH"]), text_of(row.fields["累积良率"])
-        calculated = n["单线体/工序总产出JPH"] * n["现有线体数"] * n["班次/天"] * n["每班净利用时间（h）"] * n["每月标准工作天数"] * n["累积良率"]
-        lower = calculated.to_integral_value(rounding=ROUND_FLOOR)
-        upper = calculated.to_integral_value(rounding=ROUND_CEILING)
-        if pdf:
-            inputs = [row.fields.get(name) for name in optional]
-            if all(isinstance(fact, Read) and decimal_of(fact.raw) is not None for fact in inputs):
-                output, hours, lines = (decimal_of(text_of(fact)) for fact in inputs if fact is not None)
-                assert output is not None and hours is not None and lines is not None
-                extra = [fact.source for fact in inputs if isinstance(fact, Read)]
-                if hours <= 0 or lines <= 0 or not _approx(jph_text, output / hours / lines, True):
-                    ledger.violate(
-                        f"r{row.row_index}:jph-input",
-                        "月度产能使用的JPH须等于“产出数量”÷“净利用时间”÷“参与测试线体数量”",
-                        f"第{row.row_index}行月度产能使用的JPH与产出数量、净利用时间及线体数量不一致",
-                        *sources,
-                        *extra,
-                        quotes=quotes,
-                    )
-                    return
-            jph_low, jph_high = display_interval(jph_text)
-            yield_low, yield_high = display_interval(yield_text)
-            factor = n["现有线体数"] * n["班次/天"] * n["每班净利用时间（h）"] * n["每月标准工作天数"]
-            lower = (jph_low * yield_low * factor).to_integral_value(rounding=ROUND_FLOOR)
-            upper = (jph_high * yield_high * factor).to_integral_value(rounding=ROUND_CEILING)
-        reported = n["线体/工序预估月度产能"]
-        if not lower <= reported <= upper:
-            ledger.violate(
-                f"r{row.row_index}:capacity",
-                "“线体/工序预估月度产能”应等于JPH×线体数×班次×每班净利用时间×工作天数×累积良率",
-                f"第{row.row_index}行预估月度产能为{reported}，计算值为{calculated.quantize(Decimal('0.01'))}（允许{lower}～{upper}），不一致",
-                *sources,
-                quotes=quotes,
-            )
-
-    return _arithmetic(
-        doc,
-        rule_text,
-        roles=roles,
-        quotes=quotes,
-        percent=("累积良率",),
-        compute=compute,
-        summary="各行“线体/工序预估月度产能”与计算值一致",
-        optional=optional,
-        missing_requirement="表中须有“线体/工序预估月度产能”“单线体/工序总产出JPH”“现有线体数”“班次/天”“每班净利用时间”“每月标准工作天数”“累积良率”七列",
-    )
+        if roles == CAPACITY_ROW_COLUMNS:
+            defect = violated_scope(carrier, point_id="rows", requirement="线体/工序类别列须有数据行", observation="没有任何“线体/工序类别”有内容的行", rule_text=rule, scope=scope)
+            return SelectedRows((), (defect,))
+    return SelectedRows(tuple((f"{sheet.title}!R{row.row_index}", row) for row in table.rows), scope=scope, header=header)
 
 
 # ── L15 项目问题清单 ───────────────────────────────────────────────────────────────────────────────
@@ -671,22 +184,3 @@ def issue_sheet(carrier: CarrierWorkbook) -> tuple[Worksheet | None, ReadScope]:
 
 def annual_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
     return carrier.select_sheets(include=("表格",), content_anchors=("零部件年度试验要求", "试验要求栏"), fallback_all=True)
-
-
-__all__ = [
-    "Ledger",
-    "Proof",
-    "UnreadableOriginal",
-    "annual_sheets",
-    "capacity_fields",
-    "capacity_rule_2",
-    "capacity_rule_3",
-    "capacity_rule_4",
-    "capacity_rule_5",
-    "capacity_rule_6",
-    "decimal_of",
-    "display_tolerance",
-    "issue_sheet",
-    "present",
-    "text_of",
-]

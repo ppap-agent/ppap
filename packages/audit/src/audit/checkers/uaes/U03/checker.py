@@ -4,6 +4,7 @@ import re
 from datetime import date
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 
 from audit.checker_lib.uaes.diagnostic_sites import occurrence
 from audit.checker_lib.uaes.evidence import OriginalReads, add_sources, unread_point
@@ -30,7 +31,7 @@ from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.evidence import resolve
 from audit.models import ExcelCell
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, Violated, observed_defect
+from audit.proofs import Accreditation, ClauseProof, Met, PointOutcome, ReadScope, Violated, observed_defect
 from audit.tools.audit_diagnostics import visual_field_defect, visual_field_met, visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, version_of
 from audit.tools.compare import any_of, compact, same_unique
@@ -60,14 +61,14 @@ def _certificate_source(doc: Original, source: EvidenceSource) -> EvidenceSource
     return source
 
 
-@clause("LAB:1", title="实验室资质证书截止日期、认可标识与发证印章", formats=FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    certificate = read_deadline(doc, aliases=LAB_DEADLINE, layout=PDF_LAYOUT, bounds=LABEL_BOUNDS)
+@clause("LAB:1", title="实验室资质证书截止日期、认可标识与发证印章", formats=FORMATS, obligations=Accreditation(deadline=LAB_DEADLINE, reports=LAB_REPORT_NAMES, marks=MappingProxyType(MARKS)))
+def clause_1(doc: Original, batch: GroupContextInput, selection: Accreditation) -> ClauseProof | PreparedProof:
+    certificate = read_deadline(doc, aliases=selection.deadline, layout=PDF_LAYOUT, bounds=LABEL_BOUNDS)
     evidence = certificate.evidence
     certificate_sources = tuple(_certificate_source(doc, source) for source in evidence.sources) if evidence else ()
     deadline = certificate.deadline
     today = batch.audit_date
-    peers = named_files(batch, doc.file_version_id, LAB_REPORT_NAMES) if deadline is not None else []
+    peers = named_files(batch, doc.file_version_id, selection.reports) if deadline is not None else []
     reads = OriginalReads(doc)
     outcomes: list[PointOutcome] = []
     notes: list[str] = []
@@ -79,7 +80,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             raise ClauseReadError("；".join(failures), add_sources(evidence, reads.sources) if evidence else reads.evidence)
         if failures:
             outcomes.append(unread_point("certificate-report-read", "证书与同批报告原件", "；".join(failures)))
-        if has_unavailable_counterpart(batch, LAB_REPORT_NAMES, customer="UAES"):
+        if has_unavailable_counterpart(batch, selection.reports, customer="UAES"):
             outcomes.append(unread_point("unavailable-reports", "同批试验报告", "本批有未能读取的资料，尚不能完成试验报告与证书的核对"))
         proof = ClauseProof(
             outcomes=tuple(dict.fromkeys(outcomes)),
@@ -152,10 +153,10 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             form.cite_scope(lambda location, _description: cite(location, ""))
         reports.extend((title, original.file_version_id, issuers, tuple(issuer_sites), day, tuple(source for when, source in date_sites if when == day)) for day in dict.fromkeys(dates or [None]))
 
-    recognized_mark = next((key for key in MARKS if marks[key] == "present"), None)
-    alternatives = [marks[key] for key in MARKS]
+    recognized_mark = next((key for key in selection.marks if marks[key] == "present"), None)
+    alternatives = [marks[key] for key in selection.marks]
     recognized = any_of(is_present(value, unreadable=False) for value in alternatives)
-    mark = ("其他明确的ILAC互认成员机构" if recognized_mark == "other" else MARKS[recognized_mark].split("（")[0]) if recognized_mark else ""
+    mark = ("其他明确的ILAC互认成员机构" if recognized_mark == "other" else selection.marks[recognized_mark].split("（")[0]) if recognized_mark else ""
     mark_failure = "本证书的认可标识无法辨识，请人工复核" if "unreadable" in alternatives else "原件没有本证书向所列实验室实际签发的任一认可标识"
     visual_checks = (
         ("iso17025", is_present(marks["iso17025"], unreadable=False), "为ISO/IEC 17025认可证书", "本证书未按ISO/IEC 17025认可所列实验室", "本证书的认可标准无法辨识，请人工复核"),
@@ -174,7 +175,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             outcomes.append(visual_field_met(point_id=key, scope_label=quote, summary=met, witnesses=visual_witnesses(reading, field, True), fallback=reading.sources))
         else:
             if key == "accreditation":
-                by_mark = [visual_witnesses(reading, field, None if marks[field] == "unreadable" else False) for field in MARKS]
+                by_mark = [visual_witnesses(reading, field, None if marks[field] == "unreadable" else False) for field in selection.marks]
                 witnesses = tuple(source for sources in by_mark for source in sources) if all(by_mark) else ()
                 observation = mark_failure
             else:

@@ -8,7 +8,7 @@ from audit.checker_lib.uaes.materials import own_drawings, untyped_drawings
 from audit.checker_lib.uaes.visual import controlled_stamp, transcribe_field
 from audit.clauses import ClauseReadError, PreparedProof, clause, read_failure
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.proofs import ClauseProof, Met, NotApplicable, PointOutcome, ReadScope, RelationCheckpoint, ScopeDefect, Undetermined, UnreadGap, ValueComparison, Violated
+from audit.proofs import ClauseProof, MaterialSources, Met, NotApplicable, PointOutcome, ReadScope, RelationCheckpoint, ScopeDefect, Undetermined, UnreadGap, ValueComparison, Violated
 from audit.tools.audit_ir import Unread
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.records import single
@@ -21,8 +21,8 @@ def _gap(point_id: str, reason: str, sources: tuple[EvidenceSource, ...] = (), *
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
-@clause("MSPEC:1", title="材料规范受控章与同批图纸及ISIR材料报告牌号一致", formats=frozenset({".docx", ".pdf", ".xls", ".xlsm", ".xlsx"}))
-def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> PreparedProof:
+@clause("MSPEC:1", title="材料规范受控章与同批图纸及ISIR材料报告牌号一致", formats=frozenset({".docx", ".pdf", ".xls", ".xlsm", ".xlsx"}), obligations=MaterialSources(drawings=DRAWING, reports=ISIR))
+def required_mark_and_agreement(doc: Original, batch: GroupContextInput, selection: MaterialSources) -> PreparedProof:
     reads = OriginalReads(doc)
     errors: list[str] = []
     try:
@@ -44,10 +44,10 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Prep
     else:
         stamp_outcome = _gap("controlled-imprint", observation, stamp_sources, label="材料规范盖有可辨认的受控章")
     counterparts: dict[Literal["图纸", "ISIR材料报告"], list[AuditInput]] = {
-        "图纸": related_files(batch, doc.file_version_id, DRAWING, customer="UAES"),
-        "ISIR材料报告": related_files(batch, doc.file_version_id, ISIR, customer="UAES"),
+        "图纸": related_files(batch, doc.file_version_id, selection.drawings, customer="UAES"),
+        "ISIR材料报告": related_files(batch, doc.file_version_id, selection.reports, customer="UAES"),
     }
-    unavailable = has_unavailable_counterpart(batch, (*DRAWING, *ISIR), customer="UAES")
+    unavailable = has_unavailable_counterpart(batch, (*selection.drawings, *selection.reports), customer="UAES")
     # Drawings are found as for PCE:6: typed ones, and originals of no recognised type (a comparison file included) whose
     # page shows a drawing title block. Only this part's are compared: the drawing's material number against the part
     # number this specification writes, a parts list being no drawing (materials.own_drawings).

@@ -15,10 +15,8 @@ from audit.checker_lib.nio.proof_shard_a import (
 )
 from audit.clauses import clause
 from audit.kinds import PpapDocumentType
-from audit.proofs import EachCriterion, EachRow, FilledGrid, NonEmptyExpect, is_blank_token
-from audit.tools.audit_ir import Read
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields, SelectedRows, SelectedSheets, open_carrier_workbook
-from audit.tools.layout_extractors import DetailRow
+from audit.proofs import DetailRows, EachCriterion, EachRow, FilledGrid, NonEmptyExpect
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, DetailLayout, SelectedFields, SelectedSheets, open_carrier_workbook
 
 _TABLE = partial(open_carrier_workbook, doc_type=PpapDocumentType.MSA_REPORT)
 
@@ -42,11 +40,17 @@ def clause_1(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
     return SelectedFields((), tuple(evidence.outcomes))
 
 
-@clause("N09:2", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("蔚来", "序号", MSA_PLAN_FIELDS, NonEmptyExpect(blank_tokens=WORKBOOK_BLANKS)))
-def clause_2(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+@clause(
+    "N09:2",
+    formats=STANDARD_TABLE_FORMATS,
+    read=_TABLE,
+    obligations=DetailRows(EachRow("蔚来", "序号", MSA_PLAN_FIELDS, NonEmptyExpect(blank_tokens=WORKBOOK_BLANKS)), ("", *WORKBOOK_BLANKS), (), "anchor_only", nonempty="workbook"),
+)
+def clause_2(carrier: CarrierWorkbook, rule: str, domain: DetailRows) -> DetailLayout:
+    columns = domain.row.columns
     evidence = ClauseEvidence(carrier, rule)
     sheets, scope = carrier.select_sheets(include=MSA_PLAN_SHEETS)
-    tables = [read_table(carrier, sheet, MSA_PLAN_COLUMNS, columns, max_header_row=80, exact=MSA_PLAN_COLUMNS.keys()) for sheet in sheets]
+    tables = [read_table(carrier, sheet, MSA_PLAN_COLUMNS, columns, max_header_row=80, exact=MSA_PLAN_COLUMNS.keys(), header_only=True) for sheet in sheets]
     plans = [table for table in tables if table.present(columns)]
     if not plans:
         if tables:
@@ -54,18 +58,7 @@ def clause_2(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> S
             evidence.table_ready(best, columns, MSA_PLAN_COLUMNS)
         else:
             evidence.missing("测量系统分析计划表", "未找到测量系统分析计划表", scope.searched_sources, labels=MSA_PLAN_SHEETS)
-    rows = []
-    for table in plans:
-        evidence.table_ready(table, columns, MSA_PLAN_COLUMNS)
-        for row in table.rows:
-            serial = row.fields["序号"]
-            if isinstance(serial, Read) and is_blank_token(serial.raw, blank_tokens=WORKBOOK_BLANKS):
-                continue
-            fields = {role: carrier.translate_fact(row.fields[role]) for role in columns}
-            rows.append((f"{table.sheet.title}!R{row.row_index}", DetailRow(row.row_index, fields, {})))
-    if not rows and not evidence.outcomes:
-        evidence.missing("计划表数据行", "所有测量系统分析计划表都没有序号有内容的数据行", tuple(source for table in plans for source in table.scope.searched_sources), labels=("序号",))
-    return SelectedRows(tuple(rows), tuple(evidence.outcomes))
+    return DetailLayout(tuple(table.band(MSA_PLAN_COLUMNS["序号"]) for table in plans), tuple(evidence.outcomes))
 
 
 @clause("N09:3", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=FilledGrid("蔚来", "R&R样本区", RR_GROUPS, range(3, 13), "any"))

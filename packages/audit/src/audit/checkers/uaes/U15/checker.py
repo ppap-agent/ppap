@@ -24,7 +24,21 @@ from audit.checker_lib.uaes.trial import FormMarks, labelled_identifiers, part_k
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, clause
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.proofs import BooleanFactEvaluation, ClauseProof, ConflictDefect, EqualsExpect, FactQuestion, Met, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Violated, observed_defect
+from audit.proofs import (
+    BooleanFactEvaluation,
+    ClauseProof,
+    ConflictDefect,
+    EqualsExpect,
+    FactQuestion,
+    Met,
+    PointOutcome,
+    ReadScope,
+    ScopeDefect,
+    TargetDefect,
+    TrialApproval,
+    Violated,
+    observed_defect,
+)
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.compare import compact, missing, same_unique
@@ -77,18 +91,23 @@ def _part_defect(actual: str, expected: str, basis_role: str, target_sources: li
     return observed_defect("part-number", _PART_NUMBER, detail + "；零件号不一致", _PART_NUMBER, sources)
 
 
-@clause("TA:1", title="试装单区域、流程、结论勾选、UAES签字与试装零件号", formats=FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
+@clause(
+    "TA:1",
+    title="试装单区域、流程、结论勾选、UAES签字与试装零件号",
+    formats=FORMATS,
+    obligations=TrialApproval(areas=AREAS, routing=FLOW, choices=CHOICES, roles=ROLES, minimum=2, baselines=BASELINE_KINDS),
+)
+def clause_1(doc: Original, batch: GroupContextInput, selection: TrialApproval) -> PreparedProof:
     reads = OriginalReads(doc)
     text = read_form_text(doc)
     form = FormMarks(
         text,
         reads,
-        sections=AREAS,
+        sections=selection.areas,
         state_section=ROUTING_AREA,
-        states=FLOW,
-        choices=CHOICES,
-        roles=ROLES,
+        states=selection.routing,
+        choices=selection.choices,
+        roles=selection.roles,
         party_prefix="uaes",
         party_headings=CUSTOMER_HEADINGS,
         other_party_headings=SUPPLIER_HEADINGS,
@@ -119,7 +138,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     def met(label: str, reason: str, sources: tuple[EvidenceSource, ...]) -> PointOutcome:
         return Met(witnesses=sources, summary=reason) if sources else unread_point(label, label, "缺少可定位的原件依据")
 
-    for required, observed, label, quote in ((AREAS, form.areas, "试装单", _AREAS), (FLOW, form.flow, "流转记录", _FLOW)):
+    for required, observed, label, quote in ((selection.areas, form.areas, "试装单", _AREAS), (selection.routing, form.flow, "流转记录", _FLOW)):
         if label == "流转记录" and ROUTING_AREA not in form.areas:
             continue
         absent_words = missing(required, observed)
@@ -129,7 +148,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         else:
             findings.append(met(label, label + "有" + words, tuple(reads.sources)))
 
-    for label, positive, negative in CHOICES:
+    for label, positive, negative in selection.choices:
         if label not in form.areas:
             continue
         marks = form.picks.get(label, set())
@@ -145,10 +164,10 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         else:
             findings.append(absent(point_id, f"“{label}”的勾选", f"{label}勾选“{positive}”", f"“{label}”的勾选为空", quote, sources))
 
-    present = [role for role in ROLES if role in form.roles]
+    present = [role for role in selection.roles if role in form.roles]
     if not present:
         findings.append(absent("responsible-slots", "UAES工艺、质量、项目工程师签字栏", _SLOTS, "没有UAES侧工艺、质量、项目工程师签字栏", _SIGNATURE))
-    elif len(present) < 2 and not text.unread:
+    elif len(present) < selection.minimum and not text.unread:
         findings.append(absent("responsible-slots", "至少两个UAES责任职能签字栏", _SLOTS, f"UAES侧只有{present[0]}签字栏", _SIGNATURE))
     elif any(isinstance(finding, Violated) for finding in findings):
         # A proved defect ends the clause before the signatures and part number are read.
@@ -199,14 +218,14 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
                     findings.append(Met(witnesses=witnesses, summary=f"UAES侧{role}栏已签署"))
                 else:
                     findings.append(unread_point(point_id, f"{role}栏的签署", "缺少该职能签字栏的定位", reading.sources))
-            if len(present) < 2 or len(present) != len(ROLES) and text.unread:
+            if len(present) < selection.minimum or len(present) != len(selection.roles) and text.unread:
                 findings.append(unread_point("signature-slots", "UAES侧全部适用的签字栏及其签署", "原件仍有未读内容", reading.sources))
 
     if any(isinstance(finding, Violated) for finding in findings):
         return finish(remaining=1)
 
-    primary = [item for kind, items in batch.by_doc_type.items() if kind in BASELINE_KINDS for item in items if item.audit_id != doc.file_version_id]
-    primary_gap = has_unavailable_counterpart(batch, BASELINE_KINDS, customer="UAES")
+    primary = [item for kind, items in batch.by_doc_type.items() if kind in selection.baselines for item in items if item.audit_id != doc.file_version_id]
+    primary_gap = has_unavailable_counterpart(batch, selection.baselines, customer="UAES")
     # The platform can deliver an unclassified attachment. Inspect its native title;
     # a filename, an arbitrary part field or a reference in prose does not authorize it.
     classified = {item.audit_id for kind, items in batch.by_doc_type.items() if kind and compact(kind) not in {"unknown", "未知", "未知类型"} for item in items}
@@ -218,7 +237,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
             continue
         try:
             original = Original(version_of(item), Path(item.file_url))
-            title = source_title_location(original.snapshot, BASELINE_KINDS)
+            title = source_title_location(original.snapshot, selection.baselines)
             if title:
                 primary.append(item)
                 reads.record(*title, version_of(item))

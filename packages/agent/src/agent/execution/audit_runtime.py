@@ -31,7 +31,7 @@ from audit.engine.runtime import bind_clause_deadline, bind_runtime
 from audit.models import Locator, PdfBlock, PdfCell, PdfPage
 from audit.proofs import ClauseCriteria, ClauseProof, Undetermined, UnreadGap
 
-from agent.execution.checker_runtime import CheckerRuntime
+from agent.execution.checker_runtime import CheckerRuntime, verification_runtime
 
 MAX_RESULT_BYTES = 16 * 1024 * 1024
 
@@ -415,7 +415,7 @@ def run_audit_process(
 
         if not ModelGrant.model_validate(model_grant).matches(snapshot.model_identity):
             raise AuditRunError("audit_model_identity_mismatch")
-    with tempfile.TemporaryDirectory(prefix="ppap-audit-run-") as work:
+    with tempfile.TemporaryDirectory(prefix="ppap-audit-run-") as work, verification_runtime():
         root = Path(work)
         audit_at = datetime.now()
         payload = {

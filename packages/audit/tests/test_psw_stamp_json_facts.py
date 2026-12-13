@@ -8,7 +8,6 @@ from audit.checker_lib.psw import LI_PSW
 from audit.contracts import AuditInput
 from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images
 from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, prove_psw_observation
-from audit.engine.checkers.visual_facts import _source_identity
 from audit.models import EvidenceSource, PdfPage
 from audit.tools.audit_ir import Read, Unread
 from documents.ai import AIError
@@ -279,9 +278,25 @@ def test_unclassified_visual_pages_keep_all_and_exists_domains_incomplete(tmp_pa
     assert path.read_bytes() == before
     assert calls and all(max(pages) <= (2 if scenario in {"unread-authorization", "english-authorization-vector"} else 1) for pages in calls)
     if scenario == "native-checklist":
-        # The native heading excludes this appendix before the visual facts are requested.
-        objects = psw_scope._Objects(audit, _source_identity(audit, {}), {}, LI_PSW)
-        heading = next(args[0] for args, _ in objects.sources if args[0].get("coverage") == "native_document_heading")
-        assert heading["page"] == 2
-        with fitz.open(path) as pdf:
-            assert pdf[1].get_textbox(fitz.Rect(heading["bbox"])).strip() == "生产件批准交付物文件清单"
+        # The appendix stays outside the warrant domain on both the initial and frozen reads.
+        from audit.checker_core import ProofChecker, proof_text_reader
+        from audit.checkers.nio.N17.checker import company_seal_or_authorization
+        from audit.contracts import GroupContextInput
+        from audit.presets import preset_clause_text
+        from documents.original import Original
+
+        clause = company_seal_or_authorization
+        group = GroupContextInput(by_audit_id={audit.audit_id: audit})
+        item = clause(Original(audit.audit_id, path), group)
+        assert item.status == "PASS" and item.proof is not None
+        count = len(calls)
+        checked = ProofChecker.verify_clause_proof(
+            item.proof,
+            target_version=audit.audit_id,
+            allowed_versions={audit.audit_id},
+            rule_text=preset_clause_text("蔚来", clause.identifier),
+            text_reader=proof_text_reader({audit.audit_id: path}, group=group),
+            field_criteria=clause.criteria_at(group.audit_at),
+        )
+        assert checked.ok, checked.errors
+        assert len(calls) == count and all(pages == {1} for pages in calls)

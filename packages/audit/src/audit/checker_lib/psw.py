@@ -8,7 +8,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from functools import partial
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from documents.excel.visual import has_region_graphics, renderable_xlsx
 from documents.model_access import ModelUnavailable
@@ -16,22 +16,22 @@ from documents.original import Original
 from openpyxl.utils import get_column_letter, range_boundaries
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text
-from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
+from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal
+from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource
 from audit.engine.checkers.excel_field_evidence import _SIGNATURE_LABELS, _SIGNATURE_STOPS, _STAMP_LABELS, _STAMP_STOPS, _field_region, observe_excel_region
 from audit.engine.checkers.psw_docx_evidence import _no_opaque_docx_graphics, read_psw_word_images
 from audit.engine.checkers.psw_evidence_trace import required_psw_evidence
 from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswPolicy, prove_psw_company_stamp, prove_psw_observation
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, DecimalPlaces, DelimitedPair, EachCriterion, EachRow, FormFields, NonEmptyExpect, PointOutcome, ReadScope, Undetermined, UnreadGap
+from audit.models import ExcelCell, ExcelRange, FileSpan, coerce_locator
+from audit.proofs import ClauseProof, DecimalPlaces, DelimitedPair, EachCriterion, EachRow, FormFields, NonEmptyExpect, PointOutcome, ReadScope, Undetermined, UnreadGap, Warrant
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import PSW_DOCX_CONTRACT, CarrierWorkbook, DocxTableContract, SelectedFields, SelectedRows, issue_proof, open_carrier_workbook, violated_scope
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec, IncompleteTable, WorksheetFacts
 from audit.tools.read import evidence_source
-from audit.tools.visual import VisualFactsUnavailable
+from audit.tools.visual import OpticalReads, VisualFactsUnavailable
 
 Fact = Read[Any] | Unread
 Facts = dict[str, Fact]
@@ -65,6 +65,7 @@ class Form:
     audit: AuditInput
     carrier: CarrierWorkbook
     sheet: Worksheet
+    optical: OpticalReads
     rendered_observation: bool = False
 
     def value(self, row: int, col: int, sheet: Worksheet | None = None) -> Fact:
@@ -124,8 +125,12 @@ def _observe_region(form: Form, sheet: Worksheet, region: str | None, fields: di
         source = evidence_source(form.doc.file_version_id, locator, excerpt if visual else "", visual=visual)
         witnesses.append((str(locator.get("fact") or ""), Read(locator.get("observed_value"), source)))
 
-    values = observe_excel_region(form.audit, sheet, region, fields, labels, cache=cast(dict[Any, Any], form.doc.read_cache), witness=witness, whole_field=True)
-    return _located(values, witnesses)
+    located: Facts = {}
+    if form.optical.supplied is None:
+        values = observe_excel_region(form.audit, sheet, region, fields, labels, cache=cast(dict[Any, Any], form.doc.read_cache), witness=witness, whole_field=True)
+        located = _located(values, witnesses)
+    expected = coerce_locator({"kind": "xlsx_field", "sheet": sheet.title, "cell_range": region})
+    return {field: form.optical.bind(field, lambda loc: loc == expected, located.get(field)) for field in fields}
 
 
 def _typed_signature(form: Form, region: str) -> Fact:
@@ -148,12 +153,15 @@ def _stamp_and_signature(form: Form, rule_no: int, typed_signature: bool, rule_t
             source = EvidenceSource(file_version_id=form.doc.file_version_id, kind="structure", locator=FileSpan())
             word_facts.update((field, Read(False, source)) for field in ("psw_stamp_present", "psw_stamp_ends_with_company", "authorization_company_stamp_present"))
         elif dmap.images:
-            cache = cast(dict[Any, Any], form.doc.read_cache)
-            key = ("psw-word-observations", typed_signature)
-            if key not in cache:
-                cache[key] = read_psw_word_images(dmap, form.doc.file_version_id, signature_image_only=not typed_signature)
-            values, witnesses = cache[key]
-            word_facts = _located(values, witnesses)
+            if form.optical.supplied is None:
+                cache = cast(dict[Any, Any], form.doc.read_cache)
+                key = ("psw-word-observations", typed_signature)
+                if key not in cache:
+                    cache[key] = read_psw_word_images(dmap, form.doc.file_version_id, signature_image_only=not typed_signature)
+                values, witnesses = cache[key]
+                word_facts = _located(values, witnesses)
+            images = {dmap.source_locator(item.evidence.source.part, item.evidence.source.path) for item in dmap.images}
+            word_facts = {field: form.optical.bind(field, images.__contains__, word_facts.get(field)) for field in PSW_RULE_FIELDS[rule_no]}
         if rule_no == 5:
             region = _field_region(form.sheet, _SIGNATURE_LABELS, _SIGNATURE_STOPS)
             if region and typed_signature:
@@ -464,12 +472,12 @@ def prove_carrier(form: Form, rule_no: int, *, rule_text: str, policy: PswPolicy
     )
 
 
-def prove_pdf(doc: Original, audit: AuditInput, rule_no: int, *, rule_text: str, policy: PswPolicy, today: date | None = None) -> PreparedProof:
+def prove_pdf(doc: Original, audit: AuditInput, rule_no: int, *, optical: OpticalReads, rule_text: str, policy: PswPolicy, today: date | None = None) -> PreparedProof:
     from audit.engine.checkers import psw_scope
 
     cache = cast(dict[Any, Any], doc.read_cache)
     try:
-        proof = psw_scope.prove_psw_pdf_rule(audit, rule_no, rule_text=rule_text, cache=cache, policy=policy, today=today)
+        proof = psw_scope.prove_psw_pdf_rule(audit, rule_no, optical=optical, rule_text=rule_text, cache=cache, policy=policy, today=today)
     except VisualFactsUnavailable:
         proof = prove_psw_observation(rule_no, {}, rule_text=rule_text, date_policy=policy.date, today=today)
     except ModelUnavailable as exc:
@@ -538,8 +546,9 @@ def _main_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadS
     return carrier.select_sheets(include=("PSW", "零件提交保证书", "Part Submission Warrant"), exclude=("指南", "清单"), fallback_all=True)
 
 
-def visual_warrant(doc: Original, batch: GroupContextInput, policy: PswPolicy, check: Literal[3, 5, 7, 8, 9, 10]) -> ClauseProof | PreparedProof:
-    rule = clause_rule_text(doc, batch, customer=policy.customer)
+def visual_warrant(query: SearchInput[Warrant]) -> ClauseProof | PreparedProof:
+    doc, batch, rule, optical = query.doc, query.batch, query.rule, query.optical
+    policy, check = query.obligation.policy, query.obligation.requirement
     audit = batch.by_audit_id.get(doc.file_version_id) or AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
 
     def from_form() -> ClauseProof | PreparedProof:
@@ -551,7 +560,7 @@ def visual_warrant(doc: Original, batch: GroupContextInput, policy: PswPolicy, c
             sheets, _ = _main_sheets(carrier)
             if not sheets:
                 return unlocated_warrant(carrier, check)
-            return prove_carrier(Form(doc, audit, carrier, sheets[0]), check, rule_text=rule, policy=policy, today=batch.audit_date)
+            return prove_carrier(Form(doc, audit, carrier, sheets[0], optical), check, rule_text=rule, policy=policy, today=batch.audit_date)
 
     if doc.path.suffix.lower() != ".pdf":
         return from_form()
@@ -563,7 +572,7 @@ def visual_warrant(doc: Original, batch: GroupContextInput, policy: PswPolicy, c
         else:
             if (structured.proof if isinstance(structured, PreparedProof) else structured).status == "PASS":
                 return structured
-    return prove_pdf(doc, audit, check, rule_text=rule, policy=policy, today=batch.audit_date)
+    return prove_pdf(doc, audit, check, optical=optical, rule_text=rule, policy=policy, today=batch.audit_date)
 
 
 def warrant_precision(customer: str) -> EachCriterion:

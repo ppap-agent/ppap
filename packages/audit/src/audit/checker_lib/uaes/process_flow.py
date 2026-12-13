@@ -26,7 +26,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, RuleContext, Sheet, Table
-from audit.models import ModelObservation
+from audit.models import ModelObservation, NormalizedBox, PdfPage
 from audit.proofs import DiagramLink, DiagramPage
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source
@@ -58,23 +58,6 @@ _FMEA_HEADERS = {"step": _STEP_HEADERS, "name": ("工序/功能", "过程步骤/
 
 
 _TEST_SPEC = re.compile(r"(?:压[力强]|泄漏|泄露|leak|pressure|bar\b|Pa\b|测试参数|test\s*parameter)", re.I)
-
-
-# Positive, scoped witness patterns. A miss does not establish that the engineering node is absent.
-NODES = {
-    "来料控制": r"进货检验|来料(?:检验|接收|控制|免检)|进料检验|原材料(?:入库|检验)|原料入库|入厂检验|incoming\s*(?:inspect|recei)|\bIQC\b|直送上线|供方自检",
-    "发运控制": r"出货检验|出厂检验|发货检验|GP\s*-?\s*12|(?:发运|发货|出货)(?:前确认|前检验|免检)|\bOQC\b|pre-?ship(?:ment)?\s*(?:inspect|check)",
-    "异常处理": r"不(?:合格|良)品(?:处理|处置|隔离)|返工|返修|隔离|报废|偏差(?:放行|处理)|nonconform\w*\s*(?:disposition|segregation)|rework|scrap|quarantin|isolation",
-    "成品仓储与交付": r"成品(?:入库|存储|仓储|包装|发运|交付)|产品(?:存储|出货)|^包装$|^发货$|^发运$|^交付$|\bpack(?:ing|aging)?\b|finished goods (?:storage|delivery)",
-}
-
-
-_DECLARATIONS = {
-    "来料控制": r"(?:来料|进货)(?:顾客)?免检|(?:来料|进货)(?:直送上线|供方自检)|(?:无需|不设|不具备)(?:独立)?(?:来料|进货)(?:检验|接收|控制)(?:节点|工序)?",
-    "发运控制": r"(?:发运|出货)(?:顾客)?免检|(?:发运|出货)(?:直送上线|供方自检)|(?:无需|不设|不具备)(?:独立)?(?:发运|出货)(?:检验|控制)(?:节点|工序)?",
-    "异常处理": r"(?:无需|不设|不具备)(?:独立)?异常处理(?:节点|工序)?",
-    "成品仓储与交付": r"(?:无|不设|不具备)(?:独立)?(?:成品)?仓储(?:段|节点|工序)?",
-}
 
 
 STAMP_PROMPT = (
@@ -156,7 +139,7 @@ READ_EXTENT = f"各工作表前{WHOLE_SHEET_ROWS}行、前{WHOLE_SHEET_COLS}列�
 
 class SymbolRegion(ModelObservation):
     _site: EvidenceSource | None = PrivateAttr(default=None)
-    bbox: list[int] = Field(min_length=4, max_length=4)
+    bbox: NormalizedBox
     quote: str = Field(min_length=1)
 
 
@@ -215,21 +198,21 @@ class Chart(TableRead):
         with fitz.open(str(self.doc.path)) as doc:
             for page in doc:
                 n = page.number + 1
-                facts = transcribe_field(page.get_pixmap(dpi=150).tobytes("png"), SYMBOL_PROMPT, SymbolPage, f"第{n}页工序及图例")
+                facts = transcribe_field(
+                    page.get_pixmap(dpi=150).tobytes("png"),
+                    SYMBOL_PROMPT,
+                    SymbolPage,
+                    f"第{n}页工序及图例",
+                    location=PdfPage(page=n),
+                    output_correction="请回看原图，逐项核实原页坐标。每个框须满足 0≤左<右≤1000，0≤上<下≤1000。定位不清的条目不要猜坐标，相应清单标为未读全。",
+                )
                 for witness in [*facts.operations, *facts.legend, *facts.standard_references]:
-                    x, y, right, bottom = witness.bbox
-                    if not (0 <= x < right <= 1000 and 0 <= y < bottom <= 1000):
-                        break
-                else:
-                    for witness in [*facts.operations, *facts.legend, *facts.standard_references]:
-                        box = [offset + value * extent / 1000 for offset, value, extent in zip((page.rect.x0, page.rect.y0) * 2, witness.bbox, (page.rect.width, page.rect.height) * 2, strict=True)]
-                        # The pixmap follows page rotation; do not publish rotated coordinates as native points.
-                        witness._site = self.facts.reads.record({**native_pdf_locator(page, box), "engine": "ocr_llm"}, witness.quote, visual=True)
-                    if facts.legend_fully_examined:
-                        facts._legend_scope = evidence_source(self.doc.file_version_id, {"kind": "pdf_page", "page": n, "fact": "legend_examined", "engine": "ocr_llm"}, "整页图例已核对", visual=True)
-                    yield facts, f"第{n}页"
-                    continue
-                yield None, f"第{n}页返回的图例或工序位置无效"
+                    box = [offset + value * extent / 1000 for offset, value, extent in zip((page.rect.x0, page.rect.y0) * 2, witness.bbox, (page.rect.width, page.rect.height) * 2, strict=True)]
+                    # The pixmap follows page rotation; do not publish rotated coordinates as native points.
+                    witness._site = self.facts.reads.record({**native_pdf_locator(page, box), "engine": "ocr_llm"}, witness.quote, visual=True)
+                if facts.legend_fully_examined:
+                    facts._legend_scope = evidence_source(self.doc.file_version_id, {"kind": "pdf_page", "page": n, "fact": "legend_examined", "engine": "ocr_llm"}, "整页图例已核对", visual=True)
+                yield facts, f"第{n}页"
 
     def native_symbols(self) -> dict[int, tuple[dict[str, str], dict[str, str]]]:
         """Per page, from the PDF text layer only: step -> the one activity glyph beside it, and glyph -> legend activity.
@@ -289,11 +272,11 @@ class Chart(TableRead):
             return None
         return FlowChart(ctx, str(self.doc.path))
 
-    def mentions_controlled(self, ctx: RuleContext) -> bool:
+    def mentions_controlled(self, ctx: RuleContext, label: str) -> bool:
         for worksheet in ctx.workbook.worksheets if ctx.workbook else ():
             sheet = Sheet(ctx, worksheet)
             rows, columns = sheet_extent(sheet)
-            if any("受控" in compact(cell.value()) for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns)):
+            if any(label in compact(cell.value()) for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns)):
                 return True
         return False
 
@@ -314,7 +297,7 @@ class Chart(TableRead):
             for page in document:
                 n, rect = page.number + 1, page.rect
                 locator = {**native_pdf_locator(page), "engine": "ocr_llm", "fact": "controlled_stamp"}
-                whole = transcribe_field(page.get_pixmap(dpi=150).tobytes("png"), STAMP_PROMPT, StampPage, f"第{n}页的受控章")
+                whole = transcribe_field(page.get_pixmap(dpi=150).tobytes("png"), STAMP_PROMPT, StampPage, f"第{n}页的受控章", location=PdfPage(page=n))
                 box = whole.bbox
                 if whole.seal_present is not True or len(box) != 4 or not (0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
                     yield n, whole, None, locator, None
@@ -323,7 +306,9 @@ class Chart(TableRead):
                 if abs(clip) >= 0.9 * abs(rect):
                     yield n, whole, None, locator, f"第{n}页未提供可复核的局部印迹位置"
                     continue
-                crop = transcribe_field(page.get_pixmap(clip=clip, dpi=220).tobytes("png"), CROP_PROMPT, StampCrop, f"第{n}页印迹局部")
+                crop = transcribe_field(
+                    page.get_pixmap(clip=clip, dpi=220).tobytes("png"), CROP_PROMPT, StampCrop, f"第{n}页印迹局部", location=PdfPage(page=n, region=tuple(clip * page.derotation_matrix))
+                )
                 yield n, whole, crop, {**native_pdf_locator(page, clip), "engine": "ocr_llm", "fact": "controlled_stamp"}, None
 
     def page_lines(self):

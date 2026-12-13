@@ -82,7 +82,7 @@ def test_cells_the_two_readings_disagree_on_are_written_unreadable(tmp_path):
     manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings=readings))
 
     (page,) = manifest.transcribed
-    assert (page.page, page.rotation, page.dpis, page.unreadable) == (1, 0, (150, 200), ("表1第2行“使用地点”",))
+    assert (page.page, page.pair.rotation, page.pair.dpis, page.unreadable) == (1, 0, (150, 200), ("表1第2行“使用地点”",))
     assert manifest.failed == ()
     assert scanned_pages(str(source)) == [1]
     assert scanned_pages(str(output)) == []
@@ -100,7 +100,7 @@ def test_a_third_reading_settles_a_table_shape_the_first_two_disagree_on(tmp_pat
     calls: list[int] = []
     manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=reader(source, readings={200: short}, calls=calls))
     assert sorted(calls) == [150, 200, 250]
-    assert manifest.transcribed[0].dpis == (150, 250)
+    assert manifest.transcribed[0].pair.dpis == (150, 250)
     assert manifest.transcribed[0].unreadable == ()
 
 
@@ -127,7 +127,7 @@ def test_a_sideways_scan_is_turned_upright_before_it_is_read(tmp_path):
     source = scanned_pdf(tmp_path / "scan.pdf")
     output = tmp_path / "copy.pdf"
     manifest = st.transcribe_scanned_pages(source, output, read=reader(source, upright=90))
-    assert manifest.transcribed[0].rotation == 90
+    assert manifest.transcribed[0].pair.rotation == 90
     with fitz.open(output) as document:
         # Read upright, the portrait scan is a landscape page.
         assert document[0].rect.width > document[0].rect.height
@@ -285,3 +285,45 @@ def test_reordered_complete_header_pairs_are_accepted():
     page, gaps = st.compare(first, second)
     assert not gaps
     assert page.header == (("编制", "甲"), ("复核", "乙"))
+
+
+def test_host_rebuilds_the_scanned_plan_from_both_observations(tmp_path):
+    from audit.checker_core import ProofChecker, proof_text_reader
+    from audit.checkers.uaes.U05 import checker
+    from audit.contracts import GroupContextInput
+    from audit.presets import preset_rule
+
+    source = scanned_pdf(tmp_path / "plan.pdf")
+    table = {"title": None, "columns": ["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型"], "rows": [["1", "AB-4", "卡尺", "G1", "长度", "GR&R"]]}
+    answer = {"title": "MSA计划表", "header": [], "tables": [table]}
+    output = tmp_path / "converted.pdf"
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={150: answer, 200: answer}))
+    runtime = SimpleNamespace(readable_pdf=lambda _: (str(output), manifest), convert_pdf_to_excel=lambda file, spec, doc_type: convert_pdf_to_excel_auto(file, spec=spec, doc_type=doc_type))
+    group = GroupContextInput()
+    doc = Original("study", source)
+    with bind_runtime(runtime):
+        proof = checker.clause_2(doc, group).proof
+    assert proof.status == "NG"
+    output.unlink()
+    rule = next(c.text for c in preset_rule("UAES", "U05").clauses if c.id == "MSA:2")
+
+    def verify(proposed):
+        return ProofChecker.verify_clause_proof(
+            ClauseProof.model_validate_json(proposed.model_dump_json()),
+            target_version="study",
+            allowed_versions={"study"},
+            rule_text=rule,
+            text_reader=proof_text_reader({"study": source}, group=group),
+            field_criteria=checker.clause_2.criteria_at(group.audit_at),
+        )
+
+    assert verify(proof).ok
+    (reading,) = proof.image_readings
+    assert not verify(proof.model_copy(update={"image_readings": ()})).ok
+    for edit in ({"dpis": [150, 150]}, {"readings": [answer]}, {"readings": [answer, READING]}):
+        changed = reading.model_copy(update={"facts": {**reading.facts, **edit}})
+        assert not verify(proof.model_copy(update={"image_readings": (changed,)})).ok
+    (frame,) = reading.frames
+    for moved in (frame.model_copy(update={"file_version_id": "peer"}), frame.model_copy(update={"locator": frame.locator.model_copy(update={"page": 2})})):
+        changed = reading.model_copy(update={"frames": (moved,)})
+        assert not verify(proof.model_copy(update={"image_readings": (changed,)})).ok

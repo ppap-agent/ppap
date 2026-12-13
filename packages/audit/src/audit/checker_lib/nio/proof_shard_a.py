@@ -2,41 +2,28 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
-from zipfile import BadZipFile
 
-from documents.original import Original
 from documents.table.address import ref
-from fitz import FileDataError
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text
-from audit.contracts import GroupContextInput
-from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange
-from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, TargetCheckpoint, is_blank_token
-from audit.tools.audit_ir import RawFact, Read, Unread, check_scalar
+from audit.proofs import PointOutcome, ReadScope
+from audit.tools.audit_ir import RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
-    DocxTableContract,
-    finish_carrier,
-    issue_proof,
+    DetailBand,
     met_outcome,
-    open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
-    violated_non_empty,
     violated_scope,
 )
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, IncompleteTable, MissingTableHeader, header_failure, scan_detail_rows
 
 WORKBOOK_BLANKS = ("none", "nan")
-MEASUREMENT_BLANKS = ("none", "null")
 
 MEASUREMENT_SHEETS = ("主表", "主数据页", "尺寸检验报告", "pointlist", "datum", "gap&flush", "hole&slot", "surface", "trim", "subdatum", "mothersheet", "测量报告")
 MEASUREMENT_EXCLUDE = ("说明", "dashboard", "cover", "cmm", "history", "macro", "更新记录", "封面页")
@@ -57,7 +44,6 @@ SUPPLIER_STATUS_FIELDS = ("自制", "外协-国产", "外协-进口", "领用件
 
 MSA_PLAN_SHEETS = ("测量系统分析计划", "msa")
 MSA_SUMMARY_SHEETS = ("汇总页", "summary", "任务状态汇总")
-CAPACITY_SHEET = ("产品过程CCSC特性管理清单",)
 CAPACITY_CHARTS = ("I-MR单值移动控制图", "Xbar-R控制图", "Xbar-S控制图")
 MEASUREMENT_ALIASES = {
     "测点号": ("测点号", "pointno", "point no", "mp name", "mpname"),
@@ -110,12 +96,6 @@ SUPPLIER_ALIASES = {
     "完成PPAP": ("完成PPAP",),
 }
 
-CAPACITY_ALIASES = {
-    "工序流程编号": ("工序/流程编号", "工序流程编号"),
-    "P阶段Cpk结果": ("P阶段Cpk结果", "P阶段CPK结果", "P阶段\nCpk结果", "P阶段\nCPK结果"),
-    "P阶段结果判定": ("P阶段结果判定", "P阶段\n结果判定"),
-}
-
 Fact = RawFact[object]
 
 
@@ -137,27 +117,6 @@ def label_cells(sheet: Worksheet, predicate: Callable[[object], bool], *, max_ro
 def text(raw: object) -> str:
     """Match written values without folding punctuation or letter case."""
     return "".join(str(raw if raw is not None else "").split())
-
-
-def decimal_number(raw: object) -> Decimal | None:
-    if isinstance(raw, bool):
-        return None
-    try:
-        number = Decimal(str(raw).strip())
-    except (InvalidOperation, ValueError):
-        return None
-    return number if number.is_finite() else None
-
-
-def measurement_number(raw: object) -> Decimal | None:
-    cleaned = str(raw).strip().replace(",", "")
-    if cleaned.startswith("#") or cleaned.casefold() in {"none", "nan", "na", "n/a"}:
-        return None
-    value = decimal_number(cleaned)
-    if value is not None:
-        return value
-    partial = re.search(r"-?\d+(?:\.\d+)?", cleaned)
-    return decimal_number(partial[0]) if partial else None
 
 
 def aliases_match(raw: object, aliases: Sequence[str]) -> bool:
@@ -186,6 +145,13 @@ class ScannedTable:
         locator = self.headers[role].locator
         assert isinstance(locator, ExcelCell)
         return coordinate_to_tuple(locator.cell)[1]
+
+    def band(self, key_labels: tuple[str, ...]) -> DetailBand:
+        positions = {}
+        for role, source in self.headers.items():
+            assert isinstance(source.locator, ExcelCell)
+            positions[role] = coordinate_to_tuple(source.locator.cell)
+        return DetailBand(self.sheet, self.data_start - 1, positions, key_labels)
 
     def present(self, required: Sequence[str]) -> bool:
         return all(role in self.headers for role in required)
@@ -223,7 +189,10 @@ def read_table(
             uncomputed=carrier.uncomputed,
         )
         candidates.append(ScannedTable(sheet, rows, headers, scope, band))
-    return max(candidates, key=lambda table: (table.present(required), not isinstance(header_failure(table.scope), MissingTableHeader), len(table.headers)))
+    complete = [table for table in candidates if table.present(required)]
+    if complete:
+        return min(complete, key=lambda table: (table.data_start, -len(table.headers)))
+    return max(candidates, key=lambda table: (not isinstance(header_failure(table.scope), MissingTableHeader), len(table.headers)))
 
 
 def same_row_header(sheets: Sequence[Worksheet], aliases: Mapping[str, tuple[str, ...]], *, min_hits: int, max_rows: int, max_cols: int) -> tuple[Worksheet, ...]:
@@ -247,9 +216,7 @@ class ClauseEvidence:
     carrier: CarrierWorkbook
     rule_text: str
     outcomes: list[PointOutcome] = field(default_factory=list)
-    notes: list[str] = field(default_factory=list)
     _ids: set[str] = field(default_factory=set)
-    target_checks: list[TargetCheckpoint] = field(default_factory=list)
 
     def gap(self, field: str, reason: str, sources: Sequence[EvidenceSource] = ()) -> None:
         self.outcomes.append(undetermined_unread(self.carrier, point_id=unique_point_id(self._ids, field), scope_label=field, reason=reason, sources=sources))
@@ -291,41 +258,3 @@ class ClauseEvidence:
 
     def met(self, *sources: EvidenceSource, summary: str = "") -> None:
         self.outcomes.append(met_outcome(self.carrier, *sources, summary=summary, points=self._ids))
-
-    def require(self, field: str, fact: Fact, blanks: Sequence[str] = ()) -> None:
-        if isinstance(fact, Read):
-            if is_blank_token(fact.raw, blank_tokens=blanks):
-                self.outcomes.append(violated_non_empty(self.carrier, point_id=unique_point_id(self._ids, field), field=field, source=fact.source, blank_tokens=blanks, rule_text=self.rule_text))
-            else:
-                self.met(fact.source)
-        else:
-            self.unread(field, fact)
-
-    def allowed(self, field: str, fact: Fact, criterion: InSetExpect) -> None:
-        proof = check_scalar(self.carrier.translate_fact(fact), criterion, point_id=unique_point_id(self._ids, field), field=field, rule_quote=self.rule_text)
-        self.outcomes.extend(proof.outcomes)
-        self.target_checks.extend(proof.target_checks)
-
-
-def check_workbook(
-    doc: Original,
-    batch: GroupContextInput,
-    identifier: str,
-    doc_type: PpapDocumentType,
-    check: Callable[[ClauseEvidence], None],
-    *,
-    docx_contract: DocxTableContract | None = None,
-) -> ClauseProof | PreparedProof:
-    rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id=identifier)
-    try:
-        # Snapshot creation also checks source size and establishes the citation coordinate space.
-        doc.snapshot
-    except (OSError, ValueError, BadZipFile, FileDataError) as exc:
-        raise UnreadableOriginal(str(exc), None) from exc
-    with open_carrier_workbook(doc, doc_type=doc_type, docx_contract=docx_contract) as carrier:
-        if carrier.issue is not None:
-            proof = issue_proof(carrier, rule_text=rule_text, requirement=doc_type.get_type_name())
-            return finish_carrier(carrier, proof.outcomes, scope=proof.scope)
-        evidence = ClauseEvidence(carrier, rule_text)
-        check(evidence)
-        return finish_carrier(carrier, evidence.outcomes, notes=evidence.notes, target_checks=evidence.target_checks)

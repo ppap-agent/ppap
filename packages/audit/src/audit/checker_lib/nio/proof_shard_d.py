@@ -1,208 +1,29 @@
-"""Pure readers shared by NIO N14, N15, N16 and N17: every decision is a ``ClauseProof`` over located original facts.
-
-The table leaves (N14 产能评估, N15 项目问题清单, N16 年度试验要求) read one worksheet view of an Excel original or of a
-converted PDF through the declarative layout extractors; N17 (零件提交保证书) adds the Word and original-page visual
-carriers. Nothing here opens a document format itself except the PSW-only reader at the end of the module.
-"""
+"""Sheet and field selectors for capacity, issue and annual reports."""
 
 from __future__ import annotations
 
-import math
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass, field
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
+from collections.abc import Sequence
 from typing import Any, Literal
 
-from documents.original import Original
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_lib.capacity import CONCLUSION, FOLLOW_UP, RISK
 from audit.checker_lib.report_headers import ANNUAL_ANCHORS, absent_header
-from audit.clauses import PreparedProof, clause_rule_text
-from audit.contracts import EvidenceSource, GroupContextInput
-from audit.kinds import PpapDocumentType
 from audit.proofs import (
-    ClauseProof,
-    Met,
-    PointOutcome,
     ReadScope,
-    is_blank_token,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.tools.audit_ir import RawFact
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
-    RequiredTable,
-    finish_carrier,
-    issue_proof,
-    met_outcome,
-    open_carrier_workbook,
+    SelectedRows,
     undetermined_unread,
-    unique_point_id,
-    violated_non_empty,
     violated_scope,
 )
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
-
-Proof = ClauseProof | PreparedProof
+from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec
 
 CAPACITY_BLANK = ("none", "nan")
 ISSUE_BLANK = ("none", "na", "nan")
-
-
-def rule_text_of(doc: Original, batch: GroupContextInput, clause_id: str) -> str:
-    return clause_rule_text(doc, batch, customer="蔚来", clause_id=clause_id)
-
-
-def is_blank(raw: object, tokens: Sequence[str] = ()) -> bool:
-    return is_blank_token(raw, blank_tokens=tokens)
-
-
-@dataclass
-class Draft:
-    """Collects the outcomes of one clause over one or more worksheets of one carrier."""
-
-    carrier: CarrierWorkbook
-    rule_text: str
-    quotes: tuple[str, ...] = ()
-    outcomes: list[PointOutcome] = field(default_factory=list)
-    seen: set[str] = field(default_factory=set)
-    witnesses: list[EvidenceSource] = field(default_factory=list)
-
-    def pid(self, base: str) -> str:
-        return unique_point_id(self.seen, base)
-
-    @property
-    def clean(self) -> bool:
-        return all(isinstance(outcome, Met) for outcome in self.outcomes)
-
-    def witness(self, *sources: EvidenceSource | None) -> None:
-        self.witnesses.extend(source for source in sources if source is not None)
-
-    def gap(self, base: str, label: str, reason: str, sources: Sequence[EvidenceSource | None] = ()) -> None:
-        self.outcomes.append(
-            undetermined_unread(self.carrier, point_id=self.pid(base), scope_label=label, reason=reason.strip() or "原件内容无法读取", sources=tuple(s for s in sources if s is not None))
-        )
-
-    def fail(
-        self,
-        base: str,
-        requirement: str,
-        observation: str,
-        sources: Sequence[EvidenceSource | None] = (),
-        *,
-        quotes: Sequence[str] = (),
-        scope: ReadScope | None = None,
-    ) -> None:
-        self.outcomes.append(
-            violated_scope(
-                self.carrier,
-                point_id=self.pid(base),
-                requirement=requirement,
-                observation=observation,
-                rule_text=self.rule_text,
-                preferred_quotes=(*quotes, *self.quotes),
-                sources=tuple(s for s in sources if s is not None),
-                scope=scope,
-            )
-        )
-
-    def blank(self, base: str, name: str, source: EvidenceSource, tokens: Sequence[str] = (), *, quotes: Sequence[str] = (), scope: ReadScope | None = None) -> None:
-        self.outcomes.append(
-            violated_non_empty(
-                self.carrier,
-                point_id=self.pid(base),
-                field=name,
-                source=source,
-                blank_tokens=tokens,
-                rule_text=self.rule_text,
-                preferred_quotes=(*quotes, *self.quotes),
-                scope=scope,
-            )
-        )
-
-    def filled(
-        self,
-        base: str,
-        name: str,
-        fact: RawFact[Any],
-        tokens: Sequence[str] = (),
-        *,
-        quotes: Sequence[str] = (),
-        scope: ReadScope | None = None,
-        absent: str | None = None,
-    ) -> bool | None:
-        """True when ``fact`` holds a value, False after reporting a missing or blank field, None after reporting a gap."""
-        if isinstance(fact, MissingSlot):
-            self.fail(base, absent or f"表中须含“{name}”字段", f"表中未找到“{name}”字段", fact.searched.searched_sources, quotes=quotes, scope=fact.searched)
-            return False
-        if isinstance(fact, Unread):
-            self.gap(base, f"“{name}”", fact.reason, (fact.source,))
-            return None
-        if is_blank(fact.raw, tokens):
-            self.blank(base, name, fact.source, tokens, quotes=quotes, scope=scope)
-            return False
-        self.witness(fact.source)
-        return True
-
-    def finish(self, scope: ReadScope | None = None, *, notes: Sequence[str] = (), summary: str = "") -> Proof:
-        outcomes = list(self.outcomes)
-        if self.clean and (self.witnesses or not outcomes):
-            outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary, scope=scope))
-        if not outcomes:
-            outcomes.append(undetermined_unread(self.carrier, point_id=self.pid("unread"), scope_label="检查范围", reason="未取得可判断的原件内容"))
-        return finish_carrier(self.carrier, outcomes, scope=scope, notes=notes)
-
-
-@contextmanager
-def opened(doc: Original, batch: GroupContextInput, clause_id: str, doc_type: PpapDocumentType, requirement: str) -> Iterator[tuple[CarrierWorkbook, str, Proof | None]]:
-    """The carrier of ``doc`` and its frozen clause text; an unconfirmed PDF table yields a ready ``Undetermined`` proof."""
-    rule_text = rule_text_of(doc, batch, clause_id)
-    with open_carrier_workbook(doc, doc_type=doc_type) as carrier:
-        if carrier.issue is not None or carrier.workbook is None:
-            yield carrier, rule_text, issue_proof(carrier, rule_text=rule_text, requirement=requirement)
-        else:
-            yield carrier, rule_text, None
-
-
-# ── Table scanning ────────────────────────────────────────────────────────────────────────────────
-
-
-def header_failure(draft: Draft, table: RequiredTable, sheet: Worksheet, requirement: str, *, quotes: Sequence[str] = ()) -> bool:
-    if table.header_failure is None:
-        return False
-    draft.fail(f"{sheet.title}!表头", requirement, table.header_failure, table.scope.searched_sources, quotes=quotes, scope=table.scope)
-    return True
-
-
-def row_gaps(draft: Draft, sheet: Worksheet, row: DetailRow, roles: Sequence[str]) -> bool:
-    """Report a row whose needed cells cannot be observed. True when it did."""
-    unread = [row.fields[role] for role in roles if isinstance(row.fields.get(role), Unread)]
-    if not unread:
-        return False
-    first = unread[0]
-    assert isinstance(first, Unread)
-    draft.gap(
-        f"{sheet.title}!R{row.row_index}",
-        f"第{row.row_index}行",
-        "；".join(dict.fromkeys(item.reason for item in unread if isinstance(item, Unread))),
-        [i.source for i in unread if isinstance(i, Unread)],
-    )
-    return True
-
-
-def read_of(row: DetailRow, role: str) -> Read[Any] | None:
-    fact = row.fields.get(role)
-    return fact if isinstance(fact, Read) else None
-
-
-def text_of(row: DetailRow, role: str) -> str:
-    fact = read_of(row, role)
-    return "" if fact is None or fact.raw is None else str(fact.raw)
-
-
-def sheet_ref(sheet: Worksheet) -> str:
-    return f"工作表“{sheet.title}”"
 
 
 def first_sheet(carrier: CarrierWorkbook, include: Sequence[str], exclude: Sequence[str] = ()) -> tuple[Worksheet | None, ReadScope]:
@@ -211,15 +32,6 @@ def first_sheet(carrier: CarrierWorkbook, include: Sequence[str], exclude: Seque
         return sheets[0], scope
     assert carrier.workbook is not None
     return (carrier.workbook.worksheets[0] if carrier.workbook.worksheets else None), scope
-
-
-def no_sheet(draft: Draft, requirement: str, scope: ReadScope) -> Proof:
-    draft.fail("no-sheet", requirement, "原件没有可读取的工作表", scope.searched_sources, scope=scope)
-    return draft.finish()
-
-
-def ocr_table(carrier: CarrierWorkbook, sheet: Worksheet) -> bool:
-    return carrier.source_format == "pdf" or sheet.title.lower().startswith("table_")
 
 
 def _spec(*aliases: str) -> ColumnBindSpec:
@@ -232,7 +44,7 @@ def field_spec(*aliases: str, directions: tuple[Literal["inline", "right", "belo
 
 # ── N14 生产系统产能评估报告 ──────────────────────────────────────────────────────────────────────
 
-_CAPACITY = PpapDocumentType.PLANT_CAPACITY_EVALUATION_REPORT
+
 _CAPACITY_SHEET_EXCLUDE = ("封面", "目录", "变更", "填写指南", "指南")
 CAPACITY_ANCHOR = "线体/工序类别"
 CAPACITY_COLUMNS: dict[str, ColumnBindSpec] = {
@@ -272,20 +84,6 @@ CAPACITY_HEADER = {
 _NO_CAPACITY_ROWS = "产能数据区没有任何“线体/工序类别”数据行"
 
 
-@contextmanager
-def capacity(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str) -> Iterator[tuple[Draft | None, Worksheet | None, Proof | None, ReadScope | None]]:
-    with opened(doc, batch, clause_id, _CAPACITY, "产能评估表") as (carrier, rule_text, early):
-        draft = Draft(carrier, rule_text, quotes)
-        if early is not None:
-            yield None, None, early, None
-            return
-        sheet, scope = first_sheet(carrier, ("产能测试及评估",), _CAPACITY_SHEET_EXCLUDE)
-        if sheet is None:
-            yield None, None, no_sheet(draft, "产能评估表须为含“产能测试及评估”的工作表", scope), scope
-            return
-        yield draft, sheet, None, scope
-
-
 def capacity_fields(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[Any]]:
     sheet, scope = first_sheet(carrier, ("产能测试及评估",), _CAPACITY_SHEET_EXCLUDE)
     if sheet is None:
@@ -294,164 +92,23 @@ def capacity_fields(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[st
     return {role: facts[role] for role in roles}
 
 
-def capacity_table(draft: Draft, sheet: Worksheet, roles: Sequence[str], *, quotes: Sequence[str] = ()) -> RequiredTable | None:
-    """The rows of the capacity section, or None after the reason they cannot be judged has been reported."""
-    columns = {role: CAPACITY_COLUMNS[role] for role in dict.fromkeys((CAPACITY_ANCHOR, *roles))}
-    table = draft.carrier.required_table(
-        sheet,
-        columns,
-        tuple(columns),
-        inherit_merged=(CAPACITY_ANCHOR,),
-        anchor_columns=(CAPACITY_ANCHOR,),
-        stop_tokens=(),
-    )
-    if header_failure(draft, table, sheet, f"产能数据区须含{'、'.join(roles)}列", quotes=quotes):
-        return None
-    if not table.rows and not table.scope.unread:
-        if ocr_table(draft.carrier, sheet):
-            draft.gap(f"{sheet.title}!数据行", "产能数据行", "PDF识别表中未识别到“线体/工序类别”数据行，不能确认产能数据。", table.scope.searched_sources)
-        else:
-            draft.fail(f"{sheet.title}!数据行", "产能数据区须有“线体/工序类别”数据行", _NO_CAPACITY_ROWS, table.scope.searched_sources, quotes=quotes, scope=table.scope)
-        return None
-    return table
-
-
-def capacity_complete(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof:
-    with capacity(doc, batch, clause_id, "这些行的所有列均不为空则通过") as (draft, sheet, early, _):
-        if early is not None:
-            return early
-        assert draft is not None and sheet is not None
-        table = capacity_table(draft, sheet, CAPACITY_ALL_COLUMNS)
-        if table is None:
-            return draft.finish()
-        for row in table.rows:
-            if row_gaps(draft, sheet, row, (CAPACITY_ANCHOR,)):
-                continue
-            for role in CAPACITY_ALL_COLUMNS:
-                draft.filled(f"{sheet.title}!R{row.row_index}:{role}", role, row.fields[role], CAPACITY_BLANK)
-        return draft.finish(table.scope, summary="线体/工序类别有内容的各行所有列均有内容")
-
-
-def capacity_risk(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof:
-    roles = ("SOP+1达成风险", "SOP+2达成风险", "SOP+3达成风险")
-    with capacity(doc, batch, clause_id, "各行均没有“中风险”或“高风险”时通过") as (draft, sheet, early, _):
-        if early is not None:
-            return early
-        assert draft is not None and sheet is not None
-        facts, head_scope = draft.carrier.bind_fields(sheet, {role: CAPACITY_HEADER[role] for role in ("产能评估总体结论", "后续措施")}, max_rows=20, max_cols=40, search_area="header")
-        for role in ("产能评估总体结论", "后续措施"):
-            draft.filled(f"{sheet.title}!{role}", role, facts[role], CAPACITY_BLANK, absent=f"零件产能评估表表头区域须含“{role}”字段", scope=head_scope)
-        table = capacity_table(draft, sheet, roles)
-        if table is None:
-            return draft.finish(head_scope)
-        conclusion = facts["产能评估总体结论"]
-        conclusion_text = compact(conclusion.raw) if isinstance(conclusion, Read) else None
-        for row in table.rows:
-            if row_gaps(draft, sheet, row, (CAPACITY_ANCHOR,)):
-                continue
-            row_gaps(draft, sheet, row, roles)
-            marked = [role for role in roles if compact(text_of(row, role)) in {"中风险", "高风险"}]
-            if not marked:
-                continue
-            cells = [fact.source for role in (CAPACITY_ANCHOR, *marked) if (fact := read_of(row, role)) is not None]
-            if conclusion_text is None:
-                continue  # an unreadable or missing conclusion is already reported above
-            if "条件通过" not in conclusion_text and "未通过" not in conclusion_text:
-                draft.fail(
-                    f"{sheet.title}!R{row.row_index}:风险结论",
-                    "存在“中风险”或“高风险”时，“产能评估总体结论”须包含“条件通过”或“未通过”",
-                    f"第{row.row_index}行存在中/高风险，但“产能评估总体结论”未体现“条件通过”或“未通过”",
-                    [*cells, conclusion.source if isinstance(conclusion, Read) else None],
-                    quotes=("则“产能评估总体结论”对应内容须包含“条件通过”或“未通过”",),
-                )
-            else:
-                draft.witness(*cells)
-        return draft.finish(ReadScope.combine(head_scope, table.scope), summary="中/高风险行的总体结论与后续措施一致，或各行没有中/高风险")
-
-
-def _number(text: str) -> bool:
-    try:
-        return bool(text) and math.isfinite(float(text))
-    except ValueError:
-        return False
-
-
-def _blank_text(text: str) -> bool:
-    return text in {"", "none", "nan"}
-
-
-def capacity_formula(
-    doc: Original,
-    batch: GroupContextInput,
-    clause_id: str,
-    roles: Sequence[str],
-    evaluate: Callable[[dict[str, str]], tuple[str, str] | None],
-    requirement: str,
-    *quotes: str,
-) -> Proof:
-    """Each capacity row's numbers must satisfy ``evaluate`` (None = holds, else observation and kind)."""
-    with capacity(doc, batch, clause_id, *quotes) as (draft, sheet, early, _):
-        if early is not None:
-            return early
-        assert draft is not None and sheet is not None
-        table = capacity_table(draft, sheet, roles, quotes=quotes)
-        if table is None:
-            return draft.finish()
-        ocr = ocr_table(draft.carrier, sheet)
-        for row in table.rows:
-            if row_gaps(draft, sheet, row, (CAPACITY_ANCHOR, *roles)):
-                continue
-            values = {role: compact(text_of(row, role)).lower() for role in roles}
-            sources = [fact.source for role in (CAPACITY_ANCHOR, *roles) if (fact := read_of(row, role)) is not None]
-            base = f"{sheet.title}!R{row.row_index}"
-            if all(_number(value) for value in values.values()):
-                problem = evaluate(values)
-                if problem is not None:
-                    draft.fail(base, requirement, f"第{row.row_index}行{problem[0]}", sources)
-                else:
-                    draft.witness(*sources)
-            elif all(_blank_text(value) for value in values.values()):
-                continue
-            elif ocr:
-                # A converted PDF table may have misread this row; it cannot pass unseen.
-                draft.gap(base, f"第{row.row_index}行", "PDF识别表数值无法识别，不能核对计算", sources)
-            else:
-                draft.fail(base, requirement, f"第{row.row_index}行{'、'.join(roles)}存在空白或非数字的值", sources)
-        return draft.finish(table.scope, summary="各行数值满足计算关系")
-
-
-def yield_problem(values: dict[str, str]) -> tuple[str, str] | None:
-    output = float(values["产出数量"])
-    if output == 0:
-        return "产出数量为0，无法计算良率", "zero"
-    if abs(float(values["合格品数"]) / output - float(values["良率"])) > 0.0001:
-        return "良率与“合格品数÷产出数量”不一致", "mismatch"
-    return None
-
-
-def jph_problem(values: dict[str, str]) -> tuple[str, str] | None:
-    hours, lines = float(values["净利用时间（h）"]), float(values["参与测试线体数量"])
-    if hours == 0 or lines == 0:
-        return "净利用时间或参与测试线体数量为0，无法计算JPH", "zero"
-    if abs(float(values["产出数量"]) / hours / lines - float(values["单线体/工序总产出JPH"])) > 0.0001:
-        return "JPH与“产出数量÷净利用时间÷参与测试线体数量”不一致", "mismatch"
-    return None
-
-
-MONTHLY_FACTORS = ("单线体/工序总产出JPH", "现有线体数", "班次/天", "每班净利用时间（h）", "每月标准工作天数", "累积良率")
-
-
-def monthly_problem(values: dict[str, str]) -> tuple[str, str] | None:
-    try:
-        calculated = Decimal(1)
-        for role in MONTHLY_FACTORS:
-            calculated *= Decimal(values[role])
-        stated = Decimal(values["线体/工序预估月度产能"])
-    except (InvalidOperation, ValueError):
-        return "月度产能计算相关字段存在无效值", "invalid"
-    if not calculated.to_integral_value(rounding=ROUND_FLOOR) <= stated <= calculated.to_integral_value(rounding=ROUND_CEILING):
-        return "预估月度产能与计算结果不一致", "mismatch"
-    return None
+def capacity_rows(carrier: CarrierWorkbook, rule: str, roles: tuple[str, ...]) -> SelectedRows:
+    sheet, scope = first_sheet(carrier, ("产能测试及评估",), _CAPACITY_SHEET_EXCLUDE)
+    if sheet is None:
+        return SelectedRows((), (violated_scope(carrier, point_id="sheet", requirement="须有零件产能评估表", observation="未找到产能评估表", rule_text=rule, scope=scope),))
+    header = capacity_fields(carrier, (CONCLUSION, FOLLOW_UP)) if roles[1:] == RISK.fields else {}
+    table = carrier.required_table(sheet, {role: CAPACITY_COLUMNS[role] for role in roles}, roles, inherit_merged=(CAPACITY_ANCHOR,), anchor_columns=(CAPACITY_ANCHOR,))
+    scope = table.scope
+    if table.header_failure is not None:
+        defect = violated_scope(carrier, point_id="columns", requirement="表中须有" + "、".join(roles) + "列", observation=table.header_failure, rule_text=rule, scope=scope)
+        return SelectedRows((), (defect,), header=header)
+    if not table.rows:
+        if carrier.source_format == "pdf" or not scope.is_complete:
+            gap = undetermined_unread(carrier, point_id="rows", scope_label=CAPACITY_ANCHOR, reason="未能确认产能数据行", sources=scope.searched_sources)
+            return SelectedRows((), (gap,), header=header)
+        outcome = violated_scope(carrier, point_id="rows", requirement="产能数据区须有线体/工序类别数据行", observation=_NO_CAPACITY_ROWS, rule_text=rule, scope=scope)
+        return SelectedRows((), (outcome,), header=header)
+    return SelectedRows(tuple((f"{sheet.title}!R{row.row_index}", row) for row in table.rows), scope=scope, header=header)
 
 
 # ── N15 项目问题清单 ──────────────────────────────────────────────────────────────────────────────

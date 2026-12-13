@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 import struct
@@ -22,15 +21,10 @@ from audit.checker_lib.uaes.evidence import OriginalReads, Place
 from audit.checker_lib.uaes.identity import header_label
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, combine
 from audit.checker_lib.uaes.resources.warrant import (
-    _BOX,
     _EMBEDDED_CORRECTION,
-    _SIGN_LOCAL,
     _SIGN_READ,
     _STAMP_FIND,
-    _STAMP_LOCAL,
     _STAMP_READ,
-    _STAMP_SEARCH,
-    _TEXT,
     CONTACT,
     EMBEDDED_READ,
     IDENTITY,
@@ -57,7 +51,10 @@ from audit.checker_lib.uaes.resources.warrant import (
     XLS_SIGNATURE,
     XLS_TOOLING,
     EmbeddedMarks,
-    _object,
+    SignatureCrop,
+    StampCrop,
+    StampSearch,
+    WarrantHeading,
     part_request,
 )
 from audit.checker_lib.uaes.tables import cell_text, filled_cells, open_tables, sheet_extent
@@ -66,6 +63,7 @@ from audit.clauses import CheckResult, Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import ReadAbort, Sheet
 from audit.engine.rule_engine.context import unable
+from audit.models import PdfPage, coerce_locator
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import any_of, compact
 from audit.tools.read import evidence_source
@@ -274,43 +272,11 @@ class _XlsWarrant:
 
 
 # The same-round control plan header (PSW:7): labels and the row that closes the header.
-class _ScanFacts:
-    """The facts of a scanned warrant, transcribed one region of the form at a time when a clause first reads it.
-
-    Each region is one request (see PARTS) and is asked once: a failed request is kept and raised again, so only the
-    clauses that read that region stop, and the others are still decided from the regions that were read."""
-
-    def __init__(self, agent: WarrantFacts, image: bytes, page_size: tuple[float, float]):
-        self.agent, self.image, self.page_size = agent, image, page_size
-        self.parts: dict[int, Any] = {}
-
-    def _part(self, name: str) -> dict[str, Any]:
-        index = next((index for index, names in enumerate(PARTS) if name in names), None)
-        if index is None:
-            return {}
-        if index not in self.parts:
-            prompt, schema = part_request(PARTS[index])
-            try:
-                self.parts[index] = transcribe_field(self.image, prompt, schema, "零件提交保证书")
-            except ReadAbort as stop:
-                self.parts[index] = stop
-        if isinstance(self.parts[index], ReadAbort):
-            raise self.parts[index]
-        return self.parts[index]
-
-    def get(self, name: str, default: Any = None) -> Any:
-        return self._part(name).get(name, default)
-
-    def __getitem__(self, name: str) -> Any:
-        return self._part(name)[name]
-
-
 # Candidate imprints read locally on one page: a bound on model reads, not an assumed number of marks on a warrant.
 _STAMP_CROPS = 8
 
 
 # What a candidate's local reading may show instead of an imprint; anything else ("uncertain") leaves the page open.
-_NOT_IMPRINT = frozenset({"printed_logo", "handwriting", "digital_signature", "printed_text", "checkbox"})
 
 
 # Only a value explicitly printed alongside its own identity label is read natively.
@@ -341,9 +307,6 @@ _CONTINUATION = r"\s*[-/（(]?\s*(?:续页|续表|continued|continuation)\s*[）
 
 
 _ANNEX = r"(?:部门章授权声明|department(?:al)?\s+seal\s+authorization\s+statement|(?:附件|附页|附录|appendix|annex|attachment)(?:\s*[a-z0-9一二三四五]+)?(?:[:：\s-]+.+)?)"
-
-
-_TITLE_SCHEMA = _object(heading=_TEXT, bbox={"anyOf": [_BOX, {"type": "null"}]}, pagination=_TEXT)
 
 
 def page_sequence(text):
@@ -377,12 +340,13 @@ def page_image(path, number):
         return page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("png")
 
 
-class DocumentPage(_ScanFacts):
+class DocumentPage:
     def __init__(self, agent, path, page):
         self.agent, self.path, self.number = agent, path, page.number + 1
         page.set_rotation(0)
         self.page_size = page.rect.width, page.rect.height
-        super().__init__(agent, b"", self.page_size)
+        self.image = b""
+        self.parts: dict[int, dict[str, Any] | ReadAbort] = {}
         self.bounds: dict[str, list[float]] = {}
         self.native: dict[str, list[tuple[str, list[float]]]] = {}
         titles: list[tuple[str, str, list[float]]] = []
@@ -431,13 +395,13 @@ class DocumentPage(_ScanFacts):
                 "逐字转写本页自己的文档标题（含“续页”、附件编号等），不是正文中引用的标题。"
                 "bbox 仅圈出该标题（坐标范围0–1000）；pagination 只逐字抄如 Page 1 of 2 的页码。无法辨识填 null；不要推测文件类型。"
             )
-            observation = transcribe_field(self.render(), prompt, _TITLE_SCHEMA, f"第{self.number}页标题")
-            title = observation.get("heading")
-            box_n = self.normalized_box(observation.get("bbox"))
-            if box_n and isinstance(title, str) and (kind := page_kind(title)):
+            observation = transcribe_field(self.render(), prompt, WarrantHeading, f"第{self.number}页标题", location=PdfPage(page=self.number))
+            title = observation.heading
+            box_n = self.normalized_box(observation.bbox)
+            if box_n and title and (kind := page_kind(title)):
                 titles.append((kind, title, box_n))
                 self.role_visual = True
-            if sequence := page_sequence(observation.get("pagination") or ""):
+            if sequence := page_sequence(observation.pagination or ""):
                 folios.add(sequence)
         self.folio = next(iter(folios)) if len(folios) == 1 else None
         self.kind = titles[0][0] if titles and len({t[0] for t in titles}) == 1 else None
@@ -448,6 +412,11 @@ class DocumentPage(_ScanFacts):
     def normalized_box(self, proposal):
         box = _subbox(proposal, (0, 0, 1000, 1000))
         return [round(v * side / 1000, 3) for v, side in zip(box, self.page_size * 2, strict=True)] if box else None
+
+    def image_region(self, image, box) -> PdfPage:
+        sx, sy = self.page_size[0] / image.width, self.page_size[1] / image.height
+        left, top, right, bottom = box
+        return PdfPage(page=self.number, region=(left * sx, top * sy, right * sx, bottom * sy))
 
     def render(self) -> bytes:
         if not self.image:
@@ -461,26 +430,19 @@ class DocumentPage(_ScanFacts):
                 return {"present": None}
             value, self.bounds[name] = found[0]
             return {"present": True, "value": value}
-        idx = next((i for i, part in enumerate(PARTS) if name in part), None)
+        idx = next((i for i, part in enumerate(PARTS) if any(key == name for key, _ in part)), None)
         if idx is None:
             return default
         if idx not in self.parts:
-            names = tuple(n for n in PARTS[idx] if n not in self.native)
-            prompt, schema = part_request(names)
-            # Each field has a source region, not a synthetic cell or a presumed first page.
-            schema = _object(**{n: _object(**prop["properties"], bbox={"anyOf": [_BOX, {"type": "null"}]}) for n, prop in schema["properties"].items()})
-            prompt += (
-                "\n净重照抄数值和该栏自己明确声明的单位，不从其他栏目推断。"
-                "保留显示的小数末尾的零。precision_as_written 照抄本净重栏模板明示的小数位要求；清楚未设要求写空字符串，看不清写null，不按经验猜。"
-                "每个存在的字段用 bbox 圈出它在本页的标签和对应值或整组选项（0–1000坐标），无法定位写null。没有字段时 present=false 仅表示在本页完整核实没有。"
-            )
+            prompt, schema = part_request(PARTS[idx], self.native)
             try:
-                self.parts[idx] = transcribe_field(self.render(), prompt, schema, f"保证书正文第{self.number}页")
+                self.parts[idx] = transcribe_field(self.render(), prompt, schema, f"保证书正文第{self.number}页", location=PdfPage(page=self.number))
             except ReadAbort as exc:
                 self.parts[idx] = exc
-        if isinstance(self.parts[idx], ReadAbort):
-            raise self.parts[idx]
-        field = self.parts[idx].get(name) or {}
+        part = self.parts[idx]
+        if isinstance(part, ReadAbort):
+            raise part
+        field = part.get(name) or {}
         if field.get("present") is True:
             # The signature's own line box locates it as well as the box around its label and value.
             box = self.normalized_box(field.get("bbox")) or self.normalized_box(field.get("field_box"))
@@ -492,7 +454,7 @@ class DocumentPage(_ScanFacts):
     def cite(self, name, excerpt):
         native = (name == "page_role" and not self.role_visual) or name in self.native
         bbox = self.bounds.get(name)
-        loc = {"page": self.number, "source_sha256": self.agent._digest, "engine": "native_pdf" if native else "ocr_llm", "fact": name}
+        loc = {"page": self.number, "engine": "native_pdf" if native else "ocr_llm", "fact": name}
         if bbox:
             loc.update(kind="pdf_region", bbox=bbox, coordinate_system="pdf_points_unrotated")
         else:
@@ -500,7 +462,7 @@ class DocumentPage(_ScanFacts):
         self.agent.field_witness(name, loc, excerpt, visual=not native)
 
 
-class WarrantDocument(_ScanFacts):
+class WarrantDocument:
     """Combine only explicitly scoped pages. Two independent PSWs must never make one passing warrant."""
 
     def __init__(self, agent: WarrantFacts, path: Path):
@@ -555,7 +517,6 @@ class WarrantDocument(_ScanFacts):
         page = self.selected.get(SIGNATURE[0])
         if not (page and field):
             return {}
-        page.render()
         read = self.agent._scan_signature(page, dict(field))
         boxes = [b for b in (field.get("field_box"), field.get("bbox")) if isinstance(b, list) and len(b) == 4 and all(type(v) is int for v in b)]
         if read.get("handwritten") is None and boxes:
@@ -586,16 +547,12 @@ class WarrantDocument(_ScanFacts):
         agent = self.agent
         with Image.open(BytesIO(page.render())) as image:
             w, h = image.size
-            crops: dict[tuple[int, int, int, int], dict] = {}
+            crops: dict[tuple[int, int, int, int], StampCrop] = {}
             cleared = True
             for panel in ((0, 0, w, (h * 55 + 99) // 100), (0, h * 45 // 100, w, h)):
-                result = transcribe_field(_local_image(image, panel), _STAMP_FIND, _STAMP_SEARCH, "印章全页分区定位")
-                boxes = result.get("candidates")
-                if not isinstance(boxes, list):
-                    cleared = False
-                    continue
-                looked = result.get("fully_examined") is True
-                for proposal in boxes:
+                result = transcribe_field(_local_image(image, panel), _STAMP_FIND, StampSearch, "印章全页分区定位", location=page.image_region(image, panel))
+                looked = result.fully_examined is True
+                for proposal in result.candidates:
                     box = _subbox(proposal, panel)
                     if box is None:
                         looked = False
@@ -610,16 +567,16 @@ class WarrantDocument(_ScanFacts):
                         if len(crops) >= _STAMP_CROPS:
                             looked = False
                             continue
-                        crops[box] = transcribe_field(_local_image(image, box), _STAMP_READ, _STAMP_LOCAL, "疑似印迹的原件局部")
+                        crops[box] = transcribe_field(_local_image(image, box), _STAMP_READ, StampCrop, "疑似印迹的原件局部", location=page.image_region(image, box))
                     local = crops[box]
-                    kind, detail = local.get("kind"), local.get("detail")
-                    if not isinstance(detail, str) or not detail.strip():
+                    kind, detail = local.kind, local.detail
+                    if not detail or not detail.strip():
                         looked = False
                         continue
                     agent._scan_note(page, image, box, SEAL[0], f"{kind}：{detail}")
                     if kind == "imprint":
                         return True
-                    if kind not in _NOT_IMPRINT:
+                    if kind == "uncertain":
                         looked = False
                 if looked:
                     agent._scan_note(page, image, panel, SEAL[0], "本图区域已看过，所定位的图形均不是盖章印迹")
@@ -674,7 +631,7 @@ class WarrantFacts:
 
     @property
     def has_transcribed_roles(self) -> bool:
-        return isinstance(self.transcription(), _ScanFacts)
+        return isinstance(self.transcription(), WarrantDocument)
 
     def transcription(self) -> Any:
         if "_transcription" not in self.__dict__:
@@ -823,24 +780,24 @@ class WarrantFacts:
         # Words written in the area besides the printed labels: a result written as NG / 不合格.
         self.result_lines = [text for _row, _column, text in sheet.row_texts(first, last)]
 
-    def _scan_signature(self, scan: _ScanFacts, field: dict[str, Any]) -> dict[str, Any]:
+    def _scan_signature(self, scan: DocumentPage, field: dict[str, Any]) -> dict[str, Any]:
         from PIL import Image
 
         field["handwritten"] = None
-        with Image.open(BytesIO(scan.image)) as image:
+        with Image.open(BytesIO(scan.render())) as image:
             box = _subbox(field.get("field_box"), (0, 0, *image.size))
             if box is None:
                 return field
-            local = transcribe_field(_local_image(image, box), _SIGN_READ, _SIGN_LOCAL, "供方签署栏局部")
-            label = compact(local.get("label"))
+            local = transcribe_field(_local_image(image, box), _SIGN_READ, SignatureCrop, "供方签署栏局部", location=scan.image_region(image, box))
+            label = compact(local.label)
             bound = re.search(r"(?:供方|供应商|供應商).*(?:签字|签名|簽名|簽字)|(?:supplier|organization).{0,32}signature", label)
-            detail = local.get("detail")
+            detail = local.detail
             customer = re.search(r"customer|purchaser|buyer|客户|顧客|顾客|客戶", label)
-            if not bound or customer or local.get("entire_field") is not True or not isinstance(detail, str) or not detail.strip():
+            if not bound or customer or local.entire_field is not True or not detail or not detail.strip():
                 return field
-            mark = local.get("mark")
-            self._scan_note(scan, image, box, SIGNATURE[0], f"{local['label']}：{detail}")
-            if mark in {"handwriting", "digital_signature", "printed_text", "blank"}:
+            mark = local.mark
+            self._scan_note(scan, image, box, SIGNATURE[0], f"{local.label}：{detail}")
+            if mark != "uncertain":
                 field["handwritten"] = mark == "handwriting"
         return field
 
@@ -854,11 +811,6 @@ class WarrantFacts:
             return self._read_xls(str(path))
         if path.suffix.lower() != ".pdf":
             raise unable("检查程序尚未声明此格式零件提交保证书的读取方式，需人工复核。")
-        with path.open("rb") as source:
-            self._digest = hashlib.file_digest(source, "sha256").hexdigest()
-        expected = (self.audit_file.file_metadata or {}).get("source_sha256")
-        if expected and expected != self._digest:
-            raise unable("保证书与冻结原件不符，不能核对。")
         return WarrantDocument(self, path)
 
     def note(self, fact: str, value: str) -> None:
@@ -933,7 +885,9 @@ class WarrantFacts:
             return None
         if data not in self._pictures:
             image = picture_png(data)
-            marks = transcribe_field(image, EMBEDDED_READ, EmbeddedMarks, "零件提交保证书上的图片", output_correction=_EMBEDDED_CORRECTION) if image else None
+            marks = (
+                transcribe_field(image, EMBEDDED_READ, EmbeddedMarks, "零件提交保证书上的图片", location=coerce_locator(self._range(shape)), output_correction=_EMBEDDED_CORRECTION) if image else None
+            )
             self._pictures[data] = marks if marks and (marks.detail or "").strip() else None
         return self._pictures[data]
 
@@ -962,9 +916,6 @@ class WarrantFacts:
         page = re.fullmatch(r"(?:第\s*([1-9][0-9]*)\s*页|p(?:age)?[.]?\s*([1-9][0-9]*))", ref, re.I)
         if (not cell or path.suffix.lower() not in {".xls", ".xlsx", ".xlsm"}) and (not page or path.suffix.lower() != ".pdf"):
             return ReferenceIssue("unknown", f"说明栏的引用“{value}”未核到随附页的具体数据，不能仅凭名称认定")
-        expected = (getattr(item, "file_metadata", None) or {}).get("source_sha256")
-        if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise unable("随附资料与冻结原件不符，不能核对说明。")
         if cell and item is self.audit_file and getattr(getattr(self, "_sheet", None), "sheet", None) is not None and cell[1] == self._sheet.sheet.name:
             return ReferenceIssue("unknown", "说明栏只指向本表，未核到随附的附页")
         if page and item is self.audit_file and (not isinstance(doc := self.transcription(), WarrantDocument) or int(next(n for n in page.groups() if n)) not in doc.annex):
@@ -1039,9 +990,6 @@ class WarrantFacts:
     def header_values(self, item: AuditInput, *, fields, boundary, excluded, labels, document):
         """Located values of named fields before a table's first body heading."""
         path = Path(item.file_url)
-        expected = (item.file_metadata or {}).get("source_sha256") or (item.file_metadata or {}).get("sha256")
-        if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise OSError("本轮冻结关联资料已变化，不能完成本项核对。")
 
         def labelish(text):
             return text.strip().endswith((":", "：")) or any(word in compact(text) for word in labels)

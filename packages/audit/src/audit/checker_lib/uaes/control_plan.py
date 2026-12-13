@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import posixpath
 import re
 import unicodedata
@@ -60,7 +59,7 @@ _MARKS = "■☑✓√✔□☐"
 _UNCHECKED = "□☐"
 
 
-_COLUMNS = ("CP工序号", "CP生产资源", "CP特性编号", "CP产品特性", "CP过程特性", "CP特殊特性", "CP规格公差", "评价测量技术", "CP频率", "CP控制方法")
+_COLUMNS = ("CP工序号", "CP特性编号", "CP产品特性", "CP过程特性", "CP特殊特性", "CP规格公差", "评价测量技术", "CP频率", "CP控制方法")
 
 
 # U08:6 (customer ruling 2026-11-13): a race-track dimension is a dimension registered in the plan, not the word 跑道.
@@ -279,10 +278,7 @@ _OOXML = {
 
 
 def anchored_pictures(path, title):
-    """(first row, first column, last column, picture digest) of each picture placed on worksheet `title`, 1-based.
-
-    Read from the workbook package itself, so EMF/WMF pictures a spreadsheet library drops are kept; a picture is known
-    by the digest of its bytes, so the same symbol placed twice is recognised as the same symbol."""
+    """Keep the original picture bytes to pair an operation symbol with its legend, including EMF/WMF."""
 
     def rels(archive, part):
         name = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
@@ -313,7 +309,7 @@ def anchored_pictures(path, title):
                     continue
                 first_column = int(start.findtext("xdr:col", "0", _OOXML)) + 1
                 last_column = int(end.findtext("xdr:col", "0", _OOXML)) + 1 if end is not None else first_column
-                out.append((int(start.findtext("xdr:row", "0", _OOXML)) + 1, first_column, last_column, hashlib.sha256(archive.read(target)).hexdigest()))
+                out.append((int(start.findtext("xdr:row", "0", _OOXML)) + 1, first_column, last_column, archive.read(target)))
     return out
 
 
@@ -326,11 +322,6 @@ _STAGES = (
     ("出入库", ("入库", "出库", "仓", "库存", "储存", "存储", "存放", "领用", "领料", "发料", "storage", "stock", "warehouse")),
     ("出货", ("出货", "发货", "发运", "出荷", "交付", "delivery", "shipping", "outgoing")),
 )
-
-
-def _stage(name):
-    text = _fold(name)
-    return next((stage for stage, words in _STAGES if any(word in text for word in words)), None)
 
 
 _EVERY = ("全检", "100%", "每件", "每个零件", "逐件")
@@ -915,10 +906,6 @@ class PlanFacts(TableRead):
         import fitz
 
         source = Path(str(item.file_url))
-        metadata = getattr(item, "file_metadata", None) or {}
-        expected = metadata.get("source_sha256") or metadata.get("sha256")
-        if expected and hashlib.sha256(source.read_bytes()).hexdigest() != expected:
-            raise OSError("本轮冻结关联资料已变化，不能完成本项核对。")
         with fitz.open(str(source)) as document:
             return "".join(page.get_text() for page in document)
 
@@ -999,7 +986,9 @@ class PlanFacts(TableRead):
                     area = (fitz.Rect(image["bbox"]) + (-2, -2, 2, 2)) & page.rect
                     picture = page.get_pixmap(dpi=min(600, max(144, int(600 * 72 / max(area.width, 1)))), clip=area).tobytes("png")
                     if picture not in seen:
-                        seen[picture] = transcribe_field(picture, resources.PICTURE_PROMPT, StampImage, f"第{page.number + 1}页上的图片").seal
+                        seen[picture] = transcribe_field(
+                            picture, resources.PICTURE_PROMPT, StampImage, f"第{page.number + 1}页上的图片", location=PdfPage(page=page.number + 1, region=tuple(area * page.derotation_matrix))
+                        ).seal
                     seal = seen[picture]
                     locator = {"kind": "pdf_region", "page": page.number + 1, "bbox": list(area), "engine": "ocr_llm", "fact": "controlled_stamp"}
                     self.facts.reads.record(locator, "有印章" if seal else "没有印章" if seal is False else "看不清", visual=True)
@@ -1155,16 +1144,16 @@ class PlanFacts(TableRead):
         operations = {row.row_index for row in section.rows("U08过程描述")}
         pictures = anchored_pictures(path, sheet.title)
         legend = {}
-        for row, first, last, digest in pictures:
+        for row, first, last, picture in pictures:
             if row in operations or row <= header:
                 continue
             words = next((str(sheet.ws.cell(row, column).value).strip() for column in range(last + 1, min(width, last + 6) + 1) if str(sheet.ws.cell(row, column).value or "").strip()), "")
             if words:
-                legend.setdefault(digest, words)
+                legend.setdefault(picture, words)
         out = {}
-        for row, first, _last, digest in pictures:
+        for row, first, _last, picture in pictures:
             if row in operations and first in numbers:
-                meaning = legend.get(digest)
+                meaning = legend.get(picture)
                 out.setdefault(row, []).append(meaning)
         return out
 
@@ -1476,7 +1465,7 @@ class PlanFacts(TableRead):
             area = fitz.Rect(page.rect.x1 * 0.50, page.rect.y1 * 0.47, page.rect.x1, page.rect.y1)
             image = page.get_pixmap(dpi=min(230, int(2400 * 72 / area.width)), clip=area).tobytes("png")
             original_area = area * page.derotation_matrix
-        facts = transcribe_field(image, _TITLE_PROMPT, DrawingTitle, "图纸当前版标题栏").model_dump()
+        facts = transcribe_field(image, _TITLE_PROMPT, DrawingTitle, "图纸当前版标题栏", location=PdfPage(page=1, region=tuple(original_area)), version=version_of(item)).model_dump()
         for key in data:
             if value := facts.get(key):
                 data[key].add(value.strip())

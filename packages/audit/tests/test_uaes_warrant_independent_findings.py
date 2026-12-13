@@ -5,6 +5,7 @@ from pathlib import Path
 import fitz
 import pytest
 from audit.checker_core import ProofChecker
+from audit.checker_lib.uaes.resources.warrant import SignatureCrop, StampSearch
 from audit.checkers.uaes.U17.checker import clause_1, clause_3, clause_6, clause_7
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
@@ -90,6 +91,12 @@ def test_unknown_part_identity_is_not_a_proved_mismatch_but_name_is_independent(
         assert {"P-111", "P-999"} <= {source.excerpt for source in result.evidence.sources}
 
 
+@pytest.mark.parametrize(("role", "status"), [("控制计划", "ERR"), ("过程流程图", "NA")])
+def test_only_an_unreadable_potential_plan_blocks_non_applicability(tmp_path, role, status):
+    doc = warrant(tmp_path / "warrant.pdf", "Customer Part Number: P-111", "Part Name: Valve body")
+    assert clause_7(doc, group(doc, unavailable={"peer": role})).status == status
+
+
 def test_missing_peer_is_na_and_a_proved_mismatch_stops_before_the_broken_plan(tmp_path):
     doc = warrant(tmp_path / "warrant.pdf", "Customer Part Number: P-111", "Part Name: Valve body")
     mismatch = plan(tmp_path, "mismatch", ("零件号", "P-999"), ("零件名称", "Valve body"))
@@ -111,9 +118,9 @@ def test_contact_defect_survives_unread_seal_without_hiding_technical_failure(tm
     doc = warrant(tmp_path / "warrant.pdf")
 
     def transcribe(image, prompt, schema, subject, **kwargs):
-        if subject == "供方签署栏局部":
-            return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "handwriting", "detail": "签署线确有笔迹"}
-        if subject == "印章全页分区定位":
+        if schema is SignatureCrop:
+            return SignatureCrop(label="Supplier Authorized Signature", entire_field=True, mark="handwriting", detail="签署线确有笔迹")
+        if schema is StampSearch:
             raise ReadAbort(decision, "独立印迹读取没有完成")
         data = {
             "supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]},
@@ -174,8 +181,8 @@ def test_a_printed_signature_ends_the_clause_before_the_seal_is_read(tmp_path, m
 
     def transcribe(image, prompt, schema, subject, **kwargs):
         subjects.append(subject)
-        if subject == "供方签署栏局部":
-            return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "printed_text", "detail": "签署线只有打印体姓名"}
+        if schema is SignatureCrop:
+            return SignatureCrop(label="Supplier Authorized Signature", entire_field=True, mark="printed_text", detail="签署线只有打印体姓名")
         data = {"supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]}}
         return {key: {**fact, "bbox": [100, 600, 450, 618]} for key, fact in data.items()}
 
@@ -207,9 +214,9 @@ def test_unseen_contact_field_is_stated_as_unseen_not_missing(tmp_path, monkeypa
     doc = warrant(tmp_path / "warrant.pdf")
 
     def transcribe(image, prompt, schema, subject, **kwargs):
-        if subject == "供方签署栏局部":
-            return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "handwriting", "detail": "签署线确有笔迹"}
-        if subject == "印章全页分区定位":
+        if schema is SignatureCrop:
+            return SignatureCrop(label="Supplier Authorized Signature", entire_field=True, mark="handwriting", detail="签署线确有笔迹")
+        if schema is StampSearch:
             raise ReadAbort(Decision.UNABLE, "独立印迹读取没有完成")
         data = {
             "supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]},
@@ -232,9 +239,9 @@ def test_unrecognised_signing_date_is_unclear_not_invalid(tmp_path, monkeypatch)
     doc = warrant(tmp_path / "warrant.pdf")
 
     def transcribe(image, prompt, schema, subject, **kwargs):
-        if subject == "供方签署栏局部":
-            return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "handwriting", "detail": "签署线确有笔迹"}
-        if subject == "印章全页分区定位":
+        if schema is SignatureCrop:
+            return SignatureCrop(label="Supplier Authorized Signature", entire_field=True, mark="handwriting", detail="签署线确有笔迹")
+        if schema is StampSearch:
             raise ReadAbort(Decision.UNABLE, "独立印迹读取没有完成")
         data = {
             "supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]},

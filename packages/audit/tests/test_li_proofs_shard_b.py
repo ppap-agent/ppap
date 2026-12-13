@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import importlib
-import itertools
 from datetime import date
 from io import BytesIO
 from pathlib import Path
@@ -21,7 +20,6 @@ from audit.presets import preset_clause_text
 from audit.proofs import ClauseProof, Met, Violated, outcome_sources
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from audit.tools.compare import FollowingLine
-from documents.contracts import ConversionArtifact
 from documents.original import Original
 from openpyxl import Workbook
 from openpyxl.cell.cell import MergedCell
@@ -51,7 +49,12 @@ def run(clause, path: Path, *, rule_text: str | None = None) -> AuditResultItem:
     item = clause(Original("target", path), batch)
     if item.proof is not None:
         checked = ProofChecker.verify_clause_proof(
-            item.proof, target_version="target", allowed_versions={"target"}, rule_text=text, text_reader=_proof_text_reader({"target": path}), field_criteria=clause.field_criteria
+            item.proof,
+            target_version="target",
+            allowed_versions={"target"},
+            rule_text=text,
+            text_reader=_proof_text_reader({"target": path}, group=batch),
+            field_criteria=clause.criteria_at(batch.audit_at),
         )
         assert checked.ok, checked.errors
     return item
@@ -324,24 +327,6 @@ def pdf_with_text(path: Path, text: str) -> Path:
     document.save(path)
     document.close()
     return path
-
-
-@pytest.fixture
-def converted(monkeypatch, tmp_path):
-    """Make the PDF conversion hand back a workbook, as a recognised table would."""
-    holder: dict[str, Any] = {}
-    counter = itertools.count()
-
-    def convert(file_ref, *, enable_cache=True, doc_type=None):
-        target = holder.get("error")
-        if target is not None:
-            return ConversionArtifact(success=False, diagnostics={"error_code": target})
-        out = tmp_path / f"converted-{next(counter)}.xlsx"
-        holder["workbook"]().save(out)
-        return ConversionArtifact(success=True, xlsx_path=str(out), strategy_used="mock_pdf", cell_regions=holder.get("cell_regions", {}), temp_files=[str(out)])
-
-    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
-    return holder
 
 
 def test_a_converted_pdf_is_read_like_a_workbook_and_cited_by_page(tmp_path, converted, native_table_pdf):
@@ -908,35 +893,6 @@ def test_dpvr_pdf_phase_labels_need_pictures_on_the_original_page(tmp_path, conv
     assert run(clause_of("L03", 5), source).status == ("PASS" if with_picture else "NG")
 
 
-@pytest.mark.parametrize(("present", "expected"), [(True, "PASS"), (False, "NG"), (None, "UNABLE")])
-def test_dpvr_pdf_seal_follows_the_page_by_page_reading(tmp_path, converted, monkeypatch, present, expected):
-    def fake(audit, *, field, description, witness, cache, operation):
-        witness({"kind": "pdf_region", "page": 1, "bbox": [10, 10, 60, 60], "coordinate_system": "pdf_points_unrotated", "observed_value": True, "element": "seal"}, "seal", visual=True)
-        return present
-
-    monkeypatch.setattr("audit.engine.checkers.pdf_presence.read_pdf_presence", fake)
-    path = dpvr_pdf(tmp_path, "试验报告", converted)
-
-    item = run(clause_of("L03", 4), path)
-
-    assert item.status == expected
-    if present:
-        assert item.proof is not None and {source.kind for source in item.proof.cited_sources()} == {"visual"}
-
-
-def test_dpvr_pdf_seal_that_cannot_be_read_is_unable(tmp_path, converted, monkeypatch):
-    class VisualFactsUnavailable(RuntimeError):
-        pass
-
-    def fake(*args, **kwargs):
-        raise VisualFactsUnavailable("原页图形不可读")
-
-    monkeypatch.setattr("audit.engine.checkers.pdf_presence.read_pdf_presence", fake)
-    path = dpvr_pdf(tmp_path, "试验报告", converted)
-
-    assert run(clause_of("L03", 4), path).status == "UNABLE"
-
-
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 # L09
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -1417,3 +1373,16 @@ def test_phase_label_requires_complete_words_and_has_no_row_cutoff(tmp_path, lab
     sheet["E221"] = label
     sheet.add_image(picture(), "A6")
     assert check(tmp_path, workbook, "L03", 5).status == expected
+
+
+def test_tooling_reviewer_cannot_supply_the_missing_compiler(tmp_path):
+    book = tooling()
+    book.active["B7"] = None
+    result = check(tmp_path, book, "L10", 5)
+    assert result.status == "NG" and "编制" in result.suggestions
+
+
+def test_tooling_needs_a_photo_under_each_sheets_own_header(tmp_path):
+    book = tooling()
+    book.copy_worksheet(book.active).title = "模具验收文件"
+    assert check(tmp_path, book, "L10", 4).status == "NG"

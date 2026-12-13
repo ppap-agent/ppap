@@ -45,8 +45,25 @@ from audit.engine.rule_engine import Decision, ReadAbort
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange
-from audit.proofs import ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
-from audit.tools.batch import has_unavailable_counterpart, named_files, original_name
+from audit.proofs import (
+    ClauseProof,
+    ConflictDefect,
+    Endorsement,
+    Met,
+    NotApplicable,
+    PartIdentity,
+    PointOutcome,
+    ReadScope,
+    ScopeDefect,
+    SelectedOptions,
+    SupplyDefect,
+    Undetermined,
+    UnreadGap,
+    Violated,
+    WarrantFields,
+    WarrantResults,
+)
+from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, registered_counterparts
 from audit.tools.compare import compact
 from audit.tools.form_fields import FormFields, filled, presence, selected
 from audit.tools.read import evidence_source
@@ -286,8 +303,8 @@ def field_requirements(
 _PENDING = re.compile(r"待定|tbd|x{2,}|待补|后续提供")
 
 
-@clause("PSW:1", title="PSW基础字段两个日期法规唯一勾选净重与说明栏", formats=FORMATS, read=read_form)
-def clause_1(source: WarrantFacts) -> ClauseProof:
+@clause("PSW:1", title="PSW基础字段两个日期法规唯一勾选净重与说明栏", formats=FORMATS, read=read_form, obligations=WarrantFields(tuple(IDENTITY.items()), SAFETY))
+def clause_1(source: WarrantFacts, policy: WarrantFields) -> ClauseProof:
     def has_data(text: str) -> bool:
         return not _NOT_DATA.search(text) and bool(_SUBMISSION_DATA.search(text))
 
@@ -332,7 +349,7 @@ def clause_1(source: WarrantFacts) -> ClauseProof:
     options = (fields.raw.get(REASON[0]) or {}).get("options") or []
     exempt = any(option.get("checked") is True and any(word in compact(option.get("label")) for word in ("首次提交", "initialsubmission")) for option in options)
     waived = False
-    for name, label in IDENTITY.items():
+    for name, label in policy.required:
         if name == "additional_engineering_changes" and exempt:
             # 全新开发首次提交且确无附加设变: N/A, /, - in 其他工程更改 is no missing item.
             changes = fields.require(name, label, filled, blank=HOLLOW)
@@ -341,7 +358,7 @@ def clause_1(source: WarrantFacts) -> ClauseProof:
         field = fields.require(name, label, filled, blank=HOLLOW, empty=_NO_VALUE)
         if field is not None and _PENDING.fullmatch(unicodedata.normalize("NFKC", field).strip().casefold()):
             pending.append(f"提醒：“{label}”填写的是“{field.strip()}”，请补上确定的内容")
-    fields.require(*SAFETY, selected, exactly_one=True)
+    fields.require(*policy.exclusive, selected, exactly_one=True)
     weight = fields.require(*WEIGHT, filled, blank=HOLLOW)
     if weight is not None:
         text = unicodedata.normalize("NFKC", weight)
@@ -386,17 +403,17 @@ def clause_1(source: WarrantFacts) -> ClauseProof:
     return field_requirements(fields, source, f"零件身份、工程更改级别及两个日期、{filled_parts}，安全及政府条例恰好勾选一项{exemption}。", tuple(pending), observations, extra=extra)
 
 
-@clause("PSW:2", title="供方和买方资料材料申报及IMDS", formats=FORMATS, read=read_form)
-def clause_2(source: WarrantFacts) -> ClauseProof:
+@clause("PSW:2", title="供方和买方资料材料申报及IMDS", formats=FORMATS, read=read_form, obligations=WarrantFields(tuple(CUSTOMER.items()), SUBSTANCES))
+def clause_2(source: WarrantFacts, policy: WarrantFields) -> ClauseProof:
     fields = FormFields(source.transcription(), source.note)
     supplier = fields.require(*SUPPLIER_AREA, presence)
     if supplier:
         fields.require(*SUPPLIER_NAME, filled, blank=HOLLOW)
     customer = fields.require(*CUSTOMER_AREA, presence)
     if customer:
-        for name, label in CUSTOMER.items():
+        for name, label in policy.required:
             fields.require(name, label, filled, blank=HOLLOW)
-    fields.require(*SUBSTANCES, selected, exactly_one=True)
+    fields.require(*policy.exclusive, selected, exactly_one=True)
     fields.require(*IMDS, filled, blank=HOLLOW)
     skipped = tuple(
         unread(source, f"{field}-unchecked", label, "区域未确认，其下字段尚未核对", field=field) for (field, label), present in ((SUPPLIER_AREA, supplier), (CUSTOMER_AREA, customer)) if not present
@@ -404,13 +421,13 @@ def clause_2(source: WarrantFacts) -> ClauseProof:
     return field_requirements(fields, source, "供方公司名称、买方三项资料、材料信息恰好勾选一项与IMDS均已填写。", extra=skipped)
 
 
-@clause("PSW:3", title="供方代表手写签字印章与联系信息", formats=FORMATS, read=read_form)
-def clause_3(source: WarrantFacts) -> ClauseProof:
+@clause("PSW:3", title="供方代表手写签字印章与联系信息", formats=FORMATS, read=read_form, obligations=Endorsement(SIGNATURE, tuple(CONTACT.items())))
+def clause_3(source: WarrantFacts, policy: Endorsement) -> ClauseProof:
     """PSW:3: a Title read in full with no job title written in it is an incomplete contact
     detail (product owner, 2026-11-24); a reading of the role that does not match the original stays open."""
     fields = FormFields(source.transcription(), source.note)
     failed, unknown = fields.failed, fields.unknown
-    name, label = SIGNATURE
+    name, label = policy.signature
 
     def seal_unchecked() -> Undetermined:
         return unread(source, "seal-unchecked", "印章", "签字未满足要求，印章尚未核对", field=name)
@@ -423,7 +440,7 @@ def clause_3(source: WarrantFacts) -> ClauseProof:
     contact, invalid, errors = [], [], []
     # Contact details are reported, but the conclusion rests on the signature field, the handwriting and the seal.
     decided_failed, decided_unknown = len(failed), len(unknown)
-    for field, words in CONTACT.items():
+    for field, words in policy.advisory:
         value = fields.require(field, words, filled, blank=HOLLOW)
         if value is None:
             continue
@@ -495,15 +512,15 @@ def clause_3(source: WarrantFacts) -> ClauseProof:
     )
 
 
-@clause("PSW:4", title="提交原因选择与其它说明", formats=FORMATS, read=read_form)
-def clause_4(source: WarrantFacts) -> ClauseProof:
+@clause("PSW:4", title="提交原因选择与其它说明", formats=FORMATS, read=read_form, obligations=SelectedOptions(REASON, "at_least_one"))
+def clause_4(source: WarrantFacts, policy: SelectedOptions) -> ClauseProof:
     fields = FormFields(source.transcription(), source.note)
-    name, label = REASON
+    name, label = policy.field
     if (fields.raw.get(name) or {}).get("present") is False:
         source.note(name, f"未见{label}字段")
         msg = "零件提交保证书中未见“提交原因”栏。"
-        return proof(source, [field_point(source, *REASON, False, msg, "未见“提交原因”栏")])
-    checked = fields.require(name, label, selected)
+        return proof(source, [field_point(source, *policy.field, False, msg, "未见“提交原因”栏")])
+    checked = fields.require(name, label, selected, exactly_one=policy.count == "one")
     options = (fields.raw.get(name) or {}).get("options") or []
     # An unread selection is already one open point; the 其它 checkbox is a separate one only beside a read selection.
     if checked is not None and any(option.get("checked") is None and any(word in compact(option.get("label")) for word in OTHER) for option in options):
@@ -513,50 +530,50 @@ def clause_4(source: WarrantFacts) -> ClauseProof:
     if checked is not None:
         if not checked:
             msg = "零件提交保证书“提交原因”未见勾选。"
-            return proof(source, [field_point(source, *REASON, False, msg, "“提交原因”未见勾选")])
+            return proof(source, [field_point(source, *policy.field, False, msg, "“提交原因”未见勾选")])
         if any(word in compact(option.get("label")) for option in checked for word in OTHER):
             fields.require(*REASON_OTHER, filled, blank=HOLLOW)
     other = any(word in compact(option.get("label")) for option in checked or [] for word in OTHER)
     return field_requirements(fields, source, "提交原因已勾选（" + "、".join(str(option.get("label") or "").strip() for option in checked or []) + "）" + ("，“其它”的说明已填写。" if other else "。"))
 
 
-@clause("PSW:5", title="提交等级同义合并后唯一勾选", formats=FORMATS, read=read_form)
-def clause_5(source: WarrantFacts) -> ClauseProof:
+@clause("PSW:5", title="提交等级同义合并后唯一勾选", formats=FORMATS, read=read_form, obligations=SelectedOptions(LEVEL, "one"))
+def clause_5(source: WarrantFacts, policy: SelectedOptions) -> ClauseProof:
     fields = FormFields(source.transcription(), source.note)
-    name, label = LEVEL
+    name, label = policy.field
     if (fields.raw.get(name) or {}).get("present") is False:
         source.note(name, f"未见{label}字段")
         msg = "零件提交保证书中未见“要求提交的等级”栏。"
-        return proof(source, [field_point(source, *LEVEL, False, msg, "未见“要求提交的等级”栏")])
+        return proof(source, [field_point(source, *policy.field, False, msg, "未见“要求提交的等级”栏")])
 
     def level(label: str) -> str:
         match = _PSW_LEVEL.search(unicodedata.normalize("NFKC", label))
         return _CN_DIGITS.get(match[1], match[1]) if match else compact(label)
 
-    checked = fields.require(name, label, selected, exactly_one=True, key=level)
+    checked = fields.require(name, label, selected, exactly_one=policy.count == "one", key=level)
     return field_requirements(fields, source, "要求提交的等级同义合并后恰好勾选一项：" + "、".join(str(option.get("label") or "") for option in checked or []) + "。")
 
 
-@clause("PSW:6", title="提交结果四项结论与偏差依据", formats=FORMATS, read=read_form)
-def clause_6(source: WarrantFacts) -> ClauseProof:
+@clause("PSW:6", title="提交结果四项结论与偏差依据", formats=FORMATS, read=read_form, obligations=WarrantResults(RESULTS_AREA, tuple(RESULTS.items())))
+def clause_6(source: WarrantFacts, policy: WarrantResults) -> ClauseProof:
     facts = source.transcription()
-    area = facts.get(RESULTS_AREA[0]) or {}
+    area = facts.get(policy.area[0]) or {}
     if area.get("present") is False:
         msg = "零件提交保证书中未见“提交结果”区。"
         return proof(
             source,
             [
-                field_point(source, *RESULTS_AREA, False, msg, "未见“提交结果”区"),
-                unread(source, "results-unchecked", "四项结果及结论", "提交结果区缺失，区内各项尚未核对", field=RESULTS_AREA[0]),
+                field_point(source, *policy.area, False, msg, "未见“提交结果”区"),
+                unread(source, "results-unchecked", "四项结果及结论", "提交结果区缺失，区内各项尚未核对", field=policy.area[0]),
             ],
         )
     if area.get("present") is None:
-        return proof(source, [unread(source, *RESULTS_AREA, "未能从零件提交保证书原件辨识“提交结果”区，需人工复核")])
+        return proof(source, [unread(source, *policy.area, "未能从零件提交保证书原件辨识“提交结果”区，需人工复核")])
     missing, unknown, rejected = [], [], []
     outcomes: list[PointOutcome] = []
     rejected_keys: list[str] = []
     rejected_fields: list[str] = []
-    for name, label in RESULTS.items():
+    for name, label in policy.results:
         result = facts.get(name) or {}
         value = str(result.get("value") or "").strip()
         if result.get("present") is False:
@@ -621,7 +638,7 @@ def clause_6(source: WarrantFacts) -> ClauseProof:
                     "勾选“是”时，结果区不能标示不合格",
                     "结论勾选“是”，但" + "、".join(unbound),
                     _RESULT_CONSISTENCY,
-                    tuple(dict.fromkeys((*answer, *receipts_for(source, RESULTS_AREA[0])))),
+                    tuple(dict.fromkeys((*answer, *receipts_for(source, policy.area[0])))),
                 )
             )
         return proof(source, outcomes, notes=("零件提交保证书结论与结果矛盾：勾选“是”（满足所有要求），但" + "、".join(rejected) + "。",))
@@ -677,17 +694,22 @@ def clause_6(source: WarrantFacts) -> ClauseProof:
     return proof(source, outcomes, passed="提交结果区四项结果均已勾选或取值，结论勾选“是”，结果中没有不合格项。")
 
 
-@clause("PSW:7", title="PSW与同批控制计划表头零件号零件名称一致", formats=FORMATS, read=read_form)
-def clause_7(source: WarrantFacts) -> ClauseProof:
-    plans = [plan for plan in source.batch.get_files_by_type(PpapDocumentType.CONTROL_PLAN) if plan.audit_id != source.audit_file.audit_id]
-    unavailable_plan = has_unavailable_counterpart(source.batch, ("控制计划",), customer="UAES")
+@clause(
+    "PSW:7",
+    title="PSW与同批控制计划表头零件号零件名称一致",
+    formats=FORMATS,
+    read=read_form,
+    obligations=PartIdentity(PpapDocumentType.CONTROL_PLAN, ("customer_part_number", IDENTITY["customer_part_number"]), ("part_name", IDENTITY["part_name"])),
+)
+def clause_7(source: WarrantFacts, policy: PartIdentity) -> ClauseProof:
+    plans, unavailable_plan = registered_counterparts(source.batch, source.audit_file.audit_id, policy.counterpart)
     if not plans:
         if unavailable_plan:
             raise ClauseReadError("同批次有未能读取的原件，不能确认控制计划是否已提交。", source.reads.evidence, priority="P1")
         return ClauseProof(outcomes=(NotApplicable(basis="同批次未见控制计划（按资料类型查找），本条不适用（缺件只在包级报告一次）。", witnesses=tuple(source.reads.sources)),))
     fields = FormFields(source.transcription(), source.note)
-    number = fields.require("customer_part_number", IDENTITY["customer_part_number"], filled, blank=HOLLOW, empty=PLACEHOLDERS)
-    name = fields.require("part_name", IDENTITY["part_name"], filled, blank=HOLLOW, empty=PLACEHOLDERS)
+    number = fields.require(*policy.number, filled, blank=HOLLOW, empty=PLACEHOLDERS)
+    name = fields.require(*policy.name, filled, blank=HOLLOW, empty=PLACEHOLDERS)
     failures = [f"零件提交保证书{_stated(fields, item)}" for item in fields.failed]
     own_count = len(failures)
     matched: list[str] = []

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,7 +20,7 @@ from audit.engine.checkers.dimension_measurement_policy import normalize_quality
 from audit.engine.rule_engine import resolver
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, PdfPage
-from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, ScopeDefect, TargetCheckpoint, Violated
+from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, TargetCheckpoint
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
@@ -32,7 +32,7 @@ from audit.tools.carrier_proofs import (
     violated_scope,
 )
 from audit.tools.scan_transcription import UNREADABLE
-from audit.tools.visual import VisualReadError, VisualReading, observe
+from audit.tools.visual import OpticalReads, VisualReadError, observe
 
 CellFact = Read[Any] | Unread
 
@@ -113,11 +113,6 @@ SUPPLIER_COLUMNS = {
 
 MSA_SUMMARY = ("汇总任务页", "汇总页", "summary", "任务状态汇总")
 
-CAPACITY_COLUMNS = {
-    "工序流程编号": ("工序/流程编号", "工序流程编号"),
-    "P阶段Cpk结果": ("P阶段Cpk结果", "P阶段CPK结果", "P阶段\nCpk结果", "P阶段\nCPK结果"),
-    "P阶段结果判定": ("P阶段结果判定", "P阶段\n结果判定"),
-}
 CAPACITY_CHARTS = ("I-MR单值移动控制图", "Xbar-R控制图", "Xbar-S控制图")
 
 
@@ -171,7 +166,6 @@ SUPPLIER = TableLayout(
     2,
 )
 MSA_PLAN = TableLayout(("测量系统分析计划", "msa"), (), MSA_PLAN_COLUMNS, ("序号",), 1, 80, 80, 2, False)
-CAPACITY_TITLE = "产品过程CCSC特性管理清单"
 
 
 @dataclass
@@ -263,23 +257,6 @@ class Table:
     header: int
     columns: Mapping[str, tuple[int, int]]
 
-    def cell(self, row: int, role: str) -> CellFact:
-        return self.grid.cell(row, self.columns[role][1])
-
-    def data_start(self, anchor: str) -> int:
-        header_row, col = self.columns[anchor]
-        return resolver.data_start_row(self.grid.ops, self.grid.sheet, header_row, col, direction="down")
-
-    def rows(self, anchor: str, *, stops: tuple[str, ...] = (), expand_anchor: bool = False) -> Iterator[int]:
-        col = self.columns[anchor][1]
-        start = self.data_start(anchor)
-        for row in range(start, self.grid.sheet.max_row + 1):
-            if stops and any(marker in value.lower() for value in self.grid.ops.iter_effective_row_values(self.grid.sheet, row) for marker in stops):
-                break
-            merged = self.grid.ops.get_detailed_merge_info(self.grid.sheet, row, col)
-            if expand_anchor or merged is None or merged.min_row == row:
-                yield row
-
 
 def header_search(grids: Sequence[Grid], layout: TableLayout) -> ReadScope:
     """When no table matched, cite every inspected header band, not just the sheet names."""
@@ -301,33 +278,6 @@ def grids(carrier: CarrierWorkbook, *, titles: tuple[str, ...], excluded: tuple[
 
 def table_grids(carrier: CarrierWorkbook, layout: TableLayout) -> tuple[tuple[Grid, ...], ReadScope]:
     return grids(carrier, titles=layout.titles, excluded=layout.excluded, layout=layout)
-
-
-def capacity_tables(carrier: CarrierWorkbook) -> tuple[list[tuple[Grid, list[Table]]], ReadScope]:
-    """Read exact CCSC column labels and every printed continuation header in sheet order."""
-    native_book = carrier.source_format in {"xls", "xlsx", "xlsm"}
-    sheets, scope = carrier.select_sheets(include=(CAPACITY_TITLE,) if native_book else (), exclude=("模板",) if native_book else (), fallback_all=True)
-    aliases = {compact(alias).lower(): role for role, labels in CAPACITY_COLUMNS.items() for alias in labels}
-    result = []
-    for sheet in sheets:
-        grid = Grid(carrier, sheet)
-        anchors = []
-        for row, col in grid.ops.iter_filled_cell_positions(sheet, row_min=1, row_max=sheet.max_row, col_min=1, col_max=sheet.max_column):
-            role = aliases.get(compact(sheet.cell(row, col).value).lower())
-            if role:
-                anchors.append((role, row, col, resolver.data_start_row(grid.ops, sheet, row, col)))
-        headers = []
-        for line in sorted({row for _, row, _, _ in anchors}):
-            # A vertically merged heading also belongs to the lower tier of the same header.
-            columns = {role: (row, col) for role, row, col, end in anchors if row <= line < end}
-            if "工序流程编号" in columns and len(columns) >= 2:
-                headers.append(Table(grid, min(r for r, _ in columns.values()), columns))
-        if anchors and not headers:
-            line = anchors[0][1]
-            headers.append(Table(grid, line, {role: (row, col) for role, row, col, _ in anchors if row == line}))
-        if headers or native_book and CAPACITY_TITLE.lower() in compact(sheet.title).lower():
-            result.append((grid, headers))
-    return result, scope
 
 
 @dataclass
@@ -573,8 +523,7 @@ def short_term_cpk(findings: Findings, candidates: Sequence[Grid], chart: str) -
 
 @dataclass(frozen=True)
 class NativeMeasurements:
-    values: tuple[str, ...]
-    source: EvidenceSource
+    samples: tuple[Read[str], ...]
     result: str
 
 
@@ -594,10 +543,14 @@ def native_measurements(doc: Original) -> dict[tuple[str, str], list[NativeMeasu
                     for index, cells in enumerate(table.extract()):
                         if len(cells) not in (10, 11) or not text(cells[0]).isdigit() or not cells[2] or not cells[-1]:
                             continue
-                        locator = PdfPage(page=page.number + 1, region=table.rows[index].bbox)
-                        excerpt = page.get_text(clip=fitz.Rect(table.rows[index].bbox))[:500]
-                        source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=locator, excerpt=excerpt)
-                        record = NativeMeasurements(tuple(compact(value) for value in cells[-6:-1]), source, text(cells[-1]))
+                        samples = []
+                        for value, region in zip(cells[-6:-1], table.rows[index].cells[-6:-1], strict=True):
+                            if not text(value):
+                                continue
+                            locator = PdfPage(page=page.number + 1, region=region)
+                            source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=locator, excerpt=value)
+                            samples.append(Read(value, source))
+                        record = NativeMeasurements(tuple(samples), text(cells[-1]))
                         records.setdefault(_dimension_key(cells[0], cells[2]), []).append(record)
     except (OSError, RuntimeError, ValueError) as exc:
         raise UnreadableOriginal("原 PDF 表格读取失败，无法核对尺寸数据。", None) from exc
@@ -609,23 +562,7 @@ def match_native(records: Mapping[tuple[str, str], list[NativeMeasurements]], se
     return matches[0] if len(matches) == 1 and matches[0].result.lower() == text(result).lower() else None
 
 
-def native_measurement_defect(findings: Findings, source: EvidenceSource, observation: str) -> None:
-    scope = ReadScope(total=1, checked=1, searched_sources=(source,))
-    findings.outcomes.append(
-        Violated(
-            defect=ScopeDefect(
-                point_id=findings.point("检查数据"),
-                requirement="尺寸检查数据及判定结果应符合判定标准",
-                observation=observation,
-                rule_quote=quote_clause(findings.rule, "判定标准"),
-                scope=scope,
-                sources=(source,),
-            )
-        )
-    )
-
-
-def importance_visual(doc: Original) -> VisualReading:
+def importance_visual(doc: Original, optical: OpticalReads) -> Read[bool] | None:
     fields = {
         "importance_single_option_checked": (
             "原件“重要度区分”字段对应的选项中，是否恰好勾选了一个选项（√、✓、✔、X、×、☒、■、●等勾选符号合计恰好一个）。"
@@ -634,7 +571,10 @@ def importance_visual(doc: Original) -> VisualReading:
         )
     }
     try:
-        return observe(AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path)), fields, operation="dimension_importance_facts")
+        with fitz.open(doc.path) as pdf:
+            pages = len(pdf)
+        reading = observe(AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path)), fields, operation="dimension_importance_facts") if optical.supplied is None else None
+        return optical.page_flag("importance_single_option_checked", pages, reading)
     except VisualReadError as exc:
         raise UnreadableOriginal("原件图形读取发生技术错误，未作业务判断。", None) from exc
 
@@ -642,19 +582,3 @@ def importance_visual(doc: Original) -> VisualReading:
 def dimension_groups(table: Table) -> tuple[tuple[int, str], ...]:
     grid = table.grid
     return resolver.find_section_group_markers(grid.ops, grid.sheet, scan_columns=(1, table.columns["检查项目"][1]), marker_map={"尺寸": ("尺寸",), "非尺寸": ("非尺寸",)})
-
-
-def measurement_cells(table: Table, row: int) -> tuple[CellFact, ...]:
-    first, last = (table.columns[name][1] for name in ("检查数据", "判定结果"))
-    facts: list[CellFact] = []
-    seen: set[tuple[int, int]] = set()
-    for col in range(first, last):
-        merged = table.grid.ops.get_detailed_merge_info(table.grid.sheet, row, col)
-        anchor = (merged.min_row, merged.min_col) if merged else (row, col)
-        if anchor in seen or anchor[0] == row and anchor[1] < first:
-            continue
-        seen.add(anchor)
-        fact = table.grid.cell(*anchor)
-        if isinstance(fact, Unread) or text(fact.raw):
-            facts.append(fact)
-    return tuple(facts)

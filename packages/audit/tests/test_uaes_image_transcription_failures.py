@@ -129,3 +129,59 @@ def test_reused_pdf_picture_keeps_the_dimension_at_each_placement(tmp_path, monk
     doc = Original("list", path)
     rows = Rows(doc, GroupContextInput(by_audit_id={"list": target}), SimpleNamespace(scope=None, reads=OriginalReads(doc)))
     assert [r[2] for r in rows.drawn_list_rows(target)] == ["10", "20"]
+
+
+def test_warrant_region_only_accepts_located_fields_missing_from_native_text(monkeypatch):
+    from audit.checker_lib.uaes.resources.warrant import PARTS, WEIGHT, part_request
+
+    identity = PARTS[0]
+    native = {key: "already read" for key, _ in identity if key != WEIGHT[0]}
+    prompt, schema = part_request(identity, native)
+    assert schema["required"] == [WEIGHT[0]]
+    fact = {"present": True, "value": "1.20 kg", "precision_as_written": "0.00", "bbox": [20, 90, 110, 150]}
+    answer = {WEIGHT[0]: fact}
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: answer)
+    assert transcribe_field(b"warrant", prompt, schema, "保证书正文") == answer
+    del fact["bbox"]
+    with pytest.raises(ReadAbort) as error:
+        transcribe_field(b"warrant", prompt, schema, "保证书正文")
+    assert error.value.decision == Decision.ERR
+
+
+def test_located_image_reading_cannot_move_to_another_original_page_or_region(monkeypatch):
+    from audit.checker_lib.uaes.resources.warrant import EmbeddedMarks
+    from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
+    from audit.models import PdfPage
+    from audit.tools.visual import VisualFactsUnavailable, transcribe, visual_frame
+
+    observed = {"seal": True, "seal_text": "生产专用章", "handwriting": False, "detail": "圆形印迹"}
+    calls = []
+
+    def answer(**kwargs):
+        calls.append(1)
+        return observed
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", answer)
+
+    def read(version, page, x):
+        frame = visual_frame(PdfPage(page=page, region=(x, 10, x + 20, 30)), version=version)
+        return transcribe([b"cropped"], "只看指定栏", EmbeddedMarks, frames=(frame,))
+
+    run = ClauseExecution("PSW:1", None, "submission")
+    token = active_clause.set(run)
+    try:
+        actual = read("submission", 1, 10)
+    finally:
+        active_clause.reset(token)
+    frozen = FrozenObservations((), tuple(run.image_readings))
+    for version, page, x in [("submission", 1, 10), ("another", 1, 10), ("submission", 2, 10), ("submission", 1, 40)]:
+        token = active_clause.set(ClauseExecution("PSW:1", None, "submission", frozen))
+        try:
+            if (version, page, x) == ("submission", 1, 10):
+                assert read(version, page, x) == actual
+            else:
+                with pytest.raises(VisualFactsUnavailable):
+                    read(version, page, x)
+        finally:
+            active_clause.reset(token)
+    assert len(calls) == 1

@@ -931,3 +931,33 @@ def test_sample_shortfall_needs_a_complete_native_pdf_grid(tmp_path, monkeypatch
     if expected == "NG":
         (defect,) = found(result, ScopeDefect)
         assert defect.sources[0].locator.page == 1
+
+
+@pytest.mark.parametrize("change", ["additional", "other_row", "target"])
+def test_summary_proof_covers_every_characteristic_and_its_own_alternative(tmp_path, change):
+    rows = [["零件号", "Valve-X"], ["特性名称", "结果CPK", "结果PPK", "备注", "目标CPK"], ["阀芯外径", 1.5, 1.67, None, 1.33], ["阀座", 1.2, 1.7, "复检", 1.33]]
+    path = source(tmp_path / "report.xlsx", {"汇总": rows})
+    batch = audit_batch(report=path)
+
+    def verify(proof):
+        return ProofChecker.verify_clause_proof(
+            proof,
+            target_version="report",
+            allowed_versions={"report"},
+            rule_text=next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U06")["rules"] if rule["id"] == "PCE:3"),
+            text_reader=proof_text_reader({"report": path}, group=batch),
+            field_criteria=row_targets_or_plan.criteria_at(batch.audit_at),
+        )
+
+    original = row_targets_or_plan(Original("report", path), batch).proof
+    assert original.status == "PASS" and verify(original).ok
+    if change == "additional":
+        rows.append(["阀套", 1.2, 1.7, None, 1.33])
+    elif change == "other_row":
+        rows[2][3], rows[3][3] = "复检", None
+    else:
+        rows[2][4] = 1.67
+    source(path, {"汇总": rows})
+    current = row_targets_or_plan(Original("report", path), batch).proof
+    assert current.status == "NG" and verify(current).ok
+    assert not verify(original).ok

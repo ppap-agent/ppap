@@ -6,7 +6,17 @@ import math
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, field_validator, model_serializer, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, field_validator, model_serializer, model_validator
+
+
+def _ordered_box(box: list[int]) -> list[int]:
+    left, top, right, bottom = box
+    if left >= right or top >= bottom:
+        raise ValueError("empty_observation_region")
+    return box
+
+
+NormalizedBox = Annotated[list[Annotated[int, Field(ge=0, le=1000)]], Field(min_length=4, max_length=4), AfterValidator(_ordered_box)]
 
 
 class ModelObservation(BaseModel):

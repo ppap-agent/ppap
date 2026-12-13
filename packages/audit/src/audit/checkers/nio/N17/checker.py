@@ -15,12 +15,10 @@ from audit.checker_lib.psw import (
     warrant_precision,
     warrant_weight,
 )
-from audit.clauses import PreparedProof, clause
-from audit.contracts import GroupContextInput
-from audit.proofs import ClauseProof
+from audit.clauses import PreparedProof, SearchInput, clause
+from audit.proofs import ClauseProof, Warrant, WarrantCheck
 from audit.tools.audit_ir import RawFact
 from audit.tools.carrier_proofs import DOCX_TABLE_FORMATS, CarrierWorkbook, SelectedFields, SelectedRows
-from documents.original import Original
 
 Result = ClauseProof | PreparedProof
 
@@ -35,9 +33,9 @@ def weight_has_four_decimals(carrier: CarrierWorkbook, rule: str, field: str) ->
     return warrant_weight(carrier, rule, field)
 
 
-@clause("N17:3", formats=DOCX_TABLE_FORMATS)
-def company_seal_or_authorization(doc: Original, batch: GroupContextInput) -> Result:
-    return visual_warrant(doc, batch, NIO_PSW, 3)
+@clause("N17:3", formats=DOCX_TABLE_FORMATS, obligations=Warrant(NIO_PSW, WarrantCheck.COMPANY_SEAL))
+def company_seal_or_authorization(query: SearchInput[Warrant]) -> Result:
+    return visual_warrant(query)
 
 
 @clause("N17:4", formats=DOCX_TABLE_FORMATS, read=open_warrant, obligations=supplier_format("蔚来"))
@@ -45,9 +43,9 @@ def supplier_name_slash_code(carrier: CarrierWorkbook, roles: tuple[str, ...]) -
     return warrant_fields(carrier, roles)
 
 
-@clause("N17:5", formats=DOCX_TABLE_FORMATS)
-def signature_and_seal_present(doc: Original, batch: GroupContextInput) -> Result:
-    return visual_warrant(doc, batch, NIO_PSW, 5)
+@clause("N17:5", formats=DOCX_TABLE_FORMATS, obligations=Warrant(NIO_PSW, WarrantCheck.SIGNATURE_AND_SEAL))
+def signature_and_seal_present(query: SearchInput[Warrant]) -> Result:
+    return visual_warrant(query)
 
 
 @clause("N17:6", formats=DOCX_TABLE_FORMATS, read=open_warrant, obligations=required_warrant("蔚来"))
@@ -55,21 +53,21 @@ def key_fields_filled(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[
     return warrant_fields(carrier, roles)
 
 
-@clause("N17:7", formats=DOCX_TABLE_FORMATS)
-def submission_reason_selected(doc: Original, batch: GroupContextInput) -> Result:
-    return visual_warrant(doc, batch, NIO_PSW, 7)
+@clause("N17:7", formats=DOCX_TABLE_FORMATS, obligations=Warrant(NIO_PSW, WarrantCheck.SUBMISSION_REASON))
+def submission_reason_selected(query: SearchInput[Warrant]) -> Result:
+    return visual_warrant(query)
 
 
-@clause("N17:8", formats=DOCX_TABLE_FORMATS)
-def disposition_and_results_marked(doc: Original, batch: GroupContextInput) -> Result:
-    return visual_warrant(doc, batch, NIO_PSW, 8)
+@clause("N17:8", formats=DOCX_TABLE_FORMATS, obligations=Warrant(NIO_PSW, WarrantCheck.DISPOSITION_AND_RESULTS))
+def disposition_and_results_marked(query: SearchInput[Warrant]) -> Result:
+    return visual_warrant(query)
 
 
-@clause("N17:9", formats=DOCX_TABLE_FORMATS)
-def conditional_approval_date_current(doc: Original, batch: GroupContextInput) -> Result:
-    return visual_warrant(doc, batch, NIO_PSW, 9)
+@clause("N17:9", formats=DOCX_TABLE_FORMATS, obligations=Warrant(NIO_PSW, WarrantCheck.APPROVAL_DATE))
+def conditional_approval_date_current(query: SearchInput[Warrant]) -> Result:
+    return visual_warrant(query)
 
 
-@clause("N17:10", formats=DOCX_TABLE_FORMATS)
-def conditional_approval_comments_filled(doc: Original, batch: GroupContextInput) -> Result:
-    return visual_warrant(doc, batch, NIO_PSW, 10)
+@clause("N17:10", formats=DOCX_TABLE_FORMATS, obligations=Warrant(NIO_PSW, WarrantCheck.APPROVAL_COMMENTS))
+def conditional_approval_comments_filled(query: SearchInput[Warrant]) -> Result:
+    return visual_warrant(query)

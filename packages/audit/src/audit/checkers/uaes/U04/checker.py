@@ -51,10 +51,14 @@ from audit.models import EvidenceSource, ExcelCell
 from audit.proofs import (
     ClauseProof,
     ConflictDefect,
+    DrawingIdentity,
     Met,
     NonEmptyExpect,
     NotApplicable,
+    ProcessTrace,
     ReadScope,
+    RequiredColumns,
+    RequiredSignatures,
     SupplyDefect,
     TargetDefect,
     Undetermined,
@@ -156,8 +160,14 @@ def filler_defect(form: MaterialList, name: str, source: EvidenceSource | None, 
     return observed_defect(point_id=occurrence(name, sites(source)), requirement=f"“{name}”填写实际内容", observation=f"“{name}”仍是模板占位“{filler}”", rule_quote=NOT_EMPTY, sources=(source,))
 
 
-@clause("MSL:1", title="材料产品及分供清单非备注字段不得为空，字段缺失与内容为空分开计", formats=FORMATS, read=READ)
-def clause_1(form: MaterialList) -> ClauseProof:
+@clause(
+    "MSL:1",
+    title="材料产品及分供清单非备注字段不得为空，字段缺失与内容为空分开计",
+    formats=FORMATS,
+    read=READ,
+    obligations=RequiredColumns(header=tuple(HEADER_REQUIRED.items()), record=tuple(RECORD_REQUIRED.items())),
+)
+def clause_1(form: MaterialList, selection: RequiredColumns) -> ClauseProof:
     ctx = form.tables.scope
     absent_fields: list[str] = []
     outcomes: list[Violated | Undetermined] = []
@@ -209,7 +219,7 @@ def clause_1(form: MaterialList) -> ClauseProof:
         top = form.header_area(sheet, header)
         # An optional field (e.g. IMDS) must be filled when printed. Unlike the signed
         # mandatory fields, a missing optional field is not a defect.
-        mandatory_and_printed = {**PRINTED_HEADERS, **HEADER_REQUIRED}
+        mandatory_and_printed = {**PRINTED_HEADERS, **dict(selection.header)}
         all_labels = (*SUPPLIER_COMBINED, *(alias for aliases in mandatory_and_printed.values() for alias in aliases))
         missing_headers = []
         for name, aliases in mandatory_and_printed.items():
@@ -236,7 +246,7 @@ def clause_1(form: MaterialList) -> ClauseProof:
                     outcomes.append(filler_defect(form, name, site, filler))
                 elif joint and len([v for v in re.split(r"[/／;；\n]", str(raw)) if v.strip()]) != 2:
                     unknown.append(f"表头共用栏的名称和代码未能分别定位：{raw}")
-            if not seen and name in HEADER_REQUIRED:
+            if not seen and name in dict(selection.header):
                 missing_headers.append(name)
         if missing_headers:
             area = checked_text_range(form.tables, sheet, 1, 1, header - 1, sheet_extent(sheet)[1])
@@ -257,7 +267,7 @@ def clause_1(form: MaterialList) -> ClauseProof:
             own = any(compact(field) in compact("".join(texts)) for field in OWN_FIELDS)
             group = None if own else next((name for name in CHOICE_GROUPS if name in compact(texts[0])), None)
             leaves[column] = (form.leaf_label(texts), group)
-        if missing_columns := required_labels(RECORD_REQUIRED, heads.values()):
+        if missing_columns := required_labels(dict(selection.record), heads.values()):
             area = checked_text_range(form.tables, sheet, header, 1, serial.data_start_row - 1, width)
             for name in missing_columns:
                 absent(name, "表体", f"表体设“{name}”列，每条记录都填写", area)
@@ -328,8 +338,8 @@ def clause_1(form: MaterialList) -> ClauseProof:
     return met(form, f"表头字段齐全并已填写；已逐行核实{checked}条记录，除备注外字段齐全且均已填写。")
 
 
-@clause("MSL:2", title="必签三方签字与按模板设置的附加签署栏", formats=FORMATS, read=READ)
-def clause_2(form: MaterialList) -> ClauseProof:
+@clause("MSL:2", title="必签三方签字与按模板设置的附加签署栏", formats=FORMATS, read=READ, obligations=RequiredSignatures(mandatory=SIGNATURES, when_present=SUPPLIER_EXTRA))
+def clause_2(form: MaterialList, selection: RequiredSignatures) -> ClauseProof:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
     outcomes: list[Violated | Undetermined] = []
@@ -346,7 +356,7 @@ def clause_2(form: MaterialList) -> ClauseProof:
         cells = sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)
         signature_columns = [(c.row_index, c.col_index) for c in cells if compact(c.value()) in {"签名", "签字", "手写签名", "手写签字"}]
         role_columns = [(c.row_index, c.col_index) for c in cells if compact(c.value()) in {"签署栏", "签署职能", "签署角色", "签署人"}]
-        for index, role in enumerate(SIGNATURES):
+        for index, role in enumerate(selection.mandatory):
             found = [cell for cell in cells if compact(cell.value()).startswith(compact(role))]
             if not found:
                 found = [
@@ -385,7 +395,7 @@ def clause_2(form: MaterialList) -> ClauseProof:
         revisions = revision_cells(cells)
         for cell in cells:
             text = cell_text(cell)
-            name = signer_label(text, SUPPLIER_EXTRA + PURCHASING)
+            name = signer_label(text, selection.when_present + PURCHASING)
             if name is None or (cell.row_index, cell.col_index) in revisions:
                 continue
             cell.value()
@@ -393,11 +403,11 @@ def clause_2(form: MaterialList) -> ClauseProof:
             key = f"extra_{len(extra_names)}"
             extra_names[key] = name
             label = cell_site(form.tables, sheet, cell.row_index, cell.col_index)
-            if name in SUPPLIER_EXTRA:
+            if name in selection.when_present:
                 supplier_extra.append(name)
             if not drawn:
                 area = examined(form, sheet, _rows[0], cell.col_index, _rows[1], width, label)
-                stamped = "，供应商签署区盖有带供应商公司名称的印章" if name in SUPPLIER_EXTRA else ""
+                stamped = "，供应商签署区盖有带供应商公司名称的印章" if name in selection.when_present else ""
                 outcomes.append(
                     observed_defect(
                         point_id=occurrence(name, area),
@@ -423,14 +433,14 @@ def clause_2(form: MaterialList) -> ClauseProof:
         return proof(form, gaps, reminder)
     observed = form.visual_observation(fields)
     values = {name: is_present(observed.state(name), unreadable=None) for name in fields}
-    must = [SIGNATURES[int(name.split("_")[1])].replace("签字", "") for name, value in values.items() if name.startswith("must_") and value is False]
+    must = [selection.mandatory[int(name.split("_")[1])].replace("签字", "") for name, value in values.items() if name.startswith("must_") and value is False]
     extra = [extra_names[name] for name, value in values.items() if name in extra_names and value is False]
     if must or extra or values.get("supplier_seal") is False:
         for key, value in values.items():
             if value is not False:
                 continue
             if key.startswith("must_"):
-                role = SIGNATURES[int(key.split("_")[1])]
+                role = selection.mandatory[int(key.split("_")[1])]
                 signer = role.removesuffix("签字")
                 if role.startswith("UAES"):
                     requirement, observation = f"“{signer}”栏有手写签名、电子签名或系统打印的签署人姓名", f"必签三方中{signer}未签字（“{signer}”栏没有签字）"
@@ -468,23 +478,23 @@ def _written_part(record: dict, anchor: EvidenceSource, expected: str) -> str | 
     return None
 
 
-@clause("MSL:3", title="同批图纸的零件名称与零件号一致", formats=FORMATS, read=READ)
-def clause_3(form: MaterialList) -> ClauseProof:
+@clause("MSL:3", title="同批图纸的零件名称与零件号一致", formats=FORMATS, read=READ, obligations=DrawingIdentity(project=PROJECT, number=PART_NUMBER, name=PART_NAME, drawings=DRAWING))
+def clause_3(form: MaterialList, selection: DrawingIdentity) -> ClauseProof:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
     if len(sheets) != 1:
         return undecided(form, "drawing-list-unread", "材料及分供方清单", f"原件有{len(sheets)}份材料及分供方清单，尚不能确定按哪一份核对图纸，需人工复核。")
     sheet = sheets[0]
-    refs = candidate_files(form.batch, form.doc.file_version_id, DRAWING, customer="UAES")
+    refs = candidate_files(form.batch, form.doc.file_version_id, selection.drawings, customer="UAES")
     if not refs.items:
         return proof(form, [Violated(defect=SupplyDefect(point_id="document:图纸:", mode="missing", document="图纸"))], ("同批次没有图纸独立文件",))
-    part = form.field_value(ctx, sheet, "零件号", PART_NUMBER)
+    part = form.field_value(ctx, sheet, "零件号", selection.number)
 
     def own_site(aliases):
         cells = form.beside(ctx, sheet, aliases)
         return cell_site(form.tables, sheet, cells[0].row_index, cells[0].col_index) if len(cells) == 1 else None
 
-    part_site = own_site(PART_NUMBER)
+    part_site = own_site(selection.number)
     if placeholder(compact(part)):
         return undecided(form, "drawing-part-unread", "清单零件号", f"清单零件号为“{part}”，不能用于配对图纸。")
     records = []
@@ -545,15 +555,15 @@ def clause_3(form: MaterialList) -> ClauseProof:
         return proof(form, outcomes, (f"零件号不一致：清单零件号“{part}”；{details}。没有同号图纸，未比较零件名称{lists}",))
     # Project and designation cannot obscure an already established wrong-number source.
     try:
-        project = form.field_value(ctx, sheet, "UAES项目编号", PROJECT)
+        project = form.field_value(ctx, sheet, "UAES项目编号", selection.project)
     except ReadAbort as stop:
         if stop.status != Decision.UNABLE:
             raise
         project = ""  # an unread project is the round's project
-    name = form.field_value(ctx, sheet, "零件名称", PART_NAME)
+    name = form.field_value(ctx, sheet, "零件名称", selection.name)
     if not name:
         return undecided(form, "drawing-name-unread", "清单零件名称", "已找到同号图纸，但清单的零件名称无法用于核对。")
-    project_site, name_site = own_site(PROJECT), own_site(PART_NAME)
+    project_site, name_site = own_site(selection.project), own_site(selection.name)
     # One round is one project: only a drawing and a list both writing different projects are of different projects.
     ours = [] if placeholder(compact(project)) else [project]
     eligible = [r for r in same if not other_project(ours, [r.get("project")])]
@@ -595,16 +605,16 @@ def clause_3(form: MaterialList) -> ClauseProof:
     return proof(form, outcomes, (f"零件名称不一致：同项目、同号图纸名称“{names}”，清单名称“{name}”",))
 
 
-@clause("MSL:4", title="按材料或外协工序逐项双向溯源", formats=FORMATS, read=READ)
-def clause_4(form: MaterialList) -> ClauseProof:
+@clause("MSL:4", title="按材料或外协工序逐项双向溯源", formats=FORMATS, read=READ, obligations=ProcessTrace(number=PART_NUMBER, charts=FLOW))
+def clause_4(form: MaterialList, selection: ProcessTrace) -> ClauseProof:
     ctx = form.tables.scope
-    typed = {item.audit_id for kind, items in form.batch.by_doc_type.items() if counterpart_kind_matches(kind, FLOW, customer="UAES") for item in items}
-    flows = [item for item in candidate_files(form.batch, form.doc.file_version_id, FLOW, customer="UAES").items if item.audit_id in typed or not flow_text_absent(item)]
+    typed = {item.audit_id for kind, items in form.batch.by_doc_type.items() if counterpart_kind_matches(kind, selection.charts, customer="UAES") for item in items}
+    flows = [item for item in candidate_files(form.batch, form.doc.file_version_id, selection.charts, customer="UAES").items if item.audit_id in typed or not flow_text_absent(item)]
     if not flows:
         return proof(form, [NotApplicable(basis="同批次未提交过程流程图，本条不适用（不记作通过）", witnesses=tuple(form.tables.reads.sources))])
     sheets = form.lists(ctx)
     try:
-        part = form.field_value(ctx, sheets[0], "零件号", PART_NUMBER) if len(sheets) == 1 else ""
+        part = form.field_value(ctx, sheets[0], "零件号", selection.number) if len(sheets) == 1 else ""
     except ReadAbort:
         part = ""
     part_numbers = labelled_number(part) if not placeholder(part) else set()

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -26,7 +25,7 @@ from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
-from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT, FactQuestion
+from audit.fact_questions import PROMPT_LIMIT, FactQuestion
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator
 from audit.proofs import BoundsCriterion, ReadScope, UnreadGap
 from audit.tools.batch import original_name, version_of
@@ -291,11 +290,18 @@ class LocatedMethod:
 
 
 @dataclass(frozen=True)
+class _PendingJoin:
+    gap: UnreadGap
+    possible: frozenset[str]
+
+
+@dataclass(frozen=True)
 class PlanTable:
     item: Any
     where: str
     roles: frozenset[str]
     heading: ReadScope
+    pending: tuple[_PendingJoin, ...]
     gauge_headings: tuple[EvidenceSource, ...]
     header_labelled: bool
     notes: tuple[str, ...]
@@ -385,6 +391,20 @@ class _Segment:
 
     def value(self, row: int, role: str) -> str:
         return self.grid.get((row, self.columns[role]), "") if role in self.columns else ""
+
+
+_GaugeRow = tuple[_Segment, int]
+
+
+@dataclass(frozen=True)
+class _Joined:
+    partner: list[_Segment]
+    rows: list[tuple[_GaugeRow, _GaugeRow]]
+
+
+@dataclass(frozen=True)
+class _Separate:
+    reason: str
 
 
 def _continues(previous: _Segment, grid: dict, header: int, columns: dict[str, int]) -> dict[str, int] | None:
@@ -699,13 +719,9 @@ class MsaFacts(TableRead):
         """A plain question for the SQE, at the first of ``cells`` (sheet, row, column) or source this file's facts can
         cite; at the whole file when none can be. With ``span``, at the range covering every one of ``cells`` on that
         first cell's sheet: a question about several cells points at all of them (one place per question). None when
-        the question is longer than an SQE is asked (the conclusion stands without it). A field longer than a question
-        is identified by (it may carry a long file name) keeps its start and a digest of the whole: still one field per
-        question, never an error in place of the conclusion."""
+        the question is longer than an SQE is asked (the conclusion stands without it)."""
         if len(prompt) > PROMPT_LIMIT:
             return None
-        if len(field) > FIELD_LIMIT:
-            field = f"{field[: FIELD_LIMIT - 17]}:{hashlib.sha256(field.encode()).hexdigest()[:16]}"
         version = self.doc.file_version_id
         found: list[Locator] = []
         for cell in cells:
@@ -903,11 +919,17 @@ class MsaFacts(TableRead):
         return self.open_item(item, resources, allow_empty_pdf=allow_empty_pdf)
 
     @staticmethod
-    def list_headers(grid: dict) -> list[tuple[int, dict[str, int]]]:
+    def _plan_headings(grid: dict) -> Iterator[tuple[int, dict[str, int]]]:
+        return header_rows(grid, resources.PLAN_COLUMNS, require=(), exact=("序号",), exclude={"量具名称": ("编号", "代码")}, normalize=_c)
+
+    @classmethod
+    def list_headers(cls, grid: dict) -> list[tuple[int, dict[str, int]]]:
         """Heading rows of gauge lists: each names a gauge. Only there, the heading right after the gauge name that
         writes only 「编号」 or 「编号/No.」 numbers the gauge."""
         found = []
-        for row, columns in header_rows(grid, resources.PLAN_COLUMNS, require=("量具名称",), exact=("序号",), exclude={"量具名称": ("编号", "代码")}, normalize=_c):
+        for row, columns in cls._plan_headings(grid):
+            if "量具名称" not in columns:
+                continue
             if "量具编号" not in columns:
                 after = min((c for r, c in grid if r == row and c > columns["量具名称"]), default=None)
                 if after is not None and after not in columns.values() and _c(grid[(row, after)]).replace("/", "") in resources.GAUGE_NUMBER_BESIDE_NAME:
@@ -974,7 +996,7 @@ class MsaFacts(TableRead):
             found, tables = self.plans(ctx, item)
             if tables and main is None:
                 main = item
-            if not tables and (self.unread_pages(item) or self.unreadable_lists(ctx, item)):
+            if any(t.pending for t in tables) or (not tables and (self.unread_pages(item) or self.unreadable_lists(ctx, item))):
                 scanned.append(original_name(item))
             for row in found:
                 subjects.setdefault(row.subject, []).append(row)
@@ -1215,18 +1237,27 @@ class MsaFacts(TableRead):
                 if "特性名称" not in plan[0].columns or id(plan) in taken:
                     continue
                 taken.add(id(plan))
-                partner, pairs, unreadable, apart = None, [], [], []
+                matches: list[_Joined] = []
+                pending: list[_PendingJoin] = []
+                apart: list[str] = []
                 for other in lists:
                     if id(other) in taken or not {"序号", "量具编号"} <= other[0].columns.keys():
                         continue
-                    aligned, why, unread = self._align(plan, other)
-                    if aligned is not None:
-                        partner, pairs, unreadable = other, aligned, unread
-                        taken.add(id(other))
-                        break
-                    if why:
-                        apart.append(f"{self._list_where(plan)}与{self._list_where(other)}两张量具表未合起来读：{why}")
-                found_rows, table = self._read_list(item, plan, partner, pairs, unreadable, apart)
+                    match = self._align(plan, other)
+                    if isinstance(match, _Joined):
+                        matches.append(match)
+                    elif isinstance(match, UnreadGap):
+                        pending.append(_PendingJoin(match, frozenset(other[0].columns) | {"零件号"}))
+                    elif match.reason:
+                        apart.append(f"{self._list_where(plan)}与{self._list_where(other)}两张量具表未合起来读：{match.reason}")
+                if len(matches) > 1 or (matches and pending):
+                    sites = tuple(self.facts.cite(s.ws, s.header, s.columns["量具编号"]) for m in matches for s in m.partner)
+                    gap = UnreadGap(point_id=f"{self._list_where(plan)}/multiple", scope_label="计划表配对", reason="有量具表逐行匹配，但仍有其他候选表，无法唯一确定补充字段的来源。", sources=sites)
+                    pending.append(_PendingJoin(gap, frozenset(role for m in matches for role in m.partner[0].columns) | {"零件号"}))
+                joined = matches[0] if len(matches) == 1 and not pending else None
+                if joined:
+                    taken.add(id(joined.partner))
+                found_rows, table = self._read_list(item, plan, joined, tuple(pending), apart)
                 rows.extend(found_rows)
                 tables.append(table)
         return rows, tables
@@ -1255,14 +1286,22 @@ class MsaFacts(TableRead):
         return lists
 
     def unreadable_lists(self, ctx: RuleContext, item: Any) -> list[str]:
-        """Where `item` has a gauge list without a characteristic column whose heading has a cell the transcription
-        could not read (〔看不清〕): that heading may name the characteristics, so the list may be the plan table."""
+        """Either identifying heading can be unreadable before the plan selector finds a table."""
+        places: dict[str, None] = {}
         with self.workbook_of(ctx, item, allow_empty_pdf=True):
-            return [
-                self._list_where(table)
-                for table in self._gauge_lists(ctx, item)
-                if "特性名称" not in table[0].columns and any(UNREADABLE in text for segment in table for text in segment.headings.values())
-            ]
+            for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
+                grid = self.grid(ctx, ws)
+                unknown = {row: col for (row, col), text in grid.items() if UNREADABLE in text}
+                if not unknown:
+                    continue
+                for row, columns in self._plan_headings(grid):
+                    if row not in unknown or len({"量具名称", "特性名称"}.intersection(columns)) != 1:
+                        continue
+                    col = unknown[row]
+                    self.facts.cite(ws, row, col)
+                    page = self.facts.page_of(ws, row, col)
+                    places[f"第{page}页" if page else f"“{ws.title}”第{row}行"] = None
+        return list(places)
 
     @staticmethod
     def _list_rows(grid: dict, header: int, columns: dict[str, int], end: int) -> list[int]:
@@ -1292,57 +1331,53 @@ class MsaFacts(TableRead):
             return f"第{page}页序号{serial}", f"第{page}页序号{serial}"
         return f"“{segment.ws.title}”第{row}行", f"第{row}行"
 
-    @staticmethod
-    def _align(plan: list[_Segment], other: list[_Segment]) -> tuple[list[tuple[tuple[_Segment, int], tuple[_Segment, int]]] | None, str, list[str]]:
-        """(row pairs when every row of the two lists agrees on 序号 and 量具编号, else None; why they do not, when they
-        share a gauge at all; serials whose number one of them could not read and that are paired by the gauge name).
+    def _align(self, plan: list[_Segment], other: list[_Segment]) -> _Joined | _Separate | UnreadGap:
+        """A serial identifies the row, and its gauge number must agree. An unread key proves neither outcome."""
+        if not {"序号", "量具编号"} <= plan[0].columns.keys():
+            return _Separate("")
+        unread: list[EvidenceSource] = []
 
-        A number the transcription could not read (〔看不清〕) is not a written difference: such a row agrees when the
-        two lists write the same gauge name in it (in either language of a bilingual name, "X光机 X-ray Machine" and
-        "X光机/X-ray Machine" alike)."""
+        def value(segment: _Segment, row: int, role: str) -> str | None:
+            text = segment.value(row, role)
+            column = segment.columns[role]
+            if UNREADABLE in text or (not text.strip() and self.uncomputed(Sheet(self.scope, segment.ws), row, column)):
+                unread.append(self.facts.cite(segment.ws, row, column))
+                return None
+            return text.strip()
 
-        def keyed(table: list[_Segment]) -> dict[str, list[tuple[_Segment, int]]]:
-            out: dict[str, list[tuple[_Segment, int]]] = {}
+        def keyed(table: list[_Segment]) -> dict[str, list[_GaugeRow]]:
+            out: dict[str, list[_GaugeRow]] = {}
             for segment in table:
                 for row in segment.rows:
-                    out.setdefault(_c(segment.value(row, "序号")), []).append((segment, row))
+                    serial = value(segment, row, "序号")
+                    if serial is not None:
+                        out.setdefault(_c(serial), []).append((segment, row))
             return out
 
-        if not {"序号", "量具编号"} <= plan[0].columns.keys():
-            return None, "", []
         mine, theirs = keyed(plan), keyed(other)
-        number = lambda at: at[0].value(at[1], "量具编号")  # noqa: E731
-        readable = lambda text: bool(text.strip()) and UNREADABLE not in text  # noqa: E731
-        shared = any(readable(number(a)) and _same_number(number(a), number(b)) for serial, found in mine.items() for a in found for b in theirs.get(serial, ()))
-        if not shared:
-            return None, "", []
-        problems: list[str] = []
         if "" in mine or "" in theirs:
-            problems.append("有序号为空的行")
-        if repeated := sorted({serial for table in (mine, theirs) for serial, found in table.items() if serial and len(found) > 1}, key=_serial_order):
-            problems.append(f"序号{'、'.join(repeated[:3])}在同一张表里出现不止一次")
-        if alone := sorted((mine.keys() ^ theirs.keys()) - {""}, key=_serial_order):
-            problems.append(f"序号{'、'.join(alone[:3])}{'等' if len(alone) > 3 else ''}只在一张表里有")
-        pairs, unreadable = [], []
-        for serial in sorted(mine.keys() & theirs.keys() - {""}, key=_serial_order):
-            if len(mine[serial]) != 1 or len(theirs[serial]) != 1:
-                continue
+            return _Separate("有序号为空的行")
+        for table in (mine, theirs):
+            for serial, rows in table.items():
+                if len(rows) > 1:
+                    return _Separate(f"序号{serial}在同一张表里出现不止一次")
+        if not unread and (alone := sorted(mine.keys() ^ theirs.keys(), key=_serial_order)):
+            return _Separate(f"序号{'、'.join(alone[:3])}{'等' if len(alone) > 3 else ''}只在一张表里有")
+        pairs: list[tuple[_GaugeRow, _GaugeRow]] = []
+        for serial in sorted(mine.keys() & theirs.keys(), key=_serial_order):
             a, b = mine[serial][0], theirs[serial][0]
-            x, y = number(a), number(b)
-            if UNREADABLE in x or UNREADABLE in y:
-                names = [at[0].value(at[1], "量具名称") for at in (a, b)]
-                if any(UNREADABLE in name for name in names):
-                    problems.append(f"序号{serial}的量具编号一张表看不清，量具名称也看不清")
-                elif {_c(name) for name in _gauge_names(names[0])} & {_c(name) for name in _gauge_names(names[1])} - {""}:
-                    pairs.append((a, b))
-                    unreadable.append(serial)
-                else:
-                    problems.append(f"序号{serial}的量具编号一张表看不清，量具名称也不同")
-            elif _same_number(x, y):
-                pairs.append((a, b))
-            else:
-                problems.append(f"序号{serial}的量具编号两表不同（“{x or '空'}”与“{y or '空'}”）")
-        return (None, "；".join(problems[:3]), []) if problems else (pairs, "", unreadable)
+            x, y = value(*a, "量具编号"), value(*b, "量具编号")
+            if x == "" or y == "":
+                return _Separate(f"序号{serial}的量具编号有空白")
+            if x is None or y is None:
+                continue
+            if not _same_number(x, y):
+                return _Separate(f"序号{serial}的量具编号两表不同（“{x or '空'}”与“{y or '空'}”）")
+            pairs.append((a, b))
+        if unread:
+            where = f"{self._list_where(plan)}与{self._list_where(other)}"
+            return UnreadGap(point_id=f"{where}/join", scope_label="计划表配对", reason=f"{where}有序号或量具编号未读清，尚不能确认两表能否逐行合并。", sources=tuple(unread))
+        return _Joined(other, pairs) if pairs else _Separate("")
 
     def _header_parts(self, item: Any, segments: list[_Segment]) -> tuple[list[str], list[Place], bool]:
         """(the part numbers a plan's header writes above the table, where, whether a label was found): after a part-number label in a cell (or
@@ -1416,14 +1451,14 @@ class MsaFacts(TableRead):
         self,
         item: Any,
         plan: list[_Segment],
-        partner: list[_Segment] | None,
-        pairs: list[tuple[tuple[_Segment, int], tuple[_Segment, int]]],
-        unreadable: list[str],
+        joined: _Joined | None,
+        pending: tuple[_PendingJoin, ...],
         apart: list[str],
     ) -> tuple[list[PlanRow], PlanTable]:
-        """The rows and the table of one plan list, merged with its partner list when they were paired."""
-        segments = [*plan, *(partner or ())]
-        sources: list[tuple[tuple[_Segment, int], ...]] = [tuple(pair) for pair in pairs] if partner else [((segment, row),) for segment in plan for row in segment.rows]
+        """Only proven row pairs can supply a field from a second table."""
+        partner = joined.partner if joined else []
+        segments = [*plan, *partner]
+        sources: list[tuple[_GaugeRow, ...]] = [*joined.rows] if joined else [((segment, row),) for segment in plan for row in segment.rows]
         roles = list(dict.fromkeys(role for segment in segments for role in segment.columns))
         ids = {compact(label) for label in resources.PART_NUMBER_FIELDS}
         names = {compact(label) for label in resources.PLAN_NAME_COLUMNS_WITH_PART}
@@ -1438,7 +1473,7 @@ class MsaFacts(TableRead):
         # A list continued over pages repeats its heading: a heading cell one page's transcription could not read is
         # spelled by the same column on another page of that list.
         spelled: dict[int, dict[int, str]] = {}
-        for listed in (plan, partner or []):
+        for listed in (plan, partner):
             known: dict[int, str] = {}
             for segment in listed:
                 for c, text in segment.headings.items():
@@ -1490,10 +1525,7 @@ class MsaFacts(TableRead):
             found.append(PlanRow(item, segment.ws.title, row, values, place, fields, part, candidates, where))
         notes = list(apart)
         if partner:
-            note = f"{self._list_where(plan)}与{self._list_where(partner)}两张量具表的序号和量具编号逐行一致，合起来按一张计划表读"
-            if unreadable:
-                note += f"（序号{'、'.join(unreadable)}的量具编号在一张表里看不清，按序号和量具名称对齐）"
-            notes.insert(0, note)
+            notes.insert(0, f"{self._list_where(plan)}与{self._list_where(partner)}两张量具表的序号和量具编号逐行一致，合起来按一张计划表读")
         if header_parts:
             notes.append(f"零件号/适用范围取表头所写{'、'.join(header_parts)}" + ("，表头写了不止一个零件号，计划的零件号定不下来" if len(header_parts) > 1 else ""))
         where = self._list_where(plan) + (f"与{self._list_where(partner)}" if partner else "")
@@ -1505,7 +1537,7 @@ class MsaFacts(TableRead):
         heading = ReadScope(total=len(headings), checked=len(headings) - len(unread), unread=gaps, searched_sources=tuple(headings.values()))
         if header_parts and "零件号" not in roles:
             roles.append("零件号")
-        return found, PlanTable(item, where, frozenset(roles), heading, gauge_headings, header_labelled, tuple(notes), tuple(header_places))
+        return found, PlanTable(item, where, frozenset(roles), heading, pending, gauge_headings, header_labelled, tuple(notes), tuple(header_places))
 
     def absent_plan_identity(self, rows: list[PlanRow], tables: list[PlanTable]) -> tuple[EvidenceSource, ...]:
         """Repair locations only if every active row actually lacks the required part/scope field.
@@ -1523,7 +1555,7 @@ class MsaFacts(TableRead):
         sources: list[EvidenceSource] = []
         for table in tables:
             if "零件号" not in table.roles:
-                if table.header_labelled or not table.heading.is_complete:
+                if table.pending or table.header_labelled or not table.heading.is_complete:
                     return ()
                 sources.extend(table.heading.searched_sources)
         try:

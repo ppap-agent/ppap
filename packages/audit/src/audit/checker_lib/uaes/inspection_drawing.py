@@ -10,10 +10,10 @@ from documents.original import Original
 
 from audit.checker_lib.uaes.identity import drawing_parts
 from audit.contracts import EvidenceSource
-from audit.models import ModelObservation
+from audit.models import ExcelSheet, ModelObservation, PdfPage
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.read import evidence_source
-from audit.tools.visual import transcribe
+from audit.tools.visual import transcribe, visual_frame
 
 
 class _Entry(ModelObservation):
@@ -74,7 +74,7 @@ def numbered_drawing(original: Original, sheet: str | None, record) -> Drawing |
         for page in pages:
             dpi = min(180, max(36, int(2400 * 72 / max(page.rect.width, page.rect.height))))
             image = page.get_pixmap(dpi=dpi).tobytes("png")
-            facts = transcribe([image], _PROMPT, _Page, name="numbered_drawing")
+            facts = transcribe([image], _PROMPT, _Page, name="numbered_drawing", frames=(visual_frame(ExcelSheet(sheet=sheet) if sheet else PdfPage(page=page.number + 1), version=version),))
             loc = {"kind": "workbook_render_region" if sheet else "pdf_region", "page": page.number + 1, "engine": "ocr_llm"}
             if sheet:
                 loc["sheet"] = sheet

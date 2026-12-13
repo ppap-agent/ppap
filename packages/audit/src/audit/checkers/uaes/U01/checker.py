@@ -30,11 +30,15 @@ from audit.models import EvidenceSource
 from audit.proofs import (
     ClauseProof,
     ConflictDefect,
+    IndexedDrawing,
     InSetExpect,
     Met,
     NotApplicable,
     ReadScope,
     RelationCriterion,
+    ReportResults,
+    ReportSignatures,
+    SampleColumns,
     SupplyDefect,
     TargetDefect,
     Undetermined,
@@ -167,10 +171,10 @@ def measured_violations(inspection, report, row, requirement, over, *, rule_quot
         )
 
 
-@clause("IR:1", title="尺寸报告实测值列数与超差", formats=FORMATS, read=READ)
-def clause_1(inspection: InspectionReports) -> ClauseProof:
+@clause("IR:1", title="尺寸报告实测值列数与超差", formats=FORMATS, read=READ, obligations=SampleColumns(report="尺寸报告", multiple=3, approvals=APPROVAL_KINDS, names=APPROVAL_NAMES))
+def clause_1(inspection: InspectionReports, selection: SampleColumns) -> ClauseProof:
     inspection.readable()
-    reports = inspection.reports("尺寸报告")
+    reports = inspection.reports(selection.report)
     if not reports:
         if inspection.tables.scope.workbook is None:
             return undecided(inspection, "dimension-report-unread", "尺寸报告", "PDF原件未能读出表格，尚不能确认是否包含尺寸报告，需人工复核。")
@@ -191,7 +195,7 @@ def clause_1(inspection: InspectionReports) -> ClauseProof:
         # A column holding only “/” has no reading (IR:1).
         filled = [column for column in report.band if any((cell := report.sheet.cell(row.row_index, column)).has_data() and not unfilled(cell.value()) for row in report.rows)]
         where = f"尺寸报告“{report.sheet.title}”"
-        if not filled or len(filled) % 3:
+        if not filled or len(filled) % selection.multiple:
             header = cell_site(inspection.tables, report.sheet, report.header, report.band[0])
             wrong.append(f"{where}实测值有读数的列数为{len(filled)}，不是3或3的倍数")
             area = sites(examined_range(inspection.tables, report.sheet, report.header, min(report.band), max((r.row_index for r in report.rows), default=report.header), max(report.band)))
@@ -235,12 +239,12 @@ def clause_1(inspection: InspectionReports) -> ClauseProof:
             {
                 item.audit_id: item
                 for item in (
-                    *related_files(inspection.batch, inspection.doc.file_version_id, APPROVAL_KINDS, customer="UAES"),
-                    *named_files(inspection.batch, inspection.doc.file_version_id, APPROVAL_NAMES),
+                    *related_files(inspection.batch, inspection.doc.file_version_id, selection.approvals, customer="UAES"),
+                    *named_files(inspection.batch, inspection.doc.file_version_id, selection.names),
                 )
             }.values()
         )
-        unread_permit = has_unavailable_counterpart(inspection.batch, APPROVAL_KINDS, customer="UAES")
+        unread_permit = has_unavailable_counterpart(inspection.batch, selection.approvals, customer="UAES")
         measured = tuple(dict.fromkeys(source for group in deviations_by_item for outcome in group for source in outcome_sources(outcome)))
         if not approvals and unread_permit:
             return undecided(inspection, "approval-unread", APPROVAL, f"{listed}；本批有无法读取的批准资料，尚不能确认是否覆盖该超差项。", measured)
@@ -353,10 +357,16 @@ def clause_1(inspection: InspectionReports) -> ClauseProof:
     return met(inspection, "；".join(notes) + f"；未发现未经批准的超差{note}。")
 
 
-@clause("IR:2", title="四报告要求列与实测值及OK", formats=FORMATS, read=READ)
-def clause_2(inspection: InspectionReports) -> ClauseProof:
+@clause(
+    "IR:2",
+    title="四报告要求列与实测值及OK",
+    formats=FORMATS,
+    read=READ,
+    obligations=ReportResults(reports=tuple(REPORTS), exemptible=EXEMPT_REPORTS, exemptions=EXEMPT_MARKS, accepted=frozenset(OK_VALUES), rejected=frozenset(REJECT_VALUES)),
+)
+def clause_2(inspection: InspectionReports, selection: ReportResults) -> ClauseProof:
     inspection.readable()
-    reports, missing = inspection.by_titles(tuple(REPORTS))
+    reports, missing = inspection.by_titles(selection.reports)
     unknown, reminders, evaluation_gaps, checked = [], [], [], 0
     inventory = inspection.report_inventory() if missing else ()
     outcomes: list = [
@@ -366,10 +376,10 @@ def clause_2(inspection: InspectionReports) -> ClauseProof:
         if report.evaluation_gap:
             evaluation_gaps.append(report.evaluation_gap)
         rows = inspection.requirement_rows(report)
-        exempt_text = {compact(mark) for mark in EXEMPT_MARKS}
+        exempt_text = {compact(mark) for mark in selection.exemptions}
         only_markers = bool(rows) and all(compact(row.value(f"{report.title}要求")) in exempt_text for row in rows)
         if not rows or only_markers:
-            mark = inspection.header_mark(report, EXEMPT_MARKS) if report.title in EXEMPT_REPORTS else None
+            mark = inspection.header_mark(report, selection.exemptions) if report.title in selection.exemptible else None
             if mark is not None:
                 reminders.append(f"{report.sheet.title}整表标注“{mark}”，按豁免视为要求列有内容；提示：建议供应商书面确认图纸与规范确未规定对应试验")
                 continue
@@ -378,7 +388,7 @@ def clause_2(inspection: InspectionReports) -> ClauseProof:
             area = sites(examined_range(inspection.tables, report.sheet, report.header, column, max(r.row_index for r in report.rows), column)) if column is not None else ()
             target = (
                 "“要求”列写明要求；确无对应试验时，在分部表头或首行整表标注“无此项要求”“不适用”“N/A”“无”“见总成级试验”之一"
-                if report.title in EXEMPT_REPORTS
+                if report.title in selection.exemptible
                 else "“要求”列逐项写明要求（本报告不能整表标注不适用）"
             )
             observation = f"“{report.sheet.title}”要求列只有不适用一类的标注" if rows else f"“{report.sheet.title}”要求列没有内容"
@@ -392,13 +402,13 @@ def clause_2(inspection: InspectionReports) -> ClauseProof:
             if not report.evaluation_gap:
                 chosen, rejected = inspection.evaluation_marks(report, row.row_index)
                 if rejected is None:
-                    verdict = True if chosen in OK_VALUES else False if chosen in REJECT_VALUES else None
-                elif rejected in REJECT_VALUES or rejected in CHECKMARKS:
+                    verdict = True if chosen in selection.accepted else False if chosen in selection.rejected else None
+                elif rejected in selection.rejected or rejected in CHECKMARKS:
                     verdict = False
                 elif rejected:
                     evaluation_column = report.nok_column  # The nonstandard rejection mark blocks confirmation.
                 else:
-                    verdict = True if chosen in OK_VALUES or chosen in CHECKMARKS else None
+                    verdict = True if chosen in selection.accepted or chosen in CHECKMARKS else None
             requirement = row.value(f"{report.title}要求")
             over, open_, values = compare_measurements(inspection, report, row, requirement)
             if over:
@@ -406,7 +416,7 @@ def clause_2(inspection: InspectionReports) -> ClauseProof:
             if verdict is False:
                 source = cell_site(inspection.tables, report.sheet, row.row_index, report.nok_column or report.ok_column)
                 area = sites(source)
-                allowed = InSetExpect(allowed=tuple(value.upper() for value in sorted(OK_VALUES)), case_insensitive=True)
+                allowed = InSetExpect(allowed=tuple(value.upper() for value in sorted(selection.accepted)), case_insensitive=True)
                 if source is not None and source.file_version_id == inspection.doc.file_version_id and source.excerpt.strip() and allowed.is_violated_by(source.excerpt):
                     defect: Violated | Undetermined = Violated(
                         defect=TargetDefect(point_id=occurrence("evaluation-not-ok", area), field="结果", source=source, actual=source.excerpt.strip(), expect=allowed, rule_quote=RESULT_OK)
@@ -431,11 +441,11 @@ def clause_2(inspection: InspectionReports) -> ClauseProof:
     return met(inspection, f"四份报告共{checked}项要求的实测值均在要求范围内且结果为OK", tuple(reminders))
 
 
-@clause("IR:3", title="有要求的报告供应商负责人签字与印章", formats=FORMATS, read=READ)
-def clause_3(inspection: InspectionReports) -> ClauseProof:
+@clause("IR:3", title="有要求的报告供应商负责人签字与印章", formats=FORMATS, read=READ, obligations=ReportSignatures(reports=tuple(REPORTS), exemptible=EXEMPT_REPORTS, exemptions=EXEMPT_MARKS))
+def clause_3(inspection: InspectionReports, selection: ReportSignatures) -> ClauseProof:
     inspection.readable(pictures=True)
-    reports, missing = inspection.by_titles(tuple(REPORTS))
-    applicable = [report for report in reports if inspection.requirement_rows(report) or report.title in EXEMPT_REPORTS and inspection.header_mark(report, EXEMPT_MARKS) is not None]
+    reports, missing = inspection.by_titles(selection.reports)
+    applicable = [report for report in reports if inspection.requirement_rows(report) or report.title in selection.exemptible and inspection.header_mark(report, selection.exemptions) is not None]
     if not applicable and not missing:
         return proof(inspection, [NotApplicable(basis="四份报告均在，要求列都没有内容，本条没有须签字的报告（要求列本身按IR:2判）", witnesses=tuple(inspection.tables.reads.sources))])
     unknown: list[str] = []
@@ -486,7 +496,7 @@ def clause_3(inspection: InspectionReports) -> ClauseProof:
                     )
                 )
             continue
-        facts = [(box, inspection.picture(data)) for box, data in inside]
+        facts = [(box, inspection.picture(data, report.sheet.title, box)) for box, data in inside]
         for box, fact in facts:
             locator = {"kind": "xlsx_range", "sheet": report.sheet.title, "start": ref(box[0], box[1]), "end": ref(box[2], box[3])}
             if fact.handwritten_signature or fact.ink_seal:
@@ -553,16 +563,16 @@ def stated(value: str, source: EvidenceSource | None) -> bool:
     return source is not None and "".join(value.split()) in "".join(source.excerpt.split())
 
 
-@clause("IR:4", title="同物料号与名称的气泡图及双向对齐", formats=FORMATS, read=READ, field_criteria={BUBBLE_SPEC_COMPARISON.left_role: BUBBLE_SPEC_COMPARISON})
-def clause_4(inspection: InspectionReports) -> ClauseProof:
+@clause("IR:4", title="同物料号与名称的气泡图及双向对齐", formats=FORMATS, read=READ, obligations=IndexedDrawing(aliases=BUBBLE, comparison=BUBBLE_SPEC_COMPARISON, report="尺寸报告"))
+def clause_4(inspection: InspectionReports, selection: IndexedDrawing) -> ClauseProof:
     identities: dict[str, dict[str, EvidenceSource]] = {}
     part, name = inspection.identity(identities)
     if "、" in part:
         return undecided(inspection, "bubble-identity-unread", "气泡图核对的零件号", f"报告上写了多个零件号（{part}），尚不能确定按哪一个核对气泡图，需人工复核。")
-    embedded = inspection.matching_sheets(BUBBLE)
-    found = named_files(inspection.batch, inspection.doc.file_version_id, BUBBLE)
+    embedded = inspection.matching_sheets(selection.aliases)
+    found = named_files(inspection.batch, inspection.doc.file_version_id, selection.aliases)
     if not found and not embedded:
-        if has_unavailable_counterpart(inspection.batch, BUBBLE, customer="UAES"):
+        if has_unavailable_counterpart(inspection.batch, selection.aliases, customer="UAES"):
             return undecided(inspection, "bubble-unread", "气泡图", "已提交的相关资料无法读取，尚不能确认是否含本件气泡图。")
         number = None if part == "未写" else part
         lacking = SupplyDefect(point_id=f"document:气泡图:{number or ''}", mode="missing", document="气泡图", part_number=number)
@@ -575,7 +585,7 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
         if drawing:
             # The drawing's part number is compared as written, only layout spaces removed.
             if (drawing.part, drawing.name) != ("".join(part.split()), name):
-                if has_unavailable_counterpart(inspection.batch, BUBBLE, customer="UAES"):
+                if has_unavailable_counterpart(inspection.batch, selection.aliases, customer="UAES"):
                     return undecided(inspection, "bubble-unread", "气泡图", "已读图纸不是本件；另有未读资料，尚不能确认本件气泡图是否已提供。")
                 outcomes: list = []
                 for role, field, expected, actual in (("part", "零件号", "".join(part.split()), drawing.part), ("name", "零件名称", name, drawing.name)):
@@ -601,7 +611,7 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
                 return proof(inspection, outcomes, (f"气泡图标题栏写“{drawing.part}／{drawing.name}”，与本报告“{part}／{name}”不一致",))
             items: dict[str, tuple[EvidenceSource, Read[str]]] = {}
             complete = True
-            for report in inspection.reports("尺寸报告"):
+            for report in inspection.reports(selection.report):
                 for row in report.rows:
                     index = str(row.value("尺寸报告序号") or "").strip()
                     if not index or index in items:
@@ -655,7 +665,7 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
                     if isinstance(inscription, Unread) or not reported.raw or not stated(inscription.raw, inscription.source) or not stated(reported.raw, reported.source):
                         outcomes.append(gap(f"specification-unread:{key}", field, f"{field}在报告或气泡图上未能定位到两端原值，无法比对", pair))
                         continue
-                    relation = BUBBLE_SPEC_COMPARISON.checkpoint(f"specification:{key}", field, left=inscription, right=reported)
+                    relation = selection.comparison.checkpoint(f"specification:{key}", field, left=inscription, right=reported)
                     relations.append(relation)
                     same = relation.evaluate()
                     if same is None:

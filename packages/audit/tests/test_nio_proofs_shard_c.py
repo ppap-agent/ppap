@@ -136,7 +136,12 @@ def _verify(identifier, chain, expected, *, rule_text=None, batch=None):
     assert proof.status == expected, proof.derive_reason()
     paths = {item.file_version_id: item.path for item in originals.values()}
     checked = ProofChecker.verify_clause_proof(
-        proof, target_version=original.file_version_id, allowed_versions=paths, rule_text=frozen_text, text_reader=proof_text_reader(paths), field_criteria=_checker(identifier).field_criteria
+        proof,
+        target_version=original.file_version_id,
+        allowed_versions=paths,
+        rule_text=frozen_text,
+        text_reader=proof_text_reader(paths, group=batch),
+        field_criteria=_checker(identifier).criteria_at(batch.audit_at),
     )
     assert checked.ok, checked.errors
     return proof
@@ -189,11 +194,18 @@ _CASES = [
 
 @pytest.mark.parametrize(("identifier", "changed_leaf", "edits"), _CASES, ids=[case[0] for case in _CASES])
 def test_each_clause_proves_success_and_its_own_defect(identifier, changed_leaf, edits, chain):
-    _verify(identifier, chain, "PASS")
+    initial = _verify(identifier, chain, "PASS")
     _change(chain, changed_leaf, edits)
     proof = _verify(identifier, chain, "NG")
     assert proof.proof_points()
     assert proof.cited_sources()
+    _reject_stale_proof(identifier, chain, initial)
+
+
+@pytest.mark.parametrize(("name", "expected"), [("原材料入库\n成品尺寸检测", "NG"), ("#DIV/0!", "UNABLE"), ("ReceiVing Inspection", "PASS")])
+def test_incoming_search_distinguishes_separate_operations_from_an_unread_operation(chain, name, expected):
+    _change(chain, "N05", {"B5": name})
+    _verify("N05:6", chain, expected)
 
 
 def test_custom_frozen_text_verified_with_a_distinct_rule_quote(chain):
@@ -557,6 +569,29 @@ def test_pfmea_score_reads_the_visible_merged_value_on_its_own_record(chain, fir
     assert all(point.source.locator.cell != "G11" for point in proof.proof_points() if isinstance(point, TargetDefect))
 
 
+def test_pfmea_dimensions_start_at_first_record_not_first_function(chain):
+    _change(chain, "N02", {"C10": None})
+    proof = _verify("N02:3", chain, "NG")
+    assert any(site.locator.cell == "C10" for defect in proof.proof_points() for site in defect.sources)
+
+
+@pytest.mark.parametrize(("identifier", "field", "score", "value"), [("N02:4", "D", "E", "内部（4）\n客户（6）\n用户（5）"), ("N02:5", "F", "G", "检具（6）")])
+def test_pfmea_cannot_omit_a_later_rating_even_if_its_value_is_identical(chain, identifier, field, score, value):
+    proof = _verify(identifier, chain, "PASS")
+    _change(chain, "N02", {field + "22": value, score + "22": 6})
+    original = chain[0]["N02"]
+    _verify(identifier, chain, "PASS")
+    result = ProofChecker.verify_clause_proof(
+        proof,
+        target_version=original.file_version_id,
+        allowed_versions={original.file_version_id},
+        rule_text=next(r["rule_to_check"] for r in leaf_rules("蔚来", "N02")["rules"] if r["id"] == identifier),
+        text_reader=proof_text_reader({original.file_version_id: original.path}),
+        field_criteria=_checker(identifier).criteria_at(chain[1].audit_at),
+    )
+    assert not result.ok
+
+
 @pytest.mark.parametrize(("identifier", "description", "rating"), [("N02:4", "D", "E"), ("N02:5", "F", "G")])
 def test_pfmea_checks_a_rating_before_the_first_written_description(chain, identifier, description, rating):
     _change(chain, "N02", {rating + "10": 8})
@@ -666,6 +701,36 @@ def test_plan_operations_match_the_number_and_name_in_their_own_columns(chain, f
     _change(chain, "N05", {"A6": flow_number, "B6": flow_name})
     _change(chain, "N03", {"A11": plan_number, "B11": plan_name})
     _verify("N03:6", chain, expected)
+
+
+@pytest.mark.parametrize(("step", "status"), [("10", "NG"), ("100 注塑", "NG"), ("OP10 注塑", "PASS")])
+def test_pfmea_step_requires_the_name_when_the_flow_has_one(chain, step, status):
+    _change(chain, "N05", {"A6": 10, "B6": "注塑"})
+    _change(chain, "N02", {"A11": step})
+    _verify("N02:6", chain, status)
+
+
+@pytest.mark.parametrize("identifier", ["N02:6", "N02:7", "N03:6"])
+def test_flow_coverage_rejects_proof_from_before_a_new_operation(chain, identifier):
+    proof = _verify(identifier, chain, "PASS")
+    _change(chain, "N05", {"A27": 90, "B27": "新增的独立工序", "E27": "SC"})
+    _verify(identifier, chain, "NG")
+    _reject_stale_proof(identifier, chain, proof)
+
+
+def _reject_stale_proof(identifier, chain, proof):
+    originals, batch = chain
+    leaf = identifier.split(":")[0]
+    paths = {item.file_version_id: item.path for item in originals.values()}
+    checked = ProofChecker.verify_clause_proof(
+        proof,
+        target_version=originals[leaf].file_version_id,
+        allowed_versions=paths,
+        rule_text=next(r["rule_to_check"] for r in leaf_rules("蔚来", leaf)["rules"] if r["id"] == identifier),
+        text_reader=proof_text_reader(paths, group=batch),
+        field_criteria=_checker(identifier).criteria_at(batch.audit_at),
+    )
+    assert not checked.ok
 
 
 @pytest.mark.parametrize("leaf", ["N02", "N03"])
@@ -799,3 +864,70 @@ def test_conditional_row_can_be_proved_without_guessing_a_covered_classification
 def test_native_error_is_a_required_review_even_if_the_consequent_is_filled(chain, identifier):
     _change(chain, "N03", {"C11": "#DIV/0!"})
     _verify(identifier, chain, "UNABLE")
+
+
+def test_revision_date_proof_cannot_skip_a_later_identical_history_entry(chain):
+    from openpyxl import load_workbook
+
+    originals, batch = chain
+    old = _verify("N02:2", chain, "PASS")
+    target = originals["N02"]
+    book = load_workbook(target.path)
+    history = book["变更履历"]
+    history["A5"] = history["A3"].value
+    book.save(target.path)
+    book.close()
+    originals["N02"] = Original(target.file_version_id, target.path)
+    new = _verify("N02:2", chain, "PASS")
+    assert next(p for p in new.target_checks if p.field == "PFMEA修订日期").expect.authority_source.locator.cell == "A5"
+    paths = {item.file_version_id: item.path for item in originals.values()}
+    checked = ProofChecker.verify_clause_proof(
+        old,
+        target_version=target.file_version_id,
+        allowed_versions=paths,
+        rule_text=old.target_checks[0].rule_quote,
+        text_reader=proof_text_reader(paths, group=batch),
+        field_criteria=_checker("N02:2").criteria_at(batch.audit_at),
+    )
+    assert not checked.ok
+
+
+@pytest.mark.parametrize(
+    ("edits", "expected"),
+    [
+        ({"B8": "其它批准/日期（如需要）：/"}, "PASS"),
+        ({"B8": "其它批准/日期（如需要）："}, "NG"),
+        ({"B8": "上次记录 其它批准/日期（如需要）："}, "NG"),
+        ({"B1": "☑样件 □试生产 ☑生产"}, "NG"),
+        ({"B1": "□样件 □试生产 □生产", "B10": "☑生产"}, "NG"),
+    ],
+)
+def test_plan_requires_every_approval_value_and_exactly_one_local_stage(chain, edits, expected):
+    _change(chain, "N03", edits)
+    _verify("N03:5", chain, expected)
+
+
+@pytest.mark.parametrize(("title", "expected"), [("P1234\n特殊特性清单", "PASS"), ("12 345 特殊特性清单", "NG"), ("特殊特性清单 P0001", "NG")])
+def test_list_product_number_must_be_contiguous_and_precede_the_title(chain, title, expected):
+    _change(chain, "N04", {"A1": title})
+    _verify("N04:1", chain, expected)
+
+
+@pytest.mark.parametrize(("row", "expected"), [(11, "NG"), (12, "PASS")])
+def test_list_ends_after_eight_missing_part_numbers_even_when_names_continue(chain, row, expected):
+    _change(chain, "N04", {**{f"B{i}": "支架" for i in range(4, row + 1)}, f"A{row}": "P0002"})
+    _verify("N04:2", chain, expected)
+
+
+def test_list_merged_part_number_does_not_hide_the_second_component(chain):
+    from openpyxl import load_workbook
+
+    originals, _ = chain
+    original = originals["N04"]
+    book = load_workbook(original.path)
+    book.active.merge_cells("A3:A4")
+    book.active["B4"] = "第二部件"
+    book.save(original.path)
+    book.close()
+    originals["N04"] = Original(original.file_version_id, original.path)
+    _verify("N04:2", chain, "NG")

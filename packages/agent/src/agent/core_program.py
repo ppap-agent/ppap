@@ -292,9 +292,10 @@ class CoreRuntime:
         """One guest run. Returns the validated (and, in deep mode, reviewed) result, per-target deep states and clause review records."""
         from agent.deep_review import OriginalReader, merge_reviews
         from agent.execution.audit_runtime import _host_criteria, _validate_output
+        from agent.execution.checker_runtime import verification_runtime
 
         context.raise_if_cancelled()
-        with tempfile.TemporaryDirectory(prefix="ppap-core-host-") as root_name:
+        with tempfile.TemporaryDirectory(prefix="ppap-core-host-") as root_name, verification_runtime():
             root = Path(root_name)
             work, inputs = root / "work", root / "inputs"
             work.mkdir()

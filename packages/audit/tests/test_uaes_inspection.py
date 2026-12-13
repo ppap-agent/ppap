@@ -1,5 +1,7 @@
 """Sample inspection reports use the measurement, the disposition of that item, and its own signature field."""
 
+from pathlib import Path
+
 import fitz
 import pytest
 from audit.checker_core import ProofChecker
@@ -36,19 +38,28 @@ def rule_text(clause_id):
     return next(item.text for preset in customer_presets() if preset.customer == "UAES" for item in preset.clauses if item.id == clause_id)
 
 
-def sound(result, path):
-    """The proof passes the host verification against the frozen clause text, and names every point once."""
+def verification(path, clause, group):
+    paths = {key: Path(value.file_url) for key, value in group.by_audit_id.items()}
+    paths[path.name] = path
+    return dict(
+        target_version=path.name,
+        allowed_versions=set(paths) | set(group.unavailable_files),
+        rule_text=rule_text(clause.identifier),
+        text_reader=_proof_text_reader(paths, group=group),
+        field_criteria=clause.criteria_at(group.audit_at),
+    )
+
+
+def drawing_group(path):
+    peer = AuditInput(audit_id="drawing", file_url=str(path))
+    return GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer})
+
+
+def sound(result, path, group=None):
     proof = result.proof
     assert proof is not None and not result.diagnostic_points
-    versions = {path.name, *(source.file_version_id for source in proof.cited_sources())}
-    versions.update(version for point in proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
-    checked = ProofChecker.verify_clause_proof(
-        proof,
-        target_version=path.name,
-        allowed_versions=versions,
-        rule_text=rule_text(result.clause_id),
-        text_reader=_proof_text_reader({path.name: path}) if versions == {path.name} else None,
-    )
+    clause = next(c for c in (clause_1, clause_2, clause_3, clause_4) if c.identifier == result.clause_id)
+    checked = ProofChecker.verify_clause_proof(proof, **verification(path, clause, group or GroupContextInput()))
     assert checked.ok, checked.errors
     assert all(point.sources for point in proof.proof_points() if isinstance(point, ScopeDefect))
     return proof
@@ -109,8 +120,9 @@ def test_out_of_tolerance_item_needs_its_own_release_even_when_row_says_ok(tmp_p
     (outside,) = points(proof, "measurement-outside")
     assert [(source.locator.cell, source.excerpt) for source in outside.sources] == [("B3", "10±0.2"), ("D3", "11")]
     assert any(src.excerpt == "11" for src in missing.evidence.sources)
-    unread = clause_1(path, GroupContextInput(unavailable_files={"reference": "顾客工程批准"}))
-    assert unread.status == "UNABLE" and not any(isinstance(point, SupplyDefect) for point in sound(unread, path).proof_points())
+    group = GroupContextInput(unavailable_files={"reference": "顾客工程批准"})
+    unread = clause_1(path, group)
+    assert unread.status == "UNABLE" and not any(isinstance(point, SupplyDefect) for point in sound(unread, path, group).proof_points())
 
 
 def test_all_four_reports_require_conforming_results_and_supplier_signatures(tmp_path):
@@ -158,8 +170,9 @@ def test_bubble_drawing_absent_unavailable_and_present_but_unread(tmp_path):
     missing = clause_4(path)
     (absent,) = (point for point in sound(missing, path).proof_points() if isinstance(point, SupplyDefect))
     assert missing.status == "NG" and (absent.mode, absent.document, absent.part_number) == ("missing", "气泡图", "A1")
-    unread = clause_4(path, GroupContextInput(unavailable_files={"reference": "气泡图"}))
-    assert unread.status == "UNABLE" and not any(isinstance(point, SupplyDefect) for point in sound(unread, path).proof_points())
+    group = GroupContextInput(unavailable_files={"reference": "气泡图"})
+    unread = clause_4(path, group)
+    assert unread.status == "UNABLE" and not any(isinstance(point, SupplyDefect) for point in sound(unread, path, group).proof_points())
     path = original(tmp_path, bubble=True)
     page = clause_4(path)
     assert page.status == "UNABLE" and "ISIR内工作表“气泡图”" in page.suggestions
@@ -266,8 +279,7 @@ def drawing_comparison(tmp_path, monkeypatch, inscription, report, *additional):
             "entries": [{"index": str(i), "requirement": text, "bbox": [200, 200 + 100 * i, 500, 300 + 100 * i]} for i, text in enumerate((inscription, *additional), 1)],
         },
     )
-    peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))
-    result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
+    result = clause_4(report, drawing_group(pdf_path))
     return result, pdf_path
 
 
@@ -276,9 +288,7 @@ def test_same_number_drawing_inscription_compares_the_report_specification(tmp_p
     report = original(tmp_path)
     result, pdf_path = drawing_comparison(tmp_path, monkeypatch, inscription, report)
     assert result.status == status, result.suggestions
-    checked = sound(result, report)
-    originals = {report.name: report, "drawing": pdf_path}
-    assert ProofChecker.verify_clause_proof(checked, target_version=report.name, allowed_versions=originals, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(originals)).ok
+    checked = sound(result, report, drawing_group(pdf_path))
     (relation,) = checked.relation_checks
     assert (relation.point_id, relation.left_value, relation.right_value, relation.comparison) == ("specification:1", inscription, "10±0.2", "specification")
     points = checked.proof_points()
@@ -342,10 +352,9 @@ def test_a_title_block_for_another_part_is_a_conflict_between_the_two_originals(
             "entries": [{"index": "1", "requirement": "10±0.2", "bbox": [200, 300, 500, 400]}],
         },
     )
-    peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))
-    result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
+    result = clause_4(report, drawing_group(pdf_path))
     assert result.status == "NG", result.suggestions
-    (point,) = sound(result, report).proof_points()
+    (point,) = sound(result, report, drawing_group(pdf_path)).proof_points()
     assert isinstance(point, ConflictDefect) and (point.point_id, point.left_value, point.right_value) == ("part", "A1", "B2")
 
 
@@ -362,8 +371,7 @@ def test_a_dimension_conflict_does_not_discharge_another_unread_tolerance(tmp_pa
     assert result.status == "NG"
     proof = result.proof
     assert [pair.evaluate() for pair in proof.relation_checks] == [False, None]
-    paths = {report.name: report, "drawing": drawing}
-    params = dict(target_version=report.name, allowed_versions=paths, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(paths))
+    params = verification(report, clause_4, drawing_group(drawing))
     assert ProofChecker.verify_clause_proof(proof, **params).ok
     dropped = proof.model_copy(update={"outcomes": tuple(o for o in proof.outcomes if not isinstance(o, Undetermined))})
     assert dropped.status == "NG"
@@ -397,11 +405,11 @@ def test_drawing_number_inventory_keeps_the_conflict_and_unread_tolerance_of_sha
     assert (conflict.left_value, conflict.left_source.file_version_id, conflict.right_value, conflict.right_source.locator.cell) == ("10±0.5", "drawing", "10±0.2", "B3")
     unread = points_by_id[gap_id]
     assert isinstance(unread, UnreadGap) and unread.sources[-1].locator.cell == "B4"
-    paths = {report.name: report, "drawing": drawing}
-    checked = ProofChecker.verify_clause_proof(
-        proof, target_version=report.name, allowed_versions=paths, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(paths), field_criteria=clause_4.field_criteria
-    )
+    params = verification(report, clause_4, drawing_group(drawing))
+    checked = ProofChecker.verify_clause_proof(proof, **params)
     assert checked.ok, checked.errors
+    incomplete = proof.model_copy(update={"outcomes": proof.outcomes[:-1]})
+    assert not ProofChecker.verify_clause_proof(incomplete, **params).ok
 
 
 @pytest.mark.parametrize(("last", "status"), [("5", "PASS"), ("6", "NG"), ("1", "UNABLE")])
@@ -440,10 +448,9 @@ def test_bubble_inventory_includes_final_scanned_page(tmp_path, monkeypatch, las
         }
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
-    peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))
-    result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
+    result = clause_4(report, drawing_group(pdf_path))
     assert result.status == status, result.suggestions
-    proof = sound(result, report)
+    proof = sound(result, report, drawing_group(pdf_path))
     if status == "PASS":
         assert {check.left_source.locator.page for check in proof.relation_checks} == {1, 2, 3, 4, 5}
     if status == "NG":

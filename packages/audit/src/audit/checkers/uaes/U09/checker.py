@@ -1,11 +1,11 @@
 """Require the listed content, filled supplier signature fields and a stamp."""
 
 from audit.checker_lib.uaes.evidence import OriginalReads
-from audit.checker_lib.uaes.packaging import SIGNERS, missing_sections, sign_fields, supplier_roles
+from audit.checker_lib.uaes.packaging import BLOCKS, SIGNERS, missing_sections, sign_fields, supplier_roles
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, clause, read_failure
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.proofs import ClauseProof, Met, ReadScope, Undetermined, UnreadGap, Violated, observed_defect
+from audit.proofs import ClauseProof, Met, PackagingContent, ReadScope, Undetermined, UnreadGap, Violated, observed_defect
 from audit.tools.audit_diagnostics import visual_field_defect, visual_witnesses
 from audit.tools.compare import all_of
 from audit.tools.read import read_form_text
@@ -29,15 +29,15 @@ def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, 
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
-@clause("PKG:1", title="包装方案标题、六个内容块与供应商签署", formats=frozenset({".xlsx", ".xlsm", ".xls", ".docx", ".pdf"}))
-def required_content_and_marks(doc: Original, batch: GroupContextInput) -> PreparedProof:
+@clause("PKG:1", title="包装方案标题、六个内容块与供应商签署", formats=frozenset({".xlsx", ".xlsm", ".xls", ".docx", ".pdf"}), obligations=PackagingContent(sections=BLOCKS, signers=SIGNERS))
+def required_content_and_marks(doc: Original, batch: GroupContextInput, selection: PackagingContent) -> PreparedProof:
     form = read_form_text(doc)
     reads = OriginalReads(doc)
     outcomes: list[Met | Violated | Undetermined] = []
     # A technical failure never replaces a defect already proved from the original.
     errors: list[tuple[str, str, str]] = []
     try:
-        missing, complete, assessed = missing_sections(form, reads)
+        missing, complete, assessed = missing_sections(form, reads, selection.sections)
     except Exception as exc:
         unreadable = read_failure(exc)
         if unreadable.status == "ERR":
@@ -55,7 +55,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
                 outcomes.append(_gap("content-unassessed", "六个内容块", "文件缺少“包装方案”内容标题，其余正文未归类读取，未据此判断各内容块是否缺失", scope))
 
     roles = supplier_roles(form, reads, doc)
-    absent = [role for role in SIGNERS if role not in roles]
+    absent = [role for role in selection.signers if role not in roles]
     if absent:
         scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas)
         labels = "、".join(f"“{role}”" for role in absent)

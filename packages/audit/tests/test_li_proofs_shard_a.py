@@ -8,7 +8,7 @@ from audit.clauses import PreparedProof
 from audit.contracts import GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.models import PdfCell
-from audit.proofs import ClauseProof
+from audit.proofs import ClauseProof, ScopeDefect
 from audit.standard_suites import predefined_directory_suites
 from documents.contracts import ConversionArtifact
 from documents.original import Original
@@ -116,7 +116,7 @@ def _proof(doc, clause_id, rule_text):
         target_version=doc.file_version_id,
         allowed_versions={doc.file_version_id},
         rule_text=rule_text,
-        text_reader=proof_text_reader({doc.file_version_id: doc.path}),
+        text_reader=proof_text_reader({doc.file_version_id: doc.path}, group=batch),
         field_criteria=entry.criteria_at(batch.audit_at),
     )
     assert checked.ok, checked.errors
@@ -167,8 +167,6 @@ def test_dimension_footer_binds_all_six_first_values_and_stops_at_the_next_label
 
 
 def test_dimension_footer_adjacent_label_is_a_missing_value_slot(tmp_path):
-    from audit.proofs import ScopeDefect
-
     book = Workbook()
     _dimension(book, 0)
     book.active["A11"], book.active["B11"] = "车型", "后来所填"
@@ -571,11 +569,11 @@ def test_l06_one_proved_failure_cannot_hide_another_row(tmp_path):
     assert "checkpoint_not_satisfied" in checked.errors
 
 
-@pytest.mark.parametrize(("op20_reading", "expected"), [(1.34, "PASS"), (1.50, "UNABLE")])
-def test_l06_pdf_cpk_witness_refers_to_original_cell(tmp_path, monkeypatch, native_table_pdf, op20_reading, expected):
+@pytest.mark.parametrize(("op20_reading", "original_column", "expected"), [(1.34, "P阶段CPK结果", "PASS"), (1.50, "P阶段CPK结果", "UNABLE"), (1.34, "别的测量值", "UNABLE")])
+def test_l06_pdf_cpk_witness_refers_to_original_cell(tmp_path, monkeypatch, native_table_pdf, op20_reading, original_column, expected):
     source = tmp_path / "process.pdf"
     headings = ("工序/流程编号", "P阶段CPK结果", "P阶段结果判定")
-    regions = native_table_pdf(source, [headings, ("OP10", "1.50", "Y"), ("NA", "0", "N"), ("", "", ""), ("OP20", "1.34", "Y")])
+    regions = native_table_pdf(source, [(headings[0], original_column, headings[2]), ("OP10", "1.50", "Y"), ("NA", "0", "N"), ("", "", ""), ("OP20", "1.34", "Y")])
     converted = tmp_path / "converted.xlsx"
     book = Workbook()
     _capacity(book, 0)
@@ -593,6 +591,9 @@ def test_l06_pdf_cpk_witness_refers_to_original_cell(tmp_path, monkeypatch, nati
     proof = _proof(Original("frozen-original", source), rule["id"], rule["rule_to_check"])
     assert proof.status == expected
     checks = {check.point_id: check.locator for check in proof.target_checks}
+    if original_column != headings[1]:
+        assert not checks
+        return
     assert checks["OP10 P阶段Cpk结果"] == PdfCell(page=1, row=2, column=2)
     if expected == "PASS":
         assert checks["OP20 P阶段Cpk结果"] == PdfCell(page=1, row=5, column=2)
@@ -754,13 +755,14 @@ def test_missing_table_needs_the_actual_header_search_not_only_the_tab_name(tmp_
     assert any(isinstance(s.locator, ExcelRange) and s.locator.end == "B2" for s in proof.cited_sources())
 
 
-@pytest.mark.parametrize(("number", "cell", "invalid"), [(1, "B3", 0.125), (2, "E3", "-"), (3, "I3", "√")])
+@pytest.mark.parametrize(("number", "cell", "invalid"), [(1, "B3", 0.125), (2, "E3", "-"), (3, "I3", "√"), (2, "H4", None), (3, "J4", None)])
 def test_supplier_merged_part_checks_every_subrow(tmp_path, number, cell, invalid):
     book = Workbook()
     _supplier(book, 0)
     sheet = book.active
     sheet.append([c.value for c in sheet[2]])
-    sheet.merge_cells("A2:A3")
+    sheet.append([c.value for c in sheet[2]])
+    sheet.merge_cells("A2:A4")
     sheet[cell] = invalid
     path = tmp_path / "supplier.xlsx"
     book.save(path)
@@ -819,3 +821,90 @@ def test_dimension_footer_cannot_reuse_a_proof_after_the_first_label_changes(tmp
         field_criteria=clause_8.criteria_at(GroupContextInput().audit_at),
     )
     assert not checked.ok
+
+
+@pytest.mark.parametrize(("number", "address", "value"), [(3, "F5", 11.1), (4, "D8", "目视或检查"), (5, "F5", 10), (6, "F8", "PASS"), (7, "D6", "卡尺")])
+def test_inspection_requires_current_row_evidence(tmp_path, number, address, value):
+    from audit.checkers.li.L01 import checker
+
+    clause = getattr(checker, f"clause_{number}")
+    rule = next(rule["rule_to_check"] for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == clause.identifier)
+    book = Workbook()
+    _dimension(book, 0)
+    path = tmp_path / "current.xlsx"
+    book.save(path)
+    passing = _proof(Original("target", path), clause.identifier, rule)
+    assert passing.status == "PASS"
+    book.active[address] = value
+    book.save(path)
+    book.close()
+    assert _proof(Original("target", path), clause.identifier, rule).status == "NG"
+    checked = ProofChecker.verify_clause_proof(
+        passing, target_version="target", allowed_versions={"target"}, rule_text=rule, text_reader=proof_text_reader({"target": path}), field_criteria=clause.criteria_at(GroupContextInput().audit_at)
+    )
+    assert not checked.ok
+
+
+def test_dimension_tolerance_cites_the_offending_pdf_sample_when_conversion_loses_it(tmp_path, native_table_pdf, converted):
+    path = tmp_path / "samples.pdf"
+    rows = [
+        ("序号", "检查项目", "判定标准", "供方检查方法/检查工具", "检查数据", None, None, None, None, "判定结果"),
+        ("尺寸",),
+        ("1", "长度", "10+1/-1", "卡尺", "10.1", "10.2", "10.3", "10.4", "12.25", "OK"),
+    ]
+    regions = native_table_pdf(path, rows)
+
+    def workbook():
+        book = Workbook()
+        book.active.title = "尺寸检验报告"
+        for row in rows:
+            book.active.append(row)
+        book.active["I3"] = None
+        return book
+
+    converted.update(workbook=workbook, cell_regions={0: regions})
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:3")
+    proof = _proof(Original("target", path), rule["id"], rule["rule_to_check"])
+    assert proof.status == "NG"
+    defect = next(point for point in proof.proof_points() if isinstance(point, ScopeDefect) and "12.25" in point.observation)
+    assert any(source.excerpt == "12.25" and source.locator.region == regions["I3"][1] for source in defect.sources)
+
+
+@pytest.mark.parametrize("number", [3, 4, 5, 6, 7])
+def test_dimension_checks_sections_before_the_first_legible_column_headings(tmp_path, number):
+    book = Workbook()
+    _dimension(book, number)
+    sheet = book.active
+    sheet.append([cell.value for cell in sheet[3]])
+    sheet.delete_rows(3)
+    sheet.append(["尺寸"])
+    sheet.append([4, "厚度", "5±1", "卡尺", 5, 5.1, "OK"])
+    path = tmp_path / "late-header.xlsx"
+    book.save(path)
+    book.close()
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == f"L01:{number}")
+    assert _proof(Original("target", path), rule["id"], rule["rule_to_check"]).status == "NG"
+
+
+def test_dimension_method_ignores_numbered_cover_rows_above_the_header(tmp_path):
+    book = Workbook()
+    _dimension(book, 0)
+    book.active.insert_rows(3)
+    book.active["A3"], book.active["B3"], book.active["D3"] = 1, "表号", "/"
+    path = tmp_path / "cover.xlsx"
+    book.save(path)
+    book.close()
+    assert _proof(Original("target", path), "L01:4", "检查明细区的供方检查方法/检查工具").status == "PASS"
+
+
+@pytest.mark.parametrize(("first", "expected"), [(None, "PASS"), ("√√", "NG"), ("未选择", "NG")])
+def test_importance_uses_first_written_value_even_beyond_twelve_columns(tmp_path, first, expected):
+    book = Workbook()
+    _dimension(book, 0)
+    book.active["B2"] = first
+    book.active["P2"] = "√"
+    path = tmp_path / "inspection.xlsx"
+    book.save(path)
+    rule = next(rule for rule in leaf_rules("理想", "L01")["rules"] if rule["id"] == "L01:2")
+    proof = _proof(Original("target", path), "L01:2", rule["rule_to_check"])
+    assert proof.status == expected

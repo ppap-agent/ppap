@@ -16,11 +16,11 @@ from documents.table.address import ref
 
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.contracts import AuditInput, EvidenceSource
-from audit.models import ModelObservation
+from audit.models import ModelObservation, PdfPage
 from audit.tools.batch import version_of
 from audit.tools.compare import compact, fold_ascii_width
 from audit.tools.records import single
-from audit.tools.visual import transcribe
+from audit.tools.visual import transcribe, visual_frame
 
 DRAWING = ("图纸", "drawing")
 
@@ -162,7 +162,9 @@ def drawing_title_material(item: AuditInput, reads: OriginalReads) -> tuple[list
         image, bbox = drawing_title_image(page)
         if page.rotation:
             bbox = list(fitz.Rect(bbox) * page.derotation_matrix)
-    material = transcribe([image], MATERIAL_PROMPT, TitleBlock).material
+    x0, y0, x1, y1 = bbox
+    frame = visual_frame(PdfPage(page=1, region=(x0, y0, x1, y1)), version=version_of(item))
+    material = transcribe([image], MATERIAL_PROMPT, TitleBlock, frames=(frame,)).material
     anchor = reads.record({"kind": "pdf_region", "page": 1, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}, material, version_of(item), visual=True)
     return ([material], (anchor,)) if material else ([], ())
 

@@ -316,6 +316,53 @@ def test_measurement_formula_boundary_and_applicability(tmp_path, leaf, changes,
     assert proof.status == expected, proof.derive_reason()
 
 
+@pytest.mark.parametrize(
+    ("number", "changes", "expected"),
+    [
+        (2, {"A3": "null", "B3": None}, "NG"),
+        (2, {"B3": "null"}, "PASS"),
+        (4, {"E2": "位置0"}, "NG"),
+        (4, {"E2": "0.0000000005"}, "NG"),
+        (4, {"J2": "#DIV/0!", "K2": None}, "NG"),
+        (4, {"J2": "#DIV/0!", "K2": 0}, "PASS"),
+        (7, {"J2": "#DIV/0!", "K2": None}, "NG"),
+        (8, {"J2": "#DIV/0!", "K2": 0.2, "M2": 0.1}, "PASS"),
+    ],
+)
+def test_measurement_uses_the_whole_cell_and_distinguishes_written_errors(tmp_path, number, changes, expected):
+    book = Workbook()
+    _dimension(book, None)
+    for address, value in changes.items():
+        book.active[address] = value
+    path = tmp_path / "measurements.xlsx"
+    book.save(path)
+    book.close()
+    assert _read_proof(Original("target", path), "N01", number).status == expected
+
+
+@pytest.mark.parametrize("number", [2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+def test_measurements_cannot_omit_an_additional_sheet(tmp_path, number):
+    from audit.checkers.nio.N01 import checker
+
+    book = Workbook()
+    _dimension(book, None)
+    path = tmp_path / "measurements.xlsx"
+    book.save(path)
+    first = _read_proof(Original("target", path), "N01", number)
+    assert first.status == "PASS"
+    second = book.copy_worksheet(book.active)
+    second.title = "Surface"
+    cell, value = {2: ("C2", None), 3: ("F3", 0.5), 4: ("E2", 0.2), 5: ("I2", "CC1"), 6: ("A2", "P3"), 7: ("K2", 2), 8: ("M2", 0.2), 9: ("M2", 1), 10: ("N2", 0.5), 11: ("N2", 1)}[number]
+    second[cell] = value
+    book.save(path)
+    book.close()
+    assert _read_proof(Original("target", path), "N01", number).status == "NG"
+    rule = leaf_rules("蔚来", "N01")["rules"][number - 1]["rule_to_check"]
+    criteria = getattr(checker, f"clause_{number}").criteria_at(GroupContextInput().audit_at)
+    result = ProofChecker.verify_clause_proof(first, target_version="target", allowed_versions={"target"}, rule_text=rule, field_criteria=criteria, text_reader=_proof_text_reader({"target": path}))
+    assert not result.ok
+
+
 def test_measurement_formula_is_bound_to_the_row_and_the_complete_original_inputs(tmp_path):
     book = Workbook()
     _dimension(book, None)
@@ -352,16 +399,19 @@ def test_measurement_formula_needs_original_cell_locations_in_a_pdf(tmp_path, mo
     with fitz.open() as document:
         document.new_page().insert_text((50, 50), "P1 X 1 -1 0.1 0.3")
         document.save(original)
-    converted = tmp_path / "measurement.xlsx"
-    book = Workbook()
-    _dimension(book, None)
-    book.active.delete_rows(3)
-    book.save(converted)
-    book.close()
-    monkeypatch.setattr(
-        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda *_args, **_kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted)]),
-    )
+
+    def convert(*_args, **_kwargs):
+        from tempfile import NamedTemporaryFile
+
+        book = Workbook()
+        _dimension(book, None)
+        book.active.delete_rows(3)
+        with NamedTemporaryFile(dir=tmp_path, suffix=".xlsx", delete=False) as output:
+            book.save(output)
+        book.close()
+        return ConversionArtifact(success=True, xlsx_path=output.name, temp_files=[output.name])
+
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     proof = _read_proof(Original("target", original), "N01", 8)
     assert proof.status == "UNABLE"
     assert proof.proof_points() and all(isinstance(point, UnreadGap) for point in proof.proof_points())
@@ -722,3 +772,49 @@ def test_msa_quantifier_applies_to_whole_sheets(tmp_path, entry, expected):
     book.save(path)
     book.close()
     assert _read_proof(Original("target", path), entry, 3).status == ("UNABLE" if entry == "N09" else "NG")
+
+
+def test_a_shared_reader_cannot_end_the_process_domain_at_a_falsely_blank_key(tmp_path, monkeypatch):
+    from audit.tools.audit_ir import Read
+    from audit.tools.layout_extractors import WorksheetFacts
+
+    book = Workbook()
+    _capacity(book, 1)
+    path = tmp_path / "process.xlsx"
+    book.save(path)
+    original = WorksheetFacts.read
+
+    def omit_key(grid, row, col, **kwargs):
+        fact = original(grid, row, col, **kwargs)
+        if (row, col) == (3, 1):
+            return Read("", fact.source)
+        return fact
+
+    monkeypatch.setattr(WorksheetFacts, "read", omit_key)
+    proof = _read_proof(Original("target", path), "N10", 1)
+    assert proof.status == "NG"
+    assert {point.locator.cell for point in proof.target_checks} == {"B2", "B3"}
+
+
+def test_duplicate_phase_columns_do_not_allow_one_to_be_chosen_silently(tmp_path):
+    book = Workbook()
+    _capacity(book, 0)
+    book.active["D1"] = "P阶段Cpk结果"
+    book.active["D2"] = 0.2
+    path = tmp_path / "ambiguous.xlsx"
+    book.save(path)
+    proof = _read_proof(Original("target", path), "N10", 1)
+    assert proof.status == "UNABLE"
+
+
+def test_first_blank_ends_the_process_scope_even_before_a_reprinted_header(tmp_path):
+    book = Workbook()
+    _capacity(book, 0)
+    sheet = book.active
+    sheet.append([cell.value for cell in sheet[1]])
+    sheet.append(["OP30", 0.8, "不达标"])
+    path = tmp_path / "continued.xlsx"
+    book.save(path)
+    proof = _read_proof(Original("target", path), "N10", 1)
+    assert proof.status == "PASS"
+    assert {point.locator.cell for point in proof.target_checks} == {"B2", "B3"}

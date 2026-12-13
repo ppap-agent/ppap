@@ -10,7 +10,22 @@ from audit.clauses import PreparedProof, clause
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort
 from audit.models import ExcelCell
-from audit.proofs import ClauseProof, ConditionalCriterion, Met, NonEmptyExpect, NotApplicable, PointOutcome, ReadScope, RuleGap, ScopeDefect, TargetCheckpoint, Undetermined, UnreadGap, Violated
+from audit.proofs import (
+    ClauseProof,
+    DeliveryRecord,
+    FormColumns,
+    Met,
+    NonEmptyExpect,
+    NotApplicable,
+    PointOutcome,
+    ReadScope,
+    RuleGap,
+    ScopeDefect,
+    TargetCheckpoint,
+    Undetermined,
+    UnreadGap,
+    Violated,
+)
 from audit.tools.audit_ir import Read, check_scalar
 from audit.tools.compare import compact
 from audit.tools.records import missing_fields
@@ -103,29 +118,29 @@ def _finish(history: HistoryTables, outcomes: list[PointOutcome], *, notes: tupl
     )
 
 
-@clause("SSH:1", title="工程更改一览表及五个字段", formats=_FORMATS)
-def required_columns(doc: Original, batch: GroupContextInput) -> PreparedProof:
-    with read_history(doc, CHANGE) as history:
+@clause("SSH:1", title="工程更改一览表及五个字段", formats=_FORMATS, obligations=FormColumns(form=CHANGE, columns=FIELDS))
+def required_columns(doc: Original, batch: GroupContextInput, selection: FormColumns) -> PreparedProof:
+    with read_history(doc, selection.form) as history:
         if isinstance(history, PreparedProof):
             return history
-        if not history.titled(CHANGE):
+        if not history.titled(selection.form):
             if not history.sheets or history.limitation:
-                return _finish(history, [_gap("change-list", CHANGE, history.limitation or "PDF原件未能转换出表格，需人工复核")])
+                return _finish(history, [_gap("change-list", selection.form, history.limitation or "PDF原件未能转换出表格，需人工复核")])
             sources = tuple(source for sheet in history.sheets for source in history.inspected(sheet, 1, sheet.ws.max_row)) or _conversion_sources(history)
             return _finish(history, [_defect("change-list", _CHANGE_LIST, "没有“工程更改一览表”", _CHANGE_RULE, sources)])
 
         outcomes: list[PointOutcome] = []
-        for header in history.headers(CHANGE, CHANGE):
-            where = header.description(CHANGE)
+        for header in history.headers(selection.form, selection.form):
+            where = header.description(selection.form)
             prefix = f"{header.sheet.title}:{header.row}"
             sources = _native_sources(history, history.header_witnesses(header)) or _conversion_sources(history)
-            missing = missing_fields(header.columns, {name: (name,) for name in FIELDS})
+            missing = missing_fields(header.columns, {name: (name,) for name in selection.columns})
             if not missing:
                 if sources:
                     pairs = "；".join(f"{name}：{'、'.join(text for _column, text in columns)}" for name, columns in header.columns.items())
                     outcomes.append(Met(witnesses=sources, summary=f"{where}含五个字段（{pairs}）"))
                 else:
-                    outcomes.append(_gap(f"{prefix}:header", CHANGE, "五个字段缺少可定位的原件证据"))
+                    outcomes.append(_gap(f"{prefix}:header", selection.form, "五个字段缺少可定位的原件证据"))
                 continue
             used = {column for columns in header.columns.values() for column, _text in columns}
             unsure = [text for column, text in header.written if column not in used and any(compact(term) in compact(text) for term in _UNSURE)]
@@ -133,31 +148,33 @@ def required_columns(doc: Original, batch: GroupContextInput) -> PreparedProof:
                 point_id = f"{prefix}:ambiguous-column"
                 question = f"{where}未能对应{'、'.join(missing)}；表头中的“{'”“'.join(unsure)}”能否算作该字段，需人工裁定"
                 outcomes.append(
-                    Undetermined(gap=RuleGap(mode="review", point_id=point_id, rule_quote=_AMBIGUOUS_COLUMN, question=question, sources=sources)) if sources else _gap(point_id, CHANGE, question)
+                    Undetermined(gap=RuleGap(mode="review", point_id=point_id, rule_quote=_AMBIGUOUS_COLUMN, question=question, sources=sources))
+                    if sources
+                    else _gap(point_id, selection.form, question)
                 )
                 continue
             header_scope = sources or history.inspected(header.sheet, header.row, header.end_row)
             outcomes.extend(_defect(f"{prefix}:column:{name}", _CHANGE_COLUMNS[name], f"表头没有“{name}”列", _CHANGE_RULE, header_scope) for name in missing)
         if not outcomes:
-            outcomes.append(_gap("change-list-header", CHANGE, "尚未定位到可核查的工程更改一览表表头"))
+            outcomes.append(_gap("change-list-header", selection.form, "尚未定位到可核查的工程更改一览表表头"))
         return _finish(history, outcomes)
 
 
-@clause("SSH:2", title="送样五维度齐全有效与时间轴", formats=_FORMATS, field_criteria={field: ConditionalCriterion(_REQUIRED_VALUE, _VALUE_RULE) for field in DIMENSIONS})
-def required_values_and_dates(doc: Original, batch: GroupContextInput) -> PreparedProof:
-    with read_history(doc, DELIVERY) as history:
+@clause("SSH:2", title="送样五维度齐全有效与时间轴", formats=_FORMATS, obligations=DeliveryRecord(form=DELIVERY, changes=CHANGE, columns=DIMENSIONS, required=_REQUIRED_VALUE, condition=_VALUE_RULE))
+def required_values_and_dates(doc: Original, batch: GroupContextInput, selection: DeliveryRecord) -> PreparedProof:
+    with read_history(doc, selection.form) as history:
         if isinstance(history, PreparedProof):
             return history
         # A separate history table takes precedence over a change list carrying delivery records.
-        headers, carrier = history.headers(DELIVERY, DELIVERY), DELIVERY
+        headers, carrier = history.headers(selection.form, selection.form), selection.form
         if not headers:
-            headers, carrier = history.headers(DELIVERY, CHANGE), CHANGE
+            headers, carrier = history.headers(selection.form, selection.changes), selection.changes
         if not headers:
             if not history.sheets or history.limitation:
-                return _finish(history, [_gap("history-header", DELIVERY, history.limitation or "PDF原件未能转换出表格，需人工复核")])
+                return _finish(history, [_gap("history-header", selection.form, history.limitation or "PDF原件未能转换出表格，需人工复核")])
             sources = tuple(source for sheet in history.sheets for source in history.inspected(sheet, 1, sheet.ws.max_row)) or _conversion_sources(history)
             return _finish(history, [_defect("history-header", _HISTORY_HEADER, "没有“样品提交履历”“送样履历”或“工程更改一览表”", _DIMENSION_RULE, sources)])
-        if carrier == CHANGE and all(not {"批次", "数量"} & header.columns.keys() for header in headers):
+        if carrier == selection.changes and all(not {"批次", "数量"} & header.columns.keys() for header in headers):
             where = "；".join(header.description(carrier) for header in headers)
             basis = f"本文件没有“样品提交履历表”，只有{where}，其中没有批次列和数量列，没有承载样品送样履历，按未提交样品提交履历表记不适用（不记作通过）"
             return _finish(history, [NotApplicable(basis=basis, witnesses=_native_sources(history, history.citations) or _conversion_sources(history))])
@@ -170,13 +187,13 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Prepar
             where = header.description(carrier)
             prefix = f"{header.sheet.title}:{header.row}"
             sources = _native_sources(history, history.header_witnesses(header)) or _conversion_sources(history)
-            missing = missing_fields(header.columns, {name: (name,) for name in DIMENSIONS})
+            missing = missing_fields(header.columns, {name: (name,) for name in selection.columns})
             if missing:
                 header_scope = sources or history.inspected(header.sheet, header.row, header.end_row)
                 outcomes.extend(_defect(f"{prefix}:column:{name}", _DELIVERY_COLUMNS[name], f"表头没有“{name}”列", _DIMENSION_RULE, header_scope) for name in missing)
                 continue
             try:
-                records = history.records(header, date_field="送样日期", count_field="数量", text_field="交付目的", batch_field="批次", required=_REQUIRED_VALUE, today=batch.audit_date)
+                records = history.records(header, date_field="送样日期", count_field="数量", text_field="交付目的", batch_field="批次", required=selection.required, today=batch.audit_date)
             except ReadAbort as stop:
                 if stop.status != Decision.UNABLE:
                     raise
@@ -206,7 +223,7 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Prepar
                         observation = f"第{row}行{field}为未来日期{day.isoformat() if day else shown}，晚于审核当天"
                     if kind != "future" and witnesses and isinstance(witnesses[0].locator, ExcelCell):
                         source = witnesses[0]
-                        point = check_scalar(Read(source.excerpt, source), _REQUIRED_VALUE, point_id=f"{sheet.title}:{row}:{column}:value", field=field, rule_quote=_VALUE_RULE)
+                        point = check_scalar(Read(source.excerpt, source), selection.required, point_id=f"{sheet.title}:{row}:{column}:value", field=field, rule_quote=selection.condition)
                         checks.extend(point.target_checks)
                         if point.status == "PASS":
                             filled.append(source)
@@ -217,7 +234,7 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Prepar
                         continue
                     if kind == "filled":
                         continue
-                    requirement, quote = (_PAST_DATE, _FUTURE_RULE) if kind == "future" else (_DELIVERY_VALUES[field], _VALUE_RULE)
+                    requirement, quote = (_PAST_DATE, _FUTURE_RULE) if kind == "future" else (_DELIVERY_VALUES[field], selection.condition)
                     outcomes.append(_defect(point_id, requirement, observation, quote, witnesses or _conversion_sources(history)))
 
             for (row, column, field), unread in records.unread.items():

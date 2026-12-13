@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 import unicodedata
 from collections.abc import Iterator, Mapping
@@ -30,6 +29,7 @@ from audit.contracts import AuditInput, EvidenceSource, UnavailableSourceError
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
+from audit.proofs import SearchHit
 from audit.tools.batch import has_unavailable_counterpart, original_name, unidentified_files, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, labelled_values
@@ -480,7 +480,7 @@ class Rows(TableRead):
     def untyped(self) -> list[AuditInput]:
         return unidentified_files(self.batch, self.target.audit_id)
 
-    def lesson_citation(self, ctx: RuleContext):
+    def lesson_citation(self, ctx: RuleContext) -> SearchHit | None:
         # The clause looks in the header, appendices, change history and revision notes; a failure item's
         # effect ("客户抱怨…") is analysis, not an input citation.
         vague: tuple[Sheet, int, int] | None = None
@@ -492,8 +492,8 @@ class Rows(TableRead):
                     continue
                 text = str(cell.value())
                 if cited := self.lesson(text):
-                    self.cite(sheet, cell.row_index, cell.col_index)
-                    return f"PFMEA“{sheet.title}”第{cell.row_index}行引用经验教训：{cited}"
+                    source = self.facts.cite(sheet, cell.row_index, cell.col_index)
+                    return SearchHit((source,), f"PFMEA“{sheet.title}”第{cell.row_index}行引用经验教训：{cited}")
                 if vague is None and self.vague(text):
                     vague = sheet, cell.row_index, cell.col_index
         if str(self.doc.path).lower().endswith(".pdf"):
@@ -503,8 +503,8 @@ class Rows(TableRead):
                 for page in document:
                     for block in self.outside_failure_table(page.get_text("blocks")):
                         if cited := self.lesson(block[4]):
-                            self.facts.reads.record({"kind": "pdf_region", "page": page.number + 1, "bbox": list(block[:4])}, cited)
-                            return f"PFMEA第{page.number + 1}页引用经验教训：{cited}"
+                            source = self.facts.reads.record({"kind": "pdf_region", "page": page.number + 1, "bbox": list(block[:4])}, cited)
+                            return SearchHit((source,), f"PFMEA第{page.number + 1}页引用经验教训：{cited}")
         if reason := self.unreadable():
             raise unable(f"{reason}，可读文字中没有经验教训引用，其余内容尚未读取，需人工复核。")
         if vague:
@@ -893,14 +893,10 @@ class Rows(TableRead):
         rows, unread = [], []
         name = original_name(item)
         version = version_of(item)
-        metadata = item.file_metadata or {}
-        expected = metadata.get("source_sha256") or metadata.get("sha256")
         try:
             content = Path(item.file_url).read_bytes()
         except OSError as exc:
             raise FormInputError("cannot_read_related_original") from exc
-        if expected and hashlib.sha256(content).hexdigest() != expected:
-            raise FormInputError("related_original_changed")
         aliases = (("步骤", "工序号", "工序编号", "step"), ("过程描述", "工序描述", "processdescription", "operationdescription"), ("产品特性", "productcharacteristic"))
         with fitz.open(stream=content, filetype="pdf") as document:
             for page in document:

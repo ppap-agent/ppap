@@ -122,7 +122,7 @@ def test_pdf_blank_and_filled_cells_verify_under_proof_checker_and_cleanup_temps
 
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(
+        lambda file_ref, *, enable_cache=True, doc_type=None: ConversionArtifact(
             success=True,
             xlsx_path=str(converted_path),
             strategy_used="mock_pdf",
@@ -352,7 +352,7 @@ def test_unmapped_converted_pdf_cell_degrades_to_unread_without_filespan_excerpt
 
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted_path), strategy_used="mock_pdf", cell_regions={0: regions}),
+        lambda file_ref, *, enable_cache=True, doc_type=None: ConversionArtifact(success=True, xlsx_path=str(converted_path), strategy_used="mock_pdf", cell_regions={0: regions}),
     )
 
     with open_carrier_workbook(Original("pdf-target", pdf_path)) as carrier:
@@ -395,7 +395,7 @@ def test_a_converted_pdf_cell_cannot_borrow_words_from_another_record(tmp_path, 
 
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted_path), strategy_used="mock_pdf", temp_files=[]),
+        lambda file_ref, *, enable_cache=True, doc_type=None: ConversionArtifact(success=True, xlsx_path=str(converted_path), strategy_used="mock_pdf", temp_files=[]),
     )
 
     with open_carrier_workbook(Original("pdf-prose", pdf_path)) as carrier:
@@ -634,28 +634,67 @@ def test_pdf_word_overflow_requires_a_complete_neighbor_witness(tmp_path, monkey
         assert (carrier.try_translate_source(empty) is not None) is blank
 
 
-@pytest.mark.parametrize("customer", ["理想", "蔚来"])
-@pytest.mark.parametrize("leaf", ["14", "15"])
-def test_one_actual_value_cannot_prove_the_whole_header(tmp_path, customer, leaf):
+@pytest.mark.parametrize("returned", [("零件号",), ("零件号", "名称", "备注")])
+def test_selector_must_account_for_exactly_the_declared_roles(tmp_path, returned):
+    from audit.checker_lib.report_headers import absent_header, required
+    from audit.clauses import ClauseReadError
+    from audit.tools.carrier_proofs import prove_form
+
+    path = tmp_path / "header.xlsx"
+    Workbook().save(path)
+    form = required("理想", ("零件号", "名称"))
+    with open_carrier_workbook(Original("target", path)) as carrier:
+        with pytest.raises(ClauseReadError, match="字段与条款声明不一致"):
+            prove_form(carrier, "零件号及名称必填", form, lambda book, _: absent_header(book, returned))
+        assert prove_form(carrier, "零件号及名称必填", form, absent_header).status == "NG"
+
+
+@pytest.mark.parametrize("leaf", ["L02", "L07", "L10", "L11", "L12", "L14", "L15", "N02", "N05", "N14", "N15"])
+def test_one_actual_value_cannot_prove_the_whole_header(tmp_path, leaf):
     from importlib import import_module
 
     from audit.presets import preset_clause_text
     from audit.proofs import ClauseProof, Met
 
-    family, prefix, entry = ("li", "L", "clause_1") if customer == "理想" else ("nio", "N", "header_fields_filled")
-    check = getattr(import_module(f"audit.checkers.{family}.{prefix}{leaf}.checker"), entry)
+    family, customer = ("li", "理想") if leaf.startswith("L") else ("nio", "蔚来")
+    entry = "header_fields_filled" if leaf in ("N14", "N15") else "clause_1"
+    check = getattr(import_module(f"audit.checkers.{family}.{leaf}.checker"), entry)
     book = Workbook()
     sheet = book.active
-    sheet.title = "产能测试及评估" if leaf == "14" else "项目问题清单汇总"
-    sheet.append(["供应商名称", "示例"])
-    sheet.append(["零件名称", "支架"])
-    sheet.append(["零件号", "X1"])
-    if leaf == "14":
-        sheet.append(["供应商编码", "T1"])
-        sheet.append(["产能评估总体结论", "通过"])
+    if leaf == "L02":
+        sheet.title = "子计划 - 试验项目"
+        sheet.append(["版本号", "修订日期", "修订部门/姓名"])
+        sheet.append(["A", "2026-01-01", "工程部"])
+        sheet.append(["零件/总成名称", "支架", "适用车型", "M", "零件/总成编号", "X1", "供应商名称", "示例"])
+    elif leaf == "L10":
+        sheet.title = "模具验收报告"
+        sheet.append(["零件供应商名称：支架", "提交日期", "2026-01-01"])
+    elif leaf in ("L07", "N02"):
+        sheet.title = "PFMEA"
+        for label in ("公司名称", "车型项目", "零件名称", "零件号", "制造地址", "PFMEA开始日期", "PFMEA修订日期", "跨职能团队"):
+            sheet.append([label, "支架" if label == "零件名称" else "示例"])
+    elif leaf in ("L11", "N05"):
+        sheet.title = "过程流程图"
+        for label in ("零件号", "零件名称", "项目车型", "供应商名称", "代码", "编制日期", "修订日期", "版本", "团队"):
+            sheet.append([label, "支架" if label == "零件名称" else "示例"])
     else:
-        sheet.append(["车型", "M"])
+        sheet.title = {"12": "特性清单", "14": "产能测试及评估", "15": "项目问题清单汇总"}[leaf[1:]]
+        sheet.append(["供应商名称", "示例"])
+        sheet.append(["零件名称", "支架"])
+        sheet.append(["零件号", "X1"])
+        if leaf.endswith("15"):
+            sheet.append(["车型", "M"])
+        else:
+            sheet.append(["供应商编码", "T1"])
+            if leaf.endswith("14"):
+                sheet.append(["产能评估总体结论", "通过"])
     path = tmp_path / "header.xlsx"
+    if leaf == "L12":
+        sheet.title = "特性管理清单"
+        book.save(path)
+        # Without a matching sheet name, this fallback also needs the detail column headings.
+        assert check(Original("no-table", path)).status == "NG"
+        sheet.title = "特性清单"
     book.save(path)
     book.close()
     result = check(Original("target", path))
@@ -673,7 +712,7 @@ def test_one_actual_value_cannot_prove_the_whole_header(tmp_path, customer, leaf
 
     assert verify(result.proof).ok
 
-    actual = next(s for s in result.proof.cited_sources() if s.excerpt == "支架")
+    actual = next(s for s in result.proof.cited_sources() if "支架" in s.excerpt)
     incomplete = ClauseProof(outcomes=(Met(witnesses=(actual,)),))
     assert "selected_field_mismatch" in verify(incomplete).errors
 

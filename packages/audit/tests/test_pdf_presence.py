@@ -116,3 +116,44 @@ def test_technical_failure_stops_scanning_without_retry(tmp_path, observations, 
     override(monkeypatch, fail)
     check(pdf(tmp_path / "failed.pdf", 16, marked={12}), observations, "ERR")
     assert observations == [(1, 1), (1, 2), *[(2, ordinal) for ordinal in range(1, failed_ordinal + 1)]]
+
+
+@pytest.mark.parametrize("marked", [(), (2,)])
+def test_host_requires_a_real_seal_witness_or_every_negative_page(tmp_path, observations, marked):
+    from audit.checker_core import ProofChecker, proof_text_reader
+    from audit.contracts import GroupContextInput
+    from audit.presets import preset_clause_text
+
+    path = pdf(tmp_path / "report.pdf", 3, marked=marked)
+    version = "frozen-report"
+    batch = GroupContextInput()
+    with bind_runtime(None):
+        proof = clause_4(Original(version, path), batch).proof
+    assert proof and proof.status == ("PASS" if marked else "NG")
+    count = len(observations)
+
+    def verify(candidate):
+        return ProofChecker.verify_clause_proof(
+            candidate,
+            target_version=version,
+            allowed_versions={version},
+            rule_text=preset_clause_text("理想", "L03:4"),
+            text_reader=proof_text_reader({version: path}, group=batch),
+            field_criteria=clause_4.criteria_at(batch.audit_at),
+        )
+
+    assert verify(proof).ok
+    fields = proof.optical_fields
+    assert not verify(proof.model_copy(update={"optical_fields": fields[:-1]})).ok
+    assert not verify(proof.model_copy(update={"optical_fields": (*fields[:-1], fields[0])})).ok
+    assert len(observations) == count
+
+
+def test_unavailable_vision_cannot_prove_absence(tmp_path, observations, monkeypatch):
+    from audit.tools.visual import VisualFactsUnavailable
+
+    def unavailable(page, ordinal, value):
+        raise VisualFactsUnavailable("未取得视觉事实")
+
+    override(monkeypatch, unavailable)
+    check(pdf(tmp_path / "unavailable.pdf", 1), observations, "UNABLE")

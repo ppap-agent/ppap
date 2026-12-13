@@ -192,7 +192,7 @@ def read_body_blocks(reads: OriginalReads, records, missing):
     return found, missing <= found
 
 
-def missing_sections(form: FormText, reads: OriginalReads) -> tuple[list[str], bool, bool]:
+def missing_sections(form: FormText, reads: OriginalReads, blocks: tuple[str, ...]) -> tuple[list[str], bool, bool]:
     """Read the native document title and local heading/field-value rows, never a flattened keyword list.
 
     Returns the missing items, whether the verdict is decidable, and whether every content block was assessed.
@@ -291,11 +291,11 @@ def missing_sections(form: FormText, reads: OriginalReads) -> tuple[list[str], b
     for entry in [has_title] if has_title else allowed_titles:
         cite(entry)
     complete = True
-    if has_title and len(seen) < len(BLOCKS):
-        supplements, complete = read_body_blocks(reads, unresolved, set(range(len(BLOCKS))) - seen)
+    if has_title and len(seen) < len(blocks):
+        supplements, complete = read_body_blocks(reads, unresolved, set(range(len(blocks))) - seen)
         seen.update(supplements)
     # Without a title the unclassified records are not read after the proved failure, so their blocks' absence is unproven
     # unless the structure already showed every block.
-    assessed = bool(has_title) or not unresolved or len(seen) == len(BLOCKS)
-    missing = ([] if has_title else ["含“包装方案”的文件内容标题"]) + ([f"“{block}”实质内容" for i, block in enumerate(BLOCKS) if i not in seen] if assessed else [])
+    assessed = bool(has_title) or not unresolved or len(seen) == len(blocks)
+    missing = ([] if has_title else ["含“包装方案”的文件内容标题"]) + ([f"“{block}”实质内容" for i, block in enumerate(blocks) if i not in seen] if assessed else [])
     return missing, complete and not form.unread, assessed

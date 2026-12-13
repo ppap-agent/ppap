@@ -15,7 +15,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from PIL import Image
 
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource
-from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images
+from audit.engine.checkers.ocr_visual_facts import OcrImage, can_observe_images, observe_ocr_images
 from audit.engine.rule_engine import RuleContext
 from audit.models import ExcelCell
 
@@ -24,7 +24,7 @@ def observe_excel_region(
     audit: AuditInput, sheet: Worksheet, cell_range: str | None, fields: dict[str, str], keywords: tuple[str, ...], *, cache: dict[Any, Any], witness: Callable[..., Any], whole_field: bool = False
 ) -> dict[str, object]:
     from documents.excel.visual import render_xlsx_field, render_xlsx_pdf, renderable_xlsx
-    from documents.ocr.env import ocr_model_name, ocr_openai_api_key, ocr_openai_base_url, ocr_policy_identity
+    from documents.ocr.env import ocr_policy_identity
 
     from audit.engine.file_bytes import load_file_bytes
 
@@ -34,11 +34,7 @@ def observe_excel_region(
     if (expected and expected != digest) or cache.get("source_sha256", digest) != digest:
         raise ValueError("Frozen Excel identity changed")
     cache["source_sha256"] = digest
-    try:
-        configured = bool(ocr_model_name() and ocr_openai_api_key() and ocr_openai_base_url())
-    except ValueError:
-        configured = False
-    if not configured:
+    if not can_observe_images():
         return dict.fromkeys(fields)
     normalized = renderable_xlsx(original)
     if not normalized.startswith(b"PK"):

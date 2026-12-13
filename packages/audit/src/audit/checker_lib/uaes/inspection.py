@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 import unicodedata
@@ -27,11 +26,11 @@ from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
-from audit.models import ModelObservation
+from audit.models import ExcelRange, ModelObservation
 from audit.tools.batch import version_of
 from audit.tools.compare import Interval, compact
 from audit.tools.read import evidence_source
-from audit.tools.visual import transcribe
+from audit.tools.visual import transcribe, visual_frame
 
 _NUMBER = r"[-+]?\d+(?:\.\d+)?"
 
@@ -390,10 +389,6 @@ class InspectionReports:
         path = Path(str(item.file_url))
         if path.suffix.lower() != ".pdf":
             return None
-        metadata = getattr(item, "file_metadata", None) or {}
-        expected = metadata.get("source_sha256") or metadata.get("sha256")
-        if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise OSError("本轮冻结关联资料已变化，不能完成本项核对。")
         with fitz.open(str(path)) as document:
             if len(document) != 1 or scanned_pages(str(path)):
                 return None
@@ -473,7 +468,7 @@ class InspectionReports:
             for (top, left, bottom, right), data in pictures:
                 if not (top <= row <= bottom and left <= col <= right):
                     continue
-                if self.picture(data).handwritten_signature is True:
+                if self.picture(data, report.sheet.title, (top, left, bottom, right)).handwritten_signature is True:
                     self.tables.reads.record({"kind": "xlsx_range", "sheet": report.sheet.title, "start": ref(top, left), "end": ref(bottom, right)}, "顾客工程师栏的签名", visual=True)
                     return "signed"
                 state = "unknown"
@@ -489,8 +484,11 @@ class InspectionReports:
                 return True
         return False
 
-    def picture(self, data: bytes | None) -> SignaturePicture:
+    def picture(self, data: bytes | None, sheet: str, box: tuple[int, int, int, int]) -> SignaturePicture:
         if data not in self.picture_facts:
             image = picture_png(data)
-            self.picture_facts[data] = transcribe([image], PICTURE_PROMPT, SignaturePicture) if image else SignaturePicture(handwritten_signature=None, ink_seal=None, issuer=None, seal_type=None)
+            frame = visual_frame(ExcelRange(sheet=sheet, start=ref(box[0], box[1]), end=ref(box[2], box[3])), version=self.doc.file_version_id)
+            self.picture_facts[data] = (
+                transcribe([image], PICTURE_PROMPT, SignaturePicture, frames=(frame,)) if image else SignaturePicture(handwritten_signature=None, ink_seal=None, issuer=None, seal_type=None)
+            )
         return self.picture_facts[data]

@@ -4,6 +4,7 @@ import re
 import unicodedata
 from collections.abc import Iterator
 from itertools import groupby
+from types import MappingProxyType
 from typing import Any
 
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
@@ -45,12 +46,15 @@ from audit.proofs import (
     ClauseProof,
     ConflictDefect,
     FactQuestion,
+    FeatureMatching,
+    FeatureRecords,
     Met,
     NonEmptyExpect,
     NotApplicable,
     PointOutcome,
     ReadScope,
     ScopeDefect,
+    SignedHeader,
     SupplyDefect,
     TargetDefect,
     Undetermined,
@@ -259,8 +263,8 @@ def searched_columns(form: FeatureList, rows, fields: tuple[str, ...]) -> tuple[
     return tuple(dict.fromkeys(ranges))
 
 
-@clause("SCL:1", title="物料字段、表头字段与签署闭环", formats=FORMATS, read=read_feature_list)
-def required_fields_and_marks(form: FeatureList) -> ClauseProof:
+@clause("SCL:1", title="物料字段、表头字段与签署闭环", formats=FORMATS, read=read_feature_list, obligations=SignedHeader(fields=tuple(HEADER_FIELDS), signatures=MappingProxyType(SIGNATURES)))
+def required_fields_and_marks(form: FeatureList, selection: SignedHeader) -> ClauseProof:
     ctx = form.tables.scope
     if ctx.workbook is None:
         return proof(form, [unread(form, "list-table", "表头与签署", "PDF原件未能读出表格，表头与签署尚未读取，需人工复核")])
@@ -346,7 +350,7 @@ def required_fields_and_marks(form: FeatureList) -> ClauseProof:
         top = required_section(sheet, "特殊特性区").resolved.header_row
         _rows, columns = sheet_extent(sheet)
         named = {field for cell in sheet.scan_non_empty(row_min=1, row_max=top, col_min=1, col_max=columns) for field in header_fields(cell.value())}
-        absent = [field for field in HEADER_FIELDS if field not in named]
+        absent = [field for field in selection.fields if field not in named]
         header_receipts = area_receipts(form, sheet, 1, top, columns)
         if absent:
             problems.append(f"“{sheet.title}”表头（第1～{top}行）未见{'、'.join(absent)}字段")
@@ -363,19 +367,19 @@ def required_fields_and_marks(form: FeatureList) -> ClauseProof:
     if embedded_graphics(form.doc.path) is False:
         inventory = evidence_source(form.doc.file_version_id, {"kind": "file_version"}, "已核对原件目录：未含绘图、媒体或嵌入对象")
         form.tables.reads.include((inventory,))
-        outcomes.extend(scope_defect(key, requirement, "文件里没有任何签字、签名或印章的图片", _SIGNATURE, (inventory,)) for key, requirement in SIGNATURES.items())
+        outcomes.extend(scope_defect(key, requirement, "文件里没有任何签字、签名或印章的图片", _SIGNATURE, (inventory,)) for key, requirement in selection.signatures.items())
         return proof(form, outcomes, notes=(scope, material_basis, "原件未含任何图片、绘图或嵌入对象，签署不闭环。"))
     if open_scope:
         outcomes.append(unread(form, "signature-unchecked", "签署", "本件号未确定，签署尚未核对"))
         return proof(form, outcomes, notes=(header_basis,))
-    observed, error = read_visual_fields(form.batch.by_audit_id[form.doc.file_version_id], SIGNATURES, native=False)
+    observed, error = read_visual_fields(form.batch.by_audit_id[form.doc.file_version_id], dict(selection.signatures), native=False)
     form.tables.reads.include(observed.sources)
     if error:
         if error.status == "ERR":
             raise ClauseReadError(error.message, form.tables.reads.evidence, priority="P1")
         outcomes.append(unread(form, "signature-read", "签署", error.message))
         return proof(form, outcomes, notes=(scope, material_basis))
-    for key, requirement in SIGNATURES.items():
+    for key, requirement in selection.signatures.items():
         present = is_present(observed.state(key), unreadable=None)
         if present is False:
             receipts = visual_witnesses(observed, key, False)
@@ -388,8 +392,8 @@ def required_fields_and_marks(form: FeatureList) -> ClauseProof:
     return proof(form, outcomes, passed=f"{scope}；{material_basis}；签署：已从完整原件核实编制、审核、批准签字与印章。")
 
 
-@clause("SCL:2", title="四类列与行内必填", formats=FORMATS, read=read_feature_list)
-def required_record_fields(form: FeatureList) -> ClauseProof:
+@clause("SCL:2", title="四类列与行内必填", formats=FORMATS, read=read_feature_list, obligations=FeatureRecords(fields=ROW_FIELDS, ordinary=frozenset(ORDINARY)))
+def required_record_fields(form: FeatureList, selection: FeatureRecords) -> ClauseProof:
     ctx = form.tables.scope
     sheets = Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE)
     if not sheets:
@@ -405,7 +409,7 @@ def required_record_fields(form: FeatureList) -> ClauseProof:
             ],
         )
     # A list mixing part numbers no submitted original settles: the SQE picks the rows of the part submitted.
-    if form.own_part(ctx)[0] is None and not form.unreadable() and (questions := form.part_rows_question(ctx, ROW_FIELDS)):
+    if form.own_part(ctx)[0] is None and not form.unreadable() and (questions := form.part_rows_question(ctx, selection.fields)):
         for receipt in tuple(form.tables.reads.sources):
             if receipt.file_version_id == form.doc.file_version_id and any(receipt.locator == question.locator for question in questions):
                 verifiable_range(form, receipt)
@@ -444,7 +448,7 @@ def required_record_fields(form: FeatureList) -> ClauseProof:
         where = f"“{title}”第{row.row_index}行" + (f"（{name or value}）" if name or value else "")
         blank = [label for present, label in ((filled(row, "特性编号", columns), "编号/序号"), (bool(name), "特性名称"), (bool(value), "特性及公差")) if not present]
         own = ""
-        if normalized(mark) in ORDINARY:
+        if normalized(mark) in selection.ordinary:
             if own := self_declared_class(name):
                 blank.append("特性类型/类别（名称自标类别" + own + "）")
             elif not blank:
@@ -523,8 +527,8 @@ def required_record_fields(form: FeatureList) -> ClauseProof:
     return proof(form, outcomes, passed=f"{scope}；四类列齐全，各行编号、特性名称、特性及公差均已填写，特性类别{'除普通行外' if ordinary else ''}均已填写{'；' + note if note else ''}。")
 
 
-@clause("SCL:3", title="特殊特性与图纸、PGQP1三方一致", formats=FORMATS, read=read_feature_list)
-def reciprocal_coverage(form: FeatureList) -> ClauseProof:
+@clause("SCL:3", title="特殊特性与图纸、PGQP1三方一致", formats=FORMATS, read=read_feature_list, obligations=FeatureMatching(names=NAMES, ordinary=frozenset(ORDINARY), levels=MappingProxyType(LEVEL)))
+def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> ClauseProof:
     ctx = form.tables.scope
     # A complete batch containing neither required source has no comparison to perform,
     # independent of which rows of a mixed list would have been in scope.
@@ -782,10 +786,10 @@ def reciprocal_coverage(form: FeatureList) -> ClauseProof:
     if list_gap:
         pending.append(list_gap)
     items, cells = row_observations(rows)
-    active = {i for i, f in enumerate(items) if normalized(f.mark) not in ORDINARY}
+    active = {i for i, f in enumerate(items) if normalized(f.mark) not in selection.ordinary}
     # A process characteristic row the list marks itself, which neither the drawing nor PGQP1 has, takes no part in
     # the coverage comparison (revision 6); only a row named in the list's process column is known to be one.
-    process_rows = {i for i, (_title, row, columns) in enumerate(rows) if filled(row, NAMES[1], columns) and not filled(row, NAMES[0], columns)}
+    process_rows = {i for i, (_title, row, columns) in enumerate(rows) if filled(row, selection.names[1], columns) and not filled(row, selection.names[0], columns)}
     # If extraction was incomplete, no absence claim in the reverse direction. A positive independent
     # mismatch or a completely reviewed, unpairable source item is still reportable.
     covered = set()
@@ -817,7 +821,7 @@ def reciprocal_coverage(form: FeatureList) -> ClauseProof:
                 (pending if list_gap else failures).append(message)
                 if not list_gap:
                     if searched is None:
-                        searched = searched_columns(form, rows, (*NAMES, "特性值"))
+                        searched = searched_columns(form, rows, (*selection.names, "特性值"))
                     peer = feature_receipt(form, feature.mark_place)
                     keys = sites(*(feature_receipt(form, value) for value in feature.key_places))
                     shown = " ".join(str(key) for key in (feature.name, feature.spec) if key)
@@ -843,7 +847,7 @@ def reciprocal_coverage(form: FeatureList) -> ClauseProof:
             row_sources = [form.tables.cite(*place) for place in cells[i]]
             if len(notes) < 3:
                 notes.append(f"{feature.where}（{feature.position or '未列区域'}）↔清单{f.where}：{f.name} / {f.spec}")
-            if {LEVEL.get(token, token) for token in mark_tokens(feature.mark)} != {LEVEL.get(token, token) for token in mark_tokens(f.mark)}:
+            if {selection.levels.get(token, token) for token in mark_tokens(feature.mark)} != {selection.levels.get(token, token) for token in mark_tokens(f.mark)}:
                 failures.append(f"{described(feature)} 与清单{described(f)}按完整公差＋特性名配对，类别符号不同")
                 original = feature_receipt(form, feature.mark_place)
                 keys = sites(*(feature_receipt(form, value) for value in feature.key_places))

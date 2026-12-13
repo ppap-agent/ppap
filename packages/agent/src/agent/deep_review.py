@@ -163,10 +163,10 @@ class OriginalReader:
             self._stage(version)
             return self._read.excel_error(version, locator)
 
-    def text_window(self, version: str, area: ExcelRange) -> bool:
+    def text_window(self, version: str, area: ExcelRange, *, written_only: bool = False) -> bool:
         with self._lock:
             self._stage(version)
-            return self._read.text_window(version, area)
+            return self._read.text_window(version, area, written_only=written_only)
 
     def locator_exists(self, version: str, locator: Locator) -> bool:
         with self._lock:
@@ -341,8 +341,8 @@ def _source_edits(finding: Mapping[str, Any], patches: Sequence[PointEdit], snap
         yield patch, old, CitedEvidence(file_version_id=version, locator=location, excerpt=patch.excerpt)
 
 
-def _patched_proof(raw_proof: Mapping[str, Any], patches: Sequence[Mapping[str, Any]]) -> tuple[ClauseProof, list[dict[str, Any]]]:
-    proof_data = ClauseProof.model_validate(raw_proof).model_dump(mode="json")
+def _patched_proof(baseline: ClauseProof, patches: Sequence[Mapping[str, Any]]) -> tuple[ClauseProof, list[dict[str, Any]]]:
+    proof_data = baseline.model_dump(mode="json")
     points: dict[str, dict[str, Any]] = {}
     for outcome in proof_data["outcomes"]:
         if outcome["kind"] in {"violated", "undetermined"}:
@@ -542,8 +542,9 @@ def check_review(
                         raise ValueError("operand_cell_not_unique")
                 patch_dicts = [p.model_dump(exclude_none=True) for p in item.patches]
                 if finding.get("proof") is not None:
-                    patched, _ = _patched_proof(finding["proof"], patch_dicts)
-                    if source_error := _check_proof_sources(patched, reader, allowed_versions):
+                    baseline = ClauseProof.model_validate(finding["proof"])
+                    patched, _ = _patched_proof(baseline, patch_dicts)
+                    if source_error := _check_proof_sources(patched, reader, allowed_versions, retained=baseline.cited_sources()):
                         raise ValueError(source_error)
                     checked = ProofChecker.verify_clause_proof(
                         patched, target_version=target.file_version_id, allowed_versions=allowed_versions, rule_text=rules_by_id.get(clause, ""), text_reader=reader
@@ -598,6 +599,15 @@ def check_review(
                             outcomes.append(prior.model_copy(update={"witnesses": kept}))
                 proof = proof.model_copy(update={"outcomes": tuple(outcomes)})
             if problem is None:
+                # A correction may add witnesses, but only the host supplies the original model readings.
+                proof = proof.model_copy(
+                    update={
+                        "image_readings": baseline.image_readings,
+                        "text_readings": baseline.text_readings,
+                        "optical_fields": baseline.optical_fields,
+                        "diagram_pages": baseline.diagram_pages,
+                    }
+                )
                 checked = ProofChecker.verify_clause_proof(
                     proof,
                     target_version=target.file_version_id,
@@ -813,7 +823,7 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
 def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     """Apply only checked excerpt edits. Preserve source order (operand roles), other points,
     verdict, scope and obligations. The public receipt retains each original source."""
-    patched, history = _patched_proof(finding["proof"], record["patches"])
+    patched, history = _patched_proof(ClauseProof.model_validate(finding["proof"]), record["patches"])
     record["patches"] = history
     evidence = finding["evidence"]
     return {

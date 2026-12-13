@@ -1,6 +1,5 @@
 """Read cells in UAES forms within the declared worksheet search bounds."""
 
-import hashlib
 import unicodedata
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -118,7 +117,7 @@ class TableFacts:
 
     def _readable_of(self, version: str, path: Path) -> tuple[str, Manifest]:
         if version not in self._readable:
-            self._readable[version] = readable_pdf(path) if path.suffix.lower() == ".pdf" else (str(path), Manifest())
+            self._readable[version] = readable_pdf(path, version=version) if path.suffix.lower() == ".pdf" else (str(path), Manifest())
         return self._readable[version]
 
     def _note_read(self, version: str, path: Path, name: str) -> None:
@@ -199,10 +198,6 @@ class TableFacts:
     def reading(self, item: AuditInput, layouts: tuple[PdfSpec, ...], names: tuple[str, ...] = (), *, allow_empty_pdf: bool = False) -> Iterator[RuleContext]:
         version = version_of(item)
         doc = Original(version, Path(item.file_url))
-        metadata = item.file_metadata or {}
-        expected = metadata.get("source_sha256") or metadata.get("sha256")
-        if expected and hashlib.sha256(doc.content).hexdigest() != expected:
-            raise FormInputError("related_original_changed")
         with open_tables(doc, self.scope.resource, layouts, names) as related:
             coverage = SourceCoverage(version, original_name(item), related.limitation, related.conversion)
             if coverage not in self.related_reads:

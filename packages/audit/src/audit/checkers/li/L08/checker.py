@@ -1,116 +1,73 @@
-"""Control plan stage, classifications, inspection frequencies and header."""
+"""Li control-plan stage, header, classifications and operation requirements."""
 
-from audit.checker_lib.li.proof_shard_c import (
-    CP,
-    NA_BLANK,
-    SPECIAL_ALLOWED,
-    SPECIAL_CONTROL,
-    Proof,
-    compact,
-    control_detail,
-    control_headers,
-    control_stages,
-    fact_sources,
-    filled,
-    first_sheet,
-    frozen_text,
-    open_process_workbook,
-    raw,
-    require_rows,
-)
-from audit.clauses import PreparedProof, clause
-from audit.contracts import GroupContextInput
-from audit.proofs import ClauseProof, InSetExpect
-from audit.tools.audit_ir import check_scalar
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
-from documents.original import Original
+from functools import partial
 
+from audit.checker_lib.li.proof_shard_c import CP, CP_FIELDS, CP_INLINE, NA_BLANK, SPECIAL_ALLOWED, STAGE, Proof, control_detail, control_headers, first_sheet, require_rows
+from audit.clauses import clause
+from audit.proofs import EachCriterion, FormFields, InSetExpect, NonEmptyExpect, ReadScope, RowPresence, SingleOption, WrittenValue
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, FormValue, SelectedFields, SelectedRows, open_carrier_workbook
+from audit.tools.layout_extractors import DetailRow
+
+_PLAN = partial(open_carrier_workbook, doc_type=CP)
 _CLASS = "特殊特性分类"
-_CLASSIFICATION = InSetExpect(allowed=SPECIAL_ALLOWED, compact_match=False)
+_STAGE = "控制计划类型"
+_WRITTEN = NonEmptyExpect(blank_tokens=NA_BLANK)
+_HEADER = {name: WrittenValue((), NA_BLANK) if name in CP_INLINE else _WRITTEN for name in CP_FIELDS if name != _STAGE}
+_SPECIAL = InSetExpect(allowed=tuple(x for x in SPECIAL_ALLOWED if x != "NA"), case_insensitive=True)
 
 
-@clause("L08:1", formats=STANDARD_TABLE_FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with open_process_workbook(doc, doc_type=CP) as carrier:
-        proof = Proof(carrier, frozen_text(doc, batch, "L08:1"))
-        if (sheet := first_sheet(proof, CP)) and (checked := control_stages(proof, sheet)) is not None:
-            if checked.keys() == {"生产"}:
-                proof.met(*checked.values())
-            else:
-                selected = "、".join(checked) or "无"
-                proof.fail("控制计划类型", "仅勾选生产或SOP", f"勾选的阶段为“{selected}”", *checked.values(), sheet.region(1, min(60, sheet.ws.max_row)))
-        return proof.finish()
+@clause("L08:1", formats=STANDARD_TABLE_FORMATS, read=_PLAN, obligations=FormFields("理想", {_STAGE: SingleOption(("生产",))}))
+def clause_1(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, FormValue]:
+    return control_headers(carrier, roles)
 
 
-@clause("L08:2", formats=STANDARD_TABLE_FORMATS, field_criteria={_CLASS: _CLASSIFICATION})
-def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with open_process_workbook(doc, doc_type=CP) as carrier:
-        proof = Proof(carrier, frozen_text(doc, batch, "L08:2"))
-        if (
-            (sheet := first_sheet(proof, CP))
-            and (table := control_detail(proof, sheet, (_CLASS,), anchor=("工序名称", _CLASS)))
-            and require_rows(proof, table, "工序名称" if "工序名称" in table.headers else _CLASS)
-        ):
-            for row in table.rows:
-                fact = carrier.translate_fact(table.fact(row, _CLASS))
-                result = check_scalar(fact, _CLASSIFICATION, point_id=proof.point(f"{sheet.ws.title}!R{row}:{_CLASS}"), field=_CLASS, rule_quote=proof.rule_text)
-                proof.target_checks.extend(result.target_checks)
-                proof.outcomes.extend(result.outcomes)
-        return proof.finish()
+def _column(carrier: CarrierWorkbook, rule: str, role: str, *, operation_required: bool) -> SelectedFields:
+    proof = Proof(carrier, rule)
+    sheet = first_sheet(proof, CP)
+    required = ("工序名称", role) if operation_required else (role,)
+    table = control_detail(proof, sheet, required, anchor=("工序名称", role)) if sheet else None
+    if not table or not require_rows(proof, table, "工序名称" if "工序名称" in table.headers else role):
+        return SelectedFields((), tuple(proof.outcomes))
+    entries = []
+    for row in table.rows:
+        if "工序名称" in table.headers and not proof.observe("工序名称", table.fact(row, "工序名称")):
+            continue
+        entries.append((f"{table.sheet.ws.title}!R{row}:{role}", carrier.translate_fact(table.fact(row, role))))
+    return SelectedFields(tuple(entries), tuple(proof.outcomes))
 
 
-@clause("L08:3", formats=STANDARD_TABLE_FORMATS)
-def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with open_process_workbook(doc, doc_type=CP) as carrier:
-        proof = Proof(carrier, frozen_text(doc, batch, "L08:3"))
-        if (sheet := first_sheet(proof, CP)) and (table := control_detail(proof, sheet, (_CLASS, "产品", "过程"), anchor=(_CLASS,))):
-            proof.met(table.area)
-            for fields in table.fields(_CLASS, "产品", "过程"):
-                category, product, process = (fields[name] for name in (_CLASS, "产品", "过程"))
-                if not proof.observe(_CLASS, category) or not filled(raw(category), NA_BLANK):
-                    continue
-                if filled(raw(product), NA_BLANK) or filled(raw(process), NA_BLANK):
-                    proof.met(*fact_sources(category, product, process))
-                elif proof.observe("产品和过程特性", product, process):
-                    proof.fail("产品和过程特性", "为特殊特性填写产品或过程特性", "产品与过程特性均为空", *fact_sources(category, product, process))
-        return proof.finish()
+@clause("L08:2", formats=STANDARD_TABLE_FORMATS, read=_PLAN, obligations=EachCriterion("理想", (_CLASS,), InSetExpect(allowed=SPECIAL_ALLOWED, compact_match=False)))
+def clause_2(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    return _column(carrier, rule, role, operation_required=False)
 
 
-@clause("L08:4", formats=STANDARD_TABLE_FORMATS)
-def clause_4(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with open_process_workbook(doc, doc_type=CP) as carrier:
-        proof = Proof(carrier, frozen_text(doc, batch, "L08:4"))
-        if (sheet := first_sheet(proof, CP)) and (table := control_detail(proof, sheet, (_CLASS, "控制方法"), anchor=(_CLASS,))):
-            proof.met(table.area)
-            for fields in table.fields(_CLASS, "控制方法"):
-                category = fields[_CLASS]
-                if proof.observe(_CLASS, category) and compact(raw(category)).lower() in SPECIAL_CONTROL:
-                    proof.require("控制方法", fields["控制方法"], NA_BLANK)
-        return proof.finish()
+def _special_rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    proof = Proof(carrier, rule)
+    sheet = first_sheet(proof, CP)
+    table = control_detail(proof, sheet, columns, anchor=(_CLASS,)) if sheet else None
+    if not table:
+        return SelectedRows((), tuple(proof.outcomes))
+    if not table.rows:
+        return SelectedRows((), scope=ReadScope(total=0, checked=0, empty_basis="没有填写特殊特性分类的数据行", searched_sources=(table.area,)))
+    rows = tuple((f"{table.sheet.ws.title}!R{r}", DetailRow(r, {field: carrier.translate_fact(table.fact(r, field)) for field in columns}, {})) for r in table.rows)
+    return SelectedRows(rows, tuple(proof.outcomes))
 
 
-@clause("L08:5", formats=STANDARD_TABLE_FORMATS)
-def clause_5(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with open_process_workbook(doc, doc_type=CP) as carrier:
-        proof = Proof(carrier, frozen_text(doc, batch, "L08:5"))
-        field = "频率频次"
-        if (sheet := first_sheet(proof, CP)) and (table := control_detail(proof, sheet, ("工序名称", field), anchor=("工序名称",))) and require_rows(proof, table, "工序名称"):
-            for row in table.rows:
-                if proof.observe("工序名称", table.fact(row, "工序名称")):
-                    proof.require("频率/频次", table.fact(row, field), NA_BLANK)
-        return proof.finish()
+@clause("L08:3", formats=STANDARD_TABLE_FORMATS, read=_PLAN, obligations=RowPresence("理想", ("产品", "过程"), when=(_CLASS, _WRITTEN), written=_WRITTEN))
+def clause_3(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _special_rows(carrier, rule, columns)
 
 
-@clause("L08:6", formats=STANDARD_TABLE_FORMATS)
-def clause_6(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    with open_process_workbook(doc, doc_type=CP) as carrier:
-        proof = Proof(carrier, frozen_text(doc, batch, "L08:6"))
-        if sheet := first_sheet(proof, CP):
-            control_headers(proof, sheet)
-            checked = control_stages(proof, sheet)
-            if checked is not None:
-                if len(checked) == 1:
-                    proof.met(*checked.values())
-                else:
-                    proof.fail("控制计划类型", "在控制计划类型中只勾选一个阶段", f"共勾选{len(checked)}个阶段", *checked.values(), sheet.region(1, min(60, sheet.ws.max_row)))
-        return proof.finish()
+@clause("L08:4", formats=STANDARD_TABLE_FORMATS, read=_PLAN, obligations=RowPresence("理想", ("控制方法",), when=(_CLASS, _SPECIAL), written=_WRITTEN))
+def clause_4(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    return _special_rows(carrier, rule, columns)
+
+
+@clause("L08:5", formats=STANDARD_TABLE_FORMATS, read=_PLAN, obligations=EachCriterion("理想", ("频率频次",), _WRITTEN))
+def clause_5(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    return _column(carrier, rule, role, operation_required=True)
+
+
+@clause("L08:6", formats=STANDARD_TABLE_FORMATS, read=_PLAN, obligations=FormFields("理想", {_STAGE: SingleOption(tuple(STAGE)), **_HEADER}))
+def clause_6(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, FormValue]:
+    return control_headers(carrier, roles)

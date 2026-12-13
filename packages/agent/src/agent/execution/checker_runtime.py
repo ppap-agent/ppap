@@ -8,11 +8,13 @@ import logging
 import shutil
 import tempfile
 import time
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.rule_engine.contracts import Decision
+from audit.engine.runtime import bind_runtime
 from documents.contracts import ConversionArtifact, FileRef
 from documents.conversion import convert_pdf_to_excel_auto
 from documents.excel import load_excel_workbook
@@ -35,6 +37,7 @@ class CheckerRuntime:
         self._cache: dict[Any, Any] = {}
         self._failed: dict[Any, BaseException] = {}
         self._closeables: list[Any] = []
+        self._scan_files = ExitStack()
         self._scratch: Path | None = None
         # Seconds spent preparing readable copies, which no clause or file time limit counts.
         self.paused_seconds = 0.0
@@ -60,8 +63,6 @@ class CheckerRuntime:
         return self._cache[key]
 
     def convert_pdf_to_excel(self, file_ref: FileRef, *, enable_cache: bool = True, spec: Any = None, doc_type: object | None = None) -> ConversionArtifact:
-        if spec is None and not self.allow_model_tools:
-            raise ReadAbort(Decision.UNABLE, "PDF 必须提供本次文件的 PdfSpec")
         spec_key = spec.model_dump_json() if hasattr(spec, "model_dump_json") else repr(spec)
         key = ("pdf_conversion", str(Path(file_ref.location).resolve()), enable_cache, spec_key, str(doc_type))
 
@@ -120,14 +121,26 @@ class CheckerRuntime:
         copy, manifest = self._once(("readable_pdf", digest), prepare)
         return str(copy or source), manifest
 
+    def frozen_pdf(self, version: str, rebuild: Callable[[ExitStack], tuple[str, Manifest]]) -> tuple[str, Manifest]:
+        """One frozen scan per original. Every clause must still match its observations."""
+        return self._once(("frozen_pdf", version), lambda: rebuild(self._scan_files))
+
     def close(self) -> None:
         for item in self._closeables:
             close = getattr(item, "close", None)
             if callable(close):
                 close()
         self._closeables.clear()
+        self._scan_files.close()
         self._cache.clear()
         self._failed.clear()
         if self._scratch is not None:
             shutil.rmtree(self._scratch, ignore_errors=True)
             self._scratch = None
+
+
+@contextmanager
+def verification_runtime() -> Iterator[None]:
+    """Share only this execution's original reads and conversions, without model access."""
+    with closing(CheckerRuntime()) as runtime, bind_runtime(runtime):
+        yield

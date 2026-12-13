@@ -137,14 +137,19 @@ def _text_value(fact: Read[Any]) -> str:
     return "" if fact.raw is None else str(scalar(fact.raw))
 
 
-def rows_with_value(field: str, required: NonEmptyExpect) -> Callable[[Mapping[str, RawFact[Any]]], bool]:
-    """Exclude a row only when its bound discriminator was read and the clause considers it blank."""
+@dataclass(frozen=True)
+class RowFilter:
+    """Only a known discriminator can exclude a row. Unrelated cells do not determine membership."""
 
-    def include(fields: Mapping[str, RawFact[Any]]) -> bool:
-        value = fields[field]
-        return not isinstance(value, Read) or not required.is_violated_by(_text_value(value))
+    roles: tuple[str, ...]
+    accepts: Callable[[Read[Any]], bool]
 
-    return include
+    def includes(self, fields: Mapping[str, RawFact[Any]]) -> bool:
+        return any(not isinstance(value := fields[role], Read) or self.accepts(value) for role in self.roles)
+
+
+def rows_with_value(roles: tuple[str, ...], required: NonEmptyExpect) -> RowFilter:
+    return RowFilter(roles, lambda value: not required.is_violated_by(_text_value(value)))
 
 
 def _bound_check(

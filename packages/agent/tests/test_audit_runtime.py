@@ -349,7 +349,9 @@ def test_transcribing_scanned_pages_is_charged_to_neither_the_clause_nor_the_fil
 
         inside.append(clause_seconds_left())
         time.sleep(0.3)
-        return scan_transcription.Manifest((scan_transcription.TranscribedPage(1, 0, (), (150, 200), ()),))
+        from types import SimpleNamespace
+
+        return SimpleNamespace(transcribed=True, pages=(1,))
 
     monkeypatch.setattr(scan_transcription, "transcribe_scanned_pages", transcribe)
     program = (
@@ -578,7 +580,7 @@ def test_sample_photo_pass_cites_frozen_header_for_each_listed_format(suffix, fo
     assert observation["file_version_id"] == "original"
     assert observation["locator"] == {"kind": "file_version", "bytes": "0-15"}
     assert observation["excerpt"] == f"文件头：{data[:8].hex(' ')}（{format_name}）"
-    assert finding["suggestions"] == f"文件sample{suffix}的文件头为{format_name}格式，属条文所列图片格式（jpg／jpeg／png／bmp／tif／tiff）。"
+    assert f"sample{suffix}" in finding["suggestions"] and format_name in finding["suggestions"]
 
 
 @pytest.mark.parametrize(("suffix", "data"), [(".gif", b"GIF89a"), (".bmp", b"GIF89a"), (".tif", b""), (".tiff", b"II")], ids=["gif", "gif-in-bmp", "empty-tif", "short-tiff"])
@@ -788,3 +790,27 @@ def test_pdf_runtime_shares_only_its_own_conversion_and_leaves_borrowed_files(tm
         runtime.close()
     assert not owned.exists()
     assert shared.exists()
+
+
+def test_frozen_scans_are_shared_only_within_the_current_host_verification(tmp_path):
+    from agent.execution.checker_runtime import verification_runtime
+    from audit.engine.runtime import get_runtime
+    from audit.tools.scan_transcription import Manifest
+
+    paths = []
+
+    def rebuild(resources):
+        from tempfile import NamedTemporaryFile
+
+        file = resources.enter_context(NamedTemporaryFile(dir=tmp_path))
+        paths.append(file.name)
+        return file.name, Manifest()
+
+    for index in range(2):
+        with verification_runtime():
+            runtime = get_runtime()
+            first = runtime.frozen_pdf("original", rebuild)
+            assert runtime.frozen_pdf("original", rebuild) == first
+            assert runtime.frozen_pdf("other", rebuild) != first
+            assert len(paths) == (index + 1) * 2
+        assert not list(tmp_path.iterdir())

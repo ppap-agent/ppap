@@ -6,7 +6,7 @@ from audit.checker_lib.uaes.resources.measurement_comparison import FIELDS, FORM
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, clause
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.proofs import ClauseProof, Met, ReadScope, Undetermined, UnreadGap, Violated, observed_defect
+from audit.proofs import ClauseProof, Met, ReadScope, SignedForm, Undetermined, UnreadGap, Violated, observed_defect
 from audit.tools.audit_diagnostics import visual_field_defect, visual_witnesses
 from audit.tools.locate import form_labels
 from audit.tools.read import FormInputError
@@ -24,10 +24,10 @@ def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, 
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
-@clause("MCMP:1", title="测量比较报告四方签字与供应商印章", formats=FORMATS)
-def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
+@clause("MCMP:1", title="测量比较报告四方签字与供应商印章", formats=FORMATS, obligations=SignedForm(title=TITLE, roles=SIGNERS))
+def clause_1(doc: Original, batch: GroupContextInput, selection: SignedForm) -> PreparedProof:
     try:
-        labels = form_labels(doc, TITLE, SIGNERS, layout=PER_PAGE, rows=WHOLE_SHEET_ROWS, columns=WHOLE_SHEET_COLS)
+        labels = form_labels(doc, selection.title, selection.roles, layout=PER_PAGE, rows=WHOLE_SHEET_ROWS, columns=WHOLE_SHEET_COLS)
     except FormInputError as exc:
         suffix = doc.path.suffix.lower()[1:]
         carrier = "PDF" if suffix == "pdf" else "Excel"
@@ -53,15 +53,15 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
             if labels.inline_labels:
                 quoted = "”“".join(labels.missing)
                 return finish((_gap("missing-label", f"“{quoted}”", "未能从可读取原件确认，图像或未知内容仍需核对", labels.searched),))
-            absent = TITLE if labels.missing == (TITLE,) else "报告底部签署区的" + "、".join(f"“{name}”" for name in labels.missing) + "字段"
+            absent = selection.title if labels.missing == (selection.title,) else "报告底部签署区的" + "、".join(f"“{name}”" for name in labels.missing) + "字段"
             return finish((_gap("missing-label", absent, f"原件文字中未读到；{labels.unread_reason}，需人工复核", labels.searched),))
         located = labels.searched or labels.sources
         return finish(
             tuple(
                 observed_defect(
                     f"missing-label:{label}",
-                    "文件中有测量比较报告，标题写明“测量比较报告”" if label == TITLE else f"报告底部有“{label}”字段，对应区域有签字" + ("并加盖供应商有效印章" if label == "供应商" else ""),
-                    "没有“测量比较报告”标题" if label == TITLE else f"报告底部没有“{label}”字段",
+                    "文件中有测量比较报告，标题写明“测量比较报告”" if label == selection.title else f"报告底部有“{label}”字段，对应区域有签字" + ("并加盖供应商有效印章" if label == "供应商" else ""),
+                    "没有“测量比较报告”标题" if label == selection.title else f"报告底部没有“{label}”字段",
                     _SIGNOFF_QUOTE,
                     located,
                 )
@@ -79,7 +79,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     if not reading.sources:
         return finish((_gap("visual-read", "测量比较报告签署区", "没有可定位的目视依据，需人工复核", ()),))
 
-    checks = [*((f"sign_{index}", name, "签字") for index, name in enumerate(SIGNERS)), ("supplier_seal", "供应商", "供应商有效印章")]
+    checks = [*((f"sign_{index}", name, "签字") for index, name in enumerate(selection.roles)), ("supplier_seal", "供应商", "供应商有效印章")]
     outcomes: list[Violated | Undetermined | Met] = []
     for key, role, mark in checks:
         state = reading.state(key)

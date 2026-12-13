@@ -10,10 +10,10 @@ from typing import Any
 import fitz
 
 from audit.contracts import AuditInput
-from audit.models import EvidenceSource
+from audit.models import EvidenceSource, Locator, PdfPage
 from audit.proofs import ClauseProof, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated, proof_all
 from audit.tools.audit_ir import Read, Unread
-from audit.tools.visual import VisualFactsUnavailable
+from audit.tools.visual import OpticalReads, VisualFactsUnavailable
 
 from .ocr_visual_facts import observe_ocr_scopes
 from .psw_checkbox_evidence import OPTION_MARK_FIELDS
@@ -55,7 +55,7 @@ def _missing_form(point_id: str, label: str, rule_text: str, sources: tuple[Evid
 class _Objects:
     """One execution-local projection; original files and business rules stay fixed."""
 
-    def __init__(self, audit: AuditInput, digest: str, cache: dict, policy: PswPolicy):
+    def __init__(self, audit: AuditInput, digest: str, cache: dict, policy: PswPolicy, optical: OpticalReads):
         self.policy = policy
         from documents.pdf.observations import valid_pdf_bbox
 
@@ -71,7 +71,9 @@ class _Objects:
         self.authorization_ambiguous: set[int] = set()
         self.roles: dict[int, bool | None] = {}
         self.facts: dict[int, dict[str, object]] = {}
-        self.failed_reads: dict[tuple[int, str], Exception] = {}
+        self.optical = optical
+        self.known: dict[tuple[int, str], Read[Any] | Unread | Exception] = cache.setdefault(("psw_fields", audit.audit_id, policy), {})
+        self.page_bounds: dict[int, fitz.Rect] = {}
         self.sources: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.anchors: dict[tuple[int, str], list[tuple[dict, EvidenceSource]]] = {}
         self.bound_count = 0
@@ -84,6 +86,7 @@ class _Objects:
             for number in self.pages:
                 page = document[number - 1]
                 page.set_rotation(0)
+                self.page_bounds[number] = page.rect
                 text = page.get_text()
                 self.roles[number] = _reference_role(text)
                 self.facts[number] = {}
@@ -191,22 +194,51 @@ class _Objects:
         self.sources.append((({"file_version_id": self.audit.audit_id, "source_sha256": self.digest, **locator}, excerpt), kwargs))
 
     def read(self, pages: list[int], fields: dict[str, str]) -> None:
-        from audit.engine.checkers.visual_facts import _pdf_images
-
         selected: dict[str, list[str]] = {}
         for number in pages:
             if self.roles[number] is True:
                 continue
             if number not in self.ambiguous:
                 for field in fields:
-                    if (number, field) in self.failed_reads:
-                        raise self.failed_reads[number, field]
                     if field not in self.facts[number] and not (field.startswith("authorization_") and number in self.authorization_ambiguous):
                         selected.setdefault(field, []).append(f"pdf:{number}")
             if self.roles[number] is None and REFERENCE not in self.facts[number]:
                 selected.setdefault(REFERENCE, []).append(f"pdf:{number}")
         if not selected:
             return
+        requests = [(int(scope.split(":")[1]), field) for field, scopes in selected.items() for scope in scopes]
+        if self.optical.supplied is None:
+            pending: dict[str, list[str]] = {}
+            for page, field in requests:
+                known = self.known.get((page, field))
+                if isinstance(known, Exception):
+                    raise known
+                if known is None:
+                    pending.setdefault(field, []).append(f"pdf:{page}")
+            if pending:
+                self.observe(pending, fields)
+        for page, field in requests:
+            known = self.known.get((page, field))
+            item = self.optical.bind(field, self.on_page(page), known if isinstance(known, (Read, Unread)) else None)
+            value = item.raw if isinstance(item, Read) else None
+            self.facts[page][field] = value
+            if item.source is not None:
+                self.anchors[page, field] = [({"observed_value": value}, item.source)]
+            if field == REFERENCE:
+                self.roles[page] = value
+
+    def on_page(self, page: int):
+        def accepts(loc: Locator) -> bool:
+            if not isinstance(loc, PdfPage) or loc.page != page or not loc.region or None in loc.region:
+                return False
+            rect = fitz.Rect(loc.region)
+            return not rect.is_empty and self.page_bounds[page].contains(rect)
+
+        return accepts
+
+    def observe(self, selected: dict[str, list[str]], fields: dict[str, str]) -> None:
+        from audit.engine.checkers.visual_facts import _pdf_images
+
         needed = {field: _REFERENCE_DESCRIPTION if field == REFERENCE else fields[field] for field in selected}
         numbers = sorted({int(scope.split(":")[1]) for scopes in selected.values() for scope in scopes})
         if len(numbers) > 10:
@@ -215,22 +247,21 @@ class _Objects:
         images, context = _pdf_images(self.audit, numbers, self.digest, regions)
         sources = []
         try:
-            observed = observe_ocr_scopes(images, needed, lambda *a, **kw: sources.append((a, kw)), field_scopes=selected, context_by_scope=context, request_cache=self.cache)
+            observed = observe_ocr_scopes(
+                images, needed, lambda raw, excerpt, *, visual=False: sources.append((raw, excerpt, visual)), field_scopes=selected, context_by_scope=context, request_cache=self.cache
+            )
         except Exception as exc:
             for field, scopes in selected.items():
                 for scope in scopes:
-                    self.failed_reads[int(scope.split(":")[1]), field] = exc
+                    self.known[int(scope.split(":")[1]), field] = exc
             raise
-        for scope, values in observed.items():
-            number = int(scope.split(":")[1])
-            self.facts[number].update(values)
-        self.sources.extend(source for source in sources if source not in self.sources)
-        self.bind_sources()
-        for scope, values in observed.items():
-            if REFERENCE in values:
+        located = located_pdf_observations(self.audit, self.digest, sources)
+        for field, scopes in selected.items():
+            for scope in scopes:
                 page = int(scope.split(":")[1])
-                role = self.field(page, REFERENCE)
-                self.roles[page] = role.raw if isinstance(role, Read) and isinstance(role.raw, bool) else None
+                value = observed.get(scope, {}).get(field)
+                anchors = [(raw, source) for raw, source in located if raw["page"] == page and raw.get("fact") == field]
+                self.known[page, field] = self.located(page, value, anchors)
 
     def bind_sources(self) -> None:
         new = self.sources[self.bound_count :]
@@ -245,6 +276,10 @@ class _Objects:
     def observed(self, page: int, field: str) -> Read[Any] | Unread:
         value = self.facts[page].get(field)
         anchors = self.anchors.get((page, field), ())
+        return self.located(page, value, anchors)
+
+    @staticmethod
+    def located(page: int, value: object, anchors) -> Read[Any] | Unread:
         for raw, source in anchors:
             if value is not None and raw.get("observed_value") == value:
                 return Read(value, source)
@@ -395,7 +430,7 @@ class _Objects:
         return self.aggregate(rule_no, rule_text, authorization, today=today)
 
 
-def prove_psw_pdf_rule(audit: AuditInput, rule_no: int, *, rule_text: str, cache: dict, policy: PswPolicy, today: date | None = None) -> ClauseProof:
+def prove_psw_pdf_rule(audit: AuditInput, rule_no: int, *, rule_text: str, cache: dict, policy: PswPolicy, today: date | None = None, optical: OpticalReads | None = None) -> ClauseProof:
     """Evaluate all PDF objects through one source-located scope boundary."""
     from audit.engine.checkers.visual_facts import _source_identity
 
@@ -403,11 +438,9 @@ def prove_psw_pdf_rule(audit: AuditInput, rule_no: int, *, rule_text: str, cache
     if path.suffix.lower() != ".pdf" or not path.is_file():
         raise VisualFactsUnavailable("未取得本轮 PDF 原件。")
     digest = _source_identity(audit, cache)
-    key = ("psw_objects", audit.audit_id, digest, policy)
-    if key not in cache:
-        cache[key] = _Objects(audit, digest, cache, policy)
-    objects = cache[key]
-    # Single and multiple PDF warrants use the same object/source boundary.
+    objects = _Objects(audit, digest, cache, policy, optical or OpticalReads(audit.audit_id, None))
+    if optical is not None and optical.supplied is not None:
+        return objects.evaluate(rule_no, rule_text, today=today)
     from documents.ocr.env import ocr_policy_identity
 
     identity = ("ocr_policy", audit.audit_id)

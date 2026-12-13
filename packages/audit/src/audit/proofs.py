@@ -8,24 +8,29 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
-from pydantic import Field, field_validator, model_serializer, model_validator
+from pydantic import Field, JsonValue, StrictBool, StrictStr, field_validator, model_serializer, model_validator
 
 from audit.clause_execution import record_checkpoint
 from audit.engine.checkers.date_utils import deadline_values, normalize_excel_date
 from audit.models import Artifact, EvidenceSource, ExcelRange, Locator, _Text
 from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width, split_tokens
-from audit.tools.measurement_formula import BoundFormula, BoundOperands
+from audit.tools.measurement_formula import BoundFormula, BoundOperands, MeasurementFormula
+from audit.tools.pfmea_scores import PfmeaScoreFormula
 from audit.tools.quantity_ir import same_spec_text
+from audit.tools.row_calculation import Ratio, RoundedProduct
 
 if TYPE_CHECKING:
     from documents.original import Original
 
     from audit.contracts import GroupContextInput
+    from audit.engine.checkers.psw_visual_evidence import PswPolicy
+    from audit.kinds import PpapDocumentType
     from audit.tools.audit_ir import Read
+    from audit.tools.binary import FileHeader
 
 
 MergeScope = Literal["clause", "file", "batch"]
@@ -762,7 +767,34 @@ class DiagramPage(Artifact):
     link: DiagramLink | None
 
 
+class OpticalField(Artifact):
+    """One field observed at a visual source, independent of the clause verdict."""
+
+    name: _Text
+    value: StrictBool | StrictStr | None
+    source: EvidenceSource
+
+
+class TextReading(Artifact):
+    """The selector fixes the operation and ordered input spans. Only the typed observations come from the model."""
+
+    operation: _Text
+    spans: dict[str, StrictStr] | StrictStr
+    facts: dict[str, JsonValue]
+
+
+class ImageReading(Artifact):
+    """The original selector owns the image positions and the output schema."""
+
+    operation: _Text
+    frames: tuple[EvidenceSource, ...] = Field(min_length=1)
+    facts: dict[str, JsonValue]
+
+
 class ClauseProof(Artifact):
+    image_readings: tuple[ImageReading, ...] = Field(default=(), exclude_if=lambda items: not items)
+    text_readings: tuple[TextReading, ...] = Field(default=(), exclude_if=lambda items: not items)
+    optical_fields: tuple[OpticalField, ...] = Field(default=(), exclude_if=lambda fields: not fields)
     diagram_pages: tuple[DiagramPage, ...] = Field(default=(), exclude_if=lambda pages: not pages)
     relation_checks: tuple[RelationCheckpoint, ...] = ()
     target_checks: tuple[TargetCheckpoint, ...] = ()
@@ -1049,103 +1081,621 @@ def _select_alternative(alternatives: tuple[ClauseProof, ...], point_id: str, re
         scope=merged,
         sources=sources,
     )
-    return ClauseProof(outcomes=(Violated(defect=defect),), scope=merged)
+    # Each alternative has a counterexample. Keep the limits of the readings without reopening the choice.
+    notes = tuple(dict.fromkeys(note for alternative in alternatives for note in alternative.notes))
+    return ClauseProof(outcomes=(Violated(defect=defect),), scope=merged, notes=notes)
 
 
 @dataclass(frozen=True)
 class SearchHit:
-    source: EvidenceSource
+    sources: tuple[EvidenceSource, ...]
     description: str
 
 
 @dataclass(frozen=True)
 class ClosedSearch:
-    """A failed existential needs the actual regions searched and a description of what was absent."""
-
     regions: tuple[EvidenceSource, ...]
-    absent: Mapping[str, str]
-    description: str
+    observation: str
+    description: str = ""
 
     def __post_init__(self) -> None:
         if not self.regions:
             raise ValueError("missing_search_regions")
 
 
+SearchResult = SearchHit | ClosedSearch | tuple[UnreadGap, ...]
+
+
 @dataclass(frozen=True)
 class SearchFacts:
-    hits: Mapping[str, SearchHit]
-    remainder: ClosedSearch | tuple[Undetermined, ...] = ()
+    results: Mapping[str, SearchResult]
     diagram_pages: tuple[DiagramPage, ...] = ()
+    scope: ReadScope | None = None
+
+
+@dataclass(frozen=True)
+class SearchRole:
+    point_id: str
+    rule_quote: str
+    requirement: str
+
+
+@dataclass(frozen=True)
+class FileFormat:
+    """A header shorter than the rule requires cannot establish the encoding."""
+
+    minimum_bytes: int
+    encodings: frozenset[str]
+    incomplete: SearchRole
+    unsupported: SearchRole
+
+    def prove(self, header: FileHeader, name: str) -> ClauseProof:
+        sources = (header.source,)
+        scope = ReadScope(total=1, checked=1, searched_sources=sources)
+        if header.size < self.minimum_bytes:
+            role = self.incomplete
+            reason = f"文件{name}为{header.size}字节，文件头不足{self.minimum_bytes}字节，无法判型"
+        elif header.format in self.encodings:
+            return ClauseProof(outcomes=(Met(witnesses=sources, summary=f"文件{name}的文件头为{header.format}格式，符合条文要求"),), scope=scope)
+        else:
+            role = self.unsupported
+            reason = f"文件{name}的文件头为{header.description}，不属条文允许的格式"
+            if header.embedded:
+                reason += f"，该容器内含{header.embedded}个图像对象"
+        defect = ScopeDefect(point_id=role.point_id, requirement=role.requirement, observation=reason, rule_quote=role.rule_quote, scope=scope, sources=sources)
+        return ClauseProof(outcomes=(Violated(defect=defect),), scope=scope)
 
 
 @dataclass(frozen=True)
 class SearchCriterion:
-    """Each named requirement needs one match. One original site may establish several requirements."""
+    """Each role needs a witness, its own completed negative search or an explicit gap."""
 
-    prefix: str
-    rule_quote: str
-    requirements: Mapping[str, str]
+    roles: Mapping[str, SearchRole]
+    one_of: SearchRole | None = None
 
     def __post_init__(self) -> None:
-        if not self.requirements:
-            raise ValueError("empty_search_requirements")
-        object.__setattr__(self, "requirements", MappingProxyType(dict(self.requirements)))
+        if not self.roles or len({r.point_id for r in self.roles.values()}) != len(self.roles):
+            raise ValueError("distinct_search_roles_required")
+        object.__setattr__(self, "roles", MappingProxyType(dict(self.roles)))
+
+    @classmethod
+    def group(cls, prefix: str, quote: str, requirements: Mapping[str, str]) -> Self:
+        return cls({key: SearchRole(f"{prefix}:{key}", quote, label) for key, label in requirements.items()})
 
     def prove(self, facts: SearchFacts) -> ClauseProof:
-        if facts.hits.keys() - self.requirements.keys():
-            raise ValueError("invalid_search_requirement")
-        missing = [name for name in self.requirements if name not in facts.hits]
-        remainder = facts.remainder
-        outcomes: list[PointOutcome] = []
-        notes: tuple[str, ...] = ()
-        if isinstance(remainder, ClosedSearch):
-            if set(missing) != remainder.absent.keys():
-                raise ValueError("inconsistent_search_result")
-            scope = ReadScope(total=len(remainder.regions), checked=len(remainder.regions), searched_sources=remainder.regions)
-            for name in missing:
-                outcomes.append(
-                    Violated(
-                        defect=ScopeDefect(
-                            point_id=f"{self.prefix}:{name}",
-                            rule_quote=self.rule_quote,
-                            requirement=self.requirements[name],
-                            observation=remainder.absent[name],
-                            sources=remainder.regions,
-                            scope=scope,
-                        )
-                    )
-                )
-            notes = (remainder.description,)
-        elif bool(missing) != bool(remainder):
+        if facts.results.keys() != self.roles.keys():
             raise ValueError("unaccounted_search_requirement")
-        else:
-            outcomes.extend(remainder)
-        for name in self.requirements:
-            if hit := facts.hits.get(name):
-                outcomes.append(Met(point_id=f"{self.prefix}:{name}", witnesses=(hit.source,), summary=hit.description))
-        return ClauseProof(outcomes=tuple(outcomes), notes=notes, diagram_pages=facts.diagram_pages)
+        proofs = [self._role(role, facts.results[key]) for key, role in self.roles.items()]
+        if self.one_of:
+            return proof_any(*proofs, point_id=self.one_of.point_id, requirement=self.one_of.requirement, rule_quote=self.one_of.rule_quote, scope=facts.scope)
+        outcomes = tuple(dict.fromkeys(item for proof in proofs for item in proof.outcomes))
+        notes = tuple(dict.fromkeys(note for proof in proofs for note in proof.notes))
+        return ClauseProof(outcomes=outcomes, notes=notes, diagram_pages=facts.diagram_pages)
 
-    def covers(self, proof: ClauseProof) -> bool:
-        if proof.fact_questions or proof.fact_evaluation or proof.composition or proof.target_checks or proof.relation_checks:
-            return False
-        remaining = {f"{self.prefix}:{name}": requirement for name, requirement in self.requirements.items()}
-        for outcome in proof.outcomes:
-            if isinstance(outcome, Met) and outcome.point_id and len(outcome.witnesses) == 1:
-                if remaining.pop(outcome.point_id, None) is None:
-                    return False
-            elif isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect):
-                defect = outcome.defect
-                if remaining.pop(defect.point_id, None) != defect.requirement or defect.rule_quote != self.rule_quote:
-                    return False
-            elif not isinstance(outcome, Undetermined):
-                return False
-        return bool(remaining) == (proof.status == "UNABLE")
+    @staticmethod
+    def _role(role: SearchRole, result: SearchResult) -> ClauseProof:
+        if isinstance(result, SearchHit):
+            return ClauseProof(outcomes=(Met(point_id=role.point_id, witnesses=result.sources, summary=result.description),))
+        if isinstance(result, ClosedSearch):
+            scope = ReadScope(total=len(result.regions), checked=len(result.regions), searched_sources=result.regions)
+            defect = ScopeDefect(point_id=role.point_id, rule_quote=role.rule_quote, requirement=role.requirement, observation=result.observation, sources=result.regions, scope=scope)
+            return ClauseProof(outcomes=(Violated(defect=defect),), notes=(result.description,) if result.description else ())
+        if not result:
+            raise ValueError("missing_search_gap")
+        return ClauseProof(outcomes=tuple(Undetermined(gap=gap) for gap in result))
+
+
+@dataclass(frozen=True)
+class OperationCoverage:
+    """Every PFD operation must occur in the target, or match the marked operations in both directions."""
+
+    customer: str
+    target: Literal["控制计划", "PFMEA"]
+    marks: tuple[frozenset[str], frozenset[str]] | None = None
+
+
+class WarrantCheck(IntEnum):
+    COMPANY_SEAL = 3
+    SIGNATURE_AND_SEAL = 5
+    SUBMISSION_REASON = 7
+    DISPOSITION_AND_RESULTS = 8
+    APPROVAL_DATE = 9
+    APPROVAL_COMMENTS = 10
+
+
+@dataclass(frozen=True)
+class Warrant:
+    policy: PswPolicy
+    requirement: WarrantCheck
+
+    @property
+    def customer(self) -> str:
+        return self.policy.customer
+
+
+@dataclass(frozen=True)
+class ReportSeal:
+    customer: str
+    description: str
+
+
+@dataclass(frozen=True)
+class ManualComparison:
+    customer: str
+    target_fields: tuple[str, ...]
+    flow_fields: tuple[str, ...]
+    question: str
+    rule_quote: str
+
+
+@dataclass(frozen=True)
+class SingleMark:
+    customer: str
+    label: str
+    marks: str
+
+    def accepts(self, text: str) -> bool:
+        return sum(char in self.marks for char in text) == 1
+
+
+@dataclass(frozen=True)
+class PhasePictures:
+    customer: str
+    phases: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class FixtureList:
+    customer: str
+    stop_after_empty: int | None
+    require_numbered_row: bool
+
+
+@dataclass(frozen=True)
+class AttachmentConclusion:
+    customer: str
+    mark: Literal["adjacent", "same_cell"]
+
+    def triggered(self, text: str) -> bool:
+        words = ("不合格", "未完成", "非完成")
+        checks = "√✔☑✅"
+        if self.mark == "same_cell":
+            return any(word in text for word in words) and any(mark in text for mark in checks)
+        compact = "".join(text.split())
+        return any(mark + word in compact or any(word + sep + mark in compact for sep in ("", "(", "（")) for word in words for mark in checks)
+
+
+@dataclass(frozen=True)
+class FollowingStep:
+    customer: str
+    field: str
+    trigger: tuple[str, ...]
+    required: tuple[str, ...]
+
+    def needs_next(self, name: str) -> bool:
+        return any(word in name for word in self.trigger) and not self.satisfied(name)
+
+    def satisfied(self, name: str) -> bool:
+        return any(word in name for word in self.required)
+
+
+@dataclass(frozen=True)
+class StageSelection:
+    customer: str
+    stage: Literal["production"]
+    max_distance: int
+
+
+@dataclass(frozen=True)
+class PfmeaCoverage:
+    customer: str
+    compare: Literal["classification", "measures"]
+
+
+@dataclass(frozen=True)
+class ListCoverage:
+    customer: str
+    comparison: RelationCriterion | None = None
+
+
+ObservedSearch = FollowingStep | StageSelection | PfmeaCoverage | ListCoverage | Warrant | ManualComparison | ReportSeal | SingleMark | PhasePictures | FixtureList | AttachmentConclusion
+
+
+@dataclass(frozen=True)
+class ReportLimits:
+    fields: Mapping[str, BoundsCriterion]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
+
+
+@dataclass(frozen=True)
+class ResultsOrPlan:
+    cpk: Decimal
+    ppk: Decimal
+    alternatives: tuple[str, ...]
+
+    @property
+    def targets(self) -> tuple[tuple[str, Decimal], ...]:
+        return (("Cpk", self.cpk), ("Ppk", self.ppk))
+
+
+@dataclass(frozen=True)
+class DirectoryCoverage:
+    records: Literal["special", "process"]
+    quote: str
+
+
+@dataclass(frozen=True)
+class DrawingCoverage:
+    document_types: tuple[str, ...]
+    metrics: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PlanCoverage:
+    fields: Mapping[str, str]
+    control_plan: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
+
+
+@dataclass(frozen=True)
+class StudyCoverage:
+    fields: Mapping[str, ConditionalCriterion]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
+
+    def bound(self, role: str) -> BoundsCriterion:
+        limit = self.fields[role].criterion
+        if not isinstance(limit, BoundsCriterion):
+            raise TypeError("expected_study_limit")
+        return limit
+
+
+@dataclass(frozen=True)
+class FeatureStudies(StudyCoverage):
+    plan: str
+    control: str
+    alternatives: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class IndependentStudy:
+    source: str
+    cardinality: Literal["one", "all"]
+
+
+@dataclass(frozen=True)
+class ApprovalRoute:
+    vetoes: tuple[str, ...]
+    signers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class WarrantFields:
+    required: tuple[tuple[str, str], ...]
+    exclusive: tuple[str, str]
+
+
+@dataclass(frozen=True)
+class Endorsement:
+    signature: tuple[str, str]
+    advisory: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class SelectedOptions:
+    field: tuple[str, str]
+    count: Literal["one", "at_least_one"]
+
+
+@dataclass(frozen=True)
+class WarrantResults:
+    area: tuple[str, str]
+    results: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class PartIdentity:
+    counterpart: PpapDocumentType
+    number: tuple[str, str]
+    name: tuple[str, str]
+
+
+@dataclass(frozen=True)
+class SampleColumns:
+    report: str
+    multiple: int
+    approvals: tuple[str, ...]
+    names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ReportResults:
+    reports: tuple[str, ...]
+    exemptible: tuple[str, ...]
+    exemptions: tuple[str, ...]
+    accepted: frozenset[str]
+    rejected: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ReportSignatures:
+    reports: tuple[str, ...]
+    exemptible: tuple[str, ...]
+    exemptions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class IndexedDrawing:
+    aliases: tuple[str, ...]
+    comparison: RelationCriterion
+    report: str
+
+
+@dataclass(frozen=True)
+class SignedForm:
+    title: str
+    roles: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Accreditation:
+    deadline: tuple[str, ...]
+    reports: tuple[str, ...]
+    marks: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class RequiredColumns:
+    header: tuple[tuple[str, tuple[str, ...]], ...]
+    record: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+@dataclass(frozen=True)
+class RequiredSignatures:
+    mandatory: tuple[str, ...]
+    when_present: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DrawingIdentity:
+    project: tuple[str, ...]
+    number: tuple[str, ...]
+    name: tuple[str, ...]
+    drawings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ProcessTrace:
+    number: tuple[str, ...]
+    charts: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RiskScores:
+    roles: Mapping[str, str]
+    bounds: BoundsCriterion
+
+
+@dataclass(frozen=True)
+class FeatureSources:
+    documents: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OperationSources:
+    aliases: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StageTrace:
+    stages: tuple[tuple[str, tuple[str, ...]], ...]
+    carriers: tuple[str, ...]
+    specification: str
+
+    def stage(self, text: str) -> str | None:
+        return next((stage for stage, words in self.stages if any(word in text for word in words)), None)
+
+
+@dataclass(frozen=True)
+class ProductionPlan:
+    stage: Literal["production"]
+    stamp: str
+
+
+@dataclass(frozen=True)
+class CapabilityControl:
+    names: tuple[str, ...]
+    fields: tuple[str, ...]
+    methods: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RevisionHistory:
+    header: tuple[tuple[str, tuple[str, ...]], ...]
+    drawings: tuple[str, ...]
+    blanks: frozenset[str]
+
+
+@dataclass(frozen=True)
+class PlanCounterparts:
+    required: tuple[str, str, str]
+    identity: tuple[RelationCriterion, ...]
+
+
+@dataclass(frozen=True)
+class OutgoingInspection:
+    operations: tuple[str, ...]
+    identity: RelationCriterion
+
+
+@dataclass(frozen=True)
+class AuditTests:
+    features: tuple[str, ...]
+    controls: tuple[str, ...]
+    identity: RelationCriterion
+
+
+@dataclass(frozen=True)
+class DrawingFeatures:
+    columns: tuple[str, ...]
+    unique: bool
+
+
+@dataclass(frozen=True)
+class SamplingPlan:
+    plan: str
+    blanks: frozenset[str]
+
+
+@dataclass(frozen=True)
+class PackagingContent:
+    sections: tuple[str, ...]
+    signers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MaterialSources:
+    drawings: tuple[str, ...]
+    reports: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FormColumns:
+    form: str
+    columns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DeliveryRecord:
+    form: str
+    changes: str
+    columns: tuple[str, ...]
+    required: NonEmptyExpect
+    condition: str
+
+
+@dataclass(frozen=True)
+class SignedHeader:
+    fields: tuple[str, ...]
+    signatures: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class FeatureRecords:
+    fields: tuple[tuple[str, tuple[str, ...]], ...]
+    ordinary: frozenset[str]
+
+
+@dataclass(frozen=True)
+class FeatureMatching:
+    names: tuple[str, ...]
+    ordinary: frozenset[str]
+    levels: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class OrderSignatures:
+    imprints: tuple[str, ...]
+    signers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TrialApproval:
+    areas: tuple[str, ...]
+    routing: tuple[str, ...]
+    choices: tuple[tuple[str, str, str], ...]
+    roles: tuple[str, ...]
+    minimum: int
+    baselines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FeatureLegend:
+    columns: tuple[str, ...]
+    mark: re.Pattern[str]
+    legend: re.Pattern[str]
+
+
+@dataclass(frozen=True)
+class InspectionSymbols:
+    integrated: re.Pattern[str]
+    inspection: str
+
+
+@dataclass(frozen=True)
+class ControlledImprint:
+    text: str
+    field: str
+
+
+@dataclass(frozen=True)
+class TraceableAreas:
+    areas: tuple[tuple[str, tuple[str, ...]], ...]
+    marks: Mapping[str, str]
+
+
+FactCriterion = (
+    SampleColumns
+    | ReportResults
+    | ReportSignatures
+    | IndexedDrawing
+    | SignedForm
+    | Accreditation
+    | RequiredColumns
+    | RequiredSignatures
+    | DrawingIdentity
+    | ProcessTrace
+    | RiskScores
+    | FeatureSources
+    | OperationSources
+    | StageTrace
+    | ProductionPlan
+    | CapabilityControl
+    | RevisionHistory
+    | PlanCounterparts
+    | OutgoingInspection
+    | AuditTests
+    | DrawingFeatures
+    | SamplingPlan
+    | PackagingContent
+    | MaterialSources
+    | FormColumns
+    | DeliveryRecord
+    | SignedHeader
+    | FeatureRecords
+    | FeatureMatching
+    | OrderSignatures
+    | TrialApproval
+    | FeatureLegend
+    | InspectionSymbols
+    | ControlledImprint
+    | TraceableAreas
+    | WarrantFields
+    | Endorsement
+    | SelectedOptions
+    | WarrantResults
+    | PartIdentity
+    | ApprovalRoute
+    | IndependentStudy
+    | PlanCoverage
+    | StudyCoverage
+    | ReportLimits
+    | ResultsOrPlan
+    | DirectoryCoverage
+    | DrawingCoverage
+)
 
 
 @dataclass(frozen=True)
 class BoundSearch:
-    criterion: SearchCriterion
-    select: Callable[[Original, GroupContextInput, tuple[DiagramPage, ...]], SearchFacts]
+    criterion: SearchCriterion | OperationCoverage | ObservedSearch | FactCriterion
+    reselect: Callable[[Original, GroupContextInput, ClauseProof], ClauseProof | None]
+    fields: Mapping[str, FieldCriterion] | None = None
 
 
 FieldCriterion = ScalarCriterion | RelationCriterion | tuple[ScalarCriterion | RelationCriterion, ...]
@@ -1170,6 +1720,19 @@ class ContainsDigit:
 
 
 @dataclass(frozen=True)
+class WrittenValue:
+    """A value must differ from its label. References alone do not specify a quantity."""
+
+    labels: tuple[str, ...]
+    blank_tokens: tuple[str, ...]
+    references: tuple[str, ...] = ()
+
+    def accepts(self, raw: object) -> bool:
+        text = compact(raw).rstrip(":：")
+        return not is_blank_token(text, blank_tokens=(*self.blank_tokens, *self.labels)) and (not any(word in text for word in self.references) or any(char.isdecimal() for char in text))
+
+
+@dataclass(frozen=True)
 class DelimitedPair:
     separator: str
     left: str
@@ -1182,6 +1745,26 @@ class DelimitedPair:
             return code.isascii() and code.isalnum() and bool(name)
         parts = value.split(self.separator)
         return len(parts) == 2 and all(part.strip() for part in parts)
+
+
+@dataclass(frozen=True)
+class CellSearch:
+    """One matching value in the selected cells suffices. Absence requires a closed search."""
+
+    customer: str
+    field: str
+    requirement: str
+    pattern: re.Pattern[str]
+
+    unit: Literal["line", "cell"] = "line"
+
+    def matches(self, text: str) -> bool:
+        if self.unit == "cell":
+            return self.pattern.search(text) is not None
+        return any(self.pattern.search("".join(line.split())) for line in text.splitlines())
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
 
 
 @dataclass(frozen=True)
@@ -1200,11 +1783,38 @@ class TriggeredColumn:
 
 
 @dataclass(frozen=True)
+class SingleOption:
+    """Exactly one marked option, from the declared alternatives."""
+
+    allowed: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PictureColumn:
+    sheets: Literal["all", "any"]
+
+
+@dataclass(frozen=True)
+class Signature:
+    picture_alone: bool
+    prompt_words: tuple[str, ...]
+
+    def is_prompt(self, value: str) -> bool:
+        return "签名" in value and any(word in value for word in self.prompt_words)
+
+
+@dataclass(frozen=True)
+class HistoryDate:
+    endpoint: Literal["first", "last"]
+    blank_tokens: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class FormFields:
-    """One fact per declared role. The reader cannot shrink the set of fields."""
+    """One or more occurrences per declared role. The reader cannot shrink the set of fields."""
 
     customer: str
-    fields: Mapping[str, NonEmptyExpect | InSetExpect | DelimitedPair]
+    fields: Mapping[str, NonEmptyExpect | InSetExpect | DelimitedPair | SingleOption | WrittenValue | PictureColumn | Signature | HistoryDate]
 
     def __post_init__(self) -> None:
         if not self.fields:
@@ -1212,7 +1822,7 @@ class FormFields:
         object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
-        return {key: value for key, value in self.fields.items() if not isinstance(value, DelimitedPair)}
+        return {key: value for key, value in self.fields.items() if isinstance(value, (NonEmptyExpect, InSetExpect))}
 
 
 @dataclass(frozen=True)
@@ -1235,16 +1845,31 @@ class FilledGrid:
 
 
 @dataclass(frozen=True)
+class KeyedColumn:
+    """One value per physical row with an applicable key, including merged continuations."""
+
+    customer: str
+    key: str
+    field: str
+    predicate: BoundsCriterion | InSetExpect
+    end: Literal["first_blank", "sheet_end"]
+    skip_keys: tuple[str, ...] = ()
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {self.field: self.predicate}
+
+
+@dataclass(frozen=True)
 class EachCriterion:
     """Apply one frozen predicate to every occurrence selected from a table."""
 
     customer: str
     subjects: tuple[str, ...]
-    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect | DecimalPlaces | Marked | ContainsDigit | DelimitedPair
+    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect | DecimalPlaces | Marked | ContainsDigit | WrittenValue | DelimitedPair
     field: str | None = None
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
-        if isinstance(self.predicate, (DecimalPlaces, Marked, ContainsDigit, DelimitedPair)):
+        if isinstance(self.predicate, (DecimalPlaces, Marked, ContainsDigit, WrittenValue, DelimitedPair)):
             return {}
         return dict.fromkeys(self.fields, self.predicate)
 
@@ -1269,13 +1894,129 @@ class RowCondition:
 
 
 @dataclass(frozen=True)
+class TextPattern:
+    pattern: re.Pattern[str]
+    requirement: str
+
+    def accepts(self, text: str) -> bool:
+        return self.pattern.fullmatch("".join(text.split())) is not None
+
+
+@dataclass(frozen=True)
+class LineItems:
+    """A grouped entry has one line per serial and, if specified, per name."""
+
+    serial: str
+    written: NonEmptyExpect
+    count_names: bool = False
+
+    @staticmethod
+    def count(value: object) -> int:
+        return sum(bool(line.strip()) for line in str(value).splitlines()) if value is not None else 0
+
+
+@dataclass(frozen=True)
+class ColumnReferences:
+    """Each reference must resolve to a key in its own table."""
+
+    customer: str
+    key: str
+    field: str
+    token: re.Pattern[str]
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
+
+
+@dataclass(frozen=True)
+class SampleRequired:
+    """At least one numeric reading and a blank or zero nominal."""
+
+    directions: InSetExpect
+
+
+@dataclass(frozen=True)
+class ExplicitMethod:
+    rejected: frozenset[str]
+
+
+@dataclass(frozen=True)
+class QualitativeTools:
+    allowed: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class InspectionRows:
+    """One obligation per inspection record. The predicate fixes the section and empty-set semantics."""
+
+    customer: str
+    check: Literal["tolerance", "distinct"] | ExplicitMethod | QualitativeTools | InSetExpect
+
+    @property
+    def section(self) -> str | None:
+        if isinstance(self.check, ExplicitMethod):
+            return None
+        return "非尺寸" if isinstance(self.check, InSetExpect) else "尺寸"
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        if isinstance(self.check, ExplicitMethod):
+            return ("供方检查方法/检查工具",)
+        return ("检查数据", "判定结果", "判定标准") if self.check == "tolerance" else ("检查数据", "判定结果")
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {"检查数据": self.check} if isinstance(self.check, InSetExpect) else {}
+
+
+@dataclass(frozen=True)
+class RowMeasurements:
+    """The same selected series supplies every operand, including non-leading samples."""
+
+    customer: str
+    check: SampleRequired | MeasurementFormula
+    directions: InSetExpect | None = None
+    target_sheets: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        calculated = isinstance(self.check, MeasurementFormula) and self.check.kind != "tolerance_interval"
+        if calculated != (self.directions is not None):
+            raise ValueError("calculated_metric_requires_directions")
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        if isinstance(self.check, SampleRequired):
+            return ("测点号", "主要控制方向", "名义值", "测量偏差值", "Centering")
+        common = ("测点号", "上公差", "下公差", "测量偏差值", "Centering")
+        if self.check.kind == "tolerance_interval":
+            return (*common, "名义值")
+        return (*common, "主要控制方向", "名义值" if self.check.kind == "centering" else "Range")
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        if isinstance(self.check, SampleRequired):
+            return {}
+        field = {"tolerance_interval": "测量偏差值", "centering": "Centering", "normalized_range": "Range"}[self.check.kind]
+        return {field: self.check}
+
+
+@dataclass(frozen=True)
+class MagnitudeLimit:
+    maximum: Decimal
+    warn_above: Decimal
+    allowed_tokens: tuple[str, ...] = ()
+
+    @property
+    def bounds(self) -> BoundsCriterion:
+        return BoundsCriterion(unit="无量纲", lower=-self.maximum, upper=self.maximum, allowed_tokens=self.allowed_tokens)
+
+
+@dataclass(frozen=True)
 class EachRow:
     """Check every selected row, optionally when any of its guard fields matches."""
 
     customer: str
     key: str
     fields: tuple[str, ...]
-    predicate: InSetExpect | NonEmptyExpect | BoundsCriterion | DecimalPlaces | ExactlyOne
+    predicate: InSetExpect | NonEmptyExpect | BoundsCriterion | MagnitudeLimit | DecimalPlaces | ExactlyOne | TextPattern | LineItems
     when: RowCondition | None = None
 
     def __post_init__(self) -> None:
@@ -1284,14 +2025,19 @@ class EachRow:
 
     @property
     def columns(self) -> tuple[str, ...]:
-        return self.key, *(self.when.fields if self.when else ()), *self.fields
+        guards = self.when.fields if self.when else ()
+        serial = (self.predicate.serial,) if isinstance(self.predicate, LineItems) else ()
+        return self.key, *serial, *(name for name in guards if name != self.key and name not in self.fields), *self.fields
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
         declarations: dict[str, FieldCriterion] = {}
         if self.when and self.when.required:
             declarations.update(dict.fromkeys(self.when.fields, self.when.required))
-        if not isinstance(self.predicate, (DecimalPlaces, ExactlyOne)):
-            declarations.update(dict.fromkeys(self.fields, ConditionalCriterion(self.predicate) if self.when else self.predicate))
+        expected = self.predicate.written if isinstance(self.predicate, LineItems) else self.predicate
+        if isinstance(expected, MagnitudeLimit):
+            expected = expected.bounds
+        if not isinstance(expected, (DecimalPlaces, ExactlyOne, TextPattern)):
+            declarations.update(dict.fromkeys(self.fields, ConditionalCriterion(expected) if self.when else expected))
         return declarations
 
 
@@ -1335,6 +2081,8 @@ class RowPresence:
     fields: tuple[str, ...]
     when: tuple[str, NonEmptyExpect | InSetExpect] | None = None
 
+    written: NonEmptyExpect = NonEmptyExpect()
+
     def __post_init__(self) -> None:
         if not self.fields or len(set(self.columns)) != len(self.columns):
             raise ValueError("distinct_row_operands_required")
@@ -1342,6 +2090,24 @@ class RowPresence:
     @property
     def columns(self) -> tuple[str, ...]:
         return (self.when[0], *self.fields) if self.when else self.fields
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
+
+
+@dataclass(frozen=True)
+class StepMarks:
+    """Each operation needs a mark. Where required, adjacent rows must share a mark column or be linked."""
+
+    customer: str
+    key: str
+    fields: tuple[str, ...]
+    connected: bool = False
+    written_only: bool = False
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return self.key, *self.fields
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
         return {}
@@ -1388,8 +2154,109 @@ class RowFields:
         return {role: ConditionalCriterion(value) for role, value in self.fields.items()}
 
 
-RowCriterion = EachRow | RowFields | RowDateOrder | RowPresence | FilledRow | RowChoice
-TableCriterion = EachCriterion | RowCriterion | FilledGrid | FormFields | TriggeredColumn
+@dataclass(frozen=True)
+class RowCalculation:
+    customer: str
+    key: str
+    formula: Ratio | RoundedProduct
+    percentages: tuple[str, ...] = ()
+    pdf_rounding: bool = False
+    grouped_numbers: bool = False
+    unread_pdf_numbers: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.formula.operands or len(set(self.columns)) != len(self.columns) or not set(self.percentages).issubset(self.columns[1:]):
+            raise ValueError("distinct_row_operands_required")
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return self.key, self.formula.result, *self.formula.operands
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
+
+
+@dataclass(frozen=True)
+class RowSummary:
+    """A match in any detail row constrains a single conclusion and its follow-up."""
+
+    customer: str
+    key: str | None
+    when: RowCondition
+    conclusion: str
+    allowed_phrases: tuple[str, ...]
+    follow_up: str
+    written: NonEmptyExpect
+    always_follow_up: bool
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return (self.key, *self.when.fields) if self.key else self.when.fields
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {self.conclusion: self.written, self.follow_up: self.written if self.always_follow_up else ConditionalCriterion(self.written)}
+
+
+@dataclass(frozen=True)
+class RowRating:
+    """Derive a rating from the same record's description, with an explicit applicability rule."""
+
+    customer: str
+    formula: PfmeaScoreFormula
+    required: NonEmptyExpect
+    records: Literal["written_description", "either_field"]
+
+    @property
+    def columns(self) -> tuple[str, str]:
+        return ("失效影响", "严重度") if self.formula.maximum else ("现行探测控制", "探测度")
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        presence = self.required if self.records == "written_description" else ConditionalCriterion(self.required)
+        return {self.columns[1]: (presence, self.formula)}
+
+
+@dataclass(frozen=True)
+class RowDimensions:
+    """Every applicable cell must name each dimension independently."""
+
+    customer: str
+    field: str
+    names: tuple[tuple[str, ...], ...]
+    prefix_headers: tuple[str, ...] = ()
+
+    @property
+    def columns(self) -> tuple[str]:
+        return (self.field,)
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
+
+
+RowCriterion = RowDimensions | RowRating | RowSummary | RowCalculation | EachRow | RowFields | RowDateOrder | RowPresence | FilledRow | RowChoice
+
+
+@dataclass(frozen=True)
+class DetailRows:
+    """Bind the row predicate to a source domain. Merged keys apply to every physical row."""
+
+    row: EachRow
+    blanks: tuple[str, ...]
+    stops: tuple[str, ...]
+    continuation: Literal["keyed", "after_first", "anchor_only"] = "keyed"
+    reject_orphans: NonEmptyExpect | None = None
+    notes: tuple[str, ...] = ()
+    spanning_notes: tuple[str, ...] = ()
+    nonempty: Literal["sheet", "workbook"] = "sheet"
+
+    @property
+    def customer(self) -> str:
+        return self.row.customer
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return self.row.declarations()
+
+
+TableCriterion = DetailRows | KeyedColumn | ColumnReferences | InspectionRows | RowMeasurements | StepMarks | CellSearch | EachCriterion | RowCriterion | FilledGrid | FormFields | TriggeredColumn
 
 
 @dataclass(frozen=True)
@@ -1402,24 +2269,32 @@ class BoundEach:
 
     def covers(self, doc: Original, rule: str, proof: ClauseProof) -> bool:
         expected = self.select(doc, rule, self.criterion)
-        if proof.target_checks != expected.target_checks or proof.relation_checks or proof.composition or proof.fact_questions or proof.fact_evaluation:
+        # Layout-only subclasses become UnreadGap when a proof crosses the host boundary.
+        if expected.model_dump(exclude={"outcomes"}) != proof.model_dump(exclude={"outcomes"}):
             return False
-        # HeaderGap and IncompleteTable guide extraction. Both are UnreadGap on the proof wire.
-        if (proof.scope and proof.scope.model_dump()) != (expected.scope and expected.scope.model_dump()):
+        # A review may submit the corrected reading first and omit generated summaries.
+        # Preserve every occurrence and its witnesses, including on partially read rows.
+        selected = ClauseProof.model_validate(expected.model_dump()).outcomes
+        if not any(isinstance(item, Met) and item.summary for item in proof.outcomes):
+            selected = tuple(item.model_copy(update={"summary": ""}) if isinstance(item, Met) else item for item in selected)
+        # A later read can succeed after the program's original read failed.
+        # Only that same checkpoint may remain open in place of its positive witness.
+        expected_points, received = Counter(selected), Counter(proof.outcomes)
+        if expected_points == received:
+            return True
+        missing = expected_points - received
+        if any(not isinstance(item, Met) for item in missing):
             return False
-        # Review can supply a newly legible cell. Its checkpoint stays frozen.
-        # Structural findings, including unread row keys, cannot be dropped or invented.
-        cells = {c.location_key for c in expected.target_checks}
-        ids = {c.point_id for c in expected.target_checks}
-
-        def structural(outcome: PointOutcome) -> bool:
-            if isinstance(outcome, Met):
-                return not any(w.location_key in cells for w in outcome.witnesses)
-            if isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap):
-                return outcome.gap.point_id not in ids
-            return not (isinstance(outcome, Violated) and isinstance(outcome.defect, TargetDefect) and outcome.defect.point_id in ids)
-
-        return Counter(filter(structural, proof.outcomes)) == Counter(filter(structural, expected.outcomes))
+        open_sites = Counter(item.witnesses[0].location_key for item in missing.elements() if isinstance(item, Met))
+        checks = {check.point_id: check for check in proof.target_checks}
+        for item in (received - expected_points).elements():
+            if not isinstance(item, Undetermined) or not isinstance(item.gap, UnreadGap):
+                return False
+            check = checks.get(item.gap.point_id)
+            if check is None or len(item.gap.sources) != 1 or item.gap.sources[0].location_key != check.location_key:
+                return False
+            open_sites[check.location_key] -= 1
+        return not any(open_sites.values())
 
 
-ClauseCriteria = Mapping[str, FieldCriterion] | BoundSearch | BoundEach
+ClauseCriteria = Mapping[str, FieldCriterion] | BoundSearch | BoundEach | FileFormat

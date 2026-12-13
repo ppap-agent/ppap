@@ -11,15 +11,20 @@ from documents.pdf import PdfSpec
 from documents.pdf.observations import graphic_inside
 
 from audit.checker_lib.excel import load_workbook
-from audit.checker_lib.uaes.evidence import OriginalReads
+from audit.checker_lib.uaes.evidence import OriginalReads, pending_outcomes
 from audit.checker_lib.uaes.tables import TableFacts, open_tables
 from audit.clauses import CheckResult, Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.rule_engine.fluent import Row
-from audit.proofs import SupplyDefect, Violated
+from audit.fact_questions import FactQuestion
+from audit.proofs import ClauseProof, Met, NotApplicable, PointOutcome, ReadScope, SupplyDefect, Undetermined, UnreadGap, Violated, distinct_points
 from audit.tools.audit_ir import FieldFact, read_field
+
+
+def table_gap(point_id: str, label: str, reason: str, sources: Iterable[EvidenceSource | None] = ()) -> Undetermined:
+    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=tuple(dict.fromkeys(source for source in sources if source is not None))))
 
 
 class TableRead:
@@ -95,6 +100,41 @@ class TableRead:
                 )
                 if defect not in self.supply_defects:
                     self.supply_defects.append(defect)
+
+    def searched_sources(self) -> tuple[EvidenceSource, ...]:
+        """What this read cited, with the page receipts of every table conversion it relied on (its own file and each related one)."""
+        receipts = (self.facts.conversion, *(coverage.conversion for coverage in self.facts.related_reads))
+        return tuple(dict.fromkeys((*self.facts.reads.sources, *(source for receipt in receipts if receipt is not None for source in receipt.sources))))
+
+    def proof(self, outcomes: Iterable[PointOutcome], notes: Iterable[str] = (), questions: Iterable[FactQuestion | None] = ()) -> ClauseProof:
+        """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
+        observed = tuple(outcomes)
+        chosen = distinct_points(pending_outcomes(observed)) or (table_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。"),)
+        sources = self.searched_sources()
+        count = len(observed) or len(chosen)
+        gaps = tuple(outcome.gap for outcome in chosen if isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap))
+        return ClauseProof(
+            outcomes=chosen,
+            notes=tuple(dict.fromkeys(note.strip() for note in notes if note and note.strip())),
+            scope=ReadScope(total=count, checked=count, unread=gaps, searched_sources=sources),
+            fact_questions=tuple(question for question in questions if question is not None),
+        )
+
+    def met(self, summary: str, notes: Iterable[str] = ()) -> ClauseProof:
+        sources = self.searched_sources()
+        if not sources:
+            return self.proof([table_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。")], notes)
+        return self.proof([Met(witnesses=sources, summary=summary)], notes)
+
+    def unread(self, point_id: str, label: str, reason: str, sources: Iterable[EvidenceSource] = (), questions: Iterable[FactQuestion | None] = ()) -> ClauseProof:
+        return self.proof([table_gap(point_id, label, reason, sources)], (), questions)
+
+    def not_applicable(self, basis: str) -> ClauseProof:
+        return self.proof([NotApplicable(basis=basis, witnesses=tuple(self.facts.reads.sources))])
+
+    def supplied(self, outcomes: Iterable[PointOutcome], notes: Iterable[str] = ()) -> ClauseProof:
+        """The documents this read found missing are defects of the clause; the host only adds them to a verdict it already has."""
+        return self.proof([*outcomes, *(Violated(defect=defect) for defect in self.supply_defects)], notes)
 
     def finish(self, decision: CheckResult) -> CheckResult:
         proof = decision.proof if isinstance(decision, PreparedProof) else decision

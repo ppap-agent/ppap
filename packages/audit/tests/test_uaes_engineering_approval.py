@@ -357,7 +357,7 @@ def test_deadline_disagreement_uses_the_written_date_format(tmp_path, monkeypatc
     assert cover_date in sources[0].excerpt and list_date in sources[1].excerpt
 
 
-@pytest.mark.parametrize("change", ["quote", "omit", "extra", "type", "valid"])
+@pytest.mark.parametrize("change", ["quote", "omit", "extra", "type", "uncertain", "empty", "valid"])
 def test_text_reading_cannot_override_the_source_or_return_a_verdict(monkeypatch, change):
     from types import SimpleNamespace
 
@@ -365,17 +365,22 @@ def test_text_reading_cannot_override_the_source_or_return_a_verdict(monkeypatch
     from audit.engine.rule_engine import Decision, ReadAbort
     from audit.engine.runtime import bind_runtime
 
-    first = {"kind": "full_approval", "scope": "current_approval", "assertion": "negated", "quote": "未完全认可"}
-    second = {"kind": "conditional_approval", "scope": "current_approval", "assertion": "affirmed", "quote": "本次条件认可"}
-    reply = {"coverage": "complete", "facts": [first, second]}
+    first = {"kind": "full_approval", "scope": "current_approval", "assertion": "negated"}
+    second = {"kind": "conditional_approval", "scope": "current_approval", "assertion": "affirmed"}
+    reply = {"s1": {"coverage": "complete", "facts": [first]}, "s2": {"coverage": "complete", "facts": [second]}}
     if change == "quote":
         first["quote"] = "完全认可"
     elif change == "omit":
-        reply["facts"].pop()
+        del reply["s2"]
     elif change == "extra":
         reply["verdict"] = "PASS"
     elif change == "type":
         first["assertion"] = True
+    elif change == "empty":
+        for sentence in reply.values():
+            sentence["facts"] = []
+    elif change == "uncertain":
+        reply["s1"]["coverage"] = "uncertain"
     monkeypatch.setattr("documents.ai.run_json", lambda *args, **kwargs: SimpleNamespace(output=reply))
     text = "未完全认可。本次条件认可。"
     with bind_runtime(SimpleNamespace(allow_model_tools=True)):
@@ -453,3 +458,75 @@ def test_pdf_cover_transcription_binds_each_field_to_its_own_observation(tmp_pat
             (source,) = report.signature_sources[role]
             assert role in source.excerpt and source.locator.page == 1
             assert signatures[role][1] == date(2025, 3, i)
+
+
+@pytest.mark.parametrize("omit", [True, False])
+def test_each_repeated_remark_and_its_qualifications_stay_in_scope(monkeypatch, omit):
+    import json
+    from types import SimpleNamespace
+
+    from audit.checker_lib.uaes.engineering_approval import _read
+    from audit.engine.rule_engine import ReadAbort
+    from audit.engine.runtime import bind_runtime
+
+    sentence = "本次未完全认可，\n须整改"
+
+    def observe(*args, prompt, **kwargs):
+        assert json.loads(prompt) == {"s1": sentence, "s2": "12.5 mm", "s3": sentence}
+        fact = {"kind": "full_approval", "scope": "current_approval", "assertion": "negated"}
+        reply = {key: {"coverage": "complete", "facts": [fact] if key != "s2" else []} for key in ("s1", "s2", "s3")}
+        if omit:
+            del reply["s3"]
+        return SimpleNamespace(output=reply)
+
+    monkeypatch.setattr("documents.ai.run_json", observe)
+    with bind_runtime(SimpleNamespace(allow_model_tools=True)):
+        text = f"{sentence}。12.5 mm；{sentence}。"
+        if omit:
+            with pytest.raises(ReadAbort):
+                _read(text)
+        else:
+            assert [fact.quote for fact in _read(text)] == [sentence, sentence]
+
+
+def test_approval_review_binds_the_original_sentence_and_forbids_an_extra_verdict(tmp_path, text_model):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from audit.checker_core import proof_text_reader
+
+    book = Workbook()
+    cover(book, "本次评定尚未作出认可决定")
+    path = save(book, tmp_path / "approval.xlsx")
+    calls = []
+
+    def observe(*, operation, **kwargs):
+        calls.append(operation)
+        return {"s1": {"coverage": "complete", "facts": [{"kind": "no_decision", "assertion": "affirmed", "scope": "current_approval"}]}}
+
+    text_model(observe)
+    batch = GroupContextInput(by_audit_id={path.name: AuditInput(audit_id=path.name, file_url=str(path))})
+    with patch("audit.tools.text.get_runtime", return_value=SimpleNamespace(allow_model_tools=True)):
+        result = clause_1(path, batch)
+        original = result.proof
+        assert original.status == "NG"
+        (reading,) = original.text_readings
+
+        def verify(proof, review_of=None):
+            return ProofChecker.verify_clause_proof(
+                proof,
+                target_version=path.name,
+                allowed_versions={path.name},
+                rule_text=next(rule.text for rule in preset_rule("UAES", "U19").clauses if rule.id == "CEA:1"),
+                text_reader=proof_text_reader({path.name: path}, group=batch),
+                field_criteria=clause_1.criteria_at(batch.audit_at),
+                review_of=review_of,
+            )
+
+        assert verify(original).ok
+        for changes in ({"operation": "another_read"}, {"spans": {"s1": "其他批次未决定"}}, {"facts": {}}, {"facts": {**reading.facts, "verdict": "NG"}}):
+            altered = original.model_copy(update={"text_readings": (reading.model_copy(update=changes),)})
+            assert not verify(altered).ok
+        replaced = reading.model_copy(update={"facts": {"s1": {"coverage": "complete", "facts": [{"kind": "refusal", "assertion": "affirmed", "scope": "current_approval"}]}}})
+        assert not verify(original.model_copy(update={"text_readings": (replaced,)}), review_of=original).ok
+        assert calls == ["cea_remark_facts"]

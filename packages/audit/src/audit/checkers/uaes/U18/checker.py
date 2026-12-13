@@ -1,5 +1,7 @@
 """UAES component traceability. Inspect the areas and separately establish supplier sign-off."""
 
+from types import MappingProxyType
+
 from audit.checker_lib.uaes.diagnostic_sites import occurrence
 from audit.checker_lib.uaes.evidence import OriginalReads, unread_point
 from audit.checker_lib.uaes.resources.traceability import (
@@ -10,7 +12,7 @@ from audit.checker_lib.uaes.resources.traceability import (
 from audit.checker_lib.uaes.traceability import LocateIssue, observe_marks, read_regions
 from audit.clauses import ClauseReadError, PreparedProof, clause
 from audit.contracts import GroupContextInput
-from audit.proofs import ClauseProof, Met, ReadScope, Undetermined, UnreadGap, Violated, observed_defect
+from audit.proofs import ClauseProof, Met, ReadScope, TraceableAreas, Undetermined, UnreadGap, Violated, observed_defect
 from audit.tools.read import read_form_text
 from documents.original import Original
 
@@ -24,11 +26,16 @@ _SIGN_TARGETS = {
 _CONTENT_PASSED = "供应商零件追溯表五个区域均有实质内容，无内部整行或整列空洞及占位词"
 
 
-@clause("TRACE:1", title="供应商零件追溯表五个区域实质内容与供应商签章", formats=frozenset({".pdf", ".xls", ".xlsm", ".xlsx", ".docx"}))
-def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
+@clause(
+    "TRACE:1",
+    title="供应商零件追溯表五个区域实质内容与供应商签章",
+    formats=frozenset({".pdf", ".xls", ".xlsm", ".xlsx", ".docx"}),
+    obligations=TraceableAreas(areas=tuple(TRACEABILITY_AREAS.items()), marks=MappingProxyType(SIGN_FIELDS)),
+)
+def clause_1(doc: Original, batch: GroupContextInput, selection: TraceableAreas) -> PreparedProof:
     reads = OriginalReads(doc)
     form = read_form_text(doc)
-    regions = read_regions(doc, form, reads, areas=TRACEABILITY_AREAS)
+    regions = read_regions(doc, form, reads, areas=dict(selection.areas))
     outcomes: list[Met | Violated | Undetermined] = []
     notes: list[str] = []
     content_passed = content_failed = False
@@ -81,7 +88,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         batch.by_audit_id[doc.file_version_id],
         reads,
         anywhere=ANYWHERE,
-        local=SIGN_FIELDS,
+        local=dict(selection.marks),
         fields=(("手写签字", "any_handwriting", "supplier_signature"), ("供应商有效印章", "any_imprint", "supplier_seal")),
     )
     read = tuple(reads.sources)

@@ -3,12 +3,12 @@
 from pathlib import Path
 
 import pytest
-from audit.checker_core import ProofChecker
+from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checkers.uaes.U05.checker import clause_1, clause_2, clause_4, clause_5
 from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
-from audit.proofs import BlockedGap, RuleGap, ScopeDefect, SupplyDefect, TargetDefect
+from audit.proofs import BlockedGap, RuleGap, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook
 
@@ -16,20 +16,31 @@ from openpyxl import Workbook
 @pytest.fixture(autouse=True)
 def frozen_proofs(monkeypatch):
     """Every proof a clause here returns passes the host's checks against the frozen rule text, whatever the test asserts."""
-    produce = Clause._proof_result
+    produce = Clause.__call__
 
-    def verified(self, proof, *, doc, **kwargs):
-        item = produce(self, proof, doc=doc, **kwargs)
+    def verified(self, source, batch=None, **kwargs):
+        group = batch or GroupContextInput()
+        item = produce(self, source, group, **kwargs)
+        if item.proof is None:
+            assert item.status == "ERR"
+            return item
+        doc = Original(source.name, source) if isinstance(source, Path) else source
+        paths = {key: Path(value.file_url) for key, value in group.by_audit_id.items()}
+        paths[doc.file_version_id] = doc.path
         text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == self.identifier)
-        versions = {doc.file_version_id, *(source.file_version_id for source in item.proof.cited_sources())}
-        versions.update(version for point in item.proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
-        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text, field_criteria=self.field_criteria)
+        checked = ProofChecker.verify_clause_proof(
+            item.proof,
+            target_version=doc.file_version_id,
+            allowed_versions=set(paths) | set(group.unavailable_files),
+            rule_text=text,
+            text_reader=proof_text_reader(paths, group=group),
+            field_criteria=self.criteria_at(group.audit_at),
+        )
         assert checked.ok, (self.identifier, checked.errors)
         assert item.status == item.proof.status
         return item
 
-    monkeypatch.setattr(Clause, "_proof_result", verified)
-    return produce
+    monkeypatch.setattr(Clause, "__call__", verified)
 
 
 def test_every_passage_the_checker_quotes_is_in_its_clause():
@@ -139,7 +150,7 @@ def test_each_plan_has_to_pass_once_when_another_has_no_outgoing_inspection(tmp_
     assert [document for document, _part in supplies(result)] == ["Kappa报告"]
 
 
-@pytest.mark.parametrize("note", [None, "valid", "changed", "corrupt"])
+@pytest.mark.parametrize("note", [None, "valid", "corrupt"])
 def test_optional_pdf_plan_discovery_does_not_hide_rejected_study(tmp_path, note):
     import fitz
 
@@ -159,8 +170,6 @@ def test_optional_pdf_plan_discovery_does_not_hide_rejected_study(tmp_path, note
                 pdf.save(other)
         files.append(Original("notes", other))
     snapshot = group(("测量系统分析评价", files))
-    if note == "changed":
-        snapshot.by_audit_id["notes"].file_metadata = {"source_sha256": "0" * 64}
     result = clause_2(target, snapshot)
     if note in ("valid", None):
         assert result.status == "NG"
@@ -505,18 +514,34 @@ def test_plan_may_specify_a_scope_but_cannot_lend_its_name_as_a_report_part_numb
     assert clause_2(original).status == "UNABLE"
 
 
-def partial_related_original(tmp_path, monkeypatch, name, prepared, *, page_two):
+def converted_plan(monkeypatch, prepared, name, *, title="MSA", header=None, page_two=None):
+    """The converted cells must point to the same text on the original page."""
     import fitz
     from documents.contracts import ConversionArtifact
+    from openpyxl import load_workbook
 
-    path = tmp_path / f"{name}.pdf"
-    with fitz.open() as paper:
-        for caption in ("Measurement plan", "Page two"):
-            paper.new_page().insert_text((25, 50), caption)
-        paper.save(path)
-    diagnostics = {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}, {"page": 2, "success": page_two}]}}
+    path = prepared.path.with_name(f"{name}.pdf")
+    cells = {}
+    book = load_workbook(prepared.path)
+    with fitz.open() as pdf:
+        for index, sheet in enumerate(book):
+            page = pdf.new_page(width=2600, height=842)
+            page.insert_text((40, 40), title, fontname="china-s")
+            if header and not index:
+                page.insert_text((40, 70), header, fontname="china-s")
+            for row in sheet.iter_rows():
+                for cell in row:
+                    x, y = 40 + 420 * (cell.column - 1), 360 + 45 * cell.row
+                    cells[index, cell.row, cell.column] = (index + 1, [x, y, x + 410, y + 40])
+                    if cell.value is not None:
+                        page.insert_text((x + 4, y + 15), str(cell.value), fontsize=8, fontname="china-s")
+        if page_two is not None:
+            pdf.new_page().insert_text((25, 50), "Page two")
+        pdf.save(path)
+    book.close()
+    diagnostics = {} if page_two is None else {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}, {"page": 2, "success": page_two}]}}
     monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(prepared.path), diagnostics=diagnostics))
-    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({(0, r, c): (1, [10, 10, 30, 30]) for r in range(1, 8) for c in range(1, 8)}, 1.0))
+    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: (cells, 1.0))
     return Original(name, path)
 
 
@@ -524,7 +549,7 @@ def partial_related_original(tmp_path, monkeypatch, name, prepared, *, page_two)
 def test_msa_1_full_control_plan_scope_and_independent_missing_gauge(tmp_path, monkeypatch, complete, gauge, expected):
     target = source(tmp_path, "msa", [("MSA计划", [["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "PX-A", "卡尺", "Q9", "步距", "GR&R"]])])
     table = source(tmp_path, "prepared", [("控制计划", [["零件号", "PX-A"], ["工序名称/操作描述", "评价/测量技术"], ["成型", gauge]])])
-    plan = partial_related_original(tmp_path, monkeypatch, "plan", table, page_two=complete)
+    plan = converted_plan(monkeypatch, table, "plan", title="Measurement plan", page_two=complete)
     result = clause_1(target, group(("控制计划", [plan])))
     assert result.status == expected, result.suggestions
     if not complete:
@@ -541,7 +566,7 @@ def test_msa_3_and_6_cover_every_pgqp1_entry_not_just_the_read_page(tmp_path, mo
         [("Kappa", [["Kappa"], ["零件号", "PX-A"], ["量具名称", "通止规"], ["测量参数", "步距"], ["Kappa", 0.9], ["结论", "可接受"]])],
     )
     table = source(tmp_path, "prepared", [("PGQP1", [["Part No/零件号:", "PX-A"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["步距", "SC", "通止规"]])])
-    plan = partial_related_original(tmp_path, monkeypatch, "plan", table, page_two=complete)
+    plan = converted_plan(monkeypatch, table, "plan", title="Measurement plan", page_two=complete)
     for entry in (clause_3, clause_6):
         result = entry(target, group(("测量系统分析评价", [target]), ("E12", [plan])))
         assert result.status == ("PASS" if complete else "UNABLE"), result.suggestions
@@ -688,22 +713,8 @@ def test_a_plan_header_part_number_serves_a_table_without_a_part_column(tmp_path
 
 @pytest.mark.parametrize("header", ["产品编号: Product No.：F1-0042 F1-0043", None])
 def test_a_pdf_plan_reads_the_part_number_written_above_its_table(tmp_path, monkeypatch, header):
-    import fitz
-    from documents.contracts import ConversionArtifact
-
-    path = tmp_path / "plan.pdf"
-    with fitz.open() as paper:
-        page = paper.new_page()
-        page.insert_text((40, 40), "MSA计划表", fontname="china-s")
-        if header:
-            page.insert_text((40, 70), header, fontname="china-s")
-        page.insert_text((40, 400), "序号 量具名称 测量特性 量具编号 分析类型", fontname="china-s")
-        paper.save(path)
     prepared = source(tmp_path, "prepared", [("MSA计划", [["序号", "量具名称", "测量特性", "量具编号", "分析类型"], [1, "卡尺", "长度", "G-1", "GR&R"]])])
-    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(prepared.path), diagnostics={}))
-    cells = {(0, r, c): (1, [40.0 * c, 380.0 + 20 * r, 40.0 * c + 38, 398.0 + 20 * r]) for r in range(1, 4) for c in range(1, 7)}
-    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: (cells, 1.0))
-    result = clause_1(Original("plan", path))
+    result = clause_1(converted_plan(monkeypatch, prepared, "plan", title="MSA计划表", header=header))
     if header:
         assert result.status == "UNABLE", result.suggestions  # complete plan, no control plan in the batch
         assert "零件号/适用范围取表头所写F1-0042、F1-0043" in result.suggestions
@@ -720,15 +731,6 @@ def test_a_pdf_plan_reads_the_part_number_written_above_its_table(tmp_path, monk
 def test_a_pdf_list_continued_on_the_next_page_is_one_list_even_with_an_unreadable_heading(tmp_path, monkeypatch, p1_heading, p2_heading, p2_first, status):
     """Each PDF page is a sheet. Page 2 repeats page 1's heading (one heading cell the transcription could not read) and
     goes on with its serial numbers: pages 1–2 are one gauge list, merged with the plan of page 3."""
-    import fitz
-    from documents.contracts import ConversionArtifact
-
-    path = tmp_path / "suite.pdf"
-    with fitz.open() as paper:
-        for _page in range(3):
-            paper.new_page().insert_text((40, 40), "MSA", fontname="china-s")
-        paper[0].insert_text((40, 70), "产品编号：F1-0042", fontname="china-s")
-        paper.save(path)
     heading = ["序号/S/N", "量具名称/Gauge name", "编号/No."]
     prepared = source(
         tmp_path,
@@ -747,10 +749,7 @@ def test_a_pdf_list_continued_on_the_next_page_is_one_list_even_with_an_unreadab
             ),
         ],
     )
-    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(prepared.path), diagnostics={}))
-    cells = {(s, r, c): (s + 1, [40.0 * c, 380.0 + 20 * r, 40.0 * c + 38, 398.0 + 20 * r]) for s in range(3) for r in range(1, 5) for c in range(1, 6)}
-    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: (cells, 1.0))
-    result = clause_1(Original("suite", path))
+    result = clause_1(converted_plan(monkeypatch, prepared, "suite", header="产品编号：F1-0042"))
     assert result.status == status, result.suggestions
     if status == "UNABLE":
         assert "第1–2页与第3页两张量具表的序号和量具编号逐行一致" in result.suggestions
@@ -775,15 +774,6 @@ def test_a_gauge_list_and_an_msa_plan_on_later_pages_are_grouped_apart(plan_titl
 @pytest.mark.parametrize(("p3_heading", "wanted"), [("〔看不清〕", "以评价者为对象的Kappa研究"), ("量具类型(计量型或计数型)/Gauge Type (variable or attribute)", "以评价者为对象的Kappa研究")])
 def test_a_heading_one_page_could_not_read_is_spelled_by_the_same_column_on_another_page(tmp_path, monkeypatch, p3_heading, wanted):
     """The MSA plan runs over pages 2–3; page 3's 量具类型 heading is unreadable, yet its X光机 row declares 计数型."""
-    import fitz
-    from documents.contracts import ConversionArtifact
-
-    path = tmp_path / "suite.pdf"
-    with fitz.open() as paper:
-        for _page in range(3):
-            paper.new_page().insert_text((40, 40), "MSA", fontname="china-s")
-        paper[0].insert_text((40, 70), "产品编号：F1-0042", fontname="china-s")
-        paper.save(path)
     heading = ["序号/S/N", "量具名称/Gauge name", "编号/No.", "量具类型(计量型或计数型)/Gauge Type (variable or attribute)", "评价方法/Evaluated method"]
     prepared = source(
         tmp_path,
@@ -794,10 +784,7 @@ def test_a_heading_one_page_could_not_read_is_spelled_by_the_same_column_on_anot
             ("Unknown_3", [[*heading[:3], p3_heading, heading[4]], [2, "X光机 X-ray Machine", "X-2", "计数型/Attribute", "Kappa"]]),
         ],
     )
-    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(prepared.path), diagnostics={}))
-    cells = {(s, r, c): (s + 1, [40.0 * c, 380.0 + 20 * r, 40.0 * c + 38, 398.0 + 20 * r]) for s in range(3) for r in range(1, 5) for c in range(1, 6)}
-    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: (cells, 1.0))
-    outcome = clause_2(Original("suite", path))
+    outcome = clause_2(converted_plan(monkeypatch, prepared, "suite", header="产品编号：F1-0042"))
     said = [part for part in outcome.suggestions.split("；") if "X光机" in part]
     assert said and wanted in said[0], outcome.suggestions
 
@@ -810,29 +797,45 @@ def test_a_gauge_name_written_in_chinese_and_english_is_named_by_either(tmp_path
     assert outcome.status == status, outcome.suggestions
 
 
-@pytest.mark.parametrize(
-    ("listed", "status", "said"),
-    [
-        ("塞规 Pin Gauge", "UNABLE", "序号2的量具编号在一张表里看不清，按序号和量具名称对齐"),  # "塞规/Pin Gauge" in the plan
-        ("〔看不清〕", "NG", "序号2的量具编号一张表看不清，量具名称也看不清"),
-        ("塞尺 Feeler", "NG", "序号2的量具编号一张表看不清，量具名称也不同"),
-    ],
-)
-def test_a_gauge_number_one_table_could_not_read_is_aligned_by_the_gauge_name(tmp_path, listed, status, said):
-    """An unreadable number (〔看不清〕) is no written difference: the row aligns when both tables write the same gauge name."""
-    listing = [["产品编号", "F1-0042"], ["序号", "量具名称", "编号", "检验项目"], [1, "卡尺 Caliper", "G-1", "长度"], [2, listed, "〔看不清〕", "孔径"]]
-    plan = [["序号", "量具名称", "编号/No.", "评价方法"], [1, "卡尺/Caliper", "G-1", "GR&R"], [2, "塞规/Pin Gauge", "P-2", "Kappa"]]
+@pytest.mark.parametrize(("serial", "number", "name"), [(2, "〔看不清〕", "塞规"), (2, "〔看不清〕", "〔看不清〕"), ("〔看不清〕", "P-2", "塞规"), (2, "=1/0", "塞规")])
+def test_plan_join_requires_both_keys_before_borrowing_or_denying_a_column(tmp_path, serial, number, name):
+    listing = [["产品编号", "F1-0042"], ["序号", "量具名称", "编号", "检验项目"], [1, "卡尺", "G-1", "长度"], [serial, name, number, "孔径"]]
+    plan = [["序号", "量具名称", "编号/No.", "评价方法"], [1, "卡尺", "G-1", "GR&R"], [2, "塞规", "P-2", "Kappa"]]
     result = clause_1(source(tmp_path, "suite", [("量具清单", listing), ("MSA计划", plan)]))
-    assert result.status == status, result.suggestions
-    assert said in result.suggestions
-    if status == "UNABLE":
-        assert ("MSA计划", "C3", "P-2") in located(result)  # the number is cited where it is readable
+    assert result.status == "UNABLE"
+    key = "A4" if isinstance(serial, str) else "C4"
+    assert any(isinstance(gap, UnreadGap) and gap.scope_label == "计划表配对" and any(s.locator.cell == key for s in gap.sources) for gap in result.proof.proof_points())
+    listing[2][-1] = None
+    result = clause_1(source(tmp_path, "defect", [("量具清单", listing), ("MSA计划", plan)]))
+    assert result.status == "NG"
+    assert [p.source.locator.cell for p in result.proof.proof_points() if isinstance(p, TargetDefect)] == ["D3"]
+    assert not any(isinstance(p, ScopeDefect) for p in result.proof.proof_points())
 
 
-@pytest.mark.parametrize(("heading", "status_1", "status_2"), [("〔看不清〕", "UNABLE", "UNABLE"), ("备注", "NA", "NG")])
-def test_a_gauge_list_heading_the_transcription_could_not_read_leaves_the_plan_open(tmp_path, heading, status_1, status_2):
-    """The unreadable heading may be the characteristic column: "no plan table" is not established."""
-    listing = [["序号", "量具名称", "编号", heading], [1, "卡尺", "G-1", "长度"]]
+def test_two_blank_gauge_numbers_cannot_supply_a_missing_method_column(tmp_path):
+    listing = [["产品编号", "F1-0042"], ["序号", "量具名称", "编号", "检验项目"], [1, "卡尺", None, "长度"]]
+    plan = [["序号", "量具名称", "编号", "评价方法"], [1, "卡尺", None, "GR&R"]]
+    result = clause_1(source(tmp_path, "blank", [("量具清单", listing), ("计划", plan)]))
+    assert found(result, ScopeDefect)
+    assert [p.source.locator.cell for p in found(result, TargetDefect)] == ["C3"]
+
+
+@pytest.mark.parametrize(("number", "column"), [("G-1", "评价方法"), ("〔看不清〕", "备注")])
+def test_multiple_possible_plans_do_not_authorize_first_match_or_prove_absence(tmp_path, number, column):
+    listing = [["产品编号", "F1-0042"], ["序号", "量具名称", "编号", "检验项目"], [1, "卡尺", "G-1", "长度"]]
+    first = [["序号", "量具名称", "编号", "评价方法"], [1, "卡尺", "G-1", "GR&R"]]
+    second = [["序号", "量具名称", "编号", column], [1, "卡尺", number, "Kappa"]]
+    result = clause_1(source(tmp_path, "multiple", [("量具清单", listing), ("计划一", first), ("计划二", second)]))
+    assert result.status == "UNABLE"
+    assert {s.locator.sheet for gap in found(result, UnreadGap) if gap.scope_label == "计划表配对" for s in gap.sources} == {"计划一", "计划二"}
+
+
+@pytest.mark.parametrize(
+    ("gauge", "feature", "status_1", "status_2"),
+    [("量具名称", "〔看不清〕", "UNABLE", "UNABLE"), ("〔看不清〕", "检验项目", "UNABLE", "UNABLE"), ("量具名称", "备注", "NA", "NG")],
+)
+def test_a_gauge_list_heading_the_transcription_could_not_read_leaves_the_plan_open(tmp_path, gauge, feature, status_1, status_2):
+    listing = [["序号", gauge, "编号", feature], [1, "卡尺", "G-1", "长度"]]
     plan = [["序号", "量具名称", "编号/No.", "评价方法"], [1, "卡尺", "G-1", "GR&R"]]
     study = [["重复性与再现性"], ["零件号", "F1-0042"], ["量具名称", "卡尺"], ["测量参数(mm)", "6.6"], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
     target = source(tmp_path, "suite", [("量具清单", listing), ("MSA计划", plan), ("统计", study)])
@@ -921,6 +924,9 @@ def test_mixed_list_requires_a_proven_plan_identity_defect_to_link(tmp_path, fie
     assert dependent.status == "UNABLE", dependent.suggestions
     if root_cell is None:
         assert not [p for p in found(root) if p.point_id == "plan-identity"] and not found(dependent, BlockedGap)
+        if field == "零件号":
+            (gap,) = found(dependent, UnreadGap)
+            assert [(src.file_version_id, src.locator.cell) for src in gap.sources] == [("plan", "F2")]
         if field == "项目名":
             assert root.status == "UNABLE"  # Scope is a valid MSA:1 value; no control plan for coverage.
         return
@@ -952,7 +958,7 @@ def test_plan_identity_diagnostic_needs_complete_pdf_and_does_not_add_checks(tmp
     from audit.checkers.uaes.U05.checker import clause_6
 
     grid = source(tmp_path, "plan-grid", [("MSA计划", [["序号", "量具名称", "量具编号", "测量项目", "分析类型"], [1, "卡尺", "G2", "长度", "GR&R"]])])
-    plan = partial_related_original(tmp_path, monkeypatch, "plan", grid, page_two=complete)
+    plan = converted_plan(monkeypatch, grid, "plan", title="Measurement plan", page_two=complete)
     listing = source(tmp_path, "list", [("清单", [["零件号", "特殊特性名称", "特性值", "测量设备"], ["AB-4", "壁厚", "2", "卡尺"], ["AB-5", "长度", "3", "卡尺"]])])
     batch = group(("测量系统分析评价", [plan]), ("过程特殊特性清单", [listing]))
     cases = [clause_1(plan, batch), clause_6(plan, batch)]
@@ -1151,7 +1157,7 @@ def test_an_sqe_question_is_at_a_publishable_place_or_not_asked():
     from types import SimpleNamespace
 
     from audit.checker_lib.uaes.msa import MsaFacts
-    from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT
+    from audit.fact_questions import PROMPT_LIMIT
     from audit.tools.read import evidence_source
 
     read = SimpleNamespace(doc=SimpleNamespace(file_version_id="v1"), facts=None)
@@ -1161,9 +1167,6 @@ def test_an_sqe_question_is_at_a_publishable_place_or_not_asked():
     assert MsaFacts.question(read, "f", "哪一行？").locator.kind == "file_version"  # type: ignore[arg-type]
     # A question longer than an SQE is asked is left out; the conclusion stands without it.
     assert MsaFacts.question(read, "f", "问" * (PROMPT_LIMIT + 1), region) is None  # type: ignore[arg-type]
-    # A field carrying a long file name is shortened to one of fixed length, still one per question.
-    long, other = (MsaFacts.question(read, f"report-row:《{'长' * 300}{end}.xls》“Sheet1”", "哪一行？", region) for end in "ab")  # type: ignore[arg-type]
-    assert long and other and len(long.field) == len(other.field) == FIELD_LIMIT and long.field != other.field
 
 
 @pytest.mark.parametrize(
@@ -1209,8 +1212,7 @@ def test_kappa_values_apply_to_the_study_and_only_its_conclusion_to_counting_gau
 
 
 @pytest.mark.parametrize(("overall", "status", "cells"), [(None, "NG", {"B6", "C6"}), (0.75, "PASS", {"B7"}), (0.74, "NG", {"B7"})])
-def test_kappa_points_follow_overall_precedence_and_individual_source_positions(tmp_path, monkeypatch, frozen_proofs, overall, status, cells):
-    from audit.checker_core import proof_text_reader
+def test_kappa_points_follow_overall_precedence_and_individual_source_positions(tmp_path, monkeypatch, overall, status, cells):
     from audit.checkers.uaes.U05 import checker
 
     rows = [["Kappa分析"], ["零件号", "AB-4"], ["量具名称", "塞规"], ["测量参数", "壁厚"], ["结论", "Acceptable"], ["Kappa", 0.7, 0.7]]
@@ -1239,7 +1241,6 @@ def test_kappa_points_follow_overall_precedence_and_individual_source_positions(
         return checked.model_copy(update={"target_checks": checked.target_checks[:-1]})
 
     monkeypatch.setattr(checker, "_with_study_checks", drop_last)
-    monkeypatch.setattr(Clause, "_proof_result", frozen_proofs)
     assert clause_2(study).status == "ERR"
 
 
@@ -1247,7 +1248,6 @@ def test_kappa_points_follow_overall_precedence_and_individual_source_positions(
 def test_percent_format_distinguishes_scaling_from_literal_percent_and_binds_raw_cell(tmp_path, cell_format, expected, field, bound):
     from decimal import Decimal
 
-    from audit.checker_core import proof_text_reader
     from openpyxl import load_workbook
 
     rows = [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", "合格"], ["%GRR", 0.4], ["ndc", 5]]
@@ -1268,7 +1268,6 @@ def test_percent_format_distinguishes_scaling_from_literal_percent_and_binds_raw
 
 @pytest.mark.parametrize(("raw", "status"), [("20%", "PASS"), ("20%%", "UNABLE")])
 def test_grr_percentage_points_require_one_percent_sign(tmp_path, raw, status):
-    from audit.checker_core import proof_text_reader
     from audit.models import EvidenceSource, ExcelCell
     from audit.proofs import ClauseProof, Met
     from audit.tools.audit_ir import Read, check_scalar

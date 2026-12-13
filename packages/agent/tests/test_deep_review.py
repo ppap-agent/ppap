@@ -312,6 +312,7 @@ def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(tmp
     assert semantic["diagnostic_schema_version"] == "2"
     proof = ClauseProof.model_validate(semantic["clause_proof"])
     assert proof.status == "PASS" and proof.scope is not None and proof.scope.is_complete
+    assert [reading.facts for reading in proof.text_readings] == [{"name": "张三"}]
     assert corrected.suggestions.endswith("）：" + proof.derive_reason())
     assert instruction not in corrected.suggestions and instruction not in proof.model_dump_json()
     assert [citation.model_dump(mode="json") for citation in proof.cited_sources()] == witnesses
@@ -360,12 +361,13 @@ def signer_round(*, agree=False):
     right = pdf_source("签字：张三")
     operands = dict(point_id="signer", field="签字人", left_role="控制计划", right_role="参考文件", left_value=signer, right_value="张三", left_source=left, right_source=right)
     code = f"""from audit.clauses import clause
-from audit.proofs import ClauseProof, RelationCheckpoint, Undetermined, UnreadGap
+from audit.proofs import ClauseProof, RelationCheckpoint, TextReading, Undetermined, UnreadGap
 
 def check(doc, batch):
     pending = Undetermined(gap=UnreadGap(point_id="signer", scope_label="签字人", reason="签字比对待复核"))
     relations = (RelationCheckpoint.model_validate({operands!r}),) if doc.file_version_id == "file-a" else ()
-    return ClauseProof(outcomes=(pending,), relation_checks=relations)
+    reading = TextReading(operation="signer", spans={{"reference": "签字：张三"}}, facts={{"name": "张三"}})
+    return ClauseProof(outcomes=(pending,), relation_checks=relations, text_readings=(reading,))
 
 check_a = clause("A")(check)
 check_b = clause("B")(check)
@@ -1211,6 +1213,26 @@ def point_review(tmp_path, snapshot, sources, result, change, *, receipt=None, d
     return check_review(review, target=target, program=program, reader=OriginalReader(snapshot, sources, tmp_path), unavailable=frozenset())
 
 
+def test_point_edit_counts_only_new_evidence_in_a_large_proof(tmp_path):
+    from audit.checker_core import validate_results
+    from openpyxl import load_workbook
+
+    book = load_workbook(io.BytesIO(workbook()))
+    witnesses = []
+    for row in range(3, 13):
+        book.active[f"A{row}"] = f"OP{row}"
+        witnesses.append(cell_source(f"A{row}", f"OP{row}"))
+    data = io.BytesIO()
+    book.save(data)
+    snapshot, sources, *_ = build(data.getvalue())
+    finding = typed_program(snapshot)["findings"][0]
+    finding["proof"]["outcomes"].append(met(*witnesses))
+    result = validate_results([finding], target=snapshot.targets[0], inputs=snapshot.inputs)
+    assert len(result["findings"][0]["evidence"]["sources"]) == 13
+    edit = {"point_id": "version", "source_index": 1, "action": "replace_excerpt", "excerpt": "OP10"}
+    assert point_review(tmp_path, snapshot, sources, result, [edit])[0]["decision"] == "amended"
+
+
 @pytest.mark.parametrize("action", ["replace_excerpt", "add_excerpt"])
 def test_same_verdict_edits_one_frozen_point_only(tmp_path, action):
     from agent.deep_review import merge_reviews
@@ -1703,8 +1725,57 @@ def frozen_original(leaf, clause, data, filename):
     return replace(snapshot, targets=(target,), inputs=snapshot.inputs[:1]), {"file-a": sources["file-a"]}, {digest: suite.program_files}
 
 
+@pytest.mark.parametrize(("identifier", "name"), [("N05:6", "IQC"), ("N05:7", "发运")])
+def test_route_search_only_accepts_a_hit_under_the_operation_heading(tmp_path, identifier, name):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+
+    rows = [["工序名称", "备注"], ["#DIV/0!", name], [name, None]]
+    snapshot, sources, programs = frozen_sheet("nio/N05", identifier, "过程流程图", rows)
+    result = run_audit(snapshot, sources, programs)
+    (finding,) = result["findings"]
+    assert finding["status"] == "PASS"
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    criteria = _host_criteria(snapshot, programs, datetime.now())
+
+    def validated():
+        return _validate_output(snapshot, result, reader=reader, criteria=criteria)["findings"][0]["status"]
+
+    assert validated() == "PASS"
+    (hit,) = finding["proof"]["outcomes"]
+    (source,) = hit["witnesses"]
+    assert source["locator"]["cell"] == "A3"
+    source["locator"]["cell"] = "B2"
+    assert validated() == "ERR"
+
+
 def n10_rows():
     return frozen_sheet("nio/N10", "N10:1", "产品过程CCSC特性管理清单", [["工序流程编号", "P阶段Cpk结果"], *[[f"OP{i}", 1.5] for i in range(13)]])
+
+
+@pytest.mark.parametrize("tamper", ["omit_lesson", "omit_editor", "borrow_lesson"])
+def test_host_requires_a_citation_and_one_complete_revision_row(tmp_path, tamper):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+
+    rows = [["经验教训：参考 TS-95 工单中的压接开裂投诉"], ["版本号", "修改日期", "修改内容", "修改人"], ["B", "2026-04-17", "变更加工参数", "编制人甲"]]
+    snapshot, sources, programs = frozen_sheet("uaes/U07", "PFMEA:1", "变更履历", rows)
+    result = run_audit(snapshot, sources, programs)
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    criteria = _host_criteria(snapshot, programs, datetime.now())
+    assert _validate_output(snapshot, result, reader=reader, criteria=criteria)["findings"][0]["status"] == "PASS"
+    outcomes = result["findings"][0]["proof"]["outcomes"]
+    lesson, revision = outcomes
+    assert {source["locator"]["cell"] for source in revision["witnesses"]} == {"A3", "B3", "C3", "D3"}
+    if tamper == "omit_lesson":
+        outcomes.remove(lesson)
+    elif tamper == "omit_editor":
+        revision["witnesses"] = [source for source in revision["witnesses"] if source["locator"]["cell"] != "D3"]
+    else:
+        revision["witnesses"][-1] = lesson["witnesses"][0]
+    assert _validate_output(snapshot, result, reader=reader, criteria=criteria)["findings"][0]["status"] == "ERR"
 
 
 @pytest.mark.parametrize("tamper", ["unrelated", "omit", "repeat", "swap", "missing_defect", "invent_defect", "same_cell"])
@@ -1779,19 +1850,24 @@ def test_control_node_check_cannot_use_an_excerpt_reader_as_a_search(tmp_path, b
     assert not result.ok and error in result.errors
 
 
-@pytest.mark.parametrize("tamper", ["destination", "wrong_page", "no_observation", "wrong_origin", "missing_negative"])
+@pytest.mark.parametrize("tamper", ["destination", "wrong_page", "no_observation", "wrong_origin", "missing_negative", "partial_swap", "skipped_line"])
 def test_control_nodes_use_the_observed_arrow_not_the_display_text(tmp_path, monkeypatch, tamper):
     from datetime import datetime
 
     from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
 
-    snapshot, sources, programs = frozen_original("uaes/U16", "PFD:4", pdf("不设来料检验\n不设发运控制\n无独立成品仓储段"), "flow.pdf")
-    negative = tamper == "missing_negative"
-    reads = iter([{"box": None, "fully_examined": True}] if negative else [{"box": [100, 100, 250, 250], "fully_examined": False}, {"condition": "NG", "destination": "隔离", "arrow": True}])
+    skipped = tamper == "skipped_line"
+    original = "不设来料检验\n不设发运控制\n无独立成品仓储段" + ("\n作业指导" if skipped else "")
+    snapshot, sources, programs = frozen_original("uaes/U16", "PFD:4", pdf(original), "flow.pdf")
+    negative = tamper == "missing_negative" or skipped
+    partial = tamper == "partial_swap"
+    reads = iter(
+        [{"box": None, "fully_examined": negative}] if negative or partial else [{"box": [100, 100, 250, 250], "fully_examined": False}, {"condition": "NG", "destination": "隔离", "arrow": True}]
+    )
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.transcribe_field", lambda image, prompt, schema, subject: schema.model_validate(next(reads)))
     result = run_audit(snapshot, sources, programs)
     (finding,) = result["findings"]
-    expected = "NG" if negative else "PASS"
+    expected = "UNABLE" if partial or skipped else "NG" if negative else "PASS"
     assert finding["status"] == expected, finding["suggestions"]
     reader = OriginalReader(snapshot, sources, tmp_path)
     criteria = _host_criteria(snapshot, programs, datetime.now())
@@ -1800,8 +1876,11 @@ def test_control_nodes_use_the_observed_arrow_not_the_display_text(tmp_path, mon
         return _validate_output(snapshot, result, reader=reader, criteria=criteria)["findings"][0]["status"]
 
     assert validated() == expected
-    pages = finding["proof"]["diagram_pages"]
-    if tamper in {"no_observation", "missing_negative"}:
+    pages = finding["proof"].get("diagram_pages")
+    if partial:
+        first, second, *_ = [o for o in finding["proof"]["outcomes"] if o["kind"] == "met"]
+        first["witnesses"] = second["witnesses"]
+    elif tamper in {"no_observation", "missing_negative", "skipped_line"}:
         pages.clear()
     elif tamper == "wrong_page":
         pages[0]["page"] = 2
@@ -1861,7 +1940,7 @@ def test_host_does_not_apply_installed_criteria_to_a_different_program():
         _host_criteria(changed, {binding.checker_digest: program}, datetime.now())
 
 
-@pytest.mark.parametrize("tamper", ["threshold", "excerpt", "substitute_row", "omit_row"])
+@pytest.mark.parametrize("tamper", ["threshold", "excerpt", "substitute_row", "omit_row", "repeat", "extra_witness", "false_summary", "borrowed_gap"])
 def test_host_rechecks_the_installed_criterion_and_original(tmp_path, tamper):
     from datetime import datetime
 
@@ -1878,6 +1957,18 @@ def test_host_rechecks_the_installed_criterion_and_original(tmp_path, tamper):
     elif tamper == "omit_row":
         proof["target_checks"].pop()
         proof["outcomes"].pop()
+    elif tamper == "repeat":
+        proof["outcomes"].append(proof["outcomes"][0])
+    elif tamper == "extra_witness":
+        proof["outcomes"][0]["witnesses"].append(cell_source("A2", "OP0", "产品过程CCSC特性管理清单"))
+    elif tamper == "false_summary":
+        proof["outcomes"][0]["summary"] = "本批测量值均大于9.99"
+    elif tamper == "borrowed_gap":
+        finding["status"] = "UNABLE"
+        proof["outcomes"][-1] = {
+            "kind": "undetermined",
+            "gap": {"kind": "unread_gap", "point_id": proof["target_checks"][-1]["point_id"], "scope_label": "Cpk", "reason": "未读", "sources": proof["outcomes"][0]["witnesses"]},
+        }
     elif tamper == "threshold":
         proof["target_checks"][0]["expect"]["lower"] = "1.20"
     else:
@@ -2221,3 +2312,86 @@ def test_delivery_cannot_drop_the_whole_project_and_its_checkpoint(tmp_path, lea
     proof["target_checks"].pop()
     proof["outcomes"] = [o for o in proof["outcomes"] if all(w["locator"].get("cell") not in {"A3", "B3"} for w in o["witnesses"])]
     assert validated() == "ERR"
+
+
+@pytest.mark.parametrize(("leaf", "identifier"), [("li/L03", "L03:6"), ("nio/N07", "N07:6")])
+def test_sample_quantity_must_account_for_the_second_numbered_row(tmp_path, leaf, identifier):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+
+    def run(quantity):
+        rows = [["序号", "试验报告编号", "样品数量"], [1, "DV01", 3], [2, "DV02", quantity]]
+        snapshot, sources, programs = frozen_sheet(leaf, identifier, "试验报告", rows)
+        result = run_audit(snapshot, sources, programs)
+
+        def validated():
+            return _validate_output(snapshot, result, reader=OriginalReader(snapshot, sources, tmp_path), criteria=_host_criteria(snapshot, programs, datetime.now()))["findings"][0]["status"]
+
+        return result["findings"][0], validated
+
+    good, check_good = run(4)
+    assert check_good() == "PASS"
+    incomplete, check_incomplete = run(None)
+    assert check_incomplete() == "NG"
+    incomplete["status"] = "PASS"
+    incomplete["proof"] = {"outcomes": [met(cell_source("C2", "3", "试验报告"))]}
+    assert check_incomplete() == "ERR"
+
+
+def test_picture_format_requires_the_original_bytes_even_for_a_valid_citation(tmp_path):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+
+    snapshot, sources, programs = frozen_original("uaes/U13", "PHOTO:1", b"GIF89a" + bytes(16), "photo.jpg")
+    result = run_audit(snapshot, sources, programs)
+
+    def validated():
+        return _validate_output(snapshot, result, reader=OriginalReader(snapshot, sources, tmp_path), criteria=_host_criteria(snapshot, programs, datetime.now()))["findings"][0]["status"]
+
+    assert validated() == "NG"
+    finding = result["findings"][0]
+    header = finding["evidence"]["sources"][0]
+    finding.update(status="PASS", proof={"outcomes": [met(header)]})
+    assert validated() == "ERR"
+
+
+@pytest.mark.parametrize(("identifier", "column", "value"), [("CP:4", "特殊特性", "X"), ("CP:1", "设备/工装", "清洗机")])
+def test_control_plan_cannot_borrow_a_value_from_another_column(tmp_path, identifier, column, value):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+
+    title = "供应商控制计划"
+    rows = [["工序名称/操作描述", "评价/测量技术", column, "产品特性"], ["自动清洗", "量规", value, value]]
+    snapshot, sources, programs = frozen_sheet("uaes/U08", identifier, title, rows)
+    result = run_audit(snapshot, sources, programs)
+    original = OriginalReader(snapshot, sources, tmp_path)
+    criteria = _host_criteria(snapshot, programs, datetime.now())
+
+    def validated():
+        return _validate_output(snapshot, result, reader=original, criteria=criteria)["findings"][0]["status"]
+
+    assert validated() == "PASS"
+    result["findings"][0]["proof"] = dict(outcomes=[met(cell_source("D2", value, title))])
+    assert validated() == "ERR"
+
+
+@pytest.mark.parametrize(
+    ("leaf", "identifier"),
+    [("uaes/U01", "IR:2"), ("uaes/U02", "MCMP:1"), ("uaes/U07", "PFMEA:2"), ("uaes/U08", "CP:7"), ("uaes/U11", "SSH:2"), ("uaes/U16", "PFD:2"), ("li/L01", "L01:3"), ("nio/N05", "N05:8")],
+)
+def test_genuine_part_number_alone_cannot_establish_an_unrelated_obligation(tmp_path, leaf, identifier):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import _host_criteria, _validate_output
+    from audit.checker_core import clause_ids
+
+    snapshot, sources, programs = frozen_sheet(leaf, identifier, "目录", [["零件号"]])
+    row = dict(file_version_id="file-a", clause_id=identifier, classification="test", item="test", priority="P0", status="PASS", proof={"outcomes": [met(cell_source("A1", "零件号", "目录"))]})
+    coverage = [dict(file_version_id="file-a", clause_id=key, coverage="mapped" if key == identifier else "unsupported") for key in clause_ids(snapshot.targets[0].rules)]
+    proposed = dict(findings=[row], coverage=coverage, input_digest=snapshot.input_digest)
+    now = datetime.now()
+    checked = _validate_output(snapshot, proposed, reader=OriginalReader(snapshot, sources, tmp_path, audit_at=now), criteria=_host_criteria(snapshot, programs, now))
+    assert checked["findings"][0]["status"] == "ERR"

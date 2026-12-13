@@ -51,7 +51,7 @@ def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvide
     own_book = suffix == ".pdf" or runtime is None
     try:
         if suffix == ".pdf":
-            readable, manifest = readable_pdf(doc.path)
+            readable, manifest = readable_pdf(doc.path, version=doc.file_version_id)
             file = FileRef(location=readable)
             artifact = runtime.convert_pdf_to_excel(file, spec=layout, doc_type=None) if runtime else convert_pdf_to_excel_auto(file, spec=layout, doc_type=None)
             with closing(artifact):

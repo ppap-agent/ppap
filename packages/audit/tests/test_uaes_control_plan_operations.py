@@ -194,6 +194,14 @@ def test_two_columns_for_one_role_are_not_resolved_by_first_matching_heading(tmp
     assert "未能唯一定位该类生产资源列" in item.suggestions
 
 
+def test_resource_text_in_a_data_row_cannot_create_a_header(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_1
+
+    rows = [("工序名称/操作描述", "评价/测量技术", "备注"), ("磨削", "目视", "生产设备"), ("车削", "量规", "车床")]
+    plan = _submit_workbook(tmp_path / "plan.xlsx", [("控制计划", rows)])
+    assert clause_1(plan).status == "NG"
+
+
 def test_production_heading_sharing_the_first_column_is_not_reported_as_absent(tmp_path):
     from audit.checkers.uaes.U08.checker import clause_1
 
@@ -201,7 +209,7 @@ def test_production_heading_sharing_the_first_column_is_not_reported_as_absent(t
         rows = [("", "", heading), ("工序名称/操作描述", "评价/测量技术", "生产设备"), ("清洗", "目视", None), ("车削", "量规", "车床")]
         item = clause_1(_submit_workbook(tmp_path / "plan.xlsx", [("控制计划", rows)]))
         assert item.status == "NG"
-        assert "未另设该类生产资源列" in item.suggestions and "表头未见列名恰为该类登记写法的生产资源列" not in item.suggestions
+        assert "未另设该类生产资源列" in item.suggestions and "表头没有标为" not in item.suggestions
         (point,) = defects(item.proof)
         assert "是同一列" in point.observation and "未见" not in point.observation
         # The first way's column is named by its kind, not by a heading the original may not use.
@@ -280,7 +288,7 @@ def test_unreadable_continuation_does_not_erase_two_failed_resource_alternatives
     assert item.status == expected
     assert "续页控制计划" in item.suggestions
     if expected == "NG":
-        assert "机加工" in item.suggestions and "表头未见列名恰为该类登记写法的生产资源列" in item.suggestions
+        assert all(term in item.suggestions for term in ("机加工", "生产资源", "生产设备", "工装设备"))
         assert any(getattr(source.locator, "cell", None) == "B2" and source.excerpt == "" for source in item.evidence.sources)
 
 

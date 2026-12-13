@@ -30,6 +30,7 @@ from audit.proofs import (
     ConditionalCriterion,
     ConflictDefect,
     EqualsExpect,
+    FileFormat,
     FutureDatesExpect,
     InBoundsExpect,
     InSetExpect,
@@ -42,6 +43,8 @@ from audit.proofs import (
     RelationCriterion,
     RuleGap,
     ScopeDefect,
+    SearchCriterion,
+    StepMarks,
     SupplyDefect,
     TargetCheckpoint,
     TargetDefect,
@@ -519,11 +522,11 @@ class _ProofTextReader:
         original = self._structure(version)
         return resolve(original, locator).excel_error if original is not None and isinstance(locator, ExcelCell) else None
 
-    def text_window(self, version: str, area: ExcelRange) -> bool:
-        from audit.evidence import TextWindow, inspect_text_window
+    def text_window(self, version: str, area: ExcelRange, *, written_only: bool = False) -> bool:
+        from audit.evidence import inspect_text_window
 
         original = self._structure(version)
-        return original is not None and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"} and inspect_text_window(original, area) is not TextWindow.UNREAD
+        return original is not None and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"} and inspect_text_window(original, area).supports(written_only=written_only)
 
     def search_inputs(self, version: str):
         return (self.original(version), self._group) if self._group is not None and version in self._paths else None
@@ -841,6 +844,13 @@ class ProofChecker:
         errors: list[str] = []
         if proof.status == "ERR":
             errors.append("invalid_proof_outcomes")
+        if review_of is not None and (
+            proof.image_readings != review_of.image_readings
+            or proof.text_readings != review_of.text_readings
+            or proof.optical_fields != review_of.optical_fields
+            or proof.diagram_pages != review_of.diagram_pages
+        ):
+            errors.append("review_changed_frozen_observation")
         pending = proof.branch_proof() or proof.fact_evaluation
         if isinstance(pending, (AllOf, AnyOf)):
             projected = pending.compose(pending.branches)
@@ -912,7 +922,8 @@ class ProofChecker:
                 if isinstance(locator, ExcelRange) and not source.excerpt and source not in location_only:
                     window = getattr(text_reader, "text_window", None)
                     if window is not None:
-                        if not window(version, locator):
+                        written_only = isinstance(field_criteria, BoundEach) and isinstance(field_criteria.criterion, StepMarks) and field_criteria.criterion.written_only
+                        if not window(version, locator, written_only=written_only):
                             errors.append("locator_not_in_original")
                         continue
                 original = text_reader(version, locator)
@@ -977,21 +988,37 @@ class ProofChecker:
                     errors.append("measurement_formula_operand_mismatch")
                 if text_reader is not None and operands.bounds(originals_by_source) != (check.expect.lower, check.expect.upper):
                     errors.append("measurement_formula_bounds_mismatch")
+        if isinstance(field_criteria, FileFormat):
+            from audit.tools.batch import original_name
+            from audit.tools.binary import read_header
+
+            load = getattr(text_reader, "search_inputs", None)
+            inputs = load(target_version) if load else None
+            if not inputs:
+                errors.append("file_original_required")
+            else:
+                doc, batch = inputs
+                if any(role.rule_quote not in rule_text for role in (field_criteria.incomplete, field_criteria.unsupported)):
+                    errors.append("file_format_rule_mismatch")
+                if field_criteria.prove(read_header(doc), original_name(batch.by_audit_id[target_version])) != proof:
+                    errors.append("file_format_evidence_mismatch")
+            field_criteria = None
         if isinstance(field_criteria, BoundSearch):
             search = field_criteria.criterion
-            if not search.covers(proof) or search.rule_quote not in rule_text:
+            # A read failure alone makes no claim. Partial results still have to prove each hit.
+            unread_only = all(isinstance(o, Undetermined) and isinstance(o.gap, UnreadGap) for o in proof.outcomes)
+            if isinstance(search, SearchCriterion) and (any(role.rule_quote not in rule_text for role in search.roles.values()) or (search.one_of and search.one_of.rule_quote not in rule_text)):
                 errors.append("search_obligation_mismatch")
-            elif proof.status != "UNABLE":
+            elif _whole_clause and (not unread_only or proof != ClauseProof(outcomes=proof.outcomes)):
                 load = getattr(text_reader, "search_inputs", None)
                 inputs = load(target_version) if load else None
                 if inputs is None:
                     errors.append("search_original_required")
                 else:
                     doc, batch = inputs
-                    facts = field_criteria.select(doc, batch, proof.diagram_pages)
-                    if search.prove(facts) != proof:
+                    if field_criteria.reselect(doc, batch, proof) != proof:
                         errors.append("search_evidence_mismatch")
-            field_criteria = None
+            field_criteria = field_criteria.fields
         if isinstance(field_criteria, BoundEach):
             if _whole_clause:
                 load = getattr(text_reader, "table_original", None)
