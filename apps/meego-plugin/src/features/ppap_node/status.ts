@@ -119,6 +119,12 @@ const line = (text: string, extra: Partial<View> = {}): View =>
 export const filesChanged = ({ voided, materials }: Summary) =>
   voided?.cause === 'materials' || Boolean(materials?.changed);
 
+// A replaced file can hide the old round while its accepted receipt remains visible.
+function running({ round, block, submission, voided }: Summary): boolean {
+  return round?.state === 'running' || block?.code === 'work_item_audit_in_progress'
+    || (!round && !voided && submission?.state === 'accepted');
+}
+
 function submissionScope(materials: Summary['materials']): string {
   if (!materials?.count) return '';
   const { count, references = 0 } = materials;
@@ -146,7 +152,7 @@ function auditStatus(summary: Summary, reason: Reason): View {
   if (summary.evidence_limited && !summary.voided) return quiet('当前账号无法核对本轮审核所依据的全部资料。', { action: start ?? again });
   if (preparing) return quiet('正在准备审核。', { spinning: true });
   if (waiting) return quiet('审核申请等待空间管理员批准。');
-  if (round?.state === 'running' || (submission?.state === 'accepted' && !round) || code === 'work_item_audit_in_progress') {
+  if (running(summary)) {
     const about = duration(summary.estimate, count);
     return quiet(`正在审核${count ? ` ${count} 份文件` : ''}${about ? `，${about}` : ''}。`, { spinning: true });
   }
@@ -201,6 +207,6 @@ export function moving(summary: Summary): boolean {
   const { submission, round, writeback, checking_materials, evidence_limited, materials, voided } = summary;
   const pending = submission?.state === 'preparing' || (submission?.state === 'waiting' && !materials?.submission_changed);
   if (pending || (checking_materials && !voided)) return true;
-  if (evidence_limited) return false;
-  return round?.state === 'running' || round?.settled === false || (submission?.state === 'accepted' && !round) || writeback === 'pending';
+  if (evidence_limited) return Boolean(voided && summary.block?.code === 'work_item_audit_in_progress');
+  return running(summary) || round?.settled === false || writeback === 'pending';
 }

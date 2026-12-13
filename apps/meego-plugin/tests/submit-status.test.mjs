@@ -85,6 +85,13 @@ test('replacement and loss of evidence hide the result while preserving applicab
     assert.equal(result.action.label, '发起审核');
     assert.equal(moving(value), false);
   }
+  const replaced = { ...old, evidence_limited: true, round: null, submission: submission('accepted'), voided: { cause: 'materials' } };
+  assert.equal(show(replaced).action?.label, '发起审核');
+  assert.equal(show(replaced).showItems, false);
+  assert.equal(moving(replaced), false);
+  const running = { ...replaced, can_submit: false, block: { code: 'work_item_audit_in_progress' } };
+  assert.equal(show(running).action, null);
+  assert.equal(moving(running), true);
   const limited = { ...old, evidence_limited: true, can_submit: false, round: null, submission: submission('accepted') };
   assert.equal(show(limited).tag, null);
   assert.equal(show(limited).showItems, false);
