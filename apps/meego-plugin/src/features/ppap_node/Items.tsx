@@ -15,29 +15,29 @@ function Heading({ group, compact = false }: { group: ItemGroup; compact?: boole
   const missing = group.kind === 'missing';
   const unit = missing ? '份' : group.kind === 'check' ? '项' : '处';
   const title = missing ? '缺少的文件' : group.file || group.document;
-  const document = group.file && group.document !== group.field_name ? group.document : null;
+  const category = group.document;
+  const showCategory = category && category !== group.field_name && title !== category && !title.startsWith(`${category}.`);
   return <span className="ppap-file">
-    <span className="ppap-file-name">
-      <strong>{title}</strong>
-      {!compact && group.count > 0 && <span className="ppap-count">{group.count} {unit}</span>}
-    </span>
-    {(group.field_name || document) && <span className="ppap-file-meta">
-      {document && <span>{document}</span>}
-      {group.field_name && <span>附件栏「{group.field_name}」</span>}
-    </span>}
+    <strong>{title}</strong>
+    {showCategory && <span className="ppap-file-meta">{category}</span>}
+    {group.field_name && <span className="ppap-file-meta">附件栏「{group.field_name}」</span>}
+    {!compact && group.count > 0 && <span className="ppap-count">{group.count} {unit}</span>}
   </span>;
 }
 
-function Entry({ row }: { row: ShownRow }) {
+function Entry({ row, file }: { row: ShownRow; file?: ItemGroup }) {
   if (row.kind === 'see_also') return <li className="ppap-related">{row.line}</li>;
   return <li className="ppap-item">
     <div className="ppap-source">
-      <span className="ppap-number">{row.number}</span>
-      {row.location && <span>{row.location}</span>}
+      {file && <Heading group={file} compact />}
+      <span className="ppap-location">
+        <span className="ppap-number">{row.number}</span>
+        {row.location && <span>{row.location}</span>}
+      </span>
     </div>
     {row.kind === 'check' ? <div className="ppap-check-text">{row.check}</div> : <>
       {row.problem && <div>{row.problem}</div>}
-      {row.fix && <div className="ppap-fix"><strong>整改要求</strong><span>{row.fix}</span></div>}
+      {row.fix && <div className="ppap-fix"><span className="ppap-hidden">整改要求</span>{row.fix}</div>}
       {row.basis && <div className="ppap-basis">依据　{row.basis}</div>}
     </>}
   </li>;
@@ -45,15 +45,15 @@ function Entry({ row }: { row: ShownRow }) {
 
 /** The original attachments stay in the native work-item form. */
 function ItemList({ groups, round }: { groups: ItemGroup[]; round: number }) {
-  const single = groups.length === 1 && groups[0].rows.length === 1 ? groups[0] : null;
+  const first = groups[0];
+  const single = groups.length === 1 && first.rows.length === 1 ? first.rows[0] : null;
   const entries = (group: ItemGroup) => <ul className="ppap-entries">
     {shownRows(group).map((row, index) => <Entry row={row} key={index} />)}
   </ul>;
   return <div className="ppap-item-list" aria-label={`第 ${round} 轮${groups[0]?.kind === 'check' ? '核对项' : '要改的地方'}`} role="group">
-    {single ? <div className="ppap-single">
-      <Heading group={single} compact />
-      {entries(single)}
-    </div> : <Collapse defaultActiveKey={!large(groups) ? groups.map(group => group.key) : []}>
+    {single && single.kind !== 'see_also' ? <ul className="ppap-single">
+      <Entry row={single} file={first} />
+    </ul> : <Collapse defaultActiveKey={!large(groups) ? groups.map(group => group.key) : []}>
       {groups.map(group => <Collapse.Panel key={group.key} itemKey={group.key} header={<Heading group={group} />}>
         {entries(group)}
       </Collapse.Panel>)}
@@ -111,7 +111,8 @@ function RoundDetails({ where, round, recorded, reload, onRefused }: {
 
 export function AuditDetails({ item, summary, current, showItems, reload, onRefused }: { item: Item; summary: Summary; current: boolean; showItems: boolean; reload: () => Promise<void>; onRefused: Refuse }) {
   if (summary.evidence_limited || summary.checking_materials) return null;
-  const checks = current && summary.checks;
+  const empty = summary.pending === 0 && summary.round && summary.checks?.trim() === `第 ${summary.round.number} 轮没有待核对项。`;
+  const checks = current && !empty && summary.checks;
   const groups = checks && summary.round && summary.check_groups?.length ? summary.check_groups : null;
   const missingChecks = current && (summary.pending ?? 0) > 0 && !checks;
   const outside = summary.unaudited_fields;
