@@ -48,8 +48,7 @@ SUPPLIER_ACTIONS = frozenset({"supply", "complete_field", "verify"})
 LEVELS = ("A", "B", "C", None)
 GENERIC_FIX = "按依据条款修改后重新提交。"
 INCOMPLETE_NOTE = "本条还有其他要求，改好后会一并重新判定。"
-# What the supplier does with the list, and where to say an item looks wrong (#389 roles: 认为判错就在评论里 @SQE).
-LEAD = "以下各项都改好、补齐后，在对应的栏里换上新文件，再点「提交」。认为哪一项判得不对，在评论里写编号并 @SQE 说明。"
+LEAD = "请在对应的附件栏更新文件后重新提交。"
 MISSING_GROUP = "缺少的文件"
 # Where an item sits in its file, as a key that sorts: the whole file first, a place nobody can find last.
 WHOLE = (0, 0, 0, 0, 0)
@@ -880,12 +879,12 @@ def render(sheet: Sheet, title: str) -> str:
             if seen := [row for row in rows if isinstance(row, SeeAlso)]:
                 lines += ["", see_also_line(seen)]
     if sheet.checks:
-        lines += ["", f"另有 {len(sheet.checks)} 项待 SQE 在飞书评审节点判断。"]
+        lines += ["", f"另有 {len(sheet.checks)} 项待判断。"]
     return "\n".join(lines) + "\n"
 
 
 def checks_title(number: int, count: int) -> str:
-    return f"第 {number} 轮有 {count} 项待 SQE 判断。" if count else f"第 {number} 轮没有要 SQE 核对的项。"
+    return f"第 {number} 轮有 {count} 项待判断。" if count else f"第 {number} 轮没有待核对项。"
 
 
 def render_checks(number: int, sheet: Sheet) -> str:

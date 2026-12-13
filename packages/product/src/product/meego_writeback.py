@@ -2,12 +2,10 @@
 
 Every round is written twice. When it is accepted ("open"), 「PPAP 审核结论」 is cleared and 「PPAP 审核意见」 and
 「PPAP 核对项」 say the round is under way, so nobody moves the work item on with the previous round's result. When it
-ends ("result"), in this order: 「PPAP 审核意见」 gets the round's record for the supplier and 「PPAP 核对项」 what the
-SQE takes a stance on; 「PPAP 审核结论」 gets the round's conclusion unless a person changed it while the round ran,
-and none at all for a round that did not run to its end; a round that passed has its node completed in the
-submitter's name (``Steps.node``); and one comment of one line, mentioning the submitter, points to the node control
-and the record. The comment comes last, so whoever it notifies finds the fields already showing this round. Fields of
-earlier versions (「PPAP 意见表」, 「PPAP 轮次」) are left as they are.
+ends ("result"), 「PPAP 审核意见」 gets the round's record and 「PPAP 核对项」 gets the items that need judgment.
+「PPAP 审核结论」 gets the conclusion of a complete round unless a person changed the field during the round.
+With handover configured, a round that passed has its node completed in the submitter's name (``Steps.node``).
+The result comment points to the work item's record after the fields are written.
 
 Each step reads the work item first and is recorded once done, so a step is never sent twice; a write whose outcome is
 unknown is read back, never sent again blindly. Feishu Project accepts a write only in a person's name and judges that
@@ -35,13 +33,12 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 
 from product.logs import emit
-from product.meego import MeegoError, WorkItemRef, review_target, same_node_visit, sources_visible
+from product.meego import MeegoError, WorkItemRef, audit_only, review_target, same_node_visit, sources_visible
 from product.meego import node as flow_node
 from product.meego_feedback import note_fields
 from product.meego_fields import CONCLUSION, OPINION, StandardField, active_options
 from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title, inert
 
-# Set only by an SQE in Feishu Project; PPAP never writes it.
 # A step in one of these states is not sent again.
 DONE = frozenset({"written", "unchanged", "not_configured", "kept", "withheld"})
 # Why Feishu Project refused a request, in words a space administrator can act on, by its error code
@@ -100,7 +97,7 @@ def opinion_marks(number: int) -> tuple[str, ...]:
 def checks_marks(number: int) -> tuple[str, ...]:
     """What round ``number``'s 「PPAP 核对项」 is known by (``opinion_sheet.render_checks``), or the line it shares with
     「PPAP 审核意见」 for a round that did not run to its end."""
-    return f"第 {number} 轮有 ", f"第 {number} 轮没有要 SQE 核对的项", incomplete_title(number)
+    return f"第 {number} 轮有 ", f"第 {number} 轮没有待核对项", f"第 {number} 轮没有要 SQE 核对的项", incomplete_title(number)
 
 
 def pairs(files: Iterable[Mapping]) -> frozenset[tuple[str, str]]:
@@ -207,7 +204,7 @@ def mention(user_key: str, name: str, email: str, fallback: str = "提交人") -
     return f"@{inert(name) or fallback}<!-- mention:{data} -->"
 
 
-def comment_text(number: int, who: str, case: str, fixes: int = 0, *, native: bool = True) -> str:
+def comment_text(number: int, who: str, case: str, fixes: int = 0, *, native: bool = True, pending: int = 0) -> str:
     """The round's one comment, one line by how it ended ("result", "changed", "incomplete" or "later"), mentioning the
     submitter (``who``) unless a later round speaks for the work item. Whatever it says, a comment of the round found
     on the work item is the one (``comment_marks``)."""
@@ -217,8 +214,13 @@ def comment_text(number: int, who: str, case: str, fixes: int = 0, *, native: bo
         return f"{who} 第 {number} 轮：文件在审核期间改过，请重新提交"
     if case == "incomplete":
         return f"{who} 第 {number} 轮没有审完，请重新提交"
-    where = "「PPAP 审核意见」" if native else "递交节点"
-    result = f"需修改 {fixes} 处" if fixes else "无需修改"
+    where = "「PPAP 审核意见」" if native else "此工作项的 PPAP 插件"
+    if fixes:
+        result = f"需修改 {fixes} 处"
+        if pending:
+            result += f"，另有 {pending} 项待判断"
+    else:
+        result = f"有 {pending} 项待判断" if pending else "无需修改"
     return f"{who} 第 {number} 轮：{result}，详见{where}"
 
 
@@ -227,6 +229,7 @@ def comment_marks(number: int) -> tuple[str, ...]:
     return (
         f"第 {number} 轮：需修改",
         f"第 {number} 轮：无需修改",
+        f"第 {number} 轮：有 ",
         f"第 {number} 轮：文件在审核期间改过",
         f"第 {number} 轮：资料在审核期间改过",
         f"第 {number} 轮没有审完",
@@ -238,7 +241,7 @@ def comment_marks(number: int) -> tuple[str, ...]:
 def handed_text(number: int, who: str, pending: int) -> str:
     """The comment once round ``number`` is handed in, mentioning the owners of the node that follows (``who``, empty
     when they cannot be told): how many items wait for their stance, and where they give it."""
-    left = f"有 {pending} 项待 SQE 判断" if pending else "没有待 SQE 判断的项"
+    left = f"有 {pending} 项待判断" if pending else "没有待判断项"
     return " ".join(part for part in (who, f"第 {number} 轮资料已递交，{left}，请在飞书评审节点办理") if part)
 
 
@@ -369,6 +372,8 @@ class Steps:
             return {"state": state, "at": at.isoformat() if isinstance(at, datetime) else None}
 
         flow = self.client.workflow(user_key, self.item)
+        if audit_only(flow) and (expected_binding is None or flow.get("review_binding") == expected_binding):
+            return {"state": "not_configured"}
         before = flow_node(flow, node_key)
         if not matches(flow):
             if withdraw_visit:

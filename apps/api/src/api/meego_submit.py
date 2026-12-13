@@ -25,11 +25,11 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta, timezone
 from typing import NoReturn
 
+from audit.customer_leaves import LEAVES
 from product.customers import find
 from product.files import READY
 from product.logs import emit
-from product.meego import MeegoClient, MeegoError, WorkItemRef, node, submission_node
-from product.precheck_content import ENTRIES
+from product.meego import MeegoClient, MeegoError, WorkItemRef, audit_only, node, submission_node
 from product.store import meego_submissions as submissions
 from product.store.meego_approvals import MeegoApprovals, Space, SubmissionGate, close_other_drafts
 from product.writeback_targets import MeegoFirstTaskExists
@@ -40,8 +40,6 @@ NO_ACCESS = {"meego_access_denied", "meego_user_inactive", "meego_work_item_not_
 WAIT = timedelta(seconds=3)
 # While the back office pauses intake to switch models, a submission is taken up again this often.
 PAUSED = timedelta(seconds=60)
-# The file check that takes pictures (``Store.accept_file_validation``): 联电's sample photos, by their preset.
-PHOTO_SCOPE = {"customer_preference": "UAES", "preset_key": "U13"}
 
 
 class _Ended(Exception):
@@ -49,13 +47,13 @@ class _Ended(Exception):
 
 
 def validation_scope(customer_key: str, file: Mapping) -> dict:
-    """What a file is checked as, by the field it sits in: the customer's photo type (the type its dictionary gives the
-    photo preset) takes pictures; any other file is checked as the type or kind its field declares, the same value its
-    task declares for it (``declared_types``)."""
-    photo_customer, photo_types = ENTRIES[PHOTO_SCOPE["preset_key"]]
-    if not file["reference"] and customer_key == photo_customer == PHOTO_SCOPE["customer_preference"] and file["type_code"] == photo_types[0]:
-        return dict(PHOTO_SCOPE)
-    return {"declared_type": file["type_code"]}
+    """Use the declared attachment type. An audit target bound to the standard's photo leaf needs its preset receipt."""
+    declared_type = file["type_code"]
+    if not file["reference"]:
+        for leaf in LEAVES.get(customer_key, ()):
+            if leaf.source_type == declared_type and leaf.clauses == "PHOTO":
+                return {"customer_preference": customer_key, "preset_key": leaf.entry}
+    return {"declared_type": declared_type}
 
 
 def current_visit(flow: Mapping | None, handin: Mapping | None) -> dict | None:
@@ -76,7 +74,8 @@ def materials_unchanged(
     preparing read (``materials``), each in its field: the files the round's conclusion will speak for. One added,
     removed or moved is a change, as when the round's result is written (``changed_since``); a file only compared
     against may have changed meanwhile. Every audited file of the round is one of them. A submission prepared before
-    those were kept (None) only checks the files of the round.
+    those were kept (None) only checks the files of the round. When a source node was recorded, it must still be
+    the same visit. Node completion requirements apply only if this submission configured a handover (``node_key``).
 
     Feishu Project not answering is raised as it is: nothing is decided, and the acceptance is tried again later."""
 
@@ -103,17 +102,19 @@ def materials_unchanged(
 
         if not source_refs <= held or (materials is not None and audited(materials) != audited(listed["files"])):
             raise ValueError("meego_material_changed")
-        if not node_key:
+        source_key = node_key or (visit or {}).get("node")
+        if not source_key:
             if client.review_paths(item):
                 raise ValueError("submission_changed")
             return
         flow = client.workflow(user_key, item)
         if flow is None:
             raise MeegoError("meego_unavailable")
-        handin = node(flow, node_key)
-        if not visit or not handin or handin["state"] != "ongoing" or current_visit(flow, handin) != visit or not submission_node(flow, node_key):
+        source = node(flow, source_key)
+        independent = node_key is None
+        if independent != audit_only(flow) or not visit or not source or source["state"] != "ongoing" or current_visit(flow, source) != visit or not submission_node(flow, source_key):
             raise ValueError("submission_changed")
-        if client.missing_attachments(user_key, item, handin, listed):
+        if node_key and client.missing_attachments(user_key, item, source, listed):
             raise ValueError("required_attachments")
 
     return check
@@ -326,12 +327,12 @@ class SubmissionPreparer:
                 self._end(sid, "attachment_unreadable", f"附件《{file['name']}》暂时无法检查{('：' + reasons) if reasons else ''}，这次没有开始审核，请稍后重新提交。")
             if result["state"] == "invalid":
                 # A file to audit that nobody can read (encrypted, damaged, a format not taken): the round is not
-                # started without it, since its conclusion would then pass over a file the supplier handed in.
+                # started without it, since its conclusion would then pass over a file selected for audit.
                 self._end(sid, "file_not_auditable", not_auditable_reason(file, reasons))
             same = seen.get(version.sha256)
             if same is not None and same["field_key"] != file["field_key"] and not (same["reference"] and file["reference"]):
                 # The same content in two fields, at least one of them audited (the other may only be compared
-                # against): which field is right is the supplier's to say.
+                # against): the submitter must correct the attachment field.
                 self._end(sid, "file_in_two_fields", two_fields_reason(same, file))
             if file["reference"]:
                 if same is not None:

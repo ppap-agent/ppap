@@ -128,7 +128,7 @@ def test_ng_without_actions_keeps_the_checkers_words_and_ng_with_actions_uses_th
         f"1-1）工作表「CP」D5：检验频次写成每天，条款要求每班 → {need}（《控制计划》第 2 条）\n\n"
         "1-2）工作表「CP」C12：“件号”没有填写 → 需要：“件号”填写实际内容。（《控制计划》第 1 条）\n"
     )
-    assert sheet.checks_markdown == "**第 1 轮没有要 SQE 核对的项。**\n"
+    assert sheet.checks_markdown == "**第 1 轮没有待核对项。**\n"
 
 
 def test_one_missing_document_across_files_is_one_item_under_the_missing_documents_with_no_place_and_no_basis():
@@ -210,10 +210,10 @@ def test_what_the_audit_cannot_decide_is_the_sqe_s_in_its_own_record_and_the_sup
     sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")])
 
     assert sheet.conclusion == "UNKNOWN" and items(sheet) == []
-    assert "无需修改" in sheet.markdown and "另有 4 项" in sheet.markdown
+    assert "无需修改" in sheet.markdown and "另有 4 项待判断。" in sheet.markdown
     # In the SQE's words, by place in the file (the same place in frozen order); what has no place comes last.
     assert sheet.checks_markdown == (
-        "**第 1 轮有 4 项待 SQE 判断。**\n\n"
+        "**第 1 轮有 4 项待判断。**\n\n"
         "1-S1）零件提交保证书（PSW.pdf）第 1 页：第 1 页签字栏是否有供应商负责人签字？\n\n"
         "1-S2）零件提交保证书（PSW.pdf）第 3 页：请规则负责人澄清「颜色相近」：按哪一级色差判断？\n\n"
         "1-S3）零件提交保证书（PSW.pdf）第 3 页：核对《零件提交保证书》第 3 条\n\n"
@@ -250,7 +250,7 @@ def test_everything_settled_and_submitted_is_a_pass():
     )
     sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("chart", "过程流程图.pdf", "过程流程图")])
     assert (sheet.conclusion, sheet.sheet.groups, sheet.sheet.checks) == ("PASS", (), ())
-    assert sheet.markdown == "**PPAP 第 1 轮意见 · 无需修改**\n" and sheet.checks_markdown == "**第 1 轮没有要 SQE 核对的项。**\n"
+    assert sheet.markdown == "**PPAP 第 1 轮意见 · 无需修改**\n" and sheet.checks_markdown == "**第 1 轮没有待核对项。**\n"
 
 
 def test_items_follow_their_place_in_the_original():

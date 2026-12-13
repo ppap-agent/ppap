@@ -11,8 +11,8 @@ import httpx
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
-from product.meego import MeegoClient, MeegoError, WorkItemRef, review_target
-from product.settings import MeegoConfigurationInstallation, Settings
+from product.meego import MeegoClient, MeegoError, WorkItemRef, audit_only, review_target
+from product.settings import MeegoConfigurationInstallation, MeegoReviewPath, Settings
 
 
 class Registration(MeegoConfigurationInstallation):
@@ -73,7 +73,8 @@ def verify(client: MeegoClient, space: MeegoConfigurationInstallation, admin: st
             seen.add(name)
             item = WorkItemRef(space.project_key, path.work_item_type_key, str(samples[name]))
             flow = client.workflow(admin, item)
-            if not flow or flow.get("review_path") != path or not review_target(flow, path.handin, active=False):
+            bound = flow and flow.get("review_path") == path and flow["review_binding"][:2] == [path.template_id, version]
+            if not bound or not (audit_only(flow) or review_target(flow, path.handin, active=False)):
                 raise ValueError("review_path_mismatch")
     if not seen:
         raise ValueError("missing_review_path")
@@ -105,7 +106,7 @@ def change(store, settings: Settings, plugin: str, space: MeegoConfigurationInst
                 raise ValueError("installation_missing")
         else:
             if old and not old[1]:
-                if old[0] != paths:
+                if [MeegoReviewPath.model_validate(path) for path in old[0]] != space.review_paths:
                     raise ValueError("active_binding_conflict")
                 return "active"
             if not old and original:

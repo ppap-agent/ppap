@@ -233,18 +233,28 @@ def successors(flow: Mapping | None, key: str) -> list[str] | None:
     return list(dict.fromkeys(target for source, target in flow["connections"] if source == key))
 
 
+def audit_only(flow: Mapping | None) -> bool:
+    """The matched template version explicitly registers an existing source node for audit alone."""
+    if not flow or not (path := flow.get("review_path")) or path.review is not None:
+        return False
+    source = node(flow, path.handin)
+    return source is not None and source["key"] == path.handin
+
+
 def submission_node(flow: Mapping | None, node_id: str | None, handin: str | None = None) -> bool:
-    """Only the designated hand-in offers submission. All reviews use Feishu's node form."""
+    """Only the designated source offers submission for a registered path."""
     current = node(flow, node_id)
     if flow and "review_path" in flow:
         path = flow["review_path"]
-        return bool(path and not path.precheck and current and current["key"] == path.handin and review_target(flow, path.handin, active=False))
+        if not path or path.precheck or not current or current["key"] != path.handin:
+            return False
+        return audit_only(flow) or review_target(flow, path.handin, active=False) is not None
     return not handin or (current["key"] if current else node_id) == handin
 
 
 def review_target(flow: Mapping | None, handin: str | None, *, active: bool = True) -> dict | None:
     """Only the registered review node on the actual graph."""
-    if not flow or not (path := flow.get("review_path")) or path.handin != handin:
+    if not flow or not (path := flow.get("review_path")) or path.review is None or path.handin != handin:
         return None
     keys = [path.handin, *([path.precheck] if path.precheck else []), path.review]
     for index, key in enumerate(keys):

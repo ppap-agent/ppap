@@ -6,14 +6,14 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
-from product.meego import MeegoClient, MeegoError, named_fields, node, successors, work_item
+from product.meego import MeegoClient, MeegoError, audit_only, named_fields, node, review_target, submission_node, successors, work_item
 from product.settings import Settings
 
 ITEM = work_item("space", "aqp", "7207296709")
 OWNER = "7700000000000000001"
 
 
-def client(reply) -> tuple[MeegoClient, list[httpx.Request]]:
+def client(reply, *, installations: dict | None = None) -> tuple[MeegoClient, list[httpx.Request]]:
     """A client whose every call but the plugin token goes to ``reply``; the requests it sent are kept."""
     sent: list[httpx.Request] = []
 
@@ -23,7 +23,8 @@ def client(reply) -> tuple[MeegoClient, list[httpx.Request]]:
         sent.append(request)
         return reply(request)
 
-    return MeegoClient(httpx.Client(transport=httpx.MockTransport(transport)), Settings(meego_plugin_id="MII_CLIENT", meego_plugin_secret="secret")), sent
+    settings = Settings(meego_plugin_id="MII_CLIENT", meego_plugin_secret="secret", meego_configuration_installations=installations or {})
+    return MeegoClient(httpx.Client(transport=httpx.MockTransport(transport)), settings), sent
 
 
 def refused(status: int, code: int, outer: str, inner: str) -> httpx.Response:
@@ -387,6 +388,38 @@ def test_a_workflow_whose_connections_do_not_read_still_tells_its_nodes(connecti
     flow = flow_of({key: value for key, value in {**FLOW, "connections": connections}.items() if value is not None})
     assert flow is not None and node(flow, "state_12")["state"] == "ongoing"
     assert flow["connections"] is None and successors(flow, "state_12") is None
+
+
+@pytest.mark.parametrize(
+    ("template", "version", "connections", "source", "target"),
+    [
+        (FLOW["template_id"], FLOW["version"], FLOW["connections"], "state_12", "state_35"),
+        (123, 1, None, "state_13", None),
+        (123, 2, None, None, None),
+        (321, 1, None, None, None),
+    ],
+)
+def test_only_the_registered_template_version_and_source_can_offer_audit(template, version, connections, source, target):
+    space = {
+        "project_key": ITEM.project_key,
+        "meego_tenant_key": "tenant",
+        "ppap_tenant_key": "payer",
+        "review_paths": [
+            {"work_item_type_key": ITEM.work_item_type_key, "template_id": FLOW["template_id"], "versions": [FLOW["version"]], "handin": "state_12", "review": "state_35"},
+            {"work_item_type_key": ITEM.work_item_type_key, "template_id": 123, "versions": [1], "handin": "state_13"},
+        ],
+    }
+    data = {**FLOW, "template_id": template, "version": version, "connections": connections}
+    adapter, _sent = client(lambda request: httpx.Response(200, json={"data": data}), installations={"MII_CLIENT": [space]})
+
+    flow = adapter.workflow(OWNER, ITEM)
+
+    assert flow is not None
+    assert audit_only(flow) is (source == "state_13")
+    assert submission_node(flow, "state_12") is (source == "state_12")
+    assert submission_node(flow, "state_13") is (source == "state_13")
+    assert review_target(flow, source, active=False) == node(flow, target)
+    assert flow.get("review_binding") == ([template, version, source, None, target] if source else None)
 
 
 @pytest.mark.parametrize(

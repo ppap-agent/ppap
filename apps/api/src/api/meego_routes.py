@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, Response
 from product.feishu_usage import AUDIT_COST_PER_FILE
 from product.identity import Principal, Session
 from product.logs import emit
-from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, node_time, review_target, same_node_visit, submission_node, work_item
+from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, audit_only, node_time, review_target, same_node_visit, submission_node, work_item
 from product.meego import node as flow_node
 from product.meego_configuration import REFERENCE_KINDS, MeegoConfiguration, suggest
 from product.meego_feedback import attachment_notes
@@ -42,7 +42,7 @@ from product.meego_writeback import (
     void_marks,
     void_text,
 )
-from product.opinion_sheet import incomplete_markdown, inert, render, render_checks, sheet_from_json, sheet_json
+from product.opinion_sheet import CONCLUSION_LABELS, incomplete_markdown, inert, render, render_checks, sheet_from_json, sheet_json
 from product.store import meego_submissions as submissions
 from product.store import meego_writebacks
 from product.store.durations import audit_duration_estimate
@@ -252,7 +252,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return meego_failure(exc)
         customers = submissions.offered_customers()
         paths = {
-            "precheck" if path.precheck else "direct"
+            "audit_only" if not path.review else "precheck" if path.precheck else "direct"
             for registered in registered_spaces(plugin)
             if (registered.meego_tenant_key, registered.project_key) == (user.tenant_key, project)
             for path in registered.review_paths
@@ -567,16 +567,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             except MeegoError:
                 pass
         if here:
-            if others := seen.listed["others"]:
-                result["unaudited_fields"] = [{"name": field["name"] or field["field_key"], "count": field["count"]} for field in others]
             try:
                 result.update(client.native_opinion(user, item, target["key"]))
-            except MeegoError:
-                pass
-            try:
-                field = client.standard_field(user, item, CHECKS)
-                if field:
-                    result["checks"] = client.field_text(user, item, field["field_key"])
             except MeegoError:
                 pass
         return result
@@ -607,6 +599,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         flow = client.workflow(user_key, item)
         me = flow_node(flow, node_id) if node_id else None
         field, label, color, concluded = conclusion_of(client, user_key, item)
+        independent = audit_only(flow)
         covered = listed["bound_field_keys"]
         with store._conn() as conn, conn.transaction():
             handed = submissions.handoff(conn, tenant_id, object_ref)
@@ -654,6 +647,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                             ).fetchone()
                             is not None
                         )
+        # The same files can have a new meaning after changing the standard, their type or the reference set.
+        if independent and handed and rounds_match and handed["materials"] is not None:
+            facts["changed"] |= handed["customer"] != (seen.settings or {}).get("customer") or submissions.material_selection(handed["materials"]) != submissions.material_selection(listed["files"])
         missing_flow = flow is None and bool(client.review_paths(item))
         mode = "submit" if not missing_flow and submission_node(flow, node_id, (handed or {}).get("node_key")) else "readonly"
         limited = not facts["sources_visible"]
@@ -661,7 +657,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         audited = [file for file in listed["files"] if not file["reference"]]
         key = (handed or {}).get("node_key")
         missing_visit = me is not None and state == "ongoing" and me["began_at"] is None
-        here = bool(key and me is not None and me["key"] == key and state == "ongoing" and not missing_visit)
+        here = bool(not independent and key and me is not None and me["key"] == key and state == "ongoing" and not missing_visit)
         # The latest round, audited to its end, stands unhanded for these very files: 「提交」 here may only complete the node.
         waiting = bool(
             here and handed is not None and round is not None and round["id"] == handed["round_id"] and round["outcome"] == "complete" and round["settled"]
@@ -679,6 +675,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             (not listed["bound_field_keys"], "no_bound_fields"),
             (not audited, "materials_empty"),
             (running, "work_item_audit_in_progress"),
+            (independent and round is not None and round["outcome"] == "complete" and handed is not None and opinion is not None and not handed["voided"] and not facts["changed"], "audit_current"),
             # Feishu Project did not answer just now, and the answer decides between completing the node and a new
             # round: neither is done. Nor from a node the control names that the workflow does not tell.
             (waiting and not concluded, "meego_unreadable"),
@@ -702,6 +699,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         )
         return {
             "flow": flow,
+            "audit_only": independent,
             "me": me,
             "field": field,
             "label": label,
@@ -756,6 +754,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # added below, only after checking the source attachments of that exact round.
             standing = {
                 "configured": seen.settings is not None,
+                "audit_only": found["audit_only"],
                 "mode": found["mode"],
                 "node": {"id": node, "state": me["state"]} if me else None,
                 "work_item": {"ended": listed["ended"]},
@@ -801,7 +800,21 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         target = found["review_node"]
         if ended and handed and not handed["voided"] and target and target["state"] in {"ongoing", "done"}:
             review = native_review(seen, target, bool(me and me["key"] == target["key"]))
-            review["pending"] = to_sqe(found["opinion"]["counts"])
+        current = ended and handed is not None and not handed["voided"] and not facts["changed"]
+        if current:
+            standing["pending"] = to_sqe(found["opinion"]["counts"])
+            if found["audit_only"]:
+                standing["audit_conclusion"] = CONCLUSION_LABELS.get(found["opinion"]["conclusion"])
+        if found["audit_only"] or (review and review["here"]):
+            standing["unaudited_fields"] = [{"name": f["name"] or f["field_key"], "count": f["count"]} for f in listed["others"]]
+            if current and writeback == "done":
+                # The host enforces the viewer's access to internal checks separately from attachment access.
+                try:
+                    field = seen.client.standard_field(seen.user_key, item, CHECKS)
+                    if field:
+                        standing["checks"] = seen.client.field_text(seen.user_key, item, field["field_key"])
+                except MeegoError:
+                    pass
         if handed and handed["voided"] == "reopened" and found["mode"] == "submit":
             try:
                 reason = seen.client.rollback_reason(seen.user_key, item, handed["node_key"], handed["handed_at"] or handed["submitted_at"])
@@ -960,9 +973,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return refuse("submission_changed", 409, submissions.reason_for("submission_changed"))
         if intent == "complete_node":
             return hand_in(seen, found, request_id)
-        # The node it is asked from, by its state key: what node operations take. Not told, the round names none.
-        node_key = found["me"]["key"] if found["me"] else None
-        if found["me"]:
+        # A source visit identifies the input. Only a hand-in needs transition checks and a node to operate.
+        node_key = found["me"]["key"] if found["me"] and not found["audit_only"] else None
+        if node_key:
             try:
                 missing = seen.client.missing_attachments(seen.user_key, item, found["me"], seen.listed)
             except MeegoError as exc:
@@ -1253,7 +1266,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         def comment(user_key: str) -> dict:
             case = "later" if not latest else "changed" if changed() else "incomplete" if conclusion == "INCOMPLETE" else "result"
             native = (receipts.get("opinion") or {}).get("state") in {"written", "unchanged"}
-            return steps.comment(user_key, comment_text(number, submitter() if case != "later" else "", case, fixes, native=native), comment_marks(number))
+            return steps.comment(user_key, comment_text(number, submitter() if case != "later" else "", case, fixes, native=native, pending=to_sqe(counts)), comment_marks(number))
 
         def opinion_text(user_key: str) -> dict:
             text = f"**{void_text(number, meego_writebacks.MATERIALS)}**" if changed() else markdown

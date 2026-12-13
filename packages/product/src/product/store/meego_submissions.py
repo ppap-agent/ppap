@@ -74,6 +74,7 @@ REASONS = {
     "node_not_recognized": "认不出这个控件所在的节点，这次没有提交，请刷新页面后再点。",
     "points_insufficient": "企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。",
     "attachment_unreadable": "有附件读不到，这次没有开始审核，请检查附件后重新提交。",
+    "audit_current": "这组资料已审核。更新文件后可重新审核。",
     "no_auditable_files": "要审的栏里没有可以审核的文件，请检查文件后重新提交。",
     "file_not_auditable": "要审的栏里有一份文件不能审核，这次没有开始审核，也没有计点，请换一份能打开的文件后重新提交。",
     "file_in_two_fields": "同一份文件放进了两个栏，这次没有开始审核，也没有计点，请只在对的那个栏里留一份后重新提交。",
@@ -336,8 +337,7 @@ def submit(
     visible: set[tuple[str, str]],
 ) -> tuple[dict, bool]:
     """Take one submission of a work item, or return the one this request already made. ``settings`` are the space's;
-    ``node_key`` is the state key of the node the control it was asked from sits in, None when that cannot be told:
-    once the round passes, that node is the one handed in."""
+    ``visit`` freezes the source of the request. Only an authorized hand-in has a ``node_key`` to complete."""
     with product._conn() as conn, conn.transaction():
         lock_space(conn, space)
         known = _row(conn, request_id, lock=True)
@@ -664,7 +664,8 @@ def handoff(conn, tenant_id: str, object_ref: str) -> dict | None:
         return None
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """SELECT s.created_at, s.node_key, s.handin, s.handin_reason, s.handin_by, s.handed_at, s.void_cause, s.voided_at, s.materials, s.user_key, s.submitted_by::text AS submitted_by
+            """SELECT s.created_at, s.customer, s.node_key, s.handin, s.handin_reason, s.handin_by, s.handed_at,
+                      s.void_cause, s.voided_at, s.materials, s.user_key, s.submitted_by::text AS submitted_by
                FROM product.meego_submissions s
                WHERE s.round_id = %s AND s.tenant_id = %s AND s.state = 'accepted'
                  AND NOT EXISTS (SELECT 1 FROM product.meego_installations i
@@ -679,6 +680,7 @@ def handoff(conn, tenant_id: str, object_ref: str) -> dict | None:
         reason = None
     return {
         "round_id": str(latest["id"]),
+        "customer": row.get("customer"),
         "node_key": row.get("node_key"),
         "handin": row.get("handin"),
         "handin_reason": {"code": str(reason.get("code") or "other"), "fields": [str(name) for name in reason.get("fields") or ()]} if isinstance(reason, dict) and reason.get("code") else None,

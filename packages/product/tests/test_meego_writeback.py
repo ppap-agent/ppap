@@ -33,7 +33,7 @@ from product.meego_writeback import (
     void_text,
 )
 from product.opinion_sheet import build_opinion
-from product.settings import Settings
+from product.settings import MeegoReviewPath, Settings
 from product.store.task_view import round_file_audits
 
 ROUND = "929f35fe-38ba-4e01-a2ae-fe5c1f2cf51b"
@@ -111,8 +111,6 @@ class WorkItem:
     def workflow(self, user_key, item):
         if self.unreadable:
             return None
-        from product.settings import MeegoReviewPath
-
         nodes = [{"id": "id-" + key, "key": key, "name": key, "owners": [], "began_at": None, "finished_at": None, **row} for key, row in self.nodes.items()]
         if "review" not in self.nodes:
             nodes.append({"id": "id-review", "key": "review", "state": "unreached", "owners": ["sqe"]})
@@ -313,6 +311,13 @@ def test_the_comment_is_one_line_that_mentions_the_submitter_and_points_to_the_o
     for case in ("result", "changed", "incomplete", "later"):
         text = comment_text(2, "@甲", case, 1)
         assert "\n" not in text and any(mark in text for mark in comment_marks(2)) and not any(mark in text for mark in comment_marks(12))
+
+
+def test_the_result_comment_tells_the_submitter_when_items_need_judgment():
+    pending_only = comment_text(2, "@甲", "result", native=False, pending=2)
+    assert pending_only == "@甲 第 2 轮：有 2 项待判断，详见此工作项的 PPAP 插件"
+    assert any(mark in pending_only for mark in comment_marks(2))
+    assert comment_text(2, "@甲", "result", 3, pending=2) == "@甲 第 2 轮：需修改 3 处，另有 2 项待判断，详见「PPAP 审核意见」"
 
 
 def test_each_step_is_written_by_the_first_writer_feishu_project_lets_write_it():
@@ -569,8 +574,8 @@ def test_what_the_sqe_checks_has_its_own_field_written_and_read_back_by_its_own_
     round = frozen_round(findings=[unable])
     round["coverage"] = {"rule_items": [{"file_version_id": "plan", "id": "CP:1", "coverage": "executed", "item_key": "plan:rule:CP:1"}]}
     opinion = opinion_of(round)
-    assert opinion.conclusion == "UNKNOWN" and opinion.markdown.endswith("另有 1 项待 SQE 在飞书评审节点判断。\n")
-    assert opinion.checks_markdown.startswith("**第 2 轮有 1 项待 SQE 判断。**\n\n2-S1）控制计划（控制计划.xlsx）：")
+    assert opinion.conclusion == "UNKNOWN" and opinion.markdown.endswith("另有 1 项待判断。\n")
+    assert opinion.checks_markdown.startswith("**第 2 轮有 1 项待判断。**\n\n2-S1）控制计划（控制计划.xlsx）：")
 
     # Under way, it says so as 「PPAP 审核意见」 does; then the round's own text replaces it, read back by its marks.
     opened = Steps(host, ITEM, ROUND, "open")
@@ -579,7 +584,9 @@ def test_what_the_sqe_checks_has_its_own_field_written_and_read_back_by_its_own_
     assert result.text("approver", opinion.checks_markdown, 2, CHECKS, "checks") == {"state": "written"}
     assert host.values["f_checks"] == opinion.checks_markdown and result.text("admin", opinion.checks_markdown, 2, CHECKS, "checks") == {"state": "unchanged"}
     # A later round's text is not taken for this one's, nor a round that did not run to its end for another's.
-    assert not any(mark in opinion.checks_markdown for mark in checks_marks(12)) and not any(mark in "**第 2 轮没有要 SQE 核对的项。**" for mark in checks_marks(1))
+    assert not any(mark in opinion.checks_markdown for mark in checks_marks(12))
+    for heading in ("第 2 轮没有要 SQE 核对的项。", "第 2 轮没有待核对项。"):
+        assert any(mark in heading for mark in checks_marks(2)) and not any(mark in heading for mark in checks_marks(1))
     assert {what for _, what in host.writes} == {"checks"} and host.keys["checks"].isdisjoint(host.keys.get("opinion", set()))
     # The files change: it opens with the same line as 「PPAP 审核意见」, all it said stays.
     assert Steps(host, ITEM, ROUND, "materials").notice("admin", 2, "v2", CHECKS, "checks_notice", remember={}.setdefault) == {"state": "written"}
@@ -597,6 +604,24 @@ def test_a_node_already_where_it_should_be_is_not_asked_again_and_a_completed_on
     # Asked again, by the host's node id too, the workflow is read first and nothing is sent.
     assert steps.node("sup", "id-handin", "confirm") == {"state": "unchanged", "at": "2026-12-11T09:30:00+00:00"}
     assert len(host.writes) == 1
+
+
+@pytest.mark.parametrize(("action", "state"), [("confirm", "ongoing"), ("rollback", "done")])
+def test_an_independent_audit_has_no_node_action(action, state):
+    binding = [1, 1, "handin", None, None]
+
+    class AuditOnlyItem(WorkItem):
+        def workflow(self, user_key, item):
+            flow = super().workflow(user_key, item)
+            flow["review_path"] = MeegoReviewPath(work_item_type_key="story", template_id=1, versions=frozenset({1}), handin="handin")
+            flow["review_binding"] = binding
+            return flow
+
+    host = AuditOnlyItem()
+    host.nodes = {"handin": {"state": state}}
+    receipt = Steps(host, ITEM, ROUND, "result").node("sup", "handin", action, expected_binding=binding)
+    assert receipt == {"state": "not_configured"}
+    assert host.nodes["handin"]["state"] == state and "node" not in host.keys
 
 
 def test_a_refused_node_is_told_with_its_reason_and_never_sent_again_or_as_someone_else():
@@ -670,14 +695,14 @@ def test_a_node_operation_whose_outcome_is_unknown_is_read_back_and_never_sent_b
 
 
 def test_the_comments_about_handing_in_say_who_does_what_next_in_plain_words():
-    assert handed_text(2, "@评审甲 @评审乙", 3) == "@评审甲 @评审乙 第 2 轮资料已递交，有 3 项待 SQE 判断，请在飞书评审节点办理"
+    assert handed_text(2, "@评审甲 @评审乙", 3) == "@评审甲 @评审乙 第 2 轮资料已递交，有 3 项待判断，请在飞书评审节点办理"
     # Nobody to mention, nothing to take a stance on: the round is still confirmed by a person.
-    assert handed_text(2, "", 0) == "第 2 轮资料已递交，没有待 SQE 判断的项，请在飞书评审节点办理"
+    assert handed_text(2, "", 0) == "第 2 轮资料已递交，没有待判断项，请在飞书评审节点办理"
     assert held_text(2, "@甲", "required", ["2.1 工程更改附件", "3. 备注"]) == "@甲 第 2 轮预审已通过，节点还没完成：必填栏「2.1 工程更改附件」「3. 备注」还没填。处理好后可完成递交，不会重新审核"
     notice = held_text(2, "@甲", "permission")
     assert "@甲" in notice and "第 2 轮" in notice and "有权限的人" in notice and "「完成」" in notice
     message = comment_text(2, "@甲", "result", 1, native=False)
-    assert "递交节点" in message and "PPAP 审核意见" not in message
+    assert "此工作项的 PPAP 插件" in message
     assert mention("u1", "", "", "评审人").startswith("@评审人<!-- mention:")
     # Each is found again by its own mark, and never taken for the round's result comment or another round's.
     texts = {handed_marks: handed_text(2, "@乙", 1), held_marks: held_text(2, "@甲", "conditions")}

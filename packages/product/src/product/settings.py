@@ -25,18 +25,21 @@ def _held_production_secret(value: str) -> bool:
 
 
 class MeegoReviewPath(BaseModel, extra="forbid"):
-    """Node responsibilities verified for the listed versions of one installed template."""
+    """An audit source and optional handover, verified for the listed versions of one installed template."""
 
     work_item_type_key: str = Field(min_length=1)
     template_id: int = Field(strict=True, gt=0)
     versions: frozenset[Annotated[int, Field(strict=True, gt=0)]] = Field(min_length=1)
     handin: str = Field(min_length=1)
     precheck: str | None = Field(default=None, min_length=1)
-    review: str = Field(min_length=1)
+    review: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def distinct_nodes(self) -> Self:
-        if len({self.handin, self.precheck, self.review}) != 3:
+        if self.review is None:
+            if self.precheck is not None:
+                raise ValueError("Precheck requires a review node")
+        elif len({self.handin, self.precheck, self.review}) != 3:
             raise ValueError("Submission, precheck and review must use distinct nodes")
         return self
 
