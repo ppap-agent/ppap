@@ -122,6 +122,9 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
 
   const queued = useRef<ReturnType<typeof setTimeout>>();
   const soon = useCallback(() => {
+    // Drop the previous quote as soon as the host reports a change, including during an older read.
+    turn.current++;
+    setBehind(true);
     if (queued.current !== undefined) return;
     queued.current = setTimeout(() => {
       queued.current = undefined;

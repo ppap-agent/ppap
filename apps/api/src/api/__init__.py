@@ -667,7 +667,16 @@ def create_app(
         if not principal:
             return JSONResponse({"error": "unauthenticated"}, status_code=401)
         try:
+            started = time.monotonic()
             receipt = store.get_upload_request(principal, request_id)
+            emit(
+                "upload_recovery",
+                upload_id=receipt["request_id"],
+                stage="read",
+                outcome=receipt["state"],
+                resume_allowed=receipt["resume_allowed"],
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
         except KeyError:
             return JSONResponse({"error": "access_denied"}, status_code=403)
         except ValueError:
@@ -684,18 +693,27 @@ def create_app(
             return JSONResponse({"error": "access_denied"}, status_code=403)
         chunks: list[bytes] = []
         total = 0
-        async for chunk in request.stream():
-            total += len(chunk)
-            if total > MAX_UPLOAD_BYTES:
-                return JSONResponse({"error": "too_large"}, status_code=413)
-            chunks.append(chunk)
+        started = time.monotonic()
+        stage, outcome = "receive", "interrupted"
         try:
-            updated = store.put_blob(version, b"".join(chunks))
-        except ObjectExists:
-            return JSONResponse({"error": "object_exists"}, status_code=409)
-        except ValueError as exc:
-            code = "upload_content_conflict" if str(exc) == "upload_content_conflict" else "invalid_upload"
-            return JSONResponse({"error": code}, status_code=409 if code == "upload_content_conflict" else 400)
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    outcome = "too_large"
+                    return JSONResponse({"error": outcome}, status_code=413)
+                chunks.append(chunk)
+            stage, outcome = "store", "unknown"
+            try:
+                updated = store.put_blob(version, b"".join(chunks))
+            except ObjectExists:
+                outcome = "object_exists"
+                return JSONResponse({"error": outcome}, status_code=409)
+            except ValueError as exc:
+                outcome = "upload_content_conflict" if str(exc) == "upload_content_conflict" else "invalid_upload"
+                return JSONResponse({"error": outcome}, status_code=409 if outcome == "upload_content_conflict" else 400)
+            outcome = updated.status
+        finally:
+            emit("upload_local", upload_id=version.id, received_bytes=total, stage=stage, outcome=outcome, elapsed_ms=int((time.monotonic() - started) * 1000))
         return JSONResponse(updated.public())
 
     @app.post("/files/{file_id}/versions/{version_id}/finalize", response_model=wc.FileVersion, openapi_extra=wc.openapi_body(wc.FileFinalizeRequest, required=False))
@@ -798,6 +816,8 @@ def create_app(
             return JSONResponse({"error": "feishu_export_failed"}, status_code=502)
         if isinstance(exc, ValueError):
             code = str(exc)
+            if code == "empty_response":
+                return JSONResponse({"error": "empty_response"}, status_code=422)
             if code == "too_large":
                 return JSONResponse({"error": "too_large"}, status_code=413)
             if code == "invalid_file_token":

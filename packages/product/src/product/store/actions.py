@@ -84,6 +84,10 @@ LABELS = {
     ("POST", "/integrations/feishu/rounds/{round_id}/report"): "在飞书生成报告文档",
     ("POST", "/integrations/feishu/rounds/{round_id}/writeback"): "写回飞书原文件",
     ("POST", "/audit-report-shares"): "分享报告",
+    ("PUT", "/ops/config"): "修改线上配置",
+    ("POST", "/ops/config/revert"): "恢复线上配置",
+    ("PUT", "/ops/tenant-models/{tenant_key}"): "设置企业自带模型",
+    ("DELETE", "/ops/tenant-models/{tenant_key}"): "删除企业自带模型",
     ("POST", "/rulebooks/{customer_id}/revisions"): "确认规则修订",
     ("POST", "/rulebooks/{customer_id}/{version}/{revision}/clarified"): "标记规则已澄清",
     ("PUT", "/rulebooks/{customer_id}/{version}/{revision}/readings"): "发布条款解读",
@@ -106,14 +110,14 @@ OUTCOMES = {"succeeded": "已完成", "failed": "没有完成", "unknown": "结�
 
 
 def receipts(store, principal, *, ident: str | None = None, intent: str | None = None, limit: int = 20, offset: int = 0) -> list[dict]:
-    """The person's own signing actions, newest first, each numbered R-<day>-<n> within the enterprise's day."""
+    """The person's own signing actions, newest first. Number ops separately so previously issued receipts keep their numbers."""
     keys = [f"{method} {route}" for method, route in LABELS]
     with store._conn() as conn:
         rows = conn.execute(
             """SELECT * FROM (
                    SELECT a.id, a.user_id, a.at, a.channel, a.grant_id, a.intent_id, a.method, a.route, a.path, a.params, a.outcome, a.error,
                           (a.at AT TIME ZONE 'Asia/Shanghai')::date AS day,
-                          row_number() OVER (PARTITION BY (a.at AT TIME ZONE 'Asia/Shanghai')::date ORDER BY a.at, a.id) AS seq
+                          row_number() OVER (PARTITION BY (a.at AT TIME ZONE 'Asia/Shanghai')::date, starts_with(a.route, '/ops/') ORDER BY a.at, a.id) AS seq
                    FROM product.actions a WHERE a.tenant_id=%s AND a.method || ' ' || a.route = ANY(%s)) r
                WHERE r.user_id=%s AND (%s::uuid IS NULL OR r.id=%s::uuid) AND (%s::uuid IS NULL OR r.intent_id=%s::uuid)
                ORDER BY r.at DESC, r.id DESC LIMIT %s OFFSET %s""",
@@ -180,8 +184,12 @@ def _receipt(row, numbers: dict, by_round: dict, charged: dict, deliveries: dict
         if route.startswith("/rounds/")
         else None
     )
+    series = ""
     if task:
         subject = numbers.get(task, "审核任务")
+    elif route.startswith("/ops/"):
+        subject = "运营后台"
+        series = "OP"
     elif route.startswith("/rulebooks/"):
         subject = f"{parts[1]} 规则库" + (f" {parts[2]} 修订 {parts[3]}" if len(parts) >= 4 and parts[2].startswith("v") else "")
     elif route == "/rule-questionnaires/cards":
@@ -206,7 +214,7 @@ def _receipt(row, numbers: dict, by_round: dict, charged: dict, deliveries: dict
         points = charged.get(task or "", {"points": 0, "state": "none"})
     return {
         "id": str(ident),
-        "number": f"R-{day:%Y%m%d}-{seq:04d}",
+        "number": f"R-{day:%Y%m%d}-{series}{seq:04d}",
         "at": at.isoformat(),
         "action": LABELS[(method, route)],
         "subject": subject,

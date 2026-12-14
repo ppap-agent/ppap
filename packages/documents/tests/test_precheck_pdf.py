@@ -152,6 +152,33 @@ def test_overall_rating_has_three_tiers_and_a_conditional_pass_names_its_warning
     assert "总评" not in "".join(not_run) and "结论：未执行" in not_run[2]
 
 
+def test_no_targets_are_stated_on_the_cover_and_in_the_summary_without_offering_admission():
+    for reason in ("比对资料不单独送审", "未勾选送审文件", "未匹配到审核规则", "比对资料不单独送审；有文件未匹配到审核规则"):
+        result = {**RESULT, "conclusion": "not_run", "no_target_reason": reason, "files": [], "blocks": [], "warnings": []}
+        with pymupdf.open(stream=render_precheck_pdf({**SOURCE, "precheck": result}), filetype="pdf") as document:
+            pages = _flat(document)
+        assert all("无送审文件" in page and reason in page for page in [pages[0], pages[2]])
+        assert "能否进入正式审核：否" in pages[2] and "待识别完成" not in pages[2]
+        assert "总评：通过" not in "".join(pages)
+
+
+def test_failed_recognition_requires_retry_and_pending_recognition_still_waits():
+    retry = "有文件识别失败，请核对后重新识别"
+    status = {"file_version_id": "scan", "filename": "流程图.pdf", "code": "未执行"}
+    result = {**RESULT, "conclusion": "not_run", "blocks": [], "warnings": [], "files": [{**RESULT["files"][1], "level": "pending"}]}
+    waiting = {**result, "statuses": [{**status, "note": "识别尚未完成。"}]}
+    with pymupdf.open(stream=render_precheck_pdf({**SOURCE, "precheck": waiting}), filetype="pdf") as document:
+        assert "能否进入正式审核：待识别完成" in _flat(document)[2]
+    failed = {**result, "statuses": [{**status, "scope": "recognition", "note": retry + "。"}]}
+    mixed = {**failed, "files": [*result["files"], {**RESULT["files"][0], "level": "ok"}]}
+    for batch in ({**failed, "no_target_reason": retry}, mixed):
+        with pymupdf.open(stream=render_precheck_pdf({**SOURCE, "precheck": batch}), filetype="pdf") as document:
+            pages = _flat(document)
+        assert "能否进入正式审核：否" in pages[2] and retry in pages[2]
+        assert "待识别完成" not in pages[2] and "请返回上传" not in pages[2]
+        assert ("无送审文件" in pages[2]) == ("no_target_reason" in batch)
+
+
 def test_a_task_without_a_number_is_named_without_any_identifier():
     with pymupdf.open(stream=render_precheck_pdf({**SOURCE, "task_number": None}), filetype="pdf") as document:
         assert document.metadata["title"] == "预检报告"

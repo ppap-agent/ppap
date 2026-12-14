@@ -422,8 +422,8 @@ def test_technical_values_are_copyable_even_next_to_markdown_links():
     values = "允许值 [G]、[Z]"
     message = f"{values} [说明](/doc) [编号]: /doc"
     row = Row("1-1", "C3", message, "改为 [Z]", "")
-    check = Check("1-S1", "控制计划", "CP.xlsx", "C3", message)
-    sheet = Sheet((Group("g1", "file", "控制计划", "CP.xlsx", (row,), 1),), (check,))
+    check = Check("1-S1", "控制计划", "CP.xlsx", "C3", message, file_version_id="plan")
+    sheet = Sheet((Group("g1", "file", "控制计划", "CP.xlsx", (row,), 1, file_version_id="plan"),), (check,))
 
     for text in (render(sheet, "审核意见"), render_checks(1, sheet)):
         assert values in text
@@ -556,8 +556,8 @@ def test_a_long_record_keeps_cross_references_and_their_target():
 
 def test_long_records_keep_every_instruction_and_only_show_checks_to_reviewers():
     rows = tuple(Row(f"3-{i}", f"C{i}", f"问题{i}：" + "原件" * 60, f"改法{i}。", f"依据{i}。") for i in range(1, 481))
-    checks = tuple(Check(f"3-S{i}", "控制计划", "CP.xlsx", row.location, f"内部判断{i}：" + "核对" * 50) for i, row in enumerate(rows, 1))
-    sheet = Sheet((Group("g1", "file", "控制计划", "CP.xlsx", rows, len(rows)),), checks)
+    checks = tuple(Check(f"3-S{i}", "控制计划", "CP.xlsx", row.location, f"内部判断{i}：" + "核对" * 50, file_version_id="plan") for i, row in enumerate(rows, 1))
+    sheet = Sheet((Group("g1", "file", "控制计划", "CP.xlsx", rows, len(rows), file_version_id="plan"),), checks)
     supplier, reviewer = render(sheet, "第 3 轮"), render_checks(3, sheet)
     for row, check in zip(rows, checks, strict=True):
         assert all(value in supplier for value in (row.number, row.location, row.problem, row.fix, row.basis))

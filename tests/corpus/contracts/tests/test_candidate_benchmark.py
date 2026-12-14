@@ -2,6 +2,8 @@
 
 import json
 from collections import Counter
+from contextlib import nullcontext
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,36 @@ from corpus_contracts.candidate_run import benchmark_batches
 from corpus_contracts.uaes_samples import Batch
 
 BENCHMARK = Path(__file__).resolve().parents[4] / "assets/uaes/rulebook/v1.0/candidates/m4/benchmark"
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_trial_uses_the_validated_source_and_restores_installed_checkers(tmp_path, interrupted):
+    from audit import standard_suites
+    from audit.checkers.uaes import U08
+
+    installed_module = import_module("audit.checkers.uaes.U08.checker")
+    other = import_module("audit.checkers.uaes.U01.checker")
+    original = next(s for s in standard_suites.predefined_directory_suites() if s.source_path == "uaes/U08")
+    path = tmp_path / original.source_path / "checker.py"
+    path.parent.mkdir(parents=True)
+    source = original.program_files["checker.py"].decode()
+    path.write_text(source.replace(installed_module.clause_1.title, "候选检查项", 1))
+    suites, installed = candidate_run.candidates(path.parent)
+    path.write_text(source)
+
+    with pytest.raises(RuntimeError, match="trial interrupted") if interrupted else nullcontext():
+        with candidate_run._local_catalog(suites, installed):
+            current = import_module("audit.checkers.uaes.U08.checker")
+            assert current.clause_1.title == "候选检查项"
+            assert U08.checker is current
+            assert import_module("audit.checkers.uaes.U01.checker") is other
+            assert next(s for s in standard_suites.predefined_directory_suites() if s.source_path == original.source_path) == suites[0]
+            if interrupted:
+                raise RuntimeError("trial interrupted")
+
+    assert import_module("audit.checkers.uaes.U08.checker") is installed_module
+    assert U08.checker is installed_module
+    assert next(s for s in standard_suites.predefined_directory_suites() if s.source_path == original.source_path) == original
 
 
 def test_benchmark_batches_submit_every_file_by_its_submission_role_under_an_opaque_name():

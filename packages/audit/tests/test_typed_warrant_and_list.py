@@ -1,11 +1,13 @@
 """Located form and cross-file requirements, rather than guesses based on the final Chinese reason."""
 
+import struct
 from pathlib import Path
 
 import fitz
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
+from audit.checker_lib.uaes import warrant as native_warrant
 from audit.checkers.uaes.U12 import checker as scl
 from audit.checkers.uaes.U17 import checker as psw
 from audit.contracts import AuditInput, GroupContextInput
@@ -299,14 +301,73 @@ def test_absent_customer_area_does_not_claim_its_unchecked_fields(tmp_path, monk
     assert isinstance(gap, UnreadGap) and gap.point_id == "customer_area-unchecked"
 
 
-def test_native_xls_checkbox_receipt_keeps_its_location_and_literal_excerpt():
+def native_warrant_doc():
     samples = Path(__file__).resolve().parents[3] / "assets/uaes/samples/F01RD0YA40_机加工壳体/测试文件/16 零件提交保证书"
-    doc = Original("W", samples / "F-PU-206_零件提交保证书_PartSubmissionWarrant_V03.xls")
+    return Original("W", samples / "F-PU-206_零件提交保证书_PartSubmissionWarrant_V03.xls")
+
+
+def test_native_xls_checkbox_receipt_keeps_its_location_and_literal_excerpt():
+    doc = native_warrant_doc()
     result = psw.clause_5(doc, submit(doc))
     assert result.status == "PASS", result.suggestions
     proof = checked_proof(result, doc)
     (receipt,) = proof.cited_sources()
     assert receipt.locator.kind == "xlsx_range"
+
+
+def _warrant_stream(records):
+    """Synthetic BIFF8 drawing stream. Each row has an independent anchor and zero or more OBJ records."""
+
+    def record(kind, data):
+        return struct.pack("<HH", kind, len(data)) + data
+
+    def art(kind, data, container=False):
+        return struct.pack("<HHI", 15 if container else 0, kind, len(data)) + data
+
+    stream = record(0x85, struct.pack("<IHBB", 13, 0, 1, 0) + b"W") + record(0x809, b"")
+    shapes = []
+    for row, _ in records:
+        anchor = art(0xF010, struct.pack("<9H", 0, 1, 0, row - 1, 0, 1, 0, row, 0))
+        shapes.append(art(0xF004, anchor + art(0xF011, b""), True))
+    root = art(0xF002, b"".join(shapes), True)
+    for i, (_, states) in enumerate(records):
+        stream += record(0xEC if i == 0 else 0x3C, root[:8] + shapes[i] if i == 0 else shapes[i])
+        for state in states:
+            obj = record(0x15, struct.pack("<HH", 0x0B, i + 1)) + record(0x12, struct.pack("<H", state))
+            stream += record(0x5D, obj)
+    return stream + record(0x0A, b"")
+
+
+@pytest.mark.parametrize("states", [[], [False, True]])
+def test_biff_missing_or_extra_object_keeps_adjacent_options_and_independent_sections(monkeypatch, states):
+    # The form has reason boxes in rows 36–40 and level boxes at 42, 44, 47, 48, 50.
+    doc = native_warrant_doc()
+    stream = _warrant_stream([(36, [True]), (42, [False]), (44, states), (47, [True]), (48, [False]), (50, [False])])
+    drawing = native_warrant._sheet_drawing(stream, "W")
+    monkeypatch.setattr(native_warrant, "sheet_shapes", lambda *_: drawing)
+    fields = native_warrant.WarrantFacts(doc, submit(doc)).transcription()
+    levels = fields["requested_submission_level"]["options"]
+    assert [option["checked"] for option in levels] == [False, None, True, False, False]
+    assert [option["cell"] for option in levels] == [(43, 3), (45, 3), (47, 3), (49, 3), (51, 3)]
+    result = psw.clause_5(doc, submit(doc))
+    assert result.status == "UNABLE"
+    (gap,) = checked_proof(result, doc).proof_points()
+    assert isinstance(gap, UnreadGap) and "复选框" in gap.reason
+    from openpyxl.worksheet.cell_range import CellRange
+
+    assert any(source.locator.kind == "xlsx_range" and "B44" in CellRange(f"{source.locator.start}:{source.locator.end}") for source in gap.sources)
+    independent = psw.clause_4(doc, submit(doc))
+    assert independent.status == "PASS"
+    checked_proof(independent, doc)
+
+
+def test_native_warrant_continued_drawing_reads_the_checked_box_after_the_boundary(monkeypatch):
+    doc = native_warrant_doc()
+    stream = _warrant_stream([(42, [False]), (44, [False]), (47, [True]), (48, [False]), (50, [False])])
+    monkeypatch.setattr(native_warrant, "sheet_shapes", lambda *_: native_warrant._sheet_drawing(stream, "W"))
+    result = psw.clause_5(doc, submit(doc))
+    assert result.status == "PASS"
+    checked_proof(result, doc)
 
 
 def test_unread_submission_reason_has_one_proof_gap(tmp_path, monkeypatch):

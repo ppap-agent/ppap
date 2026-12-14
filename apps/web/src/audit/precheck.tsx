@@ -30,9 +30,14 @@ export function usePrecheck(adapter: PrecheckAdapter | undefined, task: Task | n
 }
 
 /** PRD §2.11 四, as the report's 总评: a pass with warnings is 有条件通过 and always names their count; 未执行 has no rating. */
-export function precheckRating(result: Pick<Precheck, 'conclusion' | 'warnings' | 'files'>): string {
+export function precheckRating(result: Pick<Precheck, 'conclusion' | 'warnings' | 'files' | 'no_target_reason' | 'statuses'>): string {
+  if (result.no_target_reason) return `本批无送审文件 · ${result.no_target_reason}${result.conclusion === 'fail' ? ' · 存在阻断项' : ''}`
   if (result.conclusion === 'fail') return '不通过：存在阻断项'
-  if (result.conclusion === 'not_run') return result.files.length ? '未执行：识别尚未完成' : '未执行：没有送审文件'
+  if (result.conclusion === 'not_run') {
+    const failure = result.statuses.find(item => item.scope === 'recognition' && item.code === '未执行')
+    if (failure) return `未执行：${failure.note}`
+    return result.files.length ? '未执行：识别尚未完成' : '未执行：没有送审文件'
+  }
   return result.warnings.length ? `有条件通过 · 含警告 ${result.warnings.length} 项：可以进入正式审核` : '通过：可以进入正式审核'
 }
 

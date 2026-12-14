@@ -19,8 +19,8 @@ class AuditDatabaseCase(unittest.TestCase):
         self.audit_round = audit_round
         self.monkeypatch = monkeypatch
 
-    def install_release(self, *entries, clause_text="必须填写零件号", bound_clause=None):
-        """Install one-clause test inputs through the same path as a packaged release."""
+    def install_release(self, *entries, clause_text="必须填写零件号", official=False):
+        """Install official suites or unbound one-clause fixtures through the packaged release path."""
         import json
         from dataclasses import replace
 
@@ -30,26 +30,20 @@ class AuditDatabaseCase(unittest.TestCase):
         from product.store import suites
 
         leaves = suites.repository_leaves()
-        if not bound_clause:
+        if official:
+            shipped = [leaves[f"理想:{entry}"] for entry in entries]
+        else:
             clause = presets.PresetClause("1", "1", "基本信息", clause_text, "test:1")
             current = tuple(replace(item, clauses=(clause,)) if item.customer == "理想" and item.entry_id in entries else item for item in presets.customer_presets())
             self.monkeypatch.setattr(presets, "customer_presets", lambda: current)
-        shipped = []
-        for entry in entries:
-            leaf = leaves[f"理想:{entry}"]
-            rules = presets.preset_rule_body(leaf.customer, leaf.source_entry)
-            if bound_clause:
-                # Limit this round to one real entrypoint without replacing the host's installed declarations.
-                bindings = {bound_clause: leaf.entrypoints[bound_clause]}
-                rules["rules"] = [row for row in rules["rules"] if row["id"] == bound_clause]
-                code = leaf.files["checker.py"]
-            else:
-                bindings = {}
-                code = b"# Unbound Schema test checker.\n"
-            rules["checker_binding"] = bindings
-            files = {"rules.json": json.dumps(rules, ensure_ascii=False).encode(), "checker.py": code}
-            shipped.append(replace(leaf, files=files, entrypoints=bindings))
-        self.monkeypatch.setattr(suites, "repository_leaves", lambda: {**leaves, **{leaf.suite_key: leaf for leaf in shipped}})
+            shipped = []
+            for entry in entries:
+                leaf = leaves[f"理想:{entry}"]
+                rules = presets.preset_rule_body(leaf.customer, leaf.source_entry)
+                rules["checker_binding"] = {}
+                files = {"rules.json": json.dumps(rules, ensure_ascii=False).encode(), "checker.py": b"# Unbound Schema test checker.\n"}
+                shipped.append(replace(leaf, files=files, entrypoints={}))
+            self.monkeypatch.setattr(suites, "repository_leaves", lambda: {**leaves, **{leaf.suite_key: leaf for leaf in shipped}})
         install_official_sources(suites.SuiteStore(self.settings, self.store.objects, role="migrator"), shipped)
         with self.store._conn() as conn:
             install_customer_presets(conn, self.alice.tenant_id)
@@ -248,7 +242,7 @@ class AuditBindingDatabaseTests(AuditDatabaseCase):
             file = self.store.create_staging(self.alice, name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", len(content.getvalue()))
             self.store.put_blob(file, content.getvalue())
             files.append(self.store.finalize_version(file))
-        rule = self.install_release("L08", bound_clause="L08:1")["L08"]
+        rule = self.install_release("L08", official=True)["L08"]
         accepted = self.audit_round(self.store, self.alice, {file.id: rule["id"] for file in files})
         self.store.objects.delete(files[0].object_key)
         worker = build_product_store(self.settings, objects=self.store.objects, role="worker")
@@ -314,10 +308,20 @@ class AuditBindingDatabaseTests(AuditDatabaseCase):
         self.assertEqual((observed["execution"], observed["result_attempt"]), ("completed", 1))
         audits = {row["file"]["id"]: row["audit"] for row in observed["read_view"]["files"]}
         self.assertEqual([audits[file.id]["execution"] for file in files], ["review_failed", "completed", "completed"])
-        self.assertEqual(audits[files[0].id]["counts"]["error_count"], 1)
-        self.assertEqual([audits[file.id]["counts"]["not_covered_count"] for file in files[1:]], [0, 0])
-        self.assertEqual([audits[file.id]["counts"]["pass_count"] for file in files[1:]], [1, 1])
-        self.assertCountEqual([row["status"] for row in observed["findings"]], ["ERR", "PASS", "PASS"])
+        for target in frozen.targets:
+            file_id = target.file_version_id
+            findings = [row for row in observed["findings"] if row["locator"]["file_version_id"] == file_id]
+            self.assertCountEqual([row["locator"]["rule_item_id"] for row in findings], target.binding.entrypoints.keys())
+            counts = audits[file_id]["counts"]
+            if file_id == files[0].id:
+                self.assertEqual({row["status"] for row in findings}, {"ERR"})
+                self.assertEqual(counts["error_count"], len(target.binding.entrypoints))
+            else:
+                statuses = {row["locator"]["rule_item_id"]: row["status"] for row in findings}
+                self.assertEqual(statuses["L08:1"], "PASS")
+                self.assertNotIn("ERR", statuses.values())
+                self.assertEqual(counts["not_covered_count"], 0)
+                self.assertEqual(counts["pass_count"], sum(status == "PASS" for status in statuses.values()))
         self.assertEqual(audits[files[0].id]["report"]["state"], "not_eligible")
         self.assertEqual(client.get(f"/rounds/{accepted['id']}?read_view=true").json(), observed)
         self.assertFalse(worker.complete_job(claimed, "file-isolation-test", {"findings": [], "coverage": {}}, "succeeded"))

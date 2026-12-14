@@ -25,7 +25,7 @@ def test_readable_excel_with_content_is_valid() -> None:
 def test_invalid_excel_content_returns_a_safe_fixed_reason() -> None:
     assert validate_file("客户私密文件.xlsx", b"not-an-excel-workbook private-detail") == {
         "state": "invalid",
-        "reasons": ["文件加密或异常，无法识别"],
+        "reasons": ["文件损坏或格式不符，请核对格式并重新导出原件。"],
     }
 
 
@@ -72,7 +72,7 @@ def test_pdf_checks_every_page_for_real_text(page_texts) -> None:
                 page.insert_text((40, 40), text)
         content = document.tobytes()
 
-    expected = {"state": "valid", "reasons": []} if any(page_texts) else {"state": "invalid", "reasons": ["PDF 中没有可读取的文字，请上传含文字的文件"]}
+    expected = {"state": "valid", "reasons": []} if any(page_texts) else {"state": "invalid", "reasons": ["PDF 页面为空白或没有可读取的文字和图像，请核对原件。"]}
     assert validate_file("资料.pdf", content) == expected
 
 
@@ -81,12 +81,13 @@ def test_encrypted_pdf_is_invalid_without_password_attempts() -> None:
         document.new_page().insert_text((40, 40), "Secret text")
         content = document.tobytes(encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="owner", user_pw="password")
 
-    assert validate_file("加密.pdf", content) == {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+    result = validate_file("加密.pdf", content)
+    assert result["state"] == "invalid" and "已加密" in result["reasons"][0]
 
 
 @pytest.mark.parametrize("filename", ["损坏.pdf", "损坏.docx"])
 def test_corrupt_documents_return_a_safe_reason(filename) -> None:
-    assert validate_file(filename, b"private broken content") == {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+    assert validate_file(filename, b"private broken content") == {"state": "invalid", "reasons": ["文件损坏或格式不符，请核对格式并重新导出原件。"]}
 
 
 def test_unsupported_filename_does_not_pass_even_with_readable_excel_content() -> None:
@@ -128,7 +129,7 @@ def test_zip_duplicates_are_invalid_even_when_the_last_copy_is_readable() -> Non
     with ZipFile(data, "a") as archive:
         archive.writestr("word/document.xml", archive.read("word/document.xml"))
 
-    assert validate_file("重复内容.docx", data.getvalue()) == {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+    assert validate_file("重复内容.docx", data.getvalue()) == {"state": "invalid", "reasons": ["文件损坏或格式不符，请核对格式并重新导出原件。"]}
 
 
 def test_crc_on_unreferenced_archive_entries_is_checked() -> None:
@@ -144,7 +145,7 @@ def test_crc_on_unreferenced_archive_entries_is_checked() -> None:
     offset = entry.header_offset + 30 + len(entry.filename.encode()) + len(entry.extra)
     damaged[offset] ^= 1
 
-    assert validate_file("损坏附件.docx", bytes(damaged)) == {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+    assert validate_file("损坏附件.docx", bytes(damaged)) == {"state": "invalid", "reasons": ["文件损坏或格式不符，请核对格式并重新导出原件。"]}
 
 
 def test_sparse_excel_cell_visit_limit_is_an_error() -> None:
@@ -167,7 +168,7 @@ def test_legacy_doc_keeps_the_existing_25_mib_converter_limit() -> None:
 def test_fake_legacy_doc_is_invalid_before_conversion() -> None:
     assert validate_file("伪装.doc", b"not a binary Word document") == {
         "state": "invalid",
-        "reasons": ["文件加密或异常，无法识别"],
+        "reasons": ["文件损坏或格式不符，请核对格式并重新导出原件。"],
     }
 
 
@@ -177,7 +178,8 @@ def test_pdf_page_limit_is_unknown_not_invalid() -> None:
             document.new_page()
         content = document.tobytes()
 
-    assert validate_file("过多页面.pdf", content) == {"state": "error", "reasons": ["文件检查超出安全限制，暂时无法完成检查"]}
+    result = validate_file("过多页面.pdf", content)
+    assert result["state"] == "error" and all(phrase in result["reasons"][0] for phrase in ("1,001 页", "1,000 页", "分卷"))
 
 
 def test_pdf_with_damaged_xref_is_not_valid_just_because_text_survives() -> None:
@@ -189,7 +191,7 @@ def test_pdf_with_damaged_xref_is_not_valid_just_because_text_survives() -> None
         assert recovered.is_repaired
         assert recovered[0].get_text().strip()
 
-    assert validate_file("局部损坏.pdf", damaged) == {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+    assert validate_file("局部损坏.pdf", damaged) == {"state": "invalid", "reasons": ["文件损坏或格式不符，请核对格式并重新导出原件。"]}
 
 
 def test_unknown_parser_runtime_failure_is_error_not_invalid(monkeypatch) -> None:
@@ -251,7 +253,8 @@ def test_zip_password_flag_is_invalid_not_a_service_failure() -> None:
     pack_into("<H", data, 6, 1)
     pack_into("<H", data, data.index(b"PK\x01\x02") + 8, 1)
 
-    assert validate_file("加密包.docx", bytes(data)) == {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+    result = validate_file("加密包.docx", bytes(data))
+    assert result["state"] == "invalid" and "已加密" in result["reasons"][0]
 
 
 def scanned_pdf(pages: int = 1) -> bytes:
@@ -259,7 +262,9 @@ def scanned_pdf(pages: int = 1) -> bytes:
     from PIL import Image
 
     picture = BytesIO()
-    Image.new("RGB", (40, 30), "white").save(picture, format="PNG")
+    scan = Image.new("RGB", (40, 30), "white")
+    scan.paste("black", (4, 5, 28, 8))
+    scan.save(picture, format="PNG")
     with fitz.open() as document:
         for _ in range(pages):
             page = document.new_page()
@@ -268,10 +273,10 @@ def scanned_pdf(pages: int = 1) -> bytes:
 
 
 @pytest.mark.parametrize("declared", ["T17", "图纸"])
-def test_a_scan_passes_only_when_the_caller_declares_what_the_file_is(declared) -> None:
+def test_scans_with_visible_content_pass_both_ordinary_and_declared_validation(declared) -> None:
     content = scanned_pdf(2)
 
-    assert validate_file("保证书.pdf", content) == {"state": "invalid", "reasons": ["PDF 中没有可读取的文字，请上传含文字的文件"]}
+    assert validate_file("保证书.PDF", content) == {"state": "valid", "reasons": []}
     assert validate_file("保证书.pdf", content, scope={"declared_type": declared}) == {"state": "valid", "reasons": []}
 
 
@@ -291,11 +296,11 @@ def test_a_declared_type_lets_nothing_else_through() -> None:
     empty.save(blank)
     empty.close()
 
-    unreadable = {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
-    assert validate_file("加密.pdf", encrypted, scope=scope) == unreadable
+    unreadable = {"state": "invalid", "reasons": ["文件损坏或格式不符，请核对格式并重新导出原件。"]}
+    assert "已加密" in validate_file("加密.pdf", encrypted, scope=scope)["reasons"][0]
     assert validate_file("局部损坏.pdf", damaged, scope=scope) == unreadable
     assert validate_file("损坏.pdf", b"private broken content", scope=scope) == unreadable
-    assert validate_file("过多页面.pdf", endless, scope=scope) == {"state": "error", "reasons": ["文件检查超出安全限制，暂时无法完成检查"]}
+    assert validate_file("过多页面.pdf", endless, scope=scope)["state"] == "error"
     assert validate_file("空表.xlsx", blank.getvalue(), scope=scope) == {"state": "invalid", "reasons": ["文件中没有可读取的内容"]}
     assert validate_file("图纸.dwg", plain, scope=scope) == {"state": "invalid", "reasons": ["非审核支持格式"]}
     assert validate_file("保证书.pdf", plain, scope=scope) == {"state": "valid", "reasons": []}
@@ -328,10 +333,47 @@ def test_a_picture_passes_only_as_a_declared_drawing(filename, kind) -> None:
 
 def test_a_declared_drawing_picture_must_open_as_what_its_name_says() -> None:
     scope = {"declared_type": "图纸"}
-    unreadable = {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+    unreadable = {"state": "invalid", "reasons": ["文件损坏或格式不符，请核对格式并重新导出原件。"]}
 
     assert validate_file("图纸.jpg", b"private broken content", scope=scope) == unreadable
     assert validate_file("图纸.png", picture("JPEG"), scope=scope) == unreadable
     assert validate_file("图纸.jpg", picture()[:200], scope=scope) == unreadable
-    for filename in ("图纸.dwg", "图纸.dxf", "图纸.zip", "图纸.tif", "图纸.bmp"):
+    for filename in ("图纸.dwg", "图纸.dxf", "图纸.tif", "图纸.bmp"):
         assert validate_file(filename, picture(), scope=scope) == {"state": "invalid", "reasons": ["非审核支持格式"]}
+
+
+@pytest.mark.parametrize(
+    "filename,header", [("资料.rar", b"archive"), ("资料.zip", b"archive"), ("资料.pdf", b"PK\x03\x04"), ("资料.PDF", b"Rar!\x1a\x07\x01\x00")], ids=["rar", "zip", "zip-as-pdf", "rar-as-pdf"]
+)
+def test_archive_cannot_masquerade_as_a_document_or_sample(filename, header):
+    for scope in (None, {"customer_preference": "UAES", "preset_key": "U13"}, {"declared_type": "T11"}):
+        result = validate_file(filename, header, scope=scope)
+        assert result["state"] == "invalid" and "解压" in result["reasons"][0]
+
+
+def test_an_image_without_visible_content_is_not_a_scanned_document():
+    with fitz.open() as document:
+        page = document.new_page()
+        page.insert_image(page.rect, stream=picture("PNG"))
+        result = validate_file("空白.pdf", document.tobytes())
+    assert result["state"] == "invalid" and "空白" in result["reasons"][0]
+
+
+def test_page_and_size_limits_and_interrupted_scan_check(monkeypatch):
+    from worker.intake import file_validation as validation
+
+    with fitz.open(stream=scanned_pdf(), filetype="pdf") as document:
+        for _ in range(999):
+            document.new_page()
+        content = document.tobytes()
+    monkeypatch.setattr(validation, "MAX_UPLOAD_BYTES", len(content))
+    assert validate_file("长文档.pdf", content)["state"] == "valid"
+    too_large = validate_file("长文档.pdf", content + b" ")
+    assert too_large["state"] == "error" and "分卷" in too_large["reasons"][0]
+
+    def interrupted(*args, **kwargs):
+        raise OSError("private")
+
+    monkeypatch.setattr(fitz.Page, "get_pixmap", interrupted)
+    result = validate_file("长文档.pdf", content)
+    assert result["state"] == "error" and "重试" in result["reasons"][0] and "private" not in str(result)

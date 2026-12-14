@@ -25,6 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
 from typing import NoReturn
 
+from documents.input_formats import DOCUMENT_SUFFIXES, PHOTO_SUFFIXES, archive_filename, supports_filename
 from product.customers import declared_validation_scope, find
 from product.files import READY
 from product.logs import emit
@@ -64,6 +65,9 @@ def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[
             raise ValueError("work_item_ended")
         if not listed["audit_fields_available"]:
             raise ValueError("audit_fields_unavailable")
+        customer = find(chosen["customer"])
+        if not customer or unsupported_attachments(customer.key, listed["files"]):
+            raise ValueError("meego_material_changed")
         held = {f"{target}/{file['uid']}" for file in listed["files"]}
         if not source_refs <= held or material_selection(materials) != material_selection(listed["files"]):
             raise ValueError("meego_material_changed")
@@ -84,8 +88,27 @@ def in_field(file: Mapping) -> str:
     return f"「{file['field_name']}」里的《{file['name']}》" if file.get("field_name") else f"《{file['name']}》"
 
 
+def unsupported_attachments(customer_key: str, files: Sequence[Mapping]) -> str:
+    """Only visible targets block the submission. A supported name still needs byte validation."""
+    problems: dict[str, list[str]] = {}
+    for file in files:
+        if file["reference"]:
+            continue
+        photo = "preset_key" in declared_validation_scope(customer_key, file["type_code"], reference=False)
+        if supports_filename(file["name"], photo=photo):
+            continue
+        if archive_filename(file["name"]):
+            action = "不支持压缩包。请先解压，再将原件分放到对应附件栏，移除压缩包。"
+        else:
+            formats = "、".join(sorted(PHOTO_SUFFIXES if photo else DOCUMENT_SUFFIXES))
+            action = f"格式不支持。请换成该栏支持的原件（{formats}）。"
+        problems.setdefault(action, []).append(in_field(file))
+    return "".join(f"{'、'.join(names)}{action}" for action, names in problems.items())
+
+
 def not_auditable_reason(file: Mapping, reasons: str) -> str:
-    return f"{in_field(file)}不能审核：{reasons or '文件无法读取'}。这次没有开始审核，也没有计点，请换一份能打开的文件后重新提交。"
+    detail = reasons.rstrip("。") if reasons else "暂时无法确认文件内容，请核对原件"
+    return f"{in_field(file)}不能审核：{detail}。这次没有开始审核，也没有计点。"
 
 
 def two_fields_reason(first: Mapping, second: Mapping) -> str:
@@ -207,6 +230,8 @@ class SubmissionPreparer:
                 self._end(sid, "meego_material_changed")
             if all(file["reference"] for file in files):
                 self._end(sid, "materials_empty")
+            if problem := unsupported_attachments(customer.key, files):
+                self._end(sid, "file_not_auditable", problem)
             # Every file read, audited or only compared against: the round's conclusion speaks for exactly these.
             submissions.record(self.store, sid, work_item_name=str(listed.get("name") or "")[:500], materials=files)
         keep = {"files": files}
@@ -246,12 +271,12 @@ class SubmissionPreparer:
                     continue
                 if exc.code != "file_too_large":
                     raise
-                self._end(sid, "attachment_unreadable", f"附件《{file['name']}》超过大小上限，这次没有开始审核，请处理后重新提交。")
+                self._end(sid, "attachment_unreadable", f"{in_field(file)}超过大小上限，这次没有开始审核，请处理后重新提交。")
             except ValueError:
                 if file["reference"]:
                     leave_out(file)
                     continue
-                self._end(sid, "attachment_unreadable", f"附件《{file['name']}》读不到，这次没有开始审核，请检查附件后重新提交。")
+                self._end(sid, "attachment_unreadable", f"{in_field(file)}暂时读不到，这次没有开始审核，请检查附件后重新提交。")
             if version.status != READY:
                 return keep  # another process is importing it
             versions[file["uid"]] = version
@@ -280,7 +305,7 @@ class SubmissionPreparer:
                 # What is only compared against and cannot be checked or read is left out, and the rest goes on.
                 continue
             if not checked:
-                self._end(sid, "attachment_unreadable", f"附件《{file['name']}》暂时无法检查{('：' + reasons) if reasons else ''}，这次没有开始审核，请稍后重新提交。")
+                self._end(sid, "attachment_unreadable", f"{in_field(file)}暂时无法检查{('：' + reasons) if reasons else ''}，这次没有开始审核，请稍后重新提交。")
             if result["state"] == "invalid":
                 # A file to audit that nobody can read (encrypted, damaged, a format not taken): the round is not
                 # started without it, since its conclusion would then pass over a file selected for audit.

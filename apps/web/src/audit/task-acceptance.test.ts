@@ -248,9 +248,11 @@ test('送审 S 份 reads the saved server scope and is 待确认 without one', (
 test('a task without targets says whether files were left out or nothing matched', () => {
   const base = pending().files[0]
   const row = (id: string, selection: 'selected' | 'unselected' | 'removed', state: 'matched' | 'unmatched' | 'reference' | null) => ({...structuredClone(base), file: {...base.file, id}, selection, match: state ? {...base.match!, state, rule: state === 'matched' ? base.match!.rule : null} : null})
-  assert.equal(zeroTargetNote([row('a', 'unselected', null), row('r', 'selected', 'reference')]), '本次未勾选送审文件。')
-  assert.equal(zeroTargetNote([row('a', 'removed', null)]), '本次未勾选送审文件。')
-  assert.equal(zeroTargetNote([row('u', 'selected', 'unmatched'), row('r', 'selected', 'reference')]), '上传的文件都没有匹配到审核规则。')
-  assert.equal(zeroTargetNote([row('a', 'unselected', null), row('u', 'selected', 'unmatched')]), '部分文件未勾选送审，其余文件未匹配到审核规则。')
-  assert.equal(zeroTargetNote([row('r', 'selected', 'reference')]), '只有比对资料，比对资料不单独送审。')
+  const cancelled = row('a', 'unselected', null), reference = row('r', 'selected', 'reference'), unmatched = row('u', 'selected', 'unmatched')
+  for (const files of [[cancelled], [row('a', 'removed', null)], [cancelled, reference], [unmatched, reference], [cancelled, unmatched], [reference]]) {
+    const note = zeroTargetNote(files)
+    assert.equal(note.includes('未勾选'), files.some(file => file.selection !== 'selected'))
+    assert.equal(note.includes('比对'), files.includes(reference))
+    assert.equal(note.includes('未匹配'), files.includes(unmatched))
+  }
 })

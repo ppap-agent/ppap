@@ -53,14 +53,15 @@ import {auditAddressChanged, isTaskListAddress, readAuditRoute, ruleAddressChang
 import {templateName} from './rule-templates'
 import type {ReadRound} from './workspace'
 import {TaskRecovery, type TaskRecoveryState} from './task-recovery'
-import {TaskRail, taskStateTone} from './task-switcher'
+import {TaskRail, taskStateLabel, taskStateTone} from './task-switcher'
 import {deepModeControl, deepModeDescription, deepModeTitle, pointsBasis} from './deep-mode'
 import {TemplateLibraryPage, type TemplateLibraryAdapter} from './template-library'
 import {PrecheckNotes, PrecheckReport, usePrecheck} from './precheck'
 import {taskListStatus} from './task-list-status'
 import {createUploadPreparation, describeUploads, preparationFiles, restoreUploads, type PreparationAdapter, type UploadPreparation} from './upload-preparation'
 
-import {CustomerMode, acceptedUploads, type CustomerDefaultAdapter} from './customer-mode'
+import {acceptedUploads, suffixOf, selectionIssue} from './upload-formats'
+import {CustomerMode, type CustomerDefaultAdapter} from './customer-mode'
 import {customerCoverage, customerFileSlots, customerTypeSetMissing, type CoverageSource} from './customer-coverage'
 import {customerName, documentTypeName, photoScope, registeredCustomer} from './customer-register'
 import {AuditDurationEstimate} from './duration-estimate'
@@ -122,9 +123,10 @@ function reconcileReplacements(files: AuditTaskFile[]): AuditTaskFile[] {
     return file.selection === 'removed' && file.removal_reason === replacementRemovalReason ? {...file, selection: 'selected', removal_reason: null} : file
   })
 }
-const sameRuleIntent = (a: AuditTaskFile, b: AuditTaskFile) => a.preferred_rule_version_id === b.preferred_rule_version_id && Boolean(a.reference_only) === Boolean(b.reference_only) && a.replacement_of_file_version_id === b.replacement_of_file_version_id
-const sameSelections = (before: AuditTaskFile[], after: AuditTaskFile[]) => before.length === after.length && before.every(file => after.some(row => sameSnapshot(row.file, file.file) && sameRuleIntent(row, file) && row.selection === file.selection && row.removal_reason === file.removal_reason && row.validation_id === file.validation_id))
-const onlyUnmatchedRemovals = (before: AuditTaskFile[], after: AuditTaskFile[]) => before.length === after.length && before.every(file => after.some(row => sameSnapshot(row.file, file.file) && sameRuleIntent(row, file) && row.validation_id === file.validation_id && (row.selection === file.selection && row.removal_reason === file.removal_reason || file.selection === 'selected' && file.match?.state === 'unmatched' && row.selection === 'removed' && Boolean(row.removal_reason?.trim()))))
+const sameValidation = (a: AuditTaskFile, b: AuditTaskFile) => a.validation_id === b.validation_id && a.validation_scope?.preset_key === b.validation_scope?.preset_key
+const sameRuleIntent = (a: AuditTaskFile, b: AuditTaskFile) => sameValidation(a, b) && a.preferred_rule_version_id === b.preferred_rule_version_id && Boolean(a.reference_only) === Boolean(b.reference_only) && a.replacement_of_file_version_id === b.replacement_of_file_version_id
+const sameSelections = (before: AuditTaskFile[], after: AuditTaskFile[]) => before.length === after.length && before.every(file => after.some(row => sameSnapshot(row.file, file.file) && sameRuleIntent(row, file) && row.selection === file.selection && row.removal_reason === file.removal_reason))
+const onlyUnmatchedRemovals = (before: AuditTaskFile[], after: AuditTaskFile[]) => before.length === after.length && before.every(file => after.some(row => sameSnapshot(row.file, file.file) && sameRuleIntent(row, file) && (row.selection === file.selection && row.removal_reason === file.removal_reason || file.selection === 'selected' && file.match?.state === 'unmatched' && row.selection === 'removed' && Boolean(row.removal_reason?.trim()))))
 const onlyEndExclusions = (before: AuditTaskFile[], after: AuditTaskFile[]) => onlyUnmatchedRemovals(before, after.map(row => {
   const original = before.find(file => file.file.id === row.file.id)
   return original?.selection === 'selected' && row.selection === 'unselected' && row.removal_reason === null ? {...row, selection: 'selected' as const} : row
@@ -132,7 +134,10 @@ const onlyEndExclusions = (before: AuditTaskFile[], after: AuditTaskFile[]) => o
 function mergeFileIntent(local: AuditTaskFile[], current: AuditTaskFile[]): AuditTaskFile[] {
   const kept = local.map(file => {
     const next = current.find(row => row.file.id === file.file.id)
-    return next ? {...next, selection: file.selection, removal_reason: file.removal_reason, preferred_rule_version_id: file.preferred_rule_version_id, reference_only: file.reference_only, rule_options: next.rule_options || file.rule_options, replacement_of_file_version_id: file.replacement_of_file_version_id} : file
+    if (!next) return file
+    // A local purpose change invalidates the old match until this validation is submitted for recognition.
+    if (!file.match && !sameValidation(file, next)) return {...file, rule_options: undefined}
+    return {...next, selection: file.selection, removal_reason: file.removal_reason, preferred_rule_version_id: file.preferred_rule_version_id, reference_only: file.reference_only, rule_options: next.rule_options || file.rule_options, replacement_of_file_version_id: file.replacement_of_file_version_id}
   })
   const added = current.filter(file => !local.some(row => row.file.id === file.file.id)).map(file => file.selection === 'removed' ? file : {...file, selection: 'unselected' as const, removal_reason: null})
   return [...kept, ...added]
@@ -259,7 +264,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const uploadDrafts = useRef(new Map<string, IntakeDraft | {taskId: string}>())
   const activeUploadDraftId = useRef<string | null>(null)
   const draftEpoch = useRef(0)
-  const validationReads = useRef(new Set<string>())
+  const validationReads = useRef(new Map<string, symbol>())
   const activeTaskId = useRef<string | null>(null)
   const taskReadEpoch = useRef(new Map<string, number>())
   const taskReads = useRef(new Set<string>())
@@ -297,8 +302,9 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       throw cause
     }
   }
+  const formats = acceptedUploads(customer, coverageSource)
   const contentOwners = useRef<ContentOwner[]>([])
-  const uploads = useUploads(adapter, (file, removed) => setFiles(rows => rows.some(row => row.file.id === file.id || row.selection !== 'removed' && row.file.file_id === file.file_id) ? rows : [...rows, {file, selection: removed ? 'removed' : 'selected', removal_reason: removed ? '传输期间排除，不纳入识别' : null, validation: {state: 'pending', reasons: ['文件待检查。']}, match: null}]), async rows => {await persistPreparation(rows)}, () => contentOwners.current)
+  const uploads = useUploads(adapter, (file, removed) => setFiles(rows => rows.some(row => row.file.id === file.id || row.selection !== 'removed' && row.file.file_id === file.file_id) ? rows : [...rows, {file, selection: removed ? 'removed' : 'selected', removal_reason: removed ? '传输期间排除，不纳入识别' : null, validation: {state: 'pending', reasons: ['文件待检查。']}, match: null}]), async rows => {await persistPreparation(rows)}, () => contentOwners.current, formats.accept)
   const v4Mode = Boolean(registeredCustomer(coverageSource?.customers, customer))
   const active = files.filter(row => row.selection !== 'removed')
   contentOwners.current = active.map(row => ({id: row.file.id, sha256: row.file.sha256, name: row.file.original_filename}))
@@ -320,8 +326,10 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const matchGroupTone: Record<string, [string, string]> = {需要处理: ['text-warning', 'bg-warning/10 text-warning'], 已匹配: ['text-success', 'bg-success/10 text-success'], 比对资料: ['text-primary', 'bg-primary/10 text-primary'], 等待识别: ['text-muted-foreground', 'bg-muted text-muted-foreground']}
   const matchGroups = task?.state === 'matching' ? [{title: '', rows: matchingFiles}] : [{title: '需要处理', rows: needsHandling}, {title: '已匹配', rows: matched}, {title: '比对资料', rows: references}, {title: '等待识别', rows: matchingFiles.filter(matchPending)}].filter(group => group.rows.length)
   const noMatches = Boolean(task?.state === 'pending_confirm' && !matched.length && files.every(row => row.selection !== 'selected' || row.match?.state === 'unmatched' || row.match?.state === 'reference'))
-  const recognitionDirty = Boolean(task && !task.round_id && (task.customer_preference !== (customer || null) || !onlyUnmatchedRemovals(task.files, files)))
-  const endInputsDirty = Boolean(task && (task.customer_preference !== (customer || null) || !onlyEndExclusions(task.files, files)))
+  const addedUploads = task && !task.round_id ? describeUploads(uploads.rows.filter(row => row.removed && row.failureStage !== 'duplicate' && !files.some(file => file.file.id === row.receipt.request_id) && !task.excluded_transfers?.some(item => item.request_id === row.receipt.request_id))) : []
+  const transferChanges = transferBlocked || uploadingCount > 0 || addedUploads.length > 0
+  const recognitionDirty = Boolean(task && !task.round_id && (transferChanges || task.customer_preference !== (customer || null) || !onlyUnmatchedRemovals(task.files, files)))
+  const endInputsDirty = Boolean(task && (transferChanges || task.customer_preference !== (customer || null) || !onlyEndExclusions(task.files, files)))
   const canEnd = noMatches && !endInputsDirty
   const workbench = task?.state === 'reviewing' || task?.state === 'completed' && task.completion_reason === 'processed'
   function saveTask(next: AuditTask, {activate = false, updateActive = true} = {}) {
@@ -394,7 +402,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const scope = task ? confirmationScope(task) : null
   const basisNeedsRefresh = Boolean(task && acceptance.needsBasisRefresh(task))
   const canConfirm = Boolean(task?.customer_preference) && Boolean(scope?.target_file_version_ids.length) && !basisNeedsRefresh && Boolean(task?.confirmation_basis_digest) && task?.state === 'pending_confirm' && matched.length > 0 && matchingFiles.every(row => row.match?.state === 'unmatched' || row.match?.state === 'reference' || row.match?.state === 'matched' && row.match.rule) && !confirmationLocked && !recognitionLocked && !recognitionDirty && recognitionState?.phase !== 'conflict'
-  const submitted = task ? submittedCount(task, recognitionDirty) : null
+  const submitted = canEnd ? 0 : task ? submittedCount(task, recognitionDirty) : null
   // The precheck is read on the confirm page, and again when a task with nothing to submit has completed there (its report stays available).
   const precheck = usePrecheck(adapter.precheck, task, (step === 'match' && task?.state === 'pending_confirm') || (task?.state === 'completed' && !task.round_id))
   // A file-level block (unreadable, several versions) on a file that would enter the audit holds the start; content-level findings are
@@ -417,7 +425,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     {key: 'ok', title: precheck.result ? '合规文件' : '已匹配', note: '可送审', selectable: true, card: 'ok', tone: 'text-success'},
     {key: 'warn', title: '警告级', note: '标黄，仍可勾选送审', selectable: true, card: 'warn', tone: 'text-warning'},
     {key: 'block', title: '阻断级', note: '文件级阻断移除后才能开始审核', selectable: false, card: 'block', tone: 'text-destructive'},
-    {key: 'handle', title: '需要处理', note: '可选择规则、手动指定或移除', selectable: false, card: 'soft', tone: 'text-warning'},
+    {key: 'handle', title: '需要处理', note: '', selectable: false, card: 'soft', tone: 'text-warning'},
     {key: 'outside', title: '范围外', note: '不在本客户的审核范围内，不送审、不计费', selectable: false, card: 'soft', tone: 'text-muted-foreground'},
     {key: 'unmatched', title: '未匹配：无适配规则', note: '开始审核时不送审、不计费', selectable: false, card: 'soft', tone: 'text-muted-foreground'},
     {key: 'reference', title: '比对资料', note: '不单独审核或收费', selectable: false, card: 'soft', tone: 'text-primary'},
@@ -456,7 +464,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     if (task) drafts.current.set(task.id, snapshot)
     else if (activeUploadDraftId.current) uploadDrafts.current.set(activeUploadDraftId.current, snapshot)
   }
-  function clearReads() {draftEpoch.current += 1; validationReads.current.clear(); photoScopes.current.clear(); setChecking([]); uploads.reset()}
+  function clearReads() {draftEpoch.current += 1; validationReads.current.clear(); setChecking([]); uploads.reset()}
   async function readPreparation(id: string, replace = false) {
     const session = preparation.current, source = latestAdapter.current.preparation
     if (!session || !source) return
@@ -469,7 +477,11 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       if (saved.task_id) {taskAddress(saved.task_id); void recover(saved.task_id); return}
       const value = saved.upload_preparation!
       if (!replace && (files.length || uploads.rows.length) && !sameSnapshot(value, preparationValue(uploads.snapshot()))) {
-        setPreparationStatus({id, phase: 'error', conflict: true, message: '已读到不同的准备资料，本页文件和选择仍保留，未覆盖已保存内容。载入已保存资料会放弃本页未保存的修改；已接收的原件不会删除。'})
+        const local = preparationValue(uploads.snapshot())
+        const changed = value.uploads.filter(row => !local.uploads.some(other => sameSnapshot(row, other))).map(row => row.name)
+        const localChanges = local.uploads.filter(row => !value.uploads.some(other => sameSnapshot(row, other))).map(row => row.name)
+        const differences = [changed.length && '已保存的新增或变更项：' + changed.join('、'), localChanges.length && '本页的新增或变更项：' + localChanges.join('、'), !sameSnapshot(value.files, local.files) && '文件选择或用途不同', value.customer_preference !== local.customer_preference && '审核客户不同'].filter(Boolean).join('。')
+        setPreparationStatus({id, phase: 'error', conflict: true, message: differences + '。载入已保存资料会放弃本页未保存的修改。另存为新草稿会保留双方的选择，不重复上传已接收原件。'})
         return
       }
       const [versions, inherited] = await Promise.all([
@@ -483,7 +495,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         if (!file) throw new Error('准备记录中的原文件暂不可读取，请核对原准备记录。')
         const original = inherited?.files.find(row => row.file.id === file.id)
         return {...original, file, selection: intent.selection, removal_reason: intent.removal_reason, validation_id: intent.validation_id ?? undefined,
-          preferred_rule_version_id: intent.preferred_rule_version_id ?? undefined, reference_only: intent.reference_only ?? undefined,
+          validation_scope: intent.photo ? photoScope : undefined, preferred_rule_version_id: intent.preferred_rule_version_id ?? undefined, reference_only: intent.reference_only ?? undefined,
           replacement_of_file_version_id: intent.replacement_of_file_version_id ?? undefined, validation: {state: 'pending' as const, reasons: ['正在核对原文件检查结果。']}, match: null}
       })
       const transfers = restoreUploads(value.uploads)
@@ -496,9 +508,9 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       setMeegoReaudit(inherited?.source?.kind === 'meego_work_item' || undefined)
       setStep('upload'); setError(''); uploads.restore(transfers)
       setPreparationStatus({id, phase: 'ready', message: ''})
-      for (const row of transfers) uploads.read(row.id)
-    } catch (cause) {
-      if (current()) setPreparationStatus({id, phase: 'error', message: cause instanceof Error ? cause.message : '上传准备暂不可读取。请重新查看原准备记录。'})
+      for (const row of transfers) if (!row.removed) uploads.read(row.id, true)
+    } catch {
+      if (current()) setPreparationStatus({id, phase: 'error', conflict: Boolean(files.length || uploads.rows.length), message: files.length || uploads.rows.length ? '暂时无法核对已保存的资料。请再次读取，或将本页修改另存为新草稿。' : '暂时无法核对已保存的资料，请再次读取。'})
     }
   }
   function taskAddress(id: string | null, keepSurface = false) {
@@ -648,7 +660,11 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   }, [])
   function receive(picked: File[]) {
     if (meegoBound || waitingForReauditSource || !picked.length || !customerReady || confirmationLocked || inputLocked || recognizing || workbench) return
-    if (adapter.drive?.rootFolder) {setLocalFiles(picked); return}
+    if (adapter.drive?.rootFolder) {
+      const rejected = picked.filter(file => selectionIssue({kind: 'local', file}, formats.accept))
+      uploads.add(rejected.map(file => ({kind: 'local', file})))
+      setLocalFiles(picked.filter(file => !rejected.includes(file))); return
+    }
     uploads.add(picked.map(file => ({kind: 'local', file}))); setError('')
   }
   function receiveInFolder(destination: {token: string; name: string}) {
@@ -665,7 +681,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     const picked = inFeishu ? await pickFeishuDocuments() : null
     if (!picked) {setDriveOpen(true); return}
     if (picked.files.length) receiveDrive(picked.files)
-    if (picked.skipped.length) setError(`${picked.skipped.join('、')} 不能审核：仅支持飞书文档、表格、多维表格，以及 Excel、Word、PDF 文件。`)
+    if (picked.skipped.length) setError(`${picked.skipped.join('、')} 未取得可导入的文件，请选择原件。`)
   }
   const driveButton = adapter.drive && <Button variant="outline" disabled={inputLocked || recognizing || !customerReady} onClick={event => void chooseDrive(event.currentTarget)}><Icon icon={iconCloud} aria-hidden="true"/>从飞书云文档选择</Button>
   function remove(id: string, reason?: string) {
@@ -681,11 +697,11 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     for (const row of transferRows) uploads.remove(row.id)
   }
   function toggle(id: string, checked: boolean) {if (!confirmationLocked && !inputLocked && !recognizing && !workbench) setFiles(rows => reconcileReplacements(rows.map(row => row.file.id === id ? {...row, selection: checked ? 'selected' : 'unselected', removal_reason: null} : row)))}
-  const photoScopes = useRef(new Set<string>())
-  async function usePhotoPurpose(row: AuditTaskFile) {
-    if (customer !== photoScope.customer_preference || inputLocked || recognizing || validationReads.current.has(row.file.id)) return
-    photoScopes.current.add(row.file.id)
-    const next = {...row, validation_id: undefined, validation_scope: undefined, validation: {state: 'checking' as const, reasons: ['正在按生产件样品照片检查原件…']}}
+  async function changePurpose(row: AuditTaskFile, photo: boolean) {
+    if (customer !== photoScope.customer_preference || inputLocked || recognizing) return
+    validationReads.current.delete(row.file.id)
+    const next = {...row, match: null, preferred_rule_version_id: undefined, validation_id: undefined, validation_scope: photo ? photoScope : undefined,
+      validation: {state: 'checking' as const, reasons: [photo ? '正在按生产件样品照片检查原件…' : '正在按普通文档检查原件…']}}
     setFiles(rows => rows.map(file => file.file.id === row.file.id ? next : file))
     await readValidation(next)
   }
@@ -693,18 +709,20 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     if (recognizing) return
     currentCustomer.current = value
     setCustomer(value)
-    const scoped = new Set(photoScopes.current)
-    photoScopes.current.clear()
-    setFiles(rows => rows.map(row => ({...row, preferred_rule_version_id: undefined, ...((row.validation_scope || scoped.has(row.file.id)) && value !== photoScope.customer_preference ? {validation_id: undefined, validation_scope: undefined, validation: {state: 'pending' as const, reasons: ['审核客户已变更，需按当前用途重新检查。']}} : {})})))
+    validationReads.current.clear()
+    setChecking([])
+    setFiles(rows => rows.map(row => ({...row, match: null, preferred_rule_version_id: undefined, ...(row.validation_scope && value !== photoScope.customer_preference ? {validation_id: undefined, validation_scope: undefined, validation: {state: 'pending' as const, reasons: ['审核客户已变更，需按当前用途重新检查。']}} : {})})))
   }
   async function readValidation(row: AuditTaskFile) {
     if (inputLocked || validationReads.current.has(row.file.id)) return
     const epoch = draftEpoch.current
-    validationReads.current.add(row.file.id); setChecking(ids => [...ids, row.file.id])
-    const wantsPhoto = customer === photoScope.customer_preference && (photoScopes.current.has(row.file.id) || Boolean(row.validation_scope))
+    const attempt = Symbol()
+    validationReads.current.set(row.file.id, attempt); setChecking(ids => [...ids.filter(id => id !== row.file.id), row.file.id])
+    const current = () => draftEpoch.current === epoch && validationReads.current.get(row.file.id) === attempt
+    const wantsPhoto = customer === photoScope.customer_preference && Boolean(row.validation_scope)
     try {
-      const result = await adapter.readValidation(row, wantsPhoto ? photoScope : customer !== photoScope.customer_preference && row.validation_scope ? null : undefined)
-      if (draftEpoch.current !== epoch) return
+      const result = await adapter.readValidation(row, wantsPhoto ? photoScope : undefined)
+      if (!current()) return
       if (result.validation_scope && currentCustomer.current !== photoScope.customer_preference) {
         // A restored receipt can reveal an earlier photo purpose. Preserve the
         // file, then check its current ordinary purpose with a separate identity.
@@ -713,11 +731,11 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       }
       setFiles(rows => rows.map(file => file.file.id === row.file.id ? {...file, validation_scope: result.validation_scope, ...result} : file))
     } catch (failure) {
-      if (draftEpoch.current !== epoch || wantsPhoto && currentCustomer.current !== photoScope.customer_preference) return
+      if (!current() || wantsPhoto && currentCustomer.current !== photoScope.customer_preference) return
       const requestId = failure instanceof Error && 'validationRequestId' in failure && typeof failure.validationRequestId === 'string' ? failure.validationRequestId : undefined
       setFiles(rows => rows.map(file => file.file.id === row.file.id && file.selection !== 'removed' ? {...file, ...(requestId ? {validation_id: requestId} : {}), validation: {state: 'error', reasons: ['检查结果读取失败。已有文件仍保留；重新读取不会重启审核。']}} : file))
     } finally {
-      if (draftEpoch.current === epoch) {validationReads.current.delete(row.file.id); setChecking(ids => ids.filter(id => id !== row.file.id))}
+      if (current()) {validationReads.current.delete(row.file.id); setChecking(ids => ids.filter(id => id !== row.file.id))}
     }
   }
   useEffect(() => {
@@ -729,12 +747,47 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     document.addEventListener('visibilitychange', read)
     return () => {window.clearTimeout(timer); document.removeEventListener('visibilitychange', read)}
   }, [adapter, files, step, inputLocked])
+  const [draftMatches, setDraftMatches] = useState<components['schemas']['DraftRecognition'][]>([])
+  const [matchUnavailable, setMatchUnavailable] = useState(false)
+  const [matchRetry, setMatchRetry] = useState(0)
+  const draftMatchLabel = (id: string) => {
+    const match = draftMatches.find(item => item.file_version_id === id)
+    if (!match) return ''
+    if (match.state === 'matching') return '正在识别文件类型…'
+    const type = match.document_type && documentTypeName(coverageSource?.type_names, match.document_type)
+    return match.state === 'failed' || match.state === 'unmatched' ? '类型待确认，请在下一步选择适用规则。' : type ? '识别类型 · ' + type : '比对资料'
+  }
+  useEffect(() => {
+    setMatchUnavailable(false)
+    const source = adapter.preparation, id = activeUploadDraftId.current
+    const saved = id && preparation.current?.peek(id)
+    if (!id || !saved || !source?.recognize || task || surface !== 'audit' || step !== 'upload' || !customerChosen || !selected.length || preparationStatus.phase !== 'ready' || preparationStatus.id !== id || saved.preparation_revision == null) {
+      setDraftMatches([])
+      return
+    }
+    let alive = true, timer: number
+    const revision = saved.preparation_revision
+    function update(rows: typeof draftMatches) {
+      if (!alive) return
+      setDraftMatches(rows)
+      if (rows.some(item => item.state === 'matching')) timer = window.setTimeout(async () => {
+        if (!alive) return
+        try {
+          const next = await source!.read(id!)
+          if (next.preparation_revision === revision) update(next.matches ?? [])
+          else if (alive) setMatchUnavailable(true)
+        } catch {if (alive) setMatchUnavailable(true)}
+      }, 3000)
+    }
+    void source.recognize(id, revision).then(update, () => {if (alive) setMatchUnavailable(true)})
+    return () => {alive = false; window.clearTimeout(timer)}
+  }, [adapter.preparation, preparationStatus, task, surface, step, customerChosen, selected.length, matchRetry])
   async function startMatching() {
     if (meegoBound || blocked || confirmationLocked || inputLocked || recognitionNeedsCurrent || workbench || preparingMatch.current === draftEpoch.current) return
     const key = task?.id || activeUploadDraftId.current || crypto.randomUUID()
     if (!task && !activeUploadDraftId.current) activeUploadDraftId.current = key
     if (!customerChosen) return
-    const epoch = draftEpoch.current, input = {files: structuredClone(files), customer, previous: task, predecessorId}
+    const epoch = draftEpoch.current, input = {files: structuredClone(files), customer, previous: task, predecessorId, addedUploads}
     preparingMatch.current = epoch
     setPreparingMatchEpoch(epoch)
     let saved: components['schemas']['Draft'] | null = null
@@ -789,7 +842,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       return true
     } catch (failure) {
       if (taskReadEpoch.current.get(current.id) !== epoch) return null
-      setReadStatus(rows => ({...rows, [current.id]: {busy: false, traceId: requestTrace(failure), error: failure instanceof Error && failure.message === 'regressive_progress' ? '收到较早或不完整的审核进度，已保留当前结果。请稍后重新读取。' : '任务结果读取失败，任务与文件仍保留。重新读取不会重新创建任务或开始审核。'}}))
+      setReadStatus(rows => ({...rows, [current.id]: {busy: false, traceId: requestTrace(failure), error: canObserveTask(current) ? '最新进度尚未确认，页面会自动重试。' : '任务结果读取失败，任务与文件仍保留。重新读取不会重新创建任务或开始审核。'}}))
       return false
     } finally {
       if (taskReadEpoch.current.get(current.id) === epoch) {taskReads.current.delete(current.id); setReadStatus(rows => ({...rows, [current.id]: {...rows[current.id], error: rows[current.id]?.error || '', busy: false}}))}
@@ -968,7 +1021,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     const match = row.match
     if (!match || matchPending(row) || match.state === 'reference') return []
     const candidates = match.candidates ?? []
-    const options = [...candidates.map(rule => ({id: rule.id, title: rule.title})), ...ruleChoicesFor(ruleChoices, task?.customer_preference).filter(rule => !candidates.some(item => item.id === rule.id))]
+    const options = [...candidates.map(rule => ({id: rule.id, title: rule.title})), ...ruleChoicesFor(ruleChoices.filter(rule => customer !== 'UAES' || (rule.type === 'E07') === Boolean(row.validation_scope)), task?.customer_preference).filter(rule => !candidates.some(item => item.id === rule.id))]
     return options.length < (match.state === 'matched' ? 2 : 1) ? [] : options
   }
   const ruleChoiceOpen = (row: AuditTaskFile) => (row.match?.candidates?.length ?? 0) > 1 || ruleChanging.includes(row.file.id)
@@ -976,7 +1029,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const ruleChoice = (row: AuditTaskFile) => {
     const options = ruleOptions(row)
     if (!options.length || !ruleChoiceOpen(row)) return null
-    return <div className="space-y-2"><Label>{row.match?.state === 'matched' ? '更换规则后重新识别' : '选择适用规则后重新识别'}</Label><p className="text-xs text-muted-foreground">重新识别会按当前选择重新识别本批全部文件。</p><Select value={row.preferred_rule_version_id || ''} onValueChange={value => setFiles(rows => rows.map(file => file.file.id === row.file.id ? {...file, preferred_rule_version_id: value} : file))}><SelectTrigger aria-label={`${row.file.original_filename} 的适用规则`}><SelectValue placeholder="请选择规则，不会自动选择"/></SelectTrigger><SelectContent>{options.map(rule => <SelectItem key={rule.id} value={rule.id}>{rule.title}</SelectItem>)}</SelectContent></Select>{row.preferred_rule_version_id && row.preferred_rule_version_id !== row.match?.rule?.id && <Button variant="outline" size="sm" disabled={recognitionLocked || Boolean(blocked)} onClick={() => void startMatching()}>按所选规则重新识别</Button>}</div>
+    return <div className="space-y-2"><Label>{row.match?.state === 'matched' ? '更换规则后重新识别' : '选择适用规则后重新识别'}</Label><p className="text-xs text-muted-foreground">按所选类型匹配规则，其他文件保留已有的有效识别结果。</p><Select value={row.preferred_rule_version_id || ''} onValueChange={value => setFiles(rows => rows.map(file => file.file.id === row.file.id ? {...file, preferred_rule_version_id: value} : file))}><SelectTrigger aria-label={`${row.file.original_filename} 的适用规则`}><SelectValue placeholder="请选择规则，不会自动选择"/></SelectTrigger><SelectContent>{options.map(rule => <SelectItem key={rule.id} value={rule.id}>{rule.title}</SelectItem>)}</SelectContent></Select>{row.preferred_rule_version_id && row.preferred_rule_version_id !== row.match?.rule?.id && <Button variant="outline" size="sm" disabled={recognitionLocked || Boolean(blocked)} onClick={() => void startMatching()}>按所选规则重新识别</Button>}</div>
   }
   const sameReasonBatches = (rows: typeof matchingFiles) => {
     const batches = new Map<string, typeof matchingFiles>()
@@ -993,6 +1046,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   // One card per file: format, name and where it came from; the recognized facts; then the rule or what to do next.
   const matchRow = (row: typeof matchingFiles[number], grouped = false, tone: keyof typeof cardTone = 'ok', selectable = false) => {
     const [badgeVariant, badgeLabel] = matchBadge(row)
+    const notices = row.match?.gaps.filter(gap => !isMatchingReason(gap)).map(gap => analysisNotice(gap)).filter((notice): notice is string => Boolean(notice)) ?? []
     return <section key={row.file.id} className={`flex gap-3 rounded-lg p-3.5 ${cardTone[tone]}`}>
             {selectable && <Checkbox className="mt-0.5" aria-label={`送审 ${row.file.original_filename}`} checked={row.selection === 'selected'} disabled={confirmationLocked} onCheckedChange={value => toggle(row.file.id, value === true)}/>}
             <div className="min-w-0 flex-1 space-y-2.5">
@@ -1014,8 +1068,8 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
               : sectionOf(row) === 'outside' ? <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-xs text-muted-foreground">{precheck.result?.statuses.find(status => status.code === 'S01' && status.file_version_id === row.file.id)?.note}</p><Button variant="ghost" size="sm" onClick={() => remove(row.file.id)}>移除</Button></div>
               : row.match.state === 'unmatched' || row.match.gaps.some(isMatchingReason) ? <MatchingFeedback gaps={row.match.gaps} candidates={row.match.candidates} onCheck={() => setStep('upload')} onRules={rules ? () => showSurface('requirements') : undefined} onTemplates={openTemplates} onRemove={() => remove(row.file.id)}/>
               : checkerSuiteUnavailable(row.match) ? cardNotice('这类文件还没有可用的检查程序', '文件本身没有问题。检查程序由平台离线准备；如需准备或更新，请联系支持。准备好后回到这里读取最新结果。', <Button variant="outline" size="sm" onClick={() => openSupport({scenario: '准备检查程序', facts: [{label: '文件', value: row.file.original_filename}, ...(row.match?.rule ? [{label: '规则', value: row.match.rule.title}] : [])]})}>联系支持</Button>)
-              : cardNotice('暂时无法确认匹配结果', '请返回检查文件后重新识别。')}
-            {row.match?.gaps.filter(gap => !isMatchingReason(gap)).map(gap => analysisNotice(gap)).filter((notice): notice is string => Boolean(notice)).map(notice => <p key={notice} className="text-xs text-muted-foreground">{notice}</p>)}
+              : notices.length ? null : cardNotice('暂时无法确认匹配结果', '请返回检查文件后重新识别。')}
+            {notices.map(notice => <p key={notice} className="text-xs text-muted-foreground">{notice}</p>)}
             {row.match?.state !== 'matched' && ruleChoiceButton(row)}{ruleChoice(row)}
           </div></section>
   }
@@ -1050,18 +1104,17 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const reauditNote = '原任务和报告都保留。本次按当前发布的规则重新审核，人工复核从头开始。'
   const fileSlots = customerFileSlots(coverageSource, customer)
   const neededTypes = listedTypes(fileSlots ?? [], typesOpen)
-  // Transfers still on their way are lines among the files. A removed one whose outcome is still open joins the removed files, where its
-  // original request can be read back; a known failure (a retried attempt among them) created nothing and needs no line.
+  // An exclusion without a file version still belongs in the batch.
   const pendingTransfers = transferRows.filter(row => row.receipt.state !== 'ready')
-  const removedTransfers = uploads.rows.filter(row => row.removed && ['uploading', 'unknown'].includes(row.receipt.state))
+  const removedTransfers = uploads.rows.filter(row => row.removed && row.failureStage !== 'duplicate' && !files.some(file => file.file.id === row.receipt.request_id))
   const addedFiles = active.filter(row => row.validation.state !== 'invalid' && row.validation.state !== 'error')
   const hasUploadWork = active.length > 0 || transferRows.length > 0
   const compactUpload = hasUploadWork || Boolean(fileSlots?.length)
-  const transferAttach = useTransferAttach((id, file) => void uploads.attach(id, file))
+  const transferAttach = useTransferAttach(uploads.rows, (id, file) => void uploads.attach(id, file))
   const transferActions = {onRead: uploads.read, onRetry: uploads.retry, onResume: uploads.resume, onAttach: transferAttach.choose, onRemove: uploads.remove, onCheckDrive: adapter.drive ? (trigger: HTMLButtonElement) => {driveTrigger.current = trigger; setDriveOpen(true)} : undefined}
   // Recognition results are read on the confirm-rules page. Unchanged files return to them; changed files are recognized again.
   const canViewResults = Boolean(task && !task.round_id && ['matching', 'pending_confirm'].includes(task.state) && (!recognitionDirty || canEnd) && !workbench)
-  // Recognition starts only when the person asks for it; it does not charge.
+  // Reviewing the full batch requires a settled decision on each upload.
   const canStartRecognition = surface === 'audit' && !workbench && active.length > 0 && (!task || recognitionDirty) && task?.state !== 'matching' && !canViewResults
   // Why recognition cannot start now.
   const recognitionHeld = recognitionHold({recognizing, saving: preparingMatchEpoch === draftEpoch.current, preparationPending: !task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'error', needsCurrent: recognitionNeedsCurrent, customer: customerChosen, transferBlocked, uploading: uploadingCount, checking: waiting.length, exceptions: exceptions.length, selected: selected.length})
@@ -1070,9 +1123,10 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   // Files that do not enter the audit, each with its reason once. Unmatched files are explained in their own confirm-rules section and are not repeated here.
   const shownMatchIds = new Set(shownMatchRows.filter(row => ['outside', 'unmatched', 'handle'].includes(sectionOf(row)) || !scope?.excluded_files.some(item => item.file_version_id === row.file.id)).map(row => row.file.id))
   const scopeReasons = new Map((task && !recognitionDirty ? scope?.excluded_files ?? [] : []).map(row => [row.file_version_id, row.reason]))
-  const excludedFiles = step === 'upload' ? task ? files.filter(row => row.selection === 'removed').map(row => ({id: row.file.id, name: row.file.original_filename, reason: row.removal_reason || '移除原因未提供'})) : []
+  const excludedFiles = step === 'upload' ? files.filter(row => row.selection === 'removed').map(row => ({id: row.file.id, name: row.file.original_filename, reason: row.removal_reason || '移除原因未提供'}))
     : files.filter(row => !shownMatchIds.has(row.file.id) && (row.selection !== 'selected' || scopeReasons.has(row.file.id))).map(row => ({id: row.file.id, name: row.file.original_filename,
       reason: scopeReasons.get(row.file.id) || (row.selection === 'removed' ? row.removal_reason : null) || (row.selection === 'unselected' ? '本次未选择，不进入审核' : '移除原因未提供')}))
+  for (const item of task?.excluded_transfers ?? []) if (step === 'match' || !removedTransfers.some(row => row.receipt.request_id === item.request_id)) excludedFiles.push({id: item.request_id, name: item.name, reason: item.reason})
   const removedList = (excludedFiles.length > 0 || step === 'upload' && removedTransfers.length > 0) && <section aria-label="已移除文件" className="space-y-2 border-t pt-4"><h2 className="text-sm font-semibold">已移除文件</h2><ul className="grid gap-2">
     {excludedFiles.map(row => <li key={row.id} className="grid gap-0.5"><FileName name={row.name}/><span className="text-xs text-muted-foreground">{row.reason}</span></li>)}
     {step === 'upload' && removedTransfers.map(row => <TransferItem key={row.id} row={row} {...transferActions}/>)}
@@ -1099,7 +1153,16 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       </div>
       {(row.validation.state === 'invalid' || row.validation.state === 'error') && <p className="text-xs text-destructive">{row.validation.reasons.join('；') || '暂未完成检查'}</p>}
       {row.validation.state === 'error' && <Button variant="outline" size="sm" disabled={checking.includes(row.file.id)} aria-label={`重新读取 ${name} 检查结果`} onClick={() => void readValidation(row)}>{checking.includes(row.file.id) ? '读取中…' : '重新读取'}</Button>}
-      {customer === photoScope.customer_preference && /\.(?:png|jpe?g|webp|pdf)$/i.test(name) && (row.validation_scope || photoScopes.current.has(row.file.id) ? <p className="text-xs text-muted-foreground">本轮用途：生产件样品照片；内容仍需人工确认</p> : <Button variant="outline" size="sm" disabled={checking.includes(row.file.id)} onClick={() => void usePhotoPurpose(row)}>作为生产件样品照片检查</Button>)}
+      {formats.photos.includes(suffixOf(name)) && <div className="flex flex-wrap items-center gap-2">
+        {row.validation_scope ? <>
+          <p className="text-xs text-muted-foreground">本轮用途：生产件样品照片；内容仍需人工确认</p>
+          {suffixOf(name) === '.pdf' && <Button variant="outline" size="sm" onClick={() => void changePurpose(row, false)}>改回普通文档并重新检查</Button>}
+        </> : <>
+          <p className="text-xs text-muted-foreground">{suffixOf(name) === '.pdf' ? '当前为普通文档。扫描报告按文档识别，只有展示实物时才改选样品照片。' : '展示生产件实物的原图可按样品照片重新检查。'}</p>
+          <Button variant="outline" size="sm" onClick={() => void changePurpose(row, true)}>作为生产件样品照片检查</Button>
+        </>}
+      </div>}
+      {selectable && !task && draftMatches.find(item => item.file_version_id === row.file.id) && <p className="text-xs text-muted-foreground">{draftMatchLabel(row.file.id)}</p>}
     </li>
   }
   const flowPage = frame.flow && surface === 'audit'
@@ -1135,7 +1198,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         {frame.heading === 'page' && workbench && !reportView ? <div ref={setPageTitle} className="min-w-0"/> : surface === 'audit' && reportView ? <nav aria-label="当前位置" className="min-w-0"><ol className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <li className="flex min-w-0 items-center gap-1">{task && !recovery ? <a href={taskResultsAddress().href} aria-label="返回审核结果" className="font-medium hover:underline" onClick={event => {if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {event.preventDefault(); showTaskResults()}}}>{task.number}</a> : <span className="text-muted-foreground">审核任务</span>}</li>
           <li aria-hidden="true" className="text-muted-foreground">/</li><li aria-current="page" className="font-medium">审核报告</li>
-        </ol></nav> : <nav aria-label="当前位置" className="min-w-0"><ol className="flex flex-wrap items-center gap-x-3 gap-y-1">{surface === 'audit' && task && !recovery && <><li className="text-xs text-muted-foreground">任务详情</li><li aria-hidden="true" className="text-muted-foreground/60">/</li></>}<li aria-current="page" className="flex min-w-0 items-center gap-1 font-medium">{surface === 'requirements' && ruleDetailOpen ? <a href="/requirements" className="min-w-0 truncate hover:underline" onClick={event => {if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); const url = new URL(location.href); for (const key of rulesAddressKeys) url.searchParams.delete(key); url.pathname = surfaceAddress('requirements'); url.searchParams.delete('view'); writeAuditAddress(url)}}>{pageContext}</a> : (surface === 'templates' || (surface === 'requirements' && !ruleDetailOpen) || surface === 'audit' && !task && !recovery && step === 'upload') ? <h1 className={`min-w-0 truncate ${surface === 'audit' && step === 'upload' ? 'text-base font-semibold' : 'text-sm font-medium'}`}>{pageContext}</h1> : surface === 'audit' && task && !recovery ? <span className="min-w-0 truncate font-semibold">{task.number}</span> : surface === 'archive' ? <button type="button" className="min-w-0 truncate hover:underline" onClick={() => showSurface('archive')}>{pageContext}</button> : <span className="min-w-0 truncate">{pageContext}</span>}</li>{surface === 'archive' && <li ref={setPageTitle} className="flex min-w-0 items-center gap-2 empty:hidden"/>}{surface === 'audit' && task && !recovery && !workbench && <li><span role="status"><Badge variant={taskStateTone(task.state)}>{task.state === 'matching' ? `识别中 ${matchingFiles.filter(row => row.match && ['matched', 'unmatched', 'reference', 'failed'].includes(row.match.state)).length}/${matchingFiles.length}` : taskLabels[task.state]}</Badge></span></li>}</ol></nav>}
+        </ol></nav> : <nav aria-label="当前位置" className="min-w-0"><ol className="flex flex-wrap items-center gap-x-3 gap-y-1">{surface === 'audit' && task && !recovery && <><li className="text-xs text-muted-foreground">任务详情</li><li aria-hidden="true" className="text-muted-foreground/60">/</li></>}<li aria-current="page" className="flex min-w-0 items-center gap-1 font-medium">{surface === 'requirements' && ruleDetailOpen ? <a href="/requirements" className="min-w-0 truncate hover:underline" onClick={event => {if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); const url = new URL(location.href); for (const key of rulesAddressKeys) url.searchParams.delete(key); url.pathname = surfaceAddress('requirements'); url.searchParams.delete('view'); writeAuditAddress(url)}}>{pageContext}</a> : (surface === 'templates' || (surface === 'requirements' && !ruleDetailOpen) || surface === 'audit' && !task && !recovery && step === 'upload') ? <h1 className={`min-w-0 truncate ${surface === 'audit' && step === 'upload' ? 'text-base font-semibold' : 'text-sm font-medium'}`}>{pageContext}</h1> : surface === 'audit' && task && !recovery ? <span className="min-w-0 truncate font-semibold">{task.number}</span> : surface === 'archive' ? <button type="button" className="min-w-0 truncate hover:underline" onClick={() => showSurface('archive')}>{pageContext}</button> : <span className="min-w-0 truncate">{pageContext}</span>}</li>{surface === 'archive' && <li ref={setPageTitle} className="flex min-w-0 items-center gap-2 empty:hidden"/>}{surface === 'audit' && task && !recovery && !workbench && <li><span role="status"><Badge variant={taskStateTone(task)}>{task.state === 'matching' ? `识别中 ${matchingFiles.filter(row => row.match && ['matched', 'unmatched', 'reference', 'failed'].includes(row.match.state)).length}/${matchingFiles.length}` : taskStateLabel(task, taskLabels)}</Badge></span></li>}</ol></nav>}
       </div>{!inFeishu && <div className="flex shrink-0 items-center gap-4"><div ref={setPageActions} role="group" aria-label="页面操作" className="flex min-w-0 flex-wrap items-center gap-2"/>{access?.principal && <div className={libraryTop ? 'contents' : 'contents max-xl:hidden'}><AccountMenu compact/></div>}</div>}</header>}
       {/* PPAP Audit keeps its task list on the left, on the new-audit page and on every task. */}
       <main id="audit-main" tabIndex={-1} className="flex min-h-0 w-full flex-1 overflow-hidden">
@@ -1160,17 +1223,21 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         </section> : <>
         {!task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'reading' && <section role="status" aria-label="正在恢复上传准备" className="space-y-4"><h1 className="sr-only">上传准备</h1><ReadSkeleton label="正在恢复上传的文件…" kind="list" rows={3}/></section>}
         {!task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'saving' && <ReadSkeleton label="正在保存上传准备…" kind="inline"/>}
-        {!task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'error' && <Alert variant="destructive"><AlertTitle>上传准备待确认</AlertTitle><AlertDescription><p>{preparationStatus.message}</p><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => void readPreparation(activeUploadDraftId.current!)}>读取准备记录</Button>{preparationStatus.conflict && <Button variant="outline" size="sm" onClick={() => {retainDraft(); void readPreparation(activeUploadDraftId.current!, true)}}>载入已保存资料</Button>}</div></AlertDescription></Alert>}
+        {!task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'error' && <Alert variant="destructive"><AlertTitle>上传准备待确认</AlertTitle><AlertDescription><p>{preparationStatus.message}</p><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => void readPreparation(activeUploadDraftId.current!)}>读取准备记录</Button>{preparationStatus.conflict && <><Button variant="outline" size="sm" onClick={() => {retainDraft(); void readPreparation(activeUploadDraftId.current!, true)}}>载入已保存资料</Button><Button size="sm" onClick={() => {
+          activeUploadDraftId.current = crypto.randomUUID()
+          void persistPreparation(uploads.snapshot()).catch(() => {})
+        }}>另存为新草稿</Button></>}</div></AlertDescription></Alert>}
         <fieldset hidden={preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'reading'} disabled={inputLocked || preparingReaudit || foreign} className={preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'reading' ? 'hidden' : 'contents'}>
-        <input ref={input} disabled={!customerReady || meegoBound || waitingForReauditSource} type="file" className="sr-only" aria-label="选择审核文件" multiple accept={acceptedUploads(customer).accept} onChange={event => {receive(Array.from(event.target.files || [])); event.target.value = ''}}/>
+        <input ref={input} disabled={!customerReady || meegoBound || waitingForReauditSource} type="file" className="sr-only" aria-label="选择审核文件" multiple accept={formats.accept} onChange={event => {receive(Array.from(event.target.files || [])); event.target.value = ''}}/>
         {step === 'upload' ? <PageLayout narrow top={stepper} bottom={(uploadStatus || canStartRecognition || canViewResults) && <>
           {(uploadStatus || canStartRecognition || canViewResults) && <div className="flex flex-wrap items-center justify-end gap-3">
             <p role="status" className="mr-auto text-sm text-muted-foreground">{uploadStatus}</p>
-            {canStartRecognition && <Button disabled={recognizing || recognitionNeedsCurrent || Boolean(blocked) || inputLocked || confirmationLocked || meegoBound} onClick={() => void startMatching()}>开始识别<Icon icon={iconArrowRight}/></Button>}
+            {canStartRecognition && <Button disabled={recognizing || recognitionNeedsCurrent || Boolean(blocked) || inputLocked || confirmationLocked || meegoBound} onClick={() => void startMatching()}>核对送审范围<Icon icon={iconArrowRight}/></Button>}
             {canViewResults && <Button onClick={() => setStep('match')}>查看识别结果<Icon icon={iconArrowRight}/></Button>}
           </div>}
         </>}>
         {notices}
+        {matchUnavailable && !task && <div role="status" className="flex flex-wrap items-center gap-2 text-sm">暂未取得自动识别结果。<Button size="sm" variant="outline" onClick={() => setMatchRetry(value => value + 1)}>重试识别</Button></div>}
         {step === 'upload' && <section aria-label="上传文件" data-dragging={dragging} className="rounded-lg border border-transparent bg-card transition-colors data-[dragging=true]:border-primary" onDragOver={event => {event.preventDefault(); setDragging(true)}} onDragLeave={event => {if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false)}} onDrop={event => {event.preventDefault(); setDragging(false); if (!meegoBound) receive(Array.from(event.dataTransfer.files))}}>
           <fieldset disabled={recognizing} className="min-w-0 space-y-5 p-6 max-xl:p-4">
           {surface === 'audit' && <CustomerMode key={draftEpoch.current} value={customer} ready={customerReady} options={customerChoices} adapter={adapter.customerDefaults} onInitialDefault={initializeCustomer} onRefresh={onRefreshCustomers} onChange={changeCustomer} coverage={coverageOf} typeSetMissing={value => customerTypeSetMissing(coverageSource, value)}/>}
@@ -1182,7 +1249,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
               {driveButton}
               {adapter.samples && <Button variant="ghost" onClick={() => {setFiles(rows => [...rows, ...adapter.samples!()]); setError('')}}>使用三类文件示例</Button>}
             </div>
-            <p className="text-sm text-muted-foreground">{acceptedUploads(customer).hint}</p>
+            <p className="text-sm text-muted-foreground">{formats.hint}</p>
             {hasUploadWork && <Button variant="link" size="sm" className="ml-auto" onClick={clearDraft}>清空</Button>}
           </div>}
           {transferAttach.picker}
@@ -1195,15 +1262,15 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         </PageLayout> : <PageLayout top={<>
           <header className="flex flex-wrap items-start justify-between gap-x-6 gap-y-1"><div className="min-w-0 flex-1 basis-80 space-y-1">
             <div className="flex flex-wrap items-center gap-2"><h1 className="text-xl font-semibold tracking-tight">预检并匹配规则</h1>{reauditing && <Badge variant="info">关联重审</Badge>}</div>
-            {task && <p className="text-xs text-muted-foreground">{reauditing ? reauditNote : '系统识别每份文件的要素并匹配客户规则；核对规则后点击【开始审核】。'}</p>}
+            {task && <p className="text-xs text-muted-foreground">{reauditing ? reauditNote : '请核对每份文件的识别结果、适用规则和送审范围。'}</p>}
             {task && foreign && <p className="text-xs text-muted-foreground">{task.creator.name || '同事'} 发起，只有发起人可以确认规则和开始审核。</p>}
           </div>{task?.state === 'pending_confirm' && <p role="status" className="pt-1 text-xs tabular-nums text-muted-foreground">当前客户：{task.customer_preference ? customerName(coverageSource?.customers, task.customer_preference) : '未选择，请返回上一步选择审核客户后重新识别'}{taskCoverage && <> · 规则覆盖 {taskCoverage.covered}/{taskCoverage.total} 类</>} · {verdict}</p>}</header>
           {task ? <>{/* One row: the customer rules on the left, the step line on the right, kept there when there is no rule choice. */}
           <div className="flex flex-wrap items-center justify-between gap-3">{task.state === 'pending_confirm' && templates.length > 0 ? <div className="flex flex-wrap items-center gap-3"><Label htmlFor="rule-template">客户规则</Label><Select value={templateChoice || undefined} disabled={recognitionLocked || confirmationLocked || Boolean(blocked)} onValueChange={chooseTemplate}><SelectTrigger id="rule-template" aria-describedby="rule-template-note" className="w-64 max-w-full"><SelectValue placeholder="按文件自动匹配"/></SelectTrigger><SelectContent>{templates.map(key => <SelectItem key={key} value={key} description={key === lastTemplate() ? '上次使用' : undefined}>{templateName(key, coverageSource?.customers)}</SelectItem>)}</SelectContent></Select><span id="rule-template-note" className="text-xs text-muted-foreground">改选后将按新规则重新识别本批全部文件</span></div> : <span/>}{stepper}</div></> : <div className="flex justify-end">{stepper}</div>}
         </>} bottom={task && <>
-                    <>{noMatches && <p className="text-muted-foreground">{zeroTargetNote(files)}点击【开始审核】后任务直接完成，不扣费、不生成审核报告。</p>}
+                    <>{noMatches && <p className="text-muted-foreground">本批无送审文件。{zeroTargetNote(files)}点击【开始审核】后任务直接完成，不扣费、不生成审核报告。</p>}
             {precheckHolds.length > 0 && !recognitionDirty && <p role="status" className="text-destructive">预检发现 {precheckHolds.length} 项阻断（{[...new Set(precheckHolds.map(item => item.title))].join('、')}），请先处理：{precheckHolds[0].action}</p>}
-            {task.state === 'pending_confirm' && scope && !recognitionDirty && !noMatches && !scope.target_file_version_ids.length && <p role="status" className="text-muted-foreground">没有可接收的待审文件。请先处理排除原因，再核对审核依据。</p>}
+            {task.state === 'pending_confirm' && scope && !recognitionDirty && !noMatches && !scope.target_file_version_ids.length && !matchingFiles.some(row => row.match?.state === 'failed') && <p role="status" className="text-muted-foreground">没有可接收的待审文件。请先处理排除原因，再核对审核依据。</p>}
             {(noMatches ? endInputsDirty : recognitionDirty) && <div className="flex flex-wrap items-center gap-3"><p role="status" className="text-muted-foreground">文件或规则选择已有变更，请重新识别后再开始审核。</p><Button variant="outline" size="sm" disabled={recognitionLocked || Boolean(blocked)} onClick={() => void startMatching()}>重新识别</Button></div>}
             {confirmation?.message && <Alert data-request-id={confirmation.requestId} variant={confirmation.phase === 'rejected' ? 'default' : 'destructive'}><AlertTitle>{confirmation.phase === 'rejected' ? '本次未被接收' : '提交结果待确认'}</AlertTitle><AlertDescription><p>{confirmation.staleBasisDigest && task.confirmation_basis_digest && !basisNeedsRefresh ? '已读取当前审核依据，请核对后重新确认。' : confirmation.message}</p><Button variant="outline" size="sm" onClick={() => openSupport({scenario: '确认审核', traceId: confirmation.traceId, facts: [{label: '任务标识', value: task.id}, {label: '确认请求', value: confirmation.requestId}, {label: '接收状态', value: confirmation.phase === 'rejected' ? '明确未被接收' : '尚未确认'}, {label: '服务说明', value: confirmation.message}]})}>联系支持</Button></AlertDescription></Alert>}
             {task.state === 'pending_confirm' && matched.length > 0 && !confirmationLocked && (basisNeedsRefresh || !task.confirmation_basis_digest || !scope) && <Alert><AlertTitle>请刷新审核依据</AlertTitle><AlertDescription><p>刷新只读取当前规则，不会开始审核。核对后需要再次确认。</p><Button variant="outline" size="sm" onClick={() => void recover(task.id)}>刷新审核依据</Button></AlertDescription></Alert>}
@@ -1243,7 +1310,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       {(libraryTop || surface === 'audit' && taskListPage) && bottomNavigation}
       {displayEditor.dialog}
     </div>
-    {driveOpen && adapter.drive && <FeishuPicker source={adapter.drive} onAdd={receiveDrive} onClose={() => setDriveOpen(false)} trigger={driveTrigger.current}/>}
+    {driveOpen && adapter.drive && <FeishuPicker accept={formats.accept} source={adapter.drive} onAdd={receiveDrive} onClose={() => setDriveOpen(false)} trigger={driveTrigger.current}/>}
     {localFiles.length > 0 && adapter.drive && <FeishuFolderPicker source={adapter.drive} files={localFiles} onChoose={receiveInFolder} onClose={() => setLocalFiles([])}/>}
     {supportSnapshot && <AuditSupport adapter={supportAdapter} snapshot={supportSnapshot} pageReference={supportPageReference} returnTargets={supportReturnTargets.current} onClose={() => setSupportSnapshot(null)}/>}
     <Dialog open={Boolean(ruleSource)} onOpenChange={open => {if (!open) setRuleSource(null)}}><DialogContent data-rule-version={ruleSource?.rule.id} onCloseAutoFocus={event => {event.preventDefault(); ruleTrigger.current?.focus()}}><DialogHeader><DialogTitle title={ruleSource?.clause?.id}>{ruleSource?.clause ? clauseLabel(ruleSource.rule.body.kind === 'engine' ? ruleSource.rule.body.rules : [], ruleSource.clause.id) : '文件存在性检查'}</DialogTitle><DialogDescription><span className="block">{ruleSource?.rule.title}</span><span className="block break-words">{ruleSource?.filename}</span></DialogDescription></DialogHeader><p className="max-h-80 overflow-y-auto whitespace-pre-wrap text-sm">{ruleSource?.clause?.rule_to_check ?? '文件存在性检查。'}</p></DialogContent></Dialog>

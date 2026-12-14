@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal, Self
@@ -234,6 +235,14 @@ def page_span(pages: Sequence[int]) -> str:
     return "、".join(str(run[0]) if len(run) == 1 else f"{run[0]}–{run[-1]}" for run in runs)
 
 
+def unread_scan_pages(path: str | Path) -> list[int]:
+    """Resolve the same remaining image pages during execution and host replay."""
+    from documents.files.text_rows import page_scanned
+
+    with fitz.open(path) as document:
+        return [page.number + 1 for page in document if page.get_image_info() and page_scanned(page)]
+
+
 def _default_read(images: list[bytes], prompt: str, schema: dict, name: str) -> dict:
     from documents.ai import AIError
     from jsonschema import Draft202012Validator
@@ -276,7 +285,10 @@ class _Pool:
 
 def _render(document: fitz.Document, index: int, dpi: int, rotation: int) -> bytes:
     """The page as the model sees it: rendered, then turned clockwise by `rotation` degrees."""
-    return document[index].get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72).prerotate(rotation)).tobytes("png")
+    page = document[index]
+    # Keep two distinct scales even on oversized engineering drawings.
+    scale = dpi * min(1 / 72, 4000 / (max(READING_DPIS) * max(1, page.rect.width, page.rect.height)))
+    return page.get_pixmap(matrix=fitz.Matrix(scale, scale).prerotate(rotation)).tobytes("png")
 
 
 def _vote(answer: Any, order: tuple[Rotation, ...]) -> Rotation | None:
@@ -473,9 +485,12 @@ def transcribe_scanned_pages(source: Path, output: Path, *, pages: Sequence[int]
         failed: dict[int, str] = {}
         seconds: dict[int, list[float]] = {number: [] for number in wanted}
         pool = _Pool(read, workers)
+        readings: dict[int, ScanPair] = {}
         try:
-            rotation = _orient(document, wanted, pool, failed, seconds)
-            readings = _transcribe(document, rotation, pool, failed, seconds)
+            # The executor bounds active requests only. Bound queued bitmaps as well.
+            for batch in batched(wanted, max(1, min(workers, WORKERS) // 2)):
+                rotation = _orient(document, list(batch), pool, failed, seconds)
+                readings.update(_transcribe(document, rotation, pool, failed, seconds))
         finally:
             pool.close()
         return _draw_scans(document, output, readings, failed, seconds)
@@ -502,7 +517,13 @@ def _draw_scans(document: fitz.Document, output: Path, readings: dict[int, ScanP
 
 def _orient(document: fitz.Document, pages: list[int], pool: _Pool, failed: dict[int, str], seconds: dict[int, list[float]]) -> dict[int, Rotation]:
     """The clockwise turn each page needs, agreed by two votes, or by two of three when the first two differ."""
-    views = {number: {turn: _render(document, number - 1, ORIENTATION_DPI, turn) for turn in (0, 90, 180, 270)} for number in pages}
+    views = {}
+    for number in pages:
+        try:
+            views[number] = {turn: _render(document, number - 1, ORIENTATION_DPI, turn) for turn in (0, 90, 180, 270)}
+        except Exception:
+            failed[number] = "render_failed"
+    pages = list(views)
 
     def ask(number: int, order: tuple[Rotation, ...]):
         return pool.submit([views[number][turn] for turn in order], ORIENTATION_PROMPT, ORIENTATION_SCHEMA, "page_orientation")
@@ -547,17 +568,26 @@ def _transcribe(document: fitz.Document, rotation: dict[int, Rotation], pool: _P
         readings[number].append((dpi, reading))
 
     def ask(number: int, dpi: int):
-        return pool.submit([_render(document, number - 1, dpi, rotation[number])], TRANSCRIPTION_PROMPT, TRANSCRIPTION_SCHEMA, "scanned_table")
+        try:
+            image = _render(document, number - 1, dpi, rotation[number])
+        except Exception:
+            failed[number] = "render_failed"
+            return None
+        return pool.submit([image], TRANSCRIPTION_PROMPT, TRANSCRIPTION_SCHEMA, "scanned_table")
 
     first = {number: [(dpi, ask(number, dpi)) for dpi in READING_DPIS[:2]] for number in rotation}
     for number, futures in first.items():
         for dpi, future in futures:
-            collect(number, dpi, future)
-    third = {number: ask(number, READING_DPIS[2]) for number in rotation if _pair(readings[number]) is None}
+            if future is not None:
+                collect(number, dpi, future)
+    third = {number: ask(number, READING_DPIS[2]) for number in rotation if number not in failed and _pair(readings[number]) is None}
     for number, future in third.items():
-        collect(number, READING_DPIS[2], future)
+        if future is not None:
+            collect(number, READING_DPIS[2], future)
     out = {}
     for number in rotation:
+        if number in failed:
+            continue
         pair = _pair(readings[number])
         if pair is None:
             done = [reading for _dpi, reading in readings[number] if isinstance(reading, _Reading)]

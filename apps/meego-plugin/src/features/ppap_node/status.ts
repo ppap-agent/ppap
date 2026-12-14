@@ -207,6 +207,10 @@ function auditStatus(summary: Summary, reason: Reason): View {
 }
 
 export function view(summary: Summary, { unconfirmed = false, reason }: { unconfirmed?: boolean; reason: Reason }): View {
+  // The host may have replaced a file while a previous conclusion or receipt is still on screen.
+  if (summary.block?.code === 'unsupported_attachment_format') {
+    return line(reason(summary.block.code, summary.block.message) || '附件格式不支持，请核对原件。');
+  }
   const shown = unconfirmed && !workItemEnded(summary)
     ? line('暂未确认是否收到审核申请。重试会先核对记录，查不到时会重新发送同一申请。', {
         tone: 'warning', action: { label: '重试审核申请', primary: true },

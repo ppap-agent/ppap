@@ -4,8 +4,10 @@ const formats: [RegExp, string, string][] = [
   [/\.(?:xlsx|xls|xlsm|xlsb|csv)$/i, 'XLS', 'bg-success'],
   [/\.(?:docx?|docm)$/i, 'DOC', 'bg-primary'],
   [/\.pdf$/i, 'PDF', 'bg-destructive'],
-  [/\.(?:png|jpe?g|webp)$/i, 'IMG', 'bg-warning'],
-  [/\.(?:zip|rar|7z)$/i, 'ZIP', 'bg-info'],
+  [/\.(?:png|jpe?g|webp|bmp|tiff?)$/i, 'IMG', 'bg-warning'],
+  [/\.zip$/i, 'ZIP', 'bg-info'],
+  [/\.rar$/i, 'RAR', 'bg-info'],
+  [/\.7z$/i, '7Z', 'bg-info'],
 ]
 
 /** A small lettered tile for the file format; the file name beside it carries the same fact for assistive technology. */

@@ -9,7 +9,7 @@ import pytest
 from openpyxl import Workbook
 from product.seed_standard_suites import install_official_sources
 from product.settings import Settings
-from product.store.model_credentials import platform_selection
+from product.store.model_credentials import TenantModelStore, platform_selection
 from product.store.suites import SuiteStore, repository_leaves
 
 KEY = "理想:L08"
@@ -106,6 +106,49 @@ def test_rounds_freeze_the_deployed_release_and_replays_keep_their_round(admissi
         payload = conn.execute("SELECT payload FROM engine.jobs WHERE audit_round_id=%s", (first["id"],)).fetchone()[0]
     assert payload["checker_snapshot_digest"] == original.input_digest
     assert payload["executor_revision"] == original.runtime_revision
+
+
+@pytest.mark.parametrize("source", ["tenant", "platform"])
+def test_acceptance_freezes_and_the_gateway_binds_an_enterprises_identity(admission, monkeypatch, source):
+    from agent.execution.gateway import Grants
+    from cryptography.fernet import Fernet
+    from documents.model_access import ModelUnavailable
+    from pydantic import SecretStr
+
+    for purpose in ("TEXT", "VISION", "CODING"):
+        monkeypatch.setenv(f"PPAP_MODEL_{purpose}_BASE_URL", "https://platform.example.test/v1")
+        monkeypatch.setenv(f"PPAP_MODEL_{purpose}_MODEL", f"platform-{purpose.lower()}")
+        monkeypatch.setenv(f"PPAP_MODEL_{purpose}_API_KEY", "platform-key")
+
+    store = admission.store
+    tenant = admission.alice.tenant_id
+    if source == "tenant":
+        endpoint = "https://models.example.test/v1"
+        store.settings.model_credential_encryption_key = SecretStr(Fernet.generate_key().decode())
+        store.settings.tenant_model_allowed_base_urls = endpoint
+        models = TenantModelStore(store)
+        candidate = models.candidate(tenant, SecretStr("tenant-key"), base_url=endpoint, text_model="tenant-text", efforts={"coding": "high"})
+        models.save(tenant, candidate, base_revision=None, author=("operator", "ops", "tester"))
+
+    selection = store.model_selection(tenant)
+    frozen = admission.snapshot(admission.accept()["id"])
+    assert frozen.model_identity == selection.identity
+    assert frozen.model_identity["source"] == source
+    if source == "tenant":
+        assert frozen.model_identity["coding_effort"] == "high"
+    else:
+        assert frozen.model_identity == platform_selection().identity
+
+    grants = Grants("inert-default", require_binding=True)
+    execution = uuid.uuid4()
+    with grants.bind(execution, dict(frozen.model_identity), selection.access):
+        assert grants.current(grants.issue(execution)).identity == selection.identity
+
+    invalid = selection.identity | {"api_key": "x"}
+    with pytest.raises(ValueError, match="invalid_model_identity"):
+        replace(frozen, model_identity=invalid)
+    with pytest.raises(ModelUnavailable), grants.bind(uuid.uuid4(), invalid, selection.access):
+        pass
 
 
 def test_missing_release_is_atomic_until_the_release_is_installed(admission, monkeypatch):

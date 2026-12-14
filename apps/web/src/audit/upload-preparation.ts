@@ -6,28 +6,32 @@ export type UploadPreparation = components['schemas']['AuditUploadPreparation']
 export type PreparedUpload = components['schemas']['AuditPreparedUpload']
 type Draft = components['schemas']['Draft']
 export type PreparationAdapter = {
+  recognize?: (id: string, revision: number) => Promise<components['schemas']['DraftRecognition'][]>
   read: (id: string) => Promise<Draft>
   save: (id: string, revision: number | null, value: UploadPreparation) => Promise<Draft>
   readFile: (fileId: string, versionId: string) => Promise<components['schemas']['FileVersion']>
 }
 
 export function describeUploads(rows: UploadRow[]): PreparedUpload[] {
-  return rows.filter(row => row.input.kind === 'feishu' || row.input.sha256).map(({input, receipt, removed}) => input.kind === 'local'
-    ? {request_id: receipt.request_id, kind: 'local', name: input.file.name, byte_size: input.file.size, content_type: input.file.type || 'application/octet-stream', sha256: input.sha256, ...(input.destination ? {folder: input.destination} : {}), removed}
-    : {request_id: receipt.request_id, kind: 'feishu', name: input.file.name, drive_file: {token: input.file.token, name: input.file.name, type: input.file.type}, removed})
+  return rows.filter(row => row.input.kind === 'feishu' || row.input.sha256 || row.failureStage === 'selection').map(({input, receipt, removed, failureStage}) => {
+    const failure = failureStage ? {failure_stage: failureStage, reason: (receipt.reason || '接收结果尚未确认').slice(0, 500)} : {}
+    return input.kind === 'local'
+    ? {...failure, request_id: receipt.request_id, kind: 'local', name: input.file.name, byte_size: input.file.size, content_type: input.file.type || 'application/octet-stream', sha256: input.sha256, ...(input.destination ? {folder: input.destination} : {}), removed}
+    : {...failure, request_id: receipt.request_id, kind: 'feishu', name: input.file.name, drive_file: {token: input.file.token, name: input.file.name, type: input.file.type}, removed}
+  })
 }
 
 export function restoreUploads(rows: PreparedUpload[]): UploadRow[] {
-  return rows.map(row => ({id: row.request_id, removed: row.removed, busy: false,
+  return rows.map(row => ({id: row.request_id, removed: row.removed, failureStage: row.failure_stage, busy: false,
     input: row.kind === 'local'
       ? {kind: 'local', file: {name: row.name, size: row.byte_size!, type: row.content_type!}, sha256: row.sha256, ...(row.folder ? {destination: row.folder} : {})}
       : {kind: 'feishu', file: row.drive_file!},
-    receipt: {request_id: row.request_id, state: 'unknown', file: null, retry_allowed: false, reason: '请查看原上传请求。刷新不会重新上传文件。'},
+    receipt: {request_id: row.request_id, state: row.failure_stage === 'selection' ? 'failed' : 'unknown', file: null, retry_allowed: false, reason: row.reason ?? '请查看原上传请求。刷新不会重新上传文件。'},
   }))
 }
 
 export function preparationFiles(files: components['schemas']['AuditTaskFile'][]): UploadPreparation['files'] {
-  return files.map(row => ({file_version_id: row.file.id, validation_id: row.validation_id ?? null, selection: row.selection, removal_reason: row.removal_reason?.trim() || null, ...(row.preferred_rule_version_id ? {preferred_rule_version_id: row.preferred_rule_version_id} : {}), ...(row.reference_only ? {reference_only: true} : {}), ...(row.replacement_of_file_version_id ? {replacement_of_file_version_id: row.replacement_of_file_version_id} : {})}))
+  return files.map(row => ({...(row.validation_scope ? {photo: true} : {}), file_version_id: row.file.id, validation_id: row.validation_id ?? null, selection: row.selection, removal_reason: row.removal_reason?.trim() || null, ...(row.preferred_rule_version_id ? {preferred_rule_version_id: row.preferred_rule_version_id} : {}), ...(row.reference_only ? {reference_only: true} : {}), ...(row.replacement_of_file_version_id ? {replacement_of_file_version_id: row.replacement_of_file_version_id} : {})}))
 }
 
 /** The server owns the draft. This queue only orders this page's commands. */

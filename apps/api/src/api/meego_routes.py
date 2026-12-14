@@ -37,7 +37,7 @@ from product.store.meego import MeegoStore
 from product.store.meego_approvals import SUGGESTED_MAX_POINTS, MeegoApprovals, Space, in_flight
 from product.store.store import _as_uuid
 
-from api.meego_submit import SubmissionPreparer
+from api.meego_submit import SubmissionPreparer, unsupported_attachments
 from api.signing import signing
 
 # A Feishu Project host session is good for these routes only.
@@ -469,6 +469,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         scope = (seen.settings or {}).get("scope")
         basis = basis_key(customer, files, scope)
         standard = find(customer) if customer else None
+        format_problem = unsupported_attachments(standard.key, files) if standard else ""
         with store._conn() as conn, conn.transaction():
             accepted = submissions.accepted_materials(conn, tenant, ref)
             submission = submissions.latest(conn, store, tenant, ref, visible)
@@ -496,6 +497,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 (listed["ended"], "work_item_ended"),
                 (seen.settings is None, "meego_space_not_configured"),
                 (not listed["audit_fields_available"], "audit_fields_unavailable"),
+                (bool(format_problem), "unsupported_attachment_format"),
                 (limited and not voided, "meego_evidence_unavailable"),
                 (not listed["bound_field_keys"], "no_bound_fields"),
                 (not count, "materials_empty"),
@@ -504,6 +506,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 ((submission or {}).get("state") == "preparing", "submission_preparing"),
             ]
             code = next((name for active, name in reasons if active), None)
+            message = format_problem if code == "unsupported_attachment_format" else submissions.reason_for(code) if code else None
             changed = submissions.in_hand_changed(conn, tenant, ref, files, customer=customer, scope=scope)
             request_basis = [ref, seen.user_key, basis, (seen.settings or {}).get("revision"), (latest or {}).get("id"), (submission or {}).get("request_id")]
             result = {
@@ -516,7 +519,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "submission_basis": hashlib.sha256(json.dumps(request_basis, separators=(",", ":")).encode()).hexdigest(),
                 "audit_points": count * AUDIT_COST_PER_FILE,
                 "can_submit": code is None,
-                "block": {"code": code, "message": submissions.reason_for(code)} if code else None,
+                "block": {"code": code, "message": message} if code else None,
                 "evidence_limited": limited,
                 "checking_materials": checking,
                 "voided": {"cause": "materials"} if voided else None,
@@ -659,7 +662,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         block = found["block"]
         if block or seen.settings is None:
             code = block["code"] if block else "meego_space_not_configured"
-            return refuse(code, 409, submissions.reason_for(code))
+            return refuse(code, 409, block["message"] if block else submissions.reason_for(code))
         try:
             submission, created = submissions.submit(
                 store,

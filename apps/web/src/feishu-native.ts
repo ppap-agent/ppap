@@ -52,9 +52,6 @@ function call<T>(invoke: (callbacks: Required<Callbacks<T>>) => void): Promise<T
   })
 }
 
-/** What our import accepts, as in the web picker: Feishu documents and Excel, Word or PDF files. */
-export const importableDriveFile = (file: DriveFile) => ['sheet', 'bitable', 'doc', 'docx'].includes(file.type) || file.type === 'file' && /\.(xlsx|xls|xlsm|doc|docx|pdf)$/i.test(file.name)
-
 const driveTypes: Record<string, string> = {docx: 'docx', docs: 'doc', doc: 'doc', sheets: 'sheet', base: 'bitable', file: 'file'}
 
 /** A cloud document address as the drive file our import accepts; knowledge-base pages have no file token. */
@@ -75,7 +72,7 @@ export async function pickFeishuDocuments(win: FeishuWindow = window): Promise<{
   const files: DriveFile[] = [], skipped: string[] = []
   for (const item of result?.fileList ?? []) {
     const file = item.filePath ? driveFileFromAddress(item.filePath, item.fileName ?? '') : null
-    if (file && importableDriveFile(file)) files.push(file); else skipped.push(item.fileName || '未命名文件')
+    if (file) files.push(file); else skipped.push(item.fileName || '未命名文件')
   }
   return {files, skipped}
 }

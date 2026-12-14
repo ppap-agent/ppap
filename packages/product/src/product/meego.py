@@ -314,8 +314,8 @@ class MeegoClient:
                 raise MeegoError("meego_work_item_failed")
             fields = matches[0]["fields"]
         definitions = {f["field_key"]: f for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key) if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted")}
+        included = {f.get("field_key") for f in fields if isinstance(f, dict)}
         if node_scope:
-            included = {f.get("field_key") for f in fields if isinstance(f, dict)}
             definitions = {key: f for key, f in definitions.items() if key in included}
         held: dict[str, list[dict]] = {}
         for field in fields:
@@ -347,7 +347,8 @@ class MeegoClient:
             for value in held.get(key, [])
         ]
         others = [{"field_key": key, "name": str(f.get("field_name") or ""), "count": len(held[key])} for key, f in definitions.items() if key not in bound and held.get(key)]
-        audit_fields_available = all(key in definitions for key, binding in bound.items() if not binding.get("reference"))
+        # A field listed in the catalog may be hidden from this person. A visible empty field still has a key.
+        audit_fields_available = all(key in definitions and key in included for key, binding in bound.items() if not binding.get("reference"))
         return {
             "name": str(row.get("name") or ""),
             "files": files,

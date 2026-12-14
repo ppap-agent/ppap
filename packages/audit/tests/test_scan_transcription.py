@@ -362,3 +362,92 @@ def test_host_rebuilds_the_scanned_plan_from_both_observations(tmp_path):
     for moved in (frame.model_copy(update={"file_version_id": "peer"}), frame.model_copy(update={"locator": frame.locator.model_copy(update={"page": 2})})):
         changed = reading.model_copy(update={"frames": (moved,)})
         assert not verify(proof.model_copy(update={"image_readings": (changed,)})).ok
+
+
+def test_page_render_failure_preserves_adjacent_scans_and_original_page_numbers(tmp_path, monkeypatch):
+    path = scanned_pdf(tmp_path / "source.pdf")
+    with fitz.open(path) as source, fitz.open() as batch:
+        for _ in range(3):
+            batch.insert_pdf(source)
+        batch.save(tmp_path / "batch.pdf")
+    read = reader(path)
+    render = st._render
+
+    def interrupted(document, index, dpi, rotation):
+        if index == 1 and dpi == st.READING_DPIS[0]:
+            raise OSError("private")
+        return render(document, index, dpi, rotation)
+
+    monkeypatch.setattr(st, "_render", interrupted)
+    copy = tmp_path / "copy.pdf"
+    manifest = st.transcribe_scanned_pages(tmp_path / "batch.pdf", copy, read=read, workers=1)
+    assert manifest.pages == (1, 3) and scanned_pages(copy) == [2]
+    assert manifest.failed == (st.FailedPage(2, "render_failed"),)
+
+
+def test_native_illustration_and_numbered_scan_strips_are_distinct(tmp_path):
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=600, height=800)
+        page.insert_text((60, 60), "Test report")
+        page.insert_text((200, 420), "Test equipment")
+        picture = page.get_pixmap().tobytes("png")
+        # The illustration occupies a third of the page, even when painted twice.
+        for _ in range(2):
+            page.insert_image(fitz.Rect(60, 80, 540, 400), stream=picture, keep_proportion=False)
+
+        page = pdf.new_page(width=600, height=800)
+        page.insert_text((290, 770), "Page 2")
+        for y in (100, 400):
+            page.insert_image(fitz.Rect(60, y, 540, y + 300), stream=picture, keep_proportion=False)
+        pdf.save(tmp_path / "mixed.pdf")
+
+    assert scanned_pages(tmp_path / "mixed.pdf") == [2]
+
+
+def test_watermark_over_rotated_scan_still_requires_transcription(tmp_path):
+    path = scanned_pdf(tmp_path / "source.pdf")
+    with fitz.open(path) as source:
+        page = source[0]
+        page.insert_text((32, 800), "COPY – 1")
+        page.set_rotation(90)
+        source.save(tmp_path / "watermark.pdf")
+    assert scanned_pages(tmp_path / "watermark.pdf") == [1]
+
+
+def test_scanned_capability_report_is_checked_on_the_original_page_and_requires_frozen_readings(tmp_path):
+    from audit.checker_core import ProofChecker, proof_text_reader
+    from audit.checkers.li.L06 import checker
+    from audit.contracts import GroupContextInput
+    from audit.models import PdfPage
+    from audit.presets import preset_rule
+
+    source = scanned_pdf(tmp_path / "study.pdf")
+    title = "产品过程CCSC特性管理清单"
+    table = {"title": title, "columns": ["工序/流程编号", "P阶段CPK结果", "P阶段结果判定"], "rows": [["OP10", "1.50", "达标"], ["OP20", "1.30", "未达标"]]}
+    answer = {"title": title, "header": [], "tables": [table]}
+    output = tmp_path / "converted.pdf"
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={150: answer, 200: answer}))
+    runtime = SimpleNamespace(readable_pdf=lambda _: (str(output), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto)
+    group = GroupContextInput()
+    doc = Original("study", source)
+    with bind_runtime(runtime):
+        proof = checker.clause_1(doc, group).proof
+    assert proof.status == "NG" and "1.30" in proof.derive_reason()
+    assert any(point.locator == PdfPage(page=1) and point.source_kind == "visual" for point in proof.target_checks)
+    output.unlink()
+    rule = next(c.text for c in preset_rule("理想", "L06").clauses if c.id == "L06:1")
+
+    def verify(proposed):
+        return ProofChecker.verify_clause_proof(
+            ClauseProof.model_validate_json(proposed.model_dump_json()),
+            target_version="study",
+            allowed_versions={"study"},
+            rule_text=rule,
+            text_reader=proof_text_reader({"study": source}, group=group),
+            field_criteria=checker.clause_1.criteria_at(group.audit_at),
+        )
+
+    assert verify(proof).ok
+    assert not verify(proof.model_copy(update={"image_readings": ()})).ok
+    without_readings = checker.clause_1(doc, group)
+    assert without_readings.status == "UNABLE" and "第1页" in without_readings.suggestions

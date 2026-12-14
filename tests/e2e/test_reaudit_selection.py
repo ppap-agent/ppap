@@ -200,7 +200,7 @@ def choose_replacement(page, name):
 
 def recognition_command(page, commands):
     with page.expect_request(lambda request: request.method == "POST" and urlsplit(request.url).path == "/api/audit-tasks"):
-        page.get_by_role("button", name="开始识别", exact=True).click()
+        page.get_by_role("button", name="核对送审范围", exact=True).click()
     assert len(commands) == 1
     assert commands[0]["predecessor_id"] == ROUND
     return commands[0]["files"]

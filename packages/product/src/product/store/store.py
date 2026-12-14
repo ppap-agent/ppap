@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -84,6 +85,7 @@ from product.identity import (
     new_token,
     token_hash,
 )
+from product.logs import emit
 from product.rules import (
     FILE_PREPARATION_KINDS,
     customer_scope,
@@ -97,7 +99,7 @@ from product.store.meego_writebacks import KIND as MEEGO_WRITEBACK
 from product.store.meego_writebacks import queue as queue_meego_writeback
 from product.store.provider_auth import ProviderAuthStore, create_authorization
 from product.store.task_view import file_round_audit, has_execution_error, report_eligible, round_file_audits, round_read_view, task_round_view
-from product.store.upload_preparation import PREPARATION_KEY, normalize_preparation, preparation_inputs, validate_preparation_update
+from product.store.upload_preparation import PREPARATION_KEY, check_transfers, normalize_preparation, preparation_inputs, transfer_exclusions, validate_preparation_update
 from product.writeback_targets import MeegoFirstTaskExists, normalize_external_ref, public_target
 
 # Display corrections cover these recognized fields. Receipts saved before
@@ -751,7 +753,22 @@ class AuthStore:
                     except ValueError as exc:
                         if str(exc) != "missing_object":
                             raise
-                imported = load()
+                started = time.monotonic()
+                try:
+                    imported = load()
+                except Exception as error:
+                    emit("upload_import", upload_id=version_id, stage="download", elapsed_ms=int((time.monotonic() - started) * 1000), error_type=type(error).__name__, received_bytes=None)
+                    raise
+                size = len(imported.data)
+                emit(
+                    "upload_import", upload_id=version_id, stage="download", elapsed_ms=int((time.monotonic() - started) * 1000), received_bytes=size, outcome="received" if size else "empty_response"
+                )
+                if not size and source["provider"] == "feishu":
+                    guard.execute(
+                        "UPDATE product.file_versions SET status = %s, upload_request = upload_request || %s WHERE id = %s AND status = %s",
+                        (FAILED, Jsonb({"failure": "empty_response"}), version_id, STAGING),
+                    )
+                    raise ValueError("empty_response")
                 if len(imported.data) > MAX_UPLOAD_BYTES:
                     raise ValueError("too_large")
                 captured = {
@@ -893,6 +910,9 @@ class AuthStore:
         state = {STAGING: "uploading", READY: "ready", FAILED: "failed"}[version.status]
         reason = None if version.status == READY else "上传尚未完成，可沿用原请求继续传输。" if version.status == STAGING else "原上传已失败，不能继续写入该版本。"
         receipt.update(state=state, file=version.public(), resume_allowed=version.status == STAGING, reason=reason)
+        if row[9].get("failure") == "empty_response" or version.status == READY and not version.byte_size:
+            receipt.update(state="failed", file=None, reason="收到 0 字节，无法确认原件内容。请重新获取或排除。", retry_allowed=True, resume_allowed=False)
+            return receipt
         if row[9].get("feishu_folder_token") and version.status == READY:
             cloud = row[9].get("cloud_upload", {})
             source = self.file_source(version.id)
@@ -1355,6 +1375,11 @@ class AuthStore:
         if target and (revising or (promoting and meego_first_target is None)):
             raise ValueError("writeback_target_conflict")
         inputs: dict[str, Any] = {"files": normalized, "customer_preference": customer}
+        if "added_uploads" in body:
+            if not revising:
+                raise ValueError("invalid_task_request")
+            additions = normalize_preparation({"version": 1, "customer_preference": customer, "uploads": body["added_uploads"], "files": normalized})
+            inputs["added_uploads"] = additions["uploads"]
         if target:
             inputs["writeback_target"] = target
         if predecessor:
@@ -1391,6 +1416,14 @@ class AuthStore:
                 previous = {str(row[0]) for row in conn.execute("SELECT file_version_id FROM product.draft_items WHERE draft_id = %s", (task_id,)).fetchall()}
                 if not previous.issubset({row["file_version_id"] for row in normalized}):
                     raise ValueError("task_file_provenance_required")
+                if "added_uploads" in inputs:
+                    context = draft["case_context"] or {}
+                    previous_preparation = context.get(PREPARATION_KEY)
+                    if not previous_preparation or self.draft_writeback(conn, task_id):
+                        raise ValueError("task_input_locked")
+                    check_transfers(additions, lambda key: self.get_upload_request(principal, key))
+                    merged = normalize_preparation({**previous_preparation, "customer_preference": customer, "files": normalized, "uploads": previous_preparation["uploads"] + additions["uploads"]})
+                    conn.execute("UPDATE product.audit_drafts SET case_context=%s WHERE id=%s", (Jsonb({**context, PREPARATION_KEY: merged}), task_id))
                 revision = expected + 1
                 self._recognition_inputs(conn, principal, task_id, normalized, customer, revision, request_id, fingerprint)
                 conn.execute(
@@ -1440,6 +1473,7 @@ class AuthStore:
                 submitted = {key: value for key, value in inputs.items() if key not in intent_fields}
                 if preparation_inputs(preparation) != submitted:
                     raise ValueError("upload_preparation_input_conflict")
+                check_transfers(preparation, lambda key: self.get_upload_request(principal, key))
                 if request_id != task_id and conn.execute("SELECT 1 FROM product.resources WHERE id = %s", (request_id,)).fetchone():
                     raise ValueError("idempotency_conflict")
             elif conn.execute("SELECT 1 FROM product.resources WHERE id = %s", (task_id,)).fetchone():
@@ -1484,6 +1518,102 @@ class AuthStore:
                 self.save_draft_writeback(conn, task_id, target)
             return self._recognition_public(conn, principal, task_id)
 
+    def _recognition_rules(self, conn, principal, customer):
+        from product.rules import install_customer_presets
+
+        # Existing sessions also get the release's presets when starting a new task.
+        try:
+            candidates = self._repository_audit_rules(conn, principal.tenant_id, customer)
+        except ValueError as exc:
+            if str(exc) != "repository_checker_not_installed":
+                raise
+            install_customer_presets(conn, principal.tenant_id)
+            candidates = self._repository_audit_rules(conn, principal.tenant_id, customer)
+        return candidates
+
+    @staticmethod
+    def _prior_analysis(conn, draft_id):
+        return {
+            str(vid): (str(job), payload, status, result or {})
+            for vid, job, payload, status, result in conn.execute(
+                """SELECT i.file_version_id, j.id, j.payload, j.status, j.result FROM product.draft_items i
+               JOIN engine.jobs j ON j.id = i.analysis_job_id WHERE i.draft_id = %s AND j.kind = 'file_analysis'""",
+                (draft_id,),
+            ).fetchall()
+        }
+
+    def recognize_draft(self, principal, draft_id: str, revision: int, *, usage_policy=None) -> list[dict]:
+        """Start only valid inputs. Saves retain each job until that input changes."""
+        if not _as_uuid(draft_id):
+            raise KeyError("missing")
+        with self._conn() as conn, conn.transaction():
+            self._require_preparation_owner(conn, principal, draft_id)
+            draft = conn.execute("SELECT case_context, input_revision FROM product.audit_drafts WHERE id=%s AND status='open' AND task_fingerprint IS NULL FOR UPDATE", (draft_id,)).fetchone()
+            if not draft or draft[1] != revision:
+                raise ValueError("draft_revision_conflict")
+            preparation = draft[0][PREPARATION_KEY]
+            customer = preparation.get("customer_preference")
+            if not customer:
+                raise ValueError("customer_required")
+            prior = self._prior_analysis(conn, draft_id)
+            candidates = None
+            for row in preparation["files"]:
+                vid = row["file_version_id"]
+                if vid in prior or not row["validation_id"] or row["selection"] != "selected":
+                    continue
+                check = self.get_file_validation(principal, row["validation_id"])
+                if check["source_file_version_id"] != vid or check["status"] != "succeeded" or (check.get("result") or {}).get("state") != "valid":
+                    continue
+                scope = check.get("scope")
+                if scope and (customer != "UAES" or scope != {"customer_preference": "UAES", "preset_key": "U13"}):
+                    continue
+                if row.get("photo") and not scope:
+                    continue
+                if candidates is None:
+                    ensure_intake_open(conn)
+                    self._check_usage_policy(conn, principal, usage_policy)
+                    candidates = self._recognition_rules(conn, principal, customer)
+                    identity = self.model_identity(principal.tenant_id, conn=conn)
+                preferred = row.get("preferred_rule_version_id")
+                rules = [item for item in candidates if item["id"] == preferred] if preferred else candidates
+                if not rules:
+                    continue
+                job = str(uuid.uuid4())
+                payload = {
+                    "task_id": draft_id,
+                    "task_revision": revision,
+                    "preparing": True,
+                    "initiating_user_id": principal.user_id,
+                    "model_identity": identity,
+                    "source_file_id": check["source_file_id"],
+                    "source_file_version_id": vid,
+                    "document_type": "",
+                    "candidate_rules": rules,
+                    "customer_preference": customer,
+                    "reference_only": row.get("reference_only", False),
+                    "validation_scope": scope,
+                    **({"preferred_rule_version_id": preferred} if preferred else {}),
+                }
+                conn.execute("INSERT INTO engine.jobs (id, tenant_id, kind, payload, status) VALUES (%s, %s, 'file_analysis', %s, 'queued')", (job, principal.tenant_id, Jsonb(payload)))
+                conn.execute("UPDATE product.draft_items SET analysis_job_id=%s WHERE draft_id=%s AND file_version_id=%s", (job, draft_id, vid))
+            return self._draft_matches(conn, draft_id)
+
+    @staticmethod
+    def _draft_matches(conn, draft_id):
+        rows = conn.execute(
+            """SELECT i.file_version_id, j.status, j.result FROM product.draft_items i
+            JOIN engine.jobs j ON j.id=i.analysis_job_id WHERE i.draft_id=%s""",
+            (draft_id,),
+        ).fetchall()
+        return [
+            {
+                "file_version_id": str(vid),
+                "state": "matching" if status in {"leased", "queued"} else (result or {}).get("matching_status", "failed"),
+                "document_type": (result or {}).get("document_type"),
+            }
+            for vid, status, result in rows
+        ]
+
     def _recognition_inputs(self, conn, principal, task_id, files, customer, revision, request_id=None, fingerprint=None) -> None:
         prepared = self._prepared_items(conn, principal, [{"file_version_id": row["file_version_id"], "role": "reference"} for row in files])
         validation_scopes = {}
@@ -1509,16 +1639,8 @@ class AuthStore:
         digests = [row[0] for row in conn.execute(query, (principal.tenant_id, selected_ids)).fetchall()]
         if len(digests) != len(set(digests)):
             raise ValueError("duplicate_file_content")
-        from product.rules import install_customer_presets
-
-        # Existing sessions also get the release's presets when starting a new task.
-        try:
-            candidates = self._repository_audit_rules(conn, principal.tenant_id, customer)
-        except ValueError as exc:
-            if str(exc) != "repository_checker_not_installed":
-                raise
-            install_customer_presets(conn, principal.tenant_id)
-            candidates = self._repository_audit_rules(conn, principal.tenant_id, customer)
+        candidates = self._recognition_rules(conn, principal, customer)
+        prior = self._prior_analysis(conn, task_id)
         draft = self._task_draft(conn, principal, task_id, modify=True)
         predecessor = self._reaudit_source(conn, principal, str(draft["predecessor_id"])) if draft["predecessor_id"] else None
         replacements = [row["replacement_of_file_version_id"] for row in files if row["selection"] == "selected" and row.get("replacement_of_file_version_id")]
@@ -1567,6 +1689,8 @@ class AuthStore:
                     "reference_only": reference_only,
                     "validation_scope": validation_scopes.get(row["file_version_id"]),
                 }
+                if preferred:
+                    payload["preferred_rule_version_id"] = preferred
                 if declared:
                     payload["declared_type"] = declared
                 if replacement:
@@ -1584,6 +1708,29 @@ class AuthStore:
                         "metadata": inherited["recognition"].get("metadata") or {"customer": None, "model": None, "project": None, "part": None, "part_number": None},
                         "notices": [],
                     }
+                previous = prior.get(row["file_version_id"])
+                if previous and "confirmed_match" not in payload:
+                    _, old, status, result = previous
+                    keys = (
+                        "task_id",
+                        "initiating_user_id",
+                        "source_file_id",
+                        "source_file_version_id",
+                        "customer_preference",
+                        "candidate_rules",
+                        "model_identity",
+                        "reference_only",
+                        "validation_scope",
+                        "preferred_rule_version_id",
+                        "declared_type",
+                    )
+                    if (
+                        status == "succeeded"
+                        and (result.get("matching_status") in {"matched", "unmatched", "reference"} or (old.get("preparing") and "matching_document_type_required" in result.get("notices", [])))
+                        and result.get("source_file_version_id") == row["file_version_id"]
+                        and all(old.get(key) == payload.get(key) for key in keys)
+                    ):
+                        payload["confirmed_match"] = result
                 if receipt_id:
                     payload["recognition_request"] = {"request_id": receipt_id, "input_revision": revision, "fingerprint": fingerprint}
                     receipt_id = None
@@ -2324,9 +2471,9 @@ class AuthStore:
                 conn.execute(
                     """SELECT 1 FROM product.audit_drafts d JOIN product.draft_items i ON i.draft_id = d.id
                 WHERE d.id = %s AND d.tenant_id = %s AND d.status = 'open'
-                AND d.task_completion_reason IS NULL AND d.input_revision = %s
+                AND d.task_completion_reason IS NULL AND (d.input_revision = %s OR (%s AND d.task_fingerprint IS NULL))
                 AND i.analysis_job_id = %s AND i.selection = 'selected'""",
-                    (claimed.payload["task_id"], claimed.tenant_id, claimed.payload["task_revision"], claimed.id),
+                    (claimed.payload["task_id"], claimed.tenant_id, claimed.payload["task_revision"], bool(claimed.payload.get("preparing")), claimed.id),
                 ).fetchone()
                 is not None
             )
@@ -2498,6 +2645,9 @@ class AuthStore:
             "deep_mode": draft["deep_mode"],
             "deep_mode_option": self._deep_mode_option(conn, principal.tenant_id),
         }
+        excluded = transfer_exclusions((draft["case_context"] or {}).get(PREPARATION_KEY, {}))
+        if excluded:
+            task["excluded_transfers"] = excluded
         # Where the task came from, as a way back: a Feishu Project work item opens at its own address.
         target = self.draft_writeback(conn, task_id)
         if target and target["provider"] == "meego" and target["object_kind"] == "work_item":
@@ -2636,6 +2786,7 @@ class AuthStore:
                     "runtime_revision": runtime_revision(self.settings.deep_execution_policy(model_identity).engine_revision(), library),
                     "model_identity": model_identity,
                     "confirmation_scope": task["confirmation_scope"],
+                    **({"excluded_transfers": excluded} if excluded else {}),
                     "files": [{key: row.get(key) for key in ("file", "selection", "removal_reason", "validation", "validation_scope", "match", "reference_only")} for row in files],
                     "targets": [target.to_dict() for target in targets],
                 }
@@ -3015,15 +3166,19 @@ class AuthStore:
                     raise ValueError("draft_revision_conflict")
                 preparation = normalize_preparation(upload_preparation)
                 validate_preparation_update(previous_preparation, preparation)
-                prepared = self._preparation_items(conn, principal, preparation)
+                self._preparation_items(conn, principal, preparation)
                 if writeback_target is not None:
                     # The target belongs to the same revision as the saved
                     # inputs. Promotion holds this row lock too, so a late
                     # save cannot replace the target of an accepted task.
                     self.save_draft_writeback(conn, parsed, normalize_external_ref(writeback_target) if writeback_target else None)
+                unchanged = {item["file_version_id"]: item for item in previous_preparation["files"]} if preparation["customer_preference"] == previous_preparation["customer_preference"] else {}
+                prior = self._prior_analysis(conn, parsed)
                 conn.execute("DELETE FROM product.draft_items WHERE draft_id = %s", (parsed,))
-                for row in prepared:
-                    conn.execute("INSERT INTO product.draft_items (draft_id, file_version_id, role) VALUES (%s, %s, 'reference')", (parsed, row["file_version_id"]))
+                for item in preparation["files"]:
+                    vid = item["file_version_id"]
+                    analysis = prior[vid][0] if vid in prior and unchanged.get(vid) == item else None
+                    conn.execute("INSERT INTO product.draft_items (draft_id, file_version_id, role, analysis_job_id) VALUES (%s, %s, 'reference', %s)", (parsed, vid, analysis))
                 conn.execute(
                     "UPDATE product.audit_drafts SET case_context = %s, input_revision = input_revision + 1, updated_at = now() WHERE id = %s",
                     (Jsonb({PREPARATION_KEY: preparation}), parsed),
@@ -3566,6 +3721,7 @@ class AuthStore:
                     if (
                         task_id
                         and claimed.kind == "file_analysis"
+                        and not claimed.payload.get("preparing")
                         and not conn.execute(
                             """SELECT 1 FROM product.draft_items i LEFT JOIN engine.jobs j ON j.id = i.analysis_job_id
                         WHERE i.draft_id = %s AND i.selection = 'selected' AND (j.status IS NULL OR j.status IN ('queued', 'leased'))""",
@@ -3646,7 +3802,7 @@ class AuthStore:
     def _queue_file_reports(self, conn, claimed: ClaimedJob, result: dict) -> None:
         from product.precheck_snapshot import file_warnings
 
-        head = conn.execute("SELECT source_draft_id, precheck FROM product.audit_rounds WHERE id = %s AND tenant_id = %s", (claimed.round_id, claimed.tenant_id)).fetchone()
+        head = conn.execute("SELECT source_draft_id, precheck, case_context FROM product.audit_rounds WHERE id = %s AND tenant_id = %s", (claimed.round_id, claimed.tenant_id)).fetchone()
         if not head or not head[0] or not conn.execute("SELECT id FROM product.audit_drafts WHERE id = %s AND task_fingerprint IS NOT NULL", (head[0],)).fetchone():
             return
         rows = conn.execute(
@@ -3698,6 +3854,8 @@ class AuthStore:
                 "report_input": {
                     "filename": originals[frozen["file_version_id"]],
                     "originals": originals,
+                    "roles": {entry["file_version_id"]: entry["role"] for entry in inputs},
+                    "excluded_files": (head[2] or {}).get("excluded_files", []),
                     "audit": audit,
                     # Frozen recognition, never later display corrections.
                     "recognition": recognition.get(frozen["file_version_id"], dict.fromkeys(DISPLAY_FIELDS)),
@@ -4418,7 +4576,22 @@ class AuthStore:
                 ),
             )
         SuiteStore(self.settings, self.objects, self.role).save_snapshot(conn, snapshot=snapshot)
-        conn.execute("UPDATE product.audit_rounds SET case_context = (SELECT case_context - %s FROM product.audit_drafts WHERE id = %s) WHERE id = %s", (PREPARATION_KEY, task_id, round_id))
+        context = {k: v for k, v in (owned["case_context"] or {}).items() if k != PREPARATION_KEY}
+        exclusions = list(task.get("excluded_transfers", []))
+        if not work_item:
+            included = {item["file_version_id"] for item in prepared}
+            exclusions.extend(
+                {
+                    "file_version_id": row["file"]["id"],
+                    "name": row["file"]["original_filename"],
+                    "reason": row["removal_reason"] or ("本次未选择" if row["selection"] == "unselected" else "未匹配到生效规则"),
+                }
+                for row in task["files"]
+                if row["file"]["id"] not in included
+            )
+        if exclusions:
+            context["excluded_files"] = exclusions
+        conn.execute("UPDATE product.audit_rounds SET case_context = %s WHERE id = %s", (Jsonb(context), round_id))
         self.copy_writeback_to_round(conn, round_id, target)
         conn.execute(
             """
@@ -4571,6 +4744,7 @@ class AuthStore:
             "predecessor_id": str(row[4]) if row[4] else None,
             "case_context": {key: value for key, value in (row[5] or {}).items() if key != PREPARATION_KEY},
             "upload_preparation": (row[5] or {}).get(PREPARATION_KEY),
+            **({"matches": self._draft_matches(conn, draft_id)} if row[7] is None and PREPARATION_KEY in (row[5] or {}) else {}),
             "preparation_revision": row[6] if PREPARATION_KEY in (row[5] or {}) and row[7] is None else None,
             "task_id": str(row[0]) if row[7] is not None else None,
             "writeback": public_target(self.draft_writeback(conn, str(row[0]))),

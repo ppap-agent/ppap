@@ -1,3 +1,4 @@
+import {selectionIssue} from './upload-formats'
 import {ReadSkeleton} from '../components/read-skeleton'
 // Stitch: projects/13261964020862199279/screens/639a2a5ebe7841d1adfc76ae28577f93
 import {useEffect, useId, useRef, useState} from 'react'
@@ -25,7 +26,6 @@ const nativeSources = new Map<string, {format: 'excel' | 'word'; label: string}>
   ['sheet', {format: 'excel', label: '飞书表格'}], ['bitable', {format: 'excel', label: '飞书多维表格'}],
   ['doc', {format: 'word', label: '飞书旧版文档'}], ['docx', {format: 'word', label: '飞书文档'}],
 ])
-const supported = (file: DriveFile) => nativeSources.has(file.type) || file.type === 'file' && /\.(xlsx|xls|xlsm|doc|docx|pdf)$/i.test(file.name)
 
 export function FeishuFolderPicker({source, files, onChoose, onClose, description = '选择存放位置。每次新上传都会创建独立文件，不覆盖同名文件。', confirmLabel = '上传到此文件夹', busy = false}: {source: DrivePickerSource; files: readonly {name: string}[]; onChoose: (folder: {token: string; name: string}) => void; onClose: () => void; description?: string; confirmLabel?: string; busy?: boolean}) {
   const [path, setPath] = useState<FolderPath>([])
@@ -68,7 +68,7 @@ export function FeishuFolderPicker({source, files, onChoose, onClose, descriptio
 }
 
 /** Browsing and adding sources do not start an audit or validate a document. */
-export function FeishuPicker({source, onAdd, onClose, trigger}: {source: DrivePickerSource; onAdd: (files: DriveFile[]) => void; onClose: () => void; trigger: HTMLButtonElement | null}) {
+export function FeishuPicker({source, onAdd, onClose, trigger, accept}: {accept: string; source: DrivePickerSource; onAdd: (files: DriveFile[]) => void; onClose: () => void; trigger: HTMLButtonElement | null}) {
   const [folders, setFolders] = useState<Record<string, FolderState>>({})
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [filterExpansion, setFilterExpansion] = useState<Map<string, boolean>>(new Map())
@@ -103,6 +103,7 @@ export function FeishuPicker({source, onAdd, onClose, trigger}: {source: DrivePi
     void load('')
     return () => {alive.current = false; pending.current.clear()}
   }, []) // Source is fixed for one dialog lifetime. Epochs also distinguish StrictMode reads.
+  const supported = (file: DriveFile) => !selectionIssue({kind: 'feishu', file}, accept)
   const picked = selected.filter(row => supported(row.file))
   const unselect = (token: string) => setSelected(rows => rows.filter(row => row.file.token !== token))
   const filter = query.trim().toLocaleLowerCase()
@@ -134,7 +135,7 @@ export function FeishuPicker({source, onAdd, onClose, trigger}: {source: DrivePi
         const checkboxId = `${id}-${ancestors.map(encodeURIComponent).join('/')}-${encodeURIComponent(file.token)}`
         return <div role="listitem" key={file.token}><Item size="xs" asChild variant={picked.some(row => row.file.token === file.token) ? 'muted' : 'default'} className="items-start"><label htmlFor={checkboxId} className="cursor-pointer">
           <Checkbox id={checkboxId} className="mt-0.5" aria-label={`选择飞书文件 ${file.name}`} disabled={!supported(file)} checked={picked.some(row => row.file.token === file.token)} onCheckedChange={checked => checked === true ? setSelected(rows => [...rows.filter(row => row.file.token !== file.token), {file, folder: path.map(part => part.name).join(' / ')}]) : unselect(file.token)}/>
-          <ItemContent className="min-w-0"><FileName name={file.name} format={nativeSources.get(file.type)?.format}/>{nativeSources.has(file.type) && <ItemDescription>{nativeSources.get(file.type)!.label}</ItemDescription>}{!supported(file) && <ItemDescription>仅支持 Excel、Word、PDF</ItemDescription>}</ItemContent>
+          <ItemContent className="min-w-0"><FileName name={file.name} format={nativeSources.get(file.type)?.format}/>{nativeSources.has(file.type) && <ItemDescription>{nativeSources.get(file.type)!.label}</ItemDescription>}{!supported(file) && <ItemDescription>{selectionIssue({kind: 'feishu', file}, accept)}</ItemDescription>}</ItemContent>
         </label></Item></div>
       })}</ItemGroup>
       {state.loading && <ReadSkeleton label="正在读取飞书文件…" kind={state.files.length ? 'inline' : 'list'}/>}

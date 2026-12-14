@@ -99,6 +99,7 @@ class PrecheckCounts(TypedDict):
 class AuditTaskPrecheck(TypedDict):
     outline_version: str
     conclusion: Literal["pass", "fail", "not_run"]
+    no_target_reason: NotRequired[str]
     files: list[PrecheckFile]
     blocks: list[PrecheckFinding]
     warnings: list[PrecheckFinding]

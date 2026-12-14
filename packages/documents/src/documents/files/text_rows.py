@@ -26,9 +26,21 @@ def pdf_page_text(path: str) -> list[str]:
         return [page.get_text() for page in document]
 
 
-def page_scanned(page: fitz.Page) -> bool:
-    """A blank page or an image covering at least four fifths of its area needs a visual read."""
-    return not page.get_text().strip() or any(abs(fitz.Rect(image["bbox"]) & page.rect) >= 0.8 * abs(page.rect) for image in page.get_image_info())
+def page_scanned(page: fitz.Page, *, text: str | None = None) -> bool:
+    """A page number or watermark over a scan is not a usable text layer."""
+    text = page.get_text() if text is None else text
+    if not text.strip():
+        return True
+    # Image boxes are reported before page rotation. Include scans stored as adjacent strips.
+    bounds = page.rect * page.derotation_matrix
+    area = abs(bounds)
+    if not area:
+        return False
+    # A native report can contain little more than an illustration and its caption.
+    # Count each placement once. Even on a sparse page, the scan must cover most of it.
+    placements = {fitz.Rect(image["bbox"]) & bounds for image in page.get_image_info()}
+    threshold = 0.5 if len("".join(text.split())) < 64 else 0.8
+    return sum(abs(rect) for rect in placements) >= threshold * area
 
 
 def scanned_pages(path: str | Path) -> list[int]:

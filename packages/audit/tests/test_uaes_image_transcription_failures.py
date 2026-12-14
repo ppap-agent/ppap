@@ -70,7 +70,7 @@ def test_warrant_seal_after_six_unrelated_images(tmp_path, monkeypatch):
     from io import BytesIO
     from types import SimpleNamespace
 
-    from audit.checker_lib.uaes.warrant import _PICTURE, WarrantFacts, _Shape
+    from audit.checker_lib.uaes.warrant import _PICTURE, WarrantFacts, _Drawing, _Shape
     from audit.contracts import AuditInput, GroupContextInput
     from documents.original import Original
     from PIL import Image
@@ -83,7 +83,7 @@ def test_warrant_seal_after_six_unrelated_images(tmp_path, monkeypatch):
         output = BytesIO()
         Image.new("RGB", (20, 20), (row, 0, 0)).save(output, format="PNG")
         shapes.append(_Shape(_PICTURE, (row, 1, row, 2), picture=output.getvalue()))
-    facts._sheet = SimpleNamespace(sheet=SimpleNamespace(name="PSW"), extents={"PSW": (7, 2)}, shapes=shapes)
+    facts._sheet = SimpleNamespace(sheet=SimpleNamespace(name="PSW"), extents={"PSW": (7, 2)}, drawing=_Drawing(shapes))
     monkeypatch.setattr(facts, "transcription", lambda: {})
 
     def observe(*, images, **_):

@@ -40,13 +40,13 @@ export function submittedCount(task: Task, unsaved: boolean): number | null {
 
 /** Why a task has no file to submit, told apart so leaving files out never reads as a failed match. */
 export function zeroTargetNote(files: Task['files']): string {
-  const unselected = files.some(row => row.selection === 'unselected')
   const selected = files.filter(row => row.selection === 'selected')
-  const unmatched = selected.some(row => row.match?.state !== 'reference')
-  if (unselected && unmatched) return '部分文件未勾选送审，其余文件未匹配到审核规则。'
-  if (unselected || !selected.length) return '本次未勾选送审文件。'
-  if (unmatched) return '上传的文件都没有匹配到审核规则。'
-  return '只有比对资料，比对资料不单独送审。'
+  if (!selected.length) return '本次未勾选送审文件。'
+  return [
+    files.some(row => row.selection === 'unselected') && '部分文件未勾选送审。',
+    selected.some(row => row.match?.state === 'unmatched') && '有文件未匹配到审核规则。',
+    selected.some(row => row.match?.state === 'reference') && '比对资料不单独送审。',
+  ].filter(Boolean).join('')
 }
 
 /** A missing released checker is not a recognition failure of the file. */

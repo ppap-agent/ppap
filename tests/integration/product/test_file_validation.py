@@ -81,7 +81,7 @@ def test_saved_but_damaged_file_is_not_a_valid_input(validation_system):
     process_claimed(worker, claimed, "validation-worker")
     result = client.get(f"/file-validations/{body['request_id']}").json()
     assert result["status"] == "succeeded"
-    assert result["result"] == {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+    assert result["result"]["state"] == "invalid" and "格式" in result["result"]["reasons"][0]
     assert client.get(path).json()["status"] == "ready"
     assert client.get(path + "/download").content == b"not-an-excel-workbook"
 

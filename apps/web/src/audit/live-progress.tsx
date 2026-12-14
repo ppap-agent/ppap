@@ -39,7 +39,7 @@ export function LiveProgress({label, since, live}: {label: string; since?: strin
     <PixelLoader/>
     <p className="font-medium motion-safe:shimmer-label motion-safe:animate-shimmer">{label}</p>
     {elapsed && <span className="font-mono text-xs tabular-nums text-muted-foreground" aria-label={`已用时 ${elapsed}`}>{elapsed}</span>}
-    <span className="flex items-center gap-1 text-xs text-muted-foreground" title={live ? '审核进度变化时立即更新' : '每隔几秒读取一次审核进度'}>
+    <span className="flex items-center gap-1 text-xs text-muted-foreground" title={live ? '收到通知时立即读取，每 30 秒核对一次进度' : '每隔几秒读取一次审核进度'}>
       <span aria-hidden="true" className={`size-1.5 rounded-full ${live ? 'bg-success motion-safe:animate-pulse' : 'bg-muted-foreground/50'}`}/>{live ? '实时' : '自动刷新'}
     </span>
   </div>

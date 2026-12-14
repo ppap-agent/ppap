@@ -91,22 +91,41 @@ const nativeUploads: UploadAdapter = {
       if (!(input.file instanceof File)) throw new Error('请重新选择当时的原件，再查看原请求。')
       const receipt = await uploadLocalVersion(input.file, requestId, undefined, input.destination?.token)
       if (!input.destination || receipt.state !== 'uploading' || receipt.file?.status !== 'ready' || !receipt.resume_allowed) return receipt
-      try {return await request(`/file-uploads/${encodeURIComponent(requestId)}/feishu`, 'POST')}
+      try {return await request(`/file-uploads/${encodeURIComponent(requestId)}/feishu`, 'POST', undefined, AbortSignal.timeout(300000))}
       catch {
         try {return await readLocalUpload(requestId)}
         catch {return {...receipt, state: 'unknown', resume_allowed: false, reason: '未确认飞书上传结果，请查看原请求，不要重新上传。'}}
       }
     }
     try {
-      await request<components['schemas']['FileVersion'], FeishuFileImportRequest>('/integrations/feishu/files/import', 'POST', {request_id: requestId, file_token: input.file.token, doc_type: input.file.type})
+      await request<components['schemas']['FileVersion'], FeishuFileImportRequest>('/integrations/feishu/files/import', 'POST', {request_id: requestId, file_token: input.file.token, doc_type: input.file.type}, AbortSignal.timeout(300000))
     } catch (failure) {
       const error = failure as {status?: number; code?: string; message?: string}
+      if (error.code === 'empty_response') return readLocalUpload(requestId)
       if ([400, 401, 403, 404, 409, 413, 415, 422].includes(error.status || 0)) return {request_id: requestId, state: 'failed', file: null, reason: error.code === 'feishu_user_token_missing' ? '需要重新登录并授权飞书文件访问，也可以使用本地上传。' : error.message || '飞书文件未接收，请核对原文件。', retry_allowed: false}
     }
     try {return await readLocalUpload(requestId)}
     catch {return {request_id: requestId, state: 'unknown', file: null, reason: '未读到飞书导入结果，请查看原请求，不要再次添加文件。', retry_allowed: false}}
   },
-  readUpload: readLocalUpload,
+  async readUpload(requestId, recover) {
+    const receipt = await readLocalUpload(requestId)
+    if (recover?.kind !== 'local' || !recover.sha256 || !receipt.file || !receipt.resume_allowed || receipt.state !== 'uploading') return receipt
+    const version = receipt.file
+    if (version.byte_size !== recover.file.size || version.sha256 && version.sha256 !== recover.sha256) throw new Error('upload_identity_mismatch')
+    // The original PUT may have committed the bytes before the process stopped.
+    if (version.status === 'staging') {
+      try {
+        await request(`/files/${encodeURIComponent(version.file_id)}/versions/${encodeURIComponent(requestId)}/finalize`, 'POST', {sha256: recover.sha256}, AbortSignal.timeout(60000))
+      } catch (error) {
+        if ((error as {code?: string}).code === 'missing_object') return receipt
+        return readLocalUpload(requestId)
+      }
+    }
+    const next = version.status === 'staging' ? await readLocalUpload(requestId) : receipt
+    if (!recover.destination || !next.resume_allowed || next.state !== 'uploading' || next.file?.status !== 'ready' || next.file.sha256 !== recover.sha256) return next
+    try {return await request<components['schemas']['AuditUploadItem']>(`/file-uploads/${encodeURIComponent(requestId)}/feishu`, 'POST', undefined, AbortSignal.timeout(300000))}
+    catch {return readLocalUpload(requestId)}
+  },
 }
 
 async function readFrozenBlob(path: string, expected: Pick<components['schemas']['FileVersion'], 'byte_size' | 'content_type'> & Partial<Pick<components['schemas']['FileVersion'], 'sha256'>>, label = '报告') {
@@ -304,11 +323,12 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
     }},
     autoValidate: true,
     preparation: {
-      read: id => request(`/drafts/${encoded(id)}`),
+      recognize: (id, revision) => request(`/drafts/${encoded(id)}/recognition?revision=${revision}`, 'POST', {}, AbortSignal.timeout(30000)),
+      read: id => request(`/drafts/${encoded(id)}`, 'GET', undefined, AbortSignal.timeout(30000)),
       save: (id, revision, value) => revision === null
-        ? request('/drafts', 'POST', {request_id: id, upload_preparation: value})
-        : request(`/drafts/${encoded(id)}`, 'PUT', {expected_revision: revision, upload_preparation: value}),
-      readFile: (fileId, versionId) => request(`/files/${encoded(fileId)}/versions/${encoded(versionId)}`),
+        ? request('/drafts', 'POST', {request_id: id, upload_preparation: value}, AbortSignal.timeout(30000))
+        : request(`/drafts/${encoded(id)}`, 'PUT', {expected_revision: revision, upload_preparation: value}, AbortSignal.timeout(30000)),
+      readFile: (fileId, versionId) => request(`/files/${encoded(fileId)}/versions/${encoded(versionId)}`, 'GET', undefined, AbortSignal.timeout(30000)),
     },
     ...nativeUploads,
     async readValidation(file, requestedScope) {
@@ -337,16 +357,17 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
       return currentRules(rules).map(rule => ({id: rule.id, title: rule.title, type: rule.type ?? undefined, template: ruleTemplateKey(rule), customers: rule.customers ?? [], customer_scope: rule.customer_scope}))
     },
     prepareReaudit: roundId => request(`/rounds/${encoded(roundId)}/reaudit-inputs`),
-    match: (files, customer, previous, requestId, predecessorId, preparation) => request<AuditTask>('/audit-tasks', 'POST', {
+    match: (files, customer, previous, requestId, predecessorId, preparation, addedUploads) => request<AuditTask>('/audit-tasks', 'POST', {
       request_id: requestId,
       customer_preference: customer,
+      ...(addedUploads?.length ? {added_uploads: addedUploads} : {}),
       ...(previous ? {task_id: previous.id, expected_revision: previous.input_revision ?? 0} : {}),
       ...(!previous && preparation ? {source_draft_id: preparation.id, expected_draft_revision: preparation.revision} : {}),
       ...((previous?.predecessor_id || predecessorId) ? {predecessor_id: previous?.predecessor_id || predecessorId} : {}),
       files: files.map(row => ({file_version_id: row.file.id, validation_id: row.validation_id ?? null, selection: row.selection, removal_reason: row.removal_reason, preferred_rule_version_id: row.preferred_rule_version_id, reference_only: row.reference_only, replacement_of_file_version_id: row.replacement_of_file_version_id})),
-    }),
+    }, AbortSignal.timeout(60000)),
     readRecognition: (id, requestId) => request(`${taskPath(id)}/recognitions/${encoded(requestId)}`),
-    readTask: (id, requestId) => request<AuditTask>(`${taskPath(id)}${requestId ? `?request_id=${encoded(requestId)}` : ''}`),
+    readTask: (id, requestId) => readWithDeadline(signal => request<AuditTask>(`${taskPath(id)}${requestId ? `?request_id=${encoded(requestId)}` : ''}`, 'GET', undefined, signal), '读取任务状态超时。'),
     async confirm(task, requestId) {
       if (!task.confirmation_basis_digest) throw new Error('请先读取当前审核依据，再确认审核。')
       try {return await request<AuditTask, operations['audit_tasks_confirm_audit_tasks__task_id__confirm_post']['requestBody']['content']['application/json']>(`${taskPath(task.id)}/confirm`, 'POST', {request_id: requestId, expected_revision: task.input_revision ?? 0, expected_confirmation_basis_digest: task.confirmation_basis_digest})}

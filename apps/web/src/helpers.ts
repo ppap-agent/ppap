@@ -19,6 +19,7 @@ const analysisNotices: Record<string, string | null> = {
   matching_customer_rules_missing: '没有适用于该客户和文件类型的可用规则。请核对客户；检查程序由平台离线准备，如需准备请联系我们，准备好后重新识别。',
   matching_rules_customer_unassigned: '此类规则尚未确认客户范围。请指定客户或明确确认“不限定客户”，保存新版本后重新识别。旧版本不变。',
   ambiguous_available_rules: '有多份生效规则符合条件，未自动选择。请核对候选规则的适用范围与版本，再返回本任务重新识别。',
+  scanned_document: '含扫描页。请确认文件类型，无法读清的内容需核实。',
   matching_snapshot_invalid: '匹配依据不完整，请返回检查文件后重新识别。',
   matching_result_unknown: '尚未取得完整匹配结果，请读取识别结果。',
 }

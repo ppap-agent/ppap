@@ -29,7 +29,7 @@ from audit.engine.runtime import get_runtime
 from audit.evidence import cell_locator
 from audit.models import Locator, PdfPage, coerce_locator
 from audit.tools.compare import compact
-from audit.tools.scan_transcription import readable_pdf
+from audit.tools.scan_transcription import page_span, readable_pdf, unread_scan_pages
 
 
 class FormInputError(OSError):
@@ -73,6 +73,8 @@ def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvide
         with closing(artifact):
             conversion = _page_only(evidence_from_conversion(artifact, file_version_id=doc.file_version_id), set(manifest.pages), doc.file_version_id)
             _, gap = conversion_limitation(artifact, doc.file_version_id)
+            if unread := unread_scan_pages(readable):
+                gap = f"第{page_span(unread)}页扫描内容未读清，请核实原页。" + gap
             if artifact.success and artifact.xlsx_path:
                 book = load_excel_workbook(artifact.xlsx_path)
     except Exception as exc:
