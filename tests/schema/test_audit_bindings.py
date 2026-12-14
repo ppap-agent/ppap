@@ -105,6 +105,15 @@ class AuditDatabaseCase(unittest.TestCase):
         claimed = worker.claim_job("finish-audit")
         self.assertEqual(claimed.kind, "audit")
         self.assertTrue(worker.complete_job(claimed, "finish-audit", {"findings": [], "coverage": {}}, "succeeded"))
+        self.finish_package_report(worker, "finish-audit")
+
+    def finish_package_report(self, worker, name="package-report"):
+        """Make the round's package report (#385), queued after its file reports; the task ends with it."""
+        from worker import process_claimed
+
+        job = worker.claim_job(name)
+        self.assertEqual(job.kind, "package_report_pdf")
+        process_claimed(worker, job, name)
 
 
 class NativeEntryDatabaseTests(AuditDatabaseCase):
@@ -452,6 +461,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         _, task, worker, _, _ = self.prepared_query_task(documents=(("first.xlsx", "A_ONLY_017"), ("second.xlsx", "B_ONLY_029"), ("third.xlsx", "C_ONLY_031")))
         for _ in range(3):
             process_claimed(worker, worker.claim_job("zip-pdfs"), "zip-pdfs")
+        self.finish_package_report(worker)
         api_store = build_product_store(self.settings, objects=self.store.objects, role="api")
         for _ in range(3):
             job, recipient = api_store.claim_task_notification("notifier")
@@ -561,6 +571,9 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         self.assertEqual(api_store.get_task_notification(self.alice, task["id"])["delivery"]["state"], "not_due")
         first, second = worker.claim_job("pdf-first"), worker.claim_job("pdf-second")
         self.assertEqual((first.kind, second.kind), ("report_pdf", "report_pdf"))
+        # The package report ends first here, so the two file reports end the task together.
+        self.finish_package_report(worker)
+        self.assertEqual(api_store.get_task_notification(self.alice, task["id"])["delivery"]["state"], "not_due")
         barrier = threading.Barrier(2)
 
         def finish_first():
@@ -579,7 +592,8 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         intent, recipient = api_store.claim_task_notification("notifier")
         self.assertEqual(intent.payload["stage"], "completed")
         delivery = api_store.start_task_notification(intent, "notifier", recipient)
-        self.assertIn("**报告已就绪 1 份**<br>报告生成失败 1 份 · 审核异常 0 份", delivery["card"]["body"]["elements"][0]["content"])
+        # The package report is said on its own, then the files' reports (#385).
+        self.assertIn("**整包审核报告已就绪；逐文件报告已就绪 1 份**<br>报告生成失败 1 份 · 审核异常 0 份", delivery["card"]["body"]["elements"][0]["content"])
         with self.assertRaisesRegex(ValueError, "notification_already_dispatched"):
             api_store.save_task_notification(self.alice, task["id"], {"enabled": False, "expected_revision": 0})
         self.assertIsNone(api_store.claim_task_notification("another-notifier"))
@@ -727,6 +741,8 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
                 "succeeded",
             )
         )
+        self.assertIsNone(api_store.claim_task_notification("notifier-before-package-report"))
+        self.finish_package_report(worker, "audit-worker")
         completed, recipient = api_store.claim_task_notification("notifier-b")
         self.assertEqual(completed.payload["stage"], "completed")
         self.assertIsNone(api_store.start_task_notification(completed, "notifier-b", recipient))
@@ -993,7 +1009,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         self.assertEqual(new["document_id"], old["document_id"])
         self.assertEqual(self.store.list_usage_events(self.alice), before)
 
-    def prepared_display_task(self, files=None, *, complete_audit=True, per_file_rules=False, confirm=True):
+    def prepared_display_task(self, files=None, *, complete_audit=True, per_file_rules=False, confirm=True, predecessor_id=None):
         from api.audit_routes import register_audit_routes
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
@@ -1013,7 +1029,9 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
             self.assertEqual(job.kind, "file_validation")
             self.assertTrue(worker.complete_job(job, "display-test", {"state": "valid", "reasons": []}, "succeeded"))
             inputs.append({"file_version_id": file.id, "validation_id": key, "selection": "selected", "removal_reason": None})
-        task = self.store.create_audit_task(self.alice, {"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": inputs})
+        task = self.store.create_audit_task(
+            self.alice, {"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": inputs, **({"predecessor_id": predecessor_id} if predecessor_id else {})}
+        )
         for _ in files:
             job = worker.claim_job("display-test")
             self.assertEqual(job.kind, "file_analysis")
@@ -1036,6 +1054,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         if complete_audit:
             job = worker.claim_job("display-test")
             worker.complete_job(job, "display-test", {"findings": [], "coverage": {"rule_items": [{"file_version_id": file.id, "id": "1", "coverage": "unsupported"} for file in files]}}, "succeeded")
+            self.finish_package_report(worker, "display-test")
         self.display_principal = self.alice
         app = FastAPI()
         register_audit_routes(app, self.store, lambda request: self.display_principal, Mock())
@@ -1281,6 +1300,8 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         from worker import process_claimed
 
         process_claimed(worker, pdf_job, "pdf-render")
+        self.assertEqual(self.display_client.get(path).json()["state"], "reviewing")
+        self.finish_package_report(worker)
         finished = self.display_client.get(path).json()
         report = finished["files"][0]["audit"]["report"]
         self.assertEqual((finished["state"], report["state"]), ("completed", "ready"))
@@ -1386,6 +1407,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         pdf_job = worker.claim_job("unverified-pdf")
         self.assertEqual(pdf_job.kind, "report_pdf")
         process_claimed(worker, pdf_job, "unverified-pdf")
+        self.finish_package_report(worker)
         finished = self.display_client.get(path).json()
         final_audit = finished["files"][0]["audit"]
         self.assertEqual((finished["state"], final_audit["conclusion"], final_audit["report"]["state"]), ("completed", "PASS", "ready"))
@@ -1410,10 +1432,12 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         initial = self.display_client.get(path).json()
         self.assertEqual([row["audit"]["report"]["state"] for row in initial["files"]], ["pending", "pending"])
         self.assertEqual(len({row["audit"]["rule"]["id"] for row in initial["files"]}), 2)
-        for state in ("reviewing", "completed"):
+        for _ in range(2):
             pdf_job = worker.claim_job("two-pdfs")
             process_claimed(worker, pdf_job, "two-pdfs")
-            self.assertEqual(self.display_client.get(path).json()["state"], state)
+            self.assertEqual(self.display_client.get(path).json()["state"], "reviewing")
+        self.finish_package_report(worker)
+        self.assertEqual(self.display_client.get(path).json()["state"], "completed")
         files = self.display_client.get(path).json()["files"]
         self.assertEqual(len({row["audit"]["report"]["report_id"] for row in files}), 2)
         for row, value, other in ((files[0], "A_ONLY_017", "B_ONLY_029"), (files[1], "B_ONLY_029", "A_ONLY_017")):
@@ -1440,8 +1464,9 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         from worker import process_claimed
 
         _version, task, worker, _job, _result = self.prepared_query_task(documents=(("same.xlsx", "A_ONLY_017"), ("same.xlsx", "B_ONLY_029")))
-        for _ in range(2):
-            process_claimed(worker, worker.claim_job("zip-pdfs"), "zip-pdfs")
+        # Both files' reports and the round's package report.
+        while job := worker.claim_job("zip-pdfs"):
+            process_claimed(worker, job, "zip-pdfs")
         task_path = f"/audit-tasks/{task['id']}"
         completed = self.display_client.get(task_path).json()
         reports = [
@@ -2300,6 +2325,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         path = f"/audit-tasks/{task['id']}"
         first = worker.claim_job("pdf-first")
         self.assertTrue(worker.complete_job(first, "pdf-first", {"error": "report_pdf_failed"}, "failed"))
+        self.finish_package_report(worker)
         failed = self.display_client.get(path).json()
         original = self.display_client.get(f"/rounds/{task['round_id']}").json()
         reference = {"task_id": task["id"], "round_id": task["round_id"], "file_version_id": version.id, "result_attempt": 1, "report_id": first.id}
@@ -2340,6 +2366,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         version, task, worker, _job, _result = self.prepared_query_task()
         first = worker.claim_job("pdf-failed")
         self.assertTrue(worker.complete_job(first, "pdf-failed", {"error": "report_pdf_failed"}, "failed"))
+        self.finish_package_report(worker)
         reference = {"task_id": task["id"], "round_id": task["round_id"], "file_version_id": version.id, "result_attempt": 1, "report_id": first.id}
         path = f"/audit-tasks/{task['id']}"
         retry_path = path + f"/reports/{first.id}/regenerations"
@@ -2365,6 +2392,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         version, task, worker, _job, _result = self.prepared_query_task()
         first = worker.claim_job("pdf-failed")
         self.assertTrue(worker.complete_job(first, "pdf-failed", {"error": "report_pdf_failed"}, "failed"))
+        self.finish_package_report(worker)
         reference = {"task_id": task["id"], "round_id": task["round_id"], "file_version_id": version.id, "result_attempt": 1, "report_id": first.id}
         command = {"request_id": str(uuid.uuid4()), "reference": reference}
         path = f"/audit-tasks/{task['id']}/reports/{first.id}/regenerations"
@@ -2399,6 +2427,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         for _ in range(2):
             first = worker.claim_job("pdf-failed")
             self.assertTrue(worker.complete_job(first, "pdf-failed", {"error": "report_pdf_failed"}, "failed"))
+        self.finish_package_report(worker)
         loaded = self.display_client.get(f"/audit-tasks/{task['id']}").json()
         references = [
             {"task_id": task["id"], "round_id": task["round_id"], "file_version_id": row["file"]["id"], "result_attempt": 1, "report_id": row["audit"]["report"]["report_id"]}
@@ -2430,6 +2459,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
 
         with patch.object(worker.objects, "put_exclusive", side_effect=lost_reply):
             process_claimed(worker, claimed, "pdf-lost-reply")
+        self.finish_package_report(worker)
         observed = self.display_client.get(f"/audit-tasks/{task['id']}").json()
         report = observed["files"][0]["audit"]["report"]
         self.assertEqual((observed["state"], report["state"], report["regenerate_allowed"], report["artifact"]), ("completed", "failed", True, None))
@@ -2460,6 +2490,524 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
             params={"round_id": task["round_id"], "file_version_id": version.id, "result_attempt": 1, "artifact_id": old_result["artifact"]["artifact_id"]},
         )
         self.assertEqual(denied.status_code, 403)
+
+    def package_reference_query(self, task, report):
+        return {"round_id": task["round_id"], "result_attempt": 1, "scope": "package", "artifact_id": report["artifact"]["artifact_id"]}
+
+    def test_the_round_completion_freezes_its_package_report_after_the_file_reports(self):
+        import hashlib
+
+        from worker import process_claimed
+
+        version, task, worker, _job, _result = self.prepared_query_task()
+        path = f"/audit-tasks/{task['id']}"
+        package = self.display_client.get(path).json()["package_report"]
+        self.assertEqual((package["state"], package["backfill_allowed"], package["conclusion"]), ("pending", False, "PASS"))
+        self.assertEqual(package["reference"], {"task_id": task["id"], "round_id": task["round_id"], "result_attempt": 1, "report_id": package["report_id"], "scope": "package"})
+        # Opening the report page of a round that has its package report makes nothing: the one it has comes back.
+        body = {"round_id": task["round_id"], "result_attempt": 1}
+        again = self.display_client.post(path + "/package-report", json=body)
+        self.assertEqual((again.status_code, again.json()), (200, package))
+        file_job = worker.claim_job("file-report-first")
+        self.assertEqual(file_job.kind, "report_pdf")
+        process_claimed(worker, file_job, "file-report-first")
+        # The task has ended only once its package report is made too.
+        self.assertEqual(self.display_client.get(path).json()["state"], "reviewing")
+        self.assertEqual(self.store.list_audit_tasks(self.alice, state="completed"), [])
+        package_job = worker.claim_job("package-report-last")
+        self.assertEqual((package_job.kind, package_job.id), ("package_report_pdf", package["report_id"]))
+        self.assertEqual({key: package_job.payload[key] for key in ("task_id", "source_round_id", "result_attempt")}, {"task_id": task["id"], "source_round_id": task["round_id"], "result_attempt": 1})
+        content = package_job.payload["package_input"]
+        self.assertEqual((content["round_number"], content["conclusion"]), (1, "PASS"))
+        self.assertRegex(content["task_number"], r"^PPAP-\d{8}-\d{3}$")
+        self.assertEqual(self.display_client.get(path).json()["package_report"]["state"], "generating")
+        process_claimed(worker, package_job, "package-report-last")
+        self.assertIsNone(worker.claim_job("no-more-reports"))
+        finished = self.display_client.get(path).json()
+        ready = finished["package_report"]
+        self.assertEqual((finished["state"], ready["state"], ready["artifact"]["filename"]), ("completed", "ready", content["filename"]))
+        self.assertEqual([row["id"] for row in self.store.list_audit_tasks(self.alice, state="completed")], [task["id"]])
+        self.assertEqual(self.display_client.post(path + "/package-report", json=body).json()["report_id"], ready["report_id"])
+        # Read by its own reference, which names no file version; one that names both, or neither, is refused.
+        pdf_path = f"{path}/reports/{ready['report_id']}/pdf"
+        query = self.package_reference_query(task, ready)
+        downloaded = self.display_client.get(pdf_path, params=query)
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertTrue(downloaded.content.startswith(b"%PDF-"))
+        self.assertEqual(hashlib.sha256(downloaded.content).hexdigest()[:12], ready["fingerprint"])
+        self.assertEqual(self.display_client.get(pdf_path, params={**query, "file_version_id": version.id}).status_code, 400)
+        self.assertEqual(self.display_client.get(pdf_path, params={key: value for key, value in query.items() if key != "scope"}).status_code, 400)
+        self.assertEqual(self.display_client.get(pdf_path, params={**query, "scope": "file"}).status_code, 422)
+        for field, value in (("round_id", str(uuid.uuid4())), ("result_attempt", 2), ("artifact_id", "other-artifact")):
+            self.assertEqual(self.display_client.get(pdf_path, params={**query, field: value}).status_code, 403)
+        # A file's report is not read as the package's.
+        file_report = finished["files"][0]["audit"]["report"]
+        self.assertEqual(self.display_client.get(f"{path}/reports/{file_report['report_id']}/pdf", params={**query, "artifact_id": file_report["artifact"]["artifact_id"]}).status_code, 403)
+        # The enterprise reads it; another enterprise does not.
+        self.display_principal = self.store.principal_for_fixture("bob")
+        self.assertEqual(self.display_client.get(pdf_path, params=query).content, downloaded.content)
+        self.display_principal = self.store.principal_for_fixture("carol")
+        self.assertEqual(self.display_client.get(pdf_path, params=query).status_code, 403)
+        self.assertEqual(self.display_client.post(path + "/package-report", json=body).status_code, 403)
+        self.display_principal = None
+        self.assertEqual(self.display_client.get(pdf_path, params=query).status_code, 401)
+        self.assertEqual(self.store.list_usage_events(self.alice), [])
+
+    def test_a_round_whose_audit_failed_still_gets_its_package_report(self):
+        """#385: a round whose audit failed gets its package report like any other; while it is being made, signing
+        already says the round has a technical error, never that it waits for the report (server3-1)."""
+        from product.store import signoff
+        from worker import process_claimed
+
+        _files, task, worker = self.prepared_display_task(complete_audit=False)
+        path = f"/audit-tasks/{task['id']}"
+        job = worker.claim_job("failed-audit")
+        self.assertEqual(job.kind, "audit")
+        self.assertTrue(worker.complete_job(job, "failed-audit", {"failure": {"code": "test_failure", "message": "受控执行失败", "retryable": False}}, "failed"))
+        waiting = self.display_client.get(path).json()
+        package = waiting["package_report"]
+        self.assertEqual((package["state"], package["conclusion"], package["backfill_allowed"]), ("pending", "INCOMPLETE", False))
+        self.assertEqual((waiting["state"], waiting["machine_conclusion"]), ("reviewing", "ERROR"))
+        errors = {"code": "round_has_errors", "message": "这一轮有技术错误，结论不完整，不能签发。可以对同一份资料复审，再签发复审的那一轮。"}
+        standing = signoff.status(self.store, self.alice, task["round_id"])
+        self.assertEqual((standing["unavailable"], standing["can_sign"], standing["current"]), (errors, False, None))
+        with self.assertRaisesRegex(ValueError, "round_has_errors"):
+            signoff.sign(self.store, self.alice, task["round_id"], action_id=str(uuid.uuid4()))
+        package_job = worker.claim_job("failed-round-package")
+        self.assertEqual(package_job.kind, "package_report_pdf")
+        content = package_job.payload["package_input"]
+        self.assertEqual(content["conclusion"], "INCOMPLETE")
+        # Each file without a report says why, as the task page does: the failure its execution recorded.
+        self.assertEqual([item["reason"] for item in content["missing"]["no_result"]], ["受控执行失败"] * len(waiting["files"]))
+        self.assertEqual({row["report"]["reason"] for row in content["files"] if row["role"] == "target"}, {"受控执行失败"})
+        process_claimed(worker, package_job, "failed-round-package")
+        self.assertIsNone(worker.claim_job("no-file-reports"))
+        ended = self.display_client.get(path).json()
+        self.assertEqual(ended["package_report"]["state"], "ready")
+        self.assertNotEqual(waiting["state"], ended["state"])
+
+    def test_a_round_that_ended_before_package_reports_gets_one_once_from_anyone_who_reads_it(self):
+        from product import build_product_store
+        from product.db import connect
+        from product.fixtures import APP_ID
+        from product.store import signoff
+        from worker import process_claimed
+
+        self.settings.feishu_app_id = APP_ID
+        _version, task, worker, _job, _result = self.prepared_query_task()
+        path = f"/audit-tasks/{task['id']}"
+        # The round ended before package reports: its completion made none.
+        with connect(self.settings, "migrator") as conn:
+            (frozen,) = conn.execute("DELETE FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s RETURNING payload", (task["round_id"],)).fetchone()
+        process_claimed(worker, worker.claim_job("old-file-report"), "old-file-report")
+        self.assertIsNone(worker.claim_job("old-round-done"))
+        old = self.display_client.get(path).json()
+        self.assertEqual(old["state"], "completed")
+        self.assertEqual(
+            old["package_report"],
+            {"state": "not_eligible", "report_id": None, "reference": None, "conclusion": None, "result_attempt": 1, "backfill_allowed": True, "reason": "整包审核报告尚未生成。"},
+        )
+        round_before = self.display_client.get(f"/rounds/{task['round_id']}").json()
+        listed_before = next(row for row in self.store.list_audit_tasks(self.alice) if row["id"] == task["id"])
+        # It is signed once it has its package report; until then signing says how it gets one.
+        unsigned = signoff.status(self.store, self.alice, task["round_id"])["unavailable"]
+        self.assertEqual(unsigned, {"code": "package_report_not_made", "message": "这一轮还没有整包审核报告。打开「审核报告」会生成一次，不收费；生成后即可签发。"})
+        with self.assertRaisesRegex(ValueError, "package_report_not_made"):
+            signoff.sign(self.store, self.alice, task["round_id"], action_id=str(uuid.uuid4()))
+        api_store = build_product_store(self.settings, objects=self.store.objects, role="api")
+        stages = []
+        while claimed := api_store.claim_task_notification("notifier"):
+            intent, recipient = claimed
+            stages.append(intent.payload["stage"])
+            if api_store.start_task_notification(intent, "notifier", recipient):
+                api_store.finish_task_notification(intent, "notifier", {"state": "sent", "message_id": "om_" + intent.payload["stage"], "reason": None})
+        self.assertIn("completed", stages)
+        body = {"round_id": task["round_id"], "result_attempt": 1}
+        url = path + "/package-report"
+        for invalid in ({}, {**body, "result_attempt": "1"}, {**body, "result_attempt": 0}, {**body, "extra": True}, {**body, "round_id": "not-a-round"}):
+            response = self.display_client.post(url, json=invalid)
+            self.assertEqual((response.status_code, response.json()), (400, {"error": "invalid_package_report_request"}), invalid)
+        self.assertEqual(self.display_client.post(url, json={**body, "round_id": str(uuid.uuid4())}).status_code, 403)
+        self.assertEqual(self.display_client.post(url, json={**body, "result_attempt": 2}).json(), {"error": "package_report_unavailable"})
+        # Any member who reads the task has it made, once; nothing is charged and no result changes.
+        self.display_principal = self.store.principal_for_fixture("bob")
+        made = self.display_client.post(url, json=body)
+        self.assertEqual(made.status_code, 200, made.text)
+        made = made.json()
+        self.assertEqual((made["state"], made["backfill_allowed"], made["generation_request"]["state"]), ("pending", False, "accepted"))
+        self.assertEqual(made["reference"], {**body, "task_id": task["id"], "report_id": made["report_id"], "scope": "package"})
+        self.display_principal = self.alice
+        again = self.display_client.post(url, json=body).json()
+        self.assertEqual((again["report_id"], again["reference"], again["generation_request"]), (made["report_id"], made["reference"], made["generation_request"]))
+        with connect(self.settings, "migrator") as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (task["round_id"],)).fetchone()[0], 1)
+        # The task neither reopens nor announces itself again, nor moves in the task list or on its page.
+        self.assertEqual(self.display_client.get(path).json()["state"], "completed")
+        self.assertEqual([row["id"] for row in self.store.list_audit_tasks(self.alice, state="completed")], [task["id"]])
+        self.assertEqual(next(row for row in self.store.list_audit_tasks(self.alice) if row["id"] == task["id"])["updated_at"], listed_before["updated_at"])
+        self.assertEqual(self.display_client.get(path).json()["updated_at"], old["updated_at"])
+        job = worker.claim_job("backfill")
+        self.assertEqual((job.kind, job.id), ("package_report_pdf", made["report_id"]))
+        # What the round would have had: the content its completion froze, saying only that it was made afterwards.
+        self.assertEqual((job.payload["package_input"]["backfilled"], frozen["package_input"]["backfilled"]), (True, False))
+        self.assertEqual(job.payload["package_input"] | {"backfilled": False}, frozen["package_input"])
+        process_claimed(worker, job, "backfill")
+        self.assertIsNone(worker.claim_job("nothing-else"))
+        ready = self.display_client.get(path).json()
+        self.assertEqual((ready["state"], ready["package_report"]["state"], ready["updated_at"]), ("completed", "ready", old["updated_at"]))
+        self.assertEqual(next(row for row in self.store.list_audit_tasks(self.alice) if row["id"] == task["id"])["updated_at"], listed_before["updated_at"])
+        self.assertIsNone(api_store.claim_task_notification("no-late-notice"))
+        self.assertEqual(self.display_client.get(f"/rounds/{task['round_id']}").json(), round_before)
+        self.assertTrue(signoff.status(self.store, self.alice, task["round_id"])["can_sign"])
+        self.assertEqual(self.store.list_usage_events(self.alice), [])
+        self.display_principal = self.store.principal_for_fixture("carol")
+        self.assertEqual(self.display_client.post(url, json=body).status_code, 403)
+        self.display_principal = None
+        self.assertEqual(self.display_client.post(url, json=body).status_code, 401)
+
+    def test_a_round_with_a_technical_error_that_ended_before_package_reports_is_told_so_not_to_make_its_report(self):
+        """#385: an unsigned round whose audit failed before package reports is never signed. Signing says so at once,
+        not that opening its report page makes it signable; nor once its package report is being made or is made."""
+        from product.db import connect
+        from product.store import signoff
+        from worker import process_claimed
+
+        _files, task, worker = self.prepared_display_task(complete_audit=False)
+        path = f"/audit-tasks/{task['id']}"
+        job = worker.claim_job("failed-audit")
+        self.assertTrue(worker.complete_job(job, "failed-audit", {"failure": {"code": "test_failure", "message": "受控执行失败", "retryable": False}}, "failed"))
+        with connect(self.settings, "migrator") as conn:
+            conn.execute("DELETE FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (task["round_id"],))
+        old = self.display_client.get(path).json()
+        self.assertEqual((old["state"], old["machine_conclusion"], old["package_report"]["backfill_allowed"]), ("completed", "ERROR", True))
+        errors = {"code": "round_has_errors", "message": "这一轮有技术错误，结论不完整，不能签发。可以对同一份资料复审，再签发复审的那一轮。"}
+
+        def standing():
+            return signoff.status(self.store, self.alice, task["round_id"])
+
+        self.assertEqual((standing()["unavailable"], standing()["can_sign"]), (errors, False))
+        with self.assertRaisesRegex(ValueError, "round_has_errors"):
+            signoff.sign(self.store, self.alice, task["round_id"], action_id=str(uuid.uuid4()))
+        made = self.display_client.post(path + "/package-report", json={"round_id": task["round_id"], "result_attempt": 1}).json()
+        self.assertEqual(made["state"], "pending")
+        self.assertEqual(standing()["unavailable"], errors)
+        process_claimed(worker, worker.claim_job("backfill"), "backfill")
+        self.assertEqual(self.display_client.get(path).json()["package_report"]["state"], "ready")
+        self.assertEqual(standing()["unavailable"], errors)
+
+    def test_a_package_report_names_and_compares_only_the_file_reports_its_round_made(self):
+        """#385 content3-1: a package report reads which files the round really made a report for in this result
+        attempt, and the figures each of those froze, never today's rules: a round that ended under earlier rules
+        made reports for fewer files and counted some differently. A Web task's round has no Feishu Project work item,
+        so its report does not say its numbers follow one (server3-2). Only content built after the completion
+        transaction says it was backfilled (r4content-1)."""
+        from unittest.mock import patch
+
+        from documents.audit_pdf import file_summary
+        from product.db import connect
+        from product.package_report import build_package_input
+        from product.store import package_reports
+
+        version, task, _worker, _job, _result = self.prepared_query_task()
+        reports = "SELECT id FROM engine.jobs WHERE kind = 'report_pdf' AND audit_round_id = %s"
+        with connect(self.settings, "migrator") as conn:
+            (frozen,) = conn.execute("SELECT payload->'report_input' FROM engine.jobs WHERE kind = 'report_pdf' AND audit_round_id = %s", (task["round_id"],)).fetchone()
+            (completed,) = conn.execute("SELECT payload->'package_input'->'backfilled' FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (task["round_id"],)).fetchone()
+        self.assertIs(completed, False)
+
+        def made() -> tuple[dict, dict]:
+            with self.store._conn() as api, patch("product.package_report.build_package_input", wraps=build_package_input) as built:
+                content = package_reports.package_input(self.store, api, self.alice.tenant_id, task["round_id"], backfilled=True)
+            return built.call_args.kwargs, content
+
+        given, content = made()
+        self.assertEqual((given["file_reports"], given["meego"], content["backfilled"]), ({version.id: file_summary(frozen)}, False, True))
+        row = next(row for row in content["files"] if row["file_version_id"] == version.id)
+        self.assertEqual((row["conclusion"], row["report"]["filename"][-len("-审核报告.pdf") :]), ("PASS", "-审核报告.pdf"))
+        # A file report frozen under earlier rules gives the figures it froze, not today's.
+        with connect(self.settings, "migrator") as conn:
+            conn.execute(
+                f"""UPDATE engine.jobs SET payload = jsonb_set(payload, '{{report_input,audit,conclusion}}', '"UNKNOWN"') #- '{{report_input,audit,confirmed_conclusion}}'
+                    WHERE id IN ({reports})""",
+                (task["round_id"],),
+            )
+        given, content = made()
+        self.assertEqual(given["file_reports"][version.id]["conclusion"], "待审核")
+        self.assertEqual(next(row for row in content["files"] if row["file_version_id"] == version.id)["conclusion"], "PASS")
+        # A file the round made no report for, under the rules of its day, is named with none.
+        with connect(self.settings, "migrator") as conn:
+            conn.execute(f"DELETE FROM engine.attempts WHERE job_id IN ({reports})", (task["round_id"],))
+            conn.execute(f"DELETE FROM engine.jobs WHERE id IN ({reports})", (task["round_id"],))
+        given, content = made()
+        self.assertEqual(given["file_reports"], {})
+        row = next(row for row in content["files"] if row["file_version_id"] == version.id)
+        self.assertIsNone(row["report"]["filename"])
+        self.assertIn({"name": row["name"], "reason": "这一轮结束时没有为它生成单份报告。"}, content["missing"]["no_result"])
+
+    def test_a_failed_package_report_is_regenerated_only_by_its_task_creator(self):
+        from worker import process_claimed
+
+        version, task, worker, _job, _result = self.prepared_query_task()
+        path = f"/audit-tasks/{task['id']}"
+        process_claimed(worker, worker.claim_job("file-report"), "file-report")
+        package_job = worker.claim_job("package-failed")
+        self.assertEqual(package_job.kind, "package_report_pdf")
+        self.assertTrue(worker.complete_job(package_job, "package-failed", {"error": "report_pdf_failed"}, "failed"))
+        failed = self.display_client.get(path).json()
+        package = failed["package_report"]
+        self.assertEqual((failed["state"], package["state"], package["regenerate_allowed"], package["backfill_allowed"]), ("completed", "failed", True, False))
+        reference = package["reference"]
+        command = {"request_id": str(uuid.uuid4()), "reference": reference}
+        retry_path = path + f"/reports/{package['report_id']}/regenerations"
+        query = {"round_id": task["round_id"], "result_attempt": 1, "scope": "package"}
+        self.display_principal = self.store.principal_for_fixture("bob")
+        seen = self.display_client.get(path).json()["package_report"]
+        self.assertEqual((seen["regenerate_allowed"], seen["regenerate_reason"]), (False, "只有任务发起人可以重新生成报告。"))
+        self.assertEqual(self.display_client.post(retry_path, json=command).status_code, 403)
+        # Opening the report page does not remake a failed one either.
+        self.assertEqual(self.display_client.post(path + "/package-report", json={"round_id": task["round_id"], "result_attempt": 1}).json()["state"], "failed")
+        self.display_principal = self.alice
+        for broken in ({**reference, "file_version_id": version.id}, {key: value for key, value in reference.items() if key != "scope"}):
+            self.assertEqual(self.display_client.post(retry_path, json={**command, "reference": broken}).status_code, 400, broken)
+        self.assertIsNone(worker.claim_job("no-refused-work"))
+        accepted = self.display_client.post(retry_path, json=command)
+        self.assertEqual(accepted.status_code, 201, accepted.text)
+        self.assertEqual((accepted.json()["reference"], accepted.json()["receipt"]["state"]), (reference, "accepted"))
+        loaded = self.display_client.get(path).json()
+        self.assertEqual((loaded["state"], loaded["package_report"]["generation_request"]), ("completed", accepted.json()["receipt"]))
+        retry = worker.claim_job("package-recovery")
+        self.assertEqual((retry.id, retry.kind, retry.attempt), (package_job.id, "package_report_pdf", 2))
+        self.assertEqual(retry.payload["package_input"], package_job.payload["package_input"])
+        process_claimed(worker, retry, "package-recovery")
+        report = self.display_client.get(path).json()["package_report"]
+        self.assertEqual((report["state"], report["artifact"]["artifact_id"]), ("ready", f"{package_job.id}:2"))
+        observed = self.display_client.get(retry_path + "/" + command["request_id"], params=query)
+        self.assertEqual(observed.status_code, 200, observed.text)
+        self.assertEqual(observed.json()["report"]["state"], "ready")
+        self.assertEqual(self.display_client.get(retry_path + "/" + command["request_id"], params={**query, "file_version_id": version.id}).status_code, 400)
+        self.assertEqual(self.store.list_usage_events(self.alice), [])
+
+    def test_a_package_report_whose_content_cannot_be_frozen_fails_and_its_creator_regenerates_it(self):
+        from unittest.mock import patch
+
+        from api.signoff_routes import RoundSignoff
+        from product.db import connect
+        from product.store import signoff
+        from worker import process_claimed
+
+        files, task, worker = self.prepared_display_task(complete_audit=False)
+        path = f"/audit-tasks/{task['id']}"
+        job = worker.claim_job("audit")
+        result = {"findings": [], "coverage": {"rule_items": [{"file_version_id": file.id, "id": "1", "coverage": "unsupported"} for file in files]}}
+        with patch("product.package_report.build_package_input", side_effect=RuntimeError("cannot build")):
+            self.assertTrue(worker.complete_job(job, "audit", result, "succeeded"))
+        # The round's result stands; its package report is failed, with nothing to render, and not offered to make again.
+        loaded = self.display_client.get(path).json()
+        self.assertTrue(all(row["audit"] for row in loaded["files"]))
+        package = loaded["package_report"]
+        self.assertEqual(
+            {key: package[key] for key in ("state", "reason", "regenerate_allowed", "backfill_allowed", "conclusion")},
+            {"state": "failed", "reason": "报告生成失败。审核结果已保存。", "regenerate_allowed": True, "backfill_allowed": False, "conclusion": None},
+        )
+        with connect(self.settings, "migrator") as conn:
+            stored = conn.execute("SELECT status, result, payload FROM engine.jobs WHERE id = %s", (package["report_id"],)).fetchone()
+        self.assertEqual(stored[:2], ("failed", {"error": "package_report_not_frozen"}))
+        self.assertEqual(stored[2], {"task_id": task["id"], "source_round_id": task["round_id"], "result_attempt": 1})
+        # The Worker never takes it up; the task ends with its file reports.
+        while claimed := worker.claim_job("rest"):
+            self.assertEqual(claimed.kind, "report_pdf")
+            process_claimed(worker, claimed, "rest")
+        self.assertEqual(self.display_client.get(path).json()["state"], "completed")
+        # Opening the report page makes nothing and refuses nothing: it shows the failed report.
+        opened = self.display_client.post(path + "/package-report", json={"round_id": task["round_id"], "result_attempt": 1})
+        self.assertEqual((opened.status_code, opened.json()["state"], opened.json()["report_id"]), (200, "failed", package["report_id"]))
+        # It is signed without it, as with any failed report.
+        standing = signoff.status(self.store, self.alice, task["round_id"])
+        RoundSignoff.model_validate(standing)
+        self.assertTrue(standing["can_sign"])
+        self.assertIsNone(standing["current"]["package_report"])
+        # Its creator regenerates it: its content is built now, or nothing changes.
+        command = {"request_id": str(uuid.uuid4()), "reference": package["reference"]}
+        retry_path = path + f"/reports/{package['report_id']}/regenerations"
+        with patch("product.package_report.build_package_input", side_effect=RuntimeError("still cannot build")):
+            refused = self.display_client.post(retry_path, json=command)
+        self.assertEqual((refused.status_code, refused.json()), (409, {"error": "report_recovery_unavailable"}))
+        with connect(self.settings, "migrator") as conn:
+            self.assertEqual(conn.execute("SELECT status, result, payload FROM engine.jobs WHERE id = %s", (package["report_id"],)).fetchone(), stored)
+            self.assertIsNone(conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s", (command["request_id"],)).fetchone())
+        self.assertIsNone(worker.claim_job("nothing-to-render"))
+        accepted = self.display_client.post(retry_path, json=command)
+        self.assertEqual(accepted.status_code, 201, accepted.text)
+        retry = worker.claim_job("package-recovery")
+        self.assertEqual((retry.id, retry.kind), (package["report_id"], "package_report_pdf"))
+        self.assertEqual(retry.payload["package_input"]["conclusion"], "UNKNOWN")
+        process_claimed(worker, retry, "package-recovery")
+        made = self.display_client.get(path).json()["package_report"]
+        self.assertEqual((made["state"], made["conclusion"]), ("ready", "UNKNOWN"))
+
+    def test_opening_the_report_page_of_an_earlier_round_whose_content_cannot_be_built_shows_it_failed(self):
+        from unittest.mock import patch
+
+        from product.db import connect
+        from product.store import signoff
+        from worker import process_claimed
+
+        _version, task, worker, _job, _result = self.prepared_query_task()
+        path = f"/audit-tasks/{task['id']}"
+        with connect(self.settings, "migrator") as conn:
+            conn.execute("DELETE FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (task["round_id"],))
+        process_claimed(worker, worker.claim_job("old-file-report"), "old-file-report")
+        body = {"round_id": task["round_id"], "result_attempt": 1}
+        self.display_principal = self.store.principal_for_fixture("bob")
+        with patch("product.package_report.build_package_input", side_effect=RuntimeError("cannot build")):
+            opened = self.display_client.post(path + "/package-report", json=body)
+        # Not refused: the page shows a failed report that only the task's creator may make again.
+        self.assertEqual(opened.status_code, 200, opened.text)
+        shown = opened.json()
+        self.assertEqual((shown["state"], shown["backfill_allowed"], shown["regenerate_allowed"], shown["reason"]), ("failed", False, False, "报告生成失败。审核结果已保存。"))
+        self.assertEqual(self.display_client.post(path + "/package-report", json=body).json()["report_id"], shown["report_id"])
+        self.display_principal = self.alice
+        mine = self.display_client.get(path).json()["package_report"]
+        self.assertEqual((mine["report_id"], mine["regenerate_allowed"]), (shown["report_id"], True))
+        with connect(self.settings, "migrator") as conn:
+            rows = conn.execute(
+                "SELECT status, payload ? 'backfill_request_id', payload ? 'package_input' FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (task["round_id"],)
+            ).fetchall()
+        self.assertEqual(rows, [("failed", True, False)])
+        self.assertIsNone(worker.claim_job("nothing-to-render"))
+        self.assertTrue(signoff.status(self.store, self.alice, task["round_id"])["can_sign"])
+
+    def test_a_reaudit_counts_the_round_before_from_that_rounds_own_package_report(self):
+        from product.db import connect
+        from product.package_report import package_summary
+        from product.store import package_reports
+        from worker import process_claimed
+
+        version, first, worker, _job, _result = self.prepared_query_task()
+        # The round before ended before package reports: the re-audit's completion makes its report, once.
+        with connect(self.settings, "migrator") as conn:
+            conn.execute("DELETE FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (first["round_id"],))
+        while claimed := worker.claim_job("first-reports"):
+            process_claimed(worker, claimed, "first-reports")
+        self.assertTrue(self.display_client.get(f"/audit-tasks/{first['id']}").json()["package_report"]["backfill_allowed"])
+        _files, second, worker = self.prepared_display_task([version], complete_audit=False, predecessor_id=first["round_id"])
+        job = worker.claim_job("reaudit")
+        self.assertEqual(job.kind, "audit")
+        self.assertTrue(worker.complete_job(job, "reaudit", {"findings": [], "coverage": {"rule_items": [{"file_version_id": version.id, "id": "1", "coverage": "unsupported"}]}}, "succeeded"))
+        with connect(self.settings, "migrator") as conn:
+            (before,) = conn.execute("SELECT payload FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (first["round_id"],)).fetchone()
+            (now,) = conn.execute("SELECT payload FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (second["round_id"],)).fetchone()
+        self.assertIn("backfill_request_id", before)
+        # The numbers are the ones the round before's own report says, and it names that report.
+        self.assertEqual(now["package_input"]["previous"], package_summary(before["package_input"]))
+        self.assertEqual(now["package_input"]["previous"]["filename"], before["package_input"]["filename"])
+        # Its report page shows the one made; opening it makes no other.
+        earlier = self.display_client.get(f"/audit-tasks/{first['id']}").json()["package_report"]
+        self.assertEqual((earlier["state"], earlier["backfill_allowed"]), ("pending", False))
+        # Read from what the round before froze, never counted again: a later change to how rounds are counted does not
+        # change what a re-audit says of it.
+        stored = "UPDATE engine.jobs SET {} WHERE kind = 'package_report_pdf' AND audit_round_id = %s"
+        with connect(self.settings, "migrator") as conn:
+            conn.execute(stored.format("payload = jsonb_set(payload, '{package_input,counts,fixes}', '7')"), (first["round_id"],))
+        with self.store._conn() as api:
+            self.assertEqual(package_reports.package_input(self.store, api, self.alice.tenant_id, second["round_id"], backfilled=True)["previous"]["fixes"], 7)
+        # A round before whose content could not be built is not named.
+        with connect(self.settings, "migrator") as conn:
+            conn.execute(stored.format("payload = payload - 'package_input', status = 'failed'"), (first["round_id"],))
+        with self.store._conn() as api:
+            self.assertIsNone(package_reports.package_input(self.store, api, self.alice.tenant_id, second["round_id"], backfilled=True)["previous"])
+
+    def test_zip_and_share_take_the_package_report_first_and_old_file_requests_replay(self):
+        import hashlib
+        import json
+        from io import BytesIO
+        from zipfile import ZipFile
+
+        from product.store.report_sharing import ReportShareStore
+        from worker import process_claimed
+
+        task, worker, completed, command, old = self.prepared_report_package()
+        # A request of file reports alone, as every request before package reports, replays unchanged.
+        process_claimed(worker, worker.claim_job("file-zip"), "file-zip")
+        replayed = self.display_client.post("/audit-report-packages", json=command)
+        self.assertEqual((replayed.status_code, replayed.json()["reports"], replayed.json()["package_id"]), (202, command["reports"], old["package_id"]))
+        package = completed["package_report"]
+        self.assertEqual(package["state"], "ready")
+        mixed = {"request_id": str(uuid.uuid4()), "reports": [*command["reports"], package["reference"]]}
+        # Either a file's five keys or the package report's keys, never a mixture.
+        file_reference = command["reports"][0]
+        for broken in (
+            {**package["reference"], "file_version_id": file_reference["file_version_id"]},
+            {**file_reference, "scope": "package"},
+            {**package["reference"], "scope": "file"},
+            {key: value for key, value in package["reference"].items() if key != "scope"},
+        ):
+            refused = self.display_client.post("/audit-report-packages", json={"request_id": str(uuid.uuid4()), "reports": [file_reference, broken]})
+            self.assertEqual(refused.status_code, 400, broken)
+        accepted = self.display_client.post("/audit-report-packages", json=mixed)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        self.assertEqual(accepted.json()["reports"], mixed["reports"])
+        job = worker.claim_job("mixed-zip")
+        self.assertEqual(job.kind, "report_zip")
+        process_claimed(worker, job, "mixed-zip")
+        ready = self.display_client.get(f"/audit-report-packages/{mixed['request_id']}").json()
+        # Outcomes read in the order the reports were chosen; the archive puts the package report first.
+        self.assertEqual(ready["state"], "ready")
+        self.assertEqual([(item["reference"], item["state"]) for item in ready["outcomes"]], [(reference, "prepared") for reference in mixed["reports"]])
+        self.assertEqual(ready["outcomes"][-1]["filename"], package["artifact"]["filename"])
+        pdf = self.display_client.get(f"/audit-tasks/{task['id']}/reports/{package['report_id']}/pdf", params=self.package_reference_query(task, package)).content
+        response = self.display_client.get(f"/audit-report-packages/{mixed['request_id']}/zip", params={"package_id": ready["package_id"], "artifact_id": ready["artifact"]["artifact_id"]})
+        self.assertEqual(response.status_code, 200)
+        with ZipFile(BytesIO(response.content)) as archive:
+            first, *files = json.loads(archive.read("报告清单.txt"))["reports"]
+            self.assertEqual((first["reference"], first["rule"], first["filename"]), (package["reference"], None, package["artifact"]["filename"]))
+            self.assertEqual(archive.read(first["archive_name"]), pdf)
+            self.assertEqual({item["reference"]["file_version_id"] for item in files}, {row["file"]["id"] for row in completed["files"]})
+        # A share of the same reports names the package report by its file name and its own conclusion, first.
+        shares = ReportShareStore(self.store)
+        link = {"kind": "link", "artifact": None, "package_id": None}
+        share = {"request_id": str(uuid.uuid4()), "organization_id": self.alice.tenant_key, "reports": mixed["reports"], "targets": [], "content": link}
+        with self.store._conn() as conn:
+            saved = shares.accept(conn, self.alice, share, [])
+        shared, *rest = saved["payload"]["sources"]
+        self.assertEqual(
+            (shared["reference"], shared["name"], shared["conclusion"], shared["rule"], shared["sha256"]),
+            (package["reference"], package["artifact"]["filename"], package["conclusion"], None, hashlib.sha256(pdf).hexdigest()),
+        )
+        self.assertEqual([source["reference"] for source in rest], command["reports"])
+        self.assertEqual(saved["payload"]["request"]["reports"], mixed["reports"])
+        with self.store._conn() as conn:
+            self.assertEqual(shares.latest_for_task(conn, self.alice, self.display_client.get(f"/audit-tasks/{task['id']}").json())["receipt"]["request_id"], share["request_id"])
+        self.assertEqual(self.store.list_usage_events(self.alice), [])
+
+    def test_signing_waits_for_the_package_report_and_binds_its_fingerprint(self):
+        from api.signoff_routes import RoundSignoff
+        from product.db import connect
+        from product.store import signoff
+        from worker import process_claimed
+
+        _version, task, worker, _job, _result = self.prepared_query_task()
+        process_claimed(worker, worker.claim_job("file-report"), "file-report")
+        waiting = signoff.status(self.store, self.alice, task["round_id"])
+        self.assertEqual((waiting["current"], waiting["can_sign"], waiting["unavailable"]["code"]), (None, False, "not_finished"))
+        with self.assertRaisesRegex(ValueError, "round_not_finished"):
+            signoff.sign(self.store, self.alice, task["round_id"], action_id=str(uuid.uuid4()))
+        package_job = worker.claim_job("package-report")
+        self.assertEqual(package_job.kind, "package_report_pdf")
+        process_claimed(worker, package_job, "package-report")
+        ready = signoff.status(self.store, self.alice, task["round_id"])
+        RoundSignoff.model_validate(ready)
+        current = ready["current"]
+        package = self.display_client.get(f"/audit-tasks/{task['id']}").json()["package_report"]
+        with connect(self.settings, "migrator") as conn:
+            digest = conn.execute("SELECT result->>'sha256' FROM engine.jobs WHERE id = %s", (package["report_id"],)).fetchone()[0]
+            self.assertTrue(ready["can_sign"])
+            self.assertEqual(current["package_report"], {"report_id": package["report_id"], "sha256": digest})
+            # A different package report PDF is a different signing content.
+            conn.execute("UPDATE engine.jobs SET result = jsonb_set(result, '{sha256}', to_jsonb(repeat('0', 64))) WHERE id = %s", (package["report_id"],))
+        changed = signoff.status(self.store, self.alice, task["round_id"])["current"]
+        self.assertNotEqual((changed["report_fingerprint"], changed["fingerprint"]), (current["report_fingerprint"], current["fingerprint"]))
+        self.assertEqual(changed["files"], current["files"])
 
 
 class UsageAcceptanceTests(AuditDatabaseCase):

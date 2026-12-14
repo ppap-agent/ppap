@@ -477,13 +477,13 @@ def test_stacked_bilingual_part_fields_identify_the_kappa_study_and_the_control_
 
 
 def test_part_name_stands_in_only_without_a_part_number_field(tmp_path):
-    """零件名称 is an alias of 零件号; a report with both ("零件号 F1-0042", "零件名称 节气门") is identified by its number."""
+    """零件名称 is an alias of 零件号; a report with both ("零件号 F1-0042", "零件名称 支架") is identified by its number."""
     target = source(
         tmp_path,
         "measurement",
         [
             ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "步距", "卡尺", "ID-2", "GR&R"]]),
-            ("GRR", [["重复性与再现性"], ["零件号", "F1-0042"], ["零件名称", "节气门"], ["量具名称", "卡尺"], ["测量参数", "步距"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]),
+            ("GRR", [["重复性与再现性"], ["零件号", "F1-0042"], ["零件名称", "支架"], ["量具名称", "卡尺"], ["测量参数", "步距"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]),
         ],
     )
     assert clause_2(target).status == "PASS"
@@ -689,7 +689,7 @@ def test_a_bare_number_heading_numbers_the_gauge_only_right_after_its_name(tmp_p
         ("F1-0042 F1-0043", None, None, "F1-0042", "UNABLE"),  # two numbers: the plan's part is undetermined
         ("F1-0042 F1-0043", None, None, "F9-0001", "NG"),  # a report differing from every one is another part's
         ("F1-0043", "零件号", "F1-0042", "F1-0042", "PASS"),  # the table's own part column wins over its header
-        ("F1-0042", "产品名称", "节气门壳体", "F1-0042", "PASS"),  # a product-name column is no part-number column
+        ("F1-0042", "产品名称", "支架壳体", "F1-0042", "PASS"),  # a product-name column is no part-number column
         ("F1-0042", "产品名称", "F1-0042", "F1-0042", "PASS"),
         ("F1-0042", "产品名称", "F1-0043", "F1-0042", "UNABLE"),  # it and the header write different parts
     ],

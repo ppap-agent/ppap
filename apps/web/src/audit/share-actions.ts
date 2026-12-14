@@ -1,9 +1,9 @@
 import {useEffect, useRef, useState} from 'react'
 import type {components} from '../generated/openapi'
-import {sameSnapshot} from './result-projection'
+import {sameSnapshot, type AnyReportReference} from './result-projection'
 import {targetKey, type ShareRequest, type ReportShare, type ShareTarget, type ShareInput, type ShareOperation, type ShareTransport} from './sharing-contract'
 
-export type ShareContentFor = (reports: components['schemas']['AuditReportReference'][], mode: 'link' | 'file') => components['schemas']['AuditShareContent'] | null
+export type ShareContentFor = (reports: AnyReportReference[], mode: 'link' | 'file') => components['schemas']['AuditShareContent'] | null
 export const shareUnresolved = (job?: Pick<ReportShare, 'receipt' | 'deliveries'> | null) => Boolean(job && (job.receipt.state === 'pending' || job.deliveries.some(row => ['pending', 'unknown'].includes(row.state))))
 export const shareRetryAllowed = (job: Pick<ReportShare, 'receipt' | 'deliveries'> & {request: Pick<ShareRequest, 'organization_id'>}, delivery: ReportShare['deliveries'][number]) => job.receipt.state === 'accepted' && delivery.state === 'failed' && delivery.retry_allowed && delivery.target.eligibility === 'eligible' && delivery.target.organization_id === job.request.organization_id
 

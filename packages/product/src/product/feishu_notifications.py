@@ -8,6 +8,7 @@ from urllib.parse import quote, urlencode
 
 from product.customers import customer_name
 from product.feishu_drive import OPEN_API
+from product.workflow import PACKAGE_STATES
 
 _MARKDOWN_ESCAPES = {ord(char): f"&#{ord(char)};" for char in "&<>*_~[]()\\#!`+-|{}:'\""}
 
@@ -19,6 +20,11 @@ def _markdown(text: str) -> str:
 def _counts_text(counts: dict) -> str:
     labels = {"pass_count": "符合", "ng_count": "不符合", "unknown_count": "无法判断", "not_covered_count": "未覆盖", "error_count": "执行异常"}
     return " · ".join(f"{label} {counts[key]} 项" for key, label in labels.items() if key in counts and (key in {"pass_count", "ng_count"} or counts[key]))
+
+
+def _package_text(package: dict | None) -> str:
+    """The round's package report as the completion card says it: made, failed, or none."""
+    return PACKAGE_STATES.get((package or {}).get("state") or "", "没有整包审核报告")
 
 
 def start_call(task: dict) -> dict:
@@ -35,6 +41,7 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
     references = [row for row in files if row["selection"] == "selected" and (row.get("match") or {}).get("state") == "reference"]
     targets = [row for row in files if row["selection"] == "selected" and (row.get("match") or {}).get("state") != "reference"]
     reports = [(row.get("audit") or {}).get("report", {}).get("state") for row in targets]
+    package_ready = (task.get("package_report") or {}).get("state") == "ready"
     title = {"confirmation": "规则匹配结果待确认", "started": "审核已开始", "completed": "审核已结束", "zip_ready": "报告 ZIP 已就绪"}[stage]
     archive_package = bool(stage == "zip_ready" and report_package and any(reference.get("task_id", task["id"]) != task["id"] for reference in report_package["reports"]))
     blocks: list[str] = []
@@ -70,7 +77,8 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
         names = {row["file"]["id"]: row["file"]["original_filename"] for row in files}
         for reference in report_package["reports"]:
             outcome: dict = next((item for item in report_package.get("outcomes", []) if item["reference"] == reference), {})
-            blocks.append("**" + _markdown(outcome.get("filename") or names[reference["file_version_id"]]) + "**")
+            # A package report (#385) names no file; its prepared outcome names its PDF.
+            blocks.append("**" + _markdown(outcome.get("filename") or names.get(reference.get("file_version_id", ""), "整包审核报告")) + "**")
     elif task.get("completion_reason") == "no_matching_rules":
         # Message 4 for a task with nothing to submit: it completed on the confirm page, with no audit, charge or report.
         title = "本次任务无送审文件"
@@ -86,8 +94,10 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
     else:
         ready, failed = reports.count("ready"), reports.count("failed")
         errors = sum((row.get("audit") or {}).get("execution") == "review_failed" or state == "not_eligible" for row, state in zip(targets, reports, strict=True))
-        title = "审核报告已就绪" if ready else "审核已结束，未生成正式报告"
-        blocks.append(f"**报告已就绪 {ready} 份**" + (f"<br>报告生成失败 {failed} 份 · 审核异常 {errors} 份" if failed or errors else ""))
+        title = "审核报告已就绪" if ready or package_ready else "审核已结束，未生成正式报告"
+        # The round's package report on its own line, then the files' reports (#385).
+        summary = f"**{_package_text(task.get('package_report'))}；逐文件报告已就绪 {ready} 份**"
+        blocks.append(summary + (f"<br>报告生成失败 {failed} 份 · 审核异常 {errors} 份" if failed or errors else ""))
         counts = [(row.get("audit") or {})["counts"] for row in targets if isinstance((row.get("audit") or {}).get("counts"), dict)]
         if counts and len(counts) == len(targets):
             blocks.append(_counts_text({key: sum(value[key] for value in counts) for key in counts[0]}))
@@ -109,8 +119,9 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
     if stage != "zip_ready" and references:
         blocks.append("**比对资料**<br>" + "<br>".join(_markdown(row["file"]["original_filename"]) for row in references) + "<br><font color='grey'>已固定版本，不单独审核。</font>")
     params = {"view": "archive"} if archive_package else {"task": task["id"]}
-    if not archive_package and (stage == "completed" and "ready" in reports or stage == "zip_ready"):
-        params["report"] = "1"
+    if not archive_package and (stage == "completed" and ("ready" in reports or package_ready) or stage == "zip_ready"):
+        # The report page opens on the package report once it is made.
+        params["report"] = "package" if stage == "completed" and package_ready else "1"
     if stage == "zip_ready" and report_package:
         params["packageRequest"] = report_package["receipt"]["request_id"]
     target = web_url.rstrip("/") + "/audit?" + urlencode(params)
@@ -120,7 +131,12 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
         "tag": "button",
         "text": {
             "tag": "plain_text",
-            "content": {"confirmation": "查看并核对规则", "started": "查看审核进度", "completed": "查看审核报告" if "ready" in reports else "查看审核结果", "zip_ready": "打开本次 ZIP"}[stage],
+            "content": {
+                "confirmation": "查看并核对规则",
+                "started": "查看审核进度",
+                "completed": "查看审核报告" if "ready" in reports or package_ready else "查看审核结果",
+                "zip_ready": "打开本次 ZIP",
+            }[stage],
         },
         "type": "primary_filled",
         "size": "large",

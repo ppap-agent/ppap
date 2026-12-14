@@ -71,6 +71,7 @@ const messages: Record<string,string> = {
   content_changed: '报告内容刚刚有更新，已显示最新内容，请再确认一次。',
   feishu_user_token_missing: '飞书授权不足，请重新登录飞书并同意授权后再试。',
   report_pdf_not_ready: '报告 PDF 还没有全部生成，全部生成后才能在飞书里生成报告文档。',
+  package_report_unavailable: '这一轮还没有结束，或页面上的审核结果已经更新，暂时不能生成整包审核报告。请读取最新状态。',
   report_retry_unavailable: '这份报告文档正在处理，或这一步已经完成，已显示最新状态。',
   proposal_outdated: '这一步已经变化，请按最新状态重新发起。',
   round_signed: '这一轮已经签发，撤回签发后才能更正复核。',

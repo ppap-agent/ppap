@@ -963,11 +963,27 @@ class AuditResultCounts(TypedDict):
 
 
 class AuditReportReference(TypedDict):
+    """One file's frozen report. Stored ZIP and share requests keep exactly these five keys."""
+
     task_id: str
     round_id: str
     file_version_id: str
     result_attempt: int
     report_id: str
+
+
+class AuditPackageReportReference(TypedDict):
+    """The round's whole-package report (#385): one per round and result attempt, no file version."""
+
+    task_id: str
+    round_id: str
+    result_attempt: int
+    report_id: str
+    scope: Literal["package"]
+
+
+# A report reference anywhere references are listed: a file's report or the round's package report.
+AuditAnyReportReference = AuditReportReference | AuditPackageReportReference
 
 
 class AuditReportArtifact(TypedDict):
@@ -979,7 +995,7 @@ class AuditReportArtifact(TypedDict):
 
 class AuditReportPackageRequest(TypedDict):
     request_id: str
-    reports: list[AuditReportReference]
+    reports: list[AuditAnyReportReference]
 
 
 class AuditReportPackageRetryRequest(TypedDict):
@@ -990,7 +1006,14 @@ class AuditReportPackageRetryRequest(TypedDict):
 
 class AuditReportRegenerationRequest(TypedDict):
     request_id: str
-    reference: AuditReportReference
+    reference: AuditAnyReportReference
+
+
+class AuditPackageReportRequest(TypedDict):
+    """Generate an ended round's missing package report once (#385); free, and the round's results do not change."""
+
+    round_id: str
+    result_attempt: int
 
 
 class AuditFileReport(TypedDict):
@@ -1004,6 +1027,21 @@ class AuditFileReport(TypedDict):
     regenerate_allowed: NotRequired[bool]
     regenerate_reason: NotRequired[str | None]
     generation_request: NotRequired[AuditAcceptance | None]
+
+
+class AuditPackageReport(AuditFileReport):
+    """The round's whole-package report (#385), frozen like a file's report.
+
+    ``reference`` names it once it exists. ``conclusion`` is the package's own: NG with supplier fixes, UNKNOWN with
+    only items for people to check, PASS with neither, INCOMPLETE when the round failed. ``backfill_allowed`` marks an
+    ended round from before package reports, for any reader to have it generated once.
+    """
+
+    reference: AuditPackageReportReference | None
+    conclusion: Literal["PASS", "NG", "UNKNOWN", "INCOMPLETE"] | None
+    # The round's current result attempt, which a backfill request names; None before the round has ended.
+    result_attempt: NotRequired[int | None]
+    backfill_allowed: NotRequired[bool]
 
 
 class AuditFileReview(TypedDict):
@@ -1043,7 +1081,7 @@ class AuditAcceptance(TypedDict):
 
 
 class AuditReportUpdate(TypedDict):
-    reference: AuditReportReference
+    reference: AuditAnyReportReference
     receipt: AuditAcceptance
     report: AuditFileReport | None
 
@@ -1051,7 +1089,7 @@ class AuditReportUpdate(TypedDict):
 class AuditReportPackageOutcome(TypedDict):
     """Preparation of one frozen report, not a downloadable partial package."""
 
-    reference: AuditReportReference
+    reference: AuditAnyReportReference
     state: Literal["pending", "prepared", "failed"]
     reason: str | None
     filename: NotRequired[str]
@@ -1063,7 +1101,7 @@ class AuditReportPackage(TypedDict):
 
     package_id: str | None
     attempt: NotRequired[int]
-    reports: list[AuditReportReference]
+    reports: list[AuditAnyReportReference]
     outcomes: NotRequired[list[AuditReportPackageOutcome]]
     receipt: AuditAcceptance
     state: Literal["pending", "generating", "ready", "failed"]
@@ -1180,7 +1218,7 @@ class AuditShareContent(TypedDict):
 class AuditReportShareRequest(TypedDict):
     request_id: str
     organization_id: str
-    reports: list[AuditReportReference]
+    reports: list[AuditAnyReportReference]
     targets: list[AuditShareTargetReference]
     content: AuditShareContent
 
@@ -1221,9 +1259,10 @@ class AuditReportShareRetry(TypedDict):
 class AuditSharedReport(TypedDict):
     checker_verification: NotRequired[AuditCheckerVerification | None]
     name: str
-    conclusion: Literal["PASS", "NG"]
-    rule: RoundSummaryRule
-    reference: AuditReportReference
+    # A file's conclusion, or the package report's (UNKNOWN, INCOMPLETE possible); the package has no rule.
+    conclusion: Literal["PASS", "NG", "UNKNOWN", "INCOMPLETE"]
+    rule: RoundSummaryRule | None
+    reference: AuditAnyReportReference
     report: AuditFileReport
 
 
@@ -1428,8 +1467,11 @@ class AuditTask(AuditTaskIdentity):
     notification_enabled: NotRequired[bool]
     notification_revision: NotRequired[int]
     usage_notice: NotRequired[str | None]
+    # The ZIP of selected reports. Not the package report below.
     report_package: NotRequired[AuditReportPackage | None]
     report_share: NotRequired[AuditReportShare | None]
+    # The round's whole-package report (#385); absent before the task has a round.
+    package_report: NotRequired[AuditPackageReport | None]
 
 
 class AuditResultReference(TypedDict):

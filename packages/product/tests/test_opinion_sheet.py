@@ -10,11 +10,8 @@ from product.opinion_sheet import (
     Row,
     SeeAlso,
     Sheet,
-    _cell,
-    _cells,
-    _Round,
-    _supplier,
     build_opinion,
+    project_round,
     render,
     render_checks,
     sheet_from_json,
@@ -159,9 +156,8 @@ def test_one_missing_document_across_files_is_one_item_under_the_missing_documen
     # It says which documents need it, by type, no clause cited, and the file the part number was read from (the point's
     # source): both checks read it from the control plan, so the flow chart is not said to write it.
     assert missing.rows == (Row("1-3", "", "缺少零件号 L120-01 的《潜在过程失效模式及后果分析》（《控制计划》《过程流程图》要用到；控制计划.xlsx 写的零件号是 L120-01）", "补交。", ""),)
-    # It keeps the most urgent level of the clauses behind it (INV-08), though no level is shown.
-    supplier, _owners = _supplier(_Round(bundle(round, files)["audits"], files, round["inputs"], "UAES"))
-    assert [item.level for item in supplier if item.missing] == ["A"]
+    # It fixes both clauses (INV-01): what the package report counts behind it, never shown in the records.
+    assert project_round(number=1, customer="UAES", **bundle(round, files)).findings["1-3"] == (("plan", "CP:1"), ("chart", "PFD:1"))
     assert sheet.markdown.split(LEAD)[0] == "**PPAP 第 1 轮意见 · 需修改 3 处（改 2 处、补交 1 份文件）**\n\n控制计划 1 处 · 过程流程图 1 处 · 缺少的文件 1 份\n\n"
     assert "**缺少的文件 · 1 份**\n\n1-3）缺少零件号 L120-01 的《潜在过程失效模式及后果分析》（《控制计划》《过程流程图》要用到；控制计划.xlsx 写的零件号是 L120-01） → 补交。\n" in sheet.markdown
     assert sheet.counts["files"] == 2 and sheet.conclusion == "NG"
@@ -282,8 +278,6 @@ def test_items_follow_their_place_in_the_original():
     plan_group, chart_group, word_group = sheet.sheet.groups
     assert [row.problem for row in plan_group.rows] == ["七", "四", "六", "三", "一", "二", "五"]
     assert [row.location for row in plan_group.rows][:2] == ["整份文件", "工作表「控制计划」D5"]
-    # A reference reads the same with or without "$"; columns count as numbers.
-    assert _cell("$D$12") == _cell("D12") == (12, 4) and _cell("B3") < _cell("AA3")
     assert [row.problem for row in chart_group.rows] == ["四", "三", "二", "一"]
     assert [row.problem for row in word_group.rows] == ["二", "一"]
     # Numbered once across groups, in the order listed.
@@ -375,17 +369,6 @@ def test_a_place_names_each_file_and_sheet_once_and_a_check_reads_its_places_the
     round["findings"][1]["locator"]["semantic"]["fact_questions"] = [question]
     (asked,) = opinion(round, files).sheet.checks
     assert (asked.location, asked.check) == ("第 2 页", "签字是否齐全？")
-
-
-def test_cells_side_by_side_with_the_same_rows_are_one_block():
-    columns = [f"{column}{row}" for column in "ABCDE" for row in range(6, 11)]
-    assert _cells(columns) == ["A6:E10"]
-    block = [f"{column}{row}" for column in "JK" for row in range(422, 426)] + [f"{column}{row}" for column in "BCDEFGHI" for row in range(423, 426)]
-    # In reading order by each block's first cell.
-    assert _cells(block) == ["J422:K425", "B423:I425"]
-    # Three in a row across one row are a block too; two stay two cells; a ragged block keeps what is not square apart.
-    assert _cells(["B4", "C4", "D4"]) == ["B4:D4"] and _cells(["B4", "C4"]) == ["B4", "C4"]
-    assert _cells(["A1", "A2", "A3", "B1", "B2"]) == ["A1:A3", "B1", "B2"]
 
 
 def test_files_of_one_type_sit_together_in_the_order_the_types_first_come_up():
@@ -1125,3 +1108,55 @@ def test_a_shared_rule_name_keeps_the_document_type_of_the_selected_customer():
     for customer, name in (("li", "全功能检验报告"), ("nio", "测量报告")):
         (group,) = opinion(batch, files, customer=customer).sheet.groups
         assert group.document == name and group.file_version_id == "input"
+
+
+# --- What the package report reads from the same projection (#385) ------------------------------------------------
+
+
+def test_one_item_stands_for_every_clause_it_fixes_and_a_result_without_a_clause_is_still_a_finding():
+    # #366: the control plan's CP:7 and CP:8 both need the PGQP1: one document to hand in, two findings behind it.
+    seen = ["plan"]
+    round = frozen(
+        [target("plan", "控制计划", [("CP:7", "须与 PGQP1 一致"), ("CP:8", "须覆盖 PGQP1 的特性")])],
+        [
+            result("plan", "CP:7", "NG", points=[needs("pgqp", "采购件质量计划（PGQP1）", seen)], severity="B"),
+            result("plan", "CP:8", "NG", points=[needs("pgqp", "采购件质量计划（PGQP1）", seen)], severity="A"),
+        ],
+    )
+    round["findings"].append({"item_key": "plan:extra", "item": "", "status": "NG", "suggestions": "封面缺少版本号", "review": None, "locator": {"file_version_id": "plan"}})
+    projection = project_round(number=1, customer="UAES", **bundle(round, [file_row("plan", "CP.xlsx", "控制计划")]))
+    plan, missing = projection.sheet.groups
+    assert [(row.number, row.problem) for row in plan.rows] == [("1-1", "封面缺少版本号")]
+    assert [row.number for row in missing.rows] == ["1-2"]
+    assert projection.findings == {"1-1": (("plan", ""),), "1-2": (("plan", "CP:7"), ("plan", "CP:8"))}
+    # The records read as before: no level, no clause list of the findings.
+    kept = sheet_json(projection.sheet)
+    assert not any({"level", "findings"} & set(row) for group in kept["groups"] for row in group["rows"])
+
+
+def test_a_round_that_did_not_run_to_its_end_has_no_items_as_its_opinion():
+    clauses = [("CP:1", "须写明件号"), ("CP:2", "须有批准签字")]
+    inputs = [target("plan", "控制计划", clauses), target("chart", "过程流程图", [("PFD:1", "须有工序号")])]
+    failed = frozen(inputs, [], execution="failed")
+    files = [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("chart", "过程流程图.pdf", "过程流程图")]
+    projection = project_round(number=2, customer="UAES", execution="failed", **bundle(failed, files))
+    # Its opinion says to submit again and lists nothing: the package report of it lists nothing either.
+    assert (projection.conclusion, projection.sheet.groups, projection.sheet.checks, projection.findings) == ("INCOMPLETE", (), (), {})
+    assert projection.unfinished == ("控制计划.xlsx", "过程流程图.pdf")
+    assert [name for _fid, name, _document in projection.files] == ["控制计划.xlsx", "过程流程图.pdf"]
+    assert opinion(failed, files, number=2).sheet is None
+
+
+def test_an_item_of_several_files_says_where_it_is_from_each_of_them():
+    shared = [cell("msa1", "A6", sheet="目录"), cell("msa2", "A6", sheet="目录")]
+    round = frozen(
+        [target(fid, "测量系统分析评价", [("MSA:1", "须有测量系统分析计划表")]) for fid in ("msa1", "msa2", "msa3")],
+        [result(fid, "MSA:1", "NG", suggestions="计划表没有分析类型列", sources=shared) for fid in ("msa1", "msa2", "msa3")],
+    )
+    files = [file_row(fid, f"MSA-{index}.xls", "测量系统分析评价") for index, fid in enumerate(("msa1", "msa2", "msa3"), 1)]
+    projection = project_round(number=1, customer="UAES", **bundle(round, files))
+    assert projection.locations == {
+        ("1-1", "msa1"): "工作表「目录」A6；MSA-2.xls 工作表「目录」A6；MSA-3.xls",
+        ("1-1", "msa2"): "工作表「目录」A6；MSA-1.xls 工作表「目录」A6；MSA-3.xls",
+        ("1-1", "msa3"): "MSA-1.xls 工作表「目录」A6；MSA-2.xls 工作表「目录」A6",
+    }

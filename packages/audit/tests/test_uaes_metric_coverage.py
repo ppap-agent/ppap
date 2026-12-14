@@ -817,7 +817,7 @@ def test_pdf_remark_is_read_under_its_printed_header_row_by_row(tmp_path, monkey
         (["零件号", None, "Valve-OTHER"], "NG"),  # V040: the value sits past a blank column
         (["零件号", None, "Valve-X"], "PASS"),
         (["零件号", None, "Plant", "Valve-OTHER"], "PASS"),  # a blank field is not filled from the next label's value
-        (["零件号", "节气门"], "PASS"),  # 776/A40 print the part name under Part number: no part number is written
+        (["零件号", "支架"], "PASS"),  # 776/A40 print the part name under Part number: no part number is written
     ],
 )
 def test_study_part_number_is_the_written_number_beside_its_label(tmp_path, label_row, status):

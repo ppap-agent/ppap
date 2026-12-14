@@ -52,7 +52,7 @@ _SAY = {
     "platform_operator_required": "这一步只有平台负责人能确认。",
     "round_has_errors": "这次审核有检查项没有检查完，不能生成飞书报告。可以对同一份资料复审，结论确定后再交付。",
     "round_incomplete": "这一轮的结果还不完整（审核或报告还没完成），暂时不能生成飞书报告文档。稍后用 get_task 查看，完成后再交付。",
-    "report_pdf_not_ready": "这次审核的报告 PDF 还没有全部生成；飞书报告文档要附上它们，全部生成后才能交付。",
+    "report_pdf_not_ready": "这次审核的整包审核报告或逐文件报告 PDF 还没有全部生成；飞书报告文档要附上它们，全部生成后才能交付。较早的一轮还没有整包审核报告时，在网页打开它的审核报告页会生成一次。",
     "access_denied": "当前账号没有权限做这件事；只有任务的创建人能修改它。",
     "insufficient_scope": "这个连接没有所需的权限。请用户在 PPAP 的连接管理页撤销此连接后重新连接，并在授权页勾选该权限。",
     "role_required": "这一步要由平台负责人或受委托的审查方来做。",
@@ -63,6 +63,9 @@ _SAY = {
     "not_a_folder": "这不是飞书文件夹的链接。请让用户给出要浏览的文件夹链接，或留空从云盘顶层开始。",
     "round_signed": "这一轮已经签发，复核和原件事实确认都不能再改。要更正，请用户先在 PPAP 网页的任务页撤回签发并写明原因，再记录。",
     "signoff_has_errors": "这一轮有技术错误，结论不完整，不能签发。可以对同一份资料复审，再签发复审的那一轮。",
+    "package_report_not_made": "这一轮还没有整包审核报告，还不能签发，也不能交付飞书报告文档。请用户先在网页打开它的审核报告页，会生成一次，不收费；生成后再签发或交付。",
+    # Delivering only: the round may well be signed already.
+    "report_document_needs_package_report": "这一轮还没有整包审核报告，飞书报告文档要按它写成，还不能交付。请用户先在网页打开它的审核报告页，会生成一次，不收费；生成后再交付。",
 }
 # The only dead ends: what PPAP must not do for this person (permission, role, policy). Everything else has a way on (#349).
 REFUSALS = frozenset(
@@ -644,18 +647,38 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
             result["conclusion"] = audit.get("conclusion")
             # Signed off by the person who ran it, or not yet: live, never what a delivered document said (#357).
             result["signoff"] = found.get("signoff")
-            result["reports"] = [
-                {"filename": row["file"]["original_filename"], "state": ((row.get("audit") or {}).get("report") or {}).get("state")} for row in audit.get("files", []) if row.get("audit")
+            package = audit.get("package_report") or {}
+            files = [
+                {"scope": "file", "filename": row["file"]["original_filename"], "state": ((row.get("audit") or {}).get("report") or {}).get("state")}
+                for row in audit.get("files", [])
+                if row.get("audit")
             ]
+            # The round's package report first (#385), by its own name once it exists; a round that will never have one
+            # lists none, and one that has none yet says that opening its report page makes it.
+            listed = bool(package) and (package.get("state") != "not_eligible" or bool(package.get("backfill_allowed")))
+            whole = {"scope": "package", "filename": (package.get("artifact") or {}).get("filename") or "整包审核报告", "state": package.get("state")}
+            signed = (found.get("signoff") or {}).get("state") == "signed"
+            if reason := workflow.backfill_on_open(audit.get("conclusion"), signed=signed) if package.get("backfill_allowed") else package.get("reason"):
+                whole["reason"] = reason
+            result["reports"] = [*([whole] if listed else []), *files]
+            result["summary"] = workflow.reports_text(workflow.package_standing(package or None), [line["state"] for line in files if line["state"]], conclusion=audit.get("conclusion"), signed=signed)
             if actor.scopes >= {"reports:read"}:
                 result["feishu_report"] = await runtime.read(actor, f"/integrations/feishu/rounds/{round_id}/report")
             actions: list[dict[str, Any]] = [
                 {"tool": "get_finding", "summary": "一个检查项的条款、证据和原件位置。"},
                 {"tool": "record_review", "summary": "记录人工复核，机器结论不被覆盖。"},
             ]
-            if audit.get("conclusion") != "ERROR":
+            # Delivered and signed once opening its report page has made the round's package report (#385; said in the summary).
+            made = not package.get("backfill_allowed")
+            if audit.get("conclusion") != "ERROR" and made:
                 actions.append({"tool": "publish_report", "arguments": {"task_id": tid}, "summary": "把审核结果交付到飞书；需要用户同意。"})
-            if (found.get("signoff") or {}).get("state") == "unsigned" and audit.get("state") == "completed" and audit.get("conclusion") != "ERROR" and (audit.get("creator") or {}).get("mine"):
+            if (
+                (found.get("signoff") or {}).get("state") == "unsigned"
+                and audit.get("state") == "completed"
+                and audit.get("conclusion") != "ERROR"
+                and (audit.get("creator") or {}).get("mine")
+                and made
+            ):
                 actions.append({"tool": "sign_round", "arguments": {"task_id": tid}, "summary": "签发这一轮的结论；由用户本人在网页完成。"})
             return Outcome(task_id=tid, result=result, next=DONE, available_actions=actions)
         except Exception as exc:
@@ -741,6 +764,9 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
                 if audit.get("conclusion") == "ERROR":
                     # Say so before sending the user to something that cannot happen.
                     raise workflow.Rejected("round_has_errors")
+                if (audit.get("package_report") or {}).get("backfill_allowed"):
+                    # The document is written from the round's package report (#385): opening its report page makes it.
+                    raise workflow.Rejected("report_document_needs_package_report")
                 path = f"/integrations/feishu/rounds/{round_id}/report"
                 delivered = (await gateway.get(actor, "audits:read", path))["report"]
                 if delivered and delivered["status"] == "ready":
@@ -782,6 +808,8 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
                         raise McpError("access_denied", 403)
                     if (standing.get("unavailable") or {}).get("code") == "round_has_errors":
                         raise workflow.Rejected("signoff_has_errors")
+                    if (standing.get("unavailable") or {}).get("code") == "package_report_not_made":
+                        raise workflow.Rejected("package_report_not_made")
                     raise workflow.Rejected("results_not_ready")
                 reply = await gateway.propose(actor, "reviews:write", "sign_round", rid, "POST", path, page=f"/tasks/{tid}", request={"task_id": tid}, probes=[path])
             pending = receipt(reply, "sign_round", {"task_id": tid, "request_id": rid}, task_id=tid)

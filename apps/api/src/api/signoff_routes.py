@@ -68,6 +68,8 @@ class SignoffContent(BaseModel):
     accepted_count: int
     reviews: list[SignoffReview]
     unreviewed: list[SignoffUnreviewed]
+    # The round's package report (#385); absent from signoffs made before it, and None while it has none.
+    package_report: SignoffReport | None = None
     report_fingerprint: str
     # Of everything above: the Web sends the one it showed as `if_match`.
     fingerprint: str
@@ -79,7 +81,8 @@ class SignoffSigner(BaseModel):
 
 
 class SignoffUnavailable(BaseModel):
-    code: Literal["not_creator", "not_finished"]
+    # package_report_not_made: the round ended before package reports and has none until its report page is opened (#385).
+    code: Literal["not_creator", "not_finished", "package_report_not_made", "round_has_errors"]
     message: str
 
 

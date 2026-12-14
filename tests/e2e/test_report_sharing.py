@@ -39,6 +39,21 @@ def test_shared_report_switch_download_and_denied_revisit_never_open_private_inp
                 },
             }
         )
+    with fitz.open() as document:
+        document.new_page().insert_text((40, 60), "FROZEN PACKAGE REPORT")
+        bodies["report-3"] = document.tobytes()
+    package = {
+        "name": "整包审核报告",
+        "conclusion": "UNKNOWN",
+        "rule": None,
+        "reference": {"task_id": "private-task", "round_id": "frozen-round", "result_attempt": 1, "report_id": "report-3", "scope": "package"},
+        "report": {
+            "state": "ready",
+            "report_id": "report-3",
+            "reason": None,
+            "artifact": {"artifact_id": "artifact-3", "filename": "PPAP-分享-整包审核报告.pdf", "byte_size": len(bodies["report-3"]), "content_type": "application/pdf"},
+        },
+    }
     from product.checker_verification import frozen_checker_verification
 
     for index, row in enumerate(reports):
@@ -102,7 +117,7 @@ def test_shared_report_switch_download_and_denied_revisit_never_open_private_inp
                     }
                 )
             elif path == "/audit-report-shares/shared-one/reports":
-                route.fulfill(status=403 if denied[0] else 200, json={"error": "access_denied"} if denied[0] else {"reports": reports, "archive": zip_artifact})
+                route.fulfill(status=403 if denied[0] else 200, json={"error": "access_denied"} if denied[0] else {"reports": [*reports, package], "archive": zip_artifact})
             elif path == "/audit-report-shares/shared-one/pdf":
                 binary_reads["pdf"].append(request.url)
                 if not pdf_ready[0]:
@@ -127,7 +142,7 @@ def test_shared_report_switch_download_and_denied_revisit_never_open_private_inp
         page.goto(WEB + "/audit?share=shared-one")
         expect(page.get_by_role("link", name="返回 PPAP Audit", exact=True)).to_have_attribute("href", "/tasks/new")
         navigation = page.get_by_role("navigation", name="分享的报告")
-        expect(navigation.get_by_role("button")).to_have_count(2)
+        expect(navigation.get_by_role("button")).to_have_count(3)
         expect(page.get_by_role("heading", name="控制计划.xlsx", exact=True)).to_be_visible()
         if stall:
             expect(page.get_by_text("正在读取 PDF…", exact=True)).to_be_visible()
@@ -197,6 +212,14 @@ def test_shared_report_switch_download_and_denied_revisit_never_open_private_inp
             late.value.finished()
             page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
             assert len(downloads) == 2
+        # The package report has no original file or rule of its own, and its conclusion may be 待审核.
+        navigation.get_by_role("button").filter(has_text="整包审核报告").click()
+        expect(navigation.get_by_role("button").filter(has_text="整包审核报告")).to_contain_text("待审核")
+        expect(page.get_by_role("img", name="PPAP-分享-整包审核报告.pdf · 第 1 页", exact=True)).to_be_visible()
+        page.get_by_role("button", name="报告信息", exact=True).click()
+        info = page.get_by_role("dialog", name="报告信息", exact=True)
+        expect(info.locator("dt")).to_have_text(["报告名称", "生成时间"])
+        info.get_by_role("button", name="关闭", exact=True).click()
         expect(page.get_by_role("heading", name="审核报告", exact=True)).to_be_visible()
         assert page.locator("h1").count() == 1
         denied[0] = True
@@ -216,7 +239,7 @@ def test_directory_timeout_retries_the_same_page_and_ignores_its_late_reply():
         page.set_default_timeout(5000)
         import fitz
 
-        task_id, round_id, version_id, report_id = ("00000000-0000-4000-8000-00000000000" + str(n) for n in range(1, 5))
+        task_id, round_id, version_id, report_id, package_id = ("00000000-0000-4000-8000-00000000000" + str(n) for n in range(1, 6))
         with fitz.open() as document:
             document.new_page().insert_text((72, 72), "Frozen directory test report")
             pdf = document.tobytes()
@@ -282,6 +305,16 @@ def test_directory_timeout_retries_the_same_page_and_ignores_its_late_reply():
                     "audit": audit,
                 }
             ],
+            "package_report": {
+                "state": "ready",
+                "report_id": package_id,
+                "reason": None,
+                "generated_at": "2026-10-20T00:00:00Z",
+                "artifact": {"artifact_id": package_id + ":1", "filename": "PPAP-目录读取测试-整包审核报告.pdf", "content_type": "application/pdf", "byte_size": len(pdf)},
+                "regenerate_allowed": False,
+                "reference": {"task_id": task_id, "round_id": round_id, "result_attempt": 1, "report_id": package_id, "scope": "package"},
+                "conclusion": "NG",
+            },
         }
         calls = []
         route_api_address(page)

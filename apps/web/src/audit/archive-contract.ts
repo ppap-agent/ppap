@@ -1,4 +1,5 @@
 import type {components} from '../generated/openapi'
+import {isPackageReference} from './result-projection.ts'
 
 export type ArchiveQuery = components['schemas']['AuditArchiveQuery']
 export type ArchiveDocument = components['schemas']['AuditArchiveDocument']
@@ -39,7 +40,7 @@ export function historyReportReference(entry: HistoryEntry): components['schemas
 export function historyShareMatches(entry: HistoryEntry, share?: components['schemas']['AuditReportShare'] | null): boolean {
   if (!share) return true
   const reference = historyReportReference(entry), scope = share.request.reports
-  return Boolean(reference && scope.length === 1 && resultKey(scope[0]) === resultKey(reference) && scope[0].report_id === reference.report_id)
+  return Boolean(reference && scope.length === 1 && !isPackageReference(scope[0]) && resultKey(scope[0]) === resultKey(reference) && scope[0].report_id === reference.report_id)
 }
 export function historyReportReady(entry: HistoryEntry): boolean {
   const report = entry.report

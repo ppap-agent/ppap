@@ -97,6 +97,13 @@ from product.store.meego_approvals import ApprovalRequired, close_other_drafts, 
 from product.store.meego_submissions import KIND as MEEGO_SUBMISSION
 from product.store.meego_writebacks import KIND as MEEGO_WRITEBACK
 from product.store.meego_writebacks import queue as queue_meego_writeback
+from product.store.package_reports import KIND as PACKAGE_REPORT
+from product.store.package_reports import REPORT_KINDS
+from product.store.package_reports import frozen_content as package_report_content
+from product.store.package_reports import is_package as is_package_reference
+from product.store.package_reports import queue as queue_package_report
+from product.store.package_reports import valid_reference as valid_report_reference
+from product.store.package_reports import view as package_report_view
 from product.store.provider_auth import ProviderAuthStore, create_authorization
 from product.store.task_view import file_round_audit, has_execution_error, report_eligible, round_file_audits, round_read_view, task_round_view
 from product.store.upload_preparation import PREPARATION_KEY, check_transfers, normalize_preparation, preparation_inputs, transfer_exclusions, validate_preparation_update
@@ -1872,9 +1879,9 @@ class AuthStore:
         # queues it now. Queued once per round, so the round's own completion having queued it changes nothing.
         queue_meego_writeback(conn, round_id)
         if not conn.execute(
-            """SELECT 1 FROM engine.jobs WHERE audit_round_id = %s AND kind = 'report_pdf'
-            AND status IN ('queued', 'leased') AND NOT (payload ? 'regeneration_request_id')""",
-            (round_id,),
+            """SELECT 1 FROM engine.jobs WHERE audit_round_id = %s AND kind = ANY(%s)
+            AND status IN ('queued', 'leased') AND NOT (payload ? 'regeneration_request_id') AND NOT (payload ? 'backfill_request_id')""",
+            (round_id, list(REPORT_KINDS)),
         ).fetchone():
             self._queue_task_notification(conn, task_id, "completed", round_id)
 
@@ -2683,13 +2690,15 @@ class AuthStore:
             if round is None:
                 raise KeyError("missing")
             reports, report_updated = self._task_file_reports(conn, principal.tenant_id, task_id, round["id"], round["result_attempt"], mine=task["creator"]["mine"])
-            if report_updated:
-                task["updated_at"] = max(datetime.fromisoformat(task["updated_at"]), report_updated).isoformat()
+            package, package_updated = package_report_view(self, conn, principal.tenant_id, task_id, round, mine=task["creator"]["mine"])
+            for changed in (report_updated, package_updated):
+                if changed:
+                    task["updated_at"] = max(datetime.fromisoformat(task["updated_at"]), changed).isoformat()
             from .fact_answers import confirmed_results
 
             # Confirmed original facts settle clauses the machine could not decide; the task view states both.
             round["fact_results"] = confirmed_results(conn, round["id"])
-            task = self._display_projection(conn, principal, task_round_view(task, round, reports))
+            task = self._display_projection(conn, principal, task_round_view(task, round, reports, package))
             task["can_review"] = self._may_review(conn, principal, round["id"], draft["created_by"])
             task["successor_tasks"] = [
                 {"id": str(row[0]), "number": f"PPAP-{row[1]:%Y%m%d}-{row[2]:03d}"}
@@ -2818,7 +2827,8 @@ class AuthStore:
         activity = (
             """GREATEST(d.updated_at, r.created_at,
                     (SELECT max(j.updated_at) FROM product.draft_items i JOIN engine.jobs j ON j.id = i.analysis_job_id WHERE i.draft_id = d.id),
-                    (SELECT max(j.updated_at) FROM engine.jobs j WHERE j.audit_round_id = r.id AND j.kind IN ('audit', 'report_pdf')),
+                    (SELECT max(j.updated_at) FROM engine.jobs j WHERE j.audit_round_id = r.id AND j.kind IN ('audit', 'report_pdf', 'package_report_pdf')
+                       AND NOT (j.payload ? 'backfill_request_id')),
                     (SELECT max(v.updated_at) FROM product.reviews v WHERE v.round_id = r.id),
                     (SELECT max(x.created_at) FROM product.audit_display_requests x WHERE x.task_id = d.id AND x.state = 'saved'))"""
             if api_list
@@ -2840,8 +2850,8 @@ class AuthStore:
                 d.task_day, d.task_sequence,
                 d.task_completion_reason, r.id AS round_id,
                 CASE WHEN d.task_completion_reason IS NOT NULL OR (r.execution IN ('completed', 'failed') AND NOT EXISTS (
-                    SELECT 1 FROM engine.jobs p WHERE p.audit_round_id = r.id AND p.kind = 'report_pdf' AND p.status IN ('queued', 'leased')
-                      AND NOT (p.payload ? 'regeneration_request_id'))) THEN 'completed'
+                    SELECT 1 FROM engine.jobs p WHERE p.audit_round_id = r.id AND p.kind IN ('report_pdf', 'package_report_pdf') AND p.status IN ('queued', 'leased')
+                      AND NOT (p.payload ? 'regeneration_request_id') AND NOT (p.payload ? 'backfill_request_id'))) THEN 'completed'
                     WHEN r.id IS NOT NULL THEN 'reviewing'
                     WHEN EXISTS (SELECT 1 FROM product.draft_items i JOIN engine.jobs j ON j.id = i.analysis_job_id WHERE i.draft_id = d.id AND j.status IN ('queued', 'leased')) THEN 'matching'
                     ELSE 'pending_confirm' END AS state,
@@ -3282,8 +3292,9 @@ class AuthStore:
             )
 
     def round_report_pdfs(self, principal: Principal, round_id: str) -> dict[str, dict]:
-        """The round's report PDFs of its current result, by audited file version (#359): what its Feishu report document
-        names and attaches. Only PDFs that were made; the caller decides what a missing one means."""
+        """The round's file report PDFs of its current result, by audited file version (#359): what its Feishu report
+        document names and attaches after the package report. Only PDFs that were made; the caller decides what a
+        missing one means."""
         with self._conn() as conn:
             rows = conn.execute(
                 """SELECT j.id, j.payload->>'source_file_version_id', j.result FROM product.audit_rounds r
@@ -3300,12 +3311,32 @@ class AuthStore:
                 found[version] = {"report_id": str(report_id), "filename": artifact["filename"], "fingerprint": fingerprint}
         return found
 
+    def round_package_report(self, principal: Principal, round_id: str) -> dict | None:
+        """The round's package report PDF of its current result, with the frozen content it was rendered from: what its
+        Feishu report document puts first and is written from (#385). None until it is made."""
+        with self._conn() as conn:
+            row = conn.execute(
+                """SELECT j.id, j.payload, j.result FROM product.audit_rounds r
+                   JOIN engine.jobs j ON j.audit_round_id = r.id AND j.tenant_id = r.tenant_id AND j.kind = %s AND j.status = 'succeeded'
+                     AND j.payload->>'task_id' = r.source_draft_id::text AND j.payload->>'result_attempt' = r.result_attempt::text
+                   WHERE r.id = %s AND r.tenant_id = %s""",
+                (PACKAGE_REPORT, round_id, principal.tenant_id),
+            ).fetchone()
+        if not row:
+            return None
+        report_id, payload, result = row
+        artifact = (result or {}).get("artifact") or {}
+        fingerprint = report_fingerprint((result or {}).get("sha256"))
+        if artifact.get("content_type") != "application/pdf" or not artifact.get("filename") or not fingerprint:
+            return None
+        return {"report_id": str(report_id), "filename": artifact["filename"], "fingerprint": fingerprint, "package_input": payload["package_input"]}
+
     def report_pdf_body(self, principal: Principal, report_id: str, fingerprint: str) -> bytes:
         """A report PDF's bytes, exactly the ones its fingerprint names; anything else is refused, never attached."""
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT result FROM engine.jobs WHERE id = %s AND tenant_id = %s AND kind = 'report_pdf' AND status = 'succeeded'",
-                (_as_uuid(report_id), principal.tenant_id),
+                "SELECT result FROM engine.jobs WHERE id = %s AND tenant_id = %s AND kind = ANY(%s) AND status = 'succeeded'",
+                (_as_uuid(report_id), principal.tenant_id, list(REPORT_KINDS)),
             ).fetchone()
         result = (row[0] if row else None) or {}
         if not result.get("object_key") or report_fingerprint(result.get("sha256")) != fingerprint:
@@ -3558,8 +3589,8 @@ class AuthStore:
         with self._conn() as conn:
             rows = conn.execute(
                 """SELECT id, kind, payload, attempt, lease_owner, tenant_id FROM engine.jobs
-                WHERE kind IN ('report_pdf', 'report_zip') AND status = 'leased' AND lease_until < now() AND attempt >= %s""",
-                (MAX_REPORT_ATTEMPTS,),
+                WHERE kind = ANY(%s) AND status = 'leased' AND lease_until < now() AND attempt >= %s""",
+                ([*REPORT_KINDS, "report_zip"], MAX_REPORT_ATTEMPTS),
             ).fetchall()
         for row in rows:
             payload = row[2] or {}
@@ -3678,7 +3709,7 @@ class AuthStore:
         execution = EXEC_COMPLETED if outcome == "succeeded" else EXEC_FAILED
         with self._conn() as conn:
             with conn.transaction():
-                task_id = claimed.payload.get("task_id") if claimed.kind in {"file_analysis", "report_pdf", "report_zip"} else None
+                task_id = claimed.payload.get("task_id") if claimed.kind in {"file_analysis", *REPORT_KINDS, "report_zip"} else None
                 if claimed.kind == "audit" and claimed.round_id:
                     source = conn.execute("SELECT source_draft_id FROM product.audit_rounds WHERE id = %s", (claimed.round_id,)).fetchone()
                     task_id = str(source[0]) if source and source[0] else None
@@ -3695,8 +3726,8 @@ class AuthStore:
                     """,
                     (
                         "succeeded" if outcome == "succeeded" else "failed",
-                        [*FILE_PREPARATION_KINDS, "report_pdf", "report_zip"],
-                        Jsonb(result) if claimed.kind in {*FILE_PREPARATION_KINDS, "report_pdf", "report_zip"} else None,
+                        [*FILE_PREPARATION_KINDS, *REPORT_KINDS, "report_zip"],
+                        Jsonb(result) if claimed.kind in {*FILE_PREPARATION_KINDS, *REPORT_KINDS, "report_zip"} else None,
                         claimed.id,
                         claimed.attempt,
                         worker_ident,
@@ -3729,7 +3760,8 @@ class AuthStore:
                         ).fetchone()
                     ):
                         self._queue_task_notification(conn, task_id, "confirmation")
-                    if task_id and claimed.kind == "report_pdf" and not claimed.payload.get("regeneration_request_id"):
+                    # A regenerated or backfilled report changes no task's completion, so it sends no completion notice.
+                    if task_id and claimed.kind in REPORT_KINDS and not claimed.payload.get("regeneration_request_id") and not claimed.payload.get("backfill_request_id"):
                         self._queue_finished_notification(conn, task_id, claimed.payload["source_round_id"])
                     if task_id and claimed.kind == "report_zip" and outcome == "succeeded":
                         self._queue_task_notification(conn, task_id, "zip_ready", claimed.round_id, package_id=claimed.id)
@@ -3792,6 +3824,9 @@ class AuthStore:
                     )
                 if outcome == "succeeded":
                     self._queue_file_reports(conn, claimed, result)
+                # One package report per result, a failed round's too (#385), made after the file reports.
+                if claimed.tenant_id:
+                    queue_package_report(self, conn, claimed.tenant_id, claimed.round_id)
                 # A round from a Feishu Project work item goes back to it as soon as it ends, without anyone opening
                 # the work item and without waiting for report files (#388/#389).
                 queue_meego_writeback(conn, str(claimed.round_id))
@@ -3874,63 +3909,72 @@ class AuthStore:
     def _frozen_recognition(self, conn, task_id: str) -> dict[str, dict]:
         """Recognized file information of the accepted Task; corrections are separate."""
         draft = conn.execute("SELECT input_revision FROM product.audit_drafts WHERE id = %s", (task_id,)).fetchone()
+        return {version: found["recognition"] for version, found in self._frozen_analysis(conn, task_id, draft[0]).items()} if draft else {}
+
+    def _frozen_analysis(self, conn, task_id: str, revision: int) -> dict[str, dict]:
+        """Each file's recognition bound to the task's revision, as the task page shows it: its recognized fields and
+        document type. A file whose recognition ended unbound or never ended has none."""
         rows = conn.execute(
             """SELECT i.file_version_id, j.status, j.payload, j.result FROM product.draft_items i
             LEFT JOIN engine.jobs j ON j.id = i.analysis_job_id WHERE i.draft_id = %s""",
             (task_id,),
         ).fetchall()
-        recognized = {}
+        found = {}
         for version_id, status, payload, result in rows:
-            if draft and status in {"succeeded", "failed", "cancelled"} and self._analysis_snapshot_bound(payload or {}, result or {}, task_id, draft[0], str(version_id)):
+            if status in {"succeeded", "failed", "cancelled"} and self._analysis_snapshot_bound(payload or {}, result or {}, task_id, revision, str(version_id)):
                 metadata = (result or {}).get("metadata") or {}
-                recognized[str(version_id)] = {key: metadata.get(key) for key in DISPLAY_FIELDS}
-        return recognized
+                found[str(version_id)] = {"recognition": {key: metadata.get(key) for key in DISPLAY_FIELDS}, "document_type": (result or {}).get("document_type")}
+        return found
+
+    def _frozen_report_view(self, report_id: str, payload: dict, status: str, result: dict | None, *, mine: bool) -> dict:
+        """A frozen report PDF's state; regenerating a failed one changes the task, so only its creator (mine) may."""
+        state = {"queued": "pending", "leased": "generating", "succeeded": "ready"}.get(status, "failed")
+        result = result or {}
+        if state == "ready" and not result.get("artifact"):
+            state = "failed"
+        return {
+            "state": state,
+            "report_id": report_id,
+            "reason": "报告生成失败。审核结果已保存。" if state == "failed" else None,
+            "artifact": result.get("artifact") if state == "ready" else None,
+            "generated_at": result.get("generated_at") if state == "ready" else None,
+            # The PDF as people compare it with a Feishu report document (#359).
+            "fingerprint": report_fingerprint(result.get("sha256")) if state == "ready" else None,
+            "regenerate_allowed": mine and state == "failed" and status == "failed",
+            "regenerate_reason": ("重试前将重新检查可用额度，不产生新的审核费用。" if self.settings.usage_charge_enabled else None) if mine else "只有任务发起人可以重新生成报告。",
+            **({"generation_request": {"request_id": payload["regeneration_request_id"], "state": "accepted", "reason": None}} if payload.get("regeneration_request_id") else {}),
+        }
 
     def _task_file_reports(self, conn, tenant_id, task_id, round_id, result_attempt, *, mine: bool) -> tuple[dict, datetime | None]:
-        """Each file's report; regenerating one changes the task, so only its creator (mine) may."""
+        """Each file's report of the round's current result."""
         rows = conn.execute(
             """SELECT id, payload, status, result, updated_at FROM engine.jobs
             WHERE tenant_id = %s AND audit_round_id = %s AND kind = 'report_pdf' AND payload->>'task_id' = %s
               AND payload->>'result_attempt' = %s""",
             (tenant_id, round_id, task_id, str(result_attempt)),
         ).fetchall()
-        reports = {}
-        for row in rows:
-            state = {"queued": "pending", "leased": "generating", "succeeded": "ready"}.get(row[2], "failed")
-            result = row[3] or {}
-            if state == "ready" and not result.get("artifact"):
-                state = "failed"
-            reports[row[1]["source_file_version_id"]] = {
-                "state": state,
-                "report_id": str(row[0]),
-                "reason": "报告生成失败。审核结果已保存。" if state == "failed" else None,
-                "artifact": result.get("artifact") if state == "ready" else None,
-                "generated_at": result.get("generated_at") if state == "ready" else None,
-                # The PDF as people compare it with a Feishu report document (#359).
-                "fingerprint": report_fingerprint(result.get("sha256")) if state == "ready" else None,
-                "regenerate_allowed": mine and state == "failed" and row[2] == "failed",
-                "regenerate_reason": ("重试前将重新检查可用额度，不产生新的审核费用。" if self.settings.usage_charge_enabled else None) if mine else "只有任务发起人可以重新生成报告。",
-                **({"generation_request": {"request_id": row[1]["regeneration_request_id"], "state": "accepted", "reason": None}} if row[1].get("regeneration_request_id") else {}),
-            }
+        reports = {row[1]["source_file_version_id"]: self._frozen_report_view(str(row[0]), row[1], row[2], row[3], mine=mine) for row in rows}
         return reports, max((row[4] for row in rows), default=None)
 
     def _report_recovery_context(self, conn, principal: Principal, reference: dict, *, lock: bool = False) -> tuple[dict, str]:
-        if (
-            not isinstance(reference, dict)
-            or set(reference) != {"task_id", "round_id", "file_version_id", "result_attempt", "report_id"}
-            or any(not isinstance(reference.get(key), str) or _as_uuid(reference[key]) != reference[key] for key in ("task_id", "round_id", "file_version_id", "report_id"))
-            or type(reference.get("result_attempt")) is not int
-            or reference["result_attempt"] < 1
-        ):
+        if not valid_report_reference(reference):
             raise ValueError("invalid_report_regeneration")
         self._task_draft(conn, principal, reference["task_id"], modify=lock, lock=lock)
+        package = is_package_reference(reference)
         row = conn.execute(
-            "SELECT payload, status FROM engine.jobs WHERE id = %s AND tenant_id = %s AND kind = 'report_pdf'" + (" FOR UPDATE" if lock else ""),
-            (reference["report_id"], principal.tenant_id),
+            "SELECT payload, status FROM engine.jobs WHERE id = %s AND tenant_id = %s AND kind = %s" + (" FOR UPDATE" if lock else ""),
+            (reference["report_id"], principal.tenant_id, PACKAGE_REPORT if package else "report_pdf"),
         ).fetchone()
         if not row:
             raise KeyError("missing")
         payload, state = row
+        task = self._recognition_public(conn, principal, reference["task_id"])
+        if package:
+            report = task.get("package_report") or {}
+            expected = {"task_id": payload["task_id"], "round_id": payload["source_round_id"], "result_attempt": payload["result_attempt"], "report_id": reference["report_id"], "scope": "package"}
+            if expected != reference or task["round_id"] != reference["round_id"] or report.get("reference") != reference:
+                raise KeyError("missing")
+            return report, state
         expected = {
             "task_id": payload["task_id"],
             "round_id": payload["source_round_id"],
@@ -3938,7 +3982,6 @@ class AuthStore:
             "result_attempt": payload["result_attempt"],
             "report_id": reference["report_id"],
         }
-        task = self._recognition_public(conn, principal, reference["task_id"])
         file = next((file for file in task["files"] if file["file"]["id"] == reference["file_version_id"] and file.get("audit")), None)
         if (
             expected != reference
@@ -3970,10 +4013,15 @@ class AuthStore:
                 if state != "failed" or report["state"] != "failed":
                     raise ValueError("report_recovery_unavailable")
                 self._check_usage_policy(conn, principal, usage_policy)
+                added: dict = {"regeneration_request_id": request_id}
+                # A package report whose content could not be frozen is built now, or nothing changes (#385).
+                frozen = conn.execute("SELECT payload ? 'package_input' FROM engine.jobs WHERE id = %s", (reference["report_id"],)).fetchone()
+                if is_package_reference(reference) and not (frozen and frozen[0]):
+                    added["package_input"] = package_report_content(self, conn, principal.tenant_id, reference["round_id"])
                 conn.execute(
                     """UPDATE engine.jobs SET status = 'queued', result = NULL, lease_owner = NULL, lease_until = NULL,
                     payload = payload || %s, updated_at = now() WHERE id = %s""",
-                    (Jsonb({"regeneration_request_id": request_id}), reference["report_id"]),
+                    (Jsonb(added), reference["report_id"]),
                 )
                 conn.execute(
                     """INSERT INTO engine.jobs (id, tenant_id, audit_round_id, kind, payload, status)
@@ -3982,6 +4030,11 @@ class AuthStore:
                 )
                 report, _state = self._report_recovery_context(conn, principal, reference)
             return {"reference": reference, "receipt": {"request_id": request_id, "state": "accepted", "reason": None}, "report": report}
+
+    def backfill_package_report(self, principal: Principal, task_id: str, body: object) -> dict:
+        from product.store.package_reports import backfill
+
+        return backfill(self, principal, task_id, body)
 
     def read_audit_report_regeneration(self, principal: Principal, reference: dict, request_id: str) -> dict | None:
         if not isinstance(request_id, str) or _as_uuid(request_id) != request_id:
@@ -3994,10 +4047,15 @@ class AuthStore:
             return {"reference": reference, "receipt": {"request_id": request_id, "state": "accepted", "reason": None}, "report": report}
 
     def write_audit_report(self, claimed: ClaimedJob, body: bytes, generated_at: str) -> dict:
-        if claimed.kind != "report_pdf" or not claimed.tenant_id or not body.startswith(b"%PDF-") or not 0 < len(body) <= 64 * 1024 * 1024:
+        if claimed.kind not in REPORT_KINDS or not claimed.tenant_id or not body.startswith(b"%PDF-") or not 0 < len(body) <= 64 * 1024 * 1024:
             raise ValueError("invalid_report_pdf")
-        suffix = "-审核报告.pdf"
-        filename = original_filename(claimed.payload["report_input"]["filename"])[: 255 - len(suffix)] + suffix
+        if claimed.kind == PACKAGE_REPORT:
+            # The package report names itself in its frozen content (`{task number}-整包审核报告.pdf`).
+            name = original_filename(claimed.payload["package_input"]["filename"])
+            filename = name if len(name) <= 255 else name[: 255 - 4] + ".pdf"
+        else:
+            suffix = "-审核报告.pdf"
+            filename = original_filename(claimed.payload["report_input"]["filename"])[: 255 - len(suffix)] + suffix
         return self._write_report_artifact(claimed, body, generated_at, filename, "application/pdf")
 
     def _write_report_artifact(self, claimed: ClaimedJob, body: bytes, generated_at: str, filename: str, content_type: str) -> dict:
@@ -4024,23 +4082,37 @@ class AuthStore:
         }
 
     def _report_source(self, conn, principal: Principal, task: dict, reference: dict, artifact_id: str | None = None) -> dict:
-        row = conn.execute("SELECT payload, result, status FROM engine.jobs WHERE id = %s AND tenant_id = %s AND kind = 'report_pdf'", (reference["report_id"], principal.tenant_id)).fetchone()
+        row = conn.execute(
+            "SELECT payload, result, status FROM engine.jobs WHERE id = %s AND tenant_id = %s AND kind = %s",
+            (reference["report_id"], principal.tenant_id, PACKAGE_REPORT if is_package_reference(reference) else "report_pdf"),
+        ).fetchone()
         return self._frozen_report_source(task, reference, row, artifact_id)
 
     @staticmethod
     def _frozen_report_source(task: dict, reference: dict, row, artifact_id: str | None = None) -> dict:
+        """One frozen report PDF the reader may have: a file's report (with its rule), or the round's package report,
+        which has no rule. Either belongs to the task's current round and result."""
         if not row:
             raise KeyError("missing")
         payload, result, state = row
-        expected = {
-            "report_id": reference["report_id"],
-            "task_id": payload["task_id"],
-            "round_id": payload["source_round_id"],
-            "file_version_id": payload["source_file_version_id"],
-            "result_attempt": payload["result_attempt"],
-        }
-        file = next((file for file in task["files"] if file["file"]["id"] == expected["file_version_id"] and file.get("audit")), None)
-        if reference != expected or task["id"] != expected["task_id"] or task["round_id"] != expected["round_id"] or file is None or file["audit"]["result_attempt"] != expected["result_attempt"]:
+        package = is_package_reference(reference)
+        if package:
+            if "source_file_version_id" in payload or reference != (task.get("package_report") or {}).get("reference"):
+                raise KeyError("missing")
+            expected = {"report_id": reference["report_id"], "task_id": payload["task_id"], "round_id": payload["source_round_id"], "result_attempt": payload["result_attempt"], "scope": "package"}
+            file = None
+        else:
+            expected = {
+                "report_id": reference["report_id"],
+                "task_id": payload["task_id"],
+                "round_id": payload["source_round_id"],
+                "file_version_id": payload["source_file_version_id"],
+                "result_attempt": payload["result_attempt"],
+            }
+            file = next((file for file in task["files"] if file["file"]["id"] == expected["file_version_id"] and file.get("audit")), None)
+            if file is None or file["audit"]["result_attempt"] != expected["result_attempt"]:
+                raise KeyError("missing")
+        if reference != expected or task["id"] != expected["task_id"] or task["round_id"] != expected["round_id"]:
             raise KeyError("missing")
         artifact = (result or {}).get("artifact")
         if artifact and artifact_id is not None and artifact["artifact_id"] != artifact_id:
@@ -4052,7 +4124,7 @@ class AuthStore:
             "artifact": artifact,
             "object_key": result["object_key"],
             "sha256": result["sha256"],
-            "rule": {key: file["audit"]["rule"][key] for key in ("id", "title")},
+            "rule": {key: file["audit"]["rule"][key] for key in ("id", "title")} if file else None,
             "generated_at": result["generated_at"],
             **({"checker_verification": deepcopy(payload["report_input"]["audit"]["checker_verification"])} if payload.get("report_input", {}).get("audit", {}).get("checker_verification") else {}),
         }
@@ -4060,12 +4132,13 @@ class AuthStore:
     def _report_package_sources(self, conn, principal, reports, task):
         tasks = {task["id"]: task}
         rows = conn.execute(
-            "SELECT id, payload, result, status FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND tenant_id = %s AND kind = 'report_pdf'",
-            ([reference["report_id"] for reference in reports], principal.tenant_id),
+            "SELECT id, payload, result, status FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND tenant_id = %s AND kind = ANY(%s)",
+            ([reference["report_id"] for reference in reports], principal.tenant_id, list(REPORT_KINDS)),
         ).fetchall()
         reports_by_id = {str(row[0]): row[1:] for row in rows}
         sources = []
-        for reference in sorted(reports, key=lambda reference: (reference["file_version_id"], reference["report_id"])):
+        # The package report, which names no file, comes first.
+        for reference in sorted(reports, key=lambda reference: (reference.get("file_version_id", ""), reference["report_id"])):
             task_id = reference["task_id"]
             if task_id not in tasks:
                 tasks[task_id] = self._recognition_public(conn, principal, task_id)
@@ -4080,15 +4153,8 @@ class AuthStore:
             or _as_uuid(request_id) != request_id
             or not isinstance(reports, list)
             or not 2 <= len(reports) <= 100
-            or any(
-                not isinstance(reference, dict)
-                or set(reference) != {"task_id", "round_id", "file_version_id", "result_attempt", "report_id"}
-                or any(not isinstance(reference.get(key), str) or _as_uuid(reference[key]) != reference[key] for key in ("task_id", "round_id", "file_version_id", "report_id"))
-                or type(reference.get("result_attempt")) is not int
-                or reference["result_attempt"] < 1
-                for reference in reports
-            )
-            or len({tuple(reference[key] for key in ("task_id", "round_id", "file_version_id", "result_attempt", "report_id")) for reference in reports}) != len(reports)
+            or not all(valid_report_reference(reference) for reference in reports)
+            or len({tuple(sorted(reference.items())) for reference in reports}) != len(reports)
         ):
             raise ValueError("invalid_report_package")
         task_id = min(reference["task_id"] for reference in reports)
@@ -4293,25 +4359,41 @@ class AuthStore:
                 (task_id,),
             ).fetchall()
             self._prepared_items(conn, principal, [{"file_version_id": str(row[0]), "role": "reference"} for row in files])
-            rows = conn.execute(
-                """WITH current_round AS (
-                    SELECT id, result_attempt FROM product.audit_rounds
-                    WHERE source_draft_id = %s AND tenant_id = %s ORDER BY created_at LIMIT 1
-                )
-                SELECT r.id, r.result_attempt, i.file_version_id, i.rule_version_id, i.rule_title
-                FROM current_round r JOIN product.round_inputs i ON i.round_id = r.id
-                JOIN product.draft_items d ON d.draft_id = %s AND d.file_version_id = i.file_version_id
-                WHERE i.role = 'target' AND i.rule_version_id IS NOT NULL AND d.selection = 'selected'""",
-                (task_id, principal.tenant_id, task_id),
-            ).fetchall()
-            if not rows:
-                raise KeyError("missing")
-            task = {
-                "id": task_id,
-                "round_id": str(rows[0][0]),
-                "files": [{"file": {"id": str(row[2])}, "audit": {"result_attempt": row[1], "rule": {"id": str(row[3]), "title": row[4]}}} for row in rows],
-            }
-            source = self._report_source(conn, principal, task, reference, artifact_id)
+            if is_package_reference(reference):
+                current = conn.execute(
+                    """WITH current_round AS (
+                        SELECT id, result_attempt, tenant_id FROM product.audit_rounds
+                        WHERE source_draft_id = %s AND tenant_id = %s ORDER BY created_at LIMIT 1
+                    )
+                    SELECT r.id, r.result_attempt, j.id FROM current_round r
+                    JOIN engine.jobs j ON j.audit_round_id = r.id AND j.tenant_id = r.tenant_id AND j.kind = %s
+                      AND j.payload->>'task_id' = %s AND j.payload->>'result_attempt' = r.result_attempt::text""",
+                    (task_id, principal.tenant_id, PACKAGE_REPORT, task_id),
+                ).fetchone()
+                if not current:
+                    raise KeyError("missing")
+                package = {"task_id": task_id, "round_id": str(current[0]), "result_attempt": current[1], "report_id": str(current[2]), "scope": "package"}
+                source = self._report_source(conn, principal, {"id": task_id, "round_id": str(current[0]), "files": [], "package_report": {"reference": package}}, reference, artifact_id)
+            else:
+                rows = conn.execute(
+                    """WITH current_round AS (
+                        SELECT id, result_attempt FROM product.audit_rounds
+                        WHERE source_draft_id = %s AND tenant_id = %s ORDER BY created_at LIMIT 1
+                    )
+                    SELECT r.id, r.result_attempt, i.file_version_id, i.rule_version_id, i.rule_title
+                    FROM current_round r JOIN product.round_inputs i ON i.round_id = r.id
+                    JOIN product.draft_items d ON d.draft_id = %s AND d.file_version_id = i.file_version_id
+                    WHERE i.role = 'target' AND i.rule_version_id IS NOT NULL AND d.selection = 'selected'""",
+                    (task_id, principal.tenant_id, task_id),
+                ).fetchall()
+                if not rows:
+                    raise KeyError("missing")
+                task = {
+                    "id": task_id,
+                    "round_id": str(rows[0][0]),
+                    "files": [{"file": {"id": str(row[2])}, "audit": {"result_attempt": row[1], "rule": {"id": str(row[3]), "title": row[4]}}} for row in rows],
+                }
+                source = self._report_source(conn, principal, task, reference, artifact_id)
         body = self.objects.get(source["object_key"])
         if not body.startswith(b"%PDF-") or len(body) != source["artifact"]["byte_size"] or sha256_bytes(body) != source["sha256"]:
             raise ValueError("report_artifact_conflict")

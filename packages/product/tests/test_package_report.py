@@ -1,0 +1,458 @@
+"""The package report is a pure projection of a frozen round: one conclusion, what is missing, each file, what to fix."""
+
+import json
+from copy import deepcopy
+
+from documents.audit_pdf import file_summary
+from documents.package_pdf import file_cells, files_note, problem_cells
+from product.opinion_sheet import Row, SeeAlso, build_opinion
+from product.package_report import build_package_input, package_summary
+from product.precheck_snapshot import file_warnings
+from product.store.task_view import report_eligible, round_file_audits
+
+PLAN, CHART, MSA, DRAWING = "1f0c6a2e-0000-4000-8000-00000000a001", "1f0c6a2e-0000-4000-8000-00000000a002", "1f0c6a2e-0000-4000-8000-00000000a003", "1f0c6a2e-0000-4000-8000-00000000a004"
+NAMES = {PLAN: "控制计划.xlsx", CHART: "过程流程图.pdf", MSA: "测量系统分析.xlsx", DRAWING: "图纸.pdf"}
+TYPES = {PLAN: "控制计划", CHART: "过程流程图", MSA: "测量系统分析评价"}
+CODES = {PLAN: "T11", CHART: "T09", MSA: "T07", DRAWING: None}
+
+
+def cell(fid, ref, excerpt=""):
+    return {"file_version_id": fid, "locator": {"kind": "xlsx_cell", "sheet": "CP", "cell": ref}, "excerpt": excerpt}
+
+
+def target(fid, clauses):
+    rules = [{"id": cid, "category": category, "rule_to_check": f"{category}须符合要求"} for cid, category in clauses]
+    body = {"kind": "engine", "type": TYPES[fid], "rules": rules}
+    return {"role": "target", "file_version_id": fid, "original_filename": NAMES[fid], "rule": {"id": f"rule-{fid}", "title": f"{TYPES[fid]}要求", "body": body}}
+
+
+def reference(fid):
+    return {"role": "reference", "file_version_id": fid, "original_filename": NAMES[fid], "rule": None}
+
+
+def result(fid, cid, status, *, suggestions="", sources=(), points=None, severity=None):
+    return {"fid": fid, "cid": cid, "status": status, "suggestions": suggestions, "sources": list(sources), "points": points, "severity": severity}
+
+
+def needs(document, versions, part=None, point="document"):
+    return {"point_id": point, "kind": "missing_document", "document": document, "part_number": part, "checked_versions": list(versions), "sources": []}
+
+
+def blank(fid, field, source):
+    return {"point_id": field, "kind": "missing_required_field", "field": field, "sources": [source]}
+
+
+def unread(field, source):
+    return {"point_id": f"{field}-unread", "kind": "unread", "scope": f"{field}所在单元格", "reason": "单元格是图片", "sources": [source]}
+
+
+def fact(fid, cid, status, words):
+    """A clause's result recomputed from confirmed original facts, as ``confirmed_results`` gives it."""
+    key = f"{fid}:rule:{cid}"
+    return key, {"item_key": key, "status": status, "suggestions": words, "confirmed_by": ["曹阳"], "confirmed_at": "2026-12-14T08:00:00+00:00", "sources": []}
+
+
+def frozen(inputs, results, execution="completed", failure=None, unmapped=()):
+    """A frozen round as the Worker records it, as the package report receives it."""
+    coverage, findings = [], []
+    texts = {(item["file_version_id"], rule["id"]): rule["rule_to_check"] for item in inputs if item["role"] == "target" for rule in item["rule"]["body"]["rules"]}
+    for row in results:
+        fid, cid, status = row["fid"], row["cid"], row["status"]
+        key = f"{fid}:rule:{cid}"
+        coverage.append({"file_version_id": fid, "id": cid, "coverage": "executed", "item_key": key})
+        points = row["points"]
+        if points is None and status in {"NG", "UNABLE", "ERR"}:
+            points = [{"kind": "execution_failed" if status == "ERR" else "diagnostic_unavailable", "point_id": "execution", "sources": []}]
+        semantic = {"rule_version_id": f"rule-{fid}", "clause_id": cid, "rule_text": texts[fid, cid], "sources": row["sources"], "diagnostic_schema_version": "1"}
+        if points is not None:
+            semantic.update(diagnostic_points=points, diagnostic_complete=True)
+        if row["severity"]:
+            semantic["severity"] = row["severity"]
+        locator = {"file_version_id": fid, "rule_item_id": cid, "semantic": semantic}
+        findings.append({"item_key": key, "item": texts[fid, cid], "status": status, "suggestions": row["suggestions"], "review": None, "locator": locator})
+    findings += [{"item_key": f"{fid}:extra", "item": "", "status": "NG", "suggestions": words, "review": None, "locator": {"file_version_id": fid}} for fid, words in unmapped]
+    return {"id": "round", "execution": execution, "result_attempt": 1, "failure": failure, "coverage": {"rule_items": coverage}, "findings": findings, "inputs": inputs}
+
+
+def rows(round, labels=None):
+    """The task's file rows as the round's opinion reads them: each one's recognized type, and a Feishu Project
+    attachment's label."""
+    labels = labels or {}
+    return [
+        {"file": {"id": fid, "original_filename": NAMES[fid]}, "match": {"document_type": TYPES.get(fid)}, **({"display_name": labels[fid]} if fid in labels else {})}
+        for fid in (item["file_version_id"] for item in round["inputs"])
+    ]
+
+
+def made(round, precheck=None):
+    """The file reports the round made when it ended, as ``store._queue_file_reports`` freezes them (no facts): each
+    one's figures."""
+    ended = {**round, "fact_results": None}
+    audits = round_file_audits(ended, {item["file_version_id"] for item in round["inputs"]}, for_report=True)
+    return {
+        fid: file_summary({"audit": audit, "precheck_warnings": file_warnings(precheck, fid)})
+        for fid, audit in audits.items()
+        if ended["execution"] == "completed" and report_eligible(audit["checks"], audit["execution"] != "completed", audit["unmapped_findings"])
+    }
+
+
+def package(round, *, previous=None, precheck=None, excluded=(), number=1, recognition=None, labels=None, reports=None, meego=False, backfilled=False):
+    files = rows(round, labels)
+    return build_package_input(
+        round=round,
+        files=files,
+        customer="UAES",
+        task_number="T2026121400001",
+        round_number=number,
+        audited_at="2026-12-14T10:00:00+08:00",
+        excluded_files=list(excluded),
+        recognition=recognition or {},
+        precheck=precheck,
+        type_codes={item["file_version_id"]: CODES[item["file_version_id"]] for item in round["inputs"]},
+        previous=previous,
+        file_reports=made(round, precheck) if reports is None else reports,
+        meego=meego,
+        backfilled=backfilled,
+    )
+
+
+def test_one_missing_document_two_clauses_need_is_one_document_to_hand_in_and_two_findings():
+    # #366: the control plan's CP:7 and CP:8 both need the PGQP1 of part L120-01.
+    seen = [PLAN, CHART]
+    round = frozen(
+        [target(PLAN, [("CP:7", "采购件质量"), ("CP:8", "采购件特性")]), target(CHART, [("PFD:1", "工序号")])],
+        [
+            result(PLAN, "CP:7", "NG", points=[needs("采购件质量计划（PGQP1）", seen, "L120-01")], severity="B"),
+            result(PLAN, "CP:8", "NG", points=[needs("采购件质量计划（PGQP1）", seen, "L120-01")], severity="A"),
+            result(CHART, "PFD:1", "PASS"),
+        ],
+    )
+    report = package(round)
+    assert report["conclusion"] == "NG" and report["execution"] == "completed"
+    assert report["counts"] == {"findings": 2, "fixes": 0, "missing": 1, "checks": 0, "warnings": 0}
+    (document,) = report["missing"]["documents"]
+    assert document == {"number": "1-1", "problem": "缺少零件号 L120-01 的《采购件质量计划（PGQP1）》（《控制计划》要用到）", "fix": "补交。"}
+    # Both findings are kept, each pointing to the one item, the more urgent first.
+    assert [(row["level"], row["clause"], row["fixes"], row["checks"]) for row in report["findings"]] == [("A", "CP:8", ["1-1"], []), ("B", "CP:7", ["1-1"], [])]
+    assert [(entry["name"], entry["conclusion"], entry["rating"], entry["ng"], entry["report"]["filename"]) for entry in report["files"]] == [
+        ("控制计划.xlsx", "NG", "不通过", 2, "控制计划.xlsx-审核报告.pdf"),
+        ("过程流程图.pdf", "PASS", "通过", 0, "过程流程图.pdf-审核报告.pdf"),
+    ]
+    (detail,) = report["details"]
+    assert [(clause["clause"], [row["number"] for row in clause["rows"]], clause["recheck"]) for clause in detail["clauses"]] == [
+        ("CP:7", ["1-1"], "重审时重新核对《控制计划》CP:7"),
+        ("CP:8", ["1-1"], "重审时重新核对《控制计划》CP:8"),
+    ]
+    # Types no input has are listed apart and never counted as missing.
+    absent = report["missing"]["absent_types"]
+    assert absent["version"] == "V3.33" and {"code": "T11", "name": "控制计划"} not in absent["types"] and {"code": "T17", "name": "零件提交保证书"} in absent["types"]
+
+
+def test_the_same_document_of_different_part_numbers_is_two_documents_to_hand_in():
+    seen = [PLAN]
+    round = frozen(
+        [target(PLAN, [("CP:1", "图纸一致"), ("CP:2", "图纸版本")])],
+        [result(PLAN, "CP:1", "NG", points=[needs("图纸", seen, "A100")]), result(PLAN, "CP:2", "NG", points=[needs("图纸", seen, "A100-1")])],
+    )
+    report = package(round)
+    assert [row["problem"] for row in report["missing"]["documents"]] == ["缺少零件号 A100 的《图纸》（《控制计划》要用到）", "缺少零件号 A100-1 的《图纸》（《控制计划》要用到）"]
+    assert report["counts"]["missing"] == 2
+
+
+def test_problems_are_listed_a_b_unleveled_c_and_a_result_without_a_clause_counts_once_for_its_file():
+    clauses = [("CP:1", "件号"), ("CP:2", "频次"), ("CP:3", "签字"), ("CP:4", "日期")]
+    round = frozen(
+        [target(PLAN, clauses)],
+        [
+            result(PLAN, "CP:1", "NG", suggestions="件号写错", sources=[cell(PLAN, "B1")], severity="C"),
+            result(PLAN, "CP:2", "NG", suggestions="频次写成每天", sources=[cell(PLAN, "B2")]),
+            result(PLAN, "CP:3", "NG", suggestions="缺签字", sources=[cell(PLAN, "B3")], severity="A"),
+            result(PLAN, "CP:4", "NG", points=[blank(PLAN, "日期", cell(PLAN, "B4")), blank(PLAN, "版本", cell(PLAN, "B5"))], sources=[cell(PLAN, "B4"), cell(PLAN, "B5")], severity="B"),
+        ],
+        unmapped=[(PLAN, "封面缺少版本号"), (PLAN, "封面缺少日期")],
+    )
+    report = package(round)
+    assert [(row["level"], row["clause"], row["title"]) for row in report["findings"]] == [
+        ("A", "CP:3", "签字"),
+        ("B", "CP:4", "日期"),
+        (None, "CP:2", "频次"),
+        (None, "", "未对应条款"),
+        ("C", "CP:1", "件号"),
+    ]
+    by_clause = {row["clause"]: row for row in report["findings"]}
+    # Several rows of one clause read as a count; one row keeps its own words.
+    assert by_clause["CP:4"]["problem"] == "日期：2 处" and by_clause["CP:3"]["problem"] == "缺签字"
+    assert len(by_clause[""]["fixes"]) == 2 and by_clause[""]["checks"] == []
+    # The results that name no clause are one NG of the file, as they are one finding.
+    assert report["counts"]["findings"] == 5 == report["files"][0]["ng"] and report["counts"]["fixes"] == 7
+    # A fix every row of a clause shares is said once.
+    detail = {clause["clause"]: clause for clause in report["details"][0]["clauses"]}
+    assert detail["CP:4"]["fix"] is None and [row["fix"] for row in detail["CP:4"]["rows"]] == ["需要：“日期”填写实际内容。", "需要：“版本”填写实际内容。"]
+    assert detail[""]["fix"] and {row["fix"] for row in detail[""]["rows"]} == {""}
+    assert detail["CP:1"]["text"] == "件号须符合要求" and detail[""]["recheck"] == "重审时重新核对《控制计划》中未对应条款的问题"
+
+
+def test_a_round_that_did_not_run_to_its_end_has_no_package_conclusion_and_names_every_file_without_a_result():
+    failure = {"code": "execution_failed", "message": "审核执行失败，请重新审核。", "retryable": True}
+    warning = {"file_version_id": PLAN, "code": "W02", "title": "字段为空或未识别", "location": "控制计划.xlsx", "evidence": "(空)", "problem": "未识别到图号。", "action": "在表头填写图号"}
+    round = frozen([target(PLAN, [("CP:1", "件号"), ("CP:2", "频次")]), target(CHART, [("PFD:1", "工序号")]), reference(DRAWING)], [], execution="failed", failure=failure)
+    report = package(round, precheck={"precheck": {"warnings": [warning]}})
+    assert (report["execution"], report["conclusion"], report["counts"]["findings"]) == ("failed", "INCOMPLETE", 0)
+    assert report["missing"]["no_result"] == [{"name": "控制计划.xlsx", "reason": "审核执行失败，请重新审核。"}, {"name": "过程流程图.pdf", "reason": "审核执行失败，请重新审核。"}]
+    # As its Feishu Project opinion, it lists nothing to check or fix: it is submitted again (#385 F8). No file says
+    # 待审核 with nothing pending, and nothing points to a report the file does not have.
+    assert (report["checks"], report["findings"], report["details"], report["warnings"]) == ([], [], [], [])
+    assert report["counts"] == {"findings": 0, "fixes": 0, "missing": 0, "checks": 0, "warnings": 0} and report["missing"]["pending"] is None
+    assert [(entry["name"], entry["conclusion"], entry["rating"], entry["pending"], entry["report"]) for entry in report["files"]] == [
+        ("控制计划.xlsx", "审核未完成", None, None, {"filename": None, "reason": "审核执行失败，请重新审核。"}),
+        ("过程流程图.pdf", "审核未完成", None, None, {"filename": None, "reason": "审核执行失败，请重新审核。"}),
+        ("图纸.pdf", None, None, 0, {"filename": None, "reason": "比对资料，不单独审核"}),
+    ]
+    assert report["scope"] == {"targets": 2, "references": 1}
+    # A re-audit of it says it did not finish, never that it had nothing to fix.
+    assert package_summary(report)["conclusion"] == "INCOMPLETE"
+
+
+def test_a_file_whose_clause_could_not_be_checked_has_no_formal_report_and_says_why():
+    round = frozen(
+        [target(PLAN, [("CP:1", "件号")]), target(CHART, [("PFD:1", "工序号"), ("PFD:2", "签字")])],
+        [result(PLAN, "CP:1", "PASS"), result(CHART, "PFD:1", "ERR"), result(CHART, "PFD:2", "UNABLE")],
+    )
+    report = package(round)
+    assert report["missing"]["no_result"] == [{"name": "过程流程图.pdf", "reason": "本文件审核执行失败，未取得完整结果。"}]
+    chart = report["files"][1]
+    # #385 content3-2: no 待审核 file with nothing 待审核; it reads as a round that did not run to its end.
+    assert (chart["report"]["filename"], chart["conclusion"], chart["rating"], chart["ng"], chart["pending"]) == (None, "未取得完整结果", "未取得完整结果", None, None)
+    assert report["files"][0]["report"] == {"filename": "控制计划.xlsx-审核报告.pdf", "reason": None}
+    assert report["missing"]["pending"] == 0
+
+
+def test_what_was_not_submitted_or_only_compared_and_each_files_warnings_are_listed_by_name():
+    warning = {"file_version_id": PLAN, "code": "W02", "title": "字段为空或未识别", "location": "控制计划.xlsx", "evidence": "(空)", "problem": "未识别到图号。", "action": "在表头填写图号"}
+    round = frozen(
+        [target(PLAN, [("CP:1", "件号")]), target(MSA, [("MSA:1", "分析")]), reference(DRAWING)], [result(PLAN, "CP:1", "NG", suggestions="件号写错", severity="C"), result(MSA, "MSA:1", "PASS")]
+    )
+    excluded = [{"name": "说明.docx", "reason": "不属于本次提交的文件类型"}]
+    recognition = {PLAN: {"customer": "联电", "part_number": "L120-01"}, MSA: {"customer": "联电", "part_number": "L120-02 "}}
+    report = package(round, precheck={"precheck": {"warnings": [warning]}}, excluded=excluded, recognition=recognition)
+    assert report["missing"]["not_submitted"] == [{"name": "说明.docx", "reason": "不属于本次提交的文件类型"}, {"name": "图纸.pdf", "reason": "比对资料，不单独审核"}]
+    assert report["warnings"] == [
+        {"number": "W-01", "file": "控制计划.xlsx", "code": "W02", "title": "字段为空或未识别", "problem": "未识别到图号。", "action": "在表头填写图号", "location": "控制计划.xlsx"}
+    ]
+    assert report["counts"]["warnings"] == 1 and (report["files"][0]["warnings"], report["files"][0]["rating"]) == (1, "有条件通过")
+    # Warnings stay out of the findings: they are listed after the C problems.
+    assert [row["level"] for row in report["findings"]] == ["C"]
+    # The files read in the opinion's order, the reference last.
+    assert [entry["name"] for entry in report["files"]] == ["控制计划.xlsx", "测量系统分析.xlsx", "图纸.pdf"]
+    # Each identity field as every audited file reads it: two part numbers are two parts, neither is the package's (#385 F4).
+    identity = report["recognition"]
+    assert identity["customer"] == {"values": [{"value": "联电", "files": 2}], "unread": 0}
+    assert identity["part_number"] == {"values": [{"value": "L120-01", "files": 1}, {"value": "L120-02", "files": 1}], "unread": 0}
+    assert identity["project"] == {"values": [], "unread": 2}
+    assert report["rule_group"] == "联电科技/UAES" and report["filename"] == "T2026121400001-整包审核报告.pdf"
+
+
+def test_a_re_audit_carries_the_counts_of_the_round_before():
+    round = frozen([target(PLAN, [("CP:1", "件号")])], [result(PLAN, "CP:1", "NG", suggestions="件号写错", sources=[cell(PLAN, "B1")])])
+    first = package(round)
+    summary = package_summary(first)
+    assert summary == {"task_number": "T2026121400001", "round_number": 1, "conclusion": "NG", "fixes": 1, "missing": 0, "checks": 0, "filename": "T2026121400001-整包审核报告.pdf"}
+    second = package(frozen([target(PLAN, [("CP:1", "件号")])], [result(PLAN, "CP:1", "PASS")]), previous=summary, number=2)
+    assert (second["previous"], second["conclusion"], second["counts"]["fixes"]) == (summary, "PASS", 0)
+
+
+def test_no_internal_reference_is_written_outside_the_file_keys():
+    round = frozen(
+        [target(PLAN, [("CP:1", "件号"), ("CP:2", "图纸")]), target(MSA, [("MSA:1", "分析")]), reference(DRAWING)],
+        [
+            result(PLAN, "CP:1", "NG", points=[blank(PLAN, "件号", cell(PLAN, "B1"))], sources=[cell(PLAN, "B1")]),
+            result(PLAN, "CP:2", "NG", points=[needs("图纸", [PLAN, MSA], "A100")]),
+            result(MSA, "MSA:1", "UNABLE"),
+        ],
+    )
+    report = package(round)
+
+    def texts(value, key=None):
+        if isinstance(value, dict):
+            return [part for name, item in value.items() if name != "file_version_id" for part in texts(item, name)]
+        if isinstance(value, list):
+            return [part for item in value for part in texts(item)]
+        return [str(value)]
+
+    written = " ".join(texts(report))
+    assert not any(fid in written for fid in NAMES) and "rule-" not in written and "round" not in written
+    assert json.loads(json.dumps(report, ensure_ascii=False)) == report
+
+
+def test_the_package_report_lists_each_item_of_the_rounds_opinion_in_its_words():
+    # Convention 4: the same frozen round and file rows as the Feishu Project opinion (labels and confirmed facts
+    # included) give, item by item, the same numbers, problems, places and fixes.
+    seen = [PLAN, CHART]
+    round = frozen(
+        [target(PLAN, [("CP:1", "件号"), ("CP:2", "频次"), ("CP:3", "签字")]), target(CHART, [("PFD:1", "工序号"), ("PFD:2", "签字")]), reference(DRAWING)],
+        [
+            result(PLAN, "CP:1", "NG", points=[blank(PLAN, "件号", cell(PLAN, "B1")), blank(PLAN, "版本", cell(PLAN, "B5"))], sources=[cell(PLAN, "B1")], severity="B"),
+            result(PLAN, "CP:2", "NG", suggestions="频次写成每天", sources=[cell(PLAN, "D2")], severity="A"),
+            result(PLAN, "CP:3", "UNABLE", sources=[cell(PLAN, "F9")]),
+            result(CHART, "PFD:1", "NG", points=[needs("采购件质量计划（PGQP1）", seen, "L120-01")]),
+            result(CHART, "PFD:2", "PASS"),
+        ],
+        unmapped=[(CHART, "封面缺少版本号")],
+    )
+    round["fact_results"] = []
+    labels = {PLAN: "控制计划（第 2 版）.xlsx"}
+    files = rows(round, labels)
+    audits = round_file_audits(round, {item["file_version_id"] for item in round["inputs"]}, for_report=True)
+    opinion = build_opinion(number=1, audits=audits, files=files, round_inputs=round["inputs"], customer="UAES", execution=round["execution"])
+    report = package(round, labels=labels)
+
+    listed = {}
+    for group in report["details"]:
+        for clause in group["clauses"]:
+            for row in clause["rows"]:
+                listed[row["number"], group["file_version_id"]] = (row["problem"], clause["fix"] or row["fix"], row["location"])
+    expected = {(row.number, group.file_version_id): (row.problem, row.fix, row.location) for group in opinion.sheet.groups if group.kind == "file" for row in group.rows if isinstance(row, Row)}
+    assert expected and {key: value for key, value in listed.items() if key in expected} == expected
+    # Every number of the opinion is in the package report, and nothing else.
+    numbers = {row.number for group in opinion.sheet.groups for row in group.rows if not isinstance(row, SeeAlso)}
+    assert numbers == {number for number, _fid in listed} | {row["number"] for row in report["missing"]["documents"]}
+    missing = [group for group in opinion.sheet.groups if group.kind == "missing"]
+    assert [(row["number"], row["problem"], row["fix"]) for row in report["missing"]["documents"]] == [(row.number, row.problem, row.fix) for group in missing for row in group.rows]
+    assert [(row["number"], row["file"], row["location"], row["check"]) for row in report["checks"]] == [(check.number, check.file, check.location, check.check) for check in opinion.sheet.checks]
+    # A file is named as its opinion names it; its report keeps the original's name, as the report itself is named.
+    assert [entry["name"] for entry in report["files"]][:2] == ["控制计划（第 2 版）.xlsx", "过程流程图.pdf"]
+    assert report["files"][0]["report"]["filename"] == "控制计划.xlsx-审核报告.pdf"
+    assert report["counts"]["fixes"] + report["counts"]["missing"] == len(numbers)
+
+
+def test_each_files_figures_count_the_same_outcomes_as_its_findings_with_confirmed_facts_and_results_without_a_clause():
+    # #385 content2-1: the figures of table 2-1 and the problem table come from one set of clause outcomes, the facts
+    # the round's frozen opinion counted included; an NG result that names no clause is one NG of its file.
+    round = frozen(
+        [target(PLAN, [("CP:1", "件号"), ("CP:2", "签字"), ("CP:3", "日期"), ("CP:4", "频次")]), target(CHART, [("PFD:1", "工序号")]), target(MSA, [("MSA:1", "分析")])],
+        [
+            result(PLAN, "CP:1", "NG", points=[blank(PLAN, "件号", cell(PLAN, "B1")), unread("图号", cell(PLAN, "C1"))], sources=[cell(PLAN, "B1"), cell(PLAN, "C1")], severity="B"),
+            result(PLAN, "CP:2", "UNABLE", sources=[cell(PLAN, "B2")]),
+            result(PLAN, "CP:3", "UNABLE", sources=[cell(PLAN, "B3")]),
+            result(PLAN, "CP:4", "UNABLE", sources=[cell(PLAN, "B4")]),
+            result(CHART, "PFD:1", "PASS"),
+            result(MSA, "MSA:1", "UNABLE"),
+        ],
+        unmapped=[(CHART, "封面缺少版本号")],
+    )
+    machine = package(round)
+    round["fact_results"] = dict([fact(PLAN, "CP:2", "NG", "人工确认原件：签字栏为空"), fact(PLAN, "CP:3", "PASS", "人工确认原件：日期已填写"), fact(MSA, "MSA:1", "PASS", "人工确认原件：分析完整")])
+    report = package(round)
+    targets = [entry for entry in report["files"] if entry["role"] == "target"]
+    assert sum(entry["ng"] for entry in targets) == report["counts"]["findings"] == 3
+    for entry in targets:
+        listed = [row for row in report["findings"] if row["file_version_id"] == entry["file_version_id"]]
+        assert entry["ng"] == len(listed) and (entry["conclusion"] == "NG") == bool(listed), entry["name"]
+    # A file a fact settled is marked: its own report, frozen with the machine result, counts it otherwise.
+    assert [(entry["name"], entry["conclusion"], entry["rating"], entry["ng"], entry["pending"], entry["facts"]) for entry in targets] == [
+        ("控制计划.xlsx", "NG", "不通过", 2, 1, True),
+        ("过程流程图.pdf", "NG", "不通过", 1, 0, False),
+        ("测量系统分析.xlsx", "PASS", "通过", 0, 0, True),
+    ]
+    assert report["missing"]["pending"] == 1 == sum(entry["pending"] for entry in targets)
+    # Facts say why such a file's figures are not its report's; nothing else does.
+    assert not any(entry["differs"] for entry in report["files"])
+    assert [(entry["conclusion"], entry["ng"], entry["pending"], entry["facts"]) for entry in machine["files"]] == [("NG", 1, 3, False), ("NG", 1, 0, False), ("待审核", 0, 1, False)]
+    assert sum(entry["ng"] for entry in machine["files"]) == machine["counts"]["findings"] == 2
+    # #385 content2-3: a finding's items and its checks apart, and who acts on each.
+    by_clause = {row["clause"]: row for row in report["findings"]}
+    plan = by_clause["CP:1"]
+    assert plan["fixes"] and plan["checks"] and all("-S" not in number for number in plan["fixes"]) and all("-S" in number for number in plan["checks"])
+    assert {row["number"] for row in report["checks"]} >= set(plan["checks"])
+    assert [cells[4:] for cells in problem_cells(report) if cells[2] == "CP:1 · 件号"] == [("、".join(plan["fixes"]), "、".join(plan["checks"]), "供应商；审核员核对")]
+    assert [cells[4:] for cells in problem_cells(report) if cells[2] == "CP:2 · 签字"] == [("、".join(by_clause["CP:2"]["fixes"]), "—", "供应商")]
+    # A fact that settles the only open clause leaves nothing 待审核 beside a conclusion with nothing to check.
+    alone = frozen([target(MSA, [("MSA:1", "分析")])], [result(MSA, "MSA:1", "UNABLE")])
+    alone["fact_results"] = dict([fact(MSA, "MSA:1", "PASS", "人工确认原件：分析完整")])
+    settled = package(alone)
+    assert (settled["conclusion"], settled["counts"]["checks"], settled["missing"]["pending"], settled["files"][0]["conclusion"]) == ("PASS", 0, 0, "PASS")
+
+
+def test_a_file_names_the_report_its_round_made_and_says_where_its_figures_are_not_that_reports():
+    # #385 content3-1: a round that ended before today's rules made no report for a file with a clause without a
+    # verdict (before 2026-11-11), and froze a PASS with such a clause as 待审核; a backfill reads what it made.
+    round = frozen(
+        [target(PLAN, [("CP:1", "件号"), ("CP:2", "签字")]), target(CHART, [("PFD:1", "工序号"), ("PFD:2", "签字")]), target(MSA, [("MSA:1", "分析")])],
+        [result(PLAN, "CP:1", "PASS"), result(PLAN, "CP:2", "UNABLE"), result(CHART, "PFD:1", "PASS"), result(CHART, "PFD:2", "UNABLE"), result(MSA, "MSA:1", "UNABLE")],
+    )
+    today = made(round)
+    assert set(today) == {PLAN, CHART, MSA}
+    # The control plan's report as it was frozen then: the machine conclusion, no outcomes.
+    then = deepcopy(round_file_audits(round, set(NAMES), for_report=True)[PLAN])
+    then.update(conclusion="UNKNOWN", confirmed_conclusion=None)
+    for check in then["checks"]:
+        del check["outcome"]
+    reports = {PLAN: file_summary({"audit": then, "precheck_warnings": []}), MSA: today[MSA]}
+    assert reports[PLAN] == {"conclusion": "待审核", "rating": "待审核", "ng": 0, "pending": 1, "warnings": 0}
+    round["fact_results"] = dict([fact(MSA, "MSA:1", "PASS", "人工确认原件：分析完整")])
+    report = package(round, reports=reports)
+    files = report["files"]
+    assert [(entry["name"], entry["report"]["filename"], entry["conclusion"], entry["rating"], entry["pending"], entry["facts"], entry["differs"]) for entry in files] == [
+        ("控制计划.xlsx", "控制计划.xlsx-审核报告.pdf", "PASS", "通过", 1, False, True),
+        ("过程流程图.pdf", None, "PASS", "通过", 1, False, False),
+        ("测量系统分析.xlsx", "测量系统分析.xlsx-审核报告.pdf", "PASS", "通过", 0, True, False),
+    ]
+    # Never a report the round did not make: the file is listed with why it has none.
+    assert report["missing"]["no_result"] == [{"name": "过程流程图.pdf", "reason": "这一轮结束时没有为它生成单份报告。"}]
+    assert file_cells(files[1])[-1] == "无正式报告：这一轮结束时没有为它生成单份报告。"
+    note = files_note(report)
+    assert note.startswith("没有标注的文件，结论、总评和各项计数与该文件单份报告的第一章一致；标「已按确认的原件事实计数」的，")
+    assert "标「与单份报告的数字不同」的，本表按本轮的结果计数，单份报告是本轮结束时按当时的口径生成的；" in note
+    # A round that ends today made a report for each of them, counted as the package counts it: nothing is marked.
+    del round["fact_results"]
+    fresh = package(round)
+    assert [(entry["report"]["filename"] is not None, entry["facts"], entry["differs"]) for entry in fresh["files"]] == [(True, False, False)] * 3
+    assert fresh["missing"]["no_result"] == [] and files_note(fresh).startswith("结论、总评和各项计数与该文件单份报告的第一章一致；「不符合」")
+
+
+def test_a_backfilled_report_never_claims_its_rows_read_as_the_file_reports_written_before_it():
+    # r4content-1: a round that ended under earlier rules wrote its file reports' conclusions and ratings its own way,
+    # which recounting the frozen content cannot see; made at completion, the two are written by the same code.
+    round = frozen([target(PLAN, [("CP:1", "签字")]), target(CHART, [("PFD:1", "工序号")])], [result(PLAN, "CP:1", "NG", severity="C"), result(CHART, "PFD:1", "PASS")])
+    backfilled = package(round, backfilled=True)
+    assert backfilled["backfilled"] is True and not any(entry["differs"] or entry["facts"] for entry in backfilled["files"])
+    note = files_note(backfilled)
+    assert note.startswith("本报告在这一轮结束后补生成，各文件按本轮的结果计数；单份报告是本轮结束时按当时的口径写的，结论和总评的写法可能与本表不同；「不符合」")
+    assert "一致" not in note.split("；「不符合」")[0]
+    assert files_note(package(round)).startswith("结论、总评和各项计数与该文件单份报告的第一章一致；")
+
+
+def test_a_file_whose_audit_failed_in_a_finished_round_has_no_figures_unless_it_has_an_ng():
+    # #385 content3-2: a file the Worker could not run reads as a round that did not run to its end, never as 待审核
+    # with nothing 待审核; one with an NG keeps its NG. #385 content3-3: a precheck warning keeps its own number.
+    warning = {"file_version_id": CHART, "number": "W-01", "code": "W02", "title": "字段为空或未识别", "location": "过程流程图.pdf", "evidence": "(空)", "problem": "未识别到图号。"}
+    warning["action"] = "在表头填写图号"
+    round = frozen(
+        [target(PLAN, [("CP:1", "件号"), ("CP:2", "签字")]), target(CHART, [("PFD:1", "工序号")]), target(MSA, [("MSA:1", "分析"), ("MSA:2", "签字")])],
+        [result(PLAN, "CP:1", "PASS"), result(PLAN, "CP:2", "UNABLE"), result(MSA, "MSA:1", "NG", suggestions="分析缺失", severity="B"), result(MSA, "MSA:2", "ERR")],
+    )
+    round["findings"].append({"item_key": f"{CHART}:execution", "item": "", "status": "ERR", "suggestions": "", "review": None, "locator": {"file_version_id": CHART}})
+    precheck = {"precheck": {"warnings": [warning]}}
+    report = package(round, precheck=precheck)
+    assert report["execution"] == "completed" and report["conclusion"] == "NG"
+    assert [file_cells(entry)[2:7] for entry in report["files"]] == [
+        ("PASS", "通过", "0", "1", "0"),
+        ("未取得完整结果", "未取得完整结果", "—", "—", "1"),
+        ("NG", "不通过", "1", "0", "0"),
+    ]
+    assert report["missing"]["pending"] == 1
+    assert [row["name"] for row in report["missing"]["no_result"]] == ["过程流程图.pdf", "测量系统分析.xlsx"]
+    # The warning is no item of the opinion: under 整改项 only the opinion's numbers.
+    assert problem_cells(report)[-1] == ("C", "过程流程图.pdf", "预检 W-01 · 字段为空或未识别", "未识别到图号。", "—", "—", "供应商")
+    items = {number for finding in report["findings"] for number in finding["fixes"]}
+    assert items and all(cells[4] == "—" or set(cells[4].split("、")) <= items for cells in problem_cells(report))
+
+
+def test_unnumbered_historical_precheck_warnings_are_numbered_sequentially_across_files():
+    warnings = [
+        {"file_version_id": PLAN, "code": "W01", "title": "表头缺项", "location": "控制计划.xlsx", "evidence": "(空)", "problem": "未识别版本。"},
+        {"file_version_id": CHART, "code": "W02", "title": "字段为空", "location": "过程流程图.pdf", "evidence": "(空)", "problem": "未识别图号。"},
+    ]
+    round = frozen([target(PLAN, [("CP:1", "件号")]), target(CHART, [("PFD:1", "工序号")])], [result(PLAN, "CP:1", "PASS"), result(CHART, "PFD:1", "PASS")])
+    report = package(round, precheck={"precheck": {"warnings": warnings}})
+    assert [(row["number"], row["file"]) for row in report["warnings"]] == [("W-01", "控制计划.xlsx"), ("W-02", "过程流程图.pdf")]

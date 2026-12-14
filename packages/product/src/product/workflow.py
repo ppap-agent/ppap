@@ -806,18 +806,21 @@ def project(task_id: str, state: dict, facts: dict) -> dict:
             "conclusion": audit.get("conclusion"),
             "progress": audit.get("progress"),
             "completion_estimate": audit.get("completion_estimate"),
+            # The round's package report (#385), told apart from the files' reports.
+            "package_report": package_standing(audit.get("package_report")),
         }
     if price:
         result["quote"] = price
-    result["summary"] = summary(phase, result, found)
+    result["summary"] = summary(phase, result, found, signed=(facts.get("signoff") or {}).get("state") == "signed")
     return {"phase": phase, "result": result, "issues": found, "next": next_action(task_id, phase, found, price, facts), "available_actions": available_actions(task_id, phase, state, facts)}
 
 
 CONCLUSIONS = {"PASS": "符合", "NG": "不符合", "UNKNOWN": "有待人工审核的项", "ERROR": "未完成（有检查项没有检查完）"}
 
 
-def summary(phase: str, result: dict, found: list[dict]) -> str:
-    """Where the task stands, in the user's words, to be said as it is: no IDs, codes or field names."""
+def summary(phase: str, result: dict, found: list[dict], *, signed: bool) -> str:
+    """Where the task stands, in the user's words, to be said as it is: no IDs, codes or field names. `signed`: its
+    round is signed off."""
     files = result["files"]
     kept = [line for line in files if line["state"] not in {"excluded", "duplicate"}]
     blocking = sum(1 for issue in found if issue["blocking"])
@@ -843,19 +846,49 @@ def summary(phase: str, result: dict, found: list[dict]) -> str:
     if phase == "auditing":
         return f"正在审核：已完成 {progress.get('completed', 0)}/{progress.get('total', len(kept))} 份。"
     conclusion = CONCLUSIONS.get(audit.get("conclusion") or "", "尚无结论")
-    return f"审核已结束，结论：{conclusion}。" + _reports_text([line["report"] for line in files if line.get("report")]) + tail
+    reports = reports_text(audit.get("package_report"), [line["report"] for line in files if line.get("report")], conclusion=audit.get("conclusion"), signed=signed)
+    return f"审核已结束，结论：{conclusion}。" + reports + tail
 
 
-def _reports_text(states: list[str]) -> str:
-    """What the reports are doing, never a 0 that only means "not yet"."""
+PACKAGE_STATES = {"ready": "整包审核报告已就绪", "failed": "整包审核报告生成失败", "pending": "整包审核报告生成中", "generating": "整包审核报告生成中"}
+
+
+def backfill_on_open(conclusion: str | None, *, signed: bool) -> str:
+    """What a round that ended before package reports (#385) says of its package report: only what waits for it. An
+    unsigned round's signing and its Feishu report document wait for it; a signed one's document only. A round with a
+    technical error is never signed or delivered (`round_has_errors`), so nothing waits for it there."""
+    made = "这一轮还没有整包审核报告，在网页打开它的审核报告页会生成一次，不收费"
+    if conclusion == "ERROR":
+        return made + "。"
+    return made + ("；生成后才能交付飞书报告文档。" if signed else "；生成后才能签发和交付飞书报告文档。")
+
+
+def package_standing(package: dict | None) -> dict | None:
+    """The round's package report as a client reads it: its state, and whether opening its report page in the Web makes
+    it (a round that ended before package reports, #385). None for a task with no round yet."""
+    if not package:
+        return None
+    return {"state": package.get("state"), "backfill_on_open": bool(package.get("backfill_allowed"))}
+
+
+def reports_text(package: dict | None, states: list[str], *, conclusion: str | None, signed: bool) -> str:
+    """What the reports are doing: the round's package report (its `package_standing`) on its own, then the files'
+    reports; never a 0 that only means "not yet". `conclusion` and `signed` are the round's, which say what its package
+    report holds up."""
+    said = []
+    if package:
+        if package.get("backfill_on_open"):
+            said.append(backfill_on_open(conclusion, signed=signed).removesuffix("。"))
+        else:
+            said.append(PACKAGE_STATES.get(package.get("state") or "", "这一轮没有整包审核报告"))
     ready, failed = states.count("ready"), states.count("failed")
-    if not states:
-        return ""
-    if ready + failed < len(states):
-        return f"报告生成中（已完成 {ready}/{len(states)}）。"
-    if failed:
-        return f"{ready} 份报告已生成，{failed} 份生成失败。"
-    return f"{ready} 份报告已生成。"
+    if states and ready + failed < len(states):
+        said.append(f"逐文件报告生成中（已完成 {ready}/{len(states)}）")
+    elif failed:
+        said.append(f"逐文件报告已就绪 {ready} 份，生成失败 {failed} 份")
+    elif states:
+        said.append(f"逐文件报告已就绪 {ready} 份")
+    return "；".join(said) + "。" if said else ""
 
 
 def _file_lines(state: dict, facts: dict) -> list[dict]:
@@ -934,11 +967,13 @@ def available_actions(task_id: str, phase: str, state: dict, facts: dict) -> lis
     if phase == "completed":
         actions.append({"tool": "get_results", "arguments": {"task_id": task_id}, "summary": "读取审核结论和检查项。"})
         actions.append({"tool": "record_review", "summary": "记录人工复核，机器结论不被覆盖。"})
-        if (facts.get("audit") or {}).get("conclusion") != "ERROR":
+        audit = facts.get("audit") or {}
+        # A round without its package report yet is delivered and signed once opening its report page has made it (#385).
+        made = not (audit.get("package_report") or {}).get("backfill_allowed")
+        if audit.get("conclusion") != "ERROR" and made:
             # A round with unfinished checks has no report to deliver.
             actions.append({"tool": "publish_report", "arguments": {"task_id": task_id}, "summary": "把审核结果交付到飞书；需要用户同意。"})
-        audit = facts.get("audit") or {}
-        if (facts.get("signoff") or {}).get("state") == "unsigned" and audit.get("conclusion") != "ERROR" and (audit.get("creator") or {}).get("mine"):
+        if (facts.get("signoff") or {}).get("state") == "unsigned" and audit.get("conclusion") != "ERROR" and (audit.get("creator") or {}).get("mine") and made:
             # Signing is the person's own, in the Web; only proposed when the user asks for it (#357).
             actions.append({"tool": "sign_round", "arguments": {"task_id": task_id}, "summary": "签发这一轮的结论；由用户本人在网页完成。"})
         actions.append({"tool": "prepare_audit", "arguments": {"follows_task_id": task_id}, "summary": "供应商补件后，对新的资料复审并关联这一次。"})

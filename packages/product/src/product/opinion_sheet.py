@@ -18,8 +18,8 @@ reader needs to judge, numbered ``k-Sn``. Within a file items follow their place
 page; paragraph before table), not their level. An item is numbered in the file that raised it (the first, when several
 did) with that file's places first; every other audited file it raised or has a place in says 「另见」. Supplier items
 are only the verified diagnostic actions (``documents.diagnostic_actions``, which words their ``problem`` and ``fix``
-itself), merged by their obligation key with the highest level kept (INV-05, INV-07, INV-08; the level is no longer
-shown or used to sort); an NG clause without one keeps its own item with the checker's words and the static
+itself), merged by their obligation key (INV-05, INV-07; a level is neither shown nor used to sort: the package
+report shows each finding's own); an NG clause without one keeps its own item with the checker's words and the static
 ``GENERIC_FIX``, never a clause sentence sliced into a fix or a fix read back from prose. Beyond that only what is certainly one thing is merged: a missing document by its exact name and part number,
 and the same clause with the same words on the same places raised by several files of one type (a batch-level
 finding), once, in the first file; the same goes for the SQE's checks, never on a clause's fallback words alone. A
@@ -37,15 +37,14 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from audit.fact_questions import shares_batch_answer
-from documents.diagnostic_actions import SQE_ACTIONS, diagnostic_is_complete
-from documents.location import location_label
+from documents.diagnostic_actions import diagnostic_is_complete, reviewer_actions
+from documents.location import cell_key, file_places, place_label
 
 from product.customers import by_key, find, input_type, type_names
 from product.precheck import type_code
 
 CONCLUSION_LABELS = {"NG": "不符合", "UNKNOWN": "待审核", "PASS": "符合"}
 SUPPLIER_ACTIONS = frozenset({"supply", "complete_field", "verify"})
-LEVELS = ("A", "B", "C", None)
 GENERIC_FIX = "按依据条款修改后重新提交。"
 INCOMPLETE_NOTE = "本条还有其他要求，改好后会一并重新判定。"
 LEAD = "请在对应的附件栏更新文件后重新提交。"
@@ -112,6 +111,25 @@ class Sheet:
 
 
 @dataclass(frozen=True)
+class Projection:
+    """One round's items whether or not it ran to its end, for the opinion and the package report. ``conclusion`` is
+    NG / UNKNOWN / PASS, or INCOMPLETE for a round whose execution failed: it has no items, as its opinion has none,
+    and ``unfinished`` names its files that have no result. ``files`` is every audited file as (file version, name,
+    document type) in the order the sheet groups them. What the records never show: ``findings``, every (file
+    version, clause id) an item (by number) stands for, an NG result that names no clause with the clause ""; and
+    ``locations``, where an item is read from each file it fixes, (number, file version) -> location, as
+    ``Row.location`` is read from the group's own file."""
+
+    conclusion: str
+    sheet: Sheet
+    counts: dict[str, int]
+    unfinished: tuple[str, ...]
+    files: tuple[tuple[str, str, str], ...]
+    findings: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    locations: dict[tuple[str, str], str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class Opinion:
     """One round's opinion. ``conclusion`` is NG / UNKNOWN / PASS, or INCOMPLETE, which is never written to the field;
     ``summary`` is its first line; ``markdown`` the supplier's record (「PPAP 审核意见」) and ``checks_markdown`` the
@@ -150,7 +168,6 @@ class _Item:
     texts: list[str] = field(default_factory=list)
     actions: list = field(default_factory=list)
     bases: list = field(default_factory=list)
-    level: str | None = None
     order: tuple = ()
     # Set when the items are listed (``_sheet``): this item says 「本条还有其他要求」.
     incomplete: bool = False
@@ -168,6 +185,8 @@ class _Item:
     named: list[str] = field(default_factory=list)
     # Only the same text field and frozen prompt can share an answer across originals.
     batch_question: tuple[str, str] | None = None
+    # (file version, clause id) of every result behind the item.
+    findings: list[tuple[str, str]] = field(default_factory=list)
 
     def add(self, attribute: str, values: Iterable) -> _Item:
         bucket = getattr(self, attribute)
@@ -229,21 +248,6 @@ def _sentence(text: str) -> str:
     return text if text.endswith(("。", "！", "？")) else text.rstrip("；") + "。"
 
 
-def _place(locator: object) -> str | None:
-    """A location people find without technical words: a sheet and cell, a page, or the whole file."""
-    if not isinstance(locator, dict):
-        return None
-    kind = locator.get("kind")
-    try:
-        if kind in {"pdf_page", "pdf_block", "pdf_cell"}:
-            return f"第 {int(locator['page'])} 页"
-        if kind == "file_version":
-            return "整份文件"
-        return location_label(locator)
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
 def _clause_number(clause_id: object) -> str:
     text = _clean(clause_id)
     number = re.fullmatch(r"[^:：]+[:：](\d+)", text)
@@ -302,13 +306,13 @@ class _Round:
     def places(self, fid: str, sources: Iterable[dict]) -> list[str]:
         """Every located source once; places in another file than the item's are prefixed with that file's name (the
         item's own file is named by the group it is listed in)."""
-        found = [(str(source.get("file_version_id")), place) for source in sources if isinstance(source, dict) and (place := _place(source.get("locator")))]
+        found = [(str(source.get("file_version_id")), place) for source in sources if isinstance(source, dict) and (place := place_label(source.get("locator")))]
         return list(dict.fromkeys(place if file == fid else f"{self.name(file)} {place}" for file, place in found))
 
     @staticmethod
     def sites(sources: Iterable[dict]) -> list[tuple[str, dict]]:
         """The located sources ``places`` names, as (file id, locator)."""
-        return [(str(source.get("file_version_id")), source["locator"]) for source in sources if isinstance(source, dict) and _place(source.get("locator"))]
+        return [(str(source.get("file_version_id")), source["locator"]) for source in sources if isinstance(source, dict) and place_label(source.get("locator"))]
 
 
 def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _Item]]:
@@ -321,8 +325,6 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
             if check.get("outcome") != "NG":
                 continue
             clause = str(check["rule_item"]["id"])
-            semantic = _semantic(check)
-            level = semantic.get("severity") if semantic.get("severity") in LEVELS[:3] else None
             order = (round.index[fid], index)
             actions = [action for action in check.get("diagnostic_actions", ()) if action.get("action_kind") in SUPPLIER_ACTIONS]
             rows = []
@@ -353,17 +355,16 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
                         row.add("unfinished", [f"{fid}:{clause}"])
             for row in rows:
                 if not row.order:
-                    row.order, row.level = order, level
+                    row.order = order
                     items.append(row)
-                elif LEVELS.index(level) < LEVELS.index(row.level):
-                    row.level = level  # A shared obligation takes the most urgent level among its clauses (INV-08).
                 row.order = min(row.order, order)
-                row.add("bases", [round.basis(fid, check["rule_item"])])
+                row.add("bases", [round.basis(fid, check["rule_item"])]).add("findings", [(fid, clause)])
         for finding in audit.get("unmapped_findings", ()):
             if finding.get("status") == "NG":
                 text = _clean(finding.get("suggestions")) or "不符合条款要求"
                 order = (round.index[fid], len(audit["checks"]))
-                items.append(round.item(fid, texts=[text], actions=[GENERIC_FIX], order=order))
+                # A result that names no clause is still one of the file's findings (INV-01).
+                items.append(round.item(fid, texts=[text], actions=[GENERIC_FIX], order=order, findings=[(fid, "")]))
     return sorted(items, key=lambda item: item.order), owners
 
 
@@ -394,8 +395,9 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
         for check in audit["checks"]:
             outcome = check.get("outcome")
             basis = round.basis(fid, check["rule_item"])
+            found = [(fid, str(check["rule_item"]["id"]))]
             if outcome in {"ERR", "running"}:
-                failed.append(round.item(fid, actions=[basis.check()], bases=[basis]))
+                failed.append(round.item(fid, actions=[basis.check()], bases=[basis], findings=found))
                 continue
             semantic = _semantic(check)
             is_v2 = semantic.get("diagnostic_schema_version") == "2"
@@ -410,13 +412,7 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 questions = [q for q in baseline.get("fact_questions") or () if isinstance(q, dict) and (q.get("file_version_id"), q.get("field")) not in answered]
             prompts = [_clean(question.get("prompt")) for question in questions]
             actions = list(check.get("diagnostic_actions", ()))
-            gaps = [
-                action
-                for action in actions
-                if action.get("action_kind") in SQE_ACTIONS
-                and action.get("kind") not in {"diagnostic_unavailable", "execution_failed"}
-                and not (action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and _owner(owners, action) is not None)
-            ]
+            gaps = [action for action in reviewer_actions(actions) if not (action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and _owner(owners, action) is not None)]
             if outcome not in {"UNABLE", "uncovered"} and not (outcome == "NG" and (any(prompts) or gaps)):
                 continue
             waits = [owner for action in actions if action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and (owner := _owner(owners, action))]
@@ -432,7 +428,7 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             if (is_v2 and gaps) or not asking:
                 # What the checker could not decide says what to look at (reread, clarify, an unresolved prerequisite);
                 # without it, the clause alone.
-                row = round.item(fid, actions=[_clean(action["instruction"]) for action in gaps] or [basis.check()], bases=[basis])
+                row = round.item(fid, actions=[_clean(action["instruction"]) for action in gaps] or [basis.check()], bases=[basis], findings=found)
                 sources = [source for action in gaps for source in action.get("sources", ())] or check.get("evidence", ())
                 customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
                 if not asking:
@@ -445,9 +441,9 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 shared = (question["field"], question["prompt"]) if shares_batch_answer(question) else None
                 parts.setdefault(shared, []).append((question, prompt))
             for shared, part in parts.items():
-                row = round.item(fid, actions=[prompt for _question, prompt in part], bases=[basis], batch_question=shared)
+                row = round.item(fid, actions=[prompt for _question, prompt in part], bases=[basis], batch_question=shared, findings=found)
                 # A question says where to look: its own place, not every cell the checker read on the way.
-                asked = [question for question, _prompt in part if _place(question.get("locator"))]
+                asked = [question for question, _prompt in part if place_label(question.get("locator"))]
                 sources = asked or [*check.get("evidence", ()), *questions]
                 customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
         unmapped = audit.get("unmapped_findings", ())
@@ -464,13 +460,11 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
 
 
 def _absorb(kept: _Item, other: _Item, *, words: bool = True) -> None:
-    """``other`` is the same thing as ``kept``: one item, every file, place, clause and level of both kept (INV-01, INV-08)."""
+    """``other`` is the same thing as ``kept``: one item, every file, place and clause of both kept (INV-01)."""
     kept.add("files", other.files).add("fids", other.fids).add("locations", other.locations).add("sites", other.sites)
-    kept.add("bases", other.bases).add("rechecks", other.rechecks).add("part_files", other.part_files).add("unfinished", other.unfinished)
+    kept.add("bases", other.bases).add("rechecks", other.rechecks).add("part_files", other.part_files).add("unfinished", other.unfinished).add("findings", other.findings)
     if words:
         kept.add("texts", other.texts).add("actions", other.actions)
-    if LEVELS.index(other.level) < LEVELS.index(kept.level):
-        kept.level = other.level
     kept.order = min(kept.order, other.order) if kept.order and other.order else kept.order or other.order
 
 
@@ -521,17 +515,6 @@ def _same_document(items: list[_Item]) -> list[_Item]:
     return merged
 
 
-def _cell(reference: object) -> tuple[int, int] | None:
-    """(row, column) of a cell reference such as "$AA$12"; columns count as numbers, so B comes before AA."""
-    found = re.fullmatch(r"\$?([A-Za-z]+)\$?(\d+)", _clean(reference))
-    if not found:
-        return None
-    column = 0
-    for letter in found.group(1).upper():
-        column = column * 26 + ord(letter) - 64
-    return int(found.group(2)), column
-
-
 def _position(locator: dict, sheets: dict[str, int]) -> tuple[int, int, int, int, int]:
     """Where a locator sits in its file, as five numbers: the whole file first; then a workbook's sheets in ``sheets``
     order, row, column; a PDF's page, the page itself before a paragraph before a table cell; a Word file's paragraphs
@@ -541,7 +524,7 @@ def _position(locator: dict, sheets: dict[str, int]) -> tuple[int, int, int, int
         if kind == "file_version":
             return WHOLE
         if kind in {"xlsx_cell", "xlsx_range"}:
-            cell = _cell(locator["cell" if kind == "xlsx_cell" else "start"])
+            cell = cell_key(locator["cell" if kind == "xlsx_cell" else "start"])
             sheet = sheets.get(str(locator.get("sheet")))
             return (1, sheet, *cell, 0) if cell and sheet is not None else NOWHERE
         if kind == "pdf_page":
@@ -576,80 +559,6 @@ def _in_file_order(items: list[_Item], fid: str) -> list[_Item]:
     return sorted(items, key=key)
 
 
-def _cells(references: Iterable[str]) -> list[str]:
-    """A sheet's cells in reading order (row, then column), each once; a filled block of three or more cells (cells
-    down one column, side by side in one row, or both) as one range 「D78:D80」, 「A6:E10」, as a workbook names it. A
-    reference that is not a cell (a range) keeps its place by its start."""
-    found: dict[str, tuple[int, int] | None] = {}
-    for reference in references:
-        found.setdefault(reference, _cell(reference.split(":", 1)[0]))
-    cells: dict[tuple[int, int], str] = {}
-    for reference, cell in found.items():
-        if cell and ":" not in reference:
-            cells.setdefault(cell, reference)
-    # Rows in a row down each column, then columns side by side with the same rows: blocks (top, bottom, left, right).
-    runs: dict[tuple[int, int], list[int]] = {}
-    for column in sorted({column for _row, column in cells}):
-        rows = sorted(row for row, other in cells if other == column)
-        start = 0
-        for index, row in enumerate(rows):
-            if index + 1 == len(rows) or rows[index + 1] != row + 1:
-                runs.setdefault((rows[start], row), []).append(column)
-                start = index + 1
-    entries: list[tuple[tuple[int, int], str]] = []
-    for (top, bottom), columns in runs.items():
-        left = 0
-        for index, column in enumerate(columns):
-            if index + 1 < len(columns) and columns[index + 1] == column + 1:
-                continue
-            first, last = columns[left], column
-            if (bottom - top + 1) * (last - first + 1) >= 3:
-                entries.append(((top, first), f"{cells[(top, first)]}:{cells[(bottom, last)]}"))
-            else:
-                entries += [((row, each), cells[(row, each)]) for row in range(top, bottom + 1) for each in range(first, last + 1)]
-            left = index + 1
-    entries += [(cell, reference) for reference, cell in found.items() if cell and ":" in reference]
-    return [reference for _key, reference in sorted(entries)] + [reference for reference, cell in found.items() if not cell]
-
-
-def _pages(pages: Iterable[int]) -> str:
-    """「第 1、3～5 页」: three or more pages in a row as a span."""
-    numbers = sorted(set(pages))
-    parts: list[str] = []
-    start = 0
-    for index, page in enumerate(numbers):
-        if index + 1 < len(numbers) and numbers[index + 1] == page + 1:
-            continue
-        run = numbers[start : index + 1]
-        parts += [f"{run[0]}～{run[-1]}"] if len(run) >= 3 else [str(number) for number in run]
-        start = index + 1
-    return f"第 {'、'.join(parts)} 页"
-
-
-def _file_places(locators: Iterable[dict]) -> str:
-    """One file's places with each sheet named once: 「工作表「CP」C3、D12、工作表「封面」A1」, 「第 1、3 页」. Sheets, the
-    pages and any other place keep the order they first come up in."""
-    units: dict[tuple[str, str], list] = {}
-    for locator in locators:
-        kind = locator.get("kind")
-        if kind == "xlsx_cell" or kind == "xlsx_range":
-            reference = _clean(locator.get("cell")) if kind == "xlsx_cell" else f"{_clean(locator.get('start'))}:{_clean(locator.get('end'))}"
-            units.setdefault(("sheet", str(locator.get("sheet"))), []).append(reference)
-        elif kind in {"pdf_page", "pdf_block", "pdf_cell"}:
-            units.setdefault(("pages", ""), []).append(int(locator["page"]))
-        elif place := _place(locator):
-            units.setdefault(("other", place), [])
-    parts = []
-    for (kind, name), values in units.items():
-        if kind == "sheet":
-            parts.append(f"工作表「{name}」" + "、".join(_cells(values)))
-        elif kind == "pages":
-            parts.append(_pages(values))
-        else:
-            parts.append(name)
-    return "、".join(parts)
-
-
 def _location(round: _Round, item: _Item, fid: str) -> str:
     """Where the item is, read from the group of file ``fid``: each file's places with each sheet named once, that
     file's first and without its name (the group names it); another file's places after its name, each file apart
@@ -664,7 +573,7 @@ def _location(round: _Round, item: _Item, fid: str) -> str:
         files.setdefault(file, [])
     end = len(round.index)
     order = sorted(files, key=lambda file: (file != fid, round.index.get(file, end)))
-    return "；".join(_file_places(files[file]) if file == fid else " ".join(filter(None, (round.name(file), _file_places(files[file])))) for file in order)
+    return "；".join(file_places(files[file]) if file == fid else " ".join(filter(None, (round.name(file), file_places(files[file])))) for file in order)
 
 
 def _row(round: _Round, number: str, item: _Item, fid: str | None) -> Row:
@@ -685,7 +594,8 @@ def _row(round: _Round, number: str, item: _Item, fid: str | None) -> Row:
         writers = [round.name(file) for file in item.part_files] if part else []
         named = "、".join(writers[:3]) + (f" 等 {len(writers)} 份文件" if len(writers) > 3 else "")
         problem += f"（{users}要用到" + (f"；{named} 写的零件号是 {part}" if writers else "") + "）"
-    return Row(number, _clean(location), _prose(_clean(problem)), _prose(_clean(_sentence(_join(fixes) or GENERIC_FIX))), _clean(basis))
+    fix = _prose(_clean(_sentence(_join(fixes) or GENERIC_FIX)))
+    return Row(number, _clean(location), _prose(_clean(problem)), fix, _clean(basis))
 
 
 def _users(item: _Item) -> str:
@@ -704,8 +614,9 @@ def _file_order(round: _Round) -> dict[str, tuple[int, int]]:
     return {fid: (first[round.codes.get(fid) or fid], round.index[fid]) for fid, _audit in round.audits}
 
 
-def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item]) -> Sheet:
-    """Group, order and number the items once, for every record and view of the round."""
+def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item]) -> tuple[Sheet, dict[str, tuple[tuple[str, str], ...]], dict[tuple[str, str], str]]:
+    """Group, order and number the items once, for every record and view of the round; and, by number, the findings
+    each item stands for and where it is read from every file it fixes (``Projection``)."""
     end = len(round.index)
     rank = _file_order(round)
     last = (end, end)
@@ -744,8 +655,14 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item
     names = list(documents.values())
     targets = {key: f"{documents[key]} · {round.name(owner)}" if owner and names.count(documents[key]) > 1 else documents[key] for key, owner, _items in ordered}
     groups = []
+    findings: dict[str, tuple[tuple[str, str], ...]] = {}
+    locations: dict[tuple[str, str], str] = {}
     for key, owner, items in ordered:
         rows: list[Row | SeeAlso] = [_row(round, numbers[id(item)][0], item, owner) for item in items]
+        for item in items:
+            findings[numbers[id(item)][0]] = tuple(item.findings)
+            for fid in dict.fromkeys(fid for fid, _clause in item.findings):
+                locations[(numbers[id(item)][0], fid)] = _clean(_location(round, item, fid)) if owner else ""
         seen = sorted(also.get(owner, []) if owner else [], key=lambda item: int(numbers[id(item)][0].rsplit("-", 1)[1]))
         rows += [SeeAlso(numbers[id(item)][0], numbers[id(item)][1], targets[numbers[id(item)][1]]) for item in seen]
         groups.append(Group(key, "file" if owner else "missing", documents[key], round.name(owner) if owner else None, tuple(rows), len(items), owner))
@@ -784,7 +701,8 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item
         )
         for index, item in enumerate(sorted_checks, 1)
     )
-    return Sheet(tuple(groups), listed)
+    findings.update((check.number, tuple(item.findings)) for check, item in zip(listed, sorted_checks, strict=True))
+    return Sheet(tuple(groups), listed), findings, locations
 
 
 def sheet_json(sheet: Sheet) -> dict:
@@ -930,6 +848,37 @@ def incomplete_markdown(number: int, files: Sequence[str] = ()) -> str:
     return text + (f"\n没有审完的文件：{'、'.join(inert(name) for name in files)}。\n" if files else "")
 
 
+def project_round(
+    *,
+    number: int,
+    audits: Mapping[str, dict],
+    files: Sequence[dict],
+    round_inputs: Sequence[dict],
+    customer: str,
+    execution: str = "completed",
+) -> Projection:
+    """Round ``number``'s items, numbered once, for every record and report of it; arguments as ``build_opinion``.
+
+    A round whose execution failed is INCOMPLETE: no conclusion and no items (the supplier submits again), only the
+    files that have no result."""
+    round = _Round(audits, files, round_inputs, customer)
+    supplier, owners = _supplier(round)
+    customer_items, technical = _customer_and_technical(round, owners)
+    # Merged once every item is whole (a prerequisite's item has its rechecks): what is certainly one thing, once.
+    supplier = _same_document(_same_across_files(round, supplier))
+    customer_items, technical = _same_across_files(round, customer_items), _same_across_files(round, technical)
+    fixed_files = len({fid for item in supplier if not item.missing for fid in item.fids})
+    counts = {"supplier": len(supplier), "customer": len(customer_items), "technical": len(technical), "files": fixed_files}
+    rank = _file_order(round)
+    audited = tuple((fid, round.name(fid), _clean(round.document(fid))) for fid in sorted(rank, key=rank.__getitem__))
+    if execution == "failed":
+        unfinished = list(dict.fromkeys(fid for item in technical for fid in item.fids)) or round.targets
+        return Projection("INCOMPLETE", Sheet((), ()), counts, tuple(round.name(fid) for fid in unfinished), audited)
+    sheet, findings, locations = _sheet(round, number, supplier, [*customer_items, *technical])
+    conclusion = "NG" if supplier else "UNKNOWN" if customer_items or technical else "PASS"
+    return Projection(conclusion, sheet, counts, (), audited, findings, locations)
+
+
 def build_opinion(
     *,
     number: int,
@@ -945,20 +894,11 @@ def build_opinion(
     their frozen order (removed and reference files included); ``round_inputs`` the round's ``inputs``; ``customer`` the
     chosen rule set (registered key or id); ``execution`` the round's.
     """
-    round = _Round(audits, files, round_inputs, customer)
-    supplier, owners = _supplier(round)
-    customer_items, technical = _customer_and_technical(round, owners)
-    # Merged once every item is whole (a prerequisite's item has its rechecks): what is certainly one thing, once.
-    supplier = _same_document(_same_across_files(round, supplier))
-    customer_items, technical = _same_across_files(round, customer_items), _same_across_files(round, technical)
-    fixed_files = len({fid for item in supplier if not item.missing for fid in item.fids})
-    missing = sum(item.missing for item in supplier)
-    counts = {"supplier": len(supplier), "customer": len(customer_items), "technical": len(technical), "files": fixed_files}
-    if execution == "failed":
-        unfinished = list(dict.fromkeys(fid for item in technical for fid in item.fids)) or round.targets
-        markdown = incomplete_markdown(number, [round.name(fid) for fid in unfinished])
-        return Opinion("INCOMPLETE", incomplete_title(number), markdown, incomplete_markdown(number), counts, None)
-    sheet = _sheet(round, number, supplier, [*customer_items, *technical])
-    conclusion = "NG" if supplier else "UNKNOWN" if customer_items or technical else "PASS"
-    title = _title(number, len(supplier) - missing, missing)
-    return Opinion(conclusion, title, render(sheet, title), render_checks(number, sheet), counts, sheet)
+    projection = project_round(number=number, audits=audits, files=files, round_inputs=round_inputs, customer=customer, execution=execution)
+    if projection.conclusion == "INCOMPLETE":
+        markdown = incomplete_markdown(number, projection.unfinished)
+        return Opinion("INCOMPLETE", incomplete_title(number), markdown, incomplete_markdown(number), projection.counts, None)
+    sheet = projection.sheet
+    missing = sum(group.count for group in sheet.groups if group.kind == "missing")
+    title = _title(number, projection.counts["supplier"] - missing, missing)
+    return Opinion(projection.conclusion, title, render(sheet, title), render_checks(number, sheet), projection.counts, sheet)

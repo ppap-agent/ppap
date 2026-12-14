@@ -262,7 +262,7 @@ class TaskRoundViewTests(unittest.TestCase):
         self.assertIsNone(check["scope_notice"])
 
     def test_writeback_rejects_an_unresolved_cell_and_keeps_a_pdf_page(self):
-        from product.feishu_writeback import report_blocks, writeback_state
+        from product.feishu_writeback import writeback_state
 
         def body(locator: dict) -> dict:
             return {
@@ -305,10 +305,7 @@ class TaskRoundViewTests(unittest.TestCase):
             }
 
         ready = body({"kind": "pdf_page", "page": 3, "region": [0, 12, 400, 700]})
-        report_text = "\n".join(element["text_run"]["content"] for block in report_blocks(ready) for element in (block.get("text") or block.get("bullet") or {}).get("elements", []))
         self.assertEqual(writeback_state(ready), "ready")
-        self.assertIn("第 3 页", report_text)
-        self.assertNotIn("审核结果：PASS", report_text)
         self.assertEqual(writeback_state(body({"kind": "xlsx_cell", "sheet": "过程流程图", "cell": "A0"})), "round_incomplete")
 
     def test_unresolved_coordinates_are_location_gaps_without_changing_the_verdict(self):

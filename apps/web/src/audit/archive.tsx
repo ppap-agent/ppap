@@ -25,7 +25,7 @@ import {useReportPackage} from './report-actions'
 import {ReportPackage} from './report-package'
 import {historyReportReady, historyReportReference, resultKey, readArchiveAddress, writeArchiveAddress, writeArchivePackageAddress, type HistoryEntry} from './archive-contract'
 import {useDocumentTypeLabel, type OriginalRenderer} from './review-content'
-import {sameSnapshot} from './result-projection'
+import {isPackageReference, sameSnapshot} from './result-projection'
 import {readAuditRoute} from './routes'
 import {conclusionLabel, noConclusionLabel, resultTone} from './status-labels'
 import type {ArchiveDocument, ArchiveQuery, AuditArchiveAdapter} from './archive-contract'
@@ -87,7 +87,7 @@ export function AuditArchive({adapter, renderOriginal, onOpenTask, reportAdapter
     if (activeRef.current && readAuditRoute(new URL(location.href)).surface === 'archive') writeArchivePackageAddress(requestId)
   }
   const packaging = useReportPackage(job, commitPackage, reference => {
-    const item = known.current.get(resultKey(reference))
+    const item = isPackageReference(reference) ? undefined : known.current.get(resultKey(reference))
     return Boolean(item && historyReportReady(item.entry) && sameSnapshot(historyReportReference(item.entry), reference) || job?.reports.some(row => sameSnapshot(row, reference)))
   }, reportAdapter)
   async function restorePackage() {
@@ -227,7 +227,7 @@ export function AuditArchive({adapter, renderOriginal, onOpenTask, reportAdapter
     </div>
     {packageReading && <ReadSkeleton label="正在读取打包进度…" kind={job ? 'inline' : 'detail'}/>}
     {packageError && <Alert variant="destructive"><AlertTitle>ZIP 暂不可用</AlertTitle><AlertDescription><p>{packageError}</p><Button variant="outline" size="sm" disabled={packageReading} onClick={() => void restorePackage()}>重新读取 ZIP</Button></AlertDescription></Alert>}
-    <ReportPackage job={job} nameFor={reference => known.current.get(resultKey(reference))?.title || '历史文件'} busy={packaging.packageBusy || downloading || packageReading} onRead={() => void packaging.readPackage()} onDownload={() => void download(true)} onRetry={() => {if (job?.state === 'failed' && job.retry_allowed) void packaging.createPackage(job.reports)}} downloadError={downloadError}/>
+    <ReportPackage job={job} nameFor={reference => isPackageReference(reference) ? '整包审核报告' : known.current.get(resultKey(reference))?.title || '历史文件'} busy={packaging.packageBusy || downloading || packageReading} onRead={() => void packaging.readPackage()} onDownload={() => void download(true)} onRetry={() => {if (job?.state === 'failed' && job.retry_allowed) void packaging.createPackage(job.reports)}} downloadError={downloadError}/>
     {!job && downloadError && <Alert variant="destructive"><AlertTitle>{downloadError}</AlertTitle></Alert>}
   </section>
 }

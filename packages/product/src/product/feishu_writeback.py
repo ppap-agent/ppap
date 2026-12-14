@@ -8,13 +8,11 @@ import time
 import uuid
 import zlib
 from datetime import datetime, timezone
-from typing import cast
 from urllib.parse import quote
 
 from audit.audits import ERR, EXEC_COMPLETED, FINDING_STATUSES, NA, NG, PASS, TARGET, UNABLE
 from audit.models import public_locator
-from audit.rule_coverage import REASON_MANUAL_ONLY, REASON_UNSUPPORTED, unsupported_item_note
-from documents.location import location_label
+from documents.package_pdf import check_cells, conclusion_line, counts_line, file_cells, files_note, finding_cells, level_word, marks, missing_parts, previous_line, scope_line, warning_cells
 
 from product.customers import customer_name
 from product.feishu_drive import OPEN_API
@@ -547,15 +545,6 @@ def _finding_title(row: dict, number: int) -> str:
     return str(clause) + " · " + str(row.get("classification") or "条款")
 
 
-def _published_clause(clauses: object, clause_id: object, text: object) -> bool:
-    return bool(text) and isinstance(clauses, list) and any(isinstance(clause, dict) and clause.get("rule_to_check") == text and (not clause_id or clause.get("id") == clause_id) for clause in clauses)
-
-
-def _semantic_source_text(source: dict) -> str:
-    role = "待审" if source["role"] == TARGET else "参考"
-    return f"来源：{source['filename']}（{role}）；位置：{location_label(source['locator'])}；原文摘录：{source['excerpt']}"
-
-
 MACHINE_FIRST = "机器初审结果，以人工确认和签发为准。"
 
 
@@ -585,10 +574,11 @@ def original_line(original: dict, *, named: bool) -> dict:
     return {"block_type": 2, "text": {"elements": [_text_run(lead), link, _text_run(" · 指纹 " + str(original["fingerprint"]))]}}
 
 
-def report_blocks(round_body: dict, return_url: str = "", customer: str = "", originals: list[dict] | None = None) -> list[dict]:
+def report_blocks(round_body: dict, return_url: str = "", customer: str = "", originals: list[dict] | None = None, *, package: dict) -> list[dict]:
     """Complete report, unlike the brief summary written into a source document. `customer`: the rules the task chose.
-    `originals`: each audited file's frozen report PDF (filename, fingerprint, url), in the round's order; the document
-    names them at the top and attaches them at the end (#359)."""
+    `originals`: the frozen report PDFs (filename, fingerprint, url), in the round's order; the document names them at
+    the top and attaches them at the end (#359). `package`: the round's frozen package report content: the body is its
+    four chapters and the people's review records, in the words of its PDF."""
     state = writeback_state(round_body)
     if state != "ready":
         raise FeishuWritebackError(state)
@@ -602,95 +592,81 @@ def report_blocks(round_body: dict, return_url: str = "", customer: str = "", or
         _text("审核时间（UTC）：" + _audit_clock(round_body)),
         _text("机器结论与人工复核分别记录，人工判断不覆盖原始检查结果。"),
     ]
-    targets = {item["file_version_id"]: item for item in round_body["inputs"] if item.get("role") == TARGET}
-    findings = round_body.get("findings") or []
-    counts = {status: sum(row.get("status") == status for row in findings) for status in (PASS, NG, UNABLE, NA, ERR)}
-    pending = sum(not row.get("review") for row in findings)
-    blocks.extend(
-        [
-            _heading2("本轮摘要"),
-            _text(f"待审资料 {len(targets)} 份；自动检查 {len(findings)} 项：符合 {counts[PASS]}，不符合 {counts[NG]}，无法判断 {counts[UNABLE]}，不适用 {counts[NA]}，技术错误 {counts[ERR]}。"),
-            _text(f"未记录人工复核 {pending} 项。已记录不等于问题已解决，本报告不代表正式批准。"),
-            _text("未自动检查的规则条目会单独列出，不计入机器通过。"),
-        ]
-    )
-    overall_scope = _scope_text(findings)
-    if overall_scope:
-        blocks.append(_text(overall_scope))
-    for _, rows in _group_findings(round_body):
-        for number, row in enumerate(rows, 1):
-            if row.get("status") != "PASS":
-                blocks.append(_bullet(str(row.get("status")) + " · " + _finding_title(row, number) + (" · 已记录复核" if row.get("review") else " · 未记录复核")))
-    coverage = round_body.get("coverage") or {}
-    unsupported = [item for item in coverage.get("rule_items") or [] if isinstance(item, dict) and item.get("coverage") == "unsupported"]
-    if unsupported:
-        blocks.append(_text("未覆盖条款（不计入机器通过）："))
-        for item in unsupported:
-            title = str(item.get("id") or "?") + " · " + str(item.get("category") or "规则条款")
-            reason = item.get("reason")
-            detail = {REASON_MANUAL_ONLY: "无对应内置检查，需人工核对", REASON_UNSUPPORTED: "当前文档类型没有可执行检查器"}.get(cast(str, reason), str(reason or "未自动检查"))
-            blocks.append(_bullet(title + "：" + detail))
-            version = item.get("file_version_id")
-            rule = (targets.get(version) or {}).get("rule") or {}
-            rule_body = rule.get("body") if isinstance(rule, dict) else None
-            clauses = rule_body.get("rules") if isinstance(rule_body, dict) else None
-            if not _published_clause(clauses, item.get("id"), item.get("rule_to_check")) and item.get("rule_to_check"):
-                blocks.append(_text("本轮有效条款：" + str(item["rule_to_check"])))
-    unchecked = [note for note in coverage.get("unchecked") or [] if not any(str(note) == unsupported_item_note(item) for item in unsupported)]
-    if unchecked:
-        blocks.append(_text("未检查范围：" + "；".join(map(str, unchecked))))
-    for name, rows in _group_findings(round_body):
-        blocks.append(_heading2(name))
-        source = targets[_finding_version(rows[0])]
-        rule = source.get("rule") or {}
-        blocks.append(_text("匹配规则：" + str(rule.get("title") or "未记录规则名称")))
-        rule_body = rule.get("body") if isinstance(rule, dict) else None
-        published_clauses = rule_body.get("rules") if isinstance(rule_body, dict) else None
-        if isinstance(published_clauses, list):
-            blocks.append(_text("本轮已发布规则有效正文（条款 ID 与正文；不是原件坐标）："))
-            for clause in published_clauses:
-                if isinstance(clause, dict):
-                    blocks.append(_bullet(str(clause.get("id") or "?") + "：" + str(clause.get("rule_to_check") or "")))
-        for number, row in enumerate(rows, 1):
-            meta = [str(row.get("classification") or "").strip(), str(row.get("priority") or "").strip()]
-            blocks.append(_heading3(str(row["status"]) + " · " + _finding_title(row, number)))
-            if any(meta):
-                blocks.append(_text("分类/优先级：" + " · ".join(part for part in meta if part)))
-            if row.get("suggestions"):
-                blocks.append(_text(str(row["suggestions"])))
-            semantic = _semantic(row)
-            if semantic:
-                clause_id = str(semantic.get("clause_id") or "").strip()
-                rule_text = str(semantic.get("rule_text") or "").strip()
-                if (clause_id or rule_text) and not _published_clause(published_clauses, clause_id, rule_text):
-                    blocks.append(_text("本轮有效条款：" + (clause_id + " · " if clause_id else "") + rule_text))
-                scope = _scope(row)
-                if scope:
-                    blocks.append(_text(f"本条核验记录：共 {scope[0]} 条，已判断 {scope[1]} 条，无法判断 {scope[2]} 条"))
-                if semantic.get("diagnostic"):
-                    blocks.append(_text("无法判断原因：" + str(semantic["diagnostic"])))
-                sources = semantic.get("sources") or []
-                if sources:
-                    blocks.extend(_text(_semantic_source_text(item)) for item in sources)
-                else:
-                    blocks.append(_text("依据：未提供可定位的资料来源，请对照原件核对。"))
-            else:
-                blocks.append(_text("依据：结果缺少可核对的证据记录，需核对原始审核记录。"))
-            review = row.get("review") or {}
-            if review.get("judgment"):
-                blocks.append(_text("人工复核：" + str(review["judgment"])))
-                for field, label in (("rationale", "理由"), ("next_step", "下一步")):
-                    if review.get(field):
-                        blocks.append(_text(label + "：" + str(review[field])))
-    references = [str(item.get("original_filename") or "未命名资料") for item in round_body["inputs"] if item.get("role") != TARGET]
-    if references:
-        blocks.append(_text("参考资料（不单独审核）：" + "、".join(references)))
+    blocks.extend(_package_blocks(round_body, package))
     if return_url:
         blocks.append(_text("查看审核与原件：" + return_url))
     if originals:
         # The PDFs themselves are attached under this heading once the document is written.
         blocks.append(_heading2(ORIGINALS_HEADING))
         blocks.append(_text("以下附件是 PPAP 中冻结的报告 PDF；指纹是 PDF 的 SHA-256 前 12 位，与文首和 PPAP 报告页一致。"))
+    return blocks
+
+
+def _package_blocks(round_body: dict, package: dict) -> list[dict]:
+    """The package report's conclusion and what is missing, each file, the problem table and the checks, then every
+    review a person recorded on the round. Only a round that ran to its end is delivered (``writeback_state``)."""
+    blocks = [_heading2("整包结论与缺失"), _text(conclusion_line(package)), _text(scope_line(package) + "本报告不代表客户批准。")]
+    if line := previous_line(package):
+        blocks.append(_text(line))
+    for title, lines, empty, note in missing_parts(package):
+        blocks.append(_heading3(title))
+        blocks.extend([_bullet(line) for line in lines] or [_text(empty)])
+        if note:
+            blocks.append(_text(note))
+    rules = {item["file_version_id"]: (item.get("rule") or {}).get("title") for item in round_body["inputs"] if item.get("role") == TARGET}
+    blocks.append(_heading2("逐文件结果"))
+    for entry in package["files"]:
+        name, _type, conclusion, rating, ng, pending, warnings, report = file_cells(entry)
+        named = name + (f"（{entry['type']}）" if entry["type"] else "")
+        if entry["role"] != TARGET:
+            blocks.append(_bullet(f"{named}：{report}"))
+            continue
+        rule = rules.get(entry["file_version_id"])
+        figures = f"结论 {conclusion}，总评 {rating}；不符合 {ng} 条，待审核 {pending} 项，预检警告 {warnings} 项" + "".join(f"（{mark}）" for mark in marks(entry))
+        blocks.append(_bullet(f"{named}：{figures}；单份报告 {report}" + (f"；规则：{rule}" if rule else "")))
+    blocks.append(_text(files_note(package)))
+    blocks.extend([_heading2("问题简表"), _text(counts_line(package))])
+    for level, name, clause, problem, fixes, checks, who in finding_cells(package):
+        # The supplier's items and the reviewer's checks are named apart, as the PDF's columns are.
+        numbers = [f"{label} {value}" for label, value in (("整改项", fixes), ("待核对", checks)) if value != "—"]
+        blocks.append(_bullet(f"{level} · {name} · {clause}：{problem}（{'，'.join([*numbers, f'谁处理：{who}'])}）"))
+    # A precheck warning by its own number, never as an item of the opinion (#385 content3-3).
+    for warning, (level, name, _clause, problem, _fixes, _checks, who) in zip(package["warnings"], warning_cells(package), strict=True):
+        blocks.append(_bullet(f"{level} · {name} · {warning['title']}：{problem}（预检警告 {warning['number']}，谁处理：{who}）"))
+    blocks.append(_heading3(f"待核对项 · {len(package['checks'])} 项"))
+    blocks.extend(_bullet(f"{number} · {name} · {place}：{check}") for number, name, place, check in check_cells(package))
+    details, precheck_warnings = package.get("details") or (), package.get("warnings") or ()
+    blocks.append(_heading2("问题明细"))
+    if not details and not precheck_warnings:
+        blocks.append(_text("本轮没有需要整改的条款。"))
+    for detail in details:
+        blocks.append(_heading3(detail["file"] + (f"（{detail['type']}）" if detail.get("type") else "")))
+        for clause in detail["clauses"]:
+            heading = f"{clause['clause']} · {clause['title']}" if clause["clause"] else clause["title"]
+            blocks.append(_text(f"{heading}（{level_word(clause['level'])}）"))
+            if clause["fix"]:
+                blocks.append(_text(f"怎么改：{clause['fix']}"))
+            for row in clause["rows"]:
+                place = f" · {row['location']}" if row["location"] else ""
+                fix = "" if clause["fix"] else f" → {row['fix']}"
+                blocks.append(_bullet(f"{row['number']}{place}：{row['problem']}{fix}"))
+            if not clause["rows"]:
+                blocks.append(_text("本条没有供应商整改项。"))
+            if clause["checks"]:
+                blocks.append(_text(f"另需审核员核对：{'、'.join(clause['checks'])}（见待核对项）。"))
+            blocks.append(_text(f"复验依据：{clause['recheck']}。"))
+    if precheck_warnings:
+        blocks.append(_heading3("预检警告"))
+        for row in precheck_warnings:
+            fix = f" → {row['action']}" if row["action"] else ""
+            blocks.append(_bullet(f"{row['number']} · {row['file']} · {row['location']}：{row['code']} · {row['title']}：{row['problem']}{fix}"))
+    reviewed = [(name, number, row) for name, rows in _group_findings(round_body) for number, row in enumerate(rows, 1) if (row.get("review") or {}).get("judgment")]
+    if reviewed:
+        blocks.append(_heading2("人工复核记录"))
+        for name, number, row in reviewed:
+            review = row["review"]
+            blocks.append(_bullet(f"{name} · {_finding_title(row, number)}：人工复核 {review['judgment']}"))
+            blocks.extend(_text(label + "：" + str(review[field])) for field, label in (("rationale", "理由"), ("next_step", "下一步")) if review.get(field))
     return blocks
 
 

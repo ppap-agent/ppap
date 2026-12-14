@@ -30,6 +30,8 @@ NOT_SIGNING = {
     ("POST", "/rulebooks/{customer_id}/{version}/{revision}/clarified"),
     ("POST", "/rule-questionnaires/cards"),
     ("POST", "/rulebooks/{customer_id}/plan"),
+    # Backfilling an ended round's package report (#385): anyone who reads the task, free, no result changes.
+    ("POST", "/audit-tasks/{task_id}/package-report"),
 }
 
 

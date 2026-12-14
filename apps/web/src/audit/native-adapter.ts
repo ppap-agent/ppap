@@ -4,7 +4,8 @@ import type {components, operations} from '../generated/openapi.ts'
 import type {AuditIntakeAdapter, AuditTask} from './intake.tsx'
 import type {AuditReviewAdapter} from './review-editor'
 import type {AuditDisplayAdapter} from './display-info-editor'
-import type {AuditReportAdapter} from './report-contract'
+import type {AuditReportAdapter, AuditReportReference} from './report-contract'
+import {isPackageReference} from './result-projection.ts'
 import type {AuditSupportAdapter} from './support'
 import type {UploadAdapter} from './uploads'
 import type {AuditArchiveAdapter} from './archive-contract'
@@ -167,7 +168,10 @@ const usageRefusals: Record<string, string> = {
   usage_ai_disabled: '飞书AI包开关已关闭，请联系管理员在飞书管理后台启用或联系我们获取免费额度',
   usage_balance_empty: '当前没有可用额度，本次操作未被接收。请联系管理员充值或联系我们获取免费额度。',
 }
+/** A file's report is read by its file version; the package report by its scope, never a file version. */
+const reportScope = (reference: AuditReportReference): Record<string, string> => isPackageReference(reference) ? {scope: 'package'} : {file_version_id: reference.file_version_id}
 export const nativeReportAdapter: AuditReportAdapter = {
+  requestPackageReport: (taskId, input) => request(`/audit-tasks/${encodeURIComponent(taskId)}/package-report`, 'POST', input),
   async regenerate(reference, requestId) {
     const path = `/audit-tasks/${encodeURIComponent(reference.task_id)}/reports/${encodeURIComponent(reference.report_id)}/regenerations`
     try {return await request(path, 'POST', {request_id: requestId, reference})}
@@ -180,7 +184,7 @@ export const nativeReportAdapter: AuditReportAdapter = {
   },
   async readRegeneration(reference, requestId) {
     const path = `/audit-tasks/${encodeURIComponent(reference.task_id)}/reports/${encodeURIComponent(reference.report_id)}/regenerations/${encodeURIComponent(requestId)}`
-    const params = new URLSearchParams({round_id: reference.round_id, file_version_id: reference.file_version_id, result_attempt: String(reference.result_attempt)})
+    const params = new URLSearchParams({round_id: reference.round_id, ...reportScope(reference), result_attempt: String(reference.result_attempt)})
     const update = await request<components['schemas']['AuditReportUpdate'] | null>(`${path}?${params}`)
     return update ?? {reference, receipt: {request_id: requestId, state: 'pending', reason: '尚未读到原报告恢复请求，请继续读取，不重复生成。'}, report: null}
   },
@@ -222,7 +226,7 @@ export const nativeReportAdapter: AuditReportAdapter = {
     }, '读取 ZIP 超时，请重新下载。')
   },
   async readPdf(reference, artifact) {
-    const params = new URLSearchParams({round_id: reference.round_id, file_version_id: reference.file_version_id, result_attempt: String(reference.result_attempt), artifact_id: artifact.artifact_id})
+    const params = new URLSearchParams({round_id: reference.round_id, ...reportScope(reference), result_attempt: String(reference.result_attempt), artifact_id: artifact.artifact_id})
     return readWithDeadline(async signal => {
       const response = await fetch(`${apiUrl}/audit-tasks/${encodeURIComponent(reference.task_id)}/reports/${encodeURIComponent(reference.report_id)}/pdf?${params}`, {method: 'GET', credentials: 'include', signal})
       if (!response.ok) {

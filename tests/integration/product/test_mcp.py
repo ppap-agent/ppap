@@ -641,10 +641,10 @@ def test_a_report_on_a_round_with_review_hints_is_published(mcp_app, core_system
         assert saved.status_code == 200 and "review_hint" in saved.json()["findings"][0]
 
 
-def test_a_delivered_report_is_read_only_for_others_and_attaches_its_frozen_pdf(mcp_app, core_system):
-    """#359: the document is set read-only for others and attaches the round's frozen report PDF, named at the top with
-    the fingerprint its PPAP report page shows. A step that failed leaves the document delivered and says so; its
-    deliverer retries it, and nothing is attached twice."""
+def test_a_delivered_report_is_read_only_for_others_and_attaches_its_frozen_pdfs(mcp_app, core_system):
+    """#359/#385: the document is set read-only for others and attaches the round's frozen package report PDF, then each
+    file's, each named at the top with the fingerprint its PPAP report page shows. A step that failed leaves the
+    document delivered and says so; its deliverer retries it, and nothing is attached twice."""
     import hashlib
     from urllib.parse import unquote
 
@@ -657,12 +657,15 @@ def test_a_delivered_report_is_read_only_for_others_and_attaches_its_frozen_pdf(
         detail = client.get(f"/audit-tasks/{task}").json()
         round_id = detail["round_id"]
         (file,) = detail["files"]
-        report = file["audit"]["report"]
+        report, package = file["audit"]["report"], detail["package_report"]
         reference = {"round_id": round_id, "file_version_id": file["file"]["id"], "result_attempt": file["audit"]["result_attempt"], "artifact_id": report["artifact"]["artifact_id"]}
         pdf = client.get(f"/audit-tasks/{task}/reports/{report['report_id']}/pdf", params=reference).content
-        # The report page shows the PDF's fingerprint: the first 12 hex characters of its SHA-256.
+        package_query = {"round_id": round_id, "scope": "package", "result_attempt": file["audit"]["result_attempt"], "artifact_id": package["artifact"]["artifact_id"]}
+        package_pdf = client.get(f"/audit-tasks/{task}/reports/{package['report_id']}/pdf", params=package_query).content
+        # The report page shows each PDF's fingerprint: the first 12 hex characters of its SHA-256.
         fingerprint = report["fingerprint"]
         assert fingerprint == hashlib.sha256(pdf).hexdigest()[:12]
+        assert package["fingerprint"] == hashlib.sha256(package_pdf).hexdigest()[:12]
 
         _, done = complete(client, call(client, token, "publish_report", task_id=task, request_id=str(uuid4())))
         assert done.status_code == 200, done.text
@@ -670,15 +673,23 @@ def test_a_delivered_report_is_read_only_for_others_and_attaches_its_frozen_pdf(
         # Delivered all the same, saying what did not happen and what the person can do about it.
         assert (delivered["status"], delivered["document_id"]) == ("ready", "approved-report")
         assert delivered["read_only"] == {"state": "failed", "error_code": "feishu_report_permission_rejected:99991679"}
-        filename = report["artifact"]["filename"]
-        assert delivered["attachments"] == [{"filename": filename, "fingerprint": fingerprint, "state": "failed", "error_code": "feishu_report_attach_rejected:99991679"}]
+        filename, package_filename = report["artifact"]["filename"], package["artifact"]["filename"]
+        # Attaching stops at the first PDF refused: the package report's; the file's waits for the retry.
+        assert delivered["attachments"] == [
+            {"filename": package_filename, "fingerprint": package["fingerprint"], "state": "failed", "error_code": "feishu_report_attach_rejected:99991679"},
+            {"filename": filename, "fingerprint": fingerprint, "state": "failed", "error_code": None},
+        ]
         assert delivered["retry"] == ["read_only", "attachments"] and delivered["reauthorize"] is True
-        # The top names the PDF by its fingerprint and links to its report page.
-        (header,) = [block for _, body in drive.written for block in body.get("children", []) if "以 PPAP 原件为准" in json.dumps(block, ensure_ascii=False)]
-        lead, link, tail = header["text"]["elements"]
-        assert (lead["text_run"]["content"], link["text_run"]["content"], tail["text_run"]["content"]) == ("以 PPAP 原件为准 · ", "查看原件", f" · 指纹 {fingerprint}")
+        # The top names the package report and then the file's, each by its fingerprint, linked to its report page.
+        headers = [block for _, body in drive.written for block in body.get("children", []) if "以 PPAP 原件为准" in json.dumps(block, ensure_ascii=False)]
         web = store.settings.canonical_web_url().rstrip("/")
-        assert unquote(link["text_run"]["text_element_style"]["link"]["url"]) == f"{web}/tasks/{task}?report={file['file']['id']}"
+        assert [
+            (lead["text_run"]["content"].startswith("以 PPAP 原件为准 · "), link["text_run"]["content"], unquote(link["text_run"]["text_element_style"]["link"]["url"]), tail["text_run"]["content"])
+            for lead, link, tail in (header["text"]["elements"] for header in headers)
+        ] == [
+            (True, "查看原件", f"{web}/tasks/{task}?report=package", f" · 指纹 {package['fingerprint']}"),
+            (True, "查看原件", f"{web}/tasks/{task}?report={file['file']['id']}", f" · 指纹 {fingerprint}"),
+        ]
         # One empty file block was made before the upload was refused; nothing was shown in it.
         assert len(drive.blocks) == 1 and drive.uploads == [] and drive.bound == []
 
@@ -700,21 +711,24 @@ def test_a_delivered_report_is_read_only_for_others_and_attaches_its_frozen_pdf(
         assert read_only.json()["report"]["read_only"] == {"state": "set", "error_code": None}
         assert drive.permissions == [{"external_access_entity": "closed", "link_share_entity": "tenant_readable"}]
         attached = client.post(path, json={"report_id": delivered["id"], "step": "attachments"}).json()["report"]
-        assert attached["attachments"] == [{"filename": filename, "fingerprint": fingerprint, "state": "attached", "error_code": None}]
+        assert attached["attachments"] == [
+            {"filename": package_filename, "fingerprint": package["fingerprint"], "state": "attached", "error_code": None},
+            {"filename": filename, "fingerprint": fingerprint, "state": "attached", "error_code": None},
+        ]
         assert (attached["retry"], attached["reauthorize"]) == ([], False)
-        assert drive.blocks == ["fileBlock1"] and drive.bound == [("fileBlock1", "boxReport1")]
-        ((node, uploaded),) = drive.uploads
-        assert node == "fileBlock1" and uploaded == pdf
+        assert drive.blocks == ["fileBlock1", "fileBlock2"] and drive.bound == [("fileBlock1", "boxReport1"), ("fileBlock2", "boxReport2")]
+        assert drive.uploads == [("fileBlock1", package_pdf), ("fileBlock2", pdf)]
         # Nothing left to retry: asking again changes nothing.
         again = client.post(path, json={"report_id": delivered["id"], "step": "attachments"})
-        assert again.status_code == 200 and len(drive.blocks) == 1 and len(drive.uploads) == 1
+        assert again.status_code == 200 and len(drive.blocks) == 2 and len(drive.uploads) == 2
         assert client.get(f"/integrations/feishu/rounds/{round_id}/report").json()["report"] == again.json()["report"]
 
-        # The receipt keeps the document, whether it is read-only, and the PDF with its fingerprint.
+        # The receipt keeps the document, whether it is read-only, and the PDFs with their fingerprints.
         (receipt,) = [row for row in client.get("/receipts").json()["receipts"] if row["action"] == "在飞书生成报告文档"]
         assert receipt["details"] == [
             "文档：https://feishu.cn/docx/approved-report",
             "已设为只读：企业内的人凭链接可以阅读，不能编辑，不对外分享",
+            f"报告 PDF：{package_filename} · 指纹 {package['fingerprint']} · 已附上",
             f"报告 PDF：{filename} · 指纹 {fingerprint} · 已附上",
         ]
 

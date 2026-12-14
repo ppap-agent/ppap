@@ -71,6 +71,10 @@ def test_standard_policy_survives_replay_completion_and_new_configuration(system
     report = worker.claim_job("policy-worker")
     assert report.kind == "report_pdf"
     process_claimed(worker, report, "policy-worker")
+    # Then the round's package report (#385).
+    package = worker.claim_job("policy-worker")
+    assert package.kind == "package_report_pdf"
+    process_claimed(worker, package, "policy-worker")
     completed = client.get(f"/rounds/{original['id']}").json()
     TypeAdapter(Round).validate_python(completed)
     assert completed["execution"] == "completed"
@@ -105,6 +109,8 @@ def test_standard_configuration_mismatch_is_terminal_without_execution_or_retry(
     assert loaded["executor_revision"] == original["executor_revision"]
     assert loaded["failure"] == result["failure"]
     assert loaded["findings"] == []
+    # A failed round still gets its package report (#385); the audit itself is not retried.
+    assert worker.claim_job("package-report").kind == "package_report_pdf"
     assert worker.claim_job("no-automatic-retry") is None
     assert replay() == original["id"]
     assert snapshot(worker, original["id"]).runtime_revision == original["executor_revision"]
@@ -128,6 +134,7 @@ def test_legacy_label_is_not_backfilled_and_new_policy_cannot_be_silently_lost(s
     assert after["failure"]["code"] == "executor_revision_mismatch"
     assert after["executor_revision"] == "in-repo-engine-v1"
     assert "execution_policy" not in after
+    process_claimed(worker, worker.claim_job("legacy-package"), "legacy-package")
 
     current, _ = accept()
     with worker._conn() as conn:
@@ -136,6 +143,7 @@ def test_legacy_label_is_not_backfilled_and_new_policy_cannot_be_silently_lost(s
     assert result["note"] == "deep_execution_failed"
     assert result["failure"]["retryable"] is False
     assert result["findings"] == []
+    assert worker.claim_job("package-report").kind == "package_report_pdf"
     assert worker.claim_job("no-retry") is None
 
 

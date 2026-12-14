@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test, {afterEach} from 'node:test'
 import type {components} from '../generated/openapi.ts'
 import {createNativeAuditAdapter, nativeArchiveAdapter, nativeDisplayAdapter, nativeReportAdapter, nativeSharingAdapter, nativeSupportAdapter, nativeUsageAdapter, sharedReportAdapter, readSharedArchive} from './native-adapter.ts'
-import {readReportPdf, readReportZip} from './report-contract.ts'
+import {readReportPdf, readReportZip, statedRefusal} from './report-contract.ts'
 import {requestTrace} from '../api.ts'
 
 type Task = components['schemas']['AuditTask']
@@ -393,6 +393,62 @@ test('native PDF regeneration reads the original request after a lost reply with
   assert.equal(unknown.receipt.state, 'pending')
   assert.equal(unknown.receipt.request_id, 'request-a')
   assert.equal(unknown.report, null)
+})
+
+test('the package report is read by its scope and never by a file version', async () => {
+  const reference = {task_id: 'task-a', round_id: 'round-a', result_attempt: 2, report_id: 'package-a', scope: 'package' as const}
+  const artifact = {artifact_id: 'artifact-p', filename: 'PPAP-1-整包审核报告.pdf', content_type: 'application/pdf' as const, byte_size: 8}
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input), 'http://example.test')
+    assert.equal(url.pathname, '/audit-tasks/task-a/reports/package-a/pdf')
+    assert.deepEqual(Object.fromEntries(url.searchParams), {round_id: 'round-a', scope: 'package', result_attempt: '2', artifact_id: 'artifact-p'})
+    assert.equal(init?.method, 'GET')
+    return new Response('%PDF-1.7', {headers: {'Content-Type': 'application/pdf'}})
+  }
+  assert.equal(await (await readReportPdf(nativeReportAdapter, reference, artifact)).text(), '%PDF-1.7')
+})
+
+test('package report regeneration sends its whole reference and reads back by scope after a lost reply', async () => {
+  const reference = {task_id: 'task-a', round_id: 'round-a', result_attempt: 2, report_id: 'package-a', scope: 'package' as const}
+  const update = {reference, receipt: {request_id: 'request-p', state: 'accepted' as const, reason: null}, report: {state: 'pending' as const, report_id: 'package-a', reason: null}}
+  const calls: string[] = []
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input), 'http://example.test')
+    calls.push(`${init?.method} ${url.pathname}`)
+    if (init?.method === 'POST') {assert.deepEqual(JSON.parse(String(init.body)), {request_id: 'request-p', reference}); throw new TypeError('reply lost')}
+    assert.deepEqual(Object.fromEntries(url.searchParams), {round_id: 'round-a', scope: 'package', result_attempt: '2'})
+    return json(update)
+  }
+  await assert.rejects(nativeReportAdapter.regenerate!(reference, 'request-p'), /reply lost/)
+  assert.deepEqual(await nativeReportAdapter.readRegeneration!(reference, 'request-p'), update)
+  assert.deepEqual(calls, ['POST /audit-tasks/task-a/reports/package-a/regenerations', 'GET /audit-tasks/task-a/reports/package-a/regenerations/request-p'])
+})
+
+test('a missing package report is asked for by round and attempt; only a stated refusal has a reason, a lost reply stays unknown', async () => {
+  const report: components['schemas']['AuditPackageReport'] = {state: 'pending', report_id: 'package-a', reason: null, conclusion: 'NG', reference: {task_id: 'task-a', round_id: 'round-a', result_attempt: 1, report_id: 'package-a', scope: 'package'}}
+  // A round whose content could not be frozen is answered as a failed report, not refused.
+  const failed: components['schemas']['AuditPackageReport'] = {...report, state: 'failed', conclusion: null, reason: '报告生成失败。审核结果已保存。', regenerate_allowed: true}
+  const calls: {method: string; path: string; body: unknown}[] = []
+  const reply = (response: () => Response) => {globalThis.fetch = async (input, init) => {
+    calls.push({method: init?.method || 'GET', path: new URL(String(input), 'http://example.test').pathname, body: init?.body ? JSON.parse(String(init.body)) : null})
+    assert.equal(init?.credentials, 'include')
+    return response()
+  }}
+  const ask = () => nativeReportAdapter.requestPackageReport!('task-a', {round_id: 'round-a', result_attempt: 1})
+  const refusal = async () => {try {await ask()} catch (cause) {return statedRefusal(cause)} throw new Error('expected a rejection')}
+  for (const answer of [report, failed]) {
+    reply(() => json(answer))
+    assert.deepEqual(await ask(), answer)
+  }
+  reply(() => json({error: 'package_report_unavailable'}, 409))
+  assert.equal(await refusal(), '这一轮还没有结束，或页面上的审核结果已经更新，暂时不能生成整包审核报告。请读取最新状态。')
+  reply(() => json({error: 'access_denied'}, 403))
+  assert.equal(await refusal(), '没有访问这份资料的权限。')
+  reply(() => json({error: 'temporarily_unavailable'}, 503))
+  assert.equal(await refusal(), null)
+  reply(() => {throw new TypeError('reply lost')})
+  assert.equal(await refusal(), null)
+  assert.deepEqual(calls, Array.from({length: 6}, () => ({method: 'POST', path: '/audit-tasks/task-a/package-report', body: {round_id: 'round-a', result_attempt: 1}})))
 })
 
 test('native PDF regeneration treats explicit policy refusals as rejected without submitting an audit', async () => {

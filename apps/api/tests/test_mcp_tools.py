@@ -487,6 +487,74 @@ def test_signing_off_is_proposed_for_the_person_who_ran_the_round_and_done_by_th
     assert again["result"]["signoff"]["state"] == "signed" and len(world.product.operations) == 1
 
 
+def test_results_list_the_package_report_apart_and_say_how_an_earlier_round_gets_one():
+    """#385: the round's package report is listed first and named as such; a round that will never have one lists none;
+    one that ended before package reports says that opening its report page makes it, and is not offered for signing."""
+    world = World("a.xlsx")
+    ask = str(uuid4())
+    task = task_id_for("u", ask)
+    world.call("prepare_audit", request_id=ask, source="fld1", customer="UAES")
+    world.product.audit.update(state="completed", round_id="round-1", conclusion="NG")
+    world.product.audit["files"][0]["audit"] = {"conclusion": "NG", "report": {"state": "ready"}}
+    world.product.round["signoff"] = {"state": "unsigned", "signed_at": None, "signer": None}
+    ready = {"state": "ready", "report_id": "p1", "artifact": {"filename": "PPAP-1-整包审核报告.pdf"}, "reason": None, "backfill_allowed": False}
+    world.product.audit["package_report"] = ready
+    seen = world.call("get_results", task_id=task)
+    assert seen["result"]["reports"] == [
+        {"scope": "package", "filename": "PPAP-1-整包审核报告.pdf", "state": "ready"},
+        {"scope": "file", "filename": "a.xlsx", "state": "ready"},
+    ]
+    assert seen["result"]["summary"] == "整包审核报告已就绪；逐文件报告已就绪 1 份。"
+    assert "sign_round" in {action["tool"] for action in seen["available_actions"]}
+    # A round that ended before package reports: opening its report page makes it, and it is signed after that.
+    world.product.audit["package_report"] = {"state": "not_eligible", "report_id": None, "reason": "整包审核报告尚未生成。", "backfill_allowed": True}
+    earlier = world.call("get_results", task_id=task)
+    package, _file = earlier["result"]["reports"]
+    assert package["scope"] == "package" and package["state"] == "not_eligible" and "在网页打开它的审核报告页会生成一次" in package["reason"]
+    assert earlier["result"]["summary"].startswith(package["reason"].removesuffix("。"))
+    assert not {"sign_round", "publish_report"} & {action["tool"] for action in earlier["available_actions"]}
+    assert not {"sign_round", "publish_report"} & {action["tool"] for action in world.call("get_task", task_id=task)["available_actions"]}
+    assert "在网页打开它的审核报告页会生成一次" in json.dumps(world.call("get_task", task_id=task)["result"], ensure_ascii=False)
+    # Signing it now says the same, and nothing is put to the user.
+    world.product.signoff.update(can_sign=False, unavailable={"code": "package_report_not_made", "message": "这一轮还没有整包审核报告。"})
+    refused = world.call("sign_round", task_id=task, request_id=str(uuid4()))
+    assert refused["next"]["kind"] != "wait" and "打开它的审核报告页" in json.dumps(refused["next"], ensure_ascii=False) and world.product.operations == {}
+    # So does delivering its Feishu report document, in words of delivering only: no earlier document is taken for
+    # this round's delivery.
+    asked = world.call("publish_report", task_id=task, request_id=str(uuid4()))
+    assert asked["next"]["reason"] == "report_document_needs_package_report" and "先在网页打开它的审核报告页" in asked["next"]["message"]
+    assert "签发" not in asked["next"]["message"] and "交付" in asked["next"]["message"]
+    assert "delivered" not in json.dumps(asked["result"]) and world.product.operations == {}
+    # A round signed before package reports is told only that its document waits, never that it cannot be signed yet
+    # (server3-3).
+    world.product.round["signoff"] = {"state": "signed", "signed_at": "2026-11-22T06:05:00+00:00", "signer": {"name": "Alice", "mine": True}}
+    signed = world.call("get_results", task_id=task)
+    told = world.call("get_task", task_id=task)["result"]["summary"]
+    for said in (signed["result"]["reports"][0]["reason"], signed["result"]["summary"], told):
+        assert "生成后才能交付飞书报告文档" in said and "签发" not in said, said
+    assert not {"sign_round", "publish_report"} & {action["tool"] for action in signed["available_actions"]}
+    refused = world.call("publish_report", task_id=task, request_id=str(uuid4()))
+    assert refused["next"]["reason"] == "report_document_needs_package_report" and "签发" not in refused["next"]["message"] and world.product.operations == {}
+    world.product.round["signoff"] = {"state": "unsigned", "signed_at": None, "signer": None}
+    # A round with a technical error is told only how its report is made: it is never signed or delivered.
+    world.product.audit["conclusion"] = "ERROR"
+    errored = world.call("get_results", task_id=task)
+    assert "签发" not in errored["result"]["reports"][0]["reason"] and "签发" not in errored["result"]["summary"]
+    assert "签发" not in world.call("get_task", task_id=task)["result"]["summary"]
+    world.product.signoff.update(unavailable={"code": "round_has_errors", "message": "这一轮有技术错误，结论不完整，不能签发。"})
+    refused = world.call("sign_round", task_id=task, request_id=str(uuid4()))
+    assert refused["next"]["reason"] == "signoff_has_errors" and "复审" in refused["next"]["message"] and world.product.operations == {}
+    world.product.audit["conclusion"] = "NG"
+    # A round that will never have one lists none; one whose report failed says so.
+    world.product.audit["package_report"] = {"state": "not_eligible", "report_id": None, "reason": "这一轮没有整包审核报告。", "backfill_allowed": False}
+    never = world.call("get_results", task_id=task)["result"]
+    assert [report["scope"] for report in never["reports"]] == ["file"] and never["summary"] == "这一轮没有整包审核报告；逐文件报告已就绪 1 份。"
+    world.product.audit["package_report"] = {**ready, "state": "failed", "artifact": None, "reason": "报告生成失败。审核结果已保存。"}
+    failed = world.call("get_results", task_id=task)["result"]
+    assert failed["reports"][0] == {"scope": "package", "filename": "整包审核报告", "state": "failed", "reason": "报告生成失败。审核结果已保存。"}
+    assert failed["summary"] == "整包审核报告生成失败；逐文件报告已就绪 1 份。"
+
+
 def test_a_review_on_a_signed_round_says_to_withdraw_the_signoff_first():
     world = World("a.xlsx")
     ask = str(uuid4())

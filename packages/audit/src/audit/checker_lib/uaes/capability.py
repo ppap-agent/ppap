@@ -94,7 +94,7 @@ _SET = ("报告组号", "报告套号", "总报告编号", "报告套件编号",
 _STUDY_NAMES = ("特性名称", "Description", "尺寸编号")
 
 # A part-number label's value must be a written part number (identity.labelled_number): 776 and A40 study pages print
-# their part name 节气门 under "Part number:", which states no part number; the drawing number never stands in for it.
+# their part name 支架 under "Part number:", which states no part number; the drawing number never stands in for it.
 _NUMBER_LABELS = frozenset(compact(label) for label in _PART)
 
 # Printed field labels of the report heads (776/A40/V040 study pages, the 目录 head). Reading a labelled value stops at

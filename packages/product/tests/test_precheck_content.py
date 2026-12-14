@@ -283,7 +283,7 @@ def test_control_plan_header_reads_bilingual_labels_and_a_pdf_that_hides_them_is
         ["Part Number零件号", "Prepared by 编制", "陆建平"],
         ["F01RD0Y776"],
         ["Part Name/Description零件名称/描述"],
-        ["节气门壳体"],
+        ["支架壳体"],
         ["Supplier/Plant供应商/工厂", "Supplier Code供应商代码"],
         ["宁波法莱欣科技有限公司", "0097330933"],
     )

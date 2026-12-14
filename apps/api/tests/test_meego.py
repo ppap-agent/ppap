@@ -1318,6 +1318,8 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
             audit = space.worker.claim_job("test-worker")
             assert audit is not None and audit.kind == "audit"
             assert space.worker.complete_job(audit, "test-worker", {"findings": [], "coverage": {}}, "succeeded")
+            while (report := space.worker.claim_job("test-worker")) is not None:
+                assert space.worker.complete_job(report, "test-worker", {"error": "report_pdf_failed"}, "failed")
             return str(audit.round_id)
 
         assert space.submit(supplier).status_code == 202
@@ -1507,7 +1509,7 @@ class WrittenSpace(NativeSpace):
         assert self.worker.complete_job(audit, "test-worker", result, "succeeded")
         # Its report files cannot be made here, and nothing written to the work item waits for them.
         while (report := self.worker.claim_job("test-worker")) is not None:
-            assert report.kind == "report_pdf" and self.worker.complete_job(report, "test-worker", {"error": "report_pdf_failed"}, "failed")
+            assert report.kind in {"report_pdf", "package_report_pdf"} and self.worker.complete_job(report, "test-worker", {"error": "report_pdf_failed"}, "failed")
         return round_id
 
     def written_round(self, **ended) -> str:
@@ -2111,6 +2113,8 @@ def test_the_control_lists_the_items_of_the_latest_round_as_its_records_were_wri
         [group] = listed["groups"]
         assert (group["kind"], group["document"], group["file"], group["count"]) == ("file", "控制计划", "控制计划.xlsx", 1)
         assert {key: group["rows"][0][key] for key in ("kind", "number", "problem")} == {"kind": "item", "number": "1-1", "problem": "没有写检验频次"}
+        # The control shows neither a level nor the clauses an item fixes.
+        assert not any({"level", "findings"} & set(row) for group in listed["groups"] for row in group["rows"])
         assert "1-1）" in host.values["field_opinion"] and "没有写检验频次 →" in host.values["field_opinion"]
         assert "本次没有提交" not in json.dumps(listed, ensure_ascii=False)
         counts = payload["opinion"]["counts"]
@@ -2201,6 +2205,116 @@ class FormSpace(ApprovedSpace):
         ]
         self.configure(rows)
         return self
+
+
+def test_the_package_report_freezes_the_same_items_the_work_items_opinion_was_written_from(auth_store_factory, monkeypatch):
+    """#385: a Feishu Project round's package report reads the round as its opinion does (the task's files, their
+    attachment labels, the original facts confirmed by then), so before any fact is answered both say the same items:
+    numbers, problems, locations and fixes, the same checks and the same conclusion."""
+    from product.opinion_sheet import Row, sheet_from_json
+    from product.store import meego_writebacks
+    from psycopg.types.json import Jsonb
+
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        space.submit_round()
+        space.approve()
+        space.write_all()
+        # An attachment named like another is labelled by its submission; both reports name it so.
+        with space.seed._conn() as conn:
+            row_id, materials = conn.execute("SELECT id, materials FROM product.meego_submissions WHERE state = 'accepted' ORDER BY created_at DESC LIMIT 1").fetchone()
+            label = "控制计划.xlsx · 1.0 KB"
+            conn.execute("UPDATE product.meego_submissions SET materials = %s WHERE id = %s", (Jsonb([{**materials[0], "display_name": label}, *materials[1:]]), row_id))
+        round_id = space.finish_round(ng=1, unable=2)
+        space.write_all()
+        _status, payload, _ = space.job(round_id, meego_writebacks.RESULT)
+        sheet = sheet_from_json(payload["sheet"])
+        with space.seed._conn() as conn:
+            (content,) = conn.execute("SELECT payload->'package_input' FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (round_id,)).fetchone()
+        assert (content["round_number"], content["conclusion"], content["backfilled"]) == (1, payload["opinion"]["conclusion"], False)
+        items = [row for group in sheet.groups if group.kind != "missing" for row in group.rows if isinstance(row, Row)]
+        frozen = [(row["number"], row["problem"], row["fix"] or clause["fix"], row["location"]) for detail in content["details"] for clause in detail["clauses"] for row in clause["rows"]]
+        assert items and sorted(frozen) == sorted((row.number, row.problem, row.fix, row.location) for row in items)
+        missing = [row for group in sheet.groups if group.kind == "missing" for row in group.rows if isinstance(row, Row)]
+        assert [(row["number"], row["problem"], row["fix"]) for row in content["missing"]["documents"]] == [(row.number, row.problem, row.fix) for row in missing]
+        assert sheet.checks and [(check["number"], check["location"], check["check"]) for check in content["checks"]] == [(check.number, check.location, check.check) for check in sheet.checks]
+        assert (content["counts"]["fixes"], content["counts"]["missing"], content["counts"]["checks"]) == (len(items), len(missing), len(sheet.checks))
+        assert {group.file for group in sheet.groups if group.kind == "file"} == {label} == {row["name"] for row in content["files"] if row["role"] == "target"}
+
+
+def test_a_package_report_made_later_counts_original_facts_as_far_as_the_work_items_opinion_did(auth_store_factory, monkeypatch):
+    """#385: a round's package report made after it ended (a round from before package reports, opened now) counts the
+    original facts answered since only as far as its Feishu Project opinion counted them when that was frozen, and none
+    before then, as its files' reports froze it at completion. So it never renumbers the opinion's items."""
+    from unittest.mock import patch
+
+    from product.opinion_sheet import sheet_from_json
+    from product.package_report import build_package_input
+    from product.store import meego_writebacks, package_reports
+    from product.store.fact_answers import confirmed_results
+    from psycopg.types.json import Jsonb
+
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        space.submit_round()
+        space.approve()
+        space.write_all()
+        round_id = space.finish_round(ng=1, unable=2)
+
+        def package() -> dict:
+            with space.seed._conn() as conn:
+                (content,) = conn.execute("SELECT payload->'package_input' FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (round_id,)).fetchone()
+            return content
+
+        def made_now() -> dict:
+            """The round ended before package reports: opening its report page makes one now."""
+            with space.seed._conn() as conn:
+                made = "SELECT id FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s"
+                conn.execute(f"DELETE FROM engine.attempts WHERE job_id IN ({made})", (round_id,))
+                conn.execute(f"DELETE FROM engine.jobs WHERE id IN ({made})", (round_id,))
+            with space.api._conn() as conn, conn.transaction():
+                assert package_reports.queue(space.api, conn, space.tenant_id, round_id, backfill=True)
+            made = package()
+            # Made after the round's file reports: it does not claim they say the same (r4content-1).
+            assert made["backfilled"] is True
+            return made
+
+        def settled(revision: int, item_key: str) -> None:
+            """A person confirms the original fact a clause could not be decided on, and the clause is met."""
+            result = {"item_key": item_key, "status": "PASS", "suggestions": [], "confirmed_by": "SQE", "confirmed_at": "2026-12-14T00:00:00+00:00", "sources": []}
+            with space.seed._conn() as conn:
+                (creator,) = conn.execute("SELECT created_by FROM product.audit_rounds WHERE id = %s", (round_id,)).fetchone()
+                conn.execute(
+                    """INSERT INTO product.original_fact_answers (operation_id, tenant_id, round_id, file_version_id, field, revision, request, answer, receipt, answered_by)
+                       VALUES (%s, %s, %s, %s, %s, %s, '{}', '{}', %s, %s)""",
+                    (uuid.uuid4(), space.tenant_id, round_id, item_key.split(":")[0], f"签字{revision}", revision, Jsonb({"results": [result]}), creator),
+                )
+
+        def numbered(content: dict) -> list[tuple]:
+            return [(check["number"], check["location"], check["check"]) for check in content["checks"]]
+
+        completed = package()
+        with space.seed._conn() as conn:
+            undecided = [key for (key,) in conn.execute("SELECT item_key FROM product.findings WHERE round_id = %s AND status = 'UNABLE' ORDER BY item_key", (round_id,)).fetchall()]
+        assert len(undecided) >= 2 and len(completed["checks"]) >= 2
+        settled(1, undecided[0])
+        # No opinion frozen yet: no fact counts, as in the files' reports frozen at completion.
+        before = made_now()
+        assert numbered(before) == numbered(completed) and before["counts"] == completed["counts"]
+        # The opinion is frozen with the one answer known then; a later answer counts in neither.
+        space.write_all()
+        _status, payload, _ = space.job(round_id, meego_writebacks.RESULT)
+        assert payload["opinion"]["answers"] == {"round": 1}
+        settled(2, undecided[1])
+        with space.seed._conn() as conn:
+            assert len(confirmed_results(conn, round_id)) == 2
+        later = made_now()
+        sheet = sheet_from_json(payload["sheet"])
+        assert numbered(later) == [(check.number, check.location, check.check) for check in sheet.checks]
+        assert len(later["checks"]) == len(completed["checks"]) - 1 and later["counts"]["checks"] == len(sheet.checks)
+        assert later["conclusion"] == payload["opinion"]["conclusion"]
+        # Its report says its numbers follow the work item's opinion: the round came from one (server3-2).
+        with space.api._conn() as conn, patch("product.package_report.build_package_input", wraps=build_package_input) as built:
+            package_reports.package_input(space.api, conn, space.tenant_id, round_id, backfilled=True)
+        assert built.call_args.kwargs["meego"] is True
 
 
 def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fields_are_not_read_or_charged(auth_store_factory, monkeypatch):

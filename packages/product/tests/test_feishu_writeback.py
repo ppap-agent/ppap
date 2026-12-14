@@ -80,14 +80,11 @@ def _core_round(status="PASS"):
 
 
 def test_core_assertions_allow_writeback_without_fabricating_scan_scope():
-    from product.feishu_writeback import history_text, report_blocks, writeback_state
+    from product.feishu_writeback import history_text, writeback_state
 
     body = _core_round()
     assert writeback_state(body) == "ready"
     assert "审核结果：PASS" in history_text(body)
-    text = json.dumps(report_blocks(body), ensure_ascii=False)
-    assert "工作表「Sheet1」A1" in text
-    assert "条款核验记录" not in text
     assert "scope" not in body["findings"][0]["locator"]["semantic"]
 
 
@@ -139,16 +136,14 @@ def test_core_writeback_retains_source_and_rule_authority(fault):
     assert writeback_state(body) == "round_incomplete"
 
 
-def test_a_checked_pass_that_names_no_place_is_delivered_and_asks_for_the_original():
-    """Checks ran (`checks_performed` > 0) but no place in the original was cited: the round is delivered, the item says so."""
-    from product.feishu_writeback import report_blocks, writeback_state
+def test_a_checked_pass_that_names_no_place_can_be_delivered():
+    """Checks ran (`checks_performed` > 0) but no place in the original was cited: the round is still delivered."""
+    from product.feishu_writeback import writeback_state
 
     body = _core_round()
     semantic = body["findings"][0]["locator"]["semantic"]
     semantic.update(sources=[], checks_performed=3, empty_scope_basis="")
     assert writeback_state(body) == "ready"
-    text = json.dumps(report_blocks(body), ensure_ascii=False)
-    assert "依据：未提供可定位的资料来源，请对照原件核对。" in text
 
 
 @pytest.mark.parametrize("status", ["NG", "UNABLE", "NA"])

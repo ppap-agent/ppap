@@ -3,11 +3,12 @@ import type {components} from '../generated/openapi'
 
 import {conclusionLabel as conclusionWords, executionLabel, resultLabel, uncoveredLabel, type ResultStatus} from '../../../meego-plugin/src/shared/audit-display.ts'
 export {executionLabel, noRoundLabel, noConclusionLabel, resultLabel, uncoveredLabel, type ResultStatus} from '../../../meego-plugin/src/shared/audit-display.ts'
-export const conclusionLabel: Record<string, string> = conclusionWords
+// A package report's conclusion may also be 审核未完成: the round failed, so no file set was fully audited.
+export const conclusionLabel: Record<string, string> = {...conclusionWords, INCOMPLETE: '审核未完成'}
 export type ResultTone = 'destructive' | 'warning' | 'success' | 'outline'
 
-export function resultTone(status: ResultStatus | 'uncovered' | 'UNKNOWN' | null | undefined): ResultTone {
-  if (status === 'NG') return 'destructive'
+export function resultTone(status: ResultStatus | 'uncovered' | 'UNKNOWN' | 'INCOMPLETE' | null | undefined): ResultTone {
+  if (status === 'NG' || status === 'INCOMPLETE') return 'destructive'
   if (status === 'PASS') return 'success'
   if (status === 'UNABLE' || status === 'ERR' || status === 'uncovered' || status === 'UNKNOWN') return 'warning'
   return 'outline'
@@ -22,4 +23,10 @@ export function checkStatusLabel(check: Pick<components['schemas']['AuditClauseE
 }
 export const reportLabel = {not_eligible: '无正式报告', pending: '报告待生成', generating: '报告生成中', ready: '报告已就绪', failed: '报告生成失败'}
 export const reportShortLabel = {not_eligible: '无正式报告', pending: '待生成', generating: '生成中', ready: '就绪', failed: '生成失败'}
+/** A file still running is not ineligible for a report; its report simply waits for the audit to finish. */
+export function fileReportLabel(audit: Pick<NonNullable<components['schemas']['AuditTask']['files'][number]['audit']>, 'execution' | 'report'>, short = false): string {
+  const labels = short ? reportShortLabel : reportLabel
+  if (audit.report.state === 'not_eligible' && !['completed', 'review_failed'].includes(audit.execution)) return labels.pending
+  return labels[audit.report.state]
+}
 

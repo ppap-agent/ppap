@@ -32,7 +32,7 @@ import {AuditExcludedFiles, AuditWorkspace} from './workspace'
 import {useMinWidth, type OriginalRenderer} from './review-content'
 import {clauseLabel, sameFrozenInputs, sameSnapshot, progressRegressed, reconcileTaskNotification} from './result-projection'
 import type {AuditNotificationAdapter} from './completion-notification'
-import {canObserveTask, useTaskObservation} from './task-observation'
+import {canObserveTask, observationReads, useTaskObservation} from './task-observation'
 import type {TaskEvents} from './task-events'
 import {useUploads, type ContentOwner, type UploadAdapter, type UploadRow} from './uploads'
 import {SkippedItem, TransferItem, useTransferAttach} from './transfer-list'
@@ -232,7 +232,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   // The customer's file types are listed up to a few as a hint; the rest open on request.
   const [typesOpen, setTypesOpen] = useState(false)
   const [localFiles, setLocalFiles] = useState<File[]>([])
-  const [readStatus, setReadStatus] = useState<Record<string, {busy: boolean; error: string; traceId?: string}>>({})
+  const [readStatus, setReadStatus] = useState<Record<string, {busy: boolean; failed?: boolean; traceId?: string}>>({})
   const [endStatus, setEndStatus] = useState<Record<string, 'sending' | 'unknown' | 'rejected'>>({})
   const endingTasks = useRef(new Set<string>())
   const [taskList, setTaskList] = useState<{next: number | null; busy: boolean; error: string; errorScope: string | null; readScope: string | null; ids: string[]; pages: number}>({next: null, busy: false, error: '', errorScope: null, readScope: null, ids: [], pages: 0})
@@ -346,7 +346,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     const update = (current: AuditTask): AuditTask => current.id !== reference.task_id || current.round_id !== reference.round_id ? current : reconcileTaskDisplay(current, {...current, files: current.files.map(file => file.file.id === reference.file_version_id ? {...file, display_info: info} : file)})
     taskReadEpoch.current.set(reference.task_id, (taskReadEpoch.current.get(reference.task_id) || 0) + 1)
     taskReads.current.delete(reference.task_id)
-    setReadStatus(rows => ({...rows, [reference.task_id]: {busy: false, error: ''}}))
+    setReadStatus(rows => ({...rows, [reference.task_id]: {busy: false}}))
     setTask(current => current ? update(current) : current)
     setTasks(rows => rows.map(update))
   }
@@ -362,7 +362,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     if (taskRegressed(task, next) || taskRegressed(latestTasks.current.find(row => row.id === next.id), next)) return
     const activate = Boolean(target && target.epoch === draftEpoch.current && (activeTaskId.current === key || activeUploadDraftId.current === key))
     taskReadEpoch.current.set(next.id, (taskReadEpoch.current.get(next.id) || 0) + 1); taskReads.current.delete(next.id)
-    setReadStatus(rows => ({...rows, [next.id]: {busy: false, error: ''}}))
+    setReadStatus(rows => ({...rows, [next.id]: {busy: false}}))
     const current = saveTask(next, {activate, updateActive: activate})
     if (activate) {
       endingTasks.current.delete(next.id)
@@ -456,7 +456,17 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   }
   function changeReport(next: AuditTask) {
     taskReadEpoch.current.set(next.id, (taskReadEpoch.current.get(next.id) || 0) + 1); taskReads.current.delete(next.id)
-    setReadStatus(rows => ({...rows, [next.id]: {busy: false, error: ''}})); saveTask(next)
+    setReadStatus(rows => ({...rows, [next.id]: {busy: false}})); saveTask(next)
+  }
+  /** A round's package report as the server answered a request for it. It is applied to the task as it now is, the
+   * report page that asked having possibly closed since. */
+  function changePackageReport(taskId: string, roundId: string, report: NonNullable<AuditTask['package_report']>) {
+    const apply = (current: AuditTask) => current.id === taskId && current.round_id === roundId ? {...current, package_report: report} : current
+    taskReadEpoch.current.set(taskId, (taskReadEpoch.current.get(taskId) || 0) + 1); taskReads.current.delete(taskId)
+    setReadStatus(rows => ({...rows, [taskId]: {busy: false}}))
+    latestTasks.current = latestTasks.current.map(apply)
+    setTask(current => current && apply(current))
+    setTasks(rows => rows.map(apply))
   }
   function retainDraft() {
     if (workbench || recovery) return
@@ -556,7 +566,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   async function recover(id: string, login = false) {
     const epoch = ++restoreEpoch.current
     acceptance.suspend(id)
-    taskReadEpoch.current.set(id, (taskReadEpoch.current.get(id) || 0) + 1); taskReads.current.delete(id); setReadStatus(rows => ({...rows, [id]: {busy: false, error: ''}}))
+    taskReadEpoch.current.set(id, (taskReadEpoch.current.get(id) || 0) + 1); taskReads.current.delete(id); setReadStatus(rows => ({...rows, [id]: {busy: false}}))
     retainDraft(); clearReads(); activeTaskId.current = null; activeUploadDraftId.current = null; setTask(null); setFiles([]); setRecovery({id, state: 'loading', message: ''})
     try {
       if (login) await adapter.authenticate()
@@ -826,7 +836,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     if (taskReads.current.has(current.id)) return null
     const epoch = taskReadEpoch.current.get(current.id)
     taskReads.current.add(current.id)
-    setReadStatus(rows => ({...rows, [current.id]: {...rows[current.id], busy: true, error: rows[current.id]?.error || ''}}))
+    setReadStatus(rows => ({...rows, [current.id]: {...rows[current.id], busy: true}}))
     try {
       const next = await adapter.readTask(current.id)
       if (taskReadEpoch.current.get(current.id) !== epoch) return null
@@ -838,14 +848,14 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       const saved = drafts.current.get(chosen.id)
       if (saved?.step === 'match') saved.files = mergeFileIntent(saved.files, structuredClone(chosen.files))
       if (activeTaskId.current === chosen.id && (stepRef.current === 'match' || stepRef.current === 'upload')) setFiles(rows => mergeFileIntent(rows, structuredClone(chosen.files)))
-      setReadStatus(rows => ({...rows, [current.id]: {busy: true, error: ''}}))
+      setReadStatus(rows => ({...rows, [current.id]: {busy: true}}))
       return true
     } catch (failure) {
       if (taskReadEpoch.current.get(current.id) !== epoch) return null
-      setReadStatus(rows => ({...rows, [current.id]: {busy: false, traceId: requestTrace(failure), error: canObserveTask(current) ? '最新进度尚未确认，页面会自动重试。' : '任务结果读取失败，任务与文件仍保留。重新读取不会重新创建任务或开始审核。'}}))
+      setReadStatus(rows => ({...rows, [current.id]: {busy: false, failed: true, traceId: requestTrace(failure)}}))
       return false
     } finally {
-      if (taskReadEpoch.current.get(current.id) === epoch) {taskReads.current.delete(current.id); setReadStatus(rows => ({...rows, [current.id]: {...rows[current.id], error: rows[current.id]?.error || '', busy: false}}))}
+      if (taskReadEpoch.current.get(current.id) === epoch) {taskReads.current.delete(current.id); setReadStatus(rows => ({...rows, [current.id]: {...rows[current.id], busy: false}}))}
     }
   }
   useEffect(() => {
@@ -859,7 +869,9 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   }, [reviewEditor?.revision])
   // The report center observes the same task until its PDF reaches a terminal state.
   const observedTaskEpoch = task ? taskReadEpoch.current.get(task.id) : undefined
-  const observation = useTaskObservation(task?.id, surface === 'audit' && !recovery && canObserveTask(task) && (step === 'match' || step === 'upload' && task?.state === 'matching'), () => task && activeTaskId.current === task.id && surfaceRef.current === 'audit' && (stepRef.current === 'match' || stepRef.current === 'upload') && taskReadEpoch.current.get(task.id) === observedTaskEpoch ? readMatching(task) : Promise.resolve(null), adapter.events?.task)
+  const observation = useTaskObservation(task?.id, surface === 'audit' && !recovery && canObserveTask(task) && (step === 'match' || step === 'upload' && task?.state === 'matching'), () => task && activeTaskId.current === task.id && surfaceRef.current === 'audit' && (stepRef.current === 'match' || stepRef.current === 'upload') && taskReadEpoch.current.get(task.id) === observedTaskEpoch ? readMatching(task) : Promise.resolve(null), adapter.events?.task, observationReads(task))
+  // A failed read says it is retried only while the observation will still read by itself.
+  const readError = (id: string) => !readStatus[id]?.failed ? '' : observation.automatic && task?.id === id ? '最新进度尚未确认，页面会自动重试。' : '任务结果读取失败，任务与文件仍保留。重新读取不会重新创建任务或开始审核。'
   // An unclear recognition receipt is read once from the original request. Do not start another recognition.
   useEffect(() => {
     if (step !== 'upload' || recognitionState?.phase !== 'unknown') return
@@ -1083,7 +1095,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     ? <aside aria-label="审核任务" className="flex w-12 shrink-0 flex-col items-center border-r bg-card py-3 max-xl:hidden"><Button variant="quiet" size="icon" aria-label="展开审核任务" onClick={() => setRailChoice('open')}><Icon icon={iconAnglesRight} aria-hidden="true"/></Button></aside>
     : <aside aria-label="审核任务" className="flex min-h-0 w-70 shrink-0 flex-col self-stretch overflow-hidden border-r bg-card max-xl:hidden">{taskListView}</aside>)
   const supportScenario = surface === 'archive' ? '审核文件' : surface === 'requirements' ? '审核规则' : surface === 'usage' ? '用量记录' : surface === 'templates' ? '模板库' : surface === 'receipts' ? '我的回执' : workbench ? '审核结果' : '上传与文件核对'
-  function contactReadSupport(current: AuditTask) {openSupport({scenario: '读取审核任务', traceId: readStatus[current.id]?.traceId, facts: [{label: '任务标识', value: current.id}, ...(current.round_id ? [{label: '审核轮次', value: current.round_id}] : []), {label: '服务说明', value: readStatus[current.id]?.error || ''}]})}
+  function contactReadSupport(current: AuditTask) {openSupport({scenario: '读取审核任务', traceId: readStatus[current.id]?.traceId, facts: [{label: '任务标识', value: current.id}, ...(current.round_id ? [{label: '审核轮次', value: current.round_id}] : []), {label: '服务说明', value: readError(current.id)}]})}
   const recognitionSupport = recognitionState && <Button variant="outline" size="sm" onClick={() => openSupport({scenario: '识别文件与匹配规则', traceId: recognitionState.traceId, facts: [{label: '任务标识', value: recognitionState.taskId}, {label: '识别请求', value: recognitionState.requestId}, {label: '文件', value: files.map(row => row.file.original_filename).join('\n')}, {label: '服务说明', value: recognitionState.message}]})}>联系支持</Button>
   // Library pages at their top level, and a new audit before it has a task, are named by the current pill and the window title;
   // inside Feishu they get no header row of their own.
@@ -1177,7 +1189,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         {recognitionState?.phase === 'rejected' && <Alert data-request-id={recognitionState.requestId}><AlertTitle>本次识别未被接收</AlertTitle><AlertDescription><p>{recognitionState.message}</p><div className="flex flex-wrap gap-2">{task?.id === recognitionState.taskId && <Button variant="outline" size="sm" onClick={readCurrentRecognition}>读取当前任务</Button>}{recognitionSupport}</div></AlertDescription></Alert>}
         {recognitionState?.phase === 'conflict' && <Alert data-request-id={recognitionState.requestId}><AlertTitle>任务输入版本已更新</AlertTitle><AlertDescription><p>{recognitionState.message}</p><Button variant="outline" size="sm" onClick={readCurrentRecognition}>读取当前任务</Button></AlertDescription></Alert>}
         {task && task.state !== 'completed' && endStatus[task.id] === 'rejected' && <Alert><AlertTitle>本次未被接收</AlertTitle><AlertDescription><p>输入版本可能已更新。当前文件与选择已保留，请读取当前任务后再操作。</p><Button variant="outline" size="sm" onClick={() => void recover(task.id)}>读取当前任务</Button></AlertDescription></Alert>}
-        {task && task.state !== 'completed' && endStatus[task.id] === 'unknown' && <Alert><AlertTitle>提交结果待确认</AlertTitle><AlertDescription><p>尚未确认任务已完成。请读取同一任务，不要重复开始审核。</p>{readStatus[task.id]?.error && <p>{readStatus[task.id].error}</p>}<Button variant="outline" size="sm" disabled={readStatus[task.id]?.busy} onClick={() => void readMatching(task)}>读取任务状态</Button></AlertDescription></Alert>}
+        {task && task.state !== 'completed' && endStatus[task.id] === 'unknown' && <Alert><AlertTitle>提交结果待确认</AlertTitle><AlertDescription><p>尚未确认任务已完成。请读取同一任务，不要重复开始审核。</p>{readError(task.id) && <p>{readError(task.id)}</p>}<Button variant="outline" size="sm" disabled={readStatus[task.id]?.busy} onClick={() => void readMatching(task)}>读取任务状态</Button></AlertDescription></Alert>}
   </>
   return <TooltipProvider><SupportEntryContext.Provider value={openSupport}><div className="flex h-dvh overflow-hidden bg-canvas text-sm text-foreground">
     <a href="#audit-main" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:p-3 focus-visible:outline-ring focus-visible:ring-2 focus-visible:ring-ring">跳到主要内容</a>
@@ -1193,10 +1205,14 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         <Button variant="ghost" size="icon-sm" className="shrink-0" aria-label="联系支持" onClick={() => openSupport({scenario: supportScenario})}><Icon icon={iconCircleQuestion} className="text-muted-foreground"/></Button>
       </div>}
       {inFeishu && quietHeader ? <h1 className="sr-only">{pageContext}</h1> : <header className={`flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b bg-card px-6 py-2 max-xl:px-4 ${surface === 'audit' && taskListPage ? 'max-xl:hidden' : ''}`}><div className="flex min-w-0 items-center gap-3">
-        {/* A narrow screen opens one level at a time; a task's way back is the task list. */}
-        {surface === 'audit' && !taskListPage && <Button variant="ghost" size="icon-sm" className="-ml-2 xl:hidden" aria-label="返回审核任务" onClick={openTaskList}><Icon icon={iconChevronLeft} aria-hidden="true"/></Button>}
-        {frame.heading === 'page' && workbench && !reportView ? <div ref={setPageTitle} className="min-w-0"/> : surface === 'audit' && reportView ? <nav aria-label="当前位置" className="min-w-0"><ol className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <li className="flex min-w-0 items-center gap-1">{task && !recovery ? <a href={taskResultsAddress().href} aria-label="返回审核结果" className="font-medium hover:underline" onClick={event => {if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {event.preventDefault(); showTaskResults()}}}>{task.number}</a> : <span className="text-muted-foreground">审核任务</span>}</li>
+        {/* A narrow screen opens one level at a time; a task's way back is the task list, and a task's report leads back to the task. */}
+        {surface === 'audit' && !taskListPage && !(reportView && task && !recovery) && <Button variant="ghost" size="icon-sm" className="-ml-2 xl:hidden" aria-label="返回审核任务" onClick={openTaskList}><Icon icon={iconChevronLeft} aria-hidden="true"/></Button>}
+        {frame.heading === 'page' && workbench && !reportView ? <div ref={setPageTitle} className="min-w-0"/> : surface === 'audit' && reportView && task && !recovery ? <div className="flex min-w-0 items-center gap-3">
+          {/* The report page's only way back, at every width: the same task, round and file selection. */}
+          <Button variant="ghost" size="sm" className="-ml-2 shrink-0" asChild><a href={taskResultsAddress().href} onClick={event => {if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {event.preventDefault(); showTaskResults()}}}><Icon icon={iconArrowLeft} aria-hidden="true"/>返回审核详情</a></Button>
+          <h1 className="min-w-0 truncate text-base font-semibold">审核报告</h1>
+        </div> : surface === 'audit' && reportView ? <nav aria-label="当前位置" className="min-w-0"><ol className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <li className="flex min-w-0 items-center gap-1"><span className="text-muted-foreground">审核任务</span></li>
           <li aria-hidden="true" className="text-muted-foreground">/</li><li aria-current="page" className="font-medium">审核报告</li>
         </ol></nav> : <nav aria-label="当前位置" className="min-w-0"><ol className="flex flex-wrap items-center gap-x-3 gap-y-1">{surface === 'audit' && task && !recovery && <><li className="text-xs text-muted-foreground">任务详情</li><li aria-hidden="true" className="text-muted-foreground/60">/</li></>}<li aria-current="page" className="flex min-w-0 items-center gap-1 font-medium">{surface === 'requirements' && ruleDetailOpen ? <a href="/requirements" className="min-w-0 truncate hover:underline" onClick={event => {if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); const url = new URL(location.href); for (const key of rulesAddressKeys) url.searchParams.delete(key); url.pathname = surfaceAddress('requirements'); url.searchParams.delete('view'); writeAuditAddress(url)}}>{pageContext}</a> : (surface === 'templates' || (surface === 'requirements' && !ruleDetailOpen) || surface === 'audit' && !task && !recovery && step === 'upload') ? <h1 className={`min-w-0 truncate ${surface === 'audit' && step === 'upload' ? 'text-base font-semibold' : 'text-sm font-medium'}`}>{pageContext}</h1> : surface === 'audit' && task && !recovery ? <span className="min-w-0 truncate font-semibold">{task.number}</span> : surface === 'archive' ? <button type="button" className="min-w-0 truncate hover:underline" onClick={() => showSurface('archive')}>{pageContext}</button> : <span className="min-w-0 truncate">{pageContext}</span>}</li>{surface === 'archive' && <li ref={setPageTitle} className="flex min-w-0 items-center gap-2 empty:hidden"/>}{surface === 'audit' && task && !recovery && !workbench && <li><span role="status"><Badge variant={taskStateTone(task)}>{task.state === 'matching' ? `识别中 ${matchingFiles.filter(row => row.match && ['matched', 'unmatched', 'reference', 'failed'].includes(row.match.state)).length}/${matchingFiles.length}` : taskStateLabel(task, taskLabels)}</Badge></span></li>}</ol></nav>}
       </div>{!inFeishu && <div className="flex shrink-0 items-center gap-4"><div ref={setPageActions} role="group" aria-label="页面操作" className="flex min-w-0 flex-wrap items-center gap-2"/>{access?.principal && <div className={libraryTop ? 'contents' : 'contents max-xl:hidden'}><AccountMenu compact/></div>}</div>}</header>}
@@ -1213,7 +1229,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         {usageOpened && <div hidden={surface !== 'usage'}><AuditUsage headerActions={surface === 'usage' ? pageActions : null} active={surface === 'usage'} adapter={usageAdapter} archiveAdapter={archiveAdapter} reportAdapter={reportAdapter} sharingAdapter={sharingAdapter} renderOriginal={renderOriginal} onOpenTask={id => {taskAddress(id); void recover(id)}} onSupport={notice => openSupport({scenario: `用量记录 · ${notice}`})}/></div>}
         <div className={surface !== 'audit' ? 'hidden' : workbench && !reportView ? 'flex h-full flex-col' : flowPage ? 'flex min-h-0 flex-1 flex-col' : 'space-y-6'}>
         {!flowPage && notices}
-        {recovery ? <TaskRecovery recovery={recovery} report={reportView} onRead={() => void recover(recovery.id, recovery.state === 'unauthenticated')} onSupport={() => openSupport({scenario: '读取审核任务', traceId: recovery.traceId, facts: [{label: '任务标识', value: recovery.id}, {label: '服务说明', value: recovery.message}]})}/> : workbench && task ? <AuditWorkspace live={observation.mode === 'live'} steps={observation.steps} onFileOpen={setFileOpen} readRound={adapter.readRound} onReaudit={adapter.prepareReaudit ? () => void prepareReaudit(task.round_id!) : undefined} headerActions={surface === 'audit' ? pageActions : null} headerTitle={surface === 'audit' ? pageTitle : null} key={task.id} task={task} busy={readStatus[task.id]?.busy || false} readError={readStatus[task.id]?.error || ''} onReadSupport={() => contactReadSupport(task)} onRead={() => void readMatching(task)} onChange={saveTask} renderOriginal={renderOriginal} reportAdapter={reportAdapter} notificationAdapter={adapter.notifications} onReportChange={changeReport} onReportView={setReportView} sharingAdapter={sharingAdapter} onEditDisplay={file => displayEditor.open({task_id: task.id, round_id: task.round_id!, file_version_id: file.file.id}, file)}/> : task?.state === 'completed' ? <section aria-labelledby="zero-target-title" className="space-y-4 py-8">
+        {recovery ? <TaskRecovery recovery={recovery} report={reportView} onRead={() => void recover(recovery.id, recovery.state === 'unauthenticated')} onSupport={() => openSupport({scenario: '读取审核任务', traceId: recovery.traceId, facts: [{label: '任务标识', value: recovery.id}, {label: '服务说明', value: recovery.message}]})}/> : workbench && task ? <AuditWorkspace live={observation.mode === 'live'} steps={observation.steps} onFileOpen={setFileOpen} readRound={adapter.readRound} onReaudit={adapter.prepareReaudit ? () => void prepareReaudit(task.round_id!) : undefined} headerActions={surface === 'audit' ? pageActions : null} headerTitle={surface === 'audit' ? pageTitle : null} key={task.id} task={task} busy={readStatus[task.id]?.busy || false} readError={readError(task.id)} onReadSupport={() => contactReadSupport(task)} onRead={() => void readMatching(task)} onChange={saveTask} renderOriginal={renderOriginal} reportAdapter={reportAdapter} notificationAdapter={adapter.notifications} onReportChange={changeReport} onPackageReport={changePackageReport} onReportView={setReportView} sharingAdapter={sharingAdapter} onEditDisplay={file => displayEditor.open({task_id: task.id, round_id: task.round_id!, file_version_id: file.file.id}, file)}/> : task?.state === 'completed' ? <section aria-labelledby="zero-target-title" className="space-y-4 py-8">
           {/* A task with nothing to submit completes here on the confirm page: no Round, no report, no charge. */}
           <Icon icon={iconCheck} aria-hidden="true" className="size-8 text-success"/><h1 id="zero-target-title" className="text-xl font-semibold">本次任务无送审文件</h1>
           <p>{zeroTargetNote(task.files)}未开始审核，未扣费，也没有生成审核报告。</p>
@@ -1283,7 +1299,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         </>}>
         {notices}
         {task && <>
-          {task.state === 'matching' && readStatus[task.id]?.error && <Alert variant="destructive"><AlertTitle>暂时无法读取</AlertTitle><AlertDescription><p>{readStatus[task.id].error}</p><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={readStatus[task.id]?.busy} onClick={() => void readMatching(task)}>{readStatus[task.id]?.busy ? '正在读取识别结果…' : '重新读取识别结果'}</Button><Button variant="outline" size="sm" onClick={() => contactReadSupport(task)}>联系支持</Button></div></AlertDescription></Alert>}
+          {task.state === 'matching' && readError(task.id) && <Alert variant="destructive"><AlertTitle>暂时无法读取</AlertTitle><AlertDescription><p>{readError(task.id)}</p><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={readStatus[task.id]?.busy} onClick={() => void readMatching(task)}>{readStatus[task.id]?.busy ? '正在读取识别结果…' : '重新读取识别结果'}</Button><Button variant="outline" size="sm" onClick={() => contactReadSupport(task)}>联系支持</Button></div></AlertDescription></Alert>}
           {!precheck.result && task.state !== 'matching' && matchGroups.length > 1 && <dl aria-label="识别结果统计" className="grid grid-cols-4 gap-3">{matchGroups.map(group => <div key={group.title} className="flex flex-col-reverse rounded-lg border bg-card px-4 py-3 text-center"><dt className="text-xs text-muted-foreground">{group.title}</dt><dd className={`text-2xl font-semibold tabular-nums ${matchGroupTone[group.title]?.[0] ?? ''}`}>{group.rows.length}</dd></div>)}</dl>}
           {task.state === 'matching' ? <div className="space-y-2">{matchingFiles.map(row => matchRow(row))}</div> : <div className="space-y-5">
             {matchSections.map(section => <section key={section.key} aria-label={section.title} className="space-y-2">

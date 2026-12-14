@@ -28,7 +28,7 @@ import {ReviewDocumentPairs} from './review-document-pairs'
 import {readAuditRoute, writeAuditAddress} from './routes'
 import {request} from '../api'
 import {documentTypeName, type CustomerCatalog} from './customer-register'
-import {checkStatusLabel, conclusionLabel, executionLabel, reportLabel, resultLabel, resultTone, uncoveredLabel, type ResultTone} from './status-labels'
+import {checkStatusLabel, conclusionLabel, executionLabel, fileReportLabel, reportLabel, resultLabel, resultTone, uncoveredLabel, type ResultTone} from './status-labels'
 
 type File = ReviewFile
 type Evaluation = components['schemas']['AuditClauseEvaluation']
@@ -272,7 +272,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
         {onEditDisplay && <Button variant="ghost" size="icon-xs" aria-label="更正显示信息" title="更正显示信息" disabled={!validDisplayInfo(file.display_info)} onClick={onEditDisplay}><Icon icon={iconPen}/></Button>}
       </section>}
       {/* Rule and report status share one quiet line under the verdict. */}
-      <p className="break-words text-xs text-muted-foreground empty:hidden">{rule && !overview && <>本轮规则：{rule.title}</>}{rule && !overview && audit && (issue || audit.report.state !== 'ready') && ' · '}{audit && (issue || audit.report.state !== 'ready') && <>{issue ? '报告资格待确认。' : (audit.report.state === 'not_eligible' && audit.counts.unknown_count + audit.counts.not_covered_count + audit.counts.error_count > 0 ? '部分审核项尚未取得明确结果，不生成完整报告。' : ['pending', 'generating'].includes(audit.report.state) ? reportLabel[audit.report.state] : audit.report.reason || reportLabel[audit.report.state])}</>}</p>
+      <p className="break-words text-xs text-muted-foreground empty:hidden">{rule && !overview && <>本轮规则：{rule.title}</>}{rule && !overview && audit && (issue || audit.report.state !== 'ready') && ' · '}{audit && (issue || audit.report.state !== 'ready') && <>{issue ? '报告资格待确认。' : (audit.report.state === 'not_eligible' && audit.counts.unknown_count + audit.counts.not_covered_count + audit.counts.error_count > 0 ? '部分审核项尚未取得明确结果，不生成完整报告。' : ['pending', 'generating'].includes(audit.report.state) ? reportLabel[audit.report.state] : audit.report.reason || fileReportLabel(audit))}</>}</p>
     </header>
     {issue && <div className="px-6 max-xl:px-4 pt-4"><Alert variant="destructive"><AlertTitle>结果数据需要核对</AlertTitle><AlertDescription>{issue}</AlertDescription></Alert></div>}
     {!audit ? <p role="status" className="px-6 max-xl:px-4 py-8 text-sm text-muted-foreground">还没有这份文件的审核结果，请点右上角的刷新按钮重新读取。</p> : <>

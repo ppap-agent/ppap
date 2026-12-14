@@ -4,6 +4,7 @@ import hashlib
 
 from psycopg.types.json import Jsonb
 
+from product.store.package_reports import is_package
 from product.store.share_delivery import ShareDeliveryStore
 
 
@@ -17,8 +18,14 @@ class ReportShareStore(ShareDeliveryStore):
             for reference in command["reports"]:
                 task = self.store._recognition_public(guard, principal, reference["task_id"])
                 source = self.store._report_source(guard, principal, task, reference)
+                if is_package(reference):
+                    # The package report reads by its own name and conclusion (#385).
+                    sources.append({**source, "name": source["artifact"]["filename"], "conclusion": task["package_report"]["conclusion"]})
+                    continue
                 file = next(row for row in task["files"] if row["file"]["id"] == reference["file_version_id"])
                 sources.append({**source, "name": file["file"]["original_filename"], "conclusion": file["audit"]["conclusion"]})
+            # A package report reads first, as in a ZIP; the files keep the order they were chosen in.
+            sources.sort(key=lambda source: not is_package(source["reference"]))
             content = command["content"]
             archive = None
             if content["kind"] == "pdf":
@@ -58,6 +65,10 @@ class ReportShareStore(ShareDeliveryStore):
         if not row:
             return None
         for reference in row[0]["request"]["reports"]:
+            if is_package(reference):
+                if reference != (task.get("package_report") or {}).get("reference"):
+                    return None
+                continue
             file = next((file for file in task["files"] if file["file"]["id"] == reference["file_version_id"]), None)
             if reference["task_id"] != task["id"] or reference["round_id"] != task["round_id"] or not file or not file.get("audit") or file["audit"]["result_attempt"] != reference["result_attempt"]:
                 return None
