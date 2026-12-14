@@ -6,6 +6,7 @@ import uuid
 from typing import Literal
 from urllib.parse import urlencode
 
+from documents.package_pdf import CONCLUSION as PACKAGE_CONCLUSION
 from fastapi import Depends, Query, Request
 from fastapi.responses import JSONResponse, Response
 from product.feishu_usage import FeishuUsageError, tenant_access_token
@@ -21,6 +22,7 @@ from product.report_sharing import (
     send_report_message,
     upload_report_message_file,
 )
+from product.store.package_reports import is_package, valid_reference
 from product.store.report_sharing import ReportShareStore
 from product.store.share_delivery import new_share_attempt, target_key
 from pydantic import TypeAdapter, ValidationError
@@ -41,6 +43,14 @@ def _target(value):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value["id"]):
         raise ValueError("invalid_share_target")
     return value
+
+
+def conclusion_label(source: dict) -> str:
+    """A shared report's conclusion in its message: a file's as its shares always said it; the package report's in the
+    opinion's words, as its PDF and the report page say it (#385)."""
+    if is_package(source["reference"]):
+        return PACKAGE_CONCLUSION.get(source["conclusion"], "待审核")
+    return {"PASS": "通过", "NG": "不符合"}.get(source["conclusion"], "待审核")
 
 
 def register_sharing_routes(app, store, session_of, http, settings):
@@ -112,10 +122,7 @@ def register_sharing_routes(app, store, session_of, http, settings):
                         [
                             {
                                 "tag": "text",
-                                "text": source["name"]
-                                + "："
-                                + {"PASS": "通过", "NG": "不符合"}.get(source["conclusion"], "待审核")
-                                + ("\n" + source["checker_verification"]["notice"] if source.get("checker_verification") else ""),
+                                "text": source["name"] + "：" + conclusion_label(source) + ("\n" + source["checker_verification"]["notice"] if source.get("checker_verification") else ""),
                             }
                         ]
                         for source in row["payload"]["sources"]
@@ -154,11 +161,10 @@ def register_sharing_routes(app, store, session_of, http, settings):
                 raise ValueError("invalid_share_request")
             if len({reference["report_id"] for reference in command["reports"]}) != len(command["reports"]):
                 raise ValueError("invalid_share_request")
-            for reference in command["reports"]:
-                for field in ("task_id", "round_id", "file_version_id", "report_id"):
-                    _uuid(reference[field])
-                if reference["result_attempt"] < 1:
-                    raise ValueError("invalid_share_request")
+            # A file's report keeps its five keys and the package report its own (#385); validation drops unknown keys,
+            # so each reference as sent must be exactly one of them.
+            if not all(valid_reference(reference) for reference in body["reports"]):
+                raise ValueError("invalid_share_request")
             session, _profile, denied = authenticated(request)
             if denied:
                 return denied

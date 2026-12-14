@@ -2,7 +2,11 @@ import unittest
 from unittest.mock import Mock
 
 import httpx
-from product.feishu_writeback import FeishuWritebackError, append_report_blocks, create_report_document, report_blocks
+from product.feishu_writeback import FeishuWritebackError, append_report_blocks, create_report_document, report_blocks, writeback_state
+
+
+def text_of(block: dict) -> str:
+    return "".join(part["text_run"]["content"] for value in block.values() if isinstance(value, dict) for part in value["elements"])
 
 
 class ReportBlocksTests(unittest.TestCase):
@@ -72,31 +76,177 @@ class ReportBlocksTests(unittest.TestCase):
             ],
         }
 
-    def test_preserves_machine_review_evidence_and_reference(self):
-        blocks = report_blocks(self.body(), "https://example.test/?round=1")
-        text = "\n".join(part["text_run"]["content"] for block in blocks for value in block.values() if isinstance(value, dict) for part in value["elements"])
+    def package(self):
+        """The frozen package report content of the round in ``body``, as the package report PDF renders it."""
+        return {
+            "version": 1,
+            "filename": "PPAP-20261214-001-整包审核报告.pdf",
+            "task_number": "PPAP-20261214-001",
+            "round_number": 1,
+            "execution": "completed",
+            "backfilled": False,
+            "conclusion": "NG",
+            "audited_at": "2026-12-14T02:00:00+00:00",
+            "rule_group": "联电科技/UAES",
+            "recognition": {key: {"values": [], "unread": 1} for key in ("customer", "project", "model", "part")} | {"part_number": {"values": [{"value": "L120-01", "files": 1}], "unread": 0}},
+            "scope": {"targets": 1, "references": 1},
+            "counts": {"findings": 1, "fixes": 0, "missing": 1, "checks": 0, "warnings": 0},
+            "missing": {
+                "documents": [{"number": "1-1", "problem": "缺少零件号 L120-01 的《采购件质量计划》（《控制计划》要用到）", "fix": "补交。"}],
+                "not_submitted": [{"name": "reference.xlsx", "reason": "比对资料，不单独审核"}],
+                "no_result": [],
+                "absent_types": {"version": "V3.33", "types": [{"code": "T17", "name": "零件提交保证书"}]},
+                "pending": 0,
+            },
+            "previous": None,
+            "files": [
+                {
+                    "file_version_id": "v1",
+                    "name": "audit.xlsx",
+                    "type": "控制计划",
+                    "role": "target",
+                    "conclusion": "NG",
+                    "rating": "不通过",
+                    "ng": 1,
+                    "pending": 0,
+                    "warnings": 0,
+                    "facts": False,
+                    "differs": False,
+                    "report": {"filename": "audit.xlsx-审核报告.pdf", "reason": None},
+                },
+                {
+                    "file_version_id": "v2",
+                    "name": "reference.xlsx",
+                    "type": None,
+                    "role": "reference",
+                    "conclusion": None,
+                    "rating": None,
+                    "ng": 0,
+                    "pending": 0,
+                    "warnings": 0,
+                    "facts": False,
+                    "differs": False,
+                    "report": {"filename": None, "reason": "比对资料，不单独审核"},
+                },
+            ],
+            "findings": [
+                {
+                    "level": "A",
+                    "file": "audit.xlsx",
+                    "file_version_id": "v1",
+                    "clause": "R1",
+                    "title": "签字",
+                    "problem": "缺少零件号 L120-01 的《采购件质量计划》",
+                    "fixes": ["1-1"],
+                    "checks": [],
+                }
+            ],
+            "warnings": [],
+            "checks": [],
+            "details": [],
+        }
+
+    def test_with_the_package_report_the_body_is_its_first_three_chapters_and_the_review_records(self):
+        """F1: the document says what the package report PDF says, keeps its top and the people's reviews."""
+        blocks = report_blocks(self.body(), "https://example.test/tasks/t1?report=package", customer="UAES", package=self.package())
+        lines = [text_of(block) for block in blocks]
+        self.assertEqual(lines[:3], ["PPAP 审核报告", "机器初审结果，以人工确认和签发为准。", "交付时未签发。"])
+        headings = [lines.index(title) for title in ("整包结论与缺失", "逐文件结果", "问题简表", "待核对项 · 0 项", "人工复核记录")]
+        self.assertEqual(headings, sorted(headings))
+        text = "\n".join(lines)
         for expected in (
-            "NG · R1 · 资料",
-            "本轮有效条款：R1 · 签字",
-            "分类/优先级：资料 · P0",
-            "人工复核：接受",
+            "整包结论：不符合。需供应商整改 1 项（含补交文件 1 份）。",
+            "客户规则：联电科技/UAES；送审 1 份，比对资料 1 份；审核日期 2026-12-14。本报告不代表客户批准。",
+            "检查程序证实的缺件：1 份",
+            "1-1）缺少零件号 L120-01 的《采购件质量计划》（《控制计划》要用到） → 补交。",
+            "客户类型集合（V3.33）里本包没有的类型：1 类，未提交，是否必交以本次提交等级为准，不计入缺件数",
+            "audit.xlsx（控制计划）：结论 NG，总评 不通过；不符合 1 条，待审核 0 项，预检警告 0 项；单份报告 audit.xlsx-审核报告.pdf；规则：客户规则",
+            "reference.xlsx：比对资料，不单独审核",
+            "A · audit.xlsx · R1 · 签字：缺少零件号 L120-01 的《采购件质量计划》（整改项 1-1，谁处理：供应商）",
+            "audit.xlsx · R1 · 资料：人工复核 接受",
             "理由：已核实",
             "下一步：补签",
-            "来源：audit.xlsx（待审）；位置：工作表「Sheet1」A1；原文摘录：缺少签字",
-            "来源：reference.xlsx（参考）；位置：工作表「签字页」B2；原文摘录：签字栏",
-            "参考资料（不单独审核）：reference.xlsx",
-            "匹配规则：客户规则",
-            "https://example.test/?round=1",
-        ):  # noqa: E501
+        ):
             self.assertIn(expected, text)
-        for expected in ("本轮摘要", "不符合 1", "未记录人工复核 0 项", "本报告不代表正式批准", "未自动检查的规则条目会单独列出"):
-            self.assertIn(expected, text)
+        self.assertEqual(lines[-1], "查看审核与原件：https://example.test/tasks/t1?report=package")
+        # The round summary and each file's clause texts give way to the package's chapters.
+        for gone in ("本轮摘要", "匹配规则", "本轮已发布规则有效正文", "来源：", "零缺失"):
+            self.assertNotIn(gone, text)
+        self.assertNotIn("v1", text.replace("audit.xlsx", ""))
+
+    def test_what_is_missing_is_worded_as_in_the_package_report_pdf(self):
+        """#385 F3, F7: an empty kind never reads as nothing missing; a type set every type of which has a file is one
+        neutral sentence."""
+        package = self.package()
+        package["missing"].update(documents=[], not_submitted=[], absent_types={"version": "V3.33", "types": []})
+        package["counts"].update(missing=0)
+        lines = [text_of(block) for block in report_blocks(self.body(), package=package)]
+        start = lines.index("检查程序证实的缺件：0 份")
+        self.assertEqual(
+            lines[start : start + 8],
+            [
+                "检查程序证实的缺件：0 份",
+                "检查程序没有单独给出缺少的文件；条款里写到的缺件见问题简表。",
+                "已上传但没送审的文件：0 份",
+                "没有已上传但没送审的文件。",
+                "已送审但无法判断的文件：0 份",
+                "每份送审文件都取得了结果。",
+                "客户类型集合（V3.33）",
+                "本轮被审文件和比对资料对应了客户类型集合中的各个类型；是否必交以本次提交等级为准。",
+            ],
+        )
+        text = "\n".join(lines)
+        for wrong in ("0 类", "不计入缺件数", "零缺失", "资料齐全"):
+            self.assertNotIn(wrong, text)
+
+    def test_a_findings_checks_and_a_file_settled_by_facts_are_worded_as_in_the_package_report_pdf(self):
+        """#385 content2-1, content2-3: the items and the checks of a finding apart, with who acts on each; a file whose
+        figures count confirmed original facts says so, as the PDF's table 2-1 does."""
+        package = self.package()
+        package["findings"][0]["checks"] = ["1-S1"]
+        package["findings"].append({**package["findings"][0], "level": None, "clause": "R2", "fixes": [], "checks": ["1-S2"]})
+        package["files"][0]["facts"] = True
+        text = "\n".join(text_of(block) for block in report_blocks(self.body(), package=package))
+        self.assertIn("A · audit.xlsx · R1 · 签字：缺少零件号 L120-01 的《采购件质量计划》（整改项 1-1，待核对 1-S1，谁处理：供应商；审核员核对）", text)
+        self.assertIn("未定级 · audit.xlsx · R2 · 签字：缺少零件号 L120-01 的《采购件质量计划》（待核对 1-S2，谁处理：审核员）", text)
+        self.assertNotIn("1-1、1-S1", text)
+        self.assertIn("结论 NG，总评 不通过；不符合 1 条，待审核 0 项，预检警告 0 项（已按确认的原件事实计数）；单份报告", text)
+        self.assertIn("没有标注的文件，结论、总评和各项计数与该文件单份报告的第一章一致；标「已按确认的原件事实计数」的，审核后确认的原件事实定了它的部分条款，单份报告不含这些事实；", text)
+
+    def test_a_warning_a_report_counted_otherwise_and_a_failed_file_are_worded_as_in_the_package_report_pdf(self):
+        """#385 content3-1, content3-2, content3-3: a file whose report froze under the rules of its day says so, a file
+        whose audit failed has no figures, and a precheck warning is named by its own number, never as an item."""
+        package = self.package()
+        package["files"][0]["differs"] = True
+        package["files"].insert(
+            1,
+            {
+                **package["files"][0],
+                "file_version_id": "v3",
+                "name": "flow.pdf",
+                "type": "过程流程图",
+                "conclusion": "未取得完整结果",
+                "rating": "未取得完整结果",
+                "ng": None,
+                "pending": None,
+                "warnings": 1,
+                "differs": False,
+                "report": {"filename": None, "reason": "本文件审核执行失败，未取得完整结果。"},
+            },
+        )
+        package["warnings"] = [{"number": "W-01", "file": "flow.pdf", "code": "W02", "title": "字段为空或未识别", "problem": "未识别到图号。", "action": "在表头填写图号", "location": "flow.pdf"}]
+        text = "\n".join(text_of(block) for block in report_blocks(self.body(), package=package))
+        self.assertIn("audit.xlsx（控制计划）：结论 NG，总评 不通过；不符合 1 条，待审核 0 项，预检警告 0 项（与单份报告的数字不同：单份报告按当时的口径生成）；单份报告 audit.xlsx-审核报告.pdf", text)
+        self.assertIn("flow.pdf（过程流程图）：结论 未取得完整结果，总评 未取得完整结果；不符合 — 条，待审核 — 项，预检警告 1 项；单份报告 无正式报告：本文件审核执行失败，未取得完整结果。", text)
+        self.assertIn("标「与单份报告的数字不同」的，本表按本轮的结果计数，单份报告是本轮结束时按当时的口径生成的；", text)
+        self.assertIn("C · flow.pdf · 字段为空或未识别：未识别到图号。（预检警告 W-01，谁处理：供应商）", text)
+        self.assertNotIn("整改项 W-01", text)
 
     def test_the_report_opens_with_what_it_is_and_the_signoff_at_delivery(self):
         """#357: the machine's result stands only as confirmed and signed; the document says whether it was signed when delivered."""
 
         def opening(body):
-            blocks = report_blocks(body)
+            blocks = report_blocks(body, package=self.package())
             return [part["text_run"]["content"] for block in blocks[1:3] for value in block.values() if isinstance(value, dict) for part in value["elements"]]
 
         self.assertEqual(opening(self.body()), ["机器初审结果，以人工确认和签发为准。", "交付时未签发。"])
@@ -111,8 +261,8 @@ class ReportBlocksTests(unittest.TestCase):
         def row(part, selection="selected"):
             return {"selection": selection, "match": {"metadata": {"part": part}}}
 
-        task = {"id": "6b34b769-20ea-5f83-ae34-4788db23cbf2", "number": "PPAP-20261123-008", "files": [row("壳体", "unselected"), row(None), row("节气门壳体")]}
-        self.assertEqual(report_title(task), "PPAP 审核报告 · PPAP-20261123-008 · 节气门壳体")
+        task = {"id": "6b34b769-20ea-5f83-ae34-4788db23cbf2", "number": "PPAP-20261123-008", "files": [row("壳体", "unselected"), row(None), row("支架壳体")]}
+        self.assertEqual(report_title(task), "PPAP 审核报告 · PPAP-20261123-008 · 支架壳体")
         self.assertEqual(report_title({**task, "files": []}), "PPAP 审核报告 · PPAP-20261123-008")
         self.assertEqual(report_title(None), "PPAP 审核报告")
 
@@ -120,7 +270,7 @@ class ReportBlocksTests(unittest.TestCase):
         """#361: the document's top says what the round stands on, as the result page does."""
 
         def basis(body, customer=""):
-            block = report_blocks(body, customer=customer)[3]
+            block = report_blocks(body, customer=customer, package=self.package())[3]
             return "".join(part["text_run"]["content"] for value in block.values() if isinstance(value, dict) for part in value["elements"])
 
         self.assertEqual(basis(self.body(), "UAES"), "客户：联电科技/UAES · 标准模式 · 规则：受理时冻结的版本，每份文件的规则见下文")
@@ -132,9 +282,9 @@ class ReportBlocksTests(unittest.TestCase):
             body = self.body()
             body["findings"] = findings
             with self.assertRaises(FeishuWritebackError):
-                report_blocks(body)
+                report_blocks(body, package=self.package())
 
-    def test_pdf_cell_report_shows_original_page_and_excerpt(self):
+    def test_a_source_whose_pdf_cell_cannot_be_found_again_is_not_delivered(self):
         body = self.body()
         body["inputs"][0]["original_filename"] = "audit.pdf"
         locator = {"kind": "pdf_cell", "page": 3, "row": 12, "column": 4}
@@ -143,42 +293,16 @@ class ReportBlocksTests(unittest.TestCase):
             "file_version_id": "v1",
             "semantic": {"rule_version_id": "rule1", "scope": {"total": 1, "checked": 1, "unknown": 0}, "sources": [source]},
         }
-        blocks = report_blocks(body)
-        text = "\n".join(part["text_run"]["content"] for block in blocks for value in block.values() if isinstance(value, dict) for part in value["elements"])
-        self.assertIn("audit.pdf（待审）", text)
-        self.assertIn("位置：第 3 页；原文摘录", text)
-        self.assertIn("原文摘录：缺少签字", text)
-        self.assertNotIn("Sheet", text)
-        self.assertEqual(body["findings"][0]["status"], "NG")
+        self.assertEqual(writeback_state(body), "ready")
         invalid = [{**locator, field: value} for field in ("page", "row", "column") for value in (None, True, "1", 1.5, 0, -1)]
         invalid.extend({key: value for key, value in locator.items() if key != field} for field in ("page", "row", "column"))
         invalid.extend(({**locator, "table": 1}, {**locator, "bbox": [0, 0, 1, 1]}))
         for candidate in invalid:
             with self.subTest(locator=candidate), self.assertRaises(FeishuWritebackError):
                 source["locator"] = candidate
-                report_blocks(body)
+                report_blocks(body, package=self.package())
 
-    def test_uncovered_clause_without_published_body_stays_visible_once(self):
-        body = self.body()
-        body["coverage"] = {
-            "rule_items": [{"id": "R2", "file_version_id": "v1", "category": "资料", "rule_to_check": "须提交签字记录", "coverage": "unsupported", "reason": "manual-only"}],
-            "unchecked": ["须提交签字记录（未自动检查：无对应内置检查，需人工核对）"],
-        }
-        blocks = report_blocks(body)
-        text = "\n".join(part["text_run"]["content"] for block in blocks for value in block.values() if isinstance(value, dict) for part in value["elements"])
-        self.assertIn("R2 · 资料：无对应内置检查，需人工核对", text)
-        self.assertIn("本轮有效条款：须提交签字记录", text)
-        self.assertEqual(text.count("须提交签字记录"), 1)
-
-    def test_finding_without_semantic_evidence_states_the_gap_instead_of_a_position(self):
-        body = self.body()
-        body["findings"][0]["locator"] = {"file_version_id": "v1", "rule_item_id": "R1"}
-        blocks = report_blocks(body)
-        text = "\n".join(part["text_run"]["content"] for block in blocks for value in block.values() if isinstance(value, dict) for part in value["elements"])
-        self.assertIn("依据：结果缺少可核对的证据记录，需核对原始审核记录。", text)
-        self.assertNotIn("来源：", text)
-
-    def test_deep_report_keeps_status_scope_typed_sources_and_rule_authority(self):
+    def test_a_deep_round_whose_clause_or_source_is_not_the_frozen_one_is_not_delivered(self):
         body = {
             "executor": "ppap-deep",
             "execution": "completed",
@@ -211,104 +335,9 @@ class ReportBlocksTests(unittest.TestCase):
                 }
             ],
         }
-        blocks = report_blocks(body)
-        text = "\n".join(part["text_run"]["content"] for block in blocks for value in block.values() if isinstance(value, dict) for part in value["elements"])
-        for expected in (
-            "无法判断 1",
-            "不适用 0",
-            "条款核验记录（按条款累计）：共 4 条，已判断 2 条，无法判断 2 条",
-            "本条核验记录：共 4 条，已判断 2 条，无法判断 2 条",
-            "UNABLE · R1 · 条款",
-            "修订后的频次要求",
-            "flow.pdf（参考）",
-            "位置：第 3 页；原文摘录",
-            "原文摘录：流程记录",
-            "无法判断原因：unresolved_relation",
-        ):
-            self.assertIn(expected, text)
-        self.assertEqual(text.count("修订后的频次要求"), 1)
+        self.assertEqual(writeback_state(body), "ready")
         body["findings"][0]["locator"]["semantic"]["rule_text"] = "原件中的旧要求"
-        with self.assertRaises(FeishuWritebackError):
-            report_blocks(body)
+        self.assertEqual(writeback_state(body), "round_incomplete")
         body["findings"][0]["locator"]["semantic"]["rule_text"] = "修订后的频次要求"
         body["findings"][0]["locator"]["semantic"]["sources"][0]["file_version_id"] = "another-version"
-        with self.assertRaises(FeishuWritebackError):
-            report_blocks(body)
-
-    def test_deep_report_uses_short_titles_readable_sources_and_complete_rule_once(self):
-        long_rule = "控制计划的每一项频次必须与流程记录一致，存在未知项时说明无法判断。" * 120
-        clauses = [{"id": "R1", "rule_to_check": long_rule}, {"id": "R2", "rule_to_check": "签字须完整"}, {"id": "R3", "rule_to_check": "未覆盖的要求也须列出"}]
-        sources = [
-            {"file_version_id": "v1", "filename": "plan.xlsx", "role": "target", "locator": locator, "excerpt": excerpt}
-            for locator, excerpt in [
-                ({"kind": "xlsx_cell", "sheet": "控制计划", "cell": "B2"}, "频次待确认"),
-                ({"kind": "xlsx_range", "sheet": "控制计划", "start": "C3", "end": "D8"}, "C3:D8 记录"),
-            ]
-        ] + [
-            {"file_version_id": version, "filename": filename, "role": "reference", "locator": locator, "excerpt": excerpt}
-            for version, filename, locator, excerpt in [
-                ("v2", "flow.pdf", {"kind": "pdf_block", "page": 4, "block": 7}, "流程记录"),
-                ("v3", "notes.docx", {"kind": "docx_paragraph", "paragraph": 9}, "核对段落"),
-                ("v3", "notes.docx", {"kind": "docx_cell", "table": 2, "row": 3, "column": 4}, "核对单元格"),
-            ]
-        ]
-        body = {
-            "executor": "ppap-deep",
-            "execution": "completed",
-            "inputs": [
-                {
-                    "role": "target",
-                    "file_version_id": "v1",
-                    "original_filename": "plan.xlsx",
-                    "rule_version_id": "rv1",
-                    "rule": {"title": "客户规则", "source_file_version_id": "original-v", "body": {"rules": clauses}},
-                },
-                {"role": "reference", "file_version_id": "v2", "original_filename": "flow.pdf"},
-                {"role": "reference", "file_version_id": "v3", "original_filename": "notes.docx"},
-            ],
-            "findings": [
-                {
-                    "status": "UNABLE",
-                    "item": long_rule,
-                    "classification": "频次",
-                    "suggestions": "须补充图例",
-                    "locator": {
-                        "file_version_id": "v1",
-                        "semantic": {"rule_version_id": "rv1", "clause_id": "R1", "rule_text": long_rule, "scope": {"total": 6, "checked": 4, "unknown": 2}, "sources": sources},
-                    },
-                },
-                {
-                    "status": "PASS",
-                    "item": "签字须完整",
-                    "classification": "签字",
-                    "locator": {
-                        "file_version_id": "v1",
-                        "semantic": {"rule_version_id": "rv1", "clause_id": "R2", "rule_text": "签字须完整", "scope": {"total": 1, "checked": 1, "unknown": 0}, "sources": []},
-                    },
-                },
-            ],
-            "coverage": {
-                "rule_items": [{"id": "R3", "file_version_id": "v1", "category": "特殊要求", "rule_to_check": "未覆盖的要求也须列出", "coverage": "unsupported", "reason": "manual-only"}],
-                "unchecked": ["未覆盖的要求也须列出（未自动检查：无对应内置检查，需人工核对）", "flow.pdf（参考资料，不单独审核）"],
-            },
-        }
-        blocks = report_blocks(body)
-        contents = [part["text_run"]["content"] for block in blocks for value in block.values() if isinstance(value, dict) for part in value["elements"]]
-        headings = [block["heading3"]["elements"][0]["text_run"]["content"] for block in blocks if "heading3" in block]
-        self.assertEqual(headings, ["UNABLE · R1 · 频次", "PASS · R2 · 签字"])
-        text = "\n".join(contents)
-        for rule_text in (long_rule, "签字须完整", "未覆盖的要求也须列出"):
-            self.assertEqual(text.count(rule_text), 1)
-        for expected in (
-            "R3 · 特殊要求：无对应内置检查，需人工核对",
-            "工作表「控制计划」B2",
-            "工作表「控制计划」C3:D8",
-            "位置：第 4 页；原文摘录",
-            "第 9 段",
-            "第 2 个表格第 3 行第 4 列",
-            "flow.pdf（参考）",
-            "原文摘录：核对单元格",
-            "未检查范围：flow.pdf（参考资料，不单独审核）",
-        ):
-            self.assertIn(expected, text)
-        self.assertNotIn('"kind":', text)
+        self.assertEqual(writeback_state(body), "round_incomplete")

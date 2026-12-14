@@ -541,6 +541,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/audit-tasks/{task_id}/package-report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Audit Package Report Backfill
+         * @description Make the package report of a round that ended before package reports, once (#385). Anyone who reads the task
+         *     may; it is no signing moment, charges nothing and changes no result.
+         */
+        post: operations["audit_package_report_backfill_audit_tasks__task_id__package_report_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/audit-tasks/{task_id}/precheck": {
         parameters: {
             query?: never;
@@ -2821,6 +2842,61 @@ export interface components {
             /** Task Id */
             task_id: string;
         };
+        /**
+         * AuditPackageReport
+         * @description The round's whole-package report (#385), frozen like a file's report.
+         *
+         *     ``reference`` names it once it exists. ``conclusion`` is the package's own: NG with supplier fixes, UNKNOWN with
+         *     only items for people to check, PASS with neither, INCOMPLETE when the round failed. ``backfill_allowed`` marks an
+         *     ended round from before package reports, for any reader to have it generated once.
+         */
+        AuditPackageReport: {
+            artifact?: components["schemas"]["AuditReportArtifact"] | null;
+            /** Backfill Allowed */
+            backfill_allowed?: boolean;
+            /** Conclusion */
+            conclusion: ("PASS" | "NG" | "UNKNOWN" | "INCOMPLETE") | null;
+            /** Fingerprint */
+            fingerprint?: string | null;
+            /** Generated At */
+            generated_at?: string | null;
+            generation_request?: components["schemas"]["AuditAcceptance"] | null;
+            /** Reason */
+            reason: string | null;
+            reference: components["schemas"]["AuditPackageReportReference"] | null;
+            /** Regenerate Allowed */
+            regenerate_allowed?: boolean;
+            /** Regenerate Reason */
+            regenerate_reason?: string | null;
+            /** Report Id */
+            report_id: string | null;
+            /** Result Attempt */
+            result_attempt?: number | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "not_eligible" | "pending" | "generating" | "ready" | "failed";
+        };
+        /**
+         * AuditPackageReportReference
+         * @description The round's whole-package report (#385): one per round and result attempt, no file version.
+         */
+        AuditPackageReportReference: {
+            /** Report Id */
+            report_id: string;
+            /** Result Attempt */
+            result_attempt: number;
+            /** Round Id */
+            round_id: string;
+            /**
+             * Scope
+             * @constant
+             */
+            scope: "package";
+            /** Task Id */
+            task_id: string;
+        };
         /** AuditPreparedUpload */
         AuditPreparedUpload: {
             /** Byte Size */
@@ -2974,7 +3050,7 @@ export interface components {
             reason: string | null;
             receipt: components["schemas"]["AuditAcceptance"];
             /** Reports */
-            reports: components["schemas"]["AuditReportReference"][];
+            reports: (components["schemas"]["AuditReportReference"] | components["schemas"]["AuditPackageReportReference"])[];
             /** Retry Allowed */
             retry_allowed: boolean;
             /**
@@ -2993,14 +3069,18 @@ export interface components {
             filename?: string;
             /** Reason */
             reason: string | null;
-            reference: components["schemas"]["AuditReportReference"];
+            /** Reference */
+            reference: components["schemas"]["AuditReportReference"] | components["schemas"]["AuditPackageReportReference"];
             /**
              * State
              * @enum {string}
              */
             state: "pending" | "prepared" | "failed";
         };
-        /** AuditReportReference */
+        /**
+         * AuditReportReference
+         * @description One file's frozen report. Stored ZIP and share requests keep exactly these five keys.
+         */
         AuditReportReference: {
             /** File Version Id */
             file_version_id: string;
@@ -3029,7 +3109,7 @@ export interface components {
             /** Organization Id */
             organization_id: string;
             /** Reports */
-            reports: components["schemas"]["AuditReportReference"][];
+            reports: (components["schemas"]["AuditReportReference"] | components["schemas"]["AuditPackageReportReference"])[];
             /** Request Id */
             request_id: string;
             /** Targets */
@@ -3038,7 +3118,8 @@ export interface components {
         /** AuditReportUpdate */
         AuditReportUpdate: {
             receipt: components["schemas"]["AuditAcceptance"];
-            reference: components["schemas"]["AuditReportReference"];
+            /** Reference */
+            reference: components["schemas"]["AuditReportReference"] | components["schemas"]["AuditPackageReportReference"];
             report: components["schemas"]["AuditFileReport"] | null;
         };
         /**
@@ -3163,12 +3244,13 @@ export interface components {
              * Conclusion
              * @enum {string}
              */
-            conclusion: "PASS" | "NG";
+            conclusion: "PASS" | "NG" | "UNKNOWN" | "INCOMPLETE";
             /** Name */
             name: string;
-            reference: components["schemas"]["AuditReportReference"];
+            /** Reference */
+            reference: components["schemas"]["AuditReportReference"] | components["schemas"]["AuditPackageReportReference"];
             report: components["schemas"]["AuditFileReport"];
-            rule: components["schemas"]["RoundSummaryRule"];
+            rule: components["schemas"]["RoundSummaryRule"] | null;
         };
         /** AuditSharedReports */
         AuditSharedReports: {
@@ -3300,6 +3382,7 @@ export interface components {
             number: string;
             /** Objection */
             objection?: boolean;
+            package_report?: components["schemas"]["AuditPackageReport"] | null;
             /** Predecessor Id */
             predecessor_id?: string;
             /** Predecessor Task Id */
@@ -6019,6 +6102,7 @@ export interface components {
             fingerprint: string;
             /** Machine Conclusion */
             machine_conclusion: ("PASS" | "NG" | "UNKNOWN" | "ERROR") | null;
+            package_report?: components["schemas"]["SignoffReport"] | null;
             /** Report Fingerprint */
             report_fingerprint: string;
             /** Reviewed Count */
@@ -6091,7 +6175,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "not_creator" | "not_finished";
+            code: "not_creator" | "not_finished" | "package_report_not_made" | "round_has_errors";
             /** Message */
             message: string;
         };
@@ -6504,7 +6588,7 @@ export interface operations {
             content: {
                 "application/json": {
                     /** Reports */
-                    reports: {
+                    reports: ({
                         /** File Version Id */
                         file_version_id: string;
                         /** Report Id */
@@ -6515,7 +6599,21 @@ export interface operations {
                         round_id: string;
                         /** Task Id */
                         task_id: string;
-                    }[];
+                    } | {
+                        /** Report Id */
+                        report_id: string;
+                        /** Result Attempt */
+                        result_attempt: number;
+                        /** Round Id */
+                        round_id: string;
+                        /**
+                         * Scope
+                         * @constant
+                         */
+                        scope: "package";
+                        /** Task Id */
+                        task_id: string;
+                    })[];
                     /** Request Id */
                     request_id: string;
                 } & {
@@ -6689,7 +6787,7 @@ export interface operations {
                     /** Organization Id */
                     organization_id: string;
                     /** Reports */
-                    reports: {
+                    reports: ({
                         /** File Version Id */
                         file_version_id: string;
                         /** Report Id */
@@ -6700,7 +6798,21 @@ export interface operations {
                         round_id: string;
                         /** Task Id */
                         task_id: string;
-                    }[];
+                    } | {
+                        /** Report Id */
+                        report_id: string;
+                        /** Result Attempt */
+                        result_attempt: number;
+                        /** Round Id */
+                        round_id: string;
+                        /**
+                         * Scope
+                         * @constant
+                         */
+                        scope: "package";
+                        /** Task Id */
+                        task_id: string;
+                    })[];
                     /** Request Id */
                     request_id: string;
                     /** Targets */
@@ -7664,6 +7776,48 @@ export interface operations {
             };
         };
     };
+    audit_package_report_backfill_audit_tasks__task_id__package_report_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Result Attempt */
+                    result_attempt: number;
+                    /** Round Id */
+                    round_id: string;
+                } & {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditPackageReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     audit_task_precheck_audit_tasks__task_id__precheck_get: {
         parameters: {
             query?: never;
@@ -7762,9 +7916,10 @@ export interface operations {
         parameters: {
             query: {
                 artifact_id: string;
-                file_version_id: string;
+                file_version_id?: string | null;
                 result_attempt: number;
                 round_id: string;
+                scope?: "package" | null;
             };
             header?: never;
             path: {
@@ -7808,7 +7963,7 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** AuditReportReference */
+                    /** Reference */
                     reference: {
                         /** File Version Id */
                         file_version_id: string;
@@ -7818,6 +7973,20 @@ export interface operations {
                         result_attempt: number;
                         /** Round Id */
                         round_id: string;
+                        /** Task Id */
+                        task_id: string;
+                    } | {
+                        /** Report Id */
+                        report_id: string;
+                        /** Result Attempt */
+                        result_attempt: number;
+                        /** Round Id */
+                        round_id: string;
+                        /**
+                         * Scope
+                         * @constant
+                         */
+                        scope: "package";
                         /** Task Id */
                         task_id: string;
                     };
@@ -7852,9 +8021,10 @@ export interface operations {
     audit_report_regeneration_read_audit_tasks__task_id__reports__report_id__regenerations__request_id__get: {
         parameters: {
             query: {
-                file_version_id: string;
+                file_version_id?: string | null;
                 result_attempt: number;
                 round_id: string;
+                scope?: "package" | null;
             };
             header?: never;
             path: {

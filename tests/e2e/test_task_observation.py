@@ -3,18 +3,7 @@
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from .conftest import TASK, WEB, round_report_routes, wait_until
-
-# Hold the task stream open without relying on a server's heartbeat or on a real lost packet.
-STREAM = """
-window.EventSource = class extends EventTarget {
-    constructor(url) {
-        super()
-        if (url.endsWith('/events')) window.stream = this
-    }
-    close() {this.closed = true}
-}
-"""
+from .conftest import STREAM, TASK, WEB, round_report_routes, wait_until
 
 
 @pytest.fixture
@@ -42,6 +31,7 @@ def observed_task():
                 audit["counts"]["ng_count"] = 0
                 audit["checks"][0].update(execution="running", outcome="running", coverage="mapped", finding=None)
                 audit["report"].update(state="not_eligible", artifact=None, generated_at=None, report_id=None)
+                task["package_report"] = None
             else:
                 task["files"][0]["audit"]["checks"][0]["outcome"] = "NG"
             route.fulfill(json=task)
@@ -84,7 +74,8 @@ def test_visible_task_reads_the_terminal_result_and_stops_observing(observed_tas
     else:
         page.evaluate("kind => stream.dispatchEvent(new MessageEvent(kind, {data:'{}'}))", event)
     expect(page.get_by_text("文件已结束 1/1", exact=True)).to_be_attached(timeout=5000)
-    expect(page.get_by_role("button", name="审核报告")).to_contain_text("(1)")
+    # The package report and the file's report are both ready.
+    expect(page.get_by_role("button", name="审核报告")).to_contain_text("(2)")
     expect(page.get_by_role("banner").get_by_text("审核完成", exact=True)).to_be_visible()
     expect(page.get_by_role("banner").get_by_text("不符合 1", exact=True)).to_be_visible(timeout=5000)
     terminal = len(reads)

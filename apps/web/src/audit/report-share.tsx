@@ -1,5 +1,4 @@
 import {useState} from 'react'
-import type {components} from '../generated/openapi'
 import {Alert, AlertDescription, AlertTitle} from '../components/ui/alert'
 import {Badge} from '../components/ui/badge'
 import {Button} from '../components/ui/button'
@@ -13,9 +12,9 @@ import {shareUnresolved, type useShareActions, type ShareContentFor} from './sha
 import type {ReportShare, ShareRequest} from './sharing-contract'
 import {ShareResults} from './share-results'
 import {resultTone} from './status-labels'
+import {isPackageReference, reportTitle, type AnyReportReference as Reference} from './result-projection'
 
 export type ShareDescription = (reference: Reference) => {name: string; conclusion: string; status?: Parameters<typeof resultTone>[0]; context?: string}
-type Reference = components['schemas']['AuditReportReference']
 
 export function ReportShareDialog({open, share, describe, contentFor, reports, adapter, actions, onClose, trigger}: {open: boolean; share?: ReportShare | null; describe: ShareDescription; contentFor: ShareContentFor; reports: Reference[]; adapter: AuditSharingAdapter; actions: ReturnType<typeof useShareActions<ShareRequest>>; onClose: () => void; trigger: HTMLButtonElement | null}) {
   const [composingAfter, setComposingAfter] = useState<string | null>(null)
@@ -31,13 +30,13 @@ export function ReportShareDialog({open, share, describe, contentFor, reports, a
     <div className="min-h-0 space-y-5 overflow-y-auto">
       <section className="rounded-lg border bg-muted/30 p-4" aria-label="分享的报告"><h3 className="sr-only">本次分享 {scope.length} 份已就绪报告</h3><ItemGroup>{scope.map(reference => {
         const row = describe(reference)
-        return <Item role="listitem" size="xs" key={JSON.stringify(reference)}><ItemContent><FileName name={`${row.name}-审核报告`} format="pdf"/>{row.context && <p className="text-xs text-muted-foreground">{row.context}</p>}</ItemContent><Badge variant={resultTone(row.status)}>{row.conclusion}</Badge></Item>
+        return <Item role="listitem" size="xs" key={JSON.stringify(reference)}><ItemContent><FileName name={reportTitle(reference, row.name)} format="pdf"/>{row.context && <p className="text-xs text-muted-foreground">{row.context}</p>}</ItemContent><Badge variant={resultTone(row.status)}>{row.conclusion}</Badge></Item>
       })}</ItemGroup></section>
       {job && job.request.content.kind !== 'link' && <p>附件：{job.request.content.artifact?.filename}</p>}
       {actions.error && <Alert variant="destructive"><AlertTitle>结果待确认</AlertTitle><AlertDescription>{actions.error}</AlertDescription></Alert>}
       {job ? <ShareResults job={job} actions={actions} support={{scenario: '审核报告分享', facts: [
         {label: '交付方式', value: {link: '链接', pdf: 'PDF 文件', zip: 'ZIP 文件'}[job.request.content.kind]},
-        {label: '固定报告', value: job.request.reports.map(reference => `${describe(reference).name}-审核报告\n任务：${reference.task_id}\n审核轮次：${reference.round_id}\n文件版本：${reference.file_version_id}\n结果尝试：${reference.result_attempt}\n报告编号：${reference.report_id}`).join('\n\n')},
+        {label: '固定报告', value: job.request.reports.map(reference => [reportTitle(reference, describe(reference).name), `任务：${reference.task_id}`, `审核轮次：${reference.round_id}`, ...(isPackageReference(reference) ? [] : [`文件版本：${reference.file_version_id}`]), `结果尝试：${reference.result_attempt}`, `报告编号：${reference.report_id}`].join('\n')).join('\n\n')},
       ]}}/> : open && <>
         <ShareTargets adapter={adapter} value={targets} onChange={setTargets} onReadyChange={setTargetsReady}/>
         <section className="space-y-2" aria-label="发送内容"><h3 className="text-xs text-muted-foreground">发送内容</h3>

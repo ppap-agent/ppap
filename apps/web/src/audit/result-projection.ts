@@ -8,6 +8,11 @@ export function reconcileTaskNotification(previous: Task | null | undefined, nex
   return next
 }
 type TaskFile = components['schemas']['AuditTaskFile']
+type FileReportReference = components['schemas']['AuditReportReference']
+type PackageReportReference = components['schemas']['AuditPackageReportReference']
+/** A file's report keeps its five-key reference; the round's package report is the only one with a scope. */
+export type AnyReportReference = FileReportReference | PackageReportReference
+export const isPackageReference = (reference: AnyReportReference): reference is PackageReportReference => 'scope' in reference && reference.scope === 'package'
 export type ReviewFile = Pick<TaskFile, 'file' | 'audit' | 'display_info'> & Partial<Pick<TaskFile, 'match'>>
 
 /** Each clause's standing as the server defines it (machine, or settled by confirmed original facts) and the total it adds to. */
@@ -69,7 +74,7 @@ function reviewRegressed(before: components['schemas']['Review'] | null | undefi
   return Boolean(before && (!after || after.version < before.version || after.version === before.version && !sameSnapshot(before, after)))
 }
 
-export function reportReference(task: Task, row: TaskFile): components['schemas']['AuditReportReference'] | null {
+export function reportReference(task: Task, row: TaskFile): FileReportReference | null {
   if (!task.files.some(file => sameSnapshot(file, row))) return null
   const audit = row.audit
   return row.selection === 'selected' && !resultConsistencyError(task, row) && audit?.report.report_id && audit.result_attempt !== null && task.round_id === audit.round_id ? {task_id: task.id, round_id: audit.round_id, file_version_id: row.file.id, result_attempt: audit.result_attempt, report_id: audit.report.report_id} : null
@@ -82,7 +87,35 @@ export function auditReportFilename(source: string): string {
   const suffix = '-审核报告.pdf'
   return Array.from(source).slice(0, 255 - suffix.length).join('') + suffix
 }
-export function multipleDistinctReports(reports: components['schemas']['AuditReportReference'][]): boolean {
+/** The round's package report, named only once it exists for this task's current round. */
+export function packageReportReference(task: Task): PackageReportReference | null {
+  const reference = task.package_report?.reference
+  return reference && reference.scope === 'package' && reference.task_id === task.id && task.round_id && reference.round_id === task.round_id && reference.report_id === task.package_report!.report_id && Number.isSafeInteger(reference.result_attempt) ? {task_id: reference.task_id, round_id: reference.round_id, result_attempt: reference.result_attempt, report_id: reference.report_id, scope: 'package'} : null
+}
+export const packageReportFilename = (task: Pick<Task, 'number'>) => `${task.number}-整包审核报告.pdf`
+export function packageReportReady(task: Task): boolean {
+  const report = task.package_report
+  return Boolean(packageReportReference(task) && report?.state === 'ready' && report.generated_at && report.artifact?.artifact_id && report.artifact.content_type === 'application/pdf' && report.artifact.byte_size > 0 && report.artifact.filename === packageReportFilename(task))
+}
+/** The attempt a missing package report is asked for: the one it names, else the one every file result of the round carries. */
+export function packageReportAttempt(task: Task): number | null {
+  const named = task.package_report?.reference?.result_attempt ?? task.package_report?.result_attempt
+  if (named !== undefined && named !== null) return named
+  const attempts = new Set(task.files.flatMap(row => row.audit && row.audit.round_id === task.round_id && row.audit.result_attempt !== null ? [row.audit.result_attempt] : []))
+  return attempts.size === 1 ? [...attempts][0] : null
+}
+export type TaskReportItem = {key: string; reference: AnyReportReference; report: components['schemas']['AuditFileReport']; ready: boolean}
+/** Every report of the task's frozen round that can be read, packed or shared: the package report first, then each file's. */
+export function taskReportItems(task: Task): TaskReportItem[] {
+  const whole = packageReportReference(task)
+  return [...(whole && task.package_report ? [{key: 'package', reference: whole, report: task.package_report, ready: packageReportReady(task)}] : []), ...task.files.flatMap(row => {
+    const reference = reportReference(task, row)
+    return reference && row.audit ? [{key: row.file.id, reference, report: row.audit.report, ready: reportReady(task, row)}] : []
+  })]
+}
+/** A report as listed by name: a file's carries its source name; the package report's name is its own. */
+export const reportTitle = (reference: AnyReportReference, name: string) => isPackageReference(reference) ? name : `${name}-审核报告`
+export function multipleDistinctReports(reports: AnyReportReference[]): boolean {
   return reports.length >= 2 && reports.every((reference, index) => reports.findIndex(row => sameSnapshot(row, reference)) === index)
 }
 export function packageOutcomeError(job: components['schemas']['AuditReportPackage']): string {
@@ -96,14 +129,19 @@ export function packageOutcomeError(job: components['schemas']['AuditReportPacka
 /** A task package may use an earlier selection, never another frozen result. */
 export function taskPackageScopeError(task: Task): string {
   const job = task.report_package
-  return job && (!multipleDistinctReports(job.reports) || job.reports.some(reference => !task.files.some(row => sameSnapshot(reportReference(task, row), reference)))) ? '压缩包与本次审核结果不一致，请刷新。' : ''
+  const items = taskReportItems(task)
+  return job && (!multipleDistinctReports(job.reports) || job.reports.some(reference => !items.some(item => sameSnapshot(item.reference, reference)))) ? '压缩包与本次审核结果不一致，请刷新。' : ''
 }
 
 /** Build a send payload only for the selected frozen, ready artifacts. */
-export function shareContentFor(task: Task, reports: components['schemas']['AuditReportReference'][], mode: 'link' | 'file'): components['schemas']['AuditShareContent'] | null {
-  if (!reports.length || new Set(reports.map(reference => reference.file_version_id)).size !== reports.length || reports.some(reference => !task.files.some(row => reportReady(task, row) && sameSnapshot(reportReference(task, row), reference)))) return null
+export function shareContentFor(task: Task, reports: AnyReportReference[], mode: 'link' | 'file'): components['schemas']['AuditShareContent'] | null {
+  const ready = taskReportItems(task).filter(item => item.ready)
+  if (!reports.length || new Set(reports.map(reference => isPackageReference(reference) ? 'package' : reference.file_version_id)).size !== reports.length || reports.some(reference => !ready.some(item => sameSnapshot(item.reference, reference)))) return null
   if (mode === 'link') return {kind: 'link', artifact: null, package_id: null}
-  if (reports.length === 1) return {kind: 'pdf', artifact: structuredClone(task.files.find(row => row.file.id === reports[0].file_version_id)!.audit!.report.artifact!), package_id: null}
+  if (reports.length === 1) {
+    const artifact = ready.find(item => sameSnapshot(item.reference, reports[0]))?.report.artifact
+    return artifact ? {kind: 'pdf', artifact: structuredClone(artifact), package_id: null} : null
+  }
   const job = task.report_package
   if (job?.state === 'ready' && !packageOutcomeError(job) && job.receipt.state === 'accepted' && job.package_id && job.artifact?.artifact_id && job.artifact.content_type === 'application/zip' && job.artifact.byte_size > 0 && sameSnapshot(job.reports, reports)) return {kind: 'zip', artifact: structuredClone(job.artifact), package_id: job.package_id}
   return null

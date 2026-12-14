@@ -10,6 +10,9 @@ import re
 from collections.abc import Collection, Iterable
 
 SQE_ACTIONS = frozenset({"blocked", "reread", "clarify", "review"})
+# Stand-ins for a result without a diagnostic (no verified point, or a check that did not run): they name nothing to
+# check beyond the clause itself.
+PLACEHOLDERS = frozenset({"diagnostic_unavailable", "execution_failed"})
 MERGE_SCOPES = frozenset({"clause", "file", "batch"})
 # Units a checker names for a ratio (Kappa, Cpk): a number reads as itself.
 DIMENSIONLESS = frozenset({"无量纲", "无单位"})
@@ -388,6 +391,12 @@ def _project_proof(point: dict, evidence: list[dict], target: str, status: str, 
     if key is None:
         key = ["diagnostic", target, point["point_id"]] if point.get("merge_scope", "clause") in {"file", "batch"} else ["diagnostic", target, clause, point["point_id"]]
     return dict(point_id=point["point_id"], kind=point["kind"], **projected[0], obligation_key=key)
+
+
+def reviewer_actions(actions: Iterable[dict]) -> list[dict]:
+    """What a reviewer checks besides a clause's result: its SQE actions without the stand-ins. The opinion's 待核对
+    items and a file report's 「另需审核员核对」 read the same ones."""
+    return [action for action in actions if action.get("action_kind") in SQE_ACTIONS and action.get("kind") not in PLACEHOLDERS]
 
 
 def diagnostic_is_complete(check: dict) -> bool:

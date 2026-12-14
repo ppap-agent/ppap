@@ -4,7 +4,7 @@ There is no list of signers: whoever accepted the round (`audit_rounds.created_b
 in the enterprise read where it stands and may run and sign a re-audit of their own. Who signed or withdrew, when and
 why are their actions in `product.actions` (#362). The round keeps only when it was signed, the signing action and what
 was signed: each file's conclusion, the review version of every reviewed item, the items accepted on the machine's
-conclusion and the reports' fingerprint. Withdrawing clears them; reviews can then be corrected and the round signed
+conclusion, the package report (#385) and the reports' fingerprint. Withdrawing clears them; reviews can then be corrected and the round signed
 again. Signing changes no result, review or report, and nothing already delivered.
 """
 
@@ -16,6 +16,7 @@ import json
 from psycopg.types.json import Jsonb
 
 from product.identity import Principal
+from product.store.package_reports import REPORT_KINDS
 from product.store.task_view import PENDING_OUTCOMES, pending_count
 
 SIGN_ROUTE = "/rounds/{round_id}/signoff"
@@ -27,14 +28,44 @@ def _digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def content(store, conn, principal: Principal, round_id: str, task_id: str | None) -> dict | None:
-    """What signing the round now would freeze, as its task page shows it. None until the task has ended: every file
-    audited and its report made (or failed), so nothing signed is still changing."""
+NOT_FINISHED = "not_finished"
+# A round with a technical error has no whole conclusion to stand by; its re-audit is signed instead.
+ROUND_HAS_ERRORS = "round_has_errors"
+# A round that ended before package reports has none until someone opens its report page (#385).
+PACKAGE_REPORT_NOT_MADE = "package_report_not_made"
+UNAVAILABLE = {
+    NOT_FINISHED: "审核结束、报告生成完后才能签发。",
+    ROUND_HAS_ERRORS: "这一轮有技术错误，结论不完整，不能签发。可以对同一份资料复审，再签发复审的那一轮。",
+    PACKAGE_REPORT_NOT_MADE: "这一轮还没有整包审核报告。打开「审核报告」会生成一次，不收费；生成后即可签发。",
+}
+# What `sign` refuses with, by why there is nothing to sign.
+REFUSED = {NOT_FINISHED: "round_not_finished", ROUND_HAS_ERRORS: ROUND_HAS_ERRORS, PACKAGE_REPORT_NOT_MADE: PACKAGE_REPORT_NOT_MADE}
+
+
+def content(store, conn, principal: Principal, round_id: str, task_id: str | None) -> tuple[dict | None, str | None]:
+    """What signing the round now would freeze, as its task page shows it, or why there is nothing to sign: its round
+    ended with a technical error and never will be (`round_has_errors`, said as soon as it ended, while its reports are
+    still being made too), the task has not ended (`not_finished`: every file audited, its report and the round's
+    package report made or failed, so nothing signed is still changing), or it has no package report yet
+    (`package_report_not_made`)."""
     if not task_id:
-        return None
+        return None, NOT_FINISHED
     task = store._recognition_public(conn, principal, task_id)
-    if task.get("round_id") != round_id or task.get("state") != "completed":
-        return None
+    if task.get("round_id") != round_id:
+        return None, NOT_FINISHED
+    # Said before anything that would only make it wait: no report it waits for makes it signable. The machine
+    # conclusion is set once the round's execution ends, before its reports are made.
+    if task.get("machine_conclusion") == "ERROR":
+        return None, ROUND_HAS_ERRORS
+    if task.get("state") != "completed":
+        return None, NOT_FINISHED
+    # The package report must have been made (or have failed) first, a backfilled one too (#385); only a round that
+    # can have none is signed without it.
+    package = task.get("package_report") or {}
+    if package.get("state") in {"pending", "generating"}:
+        return None, NOT_FINISHED
+    if package.get("backfill_allowed"):
+        return None, PACKAGE_REPORT_NOT_MADE
     files, unreviewed, reported = [], [], {}
     for row in task["files"]:
         audit = row.get("audit")
@@ -63,15 +94,18 @@ def content(store, conn, principal: Principal, round_id: str, task_id: str | Non
                 "report": None,
             }
         )
+    package_id = package.get("report_id") if package.get("state") == "ready" else None
     digests = dict(
         conn.execute(
-            "SELECT id::text, result->>'sha256' FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = 'report_pdf' AND status = 'succeeded'",
-            (list(reported.values()),),
+            "SELECT id::text, result->>'sha256' FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = ANY(%s) AND status = 'succeeded'",
+            ([*reported.values(), *([package_id] if package_id else [])], list(REPORT_KINDS)),
         ).fetchall()
     )
     for file in files:
         report_id = reported.get(file["file_version_id"])
         file["report"] = {"report_id": report_id, "sha256": digests.get(report_id)} if report_id else None
+    # The package report the round's page shows (#385): its summary is part of what is signed.
+    package_report = {"report_id": package_id, "sha256": digests.get(package_id)} if package_id else None
     reviews = [
         {"item_key": key, "version": version, "judgment": judgment}
         for key, version, judgment in conn.execute("SELECT item_key, version, judgment FROM product.current_reviews WHERE round_id = %s ORDER BY item_key", (round_id,)).fetchall()
@@ -84,10 +118,11 @@ def content(store, conn, principal: Principal, round_id: str, task_id: str | Non
         "accepted_count": sum(file["accepted_count"] for file in files),
         "reviews": reviews,
         "unreviewed": unreviewed,
-        "report_fingerprint": _digest([[file["file_version_id"], (file["report"] or {}).get("sha256")] for file in files]),
+        "package_report": package_report,
+        "report_fingerprint": _digest([["package", (package_report or {}).get("sha256")], *([file["file_version_id"], (file["report"] or {}).get("sha256")] for file in files)]),
     }
     # What the person saw: signing binds to it, and a round that changed since is shown to them again.
-    return {**body, "fingerprint": _digest(body)}
+    return {**body, "fingerprint": _digest(body)}, None
 
 
 def _round(conn, principal: Principal, round_id: str, *, lock: bool = False):
@@ -132,17 +167,15 @@ def _status(store, conn, principal: Principal, round_id: str, action_id: str | N
     mine = creator == principal.user_id
     # The signer is the person whose action signed it, as recorded.
     signer = conn.execute("SELECT user_id::text FROM product.actions WHERE id = %s", (signing_action,)).fetchone() if signing_action else None
-    current = None if signed_at else content(store, conn, principal, round_id, task_id)
+    current, missing = (None, None) if signed_at else content(store, conn, principal, round_id, task_id)
     if signed_at:
         code = None if mine else "not_creator"
         reason = None if mine else "只有签发人可以撤回签发。"
     elif not mine:
         code, reason = "not_creator", "只有发起这一轮审核的人可以签发。"
     elif current is None:
-        code, reason = "not_finished", "审核结束、报告生成完后才能签发。"
-    elif current["machine_conclusion"] == "ERROR":
-        # A round with a technical error has no whole conclusion to stand by; its re-audit is signed instead.
-        code, reason = "round_has_errors", "这一轮有技术错误，结论不完整，不能签发。可以对同一份资料复审，再签发复审的那一轮。"
+        code = missing or NOT_FINISHED
+        reason = UNAVAILABLE[code]
     else:
         code, reason = None, None
     return {
@@ -179,11 +212,9 @@ def sign(store, principal: Principal, round_id: str, *, action_id: str | None, e
             raise KeyError("missing")
         if signed_at is not None:
             raise ValueError("round_already_signed")
-        current = content(store, conn, principal, round_id, task_id)
+        current, missing = content(store, conn, principal, round_id, task_id)
         if current is None:
-            raise ValueError("round_not_finished")
-        if current["machine_conclusion"] == "ERROR":
-            raise ValueError("round_has_errors")
+            raise ValueError(REFUSED[missing or NOT_FINISHED])
         if expected is not None and expected != current["fingerprint"]:
             raise ValueError("content_changed")
         conn.execute(

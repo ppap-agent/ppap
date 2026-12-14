@@ -10,7 +10,7 @@ from audit.checker_lib.uaes.identity import labelled_number, parts_in
         ("F01R20V040磁性罩", {"F01R20V040"}),
         ("F 01R 10Y 776", {"F01R10Y776"}),
         ("F01RD0YA40", {"F01RD0YA40"}),
-        ("节气门", set()),
+        ("支架", set()),
         ("Q12-77、Q12-78支架", {"Q12-77", "Q12-78"}),
         ("F01R20Y574 F01R10Y527", {"F01R20Y574", "F01R10Y527"}),  # two numbers, not one spaced number
         ("", set()),

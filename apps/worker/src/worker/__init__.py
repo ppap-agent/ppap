@@ -127,7 +127,7 @@ def _process_claimed(store: AuthStore, claimed, ident: str, *, rule_ai=None) -> 
     )
     emit("job_claimed", kind=claimed.kind)
     try:
-        if claimed.kind in {"report_pdf", "report_zip"}:
+        if claimed.kind in {"report_pdf", "package_report_pdf", "report_zip"}:
             return process_report_job(store, claimed, ident)
         if claimed.kind in FILE_PREPARATION_KINDS:
             return process_file_job(store, claimed, ident, rule_ai)
@@ -163,7 +163,13 @@ def process_report_job(store, claimed, ident) -> dict:
             if claimed.kind == "report_zip":
                 result = store.build_report_package(claimed, generated_at, cancelled)
             else:
-                body = render_audit_pdf({**claimed.payload["report_input"], "generated_at": generated_at})
+                if claimed.kind == "package_report_pdf":
+                    from documents.package_pdf import render_package_report_pdf
+
+                    # Rendered from the content its round's completion froze (#385); nothing is read or decided here.
+                    body = render_package_report_pdf({**claimed.payload["package_input"], "generated_at": generated_at})
+                else:
+                    body = render_audit_pdf({**claimed.payload["report_input"], "generated_at": generated_at})
                 if cancelled.is_set():
                     raise ValueError("report_lease_unknown")
                 result = store.write_audit_report(claimed, body, generated_at)

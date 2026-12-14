@@ -53,8 +53,12 @@ export function useRoundSignoff(roundId: string | null | undefined, revision?: u
   return {value: shown?.value ?? null, error: shown?.error ?? '', reload, apply}
 }
 
-/** What a round stands on (`children`) and, beside it, where its signoff stands, with the person's one action on it. */
-export function RoundSignoffStrip({roundId, signoff, children}: {roundId: string; signoff: SignoffRead; children: ReactNode}) {
+/** Signing waits for the round's package report; a round without one yet has it made when its report page opens. */
+const packageReportNotMade = (unavailable: {code: string}) => unavailable.code === 'package_report_not_made'
+
+/** What a round stands on (`children`) and, beside it, where its signoff stands, with the person's one action on it.
+ * `packageReport` is the way to the round's package report page, offered when signing waits for it to be made. */
+export function RoundSignoffStrip({roundId, signoff, packageReport, children}: {roundId: string; signoff: SignoffRead; packageReport?: {href: string; open: () => void}; children: ReactNode}) {
   const {value, error} = signoff
   const [dialog, setDialog] = useState<'sign' | 'withdraw' | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -68,7 +72,7 @@ export function RoundSignoffStrip({roundId, signoff, children}: {roundId: string
         <p className="text-muted-foreground">{machineFirstPass}</p>
         {!value ? <p role="status" className="text-muted-foreground">{error || '正在读取签发状态…'}</p> : <>
           <p id={statusId} role="status" className="flex items-center gap-1.5"><Badge shape="square" variant={value.state === 'signed' ? 'success' : 'outline'}>{status!.label}</Badge>{status!.detail && <span className="tabular-nums text-foreground" title="北京时间">{status!.detail}</span>}</p>
-          {value.state === 'unsigned' && value.unavailable && <p className="text-muted-foreground">{value.unavailable.message}</p>}
+          {value.state === 'unsigned' && value.unavailable && <p className="text-muted-foreground">{value.unavailable.message}{packageReport && packageReportNotMade(value.unavailable) && <> <a href={packageReport.href} className="text-primary underline-offset-4 hover:underline" onClick={event => {if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); packageReport.open()}}>打开审核报告</a></>}</p>}
           {history.length > 0 && <CollapsibleTrigger asChild><Button variant="quiet" size="xs" className="group" aria-label="签发记录" aria-describedby={countId}><Icon icon={iconChevronRight} aria-hidden="true" className="transition-transform group-data-[state=open]:rotate-90"/>签发记录 <span id={countId} className="tabular-nums">{history.length} 次</span></Button></CollapsibleTrigger>}
           {value.can_sign && <Button variant="soft" size="sm" aria-describedby={statusId} onClick={() => setDialog('sign')}>签发这一轮</Button>}
           {value.can_withdraw && <Button variant="outline" size="sm" aria-describedby={statusId} onClick={() => setDialog('withdraw')}>撤回签发</Button>}

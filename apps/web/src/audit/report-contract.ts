@@ -1,9 +1,10 @@
 import type {components} from '../generated/openapi'
-import {multipleDistinctReports, packageOutcomeError, taskPackageScopeError} from './result-projection.ts'
+import {multipleDistinctReports, packageOutcomeError, taskPackageScopeError, type AnyReportReference} from './result-projection.ts'
 
-export type AuditReportReference = components['schemas']['AuditReportReference']
+export type AuditReportReference = AnyReportReference
 export type AuditReportArtifact = components['schemas']['AuditReportArtifact']
 export type AuditReportPackage = components['schemas']['AuditReportPackage']
+export type AuditPackageReport = components['schemas']['AuditPackageReport']
 export type AuditReportAdapter = {
   readPdf: (reference: AuditReportReference, artifact: AuditReportArtifact) => Promise<Blob>
   regenerate?: (reference: AuditReportReference, requestId: string) => Promise<components['schemas']['AuditReportUpdate']>
@@ -12,6 +13,16 @@ export type AuditReportAdapter = {
   retryPackage?: (job: AuditReportPackage, requestId: string) => Promise<AuditReportPackage>
   readPackage?: (requestId: string) => Promise<AuditReportPackage>
   readPackageFile?: (job: AuditReportPackage) => Promise<Blob>
+  /** Has an ended round's missing package report generated once; the server keys it by round and attempt, free of charge.
+   * It answers with the report as it now stands, a failed one included; a refusal rejects with the server's reason. */
+  requestPackageReport?: (taskId: string, request: {round_id: string; result_attempt: number}) => Promise<AuditPackageReport>
+}
+
+/** The reason of a refusal the server stated (a 4xx reply), or null for a reply that was lost, timed out or failed on the
+ * server, whose outcome is unknown and is only read back. */
+export function statedRefusal(cause: unknown): string | null {
+  const status = cause instanceof Error ? (cause as Error & {status?: unknown}).status : undefined
+  return typeof status === 'number' && status >= 400 && status < 500 ? (cause as Error).message : null
 }
 
 export async function readReportPackage(adapter: Pick<AuditReportAdapter, 'readPackage'>, requestId: string): Promise<AuditReportPackage> {

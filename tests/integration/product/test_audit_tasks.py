@@ -75,6 +75,23 @@ def checked_file(client, worker, name="控制计划.xlsx", document_type="控制
     return {"file_version_id": version["id"], "validation_id": validation_id, "selection": "selected", "removal_reason": None}
 
 
+def finish_package_report(worker, name="package-report"):
+    """Make the round's package report (#385): it is queued after the round's file reports, and the task ends with it."""
+    job = worker.claim_job(name)
+    assert job is not None and job.kind == "package_report_pdf", job
+    process_claimed(worker, job, name)
+
+
+def finish_reports(worker, name):
+    """Make every report the round's end queued: each file's, then the package report."""
+    kinds = []
+    while (job := worker.claim_job(name)) is not None:
+        kinds.append(job.kind)
+        process_claimed(worker, job, name)
+    assert kinds[-1:] == ["package_report_pdf"] and set(kinds[:-1]) <= {"report_pdf"}, kinds
+    return kinds
+
+
 def confirmation_command(client, path, expected_revision):
     """Read the displayed basis once; reuse this command for retries."""
     response = client.get(path)
@@ -486,6 +503,7 @@ def test_archive_summary_matches_frozen_detail_and_is_shared_by_the_enterprise(m
                 process_claimed(worker, report_job, "archive-pdf")
             else:
                 assert worker.complete_job(job, "archive-audit", {"failure": {"code": "test_failure", "message": "受控执行失败", "retryable": False}}, "failed")
+            finish_package_report(worker, "archive-package")
         tasks.append(client.get(path).json())
     response = client.get("/audit-archive")
     assert response.status_code == 200, response.text
@@ -653,6 +671,7 @@ def test_round_read_view_projects_the_same_authorized_task_report_without_creati
         report_job = worker.claim_job("round-report-pdf")
         assert report_job.kind == "report_pdf"
         process_claimed(worker, report_job, "round-report-pdf")
+        finish_package_report(worker, "round-report-package")
     task = client.get(path).json()
     expected = task["files"][0]["audit"]
     assert expected["report"]["state"] == report_state
@@ -680,7 +699,7 @@ def test_round_report_projection_is_shared_by_the_enterprise_but_only_its_creato
     client, worker, path, _body, _rule = executable_task
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0)).json()
     process_claimed(worker, worker.claim_job("shared-report-audit"), "shared-report-audit")
-    process_claimed(worker, worker.claim_job("shared-report-pdf"), "shared-report-pdf")
+    finish_reports(worker, "shared-report-pdf")
     task = client.get(path).json()
     assert task["creator"]["mine"] is True
     audit = task["files"][0]["audit"]
@@ -788,7 +807,7 @@ def test_pdf_download_keeps_complete_task_authority(executable_task, auth_store_
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 1))
     assert accepted.status_code == 201, accepted.text
     process_claimed(worker, worker.claim_job("download-audit"), "download-audit")
-    process_claimed(worker, worker.claim_job("download-pdf"), "download-pdf")
+    finish_reports(worker, "download-pdf")
     task = client.get(path).json()
     target = next(file for file in task["files"] if file["audit"])
     report = target["audit"]["report"]
@@ -842,7 +861,7 @@ def test_pdf_download_still_verifies_the_frozen_object_bytes(executable_task, au
     client, worker, path, _body, _rule = executable_task
     assert client.post(path + "/confirm", json=confirmation_command(client, path, 0)).status_code == 201
     process_claimed(worker, worker.claim_job("integrity-audit"), "integrity-audit")
-    process_claimed(worker, worker.claim_job("integrity-pdf"), "integrity-pdf")
+    finish_reports(worker, "integrity-pdf")
     task = client.get(path).json()
     audit = task["files"][0]["audit"]
     report = audit["report"]
@@ -877,8 +896,7 @@ def test_zip_bulk_sources_keep_each_frozen_reference_and_reject_one_invalid_memb
         process_claimed(worker, worker.claim_job("bulk-recognition"), "bulk-recognition", rule_ai=MetadataAI())
     assert client.post(path + "/confirm", json=confirmation_command(client, path, 1)).status_code == 201
     process_claimed(worker, worker.claim_job("bulk-audit"), "bulk-audit")
-    for _ in range(2):
-        process_claimed(worker, worker.claim_job("bulk-pdf"), "bulk-pdf")
+    assert finish_reports(worker, "bulk-pdf") == ["report_pdf", "report_pdf", "package_report_pdf"]
     task = client.get(path).json()
     assert all(file["audit"]["report"]["state"] == "ready" for file in task["files"])
     reports = [
@@ -976,10 +994,7 @@ def test_task_list_and_detail_keep_execution_faults_separate_from_round_completi
         result["findings"] = executed["findings"]
     # Persist a known Worker result at the real Store boundary; not checker-quality evidence.
     assert worker.complete_job(job, "summary-fault", result, "succeeded")
-    report = worker.claim_job("summary-report")
-    if report:
-        assert report.kind == "report_pdf"
-        process_claimed(worker, report, "summary-report")
+    finish_reports(worker, "summary-report")
     loaded = client.get(path).json()
     TypeAdapter(wc.AuditTask).validate_python(loaded)
     summary = next(row for row in client.get("/audit-tasks").json()["tasks"] if row["id"] == task["id"])
@@ -1147,6 +1162,7 @@ def test_charged_report_and_zip_recovery_check_quota_without_new_audit_fees(matc
     assert worker.complete_job(failed_report, "failed-pdf", {"error": "test-pdf-failure"}, "failed")
     other_report = worker.claim_job("ready-pdf")
     process_claimed(worker, other_report, "ready-pdf")
+    finish_package_report(worker)
     task = client.get(path).json()
     source_id = failed_report.payload["source_file_version_id"]
     original = next(source["audit"] for source in task["files"] if source["file"]["id"] == source_id)
@@ -1426,6 +1442,7 @@ def test_a_task_without_a_chosen_customer_is_recognized_again_under_one_before_i
     report_job = worker.claim_job("file-report")
     assert report_job.kind == "report_pdf"
     process_claimed(worker, report_job, "file-report")
+    finish_package_report(worker)
     finished = client.get(path).json()
     assert (finished["id"], finished["round_id"], finished["state"], finished["completion_reason"]) == (task["id"], round_id, "completed", "processed")
     assert finished["files"][0]["audit"]["report"]["state"] == "ready"
@@ -1472,6 +1489,7 @@ def test_reaudit_replacement_uses_current_release(matched_task, publish_control_
     assert client.get(f"/rounds/{accepted['round_id']}/reaudit-inputs").status_code == 409
     job = worker.claim_job("old")
     worker.complete_job(job, "old", {"failure": {"code": "test", "message": "受控失败", "retryable": False}}, outcome="failed")
+    finish_package_report(worker)
     original_round = client.get(f"/rounds/{accepted['round_id']}").json()
     newer = publish_control_plan_release("修订要求", "必须填写可追溯的零件号")
     expected_rule = old["id"] if rule_choice == "original" else newer["id"]
@@ -1523,6 +1541,7 @@ def test_excluded_reaudit_replacement_retains_its_binding_across_readback_and_re
     client, worker, path, body, old = matched_task
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0)).json()
     worker.complete_job(worker.claim_job("old"), "old", {"failure": {"code": "test", "message": "受控失败", "retryable": False}}, outcome="failed")
+    finish_package_report(worker)
     original_round = client.get(f"/rounds/{accepted['round_id']}").json()
     usage = usage_of(worker, client)
     replacement = checked_file(client, worker, "暂不选择的补件.xlsx")
@@ -1565,6 +1584,7 @@ def test_excluded_replacement_survives_removal_of_its_receipt_anchor_at_acceptan
     client, worker, path, body, old = matched_task
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0)).json()
     worker.complete_job(worker.claim_job("old"), "old", {"failure": {"code": "test", "message": "受控失败", "retryable": False}}, outcome="failed")
+    finish_package_report(worker)
     original_round = client.get(f"/rounds/{accepted['round_id']}").json()
     anchor = checked_file(client, worker, "未匹配文件.xlsx")
     replacement = checked_file(client, worker, "未选补件.xlsx")
@@ -1966,6 +1986,7 @@ def test_authoring_scope_is_retained_but_only_released_rules_enter_the_round(tas
     assert worker.complete_job(
         audit, "reference-test", {"findings": [], "coverage": {"rule_items": [{"file_version_id": target["file_version_id"], "id": "1", "coverage": "unsupported"}]}}, "succeeded"
     )
+    finish_package_report(worker)
     finished = client.get(path).json()
     assert (finished["state"], finished["progress"]) == ("completed", {"completed": 1, "total": 1})
     assert finished["files"][1]["match"]["state"] == "reference"
@@ -2072,6 +2093,7 @@ def test_confirmation_freezes_three_matched_targets_once_and_restores_the_same_r
         report_job = worker.claim_job("file-report")
         assert report_job.kind == "report_pdf"
         process_claimed(worker, report_job, "file-report")
+    finish_package_report(worker)
     finished = client.get(path).json()
     assert finished["state"] == "completed"
     assert finished["completion_reason"] == "processed"

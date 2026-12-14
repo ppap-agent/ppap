@@ -439,7 +439,13 @@ def run_view(round: dict) -> tuple[dict | None, dict[str, str]]:
     return {"stage": shown, "file_version_id": target, "index": len(finished) + 1, "total": len(targets)}, states
 
 
-def task_round_view(task: dict, round: dict, reports: dict[str, dict] | None = None) -> dict:
+def _being_made(report: dict | None) -> bool:
+    """A report still being made for the round's result; one regenerated or backfilled later keeps the task ended."""
+    return report is not None and report["state"] in {"pending", "generating"} and (report.get("generation_request") or {}).get("state") != "accepted"
+
+
+def task_round_view(task: dict, round: dict, reports: dict[str, dict] | None = None, package: dict | None = None) -> dict:
+    """``package``: the round's package report (#385), ending the task with the file reports."""
     finished = round["execution"] in {"completed", "failed"}
     run, run_states = run_view(round)
     files = []
@@ -463,11 +469,7 @@ def task_round_view(task: dict, round: dict, reports: dict[str, dict] | None = N
     references = {item["file_version_id"] for item in round["inputs"] if item["role"] == "reference"}
     selected = [row for row in files if row["selection"] == "selected" and row["file"]["id"] not in references]
     ended = sum(bool(row.get("audit") and row["audit"]["execution"] in {"completed", "review_failed"}) for row in selected)
-    task_finished = (
-        finished
-        and ended == len(selected)
-        and all(row["audit"]["report"]["state"] not in {"pending", "generating"} or row["audit"]["report"].get("generation_request", {}).get("state") == "accepted" for row in selected)
-    )
+    task_finished = finished and ended == len(selected) and not any(_being_made(row["audit"]["report"]) for row in selected) and not _being_made(package)
     audits = [row["audit"] for row in selected if row.get("audit")]
     failed = (
         round["execution"] == "failed"
@@ -506,4 +508,5 @@ def task_round_view(task: dict, round: dict, reports: dict[str, dict] | None = N
         },
         "progress": {"completed": ended, "total": len(selected)},
         **({"run": run} if run else {}),
+        **({"package_report": package} if package is not None else {}),
     }

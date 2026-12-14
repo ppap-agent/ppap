@@ -3,11 +3,12 @@ import type {components} from '../generated/openapi'
 
 import {conclusionLabel as conclusionWords, executionLabel, resultLabel, uncoveredLabel, type ResultStatus} from '../../../meego-plugin/src/shared/audit-display.ts'
 export {executionLabel, noRoundLabel, noConclusionLabel, resultLabel, uncoveredLabel, type ResultStatus} from '../../../meego-plugin/src/shared/audit-display.ts'
-export const conclusionLabel: Record<string, string> = conclusionWords
+// A package report's conclusion may also be 审核未完成: the round failed, so no file set was fully audited.
+export const conclusionLabel: Record<string, string> = {...conclusionWords, INCOMPLETE: '审核未完成'}
 export type ResultTone = 'destructive' | 'warning' | 'success' | 'outline'
 
-export function resultTone(status: ResultStatus | 'uncovered' | 'UNKNOWN' | null | undefined): ResultTone {
-  if (status === 'NG') return 'destructive'
+export function resultTone(status: ResultStatus | 'uncovered' | 'UNKNOWN' | 'INCOMPLETE' | null | undefined): ResultTone {
+  if (status === 'NG' || status === 'INCOMPLETE') return 'destructive'
   if (status === 'PASS') return 'success'
   if (status === 'UNABLE' || status === 'ERR' || status === 'uncovered' || status === 'UNKNOWN') return 'warning'
   return 'outline'

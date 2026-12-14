@@ -308,6 +308,13 @@ def stored_opinion(conn, round_id: str) -> dict | None:
     return row[0] if row and isinstance(row[0], dict) else None
 
 
+def opinion_answers(conn, round_id: str) -> int:
+    """How many of the round's fact answers its opinion was computed from (`round_opinion`), once the result writeback
+    froze it; 0 before that, for a failed audit's opinion, and for a round written nowhere."""
+    row = conn.execute("SELECT payload->'opinion'->'answers'->'round' FROM engine.jobs WHERE id = %s AND kind = %s", (job_id(round_id, RESULT), KIND)).fetchone()
+    return row[0] if row and type(row[0]) is int else 0
+
+
 def kept_items(conn, round_id: str) -> tuple[dict, int] | None:
     """The frozen sheet and its round number, once stored by the result job."""
     row = conn.execute(
@@ -535,6 +542,23 @@ def _bundle(store, reader: Principal, round_id: str) -> tuple[dict, dict, int] |
     return round, {"audits": audits, "files": task["files"], "round_inputs": round["inputs"]}, answers
 
 
+def labeled_files(files: list[dict], materials: list[dict] | None) -> list[dict]:
+    """The task's file rows as the round's opinion names them: an attachment named like another on the work item by the
+    label its submission froze (`meego_feedback.identify_originals`). The package report reads them the same way (#385)."""
+    labels = {file["file_version_id"]: file["display_name"] for file in materials or () if file.get("file_version_id") and file.get("display_name")}
+    return [{**row, "display_name": labels[row["file"]["id"]]} if row["file"]["id"] in labels else row for row in files]
+
+
+def submitted_materials(conn, tenant_id: str, round_id: str) -> list[dict] | None:
+    """The files the round's accepted submission read from its work item (`plan`'s ``materials``); None for a round
+    submitted elsewhere."""
+    row = conn.execute(
+        "SELECT materials FROM product.meego_submissions WHERE round_id = %s AND tenant_id = %s AND state = 'accepted' AND contract IS NOT NULL",
+        (round_id, tenant_id),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def round_opinion(store, round_id: str, head: dict, number: int):
     """Compute once. Retries use the stored sheet, even if a fact was later answered elsewhere."""
     from product.opinion_sheet import build_opinion
@@ -544,10 +568,7 @@ def round_opinion(store, round_id: str, head: dict, number: int):
         raise ValueError("round_without_task")
     round, bundle, answers = current
     customer = head["contract"]["customer"]
-    labels = {file["file_version_id"]: file["display_name"] for file in head["materials"] or () if file.get("display_name")}
-    for row in bundle["files"]:
-        if label := labels.get(row["file"]["id"]):
-            row["display_name"] = label
+    bundle["files"] = labeled_files(bundle["files"], head["materials"])
     opinion = build_opinion(number=number, customer=customer, execution=round["execution"], **bundle)
     facts = {"number": number, "conclusion": opinion.conclusion, "counts": opinion.counts, "summary": opinion.summary, "answers": {"round": answers}}
     return opinion, facts

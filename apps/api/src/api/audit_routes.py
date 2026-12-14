@@ -78,6 +78,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 "report_recovery_unavailable",
                 "audit_report_charging_unavailable",
                 "report_package_recovery_unavailable",
+                "package_report_unavailable",
                 "notification_revision_conflict",
                 "notification_already_dispatched",
                 "deep_mode_unavailable",
@@ -287,17 +288,29 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
         except (KeyError, ValueError) as exc:
             return fail(exc)
 
+    def report_reference(task_id: str, report_id: str, round_id: str, result_attempt: int, file_version_id: str | None, scope: str | None) -> dict:
+        """A file's report by its file version, or the round's package report by `scope=package` (#385); never both."""
+        if (file_version_id is None) == (scope is None):
+            raise ValueError("invalid_report_reference")
+        reference = {"task_id": task_id, "report_id": report_id, "round_id": round_id, "result_attempt": result_attempt}
+        return {**reference, "scope": "package"} if scope else {**reference, "file_version_id": cast(str, file_version_id)}
+
     @app.get("/audit-tasks/{task_id}/reports/{report_id}/pdf", response_class=Response, responses={200: {"content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}}}})
     def audit_report_pdf(
-        task_id: str, report_id: str, request: Request, round_id: str, file_version_id: str, result_attempt: int = Query(ge=1), artifact_id: str = Query(min_length=1, max_length=200)
+        task_id: str,
+        report_id: str,
+        request: Request,
+        round_id: str,
+        file_version_id: str | None = None,
+        scope: Literal["package"] | None = None,
+        result_attempt: int = Query(ge=1),
+        artifact_id: str = Query(min_length=1, max_length=200),
     ) -> Response:
         principal, denied = require_principal(request)
         if denied:
             return denied
         try:
-            artifact, content = store.audit_report_pdf(
-                principal, {"task_id": task_id, "report_id": report_id, "round_id": round_id, "file_version_id": file_version_id, "result_attempt": result_attempt}, artifact_id
-            )
+            artifact, content = store.audit_report_pdf(principal, report_reference(task_id, report_id, round_id, result_attempt, file_version_id, scope), artifact_id)
             return Response(content, media_type="application/pdf", headers={"Content-Disposition": attachment_content_disposition(artifact["filename"]), "Cache-Control": "private, no-store"})
         except ObjectMissing:
             return JSONResponse({"error": "report_artifact_unavailable"}, status_code=409)
@@ -324,13 +337,34 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
             return fail(exc)
 
     @app.get("/audit-tasks/{task_id}/reports/{report_id}/regenerations/{request_id}", response_model=wc.AuditReportUpdate | None)
-    def audit_report_regeneration_read(task_id: str, report_id: str, request_id: str, request: Request, round_id: str, file_version_id: str, result_attempt: int = Query(ge=1)) -> JSONResponse:
+    def audit_report_regeneration_read(
+        task_id: str,
+        report_id: str,
+        request_id: str,
+        request: Request,
+        round_id: str,
+        file_version_id: str | None = None,
+        scope: Literal["package"] | None = None,
+        result_attempt: int = Query(ge=1),
+    ) -> JSONResponse:
         principal, denied = require_principal(request)
         if denied:
             return denied
         try:
-            reference = {"task_id": task_id, "report_id": report_id, "round_id": round_id, "file_version_id": file_version_id, "result_attempt": result_attempt}
+            reference = report_reference(task_id, report_id, round_id, result_attempt, file_version_id, scope)
             return JSONResponse(store.read_audit_report_regeneration(principal, reference, request_id))
+        except (KeyError, ValueError) as exc:
+            return fail(exc)
+
+    @app.post("/audit-tasks/{task_id}/package-report", response_model=wc.AuditPackageReport, openapi_extra=wc.openapi_body(wc.AuditPackageReportRequest))
+    def audit_package_report_backfill(task_id: str, body: dict, request: Request) -> JSONResponse:
+        """Make the package report of a round that ended before package reports, once (#385). Anyone who reads the task
+        may; it is no signing moment, charges nothing and changes no result."""
+        principal, denied = require_object(request, task_id)
+        if denied:
+            return denied
+        try:
+            return JSONResponse(store.backfill_package_report(principal, task_id, body))
         except (KeyError, ValueError) as exc:
             return fail(exc)
 

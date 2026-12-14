@@ -9,7 +9,7 @@ import {ReadSkeleton} from '../components/read-skeleton'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger} from '../components/ui/dialog'
 import {reportShortLabel as labels} from './status-labels'
 import {readReportPdf, type AuditReportAdapter, type AuditReportReference} from './report-contract'
-import {auditReportFilename} from './result-projection'
+import {auditReportFilename, isPackageReference} from './result-projection'
 import {displayTime} from '../helpers'
 import {host} from '../host'
 
@@ -25,8 +25,20 @@ export function ReportShareButton({disabled, onOpen}: {disabled: boolean; onOpen
   return <Button size="sm" variant="outline" disabled={disabled} onClick={event => onOpen(event.currentTarget)}><Icon icon={iconShareNodes}/>分享</Button>
 }
 
-/** The same fixed-artifact reader is used by P6 and P11; the current report's own actions (share, download) live only in its header. */
-export function ReportPreview({name, rule, reference, report, ready, issue, adapter, navigation, information, actions, share, children}: {name: string; rule: string; reference: AuditReportReference | null; report?: components['schemas']['AuditFileReport'] | null; ready: boolean; issue: string; adapter?: AuditReportAdapter; navigation?: ReactNode; information?: ReactNode; actions?: ReactNode; share?: {disabled: boolean; onOpen: (trigger: HTMLButtonElement) => void}; children?: ReactNode}) {
+/** Reading back a pending regeneration, or regenerating a failed report; the same for a file's report and the package
+ * report. A request the server refused says why, in place of the usual note. */
+export function ReportGeneration({report, busy, onRead, onRegenerate}: {report: components['schemas']['AuditFileReport']; busy: boolean; onRead: () => void; onRegenerate: () => void}) {
+  const request = report.generation_request
+  if (request?.state === 'pending') return <div className="space-y-2"><p role="status" data-request-id={request.request_id}>{request.reason}</p><Button variant="outline" disabled={busy} onClick={onRead}>读取生成结果</Button></div>
+  if (report.state !== 'failed') return null
+  const refused = request?.state === 'rejected' ? request.reason || '这次重新生成没有被接收。' : ''
+  const note = refused || report.regenerate_reason || (report.regenerate_allowed ? '' : '暂不能重新生成报告。')
+  return <div className="space-y-2"><Button variant="outline" disabled={!report.regenerate_allowed || busy} onClick={onRegenerate}>重生成同一结果</Button>{note && <p role={refused ? 'status' : undefined} data-request-id={refused ? request!.request_id : undefined} className="text-xs text-muted-foreground">{note}</p>}</div>
+}
+
+/** The same fixed-artifact reader is used by P6 and P11; the current report's own actions (share, download) live only in its header.
+ * A file's report names its original file and rule; the package report covers the round and has neither. */
+export function ReportPreview({name, filename = auditReportFilename(name), source, rule, reference, report, ready, issue, adapter, navigation, information, actions, share, children}: {name: string; filename?: string; source?: string; rule?: string; reference: AuditReportReference | null; report?: components['schemas']['AuditFileReport'] | null; ready: boolean; issue: string; adapter?: AuditReportAdapter; navigation?: ReactNode; information?: ReactNode; actions?: ReactNode; share?: {disabled: boolean; onOpen: (trigger: HTMLButtonElement) => void}; children?: ReactNode}) {
   const [pdf, setPdf] = useState<{key: string; url: string; error: string} | null>(null), [reload, setReload] = useState(0)
   const pdfKey = ready && reference ? JSON.stringify([reference, report?.artifact]) : ''
   useEffect(() => {
@@ -39,10 +51,10 @@ export function ReportPreview({name, rule, reference, report, ready, issue, adap
   const currentPdf = pdf?.key === pdfKey ? pdf : null
   const generated = report?.generated_at ? <ReportTime value={report.generated_at}/> : report?.state === 'ready' ? '未记录' : '尚未生成'
   function download() {if (currentPdf?.url && report?.artifact) {const link = document.createElement('a'); link.href = currentPdf.url; link.download = report.artifact.filename; link.click()}}
-  return <section className="flex h-full min-w-0 flex-col overflow-hidden rounded-md border bg-card" aria-label="当前报告" data-file-version={reference?.file_version_id} data-result-attempt={reference?.result_attempt}>
+  return <section className="flex h-full min-w-0 flex-col overflow-hidden rounded-md border bg-card" aria-label="当前报告" data-file-version={reference && !isPackageReference(reference) ? reference.file_version_id : undefined} data-result-attempt={reference?.result_attempt}>
     {/* One bar as in the prototype: what is being read, its name and when it was generated; the tools sit at its end. */}
     <header className="flex flex-wrap items-center gap-x-7 gap-y-2 border-b px-6 py-3 text-xs text-muted-foreground">{navigation}<p className="text-base font-semibold text-foreground">报告预览</p>
-      <p className="flex min-w-0 gap-1"><span className="shrink-0">报告名称：</span><span className="[overflow-wrap:anywhere] text-foreground">{report?.artifact?.filename || auditReportFilename(name)}</span></p><h2 className="sr-only">{name}</h2>
+      <p className="flex min-w-0 gap-1"><span className="shrink-0">报告名称：</span><span className="[overflow-wrap:anywhere] text-foreground">{report?.artifact?.filename || filename}</span></p><h2 className="sr-only">{name}</h2>
       <p className="flex shrink-0 gap-1"><span>生成时间：</span><span className="text-foreground">{generated}</span></p>
       {ready && report?.fingerprint && <p className="flex shrink-0 gap-1" title="报告 PDF 的 SHA-256 前 12 位；飞书报告文档文首的指纹与此一致，即为同一份报告"><span>指纹：</span><span className="tabular-nums text-foreground">{report.fingerprint}</span></p>}
       <div className="ml-auto flex flex-wrap items-center gap-1">
@@ -50,7 +62,7 @@ export function ReportPreview({name, rule, reference, report, ready, issue, adap
         <div className="min-h-0 space-y-6 overflow-y-auto px-4 pb-6 text-sm">
           {/* Only what the user needs about this report: its name, when it was made, the original file and the rule. */}
           <dl className="grid gap-4 [&>div]:grid [&>div]:grid-cols-[5rem_minmax(0,1fr)] [&>div]:gap-3 [&_dt]:text-muted-foreground [&_dd]:[overflow-wrap:anywhere]">
-            <div><dt>报告名称</dt><dd>{report?.artifact?.filename || auditReportFilename(name)}</dd></div><div><dt>生成时间</dt><dd>{generated}</dd></div><div><dt>原始文件</dt><dd>{name}</dd></div><div><dt>审核规则</dt><dd>{rule}</dd></div>{information}
+            <div><dt>报告名称</dt><dd>{report?.artifact?.filename || filename}</dd></div><div><dt>生成时间</dt><dd>{generated}</dd></div>{source !== undefined && <div><dt>原始文件</dt><dd>{source}</dd></div>}{rule !== undefined && <div><dt>审核规则</dt><dd>{rule}</dd></div>}{information}
           </dl>
         </div>
       </DialogContent></Dialog>

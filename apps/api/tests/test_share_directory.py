@@ -199,3 +199,17 @@ def test_directory_budget_is_not_applied_to_delivery_or_receipt_routes(monkeypat
     assert response.status_code == 403 and response.json() == {"error": "access_denied"}
     assert len(calls) == 1 and calls[0].extensions["timeout"]["read"] == 20
     assert store.database_probes == 1 and store.ticket_reads == 0
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "package", "file"),
+    [("PASS", "符合", "通过"), ("NG", "不符合", "不符合"), ("UNKNOWN", "待审核", "待审核"), ("INCOMPLETE", "审核未完成", "待审核"), (None, "待审核", "待审核")],
+)
+def test_a_shared_package_report_is_said_in_the_opinions_words_and_a_files_as_before(conclusion, package, file):
+    """#385: the share message names the package report's conclusion as its PDF and report page do; a file's report keeps
+    the words its shares always used."""
+    from api.sharing_routes import conclusion_label
+
+    reference = {"task_id": "t", "round_id": "r", "result_attempt": 1, "report_id": "p", "scope": "package"}
+    assert conclusion_label({"reference": reference, "conclusion": conclusion}) == package
+    assert conclusion_label({"reference": {**{key: reference[key] for key in ("task_id", "round_id", "result_attempt", "report_id")}, "file_version_id": "v"}, "conclusion": conclusion}) == file

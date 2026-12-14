@@ -1,12 +1,12 @@
-"""Shared layout of the delivered PDF reports: an own cover, a contents page and ten chapters.
+"""Shared layout of the delivered PDF reports: an own cover, a contents page and the chapters.
 
-Both the audit and the precheck report go through here, so the page format is one
+The audit, the package and the precheck report go through here, so the page format is one
 definition: A4 portrait, one column, 20 mm top/bottom and 18 mm left/right margins,
 one embedded and subset CJK font family, no running header or footer on the cover,
 a header with the report name and type and a footer with the date and page number
 on every other page, and long tables that repeat their header on each page.
 
-The PDF outline holds the cover and the ten chapters; the web reader builds its
+The PDF outline holds the cover and the chapters; the web reader builds its
 chapter list from that outline, so chapter names exist only in the renderers.
 """
 
@@ -58,6 +58,27 @@ def dash(value) -> str:
     return text(value) if value not in (None, "") else "—"
 
 
+# A run of letters, digits and signs as long as this may be wider than a narrow column: MuPDF wraps only at spaces and
+# CJK, and never before a hyphen after a CJK character, while it sizes columns as if it could.
+_LONG = re.compile(r"[!-~]{8,}")
+_SEPARATED = re.compile(r"(?<=[_\-./\\])")
+_ZERO_WIDTH_SPACE = "\u200b"
+
+
+def breakable(value) -> str:
+    """``text`` for a file name or a place: each run of eight or more letters, digits and signs may wrap after a
+    separator (``_ - . / \\``), and every 12 characters where it has none, so a narrow table cell never runs past its
+    column or the margin. MuPDF breaks at a zero-width space without drawing it; the text layer reads a space there."""
+    parts, end = [], 0
+    raw = str(value if value is not None else "")
+    for found in _LONG.finditer(raw):
+        parts.append(text(raw[end : found.start()]))
+        pieces = [piece[index : index + 12] for piece in _SEPARATED.split(found.group()) for index in range(0, len(piece), 12)]
+        parts.append(_ZERO_WIDTH_SPACE.join(text(piece) for piece in pieces if piece))
+        end = found.end()
+    return "".join(parts) + text(raw[end:])
+
+
 @dataclass(frozen=True)
 class Table:
     """A table that may run over pages; every page repeats the header, later pages say 续表."""
@@ -68,6 +89,8 @@ class Table:
     empty: str = "无。"
     # Short columns (number, result, level) keep their words whole; MuPDF ignores CSS widths.
     nowrap: tuple[int, ...] = ()
+    # HTML between the caption and the header on the first page only (what every row shares, said once).
+    lead: str = ""
 
 
 @dataclass(frozen=True)
@@ -170,7 +193,7 @@ def _characters(*parts) -> set[int]:
 
     def add(value) -> None:
         if isinstance(value, Table):
-            for part in (value.caption, value.empty, *value.head, *(cell for row in value.rows for cell in row)):
+            for part in (value.caption, value.lead, value.empty, *value.head, *(cell for row in value.rows for cell in row)):
                 add(part)
         elif isinstance(value, Chapter):
             add(value.title)
@@ -216,8 +239,14 @@ def _archive(regular: bytes, bold: bytes) -> tuple[pymupdf.Archive, str]:
     return archive, faces
 
 
+def _caption(table: Table, continued: bool) -> str:
+    """The caption (plain text, its "f" kept apart and its long names breakable) and, on the first page, the lead."""
+    caption = f"<p class='caption'>{breakable(table.caption)}{'（续表）' if continued else ''}</p>" if table.caption else ""
+    return caption + ("" if continued else table.lead)
+
+
 def table_html(table: Table, rows: Sequence[tuple[str, ...]], continued: bool) -> str:
-    caption = f"<p class='caption'>{escape(table.caption)}{'（续表）' if continued else ''}</p>" if table.caption else ""
+    caption = _caption(table, continued)
 
     def cell(tag: str, column: int, value: str) -> str:
         return f"<{tag} class='nowrap'>{value}</{tag}>" if column in table.nowrap else f"<{tag}>{value}</{tag}>"
@@ -229,7 +258,7 @@ def table_html(table: Table, rows: Sequence[tuple[str, ...]], continued: bool) -
 
 def row_html(table: Table, row: tuple[str, ...], continued: bool) -> str:
     """One row as labelled paragraphs, for a row taller than a page: paragraphs break over pages, a table row cannot."""
-    caption = f"<p class='caption'>{escape(table.caption)}{'（续表）' if continued else ''}</p>" if table.caption else ""
+    caption = _caption(table, continued)
     fields = "".join(f"<p><b>{escape(head)}</b>：{value}</p>" for head, value in zip(table.head, row, strict=False))
     return caption + fields
 
@@ -292,8 +321,7 @@ class _Pages:
 
     def table(self, table: Table) -> None:
         if not table.rows:
-            caption = f"<p class='caption'>{escape(table.caption)}</p>" if table.caption else ""
-            self.block(f"{caption}<p>{escape(table.empty)}</p>")
+            self.block(f"{_caption(table, False)}<p>{escape(table.empty)}</p>")
             return
         index, continued = 0, False
         while index < len(table.rows):
@@ -327,7 +355,7 @@ class _Pages:
 
 
 def _size(blocks) -> int:
-    return sum(len(block) if isinstance(block, str) else sum(len(cell) for row in block.rows for cell in row) for block in blocks)
+    return sum(len(block) if isinstance(block, str) else len(block.lead) + sum(len(cell) for row in block.rows for cell in row) for block in blocks)
 
 
 def render_report(*, cover: str, chapters: list[Chapter], name: str, kind: str, date: str) -> bytes:

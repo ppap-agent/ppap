@@ -24,7 +24,7 @@ PLAN_GAUGE_TYPE = ("量具类型", "gaugetype")
 PART_NUMBER_FIELDS = ("零件号", "件号", "零件代号", "零件编号", "零件号码", "Part No.", "Part No", "Part No/零件号", "Part Number", "Product number")
 # 零件名称 is an alias of 零件号 (product owner, 2026-12-01): a report without a part-number field of its own
 # names its part in the part-name field ("零件名称：F01RD0YA40"); only the ID atom written there counts, never a
-# name such as "节气门". A report with both uses its part-number field.
+# name such as "支架". A report with both uses its part-number field.
 PART_NAME_AS_NUMBER_FIELDS = ("零件名称", "Part Name")
 # Plan-table columns that may write the part number (产品负责人 2026-12-01). Read only when the plan has no part-number
 # column, and only a single whole ID atom written in the cell counts ("F01RD0YA40", not a product name).

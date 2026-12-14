@@ -1,6 +1,7 @@
 """Explicit report export; never retries an unknown external creation.
 
-A delivered document is set read-only for others in the enterprise and attaches the round's frozen report PDFs (#359).
+A delivered document is set read-only for others in the enterprise and attaches the round's frozen report PDFs (#359),
+the package report first (#385).
 Either step failing leaves the document delivered and says so; its deliverer retries the step, which is no signing
 moment: it finishes the delivery they signed and publishes nothing new.
 """
@@ -35,15 +36,21 @@ RETRY_STEPS = ("read_only", "attachments")
 
 
 def register_report_routes(app, store, session_of, http, settings):
-    def originals(principal, round_id: str, body: dict) -> list[dict]:
-        """Each audited file's frozen report PDF, in the round's order; the document stands on all of them."""
+    def originals(principal, round_id: str, body: dict) -> tuple[dict, list[dict]]:
+        """The round's frozen package report (#385) and its content, then each audited file's frozen report PDF in the
+        round's order; the document stands on all of them."""
+        package = store.round_package_report(principal, round_id)
         pdfs = store.round_report_pdfs(principal, round_id)
         targets = [str(item.get("file_version_id") or "") for item in body.get("inputs") or [] if isinstance(item, dict) and item.get("role") == TARGET]
-        if not targets or any(version not in pdfs for version in targets):
+        if package is None or not targets or any(version not in pdfs for version in targets):
             raise FeishuWritebackError("report_pdf_not_ready")
-        return [{**pdfs[version], "url": report_page_url(settings.canonical_web_url(), body, version)} for version in targets]
+        first = {key: package[key] for key in ("report_id", "filename", "fingerprint")} | {"url": report_page_url(settings.canonical_web_url(), body, "package")}
+        return package["package_input"], [first, *({**pdfs[version], "url": report_page_url(settings.canonical_web_url(), body, version)} for version in targets)]
 
     def prepare(round_id, request):
+        """The document as it would be written now: none (`report_pdf_not_ready`) until the round's package report and
+        every file's report exist (#385). One delivered before package reports keeps the content it was written from,
+        in its deliverer's Feishu space."""
         session = session_of(request)
         if not session:
             return None, None, None, None, JSONResponse({"error": "unauthenticated"}, status_code=401)
@@ -57,8 +64,9 @@ def register_report_routes(app, store, session_of, http, settings):
         try:
             if (state := writeback_state(body)) != "ready":
                 raise FeishuWritebackError(state)
-            pdfs = originals(session.principal, round_id, body)
-            blocks = report_blocks(body, round_return_url(settings.canonical_web_url(), body), store.round_customer(round_id), pdfs)
+            package, pdfs = originals(session.principal, round_id, body)
+            # Written from the package report's frozen content, so the document says what its first PDF says.
+            blocks = report_blocks(body, round_return_url(settings.canonical_web_url(), body), store.round_customer(round_id), pdfs, package=package)
             fingerprint = hashlib.sha256(json.dumps(blocks, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         except McpError as exc:
             return None, None, None, None, JSONResponse({"error": exc.code}, status_code=exc.status)

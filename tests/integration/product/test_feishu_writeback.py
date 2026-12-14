@@ -20,7 +20,7 @@ from audit.contracts import AuditEvidence, AuditResultItem, EvidenceDiagnostic, 
 from audit.models import ExcelCell, ExcelRange
 from fastapi.testclient import TestClient
 from product.feishu import UserTokens
-from product.feishu_writeback import FeishuWritebackError, comment_text, history_text, report_blocks, structured_blocks, writeback_state
+from product.feishu_writeback import FeishuWritebackError, comment_text, history_text, structured_blocks, writeback_state
 from product.identity import SESSION_COOKIE
 from product.settings import Settings
 from product.writeback_targets import normalize_external_ref, public_target
@@ -328,9 +328,6 @@ class HistorySemanticsTests(unittest.TestCase):
         summary = history_text(body)
         self.assertIn("审核结果：UNABLE、NA", summary)
         self.assertIn("条款核验记录（按条款累计）：共 6 条，已判断 4 条，无法判断 2 条", summary)
-        report_text = "\n".join(element["text_run"]["content"] for block in report_blocks(body) for element in (block.get("text") or {}).get("elements", []))
-        self.assertIn("条款核验记录（按条款累计）：共 6 条，已判断 4 条，无法判断 2 条", report_text)
-        self.assertIn("本条核验记录：共 5 条，已判断 3 条，无法判断 2 条", report_text)
         self.assertNotIn("审核结果：PASS", summary)
         self.assertIn("频次须明确（UNABLE）：请提供图例", comment_text(body))
         self.assertIn("参考资料适用性（NA）：此组不适用", comment_text(body))

@@ -1,6 +1,7 @@
 """Shared browser test setup through public HTTP interfaces."""
 
 import copy
+import functools
 import os
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -23,6 +24,18 @@ def pick_audit_files(page, files) -> None:
     picker.set_input_files(files)
 
 
+# Hold a task stream open without relying on a server's heartbeat or on a real lost packet; the test sends its events.
+STREAM = """
+window.EventSource = class extends EventTarget {
+    constructor(url) {
+        super()
+        if (url.endsWith('/events')) window.stream = this
+    }
+    close() {this.closed = true}
+}
+"""
+
+
 def wait_until(page, predicate, message: str, timeout: float = 5.0):
     """Bounded poll for state Playwright's expect cannot observe, such as the clipboard or a route callback."""
     deadline = time.monotonic() + timeout
@@ -38,15 +51,90 @@ TASK = "00000000-0000-4000-8000-000000000001"
 ROUND = "00000000-0000-4000-8000-000000000002"
 VERSION = "00000000-0000-4000-8000-000000000003"
 REPORT = "00000000-0000-4000-8000-000000000004"
+PACKAGE_REPORT = "00000000-0000-4000-8000-000000000005"
 
 
-def round_report_routes(page, *, report_state="ready", verification=None, source=None, task_reply=None):
+@functools.cache
+def frozen_pdf(text: str) -> bytes:
+    """One page of fixed text; cached so a test compares the exact bytes its routes serve."""
     import fitz
 
-    pdf = fitz.open()
-    pdf.new_page().insert_text((72, 72), "Frozen original report")
-    content = pdf.tobytes()
-    pdf.close()
+    with fitz.open() as document:
+        document.new_page().insert_text((72, 72), text)
+        return document.tobytes()
+
+
+def package_pdf() -> bytes:
+    return frozen_pdf("Frozen package report")
+
+
+def package_reference():
+    return {"task_id": TASK, "round_id": ROUND, "result_attempt": 1, "report_id": PACKAGE_REPORT, "scope": "package"}
+
+
+def ready_package_report():
+    """The round's ready package report as the task view lists it."""
+    return {
+        "state": "ready",
+        "report_id": PACKAGE_REPORT,
+        "reason": None,
+        "generated_at": "2026-10-20T00:00:00Z",
+        "artifact": {"artifact_id": PACKAGE_REPORT + ":1", "filename": "PPAP-原审核-整包审核报告.pdf", "content_type": "application/pdf", "byte_size": len(package_pdf())},
+        "regenerate_allowed": False,
+        "regenerate_reason": "此测试只读取原报告。",
+        "reference": package_reference(),
+        "conclusion": "NG",
+    }
+
+
+def backfill_package_report():
+    """The package report of a round that ended before package reports, as the task reads until someone has it made."""
+    return {"state": "not_eligible", "report_id": None, "reason": "整包审核报告尚未生成。", "conclusion": None, "reference": None, "result_attempt": 1, "backfill_allowed": True}
+
+
+def pending_package_report():
+    """The round's package report as a request for it leaves it, and as the task reads until the Worker has made it:
+    queued, named, its conclusion frozen, and its request accepted."""
+    return {
+        "state": "pending",
+        "report_id": PACKAGE_REPORT,
+        "reason": None,
+        "generated_at": None,
+        "artifact": None,
+        "fingerprint": None,
+        "regenerate_allowed": False,
+        "regenerate_reason": None,
+        "generation_request": {"request_id": "00000000-0000-4000-8000-000000000006", "state": "accepted", "reason": None},
+        "reference": package_reference(),
+        "conclusion": "NG",
+        "result_attempt": 1,
+        "backfill_allowed": False,
+    }
+
+
+def failed_package_report():
+    """A package report whose content could not be frozen, as its creator reads it: failed, with nothing in it, and
+    regenerable."""
+    return {
+        "state": "failed",
+        "report_id": PACKAGE_REPORT,
+        "reason": "报告生成失败。审核结果已保存。",
+        "generated_at": None,
+        "artifact": None,
+        "regenerate_allowed": True,
+        "regenerate_reason": None,
+        "reference": package_reference(),
+        "conclusion": None,
+        "result_attempt": 1,
+        "backfill_allowed": False,
+    }
+
+
+def round_report_routes(page, *, report_state="ready", verification=None, source=None, task_reply=None, package="ready", backfill_reply=None, other=None):
+    """package: "ready", "pending" while it is being made, or "backfill" for an ended round from before package reports,
+    or None for no package report.
+    other(route, path) answers any further request and returns True; otherwise it is refused as unexpected."""
+    content = frozen_pdf("Frozen original report")
     rule = {
         "id": "frozen-rule",
         "title": "原控制计划规则",
@@ -150,6 +238,12 @@ def round_report_routes(page, *, report_state="ready", verification=None, source
     }
     if source:
         task["source"] = source
+    if package == "ready":
+        task["package_report"] = ready_package_report()
+    elif package == "pending":
+        task["package_report"] = pending_package_report()
+    elif package == "backfill":
+        task["package_report"] = backfill_package_report()
     calls = []
     route_api_address(page)
 
@@ -191,7 +285,12 @@ def round_report_routes(page, *, report_state="ready", verification=None, source
         elif path == f"/audit-tasks/{TASK}/reports/{REPORT}/pdf":
             assert parse_qs(urlsplit(request.url).query) == {"round_id": [ROUND], "file_version_id": [VERSION], "result_attempt": ["1"], "artifact_id": [REPORT + ":1"]}
             route.fulfill(body=content, content_type="application/pdf")
-        else:
+        elif path == f"/audit-tasks/{TASK}/reports/{PACKAGE_REPORT}/pdf":
+            assert parse_qs(urlsplit(request.url).query) == {"round_id": [ROUND], "scope": ["package"], "result_attempt": ["1"], "artifact_id": [PACKAGE_REPORT + ":1"]}
+            route.fulfill(body=package_pdf(), content_type="application/pdf")
+        elif path == f"/audit-tasks/{TASK}/package-report" and request.method == "POST" and backfill_reply:
+            backfill_reply(route)
+        elif not (other and other(route, path)):
             route.fulfill(status=404, json={"error": "unexpected_request"})
 
     page.route("**/api/**", api)

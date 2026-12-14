@@ -172,17 +172,112 @@ def test_report_has_an_own_cover_a_contents_page_and_the_ten_chapters_in_order()
         assert "本章无附加节。" in _chapter_page(document, "十、附录 · 分则附加节")
 
 
-def test_chapter_four_has_the_eight_fixed_columns_and_unknown_values_read_as_a_dash():
+def test_chapter_four_lists_each_ng_clause_as_a_block_of_its_actions_and_the_clause_text_only_in_the_appendix():
     source = _graded_source([("A", None), (None, None)])
     source["audit"]["checks"][0]["rule_item"]["rule_to_check"] = "零件号必须与图纸一致"
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
-        chapter = _chapter_page(document, "四、A · B 类问题明细")
-        assert "序号审核项结果严重程度问题性质判定依据说明位置" in chapter
-        assert "1R1·类别1NGA—零件号必须与图纸一致" in chapter
-        # An NG without a level stays in chapter four with an empty level, never a guessed one.
-        assert "2R2·类别2NG——" in chapter and "严重程度为「—」的不符合项尚未定级" in chapter
-        assert "尺寸检验报告.xlsx·工作表「检验」A1" in chapter
+        text = "".join(_pages(document))
+        chapter = _chapter(text, "四、A · B 类问题明细")
+        # Number, clause, result and level, then the action's own problem and fix and where it is.
+        assert "1R1·类别1NGA问题怎么改位置第1项缺值需要：须填写本项。尺寸检验报告.xlsx·工作表「检验」A1" in chapter
+        # An NG without a level stays in chapter four as 未定级, never a guessed one.
+        assert "2R2·类别2NG未定级问题怎么改位置第2项缺值" in chapter and "级别为「未定级」的不符合项尚未定级" in chapter
+        # No column that is always empty; the clause text is read in the appendix only.
+        assert "问题性质" not in text and "零件号必须与图纸一致" not in chapter
+        assert "零件号必须与图纸一致" in _chapter(text, "九、附录 · 检查项全量结果")
         assert "本次无C类问题。" in _chapter_page(document, "五、C 类问题明细")
+
+
+def test_a_fix_every_row_shares_is_said_once_and_each_place_once_with_pages_in_a_row_as_a_span():
+    source = report_source()
+    source["filename"] = source["originals"]["version-one"] = "控制计划.pdf"
+    check = source["audit"]["checks"][0]
+    pages = [
+        {"file_version_id": "version-one", "locator": {"kind": "pdf_block", "page": page, "block": block}, "excerpt": f"第{page}页第{block}块"} for page, block in ((2, 1), (3, 1), (4, 1), (2, 5))
+    ]
+    check["evidence"] = pages
+    points = [
+        {"kind": "condition_failed", "point_id": "stamp", "requirement": "每页盖受控章", "observation": "第 2～4 页没有受控章", "sources": pages},
+        {"kind": "condition_failed", "point_id": "sign", "requirement": "每页盖受控章", "observation": "第 2 页的章不清晰", "sources": [pages[3]]},
+        {"kind": "unread", "point_id": "date", "scope": "批准日期", "reason": "扫描页模糊", "sources": [pages[0]]},
+    ]
+    _typed(check, *points)
+    check["finding"]["locator"]["semantic"]["diagnostic_complete"] = False
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        chapter = _chapter("".join(_pages(document)), "四、A · B 类问题明细")
+    # The shared fix is said once, above the rows; each row is one action, its places merged.
+    assert chapter.count("需要：每页盖受控章。") == 1 and "怎么改：需要：每页盖受控章。问题位置" in chapter
+    assert "第2～4页没有受控章控制计划.pdf·第2～4页第2页的章不清晰控制计划.pdf·第2页" in chapter
+    # What only the reviewer can check is a line under the block, not a row of the supplier's.
+    assert "另需审核员核对：重新取证：批准日期。未读到的原因：扫描页模糊。" in chapter
+    assert "上列整改只说明已定位的要点" in chapter
+
+
+def test_chapter_six_lists_each_evidence_gap_of_a_pending_clause_and_its_scope_once():
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    gap = {"kind": "unread", "point_id": "sign", "scope": "签字栏", "reason": "扫描页模糊", "sources": check["evidence"]}
+    _typed(check, gap, status="UNABLE")
+    check["finding"]["suggestions"] = "签字未能确认。"
+    check["scope"] = {"total": 3, "checked": 2, "unknown": 1}
+    check["scope_notice"] = "检查范围说明：已检查 2/3，未知 1。"
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        register = _chapter("".join(_pages(document)), "六、状态登记")
+    assert "1·零件号待审核签字未能确认。证据缺口见表6-2。检查范围说明：已检查2/3，未知1。尺寸检验报告.xlsx·工作表「检验」A2" in register
+    assert register.count("2/3") == 1
+    # Each gap is a row: what is open, what the reviewer does about it, where.
+    assert "表6-2待审核项的证据缺口序号审核项问题怎么改位置11·零件号签字未能确认。重新取证：签字栏。未读到的原因：扫描页模糊。尺寸检验报告.xlsx·工作表「检验」A2" in register
+
+
+def test_a_stand_in_for_a_missing_diagnostic_asks_the_reviewer_for_nothing_and_checks_read_as_one_sentence():
+    # #385 F5: the opinion lists no check for a clause whose only diagnostic is a stand-in; neither does its report.
+    source = report_source()
+    _typed(source["audit"]["checks"][0], {"kind": "diagnostic_unavailable", "point_id": "execution", "sources": []})
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        chapter = _chapter("".join(_pages(document)), "四、A · B 类问题明细")
+    assert "按依据条款修改后重新提交。" in chapter and "另需审核员核对" not in chapter and "不据此要求整改" not in chapter
+    # #385 F12: several checks read as one sentence, never 「。；」.
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    sources = check["evidence"]
+    _typed(
+        check,
+        {"kind": "missing_required_field", "point_id": "part", "field": "零件号", "sources": sources},
+        {"kind": "unread", "point_id": "date", "scope": "批准日期", "reason": "扫描页模糊", "sources": sources},
+        {"kind": "unread", "point_id": "sign", "scope": "签字栏", "reason": "扫描页模糊", "sources": sources},
+    )
+    check["finding"]["locator"]["semantic"]["diagnostic_complete"] = False
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        chapter = _chapter("".join(_pages(document)), "四、A · B 类问题明细")
+    assert "另需审核员核对：重新取证：批准日期。未读到的原因：扫描页模糊；重新取证：签字栏。未读到的原因：扫描页模糊。" in chapter and "。；" not in chapter
+
+
+def test_the_same_evidence_gap_twice_is_one_row_of_table_six_two():
+    # #385 F12: two points that say the same thing on the same place are one gap.
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    gap = {"kind": "unread", "scope": "签字栏", "reason": "扫描页模糊", "sources": check["evidence"]}
+    _typed(check, {**gap, "point_id": "sign"}, {**gap, "point_id": "sign-again"}, status="UNABLE")
+    check["finding"]["suggestions"] = "签字未能确认。"
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        register = _chapter("".join(_pages(document)), "六、状态登记")
+    row = "11·零件号签字未能确认。重新取证：签字栏。未读到的原因：扫描页模糊。尺寸检验报告.xlsx·工作表「检验」A2"
+    assert register.count(row) == 1 and register.count("重新取证：签字栏") == 1
+
+
+def test_the_appendix_names_each_original_place_once_and_keeps_every_different_excerpt():
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    cell = {"kind": "xlsx_cell", "sheet": "检验", "cell": "A2"}
+    check["evidence"] = [
+        {"file_version_id": "version-one", "locator": cell, "excerpt": "甲"},
+        {"file_version_id": "version-one", "locator": cell, "excerpt": "乙"},
+        {"file_version_id": "version-one", "locator": cell, "excerpt": "甲"},
+        {"file_version_id": "version-one", "locator": {**cell, "cell": "B3"}, "excerpt": ""},
+    ]
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        appendix = _chapter("".join(_pages(document)), "九、附录 · 检查项全量结果")
+    assert appendix.count("工作表「检验」A2") == 1 and "工作表「检验」A2甲乙尺寸检验报告.xlsx·工作表「检验」B3该位置内容为空。" in appendix
 
 
 def test_every_status_is_listed_in_chapter_nine_and_unknowns_are_registered_not_passed():
@@ -605,7 +700,9 @@ def test_precheck_warnings_are_c_class_problems_with_concrete_remediation():
     # No audit NG: the file stays PASS; the warnings make the report pass with conditions (C only).
     assert "总评：有条件通过文件结论：PASS" in summary and "C类2项" in summary and "C类含预检警告2项" in summary
     chapter_five = _chapter(text, "五、C 类问题明细")
-    assert "W-01预检W02·字段为空或未识别W02C—" in chapter_five and "W-02预检W03·写法不规范W03C—" in chapter_five
+    # Each warning is a block of its own under its precheck number: its problem and evidence, its action, its place.
+    assert "W-01预检W02·字段为空或未识别C问题怎么改位置文件中未识别到图号。证据：(空)增补：在《尺寸检验报告.xlsx》表头填写零件号尺寸检验报告.xlsx" in chapter_five
+    assert "W-02预检W03·写法不规范C" in chapter_five
     assert "A类B类C类未定级002" in _chapter(text, "三、问题总览")
     remediation = _chapter(text, "七、整改建议汇总")
     assert "本次无P1项" in remediation and "本次无P2项" in remediation

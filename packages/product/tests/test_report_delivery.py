@@ -26,6 +26,26 @@ def ready_round() -> dict:
     }
 
 
+def package_of(checks: list[dict] | None = None) -> dict:
+    """The round's frozen package report content: one file, nothing to fix, its checks."""
+    checks = checks or []
+    return {
+        "task_number": "PPAP-20261214-001",
+        "backfilled": False,
+        "conclusion": "UNKNOWN",
+        "audited_at": "2026-12-14T02:00:00+00:00",
+        "rule_group": "联电科技/UAES",
+        "scope": {"targets": 1, "references": 0},
+        "counts": {"findings": 0, "fixes": 0, "missing": 0, "checks": len(checks), "warnings": 0},
+        "missing": {"documents": [], "not_submitted": [], "no_result": [], "absent_types": None, "pending": 1},
+        "previous": None,
+        "files": [],
+        "findings": [],
+        "warnings": [],
+        "checks": checks,
+    }
+
+
 def text_of(block: dict) -> str:
     return "".join(part["text_run"]["content"] for value in block.values() if isinstance(value, dict) for part in value["elements"])
 
@@ -67,7 +87,7 @@ class FingerprintTests(unittest.TestCase):
     def test_the_top_names_each_pdf_with_its_fingerprint_and_links_to_its_report_page(self):
         body = ready_round()
         original = {"filename": "audit.xlsx-审核报告.pdf", "fingerprint": report_fingerprint(SHA), "url": "https://ppap.example/tasks/t1?report=v1"}
-        blocks = report_blocks(body, customer="UAES", originals=[original])
+        blocks = report_blocks(body, customer="UAES", originals=[original], package=package_of())
         self.assertEqual(text_of(blocks[1]), f"以 PPAP 原件为准 · 查看原件 · 指纹 {SHA[:12]}")
         link = blocks[1]["text"]["elements"][1]["text_run"]
         self.assertEqual((link["content"], unquote(link["text_element_style"]["link"]["url"])), ("查看原件", original["url"]))
@@ -79,10 +99,25 @@ class FingerprintTests(unittest.TestCase):
         # The PDFs go at the end, under their own heading.
         self.assertEqual(text_of(blocks[-2]), "报告原件（PDF）")
         # A round with several files names each line's report.
-        two = report_blocks(body, originals=[original, {**original, "filename": "other-审核报告.pdf", "fingerprint": "0" * 12}])
+        two = report_blocks(body, originals=[original, {**original, "filename": "other-审核报告.pdf", "fingerprint": "0" * 12}], package=package_of())
         self.assertEqual(
             [text_of(block) for block in two[1:3]], [f"以 PPAP 原件为准 · audit.xlsx-审核报告.pdf · 查看原件 · 指纹 {SHA[:12]}", "以 PPAP 原件为准 · other-审核报告.pdf · 查看原件 · 指纹 000000000000"]
         )
+
+    def test_with_the_package_report_its_pdf_is_named_first_and_attached_first(self):
+        body = ready_round()
+        package_pdf = {"filename": "PPAP-20261214-001-整包审核报告.pdf", "fingerprint": "1" * 12, "url": "https://ppap.example/tasks/t1?report=package"}
+        original = {"filename": "audit.xlsx-审核报告.pdf", "fingerprint": report_fingerprint(SHA), "url": "https://ppap.example/tasks/t1?report=v1"}
+        package = package_of([{"number": "1-S1", "file": "audit.xlsx", "location": "工作表「Sheet1」A1", "check": "核对签字"}])
+        blocks = report_blocks(body, "https://ppap.example/tasks/t1?report=package", customer="UAES", originals=[package_pdf, original], package=package)
+        self.assertEqual(
+            [text_of(block) for block in blocks[1:3]],
+            ["以 PPAP 原件为准 · PPAP-20261214-001-整包审核报告.pdf · 查看原件 · 指纹 111111111111", f"以 PPAP 原件为准 · audit.xlsx-审核报告.pdf · 查看原件 · 指纹 {SHA[:12]}"],
+        )
+        lines = [text_of(block) for block in blocks]
+        self.assertIn("整包结论：待审核。没有不符合的条款，1 项待核对。", lines)
+        self.assertIn("1-S1 · audit.xlsx · 工作表「Sheet1」A1：核对签字", lines)
+        self.assertEqual(lines[-3:-1], ["查看审核与原件：https://ppap.example/tasks/t1?report=package", "报告原件（PDF）"])
 
 
 class ReadOnlyTests(unittest.TestCase):

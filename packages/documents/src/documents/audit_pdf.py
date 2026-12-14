@@ -5,8 +5,8 @@ from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
-from documents.diagnostic_actions import diagnostic_is_complete, report_checks
-from documents.location import location_label
+from documents.diagnostic_actions import GENERIC_FIX, diagnostic_is_complete, report_checks, reviewer_actions
+from documents.location import file_places, location_label
 from documents.report_layout import Chapter, Table, chapter_title, dash, render_report, text
 
 # PRD §2.11 八: PASS / NG are written as they are; a clause without a verdict is 待审核 (never PASS).
@@ -30,8 +30,8 @@ BENEFIT = {
 }
 # The four result values of chapter one, never a risk grade.
 STAT_COLORS = (("PASS", "#2ea121"), ("NG", "#d83931"), ("待审核", "#de7802"), ("不适用", "#8f959e"))
-DETAIL_HEAD = ("序号", "审核项", "结果", "严重程度", "问题性质", "判定依据", "说明", "位置")
-DETAIL_NOWRAP = (0, 2, 3, 4)
+# What the supplier changes in an original: the actions an NG clause's block lists.
+SUPPLIER_ACTIONS = frozenset({"supply", "complete_field", "verify"})
 
 
 def _text(value) -> str:
@@ -48,30 +48,42 @@ def _first_location(source: dict, check: dict) -> str:
     return next(_located_evidence(source, check), source["filename"])
 
 
-def _locations(source: dict, check: dict) -> str:
-    places = []
-    for evidence in check["evidence"]:
-        locator = evidence.get("locator")
-        place = location_label(locator) if locator else evidence.get("location_gap") or "未提供具体位置。"
-        places.append(f"{source['originals'][evidence['file_version_id']]} · {place}")
-    return "；".join(places) or "未提供具体位置"
+def _places(source: dict, rows) -> str:
+    """Where rows (evidence or an action's sources) are, each original once with its places once: 「控制计划.xlsx ·
+    工作表「CP」C3、D12；流程图.pdf · 第 2～4 页」. A row without a place says why."""
+    located: dict[str, list[dict]] = {}
+    gaps = []
+    for row in rows:
+        if row.get("locator"):
+            located.setdefault(row["file_version_id"], []).append(row["locator"])
+        else:
+            gaps.append(f"{source['originals'][row['file_version_id']]} · {row.get('location_gap') or '未提供具体位置。'}")
+    places = [f"{source['originals'][version]} · {file_places(locators, label=location_label)}" for version, locators in located.items()]
+    return "；".join(dict.fromkeys([*places, *gaps])) or "未提供具体位置"
 
 
 def _evidence(source: dict, check: dict) -> str:
+    """Every (original, place) of the evidence once, with each different excerpt found there."""
     if not check["evidence"]:
         return "未提供原件定位与摘录。"
-    parts = []
+    places: dict[tuple[str, str], list[str]] = {}
     for evidence in check["evidence"]:
         locator = evidence.get("locator")
         place = location_label(locator) if locator else evidence.get("location_gap") or "未提供具体位置。"
         excerpt = evidence.get("excerpt") or ("该位置内容为空。" if locator else "未提供摘录。")
-        parts.append(f"{text(source['originals'][evidence['file_version_id']])} · {text(place)}<br/>{text(excerpt)}")
-    return "<br/>".join(parts)
+        places.setdefault((source["originals"][evidence["file_version_id"]], place), []).append(excerpt)
+    return "<br/>".join(f"{text(name)} · {text(place)}<br/>" + "<br/>".join(text(excerpt) for excerpt in dict.fromkeys(excerpts)) for (name, place), excerpts in places.items())
 
 
 def _code(check: dict) -> str:
-    """The clause's result: the frozen machine status, or 未覆盖 when the checker gave none."""
-    return check["finding"]["status"] if check.get("finding") else "uncovered"
+    """The clause's result: its frozen outcome, which is the machine status unless original facts confirmed by the
+    time the content was frozen settled it (a per-file report is frozen with none); content frozen before outcomes were
+    kept has the machine status, a technical error when its check failed, or 未覆盖 when the checker gave none."""
+    if check.get("outcome"):
+        return check["outcome"]
+    if check.get("finding"):
+        return check["finding"]["status"]
+    return "ERR" if check.get("execution") == "failed" else "uncovered"
 
 
 def _semantic(check: dict) -> dict:
@@ -87,6 +99,19 @@ def _level(check: dict) -> str | None:
 
 def _failed(audit: dict) -> list[tuple[int, dict]]:
     return [(number, check) for number, check in enumerate(audit["checks"], 1) if _code(check) == "NG"]
+
+
+def _ng_levels(audit: dict) -> list[str | None]:
+    """The level of each NG of the file: each NG clause, then one unleveled NG when results that name no clause say NG
+    (counted once for the file, as the package report counts its findings)."""
+    unmapped = any(finding.get("status") == "NG" for finding in audit.get("unmapped_findings") or ())
+    return [_level(check) for _number, check in _failed(audit)] + ([None] if unmapped else [])
+
+
+def _conclusion(audit: dict) -> str:
+    """The file conclusion as its results stand: NG with any NG; otherwise the one its outcomes give (the machine
+    conclusion where none was kept)."""
+    return "NG" if _ng_levels(audit) else audit.get("confirmed_conclusion") or audit["conclusion"]
 
 
 def _pending(audit: dict) -> int:
@@ -107,17 +132,33 @@ def _rating(source: dict) -> str:
     """PRD §2.11 四 with the owner's ruling: an A / B or an unleveled NG fails; otherwise any C (warnings included)
     passes with conditions; no problem passes. 待审核 clauses are named beside it, never counted as PASS."""
     audit = source["audit"]
-    failed = [check for _number, check in _failed(audit)]
-    if not failed and audit["conclusion"] not in {"PASS", "NG"}:
-        return CONCLUSION.get(audit["conclusion"], audit["conclusion"])
-    if any(_level(check) != "C" for check in failed):
+    levels, conclusion = _ng_levels(audit), _conclusion(audit)
+    if not levels and conclusion not in {"PASS", "NG"}:
+        return CONCLUSION.get(conclusion, conclusion)
+    if any(level != "C" for level in levels):
         return "不通过"
-    return "有条件通过" if failed or _warnings(source) else "通过"
+    return "有条件通过" if levels or _warnings(source) else "通过"
+
+
+def file_summary(source: dict) -> dict:
+    """Chapter one's figures of one audited file, as the report words them, all from the clauses' outcomes: its file
+    conclusion and rating, its NGs (NG clauses, and one for results that name no clause), its 待审核 clauses (no
+    verdict or not covered; a technical error is neither) and its precheck warnings. ``source`` holds its ``audit`` and
+    ``precheck_warnings``. The package report counts every file with this."""
+    audit = source["audit"]
+    conclusion = _conclusion(audit)
+    return {
+        "conclusion": CONCLUSION.get(conclusion, conclusion),
+        "rating": _rating(source),
+        "ng": len(_ng_levels(audit)),
+        "pending": _pending(audit),
+        "warnings": len(_warnings(source)),
+    }
 
 
 def _pending_note(source: dict) -> str:
     count = _pending(source["audit"])
-    return f"另 {count} 项待审核" if count and source["audit"]["conclusion"] in {"PASS", "NG"} else ""
+    return f"另 {count} 项待审核" if count and _conclusion(source["audit"]) in {"PASS", "NG"} else ""
 
 
 def _grading_note(check: dict) -> str | None:
@@ -142,30 +183,58 @@ def _item(check: dict) -> str:
     return f"{text(rule['id'])} · {text(rule['category'])}"
 
 
-def _explanation(check: dict) -> str:
+def _explanation(check: dict, *, steps: bool = True) -> str:
+    """What the result says; ``steps`` lists the diagnostic steps here too (chapter six lists them in their own table)."""
     finding = check.get("finding") or {}
     lines = [finding.get("suggestions") or finding.get("classification")]
     if not finding and not check.get("scope_notice"):
         lines.append("本条要求没有取得自动审核结果，待人工审核。")
-    lines.extend(row["instruction"] for row in check.get("diagnostic_actions", ()))
-    if check.get("diagnostic_actions") and not diagnostic_is_complete(check):
-        lines.append("上列步骤只说明已定位的要点，不能代替本条的完整检查说明。")
+    if steps:
+        lines.extend(row["instruction"] for row in check.get("diagnostic_actions", ()))
+        if check.get("diagnostic_actions") and not diagnostic_is_complete(check):
+            lines.append("上列步骤只说明已定位的要点，不能代替本条的完整检查说明。")
+    elif check.get("diagnostic_actions"):
+        lines.append("证据缺口见表 6-2。")
     lines.append(_grading_note(check))
-    if scope := check.get("scope"):
+    # The scope is said once: the checked range below already says it when part of it is unknown.
+    if (scope := check.get("scope")) and "检查范围说明" not in (check.get("scope_notice") or ""):
         lines.append(f"检查范围：已查 {scope['checked']}/{scope['total']}，未知 {scope['unknown']}。")
     lines.append(check.get("scope_notice"))
     return "<br/>".join(text(line) for line in lines if line) or "—"
 
 
-def _detail_row(source: dict, number: int, check: dict) -> tuple[str, ...]:
-    # 问题性质 has no frozen value yet; it is shown empty rather than guessed.
-    return (str(number), _item(check), _status(check), dash(_level(check)), "—", text(check["rule_item"]["rule_to_check"]), _explanation(check), text(_locations(source, check)))
+def _ng_block(source: dict, number: int, check: dict) -> list:
+    """One NG clause: its number, clause, result and level above the supplier's actions, each a row with the
+    action's own problem and fix and where it is; a fix every row shares is said once above them. Without a verified
+    action the checker's words stand as the one row. What the reviewer checks besides is a line below."""
+    rule = check["rule_item"]
+    caption = f"{number}　{rule['id']} · {rule['category']}　NG　{_level(check) or '未定级'}"
+    actions = [row for row in check.get("diagnostic_actions", ()) if row["action_kind"] in SUPPLIER_ACTIONS]
+    finding = check.get("finding") or {}
+    rows = [(row["problem"], row["fix"], _places(source, row["sources"])) for row in actions]
+    if not rows:
+        rows = [(finding.get("suggestions") or finding.get("classification") or "不符合条款要求", GENERIC_FIX, _places(source, check["evidence"]))]
+    fixes = {fix for _problem, fix, _place in rows}
+    if len(rows) > 1 and len(fixes) == 1:
+        table = Table(caption, ("问题", "位置"), [(text(problem), text(place)) for problem, _fix, place in rows], lead=f"<p>怎么改：{text(fixes.pop())}</p>")
+    else:
+        table = Table(caption, ("问题", "怎么改", "位置"), [(text(problem), text(fix), text(place)) for problem, fix, place in rows])
+    notes: list[str | None] = []
+    # The same checks the opinion lists for the clause: a stand-in for a missing diagnostic asks for nothing more.
+    if reviewer := [row["instruction"].rstrip("。；; ") for row in reviewer_actions(check.get("diagnostic_actions", ()))]:
+        notes.append("另需审核员核对：" + "；".join(dict.fromkeys(reviewer)) + "。")
+    if actions and not diagnostic_is_complete(check):
+        notes.append("上列整改只说明已定位的要点，不能代替本条的完整检查说明。")
+    notes.append(_grading_note(check))
+    return [table, *([f"<p class='meta'>{'<br/>'.join(text(note) for note in notes if note)}</p>"] if any(notes) else [])]
 
 
-def _warning_row(number: str, warning: dict) -> tuple[str, ...]:
+def _warning_block(number: str, warning: dict) -> Table:
     code, title = warning["code"], warning["title"]
-    explanation = f"{text(warning['problem'])}<br/>证据：{text(warning.get('evidence') or '(空)')}"
-    return (str(number), text(f"预检 {code} · {title}"), f"<span class='strong'>{text(code)}</span>", "C", "—", text(f"预检 {code} {title}"), explanation, text(warning["location"]))
+    problem = f"{text(warning['problem'])}<br/>证据：{text(warning.get('evidence') or '(空)')}"
+    action = warning.get("action")
+    fix = text(action.strip()) if isinstance(action, str) and action.strip() else "—"
+    return Table(f"{number}　预检 {code} · {title}　C", ("问题", "怎么改", "位置"), [(problem, fix, text(warning["location"]))])
 
 
 def _cover(source: dict, checked_on: str) -> str:
@@ -186,8 +255,8 @@ def _cover(source: dict, checked_on: str) -> str:
 
 
 def _problem_levels(source: dict) -> list[str | None]:
-    """The level of every problem: each NG clause, then each precheck warning (C)."""
-    return [_level(check) for _number, check in _failed(source["audit"])] + ["C"] * len(_warnings(source))
+    """The level of every problem: each NG (``_ng_levels``), then each precheck warning (C)."""
+    return _ng_levels(source["audit"]) + ["C"] * len(_warnings(source))
 
 
 def _summary(source: dict) -> list:
@@ -195,9 +264,8 @@ def _summary(source: dict) -> list:
     results = _results(audit)
     levels = _problem_levels(source)
     note = _pending_note(source)
-    rating = _rating(source)
-    conclusion = CONCLUSION.get(audit["conclusion"], audit["conclusion"])
-    warnings = len(_warnings(source))
+    figures = file_summary(source)
+    rating, conclusion, warnings = figures["rating"], figures["conclusion"], figures["warnings"]
     unleveled = levels.count(None)
     stats = "　".join(f"{level} 类 {levels.count(level)} 项" for level in LEVELS) + (f"　未定级 {unleveled} 项" if unleveled else "")
     if not levels:
@@ -267,16 +335,18 @@ def _overview(source: dict) -> list:
 
 
 def _problems(source: dict, levels: set) -> list:
-    rows = [_detail_row(source, number, check) for number, check in _failed(source["audit"]) if _level(check) in levels]
+    """One block per NG clause of these levels in clause order; in chapter five each precheck warning after them."""
+    blocks: list = [block for number, check in _failed(source["audit"]) if _level(check) in levels for block in _ng_block(source, number, check)]
     if "C" in levels:
         # A warning keeps its precheck number (W-01 …), apart from the clause numbers.
-        rows += [_warning_row(warning.get("number") or f"W-{index:02d}", warning) for index, warning in enumerate(_warnings(source), 1)]
+        blocks += [_warning_block(warning.get("number") or f"W-{index:02d}", warning) for index, warning in enumerate(_warnings(source), 1)]
     named = "A · B 类" if "A" in levels else "C 类"
-    blocks: list = [Table(f"表 {'4' if 'A' in levels else '5'}-1 {named}问题", DETAIL_HEAD, rows, empty=f"本次无{named}问题。", nowrap=DETAIL_NOWRAP)]
+    if not blocks:
+        return [f"<p>本次无{named}问题。</p>"]
     if None in levels and any(_level(check) is None for _number, check in _failed(source["audit"])):
-        blocks.append("<p class='meta'>严重程度为「—」的不符合项尚未定级，列入本章，按「不通过」计入总评。</p>")
+        blocks.append("<p class='meta'>级别为「未定级」的不符合项尚未定级，列入本章，按「不通过」计入总评。</p>")
     if "C" in levels and _warnings(source):
-        blocks.append("<p class='meta'>结果列为 W01～W06 的是本文件在预检中的警告项，按 C 类计入。</p>")
+        blocks.append("<p class='meta'>标为「预检」的是本文件在预检中的警告项，按 C 类计入。</p>")
     return blocks
 
 
@@ -285,12 +355,20 @@ def _report_supplies(source: dict) -> dict[tuple[str, ...], str]:
 
 
 def _register(source: dict) -> list:
+    """Every clause without a verdict, and apart, row by row, the evidence gaps that keep each open."""
     audit = source["audit"]
-    rows = [(str(number), _item(check), _status(check), _explanation(check), text(_locations(source, check))) for number, check in enumerate(audit["checks"], 1) if _code(check) not in {"PASS", "NG"}]
+    open_checks = [(number, check) for number, check in enumerate(audit["checks"], 1) if _code(check) not in {"PASS", "NG"}]
+    rows = [(str(number), _item(check), _status(check), _explanation(check, steps=False), text(_places(source, check["evidence"]))) for number, check in open_checks]
+    # A gap two points of one clause share (the same problem, fix and places) is listed once.
+    gaps = [(str(number), _item(check), text(row["problem"]), text(row["fix"]), text(_places(source, row["sources"]))) for number, check in open_checks for row in check.get("diagnostic_actions", ())]
+    gaps = list(dict.fromkeys(gaps))
     blocks: list = [
         Table("表 6-1 待审核与不适用项", ("序号", "审核项", "状态", "说明", "位置"), rows, empty="本次没有待审核或不适用的审核项。", nowrap=(0, 2)),
         "<p class='meta'>「待审核」项未计为 PASS，不计入 A / B / C 与问题总数，须对照原件人工审核。</p>",
     ]
+    if gaps:
+        blocks.append(Table("表 6-2 待审核项的证据缺口", ("序号", "审核项", "问题", "怎么改", "位置"), gaps, nowrap=(0,)))
+        blocks.append("<p class='meta'>表 6-2 只列出已定位的缺口，不能代替各条的完整检查说明。</p>")
     supplies = _report_supplies(source)
     lines = [f"<p>{text(action)}</p>" for action in supplies.values()] or ["<p>本次没有已核实的补交或换交要求。</p>"]
     blocks.append("<h3>需补交文件清单</h3>" + "".join(lines))
@@ -405,7 +483,7 @@ def _limits(source: dict) -> list:
         "本报告记录所选文件版本和冻结要求的机器审核结果，不表示正式量产批准。",
         "「待审核」与「不适用」项均未计为 PASS，不计入 A / B / C 与问题总数；其原因与位置见第六章，须对照原件核对。",
         "C 类问题含本文件在预检中的警告项；预检不判定内容是否合规。",
-        "表中「严重程度」「问题性质」显示「—」的，表示本次没有该项判定数据，不表示没有问题。",
+        "严重程度显示「未定级」或「—」的，表示本次没有该项判定数据，不表示没有问题。",
         "供应商名称、PPAP 版本与 SQE 工程师由报告使用方下载后补充，本报告不判定其内容。",
     ]
     return ["".join(f"<p>· {line}</p>" for line in lines), f"<p class='meta'>生成时间：{_text(_shanghai(source['generated_at']).strftime('%Y-%m-%d %H:%M'))}</p>"]

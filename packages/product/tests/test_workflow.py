@@ -273,17 +273,61 @@ def test_a_recheck_suggestion_names_the_check_not_its_whole_clause():
 
 
 @pytest.mark.parametrize(
-    ("states", "said"),
+    ("package", "states", "said"),
     [
-        (["pending"], "报告生成中（已完成 0/1）。"),
-        (["ready", "generating"], "报告生成中（已完成 1/2）。"),
-        (["ready", "failed"], "1 份报告已生成，1 份生成失败。"),
-        (["ready", "ready"], "2 份报告已生成。"),
-        ([], ""),
+        (None, ["pending"], "逐文件报告生成中（已完成 0/1）。"),
+        (None, ["ready", "generating"], "逐文件报告生成中（已完成 1/2）。"),
+        (None, ["ready", "failed"], "逐文件报告已就绪 1 份，生成失败 1 份。"),
+        (None, ["ready", "ready"], "逐文件报告已就绪 2 份。"),
+        (None, [], ""),
+        # The round's package report is said on its own, first (#385), and plainly when it failed or there is none.
+        ({"state": "ready", "backfill_on_open": False}, ["ready", "ready"], "整包审核报告已就绪；逐文件报告已就绪 2 份。"),
+        ({"state": "generating", "backfill_on_open": False}, ["ready"], "整包审核报告生成中；逐文件报告已就绪 1 份。"),
+        ({"state": "failed", "backfill_on_open": False}, ["ready"], "整包审核报告生成失败；逐文件报告已就绪 1 份。"),
+        ({"state": "not_eligible", "backfill_on_open": False}, [], "这一轮没有整包审核报告。"),
+        (
+            {"state": "not_eligible", "backfill_on_open": True},
+            ["ready"],
+            "这一轮还没有整包审核报告，在网页打开它的审核报告页会生成一次，不收费；生成后才能签发和交付飞书报告文档；逐文件报告已就绪 1 份。",
+        ),
     ],
 )
-def test_reports_still_being_made_are_never_counted_as_none(states, said):
-    assert w._reports_text(states) == said
+def test_reports_still_being_made_are_never_counted_as_none(package, states, said):
+    assert w.reports_text(package, states, conclusion="NG", signed=False) == said
+
+
+def test_a_round_with_a_technical_error_is_not_promised_signing_once_its_package_report_is_made():
+    """#385: a round that ended before package reports and has a technical error is never signed or delivered, so
+    making its package report is not said to allow either."""
+    said = w.reports_text({"state": "not_eligible", "backfill_on_open": True}, ["ready"], conclusion="ERROR", signed=False)
+    assert said == "这一轮还没有整包审核报告，在网页打开它的审核报告页会生成一次，不收费；逐文件报告已就绪 1 份。"
+    assert "签发" not in w.backfill_on_open("ERROR", signed=False) and "签发" in w.backfill_on_open("UNKNOWN", signed=False)
+
+
+def test_a_signed_round_without_its_package_report_is_told_only_its_document_waits_for_it():
+    """#385 server3-3: a round signed before package reports is not told it can be signed once the report is made."""
+    said = w.reports_text({"state": "not_eligible", "backfill_on_open": True}, ["ready"], conclusion="NG", signed=True)
+    assert said == "这一轮还没有整包审核报告，在网页打开它的审核报告页会生成一次，不收费；生成后才能交付飞书报告文档；逐文件报告已就绪 1 份。"
+    assert w.backfill_on_open("ERROR", signed=True) == w.backfill_on_open("ERROR", signed=False)
+
+
+def test_a_round_without_its_package_report_is_not_offered_for_signing_or_delivery_until_its_report_page_makes_it():
+    state = w.apply(prepared("a"), {"type": "audit_created"})
+    done = audit(audit_row("a"), state="completed", conclusion="NG", round_id="round", creator={"mine": True})
+    unsigned = {"state": "unsigned"}
+    offered = w.project(TASK, state, {"audit": {**done, "package_report": {"state": "ready", "backfill_allowed": False}}, "signoff": unsigned})
+    assert {"sign_round", "publish_report"} <= {action["tool"] for action in offered["available_actions"]}
+    assert offered["result"]["audit"]["package_report"] == {"state": "ready", "backfill_on_open": False}
+    earlier = w.project(TASK, state, {"audit": {**done, "package_report": {"state": "not_eligible", "backfill_allowed": True}}, "signoff": unsigned})
+    assert not {"sign_round", "publish_report"} & {action["tool"] for action in earlier["available_actions"]}
+    assert w.backfill_on_open("NG", signed=False).removesuffix("。") in earlier["result"]["summary"]
+    # A round with a technical error is not told it signs once the report is made.
+    errored = audit(audit_row("a"), state="completed", conclusion="ERROR", round_id="round", creator={"mine": True})
+    told = w.project(TASK, state, {"audit": {**errored, "package_report": {"state": "not_eligible", "backfill_allowed": True}}, "signoff": unsigned})
+    assert w.backfill_on_open("ERROR", signed=False).removesuffix("。") in told["result"]["summary"] and "签发" not in told["result"]["summary"]
+    # Nor is a round already signed.
+    signed = w.project(TASK, state, {"audit": {**done, "package_report": {"state": "not_eligible", "backfill_allowed": True}}, "signoff": {"state": "signed"}})
+    assert "生成后才能交付飞书报告文档" in signed["result"]["summary"] and "签发" not in signed["result"]["summary"]
 
 
 @pytest.mark.parametrize(

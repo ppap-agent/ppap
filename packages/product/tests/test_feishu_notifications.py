@@ -151,6 +151,7 @@ def test_recall_card_separates_comparison_material_from_audited_files(stage) -> 
             },
             {"selection": "selected", "file": {"id": "version-4", "original_filename": "特殊特性清单.xlsx"}, "match": {"state": "reference"}, "audit": None},
         ],
+        "package_report": {"state": "ready"},
     }
     card = task_notification_card(task, stage, "https://ppap.example.test")
     body = _text(card)
@@ -164,8 +165,44 @@ def test_recall_card_separates_comparison_material_from_audited_files(stage) -> 
     elif stage == "started":
         assert "本次审核 **1 份文件**" in body
     else:
-        assert "**报告已就绪 1 份**" in body
+        # The round's package report is said on its own, first (#385).
+        assert "**整包审核报告已就绪；逐文件报告已就绪 1 份**" in body
         assert "报告生成失败" not in body and "审核异常" not in body
+
+
+@pytest.mark.parametrize(
+    ("package", "title", "said", "button", "report"),
+    [
+        ({"state": "ready"}, "审核报告已就绪", "**整包审核报告已就绪；逐文件报告已就绪 0 份**", "查看审核报告", ["package"]),
+        ({"state": "failed"}, "审核已结束，未生成正式报告", "**整包审核报告生成失败；逐文件报告已就绪 0 份**", "查看审核结果", None),
+        ({"state": "not_eligible"}, "审核已结束，未生成正式报告", "**没有整包审核报告；逐文件报告已就绪 0 份**", "查看审核结果", None),
+    ],
+)
+def test_completion_card_lists_the_package_report_apart_from_the_file_reports(package, title, said, button, report) -> None:
+    """#385: a round whose audit failed has no file report but its package report; the card says each plainly and opens
+    the package report once it is made."""
+    from urllib.parse import parse_qs, urlsplit
+
+    task = {
+        "id": "task-a",
+        "number": "001",
+        "files": [
+            {
+                "selection": "selected",
+                "file": {"id": "version-0", "original_filename": "控制计划.xlsx"},
+                "match": {"state": "matched", "rule": {"title": "控制计划规则"}},
+                "audit": {"execution": "review_failed", "conclusion": None, "report": {"state": "not_eligible"}},
+            }
+        ],
+        "package_report": package,
+    }
+    card = task_notification_card(task, "completed", "https://ppap.example.test")
+    assert card["header"]["title"]["content"] == title
+    assert said + "<br>报告生成失败 0 份 · 审核异常 1 份" in _text(card)
+    action = card["body"]["elements"][1]
+    assert action["text"]["content"] == button
+    target = urlsplit(parse_qs(urlsplit(action["behaviors"][0]["default_url"]).query)["return_to"][0])
+    assert parse_qs(target.query).get("report") == report
 
 
 def test_zero_match_card_does_not_claim_an_audit_or_report_and_oversized_card_fails_boundedly() -> None:

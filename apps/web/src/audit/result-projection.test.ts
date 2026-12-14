@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type {components} from '../generated/openapi'
-import {clauseObservation, resultConsistencyError, taskProgressError, taskResultCounts, sameFrozenInputs, progressRegressed, sameSnapshot, reportReady, reportReference, shareContentFor, packageOutcomeError, taskPackageScopeError, frozenResultError, reconcileTaskNotification, pendingCount, pendingNote} from './result-projection.ts'
+import {clauseObservation, resultConsistencyError, taskProgressError, taskResultCounts, sameFrozenInputs, progressRegressed, sameSnapshot, reportReady, reportReference, shareContentFor, packageOutcomeError, taskPackageScopeError, frozenResultError, reconcileTaskNotification, pendingCount, pendingNote, packageReportReference, packageReportReady, packageReportAttempt, taskReportItems} from './result-projection.ts'
 import {readReportPdf, readReportZip, readTaskReportPackage} from './report-contract.ts'
 
 type Task = components['schemas']['AuditTask']
@@ -447,4 +447,69 @@ test('the real API optional NA counter is checked without rejecting valid PASS o
   assert.equal(error(task), '')
   audit.counts.na_count = 0
   assert.match(error(task), /数量与明细不一致/)
+})
+
+/** The task with its first file's report ready and the round's package report ready as well. */
+function packaged(): Task {
+  const task = projection(), report = task.files[0].audit!.report
+  report.generated_at = '2026-10-16T02:00:00Z'
+  report.artifact = {artifact_id: 'pdf-1', filename: '控制计划.xlsx-审核报告.pdf', content_type: 'application/pdf', byte_size: 9}
+  task.package_report = {state: 'ready', report_id: 'package-1', reason: null, generated_at: '2026-10-16T02:00:00Z', artifact: {artifact_id: 'package-pdf-1', filename: '001-整包审核报告.pdf', content_type: 'application/pdf', byte_size: 12}, conclusion: 'NG', reference: {task_id: 'task-1', round_id: 'round-1', result_attempt: 1, report_id: 'package-1', scope: 'package'}}
+  return task
+}
+test('the package report is named by its own five keys and is ready only with its own PDF for this task and round', () => {
+  const task = packaged()
+  assert.deepEqual(packageReportReference(task), {task_id: 'task-1', round_id: 'round-1', result_attempt: 1, report_id: 'package-1', scope: 'package'})
+  assert.equal(packageReportReady(task), true)
+  assert.deepEqual(reportReference(task, task.files[0]), {task_id: 'task-1', round_id: 'round-1', file_version_id: 'file-v1', result_attempt: 1, report_id: 'report-1'})
+  assert.deepEqual(taskReportItems(task).map(item => [item.key, item.ready]), [['package', true], ['file-v1', true]])
+  task.package_report!.artifact!.filename = '控制计划.xlsx-审核报告.pdf'
+  assert.equal(packageReportReady(task), false)
+  for (const field of ['task_id', 'round_id', 'report_id'] as const) {
+    const other = packaged(); other.package_report!.reference = {...other.package_report!.reference!, [field]: 'other'}
+    assert.equal(packageReportReference(other), null)
+    assert.equal(packageReportReady(other), false)
+    assert.deepEqual(taskReportItems(other).map(item => item.key), ['file-v1'])
+  }
+  const pending = packaged(); pending.package_report = {...pending.package_report!, state: 'generating', artifact: null, generated_at: null}
+  assert.ok(packageReportReference(pending))
+  assert.equal(packageReportReady(pending), false)
+  const none = projection(); none.package_report = null
+  assert.equal(packageReportReference(none), null)
+  assert.deepEqual(taskReportItems(none).map(item => item.key), ['file-v1'])
+})
+test('a missing package report is asked for with the attempt every file result of the round carries', () => {
+  const task = projection()
+  task.package_report = {state: 'not_eligible', report_id: null, reason: null, conclusion: null, reference: null, backfill_allowed: true}
+  assert.equal(packageReportAttempt(task), 1)
+  const second = structuredClone(task.files[0]); second.file.id = 'file-v2'; second.audit!.file_version_id = 'file-v2'; second.audit!.result_attempt = 2
+  task.files.push(second)
+  assert.equal(packageReportAttempt(task), null)
+  assert.equal(packageReportAttempt(packaged()), 1)
+})
+test('sharing the package report alone sends its own PDF; with files it waits for the exact ZIP', () => {
+  const task = packaged(), whole = packageReportReference(task)!, file = reportReference(task, task.files[0])!
+  assert.deepEqual(shareContentFor(task, [whole], 'link'), {kind: 'link', artifact: null, package_id: null})
+  assert.deepEqual(shareContentFor(task, [whole], 'file'), {kind: 'pdf', artifact: task.package_report!.artifact, package_id: null})
+  assert.equal(shareContentFor(task, [whole, whole], 'link'), null)
+  assert.equal(shareContentFor(task, [{...whole, result_attempt: 2}], 'link'), null)
+  assert.equal(shareContentFor(task, [file, whole], 'file'), null)
+  task.report_package = {package_id: 'zip-1', receipt: {request_id: 'pack-1', state: 'accepted', reason: null}, reports: [structuredClone(whole), structuredClone(file)], state: 'ready', artifact: {artifact_id: 'zip-bytes', filename: '审核报告.zip', content_type: 'application/zip', byte_size: 99}, reason: null, retry_allowed: false}
+  assert.deepEqual(shareContentFor(task, [whole, file], 'file'), {kind: 'zip', artifact: task.report_package.artifact, package_id: 'zip-1'})
+  task.package_report!.state = 'failed'
+  assert.equal(shareContentFor(task, [whole], 'link'), null)
+  assert.equal(shareContentFor(task, [whole, file], 'file'), null)
+})
+test('a task ZIP may hold the package report of the same round and attempt, never another', () => {
+  const task = packaged(), whole = packageReportReference(task)!, file = reportReference(task, task.files[0])!
+  const job: components['schemas']['AuditReportPackage'] = {package_id: 'zip-1', reports: [whole, file], receipt: {request_id: 'pack-1', state: 'accepted', reason: null}, state: 'ready', artifact: {artifact_id: 'zip-bytes', filename: '审核报告.zip', content_type: 'application/zip', byte_size: 7}, reason: null, retry_allowed: false}
+  task.report_package = job
+  assert.equal(taskPackageScopeError(task), '')
+  for (const field of ['task_id', 'round_id', 'result_attempt', 'report_id'] as const) {
+    const other = {...whole, [field]: field === 'result_attempt' ? 99 : 'other'}
+    assert.notEqual(taskPackageScopeError({...task, report_package: {...job, reports: [other, file]}}), '')
+  }
+  const {scope: _scope, ...unscoped} = whole
+  assert.notEqual(taskPackageScopeError({...task, report_package: {...job, reports: [{...unscoped, file_version_id: 'file-v1'}, file]}}), '')
+  assert.notEqual(taskPackageScopeError({...task, report_package: {...job, reports: [whole, whole]}}), '')
 })
