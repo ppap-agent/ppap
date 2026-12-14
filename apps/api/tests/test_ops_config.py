@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
 import os
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -102,6 +104,12 @@ def _no_plaintext(*texts: str) -> None:
             assert secret not in text
 
 
+def _recorded(settings) -> str:
+    """What the people's action records kept of the back office's writes."""
+    with connect(settings, "migrator") as conn:
+        return json.dumps([row[0] for row in conn.execute("SELECT params FROM product.actions WHERE route LIKE '/ops/%'").fetchall()])
+
+
 def test_every_config_route_is_for_an_operators_own_web_sign_in(ops):
     client, sign_in, _, _, _, _ = ops
     reads = ("/ops/config", "/ops/config/revisions", "/ops/operators", "/ops/operators/candidates?q=a", "/ops/running", "/ops/tenant-models")
@@ -152,7 +160,7 @@ def test_the_first_revision_is_the_deployment_by_container_names_and_shows_no_se
 
 
 def test_a_change_needs_a_recent_sign_in_the_current_revision_and_a_confirmed_secret(ops, caplog):
-    client, sign_in, put, _, _, _ = ops
+    client, sign_in, put, _, settings, _ = ops
     sign_in("alice", minutes_ago=31)
     refused = put({"FEISHU_FREE_TRIAL_QUOTA_POINTS": "12000"})
     assert (refused.status_code, refused.json()) == (401, {"error": "reauthentication_required"})
@@ -174,6 +182,9 @@ def test_a_change_needs_a_recent_sign_in_the_current_revision_and_a_confirmed_se
     assert items["PPAP_MODEL_VISION_API_KEY"]["fingerprint"] == rc.fingerprint(VISION_KEY) and items["FEISHU_FREE_TRIAL_QUOTA_POINTS"]["value"] == "12000"
     assert new_key not in client.get("/ops/config").text + client.get("/ops/config/revisions").text + caplog.text
     _no_plaintext(caplog.text)
+    # The action record says which key was sent, by its fingerprint only.
+    recorded = _recorded(settings)
+    assert new_key not in recorded and rc.fingerprint(new_key) in recorded
 
 
 def test_revert_restores_an_earlier_revision_as_a_new_one(ops):
@@ -562,6 +573,9 @@ def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_ea
     bad = _put_model(client, "isolated-dev-b", base_revision=after["revision"], efforts={"coding": "none"})
     assert (bad.status_code, bad.json()) == (422, {"error": "invalid_reasoning_effort", "fields": ["coding_effort"]})
     assert _put_model(client, "nobody", api_key=TENANT_KEY, confirm_key=True).status_code == 404
+    # Setting one anew when another person set it first is refused the same way.
+    first = _put_model(client, "isolated-dev-b", api_key=TENANT_KEY, confirm_key=True)
+    assert (first.status_code, first.json()) == (409, {"error": "tenant_model_conflict", "revision": after["revision"]})
 
     view = TypeAdapter(OpsTenantModels).validate_python(client.get("/ops/tenant-models").json())
     assert [row["tenant_key"] for row in view["models"]] == ["isolated-dev-b"] and view["models"][0]["revision"] == after["revision"]
@@ -579,7 +593,8 @@ def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_ea
     recorded = {"base_url": OTHER, "models": after["models"], "efforts": after["efforts"], "fingerprint": rc.fingerprint(TENANT_KEY)}
     assert (history["changes"][0]["before"], history["changes"][0]["after"]) == (recorded, None)
     assert history["changes"][2]["before"] is None and history["changes"][1]["after"] == recorded
-    _no_plaintext(caplog.text, created.text, changed.text, deleted.text, client.get("/ops/tenant-models").text)
+    _no_plaintext(caplog.text, created.text, changed.text, deleted.text, client.get("/ops/tenant-models").text, _recorded(settings))
+    assert rc.fingerprint(TENANT_KEY) in _recorded(settings)
 
 
 def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, probe, caplog):
@@ -607,6 +622,24 @@ def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, 
     late = _put_model(client, "isolated-dev-a", api_key=TENANT_KEY, confirm_key=True)
     assert (late.status_code, late.json()) == (409, {"error": "tenant_work_unfinished", "unfinished": 1})
     assert client.get("/ops/tenant-models").json()["changes"] == [] and store.model_identity(alice.tenant_id)["source"] == "platform"
+    with connect(settings, "migrator") as conn:
+        conn.execute("UPDATE engine.jobs SET status = 'succeeded' WHERE tenant_id = %s", (alice.tenant_id,))
+
+    # An acceptance still committing holds the intake lock: the write waits for it, then sees its work.
+    holding, release = threading.Event(), threading.Event()
+
+    def accepting():
+        with connect(settings, "migrator") as conn, conn.transaction():
+            rc.ensure_intake_open(conn)
+            _model_job(conn, alice, "queued", "检验报告.pdf", minutes_ago=0)
+            holding.set()
+            release.wait(5)
+
+    acceptance = threading.Thread(target=accepting)
+    meanwhile.append(lambda: (acceptance.start(), holding.wait(5), threading.Timer(1, release.set).start()))
+    waited = _put_model(client, "isolated-dev-a", api_key=TENANT_KEY, confirm_key=True)
+    acceptance.join()
+    assert (waited.status_code, waited.json()) == (409, {"error": "tenant_work_unfinished", "unfinished": 1})
     with connect(settings, "migrator") as conn:
         conn.execute("UPDATE engine.jobs SET status = 'succeeded' WHERE tenant_id = %s", (alice.tenant_id,))
     own = _put_model(client, "isolated-dev-a", api_key=TENANT_KEY, confirm_key=True)

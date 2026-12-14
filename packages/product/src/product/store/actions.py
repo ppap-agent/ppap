@@ -6,6 +6,7 @@ parameters are recorded here and nowhere else; business tables keep ownership, c
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 
@@ -14,6 +15,9 @@ from psycopg.types.json import Jsonb
 from product.store.usage import task_charges
 
 MAX_PARAMS = 64 * 1024
+# Request fields that carry secrets (the back office's model keys and configuration secrets): kept as fingerprints.
+SECRET_FIELDS = frozenset({"api_key"})
+SECRET_MAPS = frozenset({"secrets"})
 # The person's no to a proposal (#348): an action like any other, with the reason as its parameter.
 DECLINE_ROUTE = "/intents/{intent_id}/decline"
 
@@ -29,8 +33,25 @@ def parameters(body: bytes, content_type: str) -> dict:
             value = json.loads(body)
         except ValueError:
             return {"unreadable": len(body)}
-        return value if isinstance(value, dict) else {"value": value}
+        return _without_secrets(value) if isinstance(value, dict) else {"value": value}
     return {"content_type": content_type.split(";")[0], "bytes": len(body)}
+
+
+def _fingerprint(value):
+    return {"fingerprint": hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]} if isinstance(value, str) and value.strip() else value
+
+
+def _without_secrets(value: dict) -> dict:
+    """The request with each secret replaced by its fingerprint, so the record says which key was sent but never the key."""
+    kept = dict(value)
+    for name in SECRET_FIELDS & kept.keys():
+        kept[name] = _fingerprint(kept[name])
+    for name in SECRET_MAPS & kept.keys():
+        if isinstance(kept[name], dict):
+            kept[name] = {key: _fingerprint(item) for key, item in kept[name].items()}
+        else:
+            kept[name] = None
+    return kept
 
 
 def start(store, principal, *, channel: str, grant_id: str | None, intent_id: str | None, method: str, route: str, path: str, params: dict) -> str:

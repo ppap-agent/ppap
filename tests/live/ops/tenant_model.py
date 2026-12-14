@@ -48,6 +48,9 @@ CONTRACT_TESTS = (
     "packages/product/tests/test_tenant_models.py::test_a_tenant_key_replaces_every_use_and_a_broken_one_is_never_swapped_for_the_platform",
     "packages/product/tests/test_tenant_models.py::test_each_use_runs_at_the_enterprises_effort_and_deep_freezes_it",
     "packages/product/tests/test_tenant_models.py::test_operation_scope_uses_only_the_frozen_selection",
+    "packages/product/tests/test_tenant_models.py::test_acceptance_freezes_and_the_gateway_binds_an_enterprises_identity",
+    "apps/api/tests/test_ops_config.py::test_a_stored_key_that_no_longer_reads_is_entered_again",
+    "apps/api/tests/test_ops_config.py::test_a_change_needs_a_recent_sign_in_the_current_revision_and_a_confirmed_secret",
 )
 WHITELIST = "PPAP_TENANT_MODEL_ALLOWED_BASE_URLS"
 ROUTE = "/ops/tenant-models/{tenant_key}"
@@ -56,7 +59,8 @@ ROUTE = "/ops/tenant-models/{tenant_key}"
 REAUTH, CONFIRM = (401, "reauthentication_required"), (409, "secret_confirmation_required")
 SPENT_POINTS = 500
 # The own enterprise's model, its changes and writes since the run began, its unfinished work (as O8 counts it), the
-# platform's text model and whitelist, configuration revisions since the run began, and the own audits since then.
+# platform's text model and whitelist, configuration revisions since the run began, the own audits since then, whether
+# any record kept since then holds the platform text key (by its fingerprint), and the database's own clock.
 REFERENCE = r"""
 WITH own AS (SELECT id FROM product.tenants WHERE provider = 'feishu' AND external_key = :'own'),
 active AS (SELECT id FROM product.audit_rounds WHERE execution IN ('queued', 'running') AND tenant_id IN (SELECT id FROM own)),
@@ -69,6 +73,7 @@ work AS (
 ),
 cfg AS (SELECT * FROM product.config_revisions ORDER BY id DESC LIMIT 1)
 SELECT json_build_object(
+  'db_at', extract(epoch FROM clock_timestamp()),
   'own', (SELECT count(*) FROM own),
   'model', (SELECT json_build_object('base_url', c.base_url, 'models', json_build_object('text', c.text_model, 'vision', c.vision_model, 'coding', c.coding_model),
                                      'efforts', json_build_object('text', c.text_effort, 'vision', c.vision_effort, 'coding', c.coding_effort),
@@ -95,7 +100,22 @@ SELECT json_build_object(
                                      ORDER BY r.created_at), '[]'::json)
              FROM product.audit_rounds r WHERE r.tenant_id IN (SELECT id FROM own) AND r.created_at >= to_timestamp(:'since'::double precision)),
   'points_since', (SELECT COALESCE(sum(u.consumed_points), 0) FROM product.usage_events u
-                   WHERE u.tenant_id IN (SELECT id FROM own) AND u.created_at >= to_timestamp(:'since'::double precision))
+                   WHERE u.tenant_id IN (SELECT id FROM own) AND u.created_at >= to_timestamp(:'since'::double precision)),
+  'key_in_records', (WITH RECURSIVE leaf(v) AS (
+                       SELECT seed.v FROM (
+                         SELECT a.params FROM product.actions a WHERE a.route LIKE '/ops/%' AND a.at >= to_timestamp(:'since'::double precision)
+                         UNION ALL SELECT m.before FROM product.tenant_model_changes m WHERE m.before IS NOT NULL AND m.created_at >= to_timestamp(:'since'::double precision)
+                         UNION ALL SELECT m.after FROM product.tenant_model_changes m WHERE m.after IS NOT NULL AND m.created_at >= to_timestamp(:'since'::double precision)
+                       ) seed(v)
+                       UNION ALL
+                       SELECT x.v FROM leaf, LATERAL (
+                         SELECT value FROM jsonb_each(CASE WHEN jsonb_typeof(leaf.v) = 'object' THEN leaf.v ELSE '{}'::jsonb END)
+                         UNION ALL SELECT value FROM jsonb_array_elements(CASE WHEN jsonb_typeof(leaf.v) = 'array' THEN leaf.v ELSE '[]'::jsonb END)
+                       ) x(v)
+                     )
+                     SELECT COALESCE(bool_or(left(encode(sha256(convert_to(v #>> '{}', 'UTF8')), 'hex'), 12)
+                                             = (SELECT config_secrets->'PPAP_MODEL_TEXT_API_KEY'->>'fingerprint' FROM cfg)), false)
+                     FROM leaf WHERE jsonb_typeof(v) = 'string')
 );
 """
 _READ = r"""
@@ -142,10 +162,10 @@ ALERT = r"""(await (async () => {
   let text = ''
   for (;;) {
     text = document.querySelector('[role="dialog"]')?.innerText || ''
-    if (/还有 \d+ 项/.test(text) || Date.now() > end) break
+    if (/(\d+) 项/.test(text) || Date.now() > end) break
     await new Promise(resolve => setTimeout(resolve, 100))
   }
-  const match = /还有 (\d+) 项/.exec(text)
+  const match = /(\d+) 项/.exec(text)
   const rows = [...document.querySelectorAll('section[aria-label="企业自带模型"] table tbody tr')].map(row => row.innerText)
   return JSON.stringify({url: location.pathname, dialog: text, unfinished: match ? Number(match[1]) : null, rows, captured_at: Date.now() / 1000})
 })()) + ' '.repeat(120000)"""
@@ -174,20 +194,27 @@ def init(run: Path, commit: str) -> None:
     identity = o3._identity(commit)
     o1.TEST_FILES, o1.CONTRACT_TESTS = TEST_FILES, CONTRACT_TESTS
     contracts = o1._contract_tests(run, commit, commit)
-    _write(run / "run.json", {"commit": commit, "script": script, "started": time.time(), "identity": identity, "contract_tests_pass": contracts["contract_tests_pass"]})
+    # Records are compared on the database's clock.
+    started = float(_psql("SELECT extract(epoch FROM clock_timestamp());"))
+    _write(run / "run.json", {"commit": commit, "script": script, "started": started, "identity": identity, "contract_tests_pass": contracts["contract_tests_pass"]})
     ok = identity["version_matches"] and identity["manifest_build_matches"] and identity["pods_match"] and contracts["contract_tests_pass"]
     print(json.dumps({**{key: identity[key] for key in ("version_matches", "manifest_build_matches", "pods_match")}, "contract_tests_pass": contracts["contract_tests_pass"]}))
     print("may start" if ok else "do not start")
+
+
+def _psql(sql: str, **variables: str) -> str:
+    """One read-only query on the live database."""
+    command = "PGOPTIONS='-c default_transaction_read_only=on' psql -U ${POSTGRES_USER:-postgres} -d ppap -At -v ON_ERROR_STOP=1"
+    command += "".join(f" -v {name}='{value}'" for name, value in variables.items())
+    return o3._kubectl("exec", "-i", "deploy/ppap-current-postgres", "--", "sh", "-c", command, stdin=sql, timeout=60).stdout.strip()
 
 
 def ref(run: Path, name: str) -> None:
     meta, own = _read(run, "run"), _read(run, "own")
     if not own:
         sys.exit("take given-page first: the own enterprise comes from the page's sign-in")
-    command = f"PGOPTIONS='-c default_transaction_read_only=on' psql -U ${{POSTGRES_USER:-postgres}} -d ppap -At -v ON_ERROR_STOP=1 -v own='{own['tenant_key']}' -v since='{meta['started']}'"
-    done = o3._kubectl("exec", "-i", "deploy/ppap-current-postgres", "--", "sh", "-c", command, stdin=REFERENCE, timeout=60)
     try:
-        value = json.loads(done.stdout.strip())
+        value = json.loads(_psql(REFERENCE, own=own["tenant_key"], since=str(meta["started"])))
     except ValueError:
         sys.exit("the reference query gave no answer")
     _write(run / f"{name}.json", {**value, "at": time.time()})
@@ -233,14 +260,14 @@ def _mine(row: dict, own: dict) -> bool:
 
 
 def _plaintext(fingerprint: str, *texts: str) -> bool:
-    """Whether any text holds a key with this fingerprint: every 16–256 character stretch of key characters is hashed."""
+    """Whether any text holds a key with this fingerprint: every 16–512 character stretch of key characters is hashed."""
     if not re.fullmatch(r"[0-9a-f]{12}", fingerprint or ""):
         return True
     for text in texts:
         for run in re.findall(r"[!-~]{16,}", text or ""):
             raw = run.encode()
             for start in range(len(raw) - 15):
-                for end in range(start + 16, min(len(raw), start + 256) + 1):
+                for end in range(start + 16, min(len(raw), start + 512) + 1):
                     if hashlib.sha256(raw[start:end]).hexdigest()[:12] == fingerprint:
                         return True
     return False
@@ -290,7 +317,7 @@ def check(run: Path, stage: str) -> None:
             allowed = {_url(value) for value in (platform["allowed"] or "").split(",") if value.strip()}
             result |= {
                 "own_known": now["own"] == 1 and bool(own.get("subject")) and bool(own.get("user_id")),
-                "no_own_model": now["model"] is None and _listed(page["models"], own) is None and not any((own.get("name") or own["tenant_key"]) in row for row in page["rows"]),
+                "no_own_model": now["model"] is None and _listed(page["models"], own) is None and len(page["rows"]) == len(json.loads(page["models"]["body"])["models"]),
                 "no_unfinished": now["unfinished"] == 0,
                 "platform_endpoint_allowed": _url(platform["base_url"] or "") in allowed,
                 "platform_fingerprint_known": bool(re.fullmatch(r"[0-9a-f]{12}", platform["fingerprint"] or "")),
@@ -303,7 +330,7 @@ def check(run: Path, stage: str) -> None:
         result["bracket"] = _bracket(given, before, page, changes, after) and page["url"] == "/ops/config" and changes["url"] == "/ops/changes"
         if result["bracket"]:
             expected = _expected(given["platform"])
-            writes, mine = _writes(after, before["at"], own)
+            writes, mine = _writes(after, before["db_at"], own)
             listed = _listed(page["models"], own)
             record = after["changes"]
             result |= {
@@ -320,6 +347,7 @@ def check(run: Path, stage: str) -> None:
                 "page_shows_it": _row_shows(page["rows"], expected, (listed or {}).get("name"), own["tenant_key"]),
                 "change_log_shows_it": bool(changes["entries"]) and all(part in changes["entries"][0] for part in ("新设", own["name"] or "\0", expected["base_url"], expected["fingerprint"])),
                 "no_key_plaintext": not _plaintext(expected["fingerprint"], page["text"], page["models"]["body"], changes["text"], changes["models"]["body"]),
+                "no_key_in_records": after["key_in_records"] is False,
                 "no_config_write_since_given": after["platform"]["revision"] == given["platform"]["revision"],
             }
     elif stage == "accepted":
@@ -335,7 +363,7 @@ def check(run: Path, stage: str) -> None:
         before, alert, after = (_read(run, name) for name in ("refused-before", "refused-alert", "refused-after"))
         result["bracket"] = _bracket(before, alert, after) and alert["url"] == "/ops/config"
         if result["bracket"]:
-            writes, mine = _writes(after, before["at"], own)
+            writes, mine = _writes(after, before["db_at"], own)
             result |= {
                 "refused_once": _only(writes, "DELETE", 409, "tenant_work_unfinished") and mine,
                 "nothing_changed": before["model"] is not None and before["model"] == after["model"] and len(before["changes"]) == len(after["changes"]),
@@ -349,7 +377,7 @@ def check(run: Path, stage: str) -> None:
         given = _read(run, "given")
         result["bracket"] = _bracket(before, page, changes, after) and page["url"] == "/ops/config" and changes["url"] == "/ops/changes"
         if result["bracket"]:
-            writes, mine = _writes(after, before["at"], own)
+            writes, mine = _writes(after, before["db_at"], own)
             every, every_mine = _writes(after, 0, own)
             record = after["changes"]
             rounds = after["rounds"]
@@ -376,7 +404,10 @@ def check(run: Path, stage: str) -> None:
                 and len(every) == 3 + sum(write[1:] == REAUTH or write == ("PUT", *CONFIRM) for write in every),
                 "no_config_write_since_given": after["platform"]["revision"] == given["platform"]["revision"],
                 "no_key_plaintext": not _plaintext(given["platform"]["fingerprint"], page["text"], page["models"]["body"], changes["text"], changes["models"]["body"]),
+                "no_key_in_records": after["key_in_records"] is False,
                 "same_release": identity["version_matches"] and identity["manifest_build_matches"] and identity["pods_match"],
+                "same_script": o3._git("rev-parse", "HEAD:tests/live/ops/tenant_model.py").strip() == meta["script"]
+                and subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--", "tests/live/ops"]).returncode == 0,
             }
     _write(run / f"verdict-{stage}.json", result)
     passed = bool(result) and all(value is True for value in result.values())
