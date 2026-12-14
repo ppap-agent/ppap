@@ -380,6 +380,12 @@ def observe_ocr_scopes(
         facts, sources, unreadable = cached
         for args, kwargs in sources:
             witness(*args, **kwargs)
+        context_frames = [frame for frame in frames if frame.locator.get("context") is True]
+        if len(context_frames) == 1 and context_frames[0].locator.get("kind") and context_frames[0].locator.get("file_version_id"):
+            for field in subset:
+                if field in unreadable and field != _COMPANY_FACT:
+                    locator = {**context_frames[0].locator, "fact": field, "coverage": "unreadable", "observed_value": None}
+                    witness(locator, "", visual=True)
         note_unreadable(field for field in unreadable if facts.get(field) is None)
         for field, value in facts.items():
             observations[field][scope] = value
@@ -581,7 +587,7 @@ def _observe_ocr_scope(
             run.image_readings.append(ImageReading(operation="located_fields", frames=image_positions(), facts=raw))
 
     def unconfirmed_company(reason: str, reported: object, coverage: str) -> None:
-        for index in indices:
+        for index in sorted(contexts):
             # The input frame locates this explanation. It is not a fabricated
             # model citation or a confirmed negative fact.
             locator = dict(images[index].locator)

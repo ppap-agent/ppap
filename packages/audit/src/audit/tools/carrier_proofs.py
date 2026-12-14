@@ -132,7 +132,7 @@ from audit.tools.measurement_formula import ScoreOperands
 from audit.tools.row_calculation import Ratio, RoundedProduct, number
 from audit.tools.scan_transcription import UNREADABLE, Manifest, page_span, readable_pdf, unread_scan_pages
 from audit.tools.unread_regions import aggregate_unread_gaps
-from audit.tools.visual import VisualReading
+from audit.tools.visual import VisualReading, boolean_visual_proof
 
 _T = TypeVar("_T")
 
@@ -1797,6 +1797,8 @@ def _form_value(
     role: str,
     fact: FormReading,
     expected: NonEmptyExpect | InSetExpect | DelimitedPair | WrittenValue | SingleOption | TextPattern | PictureColumn | Signature | HistoryDate,
+    *,
+    question_allowed: bool = True,
 ) -> ClauseProof:
     outcome: PointOutcome
     if isinstance(fact, HistoryColumn) and isinstance(expected, HistoryDate):
@@ -1808,25 +1810,42 @@ def _form_value(
     if isinstance(fact, SignatureBox) and isinstance(expected, Signature):
         area, text = fact.area, fact.text
         sources = (area.label, *((text.source,) if text and text.source else ()))
+        requirement = f"{role}须有签名文字或签名图片" if expected.picture_alone else f"{role}右侧须有文字，仅有模板提示时还须有签名图片"
         written = compact(text.raw) if isinstance(text, Read) and not is_blank_token(text.raw) else ""
         if written and not expected.is_prompt(written):
             outcome = met_outcome(carrier, *sources, point_id=point)
         elif area.picture and (expected.picture_alone or written):
             outcome = met_outcome(carrier, area.label, area.picture, *((text.source,) if isinstance(text, Read) and written else ()), point_id=point)
         elif isinstance(text, Unread) or area.unread and (expected.picture_alone or written):
-            reason = text.reason if isinstance(text, Unread) else area.unread
-            outcome = undetermined_unread(carrier, point_id=point, scope_label=role, reason=reason or "签名区域尚未读清", sources=sources)
+            reason = (text.reason if isinstance(text, Unread) else area.unread) or "签名区域尚未读清"
+            outcome = undetermined_unread(carrier, point_id=point, scope_label=role, reason=reason, sources=sources)
+            if isinstance(outcome.gap, UnreadGap) and (site := carrier.try_translate_source(area.label)) is not None:
+                return boolean_visual_proof(
+                    point_id=point,
+                    scope_label=role,
+                    reason=reason,
+                    requirement=requirement,
+                    absent_observation=f"{role}字段未填写有效签名",
+                    rule_quote=rule,
+                    sources=outcome.gap.sources,
+                    question_source=site,
+                )
         else:
             observation = f"{role}字段只有签名提示文字，未找到签名图片" if written else f"{role}字段未填写有效签名"
-            requirement = f"{role}须有签名文字或签名图片" if expected.picture_alone else f"{role}右侧须有文字，仅有模板提示时还须有签名图片"
             outcome = violated_scope(carrier, point_id=point, requirement=requirement, observation=observation, rule_text=rule, sources=sources)
     elif isinstance(fact, PictureArea) and isinstance(expected, PictureColumn):
+        requirement = f"{role}列下须至少有一张图片"
+        absent = f"{role}列下未找到图片"
         if fact.picture:
             outcome = met_outcome(carrier, fact.label, fact.picture, point_id=point)
         elif fact.unread:
             outcome = undetermined_unread(carrier, point_id=point, scope_label=role, reason=fact.unread, sources=(fact.label,))
+            if question_allowed and isinstance(outcome.gap, UnreadGap) and (site := carrier.try_translate_source(fact.label)) is not None:
+                return boolean_visual_proof(
+                    point_id=point, scope_label=role, reason=fact.unread, requirement=requirement, absent_observation=absent, rule_quote=rule, sources=outcome.gap.sources, question_source=site
+                )
         else:
-            outcome = violated_scope(carrier, point_id=point, requirement=f"{role}列下须至少有一张图片", observation=f"{role}列下未找到图片", rule_text=rule, sources=(fact.label,))
+            outcome = violated_scope(carrier, point_id=point, requirement=requirement, observation=absent, rule_text=rule, sources=(fact.label,))
     elif isinstance(fact, MissingSlot):
         outcome = violated_scope(carrier, point_id=point, requirement=f"填写{role}", observation=f"{role}缺失或为空", rule_text=rule, scope=fact.searched)
     elif isinstance(fact, (PictureArea, SignatureBox, HistoryColumn)) or isinstance(expected, (PictureColumn, Signature, HistoryDate)):
@@ -1873,26 +1892,32 @@ def _form_value(
 def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields | ReportHeader, facts: Mapping[str, FormValue]) -> ClauseProof:
     if facts.keys() != form.fields.keys():
         raise ClauseReadError("读取的字段与条款声明不一致。未找到的字段须给出查找范围。", None)
-    outcomes: list[PointOutcome] = []
-    checks: list[TargetCheckpoint] = []
+    proofs: list[ClauseProof] = []
     for role, expected in form.fields.items():
         value = facts[role]
         occurrences = value if isinstance(value, tuple) else (value,)
         if not occurrences:
             raise ClauseReadError("字段没有读数或搜索范围。", None)
+        question_allowed = True
         if isinstance(expected, PictureColumn) and expected.sheets == "any":
             areas = [item for item in occurrences if isinstance(item, PictureArea)]
+            question_allowed = len({(item.label.file_version_id, item.label.locator) for item in areas if item.unread}) <= 1
             found = next((item for item in areas if item.picture), None) or next((item for item in areas if item.unread), None)
             if found:
                 occurrences = (found,)
         for index, fact in enumerate(occurrences, 1):
             point = role if len(occurrences) == 1 else f"{role}:{index}"
-            proof = _form_value(carrier, rule, point, role, fact, expected)
-            outcomes.extend(proof.outcomes)
-            checks.extend(proof.target_checks)
-    gaps = tuple(item.gap for item in outcomes if isinstance(item, Undetermined) and isinstance(item.gap, UnreadGap))
-    scope = ReadScope(total=len(outcomes), checked=len(outcomes) - len(gaps), unread=gaps)
-    return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks), scope=scope)
+            proofs.append(_form_value(carrier, rule, point, role, fact, expected, question_allowed=question_allowed))
+
+    def coverage(outcomes: tuple[PointOutcome, ...]) -> ReadScope:
+        gaps = tuple(item.gap for item in outcomes if isinstance(item, Undetermined) and isinstance(item.gap, UnreadGap))
+        return ReadScope(total=len(outcomes), checked=len(outcomes) - len(gaps), unread=gaps)
+
+    if any(proof.fact_questions for proof in proofs):
+        return proof_all(*(proof.model_copy(update={"scope": coverage(proof.outcomes)}) for proof in proofs))
+    outcomes = tuple(item for proof in proofs for item in proof.outcomes)
+    checks = tuple(check for proof in proofs for check in proof.target_checks)
+    return ClauseProof(outcomes=outcomes, target_checks=checks, scope=coverage(outcomes))
 
 
 def _missing_table(carrier: CarrierWorkbook, rule: str, role: str, scope: ReadScope) -> Violated | Undetermined:
@@ -3216,7 +3241,7 @@ def met_outcome(
 
 def finish_carrier(
     carrier: CarrierWorkbook,
-    outcomes: Sequence[PointOutcome],
+    outcomes: Sequence[PointOutcome] | ClauseProof,
     *,
     scope: ReadScope | None = None,
     notes: Sequence[str] = (),
@@ -3224,11 +3249,15 @@ def finish_carrier(
     relation_checks: Sequence[RelationCheckpoint] = (),
     extra_diagnostics: Sequence[EvidenceDiagnostic] = (),
 ) -> ClauseProof | PreparedProof:
-    clean_notes = tuple(n.strip() for n in notes if n and n.strip())
+    clean_notes = tuple(n.strip() for n in (outcomes.notes if isinstance(outcomes, ClauseProof) else notes) if n and n.strip())
     if carrier.scans.transcribed:
         clean_notes += (f"第{page_span(carrier.scans.pages)}页是扫描页，内容由机器转写，请对照原件核实。",)
-    translated_scope = carrier.translate_scope(scope) if scope is not None else None
-    proof = aggregate_unread_gaps(ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(target_checks), relation_checks=tuple(relation_checks), notes=clean_notes, scope=translated_scope))
+    if isinstance(outcomes, ClauseProof):
+        proof = outcomes.model_copy(update={"notes": clean_notes})
+    else:
+        translated_scope = carrier.translate_scope(scope) if scope is not None else None
+        proof = ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(target_checks), relation_checks=tuple(relation_checks), notes=clean_notes, scope=translated_scope)
+    proof = aggregate_unread_gaps(proof)
     prepared = carrier.prepared_evidence(proof, extra_diagnostics=extra_diagnostics)
     return PreparedProof(proof=proof, evidence=prepared) if prepared is not None else proof
 
@@ -3303,6 +3332,8 @@ def evaluate_table(plan: BoundReport, doc: Original, rule: str, batch: GroupCont
             proof = prove_each(carrier, rule, each, tuple(_label_values(carrier, rule, role, layout) for role in each.subjects))
         else:
             raise TypeError("incompatible_report_layout")
+        if proof.fact_questions:
+            return finish_carrier(carrier, proof)
         return finish_carrier(carrier, proof.outcomes, target_checks=proof.target_checks, relation_checks=proof.relation_checks, scope=proof.scope, notes=proof.notes)
 
 

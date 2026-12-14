@@ -1,6 +1,9 @@
 import unittest
 from copy import deepcopy
+from unittest.mock import MagicMock
 
+import pytest
+from product.store.store import AuthStore
 from product.store.task_view import has_execution_error, pending_count, report_eligible, round_file_audits, round_read_view, task_round_view
 
 
@@ -56,6 +59,43 @@ def checked_round(status="NG"):
         }
     ]
     return round
+
+
+@pytest.mark.parametrize("status", ["PASS", "NG"])
+def test_predecessor_read_view_uses_confirmed_fact_receipts(status):
+    frozen = checked_round("UNABLE")
+    finding = frozen["findings"][0]
+    rule = frozen["inputs"][0]["rule"]
+    row = ("round-1", "completed", frozen["coverage"], None, "draft-1", 1, None, None, False, None, [], False, "owner", None, None)
+    file = ("target", "version-a", "file-a", "原件.xlsx", "ready", rule["id"], rule["title"], rule["body"], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", 100, "sha", None)
+    finding_row = (finding["item_key"], "检测", finding["item"], "P0", "UNABLE", "待人工确认", finding["locator"], None)
+    result = {"item_key": finding["item_key"], "status": status, "suggestions": "按原件事实复算", "confirmed_by": ["张三"], "confirmed_at": "2026-11-17T08:00:00+00:00", "sources": []}
+    conn = MagicMock()
+
+    def execute(sql, params):
+        query = MagicMock()
+        if "FROM product.original_fact_answers" in sql:
+            assert params == ("round-1",)
+            query.fetchall.return_value = [({"results": [result]},)]
+        elif "FROM product.audit_rounds a" in sql:
+            query.fetchone.return_value = row
+        elif "FROM product.round_inputs" in sql:
+            query.fetchall.return_value = [file]
+        elif "FROM product.findings" in sql:
+            query.fetchall.return_value = [finding_row]
+        elif "FROM engine.jobs" in sql:
+            query.fetchone.return_value = None
+        else:
+            query.fetchall.return_value = []
+        return query
+
+    conn.execute.side_effect = execute
+    body = AuthStore._round_public(MagicMock(), conn, "round-1", read_view=True)
+    assert "fact_results" not in body
+    assert body["findings"][0]["status"] == "UNABLE"
+    view = body["read_view"]
+    audit = view["files"][0]["audit"]
+    assert audit["checks"][0]["outcome"] == audit["confirmed_conclusion"] == status
 
 
 class TaskRoundViewTests(unittest.TestCase):

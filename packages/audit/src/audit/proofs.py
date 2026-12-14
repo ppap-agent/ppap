@@ -847,7 +847,12 @@ class ClauseProof(Artifact):
         kept = tuple(o for o in self.outcomes if not (isinstance(o, Undetermined) and isinstance(o.gap, UnreadGap) and o.gap.point_id in resolved))
         scope = self.scope
         if scope and scope.unread:
-            scope = scope.model_copy(update={"unread": tuple(gap for gap in scope.unread if gap.point_id not in resolved)})
+            unread = tuple(gap for gap in scope.unread if gap.point_id not in resolved)
+            checked = scope.checked
+            # Some scopes count one unchecked item per explicit gap.
+            if scope.total - checked == len(scope.unread):
+                checked += len(scope.unread) - len(unread)
+            scope = scope.model_copy(update={"unread": unread, "checked": checked})
         return self.model_copy(
             update={
                 "outcomes": tuple(dict.fromkeys((*kept, *added))),

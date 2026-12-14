@@ -13,13 +13,23 @@ export function resultTone(status: ResultStatus | 'uncovered' | 'UNKNOWN' | 'INC
   if (status === 'UNABLE' || status === 'ERR' || status === 'uncovered' || status === 'UNKNOWN') return 'warning'
   return 'outline'
 }
+type Evaluation = components['schemas']['AuditClauseEvaluation']
+/** A clause's standing as the server reads it: the machine result, or the conclusion settled by confirmed original facts. */
+export function effectiveOutcome(check: Pick<Evaluation, 'outcome' | 'confirmation' | 'execution' | 'coverage' | 'finding'>): NonNullable<Evaluation['outcome']> {
+  if (check.outcome) return check.outcome
+  if (check.execution === 'queued' || check.execution === 'running') return 'running'
+  if (check.execution === 'failed') return 'ERR'
+  if (check.coverage !== 'executed') return 'uncovered'
+  return check.confirmation?.status ?? check.finding?.status ?? 'UNABLE'
+}
 /** One clause's state in words; a clause without a result is 待审核, never a guess. */
-export function checkStatusLabel(check: Pick<components['schemas']['AuditClauseEvaluation'], 'execution' | 'coverage' | 'finding'>): string {
+export function checkStatusLabel(check: Pick<Evaluation, 'execution' | 'coverage' | 'finding'> & Partial<Pick<Evaluation, 'outcome' | 'confirmation'>>): string {
   if (check.execution === 'queued') return executionLabel.queued
   if (check.execution === 'running') return executionLabel.running
   if (check.execution === 'failed') return resultLabel.ERR
   if (check.coverage !== 'executed') return uncoveredLabel
-  return resultLabel[check.finding?.status ?? 'UNABLE']
+  const outcome = effectiveOutcome(check)
+  return outcome in resultLabel ? resultLabel[outcome as ResultStatus] : resultLabel.UNABLE
 }
 export const reportLabel = {not_eligible: '无正式报告', pending: '报告待生成', generating: '报告生成中', ready: '报告已就绪', failed: '报告生成失败'}
 export const reportShortLabel = {not_eligible: '无正式报告', pending: '待生成', generating: '生成中', ready: '就绪', failed: '生成失败'}

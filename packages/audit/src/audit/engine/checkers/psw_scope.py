@@ -18,7 +18,16 @@ from audit.tools.visual import OpticalReads, VisualFactsUnavailable
 from .ocr_visual_facts import observe_ocr_scopes
 from .psw_checkbox_evidence import OPTION_MARK_FIELDS
 from .psw_pdf_evidence import located_pdf_observations
-from .psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswPolicy, prove_psw_authorization, prove_psw_company_stamp, prove_psw_observation, psw_disposition
+from .psw_visual_evidence import (
+    PSW_RULE_FIELDS,
+    SIGNATURE_IMAGE_DESCRIPTION,
+    PswPolicy,
+    prove_psw_authorization,
+    prove_psw_company_stamp,
+    prove_psw_observation,
+    psw_authorization_gate,
+    psw_disposition,
+)
 
 REFERENCE = "psw_reference_content"
 _REFERENCE_DESCRIPTION = (
@@ -283,7 +292,9 @@ class _Objects:
         for raw, source in anchors:
             if value is not None and raw.get("observed_value") == value:
                 return Read(value, source)
-        return Unread(f"第{page}页的该项原件事实未能确认。", anchors[0][1] if anchors else None)
+        sources = {(source.file_version_id, source.locator) for _, source in anchors}
+        site = anchors[0][1] if len(sources) == 1 and all(raw.get("coverage") != "conflicting" for raw, _ in anchors) else None
+        return Unread(f"第{page}页的该项原件事实未能确认。", site)
 
     def needs_mark(self, field: str) -> bool:
         return f"{field}_mark" in OPTION_MARK_FIELDS and not (field in _DISPOSITION and self.policy.filled_disposition)
@@ -321,7 +332,7 @@ class _Objects:
             if len(items) == 1 or isinstance(first, Read) and all(isinstance(item, Read) and item.raw == first.raw for item in items):
                 result[name] = first
             else:
-                result[name] = Unread("同一表单各页对该字段的读取不一致。", next((item.source for item in items if item.source), None))
+                result[name] = Unread("同一表单各页对该字段的读取不一致。")
         return result
 
     def authorization(self, pages: list[int], rule_text: str) -> ClauseProof:
@@ -347,14 +358,22 @@ class _Objects:
     def aggregate(self, rule_no: int, rule_text: str, authorization: ClauseProof | None = None, *, today: date | None = None) -> ClauseProof:
         business = []
         unknown = bool(self.unresolved_pages)
+        authorization_required = False
         for pages in self.forms(rule_no):
             if any(page in self.ambiguous for page in pages):
                 unknown = True
                 continue
-            proof = prove_psw_observation(
-                rule_no, self.fields(pages), rule_text=rule_text, point_id=f"psw-{rule_no}-p{pages[0]}", date_policy=self.policy.date, authorization=authorization, today=today
-            )
-            if all(self.roles[page] is False for page in pages):
+            facts = self.fields(pages)
+            point_id = f"psw-{rule_no}-p{pages[0]}"
+            is_business = all(self.roles[page] is False for page in pages)
+            if rule_no == 3 and authorization is not None and is_business:
+                stamp = prove_psw_company_stamp(facts, rule_text=rule_text, point_id=point_id)
+                if stamp.status == "NG":
+                    business.append(psw_authorization_gate(stamp))
+                    authorization_required = True
+                    continue
+            proof = prove_psw_observation(rule_no, facts, rule_text=rule_text, point_id=point_id, date_policy=self.policy.date, authorization=authorization, today=today)
+            if is_business:
                 business.append(proof)
             else:
                 unknown |= proof.status != "PASS" or len(pages) > 1
@@ -362,6 +381,8 @@ class _Objects:
             business.append(_scope_gap("warrant-scope", "业务保证书的范围尚未查清，需核对表单用途与边界。", self.scope_sources(self.pages)))
         if not business:
             return _missing_form("warrant", "应有本次实际提交的保证书。", rule_text, self.scope_sources(self.pages))
+        if authorization_required and authorization is not None:
+            business.append(authorization)
         return proof_all(*business)
 
     def evaluate(self, rule_no: int, rule_text: str, *, today: date | None = None) -> ClauseProof:
@@ -378,7 +399,8 @@ class _Objects:
             self.confirm_marks(self.warrants, first)
         forms = [pages for pages in self.forms(rule_no) if not self.ambiguous.intersection(pages)]
         authorization = None
-        if rule_no == 3 and any(prove_psw_company_stamp(self.fields(pages), rule_text=rule_text, point_id="stamp").status == "NG" for pages in forms):
+        stamps = [prove_psw_company_stamp(self.fields(pages), rule_text=rule_text, point_id="stamp") for pages in forms] if rule_no == 3 else []
+        if any(proof.status == "NG" or proof.fact_questions for proof in stamps):
             pages = self.authorization_pages or self.pages
             authorization = self.authorization(pages, rule_text)
             if authorization.status == "UNABLE":

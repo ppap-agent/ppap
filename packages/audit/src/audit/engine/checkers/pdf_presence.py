@@ -32,7 +32,7 @@ def read_pdf_presence(audit: AuditInput, *, field: str, description: str, witnes
             located = []
 
             def record(raw, excerpt, *, visual=False):
-                if visual and raw.get("fact") == field and raw.get("coverage") == "complete":
+                if visual and raw.get("fact") == field and raw.get("coverage") in {"complete", "unreadable"}:
                     located.append(Read(raw["observed_value"], evidence_source(audit.audit_id, raw, excerpt, visual=True)))
 
             facts = read_original_pdf_visual_facts(audit, {field: description}, record, operation=operation, cache=cache, source_pages=[page.page])

@@ -107,14 +107,19 @@ def _as(fact: Fact, value: object) -> Fact:
 
 
 def _located(values: Mapping[str, object], witnesses: Sequence[tuple[str, Read[Any]]]) -> Facts:
-    facts: Facts = {field: Unread("该字段尚无可核对的原件见证") for field in values}
-    for field, observed in witnesses:
-        if field not in values:
-            continue
-        if observed.raw is not None and observed.raw == values[field]:
-            facts[field] = observed
-        elif isinstance(facts[field], Unread):
-            facts[field] = Unread("原件位置未证实该字段的读取值", observed.source)
+    by_field: dict[str, list[Read[Any]]] = defaultdict(list)
+    for field, observation in witnesses:
+        by_field[field].append(observation)
+    facts: Facts = {}
+    for field, value in values.items():
+        observed = by_field[field]
+        known = next((item for item in reversed(observed) if item.raw is not None and item.raw == value), None)
+        if known is not None:
+            facts[field] = known
+        else:
+            sites = {(item.source.file_version_id, item.source.locator) for item in observed}
+            site = observed[0].source if len(sites) == 1 and all(item.raw is None for item in observed) else None
+            facts[field] = Unread("原件位置未证实该字段的读取值" if site else "该字段尚无可核对的原件见证", site)
     return facts
 
 
@@ -124,6 +129,8 @@ def _observe_region(form: Form, sheet: Worksheet, region: str | None, fields: di
     def witness(locator: dict[str, Any], excerpt: str, *, visual: bool = False) -> None:
         if visual:
             form.rendered_observation = True
+        if locator.get("coverage") == "conflicting":
+            return
         source = evidence_source(form.doc.file_version_id, locator, excerpt if visual else "", visual=visual)
         witnesses.append((str(locator.get("fact") or ""), Read(locator.get("observed_value"), source)))
 

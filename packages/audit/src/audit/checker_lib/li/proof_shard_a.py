@@ -232,7 +232,7 @@ def match_native(records: Mapping[tuple[str, str], list[NativeMeasurements]], se
     return matches[0] if len(matches) == 1 and matches[0].result.lower() == text(result).lower() else None
 
 
-def importance_visual(doc: Original, optical: OpticalReads) -> Read[bool] | None:
+def importance_visual(doc: Original, optical: OpticalReads) -> Read[bool] | Unread | None:
     fields = {
         "importance_single_option_checked": (
             "原件“重要度区分”字段对应的选项中，是否恰好勾选了一个选项（√、✓、✔、X、×、☒、■、●等勾选符号合计恰好一个）。"
@@ -244,7 +244,7 @@ def importance_visual(doc: Original, optical: OpticalReads) -> Read[bool] | None
         with fitz.open(doc.path) as pdf:
             pages = len(pdf)
         reading = observe(AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path)), fields, operation="dimension_importance_facts") if optical.supplied is None else None
-        return optical.page_flag("importance_single_option_checked", pages, reading)
+        return optical.page_flag("importance_single_option_checked", pages, reading, include_unread=True)
     except VisualReadError as exc:
         raise UnreadableOriginal("原件图形读取发生技术错误，未作业务判断。", None) from exc
 

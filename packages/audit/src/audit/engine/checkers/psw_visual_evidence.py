@@ -11,6 +11,7 @@ from typing import Any, Literal
 from audit.models import EvidenceSource
 from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated, proof_all, proof_any
 from audit.tools.audit_ir import Read, Unread
+from audit.tools.visual import boolean_visual_proof
 
 _SUBMISSION_CHECKBOX_FIELDS = (
     "dimensional_checked",
@@ -140,7 +141,7 @@ def _require(fact: Read[bool] | Unread, field: str, point_id: str, rule_text: st
     label = _LABELS[field]
     point = f"{point_id}:{field}"
     if isinstance(fact, Unread):
-        return _gap(point, label, fact.reason, fact)
+        return boolean_visual_proof(point_id=point, scope_label=label, reason=fact.reason, requirement=label, absent_observation=absent, rule_quote=rule_text, sources=_sources(fact))
     if fact.raw:
         return _met(label, fact)
     return _violation(point, label, absent, rule_text, fact)
@@ -166,17 +167,24 @@ def _stamp(facts: PswFacts, field: str, point_id: str, rule_text: str) -> Clause
         if ending is None and isinstance(company, Read) and company.raw:
             return _gap(point, label, "未见实际盖章，与公司章观察冲突", present, company)
         return _violation(point, label, "保证书上没有印章", rule_text, present)
+    absent = "保证书印章完整文字未以“公司”结尾"
     if ending is not None:
-        if isinstance(ending, Unread) or not isinstance(ending.raw, str):
-            return _gap(point, label, ending.reason if isinstance(ending, Unread) else "印章完整文字未能辨认", ending)
+        if isinstance(ending, Unread):
+            return _require(ending, field, point_id, rule_text, absent)
+        if not isinstance(ending.raw, str):
+            return _gap(point, label, "印章完整文字未能辨认", ending)
         if psw_stamp_text_ends_with_company(ending.raw):
             return _met(label, ending)
-        return _violation(point, label, "保证书印章完整文字未以“公司”结尾", rule_text, ending)
-    return _require(company, field, point_id, rule_text, "保证书印章完整文字未以“公司”结尾")
+        return _violation(point, label, absent, rule_text, ending)
+    return _require(company, field, point_id, rule_text, absent)
 
 
 def prove_psw_company_stamp(facts: PswFacts, *, rule_text: str, point_id: str) -> ClauseProof:
     return _stamp(facts, "psw_stamp_ends_with_company", point_id, rule_text)
+
+
+def psw_authorization_gate(stamp: ClauseProof) -> ClauseProof:
+    return ClauseProof(outcomes=(Met(witnesses=stamp.cited_sources(), summary="保证书未见以“公司”结尾的印章，需核验部门章授权声明"),))
 
 
 def prove_psw_authorization(facts: PswFacts, *, rule_text: str, point_id: str) -> ClauseProof:
@@ -195,7 +203,11 @@ def prove_psw_authorization(facts: PswFacts, *, rule_text: str, point_id: str) -
 
 
 def psw_disposition(facts: PswFacts, *, rule_text: str, point_id: str) -> tuple[ClauseProof, str | None]:
-    visible = _require(_boolean(facts, "disposition_visible"), "disposition_visible", point_id, rule_text, "未找到“认可情况”字段")
+    fact = _boolean(facts, "disposition_visible")
+    # Confirming the field exists cannot establish its selection or the required follow-up checks.
+    if isinstance(fact, Unread):
+        return _gap(f"{point_id}:disposition_visible", _LABELS["disposition_visible"], fact.reason, fact), None
+    visible = _require(fact, "disposition_visible", point_id, rule_text, "未找到“认可情况”字段")
     if visible.status != "PASS":
         return visible, None
     options = {field: _boolean(facts, field) for field in _DISPOSITION}
@@ -258,11 +270,22 @@ def prove_psw_observation(
     """Evaluate the frozen warrant clause with field-specific original evidence."""
     if rule_no == 3:
         stamp = prove_psw_company_stamp(facts, rule_text=rule_text, point_id=point_id)
+        if stamp.fact_questions:
+            authorized = authorization if authorization is not None else prove_psw_authorization(facts, rule_text=rule_text, point_id=point_id)
+            if authorized.status == "PASS":
+                # The clause requires review of unread stamp text before using the authorization.
+                return ClauseProof(outcomes=stamp.outcomes)
+            if authorized.status != "NG":
+                authorized = ClauseProof(
+                    outcomes=(
+                        Undetermined(gap=UnreadGap(point_id=f"{point_id}:authorization", scope_label="部门章授权声明", reason="授权声明或其中的公司章尚未核实", sources=authorized.cited_sources())),
+                    )
+                )
+            return proof_any(stamp, authorized, point_id=point_id, requirement="保证书有公司章或有盖公司章的部门章授权声明", rule_quote=rule_text)
         if stamp.status != "NG":
             return stamp
-        gate = ClauseProof(outcomes=(Met(witnesses=stamp.cited_sources(), summary="保证书未见以“公司”结尾的印章，需核验部门章授权声明"),))
         authorized = authorization if authorization is not None else prove_psw_authorization(facts, rule_text=rule_text, point_id=point_id)
-        return proof_all(gate, authorized)
+        return proof_all(psw_authorization_gate(stamp), authorized)
     if rule_no == 5:
         signature = _require(_boolean(facts, "authorized_signature_present"), "authorized_signature_present", point_id, rule_text, "缺少经授权的供方代表签字")
         return proof_all(signature, _stamp(facts, "psw_stamp_present", point_id, rule_text))

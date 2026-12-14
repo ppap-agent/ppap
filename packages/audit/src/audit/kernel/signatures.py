@@ -8,12 +8,12 @@ from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import ReadAbort
 from audit.models import PdfPage
-from audit.proofs import ClauseProof, Met, OrderSignatures, PointOutcome, ReadScope, SignedForm, Undetermined, UnreadGap, Violated, observed_defect
+from audit.proofs import ClauseProof, Met, OrderSignatures, PointOutcome, ReadScope, SignedForm, Undetermined, UnreadGap, Violated, observed_defect, proof_all
 from audit.tools.audit_diagnostics import visual_field_defect
 from audit.tools.locate import form_labels
 from audit.tools.read import FormInputError, add_sources, original_evidence
 from audit.tools.signatures import FormLayout, SignatureFacts
-from audit.tools.visual import VisualReading, read_visual_fields
+from audit.tools.visual import VisualReading, boolean_visual_proof, read_visual_fields
 
 
 def pages_text(numbers) -> str:
@@ -140,9 +140,11 @@ def prove_form_signatures(doc: Original, item: AuditInput, selection: SignedForm
     def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...]) -> Undetermined:
         return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
-    def finish(outcomes: tuple[PointOutcome, ...], visual: tuple[EvidenceSource, ...] = ()) -> PreparedProof:
+    def finish(outcomes: tuple[PointOutcome | ClauseProof, ...], visual: tuple[EvidenceSource, ...] = ()) -> PreparedProof:
         read = tuple(dict.fromkeys((*labels.sources, *visual, *labels.searched)))
-        return PreparedProof(ClauseProof(outcomes=outcomes, scope=ReadScope(total=len(read), checked=len(read), searched_sources=read)), evidence=evidence, priority=priority)
+        scope = ReadScope(total=len(read), checked=len(read), searched_sources=read)
+        parts = tuple(item if isinstance(item, ClauseProof) else ClauseProof(outcomes=(item,)) for item in outcomes)
+        return PreparedProof(proof_all(*parts, scope=scope), evidence=evidence, priority=priority)
 
     if labels.missing:
         if labels.unread_reason:
@@ -180,28 +182,39 @@ def prove_form_signatures(doc: Original, item: AuditInput, selection: SignedForm
         return finish((_gap("visual-read", f"{selection.title}签署区", "没有可定位的目视依据，需人工复核", ()),))
 
     checks = [*((f"sign_{index}", name, "签字") for index, name in enumerate(selection.roles)), ("supplier_seal", selection.seal_role, "供应商有效印章")]
-    outcomes: list[Violated | Undetermined | Met] = []
+    outcomes: list[PointOutcome | ClauseProof] = []
     for key, role, mark in checks:
         state = reading.state(key)
+        quote = selection.imprint_quote if key == "supplier_seal" else selection.signoff_quote
+        requirement = f"“{role}”区域有{mark}"
+        absent = f"“{role}”区域没有{mark}"
         if state == "absent":
-            quote = selection.imprint_quote if key == "supplier_seal" else selection.signoff_quote
             outcomes.append(
                 visual_field_defect(
                     point_id=key,
-                    requirement=f"“{role}”区域有{mark}",
-                    observation=f"“{role}”区域没有{mark}",
+                    requirement=requirement,
+                    observation=absent,
                     rule_quote=quote,
                     witnesses=reading.witnesses(key, False),
                     fallback=reading.sources,
                 )
             )
         elif state != "present":
-            outcomes.append(_gap(key, f"“{role}”区域的{mark}", "尚未能从原件核实，需人工复核", reading.sources))
+            outcomes.append(
+                boolean_visual_proof(
+                    point_id=key,
+                    scope_label=f"“{role}”区域的{mark}",
+                    reason="尚未能从原件核实，需人工复核",
+                    requirement=requirement,
+                    absent_observation=absent,
+                    rule_quote=quote,
+                    sources=reading.witnesses(key, None) or reading.sources,
+                )
+            )
+    if labels.conversion_gap and (not outcomes or any(isinstance(item, ClauseProof) and item.fact_questions for item in outcomes)):
+        outcomes.append(_gap("conversion-gap", "PDF转换后的签署区表格", labels.conversion_gap, reading.sources))
     if not outcomes:
         parties = "”“".join(selection.roles)
         passed = f"{selection.title}底部“{parties}”均已签字，{selection.seal_role}签署区有{selection.seal_role}印章"
-        if labels.conversion_gap:
-            outcomes.append(_gap("conversion-gap", "PDF转换后的签署区表格", labels.conversion_gap, reading.sources))
-        else:
-            outcomes.append(Met(witnesses=reading.sources, summary=passed))
+        outcomes.append(Met(witnesses=reading.sources, summary=passed))
     return finish(tuple(outcomes), reading.sources)
