@@ -399,7 +399,7 @@ def _finished_scan_scope(result) -> dict[str, int] | None:
     if any(type(value) is not int or value < 0 for value in values):
         return None
     total, checked, unknown = values
-    if checked > total or unknown > total:
+    if checked > total:
         return None
     return {"total": total, "checked": checked, "unknown": unknown}
 

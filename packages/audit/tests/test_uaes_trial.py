@@ -256,3 +256,33 @@ def test_psw_pdf_part_uses_its_native_value_cell(form, monkeypatch, tmp_path, na
     assert result.status == status
     proof = verified(result, target, **{"psw-version": psw})
     assert any(s.file_version_id == "psw-version" and s.excerpt == number and s.locator == PdfCell(page=1, row=2, column=2) for s in proof.cited_sources())
+
+
+def test_inline_labelled_psw_cell_passes_host_proof_verification(form, monkeypatch):
+    from audit.checker_core import ScalarObservation, proof_text_reader, review_observations
+    from audit.proofs import ConflictDefect, TargetDefect
+
+    signs(monkeypatch, {})
+    psw = form("PSW", [["客户零件号：AB-2"]])
+    batch = GroupContextInput(by_doc_type={"零件提交保证书": [AuditInput(audit_id="psw-inline", file_url=str(psw))]})
+    target = form("试装单", rows())
+    result = clause_1(target, batch)
+    assert result.status == "NG"
+    proof = verified(result, target, **{"psw-inline": psw})
+    assert any(isinstance(point, (ConflictDefect, TargetDefect)) and point.point_id == "part-number" for point in proof.proof_points())
+
+    # Inline-labelled target cell with exact peer cell carries inline_label so Deep review can re-evaluate it.
+    from audit.models import ExcelCell
+
+    exact_psw = form("PSW-Exact", [["客户零件号", "AB-2"]])
+    inline_rows = [row if row != ["试装零件号", "AB-1"] else ["试装零件号：AB-1"] for row in rows()]
+    inline_target = form("试装单-内联", inline_rows)
+    exact_batch = GroupContextInput(by_doc_type={"零件提交保证书": [AuditInput(audit_id="psw-exact", file_url=str(exact_psw))]})
+    inline_result = clause_1(inline_target, exact_batch)
+    inline_proof = verified(inline_result, inline_target, **{"psw-exact": exact_psw})
+    (defect,) = [p for p in inline_proof.proof_points() if isinstance(p, TargetDefect) and p.point_id == "part-number"]
+    assert defect.inline_label == "试装零件号"
+    if isinstance(defect.source.locator, ExcelCell):
+        reader = proof_text_reader({inline_target.name: inline_target, "psw-exact": exact_psw})
+        reviewed = review_observations(inline_proof, [ScalarObservation(point_id="part-number", excerpt=defect.source.excerpt)], reader)
+        assert reviewed.status == "NG"

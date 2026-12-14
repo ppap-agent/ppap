@@ -5,6 +5,7 @@ from pathlib import Path
 
 from documents.original import Original
 
+from audit.checker_core import _contains_excerpt
 from audit.checker_lib.source_facts import UnknownFact
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.resources.trial import (
@@ -21,6 +22,7 @@ from audit.checker_lib.uaes.trial import FormMarks, labelled_identifiers, part_k
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.kernel.table_receipts import unread_point
+from audit.models import ExcelCell, PdfCell, WordCell
 from audit.proofs import (
     BooleanFactEvaluation,
     ClauseProof,
@@ -38,7 +40,7 @@ from audit.proofs import (
 )
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
-from audit.tools.compare import compact, missing, same_unique
+from audit.tools.compare import compact, inline_field_value, missing, same_unique
 from audit.tools.locate import source_title_location
 from audit.tools.read import read_form_text
 from audit.tools.visual import is_present, read_visual_fields
@@ -56,17 +58,31 @@ def _part_defect(actual: str, expected: str, basis_role: str, target_sources: li
         return unread_point("part-number", "零件号一致性", detail + "；两侧取值尚无完整的原件定位", sources)
     target, peer = target_sources[0], peer_sources[0]
     distinct = (target.file_version_id, target.locator) != (peer.file_version_id, peer.locator)
-    authority_located = "".join(expected.split()) in "".join(peer.excerpt.split())
-    actual_located = actual in target.excerpt
-    inline = any(len(parts) == 2 and parts[0].strip() and parts[1].strip() == actual for line in target.excerpt.splitlines() for parts in (re.split("[:：]", line, maxsplit=1),))
-    if distinct and authority_located and (target.kind != "structure" or target.excerpt.strip() == actual or actual_located and inline):
+    authority_located = _contains_excerpt(expected, peer.excerpt)
+    expect = EqualsExpect(authority_value=expected, authority_source=peer, authority_role=basis_role) if expected.strip() else None
+    authority_exact = expect is not None and (not expect.is_violated_by(peer.excerpt) if peer.kind == "structure" and isinstance(peer.locator, (ExcelCell, PdfCell, WordCell)) else authority_located)
+    actual_located = _contains_excerpt(actual, target.excerpt)
+    inline_label = (
+        next(
+            (
+                label
+                for line in target.excerpt.splitlines()
+                if len(parts := re.split("[:：=]", line, maxsplit=1)) == 2 and (label := parts[0].strip()) and inline_field_value(target.excerpt, label) == actual.strip()
+            ),
+            None,
+        )
+        if target.kind == "structure" and target.excerpt.strip() != actual.strip()
+        else None
+    )
+    if distinct and authority_exact and expect is not None and (target.kind != "structure" or target.excerpt.strip() == actual.strip() or inline_label is not None):
         return Violated(
             defect=TargetDefect(
                 point_id="part-number",
                 field="零件号",
                 source=target,
                 actual=actual,
-                expect=EqualsExpect(authority_value=expected, authority_source=peer, authority_role=basis_role),
+                inline_label=inline_label,
+                expect=expect,
                 rule_quote=_PART_NUMBER,
             )
         )

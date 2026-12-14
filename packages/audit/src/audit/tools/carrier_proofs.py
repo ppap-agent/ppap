@@ -2779,7 +2779,7 @@ def open_related_carriers(
 
     def pending(items: Sequence[AuditInput], reason: str) -> Undetermined:
         sources = tuple(EvidenceSource(file_version_id=version_of(item), kind="structure", locator=FileSpan()) for item in items)
-        return Undetermined(gap=UnreadGap(point_id=f"reference-{name}", scope_label=name, reason=reason, sources=sources))
+        return Undetermined(gap=UnreadGap(point_id=f"reference-{name}", merge_scope="file", scope_label=name, reason=reason, sources=sources))
 
     if single and len(peers) > 1:
         yield (), pending(peers, f"存在多份{name}，无法确定主文档")
@@ -2843,17 +2843,19 @@ def unique_point_id(seen: set[str], base: str) -> str:
     return candidate
 
 
-def issue_proof(carrier: CarrierWorkbook, *, rule_text: str, requirement: str, preferred_quotes: Sequence[str] = ()) -> ClauseProof:
+def issue_proof(carrier: CarrierWorkbook, *, rule_text: str, requirement: str = "", preferred_quotes: Sequence[str] = ()) -> ClauseProof:
     """Convert a CarrierOpenIssue (PDF unconfirmed table or DOCX missing/ambiguous table) into a ClauseProof."""
+    del requirement
     assert carrier.issue is not None
     src = carrier.file_scope()
     if carrier.issue.kind == "unable":
-        gap = UnreadGap(point_id="table-unconfirmed", scope_label=requirement, reason=carrier.issue.reason, sources=(src,))
+        gap = UnreadGap(point_id="table-unconfirmed", merge_scope="file", scope_label="原件表格结构", reason=carrier.issue.reason, sources=(src,))
         return ClauseProof(outcomes=(Undetermined(gap=gap),))
     scope = ReadScope(total=1, checked=1, unread=(), searched_sources=(src,))
     defect = ScopeDefect(
         point_id="docx-table-structure",
-        requirement=requirement,
+        merge_scope="file",
+        requirement="原件包含可识别的数据表",
         observation=carrier.issue.reason,
         rule_quote=quote_clause(rule_text, *preferred_quotes),
         scope=scope,

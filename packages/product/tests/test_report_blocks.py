@@ -393,3 +393,21 @@ class ReportBlocksTests(unittest.TestCase):
         body["findings"][0]["locator"]["semantic"]["rule_text"] = "修订后的频次要求"
         body["findings"][0]["locator"]["semantic"]["sources"][0]["file_version_id"] = "another-version"
         self.assertEqual(writeback_state(body), "round_incomplete")
+
+    def test_schema_v2_read_scope_with_unread_gaps_within_checked_slots_is_ready(self):
+        for scope, expected in (
+            ({"total": 6, "checked": 6, "unknown": 6}, "ready"),
+            ({"total": 1, "checked": 1, "unknown": 2}, "ready"),
+            ({"total": 2, "checked": 3, "unknown": 0}, "round_incomplete"),
+        ):
+            body = self.body()
+            body["executor"] = "ppap-checker-core"
+            body["inputs"][0]["rule"]["body"] = {"rules": [{"id": "R1", "rule_to_check": "签字"}]}
+            body["findings"][0]["status"] = "UNABLE"
+            body["findings"][0]["locator"]["semantic"].update(
+                verification_scope="checker_execution",
+                diagnostic_schema_version="2",
+                checks_performed=scope["checked"],
+                scope=scope,
+            )
+            self.assertEqual(writeback_state(body), expected, scope)

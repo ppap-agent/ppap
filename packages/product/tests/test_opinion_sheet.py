@@ -1160,3 +1160,90 @@ def test_an_item_of_several_files_says_where_it_is_from_each_of_them():
         ("1-1", "msa2"): "工作表「目录」A6；MSA-1.xls 工作表「目录」A6；MSA-3.xls",
         ("1-1", "msa3"): "MSA-1.xls 工作表「目录」A6；MSA-2.xls 工作表「目录」A6",
     }
+
+
+def test_file_and_batch_scoped_proof_points_merge_once_across_clauses_and_files_without_prose_false_merges(tmp_path):
+    from audit.checkers.nio.N03.checker import clause_7, clause_9
+    from audit.contracts import AuditInput, GroupContextInput
+    from documents.original import Original
+    from openpyxl import Workbook
+
+    # 1. File-scoped reviewer gap shared across clauses (CP:7 & CP:9 on one file) -> 1 check standing for both clauses.
+    s1, s2 = proof_source("cp1", "B2", "模糊"), proof_source("cp2", "B2", "模糊")
+    shared_gap = {"kind": "unread_gap", "point_id": "pgqp1-table", "merge_scope": "file", "scope_label": "PGQP1表", "reason": "表格边界未确认", "sources": [s1]}
+    batch_clarify_1 = {"kind": "rule_gap", "point_id": "tol", "merge_scope": "batch", "mode": "clarify", "rule_quote": "公差相近", "question": "按哪一级公差判定？", "sources": [s1]}
+    batch_clarify_2 = {**batch_clarify_1, "sources": [s2]}
+    round = proved(
+        frozen(
+            [
+                target("cp1", "控制计划", [("CP:7", "PGQP1"), ("CP:9", "PGQP1"), ("CP:11", "公差相近")]),
+                target("cp2", "控制计划", [("CP:11", "公差相近")]),
+            ],
+            [
+                result("cp1", "CP:7", "UNABLE", sources=[s1], points=[shared_gap]),
+                result("cp1", "CP:9", "UNABLE", sources=[s1], points=[shared_gap]),
+                result("cp1", "CP:11", "UNABLE", sources=[s1], points=[batch_clarify_1]),
+                result("cp2", "CP:11", "UNABLE", sources=[s2], points=[batch_clarify_2]),
+            ],
+        )
+    )
+    files = [file_row("cp1", "CP-1.xlsx", "控制计划"), file_row("cp2", "CP-2.xlsx", "控制计划")]
+    projection = project_round(number=1, customer="UAES", **bundle(round, files))
+    assert len(projection.sheet.checks) == 2
+    assert projection.findings["1-S1"] == (("cp1", "CP:7"), ("cp1", "CP:9"))
+    assert projection.findings["1-S2"] == (("cp1", "CP:11"), ("cp2", "CP:11"))
+
+    # 2. Two distinct Schema v2 point_ids on a shared cell are NOT false-merged even if their rendered prose matches.
+    shared_cell = proof_source("ref", "A6", "空白")
+    p_a = {
+        "kind": "scope_defect",
+        "point_id": "row-1",
+        "merge_scope": "clause",
+        "requirement": "写明频次",
+        "observation": "频次未填",
+        "rule_quote": "频次",
+        "scope": {"total": 1, "checked": 1, "unread": []},
+        "sources": [shared_cell],
+    }
+    p_b = {**p_a, "point_id": "row-2"}
+    distinct_round = proved(
+        frozen(
+            [
+                target("cp1", "控制计划", [("CP:1", "频次")]),
+                target("cp2", "控制计划", [("CP:1", "频次")]),
+                {"role": "reference", "file_version_id": "ref", "original_filename": "共用表.xlsx", "rule": None},
+            ],
+            [result("cp1", "CP:1", "NG", sources=[shared_cell], points=[p_a]), result("cp2", "CP:1", "NG", sources=[shared_cell], points=[p_b])],
+        )
+    )
+    distinct_sheet = opinion(distinct_round, [*files, {"file": {"id": "ref", "original_filename": "共用表.xlsx"}, "match": None}])
+    assert len(items(distinct_sheet)) == 2
+
+    # 3. End-to-end kernel: N03:7 & N03:9 comparing one CP against a mismatched-part PFMEA merge into 1 supplier item.
+    def make_xlsx(name, sheet_title, rows):
+        wb = Workbook()
+        wb.active.title = sheet_title
+        for r in rows:
+            wb.active.append(r)
+        p = tmp_path / name
+        wb.save(p)
+        wb.close()
+        return p
+
+    cp_path = make_xlsx("cp.xlsx", "控制计划", [["零件号", "P-100"], ["零件/工序号", "工序名称/操作描述", "特殊特性分类", "评价测量技术"], ["10", "机加", "CC", "卡尺"]])
+    pfmea_path = make_xlsx("pfmea.xlsx", "PFMEA", [["零件号", "P-200"], ["过程步骤", "特殊特性", "现行预防控制", "现行探测控制"], ["10 机加", "CC", "防错", "卡尺"]])
+    pfmea_in = AuditInput(audit_id="pfmea", file_url=str(pfmea_path))
+    batch = GroupContextInput(by_doc_type={"潜在过程失效模式及后果分析": [pfmea_in]}, by_audit_id={"pfmea": pfmea_in})
+    r7 = clause_7(Original("cp", cp_path), batch)
+    r9 = clause_9(Original("cp", cp_path), batch)
+    nio_round = proved(
+        frozen(
+            [target("cp", "控制计划", [("N03:7", "分类一致"), ("N03:9", "措施一致")]), {"role": "reference", "file_version_id": "pfmea", "original_filename": "PFMEA.xlsx", "rule": None}],
+            [
+                result("cp", "N03:7", r7.status, sources=[s.model_dump(mode="json") for s in r7.proof.cited_sources()], points=[p.model_dump(mode="json") for p in r7.proof.proof_points()]),
+                result("cp", "N03:9", r9.status, sources=[s.model_dump(mode="json") for s in r9.proof.cited_sources()], points=[p.model_dump(mode="json") for p in r9.proof.proof_points()]),
+            ],
+        )
+    )
+    nio_sheet = opinion(nio_round, [file_row("cp", "CP.xlsx", "控制计划"), {"file": {"id": "pfmea", "original_filename": "PFMEA.xlsx"}, "match": None}], customer="nio")
+    assert len(items(nio_sheet)) == 1 and items(nio_sheet)[0].basis == "《控制计划》第 7 条；《控制计划》第 9 条"

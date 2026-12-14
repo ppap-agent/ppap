@@ -117,12 +117,7 @@ def _evidence(round: dict, finding: dict | None, version_id: str, rule_id: str, 
     if semantic.get("rule_version_id") != rule_id or str(semantic.get("clause_id")) != clause_id:
         return [], None, "来源证据与本条冻结规则不一致，请核对原始审核记录。"
     scope = semantic.get("scope")
-    if (
-        not isinstance(scope, dict)
-        or any(type(scope.get(key)) is not int or scope[key] < 0 for key in ("total", "checked", "unknown"))
-        or scope["checked"] > scope["total"]
-        or scope["unknown"] > scope["total"]
-    ):
+    if not isinstance(scope, dict) or any(type(scope.get(key)) is not int or scope[key] < 0 for key in ("total", "checked", "unknown")) or scope["checked"] > scope["total"]:
         scope = None
     versions = {item["file_version_id"] for item in round["inputs"]}
     evidence = []

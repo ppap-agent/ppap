@@ -21,8 +21,9 @@ are only the verified diagnostic actions (``documents.diagnostic_actions``, whic
 itself), merged by their obligation key (INV-05, INV-07; a level is neither shown nor used to sort: the package
 report shows each finding's own); an NG clause without one keeps its own item with the checker's words and the static
 ``GENERIC_FIX``, never a clause sentence sliced into a fix or a fix read back from prose. Beyond that only what is certainly one thing is merged: a missing document by its exact name and part number,
-and the same clause with the same words on the same places raised by several files of one type (a batch-level
-finding), once, in the first file; the same goes for the SQE's checks, never on a clause's fallback words alone. A
+and a batch-level finding across files of one type (by typed ``ProofPoint`` signature on the shared original places or
+``merge_scope="batch"`` clarification key in schema 2; by same clause, words and places in legacy schema 1), once, in
+the first file; the same goes for the SQE's checks, never on a clause's fallback words alone. A
 group's 「另见」 are read as one line.
 
 The ``Sheet`` is kept with the round's result writeback the first time it is computed, and everything after reads that
@@ -185,6 +186,9 @@ class _Item:
     named: list[str] = field(default_factory=list)
     # Only the same text field and frozen prompt can share an answer across originals.
     batch_question: tuple[str, str] | None = None
+    # Typed v2 ProofPoint identities folded into this item, and any batch-scoped clarification key.
+    signatures: list[tuple[str, ...]] = field(default_factory=list)
+    batch_key: tuple[str, ...] | None = None
     # (file version, clause id) of every result behind the item.
     findings: list[tuple[str, str]] = field(default_factory=list)
 
@@ -259,6 +263,57 @@ def _semantic(check: dict) -> dict:
     return semantic if isinstance(semantic, dict) else {}
 
 
+def _check_points(check: dict) -> tuple[bool, dict[str, dict]]:
+    confirmation = check.get("confirmation")
+    confirmed = confirmation.get("proof_points") if isinstance(confirmation, dict) else None
+    if isinstance(confirmed, list):
+        raw: object = confirmed
+        is_v2 = True
+    else:
+        semantic = _semantic(check)
+        is_v2 = semantic.get("diagnostic_schema_version") == "2"
+        raw = semantic.get("proof_points" if is_v2 else "diagnostic_points")
+    if not isinstance(raw, list):
+        return is_v2, {}
+    return is_v2, {str(point["point_id"]): point for point in raw if isinstance(point, dict) and isinstance(point.get("point_id"), str) and point["point_id"]}
+
+
+def _point_signature(action: dict, point: dict | None, *, is_v2: bool) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+    """Typed identity of a Schema v2 ``ProofPoint`` action (never from rendered prose), and any batch-wide merge key."""
+    if not is_v2 or not isinstance(point, dict):
+        return None, None
+    kind = str(point.get("kind") or action.get("kind") or "")
+    pid = str(point.get("point_id") or action.get("point_id") or "")
+    match kind:
+        case "supply_defect":
+            return ("v2", kind, str(point.get("mode") or ""), _clean(point.get("document")), _clean(point.get("part_number")), _clean(point.get("found_part_number"))), None
+        case "target_defect":
+            expect = point.get("expect") if isinstance(point.get("expect"), dict) else {}
+            return ("v2", kind, pid, _clean(point.get("field")), _clean(point.get("actual")), json.dumps(expect, ensure_ascii=False, sort_keys=True)), None
+        case "conflict_defect":
+            return (
+                "v2",
+                kind,
+                pid,
+                _clean(point.get("field")),
+                _clean(point.get("left_role")),
+                _clean(point.get("right_role")),
+                _clean(point.get("left_value")),
+                _clean(point.get("right_value")),
+            ), None
+        case "scope_defect":
+            return ("v2", kind, pid, _clean(point.get("requirement")), _clean(point.get("observation"))), None
+        case "unread_gap":
+            return ("v2", kind, pid, _clean(point.get("scope_label")), _clean(point.get("reason"))), None
+        case "rule_gap":
+            mode, quote, question = str(point.get("mode") or "clarify"), _clean(point.get("rule_quote")), _clean(point.get("question"))
+            batch_key = ("rule_gap", "clarify", quote, question) if point.get("merge_scope") == "batch" and mode == "clarify" and quote and question else None
+            return ("v2", kind, pid, mode, quote, question), batch_key
+        case "blocked_gap":
+            return ("v2", kind, pid, _clean(point.get("dependency_clause_id")), _clean(point.get("dependency_point_id"))), None
+    return None, None
+
+
 class _Round:
     """One round's frozen result as the opinion reads it: files in frozen order, their types and their checks."""
 
@@ -326,6 +381,7 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
                 continue
             clause = str(check["rule_item"]["id"])
             order = (round.index[fid], index)
+            is_v2, points = _check_points(check)
             actions = [action for action in check.get("diagnostic_actions", ()) if action.get("action_kind") in SUPPLIER_ACTIONS]
             rows = []
             if not actions:
@@ -340,6 +396,11 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
                 sources = action.get("sources", ())
                 row.add("files", [round.name(fid)]).add("fids", [fid]).add("locations", round.places(fid, sources)).add("sites", round.sites(sources))
                 row.add("texts", [_clean(action["problem"])]).add("actions", [_clean(action["fix"])])
+                sig, batch_key = _point_signature(action, points.get(str(action.get("point_id"))), is_v2=is_v2)
+                if sig:
+                    row.add("signatures", [sig])
+                if batch_key and row.batch_key is None:
+                    row.batch_key = batch_key
                 if doc_name := action.get("missing_document"):
                     part_num = _clean(action.get("part_number"))
                     row.missing = True
@@ -390,17 +451,19 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
     checks PPAP did not finish."""
     customer: list[_Item] = []
     technical: list[_Item] = []
+    merged_gaps: dict[str, _Item] = {}
     for fid, audit in round.audits:
         failed: list[_Item] = []
         for check in audit["checks"]:
             outcome = check.get("outcome")
+            clause = str(check["rule_item"]["id"])
             basis = round.basis(fid, check["rule_item"])
-            found = [(fid, str(check["rule_item"]["id"]))]
+            found = [(fid, clause)]
             if outcome in {"ERR", "running"}:
                 failed.append(round.item(fid, actions=[basis.check()], bases=[basis], findings=found))
                 continue
             semantic = _semantic(check)
-            is_v2 = semantic.get("diagnostic_schema_version") == "2"
+            is_v2, points = _check_points(check)
             confirmation = check.get("confirmation") or {}
             if confirmation and not is_v2 and outcome == "NG":
                 continue
@@ -426,11 +489,27 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 pending_questions = [question for question, _ in asking]
                 gaps = [action for action in gaps if action.get("point_id") != "unanswered-fact" and not _asked_reread(action, pending_questions)]
             if (is_v2 and gaps) or not asking:
-                # What the checker could not decide says what to look at (reread, clarify, an unresolved prerequisite);
-                # without it, the clause alone.
-                row = round.item(fid, actions=[_clean(action["instruction"]) for action in gaps] or [basis.check()], bases=[basis], findings=found)
-                sources = [source for action in gaps for source in action.get("sources", ())] or check.get("evidence", ())
-                customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
+                # What the checker could not decide says what to look at (reread, clarify, an unresolved prerequisite),
+                # merged by obligation key like supplier actions; without it, the clause alone.
+                if gaps:
+                    for gap_index, action in enumerate(gaps):
+                        key = json.dumps(action.get("obligation_key") or [fid, clause, action.get("point_id") or gap_index], ensure_ascii=False)
+                        row = merged_gaps.get(key)
+                        if row is None:
+                            row = merged_gaps[key] = _Item()
+                            customer.append(row)
+                        sources = action.get("sources", ()) or check.get("evidence", ())
+                        row.add("files", [round.name(fid)]).add("fids", [fid]).add("locations", round.places(fid, sources)).add("sites", round.sites(sources))
+                        row.add("actions", [_clean(action["instruction"])]).add("bases", [basis]).add("findings", found)
+                        sig, batch_key = _point_signature(action, points.get(str(action.get("point_id"))), is_v2=is_v2)
+                        if sig:
+                            row.add("signatures", [sig])
+                        if batch_key and row.batch_key is None:
+                            row.batch_key = batch_key
+                else:
+                    row = round.item(fid, actions=[basis.check()], bases=[basis], findings=found)
+                    sources = check.get("evidence", ())
+                    customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
                 if not asking:
                     continue
             # Keep each shared text question separate. All other questions concern this original.
@@ -461,7 +540,7 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
 
 def _absorb(kept: _Item, other: _Item, *, words: bool = True) -> None:
     """``other`` is the same thing as ``kept``: one item, every file, place and clause of both kept (INV-01)."""
-    kept.add("files", other.files).add("fids", other.fids).add("locations", other.locations).add("sites", other.sites)
+    kept.add("files", other.files).add("fids", other.fids).add("locations", other.locations).add("sites", other.sites).add("signatures", other.signatures)
     kept.add("bases", other.bases).add("rechecks", other.rechecks).add("part_files", other.part_files).add("unfinished", other.unfinished).add("findings", other.findings)
     if words:
         kept.add("texts", other.texts).add("actions", other.actions)
@@ -469,19 +548,26 @@ def _absorb(kept: _Item, other: _Item, *, words: bool = True) -> None:
 
 
 def _same_across_files(round: _Round, items: list[_Item]) -> list[_Item]:
-    """Items that are certainly one thing, as one item (INV-07): the same clauses, the same words and the same places
-    in the originals, each raised by another file (a batch-level finding every file of a type reports on the same
-    cells). The same words on each file's own places are as many things as places, each counted; a check whose only
-    words are the clause's fallback (``_Basis.check``) says nothing of its own and is never merged. Items of one file
-    are never merged here: two places in one file are two things unless the checker says otherwise (its obligation
-    key). A shared text question is one question across the files asking it,
-    wherever each puts it. A file of a merged item with no place of its own in it is named in its location (INV-04)."""
+    """Items that are certainly one thing, as one item (INV-07): Schema v2 ``ClauseProof`` items merge strictly by their
+    typed ``ProofPoint`` signature (plus ``batch_key`` or shared original ``places``), while legacy unpointed/v1 items
+    keep their read-only wording+places identity (INV-13). The same obligation on each file's own places is as many
+    things as places, each counted; a check whose only words are the clause's fallback (``_Basis.check``) says nothing of
+    its own and is never merged. Items of one file are never merged here: two places in one file are two things unless
+    the checker says otherwise (its obligation key). A shared text question or batch clarification is one item across the
+    files raising it, wherever each puts it. A file of a merged item with no place of its own in it is named in its
+    location (INV-04)."""
     kinds: dict[tuple, list[_Item]] = {}
     for item in items:
         fallback = item.actions == [basis.check() for basis in item.bases]
         places = tuple(sorted(dict.fromkeys(json.dumps([file, locator], ensure_ascii=False, sort_keys=True) for file, locator in item.sites)))
-        if not item.missing and item.bases and item.fids and places and not fallback and _worded("".join(item.texts + item.actions)):
-            kinds.setdefault((tuple(sorted({basis.ref() for basis in item.bases})), tuple(item.texts), tuple(item.actions), item.batch_question or places), []).append(item)
+        batch_anchor = item.batch_question or item.batch_key
+        if item.missing or not item.bases or not item.fids or (not places and not batch_anchor) or fallback:
+            continue
+        bases = tuple(sorted({basis.ref() for basis in item.bases}))
+        if item.signatures:
+            kinds.setdefault((bases, ("typed", tuple(sorted(item.signatures))), batch_anchor or places), []).append(item)
+        elif _worded("".join(item.texts + item.actions)):
+            kinds.setdefault((bases, ("legacy", tuple(item.texts), tuple(item.actions)), item.batch_question or places), []).append(item)
     gone: set[int] = set()
     for same in kinds.values():
         files = [fid for item in same for fid in item.fids]
@@ -491,7 +577,7 @@ def _same_across_files(round: _Round, items: list[_Item]) -> list[_Item]:
         for other in others:
             _absorb(kept, other, words=False)
             gone.add(id(other))
-        if kept.batch_question and (placed := [(file, locator) for file, locator in kept.sites if locator.get("kind") != "file_version"]):
+        if (kept.batch_question or kept.batch_key) and (placed := [(file, locator) for file, locator in kept.sites if locator.get("kind") != "file_version"]):
             # A file asking a batch question at the whole file has no place of its own in it beside files that do: it
             # is named, not shown as 「整份文件」.
             kept.sites = placed

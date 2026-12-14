@@ -384,14 +384,44 @@ def part_identity(
     if not left and left_cover is not None:
         left, left_levels, left_sources = read(proof.carrier, (left_cover,))
     right, right_levels, right_sources = read(ref_carrier, right_sheets)
+    peer_id = ref_carrier.file_version_id
     if left and right and not part_numbers_compatible(left, right):
-        proof.miss("源错配：请上传同零件号的待审文件进行审核", *left_sources, *right_sources, requirement="提交同一零件号的关联资料")
+        proof.outcomes.append(
+            violated_scope(
+                proof.carrier,
+                point_id=unique_point_id(proof.points, f"part-mismatch:{peer_id}"),
+                merge_scope="file",
+                requirement="提交同一零件号的关联资料",
+                observation="源错配：请上传同零件号的待审文件进行审核",
+                rule_text=proof.rule_text,
+                sources=(*left_sources, *right_sources),
+            )
+        )
         return False
     if any(left_levels[key] != right_levels[key] for key in left_levels.keys() & right_levels.keys()):
-        proof.miss("同零件号的工程更改水平不一致", *left_sources, *right_sources, requirement="提交同一工程更改水平的关联资料")
+        proof.outcomes.append(
+            violated_scope(
+                proof.carrier,
+                point_id=unique_point_id(proof.points, f"ecl-mismatch:{peer_id}"),
+                merge_scope="file",
+                requirement="提交同一工程更改水平的关联资料",
+                observation="同零件号的工程更改水平不一致",
+                rule_text=proof.rule_text,
+                sources=(*left_sources, *right_sources),
+            )
+        )
         return False
     if not left or not right:
-        proof.gap("缺少可定位的关联零件号，无法确认两份文件的对应关系", *left_sources, *right_sources)
+        proof.outcomes.append(
+            undetermined_unread(
+                proof.carrier,
+                point_id=unique_point_id(proof.points, f"part-unread:{peer_id}"),
+                merge_scope="file",
+                scope_label="关联资料零件号",
+                reason="缺少可定位的关联零件号，无法确认两份文件的对应关系",
+                sources=(*left_sources, *right_sources),
+            )
+        )
     else:
         proof.met(*left_sources, *right_sources)
     return True

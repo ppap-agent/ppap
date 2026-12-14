@@ -17,11 +17,13 @@ numbers, never an internal id outside the ``file_version_id`` keys.
 
 from __future__ import annotations
 
+import json
+
 from documents.audit_pdf import file_summary
 
 from product.customers import RegisteredCustomer, by_key, customer_name, input_type, type_names
 from product.files import original_filename
-from product.opinion_sheet import Check, Row, project_round
+from product.opinion_sheet import SUPPLIER_ACTIONS, Check, Row, project_round
 from product.precheck_snapshot import file_warnings
 from product.store.task_view import report_eligible, round_file_audits
 
@@ -70,6 +72,65 @@ def _severity(check: dict) -> str | None:
     semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic")
     level = semantic.get("severity") if isinstance(semantic, dict) else None
     return level if level in {"A", "B", "C"} else None
+
+
+def _defect_category(action: dict, point: dict | None) -> tuple[str, str]:
+    """Typed defect category and count unit of a projected supplier action, never inferred from prose."""
+    kind = str(action.get("kind") or "")
+    if kind == "missing_document" or (kind == "supply_defect" and ((point or {}).get("mode") == "missing" or "missing_document" in action)):
+        return "缺少文件", "份"
+    if kind in {"wrong_document", "supply_defect"}:
+        return "文件零件号不符", "份"
+    if kind == "missing_required_field":
+        return "必填项未填", "处"
+    if kind == "out_of_range":
+        return "数值超出范围", "处"
+    if kind == "target_defect":
+        expect = (point or {}).get("expect")
+        expect_kind = expect.get("kind") if isinstance(expect, dict) else ""
+        return {
+            "non_empty": ("必填项未填", "处"),
+            "in_bounds": ("数值超出范围", "处"),
+            "in_set": ("不在允许值内", "处"),
+            "equals": ("与权威来源不一致", "处"),
+            "future_dates": ("日期不满足期限", "处"),
+        }.get(str(expect_kind), ("字段不符合要求", "处"))
+    if kind in {"conflict_defect", "mismatch"}:
+        return "两处不一致", "处"
+    if kind in {"scope_defect", "condition_failed"}:
+        return "不满足条款要求", "处"
+    return "不符合项", "处"
+
+
+def _summarize_clause_fixes(fid: str, clause: str, check: dict | None, total: int) -> str:
+    """Summarize >1 supplier items on one finding strictly from typed ``ProofPoint`` / ``DiagnosticPoint`` kinds."""
+    if not check:
+        return f"不符合项 {total} 处"
+    confirmation = check.get("confirmation")
+    confirmed = confirmation.get("proof_points") if isinstance(confirmation, dict) else None
+    if isinstance(confirmed, list):
+        raw_points: object = confirmed
+    else:
+        semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic")
+        semantic = semantic if isinstance(semantic, dict) else {}
+        raw_points = semantic.get("proof_points" if semantic.get("diagnostic_schema_version") == "2" else "diagnostic_points")
+    points = {str(p["point_id"]): p for p in raw_points if isinstance(p, dict) and p.get("point_id")} if isinstance(raw_points, list) else {}
+    unique: dict[str, dict] = {}
+    for action in check.get("diagnostic_actions", ()):
+        if action.get("action_kind") in SUPPLIER_ACTIONS:
+            raw_key = (
+                ["missing_document", str(action["missing_document"]), str(action.get("part_number") or "")]
+                if action.get("missing_document")
+                else action.get("obligation_key") or [fid, clause, action.get("point_id")]
+            )
+            unique.setdefault(json.dumps(raw_key, ensure_ascii=False), action)
+    if len(unique) != total:
+        return f"不符合项 {total} 处"
+    counts: dict[tuple[str, str], int] = {}
+    for action in unique.values():
+        category = _defect_category(action, points.get(str(action.get("point_id"))))
+        counts[category] = counts.get(category, 0) + 1
+    return "、".join(f"{label} {count} {unit}" for (label, unit), count in counts.items())
 
 
 def _settled_by_facts(audit: dict) -> bool:
@@ -247,9 +308,7 @@ def build_package_input(
             own = rows.get((fid, clause), [])
             asked = checks.get((fid, clause), [])
             if own:
-                problem = own[0].problem if len(own) == 1 else f"{title}：{len(own)} 处"
-            elif asked:
-                problem = asked[0].check if len(asked) == 1 else f"{title}：{len(asked)} 项待核对"
+                problem = own[0].problem if len(own) == 1 else _summarize_clause_fixes(fid, clause, check, len(own))
             else:
                 problem = str((check or {}).get("finding", {}).get("suggestions") or "不符合条款要求")
             # The supplier's items and the reviewer's checks apart: a check is never an order to fix (#385 content2-3).

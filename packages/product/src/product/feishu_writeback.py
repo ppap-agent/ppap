@@ -349,7 +349,7 @@ def _scope(finding: dict) -> tuple[int, int, int] | None:
     total = scope.get("total")
     checked = scope.get("checked")
     unknown = scope.get("unknown")
-    if type(total) is int and total >= 0 and type(checked) is int and checked >= 0 and type(unknown) is int and unknown >= 0 and checked + unknown <= total:
+    if type(total) is int and total >= 0 and type(checked) is int and checked >= 0 and type(unknown) is int and unknown >= 0 and checked <= total:
         return total, checked, unknown
     return None
 

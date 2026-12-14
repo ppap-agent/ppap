@@ -180,9 +180,9 @@ def test_problems_are_listed_a_b_unleveled_c_and_a_result_without_a_clause_count
         ("C", "CP:1", "件号"),
     ]
     by_clause = {row["clause"]: row for row in report["findings"]}
-    # Several rows of one clause read as a count; one row keeps its own words.
-    assert by_clause["CP:4"]["problem"] == "日期：2 处" and by_clause["CP:3"]["problem"] == "缺签字"
-    assert len(by_clause[""]["fixes"]) == 2 and by_clause[""]["checks"] == []
+    # Several rows of one clause summarize by typed defect kind without repeating the clause title; one row keeps its own words.
+    assert by_clause["CP:4"]["problem"] == "必填项未填 2 处" and by_clause["CP:3"]["problem"] == "缺签字"
+    assert by_clause[""]["problem"] == "不符合项 2 处" and len(by_clause[""]["fixes"]) == 2 and by_clause[""]["checks"] == []
     # The results that name no clause are one NG of the file, as they are one finding.
     assert report["counts"]["findings"] == 5 == report["files"][0]["ng"] and report["counts"]["fixes"] == 7
     # A fix every row of a clause shares is said once.
@@ -456,3 +456,78 @@ def test_unnumbered_historical_precheck_warnings_are_numbered_sequentially_acros
     round = frozen([target(PLAN, [("CP:1", "件号")]), target(CHART, [("PFD:1", "工序号")])], [result(PLAN, "CP:1", "PASS"), result(CHART, "PFD:1", "PASS")])
     report = package(round, precheck={"precheck": {"warnings": warnings}})
     assert [(row["number"], row["file"]) for row in report["warnings"]] == [("W-01", "控制计划.xlsx"), ("W-02", "过程流程图.pdf")]
+
+
+def test_schema_v2_problem_table_summarizes_multi_item_clauses_by_typed_proof_kinds_and_preserves_read_scope():
+    b1 = {**cell(PLAN, "B1", ""), "kind": "structure"}
+    b2 = {**cell(PLAN, "B2", "1.10"), "kind": "structure"}
+    b3 = {**cell(PLAN, "B3", "1.20"), "kind": "structure"}
+    c1 = {**cell(PLAN, "C1", "模糊"), "kind": "structure"}
+    c2 = {**cell(PLAN, "C2", "相近"), "kind": "structure"}
+    points_cp1 = [
+        {
+            "kind": "target_defect",
+            "point_id": "p1",
+            "merge_scope": "clause",
+            "field": "Cpk",
+            "source": b2,
+            "actual": "1.10",
+            "expect": {"kind": "in_bounds", "value": "1.10", "lower": "1.33", "lower_inclusive": True, "unit": "无量纲"},
+            "rule_quote": "Cpk",
+            "unit_sources": [],
+        },
+        {
+            "kind": "target_defect",
+            "point_id": "p2",
+            "merge_scope": "clause",
+            "field": "Ppk",
+            "source": b3,
+            "actual": "1.20",
+            "expect": {"kind": "in_bounds", "value": "1.20", "lower": "1.67", "lower_inclusive": True, "unit": "无量纲"},
+            "rule_quote": "Ppk",
+            "unit_sources": [],
+        },
+        {"kind": "target_defect", "point_id": "p3", "merge_scope": "clause", "field": "件号", "source": b1, "actual": "", "expect": {"kind": "non_empty"}, "rule_quote": "件号", "unit_sources": []},
+    ]
+    points_cp2 = [
+        {"kind": "unread_gap", "point_id": "u1", "merge_scope": "clause", "scope_label": "签署栏", "reason": "扫描模糊", "sources": [c1]},
+        {"kind": "rule_gap", "point_id": "r1", "merge_scope": "clause", "mode": "clarify", "rule_quote": "相近", "question": "按哪级公差判断？", "sources": [c2]},
+    ]
+    round = frozen(
+        [target(PLAN, [("CP:1", "能力指数与签署")])],
+        [
+            result(PLAN, "CP:1", "NG", points=[*points_cp1, *points_cp2], sources=[b1, b2, b3, c1, c2], severity="A"),
+        ],
+    )
+    for finding in round["findings"]:
+        semantic = finding["locator"]["semantic"]
+        semantic["diagnostic_schema_version"] = "2"
+        semantic["proof_points"] = semantic.pop("diagnostic_points")
+        semantic["scope"] = {"total": 1, "checked": 1, "unknown": 2}
+    audits = round_file_audits(round, {PLAN}, for_report=True)
+    assert audits[PLAN]["checks"][0]["scope"] == {"total": 1, "checked": 1, "unknown": 2}
+    report = package(round)
+    by_clause = {row["clause"]: row for row in report["findings"]}
+    assert by_clause["CP:1"]["problem"] == "数值超出范围 2 处、必填项未填 1 处"
+    assert len(by_clause["CP:1"]["fixes"]) == 3 and len(by_clause["CP:1"]["checks"]) == 2
+
+    # Confirmed-fact proof_points on an originally UNABLE v2 clause preserve their typed expect.kind in summaries.
+    from agent.mapping import _finished_scan_scope
+
+    assert _finished_scan_scope(type("R", (), {"scope": {"total": 1, "checked": 1, "unknown": 2}})()) == {"total": 1, "checked": 1, "unknown": 2}
+    assert _finished_scan_scope(type("R", (), {"scope": {"total": 1, "checked": 2, "unknown": 0}})()) is None
+
+    d1 = {**cell(PLAN, "D1", ""), "kind": "structure"}
+    d2 = {**cell(PLAN, "D2", ""), "kind": "structure"}
+    confirmed_points = [
+        {"kind": "target_defect", "point_id": "f1", "merge_scope": "clause", "field": "签字", "source": d1, "actual": "", "expect": {"kind": "non_empty"}, "rule_quote": "签字", "unit_sources": []},
+        {"kind": "target_defect", "point_id": "f2", "merge_scope": "clause", "field": "日期", "source": d2, "actual": "", "expect": {"kind": "non_empty"}, "rule_quote": "日期", "unit_sources": []},
+    ]
+    fact_round = frozen([target(PLAN, [("CP:2", "签署")])], [result(PLAN, "CP:2", "UNABLE", points=[], sources=[d1, d2])])
+    fact_round["findings"][0]["locator"]["semantic"]["diagnostic_schema_version"] = "2"
+    fact_round["findings"][0]["locator"]["semantic"]["proof_points"] = []
+    key, confirmed = fact(PLAN, "CP:2", "NG", "人工确认未签字未填日期")
+    confirmed["proof_points"] = confirmed_points
+    fact_round["fact_results"] = {key: confirmed}
+    fact_report = package(fact_round)
+    assert fact_report["findings"][0]["problem"] == "必填项未填 2 处"
