@@ -65,12 +65,13 @@ from audit.clauses import PreparedProof
 from audit.contracts import EvidenceSource
 from audit.kernel.tooling import confirmation_rows
 from audit.models import ExcelCell, ExcelSheet, PdfPage
-from audit.proofs import AttachmentConclusion, ClauseProof, ClosedSearch, FixtureList, PointOutcome, ReadScope, SearchFacts, SearchHit, UnreadGap
+from audit.proofs import AttachmentConclusion, ClauseProof, ClosedSearch, FixtureList, PointOutcome, ReadScope, SearchFacts, SearchHit, StructuralPrerequisite, UnreadGap
 from audit.tools.audit_ir import NUMBERED_ROWS, MissingSlot, RawFact, Read, RowFilter, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     SelectedFields,
     SelectedRows,
+    block_matching_scope,
     finish_carrier,
     met_outcome,
     undetermined_unread,
@@ -368,10 +369,14 @@ def fixture_conclusion_link(carrier: CarrierWorkbook, rule_text: str, obligation
     return builder.finish("没有附件勾选不合格或未完成，或其结论已填写")
 
 
-def _tooling_header_defect(builder: Builder, sheet: Worksheet, grid: Cells, header: ToolingHeader | None, roles: Sequence[str], quotes: Sequence[str]) -> ToolingHeader | None:
+def _tooling_header_defect(
+    builder: Builder, sheet: Worksheet, grid: Cells, header: ToolingHeader | None, roles: Sequence[str], quotes: Sequence[str], prerequisite: StructuralPrerequisite | None = None
+) -> ToolingHeader | None:
     scope = _region_scope(grid, min(grid.max_row, TOOLING_HEADER_MAX_ROW), min(grid.max_col, TOOLING_HEADER_MAX_COL))
     if header is None:
         builder.violation(f"header:{sheet.title}", "模具验收报告须有含“工艺类型”等列的表头", f"工作表“{sheet.title}”未找到模具验收表头", scope.searched_sources, quotes=quotes, scope=scope)
+        if prerequisite and prerequisite.table_clause_id:
+            block_matching_scope(builder.outcomes, builder.outcomes[-1:], prerequisite.table_clause_id)
         return None
     missing = [role for role in roles if role not in header.columns]
     if missing:
@@ -384,6 +389,10 @@ def _tooling_header_defect(builder: Builder, sheet: Worksheet, grid: Cells, head
             quotes=quotes,
             scope=scope,
         )
+        if prerequisite and prerequisite.table_clause_id and set(missing) <= set(prerequisite.table_columns):
+            owner = Builder(builder.carrier, builder.rule_text)
+            _tooling_header_defect(owner, sheet, grid, header, prerequisite.table_columns, ())
+            block_matching_scope(builder.outcomes, owner.outcomes, prerequisite.table_clause_id)
         return None
     return header
 
@@ -399,16 +408,22 @@ def _no_process_rows(builder: Builder, sheet: Worksheet, grid: Cells, header: To
     )
 
 
-def tooling_items(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+def _missing_tooling_sheet(builder: Builder, prerequisite: StructuralPrerequisite | None) -> None:
+    where = builder.carrier.file_scope()
+    builder.violation("sheet:missing", "须有模具验收报告工作表", "原件中没有模具验收报告工作表", (where,), scope=ReadScope(total=1, checked=1, searched_sources=(where,)))
+    if prerequisite and prerequisite.sheet_clause_id:
+        block_matching_scope(builder.outcomes, builder.outcomes[-1:], prerequisite.sheet_clause_id)
+
+
+def tooling_items(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], prerequisite: StructuralPrerequisite | None = None) -> SelectedRows:
     builder = Builder(carrier, rule)
     entries: list[tuple[str, DetailRow]] = []
     sheets = tooling_sheets(carrier)
     if not sheets:
-        where = carrier.file_scope()
-        builder.violation("sheet:missing", "须有模具验收报告工作表", "原件中没有模具验收报告工作表", (where,), scope=ReadScope(total=1, checked=1, searched_sources=(where,)))
+        _missing_tooling_sheet(builder, prerequisite)
     for sheet in sheets:
         grid = Cells(carrier, sheet)
-        header = _tooling_header_defect(builder, sheet, grid, tooling_header(grid), columns, ())
+        header = _tooling_header_defect(builder, sheet, grid, tooling_header(grid), columns, (), prerequisite)
         if not header:
             continue
         rows = tooling_data_rows(header)
@@ -420,15 +435,15 @@ def tooling_items(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...])
     return SelectedRows(tuple(entries), tuple(builder.outcomes))
 
 
-def tooling_confirmations(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
+def tooling_confirmations(carrier: CarrierWorkbook, rule: str, field: str, prerequisite: StructuralPrerequisite | None = None) -> SelectedFields:
     builder = Builder(carrier, rule)
     sheets = tooling_sheets(carrier)
     entries: list[tuple[str, RawFact[Any]]] = []
     if not sheets:
-        builder.violation("sheet:missing", "须有模具验收报告工作表", "原件中没有模具验收报告工作表", carrier.select_sheets()[1].searched_sources)
+        _missing_tooling_sheet(builder, prerequisite)
     for sheet in sheets:
         grid = Cells(carrier, sheet)
-        header = _tooling_header_defect(builder, sheet, grid, tooling_header(grid), ("工艺类型", field), ())
+        header = _tooling_header_defect(builder, sheet, grid, tooling_header(grid), ("工艺类型", field), (), prerequisite)
         if header is None:
             continue
         selected = confirmation_rows(carrier, sheet, header.row + 1, header.columns["工艺类型"], header.columns[field])

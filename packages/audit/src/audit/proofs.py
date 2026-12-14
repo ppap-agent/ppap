@@ -2445,9 +2445,23 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class StructuralPrerequisite:
+    """Statically declared structural prerequisite owned by an earlier clause in the same leaf."""
+
+    sheet_clause_id: str | None = None
+    sheet_point_id: str | None = None
+    table_clause_id: str | None = None
+    table_point_id: str | None = None
+    table_columns: tuple[str, ...] = ()
+    rows_clause_id: str | None = None
+    rows_point_id: str | None = None
+
+
+@dataclass(frozen=True)
 class BoundReport:
     criterion: TableCriterion
     layout: ReportBinding
+    prerequisite: StructuralPrerequisite | None = None
 
     def __post_init__(self) -> None:
         from audit.tools.carrier_proofs import ColumnLayout, DetailTableLayout, GridLayout, KeyTableLayout, LabelLayout, NumberedLayout, ReportLayout, SectionLayout, WarrantLayout
@@ -2497,7 +2511,7 @@ class BoundReport:
             raise TypeError("incompatible_report_layout")
 
     def at(self, audit_at: datetime) -> BoundReport:
-        return BoundReport(self.criterion.bind(audit_at), self.layout) if isinstance(self.criterion, RowFields) else self
+        return BoundReport(self.criterion.bind(audit_at), self.layout, self.prerequisite) if isinstance(self.criterion, RowFields) else self
 
 
 @dataclass(frozen=True)

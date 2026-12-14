@@ -37,6 +37,7 @@ from audit.proofs import (
     RelationCheckpoint,
     SignedForm,
     Standalone,
+    StructuralPrerequisite,
     Submission,
     SupplyDefect,
     TableCriterion,
@@ -382,7 +383,9 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
 
 
 @overload
-def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, obligations: TableCriterion) -> Callable[[Callable[[], ReportBinding]], Clause]: ...
+def clause(
+    identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, obligations: TableCriterion, prerequisite: StructuralPrerequisite | None = None
+) -> Callable[[Callable[[], ReportBinding]], Clause]: ...
 
 
 def clause(
@@ -391,8 +394,12 @@ def clause(
     title: str | None = None,
     formats: frozenset[str] | None = None,
     obligations: Standalone | SignedForm | TableCriterion,
+    prerequisite: StructuralPrerequisite | None = None,
 ) -> Callable[[Callable[[], ReportBinding | FormLayout | None]], Clause]:
     """Compile before opening any original. A declaration never receives a document or a verdict."""
+
+    if prerequisite is not None and not isinstance(obligations, TableCriterion):
+        raise TypeError(f"{identifier}: prerequisite_requires_table_criterion")
 
     def declare(describe: Callable[[], ReportBinding | FormLayout | None]) -> Clause:
         from audit.tools.signatures import FormLayout
@@ -404,7 +411,7 @@ def clause(
         elif isinstance(obligations, SignedForm) and type(layout) is FormLayout:
             plan = BoundForm(obligations, layout)
         elif isinstance(obligations, TableCriterion) and layout is not None and not isinstance(layout, FormLayout):
-            plan = BoundReport(obligations, layout)
+            plan = BoundReport(obligations, layout, prerequisite)
         else:
             raise TypeError(f"{identifier}: unsupported_obligation")
         return Clause(identifier, title, formats, plan)

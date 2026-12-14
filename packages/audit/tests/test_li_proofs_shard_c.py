@@ -14,7 +14,7 @@ from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.engine.runtime import bind_runtime
 from audit.models import ExcelCell
-from audit.proofs import RuleGap, ScopeDefect, TargetDefect, UnreadGap
+from audit.proofs import BlockedGap, RuleGap, ScopeDefect, TargetDefect, UnreadGap
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from documents.contracts import ConversionArtifact
 from documents.original import Original
@@ -608,7 +608,12 @@ def test_full_width_section_is_not_an_operation(tmp_path, clause):
     sheet["A10"] = "下道工序"
     sheet.merge_cells("A10:M10")
     proof = verify(tmp_path, f"L11:{clause}", book)
-    assert proof.status == "NG"
+    (point,) = proof.proof_points()
+    if clause == 2:
+        assert proof.status == "NG" and isinstance(point, ScopeDefect) and point.point_id == "工序名称"
+    else:
+        assert proof.status == "UNABLE" and isinstance(point, BlockedGap)
+        assert (point.dependency_clause_id, point.dependency_point_id) == ("L11:2", "工序名称")
 
 
 def test_vertical_operation_merge_still_checks_the_last_classified_row(tmp_path):

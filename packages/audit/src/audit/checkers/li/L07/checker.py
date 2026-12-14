@@ -1,15 +1,19 @@
 from audit.checker_lib.li.proof_shard_c import (
     FLOW_REVIEW,
+    PFMEA,
     PFMEA_FIELDS,
     RATING_REQUIRED,
 )
 from audit.checker_lib.report_headers import required, revision_dates
 from audit.clauses import clause
-from audit.proofs import ManualComparison, RowDimensions, RowRating, SheetDomain
+from audit.proofs import ManualComparison, RowDimensions, RowRating, SheetDomain, StructuralPrerequisite
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from audit.tools.pfmea_scores import DIMENSIONS, PfmeaScoreFormula
 
 _HEADER = tuple(name for name in PFMEA_FIELDS if name != "代码")
+
+
+_STRUCTURE = StructuralPrerequisite(sheet_clause_id="L07:4", sheet_point_id=PFMEA.get_type_name(), table_clause_id="L07:4", table_columns=("过程项功能",), table_point_id="明细表表头")
 
 
 @clause("L07:1", formats=STANDARD_TABLE_FORMATS, obligations=required("理想", _HEADER, ("none", "nan", "na")))
@@ -49,11 +53,11 @@ def clause_5() -> None:
     return None
 
 
-@clause("L07:6", formats=STANDARD_TABLE_FORMATS, obligations=RowRating("理想", PfmeaScoreFormula.MAX_NAMED_DIMENSIONS, RATING_REQUIRED, "written_description"))
+@clause("L07:6", prerequisite=_STRUCTURE, formats=STANDARD_TABLE_FORMATS, obligations=RowRating("理想", PfmeaScoreFormula.MAX_NAMED_DIMENSIONS, RATING_REQUIRED, "written_description"))
 def clause_6() -> SheetDomain:
     return SheetDomain.RISKS
 
 
-@clause("L07:7", formats=STANDARD_TABLE_FORMATS, obligations=RowRating("理想", PfmeaScoreFormula.MIN_BRACKETED_MEASURES, RATING_REQUIRED, "written_description"))
+@clause("L07:7", prerequisite=_STRUCTURE, formats=STANDARD_TABLE_FORMATS, obligations=RowRating("理想", PfmeaScoreFormula.MIN_BRACKETED_MEASURES, RATING_REQUIRED, "written_description"))
 def clause_7() -> SheetDomain:
     return SheetDomain.RISKS

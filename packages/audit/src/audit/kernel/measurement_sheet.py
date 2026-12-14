@@ -6,17 +6,19 @@ import re
 from collections.abc import Iterator
 from typing import Any
 
+from openpyxl.worksheet.worksheet import Worksheet
+
 from audit.checker_lib.excel import merge_bounds, read_cell
 from audit.checker_lib.nio.proof_shard_a import COVER_FIELDS, COVER_SHEETS, MEASUREMENT_ALIASES, MEASUREMENT_EXCLUDE, MEASUREMENT_SHEETS, label_cells, region
 from audit.evidence import resolve
 from audit.kernel.measurement_grid import ClauseEvidence
 from audit.kernel.measurement_proofs import ReferenceTable, SampleRow, SelectedReferences, SelectedSeries
 from audit.models import EvidenceSource, ExcelCell
-from audit.proofs import ColumnReferences, ReadScope, RowMeasurements, is_blank_token
+from audit.proofs import ColumnReferences, PointOutcome, ReadScope, RowMeasurements, ScopeDefect, StructuralPrerequisite, Undetermined, Violated, is_blank_token
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
-from audit.tools.carrier_proofs import CarrierWorkbook, ScannedTable, SelectedRows, read_table, same_row_header
+from audit.tools.carrier_proofs import CarrierWorkbook, ScannedTable, SelectedRows, block_on_prerequisite, block_on_scope_outcome, read_table, same_row_header
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import DetailRow
+from audit.tools.layout_extractors import DetailRow, MissingTableHeader, header_failure
 
 _KEY = "测点号"
 
@@ -25,7 +27,7 @@ def _label_tokens(value: object) -> tuple[str, ...]:
     return tuple(re.findall(r"[\u4e00-\u9fff]+|[a-z0-9]+", str(value).lower()))
 
 
-def _measurement_tables(evidence: ClauseEvidence, columns: tuple[str, ...], targets: tuple[str, ...] = ()) -> Iterator[ScannedTable]:
+def _measurement_tables(evidence: ClauseEvidence, columns: tuple[str, ...], targets: tuple[str, ...] = (), prerequisite: StructuralPrerequisite | None = None) -> Iterator[ScannedTable]:
     carrier = evidence.carrier
     sheets, scope = carrier.select_sheets(include=MEASUREMENT_SHEETS, exclude=MEASUREMENT_EXCLUDE, max_anchor_rows=320, max_anchor_cols=80)
     if not sheets and carrier.source_format == "pdf":
@@ -33,14 +35,33 @@ def _measurement_tables(evidence: ClauseEvidence, columns: tuple[str, ...], targ
         sheets = same_row_header(candidates, MEASUREMENT_ALIASES, min_hits=2, max_rows=320, max_cols=80)
     if not sheets:
         evidence.missing("测量报告页", "未找到测量报告工作表", scope.searched_sources, labels=(*MEASUREMENT_SHEETS, "测点号"))
+        if prerequisite and prerequisite.sheet_clause_id and isinstance(outcome := evidence.outcomes[-1], (Violated, Undetermined)):
+            evidence.outcomes[-1] = block_on_prerequisite(outcome, dependency_clause_id=prerequisite.sheet_clause_id, dependency_point_id=prerequisite.sheet_point_id)
         return
 
+    def read(sheet: Worksheet, required: tuple[str, ...]) -> ScannedTable:
+        return read_table(carrier, sheet, MEASUREMENT_ALIASES, required, max_header_row=320, exact=("坐标X", "坐标Y", "坐标Z"))
+
+    def owner_headers(required: tuple[str, ...]) -> Iterator[tuple[str, tuple[tuple[str, ...], PointOutcome]]]:
+        owner = ClauseEvidence(carrier, evidence.rule_text)
+        for sheet in sheets:
+            table = read(sheet, required)
+            failure = header_failure(table.scope)
+            if not owner.table_ready(table, required, MEASUREMENT_ALIASES) and isinstance(failure, MissingTableHeader):
+                yield sheet.title, (failure.missing, owner.outcomes[-1])
+
+    owners = None
     for sheet in sheets:
         applies = not targets or any(keyword in compact(sheet.title) for keyword in targets)
         required = columns if applies else ("测点号",)
-        table = read_table(carrier, sheet, MEASUREMENT_ALIASES, required, max_header_row=320, exact=("坐标X", "坐标Y", "坐标Z"))
+        table = read(sheet, required)
         if evidence.table_ready(table, required, MEASUREMENT_ALIASES):
             yield table
+        elif prerequisite and prerequisite.table_clause_id and prerequisite.table_columns and isinstance(failure := header_failure(table.scope), MissingTableHeader):
+            if owners is None:
+                owners = dict(owner_headers(prerequisite.table_columns))
+            if (owner := owners.get(sheet.title)) and set(failure.missing) <= set(owner[0]):
+                evidence.outcomes[-1] = block_on_scope_outcome(evidence.outcomes[-1], owner[1], prerequisite.table_clause_id)
 
 
 def _table_rows(table: ScannedTable) -> Iterator[DetailRow]:
@@ -62,10 +83,10 @@ def _table_rows(table: ScannedTable) -> Iterator[DetailRow]:
         yield row
 
 
-def _points(evidence: ClauseEvidence, columns: tuple[str, ...], targets: tuple[str, ...] = ()) -> Iterator[tuple[ScannedTable, str, DetailRow]]:
+def _points(evidence: ClauseEvidence, columns: tuple[str, ...], targets: tuple[str, ...] = (), prerequisite: StructuralPrerequisite | None = None) -> Iterator[tuple[ScannedTable, str, DetailRow]]:
     searched: list[EvidenceSource] = []
     seen = False
-    for table in _measurement_tables(evidence, columns, targets):
+    for table in _measurement_tables(evidence, columns, targets, prerequisite):
         searched.extend(table.scope.searched_sources)
         for row in _table_rows(table):
             key = row.fields[_KEY]
@@ -78,19 +99,29 @@ def _points(evidence: ClauseEvidence, columns: tuple[str, ...], targets: tuple[s
             fields = {name: evidence.carrier.translate_fact(row.fields[name]) for name in columns}
             yield table, f"{table.sheet.title}/第{row.row_index}行", DetailRow(row.row_index, fields, row.units)
     if not seen and searched and not evidence.outcomes:
-        evidence.missing("测点号数据行", "测量报告中没有任何测点号数据行", searched, labels=MEASUREMENT_ALIASES[_KEY])
+        _missing_rows(evidence, searched, prerequisite)
 
 
-def _rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+def _missing_rows(evidence: ClauseEvidence, searched: list[EvidenceSource], prerequisite: StructuralPrerequisite | None) -> None:
+    evidence.missing("测点号数据行", "测量报告中没有任何测点号数据行", searched, labels=MEASUREMENT_ALIASES[_KEY])
+    if prerequisite and prerequisite.rows_clause_id and prerequisite.table_columns and isinstance(evidence.outcomes[-1], Violated):
+        owner = _rows(evidence.carrier, evidence.rule_text, prerequisite.table_columns)
+        point = prerequisite.rows_point_id or "测点号数据行"
+        for outcome in owner.layout:
+            if isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect) and outcome.defect.point_id == point:
+                evidence.outcomes[-1] = block_on_scope_outcome(evidence.outcomes[-1], outcome, prerequisite.rows_clause_id)
+
+
+def _rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], prerequisite: StructuralPrerequisite | None = None) -> SelectedRows:
     evidence = ClauseEvidence(carrier, rule)
-    rows = tuple((point, row) for _, point, row in _points(evidence, columns))
+    rows = tuple((point, row) for _, point, row in _points(evidence, columns, prerequisite=prerequisite))
     return SelectedRows(rows, tuple(evidence.outcomes))
 
 
-def _series(carrier: CarrierWorkbook, rule: str, each: RowMeasurements) -> SelectedSeries:
+def _series(carrier: CarrierWorkbook, rule: str, each: RowMeasurements, prerequisite: StructuralPrerequisite | None = None) -> SelectedSeries:
     evidence = ClauseEvidence(carrier, rule)
     rows = []
-    for table, point, row in _points(evidence, each.columns, each.target_sheets):
+    for table, point, row in _points(evidence, each.columns, each.target_sheets, prerequisite):
         key = row.fields[_KEY]
         if not isinstance(key, Read):
             evidence.unread(_KEY, key)
@@ -173,16 +204,16 @@ def cover(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact
     return result
 
 
-def references(carrier: CarrierWorkbook, rule: str, each: ColumnReferences) -> SelectedReferences:
+def references(carrier: CarrierWorkbook, rule: str, each: ColumnReferences, prerequisite: StructuralPrerequisite | None = None) -> SelectedReferences:
     evidence = ClauseEvidence(carrier, rule)
     tables = []
     searched: list[EvidenceSource] = []
     seen = False
-    for table in _measurement_tables(evidence, (each.key, each.field)):
+    for table in _measurement_tables(evidence, (each.key, each.field), prerequisite=prerequisite):
         searched.extend(table.scope.searched_sources)
         rows = tuple(_table_rows(table))
         seen |= any(not isinstance(key := row.fields[each.key], Read) or not is_blank_token(key.raw) for row in rows)
         tables.append(ReferenceTable(rows, table.headers[each.field], table.scope.searched_sources, bool(table.incomplete)))
     if not seen and searched and not evidence.outcomes:
-        evidence.missing("测点号数据行", "测量报告中没有任何测点号数据行", searched, labels=MEASUREMENT_ALIASES[each.key])
+        _missing_rows(evidence, searched, prerequisite)
     return SelectedReferences(tuple(tables), tuple(evidence.outcomes))

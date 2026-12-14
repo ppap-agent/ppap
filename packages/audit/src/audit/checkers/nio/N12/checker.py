@@ -1,9 +1,11 @@
-from audit.checker_lib.nio.proof_shard_b import TOOLING_FIELDS, TOOLING_FILLED
+from audit.checker_lib.nio.proof_shard_b import TOOLING_FIELDS, TOOLING_FILLED, TOOLING_REQUIRED
 from audit.checker_lib.report_headers import required
 from audit.checker_lib.tooling import TOOLING_CONFIRM, mold_dimensions, signatures
 from audit.clauses import clause
-from audit.proofs import EachCriterion, EachRow, FormFields, NonEmptyExpect, PictureColumn, SheetDomain
+from audit.proofs import EachCriterion, EachRow, FormFields, NonEmptyExpect, PictureColumn, SheetDomain, StructuralPrerequisite
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+
+_STRUCTURE = StructuralPrerequisite(sheet_clause_id="N12:2", sheet_point_id="sheet", table_clause_id="N12:2", table_columns=TOOLING_REQUIRED)
 
 
 @clause("N12:1", title="零件供应商名称与提交日期字段检查", formats=STANDARD_TABLE_FORMATS, obligations=required("蔚来", tuple(TOOLING_FIELDS)))
@@ -16,7 +18,7 @@ def clause_2() -> SheetDomain:
     return SheetDomain.TOOLING
 
 
-@clause("N12:3", title="模具设计尺寸格式检查", formats=STANDARD_TABLE_FORMATS, obligations=mold_dimensions("蔚来"))
+@clause("N12:3", prerequisite=_STRUCTURE, title="模具设计尺寸格式检查", formats=STANDARD_TABLE_FORMATS, obligations=mold_dimensions("蔚来"))
 def clause_3() -> SheetDomain:
     return SheetDomain.TOOLING
 
@@ -31,6 +33,6 @@ def clause_5() -> SheetDomain:
     return SheetDomain.TOOLING
 
 
-@clause("N12:6", title="实物确认列内容检查", formats=STANDARD_TABLE_FORMATS, obligations=EachCriterion("蔚来", ("实物确认",), TOOLING_CONFIRM))
+@clause("N12:6", prerequisite=_STRUCTURE, title="实物确认列内容检查", formats=STANDARD_TABLE_FORMATS, obligations=EachCriterion("蔚来", ("实物确认",), TOOLING_CONFIRM))
 def clause_6() -> SheetDomain:
     return SheetDomain.TOOLING

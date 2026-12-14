@@ -10,9 +10,9 @@ from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal, quote_
 from audit.kernel.inspection_grid import Findings, locate_label, required_label
 from audit.kernel.inspection_proofs import InspectionBand, InspectionLayout
 from audit.kinds import PpapDocumentType
-from audit.proofs import ClauseProof, InSetExpect, InspectionRows, Met, ReadScope, ScopeDefect, SingleMark, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, InSetExpect, InspectionRows, Met, ReadScope, ScopeDefect, SingleMark, StructuralPrerequisite, Undetermined, UnreadGap, Violated
 from audit.tools.audit_ir import RawFact, Read
-from audit.tools.carrier_proofs import CarrierWorkbook, open_carrier_workbook
+from audit.tools.carrier_proofs import CarrierWorkbook, block_matching_scope, open_carrier_workbook
 
 _DOC_TYPE = PpapDocumentType.DIMENSION_MEASUREMENT_REPORT
 
@@ -51,16 +51,26 @@ def _visual_importance(query: SearchInput[SingleMark]) -> ClauseProof:
     return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="importance", scope_label=_IMPORTANCE, reason="无法确认原件“重要度区分”的勾选数量。", sources=sources)),))
 
 
-def inspection_layout(carrier: CarrierWorkbook, rule: str, each: InspectionRows) -> InspectionLayout:
+def inspection_layout(carrier: CarrierWorkbook, rule: str, each: InspectionRows, prerequisite: StructuralPrerequisite | None = None) -> InspectionLayout:
     findings = Findings(carrier, rule)
     grids, scope = table_grids(carrier, DIMENSION)
     findings.add_scope(scope)
     if not grids:
         findings.missing("主表", "未找到全功能检验报告主表", scope.searched_sources, DIMENSION.titles)
+        if prerequisite and prerequisite.sheet_clause_id:
+            block_matching_scope(findings.outcomes, tuple(findings.outcomes), prerequisite.sheet_clause_id)
     originals = native_measurements(carrier.doc) if each.check == "tolerance" and grids else {}
     bands = []
+    owner = Findings(carrier, rule)
     for grid in grids:
+        start = len(findings.outcomes)
         table = findings.require_table(grid, DIMENSION, (*each.columns, _SERIAL, _ITEM))
+        if prerequisite and prerequisite.table_clause_id:
+            owner_start = len(owner.outcomes)
+            owner.require_table(grid, DIMENSION, prerequisite.table_columns)
+            failures = findings.outcomes[start:]
+            block_matching_scope(failures, owner.outcomes[owner_start:], prerequisite.table_clause_id)
+            findings.outcomes[start:] = failures
         if table is None:
             continue
         if each.section and table.columns[_DATA][1] >= table.columns[_RESULT][1]:

@@ -20,6 +20,7 @@ from audit.clauses import Clause
 from audit.contracts import AuditResultItem, GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.presets import preset_clause_text
+from audit.proofs import BlockedGap, ScopeDefect
 from documents.contracts import ConversionArtifact
 from documents.original import Original
 from openpyxl import Workbook
@@ -159,7 +160,10 @@ def test_n06_without_a_dvpr_sheet_or_rows_is_ng(tmp_path):
     other = Workbook()
     other.active.title = "封面"
     other.active["A1"] = "无关内容"
-    assert run(n06.clause_2, other, tmp_path).status == "NG"
+    assert run(n06.clause_1, other, tmp_path, "no-sheet-1.xlsx").status == "NG"
+    dependent = run(n06.clause_2, other, tmp_path)
+    (gap,) = dependent.proof.proof_points()
+    assert dependent.status == "UNABLE" and isinstance(gap, BlockedGap) and gap.dependency_clause_id == "N06:1"
     assert run(n06.clause_2, dvpr_workbook(), tmp_path, "empty.xlsx").status == "NG"
 
 
@@ -211,7 +215,11 @@ def test_n06_3_rows_without_any_pv_pass_and_a_missing_column_fails(tmp_path):
     assert run(n06.clause_3, dvpr_workbook(dvpr_row(1, 试验类型="DV", 状态="软模件")), tmp_path).status == "PASS"
     workbook = dvpr_workbook(dvpr_row(1))
     workbook.active["I6"] = None
-    assert run(n06.clause_3, workbook, tmp_path, "nostate.xlsx").status == "NG"
+    owner = run(n06.clause_2, workbook, tmp_path, "nostate-owner.xlsx")
+    dependent = run(n06.clause_3, workbook, tmp_path, "nostate.xlsx")
+    assert owner.status == "NG" and isinstance(owner.proof.proof_points()[0], ScopeDefect)
+    (gap,) = dependent.proof.proof_points()
+    assert dependent.status == "UNABLE" and isinstance(gap, BlockedGap) and gap.dependency_clause_id == "N06:2"
 
 
 @pytest.mark.parametrize(

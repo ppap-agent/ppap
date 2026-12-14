@@ -50,12 +50,13 @@ from audit.engine.rule_engine import resolver
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan, PdfPage
-from audit.proofs import ClauseProof, LineItems, ManualComparison, PointOutcome, ReadScope, RuleGap, TargetCheckpoint, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, LineItems, ManualComparison, PointOutcome, ReadScope, RuleGap, StructuralPrerequisite, TargetCheckpoint, Undetermined, UnreadGap, Violated
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     SelectedRows,
     SelectedSteps,
+    block_matching_scope,
     finish_carrier,
     issue_proof,
     met_outcome,
@@ -137,13 +138,18 @@ class Proof:
         return finish_carrier(self.carrier, self.outcomes, target_checks=self.target_checks)
 
 
-def first_sheet(proof: Proof, kind: PpapDocumentType, *, unique: bool = False, history: bool = False) -> Sheet | None:
+def first_sheet(proof: Proof, kind: PpapDocumentType, *, unique: bool = False, history: bool = False, locate_absence: bool = False, prerequisite: StructuralPrerequisite | None = None) -> Sheet | None:
     sheets = select(proof.carrier, kind, history=history)
     if sheets and (not unique or len(sheets) == 1):
         return sheets[0]
     if proof.carrier.issue is None:
         name = "变更履历表" if history else kind.get_type_name()
-        proof.fail(name, f"提供一张可识别的{name}主表", f"找到{len(sheets)}张{name}表", *(sheet.region() for sheet in sheets))
+        sources = tuple(sheet.region() for sheet in sheets)
+        if not sources and locate_absence and proof.carrier.source_format != "pdf" and proof.carrier.workbook is not None:
+            sources = tuple(sheet_region(proof.carrier, sheet) for sheet in proof.carrier.workbook.worksheets) or (proof.carrier.file_scope(),)
+        proof.fail(name, f"提供一张可识别的{name}主表", f"找到{len(sheets)}张{name}表", *sources)
+        if prerequisite and prerequisite.sheet_clause_id:
+            block_matching_scope(proof.outcomes, tuple(proof.outcomes), prerequisite.sheet_clause_id)
     return None
 
 
@@ -281,11 +287,25 @@ def special_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, risk:
     )
 
 
-def flow_definitions(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], *, connections: bool) -> SelectedSteps:
+def _flow_structure(proof: Proof, sheet: Sheet, required: Sequence[str], prerequisite: StructuralPrerequisite | None, *, definitions: bool = False) -> Detail | None:
+    table = flow_detail(proof, sheet, required, definitions=definitions)
+    if table and require_rows(proof, table, "工序名称"):
+        return table
+    if prerequisite:
+        owner = Proof(proof.carrier, proof.rule_text)
+        owner_table = flow_detail(owner, sheet, prerequisite.table_columns)
+        if table is None and owner_table is None and prerequisite.table_clause_id:
+            block_matching_scope(proof.outcomes, owner.outcomes, prerequisite.table_clause_id)
+        elif table and owner_table and prerequisite.rows_clause_id and not require_rows(owner, owner_table, "工序名称"):
+            block_matching_scope(proof.outcomes, owner.outcomes, prerequisite.rows_clause_id)
+    return None
+
+
+def flow_definitions(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], *, connections: bool, prerequisite: StructuralPrerequisite | None = None) -> SelectedSteps:
     proof = Proof(carrier, rule)
-    sheet = first_sheet(proof, FLOW)
-    table = flow_detail(proof, sheet, columns, definitions=True) if sheet else None
-    if not table or not require_rows(proof, table, "工序名称"):
+    sheet = first_sheet(proof, FLOW, locate_absence=True, prerequisite=prerequisite)
+    table = _flow_structure(proof, sheet, columns, prerequisite, definitions=True) if sheet else None
+    if not table:
         return SelectedSteps((), tuple(proof.outcomes))
     rows = tuple(DetailRow(r, {field: table.fact(r, field) for field in columns}, {}) for r in table.rows)
     marks = {table.column(field) for field in columns[1:]}
@@ -317,19 +337,19 @@ def process_category(proof: Proof, table: Detail, field: str) -> int | None:
     return right
 
 
-def flow_content(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+def flow_content(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], prerequisite: StructuralPrerequisite | None = None) -> SelectedRows:
     proof = Proof(carrier, rule)
-    sheet = first_sheet(proof, FLOW)
+    sheet = first_sheet(proof, FLOW, locate_absence=True, prerequisite=prerequisite)
     field = columns[-1]
     product = field == "产品特殊特性"
     required = ("工序名称", field, "过程特殊特性") if product else ("工序名称", field)
-    table = flow_detail(proof, sheet, required) if sheet else None
+    table = _flow_structure(proof, sheet, required, prerequisite) if sheet else None
 
     def selected() -> SelectedRows:
         return SelectedRows(tuple(rows), tuple(proof.outcomes))
 
     rows: list[tuple[str, DetailRow]] = []
-    if not sheet or not table or not require_rows(proof, table, "工序名称"):
+    if not sheet or not table:
         return selected()
     category = None
     if product:

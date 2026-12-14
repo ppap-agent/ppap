@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 
+import pytest
 from audit.proofs import ClauseProof, SupplyDefect, Violated
 from product.opinion_sheet import (
     GENERIC_FIX,
@@ -1201,6 +1202,61 @@ def test_a_resolved_dependent_waits_on_its_prerequisite_and_an_unresolved_one_st
     assert row.fix == "需要：“件号”填写实际内容。改好后将一并重新核对《控制计划》第 2 条。" and resolved.sheet.checks == ()
     loose = run("other")
     assert [check.check for check in loose.sheet.checks] == ["前提尚未确认，本项暂不能完成核对；前提明确后重新检查本项。"]
+
+
+@pytest.mark.parametrize(("report_number", "supplier_count", "review_count"), [("T-1", 1, 0), (None, 2, 0), ("=1+1", 1, 2)])
+def test_dvp_structure_fix_names_all_rechecks_and_keeps_other_sheet_results(tmp_path, report_number, supplier_count, review_count):
+    from audit.checker_lib.dvp import DVPR_COLUMNS
+    from audit.checkers.li.L02 import checker
+    from audit.presets import preset_clause_text
+    from documents.original import Original
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    broken = workbook.active
+    broken.title = "试验项目缺序号"
+    columns = tuple(DVPR_COLUMNS)
+    broken.append(columns[1:])
+    valid = workbook.create_sheet("试验项目已提交")
+    valid.append(columns)
+    values = {
+        "序号": 1,
+        "试验类型": "DV",
+        "计划开始": "2026-01-02",
+        "计划结束": "2026-01-03",
+        "试验实际开始日期": "2026-01-02",
+        "试验实际结束日期": "2026-01-03",
+        "实际试验结果": "合格",
+        "试验报告编号": report_number,
+    }
+    valid.append([values.get(role, "已填写") for role in columns])
+    path = tmp_path / "DVP.xlsx"
+    workbook.save(path)
+
+    rules, findings = [], []
+    original = Original("dvp", path)
+    for entry in (checker.clause_2, checker.clause_3, checker.clause_4, checker.clause_5, checker.clause_6, checker.clause_7):
+        item = entry(original)
+        assert item.proof is not None, item.suggestions
+        rules.append((entry.identifier, preset_clause_text("理想", entry.identifier)))
+        sources = [source.model_dump(mode="json") for source in item.proof.cited_sources()]
+        points = [point.model_dump(mode="json") for point in item.proof.proof_points()]
+        findings.append(result("dvp", entry.identifier, item.status, sources=sources, points=points))
+
+    round = proved(frozen([target("dvp", "零部件设计验证计划和报告", rules)], findings))
+    built = opinion(round, [file_row("dvp", path.name, "零部件设计验证计划和报告")], customer="li")
+    rows = items(built)
+    assert len(rows) == supplier_count
+    structural = rows[0]
+    assert "缺少必需列序号" in structural.problem
+    assert "改好后将一并重新核对《" in structural.fix
+    for number in range(3, 8):
+        assert f"《零部件设计验证计划和报告》第 {number} 条" in structural.fix
+    if supplier_count == 2:
+        assert "试验报告编号" in rows[1].problem
+    assert len(built.sheet.checks) == review_count
+    if review_count:
+        assert all(check.location == "工作表「试验项目已提交」P2" and "尚无计算结果的公式" in check.check for check in built.sheet.checks)
 
 
 def test_ng_clause_with_both_supplier_defect_and_sqe_gap_emits_both_lists():

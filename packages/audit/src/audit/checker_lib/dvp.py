@@ -35,6 +35,7 @@ DVPR_COLUMNS: dict[str, ColumnBindSpec] = {
     "试验报告编号": ColumnBindSpec(("试验报告编号", "报告编号", "文件编号")),
 }
 DVPR_PLAN_ROLES = ("试验项目", "试验要求", "试验标准/方法", "试验类型", "完成节点", "试验地点", "数量", "状态", "外观属性", "计划开始", "计划结束")
+DVPR_STRUCTURAL_COLUMNS = ("序号", *DVPR_PLAN_ROLES)
 DVPR_HARD_TOOLING = InSetExpect(allowed=("硬模件",))
 DVPR_VALID_RESULTS = InSetExpect(allowed=("合格", "视同", "偏差认可"))
 
@@ -43,5 +44,12 @@ def design_plan(*, exact: bool) -> NumberedLayout:
     header = tuple((key, replace(spec, directions=spec.directions[1:]) if exact else spec) for key, spec in DVPR_FIELD_SPECS.items())
     columns = tuple((key, replace(spec, exact=True) if exact else spec) for key, spec in DVPR_COLUMNS.items())
     return NumberedLayout(
-        PpapDocumentType.DVP_R, ("dvp&r", "试验项目", "子计划", "工作表", "table"), "序号", ("序号", "试验项目", "试验要求", "试验类型"), header, columns, ("职责说明",), fallback_all=exact
+        PpapDocumentType.DVP_R,
+        ("dvp&r", "试验项目", "子计划", "工作表", "table"),
+        "序号",
+        ("序号", "试验项目", "试验要求", "试验类型"),
+        header,
+        columns,
+        ("职责说明",),
+        fallback_all=exact,
     )
