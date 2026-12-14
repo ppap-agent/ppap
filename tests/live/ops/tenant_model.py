@@ -8,13 +8,14 @@ the page. This runner only reads: the cluster (`get`, read-only `exec`), the liv
 and what the browser snippets hand back. The reference queries the tables directly, by the Story's definitions.
 
     tenant_model.py init --run DIR --commit TESTED     # DIR new; TESTED deployed; contract tests pass
-    tenant_model.py snippet --page config|changes|alert
+    tenant_model.py snippet --page config|changes|alert   # on /ops/config?tab=tenant-models, /ops/changes?tab=tenant-models
     tenant_model.py take --run DIR --name N FILE       # N: <stage>-page|<stage>-changes|refused-alert
     tenant_model.py ref --run DIR --name N             # N: given|accepted|<stage>-before|<stage>-after|wait
     tenant_model.py check --run DIR --stage given|set|accepted|refused|deleted
     tenant_model.py clean --run DIR
 
-Order: init; (whitelist completed in the page if it lacks the platform's endpoints); given-page, ref given, check given;
+Order: init; (whitelist completed in the page's 模型 tab if it lacks the platform's endpoints, then back to the tab
+企业自带模型); given-page, ref given, check given;
 ref set-before, the owner saves, set-page, set-changes, ref set-after, check set; the re-audit, ref accepted, check
 accepted; ref refused-before, delete, refused-alert, ref refused-after, check refused; `ref wait` until the audit ended;
 ref deleted-before, delete, deleted-page, deleted-changes, ref deleted-after, check deleted (gives O9's verdict). After
@@ -144,7 +145,8 @@ CONFIG = (
   const settled = body => !!section() && (body.models.length ? rows().length === body.models.length : section().innerText.includes('还没有企业设置自带模型'))"""
     + _READ
     + r"""  const text = document.querySelector('main')?.innerText || ''
-  return JSON.stringify({url: location.pathname, shown_ms: shown, me, models, rows: rows(), section: section()?.innerText || '', text, captured_at: Date.now() / 1000})
+  const tab = new URLSearchParams(location.search).get('tab')
+  return JSON.stringify({url: location.pathname, tab, shown_ms: shown, me, models, rows: rows(), section: section()?.innerText || '', text, captured_at: Date.now() / 1000})
 })()) + ' '.repeat(120000)"""
 )
 CHANGES = (
@@ -154,7 +156,8 @@ CHANGES = (
   const settled = body => !!section() && (body.changes.length ? entries().length === body.changes.length : section().innerText.includes('还没有修改过企业自带模型'))"""
     + _READ
     + r"""  const text = document.querySelector('main')?.innerText || ''
-  return JSON.stringify({url: location.pathname, shown_ms: shown, me, models, entries: entries().slice(0, 5), text, captured_at: Date.now() / 1000})
+  const tab = new URLSearchParams(location.search).get('tab')
+  return JSON.stringify({url: location.pathname, tab, shown_ms: shown, me, models, entries: entries().slice(0, 5), text, captured_at: Date.now() / 1000})
 })()) + ' '.repeat(120000)"""
 )
 ALERT = r"""(await (async () => {
@@ -167,7 +170,7 @@ ALERT = r"""(await (async () => {
   }
   const match = /(\d+) 项/.exec(text)
   const rows = [...document.querySelectorAll('section[aria-label="企业自带模型"] table tbody tr')].map(row => row.innerText)
-  return JSON.stringify({url: location.pathname, dialog: text, unfinished: match ? Number(match[1]) : null, rows, captured_at: Date.now() / 1000})
+  return JSON.stringify({url: location.pathname, tab: new URLSearchParams(location.search).get('tab'), dialog: text, unfinished: match ? Number(match[1]) : null, rows, captured_at: Date.now() / 1000})
 })()) + ' '.repeat(120000)"""
 SNIPPETS = {"config": CONFIG, "changes": CHANGES, "alert": ALERT}
 
@@ -238,6 +241,11 @@ def take(run: Path, name: str, answer: Path) -> None:
         data = json.loads(value) if isinstance(value, str) else value
     except (ValueError, KeyError, IndexError, TypeError):
         sys.exit("the answer is not the snippet's JSON")
+    # Each snapshot is of the pages' own-model tab; one of another tab is thrown away and taken again (a read only).
+    if not isinstance(data, dict) or data.get("tab") != "tenant-models":
+        answer.unlink()
+        again = "in the browser tab whose dialog is still open, without deleting again" if name == "refused-alert" else "on ?tab=tenant-models"
+        sys.exit(f"the snapshot is not of the tab ?tab=tenant-models: run the snippet again {again}")
     _write(run / f"{name}.json", data)
     if name == "given-page" and data.get("me", {}).get("status") == 200:
         me = json.loads(data["me"]["body"])

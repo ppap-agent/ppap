@@ -9,7 +9,7 @@ browser snippets it prints hand back.
     change.py idle --run DIR                      # before every write: open audits (read-only query)
     change.py instances --run DIR --name N        # start, step2, step3: pods, restarts, service processes
     change.py snippet --step config|overview|usage
-                     # config: in the /ops/config tab; overview: in an /ops tab (start, step2, step3 only: three reads);
+                     # config: in a tab on /ops/config?tab=billing (the item's tab); overview: in an /ops tab (start, step2, step3 only: three reads);
                      # usage: in a tab that opened /usage (at most 10 reads in a 5-minute window)
     change.py take --run DIR --name N FILE        # keep a snippet's answer as N: <stage>-config|overview|usage
     change.py written --run DIR --stage step1|step2|step3    # right after the save, the refused save or the revert

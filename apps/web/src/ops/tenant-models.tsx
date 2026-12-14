@@ -80,7 +80,7 @@ function Uses({setting}: {setting: Setting}) {
 const Fingerprint = ({value}: {value: string}) => value ? <span className="font-mono text-xs">指纹 {value}</span> : <span className="text-xs text-muted-foreground">指纹未记录</span>
 
 /** The enterprises on their own model, on the configuration page beside the platform's models. */
-export function TenantModels({endpoints, onDenied}: {endpoints: string[]; onDenied: () => void}) {
+export function TenantModels({endpoints, onWhitelist, onDenied}: {endpoints: string[]; onWhitelist: () => void; onDenied: () => void}) {
   const {data, loading, error, reload} = useOpsRead<Overview>('/ops/tenant-models', onDenied, '企业自带模型读取未完成。')
   const [editing, setEditing] = useState<{model?: Model} | null>(null), [removing, setRemoving] = useState<Model | null>(null)
   const own = new Set((data?.models || []).map(row => row.tenant_key))
@@ -88,8 +88,8 @@ export function TenantModels({endpoints, onDenied}: {endpoints: string[]; onDeni
   const done = (message: string) => {setEditing(null); setRemoving(null); showToast(message); reload()}
   const stale = () => done('这家企业的自带模型刚被别人改过，这次没有保存。已载入最新的设置，请重新操作。')
   return <section aria-label="企业自带模型" className="min-w-0 space-y-2.5">
-    <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-base font-medium">企业自带模型</h2>{data && <Button size="sm" variant="outline" disabled={!free.length} onClick={() => setEditing({})}>为企业设置自带模型</Button>}</div>
-    <p className="text-xs text-muted-foreground">设置后，这家企业的审核、文件检查和识别都用它自己的端点、密钥和模型，不再用平台模型，照常扣点；删除后回到平台模型。这家企业还有没处理完的工作时不能修改或删除。</p>
+    {/* The tab names this section; its own heading would repeat it. */}
+    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2"><p className="max-w-3xl flex-1 basis-80 text-xs text-muted-foreground">设置后，这家企业的审核、文件检查和识别都用它自己的端点、密钥和模型，不再用平台模型，照常扣点；删除后回到平台模型。这家企业还有没处理完的工作时不能修改或删除。端点从<a href="/ops/config" className="text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); onWhitelist()}}}>「模型」</a>里的模型端点白名单选。</p>{data && <Button size="sm" variant="outline" disabled={!free.length} onClick={() => setEditing({})}>为企业设置自带模型</Button>}</div>
     {error && <Alert variant="destructive"><AlertTitle>企业自带模型读取未完成</AlertTitle><AlertDescription><p>{error}{data && ' 下方是上次读取的结果。'}</p><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取</Button></AlertDescription></Alert>}
     {loading && !data && <ReadSkeleton label="正在读取企业自带模型…" kind="table"/>}
     {data && (data.models.length ? <div className="-mx-5 border-t max-xl:-mx-4 max-md:mx-0 max-md:border-t-0"><Table stack="phone" bleed aria-label="企业自带模型">
@@ -148,7 +148,7 @@ function ModelDialog({model, tenants, endpoints, onClose, onStale, onSaved}: {mo
   return <Dialog open onOpenChange={open => {if (!open && !busy) onClose()}}>
     <DialogContent className="sm:max-w-xl">
       <DialogHeader><DialogTitle>{model ? `修改${tenantLabel(model)}的自带模型` : '为企业设置自带模型'}</DialogTitle><DialogDescription>保存前会用这套配置各调用一次文本和识图模型，调用失败就不保存。这家企业还有没处理完的审核或文件检查时不能保存。</DialogDescription></DialogHeader>
-      {!choices.length && <Alert><AlertDescription>模型端点白名单是空的。先在上面「模型端点白名单」里加入这家企业模型的地址。</AlertDescription></Alert>}
+      {!choices.length && <Alert><AlertDescription>模型端点白名单是空的。先在「模型」里的模型端点白名单加入这家企业模型的地址。</AlertDescription></Alert>}
       <form id="tenant-model" className="grid gap-4" onSubmit={event => {event.preventDefault(); if (ready) void submit()}}>
         {!model && <div className="grid gap-1.5"><Label htmlFor="tenant-model-tenant">企业</Label>
           <Select value={tenant} onValueChange={value => {setTenant(value); changed()}}>
@@ -220,11 +220,11 @@ function ChangeLines({change}: {change: Change}) {
 export function TenantModelChanges({onDenied}: {onDenied: () => void}) {
   const {data, loading, error, reload} = useOpsRead<Overview>('/ops/tenant-models', onDenied, '企业自带模型的修改记录读取未完成。')
   return <section aria-labelledby="ops-tenant-model-changes" className="space-y-3">
-    <div className="space-y-1"><h2 id="ops-tenant-model-changes" className="text-base font-medium">企业自带模型</h2><p className="text-xs text-muted-foreground">企业模型的修改不能撤回；要回到旧的设置就重新填写一次。密钥只记指纹。</p></div>
+    <h2 id="ops-tenant-model-changes" className="sr-only">企业自带模型</h2><p className="text-xs text-muted-foreground">企业模型的修改不能撤回；要回到旧的设置就重新填写一次。</p>
     {error && <Alert variant="destructive"><AlertDescription><p>{error}</p><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取</Button></AlertDescription></Alert>}
     {loading && !data && <ReadSkeleton label="正在读取企业自带模型的修改记录…" kind="table"/>}
     {data && !data.changes.length && <p className="text-sm text-muted-foreground">还没有修改过企业自带模型。</p>}
-    {data && data.changes.length > 0 && <ol className="space-y-3">{data.changes.map(change => <li key={change.id} className="space-y-2 rounded-md border p-3.5">
+    {data && data.changes.length > 0 && <ol className="divide-y border-y">{data.changes.map(change => <li key={change.id} className="space-y-2 py-3.5">
       <p className="flex flex-wrap items-center gap-x-1.5 text-sm"><TenantName tenant={change} href={tenantAddress(change.tenant_key)}/><Badge variant={change.action === 'deleted' ? 'outline' : 'secondary'}>{actions[change.action]}</Badge><span className="text-muted-foreground">· {change.author} · <time dateTime={change.created_at}>{time(change.created_at)}</time></span></p>
       <ChangeLines change={change}/>
     </li>)}</ol>}

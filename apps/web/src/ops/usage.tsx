@@ -48,6 +48,18 @@ function writeParams(update: Record<string, string>) {
   go(url.pathname + url.search, true)
 }
 
+/** The page's open tab, kept in the address (?tab=) so a reload or a link opens the same one; the first is the default. */
+export function useTab<T extends string>(tabs: readonly T[]): [T, (tab: string) => void] {
+  const read = useCallback(() => new URLSearchParams(location.search).get('tab') || '', [])
+  const [value, setValue] = useState(read)
+  useEffect(() => {
+    const changed = () => setValue(read())
+    window.addEventListener('popstate', changed); return () => window.removeEventListener('popstate', changed)
+  }, [read])
+  const tab = tabs.find(name => name === value) || tabs[0]
+  return [tab, useCallback((next: string) => writeParams({tab: next === tabs[0] ? '' : next}), [tabs])]
+}
+
 /** One read of the back office: the last good answer stays on screen while a refresh runs or fails. */
 export function useOpsRead<T>(path: string, onDenied: () => void, failure = '用量读取未完成。') {
   const denied = useRef(onDenied)
@@ -80,7 +92,8 @@ export function OpsUsage({onDenied}: {onDenied: () => void}) {
 }
 
 export function Refresh({loading, onClick, label}: {loading: boolean; onClick: () => void; label: string}) {
-  return <Button variant="outline" type="button" size="icon-sm" aria-label={label} disabled={loading} onClick={onClick}><Icon icon={iconArrowsRotate} className={cn(loading && 'animate-spin motion-reduce:animate-none')}/></Button>
+  // Busy, not disabled: a read in the background must not take the keyboard focus away from it.
+  return <Button variant="outline" type="button" size="icon-sm" aria-label={label} aria-disabled={loading || undefined} onClick={() => {if (!loading) onClick()}}><Icon icon={iconArrowsRotate} className={cn(loading && 'animate-spin motion-reduce:animate-none')}/></Button>
 }
 
 function AsOf({value, timezone, children}: {value: string; timezone: string; children?: ReactNode}) {

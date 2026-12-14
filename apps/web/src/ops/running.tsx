@@ -40,7 +40,7 @@ export function OpsRunning({onDenied}: {onDenied: () => void}) {
   return <section aria-labelledby="ops-running-title" className="min-w-0 space-y-3.5 rounded-lg bg-card p-5 max-xl:p-4">
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div className="space-y-1">
-        <h1 id="ops-running-title" className="text-xl font-medium">进行中</h1>
+        <h1 id="ops-running-title" className="sr-only">进行中</h1>
         <p className="text-xs text-muted-foreground">各企业已受理、还在排队或执行的审核、文件检查和资料识别，最早受理的在前。改模型前要等这里清空。</p>
       </div>
       <div className="flex items-center gap-2">

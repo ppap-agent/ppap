@@ -10,7 +10,6 @@ import {Button} from '../components/ui/button'
 import {Alert, AlertDescription} from '../components/ui/alert'
 import {ReadSkeleton} from '../components/read-skeleton'
 import {TooltipProvider} from '../components/ui/tooltip'
-import {Tabs, TabsList, TabsTrigger} from '../components/ui/tabs'
 import {DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger} from '../components/ui/dropdown-menu'
 import {Toaster} from '../components/toast'
 import {OpsUsage, go, plainClick} from './usage'
@@ -57,9 +56,14 @@ function AccountMenu({principal, onLogout}: {principal: PrincipalPublic; onLogou
 function Frame({principal, onLogout, navigation = true, page = 'usage', children}: {principal?: PrincipalPublic; onLogout?: () => void; navigation?: boolean; page?: Page; children: ReactNode}) {
   return <TooltipProvider><div className="flex min-h-dvh flex-col bg-canvas text-sm text-foreground">
     <a href="#ops-main" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:p-3 focus-visible:ring-2 focus-visible:ring-ring">跳到主要内容</a>
-    <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-7 border-b bg-card px-6 max-xl:gap-3 max-xl:px-4">
+    <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-7 border-b bg-card px-6 max-xl:gap-3 max-xl:px-4 max-md:h-auto max-md:flex-wrap max-md:gap-y-0 max-md:px-3 max-md:pt-2">
       <Brand/>
-      {principal && navigation && <nav aria-label="运营后台导航" className="min-w-0 overflow-x-auto"><Tabs value={page}><TabsList variant="line">{pages.map(item => <TabsTrigger key={item.page} value={item.page} asChild><a href={item.href} aria-current={item.page === page ? 'page' : undefined} onClick={event => {if (plainClick(event)) {event.preventDefault(); go(item.href)}}}>{item.label}</a></TabsTrigger>)}</TabsList></Tabs></nav>}
+      {/* Pages of the back office are places to go: links, the current one marked; its underline sits on the bar's edge.
+          On a phone they take a row of their own under the brand and the account, so every page stays in sight. */}
+      {principal && navigation && <nav aria-label="运营后台导航" className="min-w-0 self-stretch overflow-x-auto overflow-y-hidden max-md:order-last max-md:h-11 max-md:basis-full"><ul className="flex h-full gap-1 max-md:justify-between max-md:gap-0">{pages.map(item => <li key={item.page} className="flex">
+        <a href={item.href} aria-current={item.page === page ? 'page' : undefined} onClick={event => {if (plainClick(event)) {event.preventDefault(); go(item.href)}}}
+          className="relative flex items-center rounded-sm px-2 text-sm max-md:px-1 font-medium whitespace-nowrap text-foreground/60 transition-colors outline-none after:absolute after:inset-x-2 after:bottom-0 max-md:after:inset-x-1 after:h-0.5 after:rounded-full after:bg-foreground after:opacity-0 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=page]:text-foreground aria-[current=page]:after:opacity-100">{item.label}</a>
+      </li>)}</ul></nav>}
       {principal && onLogout && <div className="ml-auto"><AccountMenu principal={principal} onLogout={onLogout}/></div>}
     </header>
     <main id="ops-main" className="mx-auto flex w-full max-w-[90rem] min-w-0 flex-1 flex-col p-4 max-xl:p-3">{children}</main>

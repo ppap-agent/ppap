@@ -51,11 +51,20 @@ function DialogContent({
   children,
   showCloseButton = true,
   layout = "default",
+  onCloseAutoFocus,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
   layout?: "default" | "file-picker" | "page"
 }) {
+  // A dialog shown while some state holds (no trigger of its own) still hands focus back to what opened it.
+  const [opener] = React.useState(() => (typeof document === "undefined" ? null : document.activeElement))
+  const returnFocus = (event: Event) => {
+    onCloseAutoFocus?.(event)
+    if (event.defaultPrevented || !(opener instanceof HTMLElement) || opener === document.body || !opener.isConnected) return
+    event.preventDefault()
+    opener.focus()
+  }
   return (
     <DialogPortal>
       <DialogOverlay />
@@ -71,6 +80,7 @@ function DialogContent({
           className
         )}
         {...props}
+        onCloseAutoFocus={returnFocus}
       >
         {children}
         {showCloseButton && (
