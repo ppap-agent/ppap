@@ -315,13 +315,20 @@ def _drawing_check(tmp_path, project="P75", name="衬套", status=None):
     return clause_3(form, reference(workbook(tmp_path / "ref.xlsx", "原图", rows), "图纸"))
 
 
+@pytest.mark.usefixtures("frozen_uaes_proofs")
 def test_the_drawing_of_another_project_or_name_conflicts_with_the_list_cell_by_cell(tmp_path):
-    for kwargs, field, written in (({"project": "P99"}, "项目", "P99"), ({"name": "轴承"}, "零件名称", "轴承")):
+    for kwargs, field, written in (({"project": "P99"}, "项目", "P99"), ({"name": "轴承", "status": "在用"}, "零件名称", "轴承")):
         result = _drawing_check(tmp_path, **kwargs)
-        (point,) = sound(result, "item.xlsx").proof_points()
+        proof = sound(result, "item.xlsx")
+        (point,) = proof.proof_points()
         assert result.status == "NG"
         assert isinstance(point, ConflictDefect) and (point.field, point.left_role, point.right_value) == (field, "材料清单", written)
         assert (point.left_source.file_version_id, point.right_source.file_version_id) == ("item.xlsx", "counterpart")
+        if field == "零件名称":
+            (relation,) = proof.relation_checks
+            assert point.authority_side == "right" and relation.binds(point)
+        else:
+            assert point.authority_side is None and not proof.relation_checks
 
 
 def test_a_superseded_drawing_is_a_located_scope_defect_and_no_drawing_is_a_missing_document(tmp_path):

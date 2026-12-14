@@ -1065,6 +1065,10 @@ class ProofChecker:
         relation_by_id = {relation.point_id: relation for relation in relations}
         if len(relation_by_id) != len(relations):
             errors.append("duplicate_relation_checkpoint")
+        if review_of is not None:
+            frozen_authorities = {relation.point_id: relation.authority_side for relation in relations}
+            if any(relation.authority_side != frozen_authorities.get(relation.point_id) for relation in proof.relation_checks):
+                errors.append("relation_checkpoint_mismatch")
         reported_conflicts = {o.defect.point_id for o in proof.outcomes if isinstance(o, Violated) and isinstance(o.defect, ConflictDefect)}
         pending_relations = {o.gap.point_id for o in proof.outcomes if isinstance(o, Undetermined)}
         # An initial read can leave a comparison pending. A confirmed conflict needs its own finding.
@@ -1121,12 +1125,14 @@ class ProofChecker:
                 else:
                     proof = derived
             field_criteria = declared_fields(field_criteria)
-        if field_criteria is not None:
-            declarations = {field: value if isinstance(value, tuple) else (value,) for field, value in field_criteria.items()}
-            if any(isinstance(item, RelationCriterion) for values in declarations.values() for item in values):
-                for relation in proof.relation_checks:
-                    if not any(isinstance(item, RelationCriterion) and item.accepts(relation, target_version) for item in declarations.get(relation.left_role, ())):
-                        errors.append("relation_comparison_mismatch")
+        declarations = {field: value if isinstance(value, tuple) else (value,) for field, value in field_criteria.items()} if field_criteria is not None else None
+        if declarations is not None:
+            has_relation_criteria = any(isinstance(item, RelationCriterion) for values in declarations.values() for item in values)
+            for relation in proof.relation_checks:
+                if (has_relation_criteria or relation.authority_side is not None) and not any(
+                    isinstance(item, RelationCriterion) and item.accepts(relation, target_version) for item in declarations.get(relation.left_role, ())
+                ):
+                    errors.append("relation_comparison_mismatch")
             declared_checks = [check for check in checks if check.field in declarations or isinstance(check.expect, (BoundsCriterion, FutureDatesExpect))]
             for check in declared_checks:
                 available = (
@@ -1225,8 +1231,16 @@ class ProofChecker:
                         errors.append("wrong_part_source_mismatch")
             elif isinstance(point, ConflictDefect):
                 declared_relation = relation_by_id.get(point.point_id)
-                if (review_of is not None or declared_relation is not None) and (declared_relation is None or not declared_relation.binds(point)):
+                if (review_of is not None or declared_relation is not None or point.authority_side is not None) and (declared_relation is None or not declared_relation.binds(point)):
                     errors.append("relation_checkpoint_mismatch")
+                if (
+                    point.authority_side is not None
+                    and declared_relation is not None
+                    and declarations is not None
+                    and "relation_comparison_mismatch" not in errors
+                    and not any(isinstance(item, RelationCriterion) and item.accepts(declared_relation, target_version) for item in declarations.get(point.left_role, ()))
+                ):
+                    errors.append("relation_comparison_mismatch")
                 for value, source, label in point.operands():
                     if not _relation_operand_matches(point.comparison, value, source, label, originals_by_source):
                         errors.append("conflict_excerpt_mismatch")

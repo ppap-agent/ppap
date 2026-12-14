@@ -46,6 +46,8 @@ from audit.proofs import (
     NotApplicable,
     ProcessTrace,
     ReadScope,
+    RelationCheckpoint,
+    RelationCriterion,
     RequiredColumns,
     RequiredSignatures,
     SupplyDefect,
@@ -57,6 +59,7 @@ from audit.proofs import (
     observed_defect,
 )
 from audit.tools.audit_diagnostics import visual_witnesses
+from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
 from audit.tools.compare import all_of, compact, match_by_keys, missing
 from audit.tools.label_binding import bind_label
@@ -114,11 +117,13 @@ def examined(form: MaterialList, sheet, top: int, left: int, bottom: int, right:
     return sites(examined_range(form.tables, sheet, top, left, bottom, right)) or sites(fallback)
 
 
-def proof(form: MaterialList, outcomes, notes=()) -> ClauseProof:
+def proof(form: MaterialList, outcomes, notes=(), *, relation_checks: tuple[RelationCheckpoint, ...] = ()) -> ClauseProof:
     """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
     sources = tuple(form.tables.reads.sources)
     count = max(1, len(sources))
-    return ClauseProof(outcomes=distinct_points(outcomes), notes=tuple(note for note in notes if note), scope=ReadScope(total=count, checked=count, searched_sources=sources))
+    return ClauseProof(
+        outcomes=distinct_points(outcomes), notes=tuple(note for note in notes if note), scope=ReadScope(total=count, checked=count, searched_sources=sources), relation_checks=relation_checks
+    )
 
 
 def met(form: MaterialList, summary: str, notes=(), extra: tuple[EvidenceSource, ...] = ()) -> ClauseProof:
@@ -493,19 +498,23 @@ def drawing_identity(form: MaterialList, selection: DrawingIdentity) -> ClausePr
     unknown = [r["where"] for r in records if r["kind"] == "unknown" or r["kind"] == "drawing" and not r["part"]]
     lists = "；已按表头排除零件清单：" + "、".join(r["where"] for r in records if r["kind"] == "parts_list") if any(r["kind"] == "parts_list" for r in records) else ""
 
-    def mismatch(key, field, expected, actual, own, other, quote) -> Violated | Undetermined:
+    relations: list[RelationCheckpoint] = []
+
+    def mismatch(key, field, expected, actual, own, other, quote, *, criterion: RelationCriterion | None = None) -> Violated | Undetermined:
         pair = sites(own, other)
+        point_id = occurrence(key, pair)
         if expected != actual and len(pair) == 2 and (pair[0].file_version_id, pair[0].locator) != (pair[1].file_version_id, pair[1].locator) and stated(expected, pair[0]) and stated(actual, pair[1]):
-            defect: Violated | Undetermined = Violated(
-                defect=ConflictDefect(
-                    point_id=occurrence(key, pair), field=field, left_role="材料清单", right_role="候选图纸", left_value=expected, right_value=actual, left_source=pair[0], right_source=pair[1]
+            if criterion is None:
+                return Violated(
+                    defect=ConflictDefect(
+                        point_id=point_id, field=field, left_role="材料清单", right_role="候选图纸", left_value=expected, right_value=actual, left_source=pair[0], right_source=pair[1]
+                    )
                 )
-            )
-        else:
-            defect = observed_defect(
-                point_id=occurrence(key, pair), requirement=f"清单的{field}与同号图纸一致", observation=f"清单{field}“{expected}”，图纸“{actual}”", rule_quote=quote, sources=(own, other)
-            )
-        return defect
+            if pair[0].file_version_id == form.doc.file_version_id and criterion.comparison.matches(expected, actual) is False:
+                check = criterion.checkpoint(point_id, field, left=Read(expected, pair[0]), right=Read(actual, pair[1]))
+                relations.append(check)
+                return Violated(defect=check.violation())
+        return observed_defect(point_id=point_id, requirement=f"清单的{field}与同号图纸一致", observation=f"清单{field}“{expected}”，图纸“{actual}”", rule_quote=quote, sources=(own, other))
 
     same = [r for r in drawings if r["part"] == layout_id(part)]
     if not same:
@@ -581,8 +590,8 @@ def drawing_identity(form: MaterialList, selection: DrawingIdentity) -> ClausePr
     if unknown or any(not r.get("name") or not complete_designations(r["name"])[1] for r in usable):
         return undecided(form, "drawing-name-unread", "图纸名称", "候选图纸身份或完整名称边界未读全，不能判为名称不一致。")
     names = "；".join(f"{r['where']}：{r['name']}" for r in usable)
-    outcomes = [mismatch("designation", "零件名称", name, r["name"], name_site, r.get("sites", {}).get("name"), DRAWING_FIELDS) for r in usable]
-    return proof(form, outcomes, (f"零件名称不一致：同项目、同号图纸名称“{names}”，清单名称“{name}”",))
+    outcomes = [mismatch("designation", "零件名称", name, r["name"], name_site, r.get("sites", {}).get("name"), DRAWING_FIELDS, criterion=selection.comparison) for r in usable]
+    return proof(form, outcomes, (f"零件名称不一致：同项目、同号图纸名称“{names}”，清单名称“{name}”",), relation_checks=tuple(relations))
 
 
 def process_trace(form: MaterialList, selection: ProcessTrace) -> ClauseProof:

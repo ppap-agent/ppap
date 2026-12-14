@@ -50,6 +50,7 @@ from audit.proofs import (
     PointOutcome,
     ProcessLimits,
     ReadScope,
+    RelationCheckpoint,
     ResultsOrPlan,
     Undetermined,
     Violated,
@@ -835,6 +836,7 @@ def complete_key_agreement(read: ReportTableReads, requirement: DrawingCoverage)
             return table_unread(read, "drawing-declared", "图纸的特殊特性标注表", "图纸原件未声明可逐项核对的全量特殊特性标注表。")
         incomplete, count = list(unresolved), 0
         outcomes: list[PointOutcome] = []
+        relations: list[RelationCheckpoint] = []
         said: list[str] = []
         sheet_units = read.declared_units(sheet, header_row - 1) if header_row > 1 else ()
         rows = []
@@ -944,6 +946,9 @@ def complete_key_agreement(read: ReportTableReads, requirement: DrawingCoverage)
                                 ("图纸", _plain(x[1]), left[0] if left else None),
                                 ("研究页", _plain(y[1]), right[0] if right else None),
                                 (*left[1:], *right[1:]),
+                                criterion=requirement.comparison,
+                                target_version=read.doc.file_version_id,
+                                relations=relations,
                             )
                         )
                 if open_fields:
@@ -952,7 +957,7 @@ def complete_key_agreement(read: ReportTableReads, requirement: DrawingCoverage)
         [_gap("drawing-items", "图纸的定量特殊特性", "未找到可逐项核实的定量产品特殊特性。")] if not count else []
     )
     if any(isinstance(outcome, Violated) for outcome in outcomes):
-        return table_proof(read, [*outcomes, *open_items], (*said, "目录记录不代替研究页，不按相同上下限替代逐项比较"))
+        return table_proof(read, [*outcomes, *open_items], (*said, "目录记录不代替研究页，不按相同上下限替代逐项比较"), relation_checks=tuple(relations))
     if outcomes or open_items:
         return table_proof(read, [*outcomes, *open_items])
     return table_met(read, f"图纸列明的{count}项定量特殊特性均有独立研究页及实测指数；名义值（去直径符号）、上公差和带符号的下公差逐项相同。")

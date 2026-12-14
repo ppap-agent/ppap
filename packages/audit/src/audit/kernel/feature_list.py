@@ -49,6 +49,8 @@ from audit.proofs import (
     NotApplicable,
     PointOutcome,
     ReadScope,
+    RelationCheckpoint,
+    RelationCriterion,
     ScopeDefect,
     SignedHeader,
     SupplyDefect,
@@ -58,6 +60,7 @@ from audit.proofs import (
     Violated,
 )
 from audit.tools.audit_diagnostics import visual_witnesses
+from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.part_consensus import has_batch_part_consensus
@@ -175,6 +178,7 @@ def proof(
     passed: str = "",
     notes: tuple[str, ...] = (),
     questions: tuple[FactQuestion, ...] = (),
+    relation_checks: tuple[RelationCheckpoint, ...] = (),
 ) -> ClauseProof:
     receipts = tuple(form.tables.reads.sources)
     if not outcomes:
@@ -185,6 +189,7 @@ def proof(
         notes=notes,
         fact_questions=questions,
         scope=ReadScope(total=len(outcomes), checked=len(outcomes) - len(gaps), unread=gaps, searched_sources=receipts),
+        relation_checks=relation_checks,
     )
 
 
@@ -203,6 +208,9 @@ def conflict_or_scope(
     fallback: tuple[EvidenceSource, ...],
     *,
     extra: tuple[EvidenceSource, ...] = (),
+    criterion: RelationCriterion | None = None,
+    target_version: str | None = None,
+    relations: list[RelationCheckpoint] | None = None,
 ) -> Violated:
     def operand(value: str, receipts: tuple[EvidenceSource, ...]) -> EvidenceSource | None:
         return next((receipt for receipt in receipts if "".join(value.split()) in "".join(receipt.excerpt.split())), None)
@@ -210,19 +218,26 @@ def conflict_or_scope(
     first, second = operand(left_value, left), operand(right_value, right)
     sources = tuple(dict.fromkeys((*left, *right, *extra)))
     if first and second and left_value.strip() and right_value.strip() and (first.file_version_id, first.locator) != (second.file_version_id, second.locator) and left_value != right_value:
-        return Violated(
-            defect=ConflictDefect(
-                point_id=point_id,
-                field=field,
-                left_role=left_role,
-                right_role=right_role,
-                left_value=left_value,
-                right_value=right_value,
-                left_source=first,
-                right_source=second,
-                extra_sources=tuple(source for source in sources if source not in (first, second)),
+        extra_sources = tuple(source for source in sources if source not in (first, second))
+        if criterion is None:
+            return Violated(
+                defect=ConflictDefect(
+                    point_id=point_id,
+                    field=field,
+                    left_role=left_role,
+                    right_role=right_role,
+                    left_value=left_value,
+                    right_value=right_value,
+                    left_source=first,
+                    right_source=second,
+                    extra_sources=extra_sources,
+                )
             )
-        )
+        if second.file_version_id == target_version and criterion.comparison.matches(left_value, right_value) is False:
+            check = criterion.checkpoint(point_id, field, left=Read(left_value, first), right=Read(right_value, second))
+            if relations is not None:
+                relations.append(check)
+            return Violated(defect=check.violation(extra_sources=extra_sources))
     return scope_defect(point_id, requirement, observation, quote, sources or fallback)
 
 
@@ -669,6 +684,7 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
     failures: list[str] = []
     sources: list[tuple[str, list[Any]]] = []
     outcomes: list[PointOutcome] = []
+    relations: list[RelationCheckpoint] = []
     identities: list[tuple[str, str, tuple[EvidenceSource, ...]]] = []
     mismatched: list[str] = []
     same_plans, same_drawings, possible_draw = 0, 0, False
@@ -817,6 +833,7 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
             yield "图纸", data
 
     for _kind, data in compared():
+        criterion = next((item for item in selection.comparisons if item.left_role == _kind), None)
         this_source = set()
         for j, feature in enumerate(data):
             matches = matching_indices(feature, items, key=pair_keys, tie_break=position_key)
@@ -875,6 +892,9 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
                         actual,
                         original_receipts(form),
                         extra=(*keys, *row_sources),
+                        criterion=criterion,
+                        target_version=form.doc.file_version_id,
+                        relations=relations,
                     )
                 )
             elif normalized(feature.mark) != normalized(f.mark):
@@ -913,5 +933,5 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
     if unread_drawings:
         outcomes.append(unread(form, "drawings-unchecked", "同号图纸", unread_drawings))
     if outcomes:
-        return proof(form, outcomes, notes=(summary, *failures[:5]))
+        return proof(form, outcomes, notes=(summary, *failures[:5]), relation_checks=tuple(relations))
     return proof(form, outcomes, passed=summary + f"清单{len(active) - len(skipped)}项与已读对端双向覆盖，类别符号一致。")

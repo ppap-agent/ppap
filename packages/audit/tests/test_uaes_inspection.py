@@ -291,6 +291,7 @@ def test_same_number_drawing_inscription_compares_the_report_specification(tmp_p
     assert result.status == status, result.suggestions
     checked = sound(result, report, drawing_group(pdf_path))
     (relation,) = checked.relation_checks
+    assert relation.authority_side == "left"
     assert (relation.point_id, relation.left_value, relation.right_value, relation.comparison) == ("specification:1", inscription, "10±0.2", "specification")
     points = checked.proof_points()
     if status == "PASS":
@@ -301,7 +302,7 @@ def test_same_number_drawing_inscription_compares_the_report_specification(tmp_p
         assert isinstance(point, UnreadGap) and point.point_id == relation.point_id
         return
     assert isinstance(point, ConflictDefect) and point.point_id == "specification:1"
-    assert point.comparison == "specification"
+    assert point.comparison == "specification" and point.authority_side == "left" and relation.binds(point)
     assert (point.left_role, point.left_value, point.right_role, point.right_value) == ("气泡图", "10±0.5", "检验报告", "10±0.2")
     assert (point.left_source.file_version_id, point.left_source.locator.kind, point.left_source.locator.page) == ("drawing", "pdf_page", 1)
     assert (point.right_source.file_version_id, point.right_source.locator.cell) == (report.name, "B3")
@@ -357,6 +358,7 @@ def test_a_title_block_for_another_part_is_a_conflict_between_the_two_originals(
     assert result.status == "NG", result.suggestions
     (point,) = sound(result, report, drawing_group(pdf_path)).proof_points()
     assert isinstance(point, ConflictDefect) and (point.point_id, point.left_value, point.right_value) == ("part", "A1", "B2")
+    assert point.authority_side is None
 
 
 def test_a_dimension_conflict_does_not_discharge_another_unread_tolerance(tmp_path, monkeypatch):

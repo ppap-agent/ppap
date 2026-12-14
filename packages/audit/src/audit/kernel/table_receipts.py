@@ -2,13 +2,30 @@
 
 from collections.abc import Iterable
 
+from audit.checker_core import _contains_excerpt
 from audit.checker_lib.uaes.table_read import MissingDocument, TableRead
 from audit.checker_lib.uaes.tables import TableFacts
 from audit.clauses import PreparedProof
 from audit.contracts import EvidenceDiagnostic, EvidenceSource
 from audit.fact_questions import FactQuestion
 from audit.models import ExcelCell, PdfBlock, PdfCell, PdfPage
-from audit.proofs import ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, SupplyDefect, Undetermined, UnreadGap, Violated, distinct_points, observed_defect
+from audit.proofs import (
+    ClauseProof,
+    ConflictDefect,
+    Met,
+    NotApplicable,
+    PointOutcome,
+    ReadScope,
+    RelationCheckpoint,
+    RelationCriterion,
+    SupplyDefect,
+    Undetermined,
+    UnreadGap,
+    Violated,
+    distinct_points,
+    observed_defect,
+)
+from audit.tools.audit_ir import Read
 from audit.tools.read import decimal_value
 from audit.tools.scan_transcription import UNREADABLE, page_span
 
@@ -132,6 +149,10 @@ def observed_conflict(
     left: tuple[str, str, EvidenceSource | None],
     right: tuple[str, str, EvidenceSource | None],
     extra: tuple[EvidenceSource, ...] = (),
+    *,
+    criterion: RelationCriterion | None = None,
+    target_version: str | None = None,
+    relations: list[RelationCheckpoint] | None = None,
 ) -> Violated | Undetermined:
     """Two written values that disagree are a conflict only when each cell shows its own value; otherwise a scope defect on both."""
     (left_role, left_value, left_source), (right_role, right_value, right_source) = left, right
@@ -139,6 +160,8 @@ def observed_conflict(
     def shown(value: str, source: EvidenceSource | None) -> bool:
         """Whether the host will find ``value`` written in the cited cell, as it checks a conflict's two sides."""
         if source is None or source.kind != "structure" or not value.strip():
+            return False
+        if criterion is not None and not _contains_excerpt(value, source.excerpt):
             return False
         if isinstance(source.locator, ExcelCell):
             expected, found = decimal_value(value), decimal_value(source.excerpt)
@@ -155,19 +178,27 @@ def observed_conflict(
         and left_role != right_role
         and left_value != right_value
     ):
-        return Violated(
-            defect=ConflictDefect(
-                point_id=point_id,
-                field=field,
-                left_role=left_role,
-                right_role=right_role,
-                left_value=left_value,
-                right_value=right_value,
-                left_source=left_source,
-                right_source=right_source,
-                extra_sources=tuple(source for source in extra if source not in (left_source, right_source)),
+        extra_sources = tuple(source for source in extra if source not in (left_source, right_source))
+        if criterion is None:
+            return Violated(
+                defect=ConflictDefect(
+                    point_id=point_id,
+                    field=field,
+                    left_role=left_role,
+                    right_role=right_role,
+                    left_value=left_value,
+                    right_value=right_value,
+                    left_source=left_source,
+                    right_source=right_source,
+                    extra_sources=extra_sources,
+                )
             )
-        )
+        target = left_source if criterion.target_side == "left" else right_source
+        if target.file_version_id == target_version and criterion.comparison.matches(left_value, right_value) is False:
+            check = criterion.checkpoint(point_id, field, left=Read(left_value, left_source), right=Read(right_value, right_source))
+            if relations is not None:
+                relations.append(check)
+            return Violated(defect=check.violation(extra_sources=extra_sources))
     return observed_defect(point_id, requirement, observation, quote, (left_source, right_source, *extra))
 
 
@@ -175,7 +206,14 @@ def table_gap(point_id: str, label: str, reason: str, sources: Iterable[Evidence
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=tuple(dict.fromkeys(source for source in sources if source is not None))))
 
 
-def table_proof(read: TableRead, outcomes: Iterable[PointOutcome], notes: Iterable[str] = (), questions: Iterable[FactQuestion | None] = ()) -> ClauseProof:
+def table_proof(
+    read: TableRead,
+    outcomes: Iterable[PointOutcome],
+    notes: Iterable[str] = (),
+    questions: Iterable[FactQuestion | None] = (),
+    *,
+    relation_checks: tuple[RelationCheckpoint, ...] = (),
+) -> ClauseProof:
     """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
     observed = tuple(outcomes)
     chosen = distinct_points(pending_outcomes(observed)) or (table_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。"),)
@@ -187,6 +225,7 @@ def table_proof(read: TableRead, outcomes: Iterable[PointOutcome], notes: Iterab
         notes=tuple(dict.fromkeys(note.strip() for note in notes if note and note.strip())),
         scope=ReadScope(total=count, checked=count, unread=gaps, searched_sources=sources),
         fact_questions=tuple(question for question in questions if question is not None),
+        relation_checks=relation_checks,
     )
 
 

@@ -391,21 +391,23 @@ class ValueComparison(StrEnum):
 
 @dataclass(frozen=True, kw_only=True)
 class RelationCriterion:
-    """Ordered roles, the target document's side and the comparison selected by the clause."""
+    """Ordered roles, target and optional baseline sides, and the clause's comparison."""
 
     left_role: str
     right_role: str
     target_side: Literal["left", "right"]
     comparison: ValueComparison
     merge_scope: MergeScope = "clause"
+    authority_side: Literal["left", "right"] | None = None
 
     def accepts(self, relation: RelationCheckpoint, target_version: str) -> bool:
         target = relation.left_source if self.target_side == "left" else relation.right_source
-        return target.file_version_id == target_version and (relation.left_role, relation.right_role, relation.comparison, relation.merge_scope) == (
+        return target.file_version_id == target_version and (relation.left_role, relation.right_role, relation.comparison, relation.merge_scope, relation.authority_side) == (
             self.left_role,
             self.right_role,
             self.comparison,
             self.merge_scope,
+            self.authority_side,
         )
 
     def checkpoint(self, point_id: str, field: str, *, left: Read[str], right: Read[str]) -> RelationCheckpoint:
@@ -414,6 +416,7 @@ class RelationCriterion:
             field=field,
             comparison=self.comparison,
             merge_scope=self.merge_scope,
+            authority_side=self.authority_side,
             left_role=self.left_role,
             right_role=self.right_role,
             left_value=left.raw,
@@ -434,6 +437,7 @@ class RelationCheckpoint(Artifact):
     merge_scope: MergeScope = "clause"
     field: _Text
     comparison: ValueComparison = ValueComparison.TEXT
+    authority_side: Literal["left", "right"] | None = None
     left_role: _Text
     right_role: _Text
     left_value: _Text
@@ -457,7 +461,7 @@ class RelationCheckpoint(Artifact):
     def binds(self, defect: ConflictDefect) -> bool:
         def binding(pair: RelationCheckpoint) -> tuple:
             sites = tuple((value, source.location_key, label) for value, source, label in pair.operands())
-            return pair.point_id, pair.field, pair.comparison, pair.merge_scope, pair.left_role, pair.right_role, sites
+            return pair.point_id, pair.field, pair.comparison, pair.merge_scope, pair.authority_side, pair.left_role, pair.right_role, sites
 
         return binding(self) == binding(defect)
 
@@ -1332,6 +1336,7 @@ class DirectoryCoverage:
 class DrawingCoverage:
     document_types: tuple[str, ...]
     metrics: tuple[str, ...]
+    comparison: RelationCriterion = RelationCriterion(left_role="图纸", right_role="研究页", target_side="right", authority_side="left", comparison=ValueComparison.TEXT)
 
 
 @dataclass(frozen=True)
@@ -1511,6 +1516,7 @@ class DrawingIdentity:
     number: tuple[str, ...]
     name: tuple[str, ...]
     drawings: tuple[str, ...]
+    comparison: RelationCriterion = RelationCriterion(left_role="材料清单", right_role="候选图纸", target_side="left", authority_side="right", comparison=ValueComparison.TEXT)
 
 
 @dataclass(frozen=True)
@@ -1664,6 +1670,10 @@ class FeatureMatching:
     names: tuple[str, ...]
     ordinary: frozenset[str]
     levels: Mapping[str, str]
+    comparisons: tuple[RelationCriterion, ...] = (
+        RelationCriterion(left_role="图纸", right_role="清单", target_side="right", authority_side="left", comparison=ValueComparison.TEXT),
+        RelationCriterion(left_role="PGQP1", right_role="清单", target_side="right", authority_side="left", comparison=ValueComparison.TEXT),
+    )
 
 
 @dataclass(frozen=True)
@@ -2531,6 +2541,10 @@ def declared_fields(plan: BoundObligation) -> Mapping[str, FieldCriterion] | Non
         return plan.fields
     if isinstance(plan, IndexedDrawing) and plan.comparison is not None:
         return {plan.comparison.left_role: plan.comparison}
+    if isinstance(plan, (DrawingCoverage, DrawingIdentity)):
+        return {plan.comparison.left_role: (plan.comparison,)}
+    if isinstance(plan, FeatureMatching):
+        return {item.left_role: (item,) for item in plan.comparisons}
     if isinstance(plan, RiskScores):
         return {f"初始{letter}": plan.bounds for letter in plan.roles.values()}
     if isinstance(plan, PlanCounterparts):

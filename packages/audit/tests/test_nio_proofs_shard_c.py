@@ -638,6 +638,9 @@ def test_n03_containment_uses_the_complete_field_from_each_original(chain, side,
     _change(chain, "N04", {"J3": "每班末件"})
     proof = _verify("N03:10", chain, "NG")
     (conflict,) = [check for check in proof.relation_checks if check.evaluate() is False]
+    assert conflict.authority_side is None
+    (defect,) = [point for point in proof.proof_points() if point.point_id == conflict.point_id]
+    assert isinstance(defect, ConflictDefect) and defect.authority_side is None and conflict.binds(defect)
     assert (conflict.left_source.locator.cell, conflict.right_source.locator.cell) == ("I11", "J3")
     if side == "both":
         shortened = conflict.model_copy(update={"left_value": "每班", "right_value": "每班", "comparison": ValueComparison.TEXT})

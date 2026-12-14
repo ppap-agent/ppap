@@ -207,10 +207,12 @@ def test_exact_spec_uses_fields_not_derived_endpoints(tmp_path):
             assert "图纸" in pt.observation and "研究页" in pt.observation
         else:
             assert (pt.left_role, pt.right_role) == ("图纸", "研究页")
+            assert pt.authority_side == "left"
             assert pt.left_source.file_version_id == drawing.stem and pt.right_source.file_version_id == path.name
             assert pt.left_source.locator.cell in {"C3", "D3", "E3"} and pt.right_source.locator.cell in {"B1", "B2"}
-    assert {pt.field for pt in points if isinstance(pt, ConflictDefect)} <= {"阀芯外径：名义值", "阀芯外径：上公差", "阀芯外径：下公差"}
+    assert {pt.field for pt in points if isinstance(pt, ConflictDefect)} == {"阀芯外径：名义值", "阀芯外径：上公差"}
     assert {pt.point_id for pt in points if isinstance(pt, ScopeDefect)} == {"阀芯外径/下公差"}
+    assert set(result.proof.relation_checks) == {pt.checkpoint() for pt in points if isinstance(pt, ConflictDefect)}
 
     assert any(s.file_version_id == drawing.stem for s in result.evidence.sources)
 
