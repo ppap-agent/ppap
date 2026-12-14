@@ -33,6 +33,7 @@ def identity(chosen):
         "coding_model": chosen.model,
         "revision": chosen.revision,
         "deployment": hashlib.sha256(chosen.base_url.encode()).hexdigest(),
+        "coding_effort": "medium",
     }
 
 

@@ -52,8 +52,7 @@ function failureText(failure: Failure): ReactNode {
   const fields = (failure.fields || []).map(name => fieldNames[name] || name).join('、')
   switch (failure.code) {
     case 'reauthentication_required': return '修改企业模型要在 30 分钟内登录过。请重新登录后再保存，重新登录后需要重新填写。'
-    case 'tenant_model_conflict': return '这家企业的模型刚被修改过，这次没有保存。请刷新后在最新的设置上重新修改。'
-    case 'tenant_work_unfinished': return <>这家企业还有 {failure.unfinished ?? 0} 项已受理、没处理完的审核或文件检查，现在改会让它们失败，这次没有保存。等它们处理完再改（<Running/>）。</>
+    case 'tenant_work_unfinished': return <>这家企业还有已受理还没处理完的审核和文件检查 {failure.unfinished ?? 0} 项，现在改会让它们失败，这次没有保存。等它们处理完再改（<Running/>）。</>
     case 'tenant_model_unchanged': return '和当前设置相同，没有需要保存的改动。'
     case 'tenant_model_key_required': return '请填写密钥：新设或换端点时都要重新填写。'
     case 'model_endpoint_not_allowed': return '这个端点不在模型端点白名单里。'
@@ -61,7 +60,7 @@ function failureText(failure: Failure): ReactNode {
     case 'invalid_model_model': return `这些模型名不能用：${fields}。`
     case 'invalid_reasoning_effort': return `这些推理强度不能用：${fields}。`
     case 'invalid_model_credential': return '密钥不能用：不能含空格或中文等字符。'
-    case 'model_check_failed': return `用这套配置调用${(failure.models || []).map(model => ({text: '文本模型', vision: '识图模型'} as Record<string, string>)[model] || model).join('、')}没有成功，没有保存。请核对端点、模型和密钥。`
+    case 'model_check_failed': return `用这套配置调用${(failure.models || []).map(model => ({text: '文本模型', vision: '识图模型'} as Record<string, string>)[model] || model).join('、')}没有成功，没有保存。请核对端点、模型、推理强度和密钥。`
     case 'tenant_not_found': return '没有这家企业：企业要先有人用飞书登录过 PPAP。'
     case 'model_credential_encryption_unavailable': return '服务缺少加密主密钥，不能保存密钥。'
     case 'web_session_required': case 'platform_operator_required': return '只有平台运营人员在网页登录后可以修改。'
@@ -87,6 +86,7 @@ export function TenantModels({endpoints, onDenied}: {endpoints: string[]; onDeni
   const own = new Set((data?.models || []).map(row => row.tenant_key))
   const free = (data?.tenants || []).filter(tenant => !own.has(tenant.tenant_key))
   const done = (message: string) => {setEditing(null); setRemoving(null); showToast(message); reload()}
+  const stale = () => done('这家企业的自带模型刚被别人改过，这次没有保存。已载入最新的设置，请重新操作。')
   return <section aria-label="企业自带模型" className="min-w-0 space-y-2.5">
     <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-base font-medium">企业自带模型</h2>{data && <Button size="sm" variant="outline" disabled={!free.length} onClick={() => setEditing({})}>为企业设置自带模型</Button>}</div>
     <p className="text-xs text-muted-foreground">设置后，这家企业的审核、文件检查和识别都用它自己的端点、密钥和模型，不再用平台模型，照常扣点；删除后回到平台模型。这家企业还有没处理完的工作时不能修改或删除。</p>
@@ -103,8 +103,8 @@ export function TenantModels({endpoints, onDenied}: {endpoints: string[]; onDeni
         <TableCell className="align-top text-right"><Button size="sm" variant="ghost" onClick={() => setEditing({model})}>修改</Button><Button size="sm" variant="ghost" onClick={() => setRemoving(model)}>删除</Button></TableCell>
       </TableRow>)}</TableBody>
     </Table></div> : <p className="rounded-md bg-muted px-3.5 py-3 text-sm text-muted-foreground">还没有企业设置自带模型，各企业都用平台模型。</p>)}
-    {editing && data && <ModelDialog model={editing.model} tenants={free} endpoints={endpoints} onClose={() => setEditing(null)} onSaved={saved => done(`已保存${tenantLabel(saved)}的自带模型，它之后受理的工作用这套模型。`)}/>}
-    {removing && <RemoveDialog model={removing} onClose={() => setRemoving(null)} onRemoved={() => done(`已删除${tenantLabel(removing)}的自带模型，它之后受理的工作用平台模型。`)}/>}
+    {editing && data && <ModelDialog model={editing.model} tenants={free} endpoints={endpoints} onClose={() => setEditing(null)} onStale={stale} onSaved={saved => done(`已保存${tenantLabel(saved)}的自带模型，它之后受理的工作用这套模型。`)}/>}
+    {removing && <RemoveDialog model={removing} onClose={() => setRemoving(null)} onStale={stale} onRemoved={() => done(`已删除${tenantLabel(removing)}的自带模型，它之后受理的工作用平台模型。`)}/>}
   </section>
 }
 
@@ -119,7 +119,7 @@ function EffortField({use, label, value, onValue}: {use: Use; label: string; val
 }
 
 /** Set an enterprise's own model, or change it: a new key is confirmed once more; without one the current key stays. */
-function ModelDialog({model, tenants, endpoints, onClose, onSaved}: {model?: Model; tenants: Tenant[]; endpoints: string[]; onClose: () => void; onSaved: (saved: Model) => void}) {
+function ModelDialog({model, tenants, endpoints, onClose, onStale, onSaved}: {model?: Model; tenants: Tenant[]; endpoints: string[]; onClose: () => void; onStale: () => void; onSaved: (saved: Model) => void}) {
   const [tenant, setTenant] = useState(model?.tenant_key || '')
   const [endpoint, setEndpoint] = useState(model?.base_url || (endpoints.length === 1 ? endpoints[0] : ''))
   const [names, setNames] = useState({text: model?.models.text || '', vision: model && model.models.vision !== model.models.text ? model.models.vision : '', coding: model && model.models.coding !== model.models.text ? model.models.coding : ''})
@@ -140,6 +140,7 @@ function ModelDialog({model, tenants, endpoints, onClose, onSaved}: {model?: Mod
     } catch (cause) {
       const refusal = cause as Failure
       if (refusal.code === 'secret_confirmation_required') setConfirm(true)
+      else if (refusal.code === 'tenant_model_conflict') onStale()
       else setFailure(refusal)
     } finally {setBusy(false)}
   }
@@ -180,12 +181,12 @@ function ModelDialog({model, tenants, endpoints, onClose, onSaved}: {model?: Mod
   </Dialog>
 }
 
-function RemoveDialog({model, onClose, onRemoved}: {model: Model; onClose: () => void; onRemoved: () => void}) {
+function RemoveDialog({model, onClose, onStale, onRemoved}: {model: Model; onClose: () => void; onStale: () => void; onRemoved: () => void}) {
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState<Failure | null>(null)
   async function remove() {
     setBusy(true); setFailure(null)
     try {await send(`/ops/tenant-models/${encodeURIComponent(model.tenant_key)}`, 'DELETE', {base_revision: model.revision}); onRemoved()}
-    catch (cause) {setFailure(cause as Failure)}
+    catch (cause) {if ((cause as Failure).code === 'tenant_model_conflict') onStale(); else setFailure(cause as Failure)}
     finally {setBusy(false)}
   }
   return <Dialog open onOpenChange={open => {if (!open && !busy) onClose()}}>

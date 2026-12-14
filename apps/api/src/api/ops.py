@@ -21,6 +21,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from product.feishu_usage import OPEN_API, FeishuUsageError, tenant_access_token
 from product.logs import emit
@@ -152,6 +154,13 @@ def register_ops_routes(app: FastAPI, store: Any, settings: Settings, session_of
     names = TenantNames(http, settings, store)
     register_ops_config_routes(app, store, settings, session_of, names)
     register_ops_model_routes(app, store, settings, session_of, names)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_refused(request: Request, error: RequestValidationError):
+        # The back office's writes carry keys: their refusals name the fields, never the values sent.
+        if request.url.path.startswith("/ops/"):
+            return JSONResponse({"detail": [{key: value for key, value in item.items() if key not in ("input", "ctx")} for item in error.errors()]}, status_code=422)
+        return await request_validation_exception_handler(request, error)
 
     @app.get("/ops/usage", response_model=wc.OpsUsageOverview)
     async def ops_usage(request: Request) -> JSONResponse:

@@ -1,6 +1,7 @@
 """A tenant uses its own key when it has one, otherwise the platform models; never a silent swap."""
 
 import hashlib
+import json
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -154,6 +155,34 @@ def test_each_use_runs_at_the_enterprises_effort_and_deep_freezes_it():
     for efforts in ({"text": "huge"}, {"coding": "none"}, {"coding": "minimal"}):
         with pytest.raises(ModelCredentialError, match="invalid_reasoning_effort"):
             store.candidate(tenant, SecretStr("k"), base_url=ENDPOINT, text_model="m", efforts=efforts)
+
+
+def test_acceptance_freezes_and_the_gateway_binds_an_enterprises_identity():
+    from agent.execution.gateway import Grants
+    from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
+    from audit.standard_suites import predefined_directory_suites
+
+    product = Product(settings())
+    store = TenantModelStore(product)
+    tenant = str(uuid4())
+    product.put(store, tenant, "tenant-key", text_model="tenant-text", efforts={"coding": "high"})
+    suite = next(item for item in predefined_directory_suites() if item.source_path == "uaes/U13")
+    binding = RuleBinding(suite.suite_key, checker_digest(suite.program_files), suite.entrypoints)
+
+    def freeze(identity):
+        source = FrozenInput("target", "0" * 64, "target", "target.png")
+        target = FrozenTarget("target", suite.revision_digest, suite.suite_key, suite.revision_digest, json.loads(suite.files["rules.json"]), binding)
+        return ExecutionSnapshot("tenant", "initiator", (source,), (target,), "runtime", "library", identity)
+
+    grants = Grants("inert-default", require_binding=True)
+    for identity in (store.selection(tenant).identity, platform_selection().identity):
+        assert freeze(identity).model_identity == identity
+        with grants.bind(uuid4(), identity, lambda purpose: None):
+            pass
+    with pytest.raises(ValueError, match="invalid_model_identity"):
+        freeze(store.selection(tenant).identity | {"api_key": "x"})
+    with pytest.raises(ModelUnavailable), grants.bind(uuid4(), store.selection(tenant).identity | {"api_key": "x"}, lambda purpose: None):
+        pass
 
 
 def test_without_a_new_key_the_current_one_stays_for_the_same_endpoint_only():

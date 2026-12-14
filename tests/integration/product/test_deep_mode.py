@@ -76,7 +76,16 @@ class ControlledCoreGuest:
     "identity",
     [
         {"source": "platform", "provider": "responses-compatible", "model": "unavailable", "vision_model": "unavailable", "coding_model": "unavailable", "revision": "0" * 64, "deployment": "0" * 64},
-        {"source": "tenant", "provider": "responses-compatible", "model": "text-model", "vision_model": "vision-model", "coding_model": "coding-model", "revision": "a" * 64, "deployment": "b" * 64},
+        {
+            "source": "tenant",
+            "provider": "responses-compatible",
+            "model": "text-model",
+            "vision_model": "vision-model",
+            "coding_model": "coding-model",
+            "revision": "a" * 64,
+            "deployment": "b" * 64,
+            "coding_effort": "medium",
+        },
     ],
     ids=["platform-unconfigured", "tenant-key"],
 )

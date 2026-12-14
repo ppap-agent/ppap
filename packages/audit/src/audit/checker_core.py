@@ -56,8 +56,9 @@ from audit.tools.compare import FieldLabel, compact, inline_field_value
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 _ENTRYPOINT = re.compile(r"^[a-zA-Z_]\w*:[a-zA-Z_]\w*$")
 
-# The non-secret identity of the models an operation froze.
-MODEL_IDENTITY_KEYS = frozenset({"source", "provider", "model", "vision_model", "coding_model", "revision", "deployment"})
+# The non-secret identity of the models an operation froze. Only an enterprise's own model names its Deep effort.
+OPTIONAL_MODEL_IDENTITY_KEYS = frozenset({"coding_effort"})
+MODEL_IDENTITY_KEYS = frozenset({"source", "provider", "model", "vision_model", "coding_model", "revision", "deployment"}) | OPTIONAL_MODEL_IDENTITY_KEYS
 
 
 def _json(value: Any) -> bytes:

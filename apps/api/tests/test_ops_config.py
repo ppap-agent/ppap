@@ -500,13 +500,17 @@ def probe():
     """The model check an enterprise's setting goes through, recording what it was given; it answers `failing`."""
     seen: list[dict] = []
     failing: list[str] = []
+    # Run while the check runs: after the setting was read, before it is written.
+    meanwhile: list = []
 
     def check(accesses):
         seen.append({purpose: (access.base_url, access.model, access.reasoning_effort, access.source, access.api_key.get_secret_value()) for purpose, access in accesses.items()})
+        while meanwhile:
+            meanwhile.pop(0)()
         return list(failing)
 
     with patch("product.model_check.check_capabilities", check):
-        yield seen, failing
+        yield seen, failing, meanwhile
 
 
 def _put_model(client, tenant_key: str, **body) -> httpx.Response:
@@ -515,7 +519,7 @@ def _put_model(client, tenant_key: str, **body) -> httpx.Response:
 
 def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_each(ops, probe, caplog):
     client, sign_in, _, store, settings, _ = ops
-    seen, _ = probe
+    seen, _, _ = probe
     alice, carol = store.principal_for_fixture("alice"), store.principal_for_fixture("carol")
     sign_in("alice")
     # A new key is confirmed once more; until then nothing is tried or stored.
@@ -578,10 +582,10 @@ def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_ea
     _no_plaintext(caplog.text, created.text, changed.text, deleted.text, client.get("/ops/tenant-models").text)
 
 
-def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, probe):
+def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, probe, caplog):
     client, sign_in, _, store, settings, _ = ops
-    seen, failing = probe
-    carol = store.principal_for_fixture("carol")
+    seen, failing, meanwhile = probe
+    alice, carol = store.principal_for_fixture("alice"), store.principal_for_fixture("carol")
     with connect(settings, "migrator") as conn:
         running = _audit(conn, carol, "running", ("控制计划.xlsx",), minutes_ago=3, job="leased")
         _model_job(conn, carol, "queued", "材料报告.pdf", minutes_ago=1)
@@ -592,17 +596,51 @@ def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, 
     failing.append("vision")
     failed = _put_model(client, "isolated-dev-a", api_key=TENANT_KEY, confirm_key=True)
     assert (failed.status_code, failed.json()) == (422, {"error": "model_check_failed", "models": ["vision"]})
-    assert client.get("/ops/tenant-models").json()["changes"] == []
     failing.clear()
+
+    # Work accepted while the new setting is tried still holds the write back: the write checks again under the intake lock.
+    def accepted():
+        with connect(settings, "migrator") as conn:
+            _model_job(conn, alice, "queued", "尺寸报告.pdf", minutes_ago=0)
+
+    meanwhile.append(accepted)
+    late = _put_model(client, "isolated-dev-a", api_key=TENANT_KEY, confirm_key=True)
+    assert (late.status_code, late.json()) == (409, {"error": "tenant_work_unfinished", "unfinished": 1})
+    assert client.get("/ops/tenant-models").json()["changes"] == [] and store.model_identity(alice.tenant_id)["source"] == "platform"
+    with connect(settings, "migrator") as conn:
+        conn.execute("UPDATE engine.jobs SET status = 'succeeded' WHERE tenant_id = %s", (alice.tenant_id,))
     own = _put_model(client, "isolated-dev-a", api_key=TENANT_KEY, confirm_key=True)
     assert own.status_code == 200, own.text
-    removal = client.request("DELETE", "/ops/tenant-models/isolated-dev-a", json={"base_revision": own.json()["model"]["revision"]})
-    assert removal.status_code == 200
+    revision = own.json()["model"]["revision"]
+    # Removal waits the same way.
+    with connect(settings, "migrator") as conn:
+        _model_job(conn, alice, "queued", "材料报告.pdf", minutes_ago=0)
+    held = client.request("DELETE", "/ops/tenant-models/isolated-dev-a", json={"base_revision": revision})
+    assert (held.status_code, held.json()) == (409, {"error": "tenant_work_unfinished", "unfinished": 1})
+    assert store.model_identity(alice.tenant_id)["source"] == "tenant"
+    with connect(settings, "migrator") as conn:
+        conn.execute("UPDATE engine.jobs SET status = 'succeeded' WHERE tenant_id = %s", (alice.tenant_id,))
+    assert client.request("DELETE", "/ops/tenant-models/isolated-dev-a", json={"base_revision": revision}).status_code == 200
     with connect(settings, "migrator") as conn:
         conn.execute("UPDATE product.audit_rounds SET execution = 'completed' WHERE id = %s", (running,))
         conn.execute("UPDATE engine.jobs SET status = 'succeeded' WHERE tenant_id = %s", (carol.tenant_id,))
     assert _put_model(client, "isolated-dev-b", api_key=TENANT_KEY, confirm_key=True).status_code == 200
+    # A malformed write is refused by field name, never echoing what was sent.
+    malformed = client.put("/ops/tenant-models/isolated-dev-b", json={"text_model": "m", "api_key": TENANT_KEY, "confirm_key": True})
+    assert malformed.status_code == 422 and TENANT_KEY not in malformed.text and "base_url" in malformed.text
     # Writing is a signing moment: a sign-in older than 30 minutes signs in again first.
     sign_in("alice", minutes_ago=31)
     late = client.request("DELETE", "/ops/tenant-models/isolated-dev-b", json={"base_revision": "any"})
     assert (late.status_code, late.json()) == (401, {"error": "reauthentication_required"})
+    _no_plaintext(caplog.text)
+
+
+def test_a_stored_key_that_no_longer_reads_is_entered_again(ops, probe):
+    client, sign_in, _, store, settings, _ = ops
+    sign_in("alice")
+    created = _put_model(client, "isolated-dev-b", api_key=TENANT_KEY, confirm_key=True)
+    assert created.status_code == 200, created.text
+    with connect(settings, "migrator") as conn:
+        conn.execute("UPDATE product.tenant_model_credentials SET key_ciphertext = 'broken'")
+    kept = _put_model(client, "isolated-dev-b", base_revision=created.json()["model"]["revision"], text_model="tenant-text-2")
+    assert (kept.status_code, kept.json()) == (422, {"error": "tenant_model_key_required", "fields": ["api_key"]})

@@ -85,7 +85,7 @@ class OpsModels:
     @staticmethod
     def _author(session) -> tuple[str, str, str]:
         principal = session.principal
-        return (principal.display_name or "运营人员", principal.tenant_key, principal.subject)
+        return ((principal.display_name or "运营人员")[:200], principal.tenant_key, principal.subject)
 
     def save(self, session, tenant_key: str, body: TenantModelChange) -> JSONResponse:
         tenant_id = self._tenant(tenant_key)

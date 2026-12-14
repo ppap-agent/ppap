@@ -33,7 +33,7 @@ from typing import Any, Protocol, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from audit.checker_core import MODEL_IDENTITY_KEYS
+from audit.checker_core import MODEL_IDENTITY_KEYS, OPTIONAL_MODEL_IDENTITY_KEYS
 from documents.model_access import MODEL_USER_AGENT, ModelAccess, ModelPurpose, ModelUnavailable, streams_only
 from documents.model_calls import CALL_HEADER, FORMAT, image_sha256
 
@@ -112,7 +112,7 @@ class Grants:
     def bind(self, execution_id: UUID, identity: dict[str, str], resolver: Callable[[ModelPurpose], ModelAccess], log: CallLog | None = None):
         """Only trusted host code registers an accepted execution, never guest RPC. ``log`` keeps its model call records."""
         frozen = dict(identity)
-        if set(frozen) != MODEL_IDENTITY_KEYS or not all(frozen[key] for key in ("model", "vision_model", "coding_model")):
+        if not MODEL_IDENTITY_KEYS - OPTIONAL_MODEL_IDENTITY_KEYS <= set(frozen) <= MODEL_IDENTITY_KEYS or not all(frozen[key] for key in ("model", "vision_model", "coding_model")):
             raise ModelUnavailable()
         with self.lock:
             if execution_id in self.bindings:

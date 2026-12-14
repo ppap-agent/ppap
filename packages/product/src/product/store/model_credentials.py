@@ -263,7 +263,12 @@ class TenantModelStore:
                 row = self._row(conn, tenant_id)
             if row is None or row[0] != endpoint:
                 raise ModelCredentialError("tenant_model_key_required", fields=["api_key"])
-            current = decrypt_credential(self.product.settings, tenant_id, row[5], base_url=row[0], models={"text": row[1], "vision": row[2], "coding": row[3]}, revision=str(row[4]))
+            _cipher(self.product.settings)
+            try:
+                current = decrypt_credential(self.product.settings, tenant_id, row[5], base_url=row[0], models={"text": row[1], "vision": row[2], "coding": row[3]}, revision=str(row[4]))
+            except ModelUnavailable:
+                # The stored key no longer reads (another master key, an edited row): it is entered again.
+                raise ModelCredentialError("tenant_model_key_required", fields=["api_key"]) from None
             api_key = current["text"].api_key
         revision = str(uuid4())
         ciphertext = encrypt_credential(self.product.settings, tenant_id, api_key, base_url=endpoint, models=models, revision=revision)
