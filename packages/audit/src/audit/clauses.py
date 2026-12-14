@@ -49,6 +49,7 @@ from audit.proofs import (
     Warrant,
     declared_fields,
 )
+from audit.tools.unread_regions import aggregate_unread_gaps
 
 if TYPE_CHECKING:
     from audit.proofs import ReportBinding
@@ -274,6 +275,17 @@ def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rul
                 return _read_gap("model_unavailable", "model-unavailable", "模型服务")
             if run.text_readings or run.image_readings:
                 result = _with_observations(result, run)
+            if isinstance(result, PreparedProof):
+                proof = aggregate_unread_gaps(result.proof)
+                if proof is not result.proof:
+                    evidence = result.evidence
+                    if evidence is not None:
+                        prior = set(result.proof.cited_sources())
+                        sources = tuple(dict.fromkeys((*proof.cited_sources(), *(source for source in evidence.sources if source not in prior))))
+                        evidence = evidence.model_copy(update={"sources": sources})
+                    result = replace(result, proof=proof, evidence=evidence)
+            else:
+                result = aggregate_unread_gaps(result)
             if run.checkpoints is not None:
                 proof = result.proof if isinstance(result, PreparedProof) else result
                 fields = declared_fields(plan) or {}

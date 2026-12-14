@@ -28,8 +28,6 @@ from audit.proofs import (
     ClauseProof,
     RuleGap,
     TargetDefect,
-    Undetermined,
-    Violated,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -377,13 +375,10 @@ def _protected_reason(finding: Mapping[str, Any]) -> str | None:
             proof = ClauseProof.model_validate(raw_proof)
         except ValidationError:
             return "independent_points_require_scoped_review"
-        defects = [outcome.defect for outcome in proof.outcomes if isinstance(outcome, Violated)]
-        gaps = [outcome.gap for outcome in proof.outcomes if isinstance(outcome, Undetermined)]
-        if proof.scope is not None:
-            gaps.extend(gap for gap in proof.scope.unread if gap not in gaps)
-        if len(defects) + len(gaps) >= 2:
+        points = proof.proof_points()
+        if len(points) >= 2:
             return "independent_points_require_scoped_review"
-        if any(isinstance(gap, (RuleGap, BlockedGap)) for gap in gaps):
+        if any(isinstance(point, (RuleGap, BlockedGap)) for point in points):
             return "unresolved_obligations"
     if any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")):
         return "unresolved_obligations"
@@ -785,17 +780,19 @@ def merge_reviews(
                         "reason": "订正未通过核验",
                         "rejection": "invalid_proof",
                     }
+                review_baseline: ClauseProof | None = None
                 if record["decision"] == "corrected":
                     if _evidence_format(originals[version].filename) is None:
                         record = {key: record[key] for key in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record["status"], "rejection": "evidence_format"}
                     else:
+                        review_baseline = ClauseProof.model_validate(finding["proof"])
                         if finding["status"] != "ERR":
                             record["program_reason"] = finding["suggestions"]
                         finding = {key: finding[key] for key in ("clause_id", "classification", "item", "priority")} | {"proof": record["proof"]}
                 elif record["decision"] == "amended":
                     finding = _amended_item(finding, record)
                 if record["decision"] in {"corrected", "amended"}:
-                    finding = validate_finding(finding, target=target, originals=originals, text_reader=reader, clause_field_criteria=criteria[version])
+                    finding = validate_finding(finding, target=target, originals=originals, text_reader=reader, clause_field_criteria=criteria[version], review_of=review_baseline)
                     if finding["status"] != record.get("status", record["program_status"]):
                         record = {k: record[k] for k in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record.get("status"), "rejection": "invalid_proof"}
                         finding = by_clause[record["clause_id"]]

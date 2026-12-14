@@ -207,24 +207,59 @@ def detail(
     stop = tuple(label_key(value) for value in stops)
     repeated = {name: tuple(label_key(value) for value in aliases[name]) for name in used}
     last = sheet.ws.max_row
+
+    def is_repeat(index: int) -> bool:
+        values = {name: label_key(raw(sheet.cell(index, headers[name][1]))) for name in used}
+        matches = {name for name, value in values.items() if value and any(token == value or (len(token) >= 3 and token in value) for token in repeated[name])}
+        return bool(matches.intersection(anchor_names)) and len({headers[name][1] for name in matches}) >= min(2, len(used))
+
+    def is_section(index: int) -> bool:
+        return section_headers and detail_section_header_merge(sheet.ws, index, table_left=left, table_right=right) is not None
+
+    def is_active(index: int) -> bool:
+        return any(isinstance(fact := sheet.cell(index, headers[name][1]), Unread) or filled(raw(fact), blank) for name in anchor_names)
+
+    def is_stop(index: int) -> bool:
+        if not stop:
+            return False
+        values = tuple(label_key(value) for value in sheet.ops.iter_effective_row_values(sheet.ws, index))
+        if not any(token in value for value in values for token in stop):
+            return False
+        leading = next((value for value in values if value), "")
+        keys = {name: raw(sheet.cell(index, headers[name][1])) for name in anchor_names}
+        if leading.startswith(stop) or any(label_key(key).startswith(stop) for key in keys.values()):
+            return True
+        return not any(
+            filled(key, blank) and any(other != name and headers[other][1] != headers[name][1] and filled(raw(sheet.cell(index, headers[other][1])), blank) for other in used)
+            for name, key in keys.items()
+        )
+
     while row <= last:
-        if stop and any(any(token in label_key(value) for token in stop) for value in sheet.ops.iter_effective_row_values(sheet.ws, row)):
-            break
-        anchor_facts = [sheet.cell(row, headers[name][1]) for name in anchor_names]
-        active = any(isinstance(fact, Unread) or filled(raw(fact), blank) for fact in anchor_facts)
-        if not active:
+        if is_repeat(row) or is_section(row):
+            blank_count = 0
+            row += 1
+            continue
+        if is_stop(row):
+            resume = next((index for index in range(row + 1, last + 1) if is_repeat(index)), None)
+            if resume is None:
+                break
+            row = resume
+            continue
+        if not is_active(row):
             blank_count += bool(rows)
             if blank_streak is not None and blank_count >= blank_streak:
-                break
+                for index in range(row + 1, last + 1):
+                    if is_repeat(index) or not is_section(index) and (is_stop(index) or is_active(index)):
+                        row = index
+                        break
+                else:
+                    break
+                blank_count = 0
+                continue
             row += 1
             continue
         blank_count = 0
-        values = {name: label_key(raw(sheet.cell(row, headers[name][1]))) for name in used}
-        matches = {name for name, value in values.items() if value and any(token == value or (len(token) >= 3 and token in value) for token in repeated[name])}
-        is_repeat = bool(matches.intersection(anchor_names)) and len(matches) >= min(2, len(used))
-        is_section = section_headers and detail_section_header_merge(sheet.ws, row, table_left=left, table_right=right) is not None
-        if not (is_repeat or is_section):
-            rows.append(row)
+        rows.append(row)
         merged = sheet.merge(row, headers[anchor_names[0]][1]) if not expand and anchor_names else None
         row = merged.max_row + 1 if merged is not None else row + 1
     return Detail(sheet, headers, tuple(rows), sheet.region(header, max(header, row - 1)))

@@ -353,7 +353,7 @@ def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: st
         "checks_performed": checks_performed,
         "assertions_performed": len(proof.outcomes),
         "empty_scope_basis": scope.empty_basis if scope else None,
-        "scope": {"total": scope.total, "checked": scope.checked, "unknown": len(scope.unread)} if scope else None,
+        "scope": {"total": scope.total, "checked": scope.checked, "unknown": max(scope.total - scope.checked, len(scope.unread))} if scope else None,
         "clarifications": clarifications,
         "fact_questions": proof.fact_questions,
         "fact_evaluation": proof.fact_evaluation,
