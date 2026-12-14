@@ -51,6 +51,7 @@ CONTRACT_TESTS = (
     "packages/product/tests/test_tenant_models.py::test_acceptance_freezes_and_the_gateway_binds_an_enterprises_identity",
     "apps/api/tests/test_ops_config.py::test_a_stored_key_that_no_longer_reads_is_entered_again",
     "apps/api/tests/test_ops_config.py::test_a_change_needs_a_recent_sign_in_the_current_revision_and_a_confirmed_secret",
+    "packages/product/tests/test_tenant_models.py::test_a_key_is_stored_only_after_text_structured_and_vision_succeed",
 )
 WHITELIST = "PPAP_TENANT_MODEL_ALLOWED_BASE_URLS"
 ROUTE = "/ops/tenant-models/{tenant_key}"
@@ -118,43 +119,40 @@ SELECT json_build_object(
                      FROM leaf WHERE jsonb_typeof(v) = 'string')
 );
 """
+# Each page snippet waits until the section shows what the back office's own read gives (so a render from before a
+# reload is not taken), and hands back that read with what the page shows.
 _READ = r"""
   const config = await (await fetch('/ops/runtime-config.json', {cache: 'no-store'})).json()
   const api = String(config.api_url || '').replace(/\/$/, '')
   const read = async path => {const response = await fetch(api + path, {credentials: 'include', cache: 'no-store'}); return {status: response.status, body: await response.text()}}
-  const [me, models] = await Promise.all([read('/me'), read('/ops/tenant-models')])
+  const end = Date.now() + 31000
+  let shown = null, me = null, models = null
+  for (;;) {
+    [me, models] = await Promise.all([read('/me'), read('/ops/tenant-models')])
+    const body = models.status === 200 ? JSON.parse(models.body) : null
+    if (body && settled(body)) {shown = performance.now(); break}
+    if (Date.now() > end) break
+    await new Promise(resolve => setTimeout(resolve, 1000))
+  }
 """
 CONFIG = (
     r"""(await (async () => {
-  const end = Date.now() + 31000
-  let shown = null
-  for (;;) {
-    const section = document.querySelector('section[aria-label="企业自带模型"]')
-    if (section && (section.querySelector('table') || section.innerText.includes('还没有企业设置自带模型'))) {shown = performance.now(); break}
-    if (Date.now() > end) break
-    await new Promise(resolve => setTimeout(resolve, 100))
-  }"""
+  const section = () => document.querySelector('section[aria-label="企业自带模型"]')
+  const rows = () => [...(section()?.querySelectorAll('table tbody tr') || [])].map(row => row.innerText)
+  const settled = body => !!section() && (body.models.length ? rows().length === body.models.length : section().innerText.includes('还没有企业设置自带模型'))"""
     + _READ
-    + r"""  const section = document.querySelector('section[aria-label="企业自带模型"]')
-  const rows = [...(section?.querySelectorAll('table tbody tr') || [])].map(row => row.innerText)
-  const text = document.querySelector('main')?.innerText || ''
-  return JSON.stringify({url: location.pathname, shown_ms: shown, me, models, rows, section: section?.innerText || '', text, captured_at: Date.now() / 1000})
+    + r"""  const text = document.querySelector('main')?.innerText || ''
+  return JSON.stringify({url: location.pathname, shown_ms: shown, me, models, rows: rows(), section: section()?.innerText || '', text, captured_at: Date.now() / 1000})
 })()) + ' '.repeat(120000)"""
 )
 CHANGES = (
     r"""(await (async () => {
-  const end = Date.now() + 31000
-  let shown = null
-  for (;;) {
-    const section = document.querySelector('section[aria-labelledby="ops-tenant-model-changes"]')
-    if (section && (section.querySelector('ol') || section.innerText.includes('还没有修改过企业自带模型'))) {shown = performance.now(); break}
-    if (Date.now() > end) break
-    await new Promise(resolve => setTimeout(resolve, 100))
-  }"""
+  const section = () => document.querySelector('section[aria-labelledby="ops-tenant-model-changes"]')
+  const entries = () => [...(section()?.querySelectorAll('ol > li') || [])].map(entry => entry.innerText)
+  const settled = body => !!section() && (body.changes.length ? entries().length === body.changes.length : section().innerText.includes('还没有修改过企业自带模型'))"""
     + _READ
-    + r"""  const section = document.querySelector('section[aria-labelledby="ops-tenant-model-changes"]')
-  const entries = [...(section?.querySelectorAll('ol > li') || [])].slice(0, 3).map(entry => entry.innerText)
-  return JSON.stringify({url: location.pathname, shown_ms: shown, me, models, entries, text: document.querySelector('main')?.innerText || '', captured_at: Date.now() / 1000})
+    + r"""  const text = document.querySelector('main')?.innerText || ''
+  return JSON.stringify({url: location.pathname, shown_ms: shown, me, models, entries: entries().slice(0, 5), text, captured_at: Date.now() / 1000})
 })()) + ' '.repeat(120000)"""
 )
 ALERT = r"""(await (async () => {
@@ -183,13 +181,19 @@ def _read(run: Path, name: str):
 
 
 def _url(value: str) -> str:
-    return value.strip().rstrip("/")
+    """An endpoint as the product stores it."""
+    from product.model_endpoint import ModelEndpointError, normalize_base_url
+
+    try:
+        return normalize_base_url(value.strip())
+    except ModelEndpointError:
+        return value.strip().rstrip("/")
 
 
 def init(run: Path, commit: str) -> None:
     if subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--", "tests/live/ops"]).returncode != 0:
         sys.exit("commit tests/live/ops first: the run uses it as committed")
-    script = o3._git("rev-parse", "HEAD:tests/live/ops/tenant_model.py").strip()
+    script = o3._git("rev-parse", "HEAD:tests/live/ops").strip()
     run.mkdir(mode=0o700, parents=True, exist_ok=False)
     identity = o3._identity(commit)
     o1.TEST_FILES, o1.CONTRACT_TESTS = TEST_FILES, CONTRACT_TESTS
@@ -213,11 +217,12 @@ def ref(run: Path, name: str) -> None:
     meta, own = _read(run, "run"), _read(run, "own")
     if not own:
         sys.exit("take given-page first: the own enterprise comes from the page's sign-in")
+    began = time.time()
     try:
         value = json.loads(_psql(REFERENCE, own=own["tenant_key"], since=str(meta["started"])))
     except ValueError:
         sys.exit("the reference query gave no answer")
-    _write(run / f"{name}.json", {**value, "at": time.time()})
+    _write(run / f"{name}.json", {**value, "at": began, "done_at": time.time()})
     ended = [round_["execution"] not in ("queued", "running") for round_ in value["rounds"]]
     print(json.dumps({"own_model": value["model"] is not None, "unfinished": value["unfinished"], "audits": len(ended), "audits_ended": sum(ended)}))
 
@@ -279,16 +284,52 @@ def _writes(after: dict, since: float, own: dict) -> tuple[list[tuple], bool]:
     return [(row["method"], row["status"], row["error"]) for row in rows], all(row["own_path"] and row["user_id"] == own["user_id"] for row in rows)
 
 
+def _confirmations_allowed(writes: list[tuple]) -> bool:
+    """A save asks once to confirm the new key, and once more after each too-old sign-in on it."""
+    return sum(write == ("PUT", *CONFIRM) for write in writes) <= 1 + sum(write == ("PUT", *REAUTH) for write in writes)
+
+
 def _only(writes: list[tuple], method: str, status: int, error: str | None) -> bool:
-    """Exactly one write of this kind, the others only too-old sign-ins or the one key confirmation of a save."""
+    """Exactly one write of this kind, the others only too-old sign-ins or the key confirmations of a save."""
     named = [write for write in writes if write[:2] == (method, status) and write[2] == error]
     others = [write for write in writes if write not in named]
     allowed = all(write[1:] == REAUTH or (method == "PUT" and write == ("PUT", *CONFIRM)) for write in others)
-    return len(named) == 1 and allowed and sum(write == ("PUT", *CONFIRM) for write in others) <= 1
+    return len(named) == 1 and allowed and _confirmations_allowed(others)
 
 
-def _bracket(*parts: dict | None) -> bool:
-    return all(parts) and all(first["at" if "at" in first else "captured_at"] < second["at" if "at" in second else "captured_at"] for first, second in zip(parts, parts[1:]))  # type: ignore[index]
+def _began(part: dict) -> float:
+    return part["at"] if "at" in part else part["captured_at"]
+
+
+def _ended(part: dict) -> float:
+    return part.get("done_at", part["at"]) if "at" in part else part["captured_at"]
+
+
+def _bracket(before: dict | None, middle: list[dict | None], after: dict | None) -> bool:
+    """Each middle read ended after `before` ended and before `after` began."""
+    if not (before and after and all(middle)):
+        return False
+    return all(_ended(before) < _began(part) and _ended(part) < _began(after) for part in middle)  # type: ignore[arg-type]
+
+
+def _shown(page: dict | None) -> bool:
+    """The page showed the back office's own read of the enterprises' models."""
+    return bool(page) and page["models"]["status"] == 200 and page["shown_ms"] is not None  # type: ignore[index]
+
+
+def _name(models: dict, own: dict) -> str | None:
+    """The own enterprise as the back office names it."""
+    if models.get("status") != 200:
+        return None
+    body = json.loads(models["body"])
+    rows = [*body.get("models", []), *body.get("tenants", []), *body.get("changes", [])]
+    row = next((row for row in rows if row["tenant_key"] == own["tenant_key"]), None)
+    return (row["name"] or "未取得名称") if row else None
+
+
+def _entry(entries: list[str], *parts: str | None) -> bool:
+    """Whether a change log entry shows every part."""
+    return all(parts) and any(all(part in entry for part in parts) for entry in entries)  # type: ignore[operator]
 
 
 def _listed(models: dict, own: dict) -> dict | None:
@@ -296,9 +337,9 @@ def _listed(models: dict, own: dict) -> dict | None:
     return next((row for row in body.get("models", []) if row["tenant_key"] == own["tenant_key"]), None)
 
 
-def _row_shows(rows: list[str], model: dict, name: str | None, key: str) -> bool:
+def _row_shows(rows: list[str], model: dict, name: str | None) -> bool:
     for text in rows:
-        named = (name or "") in text if name else key in text
+        named = bool(name) and name in text  # type: ignore[operator]
         uses = text.count(model["models"]["text"]) >= 3 and text.count("未设置") >= 3 and "按 medium" in text
         if named and model["base_url"] in text and uses and model["fingerprint"] in text:
             return True
@@ -310,8 +351,11 @@ def check(run: Path, stage: str) -> None:
     result: dict = {}
     if stage == "given":
         page, now = _read(run, "given-page"), _read(run, "given")
-        read = bool(page) and bool(now) and page["url"] == "/ops/config" and page["me"]["status"] == 200 and page["models"]["status"] == 200 and page["captured_at"] < now["at"]
+        read = bool(page) and bool(now) and page["url"] == "/ops/config" and page["me"]["status"] == 200 and _shown(page) and page["captured_at"] < now["at"]
         result["page_read"] = read
+        # The run began on the tested release, with the contract tests passing on its code.
+        result["contract_tests_pass"] = meta["contract_tests_pass"] is True
+        result["started_on_tested_release"] = all(meta["identity"][key] is True for key in ("version_matches", "manifest_build_matches", "pods_match"))
         if read:
             platform = now["platform"]
             allowed = {_url(value) for value in (platform["allowed"] or "").split(",") if value.strip()}
@@ -327,9 +371,18 @@ def check(run: Path, stage: str) -> None:
     elif stage == "set":
         before, page, changes, after = (_read(run, name) for name in ("set-before", "set-page", "set-changes", "set-after"))
         given = _read(run, "given")
-        result["bracket"] = _bracket(given, before, page, changes, after) and page["url"] == "/ops/config" and changes["url"] == "/ops/changes"
+        result["bracket"] = (
+            bool(given and before)
+            and _ended(given) < _began(before)  # type: ignore[arg-type]
+            and _bracket(before, [page, changes], after)
+            and page["url"] == "/ops/config"
+            and changes["url"] == "/ops/changes"
+            and _shown(page)
+            and _shown(changes)
+        )
         if result["bracket"]:
             expected = _expected(given["platform"])
+            name = _name(page["models"], own)
             writes, mine = _writes(after, before["db_at"], own)
             listed = _listed(page["models"], own)
             record = after["changes"]
@@ -343,10 +396,9 @@ def check(run: Path, stage: str) -> None:
                 and record[0]["after"] == expected
                 and _mine(record[0], own)
                 and record[0]["author"] == own["name"],
-                "listed_as_stored": bool(listed) and _setting(listed) == expected and listed["revision"] == after["model"]["revision"] and listed["updated_by"] == own["name"],
-                "page_shows_it": _row_shows(page["rows"], expected, (listed or {}).get("name"), own["tenant_key"]),
-                "change_log_shows_it": bool(changes["entries"])
-                and all(part in changes["entries"][0] for part in ("新设", own["name"] or "\0", expected["base_url"], expected["models"]["text"], expected["fingerprint"])),
+                "listed_as_stored": listed is not None and _setting(listed) == expected and listed["revision"] == after["model"]["revision"] and listed["updated_by"] == own["name"],
+                "page_shows_it": _row_shows(page["rows"], expected, name),
+                "change_log_shows_it": _entry(changes["entries"], _name(changes["models"], own), "新设", own["name"], expected["base_url"], expected["models"]["text"], expected["fingerprint"]),
                 "no_key_plaintext": not _plaintext(expected["fingerprint"], page["text"], page["models"]["body"], changes["text"], changes["models"]["body"]),
                 "no_key_in_records": after["key_in_records"] is False,
                 "no_config_write_since_given": after["platform"]["revision"] == given["platform"]["revision"],
@@ -362,21 +414,24 @@ def check(run: Path, stage: str) -> None:
         }
     elif stage == "refused":
         before, alert, after = (_read(run, name) for name in ("refused-before", "refused-alert", "refused-after"))
-        result["bracket"] = _bracket(before, alert, after) and alert["url"] == "/ops/config"
+        result["bracket"] = _bracket(before, [alert], after) and alert["url"] == "/ops/config"
         if result["bracket"]:
             writes, mine = _writes(after, before["db_at"], own)
+            set_page = _read(run, "set-page") or {"models": {}}
+            shown_name = _name(set_page["models"], own)
             result |= {
                 "refused_once": _only(writes, "DELETE", 409, "tenant_work_unfinished") and mine,
                 "nothing_changed": before["model"] is not None and before["model"] == after["model"] and len(before["changes"]) == len(after["changes"]),
                 "count_steady": before["unfinished"] == after["unfinished"],
                 "count_matches": alert["unfinished"] is not None and alert["unfinished"] == before["unfinished"] == after["unfinished"] >= 1,
                 "says_where_to_look": "没处理完" in alert["dialog"] and "查看进行中" in alert["dialog"],
-                "still_listed": any(after["model"]["base_url"] in row and after["model"]["fingerprint"] in row for row in alert["rows"]) if after["model"] else False,
+                "still_listed": bool(after["model"])
+                and any(bool(shown_name) and shown_name in row and after["model"]["base_url"] in row and after["model"]["fingerprint"] in row for row in alert["rows"]),
             }
     else:
         before, page, changes, after = (_read(run, name) for name in ("deleted-before", "deleted-page", "deleted-changes", "deleted-after"))
         given = _read(run, "given")
-        result["bracket"] = _bracket(before, page, changes, after) and page["url"] == "/ops/config" and changes["url"] == "/ops/changes"
+        result["bracket"] = _bracket(before, [page, changes], after) and page["url"] == "/ops/config" and changes["url"] == "/ops/changes" and _shown(page) and _shown(changes)
         if result["bracket"]:
             writes, mine = _writes(after, before["db_at"], own)
             every, every_mine = _writes(after, 0, own)
@@ -393,21 +448,21 @@ def check(run: Path, stage: str) -> None:
                 and record[1]["after"] is None
                 and _mine(record[1], own)
                 and record[1]["author"] == own["name"],
-                "change_log_shows_it": bool(changes["entries"]) and all(part in changes["entries"][0] for part in ("删除", own["name"] or "\0")),
+                "change_log_shows_it": _entry(changes["entries"], _name(changes["models"], own), "删除", own["name"]),
                 "points": after["points_since"] == SPENT_POINTS,
-                # The whole run: one save, one refused delete, one delete, besides too-old sign-ins and a key confirmation.
+                # The whole run: one save, one refused delete, one delete, besides too-old sign-ins and key confirmations.
                 "writes_within_budget": every_mine
                 and sum(write == ("PUT", 200, None) for write in every) == 1
                 and sum(write == ("DELETE", 409, "tenant_work_unfinished") for write in every) == 1
                 and sum(write == ("DELETE", 200, None) for write in every) == 1
                 and sum(write[1:] == REAUTH for write in every) <= 2
-                and sum(write == ("PUT", *CONFIRM) for write in every) <= 1
+                and _confirmations_allowed(every)
                 and len(every) == 3 + sum(write[1:] == REAUTH or write == ("PUT", *CONFIRM) for write in every),
                 "no_config_write_since_given": after["platform"]["revision"] == given["platform"]["revision"],
                 "no_key_plaintext": not _plaintext(given["platform"]["fingerprint"], page["text"], page["models"]["body"], changes["text"], changes["models"]["body"]),
                 "no_key_in_records": after["key_in_records"] is False,
                 "same_release": identity["version_matches"] and identity["manifest_build_matches"] and identity["pods_match"],
-                "same_script": o3._git("rev-parse", "HEAD:tests/live/ops/tenant_model.py").strip() == meta["script"]
+                "same_script": o3._git("rev-parse", "HEAD:tests/live/ops").strip() == meta["script"]
                 and subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--", "tests/live/ops"]).returncode == 0,
             }
     _write(run / f"verdict-{stage}.json", result)
