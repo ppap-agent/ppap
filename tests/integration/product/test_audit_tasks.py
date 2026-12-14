@@ -581,22 +581,19 @@ def test_archive_summary_keeps_task_readiness_and_bound_metadata(matched_task, a
         assert archive.json()["categories"][0]["label"] == "其他"
 
 
-class NoPartNameAI(MetadataAI):
-    """Recognizes the file but not its part name, so the precheck warns W02 on it."""
-
-    def __call__(self, operation, **request):
-        if operation == "document_classification":
-            return super().__call__(operation, **request)
-        return AIResult({"customer": "测试客户", "model": "M1", "part": "", "part_number": "P-1"})
-
-
 @pytest.fixture
-def warned_task(task_system, released_control_plan, auth_store_factory):
+def warned_task(task_system, core_system, auth_store_factory):
+    from product.rules import install_customer_presets
+
     client, worker = task_system
+    migrator = auth_store_factory(worker.settings, objects=worker.objects, reset=False)
+    principal = migrator.principal_for_fixture("alice")
+    core_system.adopt_standard(migrator, principal, "理想:L08")
+    with migrator._conn() as conn:
+        install_customer_presets(conn, principal.tenant_id)
     file = checked_file(client, worker)
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}).json()
-    process_claimed(worker, worker.claim_job("precheck-recognition"), "precheck-recognition", rule_ai=NoPartNameAI())
-    migrator = auth_store_factory(worker.settings, objects=worker.objects, reset=False)
+    process_claimed(worker, worker.claim_job("precheck-recognition"), "precheck-recognition", rule_ai=MetadataAI())
     return client, worker, migrator, f"/audit-tasks/{task['id']}", file["file_version_id"]
 
 
@@ -608,7 +605,8 @@ def frozen_precheck(migrator, task_path):
 def test_acceptance_freezes_the_precheck_and_every_later_read_uses_it(warned_task):
     client, worker, migrator, path, version = warned_task
     shown = client.get(path + "/precheck").json()
-    warning = next(item for item in shown["warnings"] if item["file_version_id"] == version and item["code"] == "W02")
+    assert shown["outline_version"] == "clause-precheck v1"
+    assert any(item["file_version_id"] == version and item["code"] == "L08:1" for item in shown["warnings"])
     command = confirmation_command(client, path, 0)
     assert client.post(path + "/confirm", json=command).status_code == 201
     [(round_id, _tenant, snapshot)] = frozen_precheck(migrator, path)
@@ -635,13 +633,11 @@ def test_acceptance_freezes_the_precheck_and_every_later_read_uses_it(warned_tas
     assert client.get(path + "/precheck").status_code == 403
     assert client.get(path + "/precheck/report").status_code == 403
     assert client.post("/isolated-dev/sessions", json={"subject": "alice"}).status_code == 200
-    # The audit report (worker role) carries the audited file's frozen warnings in its C class.
+    # The new formal report uses the formal audit findings, with no precheck tail.
     process_claimed(worker, worker.claim_job("precheck-audit"), "precheck-audit")
     report_job = worker.claim_job("precheck-pdf")
     assert report_job.kind == "report_pdf"
-    carried = report_job.payload["report_input"]["precheck_warnings"]
-    assert [item["code"] for item in carried] == [item["code"] for item in marked["warnings"] if item["file_version_id"] == version]
-    assert carried[0]["problem"] == "冻结标记" and warning["code"] == "W02"
+    assert report_job.payload["report_input"]["precheck_warnings"] == []
     process_claimed(worker, report_job, "precheck-pdf")
     assert client.get(path).json()["files"][0]["audit"]["report"]["state"] == "ready"
 

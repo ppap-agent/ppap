@@ -1,8 +1,10 @@
-/** Chapters of a delivered report come from its PDF outline: the cover and the ten chapters, each with its first page. */
+/** A delivered report uses the first page of each chapter in its PDF outline. */
 export type ReportChapter = {title: string; page: number}
 
 /** The P3 precheck contents before the PDF is read; the reader then lists the PDF's own outline. */
-export const precheckReportChapters = ['封面', '一、结论摘要', '二、提交范围与文件集', '三、问题总览', '四、阻断项明细', '五、警告项明细', '六、状态登记', '七、整改建议汇总', '八、结论作用域与局限性声明', '九、附录 · 检查项全量结果', '十、附录 · 分则附加节'] as const
+export const precheckReportChapters = ['封面', '一、结论摘要与文件集', '二、文件级受理阻断', '三、快速预审发现的问题', '四、待正式审核核实范围与说明'] as const
+
+export const legacyPrecheckReportChapters = ['封面', '一、结论摘要', '二、提交范围与文件集', '三、问题总览', '四、阻断项明细', '五、警告项明细', '六、状态登记', '七、整改建议汇总', '八、结论作用域与局限性声明', '九、附录 · 检查项全量结果', '十、附录 · 分则附加节'] as const
 
 type OutlineItem = {title: string; dest: string | unknown[] | null}
 

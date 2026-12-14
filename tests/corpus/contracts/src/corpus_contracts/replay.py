@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from documents.model_access import ModelAccess, ModelPurpose, ModelResolver, platform_model_access
+from documents.model_access import ModelAccess, ModelPurpose, ModelResolver, current_model_access, platform_model_access
 from documents.model_calls import ocr_request, recording, request_sha256, shown_to_model, text_request
 from pydantic import SecretStr
 
@@ -139,6 +139,7 @@ def install(monkeypatch: Any, recorder: Recorder) -> None:
     real_direct = documents.ai.run_json_async
 
     async def vision_request(images: list[bytes], prompt: str, *, response_schema: dict, max_output_tokens: int = 4096) -> dict:
+        current_model_access("vision")
         request = ocr_request(images, prompt, response_schema, max_output_tokens)
         entry = recorder.lookup("ocr", request)
         if entry is None:
@@ -149,7 +150,9 @@ def install(monkeypatch: Any, recorder: Recorder) -> None:
         return json.loads(entry["answer"])
 
     async def direct_request(task: str, **kwargs: Any) -> Any:
-        if kwargs.get("purpose", "text") != "text":
+        purpose = kwargs.get("purpose", "text")
+        current_model_access(purpose)
+        if purpose != "text":
             return await real_direct(task, **kwargs)
         request = text_request(task, **{name: kwargs.get(name) for name in ("instructions", "prompt", "schema", "max_tokens")})
         entry = recorder.lookup("text", request)
@@ -165,7 +168,7 @@ def install(monkeypatch: Any, recorder: Recorder) -> None:
 
 
 def current_model_access_name(purpose: ModelPurpose) -> str | None:
-    from documents.model_access import ModelUnavailable, current_model_access
+    from documents.model_access import ModelUnavailable
 
     try:
         return current_model_access(purpose).model

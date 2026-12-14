@@ -198,3 +198,38 @@ def test_image_type_files_are_declared_first_and_asked_for_as_a_batch_w01_outsid
 
     with pymupdf.open(stream=render_precheck_pdf(SOURCE), filetype="pdf") as document:
         assert "图像型" not in "".join(_flat(document)) and "可检索文本版" not in "".join(_flat(document))
+
+
+def test_quick_precheck_pdf_has_four_chapters_with_findings_and_deferred_clauses():
+    warning = {
+        **RESULT["warnings"][0],
+        "scope": "content",
+        "code": "L08:1",
+        "title": "控制计划类型",
+        "location": "工作表「控制计划」A1",
+        "problem": "控制计划类型缺失或为空",
+        "action": "填写控制计划类型",
+    }
+    row = {
+        **RESULT["files"][1],
+        "criteria": [
+            {
+                "criterion_id": "L08:6",
+                "criterion": "签字",
+                "result": "待正式审核",
+                "location": "",
+                "reason": "需正式审核调用模型核实原件事实",
+            }
+        ],
+    }
+    result = {**RESULT, "outline_version": "clause-precheck v1", "conclusion": "pass", "warnings": [warning], "blocks": [], "files": [row], "unreviewed": 1}
+    with pymupdf.open(stream=render_precheck_pdf({**SOURCE, "precheck": result}), filetype="pdf") as document:
+        outline = document.get_toc()
+        assert [title for _, title, _ in outline] == ["封面", "一、结论摘要与文件集", "二、文件级受理阻断", "三、快速预审发现的问题", "四、待正式审核核实范围与说明"]
+        pages = _flat(document)
+        assert "PPAP快速预检报告" in pages[0] and "能否进入正式审核：是" in pages[2]
+        findings = pages[outline[3][2] - 1]
+        assert all(text in findings for text in ("L08:1", "工作表「控制计划」A1", "填写控制计划类型"))
+        remaining = pages[outline[4][2] - 1]
+        assert all(text in remaining for text in ("待正式审核核实1条", "L08:6", "需正式审核调用模型核实原件事实"))
+        assert not any("PPAP-00" in page for page in pages)

@@ -2,13 +2,15 @@
 
 import copy
 import re
+from io import BytesIO
 from urllib.parse import urlsplit
 
 import pymupdf
 import pytest
 from documents.precheck_pdf import render_precheck_pdf
+from openpyxl import Workbook
 from playwright.sync_api import expect, sync_playwright
-from product.precheck import precheck_task
+from product.precheck import precheck_task, run_task_content_precheck
 
 from .conftest import TASK, WEB, pick_audit_files, route_api_address
 
@@ -877,8 +879,10 @@ def test_a_draft_revision_conflict_can_preserve_local_and_remote_selections_with
         browser.close()
 
 
-@pytest.mark.parametrize("width, mode", [(1366, "mixed"), (390, "mixed"), (1366, "reference"), (390, "unmatched"), (1366, "cancel"), (390, "cancel"), (390, "failed"), (1366, "failed")])
-def test_precheck_without_targets_distinguishes_completion_from_retry(width, mode):
+@pytest.mark.parametrize(
+    "width, mode", [(1366, "mixed"), (390, "mixed"), (1366, "reference"), (390, "unmatched"), (1366, "cancel"), (390, "cancel"), (390, "failed"), (1366, "failed"), (1366, "quick")]
+)
+def test_precheck_reports_readiness_and_supports_preview_and_download(width, mode):
     def item(version, name, state, kind):
         return {
             "file": {"id": version, "file_id": "file-" + version, "original_filename": name, "status": "ready", "byte_size": 1024, "content_type": "application/pdf", "sha256": None},
@@ -890,6 +894,23 @@ def test_precheck_without_targets_distinguishes_completion_from_retry(width, mod
         }
 
     files = []
+    bodies = {}
+    if mode == "quick":
+        plan = item("plan", "控制计划.xlsx", "matched", "控制计划")
+        plan["match"]["rule"] = {"id": "R1", "title": "控制计划", "body": {"kind": "engine", "rules": [], "customers": ["理想"], "preset_key": "L08"}}
+        plan["file"]["content_type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        warrant = item("psw", "零件提交保证书.pdf", "matched", "零件提交保证书")
+        warrant["match"]["rule"] = {"id": "R2", "title": "零件提交保证书", "body": {"kind": "engine", "rules": [], "customers": ["理想"], "preset_key": "L17"}}
+        files.extend((plan, warrant))
+        with BytesIO() as stream:
+            book = Workbook()
+            book.active.append(["控制计划", "零件号 P-1"])
+            book.save(stream)
+            book.close()
+            bodies["plan"] = stream.getvalue()
+        with pymupdf.open() as document:
+            document.new_page()
+            bodies["psw"] = document.tobytes()
     if mode in {"mixed", "reference"}:
         files.append(item("peer", "质量计划.pdf", "reference", "E12"))
     if mode in {"mixed", "unmatched"}:
@@ -912,12 +933,13 @@ def test_precheck_without_targets_distinguishes_completion_from_retry(width, mod
         "updated_at": "2026-12-14T00:00:00Z",
         "input_revision": 0,
         "recognition_request_id": TASK,
+        "confirmation_basis_digest": "a" * 64 if mode == "quick" else None,
         "round_id": None,
-        "customer_preference": "UAES",
+        "customer_preference": "理想" if mode == "quick" else "UAES",
         "completion_reason": None,
-        "estimated_points": int(mode == "cancel"),
+        "estimated_points": len(files) if mode == "quick" else int(mode == "cancel"),
         "confirmation_scope": {
-            "target_file_version_ids": ["plan"] if mode == "cancel" else [],
+            "target_file_version_ids": ["plan", "psw"] if mode == "quick" else ["plan"] if mode == "cancel" else [],
             "reference_file_version_ids": ["peer"] if mode in {"mixed", "reference"} else [],
             "excluded_files": [{"file_version_id": "other", "reason": "未匹配到生效规则"}] if mode in {"mixed", "unmatched"} else [],
         },
@@ -925,9 +947,11 @@ def test_precheck_without_targets_distinguishes_completion_from_retry(width, mod
     }
     generated = "2026-12-14 08:00"
     posts = []
+    quick = run_task_content_precheck(http.task, lambda row: bodies[row["file"]["id"]]) if mode == "quick" else None
+    chapters = ["封面", "一、结论摘要与文件集", "二、文件级受理阻断", "三、快速预审发现的问题", "四、待正式审核核实范围与说明"]
 
     def report_pdf(route):
-        content = render_precheck_pdf({"task_number": http.task["number"], "generated_at": generated, "precheck": precheck_task(http.task), "type_names": {"E12": "采购件质量计划"}})
+        content = render_precheck_pdf({"task_number": http.task["number"], "generated_at": generated, "precheck": precheck_task(http.task, quick), "type_names": {"E12": "采购件质量计划"}})
         route.fulfill(body=content, content_type="application/pdf")
 
     def end(route):
@@ -945,10 +969,29 @@ def test_precheck_without_targets_distinguishes_completion_from_retry(width, mod
         page.on("request", lambda request: posts.append(request.url) if request.method == "POST" and "/audit-tasks/" in request.url else None)
         path = f"{WEB}/api/audit-tasks/{TASK}"
         page.route(path + "/end", end)
-        page.route(path + "/precheck", lambda route: route.fulfill(json={**precheck_task(http.task), "generated_at": generated}))
+        page.route(path + "/precheck", lambda route: route.fulfill(json={**precheck_task(http.task, quick), "generated_at": generated}))
         page.route(path + "/precheck/report", report_pdf)
         page.goto(f"{WEB}/tasks/{TASK}")
         report = page.get_by_role("region", name="预检报告", exact=True)
+        if mode == "quick":
+            expect(page.get_by_role("button", name="开始审核", exact=True)).to_be_enabled()
+            expect(page.get_by_role("list", name="预检发现").first).to_contain_text("L08:1")
+            expect(page.get_by_role("list", name="预检发现").first).to_contain_text("填写控制计划类型")
+            expect(report).to_contain_text("待正式审核核实")
+            expect(report.get_by_role("list", name="预检报告目录").get_by_role("button")).to_have_text(chapters)
+            report.get_by_role("button", name=chapters[3]).click()
+            dialog = page.get_by_role("dialog")
+            dialog.get_by_role("textbox", name="查找内容").fill("填写控制计划类型")
+            dialog.get_by_role("button", name="查找下一处").click()
+            expect(dialog.get_by_role("search")).to_contain_text(re.compile(r"在第 \d+ 页"))
+            page.keyboard.press("Escape")
+            with page.expect_download() as downloaded:
+                report.get_by_role("button", name="下载预检报告(PDF)").click()
+            with pymupdf.open(downloaded.value.path()) as document:
+                assert [title for _level, title, _page in document.get_toc()] == chapters
+            assert posts == []
+            browser.close()
+            return
         if mode == "cancel":
             expect(report).to_contain_text("可以进入正式审核")
             page.get_by_role("checkbox", name="送审 计划.pdf").click()

@@ -139,10 +139,12 @@ def _has_msa_heading(sheets: list[tuple[str, list[list[tuple[str, str]]]]]) -> b
     return any(_MSA_FORM.match(unicodedata.normalize("NFKC", rows[0][0][1])) for _, rows in sheets)
 
 
-def _placeholder(value: str) -> bool:
-    from product.precheck_content import blank
+_METADATA_PLACEHOLDERS = {"", "/", "\\", "-", "--", "—", "——", "n/a", "na", "tbd", "待填", "待定", "xx", "xxx", "?"}
 
-    return blank(value) or bool(re.search(r"x{4,}", value, re.IGNORECASE))
+
+def _placeholder(value: str) -> bool:
+    normalized = re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)).lower()
+    return normalized in _METADATA_PLACEHOLDERS or bool(re.search(r"x{4,}", value, re.IGNORECASE))
 
 
 def _log_failure(task: str, exc: Exception, started: float, timeout: float) -> None:

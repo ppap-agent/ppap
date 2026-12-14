@@ -2334,7 +2334,20 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
         host = space.host
         shown = space.summary()
         # Counted: what is audited, and what is only compared against. Nothing else on the work item.
-        assert (shown["materials"], shown["block"]) == ({"count": 2, "references": 1, "changed": False, "submission_changed": False}, None)
+        assert (shown["materials"], shown["block"]) == (
+            {
+                "count": 2,
+                "references": 1,
+                "changed": False,
+                "submission_changed": False,
+                "entries": [
+                    {"name": "供应商资料-终版.xlsx", "field_name": "控制计划", "reference": False},
+                    {"name": "IMG_0001.png", "field_name": "样品照片", "reference": False},
+                    {"name": "A-100.xlsx", "field_name": "图纸", "reference": True},
+                ],
+            },
+            None,
+        )
 
         space.submit_round()
         # Only the bound fields' files were fetched.

@@ -1,4 +1,4 @@
-"""Free data-standardization precheck of an audit task: read-only, outside the checker flow, never billed."""
+"""Read-only file admission checks and zero-model clause results for an audit task."""
 
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ class AuditTaskPrecheck(TypedDict):
     blocks: list[PrecheckFinding]
     warnings: list[PrecheckFinding]
     statuses: list[PrecheckStatus]
-    # 未审条数: S03/S04/S05/S07 one each plus the open criteria of each S06; S01/S02 are not counted.
+    # Number of clauses deferred to formal audit. Old snapshots retain their original count.
     unreviewed: int
     counts: PrecheckCounts
     # When this precheck was made: the acceptance freeze once accepted, else now (IXD §3.17 P11 生成时间).

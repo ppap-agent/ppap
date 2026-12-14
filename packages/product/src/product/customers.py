@@ -163,22 +163,44 @@ def type_code(rule_type: object, customer: object = None) -> str | None:
     return own.get(text) or _standard_codes()[None].get(text)
 
 
+def recognized_type_code(document_type: str | None, customer: str | None = None) -> str | None:
+    """Find the product type code of a recognized type for the requested customer."""
+    import re
+
+    from audit.kinds import PpapDocumentType
+
+    value = (document_type or "").strip()
+    if re.fullmatch(r"[TE]\d{2}a?", value):
+        return value
+    kind = PpapDocumentType.from_string(value)
+    return None if kind == PpapDocumentType.UNKNOWN else type_code(kind.get_type_name(), customer)
+
+
 def type_name(code: str) -> str:
     """The document type name rules use for a code (an E code names itself)."""
     return next((name for codes in _standard_codes().values() for name, value in codes.items() if value == code), code)
 
 
+_CUSTOMER_ONLY_TYPES = {
+    "E01": "初始样品检验报告",
+    "E02": "测量比较报告",
+    "E03": "包装方案",
+    "E04": "实验室资质证书",
+    "E05": "材料规范",
+    "E06": "样品阶段履历",
+    "E07": "生产件样品照片",
+    "E08": "订货规范",
+    "E09": "试装单",
+    "E10": "零件追溯说明",
+    "E11": "顾客工程批准",
+}
+
+
 @lru_cache(maxsize=1)
 def type_names() -> dict[str, str]:
-    """The one name people read for each type code the product shows: every type of every M, then the counterparts.
-
-    A customer-only E code reads as its PPAP-00-A dictionary name, any other type as its rule type name.
-    """
-    from product.precheck_content import ENTRIES
-
-    dictionary = {names[0]: names[1] for _customer, names in ENTRIES.values() if names[0].startswith("E")}
+    """The display name for every customer's enabled type, plus counterparts."""
     codes = dict.fromkeys(code for customer in CUSTOMERS if customer.type_set for code in customer.type_set.types)
-    return {**{code: dictionary.get(code) or type_name(code) for code in codes}, **COUNTERPARTS}
+    return {**{code: _CUSTOMER_ONLY_TYPES.get(code) or type_name(code) for code in codes}, **COUNTERPARTS}
 
 
 @lru_cache(maxsize=1)
