@@ -36,7 +36,8 @@ from audit.models import ModelObservation, PdfCell, PdfPage
 from audit.proofs import RelationCriterion, UnreadGap, ValueComparison
 from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, original_name, related_files, version_of
-from audit.tools.compare import compact, same_unique
+from audit.tools.compare import compact, part_number_in_excerpt, same_unique
+from audit.tools.part_consensus import has_batch_part_consensus
 from audit.tools.text import read_facts
 
 _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分析", "E12"
@@ -838,17 +839,25 @@ class PlanFacts(TableRead):
         return next(iter(parts))
 
     def part_mismatch(self, label: str, mine: str, item: AuditInput, parts: set[str], anchors: list[tuple[str, EvidenceSource]]) -> None:
-        """Keep both operands. An unmapped part field leaves a reading gap at that file."""
+        """Use corroborated identity for replacement and retain both operands of an unresolved conflict."""
         own = tuple(source for place in self.part_places for source in self.anchor(place))
         left = next((s for s in own if mine in s.excerpt), None)
+        peer_version = version_of(item)
         for value in sorted(parts):
-            point_id = f"part-mismatch:{label}:{version_of(item)}:{value}"
+            point_id = f"part-mismatch:{label}:{peer_version}:{value}"
             right = next((s for part, s in anchors if part == value and value in s.excerpt), None)
             if left is None or right is None:
                 sources = tuple(dict.fromkeys((*own, *(s for _, s in anchors))))
                 self.peers.append(UnreadGap(point_id=point_id, merge_scope="batch", scope_label="零件号", reason=f"控制计划与《{label}》的零件号未能在两份原件中分别定位。", sources=sources))
-            else:
-                self.peers.append(PartPair(point_id, label, Read(mine, left), Read(value, right)))
+                continue
+            if (
+                len(parts) == 1
+                and part_number_in_excerpt(value, right.excerpt)
+                and has_batch_part_consensus(self.batch, own_version=self.doc.file_version_id, own_part=mine, peer_version=peer_version, peer_part=value, case_sensitive=True)
+            ):
+                self.wrong_documents(label, mine, [(value, right)])
+                continue
+            self.peers.append(PartPair(point_id, label, Read(mine, left), Read(value, right)))
 
     def counterpart(self, ctx: RuleContext, kind: str, label: str, document: Any, mine: str, *, required: bool = True) -> tuple[Any | None, str]:
         """Select the original for this part. Record supply or identity findings only for required files."""

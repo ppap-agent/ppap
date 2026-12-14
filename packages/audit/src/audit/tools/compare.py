@@ -69,6 +69,15 @@ def inline_field_value(text: str, label: FieldLabel) -> str | None:
     return values.pop() if len(values) == 1 else None
 
 
+def part_number_in_excerpt(part_number: str | None, excerpt: str) -> bool:
+    """Match a complete part field, including bilingual title blocks and layout spaces."""
+    if not part_number:
+        return False
+    wanted = "".join(part_number.split())
+    label = r"^(?:(?:图纸件号|客户零件号|产品件号|零件号|件号|物料编号|图号|图纸编号)\s*)?(?:(?:part|dwg|drawing)\s*(?:no\.?|number))?[:：\s]+"
+    return any(wanted == "".join(re.sub(label, "", cell.strip(), flags=re.IGNORECASE).split()) for cell in excerpt.split("\0"))
+
+
 def label_key(value: object) -> str:
     """Comparable column label. A false or zero cell carries no label text."""
     return compact(value or "")

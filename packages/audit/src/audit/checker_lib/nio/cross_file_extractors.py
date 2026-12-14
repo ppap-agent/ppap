@@ -8,8 +8,11 @@ from collections.abc import Callable
 
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.tools.part_consensus import part_consensus_key
+
 _PART_LABEL = re.compile(r"^\s*(?:(?:零件号(?:/最新更改水平)?|零件编号|part\s*(?:number|no\.?))\s*[:：]?\s*)+", re.I)
 _IDENTITY_STOP = re.compile(r"零件名称|工序|序号|特性|组织|日期|供应商|公司|核心|多功能|结构分析|功能分析|失效分析|风险分析|part\s*name|operation|process|revision|date|company|team", re.I)
+_PART_SEPARATOR = re.compile(r"[,;，；/／、|｜\r\n]+|\s+(?=[A-Za-zＡ-Ｚａ-ｚ]+\s*\d)")
 
 
 def normalize_text(value: object) -> str:
@@ -26,15 +29,13 @@ def normalize_key(value: object) -> str:
     return re.sub(r"[\s\-_/,.，。:：;；()（）\[\]{}]+", "", text)
 
 
-def part_number_keys(value: object, *, includes_change_level: bool = False) -> list[str]:
-    """Keep whole identifiers, including suffixes; whitespace is formatting."""
-    text = unicodedata.normalize("NFKC", str(value or ""))
+def _part_tokens(text: str, *, includes_change_level: bool) -> list[str]:
     if includes_change_level:
-        text = text.split("/", 1)[0]
-    tokens = re.split(r"[,;，；/、|\r\n]+|\s+(?=[A-Za-z]+\s*\d)", text)
-    if "/" in text and any(not re.search(r"\d", token) for token in tokens if token.strip()):
+        text = re.split(r"[/／]", text, maxsplit=1)[0]
+    tokens = _PART_SEPARATOR.split(text)
+    if ("/" in text or "／" in text) and any(not re.search(r"\d", unicodedata.normalize("NFKC", token)) for token in tokens if token.strip()):
         tokens = [text]
-    return list(dict.fromkeys(re.sub(r"\s+", "", token).casefold() for token in tokens if token.strip()))
+    return [token.strip() for token in tokens if token.strip()]
 
 
 def part_numbers_compatible(left: list[str], right: list[str]) -> bool:
@@ -43,7 +44,7 @@ def part_numbers_compatible(left: list[str], right: list[str]) -> bool:
 
 def read_part_number_keys(
     ws: Worksheet,
-    note_cell: Callable[[str, int, int], None] | None = None,
+    note_part: Callable[[str, int, int, str, str], None] | None = None,
     note_change_level: Callable[[str, str], None] | None = None,
     *,
     header_end: int | None = None,
@@ -55,14 +56,19 @@ def read_part_number_keys(
         for cell in row:
             if cell.value is None:
                 continue
-            text = unicodedata.normalize("NFKC", str(cell.value))
+            cell_text = str(cell.value)
+            text = unicodedata.normalize("NFKC", cell_text)
             label = _PART_LABEL.match(text)
             if label is None:
                 continue
             inline = text[label.end() :].strip()
             candidates = []
             if inline:
-                candidates.append((cell.row, cell.column, inline))
+                # Strip the normalized label while retaining the original spelling of the value.
+                start = label.end()
+                if cell_text != text:
+                    start = next(index for index in range(1, len(cell_text) + 1) if len(unicodedata.normalize("NFKC", cell_text[:index])) >= label.end())
+                candidates.append((cell.row, cell.column, cell_text[start:].strip()))
             else:
                 merged = next((area for area in ws.merged_cells.ranges if cell.coordinate in area), None)
                 right = merged.max_col + 1 if merged else cell.column + 1
@@ -83,16 +89,19 @@ def read_part_number_keys(
                     if candidates:
                         break
             for number, column, value in candidates:
-                if _IDENTITY_STOP.search(value) or not re.search(r"\d", value):
+                normalized = unicodedata.normalize("NFKC", value)
+                if _IDENTITY_STOP.search(normalized) or not re.search(r"\d", normalized):
                     continue
                 includes_change_level = "最新更改水平" in text
-                values.extend(part_number_keys(value, includes_change_level=includes_change_level))
-                if includes_change_level and note_change_level is not None and "/" in value:
-                    part, level = value.split("/", 1)
+                for token in _part_tokens(value, includes_change_level=includes_change_level):
+                    key = part_consensus_key(token)
+                    values.append(key)
+                    if note_part is not None:
+                        note_part(ws.title, number, column, key, token)
+                if includes_change_level and note_change_level is not None and "/" in normalized:
+                    part, level = normalized.split("/", 1)
                     if part.strip() and level.strip():
                         note_change_level(re.sub(r"\s+", "", part).casefold(), re.sub(r"\s+", "", level).casefold())
-                if note_cell is not None:
-                    note_cell(ws.title, number, column)
     return list(dict.fromkeys(values))
 
 

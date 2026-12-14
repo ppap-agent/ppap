@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 
+from audit.proofs import ClauseProof, SupplyDefect, Violated
 from product.opinion_sheet import (
     GENERIC_FIX,
     LEAD,
@@ -323,6 +324,128 @@ def test_an_item_of_several_files_is_numbered_in_the_first_and_every_other_file_
     assert "**潜在过程失效模式及后果分析（PFMEA.xlsx）**\n\n另见 1-2（控制计划）\n" in sheet.markdown
     assert sheet.markdown.endswith("**零件提交保证书（PSW.pdf）**\n\n另见 1-2（控制计划）\n")
     assert "\n\n控制计划 " not in sheet.markdown
+
+
+def test_frozen_wrong_part_proofs_yield_one_replacement_and_keep_all_clause_findings():
+    document = "过程特殊特性清单"
+    sources = [dict(cell("scl", "A3", "P-999", sheet="特殊特性清单"), kind="structure")]
+    found = [("plan", "N03:8"), ("plan", "N03:10"), ("flow", "N05:9")]
+    round = frozen(
+        [
+            target("plan", "控制计划", [("N03:8", "覆盖清单特性"), ("N03:10", "清单控制措施一致")]),
+            target("flow", "过程流程图", [("N05:9", "覆盖清单特性")]),
+            target("scl", document, [("N04:1", "须写明零件号")]),
+        ],
+        [*(result(fid, cid, "NG", sources=sources) for fid, cid in found), result("scl", "N04:1", "PASS")],
+    )
+    for finding in round["findings"]:
+        if finding["status"] != "NG":
+            continue
+        semantic = finding["locator"]["semantic"]
+        defect = SupplyDefect.model_validate(
+            {
+                "point_id": f"{semantic['clause_id']}:wrong-scl",
+                "merge_scope": "batch",
+                "mode": "wrong_part",
+                "document": document,
+                "part_number": "P-100",
+                "found_part_number": "P-999",
+                "checked_versions": ["flow", "plan", "scl"],
+                "sources": sources,
+            }
+        )
+        proof = ClauseProof(outcomes=(Violated(defect=defect),))
+        del semantic["diagnostic_points"], semantic["diagnostic_complete"]
+        semantic.update(diagnostic_schema_version="2", clause_proof=proof.model_dump(mode="json"), proof_points=[defect.model_dump(mode="json")])
+
+    files = [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("flow", "过程流程图.xlsx", "过程流程图"), file_row("scl", "特殊特性清单.xlsx", document)]
+    projection = project_round(number=1, customer="蔚来", **bundle(round, files))
+    sheet = opinion(round, files, customer="蔚来")
+    (replacement,) = items(sheet)
+    plan, flow, scl = sheet.sheet.groups
+    assert sheet.counts["supplier"] == 1
+    assert "P-999" in replacement.problem and "换成零件号 P-100" in replacement.fix
+    assert projection.findings == {replacement.number: tuple(found)}
+    assert flow.rows == scl.rows == (SeeAlso(replacement.number, plan.key, plan.document),)
+    assert f"另见 {replacement.number}（控制计划）" in sheet.markdown
+
+
+def test_real_checker_wrong_part_proofs_merge_into_one_package_replacement(tmp_path):
+    from pathlib import Path
+
+    from audit.checkers.nio.N03 import checker as nio_plan
+    from audit.checkers.nio.N05 import checker as nio_flow
+    from audit.contracts import AuditInput, GroupContextInput
+    from documents.diagnostic_actions import project_diagnostic_actions
+    from documents.original import Original
+    from openpyxl import Workbook
+
+    def write_book(name, title, *rows):
+        path = tmp_path / name
+        wb = Workbook()
+        ws = wb.active
+        ws.title = title
+        for row in rows:
+            ws.append(row)
+        wb.save(path)
+        wb.close()
+        return path
+
+    plan_path = write_book(
+        "plan.xlsx",
+        "控制计划",
+        ("零件号/最新更改水平", "P-100/A"),
+        ("零件/工序号", "工序名称", "产品", "过程", "特殊特性分类", "控制方法", "频率", "数量"),
+        (10, "注塑", "直径", None, "SC", "目视", "每班", 5),
+    )
+    flow_path = write_book(
+        "flow.xlsx",
+        "过程流程图",
+        ("零件号", "P-100"),
+        ("工序号", "工序名称", "操作描述", "产品特殊特性", "产品特性类别", "过程特殊特性", "过程特性类别"),
+        (10, "注塑", "执行注塑", "直径：10 mm", "SC", None, None),
+    )
+    scl_path = write_book(
+        "scl.xlsx",
+        "特殊特性清单",
+        ("零件编号", "零件名称", "特性分类", "特性描述", "特性值", "特性类别", "特殊特性种类", "控制方法", "频率", "样本数"),
+        ("P-999", "支架", "产品", "直径", "10 mm", "尺寸", "SC", "目视", "每班", 5),
+    )
+    items_by_id = {
+        "plan": AuditInput(audit_id="plan", file_url=str(plan_path)),
+        "flow": AuditInput(audit_id="flow", file_url=str(flow_path)),
+        "scl": AuditInput(audit_id="scl", file_url=str(scl_path)),
+    }
+    batch = GroupContextInput(
+        by_audit_id=items_by_id,
+        by_doc_type={"控制计划": [items_by_id["plan"]], "过程流程图": [items_by_id["flow"]], "过程特殊特性清单": [items_by_id["scl"]]},
+    )
+    audits: dict[str, dict] = {"plan": {"checks": []}, "flow": {"checks": []}}
+    for fid, checker in (("plan", nio_plan.clause_8), ("plan", nio_plan.clause_10), ("flow", nio_flow.clause_9)):
+        result_item = checker(Original(fid, Path(items_by_id[fid].file_url)), batch)
+        assert result_item.proof is not None
+        proof = result_item.proof
+        check = {
+            "rule_item": {"id": checker.identifier},
+            "outcome": proof.status,
+            "finding": {
+                "status": proof.status,
+                "locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [p.model_dump(mode="json") for p in proof.proof_points()]}},
+            },
+            "evidence": [s.model_dump(mode="json") for s in proof.cited_sources()],
+        }
+        check["diagnostic_actions"] = project_diagnostic_actions(check, visible_file_ids=items_by_id, target_file_version_id=fid)
+        audits[fid]["checks"].append(check)
+
+    files = [
+        file_row("plan", "plan.xlsx", "控制计划"),
+        file_row("flow", "flow.xlsx", "过程流程图"),
+        file_row("scl", "scl.xlsx", "过程特殊特性清单"),
+    ]
+    inputs = [{"file_version_id": fid, "role": "target" if fid in audits else "reference"} for fid in items_by_id]
+    projection = project_round(number=1, customer="蔚来", audits=audits, files=files, round_inputs=inputs)
+    assert projection.counts["supplier"] == 1
+    assert projection.findings == {"1-1": (("plan", "N03:8"), ("plan", "N03:10"), ("flow", "N05:9"))}
 
 
 def test_an_item_placed_in_another_file_too_names_every_file_its_own_first_and_is_pointed_to_from_there():

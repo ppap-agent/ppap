@@ -194,7 +194,7 @@ def test_result_validation_uses_each_frozen_relation_and_its_target_side(case, e
     from audit.tools.audit_ir import Read
 
     (drawing,) = clause_4.field_criteria.values()
-    (plan,) = clause_10.field_criteria.values()
+    plan = next(item for items in clause_10.field_criteria.values() for item in (items if isinstance(items, tuple) else (items,)) if item.comparison == ValueComparison.NORMALIZED_CONTAINMENT)
     # An embedded drawing and the report may occupy different locations in the same original.
     figure = _source("file" if case == "same_workbook" else "peer", cell="D7", excerpt="10.0 mm")
     report = _source("file", cell="B3", excerpt="10 mm")

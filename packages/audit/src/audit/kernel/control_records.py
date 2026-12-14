@@ -213,7 +213,7 @@ def _pfmea_comparison(proof: Proof, batch: GroupContextInput, *, measures: bool)
             return proof.finish()
         left = (plan_ws,) if plan_ws is not None else workbook(carrier).worksheets
         right = (pfmea_ws,) if pfmea_ws is not None else workbook(reference).worksheets
-        if not part_identity(proof, reference, left, right):
+        if not part_identity(proof, reference, left, right, batch=batch, target_role="控制计划", peer_doc_type=PFMEA):
             return proof.finish()
         if measures:
             _compare_pfmea_measures(proof, pfmea, plan)
@@ -269,7 +269,7 @@ def _lists(proof: Proof, batch: GroupContextInput, comparison: RelationCriterion
             reference_sheet = scl_sheet(reference)
             if reference_sheet is None:
                 continue
-            if part_identity(proof, reference, (sheet,), (reference_sheet,)):
+            if part_identity(proof, reference, (sheet,), (reference_sheet,), batch=batch, target_role="控制计划", peer_doc_type=SCL):
                 lists.append(cross_rows(reference, SCL_FIELDS, ("char_description",), sheets=(reference_sheet,)))
         entries = tuple(scl_entries(tuple(row for table in lists for row in table.rows)))
         if not lists:

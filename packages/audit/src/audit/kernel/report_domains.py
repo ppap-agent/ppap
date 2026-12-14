@@ -128,7 +128,7 @@ def evaluate_sheet(domain: Domain, each: ir.TableCriterion, book: tables.Carrier
         return tables._prove_selected_rows(book, rule, each, _rows(domain, each, book, rule))
     if isinstance(each, ir.OperationCoverage):
         objects = process_register.operation_tables(book, batch, rule, each)
-        return ir.ClauseProof(outcomes=tuple(tables.prove_operations(book, rule, each, objects)))
+        return ir.ClauseProof(outcomes=tuple(tables.prove_operations(book, rule, each, objects)), relation_checks=objects.relation_checks)
     if isinstance(each, ir.InspectionRows):
         return prove_inspections(book, rule, each, inspection_sheet.inspection_layout(book, rule, each))
     if isinstance(each, ir.RowMeasurements):
