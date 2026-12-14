@@ -2259,8 +2259,7 @@ class AuthStore:
         check_meego_materials: Callable[[str, set[str]], None] | None = None,
         approval=None,
     ) -> dict:
-        """``approval`` gates a submission made with the Feishu Project identity alone (#388): it is accepted
-        under an approval of the enterprise, or left waiting for one with nothing accepted or charged."""
+        """A Feishu Project submission requires an applicable contract or a points approval."""
         parsed_task, key = _as_uuid(task_id), _as_uuid(request_id)
         if not parsed_task or not key or type(expected_revision) is not int or expected_revision < 0:
             raise ValueError("invalid_task_confirmation")
@@ -4580,19 +4579,16 @@ class AuthStore:
                 raise ValueError("meego_material_changed")
             live_materials = partial(check_meego_materials, target["object_ref"], set(source_refs.values()))
         target_count = sum(1 for item in prepared if item["role"] == "target")
-        payer = principal.user_id
+        payer: str | None = principal.user_id
         work_item = target["object_ref"] if target and target["provider"] == "meego" and target["object_kind"] == "work_item" else None
         if work_item and in_flight(conn, principal.tenant_id, work_item):
             # One audit of a work item at a time: the next submission waits for this round to end.
             raise ValueError("work_item_audit_in_progress")
         object_ref = target["object_ref"] if target and target["provider"] == "meego" else ""
         if principal.provider == PROVIDER_MEEGO:
-            # Submitting is not spending (#388): a space administrator's approval decides, and its approver owns the
-            # usage. A submission no approval covers waits before Feishu Project is asked anything about it.
-            covered = approval.cover(conn, principal, key, object_ref, audit_usage_points(target_count)) if approval is not None and object_ref and basis_ready else None
-            if covered is None:
+            if approval is None or not object_ref or not basis_ready:
                 raise ApprovalRequired(object_ref, target_count)
-            payer = covered
+            payer = approval.cover(conn, principal, key, object_ref, target_count)
         if live_materials is not None:
             live_materials()
         round_id = str(uuid.uuid4())
@@ -4610,8 +4606,8 @@ class AuthStore:
             # Standard payloads stay byte-identical; only deep jobs name a mode.
             execution_payload["analysis_mode"] = "deep"
         if principal.provider == PROVIDER_MEEGO:
-            # Paid from the enterprise's PPAP points only; Feishu AI is never asked.
-            self._check_ppap_points(conn, principal.tenant_id, audit_usage_points(target_count))
+            if payer is not None:
+                self._check_ppap_points(conn, principal.tenant_id, audit_usage_points(target_count))
         else:
             self._check_usage_policy(conn, principal, usage_policy, audit_usage_points(target_count))
         # The task as confirmed, read before unmatched files left the audit.
@@ -4688,7 +4684,9 @@ class AuthStore:
             ),
         )
         conn.execute("UPDATE product.audit_drafts SET status = %s, updated_at = now() WHERE id = %s", (DRAFT_ACCEPTED, task_id))
-        self._record_round_usage(conn, principal.tenant_id, payer, round_id, prepared, points_only=principal.provider == PROVIDER_MEEGO)
+        # An annual contract counts accepted submissions directly, without trial or partner charges.
+        if payer is not None:
+            self._record_round_usage(conn, principal.tenant_id, payer, round_id, prepared, points_only=principal.provider == PROVIDER_MEEGO)
         if work_item:
             # Whatever else was prepared on this work item is closed by the round now accepted.
             close_other_drafts(conn, principal.tenant_id, work_item, task_id)

@@ -133,6 +133,8 @@ def _results(records):
 def confirmed_results(conn, round_id, *, answers: int | None = None) -> dict:
     """The round's latest result per clause recomputed from confirmed original facts, by item key. With ``answers``,
     from the first that many answers only: as they stood when something was computed from them once."""
+    if answers == 0:
+        return {}
     records = _records(conn, round_id)
     return {result["item_key"]: result for result in _results(records if answers is None else records[:answers])}
 
@@ -145,13 +147,16 @@ def answer_count(conn, round_id) -> int:
 
 def _view(conn, round_id):
     versions = {str(row[0]) for row in conn.execute("SELECT file_version_id FROM product.round_inputs WHERE round_id=%s", (round_id,)).fetchall()}
-    records = _records(conn, round_id)
+    return fact_view(round_id, _machine(conn, round_id), versions, _records(conn, round_id))
+
+
+def fact_view(round_id, findings, versions, records):
+    """Project only questions and proofs backed by the supplied, authorized answers."""
     answers = [record["answer"] for record in records]
     answered = {(answer["file_version_id"], answer["field"]) for answer in answers}
     current_results = {result["item_key"]: result for result in _results(records)}
     questions = [
-        {**q, "label": location_label(q["locator"]), "answered": (q["file_version_id"], q["field"]) in answered}
-        for q in _questions(_machine(conn, round_id), versions, results=current_results, answers=answers)
+        {**q, "label": location_label(q["locator"]), "answered": (q["file_version_id"], q["field"]) in answered} for q in _questions(findings, versions, results=current_results, answers=answers)
     ]
     questions.sort(key=lambda question: (question["file_version_id"], question["answered"], -len(question["clause_ids"]), question["field"]))
     return {"round_id": round_id, "revision": len(records), "questions": questions, "answers": answers, "results": list(current_results.values()), "model_calls": 0}
@@ -255,8 +260,7 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
     return results
 
 
-def apply_answer(store, principal, round_id, payload):
-    round_id = _uuid(round_id)
+def fact_request(payload):
     required = {"operation_id", "expected_revision", "file_version_id", "field", "expected_question_fingerprint", "value"}
     if not isinstance(payload, dict) or set(payload) != required:
         raise ValueError("invalid_fact_answer_request")
@@ -264,6 +268,37 @@ def apply_answer(store, principal, round_id, payload):
     request["operation_id"], request["file_version_id"] = _uuid(request["operation_id"]), _uuid(request["file_version_id"])
     if type(request["expected_revision"]) is not int or request["expected_revision"] < 0 or not isinstance(request["field"], str) or not 1 <= len(request["field"]) <= 256:
         raise ValueError("invalid_fact_answer_request")
+    return request
+
+
+def answer_question(view, request, *, result_attempt, principal, findings, versions):
+    """Validate an explicit question and recompute its proofs without changing the original findings."""
+    round_id = view["round_id"]
+    if request["expected_revision"] != view["revision"]:
+        raise ValueError("fact_revision_conflict")
+    question = next((item for item in view["questions"] if item["file_version_id"] == request["file_version_id"] and item["field"] == request["field"]), None)
+    if question is None:
+        raise ValueError("fact_question_expired")
+    if question["answered"]:
+        raise ValueError("fact_answer_conflict")
+    if question["fingerprint"] != request["expected_question_fingerprint"]:
+        raise ValueError("fact_question_changed")
+    value = request["value"]
+    if value is not None and (
+        (question["answer_type"] == "boolean" and type(value) is not bool) or (question["answer_type"] == "text" and (not isinstance(value, str) or not value.strip() or len(value) > 2000))
+    ):
+        raise ValueError("invalid_fact_answer_request")
+    answer = {key: question[key] for key in _ANSWER_FIELDS}
+    answer.update(
+        operation_id=request["operation_id"], round_id=round_id, result_attempt=result_attempt, value=value, answered_by=principal.user_id, answered_at=datetime.now(timezone.utc).isoformat()
+    )
+    results = _recompute(findings, question, [*view["answers"], answer], allowed_versions=versions)
+    return {"operation_id": request["operation_id"], "round_id": round_id, "revision": view["revision"] + 1, "answer": answer, "results": results, "model_calls": 0}
+
+
+def apply_answer(store, principal, round_id, payload):
+    round_id = _uuid(round_id)
+    request = fact_request(payload)
     with store._conn() as conn, conn.transaction():
         _authorize(store, conn, principal, round_id, write=True)
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("fact-answer:" + request["operation_id"],))
@@ -281,25 +316,8 @@ def apply_answer(store, principal, round_id, payload):
         if row[2] is not None:
             raise ValueError("round_signed")
         view = _view(conn, round_id)
-        if request["expected_revision"] != view["revision"]:
-            raise ValueError("fact_revision_conflict")
-        question = next((item for item in view["questions"] if item["file_version_id"] == request["file_version_id"] and item["field"] == request["field"]), None)
-        if question is None:
-            raise ValueError("fact_question_expired")
-        if question["answered"]:
-            raise ValueError("fact_answer_conflict")
-        if question["fingerprint"] != request["expected_question_fingerprint"]:
-            raise ValueError("fact_question_changed")
-        value = request["value"]
-        if value is not None and (
-            (question["answer_type"] == "boolean" and type(value) is not bool) or (question["answer_type"] == "text" and (not isinstance(value, str) or not value.strip() or len(value) > 2000))
-        ):
-            raise ValueError("invalid_fact_answer_request")
-        answer = {key: question[key] for key in _ANSWER_FIELDS}
-        answer.update(operation_id=request["operation_id"], round_id=round_id, result_attempt=row[1], value=value, answered_by=principal.user_id, answered_at=datetime.now(timezone.utc).isoformat())
         versions = {str(item[0]) for item in conn.execute("SELECT file_version_id FROM product.round_inputs WHERE round_id=%s", (round_id,)).fetchall()}
-        results = _recompute(_machine(conn, round_id), question, [*view["answers"], answer], allowed_versions=versions)
-        receipt = {"operation_id": request["operation_id"], "round_id": round_id, "revision": view["revision"] + 1, "answer": answer, "results": results, "model_calls": 0}
+        receipt = answer_question(view, request, result_attempt=row[1], principal=principal, findings=_machine(conn, round_id), versions=versions)
         conn.execute(
             """INSERT INTO product.original_fact_answers(operation_id,tenant_id,round_id,file_version_id,field,revision,request,answer,receipt,answered_by)
                         VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
@@ -311,7 +329,7 @@ def apply_answer(store, principal, round_id, payload):
                 request["field"],
                 receipt["revision"],
                 Jsonb(request),
-                Jsonb(answer),
+                Jsonb(receipt["answer"]),
                 Jsonb(receipt),
                 principal.user_id,
             ),

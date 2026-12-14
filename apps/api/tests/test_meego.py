@@ -266,7 +266,8 @@ class FieldDefinitionHost(FakeMeego):
         self.space_admin = True
         self.definitions: list[dict] = []
         self.scope_reads = []
-        # Work item 42's values of the space's fields, by field key: an option id, Markdown, a date's timestamp or text.
+        self.item_id = 42
+        # The work item's values of the space's fields, by field key: an option id, Markdown, a date's timestamp or text.
         self.values: dict[str, str | None] = {}
         # What its attachment fields hold, by field key; ``files`` are those of "field_files".
         self.attachments: dict[str, list[dict]] = {}
@@ -339,8 +340,8 @@ class FieldDefinitionHost(FakeMeego):
             fields = self.item_fields(bool((body.get("expand") or {}).get("need_rich_text_mark_down")))
             unseen = self.hidden.get(request.headers.get("X-User-Key") or "", set())
             fields = [field for field in fields if field["field_key"] not in unseen]
-            return httpx.Response(200, json={"err_code": 0, "data": [{"id": 42, "name": "PPAP 交付", "fields": fields, "work_item_status": self.status}]})
-        if request.method == "PUT" and path == "/open_api/A/work_item/story/42":
+            return httpx.Response(200, json={"err_code": 0, "data": [{"id": self.item_id, "name": "PPAP 交付", "fields": fields, "work_item_status": self.status}]})
+        if request.method == "PUT" and path == f"/open_api/A/work_item/story/{self.item_id}":
             # One call may write several fields; it lands whole or not at all.
             updates = body["update_fields"]
             assert updates and len({update["field_key"] for update in updates}) == len(updates)
@@ -918,7 +919,7 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         summary = client.get(ITEM + "/summary", headers=supplier).json()
         assert (summary["configured"], summary["can_submit"], summary["block"]["code"]) == (False, False, "meego_space_not_configured")
         # No field is bound yet: no file is read.
-        assert summary["materials"] == {"count": 0, "references": 0, "changed": False, "submission_changed": False} and summary["submission"] is None and summary["round"] is None
+        assert summary["materials"] == {"entries": [], "count": 0, "references": 0, "changed": False, "submission_changed": False} and summary["submission"] is None and summary["round"] is None
         assert summary["voided"] is None
         assert "required_documents" not in summary
         assert (summary["work_item"], summary.get("writeback"), summary.get("estimate")) == ({"ended": False}, None, None)
@@ -1210,7 +1211,9 @@ def test_a_submission_whose_materials_changed_before_acceptance_is_not_accepted_
         # The supplier adds a file while it waits: every file it audits is still there, but the set is not the same.
         host.files.append({"uid": "added-file", "name": "PFMEA.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"})
         space.acting(space.supplier_key)
-        assert client.get(ITEM + "/summary", headers=supplier).json()["materials"] == {"count": 2, "references": 0, "changed": False, "submission_changed": True}
+        materials = client.get(ITEM + "/summary", headers=supplier).json()["materials"]
+        assert materials["count"] == 2 and materials["references"] == 0 and not materials["changed"] and materials["submission_changed"] is True
+        assert [f["name"] for f in materials["entries"]] == ["控制计划.xlsx", "PFMEA.xlsx"]
         space.acting(space.admin_key)
         approved = client.post(APPROVALS, json={"scope": "space"}, headers=admin)
         assert approved.status_code == 201 and approved.json()["settled"] == {"accepted": 0, "waiting": 0, "not_accepted": 1}
@@ -1225,7 +1228,9 @@ def test_a_submission_whose_materials_changed_before_acceptance_is_not_accepted_
         space.prepare()
         assert space.submission(again)[0] == "accepted" and space.charged()[0] == 1
         space.acting(space.supplier_key)
-        assert client.get(ITEM + "/summary", headers=supplier).json()["materials"] == {"count": 2, "references": 0, "changed": False, "submission_changed": False}
+        materials = client.get(ITEM + "/summary", headers=supplier).json()["materials"]
+        assert materials["count"] == 2 and materials["references"] == 0 and not materials["changed"] and materials["submission_changed"] is False
+        assert [f["name"] for f in materials["entries"]] == ["控制计划.xlsx", "PFMEA.xlsx"]
 
 
 def test_a_feishu_project_session_opens_only_the_plugin_routes(auth_store_factory, monkeypatch):
@@ -1452,7 +1457,7 @@ class WrittenSpace(NativeSpace):
         approved = self.client.post(APPROVALS, json={"scope": "space"}, headers=self.admin)
         assert approved.status_code == 201, approved.text
 
-    def finish_round(self, *, ng: int = 0, unable: int = 0, passed: bool = False) -> str:
+    def finish_round(self, *, ng: int = 0, unable: int = 0, passed: bool = False, reports: bool = False) -> str:
         """The Worker ends the round under way. Told nothing, it leaves every clause undecided; otherwise each audited
         file's first ``ng`` clauses are not met, its next ``unable`` could not be decided, and the rest are met."""
         audit = self.worker.claim_job("test-worker")
@@ -1507,8 +1512,13 @@ class WrittenSpace(NativeSpace):
                     )
             result = {"findings": findings, "coverage": {"rule_items": coverage}}
         assert self.worker.complete_job(audit, "test-worker", result, "succeeded")
-        # Its report files cannot be made here, and nothing written to the work item waits for them.
+        # Delivery does not wait for PDF rendering. Exercise the renderer only when the caller requests it.
         while (report := self.worker.claim_job("test-worker")) is not None:
+            if reports:
+                from worker import process_claimed
+
+                process_claimed(self.worker, report, "test-worker")
+                continue
             assert report.kind in {"report_pdf", "package_report_pdf"} and self.worker.complete_job(report, "test-worker", {"error": "report_pdf_failed"}, "failed")
         return round_id
 

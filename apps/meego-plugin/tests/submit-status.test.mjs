@@ -137,3 +137,42 @@ test("a group's 「另见」 are one line at its end, each group pointed to once
   assert.deepEqual(shown, [item, { kind: 'see_also', number: '1-18', line: '另见 1-18～1-22、1-29（潜在过程失效模式及后果分析）、1-121、1-122（过程特殊特性清单 · SCL.xlsx）' }]);
   assert.deepEqual(shownRows({ key: 'g1', kind: 'file', document: '控制计划', file: 'CP.xlsx', count: 1, rows: [item] }), [item]);
 });
+
+test('contract coverage replaces the per-file quote for initial and replacement submissions', () => {
+  for (const changed of [false, true]) {
+    const ready = summary({ annual: true, materials: { count: 2, references: 1, changed }, audit_points: 1000 });
+    const first = show(ready);
+    assert.ok(first.action?.primary);
+    assert.match(first.text, /2 份.*1 份.*比对.*年度总包/);
+    assert.doesNotMatch(first.text, /1000|批准/);
+    assert.match(show({ ...ready, annual: false }).text, /1000/);
+    const previous = show({ ...ready, submission: submission('waiting') });
+    assert.ok(previous.action?.primary);
+    assert.match(previous.text, /重新发起.*年度总包/);
+    assert.doesNotMatch(show({ ...ready, submission: submission('waiting') }).text, /批准/);
+  }
+});
+
+test('missing native inputs prevent audit, but a pending C-class audit only blocks node completion', () => {
+  const value = summary({ completion: { state: 'blocked', message: '待审核' } });
+  assert.ok(show(value).action?.primary);
+  assert.equal(show({ ...value, required_missing: ['工程更改'], can_submit: false }).action?.reload, true);
+  assert.equal(show({ ...value, completion: { state: 'unknown', message: '未确认分级' } }).action?.primary, true);
+});
+
+test('unreadable inputs are never described as missing files or a ready replacement', () => {
+  for (const code of ['node_input_unknown', 'basis_unavailable']) {
+    const output = show(summary({ can_submit: false, block: { code, message: '暂时无法读取。' }, materials: { changed: true, count: 0 } }));
+    assert.equal(output.text, '暂时无法读取。');
+    assert.ok(output.action?.reload);
+  }
+});
+
+test('outside the annual coverage period the server block still explains a replacement', () => {
+  const block = { code: 'meego_contract_inactive', message: '合同尚未生效。' };
+  const output = show(summary({ can_submit: false, block, materials: { changed: true, count: 1 } }));
+  assert.equal(output.text, block.message);
+  assert.equal(output.action, null);
+  const waiting = show(summary({ can_submit: false, block, submission: submission('waiting') }));
+  assert.equal(waiting.text, block.message);
+});

@@ -12,7 +12,7 @@ import './style.css';
 const { Text } = Typography;
 
 // A work item must exist before its audit can start.
-type Where = { spaceId?: unknown; workObjectId?: unknown; workItemId?: unknown };
+type Where = { spaceId?: unknown; workObjectId?: unknown; workItemId?: unknown; nodeId?: string };
 type WatchKey = { key: string; type: string };
 type Off = () => void;
 export type { Layout };
@@ -26,6 +26,8 @@ export type Props = {
 type Screen = { kind: 'loading' } | { kind: 'error'; text: string; retry: boolean } | { kind: 'new' } | { kind: 'ready'; item: Item; summary: Summary };
 
 const POLL_MS = 5000;
+// The host rejects a whole listener if one field is unsupported by onWorkItemFormValueChanged.
+const unsupported = new Set(['multi_text', 'signal', 'multi_signal', 'vote_boolean', 'vote_option', 'vote_option_multi']);
 
 export default function Control(props: Props) {
   // A host may reuse the iframe. Mount a fresh form, including a new session and empty inputs.
@@ -55,6 +57,7 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
   const denied = useRef(false);
   const turn = useRef(0);
   const viewer = useRef('');
+  const node = useRef<string>();
   const closed = useRef(false);
 
   const checkContext = useCallback(async () => {
@@ -62,7 +65,7 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
     const [where, person] = await Promise.all([context(), viewerKey()]);
     if (closed.current) return false;
     const target = item.current;
-    if (target && person === viewer.current
+    if (target && person === viewer.current && where.nodeId === node.current
       && where.spaceId === target.project_key && where.workObjectId === target.work_item_type_key
       && String(where.workItemId) === target.work_item_id) return true;
     closed.current = true;
@@ -96,6 +99,7 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
         await startSession();
         if (current !== turn.current) return;
         viewer.current = person;
+        node.current = where.nodeId;
         if (!where.workItemId) {
           setScreen({ kind: 'new' });
           return;
@@ -171,7 +175,8 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
   }, [active, load]);
 
   // A different template can have different attachment fields on the same work-item type.
-  const watched = JSON.stringify(ready?.summary.watch_field_keys ?? []);
+  const watched = JSON.stringify(ready?.summary.watch_fields ??
+    (ready?.summary.watch_field_keys ?? []).map(key => ({ key, type: 'multi_file' })));
   const where = ready ? itemPath(ready.item) : '';
   useEffect(() => {
     if (!where || !watch) return;
@@ -182,10 +187,11 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
       if (live && !denied.current) refuse('工作项角色已变更，请刷新后继续。', true);
     }).then(stop => { if (live) stops.push(stop); else stop(); }).catch(() => undefined);
     void (async () => {
-      const keys: WatchKey[] = JSON.parse(watched).map((key: string) => ({ key, type: 'multi_file' }));
+      const keys = (JSON.parse(watched) as WatchKey[]).filter(f => f.key !== 'role_owners' && !unsupported.has(f.type));
       // The host accepts at most ten fields per listener.
       for (let i = 0; i < keys.length && live; i += 10) {
-        const stop = await watch({ watchKeys: keys.slice(i, i + 10) }, soon);
+        const stop = await watch({ watchKeys: keys.slice(i, i + 10) }, soon).catch(() => undefined);
+        if (!stop) continue;
         if (live) stops.push(stop);
         else stop();
       }

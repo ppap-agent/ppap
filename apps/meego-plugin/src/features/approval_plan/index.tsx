@@ -288,6 +288,7 @@ function ApprovalPlan() {
   </div>;
 
   return page(<>
+    <Text type="secondary">本页仅管理按次用点。年度总包覆盖的审核不扣点，无需在此批准。</Text>
     {lost && <Banner type="warning" description={lost} onClose={() => setLost('')} />}
 
     {plan.waiting.length > 0 && <section className="plan-section" aria-label="等待批准">

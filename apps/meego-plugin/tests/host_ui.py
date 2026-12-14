@@ -189,6 +189,8 @@ class Host:
                     return route.abort("failed")
                 if status == 204:
                     return route.fulfill(status=204, headers=CORS)
+                if isinstance(data, bytes):
+                    return route.fulfill(status=status, body=data, content_type="application/pdf", headers=CORS)
                 return route.fulfill(status=status, json=data, headers=CORS)
         self.unexpected.append((req.method, req.url))
         return route.abort()
@@ -1838,7 +1840,7 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
         pick(page, "核对项", "评审依据")
         expect(save).to_be_enabled()
         assert not api.saved
-        expect(page.get_by_role("checkbox")).to_have_count(0)
+        expect(page.get_by_role("checkbox", name=re.compile("补写"))).to_have_count(0)
         save.click()
         # The receipt was lost. Only the configuration read back from PPAP may appear as active.
         expect(page.get_by_role("button", name="修改配置")).to_be_visible()
@@ -2000,6 +2002,239 @@ def test_resize_inside_the_same_web_host_keeps_record_access(browser, dist, view
             assert not overflow, (view, width, overflow)
         if view == "page":
             assert not plan.sent
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [320, 960])
+def test_native_node_checks_saved_inputs_and_discloses_annual_coverage(browser, dist, width):
+    page = host_page(browser, width)
+    try:
+        case = Host(page, dist)
+        case.fresh_audit(
+            annual=True,
+            can_submit=False,
+            required_missing=["不涉及包装的说明"],
+            completion={"state": "blocked", "message": "C 类零件暂不能递交。请补齐必填资料。"},
+            standard="联合汽车电子",
+            materials={
+                "count": 1,
+                "references": 1,
+                "entries": [
+                    {"field_name": "过程控制", "name": "控制计划.xlsx", "reference": False},
+                    {"field_name": "技术图纸", "name": "A100-v1.2-主轴技术参数和要求.pdf", "reference": True},
+                ],
+            },
+            watch_fields=[{"key": "packaging", "type": "select"}, {"key": "audit", "type": "multi_file"}],
+        )
+        case.open()
+        card = control(page)
+        expect(card.get_by_role("list", name="待补齐的必填项")).to_contain_text("不涉及包装的说明")
+        expect(card.get_by_role("status", name="节点递交条件")).to_contain_text("暂不能递交")
+        expect(submit_button(card)).to_have_count(0)
+        case.summary.update(required_missing=[], can_submit=True, completion={"state": "unchanged", "message": "A 类零件，按飞书项目原流程递交。"})
+        change_field(page, "packaging")
+        expect(submit_button(card)).to_be_enabled()
+        expect(audit_summary(card)).to_contain_text("年度总包")
+        expect(audit_summary(card)).to_contain_text("联合汽车电子")
+        expect(card.get_by_role("status", name="节点递交条件")).to_contain_text("A 类")
+        card.get_by_text("查看已保存的资料").click()
+        expect(card.get_by_role("listitem").filter(has_text="控制计划.xlsx")).to_contain_text("过程控制")
+        expect(card.get_by_role("listitem").filter(has_text="主轴技术参数")).to_contain_text("仅比对")
+        case.fits()
+        assert not case.posts
+        submit_button(card).click()
+        eventually(page, lambda: len(case.posts) == 1)
+        assert case.posts[0]["expected_basis"] == "shown-selection"
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_only_the_authorized_current_round_offers_a_report(browser, dist):
+    page = host_page(browser, 820)
+    try:
+        case = Host(page, dist)
+        case.handlers.append(lambda method, path, body: (200, b"%PDF-1.6") if (method, path) == ("GET", ITEM + "/report") else None)
+        case.open()
+        card = control(page)
+        expect(audit_summary(card)).to_contain_text("不符合")
+        download = card.get_by_role("button", name=re.compile("整包报告"))
+        expect(download).to_have_count(0)
+        expect(card.get_by_role("button", name=re.compile("复核"))).to_have_count(0)
+        case.summary.update(report_available=True, review_revision=1)
+        change_field(page, "field_trace")
+        expect(download).to_contain_text("原始")
+        with page.expect_download() as downloaded:
+            download.click()
+        assert downloaded.value.path().read_bytes() == b"%PDF-1.6"
+        assert ("GET", ITEM + "/report", "round_id=round-2") in case.queries
+        case.summary.update(materials={"count": 4, "changed": True}, can_submit=True, block=None)
+        change_field(page, "field_trace")
+        expect(submit_button(card)).to_be_visible()
+        expect(download).to_have_count(0)
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("answer", [False, "控制计划第 5 行"])
+def test_sqe_records_the_fact_and_reason_once_even_if_the_receipt_is_lost(browser, dist, answer):
+    page = host_page(browser, 375)
+    try:
+        case = Host(page, dist)
+        case.summary.update(can_review=True, audit_conclusion="待审核", pending=1, review_revision=3)
+        case.items.update(checks_state="native", checks="原件核对项全文，包含各项的审核依据。")
+        question = {
+            "file_version_id": "file1",
+            "file_name": "控制计划.xlsx",
+            "field": "frequency",
+            "prompt": "原件此处的频次符合要求吗？" if answer is False else "原件在哪里标注了频次？",
+            "answer_type": "boolean" if answer is False else "text",
+            "label": "工作表 1 · A5",
+            "clause_ids": ["CP:7"],
+            "fingerprint": "fact1",
+        }
+        viewed = {"round_id": "round-2", "revision": 3, "pending": 1, "questions": [question], "records": []}
+        reviews = []
+
+        def review(method, path, body):
+            if path != ITEM + "/review":
+                return None
+            if method == "GET":
+                return 200, viewed
+            reviews.append(body)
+            record = question | body | {"reviewed_at": "2026-12-10T01:00:00Z", "reviewer": "李工"}
+            viewed.update(revision=4, pending=0, questions=[], records=[record])
+            case.summary.update(audit_conclusion="不符合", pending=0, review_revision=4)
+            return 0, "abort"
+
+        case.handlers.append(review)
+        case.open()
+        card = control(page)
+        original = card.get_by_text(case.items["checks"], exact=True)
+        expect(original).to_be_visible()
+        card.get_by_role("button", name="复核待核实项").click()
+        expect(card.get_by_text(question["prompt"])).to_be_visible()
+        expect(original).not_to_be_visible()
+        card.get_by_text("查看本轮核对项全文").click()
+        expect(original).to_be_visible()
+        expect(card.get_by_text("工作表 1 · A5", exact=False)).to_be_visible()
+        assert ("GET", ITEM + "/review", "round_id=round-2") in case.queries
+        save = card.get_by_role("button", name="提交复核结果")
+        if answer is False:
+            card.get_by_role("radio", name="否").check()
+        else:
+            card.get_by_role("textbox", name=question["prompt"]).fill(answer)
+        expect(save).to_be_disabled()
+        card.get_by_role("textbox", name="原件依据与理由").fill("第 5 行的检测记录")
+        reads = case.count("GET", ITEM + "/summary")
+        change_field(page, "field_trace")
+        eventually(page, lambda: case.count("GET", ITEM + "/summary") > reads)
+        expect(card.get_by_role("textbox", name="原件依据与理由")).to_have_value("第 5 行的检测记录")
+        case.fits()
+        save.click()
+        expect(audit_summary(card)).to_contain_text("不符合")
+        expect(card.get_by_text("李工", exact=False)).to_be_visible()
+        expect(card.get_by_text("第 5 行的检测记录")).to_be_visible()
+        assert len(reviews) == 1 and UUID.match(reviews[0]["operation_id"])
+        assert reviews[0] == {
+            "round_id": "round-2",
+            "expected_revision": 3,
+            "operation_id": reviews[0]["operation_id"],
+            "file_version_id": "file1",
+            "field": "frequency",
+            "expected_question_fingerprint": "fact1",
+            "value": answer,
+            "rationale": "第 5 行的检测记录",
+        }
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_node_owner_explicitly_maps_part_and_grade_before_turning_on_handoff(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        api = Configuration()
+        api.saved = {
+            "scope": NODE,
+            "customer": "uaes",
+            "revision": 1,
+            "type_fields": [{"field_key": "selected", "type_code": "T11", "reference": False}],
+            "outputs": OUTPUTS,
+        }
+
+        def configure(method, path, body):
+            reply = api(method, path, body)
+            if reply:
+                _, plan = reply
+                plan["basis_catalog"] = [{"key": "part", "name": "上游零件号", "type": "text"}, {"key": "rev", "name": "图纸版本", "type": "text"}]
+                options = [{"key": key.lower(), "name": key + " 级"} for key in "ABC"]
+                plan["output_catalog"] = [*DESTINATIONS, {"field_key": "grade", "type": "select", "name": "零件分类", "options": options}]
+                return 200, plan
+            return None
+
+        case.handlers.append(configure)
+        case.open("configuration")
+        pick(page, "工作项类型", "零件送审")
+        pick(page, "资料范围", "指定节点")
+        pick(page, "流程模板", "机械件")
+        pick(page, "资料节点", "资料递交")
+        edit = page.get_by_role("button", name="修改配置")
+        edit.click()
+        page.get_by_text("仅 C 类零件须审核符合后递交").click()
+        save = page.get_by_role("button", name="保存并启用")
+        expect(save).to_be_disabled()
+        pick(page, "零件分级", "零件分类")
+        for grade in "ABC":
+            pick(page, grade + " 类对应选项", grade + " 级")
+        page.get_by_role("textbox", name="SQE 复核角色标识").fill("quality")
+        chosen(page, "其他审核依据（可选）").click()
+        page.get_by_role("option", name="图纸版本").click()
+        page.keyboard.press("Escape")
+        expect(save).to_be_disabled()
+        pick(page, "零件号", "上游零件号")
+        expect(page.get_by_role("checkbox", name=re.compile("补写"))).to_have_count(0)
+        save.click()
+        expect(edit).to_be_visible()
+        assert api.saved["outputs"]["handoff"] == {
+            "class_field": "grade",
+            "class_options": {"A": "a", "B": "b", "C": "c"},
+            "sqe_role": "quality",
+            "basis_fields": ["part", "rev"],
+        }
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_new_sqe_revision_replaces_the_previous_result_without_a_new_paid_round(browser, dist):
+    page = host_page(browser, 820)
+    try:
+        case = Host(page, dist)
+        case.summary.update(can_review=True, pending=1, review_revision=1)
+        case.open()
+        card = control(page)
+        expect(items_box(card)).to_be_visible()
+        case.summary.update(
+            round=completed_round(supplier_items=0),
+            audit_conclusion="符合",
+            pending=0,
+            review_revision=2,
+            completion={"state": "eligible", "message": "C 类零件审核符合。递交仍须满足飞书项目的完成条件。"},
+        )
+        case.items.update(groups=[], checks_state="none")
+        change_field(page, "field_trace")
+        expect(card.get_by_role("status", name="节点递交条件")).to_contain_text("仍须满足飞书项目的完成条件")
+        expect(card.get_by_role("button", name="查看复核记录")).to_be_visible()
+        expect(items_box(card)).to_have_count(0)
+        expect(submit_button(card)).to_have_count(0)
         assert not case.posts
         case.checked()
     finally:

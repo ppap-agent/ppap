@@ -65,6 +65,13 @@ export async function call<T>(path: string, init: RequestOptions = {}): Promise<
   return (await response.json().catch(() => ({}))) as T;
 }
 
+export async function reportPdf(path: string): Promise<Blob> {
+  const response = await send(path, {});
+  const pdf = await response.blob();
+  if (!pdf.size || !pdf.type.startsWith('application/pdf')) throw new PpapError('report_unavailable', 0);
+  return pdf;
+}
+
 /** PPAP answered and refused: nothing was done, so the person may act again. Anything else may have been done. */
 export function refused(error: unknown): boolean {
   return error instanceof PpapError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
@@ -107,6 +114,7 @@ const errorText: Record<string, string> = {
   file_not_auditable: '要审的栏里有一份文件不能审核，这次没有开始审核，也没有计点，请换一份能打开的文件后重新提交。',
   file_in_two_fields: '同一份文件放进了两个栏，这次没有开始审核，也没有计点，请只在对的那个栏里留一份后重新提交。',
   meego_work_item_not_found: '找不到这个工作项，可能已被删除，或者你看不到它。',
+  report_unavailable: '尚未取得整包报告，请稍后重试。',
   work_item_busy: '这个工作项正在处理另一次操作，请稍等几秒再点。',
   invalid_submission_request: '这次提交没有发出去，请刷新页面后再发起审核。',
 };

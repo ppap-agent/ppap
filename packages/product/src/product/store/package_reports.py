@@ -94,7 +94,7 @@ def round_number(conn, tenant_id: str, round_id: str) -> int:
     return int(chain[0] or 1)
 
 
-def _frozen_round(conn, round_id: str, execution: str, attempt: int, coverage: dict | None) -> tuple[dict, str | None]:
+def frozen_round(conn, round_id: str, execution: str, attempt: int, coverage: dict | None) -> tuple[dict, str | None]:
     """The round as its completion froze it (machine findings only, no reviews), why its execution failed, as the task
     page says it, and when it ended."""
     from product.store.store import _executor_public
@@ -194,6 +194,25 @@ def _previous(store, conn, tenant_id: str, round_id: str) -> dict | None:
     return package_summary(content) if content else None
 
 
+def frozen_files(conn, tenant_id: str, round_id: str, task_id: str, analysis: dict) -> list[dict]:
+    # The task's files as the opinion reads them (`meego_writebacks.round_opinion`): each one's recognized type, and on
+    # a Feishu Project round the label its submission gave an attachment named like another.
+    return labeled_files(
+        [
+            {
+                "file": {"id": str(version), "original_filename": name},
+                "match": {"document_type": (analysis.get(str(version)) or {}).get("document_type")} if selection == "selected" else None,
+            }
+            for version, selection, name in conn.execute(
+                """SELECT i.file_version_id, i.selection, v.original_filename FROM product.draft_items i
+                   JOIN product.file_versions v ON v.id = i.file_version_id WHERE i.draft_id = %s ORDER BY i.position""",
+                (task_id,),
+            ).fetchall()
+        ],
+        submitted_materials(conn, tenant_id, round_id),
+    )
+
+
 def package_input(store, conn, tenant_id: str, round_id: str, *, backfilled: bool) -> dict:
     """The package report's frozen content for the round's current result. The round has ended and has a task. Reads
     only what both the Worker and the API may read; raises when the content cannot be built. `backfilled`: built after
@@ -210,27 +229,12 @@ def package_input(store, conn, tenant_id: str, round_id: str, *, backfilled: boo
     ).fetchone()
     task_id, precheck, context, execution, attempt, coverage, created_at, day, sequence, predecessor, customer, revision = head
     task_id = str(task_id)
-    round, ended_at = _frozen_round(conn, round_id, execution, attempt, coverage)
+    round, ended_at = frozen_round(conn, round_id, execution, attempt, coverage)
     # The original facts the round's Feishu Project opinion was frozen with (`meego_writebacks._bundle`), so both give
     # the same items the same numbers; none for a round without one, as its files' reports froze it at completion.
     round["fact_results"] = confirmed_results(conn, round_id, answers=opinion_answers(conn, round_id))
     analysis = store._frozen_analysis(conn, task_id, revision)
-    # The task's files as the opinion reads them (`meego_writebacks.round_opinion`): each one's recognized type, and on
-    # a Feishu Project round the label its submission gave an attachment named like another.
-    files = labeled_files(
-        [
-            {
-                "file": {"id": str(version), "original_filename": name},
-                "match": {"document_type": (analysis.get(str(version)) or {}).get("document_type")} if selection == "selected" else None,
-            }
-            for version, selection, name in conn.execute(
-                """SELECT i.file_version_id, i.selection, v.original_filename FROM product.draft_items i
-                   JOIN product.file_versions v ON v.id = i.file_version_id WHERE i.draft_id = %s ORDER BY i.position""",
-                (task_id,),
-            ).fetchall()
-        ],
-        submitted_materials(conn, tenant_id, round_id),
-    )
+    files = frozen_files(conn, tenant_id, round_id, task_id, analysis)
     # A file audited against a rule is of that rule's type; a comparison document is of the type recognition gave it,
     # as the task page shows it.
     type_codes = {

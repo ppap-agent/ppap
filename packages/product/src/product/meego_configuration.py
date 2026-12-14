@@ -84,6 +84,7 @@ class MeegoConfiguration:
             "nodes": [],
             "catalog": [],
             "output_catalog": [],
+            "basis_catalog": [],
         }
         if type_key is None:
             if scope is not None:
@@ -118,6 +119,12 @@ class MeegoConfiguration:
                 raise ValueError("invalid_scope")
 
         definitions = self.client.field_catalog(self.user_key, self.project_key, type_key)
+        if scope and scope.get("node_id"):
+            result["basis_catalog"] = [
+                {"key": field["field_key"], "name": field.get("field_name") or field["field_key"], "type": field["field_type_key"]}
+                for field in definitions
+                if not field.get("is_obsoleted") and field.get("field_type_key") in ("text", "select", "number", "radio", "bool", "multi_select", "date")
+            ]
         result["catalog"] = catalog(definitions, allowed)
         result["output_catalog"] = output_catalog(definitions)
         return result
