@@ -345,7 +345,8 @@ def check(run: Path, stage: str) -> None:
                 and record[0]["author"] == own["name"],
                 "listed_as_stored": bool(listed) and _setting(listed) == expected and listed["revision"] == after["model"]["revision"] and listed["updated_by"] == own["name"],
                 "page_shows_it": _row_shows(page["rows"], expected, (listed or {}).get("name"), own["tenant_key"]),
-                "change_log_shows_it": bool(changes["entries"]) and all(part in changes["entries"][0] for part in ("新设", own["name"] or "\0", expected["base_url"], expected["fingerprint"])),
+                "change_log_shows_it": bool(changes["entries"])
+                and all(part in changes["entries"][0] for part in ("新设", own["name"] or "\0", expected["base_url"], expected["models"]["text"], expected["fingerprint"])),
                 "no_key_plaintext": not _plaintext(expected["fingerprint"], page["text"], page["models"]["body"], changes["text"], changes["models"]["body"]),
                 "no_key_in_records": after["key_in_records"] is False,
                 "no_config_write_since_given": after["platform"]["revision"] == given["platform"]["revision"],
