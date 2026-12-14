@@ -48,6 +48,7 @@ from audit.evidence import TextWindow, inspect_text_window, native_pdf_cells, re
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, ExcelSheet, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
+    BlockedGap,
     BoundReport,
     CellSearch,
     ClauseProof,
@@ -93,6 +94,7 @@ from audit.proofs import (
     Signature,
     SingleOption,
     StepMarks,
+    StructuralPrerequisite,
     SupplyDefect,
     TargetCheckpoint,
     TargetDefect,
@@ -312,6 +314,8 @@ class RequiredTable:
     rows: tuple[DetailRow, ...]
     scope: ReadScope
     header_failure: str | None = None
+    headers: Mapping[str, EvidenceSource] = field(default_factory=dict)
+    missing: tuple[str, ...] = ()
 
     @property
     def found(self) -> bool:
@@ -805,6 +809,7 @@ class DetailBand:
 class DetailLayout:
     bands: tuple[DetailBand, ...]
     layout: tuple[PointOutcome, ...]
+    missing_columns: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -905,7 +910,7 @@ class NumberedLayout:
     fallback_all: bool = False
 
 
-def _numbered(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder | FormFields, layout: NumberedLayout) -> ClauseProof:
+def _numbered(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder | FormFields, layout: NumberedLayout, prerequisite: StructuralPrerequisite | None = None) -> ClauseProof:
     from audit.checker_lib.report_headers import absent_header
 
     if carrier.issue:
@@ -916,9 +921,18 @@ def _numbered(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder 
     found = same_row_header(eligible, aliases, min_hits=2, max_rows=80, max_cols=80)
     sheets = tuple(sheet for sheet in eligible if sheet in found or any(compact(term) in compact(sheet.title) for term in layout.titles))
     if not sheets and layout.fallback_all:
-        sheets = eligible
+        if isinstance(each, FormFields):
+            sheets = eligible
+        else:
+            aliases = {role: column.aliases for role, column in columns.items()}
+            sheets = same_row_header(eligible, aliases, min_hits=1, max_rows=80, max_cols=80)
+            if not sheets:
+                _, scope = carrier.select_sheets(content_anchors=tuple(alias for names in aliases.values() for alias in names), max_anchor_rows=80, max_anchor_cols=80)
     if not sheets:
-        return ClauseProof(outcomes=(_missing_table(carrier, rule, layout.titles[0], scope),))
+        missing_sheet = _missing_table(carrier, rule, layout.titles[0], scope)
+        if prerequisite and prerequisite.sheet_clause_id:
+            missing_sheet = block_on_prerequisite(missing_sheet, dependency_clause_id=prerequisite.sheet_clause_id, dependency_point_id=prerequisite.sheet_point_id or layout.titles[0])
+        return ClauseProof(outcomes=(missing_sheet,))
     if isinstance(each, FormFields):
         # A field belongs to its first label, including a blank or unread value.
         bound: dict[str, RawFact[Any]] = {}
@@ -937,21 +951,47 @@ def _numbered(carrier: CarrierWorkbook, rule: str, each: EachRow | RowDateOrder 
                 break
         return prove_form(carrier, rule, each, {**absent_header(carrier, tuple(each.fields), ReadScope.combine(*searches) or scope), **bound})
 
-    proofs = []
-    for sheet in sheets:
-        table = carrier.required_table(
+    def read(sheet: Worksheet, roles: tuple[str, ...]) -> RequiredTable:
+        return carrier.required_table(
             sheet,
-            {role: columns[role] for role in each.columns},
-            each.columns,
+            {role: columns[role] for role in roles},
+            roles,
             header_max_row=80,
-            inherit_merged=each.columns,
+            inherit_merged=roles,
             anchor_columns=(layout.key,),
             row_filter=RowFilter((layout.key,), "numbered"),
             stop_tokens=layout.stops,
         )
+
+    def structure(sheet: Worksheet, table: RequiredTable, roles: tuple[str, ...]) -> Violated | Undetermined:
+        reason = table.header_failure or f"没有{layout.key}为数字的数据行"
+        # A one-row and a two-row heading can bind the same key and search different ranges.
+        key = table.headers.get(layout.key) if table.found else None
+        sources = (*table.scope.searched_sources, key) if key else ()
+        return violated_scope(carrier, point_id=f"{sheet.title}/明细", requirement="应有明细列" + "、".join(roles), observation=reason, rule_text=rule, scope=table.scope, sources=sources)
+
+    proofs = []
+    for sheet in sheets:
+        table = read(sheet, each.columns)
         if table.header_failure is not None or not table.rows:
-            reason = table.header_failure or f"没有{layout.key}为数字的数据行"
-            outcome = violated_scope(carrier, point_id=f"{sheet.title}/明细", requirement="应有明细列" + "、".join(each.columns), observation=reason, rule_text=rule, scope=table.scope)
+            outcome: PointOutcome = structure(sheet, table, each.columns)
+            if isinstance(outcome, Violated) and prerequisite and prerequisite.table_columns:
+                owner_id = prerequisite.table_clause_id if table.header_failure is not None else prerequisite.rows_clause_id
+                if owner_id:
+                    owner = read(sheet, prerequisite.table_columns)
+                    missing = set(each.columns) - table.headers.keys()
+                    owner_missing = set(prerequisite.table_columns) - owner.headers.keys()
+                    if (
+                        table.header_failure is not None
+                        and owner.header_failure is not None
+                        and table.missing
+                        and missing <= owner_missing
+                        or table.found
+                        and owner.found
+                        and not owner.rows
+                        and table.headers.get(layout.key) == owner.headers.get(layout.key)
+                    ):
+                        outcome = block_on_scope_outcome(outcome, structure(sheet, owner, prerequisite.table_columns), owner_id)
             proofs.append(ClauseProof(outcomes=(outcome,)))
         else:
             rows = tuple((f"{sheet.title}!R{row.row_index}", row) for row in table.rows)
@@ -980,6 +1020,7 @@ def _detail_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layou
     sheets, scope = carrier.select_sheets(exclude=layout.exclude, fallback_all=True)
     bands = []
     failures: list[PointOutcome] = []
+    missing_columns: dict[str, tuple[str, ...]] = {}
     searched: list[EvidenceSource] = []
     incomplete: list[tuple[HeaderGap, tuple[EvidenceSource, ...]]] = []
     for sheet in sheets:
@@ -999,6 +1040,7 @@ def _detail_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layou
             failure = header_failure(table.scope)
             point = f"{sheet.title}/表头"
             if isinstance(failure, MissingTableHeader):
+                missing_columns[point] = tuple(missing)
                 failures.append(
                     violated_scope(carrier, point_id=point, requirement="应包括" + "、".join(failure.missing), observation=failure.reason, rule_text=rule, sources=table.scope.searched_sources)
                 )
@@ -1036,14 +1078,51 @@ def _detail_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layou
         failures.append(
             violated_scope(carrier, point_id=layout.title, requirement=f"应提供{layout.title}", observation=f"未找到{layout.title}", rule_text=rule, sources=searched or scope.searched_sources)
         )
-    return DetailLayout(tuple(bands), tuple(failures))
+    return DetailLayout(tuple(bands), tuple(failures), missing_columns)
 
 
-def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, spec: DetailTableLayout) -> ClauseProof:
+def prove_details(carrier: CarrierWorkbook, rule: str, domain: DetailRows, spec: DetailTableLayout, prerequisite: StructuralPrerequisite | None = None) -> ClauseProof:
     each = domain.row
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.columns))
-    return prove_bands(carrier, rule, domain, _detail_bands(carrier, rule, domain, spec))
+    layout = _detail_bands(carrier, rule, domain, spec)
+    proof = prove_bands(carrier, rule, domain, layout)
+    if not prerequisite or not prerequisite.table_columns or not isinstance(each, EachRow):
+        return proof
+
+    sheet_point = prerequisite.sheet_point_id or spec.title
+    rows_points = {prerequisite.rows_point_id or domain.key, *(f"{band.sheet.title}/{domain.key}" for band in layout.bands)}
+    structural_points = {sheet_point, *rows_points, *layout.missing_columns}
+    if not any(isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect) and outcome.defect.point_id in structural_points for outcome in proof.outcomes):
+        return proof
+
+    key, *fields = prerequisite.table_columns
+    owner_domain = replace(domain, row=EachRow(each.customer, key, tuple(fields), NonEmptyExpect()))
+    owner_layout = _detail_bands(carrier, rule, owner_domain, spec)
+    owners = {outcome.defect.point_id: outcome for outcome in owner_layout.layout if isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect)}
+    if prerequisite.rows_clause_id and layout.bands and _band_keys(layout, domain.key) == _band_keys(owner_layout, key):
+        owner_proof = prove_bands(carrier, rule, owner_domain, owner_layout)
+        owners.update((outcome.defect.point_id, outcome) for outcome in owner_proof.outcomes if isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect))
+
+    outcomes = []
+    for outcome in proof.outcomes:
+        if isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect) and (owner := owners.get(point := outcome.defect.point_id)):
+            if point == sheet_point:
+                clause_id = prerequisite.sheet_clause_id
+            elif point in rows_points:
+                clause_id = prerequisite.rows_clause_id
+            elif (missing := layout.missing_columns.get(point)) and set(missing) <= set(owner_layout.missing_columns.get(point, ())):
+                clause_id = prerequisite.table_clause_id
+            else:
+                clause_id = None
+            if clause_id:
+                outcome = block_on_scope_outcome(outcome, owner, clause_id)
+        outcomes.append(outcome)
+    return proof.model_copy(update={"outcomes": tuple(outcomes)})
+
+
+def _band_keys(layout: DetailLayout, key: str) -> tuple[tuple[str, int, tuple[int, int]], ...]:
+    return tuple((band.sheet.title, band.header, band.columns[key]) for band in layout.bands)
 
 
 def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout: DetailLayout) -> ClauseProof:
@@ -1360,14 +1439,17 @@ def _empty_line_scope(carrier: CarrierWorkbook, sheet: Worksheet, scope: ReadSco
     return scope.model_copy(update={"searched_sources": tuple(sources)})
 
 
-def prove_key_table(carrier: CarrierWorkbook, rule: str, each: KeyTableCriterion, layout: KeyTableLayout) -> ClauseProof:
+def prove_key_table(carrier: CarrierWorkbook, rule: str, each: KeyTableCriterion, layout: KeyTableLayout, prerequisite: StructuralPrerequisite | None = None) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement=layout.title)
     sheets, scope = carrier.select_sheets(include=(layout.title,), exclude=layout.exclude, fallback_all=layout.fallback == "eligible")
     if not sheets and layout.fallback == "first":
         sheets, scope = carrier.select_sheets(fallback_all=True)
     if not sheets:
-        return ClauseProof(outcomes=(violated_scope(carrier, point_id="sheet", requirement=layout.title, observation="未找到所需工作表", rule_text=rule, scope=scope),))
+        outcome = violated_scope(carrier, point_id="sheet", requirement=layout.title, observation="未找到所需工作表", rule_text=rule, scope=scope)
+        if prerequisite and prerequisite.sheet_clause_id:
+            outcome = block_on_prerequisite(outcome, dependency_clause_id=prerequisite.sheet_clause_id, dependency_point_id=prerequisite.sheet_point_id)
+        return ClauseProof(outcomes=(outcome,))
     sheet = sheets[0]
     header: dict[str, RawFact[Any]] = {}
     if isinstance(each, (ReportHeader, RowSummary)):
@@ -1396,8 +1478,16 @@ def prove_key_table(carrier: CarrierWorkbook, rule: str, each: KeyTableCriterion
     )
     scope = table.scope
     issues: list[PointOutcome] = []
+
+    def header_defect(table: RequiredTable, roles: tuple[str, ...]) -> Violated | Undetermined:
+        assert table.header_failure is not None
+        return violated_scope(carrier, point_id=f"{sheet.title}/columns", requirement="表中须有" + "、".join(roles) + "列", observation=table.header_failure, rule_text=rule, scope=table.scope)
+
+    def empty_rows(scope: ReadScope) -> Violated | Undetermined:
+        return violated_scope(carrier, point_id=f"{sheet.title}/rows", requirement=f"{key}列须有数据行", observation=f"没有任何“{key}”有内容的行", rule_text=rule, scope=scope)
+
     if table.header_failure is not None:
-        issues.append(violated_scope(carrier, point_id=f"{sheet.title}/columns", requirement="表中须有" + "、".join(required) + "列", observation=table.header_failure, rule_text=rule, scope=scope))
+        issues.append(header_defect(table, required))
     elif not table.rows and not (summary and layout.written_key_only):
         empty = _empty_line_scope(carrier, sheet, scope, key, columns[key]) if layout.written_key_only and scope.is_complete else None
         if not scope.is_complete or (layout.written_key_only and empty is None) or (pdf and not layout.written_key_only):
@@ -1405,7 +1495,28 @@ def prove_key_table(carrier: CarrierWorkbook, rule: str, each: KeyTableCriterion
         else:
             scope = empty or scope
             if not isinstance(each, RowCalculation) or not layout.written_key_only:
-                issues.append(violated_scope(carrier, point_id=f"{sheet.title}/rows", requirement=f"{key}列须有数据行", observation=f"没有任何“{key}”有内容的行", rule_text=rule, scope=scope))
+                issues.append(empty_rows(scope))
+    if issues and isinstance(issues[0], Violated) and prerequisite and prerequisite.table_columns:
+        owner_id = prerequisite.table_clause_id if table.header_failure is not None else prerequisite.rows_clause_id
+        if owner_id:
+            roles = prerequisite.table_columns
+            owner = carrier.required_table(
+                sheet,
+                {name: specs[name] for name in roles},
+                roles,
+                anchor_columns=() if layout.written_key_only else (key,),
+                inherit_merged=(key,),
+                row_filter=RowFilter((key,), NonEmptyExpect()) if layout.written_key_only else None,
+                empty_basis=f"没有“{key}”有内容的行" if layout.written_key_only else None,
+            )
+            missing = set(required) - table.headers.keys()
+            owner_missing = set(roles[1:]) - owner.headers.keys()
+            if table.header_failure is not None and owner.header_failure is not None and missing and missing <= owner_missing:
+                issues[0] = block_on_scope_outcome(issues[0], header_defect(owner, roles), owner_id)
+            elif table.found and owner.found and not owner.rows and owner.scope.is_complete:
+                owner_scope = _empty_line_scope(carrier, sheet, owner.scope, key, specs[key]) if layout.written_key_only else owner.scope if not pdf else None
+                if owner_scope is not None:
+                    issues[0] = block_on_scope_outcome(issues[0], empty_rows(owner_scope), owner_id)
     rows = tuple((f"{sheet.title}!R{row.row_index}", row) for row in table.rows)
     return _prove_selected_rows(carrier, rule, each, SelectedRows(rows, tuple(issues), scope, header))
 
@@ -1478,14 +1589,17 @@ def prove_cell_search(carrier: CarrierWorkbook, rule: str, search: CellSearch, c
     return ClauseProof(outcomes=(outcome,))
 
 
-def prove_report(carrier: CarrierWorkbook, rule: str, each: ReportCriterion, layout: ReportLayout) -> ClauseProof:
+def prove_report(carrier: CarrierWorkbook, rule: str, each: ReportCriterion, layout: ReportLayout, prerequisite: StructuralPrerequisite | None = None) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement=layout.title)
     sheets, scope = carrier.select_sheets(
         include=(layout.title,), exclude=layout.exclude, content_anchors=layout.anchors, fallback_all=layout.fallback_all, exact_title=layout.exact_title, printed=layout.printed
     )
     if not sheets:
-        return ClauseProof(outcomes=(violated_scope(carrier, point_id="sheet", requirement=layout.title, observation="未找到所需工作表", rule_text=rule, scope=scope),))
+        missing_sheet = violated_scope(carrier, point_id="sheet", requirement=layout.title, observation="未找到所需工作表", rule_text=rule, scope=scope)
+        if prerequisite and prerequisite.sheet_clause_id:
+            missing_sheet = block_on_prerequisite(missing_sheet, dependency_clause_id=prerequisite.sheet_clause_id, dependency_point_id=prerequisite.sheet_point_id)
+        return ClauseProof(outcomes=(missing_sheet,))
     if isinstance(each, ReportHeader):
         forms = []
         for sheet in sheets:
@@ -1505,8 +1619,7 @@ def prove_report(carrier: CarrierWorkbook, rule: str, each: ReportCriterion, lay
             forms.append(carrier.bind_fields(sheet, specs, max_rows=layout.header_rows or sheet.max_row or 1, max_cols=sheet.max_column or 1)[0])
         return prove_form(carrier, rule, each, {role: tuple(form[role] for form in forms) for role in each.fields})
 
-    def table(sheet: Worksheet) -> RequiredTable:
-        roles = (each.column,) if isinstance(each, TriggeredColumn) else each.columns
+    def read(sheet: Worksheet, roles: tuple[str, ...]) -> RequiredTable:
         key = each.column if isinstance(each, TriggeredColumn) else each.key if isinstance(each, RowFields) else None
         columns = {role: ColumnBindSpec(layout.names(role), exact=key is None) for role in roles}
         return carrier.required_table(
@@ -1524,25 +1637,26 @@ def prove_report(carrier: CarrierWorkbook, rule: str, each: ReportCriterion, lay
         )
 
     if isinstance(each, TriggeredColumn):
-        return proof_all(*(_triggered_sheet(carrier, rule, each, layout, sheet, table) for sheet in sheets))
+        return proof_all(*(_triggered_sheet(carrier, rule, each, layout, sheet, lambda selected: read(selected, (each.column,))) for sheet in sheets))
+
+    def structure(sheet: Worksheet, table: RequiredTable, roles: tuple[str, ...], empty: str = "") -> Violated | Undetermined:
+        return violated_scope(carrier, point_id=f"{sheet.title}/columns", requirement="须含" + "、".join(roles) + "列", observation=table.header_failure or empty, rule_text=rule, scope=table.scope)
+
     rows: list[tuple[str, DetailRow]] = []
     issues: list[PointOutcome] = []
     scopes: list[ReadScope] = []
     for sheet in sheets:
-        detail = table(sheet)
+        detail = read(sheet, each.columns)
         scopes.append(detail.scope)
         if not detail.found or (not detail.rows and not isinstance(each, RowFields)):
             empty = "该列没有任何填写内容" if isinstance(each, WrittenColumn) else f"没有任何{each.columns[1]}数据行" if len(each.columns) > 1 else "没有任何数据行"
-            issues.append(
-                violated_scope(
-                    carrier,
-                    point_id=f"{sheet.title}/columns",
-                    requirement="须含" + "、".join(each.columns) + "列",
-                    observation=detail.header_failure or empty,
-                    rule_text=rule,
-                    scope=detail.scope,
-                )
-            )
+            outcome: PointOutcome = structure(sheet, detail, each.columns, empty)
+            if isinstance(outcome, Violated) and not detail.found and prerequisite and prerequisite.table_clause_id and prerequisite.table_columns:
+                missing = set(each.columns) - detail.headers.keys()
+                owner = read(sheet, prerequisite.table_columns)
+                if not owner.found and detail.missing and missing <= (set(prerequisite.table_columns) - owner.headers.keys()):
+                    outcome = block_on_scope_outcome(outcome, structure(sheet, owner, prerequisite.table_columns), prerequisite.table_clause_id)
+            issues.append(outcome)
         else:
             rows.extend((f"{sheet.title}!R{row.row_index}", row) for row in detail.rows)
     combined = ReadScope.combine(*scopes)
@@ -1737,7 +1851,7 @@ def prove_form(carrier: CarrierWorkbook, rule: str, form: FormFields | ReportHea
     return ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(checks), scope=scope)
 
 
-def _missing_table(carrier: CarrierWorkbook, rule: str, role: str, scope: ReadScope) -> PointOutcome:
+def _missing_table(carrier: CarrierWorkbook, rule: str, role: str, scope: ReadScope) -> Violated | Undetermined:
     if carrier.source_format == "pdf":
         return undetermined_unread(carrier, point_id=role, scope_label=role, reason=f"未能从原件确认{role}", sources=scope.searched_sources)
     return violated_scope(carrier, point_id=role, requirement=f"应提供{role}", observation=f"未找到{role}", rule_text=rule, scope=scope)
@@ -2533,7 +2647,7 @@ class CarrierWorkbook:
         """Bind one of the permitted header layouts. A missing column needs a readable original search in every candidate layout."""
         searched: list[EvidenceSource] = []
         unknown: RequiredTable | None = None
-        reason = ""
+        best: RequiredTable | None = None
         for band in bands:
             rows, headers, scope = self.scan_detail_rows(
                 sheet,
@@ -2551,22 +2665,25 @@ class CarrierWorkbook:
             )
             gap = header_failure(scope)
             if gap is None:
-                return RequiredTable(rows, scope)
+                return RequiredTable(rows, scope, headers=headers)
             reason = gap.reason
             if isinstance(gap, MissingTableHeader):
                 # Without any bound label the table itself could be in a picture.
                 allowed = (TextWindow.NATIVE, TextWindow.MIXED) if headers else (TextWindow.NATIVE,)
                 if all(self.text_window(s) in allowed for s in gap.sources):
                     searched.extend(gap.sources)
+                    if best is None or len(headers) > len(best.headers):
+                        best = RequiredTable((), scope, reason, headers, gap.missing)
                     continue
                 reason += "；查找范围未能完整定位到原件，无法确认原件缺列"
                 scope = scope.model_copy(update={"unread": (gap.model_copy(update={"reason": reason}),)})
             if unknown is None:
-                unknown = RequiredTable((), scope, reason)
+                unknown = RequiredTable((), scope, reason, headers)
         if unknown is not None:
             return unknown
+        assert best is not None
         sources = tuple(dict.fromkeys(searched))
-        return RequiredTable((), ReadScope(total=len(sources), checked=len(sources), searched_sources=sources), reason)
+        return replace(best, scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources))
 
     def observe_checkbox(
         self,
@@ -2981,6 +3098,43 @@ def violated_scope(
     )
 
 
+def block_on_prerequisite(
+    outcome: Violated | Undetermined,
+    *,
+    dependency_clause_id: str,
+    dependency_point_id: str | None = None,
+    point_id: str | None = None,
+    prerequisite_sources: Sequence[EvidenceSource] | None = None,
+) -> Violated | Undetermined:
+    if not isinstance(outcome, Violated) or not isinstance(outcome.defect, ScopeDefect):
+        return outcome
+    defect = outcome.defect
+    if prerequisite_sources is not None and not any((source.file_version_id, source.locator) == (owner.file_version_id, owner.locator) for source in defect.sources for owner in prerequisite_sources):
+        return outcome
+    return Undetermined(
+        gap=BlockedGap(
+            point_id=point_id or defect.point_id,
+            merge_scope=defect.merge_scope,
+            dependency_clause_id=dependency_clause_id,
+            dependency_point_id=dependency_point_id or defect.point_id,
+            sources=defect.sources,
+        )
+    )
+
+
+def block_on_scope_outcome(outcome: PointOutcome, owner: PointOutcome, clause_id: str) -> PointOutcome:
+    if isinstance(outcome, Violated) and isinstance(owner, Violated) and isinstance(owner.defect, ScopeDefect):
+        return block_on_prerequisite(outcome, dependency_clause_id=clause_id, dependency_point_id=owner.defect.point_id, prerequisite_sources=owner.defect.sources)
+    return outcome
+
+
+def block_matching_scope(outcomes: list[PointOutcome], owners: Sequence[PointOutcome], clause_id: str) -> None:
+    by_point = {item.defect.point_id: item for item in owners if isinstance(item, Violated) and isinstance(item.defect, ScopeDefect)}
+    for index, outcome in enumerate(outcomes):
+        if isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect) and (owner := by_point.get(outcome.defect.point_id)):
+            outcomes[index] = block_on_scope_outcome(outcome, owner, clause_id)
+
+
 def undetermined_unread(
     carrier: CarrierWorkbook,
     *,
@@ -3082,11 +3236,11 @@ def evaluate_table(plan: BoundReport, doc: Original, rule: str, batch: GroupCont
         if isinstance(layout, SheetDomain):
             from audit.kernel.report_domains import evaluate_sheet
 
-            proof = issue_proof(carrier, rule_text=rule, requirement="读取原件表格") if carrier.issue else evaluate_sheet(layout, each, carrier, rule, batch)
+            proof = issue_proof(carrier, rule_text=rule, requirement="读取原件表格") if carrier.issue else evaluate_sheet(layout, each, carrier, rule, batch, plan.prerequisite)
         elif isinstance(layout, KeyTableLayout) and isinstance(each, KeyTableCriterion):
-            proof = prove_key_table(carrier, rule, each, layout)
+            proof = prove_key_table(carrier, rule, each, layout, plan.prerequisite)
         elif isinstance(layout, ReportLayout) and isinstance(each, ReportCriterion):
-            proof = prove_report(carrier, rule, each, layout)
+            proof = prove_report(carrier, rule, each, layout, plan.prerequisite)
         elif isinstance(layout, ColumnLayout) and isinstance(each, KeyedColumn):
             proof = prove_column(carrier, rule, each, layout)
         elif isinstance(layout, SectionLayout) and isinstance(each, EachCriterion):
@@ -3094,9 +3248,9 @@ def evaluate_table(plan: BoundReport, doc: Original, rule: str, batch: GroupCont
         elif isinstance(layout, WarrantLayout) and isinstance(each, (EachCriterion, FormFields)):
             proof = _warrant_values(carrier, rule, each, layout)
         elif isinstance(layout, NumberedLayout) and isinstance(each, (EachRow, RowDateOrder, FormFields)):
-            proof = _numbered(carrier, rule, each, layout)
+            proof = _numbered(carrier, rule, each, layout, plan.prerequisite)
         elif isinstance(layout, DetailTableLayout) and isinstance(each, DetailRows):
-            proof = prove_details(carrier, rule, each, layout)
+            proof = prove_details(carrier, rule, each, layout, plan.prerequisite)
         elif isinstance(layout, GridLayout) and isinstance(each, FilledGrid):
             proof = prove_grid(carrier, rule, each, layout)
         elif isinstance(layout, LabelLayout) and isinstance(each, EachCriterion):

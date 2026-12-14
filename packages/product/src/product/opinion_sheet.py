@@ -475,14 +475,13 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 questions = [q for q in baseline.get("fact_questions") or () if isinstance(q, dict) and (q.get("file_version_id"), q.get("field")) not in answered]
             prompts = [_clean(question.get("prompt")) for question in questions]
             actions = list(check.get("diagnostic_actions", ()))
+            waits = [owner for action in actions if action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and (owner := _owner(owners, action))]
+            for owner in waits:
+                owner.add("rechecks", [basis.ref()])
             gaps = [action for action in reviewer_actions(actions) if not (action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and _owner(owners, action) is not None)]
             if outcome not in {"UNABLE", "uncovered"} and not (outcome == "NG" and (any(prompts) or gaps)):
                 continue
-            waits = [owner for action in actions if action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and (owner := _owner(owners, action))]
-            if outcome != "NG" and actions and len(waits) == len(actions):
-                # A resolved dependent is no second item: its prerequisite's item says it is checked again (docs/audit.md).
-                for owner in waits:
-                    owner.add("rechecks", [basis.ref()])
+            if outcome != "NG" and actions and len(waits) == len(actions) and not any(prompts):
                 continue
             asking = [(question, prompt) for question, prompt in zip(questions, prompts, strict=True) if prompt]
             if asking:

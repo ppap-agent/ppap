@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +28,7 @@ from audit.checker_lib.nio.proof_shard_b import (
     Quotes,
     SheetView,
     TableSpec,
+    ToolingLayout,
     _geometry,
     _tooling_fact,
     find_labels,
@@ -61,6 +62,7 @@ from audit.proofs import (
     PhasePictures,
     PointOutcome,
     ReadScope,
+    StructuralPrerequisite,
     TargetCheckpoint,
     Undetermined,
     UnreadGap,
@@ -72,6 +74,7 @@ from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     SelectedFields,
     SelectedRows,
+    block_matching_scope,
     finish_carrier,
     issue_proof,
     met_outcome,
@@ -574,26 +577,46 @@ def fixture_conclusion_link(carrier: CarrierWorkbook, rule_text: str, obligation
     return found.finish("所附文件勾选“不合格”或“未完成”的，“结论”区域均有内容。")
 
 
-def tooling_items(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+def _missing_tooling_sheet(found: Findings, scope: ReadScope, prerequisite: StructuralPrerequisite | None) -> None:
+    found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
+    if prerequisite and prerequisite.sheet_clause_id:
+        block_matching_scope(found.outcomes, found.outcomes[-1:], prerequisite.sheet_clause_id)
+
+
+def _tooling_columns(found: Findings, layout: ToolingLayout, roles: Sequence[str], prerequisite: StructuralPrerequisite | None) -> None:
+    title = layout.view.ws.title
+    found.defect(
+        f"{title}!columns", f"模具验收报告须含{'、'.join(f'“{role}”' for role in roles[:3])}等列", f"工作表“{title}”未找到列：{'、'.join(layout.missing)}", layout.view.head(60, 40), kind="column"
+    )
+    if prerequisite and prerequisite.table_clause_id and set(layout.missing) <= set(prerequisite.table_columns):
+        owner = Findings(found.carrier, found.rule_text, QUOTES["N12:2"])
+        owner_layout = tooling_layout(layout.view, prerequisite.table_columns)
+        if owner_layout.missing and set(layout.missing) <= set(owner_layout.missing):
+            _tooling_columns(owner, owner_layout, prerequisite.table_columns, None)
+            block_matching_scope(found.outcomes, owner.outcomes, prerequisite.table_clause_id)
+
+
+def _tooling_process_rows(layout: ToolingLayout, roles: Sequence[str]) -> Iterator[int]:
+    return tooling_rows(layout, layout.col("工艺类型"), layout.start_row(roles), max(layout.col(role) for role in roles))
+
+
+def tooling_items(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], prerequisite: StructuralPrerequisite | None = None) -> SelectedRows:
     dimensions = "模具设计尺寸" in columns
     roles = columns if dimensions else TOOLING_REQUIRED
     found = Findings(carrier, rule, QUOTES["N12:3" if dimensions else "N12:2"])
     entries: list[tuple[str, DetailRow]] = []
     sheets, scope = select_tooling_sheets(carrier)
     if not sheets:
-        found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
+        _missing_tooling_sheet(found, scope, prerequisite)
         return SelectedRows((), tuple(found.outcomes))
     for sheet in sheets:
         view = SheetView(carrier, sheet)
         layout = tooling_layout(view, roles)
         title = sheet.title
         if layout.missing:
-            found.defect(
-                f"{title}!columns", f"模具验收报告须含{'、'.join(f'“{role}”' for role in roles[:3])}等列", f"工作表“{title}”未找到列：{'、'.join(layout.missing)}", view.head(60, 40), kind="column"
-            )
+            _tooling_columns(found, layout, roles, prerequisite)
             continue
-        last_col = max(layout.col(role) for role in roles)
-        rows = list(tooling_rows(layout, layout.col("工艺类型"), layout.start_row(roles), last_col))
+        rows = list(_tooling_process_rows(layout, roles))
         if not rows:
             found.defect(f"{title}!rows", f"工作表“{title}”须有“工艺类型”有内容的数据行", f"工作表“{title}”未找到任何有效的工艺类型数据行", view.head(60, 40), kind="rows")
             continue
@@ -603,23 +626,22 @@ def tooling_items(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...])
     return SelectedRows(tuple(entries), tuple(found.outcomes))
 
 
-def tooling_confirmations(carrier: CarrierWorkbook, rule: str, field: str) -> SelectedFields:
+def tooling_confirmations(carrier: CarrierWorkbook, rule: str, field: str, prerequisite: StructuralPrerequisite | None = None) -> SelectedFields:
     entries: list[tuple[str, RawFact[Any]]] = []
     found = Findings(carrier, rule, QUOTES["N12:6"])
     sheets, scope = select_tooling_sheets(carrier)
     if not sheets:
-        found.defect("sheet", "须有模具验收报告工作表", "未找到模具验收报告工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
+        _missing_tooling_sheet(found, scope, prerequisite)
     for sheet in sheets:
         view = SheetView(carrier, sheet)
         roles = ("工艺类型", field)
         layout = tooling_layout(view, roles)
-        title = sheet.title
         if layout.missing:
-            found.defect(f"{title}!columns", "模具验收报告须含“工艺类型”和“实物确认”列", f"工作表“{title}”未找到列：{'、'.join(layout.missing)}", view.head(60, 40), kind="column")
+            _tooling_columns(found, layout, roles, prerequisite)
             continue
         selected = confirmation_rows(carrier, sheet, layout.start_row(roles), layout.col("工艺类型"), layout.col(field))
         if not selected.entries and not selected.layout:
-            found.defect(f"{title}!rows", f"工作表“{title}”须有需检查的数据行", f"工作表“{title}”未找到任何有效的工艺类型数据行", view.head(view.max_row, view.max_col), kind="rows")
+            found.defect(f"{sheet.title}!rows", f"工作表“{sheet.title}”须有需检查的数据行", f"工作表“{sheet.title}”未找到任何有效的工艺类型数据行", view.head(view.max_row, view.max_col), kind="rows")
         entries.extend(selected.entries)
         found.outcomes.extend(selected.layout)
     return SelectedFields(tuple(entries), tuple(found.outcomes))

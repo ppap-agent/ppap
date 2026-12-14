@@ -12,6 +12,7 @@ from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
+from audit.proofs import BlockedGap, ScopeDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook
 
@@ -602,12 +603,18 @@ def test_psw_disposition_dates_and_comments_do_not_borrow_other_fields(tmp_path)
     assert run("L17", 10, workbook, tmp_path).status == "NG"
 
 
-@pytest.mark.parametrize(("heading", "expected"), [("数量备注", "NG"), ("#DIV/0!", "UNABLE"), ("=1+1", "UNABLE"), ("产出数量", "NG")])
-def test_capacity_missing_yield_is_a_defect_even_when_output_is_duplicated(tmp_path, heading, expected):
+@pytest.mark.parametrize(("heading", "gap_type"), [("数量备注", BlockedGap), ("#DIV/0!", UnreadGap), ("=1+1", UnreadGap), ("产出数量", BlockedGap)])
+def test_capacity_missing_yield_is_a_defect_even_when_output_is_duplicated(tmp_path, heading, gap_type):
     workbook = capacity()
     sheet = workbook.active
     sheet.cell(4, CAPACITY_HEADERS.index("良率") + 1, heading)
-    assert run("L14", 4, workbook, tmp_path).status == expected
+    dependent = run("L14", 4, workbook, tmp_path)
+    gaps = dependent.proof.proof_points()
+    assert dependent.status == "UNABLE" and gaps and all(isinstance(gap, gap_type) for gap in gaps)
+    if gap_type is BlockedGap:
+        owner = run_file("L14", 2, tmp_path / "target.xlsx")
+        assert owner.status == "NG" and isinstance(owner.proof.proof_points()[0], ScopeDefect)
+        assert gaps[0].dependency_clause_id == "L14:2"
 
 
 def test_capacity_duplicate_output_with_yield_present_needs_review(tmp_path):

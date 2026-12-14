@@ -39,6 +39,7 @@ from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.evidence import resolve
 from audit.models import ExcelRange
 from audit.proofs import (
+    BlockedGap,
     ClauseProof,
     ConflictDefect,
     FactQuestion,
@@ -183,12 +184,12 @@ def proof(
     receipts = tuple(form.tables.reads.sources)
     if not outcomes:
         outcomes = [Met(witnesses=receipts, summary=passed)] if receipts else [unread(form, "list-evidence", "特殊特性清单", "未取得可追溯的原件事实")]
-    gaps = tuple(outcome.gap for outcome in outcomes if isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap))
+    gaps = tuple(outcome.gap for outcome in outcomes if isinstance(outcome, Undetermined))
     return ClauseProof(
         outcomes=tuple(outcomes),
         notes=notes,
         fact_questions=questions,
-        scope=ReadScope(total=len(outcomes), checked=len(outcomes) - len(gaps), unread=gaps, searched_sources=receipts),
+        scope=ReadScope(total=len(outcomes), checked=len(outcomes) - len(gaps), unread=tuple(gap for gap in gaps if isinstance(gap, UnreadGap)), searched_sources=receipts),
         relation_checks=relation_checks,
     )
 
@@ -359,6 +360,8 @@ def required_fields_and_marks(form: FeatureList, selection: SignedHeader) -> Cla
             outcomes.extend(scope_defect(f"header:{field}", f"表头写明{field}", f"表头没有{field}", _HEADER, header_receipts or original_receipts(form), total=top) for field in absent)
     elif reason := form.unreadable():
         return proof(form, [unread(form, "list-header", "表头与签署", f"{reason}，表头与签署尚未读取，需人工复核")], notes=(scope,))
+    elif header_sources := _list_header_sources(form):
+        outcomes.append(Undetermined(gap=BlockedGap(point_id="list-header", dependency_clause_id="SCL:2", dependency_point_id="list-columns", sources=header_sources)))
     else:
         outcomes.append(unread(form, "list-header", "清单表头", "未定位清单表头，表头字段未核对"))
     header_basis = f"“{sheets[0].title}”表头字段齐全" if sheets else "未定位清单表头，表头字段未核对"
@@ -394,6 +397,10 @@ def required_fields_and_marks(form: FeatureList, selection: SignedHeader) -> Cla
     return proof(form, outcomes, passed=f"{scope}；{material_basis}；签署：已从完整原件核实编制、审核、批准签字与印章。")
 
 
+def _list_header_sources(form: FeatureList) -> tuple[EvidenceSource, ...]:
+    return tuple(source for sheet in worksheets(form.tables.scope) for source in area_receipts(form, sheet, 1, *sheet_extent(sheet))) or original_receipts(form)
+
+
 def required_record_fields(form: FeatureList, selection: FeatureRecords) -> ClauseProof:
     ctx = form.tables.scope
     sheets = Table(ctx).find_sheets("特殊特性清单")
@@ -401,11 +408,10 @@ def required_record_fields(form: FeatureList, selection: FeatureRecords) -> Clau
         if reason := form.unreadable():
             return proof(form, [unread(form, "list-columns", "清单四类列", f"{reason}，尚不能确认特殊特性清单的四类列，需人工复核")])
         msg = "未定位到含四类列中至少两类的清单表头，缺列不通过。"
-        receipts = tuple(source for sheet in worksheets(ctx) for source in area_receipts(form, sheet, 1, *sheet_extent(sheet)))
         return proof(
             form,
             [
-                scope_defect("list-columns", "特殊特性清单包含四类必填列", msg, _COLUMNS, receipts or original_receipts(form)),
+                scope_defect("list-columns", "特殊特性清单包含四类必填列", msg, _COLUMNS, _list_header_sources(form)),
                 unread(form, "records-unchecked", "清单行", "清单表头缺失，未核对行内必填内容"),
             ],
         )

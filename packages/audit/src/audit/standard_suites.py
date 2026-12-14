@@ -398,7 +398,7 @@ def declared_clause_entrypoints(tree: ast.Module) -> dict[str, str]:
             and isinstance(identifier := declaration.args[0].value, str)
             and identifier not in binding
             and any(arg.arg == "obligations" and not isinstance(arg.value, ast.Constant) for arg in declaration.keywords)
-            and all(arg.arg in {"title", "formats", "obligations"} for arg in declaration.keywords)
+            and all(arg.arg in {"title", "formats", "obligations", "prerequisite"} for arg in declaration.keywords)
         ):
             raise ValueError("predefined_invalid_binding")
         binding[identifier] = f"checker:{name}"

@@ -1,6 +1,6 @@
-from audit.checker_lib.li.proof_shard_c import CP_FIELDS, CP_INLINE, DEFAULT_BLANK, NA_BLANK, SPECIAL_ALLOWED, STAGE
+from audit.checker_lib.li.proof_shard_c import CP, CP_FIELDS, CP_INLINE, DEFAULT_BLANK, NA_BLANK, SPECIAL_ALLOWED, STAGE
 from audit.clauses import clause
-from audit.proofs import DetailRows, EachRow, FormFields, InSetExpect, NonEmptyExpect, RowPresence, SheetDomain, SingleOption, WrittenValue
+from audit.proofs import DetailRows, EachRow, FormFields, InSetExpect, NonEmptyExpect, RowPresence, SheetDomain, SingleOption, StructuralPrerequisite, WrittenValue
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 
 _CLASS = "特殊特性分类"
@@ -28,6 +28,9 @@ def _domain(row: EachRow | RowPresence, *, fallback: str | None = None) -> Detai
     )
 
 
+_STRUCTURE = StructuralPrerequisite(sheet_clause_id="L08:2", sheet_point_id=CP.get_type_name(), table_clause_id="L08:2", table_columns=(_CLASS,), table_point_id="明细表表头")
+
+
 @clause("L08:1", formats=STANDARD_TABLE_FORMATS, obligations=FormFields("理想", {_STAGE: SingleOption(("生产",))}))
 def clause_1() -> SheetDomain:
     return SheetDomain.CONTROL
@@ -38,17 +41,17 @@ def clause_2() -> SheetDomain:
     return SheetDomain.CONTROL
 
 
-@clause("L08:3", formats=STANDARD_TABLE_FORMATS, obligations=_domain(RowPresence("理想", ("产品", "过程"), when=(_CLASS, _WRITTEN), written=_WRITTEN)))
+@clause("L08:3", prerequisite=_STRUCTURE, formats=STANDARD_TABLE_FORMATS, obligations=_domain(RowPresence("理想", ("产品", "过程"), when=(_CLASS, _WRITTEN), written=_WRITTEN)))
 def clause_3() -> SheetDomain:
     return SheetDomain.CONTROL
 
 
-@clause("L08:4", formats=STANDARD_TABLE_FORMATS, obligations=_domain(RowPresence("理想", ("控制方法",), when=(_CLASS, _SPECIAL), written=_WRITTEN)))
+@clause("L08:4", prerequisite=_STRUCTURE, formats=STANDARD_TABLE_FORMATS, obligations=_domain(RowPresence("理想", ("控制方法",), when=(_CLASS, _SPECIAL), written=_WRITTEN)))
 def clause_4() -> SheetDomain:
     return SheetDomain.CONTROL
 
 
-@clause("L08:5", formats=STANDARD_TABLE_FORMATS, obligations=_domain(EachRow("理想", _OP, ("频率频次",), _WRITTEN)))
+@clause("L08:5", prerequisite=_STRUCTURE, formats=STANDARD_TABLE_FORMATS, obligations=_domain(EachRow("理想", _OP, ("频率频次",), _WRITTEN)))
 def clause_5() -> SheetDomain:
     return SheetDomain.CONTROL
 

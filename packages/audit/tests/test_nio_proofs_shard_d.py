@@ -17,6 +17,7 @@ from audit.checkers.nio.N17 import checker as n17
 from audit.clauses import Clause
 from audit.contracts import AuditResultItem, GroupContextInput
 from audit.presets import preset_clause_text
+from audit.proofs import BlockedGap, ScopeDefect, UnreadGap
 from documents.contracts import ConversionArtifact
 from documents.original import Original
 from openpyxl import Workbook, load_workbook
@@ -171,8 +172,13 @@ def test_n14_missing_column_and_missing_rows_are_not_pass(tmp_path):
     empty.active.append(list(CAPACITY_ROW))
     no_rows = save(tmp_path, empty, "empty.xlsx")
 
-    assert run(n14.yield_is_qualified_over_output, missing).status == "NG"
-    assert run(n14.yield_is_qualified_over_output, no_rows).status == "NG"
+    for path, suffix in ((missing, "columns"), (no_rows, "rows")):
+        owner = run(n14.capacity_rows_filled, path)
+        dependent = run(n14.yield_is_qualified_over_output, path)
+        assert owner.status == "NG" and isinstance(owner.proof.proof_points()[0], ScopeDefect)
+        (gap,) = dependent.proof.proof_points()
+        assert dependent.status == "UNABLE" and isinstance(gap, BlockedGap)
+        assert (gap.dependency_clause_id, gap.dependency_point_id) == ("N14:2", f"产能测试及评估/{suffix}")
 
 
 @pytest.mark.parametrize("clause", [n14.yield_is_qualified_over_output, n14.jph_is_output_over_time_and_lines, n14.monthly_capacity_is_product], ids=lambda clause: clause.identifier)
@@ -316,12 +322,18 @@ def test_an_earlier_audit_time_cannot_turn_the_same_deadline_into_a_pass(tmp_pat
     assert "field_criterion_mismatch" in checked.errors
 
 
-def test_n15_a_workbook_without_the_summary_sheet_fails_every_clause(tmp_path):
+def test_n15_a_workbook_without_the_summary_sheet_blocks_its_details(tmp_path):
     workbook = Workbook()
     workbook.active.title = "其他"
     path = save(tmp_path, workbook)
 
-    assert [run(clause, path).status for clause in ISSUES] == ["NG"] * 4
+    owner, *dependents = [run(clause, path) for clause in ISSUES]
+    (point,) = owner.proof.proof_points()
+    assert owner.status == "NG" and isinstance(point, ScopeDefect) and point.point_id == "sheet"
+    for item in dependents:
+        (gap,) = item.proof.proof_points()
+        assert item.status == "UNABLE" and isinstance(gap, BlockedGap)
+        assert (gap.dependency_clause_id, gap.dependency_point_id) == ("N15:1", "sheet")
 
 
 # ── N16 零部件年度试验要求 ─────────────────────────────────────────────────────────────────────────
@@ -865,14 +877,22 @@ def test_n16_a_known_invalid_quantity_is_independent_of_an_unread_quantity(tmp_p
     assert [s.locator.cell for s in next(outcome.defect for outcome in item.proof.outcomes if outcome.kind == "violated").sources] == ["C6"]
 
 
-@pytest.mark.parametrize(("heading", "expected"), [("数量备注", "NG"), ("#DIV/0!", "UNABLE"), ("=1+1", "UNABLE"), ("产出数量", "NG")])
-def test_n14_missing_yield_is_a_defect_even_when_output_is_duplicated(tmp_path, heading, expected):
+@pytest.mark.parametrize(("heading", "gap_type"), [("数量备注", BlockedGap), ("#DIV/0!", UnreadGap), ("=1+1", UnreadGap), ("产出数量", BlockedGap)])
+def test_n14_missing_yield_is_a_defect_even_when_output_is_duplicated(tmp_path, heading, gap_type):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "产能测试及评估"
     sheet.append(["线体/工序类别", "合格品数", "产出数量", heading])
     sheet.append(["注塑", 9, 10, 1])
-    assert run(n14.yield_is_qualified_over_output, save(tmp_path, workbook)).status == expected
+    path = save(tmp_path, workbook)
+    dependent = run(n14.yield_is_qualified_over_output, path)
+    gaps = dependent.proof.proof_points()
+    assert dependent.status == "UNABLE" and gaps and all(isinstance(gap, gap_type) for gap in gaps)
+    if gap_type is BlockedGap:
+        (gap,) = gaps
+        owner = run(n14.capacity_rows_filled, path)
+        assert owner.status == "NG" and isinstance(owner.proof.proof_points()[0], ScopeDefect)
+        assert gap.dependency_clause_id == "N14:2"
 
 
 def test_n14_duplicate_output_with_yield_present_needs_review(tmp_path):

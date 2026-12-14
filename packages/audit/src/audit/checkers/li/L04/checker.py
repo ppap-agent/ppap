@@ -8,7 +8,7 @@ from audit.checker_lib.li.proof_shard_a import (
 )
 from audit.clauses import clause
 from audit.kinds import PpapDocumentType
-from audit.proofs import DecimalPlaces, DetailRows, EachRow, ExactlyOne, InSetExpect, NonEmptyExpect, RowCondition
+from audit.proofs import DecimalPlaces, DetailRows, EachRow, ExactlyOne, InSetExpect, NonEmptyExpect, RowCondition, StructuralPrerequisite
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, DetailTableLayout
 
 _APPROVED = InSetExpect(allowed=("Y",), case_insensitive=True)
@@ -29,18 +29,22 @@ _LAYOUT = DetailTableLayout(
 )
 
 
+_STRUCTURE = StructuralPrerequisite(sheet_clause_id="L04:1", table_clause_id="L04:1", table_columns=("零件号", "单件重量"), rows_clause_id="L04:1")
+
+
 @clause("L04:1", formats=STANDARD_TABLE_FORMATS, obligations=_supplier(EachRow("理想", "零件号", ("单件重量",), DecimalPlaces(4, "numeric_cell"))))
 def clause_1() -> DetailTableLayout:
     return _LAYOUT
 
 
-@clause("L04:2", formats=STANDARD_TABLE_FORMATS, obligations=_supplier(EachRow("理想", "零件号", MATERIAL_FIELDS, NonEmptyExpect(blank_tokens=("-", "—")))))
+@clause("L04:2", prerequisite=_STRUCTURE, formats=STANDARD_TABLE_FORMATS, obligations=_supplier(EachRow("理想", "零件号", MATERIAL_FIELDS, NonEmptyExpect(blank_tokens=("-", "—")))))
 def clause_2() -> DetailTableLayout:
     return _LAYOUT
 
 
 @clause(
     "L04:3",
+    prerequisite=_STRUCTURE,
     formats=STANDARD_TABLE_FORMATS,
     obligations=_supplier(EachRow("理想", "零件号", SUPPLIER_STATUS, ExactlyOne("部件状态", NonEmptyExpect(blank_tokens=("N", "no", "否", "/", "-", "—", "NA", "n/a"))))),
 )
@@ -50,6 +54,7 @@ def clause_3() -> DetailTableLayout:
 
 @clause(
     "L04:4",
+    prerequisite=_STRUCTURE,
     formats=STANDARD_TABLE_FORMATS,
     obligations=_supplier(EachRow("理想", "零件号", ("完成PPAP",), _APPROVED, when=RowCondition(("外协-国产", "外协-进口"), NonEmptyExpect())), continuations=True),
 )

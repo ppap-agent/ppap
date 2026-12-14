@@ -16,7 +16,7 @@ from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.presets import preset_clause_text
-from audit.proofs import ClauseProof, Met, Violated, outcome_sources
+from audit.proofs import BlockedGap, ClauseProof, Met, ScopeDefect, Violated, outcome_sources
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from audit.tools.compare import FollowingLine
 from documents.original import Original
@@ -276,11 +276,15 @@ def test_dvp_report_number_is_filled(tmp_path, number, expected):
 
 
 @pytest.mark.parametrize("number", range(2, 8))
-def test_a_dvp_table_without_a_numbered_row_is_ng(tmp_path, number):
+def test_a_dvp_table_without_a_numbered_row_has_one_structure_defect(tmp_path, number):
     item = check(tmp_path, dvp([]), "L02", number)
-
-    assert item.status == "NG"
-    assert "序号" in item.suggestions
+    (point,) = item.proof.proof_points()
+    if number == 2:
+        assert item.status == "NG"
+        assert isinstance(point, ScopeDefect) and "序号" in point.observation
+    else:
+        assert item.status == "UNABLE"
+        assert isinstance(point, BlockedGap) and point.dependency_clause_id == "L02:2"
 
 
 def test_a_missing_dvp_column_fails_its_clause(tmp_path):

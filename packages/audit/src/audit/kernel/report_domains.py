@@ -93,22 +93,22 @@ def _form(domain: Domain, each: ir.FormFields, book: tables.CarrierWorkbook):
     raise TypeError("incompatible_form_domain")
 
 
-def _rows(domain: Domain, each: ir.RowCriterion, book: tables.CarrierWorkbook, rule: str) -> tables.SelectedRows:
+def _rows(domain: Domain, each: ir.RowCriterion, book: tables.CarrierWorkbook, rule: str, prerequisite: ir.StructuralPrerequisite | None = None) -> tables.SelectedRows:
     columns = each.columns
     matrix = each.customer == "理想"
     match domain, each:
         case Domain.MEASUREMENTS, ir.EachRow():
-            return measurement_sheet._rows(book, rule, columns)
+            return measurement_sheet._rows(book, rule, columns, prerequisite)
         case Domain.TEST_RESULTS | Domain.TEST_TYPES, ir.EachRow():
             return numbered_reports.selected_test_rows(book, rule, columns, numbered_reports.DPVR_SPEC, "N07:2" if domain is Domain.TEST_RESULTS else "N07:3")
         case Domain.TOOLING, ir.EachRow():
-            return (summary_reports if matrix else numbered_reports).tooling_items(book, rule, columns)
+            return (summary_reports if matrix else numbered_reports).tooling_items(book, rule, columns, prerequisite)
         case Domain.RISKS, ir.RowDimensions():
             return risk_matrix.dimensions(book, rule, columns) if matrix else risk_register.dimensions(book, rule, each)
         case Domain.RISKS, ir.RowRating():
-            return (risk_matrix if matrix else risk_register)._ratings(book, rule, columns)
+            return risk_matrix._ratings(book, rule, columns, prerequisite) if matrix else risk_register._ratings(book, rule, columns)
         case Domain.PROCESS, ir.EachRow():
-            return process_matrix.flow_content(book, rule, columns) if matrix else flow_records.descriptions(book, rule, columns)
+            return process_matrix.flow_content(book, rule, columns, prerequisite) if matrix else flow_records.descriptions(book, rule, columns)
         case Domain.PROCESS, ir.RowPresence():
             return flow_records._characteristics(book, rule, columns)
         case Domain.CHARACTERISTICS | Domain.METHODS | Domain.FREQUENCY, ir.RowPresence():
@@ -116,29 +116,29 @@ def _rows(domain: Domain, each: ir.RowCriterion, book: tables.CarrierWorkbook, r
         case Domain.FEATURES, ir.EachRow():
             if not matrix:
                 return feature_register.records(book, rule, columns)
-            return feature_sheet.risk_rows(book, rule, each) if each.when else feature_sheet.entries(book, rule, each)
+            return feature_sheet.risk_rows(book, rule, each, prerequisite) if each.when else feature_sheet.entries(book, rule, each)
     raise TypeError("incompatible_row_domain")
 
 
-def evaluate_sheet(domain: Domain, each: ir.TableCriterion, book: tables.CarrierWorkbook, rule: str, batch: GroupContextInput) -> ir.ClauseProof:
+def evaluate_sheet(domain: Domain, each: ir.TableCriterion, book: tables.CarrierWorkbook, rule: str, batch: GroupContextInput, prerequisite: ir.StructuralPrerequisite | None = None) -> ir.ClauseProof:
     matrix = each.customer == "理想"
     if isinstance(each, ir.FormFields):
         return tables.prove_form(book, rule, each, _form(domain, each, book))
     if isinstance(each, ir.RowCriterion):
-        return tables._prove_selected_rows(book, rule, each, _rows(domain, each, book, rule))
+        return tables._prove_selected_rows(book, rule, each, _rows(domain, each, book, rule, prerequisite))
     if isinstance(each, ir.OperationCoverage):
         objects = process_register.operation_tables(book, batch, rule, each)
         return ir.ClauseProof(outcomes=tuple(tables.prove_operations(book, rule, each, objects)), relation_checks=objects.relation_checks)
     if isinstance(each, ir.InspectionRows):
-        return prove_inspections(book, rule, each, inspection_sheet.inspection_layout(book, rule, each))
+        return prove_inspections(book, rule, each, inspection_sheet.inspection_layout(book, rule, each, prerequisite))
     if isinstance(each, ir.RowMeasurements):
-        return prove_series(book, rule, each, measurement_sheet._series(book, rule, each))
+        return prove_series(book, rule, each, measurement_sheet._series(book, rule, each, prerequisite))
     if isinstance(each, ir.ColumnReferences):
-        return prove_references(book, rule, each, measurement_sheet.references(book, rule, each))
+        return prove_references(book, rule, each, measurement_sheet.references(book, rule, each, prerequisite))
     if isinstance(each, ir.DetailRows):
-        return tables.prove_bands(book, rule, each, control_sheet._layout(book, rule, each))
+        return tables.prove_bands(book, rule, each, control_sheet._layout(book, rule, each, prerequisite))
     if isinstance(each, ir.StepMarks):
-        steps = process_matrix.flow_definitions(book, rule, each.columns, connections=each.connected) if matrix else flow_records.marks(book, rule, each.columns)
+        steps = process_matrix.flow_definitions(book, rule, each.columns, connections=each.connected, prerequisite=prerequisite) if matrix else flow_records.marks(book, rule, each.columns)
         return tables.prove_steps(book, rule, each, steps)
     if isinstance(each, ir.CellSearch):
         if domain is Domain.FIXTURES:
@@ -152,7 +152,8 @@ def evaluate_sheet(domain: Domain, each: ir.TableCriterion, book: tables.Carrier
     if isinstance(each, ir.EachCriterion):
         if domain is Domain.TOOLING:
             read = (summary_reports if matrix else numbered_reports).tooling_confirmations
-        elif matrix:
+            return tables.prove_each(book, rule, each, tuple(read(book, rule, field, prerequisite) for field in each.subjects))
+        if matrix:
             read = summary_reports.report_values
         else:
             read = numbered_reports.sample_quantities if domain is Domain.TEST_QUANTITY else numbered_reports.report_numbers
