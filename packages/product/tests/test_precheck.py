@@ -94,6 +94,50 @@ def test_unfinished_recognition_is_not_run_rather_than_passed():
     assert precheck_task({"customer_preference": "UAES", "files": []})["conclusion"] == "not_run"
 
 
+def test_completed_recognition_distinguishes_zero_targets_from_waiting_and_keeps_findings():
+    peer = file("p", "PGQP1.xlsx", state="reference", doc_type="E12")
+    unmatched = file("u", "control.xlsx", state="unmatched", gaps=["matching_customer_rules_missing"])
+    unselected = file("x", "PSW.xls", selection="unselected")
+
+    def check(*rows):
+        return precheck_task({"customer_preference": "UAES", "files": rows})
+
+    for batch in ([peer], [unmatched], [unselected], [peer, unmatched], [unselected, unmatched, peer]):
+        report = check(*batch)
+        assert report["conclusion"] == "not_run"
+        reason = report["no_target_reason"]
+        assert ("比对" in reason) == (peer in batch)
+        assert ("未匹配" in reason) == (unmatched in batch)
+        assert ("未勾选" in reason) == (unselected in batch)
+        assert bool(_status(report, "S02")) == (unmatched in batch)
+    waiting = check(peer, file("y", "pending.pdf", state="pending"))
+    assert waiting["conclusion"] == "not_run" and "no_target_reason" not in waiting
+    blocked = check(peer, file("b", "unknown.pdf", state="unmatched", gaps=["matching_document_type_required"], doc_type=None))
+    assert blocked["conclusion"] == "fail" and blocked["no_target_reason"]
+    assert blocked["blocks"][0]["code"] == "B03"
+    eligible = check(peer, file("a", "PSW.xls", doc_type="零件提交保证书"))
+    assert eligible["conclusion"] == "pass" and "no_target_reason" not in eligible
+
+
+def test_failed_recognition_requires_retry_even_if_another_file_matched():
+    failed = file("f", "input.pdf", state="failed", gaps=["rule_matching_failed"], doc_type=None)
+    matched = file("m", "PSW.xls", doc_type="零件提交保证书")
+    task = {"customer_preference": "UAES", "state": "pending_confirm"}
+    alone = precheck_task({**task, "files": [failed]})
+    assert alone["conclusion"] == "not_run"
+    assert "识别失败" in alone["no_target_reason"] and "重新识别" in alone["no_target_reason"]
+    assert "未匹配" not in alone["no_target_reason"] and not _status(alone, "S02")
+    mixed = precheck_task({**task, "files": [matched, failed]})
+    assert mixed["conclusion"] == "not_run" and "no_target_reason" not in mixed
+    [retry] = _status(mixed, "未执行")
+    assert retry["file_version_id"] == "f" and retry["scope"] == "recognition" and "重新识别" in retry["note"]
+    blocked = precheck_task({**task, "files": [file("x", "scan.pdf", state="failed", gaps=["document_classification_failed"])]})
+    assert blocked["conclusion"] == "fail" and blocked["blocks"][0]["code"] == "B03"
+    assert "识别失败" in blocked["no_target_reason"]
+    ignored = precheck_task({**task, "files": [matched, {**failed, "selection": "unselected"}]})
+    assert ignored["conclusion"] == "pass" and not _status(ignored, "未执行")
+
+
 def _status(result, code):
     return [item for item in result["statuses"] if item["code"] == code]
 

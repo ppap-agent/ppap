@@ -2,7 +2,7 @@ import {documentTypeName, registeredCustomer, type CustomerCatalog} from './cust
 import {ruleCoverage, type Coverage} from './rule-templates.ts'
 
 /** The customer register as GET /audit-customers returns it; null until read. */
-export type CoverageSource = Pick<CustomerCatalog, 'customers' | 'type_names'>
+export type CoverageSource = Pick<CustomerCatalog, 'customers' | 'type_names' | 'document_suffixes' | 'photo_suffixes'>
 
 /** The registered customer behind a picker value; automatic mode and an unregistered name have none. */
 const customerOf = (source: CoverageSource | null, customer: string) => customer ? registeredCustomer(source?.customers, customer) : undefined

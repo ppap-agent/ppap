@@ -16,6 +16,7 @@ import threading
 import time
 from pathlib import Path
 
+import fitz
 import httpx
 import pytest
 import uvicorn
@@ -237,9 +238,9 @@ def test_customer_intake_to_original_issue(running_product, core_system, request
             with page.expect_file_chooser() as choose:
                 page.get_by_role("button", name="选择本地文件", exact=True).click()
             choose.value.set_files({"name": "特殊特性清单.xlsx", "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "buffer": source_bytes})
-            # The file stays on the upload page; recognition starts only when asked and its results are confirmed on the next step.
-            expect(page.get_by_role("button", name="开始识别", exact=True)).to_be_enabled(timeout=30000)
-            page.get_by_role("button", name="开始识别", exact=True).click()
+            # The file stays on the upload page until the person reviews the batch.
+            expect(page.get_by_role("button", name="核对送审范围", exact=True)).to_be_enabled(timeout=30000)
+            page.get_by_role("button", name="核对送审范围", exact=True).click()
             expect(page.get_by_role("heading", name="预检并匹配规则", exact=True)).to_be_visible(timeout=30000)
             expect(page.get_by_role("button", name="开始审核", exact=True)).to_be_enabled(timeout=30000)
             # Reload reads the same actual database record.
@@ -302,6 +303,85 @@ def test_customer_intake_to_original_issue(running_product, core_system, request
             assert not errors, errors
         except BaseException:
             print_page(page, asset_diagnostics=asset_diagnostics, screenshot=str(Path("/tmp") / f"ppap-v4-real-browser-{customer}.png"))
+            raise
+        finally:
+            context.close()
+            browser.close()
+
+
+@pytest.mark.parametrize("running_product", ["UAES"], indirect=True)
+def test_uncertain_scan_can_be_confirmed_and_audited(running_product, core_system, monkeypatch):
+    web, session, errors, admin, principal = running_product
+    classifications = []
+
+    read = Metadata.__call__
+
+    def uncertain(self, operation, **kwargs):
+        if operation == "document_classification":
+            classifications.append((kwargs["purpose"], len(kwargs["images"])))
+            return AIResult({"document_type": "未知"})
+        return read(self, operation, **kwargs)
+
+    monkeypatch.setattr(Metadata, "__call__", uncertain)
+    with fitz.open() as source, fitz.open() as scan:
+        sheet = source.new_page()
+        sheet.draw_rect(fitz.Rect(32, 32, 180, 90), fill=(0, 0, 0))
+        page_image = scan.new_page()
+        page_image.insert_image(page_image.rect, pixmap=sheet.get_pixmap())
+        content = scan.tobytes()
+    chosen = next(rule for rule in admin.audit_rule_choices(principal.tenant_id) if rule["customers"] == ["UAES"] and rule["type"] == "过程特殊特性清单")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        context = browser.new_context(viewport={"width": 1440, "height": 1000})
+        context.add_cookies([{"name": SESSION_COOKIE, "value": session, "url": web, "httpOnly": True}])
+        page = context.new_page()
+        page.set_default_timeout(15000)
+        try:
+            page.goto(web + "/tasks/new")
+            page.get_by_role("combobox", name="审核客户", exact=True).click()
+            page.get_by_role("option", name=customer_name("UAES"), exact=False).click()
+            with page.expect_file_chooser() as choose:
+                page.get_by_role("button", name="选择本地文件", exact=True).click()
+            choose.value.set_files({"name": "扫描件.pdf", "mimeType": "application/pdf", "buffer": content})
+            expect(page.get_by_text("类型待确认", exact=False)).to_be_visible(timeout=30000)
+            page.get_by_role("button", name="核对送审范围", exact=True).click()
+            page.get_by_role("button", name="手动选择规则", exact=True).click()
+            start = page.get_by_role("button", name="开始审核", exact=True)
+            expect(start).to_be_disabled()
+            task_id = page.url.rsplit("/", 1)[-1]
+            before = admin.get_audit_task(principal, task_id)
+            (original,) = before["files"]
+            assert "matching_document_type_required" in original["match"]["gaps"]
+            assert not before["round_id"] and not before["confirmation_scope"]
+            assert classifications == [("vision", 1)]
+            page.get_by_role("combobox", name="扫描件.pdf 的适用规则", exact=True).click()
+            page.get_by_role("option", name=chosen["title"], exact=True).click()
+            page.get_by_role("button", name="按所选规则重新识别", exact=True).click()
+            expect(start).to_be_enabled(timeout=30000)
+            task = admin.get_audit_task(principal, task_id)
+            (row,) = task["files"]
+            assert row["match"]["rule"]["id"] == chosen["id"]
+            assert "scanned_document" in row["match"]["gaps"]
+            assert task["confirmation_scope"]["target_file_version_ids"] == [row["file"]["id"]]
+            assert row["file"]["id"] == original["file"]["id"] and row["validation_id"] == original["validation_id"]
+            assert not task["round_id"]
+            start.click()
+            result = page.get_by_role("navigation", name="文件队列", exact=True).get_by_role("button", name="扫描件.pdf", exact=True)
+            # This page has no readable fields and the guest has no model. It must be audited
+            # and left for review, without inventing values, skipping the scan or failing execution.
+            expect(result).to_have_accessible_description(re.compile("^待审核"), timeout=30000)
+            result.click()
+            expect(page.get_by_role("region", name="审核项", exact=True).get_by_role("row").nth(1)).to_be_visible()
+            completed = admin.get_audit_task(principal, task_id)
+            assert completed["round_id"] and completed["files"][0]["file"]["id"] == row["file"]["id"]
+            audit = completed["files"][0]["audit"]
+            assert audit["execution"] == "completed" and audit["checks"]
+            assert all(check["coverage"] == "executed" and check["finding"]["status"] != "ERR" for check in audit["checks"])
+            assert any(check["finding"]["status"] == "UNABLE" for check in audit["checks"])
+            assert classifications == [("vision", 1)]
+            assert core_system.calls >= 1 and not errors
+        except BaseException:
+            print_page(page)
             raise
         finally:
             context.close()

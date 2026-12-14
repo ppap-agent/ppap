@@ -40,7 +40,7 @@ VERSION = "00000000-0000-4000-8000-000000000003"
 REPORT = "00000000-0000-4000-8000-000000000004"
 
 
-def round_report_routes(page, *, report_state="ready", verification=None, source=None):
+def round_report_routes(page, *, report_state="ready", verification=None, source=None, task_reply=None):
     import fitz
 
     pdf = fitz.open()
@@ -184,7 +184,10 @@ def round_report_routes(page, *, report_state="ready", verification=None, source
         elif path == "/audit-tasks":
             route.fulfill(json={"tasks": [], "next_offset": None})
         elif path == "/audit-tasks/" + TASK:
-            route.fulfill(json=task)
+            if task_reply:
+                task_reply(route, copy.deepcopy(task))
+            else:
+                route.fulfill(json=task)
         elif path == f"/audit-tasks/{TASK}/reports/{REPORT}/pdf":
             assert parse_qs(urlsplit(request.url).query) == {"round_id": [ROUND], "file_version_id": [VERSION], "result_attempt": ["1"], "artifact_id": [REPORT + ":1"]}
             route.fulfill(body=content, content_type="application/pdf")

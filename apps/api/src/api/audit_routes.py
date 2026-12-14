@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import date
 from typing import Literal, cast
 
@@ -7,6 +8,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 from product.customers import in_type_set
 from product.files import ObjectMissing, attachment_content_disposition, original_filename, safe_content_type
+from product.logs import emit
 from product.store import AuthStore
 from product.store.task_view import public_finding
 
@@ -421,6 +423,16 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
         except (KeyError, ValueError) as exc:
             return fail(exc)
 
+    @app.post("/drafts/{draft_id}/recognition", response_model=list[wc.DraftRecognition], status_code=202)
+    def draft_recognition(draft_id: str, revision: int, request: Request) -> JSONResponse:
+        principal, denied = require_object(request, draft_id, modify=True)
+        if denied:
+            return denied
+        try:
+            return JSONResponse(store.recognize_draft(principal, draft_id, revision, usage_policy=lambda actor: quota_for(request, actor)), status_code=202)
+        except (KeyError, ValueError) as exc:
+            return fail(exc)
+
     @app.get("/drafts/{draft_id}", response_model=wc.Draft)
     def drafts_get(draft_id: str, request: Request) -> JSONResponse:
         principal, denied = require_object(request, draft_id)
@@ -440,9 +452,12 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
         principal, denied = require_object(request, draft_id, modify=True)
         if denied:
             return denied
+        started = time.monotonic()
         try:
             draft = store.save_draft(principal, draft_id, body.get("upload_preparation"), body.get("expected_revision"), body.get("writeback_target"))
         except (KeyError, ValueError) as exc:
+            code = str(exc) if str(exc) in {"draft_revision_conflict", "upload_preparation_identity_conflict", "invalid_upload_preparation"} else "rejected"
+            emit("upload_preparation", draft_id=draft_id, stage="save", outcome=code, elapsed_ms=int((time.monotonic() - started) * 1000))
             return fail(exc)
         return JSONResponse(draft)
 

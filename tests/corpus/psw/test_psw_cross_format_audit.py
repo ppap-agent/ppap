@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib
-import json
 from pathlib import Path
 
 import pytest
@@ -11,7 +10,7 @@ from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell
 from audit.tools.audit_ir import Read
 from audit.tools.carrier_proofs import open_carrier_workbook
-from corpus_contracts.core_round import bind_suite, leaf_suite
+from corpus_contracts.core_round import leaf_suite
 from corpus_contracts.psw_cross_format_regression import (
     DifferenceKind,
     PswAuditSnapshot,
@@ -23,14 +22,6 @@ from documents.original import Original
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _PAIR_ROOT = _REPO_ROOT / "assets" / "li" / "samples" / "模拟测试文件V2-01" / "16-零件提交保证书" / "16-零件提交保证书-上海亚大"
-
-
-def _li_psw_suite():
-    """The 理想 PSW leaf with numeric clause aliases, as the comparison keys rules by index."""
-    leaf = leaf_suite("li", PpapDocumentType.PSW.get_type_name())
-    body = json.loads(leaf.files["rules.json"])
-    rules = [{**row, "id": row["id"].rsplit(":", 1)[-1]} for row in body["rules"]]
-    return bind_suite(leaf, {**body, "rules": rules}, {row["id"]: row["id"] for row in rules})
 
 
 def _run(path: Path, audit_id: str) -> list[AuditResultItem]:
@@ -140,14 +131,14 @@ def test_psw_xlsx_product_round_keeps_clause_statuses() -> None:
     )
 
     xlsx_path = _PAIR_ROOT.with_suffix(".xlsx")
-    suite = _li_psw_suite()
-    body = json.loads(suite.files["rules.json"])
+    suite = leaf_suite("li", PpapDocumentType.PSW.get_type_name())
     clause_results = _run(xlsx_path, "psw-xlsx-clauses")
     # Rules 3 and 5 read the seal and signature visually; the direct clause run has no model replay,
     # so only the deterministic rules are compared here. The PDF test covers the visual rules.
-    visual = {3, 5}
-    expected = {index: str(getattr(result, "status", "") or "").upper() for index, result in enumerate(clause_results, 1) if index not in visual}
-    work = RoundWork("psw-xlsx", "corpus", [RoundInput("target", "psw", "psw-version", xlsx_path.name, "ready", rule_version_id="psw-suite", rule_body=body)])
+    visual = {"L17:3", "L17:5"}
+    expected = {item.clause_id: item.status for item in clause_results if item.clause_id not in visual}
+    assert set(expected) == suite.entrypoints.keys() - visual
+    work = RoundWork("psw-xlsx", "corpus", [RoundInput("target", "psw", "psw-version", xlsx_path.name, "ready", rule_version_id="psw-suite")])
     result = run_suite_round(work, {"psw-version": xlsx_path.read_bytes()}, suites={"psw-version": suite})
     verdicts = compare_file(
         file_name=xlsx_path.name,
@@ -172,8 +163,8 @@ def test_psw_pdf_visual_rules_match_the_xlsx_product_round(model_replay) -> None
         pytest.fail("setup_failure: dedicated OCR configuration is missing; PDF visual audit did not start")
     pdf_path = _PAIR_ROOT.with_suffix(".pdf")
     xlsx_path = _PAIR_ROOT.with_suffix(".xlsx")
-    visual_rules = {3, 5, 7, 8, 9, 10}
-    suite = _li_psw_suite()
+    visual_rules = {"L17:3", "L17:5", "L17:7", "L17:8", "L17:9", "L17:10"}
+    suite = leaf_suite("li", PpapDocumentType.PSW.get_type_name())
     work = RoundWork("psw-xlsx-oracle", "corpus", [RoundInput("target", "psw", "psw-version", xlsx_path.name, "ready", rule_version_id="psw-suite")])
     oracle = run_suite_round(work, {"psw-version": xlsx_path.read_bytes()}, suites={"psw-version": suite})
     oracle_rows = compare_file(

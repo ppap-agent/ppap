@@ -865,14 +865,23 @@ def test_n16_a_known_invalid_quantity_is_independent_of_an_unread_quantity(tmp_p
     assert [s.locator.cell for s in next(outcome.defect for outcome in item.proof.outcomes if outcome.kind == "violated").sources] == ["C6"]
 
 
-@pytest.mark.parametrize(("heading", "expected"), [("数量备注", "NG"), ("#DIV/0!", "UNABLE"), ("=1+1", "UNABLE"), ("产出数量", "UNABLE")])
-def test_n14_missing_column_requires_a_readable_unambiguous_header(tmp_path, heading, expected):
+@pytest.mark.parametrize(("heading", "expected"), [("数量备注", "NG"), ("#DIV/0!", "UNABLE"), ("=1+1", "UNABLE"), ("产出数量", "NG")])
+def test_n14_missing_yield_is_a_defect_even_when_output_is_duplicated(tmp_path, heading, expected):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "产能测试及评估"
     sheet.append(["线体/工序类别", "合格品数", "产出数量", heading])
     sheet.append(["注塑", 9, 10, 1])
     assert run(n14.yield_is_qualified_over_output, save(tmp_path, workbook)).status == expected
+
+
+def test_n14_duplicate_output_with_yield_present_needs_review(tmp_path):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "产能测试及评估"
+    sheet.append(["线体/工序类别", "合格品数", "产出数量", "产出数量", "良率"])
+    sheet.append(["注塑", 9, 10, 12, 0.9])
+    assert run(n14.yield_is_qualified_over_output, save(tmp_path, workbook)).status == "UNABLE"
 
 
 def test_independent_blanks_in_a_known_row_survive_another_unread_field(tmp_path):

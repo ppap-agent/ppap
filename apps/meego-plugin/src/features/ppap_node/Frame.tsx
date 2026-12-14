@@ -37,7 +37,7 @@ export function Frame({ at, children, action = null }: { at: Layout; children: R
 export function Head({ shown, standard, behind, children = null }: { shown: View; standard: string | null; behind: boolean; children?: ReactNode }) {
   const { tag } = shown;
   return <div className="ppap-submit">
-    <div className="ppap-status" role="status">
+    <div className="ppap-status" role="status" aria-label="审核摘要">
       {tag && <Tag color={tag.color} type="light">{tag.text}</Tag>}
       {shown.spinning && <Spin size="small" />}
       <div className="ppap-message">

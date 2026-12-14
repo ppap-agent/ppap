@@ -87,7 +87,7 @@ def _local_image(image, box) -> bytes:
 
 @dataclass(eq=False)
 class _Shape:
-    kind: int
+    kind: int | None
     anchor: tuple[int, int, int, int]
     checked: bool | None = None
     caption: str = ""
@@ -132,14 +132,27 @@ def _blips(blob: bytes) -> list[bytes | None]:
     return found
 
 
-def sheet_shapes(path: str, sheet: str) -> list[_Shape]:
-    """Every drawing object of one worksheet of a BIFF8 workbook, in drawing order."""
+@dataclass
+class _Drawing:
+    shapes: list[_Shape]
+    unlocated_checks: bool = False
+    unlocated_marks: bool = False
+
+
+def sheet_shapes(path: str, sheet: str) -> _Drawing:
+    """Bind BIFF8 OBJ and TXO records at the drawing offsets of ClientData and ClientTextbox."""
     import olefile
 
     with olefile.OleFileIO(path) as document:
         stream = document.openstream("Workbook" if document.exists("Workbook") else "Book").read()
+    return _sheet_drawing(stream, sheet)
+
+
+def _sheet_drawing(stream: bytes, sheet: str) -> _Drawing:
     names, group, previous = {}, bytearray(), None
-    drawing, objects, current = bytearray(), [], None
+    drawing, current = bytearray(), None
+    objects: dict[int, list[tuple[int | None, bool | None]]] = {}
+    captions: dict[int, str] = {}
     for position, kind, data in _records(stream):
         if kind == 0x0085:
             length, wide = data[6], data[7]
@@ -150,8 +163,14 @@ def sheet_shapes(path: str, sheet: str) -> list[_Shape]:
             current = names.get(position)
         elif kind == 0x000A:
             current = None
-        elif current == sheet and kind == 0x00EC:
+        elif current == sheet and (kind == 0x00EC or kind == 0x003C and previous == 0x00EC):
             drawing.extend(data)
+        elif current == sheet and kind == 0x003C and previous == 0x005D and len(drawing) >= 8:
+            # At a BIFF record boundary Excel can resume the open OfficeArt container after
+            # an OBJ with CONTINUE instead of MSODRAWING. Never consume a TXO's text here.
+            if len(drawing) < 8 + struct.unpack_from("<I", drawing, 4)[0] and data[2:4] in (b"\x04\xf0", b"\x0d\xf0"):
+                drawing.extend(data)
+                previous = 0x00EC
         elif current == sheet and kind == 0x005D:
             subrecords, offset = {}, 0
             while offset + 4 <= len(data):
@@ -161,43 +180,50 @@ def sheet_shapes(path: str, sheet: str) -> list[_Shape]:
                 if code in (0x0000, 0x0013):
                     break
             state = struct.unpack_from("<H", subrecords[0x0012])[0] if len(subrecords.get(0x0012, b"")) >= 2 else None
-            objects.append([struct.unpack_from("<H", data, 4)[0], {0: False, 1: True}.get(state) if state is not None else None, ""])
-        elif current == sheet and kind == 0x003C and previous == 0x01B6 and objects and data:
-            objects[-1][2] = data[1:].decode("utf-16-le" if data[0] else "latin-1", "replace").strip()
+            obj_type = struct.unpack_from("<H", data, 4)[0] if len(data) >= 6 else None
+            objects.setdefault(len(drawing), []).append((obj_type, {0: False, 1: True}.get(state) if state is not None else None))
+        elif current == sheet and kind == 0x003C and previous == 0x01B6 and data:
+            captions[len(drawing)] = data[1:].decode("utf-16-le" if data[0] else "latin-1", "replace").strip()
         previous = None if kind == 0x003C and previous == 0x01B6 else previous if kind == 0x003C else kind
     store = _blips(bytes(group))
-    shapes: list[tuple[tuple[int, int, int, int] | None, int | None]] = []
+    result = _Drawing([])
+    if drawing and (len(drawing) < 8 or len(drawing) < 8 + struct.unpack_from("<I", drawing, 4)[0]):
+        result.unlocated_checks = result.unlocated_marks = True
+    blob = bytes(drawing)
 
     def walk(start: int, end: int) -> None:
-        for _instance, kind, begin, finish, container in _art(bytes(drawing), start, end):
+        for _instance, kind, begin, finish, container in _art(blob, start, end):
             if kind == 0xF004:
-                anchor, picture, client = None, None, False
-                for _i, part, data, stop, inner in _art(bytes(drawing), begin, finish):
+                anchor, picture, client, caption = None, None, None, ""
+                for _i, part, data, stop, inner in _art(blob, begin, finish):
                     if inner:
                         walk(data, stop)
                     elif part == 0xF010 and stop - data >= 18:
                         _flag, left, _dx, top, _dy, right, _dx2, bottom, _dy2 = struct.unpack_from("<9H", drawing, data)
                         anchor = (top + 1, left + 1, bottom + 1, right + 1)
                     elif part == 0xF00B:
-                        for index in range(_i):
+                        for index in range(min(_i, (stop - data) // 6)):
                             code, value = struct.unpack_from("<HI", drawing, data + 6 * index)
                             if code & 0x3FFF == 0x0104:
                                 picture = value
                     elif part == 0xF011:
-                        client = True
-                if client:
-                    shapes.append((anchor, picture))
+                        client = stop
+                    elif part == 0xF00D:
+                        caption = captions.get(stop, "")
+                if client is not None and anchor is not None:
+                    records = objects.pop(client, [])
+                    obj_type, checked = records[0] if len(records) == 1 else (None, None)
+                    image = store[picture - 1] if obj_type == _PICTURE and picture and picture <= len(store) else None
+                    result.shapes.append(_Shape(obj_type, anchor, checked, caption, image))
             elif container:
                 walk(begin, finish)
 
     walk(0, len(drawing))
-    if len(shapes) != len(objects) or any(anchor is None for anchor, _ in shapes):
-        raise ValueError("drawing objects and their records do not pair")
-    return [
-        _Shape(kind, anchor, checked, caption, store[picture - 1] if kind == _PICTURE and picture and picture <= len(store) else None)
-        for (anchor, picture), (kind, checked, caption) in zip(shapes, objects, strict=True)
-        if anchor is not None
-    ]
+    for group_records in objects.values():
+        for obj_type, _ in group_records:
+            result.unlocated_checks |= obj_type in {None, _CHECKBOX}
+            result.unlocated_marks |= obj_type not in {_CHECKBOX, 0x19}
+    return result
 
 
 def _cell_name(row: int, column: int) -> str:
@@ -218,7 +244,11 @@ class _XlsWarrant:
             raise unable("零件提交保证书工作簿中" + ("未找到" if not found else "有多张") + "保证书工作表，检查程序未能读取，需人工复核。")
         self.sheet, self.datemode, self.book = found[0], book.datemode, book
         self.extents = {sheet.name: (max(1, sheet.nrows), max(1, sheet.ncols)) for sheet in book.sheets()}
-        self.shapes = sheet_shapes(path, self.sheet.name)
+        try:
+            self.drawing = sheet_shapes(path, self.sheet.name)
+        except (OSError, ValueError, struct.error, RecursionError):
+            self.drawing = _Drawing([], unlocated_checks=True, unlocated_marks=True)
+        self.shapes = self.drawing.shapes
         labels = [words for words, _where in XLS_FIELDS.values()] + [XLS_DATE, XLS_SIGNATURE, *XLS_TOOLING]
         labels += [*XLS_AREAS.values(), *(words for words, _end in XLS_CHOICES.values())]
         labels += [("传真",), ("所有客户的工具",), ("顾客签字",)]
@@ -253,10 +283,18 @@ class _XlsWarrant:
                 cells.append(next_column)
         return " ".join(self.text(row, cell) for cell in cells), (row, cells[0] if cells else column)
 
-    def first_right(self, row: int, column: int) -> tuple[str, tuple[int, int]]:
-        for next_column in range(column + 1, self.sheet.ncols + 1):
-            if self.text(row, next_column):
-                return self.text(row, next_column), (row, next_column)
+    def option_label(self, box: _Shape, boxes: list[_Shape], end: int) -> tuple[str, tuple[int, int]]:
+        row, column, bottom, _ = box.anchor
+        if box.caption:
+            return box.caption, (row, column)
+        # A checkbox can straddle rows. Do not bind a label beyond the next checkbox.
+        for at in range(row, min(end, bottom + 1)):
+            if at != row and any(other.anchor[:2] == (at, column) for other in boxes):
+                break
+            right = min((other.anchor[1] for other in boxes if other.anchor[0] == at and other.anchor[1] > column), default=self.sheet.ncols + 1)
+            for next_column in range(column + 1, right):
+                if self.text(at, next_column):
+                    return self.text(at, next_column), (at, next_column)
         return "", (row, column)
 
     def above(self, row: int, column: int) -> tuple[str, tuple[int, int]]:
@@ -614,6 +652,7 @@ class WarrantFacts:
         self.batch = batch
         self.reads = OriginalReads(original)
         self.witness = self.reads.record
+        self.drawing_gaps: dict[str, str] = {}
         self.field_receipts: dict[str, list[EvidenceSource]] = {}
 
     def field_witness(self, name: str, locator: dict, value: str, *, visual: bool = False, version: str | None = None) -> None:
@@ -718,12 +757,16 @@ class WarrantFacts:
                     facts[name]["present"] = None
                     continue
                 end = ends[0][0]
-            boxes = sorted((shape for shape in sheet.shapes if shape.kind == _CHECKBOX and cell[0] <= shape.anchor[0] < end), key=lambda shape: shape.anchor[:2])
+            boxes = sorted((shape for shape in sheet.shapes if shape.kind in {_CHECKBOX, None} and cell[0] <= shape.anchor[0] < end), key=lambda shape: shape.anchor[:2])
             for box in boxes:
-                label, at = (box.caption, (box.anchor[0], box.anchor[1])) if box.caption else sheet.first_right(box.anchor[0], box.anchor[1])
+                label, at = sheet.option_label(box, boxes, end)
                 facts[name]["options"].append({"label": label, "checked": box.checked, "cell": at})
-            if boxes:
-                place(name, cell, (end - 1, max(box.anchor[3] for box in boxes)))
+            if sheet.drawing.unlocated_checks or any(box.kind is None or box.checked is None for box in boxes) or any(option["checked"] and not option["label"] for option in facts[name]["options"]):
+                facts[name]["present"] = None
+                self.drawing_gaps[name] = "复选框与图形无法唯一对应或状态不明"
+            if boxes or sheet.drawing.unlocated_checks:
+                last_column = max([cell[1], *(box.anchor[3] for box in boxes), *(option["cell"][1] for option in facts[name]["options"])])
+                place(name, cell, (end - 1, last_column))
         other = next((option for option in facts[REASON[0]]["options"] if any(word in compact(option["label"]) for word in OTHER)), None)
         facts[REASON_OTHER[0]] = {"present": None if other is None else True, "value": None}
         if other is not None:
@@ -757,7 +800,8 @@ class WarrantFacts:
         first = min(row for row, _column in starts)
         ends = [row for words in RESULT_END for row, _column in sheet.find((words,)) if row > first]
         last = min(ends) if ends else first + 4
-        boxes = [shape for shape in sheet.shapes if shape.kind == _CHECKBOX and first <= shape.anchor[0] < last]
+        boxes = [shape for shape in sheet.shapes if shape.kind in {_CHECKBOX, None} and first <= shape.anchor[0] < last]
+        uncertain = sheet.drawing.unlocated_checks or any(box.kind is None or not box.caption for box in boxes)
         for name, words in RESULT_WORDS.items():
             found = [box for box in boxes if any(word in compact(box.caption) for word in words)]
             if len(found) == 1:
@@ -766,13 +810,20 @@ class WarrantFacts:
             else:
                 written = [(row, column, text) for row, column, text in sheet.row_texts(first, last) if any(word in compact(text) for word in words)]
                 # Without the closing declaration the area's extent is a guess: an unseen result word is unknown, not absent.
-                facts[name] = {"present": True if written else False if ends else None, "checked": None, "value": ""}
+                facts[name] = {"present": True if written else False if ends and not uncertain else None, "checked": None, "value": ""}
+                if uncertain or found:
+                    place(name, (first, 1), (last - 1, sheet.sheet.ncols))
+            if facts[name]["checked"] is None and (uncertain or found):
+                self.drawing_gaps[name] = "提交结果的复选框与图形无法唯一对应或状态不明"
         meets = [cell for cell in sheet.find(("满足所有",)) if first <= cell[0] < last]
         if len(meets) == 1:
             row = meets[0][0]
             options = [box for box in boxes if box.anchor[0] <= row <= box.anchor[2] and compact(box.caption) in {"yes", "no", "是", "否"}]
             facts[MEETS[0]] = {"present": True, "options": [{"label": box.caption, "checked": box.checked} for box in sorted(options, key=lambda box: box.anchor[1])]}
-            place(MEETS[0], meets[0])
+            if uncertain or any(box.checked is None for box in options):
+                facts[MEETS[0]]["present"] = None
+                self.drawing_gaps[MEETS[0]] = "是、否选项的复选框与图形无法唯一对应或状态不明"
+            place(MEETS[0], meets[0], (row, sheet.sheet.ncols))
         else:
             facts[MEETS[0]] = {"present": None if meets or not ends else False, "options": []}
         # Words written in the area besides the printed labels: a result written as NG / 不合格.
@@ -835,11 +886,12 @@ class WarrantFacts:
         # An embedded picture of handwriting on the signature line is the handwritten signature (product owner, 2026-11-24).
         row, column = self._signature_cell
         boundary = min((c for r, c in self._sheet.labels if r == row and c > column), default=self._sheet.sheet.ncols + 1)
-        values = []
+        values: list[bool | None] = [None] if self._sheet.drawing.unlocated_marks else []
         for shape in self._sheet.shapes:
             top, left, bottom, right = shape.anchor
             if shape.kind in {_CHECKBOX, 0x19} or not (top <= row <= bottom and right > column and left < boundary):
                 continue
+            self.field_witness(SIGNATURE[0], self._range(shape), "签署栏绘图对象", visual=True)
             marks = self._picture(shape)
             mark = marks.handwriting if marks else None
             if mark is True:
@@ -855,14 +907,17 @@ class WarrantFacts:
         complete = True
         for sheet_name in (self._sheet.sheet.name, *(name for name in self._sheet.extents if name != self._sheet.sheet.name)):
             try:
-                shapes = self._sheet.shapes if sheet_name == self._sheet.sheet.name else sheet_shapes(str(self.audit_file.file_url), sheet_name)
+                drawing = self._sheet.drawing if sheet_name == self._sheet.sheet.name else sheet_shapes(str(self.audit_file.file_url), sheet_name)
+                shapes = drawing.shapes
+                complete &= not drawing.unlocated_marks
             except (OSError, ValueError, struct.error):
                 complete = False
                 continue
             for shape in shapes:
                 if shape.kind in {_CHECKBOX, 0x19}:  # Form controls and BIFF cell comments are not applied marks.
                     continue
-                marks = self._picture(shape)
+                self.field_witness(SEAL[0], self._range(shape, sheet_name), "待核对印章的绘图对象", visual=True)
+                marks = self._picture(shape, sheet_name)
                 mark = marks.seal_present if marks else None
                 if marks and mark is True:
                     self.witness(self._range(shape, sheet_name), f"印文“{marks.seal_text}”；{marks.detail}", visual=True)
@@ -876,7 +931,7 @@ class WarrantFacts:
             )
         return False if complete else None
 
-    def _picture(self, shape: _Shape) -> EmbeddedMarks | None:
+    def _picture(self, shape: _Shape, sheet_name: str | None = None) -> EmbeddedMarks | None:
         """Reuse only the observation. Each placement still owns its evidence."""
         data = shape.picture
         if shape.kind != _PICTURE or data is None:
@@ -884,7 +939,9 @@ class WarrantFacts:
         if data not in self._pictures:
             image = picture_png(data)
             marks = (
-                transcribe_field(image, EMBEDDED_READ, EmbeddedMarks, "零件提交保证书上的图片", location=coerce_locator(self._range(shape)), output_correction=_EMBEDDED_CORRECTION) if image else None
+                transcribe_field(image, EMBEDDED_READ, EmbeddedMarks, "零件提交保证书上的图片", location=coerce_locator(self._range(shape, sheet_name)), output_correction=_EMBEDDED_CORRECTION)
+                if image
+                else None
             )
             self._pictures[data] = marks if marks and (marks.detail or "").strip() else None
         return self._pictures[data]

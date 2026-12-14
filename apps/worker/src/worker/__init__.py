@@ -55,7 +55,7 @@ def process_file_job(store, claimed, ident, ai=None) -> dict:
         try:
             payload = claimed.payload
             if claimed.kind == "file_analysis":
-                # Only task acceptance creates recognition: its task, revision and frozen candidates.
+                # A job must still belong to this draft or task and its current input.
                 if not (isinstance(payload.get("task_id"), str) and type(payload.get("task_revision")) is int and isinstance(payload.get("candidate_rules"), list)):
                     raise RuleParseError("recognition_task_required")
                 if not store.recognition_job_current(claimed):
@@ -67,7 +67,11 @@ def process_file_job(store, claimed, ident, ai=None) -> dict:
             if version is None or version.tenant_id != claimed.tenant_id or version.status != READY:
                 raise RuleParseError("file_not_ready")
             if claimed.kind == "file_validation":
-                result = validate_file(version.original_filename, store.version_bytes(version), scope=payload.get("scope"))
+                scope = payload.get("scope")
+                data = store.version_bytes(version)
+                result = validate_file(version.original_filename, data, scope=scope)
+                purpose = "photo" if (scope or {}).get("preset_key") == "U13" else "document"
+                emit("validation_result", purpose=purpose, state=result["state"], byte_size=len(data))
             else:
                 result = (
                     dict(payload["confirmed_match"])
@@ -81,9 +85,16 @@ def process_file_job(store, claimed, ident, ai=None) -> dict:
                         reference_only=bool(payload.get("reference_only")),
                         validation_scope=payload.get("validation_scope"),
                         declared_type=payload.get("declared_type"),
+                        preferred_rule_version_id=payload.get("preferred_rule_version_id"),
                     )
                 )
                 result["source_file_version_id"] = version.id
+                emit(
+                    "recognition_result",
+                    confirmed=bool(payload.get("preferred_rule_version_id") or payload.get("declared_type")),
+                    matching=result["matching_status"],
+                    notices=result.get("notices", []),
+                )
             outcome = "succeeded"
         except RuleParseError as exc:
             result, outcome = {"error": str(exc)}, "failed"

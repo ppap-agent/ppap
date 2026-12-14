@@ -605,3 +605,130 @@ def test_malformed_part_list_cannot_freeze_only_the_readable_number() -> None:
     assert result["metadata"]["part_number"] is None
     assert result["matched_rule_id"] is None
     assert result["notices"] == ["metadata_extraction_failed"]
+
+
+@pytest.mark.parametrize("budget", [4, 6, 7])
+def test_native_pdf_blank_pages_count_toward_the_metadata_excerpt(monkeypatch, budget):
+    import fitz
+    from documents.extractors import get_extractor
+    from worker.intake import file_analysis
+
+    with fitz.open() as pdf:
+        for label in ("A", "", "B", ""):
+            page = pdf.new_page()
+            if label:
+                page.insert_text((20, 42), label)
+        content = pdf.tobytes()
+
+    native = get_extractor(".pdf").extract_text(content)
+    assert native == "A\n\n\nB\n\n"
+    monkeypatch.setattr(file_analysis, "_METADATA_EXCERPT", budget)
+    requests = {}
+
+    def observe(operation, **request):
+        requests[operation] = request
+        return AIResult({})
+
+    result = analyze_file("控制计划.pdf", content, [rule("cp", ["UAES"])], ai=observe, customer_preference="UAES")
+    assert result["matched_rule_id"] == "cp"
+    request = requests["document_metadata_extraction"]
+    assert request["prompt"].removeprefix(file_analysis._METADATA_PROMPT) == native[:budget]
+    assert not request.get("images")
+    assert ("metadata_uses_excerpt" in result["notices"]) == (len(native) > budget)
+
+
+def _scan(title, *, watermark="", mixed=False, count=1):
+    import fitz
+
+    with fitz.open() as content, fitz.open() as result:
+        original = content.new_page(width=400, height=300)
+        original.insert_text((20, 42), title, fontname="china-s")
+        png = original.get_pixmap().tobytes("png")
+        if mixed:
+            result.new_page().insert_text((20, 42), "Native cover")
+        for _ in range(count):
+            page = result.new_page(width=400, height=300)
+            page.insert_image(page.rect, stream=png)
+            if watermark:
+                page.insert_text((40, 260), watermark)
+        return result.tobytes()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_scan_previews_are_bounded_independently_of_the_native_text_budget(monkeypatch, mixed):
+    from worker.intake import file_analysis
+
+    monkeypatch.setattr(file_analysis, "_METADATA_EXCERPT", 2)
+    text, images = file_analysis._pdf_excerpt(_scan("控制计划", mixed=mixed, count=9))
+    # One extra character detects truncation without retaining the rest of the document.
+    assert text == ("Nat" if mixed else "")
+    assert len(images) == 3
+
+
+def _supported_rules():
+    from audit.presets import customer_presets, preset_rule_body
+    from product.customers import in_type_set
+
+    for preset in customer_presets():
+        body = preset_rule_body(preset.customer, preset.entry_id)
+        if in_type_set(body):
+            yield preset.customer, preset.source_type, {**body, "id": preset.entry_id}
+
+
+@pytest.mark.parametrize(("customer", "code", "expected"), list(_supported_rules()), ids=lambda value: value["id"] if isinstance(value, dict) else value)
+def test_scan_classification_routes_each_registered_type_to_its_own_rule(customer, code, expected):
+    """Injected observations check routing and scope, not the model's real-world accuracy."""
+    from worker.intake import validate_file
+
+    rules = [item for key, _kind, item in _supported_rules() if key == customer]
+    scope = {"customer_preference": "UAES", "preset_key": "U13"} if code == "E07" else None
+    content = _scan(expected["type"])
+    assert validate_file("input.PDF", content, scope=scope)["state"] == "valid"
+    calls = []
+
+    def observation(operation, **request):
+        calls.append((operation, request["purpose"], len(request["images"])))
+        assert expected["type"] in request["prompt"] or operation == "document_metadata_extraction"
+        return MetadataAI({}, expected["type"])(operation, **request)
+
+    result = analyze_file("input.PDF", content, rules, ai=observation, customer_preference=customer, validation_scope=scope)
+    assert (result["matching_status"], result["matched_rule_id"], result["document_type"]) == ("matched", expected["id"], expected["type"])
+    if scope:
+        assert not calls
+    else:
+        assert ("document_classification", "vision", 1) in calls
+
+
+def test_a_mixed_scan_uses_the_images_alongside_native_text_and_requires_confirmation_when_uncertain():
+    content = _scan("控制计划", watermark="Page 5", mixed=True, count=9)
+    rules = [rule("plan", ["UAES"], "控制计划", rule_profile="v4")]
+    calls = []
+
+    def undecided(operation, **request):
+        calls.append(operation)
+        assert "Native cover" in request["prompt"]
+        assert 0 < len(request["images"]) < 9 and request["purpose"] == "vision"
+        return MetadataAI({})(operation, **request)
+
+    result = analyze_file("保证书.pdf", content, rules, ai=undecided, customer_preference="UAES")
+    assert result["matching_status"] == "failed" and "matching_document_type_required" in result["notices"]
+    assert "document_classification" in calls
+    corrected = analyze_file("保证书.pdf", content, rules, ai=undecided, customer_preference="UAES", preferred_rule_version_id="plan")
+    assert corrected["matching_status"] == "matched" and corrected["matched_rule_id"] == "plan"
+    assert calls.count("document_classification") == 1
+
+
+def test_failed_scan_reading_can_be_confirmed_but_never_turns_a_document_into_a_photo():
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("private")
+
+    content = _scan("控制计划")
+    rules = [rule("plan", ["UAES"], "控制计划", rule_profile="v4"), rule("photo", ["UAES"], "E07", rule_profile="v4")]
+    for preferred in (None, "photo", "plan"):
+        result = analyze_file("样品照片.pdf", content, rules, ai=unavailable, customer_preference="UAES", preferred_rule_version_id=preferred)
+        assert "metadata_extraction_failed" in result["notices"]
+        if preferred == "plan":
+            assert result["matching_status"] == "matched" and result["matched_rule_id"] == preferred
+        else:
+            assert result["matching_status"] == "failed" and result["matched_rule_id"] is None
+            assert "matching_document_type_required" in result["notices"]

@@ -219,6 +219,63 @@ def test_native_preparation_saves_ready_selection_and_removal_with_compare_and_s
     assert worker.claim_job("still-not-a-task") is None
 
 
+def test_mixed_draft_recognizes_valid_file_but_requires_exclusion_before_admission(task_system, released_control_plan):
+    import fitz
+
+    client, worker = task_system
+    good = checked_file(client, worker)
+    bad = {"request_id": str(uuid.uuid4()), "kind": "local", "name": "bad.rar", "removed": False, "byte_size": 8, "failure_stage": "selection", "reason": "请先解压"}
+    preparation = {**upload_preparation([good]), "uploads": [bad]}
+    draft_id = str(uuid.uuid4())
+    path = f"/drafts/{draft_id}"
+    assert client.post("/drafts", json={"request_id": draft_id, "upload_preparation": preparation}).status_code == 201
+    for _ in range(2):
+        response = client.post(path + "/recognition?revision=0")
+        assert response.status_code == 202 and response.json()[0]["state"] == "matching"
+    process_claimed(worker, worker.claim_job("draft"), "draft", rule_ai=MetadataAI())
+    assert worker.claim_job("draft") is None
+    saved = client.get(path).json()
+    assert saved["matches"][0]["state"] == "matched"
+    assert not rounds_of(worker, client) and not usage_of(worker, client)
+    body = {"request_id": str(uuid.uuid4()), "source_draft_id": draft_id, "expected_draft_revision": 0, "customer_preference": "理想", "files": [good]}
+    assert client.post("/audit-tasks", json=body).status_code == 409
+    bad["removed"] = True
+    updated = client.put(path, json={"expected_revision": 0, "upload_preparation": preparation}).json()
+    assert updated["matches"] == saved["matches"]
+    assert client.post(path + "/recognition?revision=0").status_code == 409
+    body["expected_draft_revision"] = 1
+    assert client.post("/audit-tasks", json=body).status_code == 202
+
+    def no_repeat(*args, **kwargs):
+        pytest.fail("unchanged file was analyzed again")
+
+    process_claimed(worker, worker.claim_job("promote"), "promote", rule_ai=no_repeat)
+    task_path = f"/audit-tasks/{draft_id}"
+    late = {**bad, "request_id": str(uuid.uuid4()), "name": "more.zip", "removed": False}
+    revise = {"request_id": str(uuid.uuid4()), "task_id": draft_id, "expected_revision": 0, "customer_preference": "理想", "files": [good], "added_uploads": [late]}
+    assert client.post("/audit-tasks", json=revise).status_code == 409
+    late["removed"] = True
+    for _ in range(2):
+        assert client.post("/audit-tasks", json=revise).status_code == 202
+    process_claimed(worker, worker.claim_job("revise"), "revise", rule_ai=no_repeat)
+    command = confirmation_command(client, task_path, 1)
+    for _ in range(2):
+        assert client.post(task_path + "/confirm", json=command).status_code == 201
+    assert len(rounds_of(worker, client)) == 1
+    for name in ("mixed-audit", "mixed-report"):
+        process_claimed(worker, worker.claim_job(name), name)
+    task = client.get(task_path).json()
+    assert task["excluded_transfers"] == [{"name": item["name"], "request_id": item["request_id"], "reason": "请先解压", "stage": "selection"} for item in (bad, late)]
+    assert len(task["files"]) == 1
+    audit = task["files"][0]["audit"]
+    report = audit["report"]
+    params = {"round_id": task["round_id"], "file_version_id": good["file_version_id"], "result_attempt": audit["result_attempt"], "artifact_id": report["artifact"]["artifact_id"]}
+    pdf = client.get(task_path + f"/reports/{report['report_id']}/pdf", params=params)
+    with fitz.open(stream=pdf.content, filetype="pdf") as doc:
+        text = "".join("".join(page.get_text().split()) for page in doc)
+    assert "bad.rar" in text and "more.zip" in text and "请先解压" in text and "控制计划.xlsx" in text
+
+
 def test_native_preparation_promotes_the_same_draft_once_and_late_writes_cannot_replace_it(task_system):
     client, worker = task_system
     file = checked_file(client, worker)
@@ -2189,6 +2246,13 @@ def test_user_can_end_after_unselecting_all_matched_targets(task_system, release
     assert ended.json()["files"][0]["selection"] == "unselected"
     assert ended.json()["round_id"] is None
     assert ended.json()["estimated_points"] == 0
+    report = client.get(path + "/precheck").json()
+    assert report["conclusion"] == "not_run" and "未勾选" in report["no_target_reason"]
+    import pymupdf
+
+    with pymupdf.open(stream=client.get(path + "/precheck/report").content, filetype="pdf") as document:
+        summary = "".join(document[2].get_text().split())
+    assert "能否进入正式审核：否" in summary and "未勾选" in summary
     assert client.post(path + "/end", json=command).json() == ended.json()
     assert client.post(path + "/confirm", json=confirmation).status_code == 409
     assert rounds_of(worker, client) == []

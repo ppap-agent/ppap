@@ -8,6 +8,7 @@ from audit.contracts import (
     AuditInput,
     RuleInput,
 )
+from audit.customer_leaves import leaf_rules
 from documents.contracts import ConversionArtifact
 from documents.ocr.observation import current_ocr_observation
 from openpyxl import Workbook
@@ -113,11 +114,8 @@ def test_psw_facts_are_read_directly_through_ocr_configuration(tmp_path, monkeyp
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", read)
     monkeypatch.setattr("documents.ai.run_json", lambda *a, **k: pytest.fail("PSW images must not enter text LLM"))
-    rules = RuleInput(
-        rule_id="confirmed-psw-rules",
-        type="零件提交保证书",
-        rules=[{"id": str(index), "category": "local_excel_check", "rule_to_check": f"规则 {index}"} for index in range(1, 11)],
-    )
+    company, entry = leaf.split("/")
+    rules = RuleInput.of(leaf_rules({"li": "理想", "nio": "蔚来"}[company], entry), rule_id="confirmed-psw-rules")
     results = run_checks(AuditInput(audit_id="original-psw", file_url=str(source)), rules, leaf=leaf)
     assert len(results) == 10
     assert results[2].status == results[4].status == results[7].status == "UNABLE"
@@ -159,7 +157,7 @@ def test_supplier_alias_executes_the_existing_checker_on_actual_workbook_values(
 
 
 @pytest.mark.parametrize("broken", [False, True])
-def test_table_view_releases_declared_temps_even_when_loading_fails(tmp_path, monkeypatch, broken):
+def test_table_view_releases_declared_temps_even_when_loading_fails(tmp_path, monkeypatch, broken, native_table_pdf):
     from contextlib import nullcontext
 
     from audit.tools.read import FormInputError, table_view
@@ -167,6 +165,7 @@ def test_table_view_releases_declared_temps_even_when_loading_fails(tmp_path, mo
     from documents.pdf import PdfSpec
 
     source = tmp_path / "source.pdf"
+    native_table_pdf(source, [["零件号"], ["PART-001"]])
     converted = tmp_path / "converted.xlsx"
     if broken:
         converted.write_bytes(b"not a workbook")

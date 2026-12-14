@@ -227,7 +227,8 @@ def original_receipts(source: WarrantFacts, receipts: tuple[EvidenceSource, ...]
             except ValueError:
                 # Large inspected ranges still locate the search, with no claimed text excerpt.
                 text = ""
-            if "".join(receipt.excerpt.split()) not in "".join(text.split()):
+            # A formatted integral number may be a strict prefix of the raw decimal cell.
+            if isinstance(receipt.locator, ExcelCell) or "".join(receipt.excerpt.split()) not in "".join(text.split()):
                 receipt = receipt.model_copy(update={"excerpt": text[:500]})
         literal.append(receipt)
     return tuple(dict.fromkeys(literal))
@@ -266,6 +267,9 @@ def field_point(
     rule_quote: str | None = None,
 ) -> Violated | Undetermined:
     if state is None:
+        if gap := source.drawing_gaps.get(name):
+            source.note(name, gap)
+            reason = f"{_name(name, label)}：{gap}"
         return unread(source, name, _name(name, label), reason)
     requirement = _TARGETS.get(name) or f"有“{_name(name, label)}”栏并填写内容"
     return scope_defect(name, requirement, observation or _observed(name, label, reason), rule_quote or _FIELD_QUOTES[name], receipts_for(source, name))

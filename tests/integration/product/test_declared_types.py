@@ -77,7 +77,9 @@ def upload(system, name, *rows, reference=False):
 def scan(shade):
     """A PDF whose one page is a picture: no text layer. ``shade`` makes each scan its own content."""
     picture = io.BytesIO()
-    Image.new("RGB", (40, 30), (255, 255, shade)).save(picture, format="PNG")
+    image = Image.new("RGB", (40, 30), (255, 255, shade))
+    image.paste("black", (0, 0, 12, 12))
+    image.save(picture, format="PNG")
     with fitz.open() as document:
         page = document.new_page()
         page.insert_image(page.rect, stream=picture.getvalue())
@@ -214,8 +216,6 @@ def test_the_declaration_is_part_of_the_request_identity(system):
 
 def test_a_scan_checked_under_its_declared_type_is_audited_and_a_scanned_comparison_file_is_compared(system):
     store, principal, _run, _model = system
-    # Without the declaration a scan is no file to audit, as on every other path.
-    checked(system, "保证书.pdf", scan(0), state="invalid")
     target = checked(system, "保证书.pdf", scan(1), scope={"declared_type": "T17"})
     drawing = checked(system, "图纸.pdf", scan(2), scope={"declared_type": "图纸"}, reference=True)
     task, matches = recognize(system, [target, drawing], {target["file_version_id"]: "T17", drawing["file_version_id"]: "图纸"})
@@ -279,3 +279,31 @@ def test_a_check_made_for_a_declared_type_stands_for_that_declaration_only(syste
     assert changed["confirmation_basis_digest"] is None
     with pytest.raises(ValueError, match="task_not_ready"):
         store.confirm_audit_task(principal, task["id"], str(uuid.uuid4()), 0, expected_confirmation_basis_digest=task["confirmation_basis_digest"], require_confirmation_basis=True)
+
+
+def test_an_ordinary_scan_can_be_corrected_without_changing_the_upload_or_validation(system):
+    store, principal, run, model = system
+    file = checked(system, "保证书.PDF", scan(0))
+    vid = file["file_version_id"]
+    task, matches = recognize(system, [file])
+    assert "document_classification" in model.operations
+    assert matches[vid]["document_type"] == "过程流程图"
+    assert "scanned_document" in matches[vid]["gaps"]
+    chosen = next(rule for rule in store.audit_rule_choices(principal.tenant_id) if rule["customers"] == ["UAES"] and rule["type"] == "零件提交保证书")
+    request = str(uuid.uuid4())
+    store.create_audit_task(
+        principal,
+        {
+            "request_id": request,
+            "task_id": task["id"],
+            "expected_revision": task["input_revision"],
+            "customer_preference": "UAES",
+            "files": [{**file, "preferred_rule_version_id": chosen["id"]}],
+        },
+    )
+    run(request)
+    corrected = store.get_audit_task(principal, task["id"])
+    assert corrected["files"][0]["match"]["rule"]["id"] == chosen["id"]
+    assert model.operations.count("document_classification") == 1
+    inputs, targets = confirm(system, corrected)
+    assert inputs == {vid: ("target", "零件提交保证书")} and targets == [vid]

@@ -271,6 +271,24 @@ class FeishuImportTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"], "unsupported_doc_type")
 
+    def test_empty_drive_response_is_a_known_failure_and_can_be_retrieved_again(self):
+        from uuid import uuid4
+
+        self._login_feishu_user("alice")
+        request_id = str(uuid4())
+        body = {"file_token": "xlsx-token", "doc_type": "file", "request_id": request_id}
+        original = self.feishu.drive_bytes["xlsx-token"]
+        self.feishu.drive_bytes["xlsx-token"] = b""
+        response = self.client.post("/integrations/feishu/files/import", json=body)
+        self.assertEqual(response.status_code, 422)
+        receipt = self.client.get("/file-uploads/" + request_id).json()
+        self.assertEqual(receipt["state"], "failed")
+        self.assertTrue(receipt["retry_allowed"])
+        self.assertIsNone(receipt["file"])
+        self.feishu.drive_bytes["xlsx-token"] = original
+        recovered = self.client.post("/integrations/feishu/files/import", json={**body, "request_id": str(uuid4())})
+        self.assertEqual(recovered.json()["byte_size"], len(original))
+
     def test_drive_file_import_becomes_common_version_and_round(self):
         self._login_feishu_user("alice")
         imported = self.client.post("/integrations/feishu/files/import", json={"file_token": "xlsx-token", "doc_type": "file"})

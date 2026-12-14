@@ -602,12 +602,20 @@ def test_psw_disposition_dates_and_comments_do_not_borrow_other_fields(tmp_path)
     assert run("L17", 10, workbook, tmp_path).status == "NG"
 
 
-@pytest.mark.parametrize(("heading", "expected"), [("数量备注", "NG"), ("#DIV/0!", "UNABLE"), ("=1+1", "UNABLE"), ("产出数量", "UNABLE")])
-def test_capacity_missing_column_requires_a_readable_unambiguous_header(tmp_path, heading, expected):
+@pytest.mark.parametrize(("heading", "expected"), [("数量备注", "NG"), ("#DIV/0!", "UNABLE"), ("=1+1", "UNABLE"), ("产出数量", "NG")])
+def test_capacity_missing_yield_is_a_defect_even_when_output_is_duplicated(tmp_path, heading, expected):
     workbook = capacity()
     sheet = workbook.active
     sheet.cell(4, CAPACITY_HEADERS.index("良率") + 1, heading)
     assert run("L14", 4, workbook, tmp_path).status == expected
+
+
+def test_capacity_duplicate_output_with_yield_present_needs_review(tmp_path):
+    workbook = capacity()
+    sheet = workbook.active
+    sheet.cell(4, len(CAPACITY_HEADERS) + 1, "产出数量")
+    sheet.cell(5, len(CAPACITY_HEADERS) + 1, 500)
+    assert run("L14", 4, workbook, tmp_path).status == "UNABLE"
 
 
 @pytest.mark.parametrize("number", [2, 4, 5, 6])

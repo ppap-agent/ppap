@@ -165,8 +165,8 @@ def test_choose_folder_cancel_and_resume_keep_original_upload_request(recover_wi
             expect(transfer).to_contain_text("结果未确认")
             assert version["id"] == original_id and imported["id"] != original_id
             assert import_inputs[0]["file_token"] == "real-cloud-file"
-            page.get_by_role("button", name="移除传输 审核资料.xlsx", exact=True).click()
-            expect(page.get_by_role("button", name="开始识别", exact=True)).to_be_enabled()
+            page.get_by_role("button", name="排除 审核资料.xlsx", exact=True).click()
+            expect(page.get_by_role("button", name="核对送审范围", exact=True)).to_be_enabled()
             # The removed transfer joins the one removed list, where its original request can still be read.
             expect(page.get_by_role("region", name="已移除文件", exact=True).get_by_role("button", name="读取传输 审核资料.xlsx", exact=True)).to_be_visible()
         else:

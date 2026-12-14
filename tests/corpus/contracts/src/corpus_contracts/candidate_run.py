@@ -29,11 +29,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 
@@ -73,28 +74,31 @@ def candidates(directory: Path) -> tuple[list[Any], dict[str, Any]]:
 
 
 @contextmanager
-def _local_catalog(directory: Path, suites, installed):
-    """Install reviewed local declarations in this CLI process only, never from a submitted round."""
-    catalog = dict(installed)
-    modules = {}
-    for suite in suites:
-        key = suite.source_path
-        catalog[key] = suite
-        if suite.program_files == installed[key].program_files:
-            continue
-        leaf = directory if (directory / "checker.py").is_file() else directory / suite.source_entry
-        name = f"audit.checkers.{key.replace('/', '.')}.checker"
-        spec = importlib.util.spec_from_file_location(name, leaf / "checker.py")
-        if spec is None or spec.loader is None:
-            raise ValueError("candidate_module_unavailable")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        modules[name] = module
-    if modules:
-        with patch.dict(sys.modules, modules), patch("audit.standard_suites.predefined_directory_suites", return_value=tuple(catalog.values())):
-            yield catalog
-    else:
+def _local_catalog(suites, installed):
+    """Make only reviewed local declarations available under their installed names for this trial."""
+    catalog = {**installed, **{suite.source_path: suite for suite in suites}}
+    changed = [suite for suite in suites if suite.program_files != installed[suite.source_path].program_files]
+    if not changed:
         yield catalog
+        return
+    with TemporaryDirectory() as root, ExitStack() as stack:
+        for suite in changed:
+            # Import the bytes checked by _load_leaf, even if the candidate or its bytecode cache has changed.
+            leaf = Path(root) / suite.source_path
+            leaf.mkdir(parents=True)
+            (leaf / "checker.py").write_bytes(suite.program_files["checker.py"])
+            package = import_module("audit.checkers." + suite.source_path.replace("/", "."))
+            name = package.__name__ + ".checker"
+            # Python caches a submodule both by its full name and on its parent package.
+            stack.enter_context(patch.object(package, "checker", None, create=True))
+            if name in sys.modules:
+                stack.callback(sys.modules.__setitem__, name, sys.modules.pop(name))
+            else:
+                stack.callback(sys.modules.pop, name, None)
+            with patch.object(package, "__path__", [str(leaf)]):
+                import_module(name)
+        with patch("audit.standard_suites.predefined_directory_suites", return_value=tuple(catalog.values())):
+            yield catalog
 
 
 def benchmark_batches(directory: Path) -> list[tuple[str, Batch]]:
@@ -157,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     clauses = {row["id"] for suite in suites for row in json.loads(suite.files["rules.json"])["rules"]}
     for name, batch in runs:
         # The audit runs under the platform model, as a frozen run does; recognition reads it from the environment either way.
-        with _local_catalog(args.leaf.resolve(), suites, installed) as replaced, model_access_scope(platform_model_access):
+        with _local_catalog(suites, installed) as replaced, model_access_scope(platform_model_access):
             found = [{**row, "batch": name} for row in run_batch(batch, replaced, allow_partial_trial=args.benchmark is not None)]
         rows = [row for row in found if row["kind"] in {"finding", "checker_trial"} and row["clause"] in clauses]
         # Files recognition left out of the audit go to stderr, so stdout stays the findings alone.

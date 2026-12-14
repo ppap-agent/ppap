@@ -129,7 +129,7 @@ function checkLocalUpload(version: FileVersion, file: File, requestId: string, s
   return version
 }
 export async function readLocalUpload(requestId: string): Promise<UploadReceipt> {
-  const receipt = await request<UploadReceipt>(`/file-uploads/${encodeURIComponent(requestId)}`)
+  const receipt = await request<UploadReceipt>(`/file-uploads/${encodeURIComponent(requestId)}`, 'GET', undefined, AbortSignal.timeout(30000))
   if (receipt.request_id !== requestId || receipt.file && receipt.file.id !== requestId || receipt.state === 'ready' && receipt.file?.status !== 'ready') throw new Error('上传结果与原请求不一致，请重新读取。')
   return receipt
 }
@@ -154,10 +154,10 @@ export async function uploadLocalVersion(file: File, requestId: string, onStaged
     return next
   }
   try {
-    const version = observe(await request<FileVersion, FileCreateRequest>('/files', 'POST', input))
+    const version = observe(await request<FileVersion, FileCreateRequest>('/files', 'POST', input, AbortSignal.timeout(30000)))
     if (version.status === 'ready') return folderToken ? readLocalUpload(requestId) : {request_id: requestId, state: 'ready', file: version, reason: null, retry_allowed: false}
     const path = `/files/${encodeURIComponent(version.file_id)}/versions/${encodeURIComponent(version.id)}/blob`
-    const response = await fetch(apiUrl + path, {method: 'PUT', credentials: 'include', headers: {'Content-Type': file.type || 'application/octet-stream'}, body: file})
+    const response = await fetch(apiUrl + path, {method: 'PUT', credentials: 'include', headers: {'Content-Type': file.type || 'application/octet-stream'}, body: file, signal: AbortSignal.timeout(300000)})
     if (!response.ok) {
       const error = new Error(`${file.name} 原件未接收（${response.status}），请核对原文件。`)
       Object.assign(error, {status: response.status})

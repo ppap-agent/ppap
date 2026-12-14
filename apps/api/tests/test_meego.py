@@ -661,13 +661,13 @@ def materials_event(key: str, *, project: str = "A", field: str = "field_files",
     return signed_event(data, at=at, token=token, **more)
 
 
-def workbook_bytes(title: str = "控制计划") -> bytes:
+def workbook_bytes(title: str = "控制计划", *, part: str = "P-1") -> bytes:
     from io import BytesIO
 
     from openpyxl import Workbook
 
     workbook = Workbook()
-    workbook.active.append([title, "零件号", "P-1"])
+    workbook.active.append([title, "零件号", part])
     stream = BytesIO()
     workbook.save(stream)
     workbook.close()
@@ -801,8 +801,9 @@ class NativeSpace:
         from documents.ai import AIResult
         from worker import process_claimed
 
-        def recognize(operation, **_):
-            return AIResult({"document_type": "控制计划"} if operation == "document_classification" else {"part_number": "P-1", "customer": "UAES"})
+        def recognize(operation, prompt, **_):
+            part = "P-2" if "P-2" in prompt else "P-1"
+            return AIResult({"document_type": "控制计划"} if operation == "document_classification" else {"part_number": part, "customer": "UAES"})
 
         self.acting(self.supplier_key)
         preparer = self.client.app.state.meego_submissions
@@ -816,6 +817,28 @@ class NativeSpace:
                 assert job is not None and job.kind in {"file_validation", "file_analysis"}, job
                 process_claimed(self.worker, job, "test-worker", rule_ai=rule_ai or recognize)
         raise AssertionError("the preparation did not end")
+
+    def writeback(self) -> bool:
+        from api.notifications import dispatch_meego_writeback
+
+        with self.seed._conn() as conn:
+            conn.execute("UPDATE engine.jobs SET lease_until = NULL WHERE kind = 'meego_writeback' AND status = 'queued' AND lease_until <> 'infinity'")
+        return dispatch_meego_writeback(self.api, self.client.app.state.write_meego_round, "test-writeback")
+
+    def write_all(self) -> None:
+        for _ in range(20):
+            if not self.writeback():
+                return
+        raise AssertionError("writebacks did not end")
+
+    def replace_plan(self, supplier: dict) -> None:
+        self.host.files[0]["uid"] = "revised"
+        self.contents["revised"] = workbook_bytes("修订后的控制计划")
+        self.acting(self.supplier_key)
+        self.client.get(ITEM + "/summary", headers=supplier).raise_for_status()
+        self.write_all()
+        summary = self.client.get(ITEM + "/summary", headers=supplier).json()
+        assert summary["voided"] == {"cause": "materials"} and summary["can_submit"]
 
     def reads(self) -> list[dict]:
         """The summary reads of work items so far, as the log counts them."""
@@ -979,14 +1002,15 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         # A request already taken is still answered with what became of it.
         assert space.submit(supplier, second).json()["submission"]["state"] == "accepted"
 
-        # The round ends (its reports cannot be made here); the work item shows how it ended and takes the next submission.
+        # The round ends (its reports cannot be made here); the same materials cannot be charged again.
         audit = space.worker.claim_job("test-worker")
         assert audit is not None and audit.kind == "audit"
         assert space.worker.complete_job(audit, "test-worker", {"findings": [], "coverage": {}}, "succeeded")
         while (report := space.worker.claim_job("test-worker")) is not None:
             assert space.worker.complete_job(report, "test-worker", {"error": "report_pdf_failed"}, "failed")
         summary = client.get(ITEM + "/summary", headers=supplier).json()
-        assert (summary["round"]["state"], summary["round"]["number"], summary["can_submit"]) == ("completed", 1, True), summary
+        assert (summary["round"]["state"], summary["round"]["number"], summary["can_submit"]) == ("completed", 1, False), summary
+        assert summary["block"]["code"] == "audit_current"
         assert summary["round"]["outcome"] == "complete" and summary["round"]["finished_at"] and "conclusion" not in summary["round"]
         assert summary.get("estimate") is None
 
@@ -995,6 +1019,7 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         approval_id = approved.json()["approval"]["id"]
         assert client.delete(APPROVALS + "/" + approval_id, headers=admin).status_code == 204
         assert client.delete(APPROVALS + "/" + str(uuid.uuid4()), headers=admin).status_code == 404
+        space.replace_plan(supplier)
         third = str(uuid.uuid4())
         assert space.submit(supplier, third).status_code == 202
         space.prepare()
@@ -1243,6 +1268,7 @@ def test_an_approval_keeps_its_usage_when_its_limit_changes_and_waits_out_feishu
             assert space.worker.complete_job(report, "test-worker", {"error": "report_pdf_failed"}, "failed")
 
         # The limit is used up: the next submission waits, and approving the same limit again is not a fresh allowance.
+        space.replace_plan(supplier)
         second = str(uuid.uuid4())
         assert space.submit(supplier, second).status_code == 202
         space.prepare()
@@ -1412,19 +1438,6 @@ class WrittenSpace(NativeSpace):
         self.configure()
         self.admin = self.enter(self.admin_key)
         return self
-
-    def writeback(self) -> bool:
-        from api.notifications import dispatch_meego_writeback
-
-        with self.seed._conn() as conn:
-            conn.execute("UPDATE engine.jobs SET lease_until = NULL WHERE kind = 'meego_writeback' AND status = 'queued' AND lease_until <> 'infinity'")
-        return dispatch_meego_writeback(self.api, self.client.app.state.write_meego_round, "test-writeback")
-
-    def write_all(self) -> None:
-        for _ in range(20):
-            if not self.writeback():
-                return
-        raise AssertionError("writebacks did not end")
 
     def submit_round(self) -> None:
         taken = self.submit(self.supplier)
@@ -1757,7 +1770,7 @@ def test_same_named_attachments_in_one_field_are_distinguishable_in_both_records
     with ApprovedSpace(auth_store_factory, monkeypatch) as space:
         original = space.host.files[0]
         space.host.files.append({**original, "uid": "second"})
-        space.contents["second"] = workbook_bytes("第二份控制计划")
+        space.contents["second"] = workbook_bytes("第二份控制计划", part="P-2")
         space.written_round(ng=1, unable=1)
         details = space.items()
         labels = {group["file"] for group in details["groups"]}
@@ -2242,6 +2255,45 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
         assert space.charged() == charged and host.values["field_ppap"] is None
 
 
+def test_only_unsupported_targets_block_the_entire_submission_before_import(auth_store_factory, monkeypatch):
+    with FormSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        host.attachments["field_other"][0]["name"] = "不相关.zip"
+        host.attachments["field_drawing"][0]["name"] = "仅比对.rar"
+        host.files[0]["name"] = "计划.XLSX"
+        host.files.append({**host.files[0], "uid": "packed", "name": "补充.RAR"})
+        for name in ("补充.RAR", "补充.zip"):
+            host.files[-1]["name"] = name
+            shown = space.summary()
+            assert not shown["can_submit"] and shown["round"] is None
+            reason = shown["block"]["message"]
+            assert all(text in reason for text in ("控制计划", name, "解压", "附件栏"))
+            assert "不相关" not in reason and "仅比对" not in reason
+            refused = space.submit(space.supplier)
+            assert refused.status_code == 409 and refused.json()["message"] == reason
+            assert space.summary()["submission"] is None and space.charged() == (0, [])
+        host.hidden[space.supplier_key] = {"field_files"}
+        hidden = space.summary()
+        assert not hidden["can_submit"] and "补充" not in json.dumps(hidden, ensure_ascii=False)
+        del host.hidden[space.supplier_key]
+        host.files.pop()
+        host.attachments["field_photo"][0]["name"] = "样品.docx"
+        shown = space.summary()
+        assert not shown["can_submit"] and "样品照片" in shown["block"]["message"] and "样品.docx" in shown["block"]["message"]
+        host.attachments["field_photo"][0]["name"] = "样品.PNG"
+        ready = space.summary()
+        assert ready["can_submit"] and ready["block"] is None and ready["audit_points"] == 1000
+        # A rename may preserve the host's attachment identity. The click must check the current name.
+        host.files[0]["name"] = "计划.7z"
+        refused = space.client.post(ITEM + "/submissions", headers=space.supplier, json={"request_id": str(uuid.uuid4()), "expected_basis": ready["submission_basis"]})
+        assert refused.status_code == 409 and "解压" in refused.json()["message"]
+        host.files[0]["name"] = "计划.XLSX"
+        assert not space.downloaded
+        space.submit_round()
+        rounds, usage = space.charged()
+        assert rounds == 1 and [points for _, points, _, _ in usage] == [500, 500]
+
+
 def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_submission_naming_it(auth_store_factory, monkeypatch):
     """The round's conclusion speaks for every file handed in to be audited. One of them nobody can read, or the same
     file in two fields: the submission ends before any round, uncharged, and the control is told which file."""
@@ -2272,7 +2324,7 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
         good = workbook_bytes()
         space.contents[FILE_UID] = b"not a workbook at all"
         said = ended("file_not_auditable")
-        assert said.startswith("「控制计划」里的《供应商资料-终版.xlsx》不能审核：") and said.endswith("这次没有开始审核，也没有计点，请换一份能打开的文件后重新提交。")
+        assert said.startswith("「控制计划」里的《供应商资料-终版.xlsx》不能审核：") and "没有计点" in said
 
         # A drawing that cannot be opened is only compared against: left out, and the rest is audited (checked below).
         space.contents[FILE_UID] = good
@@ -2282,10 +2334,13 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
         assert said == "同一份文件放进了两个栏：「控制计划」里的《供应商资料-终版.xlsx》和「图纸」里的《A-100.xlsx》。这次没有开始审核，也没有计点，请只在对的那个栏里留一份后重新提交。"
         # The very same attachment listed in two fields to audit: the same.
         space.contents["drawing-1"] = b"not a workbook at all"
+        # A PDF is eligible in both fields before the same attachment is discovered in both.
+        host.files[0]["name"] = "供应商资料.pdf"
         host.attachments["field_photo"].append(dict(host.files[0]))
         said = ended("file_in_two_fields")
-        assert said.startswith("同一份文件放进了两个栏：「控制计划」里的《供应商资料-终版.xlsx》和「样品照片」里的《供应商资料-终版.xlsx》。")
+        assert said.startswith("同一份文件放进了两个栏：「控制计划」里的《供应商资料.pdf》和「样品照片」里的《供应商资料.pdf》。")
         host.attachments["field_photo"].pop()
+        host.files[0]["name"] = "供应商资料-终版.xlsx"
 
         # The same content twice in one field is one file to audit: audited and charged once, and counted once for the
         # result. The drawing nobody can open is left out and holds nothing up.

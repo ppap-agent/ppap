@@ -6,6 +6,7 @@ PDF bytes, shared PSW policy, source validation and product projection are real.
 
 import hashlib
 import importlib
+import json
 
 import fitz
 import pytest
@@ -110,7 +111,6 @@ def test_one_execution_uses_one_audit_day_for_identical_registered_warrants(tmp_
 
     from agent.execution import audit_runtime
     from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
-    from audit.customer_leaves import leaf_rules
     from audit.engine.checkers import psw_scope
     from documents.original import digest
 
@@ -159,17 +159,17 @@ def test_one_execution_uses_one_audit_day_for_identical_registered_warrants(tmp_
 
         monkeypatch.setattr(psw_scope, "observe_ocr_scopes", observe)
     identifier = f"{leaf}:9"
-    customer = {"li": "理想", "nio": "蔚来"}[company]
-    rule = next(row for row in leaf_rules(customer, leaf)["rules"] if row["id"] == identifier)
     suite = next(s for s in predefined_directory_suites() if s.source_path == f"{company}/{leaf}")
     programs = suite.program_files
-    revision = checker_digest(programs)
-    binding = RuleBinding("psw", revision, {identifier: suite.entrypoints[identifier]})
+    program_digest = checker_digest(programs)
+    binding = RuleBinding(suite.suite_key, program_digest, suite.entrypoints)
+    rules = json.loads(suite.files["rules.json"])
     sources = {name: path.read_bytes() for name in ("first", "second")}
-    inputs = tuple(FrozenInput(name, digest(path), "target", f"{name}.{extension}") for name in sources)
-    targets = tuple(FrozenTarget(name, "revision", "psw", "a" * 64, {"rules": [rule]}, binding) for name in sources)
+    inputs = tuple(FrozenInput(name, digest(path), "target", f"{name}.{extension}", document_type=suite.document_type, customer=suite.customer) for name in sources)
+    targets = tuple(FrozenTarget(name, suite.revision_digest, suite.suite_key, suite.revision_digest, rules, binding) for name in sources)
     snapshot = ExecutionSnapshot("tenant", "owner", inputs, targets, "runtime", "library", {}, round_id="one-execution")
-    findings = audit_runtime.run_audit(snapshot, sources, {revision: programs})["findings"]
+    result = audit_runtime.run_audit(snapshot, sources, {program_digest: programs})
+    findings = [row for row in result["findings"] if row["clause_id"] == identifier]
     assert [(f["file_version_id"], f["status"]) for f in findings] == [("first", "PASS"), ("second", "PASS")]
     assert all(any(start_day.isoformat() in outcome.get("summary", "") and "92天" in outcome.get("summary", "") for outcome in finding["proof"]["outcomes"]) for finding in findings)
     assert calls == [start_day]

@@ -6,7 +6,6 @@ import {Label} from '../components/ui/label'
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../components/ui/select'
 import type {Coverage} from './rule-templates'
 import {CustomerAvatar} from './customer-avatar'
-import {photoScope} from './customer-register'
 import {Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle} from '../components/ui/dialog'
 
 type CustomerDefault = components['schemas']['AuditCustomerDefault']
@@ -14,11 +13,6 @@ export type CustomerDefaultAdapter = {
   read: () => Promise<CustomerDefault>
   save: (customer: NonNullable<components['schemas']['AuditCustomerDefault']['customer_preference']>, revision: number) => Promise<CustomerDefault>
 }
-/** Sample photos are only checked by the photo customer's U13 preset; every other customer receives documents only. */
-const documentTypes = {accept: '.xlsx,.xls,.xlsm,.doc,.docx,.pdf', hint: '可多选 Excel / PDF / Word；每个文件 ≤200 MB'}
-const photoTypes = {accept: `${documentTypes.accept},.png,.jpg,.jpeg,.webp`, hint: '可多选 Excel / PDF / Word；样品照片可用 PNG / JPEG / WebP；每个文件 ≤200 MB'}
-export const acceptedUploads = (customer: string) => customer === photoScope.customer_preference ? photoTypes : documentTypes
-
 /** One customer in the picker: avatar and name (its accessible name, shown in the trigger), plus how many standard file types its rules cover as its description. */
 export function CustomerItem({value, label, coverage, typeSetMissing = false}: {value: string; label: string; coverage?: Coverage | null; typeSetMissing?: boolean}) {
   const description = typeSetMissing ? '文件类型范围未配置' : coverage ? `已支持 ${coverage.covered} / ${coverage.total} 类 PPAP 文件` : undefined

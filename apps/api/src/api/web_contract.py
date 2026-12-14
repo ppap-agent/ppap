@@ -278,10 +278,26 @@ class Draft(TypedDict):
     case_context: NotRequired[CaseContext]
     upload_preparation: NotRequired[AuditUploadPreparation | None]
     preparation_revision: NotRequired[int | None]
+    matches: NotRequired[list[DraftRecognition]]
     task_id: NotRequired[str | None]
 
 
+class DraftRecognition(TypedDict):
+    file_version_id: str
+    state: Literal["matching", "matched", "unmatched", "reference", "failed"]
+    document_type: str | None
+
+
+class ExcludedTransfer(TypedDict):
+    request_id: str
+    name: str
+    stage: str
+    reason: str
+
+
 class AuditPreparedUpload(TypedDict):
+    failure_stage: NotRequired[Literal["selection", "transfer", "receipt", "duplicate"]]
+    reason: NotRequired[str]
     request_id: str
     kind: Literal["local", "feishu"]
     name: str
@@ -302,6 +318,17 @@ class AuditUploadDriveFile(TypedDict):
     token: str
     name: str
     type: str
+
+
+class AuditRecognitionInput(TypedDict):
+    file_version_id: str
+    validation_id: str | None
+    selection: Literal["selected", "unselected", "removed"]
+    removal_reason: str | None
+    preferred_rule_version_id: NotRequired[str | None]
+    replacement_of_file_version_id: NotRequired[str | None]
+    reference_only: NotRequired[bool]
+    photo: NotRequired[bool]
 
 
 class AuditUploadPreparation(TypedDict):
@@ -1237,17 +1264,8 @@ class AuditTaskIdentity(TypedDict):
     successor_tasks: NotRequired[list[RelatedAuditTask]]
 
 
-class AuditRecognitionInput(TypedDict):
-    file_version_id: str
-    validation_id: str | None
-    selection: Literal["selected", "unselected", "removed"]
-    removal_reason: str | None
-    preferred_rule_version_id: NotRequired[str | None]
-    replacement_of_file_version_id: NotRequired[str | None]
-    reference_only: NotRequired[bool]
-
-
 class AuditRecognitionRequest(TypedDict):
+    added_uploads: NotRequired[list[AuditPreparedUpload]]
     request_id: str
     # The registered customer key whose rule set the task uses; a task without one is refused with customer_required.
     customer_preference: str
@@ -1385,6 +1403,7 @@ class AuditRun(TypedDict):
 class AuditTask(AuditTaskIdentity):
     """Persisted Task/Round view; optional delivery operations need their own API."""
 
+    excluded_transfers: NotRequired[list[ExcludedTransfer]]
     confirmation_basis_digest: str | None
     confirmation_scope: AuditTaskConfirmationScope | None
     deep_mode: bool
@@ -1928,6 +1947,8 @@ class AuditCustomerCatalog(TypedDict):
     customers: list[AuditCustomer]
     unregistered: list[str]
     type_names: dict[str, str]
+    document_suffixes: NotRequired[list[str]]
+    photo_suffixes: NotRequired[list[str]]
 
 
 class AuditSupportInfo(TypedDict):

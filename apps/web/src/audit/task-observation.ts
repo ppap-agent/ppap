@@ -14,11 +14,10 @@ export function canObserveTask(task: Task | null): boolean {
 /** How the page learns about task changes: pushed notices, or reading on a timer. */
 export type ObservationMode = 'live' | 'polling' | 'idle'
 
-/**
- * One read at a time; notices and timers request observations, never manufacture task progress.
- * With live notices a read happens only when the task changed (and once after each reconnect);
- * without them, or after the stream fails, reads fall back to the backoff timer.
- */
+// A connected stream can silently lose its final notice.
+const LIVE_CHECK_MS = 30_000
+
+/** One read at a time. Notices accelerate reconciliation but never establish progress. */
 export function useTaskObservation(taskId: string | undefined, enabled: boolean, read: () => Promise<boolean | null>, events?: TaskEvents['task']): {mode: ObservationMode; steps: LiveSteps} {
   const latest = useRef({taskId, enabled, read})
   latest.current = {taskId, enabled, read}
@@ -31,13 +30,17 @@ export function useTaskObservation(taskId: string | undefined, enabled: boolean,
     let alive = true, reading = false, again = false, delay = 3000, retryAt = 0, polling = !events
     let timer: ReturnType<typeof setTimeout> | undefined
     setMode(polling ? 'polling' : 'live')
-    function schedule(after = delay, force = false) {clearTimeout(timer); if (alive && (polling || force) && !document.hidden) timer = setTimeout(() => void refresh(), after)}
+    function schedule(after = polling ? delay : LIVE_CHECK_MS) {
+      clearTimeout(timer)
+      if (alive && !document.hidden) timer = setTimeout(() => void refresh(), after)
+    }
     async function refresh(notice = false) {
       if (!alive || latest.current.taskId !== taskId || !latest.current.enabled || document.hidden) return
       // Timers and focus never queue a read; only a change notice during a read reads once more.
       if (reading) {if (notice) again = true; return}
-      if (performance.now() < retryAt) {schedule(retryAt - performance.now(), true); return}
+      if (performance.now() < retryAt) {schedule(retryAt - performance.now()); return}
       clearTimeout(timer); reading = true
+      const started = performance.now()
       let result: boolean | null = false
       try {result = await latest.current.read()}
       catch {result = false}
@@ -47,8 +50,8 @@ export function useTaskObservation(taskId: string | undefined, enabled: boolean,
         else if (result === true) {delay = 3000; retryAt = 0}
         // A notice during the read means the read may already be stale.
         if (again) {again = false; void refresh(true)}
-        // A failed read is retried even with live notices: no further notice may come.
-        else schedule(delay, result === false)
+        else if (result === false || polling) schedule(delay)
+        else schedule(Math.max(0, LIVE_CHECK_MS - (performance.now() - started)))
       }
     }
     const unsubscribe = events?.(taskId, {

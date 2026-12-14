@@ -306,5 +306,5 @@ def test_a_reaudit_of_a_work_item_round_points_back_to_the_work_item(browser_pag
     notice = page.get_by_role("alert").filter(has_text="这次审核来自飞书项目工作项")
     expect(notice).to_contain_text("请在工作项里更新「PPAP 资料」后点「提交预审」")
     expect(page.get_by_role("button", name="选择本地文件", exact=True)).to_have_count(0)
-    expect(page.get_by_role("button", name="开始识别", exact=True)).to_be_disabled()
+    expect(page.get_by_role("button", name="核对送审范围", exact=True)).to_be_disabled()
     assert starts == []

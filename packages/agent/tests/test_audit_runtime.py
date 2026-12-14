@@ -54,18 +54,19 @@ def test_failure_isolated_without_unknown_becoming_pass(monkeypatch, fault):
             if fault == "exception":
                 raise RuntimeError("secret")
             try:
-                time.sleep(1)
+                time.sleep(5)
             except Exception:
                 pass
 
     before_read(monkeypatch, fail_first)
     old = signal.getsignal(signal.SIGALRM)
-    result = run_audit(*request(), clause_timeout=0.1)
-    assert [row["status"] for row in result["findings"]] == ["ERR", "PASS"]
+    # Only the timeout case needs a short deadline. Leave room for a cold read of the healthy file.
+    result = run_audit(*request(), clause_timeout=1) if fault == "timeout" else run_audit(*request())
+    first, second = result["findings"]
+    assert (first["status"], second["status"]) == ("ERR", "PASS"), (first["suggestions"], second["suggestions"])
     assert "secret" not in json.dumps(result)
     assert signal.getsignal(signal.SIGALRM) == old
-    if fault == "timeout":
-        assert result["findings"][0]["suggestions"] == "checker_clause_timeout_external_usage_unknown"
+    assert first["suggestions"] == ("checker_clause_timeout_external_usage_unknown" if fault == "timeout" else "checker_failure:RuntimeError")
 
 
 @pytest.mark.parametrize("mutation", ["digest", "missing", "extra"])

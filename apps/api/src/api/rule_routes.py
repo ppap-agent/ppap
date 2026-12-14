@@ -13,6 +13,7 @@ from api import web_contract as wc
 
 def customer_catalog(store, tenant_id: str) -> wc.AuditCustomerCatalog:
     """Every registered customer with M and both coverage numerators, and the type name table; rule customer names that match no register entry are listed as recorded."""
+    from documents.input_formats import DOCUMENT_SUFFIXES, PHOTO_SUFFIXES
     from product import customers as register
     from product import template_library
 
@@ -33,7 +34,7 @@ def customer_catalog(store, tenant_id: str) -> wc.AuditCustomerCatalog:
         except ValueError:
             continue
         unregistered.update(value.strip() for value in rule["customers"] if isinstance(value, str) and value.strip() and register.by_key(value) is None)
-    return {"customers": rows, "unregistered": sorted(unregistered), "type_names": register.type_names()}
+    return {"document_suffixes": sorted(DOCUMENT_SUFFIXES), "photo_suffixes": sorted(PHOTO_SUFFIXES), "customers": rows, "unregistered": sorted(unregistered), "type_names": register.type_names()}
 
 
 def register_rule_routes(app: FastAPI, store, principal_of):

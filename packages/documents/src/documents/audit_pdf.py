@@ -222,10 +222,25 @@ def _summary(source: dict) -> list:
 
 def _scope(source: dict) -> list:
     audit = source["audit"]
-    files = [(text(name), "本报告被审文件" if version == audit["file_version_id"] else "同轮文件") for version, name in source["originals"].items()]
+    files = [
+        (text(name), "本报告被审文件" if version == audit["file_version_id"] else {"reference": "仅比对", "target": "被审文件"}.get(source.get("roles", {}).get(version), "同轮文件"))
+        for version, name in source["originals"].items()
+    ]
     return [
         f"<p>被审文件：{text(source['filename'])}</p><p>审核规则：{text(audit['rule']['title'])}</p>",
         Table("表 2-1 受检文件集", ("序号", "文件", "角色"), [(str(number), name, role) for number, (name, role) in enumerate(files, 1)], nowrap=(0, 2)),
+        *(
+            [
+                Table(
+                    "本轮排除文件（不审核、不计点）",
+                    ("序号", "文件", "排除原因"),
+                    [(str(index), text(item["name"]), text(item["reason"])) for index, item in enumerate(source["excluded_files"], 1)],
+                    nowrap=(0,),
+                )
+            ]
+            if source.get("excluded_files")
+            else []
+        ),
     ]
 
 

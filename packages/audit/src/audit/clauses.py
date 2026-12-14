@@ -253,7 +253,7 @@ def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rul
         set(),
         doc.file_version_id,
         observed,
-        collect_images=not isinstance(plan, (BoundReport, FileFormat, Warrant, ObservedSearch)),
+        collect_images=not isinstance(plan, (FileFormat, Warrant, ObservedSearch)),
     )
     token = active_clause.set(run)
     try:

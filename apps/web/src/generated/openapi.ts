@@ -732,6 +732,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/drafts/{draft_id}/recognition": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Draft Recognition */
+        post: operations["draft_recognition_drafts__draft_id__recognition_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/enter-current": {
         parameters: {
             query?: never;
@@ -2466,6 +2483,10 @@ export interface components {
         AuditCustomerCatalog: {
             /** Customers */
             customers: components["schemas"]["AuditCustomer"][];
+            /** Document Suffixes */
+            document_suffixes?: string[];
+            /** Photo Suffixes */
+            photo_suffixes?: string[];
             /** Type Names */
             type_names: {
                 [key: string]: string;
@@ -2807,6 +2828,11 @@ export interface components {
             /** Content Type */
             content_type?: string;
             drive_file?: components["schemas"]["AuditUploadDriveFile"];
+            /**
+             * Failure Stage
+             * @enum {string}
+             */
+            failure_stage?: "selection" | "transfer" | "receipt" | "duplicate";
             folder?: components["schemas"]["AuditUploadFolder"];
             /**
              * Kind
@@ -2815,6 +2841,8 @@ export interface components {
             kind: "local" | "feishu";
             /** Name */
             name: string;
+            /** Reason */
+            reason?: string;
             /** Removed */
             removed: boolean;
             /** Request Id */
@@ -2876,6 +2904,8 @@ export interface components {
         AuditRecognitionInput: {
             /** File Version Id */
             file_version_id: string;
+            /** Photo */
+            photo?: boolean;
             /** Preferred Rule Version Id */
             preferred_rule_version_id?: string | null;
             /** Reference Only */
@@ -3245,6 +3275,8 @@ export interface components {
             deep_mode_option?: components["schemas"]["AuditDeepModeOption"];
             /** Estimated Points */
             estimated_points: number | null;
+            /** Excluded Transfers */
+            excluded_transfers?: components["schemas"]["ExcludedTransfer"][];
             /**
              * Execution
              * @enum {string}
@@ -3369,6 +3401,8 @@ export interface components {
             files: components["schemas"]["PrecheckFile"][];
             /** Generated At */
             generated_at: string;
+            /** No Target Reason */
+            no_target_reason?: string;
             /** Outline Version */
             outline_version: string;
             /** Statuses */
@@ -3833,6 +3867,8 @@ export interface components {
             id: string;
             /** Items */
             items: components["schemas"]["MaterialWire"][];
+            /** Matches */
+            matches?: components["schemas"]["DraftRecognition"][];
             /** Predecessor Id */
             predecessor_id: string | null;
             /** Preparation Revision */
@@ -3845,6 +3881,18 @@ export interface components {
             updated_at: string;
             upload_preparation?: components["schemas"]["AuditUploadPreparation"] | null;
             writeback: components["schemas"]["WritebackTarget"];
+        };
+        /** DraftRecognition */
+        DraftRecognition: {
+            /** Document Type */
+            document_type: string | null;
+            /** File Version Id */
+            file_version_id: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "matching" | "matched" | "unmatched" | "reference" | "failed";
         };
         /** DriveFile */
         DriveFile: {
@@ -3899,6 +3947,17 @@ export interface components {
             title?: string;
             /** Type */
             type: string;
+        };
+        /** ExcludedTransfer */
+        ExcludedTransfer: {
+            /** Name */
+            name: string;
+            /** Reason */
+            reason: string;
+            /** Request Id */
+            request_id: string;
+            /** Stage */
+            stage: string;
         };
         /** FactAnswer */
         FactAnswer: {
@@ -7084,6 +7143,49 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    /** Added Uploads */
+                    added_uploads?: {
+                        /** Byte Size */
+                        byte_size?: number;
+                        /** Content Type */
+                        content_type?: string;
+                        /** AuditUploadDriveFile */
+                        drive_file?: {
+                            /** Name */
+                            name: string;
+                            /** Token */
+                            token: string;
+                            /** Type */
+                            type: string;
+                        };
+                        /**
+                         * Failure Stage
+                         * @enum {string}
+                         */
+                        failure_stage?: "selection" | "transfer" | "receipt" | "duplicate";
+                        /** AuditUploadFolder */
+                        folder?: {
+                            /** Name */
+                            name: string;
+                            /** Token */
+                            token: string;
+                        };
+                        /**
+                         * Kind
+                         * @enum {string}
+                         */
+                        kind: "local" | "feishu";
+                        /** Name */
+                        name: string;
+                        /** Reason */
+                        reason?: string;
+                        /** Removed */
+                        removed: boolean;
+                        /** Request Id */
+                        request_id: string;
+                        /** Sha256 */
+                        sha256?: string;
+                    }[];
                     /** Customer Preference */
                     customer_preference: string;
                     /** Expected Draft Revision */
@@ -7094,6 +7196,8 @@ export interface operations {
                     files: {
                         /** File Version Id */
                         file_version_id: string;
+                        /** Photo */
+                        photo?: boolean;
                         /** Preferred Rule Version Id */
                         preferred_rule_version_id?: string | null;
                         /** Reference Only */
@@ -7894,6 +7998,8 @@ export interface operations {
                         files: {
                             /** File Version Id */
                             file_version_id: string;
+                            /** Photo */
+                            photo?: boolean;
                             /** Preferred Rule Version Id */
                             preferred_rule_version_id?: string | null;
                             /** Reference Only */
@@ -7927,6 +8033,11 @@ export interface operations {
                                 /** Type */
                                 type: string;
                             };
+                            /**
+                             * Failure Stage
+                             * @enum {string}
+                             */
+                            failure_stage?: "selection" | "transfer" | "receipt" | "duplicate";
                             /** AuditUploadFolder */
                             folder?: {
                                 /** Name */
@@ -7941,6 +8052,8 @@ export interface operations {
                             kind: "local" | "feishu";
                             /** Name */
                             name: string;
+                            /** Reason */
+                            reason?: string;
                             /** Removed */
                             removed: boolean;
                             /** Request Id */
@@ -8033,6 +8146,8 @@ export interface operations {
                         files: {
                             /** File Version Id */
                             file_version_id: string;
+                            /** Photo */
+                            photo?: boolean;
                             /** Preferred Rule Version Id */
                             preferred_rule_version_id?: string | null;
                             /** Reference Only */
@@ -8066,6 +8181,11 @@ export interface operations {
                                 /** Type */
                                 type: string;
                             };
+                            /**
+                             * Failure Stage
+                             * @enum {string}
+                             */
+                            failure_stage?: "selection" | "transfer" | "receipt" | "duplicate";
                             /** AuditUploadFolder */
                             folder?: {
                                 /** Name */
@@ -8080,6 +8200,8 @@ export interface operations {
                             kind: "local" | "feishu";
                             /** Name */
                             name: string;
+                            /** Reason */
+                            reason?: string;
                             /** Removed */
                             removed: boolean;
                             /** Request Id */
@@ -8117,6 +8239,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Draft"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    draft_recognition_drafts__draft_id__recognition_post: {
+        parameters: {
+            query: {
+                revision: number;
+            };
+            header?: never;
+            path: {
+                draft_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DraftRecognition"][];
                 };
             };
             /** @description Validation Error */

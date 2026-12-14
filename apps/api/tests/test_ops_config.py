@@ -196,7 +196,26 @@ def test_revert_restores_an_earlier_revision_as_a_new_one(ops):
     assert reverted["changes"] == [{"name": "FEISHU_TRIAL_QUOTA_OVERRIDES", "secret": False, "before": '{"isolated-dev-a": 20001}', "after": '{"isolated-dev-a": 20000}'}]
     history = TypeAdapter(OpsConfigHistory).validate_python(client.get("/ops/config/revisions").json())
     assert [row["id"] for row in history["revisions"]] == [3, 2, 1]
+    receipts = client.get("/receipts").json()["receipts"]
+    assert [(r["action"], r["subject"]) for r in receipts] == [("恢复线上配置", "运营后台"), ("修改线上配置", "运营后台")]
     assert client.post("/ops/config/revert", json={"base_revision": 2, "target_revision": 1}).json()["error"] == "config_revision_conflict"
+
+
+def test_ops_receipts_do_not_renumber_audits_on_the_same_day(ops):
+    from product.store import actions
+
+    client, sign_in, put, store, _, _ = ops
+    sign_in("alice")
+    assert put({"FEISHU_TRIAL_QUOTA_OVERRIDES": '{"isolated-dev-a": 20001}'}).status_code == 200
+    (config,) = client.get("/receipts").json()["receipts"]
+    # A receipt downloaded before the ops actions were listed must keep its original number.
+    user = store.principal_for_fixture("bob")
+    action = actions.start(store, user, channel="web", grant_id=None, intent_id=None, method="POST", route="/audit-report-shares", path="/audit-report-shares", params={})
+    actions.finish(store, action, 200)
+    sign_in("bob")
+    (share,) = client.get("/receipts").json()["receipts"]
+    assert share["id"] == action and share["number"].endswith("-0001")
+    assert config["number"] != share["number"]
 
 
 def _file(conn, principal, name: str) -> str:
@@ -595,6 +614,18 @@ def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_ea
     assert history["changes"][2]["before"] is None and history["changes"][1]["after"] == recorded
     _no_plaintext(caplog.text, created.text, changed.text, deleted.text, client.get("/ops/tenant-models").text, _recorded(settings))
     assert rc.fingerprint(TENANT_KEY) in _recorded(settings)
+    response = client.get("/receipts")
+    _no_plaintext(response.text)
+    receipts = {r["id"]: r for r in response.json()["receipts"]}
+    for request, action, state in (
+        (asked, "设置企业自带模型", "failed"),
+        (created, "设置企业自带模型", "succeeded"),
+        (changed, "设置企业自带模型", "succeeded"),
+        (stale_delete, "删除企业自带模型", "failed"),
+        (deleted, "删除企业自带模型", "succeeded"),
+    ):
+        receipt = receipts[request.headers["x-ppap-action"]]
+        assert (receipt["subject"], receipt["action"], receipt["outcome"]["state"]) == ("运营后台", action, state)
 
 
 def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, probe, caplog):

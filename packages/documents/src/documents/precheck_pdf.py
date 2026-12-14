@@ -79,6 +79,7 @@ def _type_name(source: dict, document_type: str | None) -> str:
 
 def _cover(source: dict) -> str:
     overall = rating(source["precheck"])
+    no_target = source["precheck"].get("no_target_reason")
     recognition = source.get("recognition") or {}
     rows = [(label, dash(recognition.get(key))) for key, label in COVER_FIELDS]
     rows += [("检查日期", text(source["generated_at"][:10]))]
@@ -89,6 +90,7 @@ def _cover(source: dict) -> str:
         + (f"<p class='kind'>审核任务 {text(source['task_number'])}</p>" if source.get("task_number") else "<p class='kind'>　</p>")
         + f"<table>{table}</table>"
         + (f"<p>总评：<b>{text(overall)}</b></p>" if overall else "")
+        + (f"<p>本批无送审文件。{text(no_target)}。</p>" if no_target else "")
         + "<p class='meta'>供应商名称、PPAP 版本与 SQE 工程师请下载后自行补充。</p>"
     )
 
@@ -104,13 +106,24 @@ def render_precheck_pdf(source: dict) -> bytes:
     sides = sorted({item["responsibility"] for item in findings})
     overall = rating(result)
     verdict = f"总评：<b>{text(overall)}</b>" if overall else f"结论：{CONCLUSION[result['conclusion']]}"
+    no_target = result.get("no_target_reason")
+    failed = next((item["note"] for item in statuses if item.get("scope") == "recognition" and item["code"] == "未执行"), None)
+    admission = "否" if no_target or failed or result["conclusion"] == "fail" else "是" if result["conclusion"] == "pass" else "待识别完成"
+    guidance = ""
+    if no_target:
+        guidance = f"<b>本批无送审文件。</b>{text(no_target)}。"
+        if not failed:
+            guidance += "请返回上传，选择要审核的文件。"
+    elif failed:
+        guidance = text(failed)
     # 总纲 §5.2 注 ①②: image-type files are stated on the first screen and asked for as a batch-level W01,
     # outside the warning count, the file levels and the overall rating.
     images = [row["filename"] for row in result.get("image_files") or []]
     worst = blocks[0]["problem"] if blocks else warnings[0]["problem"] if warnings else "未发现阻断或警告。"
     summary = [
         *([f"<p><b>本批 {len(images)} 份为图像型，取值类结论需下游复核。</b></p>"] if images else []),
-        f"<p>{verdict}　能否进入正式审核：{'否' if result['conclusion'] == 'fail' else '是' if result['conclusion'] == 'pass' else '待识别完成'}</p>"
+        *([f"<p>{guidance}</p>"] if guidance else []),
+        f"<p>{verdict}　能否进入正式审核：{admission}</p>"
         f"<p>阻断 {len(blocks)} 项　警告 {len(warnings)} 项　未审 {result['unreviewed']} 条</p>"
         f"<p>原因码分布：{text('、'.join(f'{code}×{len(numbers)}' for code, numbers in sorted(by_code.items())) or '无')}</p>"
         f"<p>一句话判断：{text(worst)}</p><p>{SCOPE_NOTE}</p>",

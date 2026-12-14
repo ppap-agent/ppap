@@ -41,6 +41,7 @@ CONTENT_ACTIONS = {
     "W03": "按规范统一写法或取值。",
     "W05": "修复无法显示的单元格或提供可读的原始文件。",
 }
+RECOGNITION_FAILED = "有文件识别失败，请核对后重新识别"
 IDENTITY_GAPS = {
     "matching_document_type_required": ("未能确定文件类型", "请对照原件核实文件类型和本轮送审范围。", "待确认"),
     "document_classification_failed": ("文件类型识别未完成", "请重新识别这份原件。", "解析侧"),
@@ -368,6 +369,8 @@ def precheck_task(task: dict[str, Any], content: Mapping[str, list[dict]] | None
             pending.append(row["file"]["id"])
             statuses.append({"code": "未执行", "file_version_id": row["file"]["id"], "filename": name, "note": "文件检查或识别尚未完成，本次未预检。"})
             continue
+        if match.get("state") == "failed":
+            statuses.append({"code": "未执行", "scope": "recognition", "file_version_id": row["file"]["id"], "filename": name, "note": RECOGNITION_FAILED + "。"})
         if row.get("reference_only"):
             continue
         if match.get("state") == "reference":
@@ -382,7 +385,9 @@ def precheck_task(task: dict[str, Any], content: Mapping[str, list[dict]] | None
             findings.append(_finding("B03", "block", row, problem + "，无法确定归属。", problem, action, side))
             continue
         coverage = next((gap for gap in gaps if gap in COVERAGE_GAPS), None)
-        if match.get("state") in {"unmatched", "failed"} or coverage:
+        if match.get("state") == "failed" and not coverage:
+            continue
+        if match.get("state") == "unmatched" or coverage:
             if outside:
                 statuses.append({"code": "S01", "file_version_id": row["file"]["id"], "filename": name, "note": "该文件类型不在本客户的审核范围内；该文件不进入本次审核，不计费。"})
                 continue
@@ -454,7 +459,29 @@ def precheck_task(task: dict[str, Any], content: Mapping[str, list[dict]] | None
     for index, item in enumerate(warnings, 1):
         item["number"] = f"W-{index:02d}"
     unread = sum(1 for file_version_id, entry in entries.items() if entry for item in (content or {}).get(file_version_id, []) if item.get("unread") and item["result"] not in UNDECIDED_BY_DESIGN)
-    conclusion = "not_run" if not files or pending else "fail" if blocks else "pass"
+    # A failed match needs another attempt even when other files have a rule.
+    recognizing = bool(pending) or task.get("state") == "matching"
+    states = {(row.get("match") or {}).get("state") for row in files}
+    no_target_reason = None
+    if not recognizing and states <= {"reference", "unmatched", "failed"}:
+        exclusions = []
+        if any(row.get("selection") == "unselected" for row in task.get("files", [])):
+            exclusions.append("有文件未勾选送审" if files else "未勾选送审文件")
+        if references:
+            exclusions.append("比对资料不单独送审")
+        if "unmatched" in states:
+            exclusions.append("有文件未匹配到审核规则")
+        if "failed" in states:
+            exclusions.append(RECOGNITION_FAILED)
+        no_target_reason = "；".join(exclusions) or "未选择文件"
+    if recognizing:
+        conclusion = "not_run"
+    elif blocks:
+        conclusion = "fail"
+    elif no_target_reason or "failed" in states:
+        conclusion = "not_run"
+    else:
+        conclusion = "pass"
     rows = [
         {
             "file_version_id": row["file"]["id"],
@@ -471,6 +498,7 @@ def precheck_task(task: dict[str, Any], content: Mapping[str, list[dict]] | None
     return {
         "outline_version": OUTLINE_VERSION,
         "conclusion": conclusion,
+        **({"no_target_reason": no_target_reason} if no_target_reason else {}),
         "files": rows,
         "blocks": blocks,
         "warnings": warnings,

@@ -1,4 +1,5 @@
 import {useRef} from 'react'
+import {suffixOf} from './upload-formats'
 import {iconXmark} from '../components/icons'
 import {Icon} from '../components/ui/icon'
 import {Badge} from '../components/ui/badge'
@@ -12,10 +13,12 @@ const transferTone = {uploading: 'info', failed: 'destructive', unknown: 'warnin
 export type TransferActions = {onRead: (id: string) => void; onResume?: (id: string) => void; onRetry: (id: string) => void; onRemove: (id: string) => void; onCheckDrive?: (trigger: HTMLButtonElement) => void; onAttach?: (id: string) => void}
 
 /** One hidden picker for every transfer that needs its original file chosen again. */
-export function useTransferAttach(attach: (id: string, file: File) => void) {
+export function useTransferAttach(rows: UploadRow[], attach: (id: string, file: File) => void) {
   const input = useRef<HTMLInputElement>(null), attaching = useRef<string | null>(null)
   const picker = <input ref={input} type="file" className="sr-only" aria-label="重新选择当时原件" onChange={event => {const file = event.target.files?.[0], id = attaching.current; event.target.value = ''; attaching.current = null; if (file && id) attach(id, file)}}/>
-  return {picker, choose: (id: string) => {attaching.current = id; input.current?.click()}}
+  return {picker, choose: (id: string) => {const row = rows.find(item => item.id === id)
+    if (!row || !input.current) return
+    attaching.current = id; input.current.accept = suffixOf(uploadName(row.input)); input.current.click()}}
 }
 
 /** A transfer that has not produced a file yet, as a line among the upload page's files: its state, why, and what the person can do. */
@@ -28,14 +31,15 @@ export function TransferItem({row, onRead, onResume, onRetry, onRemove, onCheckD
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
       <FileTypeBadge name={name}/>
       <span className="min-w-0 flex-1 basis-40 truncate text-sm" title={name}>{name}</span>
-      {state && !row.removed && <Badge variant={transferTone[state]}>{transferLabel[state]}</Badge>}
-      {state && ['unknown', 'uploading'].includes(state) && <Button size="sm" variant="outline" disabled={row.busy} aria-label={`读取传输 ${name}`} onClick={() => onRead(row.id)}>{row.busy ? '传输处理中…' : '读取结果'}</Button>}
-      {onAttach && !row.removed && row.input.kind === 'local' && (!(row.input.file instanceof File) || Boolean(row.inputIssue)) && <Button size="sm" variant="outline" disabled={row.busy} aria-label={`重新选择原件 ${name}`} onClick={() => onAttach(row.id)}>重新选择原件</Button>}
+      {state && !row.removed && <Badge variant={transferTone[state]}>{row.failureStage === 'selection' ? '未传输' : state === 'uploading' && !row.busy ? '等待恢复' : transferLabel[state]}</Badge>}
+      {state && (!row.removed || row.failureStage === 'receipt') && ['unknown', 'uploading'].includes(state) && <Button size="sm" variant="outline" disabled={row.busy} aria-label={`读取传输 ${name}`} onClick={() => onRead(row.id)}>{row.busy ? '传输处理中…' : '读取结果'}</Button>}
+      {onAttach && row.failureStage !== 'selection' && !row.removed && row.input.kind === 'local' && (!(row.input.file instanceof File) || Boolean(row.inputIssue)) && <Button size="sm" variant="outline" disabled={row.busy} aria-label={`重新选择原件 ${name}`} onClick={() => onAttach(row.id)}>重新选择原件</Button>}
       {onResume && canResumeUpload(row) && <Button size="sm" variant="outline" aria-label={`继续传输 ${name}`} onClick={() => onResume(row.id)}>继续传输</Button>}
       {onCheckDrive && personalUnknown && <Button size="sm" variant="outline" disabled={row.busy} aria-label={`从飞书核对 ${name}`} onClick={event => onCheckDrive(event.currentTarget)}>从飞书核对</Button>}
       {canRetryUpload(row) && <Button size="sm" variant="outline" aria-label={`重试传输 ${name}`} onClick={() => onRetry(row.id)}>重试</Button>}
-      {!row.removed && <Button variant="ghost" size="icon-sm" aria-label={`移除传输 ${name}`} onClick={() => onRemove(row.id)}><Icon icon={iconXmark}/></Button>}
+      {!row.removed && <Button variant="outline" size="sm" aria-label={`排除 ${name}`} onClick={() => onRemove(row.id)}>排除</Button>}
     </div>
+    {row.removed && <Badge variant="outline">已排除</Badge>}
     {note && <p className="text-xs text-muted-foreground">{note}</p>}
     {row.inputIssue && <p role="alert" className="text-xs">{row.inputIssue}</p>}
   </li>

@@ -73,6 +73,14 @@ def test_an_incomplete_bound_attachment_response_cannot_stand_for_a_smaller_subm
     assert raised.value.code == "meego_work_item_failed"
 
 
+@pytest.mark.parametrize("values, available", [({}, False), ({"field_cp": None}, True), ({"field_cp": []}, True)])
+def test_a_catalog_entry_does_not_make_an_omitted_audit_field_readable(values, available):
+    adapter, _ = client(work_item_answers(values, [attachment("field_cp", "控制计划")]))
+    bound = {"field_cp": {"type_code": "T11", "reference": False}}
+    package = adapter.work_item_files(OWNER, ITEM, bound, scope=WORK_ITEM_SCOPE)
+    assert package["audit_fields_available"] is available and package["files"] == []
+
+
 def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_others_are_counted():
     definitions = [
         attachment("field_cp", "7. 控制计划  (版本确认）"),

@@ -59,8 +59,8 @@ def test_msa_broad_type_keeps_its_actual_kappa_subtype_available(tmp_path):
     reference = original(tmp_path, "reference", title="Kappa分析报告")
     group = GroupContextInput(
         by_audit_id={"target": target, "reference": reference},
-        by_doc_type={T.get_type_name(): [reference] for T in [PpapDocumentType.MSA_REPORT]},
+        by_doc_type={PpapDocumentType.MSA_REPORT.get_type_name(): [reference]},
     )
-    with read_msa(Original(target.audit_id, Path(target.file_url)), group) as (source, _finish):
-        # A broad MSA type still lends its file to the clauses that read the same-round MSA originals.
+    with read_msa(Original(target.audit_id, Path(target.file_url)), group) as source:
         assert source.batch_files("测量系统分析评价") == [reference]
+        assert [(report.item.audit_id, report.kind) for report in source.all_reports(source.scope)] == [(reference.audit_id, "Kappa")]

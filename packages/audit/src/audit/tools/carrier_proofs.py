@@ -38,6 +38,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.checker_core import _contains_excerpt
+from audit.clause_execution import active_clause
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
@@ -126,6 +127,7 @@ from audit.tools.layout_extractors import (
 )
 from audit.tools.measurement_formula import ScoreOperands
 from audit.tools.row_calculation import Ratio, RoundedProduct, number
+from audit.tools.scan_transcription import UNREADABLE, Manifest, page_span, readable_pdf, unread_scan_pages
 from audit.tools.visual import VisualReading
 
 _T = TypeVar("_T")
@@ -1997,6 +1999,7 @@ class CarrierWorkbook:
     issue: CarrierOpenIssue | None = None
     conversion_artifact: ConversionArtifact | None = None
     docx_map: _DocxLocatorMap | None = None
+    scans: Manifest = field(default_factory=Manifest)
     _formula_book: Workbook | None = field(default=None, init=False, repr=False)
     _owned_books: list[Workbook] = field(default_factory=list, init=False, repr=False)
     _text_windows: dict[ExcelRange, TextWindow] = field(default_factory=dict, init=False, repr=False)
@@ -2077,6 +2080,19 @@ class CarrierWorkbook:
         where = self.conversion_artifact.cell_regions.get(sheet, {}).get(loc.cell)
         if where is None:
             return None
+        if self.scans.page(where[0]):
+            # The converted cell belongs to a reconstructed page. Only the original page number survives.
+            import fitz
+
+            run = active_clause.get()
+            if run is None or self.file_version_id not in run.scans:
+                return None
+            # Re-read the agreed words, not the derived spreadsheet's interpretation of a date or number.
+            with fitz.open(run.scans[self.file_version_id][0]) as pdf:
+                excerpt = pdf[where[0] - 1].get_text(clip=fitz.Rect(where[1])).strip()
+            if UNREADABLE in excerpt or len(excerpt) > 500:
+                return None
+            return EvidenceSource(file_version_id=self.file_version_id, kind="visual", locator=PdfPage(page=where[0]), excerpt=excerpt)
         native = self._native_pdf_cells.get(where)
         if native is not None and native[1].strip():
             locator: PdfCell | PdfPage
@@ -2168,7 +2184,7 @@ class CarrierWorkbook:
             pages = {page for page, _ in cells.values()}
         if not cells and len(self.page_texts()) == 1:
             pages = {1}
-        return tuple(EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=PdfPage(page=number)) for number in sorted(pages))
+        return tuple(EvidenceSource(file_version_id=self.file_version_id, kind="visual" if self.scans.page(number) else "structure", locator=PdfPage(page=number)) for number in sorted(pages))
 
     def try_translate_source(self, source: EvidenceSource) -> EvidenceSource | None:
         if source.file_version_id != self.file_version_id or source.kind != "structure":
@@ -2634,8 +2650,12 @@ def open_carrier_workbook(
             return
 
         if suffix == "pdf":
-            cache_key = ("carrier_pdf_conversion", str(doc_type))
-            receipt_key = ("carrier_pdf_conversion_receipt", str(doc_type))
+            run = active_clause.get()
+            readable, scans = readable_pdf(doc.path, version=doc.file_version_id) if run and run.collect_images else (str(doc.path), Manifest())
+            # Related documents can be read by a separate, located visual observation.
+            target = bool(run and run.collect_images and run.target == doc.file_version_id)
+            cache_key = ("carrier_pdf_conversion", str(doc_type), readable, target)
+            receipt_key = ("carrier_pdf_conversion_receipt", str(doc_type), readable, target)
             cached_bytes = doc.read_cache.get(cache_key)
             cached_receipt = doc.read_cache.get(receipt_key)
             if cached_bytes is not None and cached_receipt is not None:
@@ -2643,13 +2663,18 @@ def open_carrier_workbook(
                 stream = io.BytesIO(cached_bytes)
                 wb = ExcelLoader.load_workbook(stream)
                 setattr(wb, "_ppap_source_bytes", cached_bytes)
-                carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", conversion_artifact=cached_artifact)
+                carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", scans=scans, conversion_artifact=cached_artifact)
                 carrier._owned_books.append(wb)
                 yield carrier
                 return
 
+            if target and (unread := unread_scan_pages(readable)):
+                reason = f"第{page_span(unread)}页扫描内容未读清，请核实原页。"
+                carrier = CarrierWorkbook(doc=doc, workbook=None, source_format="pdf", scans=scans, issue=CarrierOpenIssue(kind="unable", reason=reason))
+                yield carrier
+                return
             try:
-                artifact = _convert_pdf_file(doc.path, doc_type=doc_type)
+                artifact = _convert_pdf_file(Path(readable), doc_type=doc_type)
             except Exception as exc:
                 raise UnreadableOriginal("PDF 转换失败，尚未取得业务结论。", None) from exc
             if not artifact.success or not artifact.xlsx_path:
@@ -2676,7 +2701,7 @@ def open_carrier_workbook(
             sanitized_artifact = artifact.model_copy(update={"xlsx_path": None, "temp_files": []})
             doc.read_cache[cache_key] = xlsx_bytes
             doc.read_cache[receipt_key] = sanitized_artifact.model_dump_json().encode()
-            carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", conversion_artifact=sanitized_artifact)
+            carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", scans=scans, conversion_artifact=sanitized_artifact)
             carrier._owned_books.append(wb)
             yield carrier
             return
@@ -2997,6 +3022,8 @@ def finish_carrier(
     extra_diagnostics: Sequence[EvidenceDiagnostic] = (),
 ) -> ClauseProof | PreparedProof:
     clean_notes = tuple(n.strip() for n in notes if n and n.strip())
+    if carrier.scans.transcribed:
+        clean_notes += (f"第{page_span(carrier.scans.pages)}页是扫描页，内容由机器转写，请对照原件核实。",)
     translated_scope = carrier.translate_scope(scope) if scope is not None else None
     proof = ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(target_checks), relation_checks=tuple(relation_checks), notes=clean_notes, scope=translated_scope)
     prepared = carrier.prepared_evidence(proof, extra_diagnostics=extra_diagnostics)
@@ -3047,6 +3074,8 @@ def evaluate_table(plan: BoundReport, doc: Original, rule: str, batch: GroupCont
     layout, each = plan.layout, plan.criterion
     contract = layout.docx if isinstance(layout, DetailTableLayout) else PSW_DOCX_CONTRACT if isinstance(layout, WarrantLayout) else None
     with open_carrier_workbook(doc, doc_type=layout.doc_type, docx_contract=contract) as carrier:
+        if carrier.issue and carrier.issue.kind == "unable":
+            return issue_proof(carrier, rule_text=rule, requirement="读取原件表格")
         if isinstance(layout, SheetDomain):
             from audit.kernel.report_domains import evaluate_sheet
 

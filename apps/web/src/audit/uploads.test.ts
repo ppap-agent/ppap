@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {acceptedUploads, selectionIssue} from './upload-formats.ts'
 import {canResumeUpload, canRetryUpload, originalUploadFile, type UploadRow} from './uploads.ts'
 
 test('reattached bytes keep the original upload name and content type', async () => {
@@ -50,4 +51,17 @@ test('a file is a duplicate only when its content matches another file, whatever
   assert.equal(contentTwin(null, owners), undefined)
   // A file is never a duplicate of itself.
   assert.equal(contentTwin('a'.repeat(64), owners, 'v1'), undefined)
+})
+
+test('local and Drive selection respect the customer formats and native documents', () => {
+  const ordinary = acceptedUploads('NIO').accept
+  const sample = acceptedUploads('UAES').accept
+  const drive = (name: string, type = 'file') => ({kind: 'feishu' as const, file: {name, token: 'id', type, size: 1}})
+  assert.equal(selectionIssue(drive('报告', 'docx'), ordinary), '')
+  assert.equal(selectionIssue(drive('报告.PDF'), ordinary), '')
+  assert.ok(selectionIssue(drive('目录', 'folder'), ordinary))
+  for (const name of ['资料.RAR', '资料.zip']) assert.match(selectionIssue(drive(name), ordinary), /解压/)
+  const photo = {kind: 'local' as const, file: new File(['image'], '样品.JpG')}
+  assert.ok(selectionIssue(photo, ordinary))
+  assert.equal(selectionIssue(photo, sample), '')
 })

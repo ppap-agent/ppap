@@ -7,10 +7,10 @@ import {rememberRequest} from './routes.ts'
 type Task = components['schemas']['AuditTask']
 export type AuditRecognitionRead = components['schemas']['AuditRecognitionRead']
 export type AuditRecognitionAdapter = {
-  match: (files: Task['files'], customer: string, previous: Task | null, requestId: string, predecessorId?: string, preparation?: {id: string; revision: number}) => Promise<Task>
+  match: (files: Task['files'], customer: string, previous: Task | null, requestId: string, predecessorId?: string, preparation?: {id: string; revision: number}, addedUploads?: components['schemas']['AuditPreparedUpload'][]) => Promise<Task>
   readRecognition: (taskId: string, requestId: string) => Promise<AuditRecognitionRead>
 }
-type RecognitionInput = {files: Task['files']; customer: string; previous: Task | null; predecessorId?: string; preparation?: {id: string; revision: number}}
+type RecognitionInput = {addedUploads?: components['schemas']['AuditPreparedUpload'][]; files: Task['files']; customer: string; previous: Task | null; predecessorId?: string; preparation?: {id: string; revision: number}}
 export type RecognitionObservation = {requestId: string; taskId: string; phase: 'sending' | 'reading' | 'unknown' | 'accepted' | 'rejected' | 'conflict'; message: string; traceId?: string; currentRevision?: number; currentState?: Task['state']}
 /** A matched rule is labelled with its rule set (the customer requirements it audits against); the customer a file writes stays one of the file's own recognized facts. */
 export function ruleCustomer(rule: NonNullable<Task['files'][number]['match']>['rule']): string {
@@ -60,7 +60,7 @@ export function createTaskRecognition(adapter: AuditRecognitionAdapter, onAccept
     const operation = remember(key, frozen, {requestId, taskId, ...trace, phase: readOnly ? 'reading' : 'sending', message: readOnly ? current!.observation.message : ''})
     try {
       const receipt = readOnly ? await adapter.readRecognition(taskId, requestId) : null
-      const next = readOnly ? receipt?.task : await adapter.match(structuredClone(frozen.files), frozen.customer, structuredClone(frozen.previous), requestId, frozen.predecessorId, frozen.preparation)
+      const next = readOnly ? receipt?.task : await adapter.match(structuredClone(frozen.files), frozen.customer, structuredClone(frozen.previous), requestId, frozen.predecessorId, frozen.preparation, frozen.addedUploads)
       if (operations.get(key) !== operation) return
       const acceptedRevision = frozen.previous ? (frozen.previous.input_revision ?? 0) + 1 : 0
       if (receipt?.state === 'accepted' && receipt.request_id === requestId && receipt.task_id === taskId && receipt.input_revision === acceptedRevision && next?.id === taskId && ((next.input_revision ?? -1) > acceptedRevision || next.input_revision === acceptedRevision && ['reviewing', 'completed'].includes(next.state))) {
