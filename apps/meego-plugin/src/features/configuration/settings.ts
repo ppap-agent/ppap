@@ -5,7 +5,15 @@ type Field = { field_key: string; name: string };
 export type Input = { field_key: string; type_code: string; reference: boolean };
 export const conclusions = { PASS: '符合', NG: '不符合', UNKNOWN: '待审核' };
 export type Verdict = keyof typeof conclusions;
+export const grades = ['A', 'B', 'C'] as const;
+export type Handoff = {
+  class_field: string;
+  class_options: Record<typeof grades[number], string>;
+  sqe_role: string;
+  basis_fields: string[];
+};
 export type Outputs = {
+  handoff?: Handoff;
   conclusion: { field_key: string; options: Record<Verdict, string> };
   opinion: string;
   checks: string;
@@ -23,6 +31,7 @@ export type Plan = {
   nodes: Option[];
   configured_scopes: SavedScope[];
   catalog: Field[];
+  basis_catalog?: (Option & { type: string })[];
   output_catalog: (Field & { type: 'multi_text' | 'select'; options?: Option[] })[];
   settings: (Settings & SavedScope) | null;
 };
@@ -45,7 +54,10 @@ export function edit({ customer, type_fields, outputs }: Settings): Settings {
 
 export function sameInputs(a: Settings, b: Settings) {
   const rows = (s: Settings) => s.type_fields.map(f => JSON.stringify([f.field_key, f.type_code, f.reference])).sort();
-  return a.customer === b.customer && JSON.stringify(rows(a)) === JSON.stringify(rows(b));
+  const policy = ({ outputs: { handoff } }: Settings) => handoff &&
+    [handoff.class_field, grades.map(grade => handoff.class_options[grade]), handoff.sqe_role, handoff.basis_fields];
+  return a.customer === b.customer && JSON.stringify(rows(a)) === JSON.stringify(rows(b))
+    && JSON.stringify(policy(a)) === JSON.stringify(policy(b));
 }
 
 export function same(a: Settings, b: Settings) {
@@ -80,5 +92,20 @@ export function problem(plan: Plan, draft: Settings): string {
     return '部分结果字段不可用，请重新选择富文本字段。';
   if (Object.keys(feedback).some(key => !audited.some(row => row.field_key === key)))
     return '附件旁反馈只适用于已选择的送审资料。';
+  const handoff = draft.outputs.handoff;
+  if (handoff) {
+    const { class_field, class_options, sqe_role, basis_fields } = handoff;
+    const field = plan.output_catalog.find(f => f.type === 'select' && f.field_key === class_field);
+    if (!field || class_field === conclusion.field_key) return '请单独选择上游的零件分级字段。';
+    const options = grades.map(grade => class_options[grade]);
+    if (new Set(options).size !== grades.length || options.some(key => !key || !field.options?.some(o => o.key === key)))
+      return '请为 A、B、C 类分别指定不同的零件分级选项。';
+    if (!sqe_role.trim()) return '请指定有权核实证据的 SQE 角色。';
+    if (!basis_fields[0]) return '请选择零件号字段。';
+    if (new Set(basis_fields).size !== basis_fields.length) return '请勿重复使用审核依据字段。';
+    const reserved = new Set([class_field, conclusion.field_key, ...targets]);
+    if (basis_fields.some(key => reserved.has(key) || !plan.basis_catalog?.some(f => f.key === key)))
+      return '请重新选择审核依据，不能使用零件分级或审核结果字段。';
+  }
   return '';
 }

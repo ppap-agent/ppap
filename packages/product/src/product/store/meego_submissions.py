@@ -20,6 +20,7 @@ from product.files import FileVersion
 from product.identity import PROVIDER_MEEGO, Principal
 from product.meego import MeegoClient, MeegoError, WorkItemRef, sources_visible
 from product.meego_feedback import attachment_names, identify_originals
+from product.meego_node import node_inputs, output_keys
 from product.meego_writeback import basis_key
 from product.store.meego_approvals import Space, close_other_drafts, in_flight, lock_space
 from product.store.meego_writebacks import (
@@ -43,6 +44,11 @@ MATERIAL_KEYS = ("field_key", "field_name", "uid", "name", "type_code", "referen
 # What a person reads when a submission cannot be made or ends without its audit starting: what happened, and what to
 # do or whom to ask.
 REASONS = {
+    "meego_contract_inactive": "当前没有生效的年度总包，请联系管理员确认。不会自动按次扣点。",
+    "meego_contract_changed": "送审费用依据已变化，本次未受理。请核对后重新提交。",
+    "node_input_missing": "请在节点表单补齐必填资料并保存。",
+    "node_input_unknown": "暂时无法确认本节点的必填资料，请保存后刷新或联系空间管理员核对权限。",
+    "basis_unavailable": "无法确认零件号或审核范围，请核对上游信息及读取权限。",
     "meego_space_not_configured": "请联系空间管理员为这类工作项配置 PPAP 审核。",
     "no_bound_fields": "空间管理员还没有选定从哪些栏读文件，请联系空间管理员。",
     "audit_fields_unavailable": "审核所需的附件栏当前不可用，请联系空间管理员核对附件栏映射。",
@@ -181,7 +187,7 @@ def _identifier(value: object) -> bool:
 
 
 def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]) -> None:
-    if not isinstance(outputs, dict) or set(outputs) != {"conclusion", "opinion", "checks", "feedback"}:
+    if not isinstance(outputs, dict) or (set(outputs) - {"handoff"}) != {"conclusion", "opinion", "checks", "feedback"}:
         raise SettingsRefused("invalid_space_settings", _INVALID)
     conclusion, feedback = outputs["conclusion"], outputs["feedback"]
     if not isinstance(conclusion, dict) or set(conclusion) != {"field_key", "options"} or not isinstance(feedback, dict):
@@ -203,6 +209,23 @@ def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]
         raise SettingsRefused("invalid_output_field", "结果字段已停用、已删除或类型不符，请重新选择。")
     if len(set(options.values())) != 3 or set(options.values()) - {o["key"] for o in choice.get("options", [])}:
         raise SettingsRefused("invalid_conclusion_options", "请为三种审核结论分别选择不同的有效选项。")
+
+
+def _check_handoff(outputs: dict, node: str | None, choices: Sequence[Mapping], basis_catalog: Sequence[Mapping]) -> None:
+    if "handoff" not in outputs:
+        return
+    policy = outputs["handoff"]
+    if not node or not isinstance(policy, dict) or set(policy) != {"class_field", "class_options", "basis_fields", "sqe_role"}:
+        raise SettingsRefused("invalid_space_settings", "请在递交节点配置分级和复核角色。")
+    key, options, inputs = policy["class_field"], policy["class_options"], policy["basis_fields"]
+    if not _identifier(key) or not _identifier(policy["sqe_role"]) or key in output_keys(outputs):
+        raise SettingsRefused("invalid_space_settings", "请独立指定上游分级字段和工作项复核角色。")
+    available = {o["key"] for f in choices if f["field_key"] == key and f["type"] == "select" for o in f["options"]}
+    if not isinstance(options, dict) or set(options) != {"A", "B", "C"} or not all(_identifier(v) for v in options.values()) or len(set(options.values())) != 3 or set(options.values()) - available:
+        raise SettingsRefused("invalid_space_settings", "请给三种分级分别绑定不同的有效选项。")
+    allowed = {f["key"] for f in basis_catalog} - output_keys(outputs) - {key}
+    if not isinstance(inputs, list) or not inputs or not all(_identifier(v) and v in allowed for v in inputs) or len(inputs) != len(set(inputs)):
+        raise SettingsRefused("invalid_space_settings", "请选择零件号和影响审核范围的字段，不能重复使用分级或输出字段。")
 
 
 def _checked_settings(settings: object, catalog: Sequence[Mapping], output_catalog: Sequence[Mapping]) -> tuple[str, list[dict], dict]:
@@ -251,6 +274,7 @@ def save_space_settings(
     scope: dict,
     expected_revision: int,
     confirm_delivery: bool = False,
+    basis_catalog: Sequence[Mapping] = (),
 ) -> dict | None:
     """Serialize scope changes, revision checks and the delivery recheck in one transaction."""
     if principal.provider != PROVIDER_MEEGO or principal.tenant_id != space.tenant_id:
@@ -278,6 +302,7 @@ def save_space_settings(
             )
         else:
             customer, rows, outputs = _checked_settings(settings, catalog, output_catalog)
+            _check_handoff(outputs, node, output_catalog, basis_catalog)
             if conn.execute(
                 """SELECT 1 FROM product.meego_space_settings
                    WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s AND work_item_type_key = %s
@@ -308,14 +333,20 @@ def save_space_settings(
         saved = _space_settings(conn, space, type_key, template)
         confirmation = None
         if confirm_delivery:
-            if confirm_delivery is not True or not saved or not current or any(saved[key] != current[key] for key in ("scope", "customer", "type_fields")):
+            if (
+                confirm_delivery is not True
+                or not saved
+                or not current
+                or saved["outputs"].get("handoff") != current["outputs"].get("handoff")
+                or any(saved[key] != current[key] for key in ("scope", "customer", "type_fields"))
+            ):
                 raise SettingsRefused("invalid_space_settings", "仅可为相同范围、标准和资料用途补写结果。")
             confirmation = {"revision": saved["revision"], "outputs": saved["outputs"], "confirmed_by": str(principal.user_id)}
         queue_settings_changed(conn, space, type_key, template, confirmation)
         return saved
 
 
-def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, user_key: str) -> tuple[dict | None, dict]:
+def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, user_key: str, *, required: bool = False) -> tuple[dict | None, dict]:
     """Resolve the actual template as the viewer, never from a control's location or request."""
     kind = item.work_item_type_key
     scopes = configured_scopes(product, space, kind)
@@ -327,7 +358,23 @@ def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, 
     chosen = space_settings(product, space, kind, template) if scopes else None
     if chosen is None:
         return None, {"name": "", "files": [], "visible_sources": set(), "bound_field_keys": [], "watch_field_keys": [], "others": [], "ended": False, "audit_fields_available": False}
-    return chosen, client.work_item_files(user_key, item, bound_fields(chosen), scope=chosen["scope"], row=row)
+    return read_bound(client, user_key, item, chosen, row=row, required=required)
+
+
+def read_bound(client: MeegoClient, user_key: str, item: WorkItemRef, chosen: dict, *, row: dict | None = None, required: bool = True) -> tuple[dict, dict]:
+    scope = chosen["scope"]
+    if row is None:
+        row = client.work_item_row(user_key, item, workflow=scope["kind"] == "node")
+    listed = client.work_item_files(user_key, item, bound_fields(chosen), scope=scope, row=row)
+    if scope["kind"] == "node":
+        actual = node_inputs(client, user_key, item, chosen, row, listed, required=required)
+        chosen = {**chosen, "scope": actual}
+    return chosen, listed
+
+
+def bindings(contract: dict) -> dict:
+    """Compare the configuration separately from the work item's frozen input values."""
+    return {**contract, "scope": {key: value for key, value in contract["scope"].items() if key != "basis_digest"}}
 
 
 # Submissions -------------------------------------------------------------------
@@ -371,17 +418,18 @@ def submit(
     files: Sequence[Mapping],
     expected_round_id: str | None,
     visible: set[tuple[str, str]],
+    intended_contract_id: str | None = None,
 ) -> tuple[dict, bool]:
     """Take one submission of a work item, or return the one this request already made."""
     with product._conn() as conn, conn.transaction():
         lock_space(conn, space)
         known = _row(conn, request_id, lock=True)
         if known is not None:
-            if (str(known["tenant_id"]), known["object_ref"], str(known["submitted_by"])) != (submitter.tenant_id, object_ref, submitter.user_id):
+            if (str(known["tenant_id"]), known["plugin_id"], known["meego_tenant_key"], known["object_ref"], str(known["submitted_by"])) != (*space.key[:3], object_ref, submitter.user_id):
                 raise ValueError("idempotency_conflict")
             return public(conn, product, known, visible), False
         kind = WorkItemRef.parse(object_ref).work_item_type_key
-        if _space_settings(conn, space, kind, settings["scope"].get("template_id", "")) != settings:
+        if _space_settings(conn, space, kind, settings["scope"].get("template_id", "")) != bindings(settings):
             raise ValueError("submission_changed")
         if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s OR id = %s", (request_id, _job_id(request_id))).fetchone():
             raise ValueError("idempotency_conflict")
@@ -400,8 +448,8 @@ def submit(
         close_other_drafts(conn, submitter.tenant_id, object_ref, None)
         conn.execute(
             """INSERT INTO product.meego_submissions
-               (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, work_item_name, customer, materials, contract)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, 'preparing', %s, %s, %s, %s)""",
+               (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, work_item_name, customer, materials, contract,intended_contract_id)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 'preparing', %s, %s, %s, %s, %s)""",
             (
                 request_id,
                 submitter.tenant_id,
@@ -414,6 +462,7 @@ def submit(
                 settings["customer"],
                 Jsonb([{key: file[key] for key in MATERIAL_KEYS} for file in files]),
                 Jsonb(settings),
+                intended_contract_id,
             ),
         )
         conn.execute(
@@ -424,21 +473,22 @@ def submit(
         return public(conn, product, _row(conn, request_id) or {}, visible), True
 
 
-def read(product, tenant_id: str, object_ref: str, request_id: str, visible: set[tuple[str, str]]) -> dict | None:
+def read(product, space: Space, object_ref: str, request_id: str, visible: set[tuple[str, str]]) -> dict | None:
     """One submission of this work item, as it stands."""
     with product._conn() as conn:
         row = _row(conn, request_id)
-        if row is None or str(row["tenant_id"]) != tenant_id or row["object_ref"] != object_ref:
+        if row is None or (str(row["tenant_id"]), row["plugin_id"], row["meego_tenant_key"], row["object_ref"]) != (*space.key[:3], object_ref):
             return None
         return public(conn, product, row, visible)
 
 
-def latest(conn, product, tenant_id: str, object_ref: str, visible: set[tuple[str, str]]) -> dict | None:
+def latest(conn, product, space: Space, object_ref: str, visible: set[tuple[str, str]]) -> dict | None:
     """The work item's latest submission, whatever became of it."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            "SELECT * FROM product.meego_submissions WHERE tenant_id = %s AND object_ref = %s AND contract IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
-            (tenant_id, object_ref),
+            """SELECT * FROM product.meego_submissions WHERE tenant_id = %s AND plugin_id=%s AND meego_tenant_key=%s AND object_ref = %s
+               AND contract IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1""",
+            (*space.key[:3], object_ref),
         )
         row = cur.fetchone()
     return public(conn, product, row, visible) if row else None
@@ -631,14 +681,16 @@ def items_round(conn, round: dict | None) -> str | None:
     return round_id if kept_items(conn, round_id) is not None else None
 
 
-def round_items(conn, tenant_id: str, object_ref: str, visible: set[tuple[str, str]], files: Sequence[Mapping], *, customer: str | None, scope: Mapping | None = None) -> dict:
+def round_items(
+    conn, tenant_id: str, object_ref: str, visible: set[tuple[str, str]], files: Sequence[Mapping], *, customer: str | None, scope: Mapping | None = None, space: Space | None = None
+) -> dict:
     """List frozen supplier items for the current inputs if the caller can see every original."""
     empty: dict = {"state": "none", "round": None, "groups": []}
     row = latest_round(conn, tenant_id, object_ref)
     if row is None or row["execution"] not in {"completed", "failed"}:
         return empty
     round_id = str(row["id"])
-    accepted = accepted_materials(conn, tenant_id, object_ref)
+    accepted = accepted_materials(conn, tenant_id, object_ref, space=space)
     if accepted is None or accepted["round_id"] != round_id or accepted["voided"]:
         return empty
     kept = kept_items(conn, round_id)
@@ -701,12 +753,12 @@ def in_hand_changed(conn, tenant_id: str, object_ref: str, files: Sequence[Mappi
     return bool(row and isinstance(row[1], list) and basis_key(row[0], row[1], row[2]["scope"]) != basis_key(customer, files, scope))
 
 
-def accepted_materials(conn, tenant_id: str, object_ref: str) -> dict | None:
+def accepted_materials(conn, tenant_id: str, object_ref: str, *, space: Space | None = None) -> dict | None:
     """The latest accepted round, its standard, its original attachments and whether it is void."""
     latest = latest_round(conn, tenant_id, object_ref)
     if latest is None:
         return None
-    return kept_materials(conn, str(latest["id"]), tenant_id=tenant_id)
+    return kept_materials(conn, str(latest["id"]), tenant_id=tenant_id, space=space)
 
 
 def void(conn, round_id: str) -> bool:

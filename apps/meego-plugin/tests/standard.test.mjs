@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { emptySettings, problem, same, sameScope } from '../src/features/configuration/settings.ts';
+import { emptySettings, problem, same, sameInputs, sameScope } from '../src/features/configuration/settings.ts';
 
 const option = (key) => ({ key, name: key });
 const field = (field_key, type) => ({ field_key, type, name: field_key });
@@ -60,4 +60,24 @@ test('a read-back must match the complete binding, including node and option ide
   assert.ok(same(uaes, { ...uaes, type_fields: [drawing, cp] }));
   assert.ok(!same(uaes, { ...uaes, outputs: { ...outputs, feedback: {} } }));
   assert.ok(!same(uaes, { ...uaes, outputs: { ...outputs, conclusion: { ...outputs.conclusion, options: { PASS: 'bad', NG: 'ok', UNKNOWN: 'manual' } } } }));
+});
+
+test('C-class handoff binds explicit, independent fields and changes which audit can be delivered', () => {
+  const available = {
+    ...plan,
+    output_catalog: [...plan.output_catalog, { ...field('grade', 'select'), options: ['a', 'b', 'c'].map(option) }],
+    basis_catalog: ['part', 'product', 'grade', 'quality'].map(option),
+  };
+  const handoff = { class_field: 'grade', class_options: { A: 'a', B: 'b', C: 'c' }, sqe_role: 'sqe', basis_fields: ['part', 'product'] };
+  const configured = change => ({ ...uaes, outputs: { ...outputs, handoff: { ...handoff, ...change } } });
+  assert.equal(problem(available, configured({})), '');
+  for (const change of [
+    { class_field: 'quality' }, { class_options: { A: 'a', B: 'b', C: 'a' } }, { sqe_role: '' },
+    ...[[], ['part', 'part'], ['grade'], ['quality'], ['unknown']].map(basis_fields => ({ basis_fields })),
+  ]) assert.ok(problem(available, configured(change)));
+  assert.ok(!sameInputs(uaes, configured({})));
+  for (const change of [{ basis_fields: ['product', 'part'] }, { sqe_role: 'another' }, { class_options: { A: 'b', B: 'a', C: 'c' } }]) {
+    assert.ok(!sameInputs(configured({}), configured(change)));
+    assert.ok(!same(configured({}), configured(change)));
+  }
 });

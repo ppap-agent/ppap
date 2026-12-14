@@ -7,7 +7,7 @@ import { toast } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { PpapError, refused, replyError, say } from '../../shared/ppap';
 import { edit, emptySettings, problem, same, sameInputs, sameScope, type Plan, type Scope, type Settings } from './settings';
-import { Choice, Destinations, Mappings } from './Mappings';
+import { Choice, Destinations, Mappings, HandoffSetup } from './Mappings';
 import './style.css';
 
 type Target = { work_item_type_key?: string; scope?: Scope };
@@ -153,7 +153,7 @@ function Configuration() {
       {draft ? <Tag color="blue">编辑中</Tag> : saved && <Tag color={issue ? 'orange' : 'green'}>{issue ? '需要修改' : '已启用'}</Tag>}
     </div>
     {plan && <>
-      <p>{plan.space.name} · {plan.space.allowance && allowanceText[plan.space.allowance]}额度与申请见「PPAP 用点授权」。</p>
+      <p>{plan.space.name} · {plan.space.allowance && allowanceText[plan.space.allowance]}年度总包内无需用点批准。按次额度与申请见「PPAP 用点授权」。</p>
       <section>
         <h2>范围与标准</h2>
         {!plan.work_item_types.length && <p>这个空间没有可用的工作项类型。</p>}
@@ -189,6 +189,7 @@ function Configuration() {
       {props && <>
         <Mappings {...props} />
         <Destinations {...props} />
+        {node && <HandoffSetup {...props} />}
       </>}
     </>}
     <div className="configuration-actions">

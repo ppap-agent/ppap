@@ -1,7 +1,7 @@
-import { Button } from '@douyinfe/semi-ui';
+import { Button, Checkbox, Input } from '@douyinfe/semi-ui';
 import { useId } from 'react';
 import { Select } from './Select';
-import { conclusions, type Input, type Option, type Outputs, type Plan, type Settings, type Verdict } from './settings';
+import { conclusions, grades, type Handoff, type Input as Mapping, type Option, type Outputs, type Plan, type Settings, type Verdict } from './settings';
 
 type ChoiceProps = {
   label: string;
@@ -37,7 +37,7 @@ export function Choice({ label, options, selected, busy, readOnly, optional, onC
 type Props = { plan: Plan; draft: Settings; busy: boolean; readOnly: boolean; change: (settings: Settings) => void };
 
 const column = ({ field_key, name }: { field_key: string; name: string }) => ({ key: field_key, name });
-const purposeKey = (row: Input) => row.type_code && (row.reference ? 'reference/' : 'audit/') + row.type_code;
+const purposeKey = (row: Mapping) => row.type_code && (row.reference ? 'reference/' : 'audit/') + row.type_code;
 
 export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
   const { customer, type_fields: rows, outputs } = draft;
@@ -54,7 +54,7 @@ export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
   const shared = { busy, readOnly };
   const remaining = purposes.filter(t => t.reference || !rows.some(row => purposeKey(row) === t.key));
 
-  function update(index: number, next?: Input) {
+  function update(index: number, next?: Mapping) {
     const feedback = { ...outputs.feedback };
     const source = rows[index].field_key;
     if (next?.field_key !== source || next.reference) delete feedback[source];
@@ -132,5 +132,63 @@ export function Destinations({ plan, draft, busy, readOnly, change }: Props) {
         label={'「' + conclusions[code] + '」写为'} options={options} selected={conclusion.options[code]}
         onChange={key => set({ conclusion: { ...conclusion, options: { ...conclusion.options, [code]: key } } })} />)}
     </div>}
+  </section>;
+}
+
+export function HandoffSetup({ plan, draft, busy, readOnly, change }: Props) {
+  const basisId = useId();
+  const roleId = useId();
+  const { outputs } = draft;
+  const { handoff, conclusion } = outputs;
+  if (!handoff && readOnly) return null;
+  const select = plan.output_catalog.filter(f => f.type === 'select' && f.field_key !== conclusion.field_key);
+  const options = select.find(f => f.field_key === handoff?.class_field)?.options ?? [];
+  const reserved = [handoff?.class_field, conclusion.field_key, outputs.checks, outputs.opinion, ...Object.values(outputs.feedback)];
+  const fields = (plan.basis_catalog ?? []).filter(f => !reserved.includes(f.key));
+  const [part = '', ...additional] = handoff?.basis_fields ?? [];
+  const shared = { busy, readOnly };
+  function set(next: Handoff | undefined) {
+    const updated = { ...outputs };
+    if (next) updated.handoff = next;
+    else delete updated.handoff;
+    change({ ...draft, outputs: updated });
+  }
+  return <section>
+    {readOnly ? <h2>C 类零件递交条件</h2> :
+      <Checkbox checked={!!handoff} disabled={busy} onChange={event => set(event.target.checked ? {
+        class_field: '', class_options: { A: '', B: '', C: '' }, sqe_role: '', basis_fields: [],
+      } : undefined)}>仅 C 类零件须审核符合后递交</Checkbox>}
+    {handoff && <>
+      <p>读取上游零件分级。未能确认分级时，提示风险并沿用原流程。请在飞书项目配置节点完成条件，并限制零件分级和审核结论的编辑权限。</p>
+      <div className="configuration-grid">
+        <Choice {...shared} label="零件分级" selected={handoff.class_field} options={select.map(column)}
+          onChange={key => {
+            if (key !== handoff.class_field) set({ ...handoff, class_field: key, class_options: { A: '', B: '', C: '' } });
+          }} />
+        <div className="configuration-cell">
+          <span id={roleId}>SQE 复核角色标识</span>
+          {readOnly ? <strong>{handoff.sqe_role}</strong> :
+            <Input aria-labelledby={roleId} value={handoff.sqe_role} disabled={busy}
+              onChange={value => set({ ...handoff, sqe_role: value.trim() })} />}
+        </div>
+      </div>
+      {handoff.class_field && <div className="configuration-grid">
+        {grades.map(grade => <Choice {...shared} key={grade} label={grade + ' 类对应选项'} selected={handoff.class_options[grade]}
+          options={options} onChange={key => set({ ...handoff, class_options: { ...handoff.class_options, [grade]: key } })} />)}
+      </div>}
+      <div className="configuration-grid">
+        <Choice {...shared} label="零件号" selected={part} options={fields.filter(f => !additional.includes(f.key))}
+          onChange={key => set({ ...handoff, basis_fields: [key, ...additional] })} />
+        <div className="configuration-cell">
+          <span id={basisId}>其他审核依据（可选）</span>
+          {readOnly ? <strong>{additional.map(key => fields.find(f => f.key === key)?.name ?? key + '（已不可用）').join('、') || '无'}</strong> :
+            <Select aria-labelledby={basisId} value={additional} disabled={busy} filter multiple showClear
+              placeholder="选择决定审核范围的字段"
+              optionList={fields.filter(f => f.key !== part).map(f => ({ value: f.key, label: title(f, fields) }))}
+              onChange={value => set({ ...handoff, basis_fields: [part, ...(Array.isArray(value) ? value : value ? [value] : [])] })} />}
+        </div>
+      </div>
+      <p>仅选择会影响审核的字段。所选内容变化后需要重新审核。</p>
+    </>}
   </section>;
 }

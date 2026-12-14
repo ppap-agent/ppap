@@ -1,7 +1,7 @@
 """Approvals in a Feishu Project space.
 
-The files are the supplier's, the spending is the enterprise's. A submission is accepted only under an approval a
-space administrator gave: one submission, one work item or the whole space, optionally up to a number of PPAP points.
+An annual contract covers an exact registered type without spending points. Outside contracted scopes a space
+administrator can approve one submission, one work item or the whole space, optionally up to a number of PPAP points.
 What an approval used is what its accepted submissions cost (500 points a file, ``feishu_usage.AUDIT_COST_PER_FILE``),
 counted whether or not the enterprise's usage is billed; a submission is covered only when its own cost still fits.
 An approval belongs to the space: any of its administrators may withdraw or replace it. The round's usage belongs to
@@ -53,6 +53,27 @@ class Space:
 def lock_space(conn, space: Space) -> None:
     """Submitting, approving, withdrawing and accepting in one space take turns: a limit is never overrun."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("meego-approval:" + ":".join(space.key),))
+
+
+CONTRACT_STATE = """CASE WHEN c.withdrawn_at IS NOT NULL THEN 'withdrawn'
+                         WHEN c.starts_at > statement_timestamp() THEN 'scheduled'
+                         WHEN c.ends_at <= statement_timestamp() THEN 'expired'
+                         ELSE 'active' END"""
+
+
+def _contract_status(conn, space: Space, work_item_type_key: str) -> dict | None:
+    """An out-of-term scope never silently reverts to spending points. Terms are [start, end)."""
+    row = conn.execute(
+        f"""WITH terms AS (
+               SELECT id::text, starts_at, ends_at, recorded_at, {CONTRACT_STATE} AS status
+               FROM product.meego_annual_contracts c
+               WHERE tenant_id=%s AND plugin_id=%s AND meego_tenant_key=%s AND project_key=%s AND work_item_type_key=%s)
+           SELECT id, starts_at, ends_at, status FROM terms
+           ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'scheduled' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END,
+                    CASE WHEN status='scheduled' THEN starts_at END, ends_at DESC, recorded_at DESC LIMIT 1""",
+        (*space.key, work_item_type_key),
+    ).fetchone()
+    return {"id": row[0], "starts_at": row[1].isoformat(), "ends_at": row[2].isoformat(), "status": row[3]} if row else None
 
 
 def close_other_drafts(conn, tenant_id: str, object_ref: str, task_id: str | None) -> None:
@@ -125,6 +146,7 @@ class SubmissionGate:
         # Set when this confirmation left the submission waiting for approval.
         self.waiting = False
         self._approval_id: str | None = None
+        self._annual_contract_id: str | None = None
 
     def _space(self, principal: Principal, object_ref: str) -> Space:
         return Space(principal.tenant_id, self.plugin_id, self.meego_tenant_key, WorkItemRef.parse(object_ref).project_key)
@@ -133,13 +155,29 @@ class SubmissionGate:
         """Before anything of the acceptance is locked: the space's turn, taken first as submitting and approving take it."""
         lock_space(conn, self._space(principal, self.object_ref))
 
-    def cover(self, conn, principal: Principal, key: str, object_ref: str, need: int) -> str | None:
-        """The approver whose approval covers this submission costing ``need`` points: the most specific one that still has room."""
+    def cover(self, conn, principal: Principal, key: str, object_ref: str, target_count: int) -> str | None:
+        """Return the points payer, or None for a contract. Changing the cost basis requires a fresh request."""
         space = self._space(principal, object_ref)
         lock_space(conn, space)
-        found = covering(conn, space, key, object_ref, need)
-        if found is None:
+        row = conn.execute(
+            """SELECT intended_contract_id::text FROM product.meego_submissions
+               WHERE id=%s AND tenant_id=%s AND plugin_id=%s AND meego_tenant_key=%s AND object_ref=%s
+                 AND submitted_by=%s AND state IN ('preparing', 'waiting') FOR UPDATE""",
+            (key, principal.tenant_id, self.plugin_id, self.meego_tenant_key, object_ref, principal.user_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("submission_closed")
+        term = _contract_status(conn, space, WorkItemRef.parse(object_ref).work_item_type_key)
+        if row[0] != (term["id"] if term else None):
+            raise ValueError("meego_contract_changed")
+        if term:
+            if term["status"] != "active":
+                raise ValueError("meego_contract_inactive")
+            self._annual_contract_id = term["id"]
             return None
+        found = covering(conn, space, key, object_ref, audit_usage_points(target_count))
+        if found is None:
+            raise ApprovalRequired(object_ref, target_count)
         self._approval_id = found[0]
         return found[1]
 
@@ -163,18 +201,24 @@ class SubmissionGate:
         self.waiting = True
 
     def accepted(self, conn, principal: Principal, key: str, task_id: str, revision: int, digest: str, object_ref: str, target_count: int, round_id: str) -> None:
-        """Record the approval this round was accepted under. A submission no longer in hand (replaced) undoes the acceptance."""
-        if self._approval_id is None:
+        """Freeze the acceptance basis and actual file count atomically with the round."""
+        if self._approval_id is None and self._annual_contract_id is None:
             raise ValueError("approval_required")
         saved = conn.execute(
-            """UPDATE product.meego_submissions SET state = 'accepted', approval_id = %s, round_id = %s, closed_at = now(), reason = NULL, reason_code = NULL,
+            """UPDATE product.meego_submissions SET state = 'accepted', approval_id = %s, annual_contract_id = %s, round_id = %s,
+                    closed_at = statement_timestamp(), reason = NULL, reason_code = NULL,
                     draft_id = %s, input_revision = %s, confirmation_basis_digest = %s, target_count = %s
                WHERE id = %s AND tenant_id = %s AND object_ref = %s AND submitted_by = %s AND state IN ('preparing', 'waiting')
-                 AND (draft_id IS NULL OR draft_id = %s) RETURNING id""",
-            (self._approval_id, round_id, task_id, revision, digest, target_count, key, principal.tenant_id, object_ref, principal.user_id, task_id),
+                 AND (draft_id IS NULL OR draft_id = %s)
+                 AND (intended_contract_id IS NULL OR EXISTS (
+                     SELECT 1 FROM product.meego_annual_contracts WHERE id=intended_contract_id
+                       AND withdrawn_at IS NULL AND starts_at <= statement_timestamp() AND ends_at > statement_timestamp()))
+               RETURNING id""",
+            (self._approval_id, self._annual_contract_id, round_id, task_id, revision, digest, target_count, key, principal.tenant_id, object_ref, principal.user_id, task_id),
         ).fetchone()
         if not saved:
-            raise ValueError("submission_closed")
+            # The space and submission are locked, but the contract can expire during live file checks.
+            raise ValueError("meego_contract_inactive" if self._annual_contract_id else "submission_closed")
         # In the same transaction: the work item is told at once that a new round is under way.
         queue_open(conn, principal.tenant_id, round_id, object_ref)
 
@@ -209,6 +253,10 @@ def work_item_link(settings, object_ref: str, name: str) -> dict:
 class MeegoApprovals:
     def __init__(self, product):
         self.product = product
+
+    def contract_status(self, space: Space, work_item_type_key: str) -> dict | None:
+        with self.product._conn() as conn:
+            return _contract_status(conn, space, work_item_type_key)
 
     def _public(self, conn, row: dict) -> dict:
         about = row["work_item"]

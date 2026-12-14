@@ -69,8 +69,8 @@ function ItemList({ groups, round }: { groups: ItemGroup[]; round: number }) {
 type Refuse = (text: string, retry?: boolean) => void;
 type Read = 'reading' | 'failed' | 'stale' | RoundItems;
 
-function RoundDetails({ where, round, summary, reload, onRefused }: {
-  where: string; round: string; summary: Summary; reload: () => Promise<void>; onRefused: Refuse;
+function RoundDetails({ where, round, summary, reviewing, reload, onRefused }: {
+  where: string; round: string; summary: Summary; reviewing?: boolean; reload: () => Promise<void>; onRefused: Refuse;
 }) {
   const [read, setRead] = useState<Read>('reading');
   const [retries, setRetries] = useState(0);
@@ -109,22 +109,27 @@ function RoundDetails({ where, round, summary, reload, onRefused }: {
   const structured = checks_state === 'shown' && check_groups?.length ? check_groups : null;
   const native = checks_state === 'native' && checks;
   const waiting = summary.writeback === 'pending';
+  const checkText = structured ? <ItemList groups={structured} round={number} />
+    : native ? <div className="ppap-native-note">{native}</div> : null;
   return <>
     {groups.length > 0 && <section aria-label="整改意见">
       <h3>整改意见</h3>
       <ItemList groups={groups} round={number} />
     </section>}
-    {(structured || native || (!waiting && checks_state === 'unavailable')) && <section aria-label="PPAP 核对项">
-      {(!!groups.length || (structured && structured.length > 1)) && <h3>核对项</h3>}
-      {structured ? <ItemList groups={structured} round={number} />
-        : native ? <div className="ppap-native-note">{native}</div>
-        : <Text type="secondary">当前无法查看核对项。</Text>}
+    {(checkText || (!waiting && checks_state === 'unavailable')) && <section aria-label="PPAP 核对项">
+      {reviewing && checkText ? <details>
+        <summary>查看本轮核对项全文</summary>
+        {checkText}
+      </details> : <>
+        {(!!groups.length || (structured && structured.length > 1)) && <h3>核对项</h3>}
+        {checkText ?? <Text type="secondary">当前无法查看核对项。</Text>}
+      </>}
     </section>}
   </>;
 }
 
-export function AuditDetails({ item, summary, showItems, reload, onRefused }: {
-  item: Item; summary: Summary; showItems: boolean; reload: () => Promise<void>; onRefused: Refuse;
+export function AuditDetails({ item, summary, showItems, reviewing, reload, onRefused }: {
+  item: Item; summary: Summary; showItems: boolean; reviewing?: boolean; reload: () => Promise<void>; onRefused: Refuse;
 }) {
   if (summary.evidence_limited || summary.checking_materials) return null;
   const outside = summary.unaudited_fields;
@@ -139,7 +144,7 @@ export function AuditDetails({ item, summary, showItems, reload, onRefused }: {
         {outside.map(({ name, count }, index) => <li key={index}><span>{name}</span><span className="ppap-count">{count} 份</span></li>)}
       </ul>
     </section>}
-    {round && <RoundDetails key={round + '/' + waiting} where={itemPath(item)} round={round} summary={summary}
+    {round && <RoundDetails reviewing={reviewing} key={round + '/' + (summary.review_revision ?? 0) + '/' + waiting} where={itemPath(item)} round={round} summary={summary}
       reload={reload} onRefused={onRefused} />}
   </div>;
 }

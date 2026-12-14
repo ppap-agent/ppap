@@ -47,6 +47,19 @@ class _Ended(Exception):
     """The submission ended without being accepted; the reason is recorded."""
 
 
+def _checked_materials(client: MeegoClient, user_key: str, item: WorkItemRef, contract: dict) -> dict:
+    current, listed = submissions.read_bound(client, user_key, item, submissions.bindings(contract))
+    if listed.get("basis_unavailable"):
+        raise ValueError("basis_unavailable")
+    if listed.get("required_unknown"):
+        raise ValueError("node_input_unknown")
+    if listed.get("required_missing"):
+        raise ValueError("node_input_missing")
+    if current["scope"] != contract["scope"]:
+        raise ValueError("meego_material_changed")
+    return listed
+
+
 def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[Mapping], settings: Callable[[], dict]) -> Callable[[str, set[str]], None]:
     """Re-read all source identities, types and roles under the submitting person's rights before charging."""
 
@@ -54,12 +67,13 @@ def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[
         chosen = settings()
         try:
             item = WorkItemRef.parse(target)
-            listed = client.work_item_files(user_key, item, submissions.bound_fields(chosen), scope=chosen["scope"])
+        except ValueError:
+            raise ValueError("meego_material_unavailable") from None
+        try:
+            listed = _checked_materials(client, user_key, item, chosen)
         except MeegoError as exc:
             if exc.unknown or exc.code not in NO_ACCESS:
                 raise
-            raise ValueError("meego_material_unavailable") from None
-        except ValueError:
             raise ValueError("meego_material_unavailable") from None
         if listed["ended"]:
             raise ValueError("work_item_ended")
@@ -199,9 +213,9 @@ class SubmissionPreparer:
         if not contract:
             raise ValueError("submission_changed")
         chosen = submissions.space_settings(self.store, space, item.work_item_type_key, contract["scope"].get("template_id", ""))
-        if not chosen or chosen != contract:
+        if not chosen or chosen != submissions.bindings(contract):
             raise ValueError("submission_changed")
-        return chosen
+        return contract
 
     def _advance(self, row: dict, who, claimed: dict) -> dict | None:
         """Go as far as the submission can now. None when it ended (waiting, accepted or blocked); else what to keep for next time."""
@@ -220,7 +234,10 @@ class SubmissionPreparer:
                 self._end(sid, str(exc))
             if not bound:
                 self._end(sid, "no_bound_fields")
-            listed = client.work_item_files(user_key, item, bound, scope=chosen["scope"])
+            try:
+                listed = _checked_materials(client, user_key, item, chosen)
+            except ValueError as exc:
+                self._end(sid, str(exc))
             if not listed["audit_fields_available"]:
                 self._end(sid, "audit_fields_unavailable")
             if not listed["bound_field_keys"]:
