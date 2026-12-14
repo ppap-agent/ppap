@@ -12,11 +12,10 @@ from audit.checker_lib.uaes.traceability import LocateIssue, observe_marks, read
 from audit.clauses import ClauseReadError, PreparedProof, read_failure
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.kernel.table_receipts import unread_point
-from audit.proofs import ClauseProof, Met, PackagingContent, ReadScope, TraceableAreas, Undetermined, UnreadGap, Violated, observed_defect
+from audit.proofs import ClauseProof, Met, PackagingContent, ReadScope, TraceableAreas, Undetermined, UnreadGap, Violated, observed_defect, proof_all
 from audit.tools.audit_diagnostics import visual_field_defect, visual_witnesses
-from audit.tools.compare import all_of
 from audit.tools.read import read_form_text
-from audit.tools.visual import is_present, read_visual_fields
+from audit.tools.visual import boolean_visual_proof, read_visual_fields
 
 
 def _content_requirement(label: str) -> str:
@@ -32,7 +31,7 @@ def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, 
 def prove_packaging(doc: Original, batch: GroupContextInput, selection: PackagingContent) -> PreparedProof:
     form = read_form_text(doc)
     reads = OriginalReads(doc)
-    outcomes: list[Met | Violated | Undetermined] = []
+    outcomes: list[Met | Violated | Undetermined | ClauseProof] = []
     # A technical failure never replaces a defect already proved from the original.
     errors: list[tuple[str, str, str]] = []
     try:
@@ -59,16 +58,16 @@ def prove_packaging(doc: Original, batch: GroupContextInput, selection: Packagin
 
     found = supplier_roles(form, reads, doc)
     roles = [role for role in selection.signers if role in found]
-    absent = [role for role in selection.signers if role not in roles]
-    if absent:
+    absent_roles = [role for role in selection.signers if role not in roles]
+    if absent_roles:
         scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas)
-        labels = "、".join(f"“{role}”" for role in absent)
+        labels = "、".join(f"“{role}”" for role in absent_roles)
         if form.unread:
             outcomes.append(_gap("slot-unread", f"供应商{labels}签署栏", "原件仍有未读取内容", scope))
         else:
             outcomes.extend(
                 observed_defect(f"slot:{role}", f"设供应商“{role}”签署栏，栏内手写签字", f"原件中没有“{role}”签署栏" if roles else f"原件中没有供应商“{role}”签署栏", selection.sign_quote, scope)
-                for role in absent
+                for role in absent_roles
             )
     if roles:
         marks, failure = read_visual_fields(batch.by_audit_id[doc.file_version_id], sign_fields(roles), native=False)
@@ -82,36 +81,48 @@ def prove_packaging(doc: Original, batch: GroupContextInput, selection: Packagin
         elif not marks.sources:
             outcomes.append(_gap("signature-sources", "签署区的签字和印章", "缺少可定位的原件依据，需人工复核"))
         else:
-            signed = {role: is_present(marks.state(f"sign_{i}"), unreadable=None) for i, role in enumerate(roles)}
-            seal = is_present(marks.state("seal"), unreadable=None)
-            if all_of((*signed.values(), seal)) is not True:
-                for i, role in enumerate(roles):
-                    if signed[role] is False:
-                        outcomes.append(
-                            visual_field_defect(
-                                point_id=f"sign:{role}",
-                                requirement=f"供应商“{role}”栏手写签字（纯打印体姓名不算，电子手写签名也算）",
-                                observation=f"“{role}”栏没有手写签字",
-                                rule_quote=selection.sign_quote,
-                                witnesses=visual_witnesses(marks, f"sign_{i}", False),
-                                fallback=marks.sources,
-                            )
-                        )
-                    elif signed[role] is None:
-                        outcomes.append(_gap(f"sign:{role}", f"“{role}”栏手写签字", "尚未从原件核实，需人工复核", marks.sources))
-                if seal is False:
+            checks = [
+                (
+                    f"sign_{i}",
+                    f"sign:{role}",
+                    f"“{role}”栏手写签字",
+                    f"供应商“{role}”栏手写签字（纯打印体姓名不算，电子手写签名也算）",
+                    f"“{role}”栏没有手写签字",
+                )
+                for i, role in enumerate(roles)
+            ]
+            checks.append(
+                (
+                    "seal",
+                    "seal",
+                    "签署区的受控印章或公章",
+                    "签署区盖受控印章或公章（电子签章也算），一处即可；章面没有“受控”字样的普通部门专用章（如“质量部专用章”）不算",
+                    "编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章",
+                )
+            )
+            for field, point_id, label, requirement, absent in checks:
+                state = marks.state(field)
+                if state == "absent":
                     outcomes.append(
                         visual_field_defect(
-                            point_id="seal",
-                            requirement="签署区盖受控印章或公章（电子签章也算），一处即可；章面没有“受控”字样的普通部门专用章（如“质量部专用章”）不算",
-                            observation="编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章",
+                            point_id=point_id,
+                            requirement=requirement,
+                            observation=absent,
                             rule_quote=selection.sign_quote,
-                            witnesses=visual_witnesses(marks, "seal", False),
+                            witnesses=visual_witnesses(marks, field, False),
                             fallback=marks.sources,
                         )
                     )
-                elif seal is None:
-                    outcomes.append(_gap("seal", "签署区的受控印章或公章", "尚未从原件核实，需人工复核", marks.sources))
+                elif state != "present":
+                    reason = "尚未从原件核实，需人工复核"
+                    sites = visual_witnesses(marks, field, None) or marks.sources
+                    outcomes.append(
+                        _gap(point_id, label, reason, sites)
+                        if errors
+                        else boolean_visual_proof(
+                            point_id=point_id, scope_label=label, reason=reason, requirement=requirement, absent_observation=absent, rule_quote=selection.sign_quote, sources=sites
+                        )
+                    )
 
     sources = tuple(reads.sources)
     if errors and not any(isinstance(outcome, Violated) for outcome in outcomes):
@@ -120,7 +131,9 @@ def prove_packaging(doc: Original, batch: GroupContextInput, selection: Packagin
     if not outcomes:
         passed = "原件标题含“包装方案”，六个内容块均有实际内容；编制、审核、批准签署栏均有手写签字，签署区有印章"
         outcomes.append(Met(witnesses=sources, summary=passed) if sources else _gap("original-facts", "原件事实", "未取得可追溯的原件事实，不能判为通过"))
-    return PreparedProof(ClauseProof(outcomes=tuple(outcomes), scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)), evidence=reads.evidence)
+    coverage = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
+    parts = [item if isinstance(item, ClauseProof) else ClauseProof(outcomes=(item,)) for item in outcomes]
+    return PreparedProof(proof_all(*parts, scope=coverage), evidence=reads.evidence)
 
 
 _SIGN_TARGETS = {

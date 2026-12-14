@@ -91,6 +91,8 @@ def read_psw_word_images(dmap: _DocxLocatorMap, version: str, *, signature_image
     located: list[tuple[str, Read[Any]]] = []
 
     def witness(raw: dict[str, Any], excerpt: str, *, visual: bool = False) -> None:
+        if raw.get("coverage") == "conflicting":
+            return
         locator = dmap.source_locator(raw["part"], raw["path"]) if raw.get("kind") == "docx_image" else raw
         if locator is not None:
             source = evidence_source(version, locator, excerpt, visual=visual)

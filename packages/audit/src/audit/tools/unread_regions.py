@@ -169,6 +169,9 @@ def _combine(gaps: dict[int, UnreadGap], independent: set[str], used_ids: set[st
 
 
 def aggregate_unread_gaps(proof: ClauseProof) -> ClauseProof:
+    if proof.branch_proof() is not None:
+        # The displayed gaps must still be the projection of the frozen branches.
+        return proof
     independent = independent_gap_ids(proof)
     used_ids = independent | {c.point_id for c in proof.target_checks}
     for outcome in proof.outcomes:

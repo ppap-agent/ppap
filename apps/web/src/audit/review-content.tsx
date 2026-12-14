@@ -22,13 +22,13 @@ import {ReviewEditorContext} from './review-editor'
 import {readReviewHistory} from './native-adapter'
 import {ResizableHandle, ResizablePanel, ResizablePanelGroup} from '../components/ui/resizable'
 import {filterChecks, nextUnreviewed, reviewable, reviewed} from './review-navigation'
-import {diffRounds} from './round-diff'
+import {diffRounds, isReconciliationFilter, reconciliationKeys, reconciliationLabel} from './round-diff'
 import {ReviewHintDetails} from './review-hints'
 import {ReviewDocumentPairs} from './review-document-pairs'
-import {readAuditRoute, writeAuditAddress} from './routes'
+import {auditAddressChanged, readAuditRoute, writeAuditAddress} from './routes'
 import {request} from '../api'
 import {documentTypeName, type CustomerCatalog} from './customer-register'
-import {checkStatusLabel, conclusionLabel, executionLabel, fileReportLabel, reportLabel, resultLabel, resultTone, uncoveredLabel, type ResultTone} from './status-labels'
+import {checkStatusLabel, conclusionLabel, effectiveOutcome, executionLabel, fileReportLabel, reportLabel, resultLabel, resultTone, uncoveredLabel, type ResultTone} from './status-labels'
 
 type File = ReviewFile
 type Evaluation = components['schemas']['AuditClauseEvaluation']
@@ -40,8 +40,12 @@ function checkTone(check: Evaluation): ResultTone {
   if (check.execution === 'queued' || check.execution === 'running') return 'outline'
   if (check.execution === 'failed') return resultTone('ERR')
   if (check.coverage !== 'executed') return resultTone('uncovered')
-  return check.finding ? resultTone(check.finding.status) : 'warning'
+  if (!check.finding && !check.outcome && !check.confirmation) return 'warning'
+  const outcome = effectiveOutcome(check)
+  return outcome === 'running' ? 'outline' : resultTone(outcome)
 }
+/** A clause settled by confirmed original facts: its standing is the confirmation's, the machine result stays on record. */
+const confirmedBy = (check: Evaluation) => check.confirmation && check.confirmation.status !== 'UNABLE' ? check.confirmation : null
 
 const verdictAccent: Partial<Record<ResultTone, string>> = {destructive: 'border-l-destructive', warning: 'border-l-warning', success: 'border-l-success'}
 
@@ -86,7 +90,7 @@ function RecognizedValues({file}: {file: File}) {
 }
 
 /** P5 and historical readers share the same frozen results, evidence and review actions. `onReport` adds a report entry to the file header only where the page has none of its own (the archive history). */
-export function AuditReviewContent({file, roundId, taskId, frozenRule = file.match?.rule, frozenFileVersionIds, originals, renderOriginal, onReport, onOpenIssue, onEditDisplay, showFileTitle = true, heading, previous, facts = [], onOpenTask, editable = true, reviewLock}: {facts?: {label: string; value: string}[]; file: File; roundId: string; taskId?: string; frozenRule?: components['schemas']['BoundRule'] | null; frozenFileVersionIds: string[]; originals: components['schemas']['AuditArchiveOriginal'][]; renderOriginal?: OriginalRenderer; onReport?: () => void; onOpenIssue?: (fileId: string, clauseId: string) => void; onEditDisplay?: () => void; heading?: ReactNode; showFileTitle?: boolean; previous?: {label: string; checks: Evaluation[]} | null; onOpenTask?: () => void; editable?: boolean; reviewLock?: string}) {
+export function AuditReviewContent({file, roundId, taskId, frozenRule = file.match?.rule, frozenFileVersionIds, originals, renderOriginal, onReport, onOpenIssue, onEditDisplay, showFileTitle = true, heading, previous, facts = [], onOpenTask, editable = true, reviewLock, unmappedReauditFile = false}: {facts?: {label: string; value: string}[]; file: File; roundId: string; taskId?: string; frozenRule?: components['schemas']['BoundRule'] | null; frozenFileVersionIds: string[]; originals: components['schemas']['AuditArchiveOriginal'][]; renderOriginal?: OriginalRenderer; onReport?: () => void; onOpenIssue?: (fileId: string, clauseId: string) => void; onEditDisplay?: () => void; heading?: ReactNode; showFileTitle?: boolean; previous?: {label: string; checks: Evaluation[]} | null; onOpenTask?: () => void; editable?: boolean; reviewLock?: string; unmappedReauditFile?: boolean}) {
   // Only the task's creator records reviews; everyone else in the enterprise reads them.
   const editor = useContext(ReviewEditorContext), reviewEditor = editable ? editor : null
   // While the round is signed (#357), reviews stay as signed: the action says why and when it opens again.
@@ -113,8 +117,9 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   const pairedVersions = check && check.rule_item.id === clause ? [...new Set(check.evidence.map(item => item.file_version_id))] : []
   const rule = audit?.rule || frozenRule
   const diff = previous && audit?.execution === 'completed' && !issue ? diffRounds(audit.checks, previous.checks) : null
+  const effectiveFilter = isReconciliationFilter(filter) && !diff ? 'all' : filter
   const searched = filterChecks(audit?.checks || [], query, 'all')
-  const filtered = filter === 'added' || filter === 'resolved' ? searched.filter(row => (diff ? diff[filter] : audit?.checks || []).includes(row)) : filterChecks(audit?.checks || [], query, filter)
+  const filtered = isReconciliationFilter(effectiveFilter) ? searched.filter(row => diff![effectiveFilter].includes(row)) : filterChecks(audit?.checks || [], query, effectiveFilter)
   const filterCount = (value: string) => filterChecks(audit?.checks || [], '', value).length
   const at = audit?.checks.findIndex(row => row.rule_item.id === check?.rule_item.id) ?? -1
   const next = nextUnreviewed(audit?.checks || [], check?.rule_item.id || '')
@@ -140,9 +145,15 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
     const restore = () => {
       const url = new URL(location.href), route = readAuditRoute(url)
       if (taskId && (route.surface !== 'audit' || route.taskId !== taskId || url.searchParams.get('file') !== file.file.id)) return
-      setClause(url.searchParams.get('clause') || ''); setFocus(url.searchParams.get('focus') === 'review'); setFilter(url.searchParams.get('checkFilter') || (file.audit && filterChecks(file.audit.checks, '', 'attention').length ? 'attention' : 'all'))
+      setClause(url.searchParams.get('clause') || ''); setFocus(url.searchParams.get('focus') === 'review'); setFilter(url.searchParams.get('checkFilter') || 'all')
     }
-    window.addEventListener('popstate', restore); return () => window.removeEventListener('popstate', restore)
+    const follow = () => {
+      const url = new URL(location.href), route = readAuditRoute(url), chosen = url.searchParams.get('checkFilter')
+      if (taskId && (route.surface !== 'audit' || route.taskId !== taskId || url.searchParams.get('file') !== file.file.id)) return
+      setClause(url.searchParams.get('clause') || ''); setFocus(url.searchParams.get('focus') === 'review'); setFilter(chosen || 'all')
+    }
+    window.addEventListener('popstate', restore); window.addEventListener(auditAddressChanged, follow)
+    return () => {window.removeEventListener('popstate', restore); window.removeEventListener(auditAddressChanged, follow)}
   }, [taskId, file.file.id])
   // A link to one clause (from the overview or a review suggestion) brings its row into view once.
   useEffect(() => {linkedRow.current?.scrollIntoView({block: 'center'})}, [])
@@ -194,11 +205,13 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   </section> : null
   /** The reason, its scope and every evidence location, read in the row itself; a location opens the original there. */
   const basisCell = (row: Evaluation) => {
-    const observation = clauseObservation(row)
+    const machine = clauseObservation(row), confirmation = confirmedBy(row)
+    const observation = confirmation?.suggestions || machine
     return <div className="space-y-1.5">
       <p className="whitespace-pre-wrap break-words"><HighlightText text={observation} query={query}/></p>
+      {confirmation && <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">原机器结果：{row.finding ? resultLabel[row.finding.status] : resultLabel.UNABLE}{machine !== observation && ` · ${machine}`}</p>}
       {nextSteps(row)}
-      {row.scope && (row.scope.unknown > 0 || row.scope.checked < row.scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {row.scope.checked}/{row.scope.total}，未知 {row.scope.unknown}。</p>}
+      {!confirmation && row.scope && (row.scope.unknown > 0 || row.scope.checked < row.scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {row.scope.checked}/{row.scope.total}，未知 {row.scope.unknown}。</p>}
       {/* Places the checker program read from the original are its own reading; only other evidence asks to be checked. */}
       {row.finding && row.evidence.length > 0 && row.verification_scope !== 'checker_execution' && <p className="text-xs text-warning">证据未经核实，请对照原件确认。</p>}
       {row.evidence.length > 0 && <ul aria-label="证据位置" className="space-y-1 text-xs">{row.evidence.map((item, index) => {
@@ -219,7 +232,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   }
   const basis = check && <article key={check.rule_item.id} aria-label="条款判定依据" className="flex flex-col gap-6 animate-in fade-in-0 duration-200 motion-reduce:animate-none">
     {/* The verdict and its reason lead; everything else supports them. */}
-    <section className={`space-y-2 rounded-lg border-l-4 bg-muted/40 p-4 ${verdictAccent[checkTone(check)] ?? 'border-l-border'}`}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-xs font-medium text-muted-foreground">判定理由</h3><Badge shape="square" variant={checkTone(check)}>{checkStatusLabel(check)}</Badge></div><p className="whitespace-pre-wrap text-base leading-relaxed">{clauseObservation(check)}</p>{check.scope && (check.scope.unknown > 0 || check.scope.checked < check.scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {check.scope.checked}/{check.scope.total}，未知 {check.scope.unknown}。</p>}</section>
+    <section className={`space-y-2 rounded-lg border-l-4 bg-muted/40 p-4 ${verdictAccent[checkTone(check)] ?? 'border-l-border'}`}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-xs font-medium text-muted-foreground">判定理由</h3><div className="flex flex-wrap items-center gap-1.5">{confirmedBy(check) && <Badge shape="square" variant="outline">人工确认</Badge>}<Badge shape="square" variant={checkTone(check)}>{checkStatusLabel(check)}</Badge></div></div><p className="whitespace-pre-wrap text-base leading-relaxed">{confirmedBy(check)?.suggestions || clauseObservation(check)}</p>{confirmedBy(check) && <p className="whitespace-pre-wrap text-xs text-muted-foreground">原机器结果：{check.finding ? resultLabel[check.finding.status] : resultLabel.UNABLE}，{clauseObservation(check)}</p>}{!confirmedBy(check) && check.scope && (check.scope.unknown > 0 || check.scope.checked < check.scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {check.scope.checked}/{check.scope.total}，未知 {check.scope.unknown}。</p>}</section>
     {nextSteps(check)}
     {check.finding?.review_hint && <ReviewHintDetails key={`${roundId}:${check.finding.item_key}`} roundId={roundId} hint={check.finding.review_hint} onHandled={() => setHandledHints(hints => [...hints, check.finding!.review_hint!])}/>}
     {/* A rule that only repeats the title says nothing new. */}
@@ -240,7 +253,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   </article>
   const attentionCount = filterCount('attention'), ngCount = filterCount('ng')
   // When everything that needs attention is non-conforming, one chip says it; the default filter lands on it.
-  const activeFilter = filter === 'attention' && attentionCount === ngCount ? 'ng' : filter
+  const activeFilter = effectiveFilter === 'attention' && attentionCount === ngCount ? 'ng' : effectiveFilter
   const chipSpec: [string, string][] = [['all', '全部'], ['suggested', '建议复核'], ...(activeFilter === 'attention' ? [['attention', '需关注'] as [string, string]] : []), ['ng', resultLabel.NG], ['unable', resultLabel.UNABLE], ['error', resultLabel.ERR], ['uncovered', uncoveredLabel], ['pass', resultLabel.PASS], ['na', resultLabel.NA], ['unreviewed', '未复核']]
   const filterChips = chipSpec.map(([value, label]) => ({value, label, count: filterCount(value)})).filter(chip => (chip.value === 'all' || chip.count > 0 || chip.value === activeFilter) && (chip.value !== 'unreviewed' || chip.count !== filterCount('all')))
   // Review status filters sit apart from verdict filters; they answer a different question.
@@ -249,13 +262,14 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   const displayValues = fileDisplayValues(file), catalog = useCustomerCatalog()
   // The overview grid names the file and its rule, so the lines below do not repeat them.
   const overview = !focus && (file.match !== undefined || file.display_info !== undefined)
+  const standing = audit ? audit.confirmed_conclusion ?? audit.conclusion : null
   return <section aria-label="审核详情" className={`min-w-0 transition-all duration-300 motion-reduce:transition-none ${originalOpen ? 'pr-168' : ''}`}>
     <header className="min-w-0 space-y-1.5 border-b bg-card px-6 max-xl:px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
       {heading}
       {showFileTitle && <h2 className="min-w-0 break-words text-base font-semibold">{file.file.original_filename}</h2>}
-      {audit && showFileTitle && <div className="flex flex-wrap items-center gap-2"><Badge shape="square" variant={issue ? 'warning' : audit.execution === 'review_failed' ? 'destructive' : audit.conclusion ? resultTone(audit.conclusion) : 'outline'}>{issue ? '结果待确认' : audit.execution === 'review_failed' ? executionLabel.review_failed : audit.conclusion ? conclusionLabel[audit.conclusion] ?? '结果未知' : executionLabel[audit.execution]}</Badge>{!issue && audit.execution === 'completed' && pendingNote(audit, true) && <span className="text-xs font-medium tabular-nums">{pendingNote(audit, true)}</span>}{!issue && audit.execution !== 'completed' && audit.execution !== 'review_failed' && <span className="text-xs tabular-nums text-muted-foreground">已结束 {audit.progress.completed}/{audit.progress.total} 项</span>}</div>}
+      {audit && showFileTitle && <div className="flex flex-wrap items-center gap-2"><Badge shape="square" variant={issue ? 'warning' : audit.execution === 'review_failed' ? 'destructive' : standing ? resultTone(standing) : 'outline'}>{issue ? '结果待确认' : audit.execution === 'review_failed' ? executionLabel.review_failed : standing ? conclusionLabel[standing] ?? '结果未知' : executionLabel[audit.execution]}</Badge>{!issue && audit.execution === 'completed' && pendingNote(audit) && <span className="text-xs font-medium tabular-nums">{pendingNote(audit)}</span>}{!issue && audit.execution !== 'completed' && audit.execution !== 'review_failed' && <span className="text-xs tabular-nums text-muted-foreground">已结束 {audit.progress.completed}/{audit.progress.total} 项</span>}</div>}
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {onOpenTask && <Button variant="outline" size="sm" onClick={onOpenTask}>打开来源任务<Icon icon={iconArrowRight}/></Button>}
@@ -281,7 +295,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
         {/* One row: what is shown and how it compares on the left; finding a clause and the originals on the right. */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b bg-header px-6 max-xl:px-4 py-3">
           <div role="group" aria-label="审核结果筛选" className="flex min-w-0 flex-wrap items-center gap-0.5 rounded-lg bg-secondary p-0.5">{[filterChips.filter(chip => !reviewChips.includes(chip.value)), filterChips.filter(chip => reviewChips.includes(chip.value))].map((chips, group) => chips.length > 0 && <Fragment key={group}>{group > 0 && <span aria-hidden="true" className="mx-1 h-4 w-px bg-border"/>}{chips.map(({value, label, count}) => <Button key={value} variant={activeFilter === value ? 'default' : 'ghost'} size="xs" aria-pressed={activeFilter === value} aria-label={label} aria-describedby={`${filterId}-${value}`} onClick={() => chooseFilter(value)}><span className="tabular-nums">{label} <span id={`${filterId}-${value}`}>{count}</span></span></Button>)}</Fragment>)}</div>
-          {diff ? <section aria-label="与上次审核对比" className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"><span>与{previous!.label}相比，{diff.added.length || diff.resolved.length ? '有变化' : diff.uncomparable ? '可对比项相同' : '结果相同'}{diff.uncomparable > 0 ? `，${diff.uncomparable} 项无法对比` : ''}。</span>{diff.added.length > 0 && <Button variant={filter === 'added' ? 'secondary' : 'ghost'} size="xs" aria-pressed={filter === 'added'} onClick={() => chooseFilter('added')}><Icon icon={iconArrowTrendUp} aria-hidden="true"/><span className="tabular-nums text-destructive">新增问题 {diff.added.length}</span></Button>}{diff.resolved.length > 0 && <Button variant={filter === 'resolved' ? 'secondary' : 'ghost'} size="xs" aria-pressed={filter === 'resolved'} onClick={() => chooseFilter('resolved')}><Icon icon={iconArrowTrendDown} aria-hidden="true"/><span className="tabular-nums text-success">已解决 {diff.resolved.length}</span></Button>}</section> : null}
+          {diff ? <section aria-label="与上次审核对比" className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"><span>与{previous!.label}相比，{diff.resolved.length || diff.added.length || diff.ruleChanged.length ? '有变化' : diff.persisted.length || diff.uncomparable ? '可对比项相同' : '结果相同'}{diff.uncomparable > 0 ? `，${diff.uncomparable} 项待决无法对比` : ''}。</span>{reconciliationKeys.filter(key => diff[key].length > 0).map(key => <Button key={key} variant={effectiveFilter === key ? 'soft' : 'outline'} size="xs" aria-pressed={effectiveFilter === key} onClick={() => chooseFilter(effectiveFilter === key ? 'all' : key)}>{key === 'resolved' && <Icon icon={iconArrowTrendDown} aria-hidden="true"/>}{key === 'added' && <Icon icon={iconArrowTrendUp} aria-hidden="true"/>}<span className={`tabular-nums ${key === 'resolved' ? 'text-success' : key === 'ruleChanged' ? 'text-muted-foreground' : 'text-destructive'}`}>{reconciliationLabel[key]} {diff[key].length}</span></Button>)}</section> : unmappedReauditFile ? <section aria-label="与上次审核对比" className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"><span>本轮新增文件（未与上次审核文件建立替换关联）。</span></section> : null}
           <div className="ml-auto flex flex-wrap items-center gap-2"><div className="relative w-56 min-w-0"><span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-muted-foreground"><Icon icon={iconMagnifyingGlass} className="size-3.5"/></span><Input aria-label="搜索审核项" placeholder="搜索审核项、要求或依据" value={query} onChange={event => setQuery(event.target.value)} iconStart/></div><div className="flex flex-wrap items-center gap-2"><Button variant="outline" size="sm" onClick={() => openOriginal(null, null)}><Icon icon={iconEye}/>查看原件</Button>{audit && <Button variant="outline" size="sm" onClick={() => navigateClause(check?.rule_item.id || "", true)}>{editable && !reviewLock ? '逐条复核' : '逐条查看'}</Button>}</div></div>
         </div>
         {/* Four columns only; the basis is read in place, and a location in it opens the original. */}
@@ -292,12 +306,12 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
               return <TableRow key={row.rule_item.id} ref={linked ? linkedRow : undefined} data-state={linked ? 'selected' : undefined}>
                 <TableCell label="序号" className="align-top"><span className="text-xs tabular-nums text-muted-foreground" title={`来源编号 ${row.rule_item.id}`}>{audit.checks.indexOf(row) + 1}</span></TableCell>
                 <TableCell lead className="whitespace-normal align-top"><p className="break-words font-medium" title={row.rule_item.category}><HighlightText text={row.rule_item.category} query={query}/></p>{query.trim() && row.rule_item.rule_to_check.toLowerCase().includes(query.trim().toLowerCase()) && <p className="mt-1 line-clamp-2 break-words text-xs text-muted-foreground"><HighlightText text={row.rule_item.rule_to_check} query={query}/></p>}</TableCell>
-                <TableCell className="align-top"><div className="flex flex-col items-start gap-1 max-xl:flex-row max-xl:flex-wrap"><Badge shape="square" variant={checkTone(row)}>{checkStatusLabel(row)}</Badge>{diff?.added.includes(row) && <Badge shape="square" variant="outline">新增问题</Badge>}{diff?.resolved.includes(row) && <Badge shape="square" variant="outline">已解决</Badge>}</div></TableCell>
+                <TableCell className="align-top"><div className="flex flex-col items-start gap-1 max-xl:flex-row max-xl:flex-wrap"><Badge shape="square" variant={checkTone(row)}>{checkStatusLabel(row)}</Badge>{confirmedBy(row) && <Badge shape="square" variant="outline">人工确认</Badge>}{reconciliationKeys.filter(key => diff?.[key].includes(row)).map(key => <Badge key={key} shape="square" variant="outline">{reconciliationLabel[key]}</Badge>)}</div></TableCell>
                 <TableCell label="判定依据" className="whitespace-normal align-top">{basisCell(row)}</TableCell>
               </TableRow>
             })}</TableBody>
           </Table>
-          {!filtered.length && <div className="flex flex-wrap items-center gap-3 px-6 max-xl:px-4 py-4"><p className="text-sm text-muted-foreground">{filter === 'attention' && !query ? '没有需关注的审核项。' : '没有符合条件的审核项。'}</p>{(query || filter !== 'all') && <Button variant="outline" size="sm" onClick={clearFilters}>{filter === 'attention' && !query ? '查看全部审核项' : '清除筛选'}</Button>}</div>}
+          {!filtered.length && <div className="flex flex-wrap items-center gap-3 px-6 max-xl:px-4 py-4"><p className="text-sm text-muted-foreground">{effectiveFilter === 'attention' && !query ? '没有需关注的审核项。' : '没有符合条件的审核项。'}</p>{(query || effectiveFilter !== 'all') && <Button variant="outline" size="sm" onClick={clearFilters}>{effectiveFilter === 'attention' && !query ? '查看全部审核项' : '清除筛选'}</Button>}</div>}
         </section>
       </div>
     </>}

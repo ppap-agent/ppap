@@ -119,9 +119,8 @@ def test_psw_facts_are_read_directly_through_ocr_configuration(tmp_path, monkeyp
     results = run_checks(AuditInput(audit_id="original-psw", file_url=str(source)), rules, leaf=leaf)
     assert len(results) == 10
     assert results[2].status == results[4].status == results[7].status == "UNABLE"
-    assert results[4].evidence.used == ("visual" if stamp_detected else "none")
-    if stamp_detected:
-        assert {(s.file_version_id, s.locator.kind, s.locator.page) for s in results[4].evidence.sources} == {("original-psw", "pdf_page", 1)}
+    assert results[4].evidence.used == "visual"
+    assert {(s.file_version_id, s.locator.kind, s.locator.page) for s in results[4].evidence.sources} == {("original-psw", "pdf_page", 1)}
     assert calls
     fact_sets = [set(call["response_schema"]["schema"]["properties"]) for call in calls]
     assert fact_sets[0] == {"psw_stamp_present", "psw_stamp_ends_with_company"}

@@ -16,12 +16,40 @@ from audit.clauses import read_failure
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.rule_engine.context import unable as unread_field
-from audit.models import Locator, ModelObservation
-from audit.proofs import ImageReading, OpticalField
+from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+from audit.models import FileSpan, Locator, ModelObservation, public_locator
+from audit.proofs import ClauseProof, ImageReading, OpticalField, ReadScope, ScopeDefect, Undetermined, UnreadGap
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.read import evidence_source, retain_source
 
 Presence: TypeAlias = Literal["present", "absent", "unreadable", "unknown"]
+
+
+def boolean_visual_proof(
+    *,
+    point_id: str,
+    scope_label: str,
+    reason: str,
+    requirement: str,
+    absent_observation: str,
+    rule_quote: str,
+    sources: tuple[EvidenceSource, ...],
+    prompt: str | None = None,
+    question_source: EvidenceSource | None = None,
+) -> ClauseProof:
+    """Freeze a binary question only when its answer belongs to one original location."""
+    gap = Undetermined(gap=UnreadGap(point_id=point_id, scope_label=scope_label, reason=reason, sources=sources))
+    site = question_source
+    if site is None and len({(source.file_version_id, source.locator) for source in sources}) == 1:
+        site = sources[0]
+    if site is None or isinstance(site.locator, FileSpan) or public_locator(site.locator) is None or not rule_quote.strip():
+        return ClauseProof(outcomes=(gap,))
+    # The answer establishes visual content. The frozen source only locates it.
+    visual_site = EvidenceSource(file_version_id=site.file_version_id, kind="visual", locator=site.locator)
+    when_false = ScopeDefect(point_id=point_id, requirement=requirement, observation=absent_observation, rule_quote=rule_quote, scope=ReadScope(total=1, checked=1), sources=(visual_site,))
+    question = FactQuestion(file_version_id=site.file_version_id, field=point_id, prompt=prompt or f"原件此处的{requirement}吗？", answer_type="boolean", locator=site.locator, when_false=when_false)
+    evaluation = BooleanFactEvaluation(file_version_id=site.file_version_id, facts={point_id: None}, when_false={point_id: when_false}, resolves_point=point_id, description=requirement)
+    return ClauseProof(outcomes=(gap,), fact_questions=(question,), fact_evaluation=evaluation)
 
 
 # The document object belongs to one frozen target in one run. Only immutable
@@ -168,7 +196,8 @@ class VisualObservation:
     source: EvidenceSource
 
     def matches(self, field: str, value: object) -> bool:
-        return self.source.kind == "visual" and self.field == field and self.coverage == "complete" and type(self.observed_value) is type(value) and self.observed_value == value
+        coverage_matches = self.coverage == "complete" or value is None and self.coverage in {"partial", "unreadable"}
+        return self.source.kind == "visual" and self.field == field and coverage_matches and type(self.observed_value) is type(value) and self.observed_value == value
 
 
 @dataclass(frozen=True)
@@ -247,19 +276,26 @@ class OpticalReads:
         self.supplied = supplied
         self.used: list[OpticalField] = []
 
-    def page_flag(self, name: str, pages: int, reading: VisualReading | None) -> Read[bool] | None:
-        """Only complete page observations for this field can supply a Boolean."""
+    def page_flag(self, name: str, pages: int, reading: VisualReading | None, *, include_unread: bool = False) -> Read[bool] | Unread | None:
+        """Bind a Boolean or a uniquely located unread page for this field."""
         from audit.models import PdfPage
 
         def within(loc: Locator) -> bool:
             return isinstance(loc, PdfPage) and 1 <= loc.page <= pages
 
-        observed = None
+        observed: Read[bool] | Unread | None = None
         if reading is not None:
             value = reading.values.get(name)
             if isinstance(value, bool):
                 observed = next((Read(value, source) for source in reading.witnesses(name, value) if within(source.locator) and source.file_version_id == self.version), None)
+            elif include_unread:
+                sites = [source for source in reading.witnesses(name, None) if within(source.locator) and source.file_version_id == self.version]
+                observed_locations = {item.source.locator for item in reading.observations if item.field == name}
+                if sites and len(observed_locations) == 1:
+                    observed = Unread("原件位置未证实该字段的读取值", sites[0])
         item = self.bind(name, within, observed)
+        if include_unread and isinstance(item, Unread) and item.source is not None:
+            return item
         return item if isinstance(item, Read) and isinstance(item.raw, bool) else None
 
     def bind(self, name: str, accept: Callable[[Locator], bool], observed: Read[Any] | Unread | None = None, *, version: str | None = None) -> Read[Any] | Unread:

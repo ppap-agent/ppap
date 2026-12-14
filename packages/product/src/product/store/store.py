@@ -5065,6 +5065,8 @@ class AuthStore:
 
             annotate(self, conn, principal, body)
         if read_view:
+            from .fact_answers import confirmed_results
+
             versions = {
                 str(item[1]): {"id": str(item[1]), "file_id": str(item[2]), "original_filename": item[3], "status": item[4], "content_type": item[8], "byte_size": int(item[9]), "sha256": item[10]}
                 for item in inputs
@@ -5078,7 +5080,7 @@ class AuthStore:
             }
             for vid, version in versions.items():
                 version["origin"] = public_target(sources.get(vid))
-            view = round_read_view(body, versions)
+            view = round_read_view({**body, "fact_results": confirmed_results(conn, round_id)}, versions)
             if row[8] and principal is not None:
                 reports, _updated_at = self._task_file_reports(conn, principal.tenant_id, str(row[4]), round_id, row[5], mine=str(row[12]) == principal.user_id)
                 for file in view["files"]:

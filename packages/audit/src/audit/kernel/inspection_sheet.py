@@ -10,9 +10,10 @@ from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal, quote_
 from audit.kernel.inspection_grid import Findings, locate_label, required_label
 from audit.kernel.inspection_proofs import InspectionBand, InspectionLayout
 from audit.kinds import PpapDocumentType
-from audit.proofs import ClauseProof, InSetExpect, InspectionRows, Met, ReadScope, ScopeDefect, SingleMark, StructuralPrerequisite, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, InSetExpect, InspectionRows, Met, ReadScope, ScopeDefect, SingleMark, StructuralPrerequisite, Violated
 from audit.tools.audit_ir import RawFact, Read
 from audit.tools.carrier_proofs import CarrierWorkbook, block_matching_scope, open_carrier_workbook
+from audit.tools.visual import boolean_visual_proof
 
 _DOC_TYPE = PpapDocumentType.DIMENSION_MEASUREMENT_REPORT
 
@@ -32,23 +33,27 @@ _SERIAL = "序号"
 
 def _visual_importance(query: SearchInput[SingleMark]) -> ClauseProof:
     flag = importance_visual(query.doc, query.optical)
-    sources = (flag.source,) if flag is not None else ()
-    value = flag.raw if flag is not None else None
-    rule = query.rule
+    sources = (flag.source,) if flag is not None and flag.source is not None else ()
+    value = flag.raw if isinstance(flag, Read) else None
+    quote = quote_clause(query.rule, _IMPORTANCE)
+    requirement = "重要度区分应恰好勾选一个选项"
+    absent = "原件“重要度区分”没有勾选、勾选多个或缺少该字段"
     if value is True and sources:
         return ClauseProof(outcomes=(Met(witnesses=sources, summary="原件“重要度区分”恰好勾选一个选项"),))
     if value is False and sources:
         scope = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
         defect = ScopeDefect(
             point_id="importance",
-            requirement="重要度区分应恰好勾选一个选项",
-            observation="原件“重要度区分”没有勾选、勾选多个或缺少该字段",
-            rule_quote=quote_clause(rule, _IMPORTANCE),
+            requirement=requirement,
+            observation=absent,
+            rule_quote=quote,
             scope=scope,
             sources=sources,
         )
         return ClauseProof(outcomes=(Violated(defect=defect),))
-    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="importance", scope_label=_IMPORTANCE, reason="无法确认原件“重要度区分”的勾选数量。", sources=sources)),))
+    return boolean_visual_proof(
+        point_id="importance", scope_label=_IMPORTANCE, reason="无法确认原件“重要度区分”的勾选数量。", requirement=requirement, absent_observation=absent, rule_quote=quote, sources=sources
+    )
 
 
 def inspection_layout(carrier: CarrierWorkbook, rule: str, each: InspectionRows, prerequisite: StructuralPrerequisite | None = None) -> InspectionLayout:

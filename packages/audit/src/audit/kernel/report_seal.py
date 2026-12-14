@@ -10,8 +10,9 @@ from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal, read_f
 from audit.contracts import AuditInput
 from audit.engine.checkers.pdf_presence import read_pdf_presence
 from audit.models import EvidenceSource, ExcelSheet, FileSpan
-from audit.proofs import ClauseProof, Met, ReadScope, ReportSeal, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, Met, ReadScope, ReportSeal, ScopeDefect, Violated
 from audit.tools.carrier_proofs import issue_proof
+from audit.tools.visual import boolean_visual_proof
 
 
 def report_seal(query: SearchInput[ReportSeal]) -> ClauseProof | PreparedProof:
@@ -54,7 +55,15 @@ def report_seal(query: SearchInput[ReportSeal]) -> ClauseProof | PreparedProof:
     if present is True:
         return ClauseProof(outcomes=(Met(witnesses=sources, summary="原PDF检测到实际印章"),))
     if present is None:
-        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="seal", scope_label="试验报告印章", reason="原件图片尚未核实，无法确认是否有印章。", sources=sources)),))
+        return boolean_visual_proof(
+            point_id="seal",
+            scope_label="试验报告印章",
+            reason="原件图片尚未核实，无法确认是否有印章。",
+            requirement="试验报告须有实际印章",
+            absent_observation="已检查试验报告，未检测到印章",
+            rule_quote=query.rule,
+            sources=sources,
+        )
     scope = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
     defect = ScopeDefect(
         point_id="seal", requirement="试验报告须有实际印章", observation="未找到试验报告工作表" if not sites else "已检查试验报告，未检测到印章", rule_quote=query.rule, scope=scope, sources=sources

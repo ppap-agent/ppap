@@ -1,7 +1,7 @@
 // Stitch: projects/13261964020862199279/screens/fae9ff65452e4d899ded37b452347e17
 import {useContext, useEffect, useId, useRef, useState} from 'react'
 import {createPortal} from 'react-dom'
-import {iconAnglesLeft, iconAnglesRight, iconArrowsRotate, iconFileLines, iconTableList, iconChevronLeft} from '../components/icons'
+import {iconAnglesLeft, iconAnglesRight, iconArrowsRotate, iconArrowTrendDown, iconArrowTrendUp, iconFileLines, iconTableList, iconChevronLeft} from '../components/icons'
 import {Icon} from '../components/ui/icon'
 import type {components} from '../generated/openapi'
 import {Alert, AlertDescription, AlertTitle} from '../components/ui/alert'
@@ -9,6 +9,7 @@ import {Button} from '../components/ui/button'
 import {Badge} from '../components/ui/badge'
 import {auditAddressChanged, readAuditRoute, taskAddress, writeAuditAddress} from './routes'
 import {filterChecks, reviewed as hasReview, reviewable} from './review-navigation'
+import {pairReauditTargets, previousTarget, reconciliationKeys, reconciliationLabel, type ReconciliationFilter} from './round-diff'
 import {Progress} from '../components/ui/progress'
 import {Table, TableBody, TableCell, TableHead, TableHeader, TableRow} from '../components/ui/table'
 import {CompletionNotification, type AuditNotificationAdapter} from './completion-notification'
@@ -27,7 +28,7 @@ import {hasExecutionError, subjectLabel, summarizeTask, taskSubject} from './tas
 import {displayTime} from '../helpers'
 import {FactQuestions} from './fact-questions'
 import {factMachineFindings} from './fact-answers-contract'
-import {checkStatusLabel, conclusionLabel, executionLabel, fileReportLabel, noConclusionLabel, resultLabel, resultTone, uncoveredLabel, type ResultTone} from './status-labels'
+import {checkStatusLabel, conclusionLabel, effectiveOutcome, executionLabel, fileReportLabel, noConclusionLabel, resultLabel, resultTone, uncoveredLabel, type ResultTone} from './status-labels'
 import {deepReviewNotice} from './deep-mode'
 import {AuditBasis} from './audit-basis'
 import {RoundSignoffStrip, useRoundSignoff} from './signoff'
@@ -67,9 +68,10 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
   const signoff = useRoundSignoff(task.round_id, `${task.state}:${task.package_report?.report_id ?? ''}:${task.package_report?.state ?? ''}`)
   // A re-audit is read against the round it follows; without that read the page just omits the comparison.
   useEffect(() => {
+    setPreviousFiles([])
     if (!task.predecessor_id || !readRound) return
     const controller = new AbortController()
-    void readRound(task.predecessor_id, controller.signal).then(round => {if (!controller.signal.aborted) setPreviousFiles(round.read_view?.files ?? [])}).catch(() => {})
+    void readRound(task.predecessor_id, controller.signal).then(round => {if (!controller.signal.aborted) setPreviousFiles(round.read_view?.files ?? [])}).catch(() => {if (!controller.signal.aborted) setPreviousFiles([])})
     return () => controller.abort()
   }, [task.predecessor_id, readRound])
   useEffect(() => {
@@ -86,10 +88,10 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
   }, [task.id, task.files])
   function chooseFile(id: string) {
     setSelected(id)
-    const url = new URL(location.href)
+    const url = new URL(location.href), before = url.search
     if (id) url.searchParams.set('file', id); else url.searchParams.delete('file')
-    url.searchParams.delete('clause'); url.searchParams.delete('focus')
-    writeAuditAddress(url, 'push')
+    url.searchParams.delete('clause'); url.searchParams.delete('focus'); url.searchParams.delete('checkFilter')
+    if (url.search !== before) writeAuditAddress(url, 'push')
   }
   function showReport(id: string | null) {
     setReport(id); onReportView(id !== null)
@@ -103,10 +105,11 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
   const reportAddress = (id: string) => {const url = new URL(location.href); url.searchParams.set('report', id); return url.pathname + url.search}
   const file = selected ? queue.find(row => row.file.id === selected) : undefined
   useEffect(() => {onFileOpen?.(Boolean(file)); return () => onFileOpen?.(false)}, [Boolean(file)])
-  const previousFile = file && previousFiles.find(row => row.file.id === file.file.id || row.file.id === file.replacement_of_file_version_id || row.file.file_id === file.file.file_id)
+  // A file's predecessor is only the one it is recorded to replace (or the same version); never a match by name, type or position.
+  const previousFile = file && file.match?.state !== 'reference' ? previousTarget(file, previousFiles) : undefined
   // The overview leads with what is still running and which finished items need a person.
   const itemsTotal = targets.reduce((sum, row) => sum + (row.audit?.progress.total ?? 0), 0)
-  const severity = (check: NonNullable<Task['files'][number]['audit']>['checks'][number]) => check.execution === 'failed' ? 1 : check.coverage !== 'executed' ? 3 : check.finding?.status === 'NG' ? 0 : check.finding?.status === 'ERR' ? 1 : 2
+  const severity = (check: NonNullable<Task['files'][number]['audit']>['checks'][number]) => check.execution === 'failed' ? 1 : check.coverage !== 'executed' ? 3 : effectiveOutcome(check) === 'NG' ? 0 : effectiveOutcome(check) === 'ERR' ? 1 : 2
   const issues = targets.flatMap(row => resultConsistencyError(task, row) ? [] : filterChecks(row.audit?.checks || [], '', 'attention').filter(check => ['completed', 'failed'].includes(check.execution)).map(check => ({row, check}))).sort((a, b) => severity(a.check) - severity(b.check))
   const issueLimit = 12
   const shownIssueGroups = issues.slice(0, allIssues ? issues.length : issueLimit).reduce<{row: (typeof issues)[number]['row']; items: (typeof issues)[number]['check'][]}[]>((groups, {row, check}) => {
@@ -120,7 +123,16 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
     url.searchParams.set('file', fileId); url.searchParams.set('clause', clauseId); url.searchParams.delete('focus'); url.searchParams.set('checkFilter', 'attention')
     writeAuditAddress(url, 'push')
   }
+  /** An overview count leads to the first file holding that kind of change, with the matching filter applied. */
+  function openReconciled(fileId: string, checkFilter?: ReconciliationFilter) {
+    setSelected(fileId)
+    const url = new URL(location.href)
+    url.searchParams.set('file', fileId); url.searchParams.delete('clause'); url.searchParams.delete('focus')
+    if (checkFilter) url.searchParams.set('checkFilter', checkFilter); else url.searchParams.delete('checkFilter')
+    writeAuditAddress(url, 'push')
+  }
   const running = task.state !== 'completed' && !progressIssue && itemsTotal > 0
+  const reconciliation = task.predecessor_id && previousFiles.length > 0 ? pairReauditTargets(targets, previousFiles, row => Boolean(resultConsistencyError(task, row))) : null
   const runFile = task.run?.file_version_id ? targets.find(row => row.file.id === task.run?.file_version_id) : undefined
   // The round's end, once: a short check while the results are summarized, or when this page saw the run finish.
   const [justFinished, setJustFinished] = useState(false)
@@ -138,6 +150,7 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
     {finishing ? <RunFinished/> : running && (runFile && task.run?.file_version_id && task.run.index && task.run.total
       ? <RunStatus run={{...task.run, file_version_id: task.run.file_version_id, index: task.run.index, total: task.run.total}} deep={task.deep_mode} name={runFile.file.original_filename} steps={live ? steps : undefined}/>
       : <section aria-label="审核进度" className="rounded-lg bg-card p-4"><LiveProgress label={task.deep_mode ? '正在深度审核' : '正在审核'} since={task.round_started_at} live={live}/></section>)}
+    {!running && reconciliation?.pairs.length ? <section aria-label="与上次审核对比" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-card px-4 py-3 text-sm"><h2 className="font-medium">与上次审核对比</h2>{reconciliationKeys.map(key => reconciliation[key] > 0 && reconciliation.first[key] ? <Button key={key} variant="outline" size="xs" onClick={() => openReconciled(reconciliation.first[key]!, key)}>{key === 'resolved' && <Icon icon={iconArrowTrendDown} aria-hidden="true"/>}{key === 'added' && <Icon icon={iconArrowTrendUp} aria-hidden="true"/>}<span className={`tabular-nums ${key === 'resolved' ? 'text-success' : key === 'ruleChanged' ? 'text-muted-foreground' : 'text-destructive'}`}>{reconciliationLabel[key]} {reconciliation[key]}</span></Button> : <span key={key} className="text-xs tabular-nums text-muted-foreground">{reconciliationLabel[key]} {reconciliation[key]}</span>)}{reconciliation.newFiles.length > 0 ? <Button variant="outline" size="xs" onClick={() => openReconciled(reconciliation.newFiles[0].file.id)}><span className="tabular-nums">新增文件 {reconciliation.newFiles.length}</span></Button> : <span className="text-xs tabular-nums text-muted-foreground">新增文件 0</span>}</section> : null}
     {issues.length > 0 && <div className="space-y-4">{shownIssueGroups.map(group => <section key={group.row.file.id} aria-label={group.row.file.original_filename} className="shrink-0 overflow-hidden rounded-lg border bg-card"><div className="px-4 py-3"><h2 className="min-w-0 font-medium"><FileName truncate name={group.row.file.original_filename}/></h2></div>
         <Table aria-label={`${group.row.file.original_filename} 需关注项`}><TableHeader variant="muted"><TableRow><TableHead className="w-24">结果</TableHead><TableHead className="w-20">条款</TableHead><TableHead>审核项</TableHead></TableRow></TableHeader><TableBody>{group.items.map(check => {
           const clauses = group.row.audit?.checks.map(item => item.rule_item) ?? []
@@ -145,7 +158,7 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
           const clauseNo = clauseIndex < 0 ? '—' : `第 ${clauseIndex + 1} 条`
           const clauseName = clauseIndex < 0 ? clauseLabel(clauses, check.rule_item.id) : clauses[clauseIndex].category
           const openRow = () => openIssue(group.row.file.id, check.rule_item.id)
-          return <TableRow key={check.rule_item.id} className="cursor-pointer" onClick={event => {if (!(event.target instanceof Element && event.target.closest('button'))) openRow()}}><TableCell className="align-top"><Badge shape="square" variant={check.finding?.status === 'NG' && check.coverage === 'executed' && check.execution === 'completed' ? 'destructive' : 'warning'}>{checkStatusLabel(check)}</Badge></TableCell><TableCell className="align-top" title={clauseIndex < 0 ? check.rule_item.id : undefined}><span className="tabular-nums text-muted-foreground">{clauseNo}</span></TableCell><TableCell className="whitespace-normal align-top">{/* The row is a mouse target; this button is the keyboard and screen-reader entry. */}<Button variant="link" size="sm" className="h-auto justify-start text-left whitespace-normal" title={clauseName} onClick={openRow}>{clauseName}</Button></TableCell></TableRow>
+          return <TableRow key={check.rule_item.id} className="cursor-pointer" onClick={event => {if (!(event.target instanceof Element && event.target.closest('button'))) openRow()}}><TableCell className="align-top"><Badge shape="square" variant={effectiveOutcome(check) === 'NG' && check.coverage === 'executed' && check.execution === 'completed' ? 'destructive' : 'warning'}>{checkStatusLabel(check)}</Badge></TableCell><TableCell className="align-top" title={clauseIndex < 0 ? check.rule_item.id : undefined}><span className="tabular-nums text-muted-foreground">{clauseNo}</span></TableCell><TableCell className="whitespace-normal align-top">{/* The row is a mouse target; this button is the keyboard and screen-reader entry. */}<Button variant="link" size="sm" className="h-auto justify-start text-left whitespace-normal" title={clauseName} onClick={openRow}>{clauseName}</Button></TableCell></TableRow>
         })}</TableBody></Table></section>)}
       {issues.length > issueLimit && <Button variant="link" size="sm" aria-expanded={allIssues} onClick={() => setAllIssues(value => !value)}>{allIssues ? `只看前 ${issueLimit} 项` : `查看全部 ${issues.length} 个需关注项`}</Button>}</div>}
     {!running && issues.length === 0 && <p className="text-sm text-muted-foreground">{task.state === 'completed' && !executionFailed && !progressIssue ? '没有需关注的审核项。从文件列表查看逐项结果和依据。' : '从文件列表查看各文件的状态。'}</p>}
@@ -216,13 +229,13 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
     <div hidden={report !== null} className="flex min-h-0 flex-1 flex-col max-xl:flex-none">{headerTitle ? report === null && createPortal(<div className="flex min-w-0 flex-wrap items-center justify-between gap-x-6 gap-y-1"><div className="min-w-0 space-y-1"><div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1"><h1 className={subject ? 'text-sm font-medium text-muted-foreground' : 'text-lg font-semibold'}>审核结果</h1>{subject && <><span aria-hidden="true" className="text-muted-foreground/60">/</span><p className="text-base font-semibold">{subject}</p></>}<Badge shape="square" variant={progressIssue ? 'warning' : task.state === 'completed' && executionFailed ? 'destructive' : task.state === 'completed' ? 'success' : 'info'}>{progressIssue ? '进度待确认' : task.state === 'completed' ? executionFailed ? '审核异常' : '审核完成' : '审核中'}</Badge><p role="status" className={task.state === 'completed' && !progressIssue ? 'sr-only' : 'text-xs text-muted-foreground'}>{progressIssue ? '任务进度待确认' : task.progress ? <>文件已结束 {task.progress.completed}/{task.progress.total}</> : null}</p></div><div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground"><span>{task.creator.mine ? '' : `${task.creator.name || '同事'} 发起 · `}共 {targets.length} 份 · {displayTime(task.created_at)}</span>{task.source && <a href={task.source.url} target="_blank" rel="noopener noreferrer" className="text-primary underline-offset-4 hover:underline">回到飞书项目工作项</a>}{references.length > 0 && <span>比对资料 {references.length} 份</span>}<AuditTaskEstimate task={task} progressIssue={Boolean(progressIssue)}/></div></div>{counts && !file && task.state === 'completed' && resultCounts}</div>, headerTitle) : <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b bg-card px-6 py-3"><div className="min-w-0 space-y-1"><div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1"><h1 className={subject ? 'text-sm font-medium text-muted-foreground' : 'text-lg font-semibold'}>审核结果</h1>{subject && <><span aria-hidden="true" className="text-muted-foreground/60">/</span><p className="text-base font-semibold">{subject}</p></>}<Badge shape="square" variant={progressIssue ? 'warning' : task.state === 'completed' && executionFailed ? 'destructive' : task.state === 'completed' ? 'success' : 'info'}>{progressIssue ? '进度待确认' : task.state === 'completed' ? executionFailed ? '审核异常' : '审核完成' : '审核中'}</Badge><p role="status" className={task.state === 'completed' && !progressIssue ? 'sr-only' : 'text-xs text-muted-foreground'}>{progressIssue ? '任务进度待确认' : task.progress ? <>文件已结束 {task.progress.completed}/{task.progress.total}</> : null}</p></div><div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground"><span>{task.creator.mine ? '' : `${task.creator.name || '同事'} 发起 · `}共 {targets.length} 份 · {displayTime(task.created_at)}</span>{task.source && <a href={task.source.url} target="_blank" rel="noopener noreferrer" className="text-primary underline-offset-4 hover:underline">回到飞书项目工作项</a>}{references.length > 0 && <span>比对资料 {references.length} 份</span>}<AuditTaskEstimate task={task} progressIssue={Boolean(progressIssue)}/></div></div>{(counts && !file && task.state === 'completed' || !headerActions) && <div className="flex shrink-0 flex-wrap items-center justify-end gap-3">{counts && !file && task.state === 'completed' && <div className="flex flex-wrap items-center gap-1.5"><span className="text-xs text-muted-foreground">共 {counts.items} 项</span><Badge shape="square" variant={counts.ng_count ? 'destructive' : 'outline'}>{resultLabel.NG} {counts.ng_count}</Badge>{counts.error_count > 0 && <Badge shape="square" variant="warning">{resultLabel.ERR} {counts.error_count}</Badge>}{counts.unknown_count > 0 && <Badge shape="square" variant="warning">{resultLabel.UNABLE} {counts.unknown_count}</Badge>}{counts.not_covered_count > 0 && <Badge shape="square" variant="warning">{uncoveredLabel} {counts.not_covered_count}</Badge>}<Badge shape="square" variant="success">{resultLabel.PASS} {counts.pass_count}</Badge></div>}{!headerActions && actions}</div>}</header>}
       {/* What this round stands on; its signoff status sits beside it in the same strip. */}
       <div className={file ? 'max-xl:hidden' : ''}>{task.round_id && <RoundSignoffStrip roundId={task.round_id} signoff={signoff} packageReport={{href: reportAddress('package'), open: () => showReport('package')}}><AuditBasis task={task}/></RoundSignoffStrip>}
-      {task.state === 'completed' && task.round_id && <FactQuestions key={`facts:${task.round_id}`} editable={task.can_review ?? task.creator.mine} lock={factLockOf(signoff.value)} roundId={task.round_id} files={queue.map(row => row.file)} findings={queue.flatMap(row => factMachineFindings(row.audit?.checks))}/>}</div>
+      {task.state === 'completed' && task.round_id && <FactQuestions key={`facts:${task.round_id}`} editable={task.can_review ?? task.creator.mine} lock={factLockOf(signoff.value)} onAnswered={onRead} roundId={task.round_id} files={queue.map(row => row.file)} findings={queue.flatMap(row => factMachineFindings(row.audit?.checks))}/>}</div>
       <div className="shrink-0 space-y-3 empty:hidden [&:not(:empty)]:border-b [&:not(:empty)]:px-6 [&:not(:empty)]:py-3 max-xl:[&:not(:empty)]:px-4">
       {progressIssue && <Alert variant="destructive"><AlertTitle>任务进度需要核对</AlertTitle><AlertDescription>{progressIssue} 各文件的有效依据仍保留，请重新读取审核结果。</AlertDescription></Alert>}
       {task.usage_notice && <Alert><AlertTitle>用量提示</AlertTitle><AlertDescription><p>{task.usage_notice}</p>{openSupport && <Button variant="outline" size="sm" onClick={() => openSupport({scenario: '审核用量提示', facts: [{label: '任务标识', value: task.id}, {label: '任务编号', value: task.number}, ...(task.round_id ? [{label: '审核轮次', value: task.round_id}] : []), {label: '服务提示', value: task.usage_notice!}]})}>联系支持</Button>}</AlertDescription></Alert>}{readError && <Alert variant="destructive"><AlertTitle>结果暂时无法读取</AlertTitle><AlertDescription><p>{readError} 原有结果与选择仍保留。</p><Button variant="outline" size="sm" onClick={onReadSupport}>联系支持</Button></AlertDescription></Alert>}
       </div>
       {/* Below 1280px one level at a time: the overview lists the files above it; a chosen file takes the whole width and leads back to them. */}
-      <div className={`grid min-h-0 min-w-0 flex-1 max-xl:flex-none max-xl:grid-cols-1 max-xl:auto-rows-max max-xl:overflow-visible ${listNarrow ? 'grid-cols-[3.5rem_minmax(0,1fr)]' : 'grid-cols-[20rem_minmax(0,1fr)]'}`}><aside className={`min-w-0 overflow-y-auto border-r bg-card max-xl:overflow-visible max-xl:border-r-0 max-xl:border-b ${file ? 'max-xl:hidden' : ''}`}>{listNarrow ? fileStrip : fileQueue}</aside><div className="min-w-0 overflow-y-auto max-xl:overflow-visible">{file && <div className="border-b bg-card px-4 py-2 xl:hidden"><Button variant="ghost" size="sm" className="-ml-2" onClick={() => chooseFile('')}><Icon icon={iconChevronLeft} aria-hidden="true"/>全部文件</Button></div>}{file && task.round_id ? file.match?.state === 'reference' ? <section className="min-w-0 space-y-4 p-6" aria-label="比对资料原件"><h2 className="font-semibold"><FileName name={file.file.original_filename}/></h2>{renderOriginal?.(file.file, null, task.round_id)}</section> : <AuditReviewContent onOpenIssue={openIssue} editable={task.can_review ?? task.creator.mine} reviewLock={reviewLockOf(signoff.value)} previous={previousFile?.audit ? {label: '上次审核', checks: previousFile.audit.checks} : null} key={`${task.round_id}:${file.file.id}`} file={file} roundId={task.round_id} taskId={task.id} frozenFileVersionIds={queue.map(row => row.file.id)} originals={queue.map(row => ({file_version_id: row.file.id, file: row.file, access: {state: 'allowed', reason: null}}))} renderOriginal={renderOriginal} onEditDisplay={onEditDisplay && task.creator.mine ? () => onEditDisplay(file) : undefined} facts={[{label: '创建时间', value: displayTime(task.created_at)}]}/> : overview}</div></div>
+      <div className={`grid min-h-0 min-w-0 flex-1 max-xl:flex-none max-xl:grid-cols-1 max-xl:auto-rows-max max-xl:overflow-visible ${listNarrow ? 'grid-cols-[3.5rem_minmax(0,1fr)]' : 'grid-cols-[20rem_minmax(0,1fr)]'}`}><aside className={`min-w-0 overflow-y-auto border-r bg-card max-xl:overflow-visible max-xl:border-r-0 max-xl:border-b ${file ? 'max-xl:hidden' : ''}`}>{listNarrow ? fileStrip : fileQueue}</aside><div className="min-w-0 overflow-y-auto max-xl:overflow-visible">{file && <div className="border-b bg-card px-4 py-2 xl:hidden"><Button variant="ghost" size="sm" className="-ml-2" onClick={() => chooseFile('')}><Icon icon={iconChevronLeft} aria-hidden="true"/>全部文件</Button></div>}{file && task.round_id ? file.match?.state === 'reference' ? <section className="min-w-0 space-y-4 p-6" aria-label="比对资料原件"><h2 className="font-semibold"><FileName name={file.file.original_filename}/></h2>{renderOriginal?.(file.file, null, task.round_id)}</section> : <AuditReviewContent onOpenIssue={openIssue} editable={task.can_review ?? task.creator.mine} reviewLock={reviewLockOf(signoff.value)} previous={previousFile?.audit ? {label: '上次审核', checks: previousFile.audit.checks} : null} key={`${task.round_id}:${file.file.id}`} file={file} roundId={task.round_id} taskId={task.id} unmappedReauditFile={Boolean(task.predecessor_id && previousFiles.length > 0 && !previousFile)} frozenFileVersionIds={queue.map(row => row.file.id)} originals={queue.map(row => ({file_version_id: row.file.id, file: row.file, access: {state: 'allowed', reason: null}}))} renderOriginal={renderOriginal} onEditDisplay={onEditDisplay && task.creator.mine ? () => onEditDisplay(file) : undefined} facts={[{label: '创建时间', value: displayTime(task.created_at)}]}/> : overview}</div></div>
     </div>
   </section>
 }

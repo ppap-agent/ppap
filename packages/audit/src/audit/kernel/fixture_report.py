@@ -11,6 +11,7 @@ from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal, quote_
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.models import PdfPage
 from audit.proofs import AttachmentConclusion, ClauseProof, FixtureList, Met, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.tools.audit_ir import Read
 from audit.tools.carrier_proofs import issue_proof
 from audit.tools.visual import VisualReadError, observe
 
@@ -131,7 +132,7 @@ def fixture_pdf_proof(query: SearchInput[FixtureList | AttachmentConclusion]) ->
     values = {}
     for field in fields:
         fact = query.optical.page_flag(field, pages, read)
-        if fact is not None:
+        if isinstance(fact, Read):
             values[field], witnesses[field] = fact.raw, (fact.source,)
 
     def expect(field: str, expected: bool = True) -> PointOutcome:

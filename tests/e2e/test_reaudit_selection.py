@@ -331,3 +331,259 @@ def test_the_decision_and_the_start_stay_on_screen_at_the_smallest_supported_win
     page.mouse.wheel(0, 2000)
     expect(heading).to_be_in_viewport()
     expect(start).to_be_in_viewport()
+
+
+def _reconcile_clause(version: str, clause_id: str, category: str, text: str, status: str, *, outcome: str | None = None):
+    effective = outcome or status
+    return {
+        "rule_item": {"id": clause_id, "category": category, "priority": "P0", "rule_to_check": text, "type_of_rule": "text"},
+        "execution": "completed",
+        "coverage": "executed",
+        "outcome": effective,
+        "attention": effective not in {"PASS", "NA"},
+        "review_item_key": f"{version}:rule:{clause_id}",
+        "scope": {"total": 1, "checked": 1, "unknown": 0},
+        "scope_notice": None,
+        "verification_scope": "checker_execution",
+        "evidence": [],
+        "diagnostic_actions": [],
+        "review": None,
+        "finding": {
+            "item_key": clause_id,
+            "classification": category,
+            "item": category,
+            "priority": "P0",
+            "locator": None,
+            "review": None,
+            "status": status,
+            "suggestions": "核对原件记录。",
+        },
+    }
+
+
+def _reconcile_rule(rule_id: str, title: str, checks: list[dict]) -> dict:
+    return {
+        "id": rule_id,
+        "title": title,
+        "body": {
+            "kind": "engine",
+            "type": "控制计划",
+            "rule_profile": "v3",
+            "customers": [],
+            "models": [],
+            "parts": [],
+            "rules": [row["rule_item"] for row in checks],
+        },
+    }
+
+
+def test_reaudit_reconciliation_follows_explicit_replacement_and_jumps_to_clauses():
+    r1_checks = [
+        _reconcile_clause("v1-cp", "L08:1", "控制计划阶段", "表头阶段勾选生产。", "NG"),
+        _reconcile_clause("v1-cp", "L08:2", "特殊特性控制方法", "每行特殊特性均须填写控制方法与检具。", "NG"),
+        _reconcile_clause("v1-cp", "L08:3", "抽样容量与频次", "每道检验工序写明抽样容量与频次。", "PASS"),
+        _reconcile_clause("v1-cp", "L08:4", "反应计划条款", "旧版条文要求。", "PASS"),
+    ]
+    r1_rule = _reconcile_rule("rule-r1", "控制计划规则", r1_checks)
+    v1_file = {"id": "v1-cp", "file_id": "shared-file-id", "original_filename": "10-控制计划.pdf", "status": "ready", "content_type": "application/pdf", "byte_size": 100, "sha256": None}
+    r1_round = {
+        "id": ROUND,
+        "execution": "completed",
+        "coverage": {},
+        "predecessor_id": None,
+        "source_draft_id": "task-r1",
+        "result_attempt": 1,
+        "created_at": "2026-10-20T00:00:00Z",
+        "writeback": {"available": False},
+        "case_context": {},
+        "progress": None,
+        "failure": None,
+        "inputs": [
+            {
+                "role": "target",
+                "file_id": v1_file["file_id"],
+                "file_version_id": "v1-cp",
+                "original_filename": v1_file["original_filename"],
+                "status": "ready",
+                "rule_version_id": r1_rule["id"],
+                "rule": r1_rule,
+            }
+        ],
+        "findings": [],
+        "read_view": {
+            "unassigned_findings": [],
+            "files": [
+                {
+                    "role": "target",
+                    "file": v1_file,
+                    "rule": r1_rule,
+                    "audit": {
+                        "round_id": ROUND,
+                        "file_version_id": "v1-cp",
+                        "result_attempt": 1,
+                        "rule": r1_rule,
+                        "execution": "completed",
+                        "progress": {"completed": 4, "total": 4},
+                        "failure": None,
+                        "conclusion": "NG",
+                        "counts": {"pass_count": 2, "ng_count": 2, "unknown_count": 0, "not_covered_count": 0, "error_count": 0},
+                        "checks": r1_checks,
+                        "unmapped_findings": [],
+                        "summary": {"conclusion": "NG", "text": "不符合 2 项。", "corrective_actions": [], "extended_suggestions": []},
+                        "report": {"state": "not_eligible", "report_id": None, "reason": "测试不读旧报告"},
+                    },
+                }
+            ],
+        },
+    }
+    r2_checks = [
+        _reconcile_clause("v2-cp", "L08:1", "控制计划阶段", "表头阶段勾选生产。", "PASS"),
+        _reconcile_clause("v2-cp", "L08:2", "特殊特性控制方法", "每行特殊特性均须填写控制方法与检具。", "NG"),
+        _reconcile_clause("v2-cp", "L08:3", "抽样容量与频次", "每道检验工序写明抽样容量与频次。", "NG"),
+        _reconcile_clause("v2-cp", "L08:4", "反应计划条款", "修订后条文要求立即停线隔离。", "NG"),
+    ]
+    new_checks = [_reconcile_clause("v2-new", "L13:1", "新增附表签署", "底部须有批准签字。", "NG")]
+    r2_rule = _reconcile_rule("rule-r2", "控制计划规则", r2_checks)
+    new_rule = _reconcile_rule("rule-new", "新增附表规则", new_checks)
+    r2_task = {
+        "id": "00000000-0000-4000-8000-000000000022",
+        "number": "PPAP-重审对账",
+        "creator": {"name": "测试用户", "mine": True},
+        "can_review": True,
+        "state": "completed",
+        "created_at": "2026-10-21T00:00:00Z",
+        "updated_at": "2026-10-21T00:05:00Z",
+        "source_draft_id": "00000000-0000-4000-8000-000000000022",
+        "input_revision": 1,
+        "round_id": "00000000-0000-4000-8000-000000000023",
+        "predecessor_id": ROUND,
+        "customer_preference": "UAES",
+        "completion_reason": "processed",
+        "estimated_points": 500,
+        "acceptance": {"request_id": "acc-22", "state": "accepted", "reason": None},
+        "progress": {"completed": 2, "total": 2},
+        "files": [
+            {
+                "selection": "selected",
+                "removal_reason": None,
+                "replacement_of_file_version_id": "v1-cp",
+                "file": {"id": "v2-cp", "file_id": "file-v2", "original_filename": "10-控制计划-修订版.pdf", "status": "ready", "content_type": "application/pdf", "byte_size": 120, "sha256": None},
+                "validation": {"state": "valid", "reasons": []},
+                "match": {"state": "matched", "document_type": "控制计划", "metadata": {"customer": "UAES", "model": None, "part": "支架", "part_number": "P-1"}, "rule": r2_rule, "gaps": []},
+                "audit": {
+                    "round_id": "00000000-0000-4000-8000-000000000023",
+                    "file_version_id": "v2-cp",
+                    "result_attempt": 1,
+                    "rule": r2_rule,
+                    "execution": "completed",
+                    "progress": {"completed": 4, "total": 4},
+                    "failure": None,
+                    "conclusion": "NG",
+                    "counts": {"pass_count": 1, "ng_count": 3, "unknown_count": 0, "not_covered_count": 0, "error_count": 0},
+                    "checks": r2_checks,
+                    "unmapped_findings": [],
+                    "summary": {"conclusion": "NG", "text": "不符合 3 项。", "corrective_actions": [], "extended_suggestions": []},
+                    "report": {"state": "not_eligible", "report_id": None, "reason": "测试不读报告"},
+                },
+            },
+            {
+                "selection": "selected",
+                "removal_reason": None,
+                "file": {"id": "v2-new", "file_id": "shared-file-id", "original_filename": "10-控制计划.pdf", "status": "ready", "content_type": "application/pdf", "byte_size": 90, "sha256": None},
+                "validation": {"state": "valid", "reasons": []},
+                "match": {"state": "matched", "document_type": "控制计划", "metadata": {"customer": "UAES", "model": None, "part": "支架", "part_number": "P-1"}, "rule": new_rule, "gaps": []},
+                "audit": {
+                    "round_id": "00000000-0000-4000-8000-000000000023",
+                    "file_version_id": "v2-new",
+                    "result_attempt": 1,
+                    "rule": new_rule,
+                    "execution": "completed",
+                    "progress": {"completed": 1, "total": 1},
+                    "failure": None,
+                    "conclusion": "NG",
+                    "counts": {"pass_count": 0, "ng_count": 1, "unknown_count": 0, "not_covered_count": 0, "error_count": 0},
+                    "checks": new_checks,
+                    "unmapped_findings": [],
+                    "summary": {"conclusion": "NG", "text": "不符合 1 项。", "corrective_actions": [], "extended_suggestions": []},
+                    "report": {"state": "not_eligible", "report_id": None, "reason": "测试不读报告"},
+                },
+            },
+        ],
+    }
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.set_default_timeout(5000)
+        route_api_address(page)
+
+        def api(route):
+            path = urlsplit(route.request.url).path.removeprefix("/api")
+            if path == "/public-config":
+                route.fulfill(
+                    json={
+                        "git_sha": "reaudit-reconcile",
+                        "api_url": WEB + "/api",
+                        "profile": "isolated-dev",
+                        "login": "isolated-dev",
+                        "feishu_app_id": "",
+                        "current_access": "allowed",
+                        "usage_charge_enabled": False,
+                    }
+                )
+            elif path == "/me":
+                route.fulfill(
+                    json={
+                        "display_name": "测试用户",
+                        "tenant_id": "test-tenant",
+                        "user_id": "test-user",
+                        "membership": "member",
+                        "identity": {"provider": "isolated-dev", "app_id": "test-app", "tenant_key": "test-tenant", "subject": "test-user"},
+                    }
+                )
+            elif path == "/audit-customers":
+                route.fulfill(json={"customers": [{"customer_id": "uaes", "name": "UAES", "key": "UAES", "coverage": None}], "unregistered": [], "type_names": {"控制计划": "控制计划"}})
+            elif path == "/audit-tasks":
+                route.fulfill(json={"tasks": [r2_task], "next_offset": None})
+            elif path == "/audit-tasks/" + r2_task["id"]:
+                route.fulfill(json=r2_task)
+            elif path == "/rounds/" + ROUND:
+                route.fulfill(json=r1_round)
+            elif path.endswith("/signoff"):
+                route.fulfill(json={"round_id": r2_task["round_id"], "state": "unsigned", "can_sign": False, "can_withdraw": False, "reason": None, "history": []})
+            elif path.endswith("/fact-answers"):
+                route.fulfill(json={"round_id": r2_task["round_id"], "revision": 1, "model_calls": 0, "questions": [], "answers": [], "results": []})
+            else:
+                route.fulfill(status=404, json={"error": "unexpected_request"})
+
+        page.route("**/api/**", api)
+        page.goto(WEB + "/tasks/" + r2_task["id"])
+        summary = page.get_by_role("region", name="与上次审核对比", exact=True)
+        expect(summary.get_by_role("button", name="已解决 1", exact=True)).to_be_visible()
+        expect(summary.get_by_role("button", name="仍为不符合 1", exact=True)).to_be_visible()
+        expect(summary.get_by_role("button", name="新增问题 1", exact=True)).to_be_visible()
+        expect(summary.get_by_role("button", name="条文已变更 1", exact=True)).to_be_visible()
+        expect(summary.get_by_role("button", name="新增文件 1", exact=True)).to_be_visible()
+
+        summary.get_by_role("button", name="已解决 1", exact=True).click()
+        expect(page).to_have_url(WEB + f"/tasks/{r2_task['id']}?file=v2-cp&checkFilter=resolved")
+        rows = page.get_by_role("region", name="审核项", exact=True).locator("tbody tr")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text(["控制计划阶段"])
+        expect(rows).to_contain_text(["已解决"])
+
+        page.get_by_role("region", name="与上次审核对比", exact=True).get_by_role("button", name="条文已变更 1", exact=True).click()
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text(["反应计划条款"])
+
+        # Same file_id and filename without replacement_of_file_version_id is never guessed as a replacement; switching clears the previous file's reconciliation filter.
+        page.get_by_role("navigation", name="文件队列", exact=True).get_by_role("button", name="10-控制计划.pdf", exact=True).click()
+        expect(page.get_by_role("region", name="与上次审核对比", exact=True)).to_contain_text("本轮新增文件（未与上次审核文件建立替换关联）。")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text(["新增附表签署"])
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.get_by_role("button", name="全部文件", exact=True).click()
+        expect(summary.get_by_role("button", name="已解决 1", exact=True)).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        browser.close()
