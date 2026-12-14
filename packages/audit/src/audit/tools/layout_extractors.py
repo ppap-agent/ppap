@@ -25,7 +25,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from audit.contracts import EvidenceSource
 from audit.models import ExcelCell, ExcelRange, ExcelSheet
 from audit.proofs import NonEmptyExpect
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, ReadScope, RowFilter, Unread, UnreadGap
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, ReadScope, RowFilter, Unread, UnreadGap, serial_is_data
 from audit.tools.compare import compact
 from audit.tools.row_fields import split_unit_header
 from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE
@@ -112,10 +112,30 @@ class WorksheetFacts:
         if data_type == "e":
             return Unread(f"单元格{where}是Excel错误值“{excerpt}”", source)
         if self.uncalculated(value, anchor_row, anchor_col):
-            return Unread(f"单元格{where}是尚无计算结果的公式", source)
+            return Unread("单元格是尚无计算结果的公式", source)
         if isinstance(value, str) and UNREADABLE in value:
             return Unread(f"单元格{where}机器转写看不清", self.source(anchor_row, anchor_col, f"{TRANSCRIBED}{value}"))
         return Read("" if value is None else value, source, label_source)
+
+
+def distinct_table_heading(grid: WorksheetFacts, row: int, last_col: int) -> bool:
+    """Identify a standalone history or sign-off heading after a detail-table footer."""
+    written = (text for col in range(1, last_col + 1) if (text := compact(grid.physical(row, col))))
+    return next(written, "") in {
+        "变更履历",
+        "变更履历表",
+        "更新履历",
+        "更改记录",
+        "修订历史",
+        "修订记录",
+        "修订履历",
+        "revisionhistory",
+        "changehistory",
+        "签署栏",
+        "签字栏",
+        "sign-off",
+        "signoff",
+    } and not next(written, "")
 
 
 # ── 1. select_sheets ──────────────────────────────────────────────────────────────────────────────
@@ -378,6 +398,8 @@ def _header_match(grid: WorksheetFacts, labels: Sequence[tuple[int, int, str]], 
 class IncompleteTable(UnreadGap):
     """The search did not cover the whole table, independent of unread fields in individual rows."""
 
+    structural: bool = True
+
 
 class HeaderGap(UnreadGap):
     """No unique binding of the requested columns in this layout."""
@@ -453,6 +475,15 @@ def scan_detail_rows(
     band = max(1, header_band)
     compiled = {role: (frozenset(key for alias in spec.aliases if (key := compact(alias))), tuple(key for word in spec.exclude if (key := compact(word)))) for role, spec in columns.items()}
 
+    def header_labels(row: int, col: int) -> list[tuple[int, int, str]]:
+        labels: list[tuple[int, int, str]] = []
+        for index in range(row, row + band):
+            anchor_row, anchor_col = grid.anchor(index, col)
+            text = grid.text(index, col)
+            if text.strip() and not any(label[:2] == (anchor_row, anchor_col) for label in labels):
+                labels.append((anchor_row, anchor_col, text))
+        return labels
+
     # One candidate header start row at a time; every column is matched by its own label and, under a merged parent, parent plus own.
     best: tuple[tuple[bool, int, int], int, dict[str, dict[tuple[int, int], tuple[int, str, str | None]]]] | None = None
     for start in range(1, min(grid.max_row, header_max_row) + 1):
@@ -460,12 +491,7 @@ def scan_detail_rows(
             break
         found: dict[str, dict[tuple[int, int], tuple[int, str, str | None]]] = {role: {} for role in columns}
         for col in range(1, last_col + 1):
-            labels: list[tuple[int, int, str]] = []
-            for row in range(start, start + band):
-                anchor_row, anchor_col = grid.anchor(row, col)
-                text = grid.text(row, col)
-                if text.strip() and not any(label[:2] == (anchor_row, anchor_col) for label in labels):
-                    labels.append((anchor_row, anchor_col, text))
+            labels = header_labels(start, col)
             if not labels:
                 continue
             for role, spec in columns.items():
@@ -521,26 +547,88 @@ def scan_detail_rows(
     stops = tuple(key for token in stop_tokens if (key := compact(token)))
     inherit = frozenset(inherit_merged)
     anchors = [bound[role].col for role in anchor_columns if role in bound]
+    bound_columns = tuple(dict.fromkeys(column.col for column in bound.values()))
     units = {role: (column.unit, column.header) for role, column in bound.items() if column.unit is not None}
+
+    def repeated_header(row: int) -> bool:
+        if len(bound_columns) < 2 or row + band - 1 > last_row:
+            return False
+        matches = {}
+        for role, column in bound.items():
+            labels = header_labels(row, column.col)
+            if labels and labels[0][0] == row and _header_match(grid, labels, columns[role], *compiled[role])[0]:
+                matches[role] = labels[-1][:2]
+        return len(set(matches.values())) >= 2 and (bool(required_columns) and all(role in matches for role in required_columns) or (not anchors or any(role in matches for role in anchor_columns)))
+
+    def leading_text(row: int) -> str:
+        return next((compact(value) for col in range(1, last_col + 1) if not _blank(value := grid.physical(row, col))), "")
 
     def stops_here(row: int) -> bool:
         if stop_before_field is not None:
             # A section label sits before the bound field. The same words inside its data cell remain a value.
             field = bound.get(stop_before_field)
             return field is not None and next((compact(value) for col in range(1, field.col) if not _blank(value := grid.physical(row, col))), "") in stops
-        first = next((_text(grid.physical(row, col)) for col in range(1, last_col + 1) if not _blank(grid.physical(row, col))), "")
-        texts = [first, *(_text(grid.physical(row, col)) for col in anchors)]
-        return any(key.startswith(token) for key in (compact(text) for text in texts) if key for token in stops)
+        keys = [grid.physical(row, col) for col in anchors]
+        if any(compact(key).startswith(stops) for key in keys):
+            return True
+        if not leading_text(row).startswith(stops):
+            return False
+        if any(serial_is_data(key) for key in keys):
+            return False
+        return not ((row_filter is None or row_filter.criterion != "numbered") and any(not _blank(key) for key in keys) and sum(grid.is_filled(row, col) for col in bound_columns) >= 2)
+
+    def after_stop(row: int) -> tuple[int | None, UnreadGap | None]:
+        unclassified = False
+        end = last_row
+        for following in range(row + 1, last_row + 1):
+            if repeated_header(following):
+                return following, None
+            if distinct_table_heading(grid, following, last_col):
+                end = following - 1
+                break
+            if not unclassified:
+                keys = [grid.read(following, col) for col in anchors]
+                unread_key = any(isinstance(key, Unread) for key in keys)
+                active_key = any(isinstance(key, Read) and not _blank(key.raw) for key in keys)
+                unclassified = (
+                    unread_key
+                    and any(grid.is_filled(following, col) for col in bound_columns if col not in anchors)
+                    or active_key
+                    and any(isinstance(grid.read(following, col), Unread) for col in bound_columns)
+                )
+        if not unclassified:
+            return None, None
+        return None, IncompleteTable(
+            point_id=f"{title}!表尾未闭合",
+            scope_label="表尾后续区域",
+            reason="结束标记之后仍有无法核实的明细行",
+            sources=(grid.region(row + 1, 1, end, last_col),),
+        )
 
     detail: list[DetailRow] = []
     gaps: list[UnreadGap] = []
     checked = 0
     scanned = data_start - 1
+    skip_until = data_start
     for row in range(data_start, last_row + 1):
+        if row < skip_until:
+            continue
         if stop_after_empty is not None and row - (detail[-1].row_index if detail else data_start - 1) > stop_after_empty:
             break
         scanned = row
+        if repeated_header(row):
+            skip_until = row + band
+            scanned = skip_until - 1
+            continue
         if stops and stops_here(row):
+            if stop_after_empty is None:
+                resume, gap = after_stop(row)
+                if gap is not None:
+                    gaps.append(gap)
+                if resume is not None:
+                    skip_until = resume + band
+                    scanned = skip_until - 1
+                    continue
             scanned = row - 1
             break
         if all((row, column.col) not in grid.merges and _blank(grid.physical(row, column.col)) and not grid.uncalculated(None, row, column.col) for column in bound.values()):

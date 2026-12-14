@@ -1067,6 +1067,32 @@ def proof_source(fid, ref, excerpt=""):
     return {**cell(fid, ref, excerpt), "kind": "structure"}
 
 
+def test_contiguous_uncomputed_formulas_have_one_sqe_check(tmp_path):
+    from audit.checkers.li.L02.checker import clause_6
+    from audit.presets import preset_clause_text
+    from documents.original import Original
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "试验项目"
+    sheet.append(["序号", "试验项目", "实际试验结果"])
+    for serial in range(1, 21):
+        sheet.append([serial, "强度", "=1+1"])
+    path = tmp_path / "DVP.xlsx"
+    workbook.save(path)
+    workbook.close()
+    item = clause_6(Original("dvp", path))
+    assert item.status == "UNABLE" and item.proof is not None
+    sources = [source.model_dump(mode="json") for source in item.proof.cited_sources()]
+    points = [point.model_dump(mode="json") for point in item.proof.proof_points()]
+    rule = (clause_6.identifier, preset_clause_text("理想", clause_6.identifier))
+    round = proved(frozen([target("dvp", "零部件设计验证计划和报告", [rule])], [result("dvp", rule[0], item.status, sources=sources, points=points)]))
+    built = opinion(round, [file_row("dvp", path.name, "零部件设计验证计划和报告")], customer="li")
+    (check,) = built.sheet.checks
+    assert check.number == "1-S1" and "C2:C21" in check.location and "共20处" in check.check
+
+
 def test_msa_batch_list_selection_is_asked_once_beside_an_independent_reread(tmp_path):
     from audit.checkers.uaes.U05.checker import clause_6
     from audit.contracts import AuditInput, GroupContextInput
@@ -1204,7 +1230,7 @@ def test_a_resolved_dependent_waits_on_its_prerequisite_and_an_unresolved_one_st
     assert [check.check for check in loose.sheet.checks] == ["前提尚未确认，本项暂不能完成核对；前提明确后重新检查本项。"]
 
 
-@pytest.mark.parametrize(("report_number", "supplier_count", "review_count"), [("T-1", 1, 0), (None, 2, 0), ("=1+1", 1, 2)])
+@pytest.mark.parametrize(("report_number", "supplier_count", "review_count"), [("T-1", 1, 0), (None, 2, 0), ("=1+1", 1, 1)])
 def test_dvp_structure_fix_names_all_rechecks_and_keeps_other_sheet_results(tmp_path, report_number, supplier_count, review_count):
     from audit.checker_lib.dvp import DVPR_COLUMNS
     from audit.checkers.li.L02 import checker

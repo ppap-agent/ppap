@@ -6,13 +6,14 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache, lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
+from openpyxl.utils.cell import coordinate_to_tuple
 from pydantic import ValidationError
 
 from audit.contracts import AuditResultItem, EvidenceSource, GroupContextInput, proof_result_fields, reviewed_finding_reason
@@ -52,6 +53,7 @@ from audit.proofs import (
     outcome_sources,
 )
 from audit.tools.compare import FieldLabel, compact, inline_field_value
+from audit.tools.unread_regions import aggregate_unread_gaps, independent_gap_ids, locator_covers, source_covers
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 _ENTRYPOINT = re.compile(r"^[a-zA-Z_]\w*:[a-zA-Z_]\w*$")
@@ -693,6 +695,7 @@ def _review_gap_errors(
     targets: Mapping[str, TargetCheckpoint],
     relations: Mapping[str, RelationCheckpoint],
     originals: Mapping[EvidenceSource, str],
+    read: Callable[[str, Locator], str | None] | None,
 ) -> list[str]:
     """A gap must concern an obligation of this clause and its own original inputs."""
     gaps = [p for p in proof.proof_points() if isinstance(p, (UnreadGap, RuleGap, BlockedGap))]
@@ -708,6 +711,8 @@ def _review_gap_errors(
         inputs[pair.point_id] = {pair.left_source.location_key: pair.left_value, pair.right_source.location_key: pair.right_value}
     target_slots = {key: c.location_key for key, c in targets.items()}
     frozen_points = baseline.proof_points()
+    independent = independent_gap_ids(baseline)
+    frozen_unread = [(point, ids) for point in frozen_points if isinstance(point, UnreadGap) and point.point_id not in independent and (ids := _gap_covered_target_ids(point, targets))]
     checkpoint_slots = set(target_slots.values()).union(*(set(fields) for fields in inputs.values()))
     other_slots = {s.location_key for s in baseline.cited_sources()} - checkpoint_slots
     # A clarification may question what a readable value means. In a composition
@@ -727,6 +732,17 @@ def _review_gap_errors(
         if baseline.status != "PASS":
             witness_slots.update(other_slots)
 
+    def frozen_region(source: EvidenceSource, regions: Iterable[EvidenceSource], covered: frozenset[str]) -> bool:
+        if any(source_covers(outer, source) for outer in regions):
+            return True
+        if not isinstance(area := source.locator, ExcelRange):
+            return False
+        # A narrower rectangular gap can span two previously separate regions.
+        top, left = coordinate_to_tuple(area.start)
+        bottom, right = coordinate_to_tuple(area.end)
+        sites = {check.locator for key in covered if isinstance((check := targets[key]).locator, ExcelCell) and _source_covers_checkpoint(source, check)}
+        return len(sites) == (bottom - top + 1) * (right - left + 1)
+
     errors = []
     for gap in gaps:
         if gap in frozen_points:
@@ -739,6 +755,31 @@ def _review_gap_errors(
         if key not in inputs:
             # A mixed clause may include a separate visual or scope obligation.
             if isinstance(gap, UnreadGap):
+                covered = _gap_covered_target_ids(gap, targets)
+                matching = [(old, ids) for old, ids in frozen_unread if old.merge_scope == gap.merge_scope and old.reason == gap.reason and covered & ids]
+                if (
+                    covered
+                    and covered <= {cid for _, ids in matching for cid in ids}
+                    and all(frozen_region(source, (outer for old, _ in matching for outer in old.sources), covered) for source in gap.sources)
+                ):
+                    for cid in covered:
+                        check = targets[cid]
+                        version, kind, locator = check.location_key
+                        if kind != "structure" or not _scalar_location(locator):
+                            continue
+                        original = originals.get(EvidenceSource(file_version_id=version, kind="structure", locator=locator))
+                        if original is None and read is not None:
+                            try:
+                                original = read(version, locator)
+                            except (OSError, ValueError):
+                                original = None
+                        if (
+                            original is not None
+                            and (value := _field_value(original, check.inline_label)) is not None
+                            and (not isinstance(check.expect, BoundsCriterion) or check.expect.evaluate(value) is not None)
+                        ):
+                            errors.append("checkpoint_readable")
+                    continue
                 sites = {s.location_key for s in gap.sources}
                 if not sites or not sites <= witness_slots - checkpoint_slots:
                     errors.append("unbound_review_obligation")
@@ -774,14 +815,55 @@ def _review_gap_errors(
     return errors
 
 
-def _gap_has_checkpoint(gap: UnreadGap, targets: Mapping[str, TargetCheckpoint], relations: Mapping[str, RelationCheckpoint]) -> bool:
+def _source_covers_checkpoint(source: EvidenceSource, check: TargetCheckpoint) -> bool:
+    return source.file_version_id == check.file_version_id and source.kind == check.source_kind and locator_covers(source.locator, check.locator)
+
+
+def _gap_covered_target_ids(gap: UnreadGap, targets: Mapping[str, TargetCheckpoint]) -> frozenset[str]:
+    if gap.structural or not gap.sources:
+        return frozenset()
     if check := targets.get(gap.point_id):
         locations = {check.location_key, *(s.location_key for s in check.supporting_sources())}
-    elif pair := relations.get(gap.point_id):
+        return frozenset((gap.point_id,)) if all(s.location_key in locations for s in gap.sources) else frozenset()
+    covered: set[str] = set()
+    for source in gap.sources:
+        members = {key for key, c in targets.items() if _source_covers_checkpoint(source, c)}
+        if not members:
+            return frozenset()
+        covered.update(members)
+    return frozenset(covered)
+
+
+def _gap_has_checkpoint(gap: UnreadGap, targets: Mapping[str, TargetCheckpoint], relations: Mapping[str, RelationCheckpoint]) -> bool:
+    if pair := relations.get(gap.point_id):
         locations = {pair.left_source.location_key, pair.right_source.location_key}
-    else:
-        return False
-    return all(s.location_key in locations for s in gap.sources)
+        return all(s.location_key in locations for s in gap.sources)
+    return bool(_gap_covered_target_ids(gap, targets))
+
+
+def _pending_targets(gap: UnreadGap, remaining: Collection[str], targets: Mapping[str, TargetCheckpoint]) -> tuple[UnreadGap, ...]:
+    return tuple(
+        UnreadGap(
+            point_id=key,
+            scope_label=check.field,
+            reason=gap.reason,
+            sources=(EvidenceSource(file_version_id=check.file_version_id, kind=check.source_kind, locator=check.locator),),
+            merge_scope=check.merge_scope,
+        )
+        for key, check in targets.items()
+        if key in remaining
+    )
+
+
+def _coverage_unit(check: TargetCheckpoint) -> tuple[object, ...]:
+    loc = check.locator
+    if isinstance(loc, ExcelCell):
+        return check.file_version_id, loc.sheet, coordinate_to_tuple(loc.cell)[0]
+    if isinstance(loc, PdfCell):
+        return check.file_version_id, loc.page, loc.row
+    if isinstance(loc, WordCell):
+        return check.file_version_id, loc.table, loc.row
+    return check.location_key
 
 
 def _review_coverage(
@@ -797,23 +879,44 @@ def _review_coverage(
     witnesses = {s.location_key for outcome in proposed.outcomes if isinstance(outcome, (Met, NotApplicable, Violated)) for s in outcome_sources(outcome)}
     points = proposed.proof_points()
     pending_ids = {p.point_id for p in points if isinstance(p, (UnreadGap, RuleGap, BlockedGap))}
-    closed = {key: sites for key, sites in obligations.items() if key not in pending_ids and sites <= witnesses}
-
-    gaps = tuple(p for p in baseline.proof_points() if isinstance(p, UnreadGap))
-    bound = {g for g in gaps if _gap_has_checkpoint(g, targets, relations)}
-    resolved = {g for g in bound if g.point_id in closed}
-    covered = all(g in points or g in resolved or (g in bound and g.point_id in pending_ids) for g in gaps)
-
     frozen = baseline.scope
+    independent = independent_gap_ids(baseline)
+    current = tuple(dict.fromkeys((*(p for p in points if isinstance(p, UnreadGap)), *(proposed.scope.unread if proposed.scope else ()))))
+    gaps = tuple(dict.fromkeys((*(p for p in baseline.proof_points() if isinstance(p, UnreadGap)), *(frozen.unread if frozen else ()))))
+    bindings = {g: _gap_covered_target_ids(g, targets) for g in (*gaps, *current) if g.point_id not in independent}
+    pending = {key for gap in current for key in bindings.get(gap, ())}
+    closed = {key: sites for key, sites in obligations.items() if key not in pending_ids and key not in pending and sites <= witnesses}
+    covered = all(
+        gap in current
+        or (gap.point_id in relations and _gap_has_checkpoint(gap, targets, relations) and (gap.point_id in closed or gap.point_id in pending_ids))
+        or ((ids := bindings.get(gap)) is not None and bool(ids) and ids <= closed.keys() | pending)
+        for gap in gaps
+    )
     if frozen is None:
         if proposed.scope is None:
             return None, covered
         # Without a search receipt the only enumerable sites are the program's frozen operands.
         sites = {site for group in obligations.values() for site in group}
         return ReadScope(total=len(sites), checked=len(sites & witnesses)), covered
-    remaining = tuple(g for g in frozen.unread if g not in resolved)
-    completed = {closed[g.point_id] for g in frozen.unread if g in resolved}
-    return frozen.model_copy(update={"checked": min(frozen.total, frozen.checked + len(completed)), "unread": remaining}), covered
+    remaining: list[UnreadGap] = []
+    units: dict[tuple[object, ...], set[str]] = {}
+    for gap in frozen.unread:
+        if ids := bindings.get(gap):
+            for key in ids:
+                units.setdefault(_coverage_unit(targets[key]), set()).add(key)
+            if ids.isdisjoint(closed):
+                remaining.append(gap)
+            elif outstanding := ids - closed.keys():
+                remaining.extend(_pending_targets(gap, outstanding, targets))
+        elif gap.point_id in relations and _gap_has_checkpoint(gap, targets, relations):
+            units.setdefault(tuple(obligations[gap.point_id]), set()).add(gap.point_id)
+            if gap.point_id not in closed:
+                remaining.append(gap)
+        else:
+            remaining.append(gap)
+    completed = sum(keys <= closed.keys() for keys in units.values())
+    scope = frozen.model_copy(update={"checked": min(frozen.total, frozen.checked + completed), "unread": tuple(dict.fromkeys(remaining))})
+    return aggregate_unread_gaps(proposed.model_copy(update={"scope": scope})).scope, covered
 
 
 class ScalarObservation(Artifact):
@@ -859,6 +962,15 @@ def review_observations(
 
     outcomes: list[PointOutcome] = []
     replaced: set[tuple[str, str, Locator]] = set()
+    independent = independent_gap_ids(baseline) | relations.keys()
+
+    def residual(gap: UnreadGap) -> tuple[UnreadGap, ...]:
+        if gap.point_id in independent:
+            return () if gap.point_id in changed else (gap,)
+        covered = _gap_covered_target_ids(gap, targets)
+        remaining = covered - changed
+        return (gap,) if remaining == covered else _pending_targets(gap, remaining, targets)
+
     for observation in observations:
         key = observation.point_id
         if isinstance(observation, ScalarObservation) and key in targets and key not in relations:
@@ -905,9 +1017,14 @@ def review_observations(
         elif isinstance(prior, Violated):
             if prior.defect.point_id not in changed:
                 outcomes.append(prior)
+        elif isinstance(prior.gap, UnreadGap):
+            outcomes.extend(Undetermined(gap=gap) for gap in residual(prior.gap))
         elif prior.gap.point_id not in changed:
             outcomes.append(prior)
-    proof = baseline.model_copy(update={"outcomes": tuple(outcomes), "notes": (), "scope": None})
+    pending_scope = baseline.scope
+    if pending_scope is not None:
+        pending_scope = pending_scope.model_copy(update={"unread": tuple(dict.fromkeys(part for gap in pending_scope.unread for part in residual(gap)))})
+    proof = aggregate_unread_gaps(baseline.model_copy(update={"outcomes": tuple(outcomes), "notes": (), "scope": pending_scope}))
     scope, covered = _review_coverage(baseline, proof, targets, relations)
     if not covered:
         raise ValueError("unresolved_review_obligation")
@@ -1120,10 +1237,14 @@ class ProofChecker:
                         inputs = (doc, GroupContextInput())
                 if inputs is None:
                     errors.append("table_original_required" if table else "search_original_required")
-                elif (derived := verify_plan(field_criteria, inputs[0], inputs[1], rule_text, proof)) is None:
-                    errors.append("selected_field_mismatch" if table else "search_evidence_mismatch")
                 else:
-                    proof = derived
+                    derived = verify_plan(field_criteria, inputs[0], inputs[1], rule_text, review_of) if review_of is not None else None
+                    if derived is None:
+                        derived = verify_plan(field_criteria, inputs[0], inputs[1], rule_text, proof)
+                    if derived is None:
+                        errors.append("selected_field_mismatch" if table else "search_evidence_mismatch")
+                    elif review_of is None:
+                        proof = derived
             field_criteria = declared_fields(field_criteria)
         declarations = {field: value if isinstance(value, tuple) else (value,) for field, value in field_criteria.items()} if field_criteria is not None else None
         if declarations is not None:
@@ -1154,8 +1275,12 @@ class ProofChecker:
             if not (by_id or relation_by_id) or any(isinstance(p, UnreadGap) and not _gap_has_checkpoint(p, by_id, relation_by_id) for p in baseline_points):
                 errors.append("unbound_review_obligation")
         if review_of is not None:
-            errors.extend(_review_gap_errors(proof, review_of, by_id, relation_by_id, originals_by_source))
+            errors.extend(_review_gap_errors(proof, review_of, by_id, relation_by_id, originals_by_source, text_reader))
         reported_points = {p.point_id for p in points if isinstance(p, (TargetDefect, UnreadGap, RuleGap, BlockedGap))}
+        independent = independent_gap_ids(proof) | relation_by_id.keys()
+        for point in points:
+            if isinstance(point, UnreadGap) and point.point_id not in independent:
+                reported_points.update(_gap_covered_target_ids(point, by_id))
         # A new gap cannot discharge an existing counterexample. Re-read the same operand
         # and require a satisfying witness before retiring that defect.
         if review_of is not None and proof.status == "UNABLE":
@@ -1325,6 +1450,7 @@ def _validate_proof_result(
     rule_text: str,
     field_criteria: BoundObligation,
     text_reader: Callable[[str, Locator], str | None] | None,
+    review_of: ClauseProof | None = None,
 ) -> list[str]:
     references = {target.file_version_id}
     try:
@@ -1334,7 +1460,13 @@ def _validate_proof_result(
         return sorted(references)
 
     checked = ProofChecker.verify_clause_proof(
-        proof, target_version=target.file_version_id, allowed_versions=originals.keys(), rule_text=rule_text, text_reader=text_reader, field_criteria=field_criteria
+        proof,
+        target_version=target.file_version_id,
+        allowed_versions=originals.keys(),
+        rule_text=rule_text,
+        text_reader=text_reader,
+        review_of=review_of,
+        field_criteria=field_criteria,
     )
     if checked.proof is None:
         _failed_proof(data)
@@ -1362,6 +1494,7 @@ def validate_finding(
     originals: Mapping[str, FrozenInput],
     text_reader: Callable[[str, Locator], str | None] | None,
     clause_field_criteria: Mapping[str, BoundObligation],
+    review_of: ClauseProof | None = None,
 ) -> dict:
     """Recompute a single bound finding. The caller owns batch coverage."""
     data = raw.model_dump(mode="json") if isinstance(raw, AuditResultItem) else dict(raw)
@@ -1377,7 +1510,15 @@ def validate_finding(
     if data.get("proof") is not None:
         if clause not in clause_field_criteria:
             raise ValueError("checker_obligation_mismatch")
-        references = _validate_proof_result(data, target=target, originals=originals, rule_text=rule_text, text_reader=text_reader, field_criteria=clause_field_criteria[clause])
+        references = _validate_proof_result(
+            data,
+            target=target,
+            originals=originals,
+            rule_text=rule_text,
+            text_reader=text_reader,
+            field_criteria=clause_field_criteria[clause],
+            review_of=review_of,
+        )
     else:
         references = data.get("evidence_file_version_ids", [target.file_version_id])
     if not isinstance(references, (list, tuple)) or not references or any(value not in originals for value in references) or len(references) != len(set(references)):

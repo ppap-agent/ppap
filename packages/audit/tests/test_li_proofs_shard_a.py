@@ -331,13 +331,13 @@ def test_approval_checks_the_full_supplier_list(tmp_path, layout):
     assert (defect.source.locator.sheet, defect.source.locator.cell, defect.actual) == (*expected, "N")
 
 
-@pytest.mark.parametrize("footer", ["注：以下是说明", "供应商负责工程师签字："])
-def test_approval_skips_a_repeated_header_and_stops_at_the_footer(tmp_path, footer):
+@pytest.mark.parametrize(("divider", "status", "cells"), [("注：以下是说明", "NG", ["M2", "M5"]), ("供应商负责工程师签字：", "PASS", ["M2"])])
+def test_approval_skips_a_repeated_header_and_distinguishes_notes_from_signature(tmp_path, divider, status, cells):
     book = Workbook()
     _supplier(book, 0)
     sheet = book.active
     sheet.append([cell.value for cell in sheet[1]])
-    sheet.append([None, footer])
+    sheet.append([None, divider])
     sheet.append([cell.value for cell in sheet[2]])
     sheet["M5"] = "N"
     history = book.copy_worksheet(sheet)
@@ -352,8 +352,8 @@ def test_approval_skips_a_repeated_header_and_stops_at_the_footer(tmp_path, foot
 
     rule = next(r for r in leaf_rules("理想", "L04")["rules"] if r["id"] == "L04:4")
     proof = _proof(Original("original", path), "L04:4", rule["rule_to_check"])
-    assert proof.status == "PASS"
-    assert [(check.locator.sheet, check.locator.cell) for check in proof.target_checks] == [("分供清单", "M2")]
+    assert proof.status == status
+    assert [(check.locator.sheet, check.locator.cell) for check in proof.target_checks] == [("分供清单", cell) for cell in cells]
 
 
 def test_capacity_proof_keeps_a_known_failure_with_an_unread_formula(tmp_path):

@@ -36,6 +36,11 @@ if TYPE_CHECKING:
 MergeScope = Literal["clause", "file", "batch"]
 
 
+class UnreadRegion(Artifact):
+    count: int = Field(ge=1, strict=True)
+    labels: tuple[_Text, ...]
+
+
 class UnreadGap(Artifact):
     kind: Literal["unread_gap"] = "unread_gap"
     point_id: _Text
@@ -43,6 +48,8 @@ class UnreadGap(Artifact):
     scope_label: _Text
     reason: _Text
     sources: tuple[EvidenceSource, ...] = ()
+    structural: bool = Field(default=False, exclude_if=lambda value: not value)
+    region: UnreadRegion | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ReadScope(Artifact):
@@ -889,9 +896,19 @@ class ClauseProof(Artifact):
         fields = (source for check in self.target_checks for source in check.supporting_sources())
         return (*operands, *fields)
 
+    def _cited_scope_gaps(self) -> tuple[UnreadGap, ...]:
+        if self.scope is None or not self.scope.unread:
+            return ()
+        from audit.tools.unread_regions import redundant_scope_gaps
+
+        redundant = redundant_scope_gaps(self)
+        return tuple(gap for gap in self.scope.unread if gap not in redundant)
+
     def cited_sources(self) -> tuple[EvidenceSource, ...]:
         sources = (source for outcome in self.outcomes for source in outcome_sources(outcome))
-        return tuple(dict.fromkeys((*sources, *self._comparison_sources(), *_scope_sources(self.scope))))
+        searched = self.scope.searched_sources if self.scope is not None else ()
+        scope_gaps = (source for gap in self._cited_scope_gaps() for source in gap.sources)
+        return tuple(dict.fromkeys((*sources, *self._comparison_sources(), *searched, *scope_gaps)))
 
     def displayed_error_sources(self) -> set[EvidenceSource]:
         """An exact Excel error can document a search or a defect, never a measured value."""
@@ -930,7 +947,7 @@ class ClauseProof(Artifact):
         points: list[ProofPoint] = [outcome.defect if isinstance(outcome, Violated) else outcome.gap for outcome in self.outcomes if isinstance(outcome, (Violated, Undetermined))]
         if self.scope is not None and self.scope.unread:
             seen = {point.point_id for point in points}
-            for gap in self.scope.unread:
+            for gap in self._cited_scope_gaps():
                 if gap.point_id not in seen:
                     points.append(gap)
                     seen.add(gap.point_id)

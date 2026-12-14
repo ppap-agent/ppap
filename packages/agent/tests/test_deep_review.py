@@ -2088,3 +2088,38 @@ def test_genuine_part_number_alone_cannot_establish_an_unrelated_obligation(tmp_
     now = datetime.now()
     checked = _validate_output(snapshot, proposed, reader=OriginalReader(snapshot, sources, tmp_path, audit_at=now), criteria=_host_criteria(snapshot, programs, now))
     assert checked["findings"][0]["status"] == "ERR"
+
+
+@pytest.mark.parametrize(("last_value", "expected_status"), [("合格", "PASS"), ("不合格", "NG")])
+def test_bound_report_regional_formula_gap_resolves_through_guest_and_host_deep_review(tmp_path, monkeypatch, last_value, expected_status):
+    from datetime import datetime
+
+    from agent.deep_review import ClauseReview, DeepReview, check_review, merge_reviews
+    from agent.execution.audit_runtime import _host_criteria, _validate_output, run_audit
+    from audit.checker_core import ScalarObservation
+    from audit.proofs import ClauseProof
+
+    rows = [["序号", "试验项目", "实际试验结果"], *[[i, f"项目{i}", "=1+1"] for i in range(1, 6)]]
+    snapshot, sources, programs = frozen_sheet("li/L02", "L02:6", "试验项目", rows)
+    now = datetime.now()
+    reader = OriginalReader(snapshot, sources, tmp_path, audit_at=now)
+    criteria = _host_criteria(snapshot, programs, now)
+    validated = _validate_output(snapshot, run_audit(snapshot, sources, programs), reader=reader, criteria=criteria)
+    finding = validated["findings"][0]
+    assert finding["status"] == "UNABLE"
+    baseline = ClauseProof.model_validate(finding["proof"])
+    assert len(baseline.proof_points()) == 1 and len(baseline.target_checks) == 5
+
+    computed = {f"C{row}": (last_value if row == 6 else "合格") for row in range(2, 7)}
+    base_call = OriginalReader.__call__
+    monkeypatch.setattr(OriginalReader, "__call__", lambda self, version, locator: computed.get(getattr(locator, "cell", ""), base_call(self, version, locator)))
+
+    observations = [ScalarObservation(point_id=check.point_id, excerpt=computed[check.locator.cell]) for check in baseline.target_checks]
+    proposal = DeepReview(file_version_id="file-a", reviews=[ClauseReview(clause_id="L02:6", decision="corrected", reason="已计算各行公式结果", observations=observations)])
+    guest_records = check_review(proposal, target=snapshot.targets[0], program={"L02:6": finding}, reader=reader, unavailable=frozenset(), send_delta=True)
+    assert guest_records[0]["decision"] == "corrected"
+
+    merged, states, records = merge_reviews(snapshot, validated, {"file-a": {"state": "completed", "reviews": guest_records}}, reader, criteria=criteria)
+    assert states["file-a"] == {"state": "completed"}
+    assert records[("file-a", "L02:6")]["decision"] == "corrected"
+    assert merged["findings"][0]["status"] == expected_status

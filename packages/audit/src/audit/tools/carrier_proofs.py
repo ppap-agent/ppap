@@ -122,6 +122,7 @@ from audit.tools.layout_extractors import (
     MissingTableHeader,
     WorksheetFacts,
     bind_fields,
+    distinct_table_heading,
     header_failure,
     observe_checkbox,
     scan_detail_rows,
@@ -130,6 +131,7 @@ from audit.tools.layout_extractors import (
 from audit.tools.measurement_formula import ScoreOperands
 from audit.tools.row_calculation import Ratio, RoundedProduct, number
 from audit.tools.scan_transcription import UNREADABLE, Manifest, page_span, readable_pdf, unread_scan_pages
+from audit.tools.unread_regions import aggregate_unread_gaps
 from audit.tools.visual import VisualReading
 
 _T = TypeVar("_T")
@@ -1063,7 +1065,7 @@ def _detail_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layou
             )
             continue
         for issue in table.incomplete:
-            failures.append(undetermined_unread(carrier, point_id=f"{sheet.title}/{issue.scope_label}", scope_label=issue.scope_label, reason=issue.reason, sources=issue.sources))
+            failures.append(undetermined_unread(carrier, point_id=f"{sheet.title}/{issue.scope_label}", scope_label=issue.scope_label, reason=issue.reason, sources=issue.sources, structural=True))
         if carrier.source_format == "pdf":
             labels: dict[str, Read[Any] | Unread] = {}
             for role in required:
@@ -1073,7 +1075,7 @@ def _detail_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layou
             band = DetailBand(sheet, band.header, band.columns, band.key_labels, labels)
         bands.append(band)
     for gap, area in incomplete:
-        failures.append(undetermined_unread(carrier, point_id=gap.point_id, scope_label=layout.title, reason=gap.reason, sources=area))
+        failures.append(undetermined_unread(carrier, point_id=gap.point_id, scope_label=layout.title, reason=gap.reason, sources=area, structural=gap.structural))
     if not bands and not failures:
         failures.append(
             violated_scope(carrier, point_id=layout.title, requirement=f"应提供{layout.title}", observation=f"未找到{layout.title}", rule_text=rule, sources=searched or scope.searched_sources)
@@ -1138,38 +1140,80 @@ def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout:
             columns[domain.key] = columns[domain.fallback_key]
         headings = {name: band.labels.get(name) or grid.read(*columns[name]) for name in each.columns}
         header, col = columns[domain.key]
+        bound_columns = {columns[name][1] for name in each.columns}
+        min_bound_col, max_bound_col = min(bound_columns | {col}), max(bound_columns | {col})
         if domain.section_headers:
-            left, right = detail_table_bounds(band.sheet, header_row=band.header, columns=(columns[name][1] for name in each.columns))
+            left, right = detail_table_bounds(band.sheet, header_row=band.header, columns=bound_columns)
         merged = grid.merges.get((header, col))
         first = max(band.header, merged.max_row if merged else header) + 1
-        labels = {compact(token).casefold() for token in (*band.key_labels, grid.text(header, col))}
+        labels = {compact(token) for token in (*band.key_labels, grid.text(header, col)) if compact(token)}
+        other_labels = tuple((c, caption) for name in each.columns for h, c in (columns[name],) if c != col and (caption := compact(grid.text(h, c))))
+        stops = tuple(compact(token) for token in domain.stops if compact(token))
         previous = None
         start = len(rows)
+        resume_at = first
         for r in range(first, grid.max_row + 1):
+            if r < resume_at:
+                continue
             point = f"{band.sheet.title}!R{r}"
-            cells = (grid.text(r, c).strip().casefold() for c in range(1, grid.max_col + 1))
-            lead = next((v for v in cells if v), "")
-            if any(stop in lead for stop in domain.stops) or (domain.stop_in == "row" and any(stop in cell for cell in cells for stop in domain.stops)):
-                break
+            cells = tuple(grid.text(r, c).strip().casefold() for c in range(1, grid.max_col + 1))
+            lead = next((text for text in cells if text), "")
+            key = grid.read(r, col)
+            key_text = cells[col - 1]
+            if isinstance(key, Read) and compact(key_text) in labels:
+                previous = None
+                continue
             if domain.section_headers and detail_section_header_merge(band.sheet, r, table_left=left, table_right=right) is not None:
                 continue
-            if lead.startswith(domain.notes):
-                if domain.continuation == "after_first":
-                    break
-                continue
             merge = grid.merges.get((r, col))
-            if merge:
-                if domain.continuation == "anchor_only" and merge.min_row != r:
+            full_width = merge and merge.min_row == r and min_bound_col < max_bound_col and merge.min_col <= min_bound_col and merge.max_col >= max_bound_col
+            spanning_note = merge and merge.min_col != merge.max_col and any(marker in key_text for marker in domain.spanning_notes)
+            if spanning_note or (full_width and not compact(key_text).startswith(stops)):
+                previous = None
+                continue
+            if lead.startswith(domain.notes):
+                previous = None
+                continue
+            fresh_key = isinstance(key, Read) and key_text not in domain.blanks and (merge is None or merge.min_row == r) and not compact(key_text).startswith(stops)
+            active_row = fresh_key and any(c != col and grid.is_filled(r, c) for c in bound_columns)
+            lead_key = compact(lead)
+            if (any(stop in lead_key for stop in stops) and (lead_key.startswith(stops) or not active_row)) or (
+                domain.stop_in == "row" and not fresh_key and any(stop in compact(cell) for cell in cells for stop in stops)
+            ):
+                trailing_unread = False
+                end = grid.max_row
+                for following in range(r + 1, grid.max_row + 1):
+                    following_key = grid.read(following, col)
+                    following_text = grid.text(following, col).strip().casefold()
+                    if isinstance(following_key, Read) and compact(following_text) in labels and any(compact(grid.text(following, c)) == label for c, label in other_labels):
+                        resume_at = following
+                        break
+                    if distinct_table_heading(grid, following, grid.max_col):
+                        end = following - 1
+                        break
+                    if following_text not in domain.blanks and any(isinstance(grid.read(following, c), Unread) for c in bound_columns):
+                        trailing_unread = True
+                if resume_at > r:
+                    previous = None
                     continue
-                if merge.min_col != merge.max_col and any(marker in grid.text(r, col).casefold() for marker in domain.spanning_notes):
-                    continue
-            key = grid.read(r, col)
+                if trailing_unread:
+                    outcomes.append(
+                        undetermined_unread(
+                            carrier,
+                            point_id=f"{band.sheet.title}/表尾未闭合",
+                            scope_label="表尾后续区域",
+                            reason="结束标记之后仍有无法核实的明细行",
+                            sources=(grid.region(r + 1, 1, end, grid.max_col),),
+                            structural=True,
+                        )
+                    )
+                break
+            if merge and domain.continuation == "anchor_only" and merge.min_row != r:
+                continue
             if domain.continuation == "after_first" and previous is not None and isinstance(key, Unread):
                 key = previous
             if isinstance(key, Read):
-                if compact(grid.text(r, col)) in labels:
-                    continue
-                if grid.text(r, col).strip().casefold() in domain.blanks:
+                if key_text in domain.blanks:
                     if domain.continuation == "after_first" and previous is not None:
                         if not lead and not any(grid.is_filled(r, columns[name][1]) for name in each.fields):
                             continue
@@ -3143,6 +3187,7 @@ def undetermined_unread(
     reason: str,
     sources: Sequence[EvidenceSource] = (),
     merge_scope: MergeScope = "clause",
+    structural: bool = False,
 ) -> Undetermined:
     translated = tuple(dict.fromkeys(carrier.translate_source(s, unread=True) for s in sources))
     return Undetermined(
@@ -3152,6 +3197,7 @@ def undetermined_unread(
             scope_label=scope_label,
             reason=reason,
             sources=translated,
+            structural=structural,
         )
     )
 
@@ -3182,7 +3228,7 @@ def finish_carrier(
     if carrier.scans.transcribed:
         clean_notes += (f"第{page_span(carrier.scans.pages)}页是扫描页，内容由机器转写，请对照原件核实。",)
     translated_scope = carrier.translate_scope(scope) if scope is not None else None
-    proof = ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(target_checks), relation_checks=tuple(relation_checks), notes=clean_notes, scope=translated_scope)
+    proof = aggregate_unread_gaps(ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(target_checks), relation_checks=tuple(relation_checks), notes=clean_notes, scope=translated_scope))
     prepared = carrier.prepared_evidence(proof, extra_diagnostics=extra_diagnostics)
     return PreparedProof(proof=proof, evidence=prepared) if prepared is not None else proof
 
