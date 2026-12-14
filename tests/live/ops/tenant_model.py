@@ -20,6 +20,8 @@ accepted; ref refused-before, delete, refused-alert, ref refused-after, check re
 ref deleted-before, delete, deleted-page, deleted-changes, ref deleted-after, check deleted (gives O9's verdict). After
 any failure the own model is deleted in the page (waiting at most 60 minutes for unfinished work) and the run is not
 repeated. Snapshots stay in DIR (0700, files 0600) until `clean`; printed evidence is counts and booleans only.
+Run it with `uv run --no-sync python` (endpoints are compared with the product's own normalization). `ref wait` is
+run at most every 2 minutes and at most 30 times.
 """
 
 from __future__ import annotations
@@ -327,9 +329,18 @@ def _name(models: dict, own: dict) -> str | None:
     return (row["name"] or "未取得名称") if row else None
 
 
-def _entry(entries: list[str], *parts: str | None) -> bool:
-    """Whether a change log entry shows every part."""
-    return all(parts) and any(all(part in entry for part in parts) for entry in entries)  # type: ignore[operator]
+def _entry(changes: dict, own: dict, action: str, *parts: str | None) -> bool:
+    """Whether the own enterprise's newest change, the one this stage made, shows on the change log with every part.
+
+    The log lists changes newest first, as the back office's read gives them; the database proves the stage made
+    exactly one change, so the own enterprise's first row in that read is it."""
+    if changes["models"].get("status") != 200:
+        return False
+    rows = json.loads(changes["models"]["body"])["changes"]
+    index = next((i for i, row in enumerate(rows) if row["tenant_key"] == own["tenant_key"]), None)
+    if index is None or index >= len(changes["entries"]) or rows[index]["action"] != action:
+        return False
+    return all(parts) and all(part in changes["entries"][index] for part in parts)  # type: ignore[operator]
 
 
 def _listed(models: dict, own: dict) -> dict | None:
@@ -398,7 +409,7 @@ def check(run: Path, stage: str) -> None:
                 and record[0]["author"] == own["name"],
                 "listed_as_stored": listed is not None and _setting(listed) == expected and listed["revision"] == after["model"]["revision"] and listed["updated_by"] == own["name"],
                 "page_shows_it": _row_shows(page["rows"], expected, name),
-                "change_log_shows_it": _entry(changes["entries"], _name(changes["models"], own), "新设", own["name"], expected["base_url"], expected["models"]["text"], expected["fingerprint"]),
+                "change_log_shows_it": _entry(changes, own, "created", _name(changes["models"], own), "新设", own["name"], expected["base_url"], expected["models"]["text"], expected["fingerprint"]),
                 "no_key_plaintext": not _plaintext(expected["fingerprint"], page["text"], page["models"]["body"], changes["text"], changes["models"]["body"]),
                 "no_key_in_records": after["key_in_records"] is False,
                 "no_config_write_since_given": after["platform"]["revision"] == given["platform"]["revision"],
@@ -448,7 +459,7 @@ def check(run: Path, stage: str) -> None:
                 and record[1]["after"] is None
                 and _mine(record[1], own)
                 and record[1]["author"] == own["name"],
-                "change_log_shows_it": _entry(changes["entries"], _name(changes["models"], own), "删除", own["name"]),
+                "change_log_shows_it": _entry(changes, own, "deleted", _name(changes["models"], own), "删除", own["name"]),
                 "points": after["points_since"] == SPENT_POINTS,
                 # The whole run: one save, one refused delete, one delete, besides too-old sign-ins and key confirmations.
                 "writes_within_budget": every_mine
