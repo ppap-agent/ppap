@@ -236,7 +236,17 @@ def list_coverage(query: SearchInput[ListCoverage]) -> ClauseProof | PreparedPro
                 if sheet is None:
                     proof.miss("缺少特殊特性清单，请补充", file_source(reference))
                     continue
-                if not part_identity(proof, reference, (flow_sheet,), (sheet,), left_header_end=header_end, left_cover=covers[0] if len(covers) == 1 else None):
+                if not part_identity(
+                    proof,
+                    reference,
+                    (flow_sheet,),
+                    (sheet,),
+                    batch=query.batch,
+                    target_role="过程流程图",
+                    peer_doc_type=SCL,
+                    left_header_end=header_end,
+                    left_cover=covers[0] if len(covers) == 1 else None,
+                ):
                     continue
                 table = cross_rows(reference, PFD_SCL_FIELDS, tuple(PFD_SCL_FIELDS), sheets=(sheet,))
                 tables.append(table)

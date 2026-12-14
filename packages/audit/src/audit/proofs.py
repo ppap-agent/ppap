@@ -18,7 +18,7 @@ from audit.clause_execution import record_checkpoint
 from audit.engine.checkers.date_utils import deadline_values, normalize_excel_date
 from audit.kinds import PpapDocumentType
 from audit.models import Artifact, EvidenceSource, ExcelCell, ExcelRange, Locator, _Text
-from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width, split_tokens
+from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width, part_number_in_excerpt, split_tokens
 from audit.tools.measurement_formula import BoundFormula, BoundOperands, MeasurementFormula
 from audit.tools.pfmea_scores import PfmeaScoreFormula
 from audit.tools.quantity_ir import same_spec_text
@@ -284,15 +284,7 @@ class SupplyDefect(Artifact):
     sources: tuple[EvidenceSource, ...] = ()
 
     def identifies_part(self, original: str) -> bool:
-        """Match a complete field, including bilingual title blocks. Layout spaces are insignificant."""
-        if not self.found_part_number:
-            return False
-        wanted = "".join(self.found_part_number.split())
-        for cell in original.split("\0"):
-            written = re.sub(r"^(?:(?:图纸件号|客户零件号|产品件号|零件号|件号|物料编号|图号|图纸编号)\s*)?(?:(?:part|dwg|drawing)\s*(?:no\.?|number))?[:：\s]+", "", cell.strip(), flags=re.IGNORECASE)
-            if wanted == "".join(written.split()):
-                return True
-        return False
+        return part_number_in_excerpt(self.found_part_number, original)
 
     @model_validator(mode="after")
     def valid_supply(self) -> Self:
@@ -1178,7 +1170,7 @@ class OperationCoverage:
     marks: tuple[frozenset[str], frozenset[str]] | None = None
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
-        return {}
+        return {self.target: (part_identity_criterion(self.target, "过程流程图"),)}
 
 
 class WarrantCheck(IntEnum):
@@ -2520,11 +2512,19 @@ BoundObligation = DeclaredObligation | UnsupportedCarrier
 ClauseCriteria = Mapping[str, FieldCriterion] | BoundObligation
 
 
+def part_identity_criterion(left_role: str, right_role: str) -> RelationCriterion:
+    return RelationCriterion(left_role=left_role, right_role=right_role, target_side="left", comparison=ValueComparison.TEXT, merge_scope="file")
+
+
 def declared_fields(plan: BoundObligation) -> Mapping[str, FieldCriterion] | None:
     if isinstance(plan, BoundReport):
         return plan.criterion.declarations()
-    if isinstance(plan, ListCoverage) and plan.comparison is not None:
-        return {plan.comparison.left_role: plan.comparison}
+    if isinstance(plan, PfmeaCoverage):
+        return {"控制计划": (part_identity_criterion("控制计划", "潜在过程失效模式及后果分析"),)}
+    if isinstance(plan, ListCoverage):
+        left_role = "过程流程图" if plan.target == "流程图" else plan.target
+        identity = part_identity_criterion(left_role, "过程特殊特性清单")
+        return {left_role: (identity, plan.comparison) if plan.comparison is not None else (identity,)}
     if isinstance(plan, DeliveryRecord):
         return plan.declarations()
     if isinstance(plan, (ReportLimits, StudyCoverage)):

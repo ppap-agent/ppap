@@ -354,6 +354,7 @@ class OperationTable:
 class SelectedOperations:
     layout: tuple[PointOutcome, ...]
     tables: tuple[OperationTable, OperationTable] | None = None
+    relation_checks: tuple[RelationCheckpoint, ...] = ()
 
 
 def prove_operations(carrier: CarrierWorkbook, rule: str, each: OperationCoverage, selected: SelectedOperations) -> list[PointOutcome]:
@@ -3102,7 +3103,7 @@ def evaluate_table(plan: BoundReport, doc: Original, rule: str, batch: GroupCont
             proof = prove_each(carrier, rule, each, tuple(_label_values(carrier, rule, role, layout) for role in each.subjects))
         else:
             raise TypeError("incompatible_report_layout")
-        return finish_carrier(carrier, proof.outcomes, target_checks=proof.target_checks, scope=proof.scope, notes=proof.notes)
+        return finish_carrier(carrier, proof.outcomes, target_checks=proof.target_checks, relation_checks=proof.relation_checks, scope=proof.scope, notes=proof.notes)
 
 
 def _section_field(carrier: CarrierWorkbook, rule: str, each: EachCriterion, subject: str, layout: SectionLayout) -> SelectedFields:

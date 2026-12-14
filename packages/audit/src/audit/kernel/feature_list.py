@@ -60,6 +60,7 @@ from audit.proofs import (
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import candidate_files, original_name, version_of
 from audit.tools.compare import compact
+from audit.tools.part_consensus import has_batch_part_consensus
 from audit.tools.read import evidence_source, worksheets
 from audit.tools.records import matching_indices, missing_fields
 from audit.tools.visual import is_present, read_visual_fields
@@ -661,7 +662,8 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
         if stop.decision != Decision.UNABLE:
             raise
         return proof(form, [unread(form, "part-scope-selection", "本件号行范围", stop.message)])
-    own = located_cells(form, form.identity_places) or tuple(form.stated_sources.get(part, ()))
+    own_identity = located_cells(form, form.identity_places)
+    own = own_identity or tuple(form.stated_sources.get(part, ()))
     pending: list[str] = []
     notes: list[str] = []
     failures: list[str] = []
@@ -738,6 +740,26 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
         return ClauseProof(outcomes=(NotApplicable(basis=basis, witnesses=tuple(form.tables.reads.sources)),))
     if mismatched:
         for role, value, bound in identities:
+            doc_name = "采购件质量计划（PGQP1）" if role == "PGQP1" else "图纸"
+            peer_sources = tuple(s for s in bound if s.file_version_id != form.doc.file_version_id)
+            # A part inferred from another file cannot also count as a vote from this list.
+            if (
+                own_identity
+                and peer_sources
+                and has_batch_part_consensus(form.batch, own_version=form.doc.file_version_id, own_part=part, peer_version=peer_sources[0].file_version_id, peer_part=value, case_sensitive=True)
+            ):
+                candidate = SupplyDefect(
+                    point_id=occurrence(f"wrong-document:{doc_name}", peer_sources[:1]),
+                    merge_scope="batch",
+                    mode="wrong_part",
+                    document=doc_name,
+                    part_number=part,
+                    found_part_number=value,
+                    sources=peer_sources,
+                )
+                if any(candidate.identifies_part(s.excerpt) for s in peer_sources):
+                    outcomes.append(Violated(defect=candidate))
+                    continue
             outcomes.append(
                 conflict_or_scope(
                     occurrence("part", (*own[:1], *bound[:1])),

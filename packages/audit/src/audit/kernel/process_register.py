@@ -40,7 +40,8 @@ from audit.clauses import PreparedProof
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, FileSpan
-from audit.proofs import ClauseProof, Met, OperationCoverage, PointOutcome, ReadScope, RelationCheckpoint, TargetCheckpoint
+from audit.proofs import ClauseProof, Met, OperationCoverage, PointOutcome, ReadScope, RelationCheckpoint, SupplyDefect, TargetCheckpoint, Violated, part_identity_criterion
+from audit.tools.audit_ir import Read
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     Operation,
@@ -57,6 +58,7 @@ from audit.tools.carrier_proofs import (
     violated_scope,
 )
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, MissingTableHeader, header_failure
+from audit.tools.part_consensus import has_batch_part_consensus, worksheet_part_keys
 
 
 @dataclass(frozen=True)
@@ -360,17 +362,31 @@ def related(proof: Proof, batch: GroupContextInput, doc_type: PpapDocumentType, 
 
 
 def part_identity(
-    proof: Proof, ref_carrier: CarrierWorkbook, left_sheets: Sequence[Worksheet], right_sheets: Sequence[Worksheet], *, left_header_end: int | None = None, left_cover: Worksheet | None = None
+    proof: Proof,
+    ref_carrier: CarrierWorkbook,
+    left_sheets: Sequence[Worksheet],
+    right_sheets: Sequence[Worksheet],
+    *,
+    batch: GroupContextInput | None = None,
+    target_role: str = "",
+    peer_doc_type: PpapDocumentType | None = None,
+    left_header_end: int | None = None,
+    left_cover: Worksheet | None = None,
 ) -> bool:
     """Known mismatches stop the comparison; absent identities keep an otherwise good result open."""
 
-    def read(carrier: CarrierWorkbook, sheets: Sequence[Worksheet], header_end: int | None = None) -> tuple[list[str], dict[str, set[str]], list[EvidenceSource]]:
+    def read(
+        carrier: CarrierWorkbook, sheets: Sequence[Worksheet], header_end: int | None = None
+    ) -> tuple[list[str], dict[str, set[str]], dict[str, tuple[str, EvidenceSource]], tuple[EvidenceSource, ...]]:
         keys: list[str] = []
         levels: dict[str, set[str]] = {}
+        readings: dict[str, tuple[str, EvidenceSource]] = {}
         sources: list[EvidenceSource] = []
 
-        def note(chosen: str, row: int, column: int) -> None:
-            sources.append(cell(carrier, workbook(carrier)[chosen], row, column).source)
+        def note(chosen: str, row: int, column: int, key: str, token: str) -> None:
+            source = cell(carrier, workbook(carrier)[chosen], row, column).source
+            readings.setdefault(key, (token, source))
+            sources.append(source)
 
         def level(part: str, version: str) -> None:
             levels.setdefault(part, set()).add(version)
@@ -378,14 +394,44 @@ def part_identity(
         for sheet in sheets:
             if sheet.sheet_state == "visible":
                 keys.extend(read_part_number_keys(sheet, note, level, header_end=header_end))
-        return keys, levels, sources
+        return keys, levels, readings, tuple(dict.fromkeys(sources))
 
-    left, left_levels, left_sources = read(proof.carrier, left_sheets, left_header_end)
+    left, left_levels, left_readings, left_sources = read(proof.carrier, left_sheets, left_header_end)
     if not left and left_cover is not None:
-        left, left_levels, left_sources = read(proof.carrier, (left_cover,))
-    right, right_levels, right_sources = read(ref_carrier, right_sheets)
+        left, left_levels, left_readings, left_sources = read(proof.carrier, (left_cover,))
+    right, right_levels, right_readings, right_sources = read(ref_carrier, right_sheets)
     peer_id = ref_carrier.file_version_id
     if left and right and not part_numbers_compatible(left, right):
+        single_parts = len(left_readings) == len(right_readings) == 1
+        if single_parts and peer_doc_type == PpapDocumentType.PROCESS_SPECIAL_CHARACTERISTIC_LIST:
+            # Check the entire part column before treating a list as a single part.
+            single_parts = all(len(worksheet_part_keys(sheet)) <= 1 for sheet in right_sheets)
+        if peer_doc_type is not None and single_parts:
+            peer_doc_name = peer_doc_type.get_type_name()
+            left_raw, left_src = left_readings[left[0]]
+            right_raw, right_src = right_readings[right[0]]
+            own_version = proof.carrier.file_version_id
+            if has_batch_part_consensus(batch, own_version=own_version, own_part=left_raw, peer_version=peer_id, peer_part=right_raw):
+                point_id = f"wrong-document:{peer_doc_name}:{peer_id}"
+                candidate = SupplyDefect(
+                    point_id=point_id,
+                    merge_scope="batch",
+                    mode="wrong_part",
+                    document=peer_doc_name,
+                    part_number=left_raw,
+                    found_part_number=right_raw,
+                    checked_versions=tuple(sorted({own_version, *(batch.by_audit_id if batch else ())})),
+                    sources=(right_src,),
+                )
+                if candidate.identifies_part(right_src.excerpt):
+                    proof.outcomes.append(Violated(defect=candidate.model_copy(update={"point_id": unique_point_id(proof.points, point_id)})))
+                    return False
+            if target_role and all("".join(raw.split()) in "".join(source.excerpt.split()) for raw, source in ((left_raw, left_src), (right_raw, right_src))):
+                criterion = part_identity_criterion(target_role, peer_doc_name)
+                checkpoint = criterion.checkpoint(unique_point_id(proof.points, f"part-mismatch:{peer_id}"), "零件号", left=Read(left_raw, left_src), right=Read(right_raw, right_src))
+                proof.relation_checks.append(checkpoint)
+                proof.outcomes.append(Violated(defect=checkpoint.violation(extra_sources=tuple(s for s in (*left_sources, *right_sources) if s not in {left_src, right_src}))))
+                return False
         proof.outcomes.append(
             violated_scope(
                 proof.carrier,
@@ -449,7 +495,7 @@ def operation_tables(carrier: CarrierWorkbook, batch: GroupContextInput, rule: s
             proof.miss("缺少过程流程图，请补充。过程流程图无法识别必要列结构", file_source(reference))
         elif target_ws is None:
             proof.miss(f"缺少{each.target}，请补充", file_source(carrier))
-        elif not plan or part_identity(proof, reference, (target_ws,), (flow_ws,)):
+        elif not plan or part_identity(proof, reference, (target_ws,), (flow_ws,), batch=batch, target_role=each.target, peer_doc_type=FLOW):
             keys = ("operation_no", "operation_name")
             flow_columns = PFMEA_FLOW_FIELDS if each.marks else FLOW_FIELDS
             flow = cross_rows(reference, flow_columns, keys if plan else ("operation_name",), sheets=(flow_ws,))
@@ -464,7 +510,7 @@ def operation_tables(carrier: CarrierWorkbook, batch: GroupContextInput, rule: s
                     return SelectedOperations(tuple(proof.outcomes), (left, right))
                 if not flow.unread and not target.unread:
                     proof.miss(f"过程流程图或{each.target}未提取到有效工序数据", *cross_witnesses(flow, target))
-        return SelectedOperations(tuple(proof.outcomes))
+        return SelectedOperations(tuple(proof.outcomes), relation_checks=tuple(proof.relation_checks))
 
 
 def header_problem(proof: Proof, scope: ReadScope, observation: str) -> None:

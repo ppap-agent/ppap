@@ -94,6 +94,7 @@ def supply_defects(read: TableRead) -> tuple[SupplyDefect, ...]:
                 continue
             defect = SupplyDefect(
                 point_id=f"wrong-document:{document}:{part}:{source.file_version_id}:{source.locator.model_dump_json()}",
+                merge_scope="batch",
                 mode="wrong_part",
                 document=document,
                 part_number=part,
