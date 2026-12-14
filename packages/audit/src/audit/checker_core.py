@@ -451,13 +451,13 @@ def _contains_excerpt(excerpt: str, original: str) -> bool:
 class _ProofTextReader:
     """Bounded reader verifying both structural excerpts and visual/structural coordinate existence."""
 
-    def __init__(self, paths: Mapping[str, Path], group: GroupContextInput | None) -> None:
+    def __init__(self, paths: Mapping[str, Path], group: GroupContextInput | None, *, cache_originals: bool = False) -> None:
         self._paths = paths
         self._group = group
 
         from documents.original import Original
 
-        @lru_cache(maxsize=1)
+        @lru_cache(maxsize=None if cache_originals else 1)
         def original(version: str) -> Original:
             return Original(version, paths[version])
 
@@ -613,8 +613,8 @@ class _ProofTextReader:
         return separator.join(observed.values)
 
 
-def proof_text_reader(paths: Mapping[str, Path], *, group: GroupContextInput | None = None) -> _ProofTextReader:
-    return _ProofTextReader(paths, group)
+def proof_text_reader(paths: Mapping[str, Path], *, group: GroupContextInput | None = None, cache_originals: bool = False) -> _ProofTextReader:
+    return _ProofTextReader(paths, group, cache_originals=cache_originals)
 
 
 def _scalar_location(locator: Locator) -> bool:

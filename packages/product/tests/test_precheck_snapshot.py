@@ -1,6 +1,7 @@
+from hashlib import sha256
 from types import SimpleNamespace
 
-from product import precheck_snapshot
+from product import precheck, precheck_snapshot
 
 
 class Store:
@@ -17,12 +18,11 @@ class Store:
         return self.bodies[version.id]
 
 
-def row(version_id, *, preferred=None):
+def row(version_id):
     return {
-        "file": {"id": version_id, "file_id": "f-" + version_id, "original_filename": "控制计划.xlsx"},
+        "file": {"id": version_id, "file_id": "f-" + version_id, "original_filename": "控制计划.xlsx", "sha256": sha256(b"x").hexdigest()},
         "selection": "selected",
         "validation": {"state": "valid"},
-        "preferred_rule_version_id": preferred,
         "match": {
             "state": "matched",
             "document_type": "控制计划",
@@ -32,17 +32,31 @@ def row(version_id, *, preferred=None):
     }
 
 
-def test_content_passes_the_user_choice_and_keys_its_cache_by_it(monkeypatch):
+def test_precheck_cache_follows_peer_role_and_bound_leaf_and_always_checks_access(monkeypatch):
     calls = []
-    monkeypatch.setattr(precheck_snapshot, "precheck_content", lambda body, name, key, *, customer, named: calls.append(named) or [])
-    precheck_snapshot._CACHE.clear()
+
+    def run(inputs, sources):
+        calls.append(([(item.file_version_id, item.role, item.entry_key) for item in inputs], set(sources)))
+        return {}
+
+    monkeypatch.setattr(precheck, "run_zero_model_precheck", run)
+    precheck._CONTENT_CACHE.clear()
     store = Store({"a": b"x", "b": b"x"})
-    # Same bytes, entry and customer: a hand-picked rule still reads separately from a recognized one.
-    precheck_snapshot._content(store, "alice", {"customer_preference": "理想", "files": [row("a", preferred="rule-1")]})
-    precheck_snapshot._content(store, "alice", {"customer_preference": "理想", "files": [row("b")]})
-    precheck_snapshot._content(store, "alice", {"customer_preference": "理想", "files": [row("b")]})
-    assert calls == [True, False]
-    assert {principal for principal, *_ in store.reads} == {"alice"}
+    target, peer = row("a"), row("b")
+    peer["reference_only"] = True
+    task = {"customer_preference": "理想", "files": [target, peer]}
+    precheck_snapshot.current_precheck(store, "alice", task)
+    precheck_snapshot.current_precheck(store, "bob", task)
+    target["match"]["rule"]["body"]["preset_key"] = "L11"
+    precheck_snapshot.current_precheck(store, "alice", task)
+    peer["selection"] = "unselected"
+    precheck_snapshot.current_precheck(store, "alice", task)
+    assert calls == [
+        ([("a", "target", "L08"), ("b", "reference", None)], {"a", "b"}),
+        ([("a", "target", "L11"), ("b", "reference", None)], {"a", "b"}),
+        ([("a", "target", "L11")], {"a"}),
+    ]
+    assert [(principal, fid) for principal, _, fid in store.reads if principal == "bob"] == [("bob", "a"), ("bob", "b")]
 
 
 def test_precheck_reads_same_name_copies_through_the_principal(monkeypatch):
@@ -53,7 +67,7 @@ def test_precheck_reads_same_name_copies_through_the_principal(monkeypatch):
         return {"warnings": []}
 
     monkeypatch.setattr(precheck_snapshot, "precheck_task", precheck_task)
-    monkeypatch.setattr(precheck_snapshot, "_content", lambda store, principal, task: {})
+    monkeypatch.setattr(precheck_snapshot, "run_task_content_precheck", lambda task, read: {})
     store = Store({"a": b"first", "b": b"second"})
     snapshot = precheck_snapshot.current_precheck(store, "alice", {"files": [row("a"), row("b")]})
     assert seen["bytes"] == [b"first", b"second"]
@@ -65,6 +79,10 @@ def test_file_warnings_are_the_audited_files_own_and_absent_without_a_snapshot()
     snapshot = {"precheck": {"warnings": [{"file_version_id": "a", "code": "W02"}, {"file_version_id": "b", "code": "W01"}]}}
     assert precheck_snapshot.file_warnings(snapshot, "a") == [{"file_version_id": "a", "code": "W02"}]
     assert precheck_snapshot.file_warnings(None, "a") == []
+    snapshot["precheck"]["outline_version"] = "PPAP-00 v0.21"
+    assert precheck_snapshot.file_warnings(snapshot, "a") == [{"file_version_id": "a", "code": "W02"}]
+    snapshot["precheck"]["outline_version"] = "clause-precheck v1"
+    assert precheck_snapshot.file_warnings(snapshot, "a") == []
 
 
 def test_the_cover_customer_is_the_one_the_files_write_never_the_chosen_rule_set():

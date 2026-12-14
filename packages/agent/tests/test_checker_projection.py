@@ -379,3 +379,12 @@ def test_layout_extractors_integrate_with_proof_checker_in_frozen_run(stage_read
     assert result["status"] == "NG"
     assert result["proof"]["outcomes"][0]["defect"]["point_id"] == "part"
     assert len(result["proof"]["outcomes"]) == 3
+
+
+def test_finished_scan_scope_bounds_checked_rows_but_not_unknown_facts():
+    from types import SimpleNamespace
+
+    from agent.mapping import _finished_scan_scope
+
+    assert _finished_scan_scope(SimpleNamespace(scope={"total": 1, "checked": 1, "unknown": 2})) == {"total": 1, "checked": 1, "unknown": 2}
+    assert _finished_scan_scope(SimpleNamespace(scope={"total": 1, "checked": 2, "unknown": 0})) is None

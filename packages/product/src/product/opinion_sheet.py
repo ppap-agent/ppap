@@ -41,8 +41,7 @@ from audit.fact_questions import shares_batch_answer
 from documents.diagnostic_actions import diagnostic_is_complete, reviewer_actions
 from documents.location import cell_key, file_places, place_label
 
-from product.customers import by_key, find, input_type, type_names
-from product.precheck import type_code
+from product.customers import by_key, find, input_type, recognized_type_code, type_names
 
 CONCLUSION_LABELS = {"NG": "不符合", "UNKNOWN": "待审核", "PASS": "符合"}
 SUPPLIER_ACTIONS = frozenset({"supply", "complete_field", "verify"})
@@ -329,11 +328,11 @@ class _Round:
         order = known + [item["file_version_id"] for item in round_inputs if item["file_version_id"] not in known]
         self.audits = [(fid, audits[fid]) for fid in order if fid in audits] + [(fid, audit) for fid, audit in audits.items() if fid not in order]
         self.index = {fid: index for index, (fid, _audit) in enumerate(self.audits)}
-        self.codes = {row["file"]["id"]: type_code((row.get("match") or {}).get("document_type"), self.customer) for row in self.rows}
+        self.codes = {row["file"]["id"]: recognized_type_code((row.get("match") or {}).get("document_type"), self.customer) for row in self.rows}
         for fid, _audit in self.audits:
             if not self.codes.get(fid):
                 body = (((self.inputs.get(fid) or {}).get("rule") or {}).get("body")) or {}
-                self.codes[fid] = type_code(body.get("type"), self.customer)
+                self.codes[fid] = recognized_type_code(body.get("type"), self.customer)
 
     def name(self, fid: str) -> str:
         return self.names.get(fid) or "本轮文件"

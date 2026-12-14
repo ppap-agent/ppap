@@ -156,6 +156,7 @@ def _registered_rules(customer: str, group: str) -> Mapping[str, Any]:
     return leaf_rules(customer, group)
 
 
+@lru_cache(maxsize=1)
 def predefined_directory_suites() -> tuple[StandardSuite, ...]:
     """Installed directory leaves. Source path, not suite_key, is their identity."""
     return load_predefined_checkers()

@@ -150,7 +150,7 @@ def test_a_failed_comparison_file_does_not_turn_a_trial_into_an_accepted_supply_
             return {**row, "matching_status": row["state"], "matched_rule_id": "U08" if name == target else None}
 
         monkeypatch.setattr("worker.intake.file_analysis.analyze_file", recognize)
-        monkeypatch.setattr("product.precheck_content.precheck_content", lambda *_args, **_kwargs: [])
+        monkeypatch.setattr("product.precheck.run_task_content_precheck", lambda *_args, **_kwargs: {})
         monkeypatch.setattr("agent.execution.audit_runtime.run_audit", lambda *_args, **_kwargs: pytest.fail("blocked intake started an audit"))
         report = uaes_samples.run_batch(batch)
         assert {(row["kind"], row["source"]) for row in report} == {("recognition", target), ("recognition", reference), ("precheck", target)}

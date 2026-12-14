@@ -115,8 +115,7 @@ def run_batch(batch: Batch, suites: dict[str, Any] | None = None, *, allow_parti
     from agent.execution.audit_runtime import run_audit
     from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
     from audit.standard_suites import library_revision
-    from product.precheck import precheck_task
-    from product.precheck_content import entry_key, precheck_content
+    from product.precheck import precheck_task, run_task_content_precheck
     from worker.intake.file_analysis import analyze_file
     from worker.intake.file_validation import validate_file
 
@@ -150,20 +149,11 @@ def run_batch(batch: Batch, suites: dict[str, Any] | None = None, *, allow_parti
         }
         rows.append({**row, "reference_only": True} if reference else row)
     task: dict[str, Any] = {"customer_preference": "UAES", "files": rows}
-    content: dict[str, list[dict]] = {}
-    for row in rows:
-        found: dict[str, Any] = row["match"] or {}
-        if found.get("state") != "matched" or row.get("reference_only"):
-            continue
-        customer = task["customer_preference"]
-        key = entry_key(customer, found.get("document_type"))
-        if key is None:
-            continue
-        try:
-            content[row["file"]["id"]] = precheck_content(blobs[row["file"]["id"]], row["file"]["original_filename"], key, customer=customer)
-        except Exception:  # noqa: BLE001 - as the product: an unreadable file stays at the file-level result
-            continue
-    precheck = precheck_task(task, content, read=lambda row: blobs[row["file"]["id"]])
+
+    def read(row: dict) -> bytes:
+        return blobs[row["file"]["id"]]
+
+    precheck = precheck_task(task, run_task_content_precheck(task, read), read=read)
     metadata = {row["file"]["id"]: dict((row["match"] or {}).get("metadata") or {}) for row in rows}
 
     reported = {identity for identity, path in sources.items() if path in batch.files}

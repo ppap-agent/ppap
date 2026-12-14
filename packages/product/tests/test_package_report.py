@@ -512,11 +512,6 @@ def test_schema_v2_problem_table_summarizes_multi_item_clauses_by_typed_proof_ki
     assert len(by_clause["CP:1"]["fixes"]) == 3 and len(by_clause["CP:1"]["checks"]) == 2
 
     # Confirmed-fact proof_points on an originally UNABLE v2 clause preserve their typed expect.kind in summaries.
-    from agent.mapping import _finished_scan_scope
-
-    assert _finished_scan_scope(type("R", (), {"scope": {"total": 1, "checked": 1, "unknown": 2}})()) == {"total": 1, "checked": 1, "unknown": 2}
-    assert _finished_scan_scope(type("R", (), {"scope": {"total": 1, "checked": 2, "unknown": 0}})()) is None
-
     d1 = {**cell(PLAN, "D1", ""), "kind": "structure"}
     d2 = {**cell(PLAN, "D2", ""), "kind": "structure"}
     confirmed_points = [
@@ -531,3 +526,23 @@ def test_schema_v2_problem_table_summarizes_multi_item_clauses_by_typed_proof_ki
     fact_round["fact_results"] = {key: confirmed}
     fact_report = package(fact_round)
     assert fact_report["findings"][0]["problem"] == "必填项未填 2 处"
+
+
+def test_package_and_file_summaries_exclude_new_precheck_warnings_and_keep_legacy_ones():
+    round = frozen([target(PLAN, [("CP:1", "件号")])], [result(PLAN, "CP:1", "PASS")])
+    warning = {
+        "file_version_id": PLAN,
+        "number": "W-01",
+        "code": "CP:1",
+        "title": "件号",
+        "location": "控制计划.xlsx",
+        "evidence": "P-1",
+        "problem": "预检发现",
+        "action": "核实件号",
+    }
+    previous = {"precheck": {"outline_version": "PPAP-00 v0.21", "warnings": [{**warning, "code": "W02"}]}}
+    current = {"precheck": {"outline_version": "clause-precheck v1", "warnings": [warning]}}
+    assert any(row[0] == "C" for row in problem_cells(package(round, precheck=previous)))
+    assert not any(row[0] == "C" for row in problem_cells(package(round, precheck=current)))
+    assert file_warnings(current, PLAN) == []
+    assert file_warnings(previous, PLAN)[0]["code"] == "W02"
