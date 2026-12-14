@@ -258,6 +258,20 @@ def test_v2_conflict_defect_needs_both_sides_and_every_extra_source_visible():
     assert action["problem"] == "尺寸不一致：图纸为「24」，报告为「25」" and action["fix"] == "核对图纸和报告，改成一致。"
     assert action["instruction"].endswith("两处不一致，尚不能确定应改哪一处。")
     assert project_v2(proof_check(point, sources=[left, right]), visible=("a", "b", "c"), target="b") == []
+    assert project_v2(proof_check({**point, "authority_side": None}, sources=[left, right, extra]), visible=("a", "b", "c"), target="b") == [action]
+
+    for side, baseline, dependent in (("left", "图纸（24）", "报告"), ("right", "报告（25）", "图纸")):
+        directed = proof_check({**point, "authority_side": side}, sources=[left, right, extra])
+        for target in ("a", "b"):
+            (verified,) = project_v2(directed, visible=("a", "b", "c"), target=target)
+            assert verified["action_kind"] == "verify" and verified["sources"] == [left, right, extra]
+            assert verified["fix"].startswith(f"以有效{baseline}为基准核对{dependent}：")
+            assert "换交有效基准件" in verified["fix"] and "重新核实后更新，勿直接涂改实测记录" in verified["fix"]
+            assert verified["instruction"] == f"核对尺寸：图纸为「24」，报告为「25」。{verified['fix']}"
+        assert project_v2(directed, visible=("b", "c"), target="b") == []
+
+    for invalid in ("reference", ["left"]):
+        assert project_v2(proof_check({**point, "authority_side": invalid}, sources=[left, right, extra]), visible=("a", "b", "c"), target="b") == []
 
 
 def test_v2_supply_defect_missing_and_wrong_part():

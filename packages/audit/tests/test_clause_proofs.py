@@ -2,7 +2,7 @@ from decimal import Decimal
 from fractions import Fraction
 
 import pytest
-from audit.checker_core import ProofChecker, verify_fact_answer_proof
+from audit.checker_core import PairObservation, ProofChecker, review_observations, verify_fact_answer_proof
 from audit.contracts import EvidenceSource, proof_result_fields
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
 from audit.models import ExcelCell
@@ -18,12 +18,14 @@ from audit.proofs import (
     NonEmptyExpect,
     NotApplicable,
     ReadScope,
+    RelationCriterion,
     RuleGap,
     ScopeDefect,
     SupplyDefect,
     TargetDefect,
     Undetermined,
     UnreadGap,
+    ValueComparison,
     Violated,
     proof_all,
     proof_any,
@@ -444,6 +446,39 @@ def test_supply_and_conflict_require_frozen_evidence_and_source_identity(tmp_pat
     assert check_proof(violated(disagreement.model_copy(update={"right_value": "P-03"}))).errors == ("conflict_excerpt_mismatch",)
     with pytest.raises(ValidationError, match="conflict_requires_distinct_locations"):
         ConflictDefect.model_validate({**disagreement.model_dump(), "right_source": target})
+
+
+@pytest.mark.parametrize("has_checkpoint", [True, False])
+def test_deep_review_uses_only_the_frozen_authority(has_checkpoint):
+    drawing = cell("24", version="reference")
+    report = cell("25")
+    criterion = RelationCriterion(left_role="图纸", right_role="研究页", target_side="right", comparison=ValueComparison.TEXT, authority_side="left")
+    relation = criterion.checkpoint("size", "尺寸", left=Read(drawing.excerpt, drawing), right=Read(report.excerpt, report))
+    defect = relation.violation()
+    assert defect.authority_side == "left" and defect.checkpoint() == relation and relation.binds(defect)
+    baseline = ClauseProof(outcomes=(Violated(defect=defect),), relation_checks=(relation,) if has_checkpoint else ())
+    originals = {drawing.file_version_id: drawing.excerpt, report.file_version_id: report.excerpt}
+
+    def read(version, locator):
+        return originals[version]
+
+    def verify(proof):
+        return ProofChecker.check_evidence(proof, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=read, review_of=baseline, field_criteria={"图纸": criterion})
+
+    observation = PairObservation(point_id=relation.point_id, left_excerpt=drawing.excerpt, right_excerpt=report.excerpt)
+    review = review_observations(baseline, (observation,), read)
+    (confirmed,) = review.proof_points()
+    assert confirmed == defect
+    checked = verify(review)
+    assert checked.ok, checked.errors
+    assert checked.proof.relation_checks == (relation,)
+
+    for authority in ("right", None):
+        forged = defect.model_copy(update={"authority_side": authority})
+        assert not relation.binds(forged)
+        assert "relation_checkpoint_mismatch" in verify(review.model_copy(update={"outcomes": (Violated(defect=forged),)})).errors
+        checkpoint = relation.model_copy(update={"authority_side": authority})
+        assert "relation_checkpoint_mismatch" in verify(review.model_copy(update={"relation_checks": (checkpoint,)})).errors
 
 
 def test_rule_and_blocked_gaps_remain_structured():

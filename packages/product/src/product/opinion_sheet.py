@@ -299,6 +299,7 @@ def _point_signature(action: dict, point: dict | None, *, is_v2: bool) -> tuple[
                 _clean(point.get("right_role")),
                 _clean(point.get("left_value")),
                 _clean(point.get("right_value")),
+                str(point.get("authority_side") or ""),
             ), None
         case "scope_defect":
             return ("v2", kind, pid, _clean(point.get("requirement")), _clean(point.get("observation"))), None

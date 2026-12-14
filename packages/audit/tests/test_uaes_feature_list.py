@@ -2,12 +2,13 @@
 
 from operator import itemgetter
 
+import fitz
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U12.checker import reciprocal_coverage, required_fields_and_marks, required_record_fields
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
-from audit.proofs import ClauseProof, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
+from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from audit.tools.records import matching_indices
 from openpyxl import Workbook
 
@@ -120,6 +121,43 @@ def test_a_resolved_reference_of_another_number_proves_a_mixed_list_mismatch_des
     result = reciprocal_coverage(source, GroupContextInput(by_doc_type={"E12": [pg]}, by_audit_id={"pg": pg, "drawing": unread}))
     assert result.status == "NG", result.suggestions
     assert "零件号不一致" in result.suggestions and "Valve-80" in result.suggestions
+    assert not result.proof.relation_checks
+    assert all(point.authority_side is None for point in result.proof.proof_points() if isinstance(point, ConflictDefect))
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize("baseline", ["图纸", "PGQP1"])
+def test_the_paired_feature_class_uses_the_declared_baseline(tmp_path, monkeypatch, baseline):
+    source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "CC"]])
+    if baseline == "PGQP1":
+        path = tmp_path / "baseline.xlsx"
+        book = Workbook()
+        book.active.title = "PGQP1"
+        book.active.append(["Part No/零件号:", "Valve-81"])
+        book.active.append(["Items/项目", "SC/特殊特性", "规格/公差", "Measuring Equipment\n测量设备"])
+        book.active.append(["孔径", "SC", "10±1", "卡尺"])
+        book.save(path)
+        book.close()
+    else:
+        path = tmp_path / "baseline.pdf"
+        with fitz.open() as pdf:
+            page = pdf.new_page(width=200, height=200)
+            for y, line in ((20, "Drawing"), (155, "Part No.: Valve-81"), (175, "Part Name: Valve")):
+                page.insert_text((10, y), line)
+            pdf.save(path)
+        monkeypatch.setattr(
+            "audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts",
+            lambda **_kwargs: {"complete": True, "items": [{"bbox": [100, 400, 200, 500], "frame": [205, 400, 600, 500], "name": "孔径", "dimension": "10±1", "mark": "SC", "view": ""}]},
+        )
+    peer = AuditInput(audit_id="baseline", file_url=str(path))
+    group = GroupContextInput(by_doc_type={"E12" if baseline == "PGQP1" else baseline: [peer]}, by_audit_id={peer.audit_id: peer})
+    result = reciprocal_coverage(source, group)
+    assert result.status == "NG", result.suggestions
+    (point,) = [point for point in result.proof.proof_points() if isinstance(point, ConflictDefect)]
+    (relation,) = result.proof.relation_checks
+    assert relation.binds(point) and point.authority_side == "left"
+    assert (point.left_role, point.left_value, point.left_source.file_version_id) == (baseline, "SC", peer.audit_id)
+    assert (point.right_role, point.right_value, point.right_source.file_version_id, point.right_source.locator.cell) == ("清单", "CC", source.name, "E3")
 
 
 def test_a_mixed_list_with_no_drawing_or_pgqp1_says_which_file_writes_which_number_and_where(tmp_path):
@@ -157,7 +195,6 @@ def test_a_mixed_list_with_no_drawing_or_pgqp1_says_which_file_writes_which_numb
 
 @pytest.mark.parametrize(("second_mark", "confirmed"), [("3", True), ("5", False), (None, False)])
 def test_drawing_feature_needs_two_independent_observations_of_the_same_mark(tmp_path, monkeypatch, second_mark, confirmed):
-    import fitz
     from audit.checker_lib.uaes.special_characteristics import read_feature_list
     from documents.ocr.observation import current_ocr_observation
     from documents.original import Original

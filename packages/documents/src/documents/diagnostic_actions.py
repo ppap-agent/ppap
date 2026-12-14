@@ -302,6 +302,9 @@ def _target(point: dict, evidence: list[dict], target: str) -> tuple[dict, list[
 
 
 def _conflict(point: dict, evidence: list[dict]) -> dict | None:
+    authority = point.get("authority_side")
+    if authority not in (None, "left", "right"):
+        return None
     left, right = _match_source(point["left_source"], evidence), _match_source(point["right_source"], evidence)
     extra = _match_all(point.get("extra_sources", ()), evidence)
     if left is None or right is None or extra is None:
@@ -310,8 +313,15 @@ def _conflict(point: dict, evidence: list[dict]) -> dict | None:
     if not all((field, l_role, r_role, l_val, r_val)):
         return None
     problem = f"{field}不一致：{l_role}为「{l_val}」，{r_role}为「{r_val}」"
-    instruction = f"核对{field}：{l_role}为「{l_val}」，{r_role}为「{r_val}」。两处不一致，尚不能确定应改哪一处。"
-    return _words("verify", problem, f"核对{l_role}和{r_role}，改成一致。", instruction, [left, right, *(s for s in extra if s not in (left, right))])
+    instruction = f"核对{field}：{l_role}为「{l_val}」，{r_role}为「{r_val}」。"
+    if authority is None:
+        fix = f"核对{l_role}和{r_role}，改成一致。"
+        instruction += "两处不一致，尚不能确定应改哪一处。"
+    else:
+        auth_role, auth_val, target_role = (l_role, l_val, r_role) if authority == "left" else (r_role, r_val, l_role)
+        fix = f"以有效{auth_role}（{auth_val}）为基准核对{target_role}：若提交了非同版{auth_role}则换交有效基准件；若{target_role}按错误规格或标识编制，按基准重新核实后更新，勿直接涂改实测记录。"
+        instruction += fix
+    return _words("verify", problem, fix, instruction, [left, right, *(s for s in extra if s not in (left, right))])
 
 
 def _scope(point: dict, evidence: list[dict]) -> dict | None:

@@ -220,3 +220,27 @@ def test_result_validation_uses_each_frozen_relation_and_its_target_side(case, e
         clause_field_criteria={"first": {**clause_4.field_criteria, **clause_10.field_criteria}},
     )
     assert next(f["status"] for f in checked["findings"] if f["clause_id"] == "first") == expected
+
+
+def test_directed_conflict_requires_a_bound_checkpoint_and_the_matching_static_criterion():
+    from audit.checker_core import ProofChecker
+    from audit.proofs import RelationCriterion, ValueComparison
+    from audit.tools.audit_ir import Read
+
+    drawing, report = _source("peer", excerpt="24"), _source("file", excerpt="25")
+    criterion = RelationCriterion(left_role="图纸", right_role="报告", target_side="right", comparison=ValueComparison.TEXT, authority_side="left")
+    relation = criterion.checkpoint("size", "尺寸", left=Read(drawing.excerpt, drawing), right=Read(report.excerpt, report))
+    defect = relation.violation()
+    proof = ClauseProof(outcomes=(Violated(defect=defect),), relation_checks=(relation,))
+
+    def verify(candidate, fields):
+        return ProofChecker.check_evidence(candidate, target_version="file", allowed_versions={"file", "peer"}, rule_text="Same text", field_criteria=fields)
+
+    declared = {"图纸": (criterion,)}
+    assert verify(proof, declared).ok
+    assert verify(proof.model_copy(update={"relation_checks": ()}), None).errors == ("relation_checkpoint_mismatch",)
+    for fields in ({}, {"图纸": NonEmptyExpect()}, {"图纸": replace(criterion, target_side="left")}, {"图纸": replace(criterion, authority_side=None)}):
+        assert verify(proof, fields).errors == ("relation_comparison_mismatch",)
+    flipped = relation.model_copy(update={"authority_side": "right"})
+    forged = ClauseProof(outcomes=(Violated(defect=flipped.violation()),), relation_checks=(flipped,))
+    assert verify(forged, declared).errors == ("relation_comparison_mismatch",)
