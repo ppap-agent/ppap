@@ -365,9 +365,12 @@ UNFINISHED_WORK = """
     )"""
 
 
-def unfinished_work(conn) -> int:
-    """How many pieces of accepted work still run on their frozen execution environment (`UNFINISHED_WORK`)."""
-    return int(conn.execute(UNFINISHED_WORK + " SELECT count(*) FROM work").fetchone()[0])  # type: ignore[index]
+def unfinished_work(conn, tenant_id: str | None = None) -> int:
+    """How many pieces of accepted work still run on their frozen execution environment (`UNFINISHED_WORK`): everyone's,
+    or one enterprise's when its own model is about to change."""
+    if tenant_id is None:
+        return int(conn.execute(UNFINISHED_WORK + " SELECT count(*) FROM work").fetchone()[0])  # type: ignore[index]
+    return int(conn.execute(UNFINISHED_WORK + " SELECT count(*) FROM work WHERE tenant_id = %s", (tenant_id,)).fetchone()[0])  # type: ignore[index]
 
 
 def report(conn, pod: str, container: str, revision_id: int, started_at: datetime, failure: str | None) -> None:

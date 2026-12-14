@@ -1717,6 +1717,60 @@ class OpsRunning(TypedDict):
     items: list[OpsRunningItem]
 
 
+class OpsModelUses(TypedDict):
+    text: str
+    vision: str
+    coding: str
+
+
+class OpsTenantModelSetting(TypedDict):
+    """An enterprise's own model as recorded: endpoint, each use's model and reasoning effort ('' when none is set), and
+    the key's fingerprint ('' when it was set before fingerprints were kept). Never the key."""
+
+    base_url: str
+    models: OpsModelUses
+    efforts: OpsModelUses
+    fingerprint: str
+
+
+class OpsTenantModel(OpsTenantModelSetting):
+    tenant_key: str
+    name: str | None
+    # The setting's version: a change names it and is refused when another change came first.
+    revision: str
+    updated_by: str
+    updated_at: str
+
+
+class OpsTenantModelChange(TypedDict):
+    id: int
+    tenant_key: str
+    name: str | None
+    action: Literal["created", "changed", "deleted"]
+    before: OpsTenantModelSetting | None
+    after: OpsTenantModelSetting | None
+    author: str
+    created_at: str
+
+
+class OpsTenant(TypedDict):
+    tenant_key: str
+    name: str | None
+
+
+class OpsTenantModels(TypedDict):
+    """Enterprises' own models (#421): every enterprise this version knows, those with their own model, latest changes first."""
+
+    timezone: str
+    tenants: list[OpsTenant]
+    models: list[OpsTenantModel]
+    changes: list[OpsTenantModelChange]
+
+
+class OpsTenantModelSaved(TypedDict):
+    model: OpsTenantModel | None
+
+
 class OpsConfigChange(TypedDict):
     name: str
     secret: bool

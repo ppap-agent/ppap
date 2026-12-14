@@ -1,9 +1,11 @@
 """Live configuration in the back office (/ops/config, #390): import, reading, changing, reverting, the switch gate,
-the operator list and hot reload, and the accepted work the switch waits for (/ops/running, #420). Secrets never come
-back in a response or a log line."""
+the operator list and hot reload, the accepted work the switch waits for (/ops/running, #420), and enterprises' own
+models (/ops/tenant-models, #421). Secrets never come back in a response or a log line."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
 import os
 import uuid
@@ -14,7 +16,7 @@ import httpx
 import pytest
 from api import create_app
 from api.ops_config import OpsConfig as ConfigRoutes
-from api.web_contract import OpsConfig, OpsConfigHistory, OpsRunning
+from api.web_contract import OpsConfig, OpsConfigHistory, OpsRunning, OpsTenantModels
 from fastapi.testclient import TestClient
 from product import runtime_config as rc
 from product.db import connect
@@ -44,14 +46,21 @@ DEPLOYED = {
     "PPAP_MCP_ENABLED": "false",
     "PPAP_DEEP_REVIEW_SECONDS": "700",
 }
-PLAINTEXT = (TEXT_KEY, VISION_KEY, PLUGIN_SECRET)
+TENANT_KEY = "sk-tenant-" + "t" * 24  # pragma: allowlist secret
+PLAINTEXT = (TEXT_KEY, VISION_KEY, PLUGIN_SECRET, TENANT_KEY)
 REAL_MODEL_CHECK = ConfigRoutes._model_check
 
 
 @pytest.fixture
 def ops(auth_store_factory, caplog):
     env = {key: value for key, value in os.environ.items() if not key.startswith(("PPAP_", "FEISHU_"))}
-    env.update(DEPLOYED, FEISHU_APP_ID=APP_ID, FEISHU_APP_SECRET="secret", PPAP_PLATFORM_OPERATORS="isolated-dev-a:ou_alice")
+    env.update(
+        DEPLOYED,
+        FEISHU_APP_ID=APP_ID,
+        FEISHU_APP_SECRET="secret",
+        PPAP_PLATFORM_OPERATORS="isolated-dev-a:ou_alice",
+        PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY=base64.urlsafe_b64encode(hashlib.sha256(b"ops-tests").digest()).decode("ascii"),
+    )
     with patch.dict(os.environ, env, clear=True):
         settings = Settings()
         store = auth_store_factory(settings)
@@ -95,8 +104,13 @@ def _no_plaintext(*texts: str) -> None:
 
 def test_every_config_route_is_for_an_operators_own_web_sign_in(ops):
     client, sign_in, _, _, _, _ = ops
-    reads = ("/ops/config", "/ops/config/revisions", "/ops/operators", "/ops/operators/candidates?q=a", "/ops/running")
-    writes = (("PUT", "/ops/config", {"base_revision": 1}), ("POST", "/ops/config/revert", {"base_revision": 1, "target_revision": 1}))
+    reads = ("/ops/config", "/ops/config/revisions", "/ops/operators", "/ops/operators/candidates?q=a", "/ops/running", "/ops/tenant-models")
+    writes = (
+        ("PUT", "/ops/config", {"base_revision": 1}),
+        ("POST", "/ops/config/revert", {"base_revision": 1, "target_revision": 1}),
+        ("PUT", "/ops/tenant-models/isolated-dev-b", {"base_url": "https://models.example.com/v1", "text_model": "m"}),
+        ("DELETE", "/ops/tenant-models/isolated-dev-b", {"base_revision": "r"}),
+    )
     for path in reads:
         assert client.get(path).json() == {"error": "unauthenticated"}
     for subject in ("bob", "carol"):
@@ -115,7 +129,7 @@ def test_every_config_route_is_for_an_operators_own_web_sign_in(ops):
     from api.signing import is_signing
 
     marked = {route.path for route in client.app.routes if getattr(route, "path", "").startswith("/ops") and is_signing(route)}  # type: ignore[attr-defined]
-    assert marked == {"/ops/config", "/ops/config/revert"}
+    assert marked == {"/ops/config", "/ops/config/revert", "/ops/tenant-models/{tenant_key}"}
 
 
 def test_the_first_revision_is_the_deployment_by_container_names_and_shows_no_secret(ops, caplog):
@@ -386,11 +400,11 @@ def test_a_failed_model_check_saves_nothing(ops, caplog):
     new_key = "sk-broken-" + "w" * 24  # pragma: allowlist secret
     calls = []
 
-    def probe(candidate):
-        calls.append({purpose: (access.base_url, access.model) for purpose, access in candidate.accesses.items()})
+    def probe(accesses):
+        calls.append({purpose: (access.base_url, access.model) for purpose, access in accesses.items()})
         return ["text", "structured", "vision"]
 
-    with patch("api.ops_config.OpsConfig._model_check", REAL_MODEL_CHECK), patch("product.tenant_models.check_capabilities", probe):
+    with patch("api.ops_config.OpsConfig._model_check", REAL_MODEL_CHECK), patch("product.model_check.check_capabilities", probe):
         refused = put(secrets={"PPAP_MODEL_VISION_API_KEY": new_key}, confirm=["PPAP_MODEL_VISION_API_KEY"])
     assert (refused.status_code, refused.json()) == (422, {"error": "model_check_failed", "models": ["text", "vision"]})
     # The check ran on the new configuration, and nothing was stored.
@@ -476,3 +490,119 @@ def test_every_injected_name_is_classified():
                 names |= set(data) if any("configMapRef" in source for source in container.get("envFrom", [])) else set()
     classified = {item.name for item in rc.ITEMS} | {name for name, _ in rc.BOOTSTRAP} | rc.RELEASE
     assert names - classified == set()
+
+
+OTHER = "https://other.example.com/v1"
+
+
+@pytest.fixture
+def probe():
+    """The model check an enterprise's setting goes through, recording what it was given; it answers `failing`."""
+    seen: list[dict] = []
+    failing: list[str] = []
+
+    def check(accesses):
+        seen.append({purpose: (access.base_url, access.model, access.reasoning_effort, access.source, access.api_key.get_secret_value()) for purpose, access in accesses.items()})
+        return list(failing)
+
+    with patch("product.model_check.check_capabilities", check):
+        yield seen, failing
+
+
+def _put_model(client, tenant_key: str, **body) -> httpx.Response:
+    return client.put(f"/ops/tenant-models/{tenant_key}", json={"base_revision": None, "base_url": OTHER, "text_model": "tenant-text"} | body)
+
+
+def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_each(ops, probe, caplog):
+    client, sign_in, _, store, settings, _ = ops
+    seen, _ = probe
+    alice, carol = store.principal_for_fixture("alice"), store.principal_for_fixture("carol")
+    sign_in("alice")
+    # A new key is confirmed once more; until then nothing is tried or stored.
+    asked = _put_model(client, "isolated-dev-b", efforts={"coding": "high"}, api_key=TENANT_KEY)
+    assert (asked.status_code, asked.json()) == (409, {"error": "secret_confirmation_required"}) and not seen
+    created = _put_model(client, "isolated-dev-b", efforts={"coding": "high"}, api_key=TENANT_KEY, confirm_key=True)
+    assert created.status_code == 200, created.text
+    model = created.json()["model"]
+    assert (model["tenant_key"], model["base_url"], model["models"], model["efforts"], model["fingerprint"], model["updated_by"]) == (
+        "isolated-dev-b",
+        OTHER,
+        {"text": "tenant-text", "vision": "tenant-text", "coding": "tenant-text"},
+        {"text": "", "vision": "", "coding": "high"},
+        rc.fingerprint(TENANT_KEY),
+        "alice",
+    )
+    # It was tried as entered, on the enterprise's own key.
+    assert seen[-1]["coding"] == (OTHER, "tenant-text", "high", "tenant", TENANT_KEY) and seen[-1]["text"][2] == ""
+    # That enterprise's work now freezes its own model and Deep runs at its effort; the other enterprise keeps the platform's.
+    identity = store.model_identity(carol.tenant_id)
+    assert (identity["source"], identity["model"], identity["coding_effort"]) == ("tenant", "tenant-text", "high")
+    assert settings.model_copy(update={"git_sha": "a" * 40}).deep_execution_policy(identity).reasoning_effort == "high"
+    assert store.model_identity(alice.tenant_id)["source"] == "platform"
+
+    # Another model on the same endpoint keeps the key; a stale base, no change, or a new endpoint without a key are refused.
+    changed = _put_model(client, "isolated-dev-b", base_revision=model["revision"], text_model="tenant-text-2", vision_model="tenant-vision", efforts={"text": "low", "coding": "high"})
+    assert changed.status_code == 200, changed.text
+    after = changed.json()["model"]
+    assert (after["fingerprint"], after["models"]["vision"], after["efforts"]["text"]) == (model["fingerprint"], "tenant-vision", "low")
+    assert seen[-1]["text"] == (OTHER, "tenant-text-2", "low", "tenant", TENANT_KEY)
+    assert store.model_identity(carol.tenant_id)["revision"] != identity["revision"]
+    stale = _put_model(client, "isolated-dev-b", base_revision=model["revision"], text_model="other")
+    assert (stale.status_code, stale.json()) == (409, {"error": "tenant_model_conflict", "revision": after["revision"]})
+    same = _put_model(client, "isolated-dev-b", base_revision=after["revision"], text_model="tenant-text-2", vision_model="tenant-vision", efforts={"text": "low", "coding": "high"})
+    assert (same.status_code, same.json()) == (409, {"error": "tenant_model_unchanged"})
+    moved = _put_model(client, "isolated-dev-b", base_revision=after["revision"], base_url="https://models.example.com/v1")
+    assert (moved.status_code, moved.json()) == (422, {"error": "tenant_model_key_required", "fields": ["api_key"]})
+    outside = _put_model(client, "isolated-dev-b", base_revision=after["revision"], base_url="https://elsewhere.example.com/v1", api_key=TENANT_KEY, confirm_key=True)
+    assert (outside.status_code, outside.json()) == (422, {"error": "model_endpoint_not_allowed", "fields": ["base_url"]})
+    bad = _put_model(client, "isolated-dev-b", base_revision=after["revision"], efforts={"coding": "none"})
+    assert (bad.status_code, bad.json()) == (422, {"error": "invalid_reasoning_effort", "fields": ["coding_effort"]})
+    assert _put_model(client, "nobody", api_key=TENANT_KEY, confirm_key=True).status_code == 404
+
+    view = TypeAdapter(OpsTenantModels).validate_python(client.get("/ops/tenant-models").json())
+    assert [row["tenant_key"] for row in view["models"]] == ["isolated-dev-b"] and view["models"][0]["revision"] == after["revision"]
+    assert {"isolated-dev-a", "isolated-dev-b"} <= {row["tenant_key"] for row in view["tenants"]}
+
+    stale_delete = client.request("DELETE", "/ops/tenant-models/isolated-dev-b", json={"base_revision": model["revision"]})
+    assert (stale_delete.status_code, stale_delete.json()["error"]) == (409, "tenant_model_conflict")
+    deleted = client.request("DELETE", "/ops/tenant-models/isolated-dev-b", json={"base_revision": after["revision"]})
+    assert (deleted.status_code, deleted.json()) == (200, {"model": None})
+    assert store.model_identity(carol.tenant_id)["source"] == "platform"
+    history = client.get("/ops/tenant-models").json()
+    assert history["models"] == []
+    changes = [(row["tenant_key"], row["action"], row["author"]) for row in history["changes"]]
+    assert changes == [("isolated-dev-b", "deleted", "alice"), ("isolated-dev-b", "changed", "alice"), ("isolated-dev-b", "created", "alice")]
+    recorded = {"base_url": OTHER, "models": after["models"], "efforts": after["efforts"], "fingerprint": rc.fingerprint(TENANT_KEY)}
+    assert (history["changes"][0]["before"], history["changes"][0]["after"]) == (recorded, None)
+    assert history["changes"][2]["before"] is None and history["changes"][1]["after"] == recorded
+    _no_plaintext(caplog.text, created.text, changed.text, deleted.text, client.get("/ops/tenant-models").text)
+
+
+def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, probe):
+    client, sign_in, _, store, settings, _ = ops
+    seen, failing = probe
+    carol = store.principal_for_fixture("carol")
+    with connect(settings, "migrator") as conn:
+        running = _audit(conn, carol, "running", ("控制计划.xlsx",), minutes_ago=3, job="leased")
+        _model_job(conn, carol, "queued", "材料报告.pdf", minutes_ago=1)
+    sign_in("alice")
+    refused = _put_model(client, "isolated-dev-b", api_key=TENANT_KEY, confirm_key=True)
+    assert (refused.status_code, refused.json()) == (409, {"error": "tenant_work_unfinished", "unfinished": 2}) and not seen
+    # Another enterprise's work does not hold this one back; a failed check stores nothing.
+    failing.append("vision")
+    failed = _put_model(client, "isolated-dev-a", api_key=TENANT_KEY, confirm_key=True)
+    assert (failed.status_code, failed.json()) == (422, {"error": "model_check_failed", "models": ["vision"]})
+    assert client.get("/ops/tenant-models").json()["changes"] == []
+    failing.clear()
+    own = _put_model(client, "isolated-dev-a", api_key=TENANT_KEY, confirm_key=True)
+    assert own.status_code == 200, own.text
+    removal = client.request("DELETE", "/ops/tenant-models/isolated-dev-a", json={"base_revision": own.json()["model"]["revision"]})
+    assert removal.status_code == 200
+    with connect(settings, "migrator") as conn:
+        conn.execute("UPDATE product.audit_rounds SET execution = 'completed' WHERE id = %s", (running,))
+        conn.execute("UPDATE engine.jobs SET status = 'succeeded' WHERE tenant_id = %s", (carol.tenant_id,))
+    assert _put_model(client, "isolated-dev-b", api_key=TENANT_KEY, confirm_key=True).status_code == 200
+    # Writing is a signing moment: a sign-in older than 30 minutes signs in again first.
+    sign_in("alice", minutes_ago=31)
+    late = client.request("DELETE", "/ops/tenant-models/isolated-dev-b", json={"base_revision": "any"})
+    assert (late.status_code, late.json()) == (401, {"error": "reauthentication_required"})

@@ -147,9 +147,11 @@ def _row(tenant: dict, names: dict, records: list[dict] | None) -> dict:
 
 def register_ops_routes(app: FastAPI, store: Any, settings: Settings, session_of, http: httpx.Client) -> None:
     from api.ops_config import register_ops_config_routes
+    from api.ops_models import register_ops_model_routes
 
     names = TenantNames(http, settings, store)
     register_ops_config_routes(app, store, settings, session_of, names)
+    register_ops_model_routes(app, store, settings, session_of, names)
 
     @app.get("/ops/usage", response_model=wc.OpsUsageOverview)
     async def ops_usage(request: Request) -> JSONResponse:

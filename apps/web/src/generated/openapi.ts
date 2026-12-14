@@ -1528,6 +1528,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ops/tenant-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Tenant Models */
+        get: operations["ops_tenant_models_ops_tenant_models_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/tenant-models/{tenant_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Ops Tenant Model Save */
+        put: operations["ops_tenant_model_save_ops_tenant_models__tenant_key__put"];
+        post?: never;
+        /** Ops Tenant Model Delete */
+        delete: operations["ops_tenant_model_delete_ops_tenant_models__tenant_key__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ops/usage": {
         parameters: {
             query?: never;
@@ -4470,6 +4505,15 @@ export interface components {
             /** Trial Points */
             trial_points: number;
         };
+        /** OpsModelUses */
+        OpsModelUses: {
+            /** Coding */
+            coding: string;
+            /** Text */
+            text: string;
+            /** Vision */
+            vision: string;
+        };
         /** OpsOperators */
         OpsOperators: {
             /** Operators */
@@ -4528,6 +4572,83 @@ export interface components {
             state: "queued" | "running";
             /** Tenant Key */
             tenant_key: string;
+        };
+        /** OpsTenant */
+        OpsTenant: {
+            /** Name */
+            name: string | null;
+            /** Tenant Key */
+            tenant_key: string;
+        };
+        /** OpsTenantModel */
+        OpsTenantModel: {
+            /** Base Url */
+            base_url: string;
+            efforts: components["schemas"]["OpsModelUses"];
+            /** Fingerprint */
+            fingerprint: string;
+            models: components["schemas"]["OpsModelUses"];
+            /** Name */
+            name: string | null;
+            /** Revision */
+            revision: string;
+            /** Tenant Key */
+            tenant_key: string;
+            /** Updated At */
+            updated_at: string;
+            /** Updated By */
+            updated_by: string;
+        };
+        /** OpsTenantModelChange */
+        OpsTenantModelChange: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "created" | "changed" | "deleted";
+            after: components["schemas"]["OpsTenantModelSetting"] | null;
+            /** Author */
+            author: string;
+            before: components["schemas"]["OpsTenantModelSetting"] | null;
+            /** Created At */
+            created_at: string;
+            /** Id */
+            id: number;
+            /** Name */
+            name: string | null;
+            /** Tenant Key */
+            tenant_key: string;
+        };
+        /**
+         * OpsTenantModels
+         * @description Enterprises' own models (#421): every enterprise this version knows, those with their own model, latest changes first.
+         */
+        OpsTenantModels: {
+            /** Changes */
+            changes: components["schemas"]["OpsTenantModelChange"][];
+            /** Models */
+            models: components["schemas"]["OpsTenantModel"][];
+            /** Tenants */
+            tenants: components["schemas"]["OpsTenant"][];
+            /** Timezone */
+            timezone: string;
+        };
+        /** OpsTenantModelSaved */
+        OpsTenantModelSaved: {
+            model: components["schemas"]["OpsTenantModel"] | null;
+        };
+        /**
+         * OpsTenantModelSetting
+         * @description An enterprise's own model as recorded: endpoint, each use's model and reasoning effort ('' when none is set), and
+         *     the key's fingerprint ('' when it was set before fingerprints were kept). Never the key.
+         */
+        OpsTenantModelSetting: {
+            /** Base Url */
+            base_url: string;
+            efforts: components["schemas"]["OpsModelUses"];
+            /** Fingerprint */
+            fingerprint: string;
+            models: components["schemas"]["OpsModelUses"];
         };
         /**
          * OpsTenantUsage
@@ -6008,6 +6129,35 @@ export interface components {
              * @constant
              */
             state: "received";
+        };
+        /** TenantModelChange */
+        TenantModelChange: {
+            /** Api Key */
+            api_key?: string | null;
+            /** Base Revision */
+            base_revision?: string | null;
+            /** Base Url */
+            base_url: string;
+            /** Coding Model */
+            coding_model?: string | null;
+            /**
+             * Confirm Key
+             * @default false
+             */
+            confirm_key: boolean;
+            /** Efforts */
+            efforts?: {
+                [key: string]: string;
+            };
+            /** Text Model */
+            text_model: string;
+            /** Vision Model */
+            vision_model?: string | null;
+        };
+        /** TenantModelRemoval */
+        TenantModelRemoval: {
+            /** Base Revision */
+            base_revision: string;
         };
         /** ValidationError */
         ValidationError: {
@@ -9520,6 +9670,96 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OpsRunning"];
+                };
+            };
+        };
+    };
+    ops_tenant_models_ops_tenant_models_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsTenantModels"];
+                };
+            };
+        };
+    };
+    ops_tenant_model_save_ops_tenant_models__tenant_key__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TenantModelChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsTenantModelSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_tenant_model_delete_ops_tenant_models__tenant_key__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TenantModelRemoval"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsTenantModelSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -16,7 +16,6 @@ import asyncio
 import json
 import os
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from typing import Any
 
 from fastapi import Depends, FastAPI, Query, Request
@@ -307,7 +306,7 @@ class OpsConfig:
     def _model_check(self, environ: dict[str, str]) -> list[str]:
         """The model uses the new configuration cannot serve: one text, one structured and one vision call each."""
         from documents.model_access import ModelUnavailable, platform_model_access
-        from product.tenant_models import check_capabilities
+        from product.model_check import failed_uses
 
         accesses: dict = {}
         failed = []
@@ -316,14 +315,7 @@ class OpsConfig:
                 accesses[purpose] = platform_model_access(purpose, environ)  # type: ignore[arg-type]
             except ModelUnavailable:
                 failed.append(purpose)
-        if failed:
-            return failed
-        candidate = SimpleNamespace(accesses=accesses)
-        try:
-            missing = check_capabilities(candidate)  # type: ignore[arg-type]
-        except Exception:
-            return ["text", "vision"]
-        return sorted({"text" if name == "structured" else name for name in missing})
+        return failed or failed_uses(accesses)
 
 
 def register_ops_config_routes(app: FastAPI, store: Any, settings: Settings, session_of, names: TenantNames) -> None:

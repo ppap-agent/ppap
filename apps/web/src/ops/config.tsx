@@ -21,6 +21,7 @@ import {ReadSkeleton} from '../components/read-skeleton'
 import {showToast} from '../components/toast'
 import {usageTime} from '../audit/usage-contract'
 import {Refresh, go, plainClick, useOpsRead} from './usage'
+import {TenantModelChanges, TenantModels} from './tenant-models'
 
 type Config = components['schemas']['OpsConfig']
 type Item = components['schemas']['OpsConfigItem']
@@ -208,6 +209,7 @@ export function OpsConfig({onDenied}: {onDenied: () => void}) {
   const stale = data?.may_change_until ? new Date(data.may_change_until).getTime() < Date.now() : true
   const revision = data?.revision
   const live = data?.instances.filter(row => row.reporting) || []
+  const endpoints = (data?.items.find(item => item.name === 'PPAP_TENANT_MODEL_ALLOWED_BASE_URLS')?.value || '').split(',').map(url => url.trim()).filter(Boolean)
   return <section aria-labelledby="ops-config-title" className="min-w-0 space-y-6 rounded-lg bg-card p-5 max-xl:p-4">
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div className="space-y-1"><h1 id="ops-config-title" className="text-xl font-medium">配置</h1>{revision ? <RevisionLine revision={revision}/> : data && <p className="text-xs text-muted-foreground">还没有配置修订：API 启动时会把部署里的配置导入为第一份修订。</p>}</div>
@@ -234,7 +236,7 @@ export function OpsConfig({onDenied}: {onDenied: () => void}) {
             {!modelGroups.has(group) && <TableCell className="align-top text-right">{revision && <Button size="sm" variant="ghost" aria-label={`修改${item.label}`} onClick={() => setEditing({title: `修改${item.label}`, items: [item]})}>修改</Button>}</TableCell>}
           </TableRow>)}</TableBody>
         </Table></div>
-      </Section>)}
+      </Section>).flatMap(section => section.key === '模型共用' ? [section, <TenantModels key="tenant-models" endpoints={endpoints} onDenied={onDenied}/>] : [section])}
       <Section title="各服务已加载的修订">
         <p className="text-xs text-muted-foreground">每个读配置的容器约每分钟检查一次新修订并上报；超过 3 分钟没上报的标为{reportedLate}，不计入。{live.length > 0 && ` 正在上报 ${live.length} 个，${live.filter(row => row.revision === revision?.id && !row.failure).length} 个已是当前修订。`}</p>
         {data.instances.length ? <div className="-mx-5 border-t max-xl:-mx-4 max-md:mx-0 max-md:border-t-0"><Table stack="phone" bleed aria-label="各服务已加载的修订">
@@ -281,6 +283,7 @@ export function OpsChanges({onDenied}: {onDenied: () => void}) {
     <header className="flex flex-wrap items-start justify-between gap-3"><div className="space-y-1"><h1 id="ops-changes-title" className="text-xl font-medium">修改记录</h1><p className="text-xs text-muted-foreground">每次修改都是一份完整的修订；撤回会把配置恢复成所选修订的样子，并留下一条新的修订。密钥只记指纹。</p></div><Refresh loading={history.loading} onClick={reload} label="刷新修改记录"/></header>
     {history.error && <Alert variant="destructive"><AlertTitle>修改记录读取未完成</AlertTitle><AlertDescription><p>{history.error}</p><Button variant="outline" size="sm" onClick={reload}>重新读取</Button></AlertDescription></Alert>}
     {history.loading && !history.data && <ReadSkeleton label="正在读取修改记录…" kind="table"/>}
+    {history.data && <h2 className="text-base font-medium">平台配置</h2>}
     {history.data && !revisions.length && <p className="py-12 text-center text-sm text-muted-foreground">还没有配置修订。</p>}
     <ol className="space-y-3">{revisions.map(revision => <li key={revision.id} className="space-y-2 rounded-md border p-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -292,6 +295,7 @@ export function OpsChanges({onDenied}: {onDenied: () => void}) {
         <ChangeValue change={change} kind={items?.find(item => item.name === change.name)?.kind} people={history.data?.people || {}}/>
       </li>)}</ul>}
     </li>)}</ol>
+    <TenantModelChanges onDenied={onDenied}/>
     {target && current && <RevertDialog target={target} current={current.id} later={revisions.filter(revision => revision.id > target.id)} items={items} onClose={() => setTarget(null)} onSaved={result => {setTarget(null); showToast(`已撤回到修订 ${target.id}，保存为修订 ${result.revision.id}。`); reload()}}/>}
   </section>
 }

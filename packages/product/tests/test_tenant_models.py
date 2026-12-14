@@ -1,5 +1,6 @@
 """A tenant uses its own key when it has one, otherwise the platform models; never a silent swap."""
 
+import hashlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -30,31 +31,38 @@ def platform(monkeypatch):
 
 
 def settings(**changes):
-    values = {"model_credential_encryption_key": SecretStr(Fernet.generate_key().decode()), "tenant_model_allowed_base_urls": ENDPOINT}
+    values = {"model_credential_encryption_key": SecretStr(Fernet.generate_key().decode()), "tenant_model_allowed_base_urls": ENDPOINT, "git_sha": "a" * 40}
     return Settings(**(values | changes))
 
 
 class Product:
-    """The store surface TenantModelStore uses, with one in-memory row per tenant."""
+    """The store surface TenantModelStore reads a setting through, with one in-memory row per tenant."""
 
     def __init__(self, config):
-        self.settings, self.rows, self.tenants = config, {}, set()
+        self.settings, self.rows = config, {}
 
     @contextmanager
     def _conn(self):
         yield self
 
     def execute(self, sql, params):
-        if sql.lstrip().startswith("SELECT"):
-            return SimpleNamespace(fetchone=lambda: self.rows.get(params[0]))
-        if sql.lstrip().startswith("INSERT"):
-            ciphertext, _provider, base_url, text, vision, coding, revision, _operator, tenant = params
-            if tenant not in self.tenants:
-                return SimpleNamespace(fetchone=lambda: None)
-            self.rows[tenant] = (base_url, text, vision, coding, revision, ciphertext, datetime.now(timezone.utc))
-            return SimpleNamespace(fetchone=lambda: (tenant,))
-        self.rows.pop(params[0], None)
-        return SimpleNamespace(fetchone=lambda: None)
+        assert sql.lstrip().startswith("SELECT")
+        return SimpleNamespace(fetchone=lambda: self.rows.get(params[0]))
+
+    def put(self, store, tenant, key, efforts=None, **models):
+        """A row as the back office stores it (TenantModelStore.save)."""
+        candidate = store.candidate(tenant, SecretStr(key), base_url=ENDPOINT, efforts=efforts, **models)
+        self.rows[tenant] = (
+            candidate.base_url,
+            *candidate.models.values(),
+            candidate.revision,
+            candidate.ciphertext,
+            datetime.now(timezone.utc),
+            *candidate.efforts.values(),
+            candidate.fingerprint,
+            "ops",
+        )
+        return candidate
 
 
 def test_ciphertext_is_bound_to_tenant_endpoint_models_and_revision():
@@ -110,10 +118,8 @@ def test_a_tenant_key_replaces_every_use_and_a_broken_one_is_never_swapped_for_t
     product = Product(settings())
     store = TenantModelStore(product)
     tenant = str(uuid4())
-    product.tenants.add(tenant)
-    candidate = store.candidate(tenant, SecretStr("tenant-key"), base_url=ENDPOINT, text_model="tenant-text", vision_model="tenant-vision", coding_model="tenant-coding")
-    public = store.put(tenant, candidate, operator="ops")
-    assert public["source"] == "tenant" and public["models"] == MODELS and "tenant-key" not in str(public)
+    candidate = product.put(store, tenant, "tenant-key", text_model="tenant-text", vision_model="tenant-vision", coding_model="tenant-coding")
+    assert candidate.models == MODELS and candidate.fingerprint == hashlib.sha256(b"tenant-key").hexdigest()[:12] and "tenant-key" not in repr(candidate)
     selection = store.selection(tenant)
     assert selection.identity["source"] == "tenant" and selection.identity["coding_model"] == "tenant-coding"
     assert all(selection.access(purpose).api_key.get_secret_value() == "tenant-key" for purpose in MODELS)
@@ -125,9 +131,42 @@ def test_a_tenant_key_replaces_every_use_and_a_broken_one_is_never_swapped_for_t
     for purpose in MODELS:
         with pytest.raises(ModelUnavailable, match="tenant_model_unavailable"):
             broken.access(purpose)
-    assert store.delete(tenant) == {"source": "platform", "configured": False}
-    with pytest.raises(ModelCredentialError, match="tenant_not_found"):
-        store.put(str(uuid4()), candidate, operator="ops")
+
+
+def test_each_use_runs_at_the_enterprises_effort_and_deep_freezes_it():
+    product = Product(settings())
+    store = TenantModelStore(product)
+    tenant = str(uuid4())
+    product.put(store, tenant, "tenant-key", text_model="tenant-text")
+    plain = store.selection(tenant)
+    assert {purpose: plain.access(purpose).reasoning_effort for purpose in MODELS} == {"text": "", "vision": "", "coding": ""}
+    # Deep needs an effort: none set runs at medium, whatever the platform's.
+    assert plain.identity["coding_effort"] == "medium"
+    assert settings(PPAP_MODEL_CODING_REASONING_EFFORT="xhigh").deep_execution_policy(plain.identity).reasoning_effort == "medium"
+    product.put(store, tenant, "tenant-key", text_model="tenant-text", efforts={"text": "low", "vision": "none", "coding": "high"})
+    tuned = store.selection(tenant)
+    assert {purpose: tuned.access(purpose).reasoning_effort for purpose in MODELS} == {"text": "low", "vision": "none", "coding": "high"}
+    assert tuned.identity["coding_effort"] == "high" and tuned.identity["revision"] != plain.identity["revision"]
+    assert settings().deep_execution_policy(tuned.identity).reasoning_effort == "high"
+    # The platform's identity and Deep effort are as before.
+    assert "coding_effort" not in platform_selection().identity
+    assert settings(PPAP_MODEL_CODING_REASONING_EFFORT="xhigh").deep_execution_policy(platform_selection().identity).reasoning_effort == "xhigh"
+    for efforts in ({"text": "huge"}, {"coding": "none"}, {"coding": "minimal"}):
+        with pytest.raises(ModelCredentialError, match="invalid_reasoning_effort"):
+            store.candidate(tenant, SecretStr("k"), base_url=ENDPOINT, text_model="m", efforts=efforts)
+
+
+def test_without_a_new_key_the_current_one_stays_for_the_same_endpoint_only():
+    product = Product(settings(tenant_model_allowed_base_urls=f"{ENDPOINT},https://other.example.test/v1"))
+    store = TenantModelStore(product)
+    tenant = str(uuid4())
+    with pytest.raises(ModelCredentialError, match="tenant_model_key_required"):
+        store.candidate(tenant, None, base_url=ENDPOINT, text_model="m")
+    first = product.put(store, tenant, "tenant-key", text_model="tenant-text")
+    kept = store.candidate(tenant, None, base_url=ENDPOINT, text_model="tenant-text-2")
+    assert kept.fingerprint == first.fingerprint and kept.accesses["text"].api_key.get_secret_value() == "tenant-key"
+    with pytest.raises(ModelCredentialError, match="tenant_model_key_required"):
+        store.candidate(tenant, None, base_url="https://other.example.test/v1", text_model="tenant-text")
 
 
 def test_operation_scope_uses_only_the_frozen_selection():
@@ -144,9 +183,9 @@ def test_operation_scope_uses_only_the_frozen_selection():
 def test_a_key_is_stored_only_after_text_structured_and_vision_succeed(monkeypatch):
     from documents.ai import AIError, AIResult
     from documents.model_access import ModelAccess
-    from product import tenant_models
+    from product import model_check
 
-    candidate = SimpleNamespace(accesses={purpose: ModelAccess(api_key=SecretStr("tenant-key"), model=model, base_url=ENDPOINT, source="tenant") for purpose, model in MODELS.items()})
+    accesses = {purpose: ModelAccess(api_key=SecretStr("tenant-key"), model=model, base_url=ENDPOINT, source="tenant") for purpose, model in MODELS.items()}
     seen = []
 
     def run(task, *, purpose="text", schema=None, **kwargs):
@@ -156,9 +195,10 @@ def test_a_key_is_stored_only_after_text_structured_and_vision_succeed(monkeypat
             raise AIError("provider_status")
         return AIResult({"ok": True})
 
-    monkeypatch.setattr(tenant_models, "run_json", run)
-    assert tenant_models.check_capabilities(candidate) == ["vision"]
+    monkeypatch.setattr(model_check, "run_json", run)
+    assert model_check.check_capabilities(accesses) == ["vision"]
     assert seen == [("text", "tenant-text", False), ("text", "tenant-text", True), ("vision", "tenant-vision", True)]
+    assert model_check.failed_uses(accesses) == ["vision"]
 
 
 def test_every_process_agrees_on_the_platform_identity_whatever_keys_it_holds(monkeypatch):

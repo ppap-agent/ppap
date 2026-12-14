@@ -65,7 +65,7 @@ is needed. Only preview caches are ephemeral; originals remain in PPAP storage.
 - **运营人员**：能进运营后台的人 = 部署 Secret 里的兜底运营人员 + 后台添加的运营人员。后台只能添加用飞书登录过 PPAP 的人，删不掉兜底运营人员，也不允许删到一位不剩。增删、改配置和撤回只接受本人网页登录会话、登录不超过 30 分钟（超过先重新登录），改密钥另需二次确认。
 - **本地与测试**：isolated-dev Compose 从仓库根的可选 `.env` 和 Compose 环境取配置，同样在 API 首次启动时导入为修订 1，之后在本地 `/ops` 修改；没有配置加密主密钥时用固定的开发密钥。测试和命令行工具（没有 `PPAP_SERVICE`）直接读进程环境，按显式 `Settings(...)` 参数、进程环境、默认值依次取值。新增配置项前先确认它是独立运行决策；可选能力缺配置只影响该能力：Deep 由 `PPAP_DEEP_CONTROLLER_SOCKET` 表示是否配置，未配置时审核执行明确失败。放行企业用 `PPAP_CURRENT_TENANT_ALLOWLIST`（飞书 tenant_key，空即不限）。
 - **模型来源**：客户不选模型。平台模型分文本 `PPAP_MODEL_TEXT_*`、视觉 `PPAP_MODEL_VISION_*`（缺少时不借用文本配置）、Deep 编码 `PPAP_MODEL_CODING_*`（回退规则见 [Deep runtime](../deep/README.md)）；企业 Key 存在时三种用途全部改用它。推理强度 `PPAP_MODEL_{TEXT,VISION,CODING}_REASONING_EFFORT`（按用途解析，线上值以后台当前修订为准）。普通模型请求统一经 `documents.ai.run_json`：最多一次输出校正，不做传输重试，失败只返回代码；Schema 合法不等于业务正确。Deep 的现行执行边界见 [Deep runtime](../deep/README.md)。
-- **模型凭据**：平台 Key 在后台配置里加密存储（见上）；企业 Key（BYOK）由运营用 `python -m product.tenant_models` 从标准输入写入，用 `PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY` 加密并绑定租户、地址、模型与配置修订，地址须在 `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS` 精确批准（不跟随重定向、不用代理、不接受本机与特殊地址）。企业 Key 不可用时报告不可用，不回退平台模型；受理时冻结非秘密模型身份，不一致即 `model_configuration_changed`。Deep guest 只拿本地网关的短期 Grant，接触不到真实 Key。
+- **模型凭据**：平台 Key 在后台配置里加密存储（见上）；企业自带模型（BYOK：端点、三种用途的模型和推理强度、Key）由运营人员在 `/ops` 配置页设置，用 `PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY` 加密并绑定租户、地址、模型与修订，地址须在 `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS` 精确批准（不跟随重定向、不用代理、不接受本机与特殊地址）。企业 Key 不可用时报告不可用，不回退平台模型；受理时冻结非秘密模型身份（含深度模式的推理强度，企业没设时按 medium），不一致即 `model_configuration_changed`，所以这家企业还有已受理、没处理完的工作时不能修改或删除它的模型。Deep guest 只拿本地网关的短期 Grant，接触不到真实 Key。
 - **本地连现网**：本地 Web 或候选 API 可以连现网数据做联调，但写入是真实业务操作；不运行初始化、迁移、测试重置或额外 Worker，会收费、通知或受理的动作按联调范围控制。
 
 ## 发布 SOP
@@ -113,7 +113,7 @@ export KUBECONFIG="$HOME/Projects/work/hax/runtime/tke-cls-6e71r2cz/headscale-ip
 |---|---|---|
 | 后台配置项：模型（端点、模型、密钥、推理强度）、模型端点白名单、计费与额度、飞书和飞书项目、条文审阅人、后台添加的运营人员；名单见[配置与模型来源](#配置与模型来源) | 配置库 `product.config_revisions`（密钥用配置加密主密钥加密；只给 API 的密钥单独一列，Worker 读不到） | 在 `/ops` 修改；API、Worker、Deep 每分钟加载当前修订，部署清单不再注入 |
 | `PPAP_DEEP_REVIEW_SECONDS`、`PPAP_DEEP_REVIEW_CONCURRENCY` | ConfigMap `ppap-current` | API、Worker、Deep（深度复核单份时限，秒；一轮同时复核的文件数，1–8；改后重启即可）|
-| 企业 Key（企业 BYOK） | 表 `product.tenant_model_credentials`（密文） | 运营用 `python -m product.tenant_models` 设置；无客户接口 |
+| 企业自带模型（企业 BYOK） | 表 `product.tenant_model_credentials`（Key 为密文），修改记录在 `product.tenant_model_changes`（只记指纹） | 在 `/ops` 配置页设置；无客户接口 |
 | `PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`；与旧版 UAC 签名用的是同一把） | API（飞书用量对账查询的响应签名）|
 
 已有 Secret 使用按 key 合并更新，保留其余数据。例如，`PPAP_SECRET_ENV_FILE` 指向权限为 `0600`、不入 Git 的生产文件，且**只包含本次已确认要更新到 `ppap-current` 的 key**。下面的管道自动更新这些 key，不将密钥放入命令参数或输出：

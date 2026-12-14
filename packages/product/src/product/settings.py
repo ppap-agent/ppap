@@ -212,11 +212,13 @@ class Settings(BaseSettings):
         # Acceptance freezes the tenant's model selection (its key or the platform's).
         identity = dict(model_identity) if model_identity is not None else {"source": "unconfigured"}
         model = identity.get("coding_model", "unconfigured")
+        # An enterprise's own model carries its own Deep effort; the platform's is this configuration's.
+        effort = identity.get("coding_effort", "medium") if identity.get("source") == "tenant" else self.model_coding_reasoning_effort
         return DeepExecutionPolicy.model_validate(
             {
                 "app_revision": self.git_sha,
                 "model": model,
-                "reasoning_effort": self.model_coding_reasoning_effort,
+                "reasoning_effort": effort,
                 "model_revision": config_digest(
                     {
                         "identity": identity,
