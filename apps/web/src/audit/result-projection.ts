@@ -93,6 +93,12 @@ export function packageReportReference(task: Task): PackageReportReference | nul
   return reference && reference.scope === 'package' && reference.task_id === task.id && task.round_id && reference.round_id === task.round_id && reference.report_id === task.package_report!.report_id && Number.isSafeInteger(reference.result_attempt) ? {task_id: reference.task_id, round_id: reference.round_id, result_attempt: reference.result_attempt, report_id: reference.report_id, scope: 'package'} : null
 }
 export const packageReportFilename = (task: Pick<Task, 'number'>) => `${task.number}-整包审核报告.pdf`
+/** Whether the report page lists the round's package report: an ended round from before task fingerprinting can never have
+ * one (as MCP's `listed` hides it); a running round will make one when it ends, and a backfillable round makes one on open. */
+export function packageReportListed(task: Task): boolean {
+  const report = task.package_report
+  return Boolean(report && (task.state !== 'completed' || report.state !== 'not_eligible' || report.backfill_allowed))
+}
 export function packageReportReady(task: Task): boolean {
   const report = task.package_report
   return Boolean(packageReportReference(task) && report?.state === 'ready' && report.generated_at && report.artifact?.artifact_id && report.artifact.content_type === 'application/pdf' && report.artifact.byte_size > 0 && report.artifact.filename === packageReportFilename(task))

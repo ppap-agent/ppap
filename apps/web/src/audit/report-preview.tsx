@@ -38,7 +38,7 @@ export function ReportGeneration({report, busy, onRead, onRegenerate}: {report: 
 
 /** The same fixed-artifact reader is used by P6 and P11; the current report's own actions (share, download) live only in its header.
  * A file's report names its original file and rule; the package report covers the round and has neither. */
-export function ReportPreview({name, filename = auditReportFilename(name), source, rule, reference, report, ready, issue, adapter, navigation, information, actions, share, children}: {name: string; filename?: string; source?: string; rule?: string; reference: AuditReportReference | null; report?: components['schemas']['AuditFileReport'] | null; ready: boolean; issue: string; adapter?: AuditReportAdapter; navigation?: ReactNode; information?: ReactNode; actions?: ReactNode; share?: {disabled: boolean; onOpen: (trigger: HTMLButtonElement) => void}; children?: ReactNode}) {
+export function ReportPreview({name, filename = auditReportFilename(name), source, rule, status, reference, report, ready, issue, adapter, navigation, information, actions, share, children}: {name: string; filename?: string; source?: string; rule?: string; status?: string; reference: AuditReportReference | null; report?: components['schemas']['AuditFileReport'] | null; ready: boolean; issue: string; adapter?: AuditReportAdapter; navigation?: ReactNode; information?: ReactNode; actions?: ReactNode; share?: {disabled: boolean; onOpen: (trigger: HTMLButtonElement) => void}; children?: ReactNode}) {
   const [pdf, setPdf] = useState<{key: string; url: string; error: string} | null>(null), [reload, setReload] = useState(0)
   const pdfKey = ready && reference ? JSON.stringify([reference, report?.artifact]) : ''
   useEffect(() => {
@@ -70,7 +70,7 @@ export function ReportPreview({name, filename = auditReportFilename(name), sourc
     </div>
     </header>
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
-    {(!ready || issue) && <Badge className="self-start" variant="outline">{issue ? '结果待确认' : !report ? '尚未取得结果' : report.state === 'ready' ? '产物待确认' : labels[report.state]}</Badge>}
+    {(!ready || issue) && <Badge className="self-start" variant="outline">{status || (issue ? '结果待确认' : !report ? '尚未取得结果' : report.state === 'ready' ? '产物待确认' : labels[report.state])}</Badge>}
     {issue ? <Alert variant="destructive"><AlertTitle>不能展示正式报告</AlertTitle><AlertDescription>{issue}</AlertDescription></Alert> : report?.reason ? <p className="text-sm text-muted-foreground">{report.reason}</p> : null}{children}
     {ready && adapter ? currentPdf?.error ? <Alert variant="destructive"><AlertTitle>无法读取 PDF</AlertTitle><AlertDescription><p>{currentPdf.error}</p><Button variant="outline" size="sm" onClick={() => {setPdf(null); setReload(value => value + 1)}}>重新读取 PDF</Button></AlertDescription></Alert> : currentPdf?.url ? <div className="h-[70dvh] min-h-96 overflow-hidden rounded-sm border">{/* Contents on the left, the fixed PDF on the right. */}<Suspense fallback={<ReadSkeleton label="正在加载报告阅读器…" kind="document"/>}><ReportReader key={currentPdf.url} url={currentPdf.url} name={report!.artifact!.filename} kind="审核报告"/></Suspense></div> : <ReadSkeleton label="正在读取 PDF…" kind="document" className="min-h-96 flex-1"/> : ready ? <p className="text-sm text-muted-foreground">暂时无法读取报告。</p> : null}
     </div>

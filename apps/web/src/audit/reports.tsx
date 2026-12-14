@@ -9,7 +9,7 @@ import {Badge} from '../components/ui/badge'
 import {Button} from '../components/ui/button'
 import {Checkbox} from '../components/ui/checkbox'
 import {ResizableHandle, ResizablePanel, ResizablePanelGroup} from '../components/ui/resizable'
-import {auditReportFilename, resultConsistencyError, reportReady, reportReference, shareContentFor, sameSnapshot, taskPackageScopeError, taskReportItems, packageOutcomeError, isPackageReference, packageReportReference, packageReportReady, packageReportFilename, type AnyReportReference} from './result-projection'
+import {auditReportFilename, resultConsistencyError, reportReady, reportReference, shareContentFor, sameSnapshot, taskPackageScopeError, taskReportItems, packageOutcomeError, isPackageReference, packageReportListed, packageReportReference, packageReportReady, packageReportFilename, type AnyReportReference} from './result-projection'
 import {readReportPdf, readReportZip, type AuditReportAdapter} from './report-contract'
 import {usePackageReportBackfill, useReportActions, type SavePackageReport} from './report-actions'
 import {ReportPackage, LinkedReportPackage, reportPackageAddress} from './report-package'
@@ -17,7 +17,7 @@ import {ReportGeneration, ReportPreview} from './report-preview'
 import {ReportShareDialog} from './report-share'
 import {useShareActions} from './share-actions'
 import {FeishuReportDocument} from './feishu-report'
-import {conclusionLabel, reportShortLabel as labels, resultTone} from './status-labels'
+import {conclusionLabel, fileReportLabel, reportShortLabel as labels, resultTone} from './status-labels'
 import {useDocumentTypeLabel} from './review-content'
 import type {AuditSharingAdapter} from './sharing-contract'
 import {displayTime} from '../helpers'
@@ -33,13 +33,18 @@ export function AuditReports({task, initialReport, onChoose, onRead, busy, readE
   const rows = task.files.filter(file => file.selection === 'selected' && file.match?.state !== 'reference'), documentTypeLabel = useDocumentTypeLabel()
   function statusFor(row: Task['files'][number]) {
     const report = row.audit?.report
-    return resultConsistencyError(task, row) ? '结果待确认' : !report ? '尚未取得结果' : report.state === 'ready' && !reportReady(task, row) ? '产物待确认' : labels[report.state]
+    if (resultConsistencyError(task, row)) return '结果待确认'
+    if (!report || !row.audit) return '尚未取得结果'
+    if (report.state === 'ready' && !reportReady(task, row)) return '产物待确认'
+    return fileReportLabel(row.audit, true)
   }
-  // The round's package report leads the list; without one (no round yet, or an older service) the first file's report opens.
-  const wholeReport = task.package_report, wholeReference = packageReportReference(task), wholeReady = packageReportReady(task)
+  // The round's package report leads the list; without one (no round yet, a pre-fingerprint round that can never have one,
+  // or an older service) the first file's report opens.
+  const wholeReport = packageReportListed(task) ? task.package_report! : null, wholeReference = packageReportReference(task), wholeReady = packageReportReady(task)
   // Only while the task does not name its package report yet: the request to have it made, and what became of it.
   const backfill = usePackageReportBackfill(task, onPackageReport, adapter)
-  const wholeStatus = backfill?.phase === 'requesting' ? '生成中' : backfill?.phase === 'refused' ? '未生成' : backfill || !wholeReport ? '尚未取得结果' : wholeReport.state === 'ready' && !wholeReady ? '产物待确认' : labels[wholeReport.state]
+  const backfillStarting = Boolean(!backfill && wholeReport?.backfill_allowed && !wholeReport.reference && adapter.requestPackageReport)
+  const wholeStatus = backfill?.phase === 'requesting' || backfillStarting ? '生成中' : backfill?.phase === 'refused' ? '未生成' : backfill || !wholeReport ? '尚未取得结果' : wholeReport.backfill_allowed && !wholeReport.reference || wholeReport.state === 'not_eligible' ? labels.pending : wholeReport.state === 'ready' && !wholeReady ? '产物待确认' : labels[wholeReport.state]
   const wholeConclusion = wholeReport?.conclusion ? conclusionLabel[wholeReport.conclusion] ?? '结论待确认' : '结论待确认'
   const [packageRequest, setPackageRequest] = useState(() => new URL(location.href).searchParams.get('packageRequest'))
   function leaveLinkedPackage() {setPackageRequest(null); setZipDownloadError(''); reportPackageAddress(task.id, null)}
@@ -145,8 +150,8 @@ export function AuditReports({task, initialReport, onChoose, onRead, busy, readE
     {packageRequest && packages}
     {readError && <Alert variant="destructive"><AlertTitle>报告状态暂时无法读取</AlertTitle><AlertDescription><p>{readError}</p><Button variant="outline" size="sm" onClick={onReadSupport}>联系支持</Button></AlertDescription></Alert>}
     {pdfDownloadError && <Alert variant="destructive"><AlertTitle>PDF 下载未完成</AlertTitle><AlertDescription>{pdfDownloadError}</AlertDescription></Alert>}
-    <div className="h-full min-h-[32rem]"><ResizablePanelGroup orientation="horizontal" aria-label="报告选择与阅读"><ResizablePanel defaultSize="30%" minSize="260px" maxSize="45%" className="min-w-0"><div className="h-full xl:pr-2"><aside className="h-full min-w-0 overflow-y-auto rounded-lg border bg-card p-4">{files}</aside></div></ResizablePanel><ResizableHandle withHandle/><ResizablePanel defaultSize="70%" minSize="360px" className="min-w-0"><div className="h-full min-w-0 xl:pl-2">{wholeChosen ? <ReportPreview name={packageName} filename={packageReportFilename(task)} reference={wholeReference} report={backfill ? null : wholeReport} ready={wholeReady} issue="" adapter={adapter} share={share}>{backfill?.phase === 'requesting' ? <p role="status" className="text-sm">正在生成整包审核报告…</p> : backfill?.phase === 'refused' ? <Alert><AlertTitle>整包审核报告未生成</AlertTitle><AlertDescription><p>{backfill.reason}</p><Button variant="outline" size="sm" disabled={busy} onClick={onRead}>读取最新状态</Button></AlertDescription></Alert> : backfill ? <div className="space-y-2"><p role="status" className="text-sm">整包审核报告的生成结果暂未确认。重新读取后，如果还没有生成，会再请求生成一次。</p><Button variant="outline" disabled={busy} onClick={onRead}>重新读取</Button></div> : wholeReport && ['pending', 'generating'].includes(wholeReport.state) && wholeReport.generation_request?.state !== 'pending' ? <Button variant="outline" disabled={busy} onClick={onRead}>读取生成结果</Button> : generation}</ReportPreview>
-      : file ? <ReportPreview name={file.file.original_filename} source={file.file.original_filename} rule={file.audit?.rule.title || '—'} reference={reference} report={report} ready={ready} issue={issue} adapter={adapter} share={share}>{generation}</ReportPreview> : <p className="text-sm text-muted-foreground">{rows.length ? '所选报告不可用，请从清单中重新选择。' : '没有进入审核的文件，未开始审核，也没有报告。'}</p>}</div></ResizablePanel></ResizablePanelGroup></div>
+    <div className="h-full min-h-[32rem]"><ResizablePanelGroup orientation="horizontal" aria-label="报告选择与阅读"><ResizablePanel defaultSize="30%" minSize="260px" maxSize="45%" className="min-w-0"><div className="h-full xl:pr-2"><aside className="h-full min-w-0 overflow-y-auto rounded-lg border bg-card p-4">{files}</aside></div></ResizablePanel><ResizableHandle withHandle/><ResizablePanel defaultSize="70%" minSize="360px" className="min-w-0"><div className="h-full min-w-0 xl:pl-2">{wholeChosen ? <ReportPreview name={packageName} filename={packageReportFilename(task)} status={wholeStatus} reference={wholeReference} report={backfill || backfillStarting ? null : wholeReport} ready={wholeReady} issue="" adapter={adapter} share={share}>{backfill?.phase === 'requesting' || backfillStarting ? <p role="status" className="text-sm">正在生成整包审核报告…</p> : backfill?.phase === 'refused' ? <Alert><AlertTitle>整包审核报告未生成</AlertTitle><AlertDescription><p>{backfill.reason}</p><Button variant="outline" size="sm" disabled={busy} onClick={onRead}>读取最新状态</Button></AlertDescription></Alert> : backfill ? <div className="space-y-2"><p role="status" className="text-sm">整包审核报告的生成结果暂未确认。重新读取后，如果还没有生成，会再请求生成一次。</p><Button variant="outline" disabled={busy} onClick={onRead}>重新读取</Button></div> : wholeReport && ['pending', 'generating'].includes(wholeReport.state) && wholeReport.generation_request?.state !== 'pending' ? <Button variant="outline" disabled={busy} onClick={onRead}>读取生成结果</Button> : generation}</ReportPreview>
+      : file ? <ReportPreview name={file.file.original_filename} source={file.file.original_filename} rule={file.audit?.rule.title || '—'} status={statusFor(file)} reference={reference} report={report} ready={ready} issue={issue} adapter={adapter} share={share}>{generation}</ReportPreview> : <p className="text-sm text-muted-foreground">{rows.length ? '所选报告不可用，请从清单中重新选择。' : '没有进入审核的文件，未开始审核，也没有报告。'}</p>}</div></ResizablePanel></ResizablePanelGroup></div>
     {shareScope !== null && <ReportShareDialog key={JSON.stringify(shareScope)} open={sharingOpen} share={task.report_share} contentFor={contentFor} describe={describe} reports={shareScope} adapter={sharingAdapter} actions={sharing} trigger={shareTrigger.current} onClose={() => setSharingOpen(false)}/>}
   </section>
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type {components} from '../generated/openapi'
-import {clauseObservation, resultConsistencyError, taskProgressError, taskResultCounts, sameFrozenInputs, progressRegressed, sameSnapshot, reportReady, reportReference, shareContentFor, packageOutcomeError, taskPackageScopeError, frozenResultError, reconcileTaskNotification, pendingCount, pendingNote, packageReportReference, packageReportReady, packageReportAttempt, taskReportItems} from './result-projection.ts'
+import {clauseObservation, resultConsistencyError, taskProgressError, taskResultCounts, sameFrozenInputs, progressRegressed, sameSnapshot, reportReady, reportReference, shareContentFor, packageOutcomeError, taskPackageScopeError, frozenResultError, reconcileTaskNotification, pendingCount, pendingNote, packageReportListed, packageReportReference, packageReportReady, packageReportAttempt, taskReportItems} from './result-projection.ts'
 import {readReportPdf, readReportZip, readTaskReportPackage} from './report-contract.ts'
 
 type Task = components['schemas']['AuditTask']
@@ -477,6 +477,21 @@ test('the package report is named by its own five keys and is ready only with it
   const none = projection(); none.package_report = null
   assert.equal(packageReportReference(none), null)
   assert.deepEqual(taskReportItems(none).map(item => item.key), ['file-v1'])
+})
+test('packageReportListed hides only a completed pre-fingerprint round that can never have a package report', () => {
+  const preFingerprint = projection()
+  preFingerprint.package_report = {state: 'not_eligible', report_id: null, reason: '这一轮没有整包审核报告。', conclusion: null, reference: null, backfill_allowed: false}
+  assert.equal(packageReportListed(preFingerprint), false)
+  const backfillable = structuredClone(preFingerprint)
+  backfillable.package_report!.backfill_allowed = true
+  assert.equal(packageReportListed(backfillable), true)
+  const running = structuredClone(preFingerprint)
+  running.state = 'reviewing'
+  running.package_report!.reason = '审核尚未完成'
+  assert.equal(packageReportListed(running), true)
+  assert.equal(packageReportListed(packaged()), true)
+  const none = projection(); none.package_report = null
+  assert.equal(packageReportListed(none), false)
 })
 test('a missing package report is asked for with the attempt every file result of the round carries', () => {
   const task = projection()

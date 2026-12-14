@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from documents.diagnostic_actions import GENERIC_FIX, diagnostic_is_complete, report_checks, reviewer_actions
 from documents.location import file_places, location_label
-from documents.report_layout import Chapter, Table, chapter_title, dash, render_report, text
+from documents.report_layout import Chapter, Table, breakable, chapter_title, dash, render_report, text
 
 # PRD §2.11 八: PASS / NG are written as they are; a clause without a verdict is 待审核 (never PASS).
 STATUS = {"PASS": "PASS", "NG": "NG", "UNABLE": "待审核", "uncovered": "待审核", "ERR": "技术错误", "NA": "不适用"}
@@ -72,7 +72,7 @@ def _evidence(source: dict, check: dict) -> str:
         place = location_label(locator) if locator else evidence.get("location_gap") or "未提供具体位置。"
         excerpt = evidence.get("excerpt") or ("该位置内容为空。" if locator else "未提供摘录。")
         places.setdefault((source["originals"][evidence["file_version_id"]], place), []).append(excerpt)
-    return "<br/>".join(f"{text(name)} · {text(place)}<br/>" + "<br/>".join(text(excerpt) for excerpt in dict.fromkeys(excerpts)) for (name, place), excerpts in places.items())
+    return "<br/>".join(f"{breakable(name)} · {breakable(place)}<br/>" + "<br/>".join(text(excerpt) for excerpt in dict.fromkeys(excerpts)) for (name, place), excerpts in places.items())
 
 
 def _code(check: dict) -> str:
@@ -200,7 +200,7 @@ def _explanation(check: dict, *, steps: bool = True) -> str:
     if (scope := check.get("scope")) and "检查范围说明" not in (check.get("scope_notice") or ""):
         lines.append(f"检查范围：已查 {scope['checked']}/{scope['total']}，未知 {scope['unknown']}。")
     lines.append(check.get("scope_notice"))
-    return "<br/>".join(text(line) for line in lines if line) or "—"
+    return "<br/>".join(breakable(line) for line in lines if line) or "—"
 
 
 def _ng_block(source: dict, number: int, check: dict) -> list:
@@ -216,9 +216,9 @@ def _ng_block(source: dict, number: int, check: dict) -> list:
         rows = [(finding.get("suggestions") or finding.get("classification") or "不符合条款要求", GENERIC_FIX, _places(source, check["evidence"]))]
     fixes = {fix for _problem, fix, _place in rows}
     if len(rows) > 1 and len(fixes) == 1:
-        table = Table(caption, ("问题", "位置"), [(text(problem), text(place)) for problem, _fix, place in rows], lead=f"<p>怎么改：{text(fixes.pop())}</p>")
+        table = Table(caption, ("问题", "位置"), [(text(problem), breakable(place)) for problem, _fix, place in rows], lead=f"<p>怎么改：{text(fixes.pop())}</p>")
     else:
-        table = Table(caption, ("问题", "怎么改", "位置"), [(text(problem), text(fix), text(place)) for problem, fix, place in rows])
+        table = Table(caption, ("问题", "怎么改", "位置"), [(text(problem), text(fix), breakable(place)) for problem, fix, place in rows])
     notes: list[str | None] = []
     # The same checks the opinion lists for the clause: a stand-in for a missing diagnostic asks for nothing more.
     if reviewer := [row["instruction"].rstrip("。；; ") for row in reviewer_actions(check.get("diagnostic_actions", ()))]:
@@ -234,7 +234,7 @@ def _warning_block(number: str, warning: dict) -> Table:
     problem = f"{text(warning['problem'])}<br/>证据：{text(warning.get('evidence') or '(空)')}"
     action = warning.get("action")
     fix = text(action.strip()) if isinstance(action, str) and action.strip() else "—"
-    return Table(f"{number}　预检 {code} · {title}　C", ("问题", "怎么改", "位置"), [(problem, fix, text(warning["location"]))])
+    return Table(f"{number}　预检 {code} · {title}　C", ("问题", "怎么改", "位置"), [(problem, fix, breakable(warning["location"]))])
 
 
 def _cover(source: dict, checked_on: str) -> str:
@@ -247,7 +247,7 @@ def _cover(source: dict, checked_on: str) -> str:
     return "".join(
         [
             "<h1>PPAP 审核报告</h1>",
-            f"<p class='kind'>{text(source['filename'])}</p>",
+            f"<p class='kind'>{breakable(source['filename'])}</p>",
             f"<table>{table}</table>",
             "<p class='meta'>供应商名称、PPAP 版本与 SQE 工程师请下载后自行补充。</p>",
         ]
@@ -291,18 +291,18 @@ def _summary(source: dict) -> list:
 def _scope(source: dict) -> list:
     audit = source["audit"]
     files = [
-        (text(name), "本报告被审文件" if version == audit["file_version_id"] else {"reference": "仅比对", "target": "被审文件"}.get(source.get("roles", {}).get(version), "同轮文件"))
+        (breakable(name), "本报告被审文件" if version == audit["file_version_id"] else {"reference": "仅比对", "target": "被审文件"}.get(source.get("roles", {}).get(version), "同轮文件"))
         for version, name in source["originals"].items()
     ]
     return [
-        f"<p>被审文件：{text(source['filename'])}</p><p>审核规则：{text(audit['rule']['title'])}</p>",
+        f"<p>被审文件：{breakable(source['filename'])}</p><p>审核规则：{text(audit['rule']['title'])}</p>",
         Table("表 2-1 受检文件集", ("序号", "文件", "角色"), [(str(number), name, role) for number, (name, role) in enumerate(files, 1)], nowrap=(0, 2)),
         *(
             [
                 Table(
                     "本轮排除文件（不审核、不计点）",
                     ("序号", "文件", "排除原因"),
-                    [(str(index), text(item["name"]), text(item["reason"])) for index, item in enumerate(source["excluded_files"], 1)],
+                    [(str(index), breakable(item["name"]), text(item["reason"])) for index, item in enumerate(source["excluded_files"], 1)],
                     nowrap=(0,),
                 )
             ]
@@ -358,9 +358,11 @@ def _register(source: dict) -> list:
     """Every clause without a verdict, and apart, row by row, the evidence gaps that keep each open."""
     audit = source["audit"]
     open_checks = [(number, check) for number, check in enumerate(audit["checks"], 1) if _code(check) not in {"PASS", "NG"}]
-    rows = [(str(number), _item(check), _status(check), _explanation(check, steps=False), text(_places(source, check["evidence"]))) for number, check in open_checks]
+    rows = [(str(number), _item(check), _status(check), _explanation(check, steps=False), breakable(_places(source, check["evidence"]))) for number, check in open_checks]
     # A gap two points of one clause share (the same problem, fix and places) is listed once.
-    gaps = [(str(number), _item(check), text(row["problem"]), text(row["fix"]), text(_places(source, row["sources"]))) for number, check in open_checks for row in check.get("diagnostic_actions", ())]
+    gaps = [
+        (str(number), _item(check), text(row["problem"]), text(row["fix"]), breakable(_places(source, row["sources"]))) for number, check in open_checks for row in check.get("diagnostic_actions", ())
+    ]
     gaps = list(dict.fromkeys(gaps))
     blocks: list = [
         Table("表 6-1 待审核与不适用项", ("序号", "审核项", "状态", "说明", "位置"), rows, empty="本次没有待审核或不适用的审核项。", nowrap=(0, 2)),
@@ -446,7 +448,7 @@ def _remediation(source: dict) -> list:
         return [f"{marks[index] if len(entries) > 1 and index < len(marks) else ''}{entry['action']}" for index, entry in enumerate(entries)]
 
     # One row per point, so a long merged location never makes a row taller than a page.
-    overview = [(PRIORITY[level], text(point), text(location), DEADLINE[level]) for level, location, entries in groups for point in points(entries)]
+    overview = [(PRIORITY[level], breakable(point), breakable(location), DEADLINE[level]) for level, location, entries in groups for point in points(entries)]
     parts: list = [Table("表 7-1 整改要点速览", ("优先级", "整改要点", "位置", "建议截止日"), overview, nowrap=(0, 3))]
     index = 0
     for level in (*LEVELS, None):
@@ -460,17 +462,18 @@ def _remediation(source: dict) -> list:
         for _level, location, entries in selected:
             index += 1
             lines = [f"<h3>整改要点 {index}</h3>"]
-            lines += [f"<p>整改要点：{text(point)}</p>" for point in points(entries)]
-            lines.append(f"<p>位置：{text(location)}</p>")
+            lines += [f"<p>整改要点：{breakable(point)}</p>" for point in points(entries)]
+            lines.append(f"<p>位置：{breakable(location)}</p>")
             for entry in entries:
                 for basis in entry["basis"]:
                     lines.append(f"<p class='meta'>依据：{text(basis)}</p>")
-                    lines.extend(f"<p class='meta'>相关证据位置：{text(place)}</p>" for place in entry["related"].get(basis, ()))
+                    lines.extend(f"<p class='meta'>相关证据位置：{breakable(place)}</p>" for place in entry["related"].get(basis, ()))
             lines.append(f"<p>建议截止日：{DEADLINE[level]}</p>")
             lines.append(f"<p>整改益处：{BENEFIT[level]}</p>")
             parts.append("".join(lines))
     checks = [
-        f"<p>□ {number}. {text(location)}：" + "；".join(text(check) for entry in entries for check in entry["self_check"]) + "</p>" for number, (_level, location, entries) in enumerate(groups, 1)
+        f"<p>□ {number}. {breakable(location)}：" + "；".join(text(check) for entry in entries for check in entry["self_check"]) + "</p>"
+        for number, (_level, location, entries) in enumerate(groups, 1)
     ]
     parts.append("<h2>修订后自查要点</h2>" + "".join(checks))
     return parts

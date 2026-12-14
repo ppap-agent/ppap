@@ -158,18 +158,18 @@ def build_package_input(
     for fid in targets:
         # A round that did not run to its end lists nothing to fix, as its opinion: not even the precheck's warnings.
         file_own = [] if incomplete else file_warnings(precheck, fid)
-        warnings += [
-            {
-                "number": warning.get("number") or f"W-{index:02d}",
-                "file": names[fid],
-                "code": warning["code"],
-                "title": warning["title"],
-                "problem": warning["problem"],
-                "action": str(warning.get("action") or "").strip(),
-                "location": warning["location"],
-            }
-            for index, warning in enumerate(file_own, 1)
-        ]
+        for warning in file_own:
+            warnings.append(
+                {
+                    "number": warning.get("number") or f"W-{len(warnings) + 1:02d}",
+                    "file": names[fid],
+                    "code": warning["code"],
+                    "title": warning["title"],
+                    "problem": warning["problem"],
+                    "action": str(warning.get("action") or "").strip(),
+                    "location": warning["location"],
+                }
+            )
         audit = audits.get(fid)
         facts = False
         if incomplete:

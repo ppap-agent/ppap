@@ -558,3 +558,56 @@ def test_internal_checker_verification_stays_out_of_results_focus_and_report():
         expect(page.get_by_role("region", name="当前报告")).to_be_visible()
         expect_no_internal_identity()
         browser.close()
+
+
+def test_pre_fingerprint_round_opens_first_file_report_and_running_round_never_claims_no_formal_report():
+    mode = {"kind": "pre_fingerprint"}
+
+    def respond(route, task):
+        if mode["kind"] == "pre_fingerprint":
+            task["package_report"] = {
+                "state": "not_eligible",
+                "report_id": None,
+                "reason": "这一轮没有整包审核报告。",
+                "conclusion": None,
+                "reference": None,
+                "result_attempt": 1,
+                "backfill_allowed": False,
+            }
+        else:
+            task["state"] = "reviewing"
+            task["completion_reason"] = None
+            task["progress"] = {"completed": 0, "total": 1}
+            task["package_report"] = {"state": "not_eligible", "report_id": None, "reason": "审核尚未完成", "conclusion": None, "reference": None, "result_attempt": 1, "backfill_allowed": False}
+            file_audit = task["files"][0]["audit"]
+            file_audit["execution"] = "running"
+            file_audit["progress"] = {"completed": 0, "total": 1}
+            file_audit["conclusion"] = None
+            file_audit["checks"][0]["execution"] = "running"
+            file_audit["checks"][0]["finding"] = None
+            file_audit["counts"] = {"pass_count": 0, "ng_count": 0, "unknown_count": 0, "not_covered_count": 0, "error_count": 0}
+            file_audit["report"] = {"state": "not_eligible", "report_id": None, "reason": "审核尚未完成"}
+        route.fulfill(json=task)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 844})
+        page.set_default_timeout(5000)
+        calls, _content = round_report_routes(page, package=None, task_reply=respond)
+        page.goto(WEB + f"/tasks/{TASK}")
+        page.get_by_role("button", name="审核报告", exact=True).click()
+        current = page.get_by_role("region", name="当前报告", exact=True)
+        expect(page.get_by_role("button", name="整包审核报告", exact=True)).to_have_count(0)
+        expect(page.get_by_text("共 1 份", exact=True)).to_be_visible()
+        expect(current.get_by_role("heading", name="原控制计划.xlsx", exact=True)).to_be_visible()
+        expect(page.get_by_role("img", name="原控制计划.xlsx-审核报告.pdf · 第 1 页", exact=True)).to_be_visible()
+
+        mode["kind"] = "running"
+        page.goto(WEB + f"/tasks/{TASK}")
+        page.get_by_role("button", name="审核报告", exact=True).click()
+        expect(page.get_by_role("button", name="整包审核报告", exact=True)).to_contain_text("待生成")
+        expect(current.get_by_text("待生成", exact=True)).to_be_visible()
+        expect(current.get_by_text("审核尚未完成", exact=True)).to_be_visible()
+        expect(page.get_by_text("无正式报告")).to_have_count(0)
+        assert all(method == "GET" for method, _path in calls)
+        browser.close()

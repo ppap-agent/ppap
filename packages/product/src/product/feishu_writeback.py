@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from audit.audits import ERR, EXEC_COMPLETED, FINDING_STATUSES, NA, NG, PASS, TARGET, UNABLE
 from audit.models import public_locator
-from documents.package_pdf import check_cells, conclusion_line, counts_line, file_cells, files_note, finding_cells, marks, missing_parts, previous_line, scope_line, warning_cells
+from documents.package_pdf import check_cells, conclusion_line, counts_line, file_cells, files_note, finding_cells, level_word, marks, missing_parts, previous_line, scope_line, warning_cells
 
 from product.customers import customer_name
 from product.feishu_drive import OPEN_API
@@ -578,7 +578,7 @@ def report_blocks(round_body: dict, return_url: str = "", customer: str = "", or
     """Complete report, unlike the brief summary written into a source document. `customer`: the rules the task chose.
     `originals`: the frozen report PDFs (filename, fingerprint, url), in the round's order; the document names them at
     the top and attaches them at the end (#359). `package`: the round's frozen package report content: the body is its
-    first three chapters and the people's review records, in the words of its PDF."""
+    four chapters and the people's review records, in the words of its PDF."""
     state = writeback_state(round_body)
     if state != "ready":
         raise FeishuWritebackError(state)
@@ -635,6 +635,31 @@ def _package_blocks(round_body: dict, package: dict) -> list[dict]:
         blocks.append(_bullet(f"{level} · {name} · {warning['title']}：{problem}（预检警告 {warning['number']}，谁处理：{who}）"))
     blocks.append(_heading3(f"待核对项 · {len(package['checks'])} 项"))
     blocks.extend(_bullet(f"{number} · {name} · {place}：{check}") for number, name, place, check in check_cells(package))
+    details, precheck_warnings = package.get("details") or (), package.get("warnings") or ()
+    blocks.append(_heading2("问题明细"))
+    if not details and not precheck_warnings:
+        blocks.append(_text("本轮没有需要整改的条款。"))
+    for detail in details:
+        blocks.append(_heading3(detail["file"] + (f"（{detail['type']}）" if detail.get("type") else "")))
+        for clause in detail["clauses"]:
+            heading = f"{clause['clause']} · {clause['title']}" if clause["clause"] else clause["title"]
+            blocks.append(_text(f"{heading}（{level_word(clause['level'])}）"))
+            if clause["fix"]:
+                blocks.append(_text(f"怎么改：{clause['fix']}"))
+            for row in clause["rows"]:
+                place = f" · {row['location']}" if row["location"] else ""
+                fix = "" if clause["fix"] else f" → {row['fix']}"
+                blocks.append(_bullet(f"{row['number']}{place}：{row['problem']}{fix}"))
+            if not clause["rows"]:
+                blocks.append(_text("本条没有供应商整改项。"))
+            if clause["checks"]:
+                blocks.append(_text(f"另需审核员核对：{'、'.join(clause['checks'])}（见待核对项）。"))
+            blocks.append(_text(f"复验依据：{clause['recheck']}。"))
+    if precheck_warnings:
+        blocks.append(_heading3("预检警告"))
+        for row in precheck_warnings:
+            fix = f" → {row['action']}" if row["action"] else ""
+            blocks.append(_bullet(f"{row['number']} · {row['file']} · {row['location']}：{row['code']} · {row['title']}：{row['problem']}{fix}"))
     reviewed = [(name, number, row) for name, rows in _group_findings(round_body) for number, row in enumerate(rows, 1) if (row.get("review") or {}).get("judgment")]
     if reviewed:
         blocks.append(_heading2("人工复核记录"))

@@ -43,6 +43,7 @@ def package_of(checks: list[dict] | None = None) -> dict:
         "findings": [],
         "warnings": [],
         "checks": checks,
+        "details": [],
     }
 
 

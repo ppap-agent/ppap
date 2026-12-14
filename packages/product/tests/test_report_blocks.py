@@ -146,12 +146,12 @@ class ReportBlocksTests(unittest.TestCase):
             "details": [],
         }
 
-    def test_with_the_package_report_the_body_is_its_first_three_chapters_and_the_review_records(self):
-        """F1: the document says what the package report PDF says, keeps its top and the people's reviews."""
+    def test_with_the_package_report_the_body_is_its_four_chapters_and_the_review_records(self):
+        """F1: the document says what the package report PDF says across all four chapters, keeps its top and the people's reviews."""
         blocks = report_blocks(self.body(), "https://example.test/tasks/t1?report=package", customer="UAES", package=self.package())
         lines = [text_of(block) for block in blocks]
         self.assertEqual(lines[:3], ["PPAP 审核报告", "机器初审结果，以人工确认和签发为准。", "交付时未签发。"])
-        headings = [lines.index(title) for title in ("整包结论与缺失", "逐文件结果", "问题简表", "待核对项 · 0 项", "人工复核记录")]
+        headings = [lines.index(title) for title in ("整包结论与缺失", "逐文件结果", "问题简表", "待核对项 · 0 项", "问题明细", "人工复核记录")]
         self.assertEqual(headings, sorted(headings))
         text = "\n".join(lines)
         for expected in (
@@ -240,7 +240,59 @@ class ReportBlocksTests(unittest.TestCase):
         self.assertIn("flow.pdf（过程流程图）：结论 未取得完整结果，总评 未取得完整结果；不符合 — 条，待审核 — 项，预检警告 1 项；单份报告 无正式报告：本文件审核执行失败，未取得完整结果。", text)
         self.assertIn("标「与单份报告的数字不同」的，本表按本轮的结果计数，单份报告是本轮结束时按当时的口径生成的；", text)
         self.assertIn("C · flow.pdf · 字段为空或未识别：未识别到图号。（预检警告 W-01，谁处理：供应商）", text)
+        self.assertIn("W-01 · flow.pdf · flow.pdf：W02 · 字段为空或未识别：未识别到图号。 → 在表头填写图号", text)
         self.assertNotIn("整改项 W-01", text)
+
+    def test_problem_details_include_supplier_fixes_locations_and_recheck_basis_in_feishu_document(self):
+        package = self.package()
+        package["details"] = [
+            {
+                "file": "audit.xlsx",
+                "file_version_id": "v1",
+                "type": "控制计划",
+                "clauses": [
+                    {
+                        "clause": "CP:1",
+                        "title": "签字与日期",
+                        "level": "A",
+                        "text": "必须填写签字与日期",
+                        "fix": None,
+                        "rows": [{"number": "1-2", "problem": "批准签字为空", "fix": "在工作表「封面」B4补齐批准签字。", "location": "工作表「封面」B4"}],
+                        "checks": ["1-S1"],
+                        "recheck": "重审时重新核对《控制计划》CP:1",
+                    },
+                    {
+                        "clause": "IR:1",
+                        "title": "尺寸公差",
+                        "level": "B",
+                        "text": "实测值须在公差内",
+                        "fix": "核对实测值并按图纸公差修正后重新送检。",
+                        "rows": [
+                            {"number": "1-3", "problem": "序号 12 实测 14.05 超出 (14.1, 14.2)", "fix": "", "location": "工作表「检验」B12、D12"},
+                            {"number": "1-4", "problem": "序号 13 实测 14.02 超出 (14.1, 14.2)", "fix": "", "location": "工作表「检验」B13、D13"},
+                        ],
+                        "checks": [],
+                        "recheck": "重审时重新核对《控制计划》IR:1",
+                    },
+                ],
+            }
+        ]
+        lines = [text_of(block) for block in report_blocks(self.body(), package=package)]
+        detail_text = "\n".join(lines[lines.index("问题明细") :])
+        for expected in (
+            "audit.xlsx（控制计划）",
+            "CP:1 · 签字与日期（A）",
+            "1-2 · 工作表「封面」B4：批准签字为空 → 在工作表「封面」B4补齐批准签字。",
+            "另需审核员核对：1-S1（见待核对项）。",
+            "复验依据：重审时重新核对《控制计划》CP:1。",
+            "IR:1 · 尺寸公差（B）",
+            "怎么改：核对实测值并按图纸公差修正后重新送检。",
+            "1-3 · 工作表「检验」B12、D12：序号 12 实测 14.05 超出 (14.1, 14.2)",
+            "1-4 · 工作表「检验」B13、D13：序号 13 实测 14.02 超出 (14.1, 14.2)",
+            "复验依据：重审时重新核对《控制计划》IR:1。",
+        ):
+            self.assertIn(expected, detail_text)
+        self.assertNotIn("v1", detail_text.replace("audit.xlsx", ""))
 
     def test_the_report_opens_with_what_it_is_and_the_signoff_at_delivery(self):
         """#357: the machine's result stands only as confirmed and signed; the document says whether it was signed when delivered."""

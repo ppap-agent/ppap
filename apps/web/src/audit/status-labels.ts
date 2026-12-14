@@ -23,4 +23,10 @@ export function checkStatusLabel(check: Pick<components['schemas']['AuditClauseE
 }
 export const reportLabel = {not_eligible: '无正式报告', pending: '报告待生成', generating: '报告生成中', ready: '报告已就绪', failed: '报告生成失败'}
 export const reportShortLabel = {not_eligible: '无正式报告', pending: '待生成', generating: '生成中', ready: '就绪', failed: '生成失败'}
+/** A file still running is not ineligible for a report; its report simply waits for the audit to finish. */
+export function fileReportLabel(audit: Pick<NonNullable<components['schemas']['AuditTask']['files'][number]['audit']>, 'execution' | 'report'>, short = false): string {
+  const labels = short ? reportShortLabel : reportLabel
+  if (audit.report.state === 'not_eligible' && !['completed', 'review_failed'].includes(audit.execution)) return labels.pending
+  return labels[audit.report.state]
+}
 

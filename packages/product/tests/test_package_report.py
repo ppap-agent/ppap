@@ -446,3 +446,13 @@ def test_a_file_whose_audit_failed_in_a_finished_round_has_no_figures_unless_it_
     assert problem_cells(report)[-1] == ("C", "过程流程图.pdf", "预检 W-01 · 字段为空或未识别", "未识别到图号。", "—", "—", "供应商")
     items = {number for finding in report["findings"] for number in finding["fixes"]}
     assert items and all(cells[4] == "—" or set(cells[4].split("、")) <= items for cells in problem_cells(report))
+
+
+def test_unnumbered_historical_precheck_warnings_are_numbered_sequentially_across_files():
+    warnings = [
+        {"file_version_id": PLAN, "code": "W01", "title": "表头缺项", "location": "控制计划.xlsx", "evidence": "(空)", "problem": "未识别版本。"},
+        {"file_version_id": CHART, "code": "W02", "title": "字段为空", "location": "过程流程图.pdf", "evidence": "(空)", "problem": "未识别图号。"},
+    ]
+    round = frozen([target(PLAN, [("CP:1", "件号")]), target(CHART, [("PFD:1", "工序号")])], [result(PLAN, "CP:1", "PASS"), result(CHART, "PFD:1", "PASS")])
+    report = package(round, precheck={"precheck": {"warnings": warnings}})
+    assert [(row["number"], row["file"]) for row in report["warnings"]] == [("W-01", "控制计划.xlsx"), ("W-02", "过程流程图.pdf")]

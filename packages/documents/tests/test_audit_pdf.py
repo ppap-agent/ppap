@@ -939,3 +939,39 @@ def test_unknown_structured_type_does_not_create_a_supplier_edit_or_erase_ng():
         chapters = "".join(_pages(document))
         assert "仍有不符合项" in _chapter(chapters, "七、整改建议汇总")
         assert "补齐审核项" not in chapters
+
+
+def test_long_unspaced_ascii_locations_wrap_within_single_file_report_margins():
+    source = report_source()
+    long_file = "REF_PURCHASED_GOODS_QUALITY_PLAN_PGQP1_REVISION_20261214_SUPPLIER_SUBMISSION_V03_FINAL_APPROVED.xlsx"
+    long_sheet = "S" * 85
+    source["filename"] = long_file
+    source["originals"]["version-one"] = long_file
+    check = source["audit"]["checks"][0]
+    evidence = {"file_version_id": "version-one", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": long_sheet, "cell": "AB128"}, "excerpt": "value"}
+    check["evidence"] = [evidence]
+    check["finding"]["locator"] = {
+        "semantic": {
+            "diagnostic_schema_version": "2",
+            "proof_points": [
+                {
+                    "kind": "target_defect",
+                    "point_id": "part",
+                    "merge_scope": "clause",
+                    "field": "零件号",
+                    "source": evidence,
+                    "actual": "",
+                    "expect": {"kind": "non_empty"},
+                    "rule_quote": "必须填写零件号",
+                    "unit_sources": [],
+                }
+            ],
+        }
+    }
+    source["precheck_warnings"] = [{"number": "W-01", "code": "W01", "title": "表头缺项", "problem": "未读到图号", "action": "补填图号", "location": f"{long_file} · 工作表「{long_sheet}」AB128"}]
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        right = 595 - 51
+        for page in document:
+            assert all(word[2] <= right + 0.5 for word in page.get_text("words")), page.number
+        flat = "".join("".join(page.get_text().split()) for page in document)
+        assert long_file in flat and long_sheet in flat
