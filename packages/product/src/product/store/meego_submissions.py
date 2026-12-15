@@ -336,8 +336,9 @@ def read_bound(client: MeegoClient, user_key: str, item: WorkItemRef, chosen: di
 # Submissions -------------------------------------------------------------------
 
 
-def _job_id(submission_id: str) -> str:
-    return str(uuid.uuid5(uuid.UUID(submission_id), KIND))
+def part_id(submission_id: str, *parts: str) -> str:
+    """The same import, check or draft must be identifiable before it is linked to the submission."""
+    return str(uuid.uuid5(uuid.UUID(submission_id), ":".join(parts)))
 
 
 def public(conn, product, row: dict, visible: set[tuple[str, str]]) -> dict:
@@ -391,7 +392,8 @@ def submit(
         kind = WorkItemRef.parse(object_ref).work_item_type_key
         if _space_settings(conn, space, kind, settings["scope"].get("template_id", "")) != settings:
             raise ValueError("submission_changed")
-        if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s OR id = %s", (request_id, _job_id(request_id))).fetchone():
+        job_id = part_id(request_id, KIND)
+        if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s OR id = %s", (request_id, job_id)).fetchone():
             raise ValueError("idempotency_conflict")
         if in_flight(conn, submitter.tenant_id, object_ref):
             raise ValueError("work_item_audit_in_progress")
@@ -429,7 +431,7 @@ def submit(
         conn.execute(
             """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status, result)
                VALUES (%s, %s, %s, %s, 'queued', '{"state":"queued","reason":null}'::jsonb)""",
-            (_job_id(request_id), submitter.tenant_id, KIND, Jsonb({"submission_id": request_id})),
+            (job_id, submitter.tenant_id, KIND, Jsonb({"submission_id": request_id})),
         )
         return public(conn, product, _row(conn, request_id) or {}, visible), True
 

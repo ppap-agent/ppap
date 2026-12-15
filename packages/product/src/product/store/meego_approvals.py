@@ -117,8 +117,19 @@ def in_flight(conn, tenant_id: str, object_ref: str) -> bool:
     )
 
 
+# A one-submission approval can only be used while its target still waits.
+_IN_FORCE = """a.withdrawn_at IS NULL AND (a.scope <> 'submission' OR EXISTS (
+    SELECT 1 FROM product.meego_submissions s WHERE s.tenant_id = a.tenant_id AND s.id::text = a.target AND s.state = 'waiting'))"""
 # SQL: the points approval ``a`` has used, what its accepted submissions cost (accepted ones alone name it).
 _USED = f"(SELECT {AUDIT_COST_PER_FILE} * COALESCE(SUM(s.target_count), 0) FROM product.meego_submissions s WHERE s.approval_id = a.id)"
+
+
+def active_approval_count(conn, plugin: str, project: str) -> int:
+    """Space registration must account for approvals under any previous payer."""
+    return conn.execute(
+        f"SELECT count(*) FROM product.meego_approvals a WHERE a.plugin_id = %s AND a.project_key = %s AND {_IN_FORCE}",
+        (plugin, project),
+    ).fetchone()[0]
 
 
 def _scoped(conn, space: Space, key: str, object_ref: str) -> list[tuple[str, str, int | None, int]]:
@@ -126,7 +137,7 @@ def _scoped(conn, space: Space, key: str, object_ref: str) -> list[tuple[str, st
     return conn.execute(
         f"""SELECT a.id::text, a.approved_by::text, a.max_points, {_USED}::bigint
            FROM product.meego_approvals a
-           WHERE a.tenant_id = %s AND a.plugin_id = %s AND a.meego_tenant_key = %s AND a.project_key = %s AND a.withdrawn_at IS NULL
+           WHERE a.tenant_id = %s AND a.plugin_id = %s AND a.meego_tenant_key = %s AND a.project_key = %s AND {_IN_FORCE}
              AND ((a.scope = 'submission' AND a.target = %s) OR (a.scope = 'work_item' AND a.target = %s) OR a.scope = 'space')
            ORDER BY array_position(%s::text[], a.scope)""",
         (*space.key, key, object_ref, list(SCOPES)),
@@ -375,7 +386,7 @@ class MeegoApprovals:
         with self.product._conn() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
             lock_space(conn, space)
             cur.execute(
-                f"UPDATE product.meego_approvals a SET withdrawn_by = %s, withdrawn_at = now() WHERE {self._SPACE} AND a.id::text = %s AND a.withdrawn_at IS NULL",
+                f"UPDATE product.meego_approvals a SET withdrawn_by = %s, withdrawn_at = now() WHERE {self._SPACE} AND a.id::text = %s AND {_IN_FORCE}",
                 (principal.user_id, *space.key, approval_id),
             )
             cur.execute(self._APPROVAL + f" WHERE {self._SPACE} AND a.id::text = %s", (*space.key, approval_id))
@@ -413,10 +424,7 @@ class MeegoApprovals:
         """What the space's administrators decide on: the approvals in force and the submissions that wait."""
         self._admits(principal, space)
         with self.product._conn() as conn, conn.cursor(row_factory=dict_row) as cur:
-            # An approval of one submission is over once that submission no longer waits: audited, ended or replaced,
-            # it can never cover anything again and nothing is left to withdraw.
-            spent = "a.scope = 'submission' AND NOT EXISTS (SELECT 1 FROM product.meego_submissions s WHERE s.id::text = a.target AND s.state = 'waiting')"
-            cur.execute(self._APPROVAL + f" WHERE {self._SPACE} AND a.withdrawn_at IS NULL AND NOT ({spent}) ORDER BY a.approved_at DESC, a.id", space.key)
+            cur.execute(self._APPROVAL + f" WHERE {self._SPACE} AND {_IN_FORCE} ORDER BY a.approved_at DESC, a.id", space.key)
             approvals = [self._public(conn, row) for row in cur.fetchall()]
             direct = direct_points(conn, space)
             waiting = []

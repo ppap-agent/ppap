@@ -314,7 +314,7 @@ class OpsTenants:
                 admin = person
                 break
         with self.conn() as conn:
-            approvals = conn.execute("SELECT 1 FROM product.meego_approvals WHERE plugin_id = %s AND project_key = %s AND withdrawn_at IS NULL LIMIT 1", (plugin, project)).fetchone()
+            approvals = meego_spaces.active_approval_count(conn, plugin, project)
         return {
             "plugin_id": plugin,
             "project_key": project,
@@ -323,7 +323,7 @@ class OpsTenants:
             "meego_tenant_name": tenant_name,
             "admin_found": admin is not None,
             "types": types or [],
-            "prior_approvals": approvals is not None,
+            "prior_approvals": approvals > 0,
             "_admin": admin,
         }
 

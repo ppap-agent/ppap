@@ -12,12 +12,7 @@ ALTER TABLE product.meego_submissions
     ALTER COLUMN confirmation_basis_digest DROP NOT NULL,
     ALTER COLUMN target_count DROP NOT NULL;
 ALTER TABLE product.meego_submissions ADD COLUMN IF NOT EXISTS reason_code text;
--- The space settings the submission was asked under: the customer and the document types it must hand in.
 ALTER TABLE product.meego_submissions ADD COLUMN IF NOT EXISTS customer text;
-ALTER TABLE product.meego_submissions ADD COLUMN IF NOT EXISTS required_types text[] NOT NULL DEFAULT '{}';
--- The attachments 「PPAP 资料」 held (by attachment uid) when preparing read them: what the round audits. When the
--- work item's attachments differ from these, the round's conclusion no longer speaks for its materials.
-ALTER TABLE product.meego_submissions ADD COLUMN IF NOT EXISTS material_uids text[];
 
 ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submissions_state_check;
 ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submissions_check1;

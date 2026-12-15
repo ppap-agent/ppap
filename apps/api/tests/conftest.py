@@ -44,6 +44,9 @@ class MemoryObjects:
     def delete(self, key: str) -> None:
         self.data.pop(key, None)
 
+    def list(self, prefix: str) -> list[str]:
+        return [key for key in self.data if key.startswith(prefix)]
+
 
 def reset_product_database(settings: Settings) -> None:
     if not settings.pg_database.startswith("ppap_test_"):

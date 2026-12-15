@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 from product.meego import MeegoClient
 from product.meego_configuration import MeegoConfiguration
 from product.settings import MeegoConfigurationInstallation
+from product.store.meego_approvals import active_approval_count
 
 
 class Registration(MeegoConfigurationInstallation):
@@ -131,10 +132,7 @@ def register(store, plugin: str, space: MeegoConfigurationInstallation, author: 
                 raise SpaceError("installation_conflict")
             if served and tenant == space.meego_tenant_key and payer != space.ppap_tenant_key:
                 raise SpaceError("installation_conflict")
-        if conn.execute(
-            "SELECT 1 FROM product.meego_approvals WHERE plugin_id = %s AND project_key = %s AND withdrawn_at IS NULL LIMIT 1",
-            (plugin, space.project_key),
-        ).fetchone():
+        if active_approval_count(conn, plugin, space.project_key):
             raise SpaceError("prior_approvals_present")
         types = sorted(space.work_item_type_keys)
         conn.execute(
@@ -175,11 +173,7 @@ def unfinished(conn, plugin: str, project: str) -> dict:
              AND s.plugin_id = %s AND split_part(j.payload->>'object_ref', '/', 1) = %s""",
         (plugin, project),
     ).fetchone()[0]
-    approvals = conn.execute(
-        "SELECT count(*) FROM product.meego_approvals WHERE plugin_id = %s AND project_key = %s AND withdrawn_at IS NULL",
-        (plugin, project),
-    ).fetchone()[0]
-    return {"submissions": int(submissions), "writebacks": int(writebacks), "approvals": int(approvals)}
+    return {"submissions": int(submissions), "writebacks": int(writebacks), "approvals": active_approval_count(conn, plugin, project)}
 
 
 def disable(store, plugin: str, project: str, author: Author) -> str:

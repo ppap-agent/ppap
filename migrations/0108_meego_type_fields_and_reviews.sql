@@ -1,9 +1,5 @@
 BEGIN;
 
--- ADR 0003: in a Feishu Project space the attachment field a file sits in says which document type it is, a passing
--- pre-audit hands the node in, and the next node's owner confirms the result item by item. PPAP keeps no list of
--- document types that must be handed in.
-
 -- What each attachment field of one work item type holds. A field is read either as the files of one document type
 -- of the space's customer (one field a type), or only to compare against ("reference": a drawing, a purchased-part
 -- quality plan, a deviation list - its type_code says which). Fields not listed are not read.
@@ -38,25 +34,11 @@ ALTER TABLE product.meego_space_settings
     ADD COLUMN IF NOT EXISTS deadline_field_key text,
     ADD COLUMN IF NOT EXISTS list_field_key text;
 
--- A submission remembers the files it read, by field (materials: [{"field_key", "field_name", "uid", "name",
--- "type_code", "reference"}];
--- NULL on rows older than this change, which are never judged changed), the node it was asked from, and what became
--- of handing that node in. A conclusion stops standing ("voided") when its files change, when its node is reopened
--- by other means, or when the reviewer returns it.
--- Its required_types and material_uids columns are no longer read or written. They stay: every apply replays 0106,
--- which adds them back, so dropping them here would burn two column numbers of the table on each deploy.
+-- The files read from each field identify the materials covered by the result.
 ALTER TABLE product.meego_submissions
     ADD COLUMN IF NOT EXISTS materials jsonb,
-    ADD COLUMN IF NOT EXISTS node_key text,
-    ADD COLUMN IF NOT EXISTS handin text,
-    ADD COLUMN IF NOT EXISTS handin_reason text,
-    ADD COLUMN IF NOT EXISTS handin_by text,
-    ADD COLUMN IF NOT EXISTS handed_at timestamptz,
     ADD COLUMN IF NOT EXISTS voided_at timestamptz,
     ADD COLUMN IF NOT EXISTS void_cause text;
-ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submission_handin;
-ALTER TABLE product.meego_submissions
-    ADD CONSTRAINT meego_submission_handin CHECK (handin IS NULL OR handin IN ('done', 'refused', 'unknown'));
 ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submission_void;
 ALTER TABLE product.meego_submissions
     ADD CONSTRAINT meego_submission_void CHECK (

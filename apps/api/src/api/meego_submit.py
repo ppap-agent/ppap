@@ -121,10 +121,6 @@ def two_fields_reason(first: Mapping, second: Mapping) -> str:
     return f"同一份文件放进了两个栏：{in_field(first)}和{in_field(second)}。这次没有开始审核，也没有计点，请只在对的那个栏里留一份后重新提交。"
 
 
-def _id(submission_id: str, *parts: str) -> str:
-    return str(uuid.uuid5(uuid.UUID(submission_id), ":".join(parts)))
-
-
 class SubmissionPreparer:
     def __init__(self, store, client_of: Callable[[str], MeegoClient]):
         self.store, self.client_of = store, client_of
@@ -257,7 +253,7 @@ class SubmissionPreparer:
             try:
                 version = self.store.receive_meego_upload(
                     who,
-                    _id(sid, "import", file["uid"]),
+                    submissions.part_id(sid, "import", file["uid"]),
                     object_ref,
                     file["uid"],
                     file["name"],
@@ -287,7 +283,11 @@ class SubmissionPreparer:
         # the submission and the attachment.
         checks = {
             file["uid"]: self.store.accept_file_validation(
-                who, _id(sid, "validate", file["uid"]), versions[file["uid"]].file_id, versions[file["uid"]].id, declared_validation_scope(customer.key, file["type_code"], reference=file["reference"])
+                who,
+                submissions.part_id(sid, "validate", file["uid"]),
+                versions[file["uid"]].file_id,
+                versions[file["uid"]].id,
+                declared_validation_scope(customer.key, file["type_code"], reference=file["reference"]),
             )
             for file in entries
         }
@@ -331,7 +331,7 @@ class SubmissionPreparer:
         if not any(entry["selection"] == "selected" and not entry.get("reference_only") for entry in rows):
             self._end(sid, "no_auditable_files")
 
-        task_id = _id(sid, "task")
+        task_id = submissions.part_id(sid, "task")
         with self.store._conn() as conn:
             previous = submissions.latest_round(conn, who.tenant_id, object_ref, finished=True)
         body = {"request_id": task_id, "customer_preference": customer.key, "files": rows}

@@ -1054,6 +1054,44 @@ def test_a_space_with_unfinished_work_or_an_approval_in_force_is_not_disabled_un
         assert space.served() == [] and space.space_changes() == ["disabled"]
 
 
+@pytest.mark.parametrize(("balance", "outcome"), [(1000, "accepted"), (0, "blocked")])
+def test_one_submission_approval_only_blocks_space_changes_while_waiting(auth_store_factory, monkeypatch, balance, outcome):
+    with RegisteredSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: balance}) as space:
+        operator = space.operator()
+        space.configure()
+        supplier = space.enter(space.supplier_key)
+        space.host.files.append({**space.host.files[0], "uid": "second"})
+        space.contents["second"] = workbook_bytes("第二份控制计划", part="P-2")
+        key = str(uuid.uuid4())
+        assert space.submit(supplier, key).status_code == 202
+        space.prepare()
+        assert space.submission(key)[:2] == ("waiting", None)
+
+        # A limit for one file leaves the two-file submission waiting under an active approval.
+        admin = space.enter(space.admin_key)
+        once = {"scope": "submission", "target": key}
+        plan = space.client.post(APPROVALS, json={**once, "max_points": 500}, headers=admin).raise_for_status().json()
+        assert [row["target"] for row in plan["approvals"]] == [key]
+        refused = space.disable(operator)
+        assert refused.status_code == 409 and refused.json()["approvals"] == 1
+
+        plan = space.client.post(APPROVALS, json=once, headers=admin).raise_for_status().json()
+        assert space.submission(key)[0] == outcome and plan["approvals"] == []
+        if outcome == "accepted":
+            space.finish_round()
+            space.write_all()
+        charges = space.charged()
+        assert space.disable(operator).json() == {"disabled": True}
+        space.client.cookies.set(SESSION_COOKIE, operator)
+        candidates = space.client.get(f"/ops/tenants/{space.host.enterprise}/meego-candidates").raise_for_status().json()["spaces"]
+        space.client.cookies.clear()
+        assert [c["prior_approvals"] for c in candidates if c["plugin_id"] == CUSTOMER_PLUGIN and c["project_key"] == "A"] == [False]
+        space.register_again()
+        assert space.served() == ["A"] and space.charged() == charges
+        with space.seed._conn() as conn:
+            assert conn.execute("SELECT 1 FROM product.meego_approvals WHERE id = %s AND withdrawn_at IS NULL", (plan["approval"]["id"],)).fetchone()
+
+
 def test_a_space_whose_submission_is_still_being_prepared_is_not_disabled(auth_store_factory, monkeypatch):
     """O10: a submission the server is still preparing is not finished either."""
     with RegisteredSpace(auth_store_factory, monkeypatch) as space:
@@ -1157,13 +1195,11 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         # Submitting again replaces what waits, and the task prepared for it.
         second = str(uuid.uuid4())
         assert space.submit(supplier, second).status_code == 202
-        replaced_task = space.submission(first)[2]
-        assert space.submission(first)[0] == "replaced"
         space.prepare()
-        assert space.submission(second)[0] == "waiting"
-        with space.seed._conn() as conn:
-            closed = conn.execute("SELECT task_completion_reason FROM product.audit_drafts WHERE id = %s", (replaced_task,)).fetchone()
-        assert closed == ("replaced",)
+        receipt = client.get(ITEM + f"/submissions/{first}", headers=supplier).raise_for_status().json()["submission"]
+        assert receipt["state"] == "replaced"
+        assert space.submit(supplier, first).raise_for_status().json()["submission"] == receipt
+        assert space.charged() == (0, [])
 
         # Who does not administer the space sees nothing to approve.
         refused = client.get(APPROVALS, headers=supplier)
