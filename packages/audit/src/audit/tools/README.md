@@ -23,7 +23,7 @@
 | 读取 | `audit.tools.read` | `evidence_source(doc.file_version_id, locator, value)` | 带文件版本、原件位置和摘录的一条依据。 |
 | 读取 | `audit.tools.read` | `retain_source(sources, receipt)` | 去重并保留每份被引原件的位置。超过预算时优先移除同一原件较早的位置。 |
 | 读取 | `audit.tools.text` | `read_facts(task, sources=rows, instructions=prompt, result=Reading)` | 用声明的 Pydantic 类型读取原文。只发送所需的原文范围，按调用方保存的行标识和完整原文核对返回的引用。 |
-| 读取 | `audit.tools.text` | `read_cells(task, cells, instructions=prompt)` | 仅用于互相独立的字段。按角色声明 `QuotedState` 的允许值，按完整字段分批。漏字段、摘取片段或不确定的结果不能成为已知事实。 |
+| 读取 | `audit.tools.text` | `read_cells(task, cells, instructions=prompt)` | 仅用于互相独立的字段。宿主按角色和原文全文绑定每个字段，按 `CellState` 只接收该角色的状态。模型不能替换引文或提供判定。漏项和未知值不能用于确认事实。 |
 | 目视 | `audit.tools.visual` | `observe(item, fields, operation="uaes_original_visual_facts")` | 字段值、无法辨识的字段、读取失败原因和实际查看的位置。只有明确的 `False` 才表示确认不存在。 |
 | 目视 | `audit.tools.visual` | `reading.state("issuer_seal")` | `present`、`absent`、`unreadable`、`unknown`。最后两项分别表示原件无法辨识和事实尚未核实。 |
 | 目视 | `audit.tools.visual` | `is_present(state, unreadable=False)` | 原件确认存在或缺失时返回真或假。条款用 `False` 或 `None` 指定看不清的处理方式。尚未读取始终返回 `None`。 |
@@ -50,7 +50,7 @@
 | 比对 | `audit.tools.compare` | `label_key(0)` | `""`。在查找文字标签时忽略零和假值。 |
 | 比对 | `audit.tools.compare` | `missing(required, observed)` | 按要求顺序列出未观察到的项。是否能证明缺失由读取范围决定。 |
 | 比对 | `audit.tools.compare` | `same_unique(left, right, key=normalize)` | 每侧唯一时才比较；没有读到或有多个候选均返回未知。 |
-| 比对 | `audit.tools.compare` | `Interval(1, 2).holds(1.1, 1.9)` | 整段在内为真，完全分离为假，跨越边界为未知。 |
+| 区间比对 | `audit.proofs` | `required.holds(measured)`，两端均用 `NumericInterval` | 整段在内为真，完全分离为假，跨越边界为未知。 |
 | 比对 | `audit.tools.compare` | `match_by_keys(rows, counterparts, keys=keys)` | 保留每条原记录及存在的对应记录；不能用来证明对端唯一。 |
 | 比对 | `audit.tools.records` | `missing_fields(columns, {"名称": ("产品特性", "过程特性")})` | 列出没有观察到任一允许列名的必需字段。 |
 | 比对 | `audit.tools.relations` | `matching_rows(rows, (key, field_keys), (part, part_keys))` | 所有指定的键必须在同一行有据，不能拼接不同记录的值。 |

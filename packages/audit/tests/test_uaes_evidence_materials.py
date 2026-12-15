@@ -74,6 +74,48 @@ def test_embedded_picture_can_fill_its_own_field_but_does_not_prove_an_adjacent_
     assert any(source.kind == "visual" and source.locator.cell == "B3" for source in result.proof.cited_sources())
 
 
+@pytest.mark.parametrize("layout", ["title", "crosses_fields", "uncomputed", "supplier"])
+def test_header_search_distinguishes_the_form_title_from_the_supplier_fields(tmp_path, layout):
+    from openpyxl.drawing.image import Image
+    from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
+    from PIL import Image as Picture
+
+    path = tmp_path / "list.xlsx"
+    picture = tmp_path / "picture.png"
+    Picture.new("RGB", (40, 20), "gray").save(picture)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "材料及分供方清单"
+    sheet.merge_cells("A1:C2")
+    sheet.merge_cells("D1:F2")
+    sheet["D1"] = "材料及分供方清单\nMaterials and suppliers"
+    drawing = Image(picture)
+    drawing.anchor = TwoCellAnchor(_from=AnchorMarker(col=0, row=0), to=AnchorMarker(col=1, row=2 if layout == "crosses_fields" else 1))
+    sheet.add_image(drawing)
+    sheet["A3"], sheet["B3"], sheet["C3"], sheet["D3"] = "零件号", "P17", "零件名称", "衬套"
+    if layout == "supplier":
+        sheet.append(["供应商", "一级供方"])
+    elif layout == "uncomputed":
+        sheet["G1"] = "=42"
+    sheet.append(["序号", "零件可视图", "材料名称和材料牌号", "供应商"])
+    sheet.append([1, "图", "A17", "二级供方"])
+    book.save(path)
+    book.close()
+
+    result = clause_1(path)
+    proof = sound(result, path.name)
+    headers = [p for p in proof.proof_points() if isinstance(p, ScopeDefect) and "表头没有" in p.observation]
+    if layout in {"crosses_fields", "uncomputed"}:
+        assert not headers
+        assert any(isinstance(p, UnreadGap) and "检索区域未读全" in p.reason for p in proof.proof_points())
+    else:
+        roles = {"一级供应商代码", "填表日期"}
+        if layout != "supplier":
+            roles.add("一级供应商名称")
+        assert {p.observation for p in headers} == {f"表头没有“{role}”栏" for role in roles}
+        assert all(p.sources[0].locator.start == "A3" for p in headers)
+
+
 def test_empty_fields_cite_their_cells(tmp_path):
     result = _check(tmp_path, [[1, "图", "ALSI12", None]])
     proof = sound(result, "materials.xlsx")

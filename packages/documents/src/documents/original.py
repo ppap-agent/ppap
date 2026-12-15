@@ -11,7 +11,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-from documents.excel.drawing_anchors import worksheet_drawings
+from documents.excel.drawing_anchors import worksheet_markup
 from documents.read_limits import ReadLimits, preflight, within
 from documents.table.address import ref
 
@@ -91,7 +91,7 @@ def snapshot(path: str | Path, *, limits: ReadLimits | None = None) -> dict[str,
         from openpyxl import load_workbook
         from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
-        visuals = worksheet_drawings(path, limits)
+        markup = worksheet_markup(path, limits)
         with ExitStack() as stack:
             values = stack.enter_context(closing(load_workbook(path, data_only=True)))
             formulas = stack.enter_context(closing(load_workbook(path, data_only=False)))
@@ -101,9 +101,10 @@ def snapshot(path: str | Path, *, limits: ReadLimits | None = None) -> dict[str,
                 within(visited_cells, limits.cells, "cell visits")
                 within(len(sheet.merged_cells.ranges), limits.merges, "merges")
                 table: dict[str, Any] = {"id": sheet.title, "rows": sheet.max_row, "cols": sheet.max_column, "cells": {}, "merges": [], "hidden_rows": [], "hidden_columns": []}
+                native = markup[sheet.title]
                 for row in formulas[sheet.title]:
                     for cell in row:
-                        if cell.value is None:
+                        if cell.value is None or cell.coordinate in native.rich_placeholders:
                             continue
                         value = scalar(sheet[cell.coordinate].value)
                         item: dict[str, Any] = {"value": value, "state": "known"}
@@ -117,14 +118,17 @@ def snapshot(path: str | Path, *, limits: ReadLimits | None = None) -> dict[str,
                             else:
                                 item["formula"] = formula
                             if value is None:
-                                item["state"] = "unknown_formula_cache"
+                                if cell.coordinate in native.empty_string_results:
+                                    item["value"] = ""
+                                else:
+                                    item["state"] = "unknown_formula_cache"
                         if sheet[cell.coordinate].data_type == "e":
                             item["state"] = "unknown_excel_error"
                         table["cells"][cell.coordinate] = item
                 table["merges"] = [[m.min_row, m.min_col, m.max_row, m.max_col] for m in sheet.merged_cells.ranges]
                 table["hidden_rows"] = [r for r, dim in sheet.row_dimensions.items() if dim.hidden]
                 table["hidden_columns"] = [c for c, dim in sheet.column_dimensions.items() if dim.hidden]
-                for visual in visuals.get(sheet.title, ()):
+                for visual in native.drawings:
                     if visual["kind"] == "sheet_background":
                         table["background"] = visual
                         continue

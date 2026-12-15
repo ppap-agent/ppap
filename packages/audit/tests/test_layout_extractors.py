@@ -343,7 +343,7 @@ def test_scan_two_row_header_with_units_and_merged_labels() -> None:
     for row, values in enumerate([(1, "拉伸", 0.5, "2025-01-01", "2025-01-09"), (2, "弯曲", "/", None, "2025-02-01")], start=4):
         for col, value in zip("ABCDE", values):
             ws[f"{col}{row}"] = value
-    rows, headers, scope = scan_detail_rows(ws, file_version_id=FV, columns=PLAN_COLUMNS, required_columns=("no", "item"), header_band=2)
+    rows, headers, scope = scan_detail_rows(ws, file_version_id=FV, columns=PLAN_COLUMNS, required_columns=("no", "item", "start", "end"), header_band=2)
     assert [row.row_index for row in rows] == [4, 5]
     assert headers["no"].locator == cell(ws, "A2") and headers["tol"].locator == cell(ws, "C2")
     assert headers["start"].locator == cell(ws, "D3") and headers["end"].locator == cell(ws, "E3")
@@ -400,6 +400,28 @@ def test_an_ambiguous_heading_cannot_mask_a_separate_missing_column() -> None:
     _, _, scope = scan_detail_rows(ws, file_version_id=FV, columns=PLAN_COLUMNS, required_columns=("no", "item", "tol"))
     (gap,) = scope.unread
     assert isinstance(gap, MissingTableHeader) and gap.missing == ("tol",)
+
+
+def test_required_material_columns_cannot_share_one_heading_or_hide_a_later_table() -> None:
+    ws = Workbook().active
+    assert ws is not None
+    columns = {
+        "type": ColumnBindSpec(("材料类型", "材料分类")),
+        "grade": ColumnBindSpec(("材料牌号",)),
+        "optional": ColumnBindSpec(("材料分类",)),
+    }
+    ws.append(["材料类型/材料牌号"])
+    ws.append(["铜"])
+    rows, headers, scope = scan_detail_rows(ws, file_version_id=FV, columns=columns, required_columns=("type", "grade"), header_only=True)
+    assert not rows and len(scope.unread) == 1 and isinstance(scope.unread[0], MissingTableHeader)
+    assert not {"type", "grade"} <= headers.keys()
+
+    ws.append(["材料分类", "材料牌号"])
+    ws.append(["铜", "T2"])
+    rows, headers, scope = scan_detail_rows(ws, file_version_id=FV, columns=columns, required_columns=("type", "grade"))
+    assert scope.is_complete and len(rows) == 1
+    assert headers["type"].locator == headers["optional"].locator == cell(ws, "A3")
+    assert read(rows[0].fields["grade"]).source.locator == cell(ws, "B4")
 
 
 def test_scan_a_header_merged_across_columns_is_one_column() -> None:

@@ -8,6 +8,22 @@ from pathlib import Path
 import fitz
 
 from documents.excel import load_excel_workbook
+from documents.excel.visual import sheet_rich_cells
+
+
+def _sheet_values(path: str, sheet):
+    placeholders = None
+    for row in sheet.iter_rows():
+        values = []
+        for cell in row:
+            value = cell.value
+            if cell.data_type == "e" and Path(path).suffix.lower() in {".xlsx", ".xlsm"}:
+                if placeholders is None:
+                    placeholders = {mark.placeholder for mark in sheet_rich_cells(path, sheet.title) if mark.placeholder}
+                if cell.coordinate in placeholders:
+                    value = None
+            values.append(value)
+        yield values
 
 
 def worksheet_rows(path: str) -> Iterator[tuple[str, Iterator[tuple[str, ...]]]]:
@@ -15,7 +31,7 @@ def worksheet_rows(path: str) -> Iterator[tuple[str, Iterator[tuple[str, ...]]]]
     book = load_excel_workbook(path)
     try:
         for sheet in book.worksheets:
-            rows = (tuple("" if value is None else str(value).strip() for value in row) for row in sheet.iter_rows(values_only=True))
+            rows = (tuple("" if value is None else str(value).strip() for value in row) for row in _sheet_values(path, sheet))
             yield sheet.title, rows
     finally:
         book.close()
@@ -133,7 +149,7 @@ def unread_text_reason(path: str | Path) -> str | None:
         return "xls原件中的图片和文本框未能读取"
     if suffix in {".xlsx", ".xlsm"}:
         with zipfile.ZipFile(path) as archive:
-            if any(name.startswith(("xl/drawings/", "xl/media/")) for name in archive.namelist()):
+            if any(name.lower().startswith(("xl/drawings/", "xl/media/", "xl/richdata/")) for name in archive.namelist()):
                 return "原件含图片或文本框，其中的文字未能读取"
     return None
 
@@ -151,7 +167,7 @@ def original_text(path: str) -> str:
     if suffix in {".xlsx", ".xlsm", ".xls"}:
         book = load_excel_workbook(path)
         try:
-            return "\n".join(str(cell.value) for sheet in book.worksheets for row in sheet.iter_rows() for cell in row if cell.value is not None)
+            return "\n".join(str(value) for sheet in book.worksheets for row in _sheet_values(path, sheet) for value in row if value is not None)
         finally:
             book.close()
     if suffix == ".docx":

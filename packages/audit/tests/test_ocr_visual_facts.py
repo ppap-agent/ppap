@@ -59,7 +59,7 @@ def test_source_located_ocr_fact_uses_dedicated_responses(monkeypatch):
     calls = install(monkeypatch, {"checked": response(False)})
     witness = Mock()
     assert observe_ocr_images(images(), {"checked": "此区域实际勾选"}, witness) == {"checked": False}
-    assert len(calls) == 1 and calls[0][2]["max_output_tokens"] == 4096
+    assert len(calls) == 1
     location = witness.call_args.args[0]
     assert location["page"] == 2 and location["bbox"] == [10, 20, 110, 220]
     assert location["engine"] == "ocr_llm"

@@ -12,7 +12,8 @@
 
 每个基准批次只按原件和提交角色重新提交，识别与预检走产品路径（同 `corpus_contracts.candidate_run --benchmark`）；审核这一步与线上 Controller 相同：在从 `HEAD` 构建的深度镜像里，以 root 启动本地模型网关和 `ContainerRuntime`，guest 降权为 uid 10001、在 `prlimit` 下运行，由 `CoreRuntime.execute_snapshot` 在一个 guest 中执行整轮、同组共享上下文：逐份运行检查程序，再由 Pi 按 `deep_agent/AGENTS.md` 几份并行复核（并行数见 `meta.json` 的 `review_concurrency`），宿主校验并合并订正。每份的时限取线上值（`PPAP_DEEP_REVIEW_SECONDS` 等，见 [deploy/deep](../../deploy/deep/README.md)）。某份复核未完成时，这份保留程序结论，记为未复核。
 
-- 模型：平台模型（`.env` 中的 `PPAP_MODEL_TEXT_*` / `VISION_*` / `CODING_*`），按未配置企业 Key 的租户冻结身份；推理强度、复核时限、沙箱配置取线上值（`deploy/tke/current.yaml`）。`--effort low|medium|high|xhigh` 只改复核强度，`--concurrency N` 只改一轮同时复核的文件数（默认取线上 `PPAP_DEEP_REVIEW_CONCURRENCY`）；`--limits deep` 让每个分片容器按线上 deep 容器的 CPU 与内存上限运行（取自 `deploy/tke/current.yaml`；分片还跑识别、预检与 bench 本身，所以比线上更紧）；实际的复核模型、强度和时限写进 `meta.json`。
+- 平台模型配置 `PPAP_MODEL_TEXT_*`、`PPAP_MODEL_VISION_*` 和 `PPAP_MODEL_CODING_*` 优先读取环境变量，其次读取仓库根目录的 `.env`。推理强度未设置时读取 `deploy/tke/current.yaml`。复核使用 `PPAP_MODEL_CODING_MODEL` 和 `PPAP_MODEL_CODING_REASONING_EFFORT`，`--effort low|medium|high|xhigh` 可以覆盖本次复核强度。实际的复核模型、强度和时限写进 `meta.json`。
+- 复核时限、并发数和沙箱配置取自 `deploy/tke/current.yaml`。`--concurrency N` 只改一轮同时复核的文件数。`--limits deep` 让每个分片容器按线上 deep 容器的 CPU 与内存上限运行。分片还跑识别、预检与 bench 本身，所以比线上更紧。
 - 识别与预检的模型请求先用 `assets/corpus/replay` 中请求完全相同的录音回答，没有才现调，且不保存。
 - 用量与费用：审核的每次模型请求都经过本进程托管的网关，逐次记下用途、模型、实际强度和服务商返回的用量（输入、其中缓存命中、输出、其中推理），按发出时正在进行的任务归到对应文件的检查或复核。费用按 [prices.json](prices.json) 的公开价计算（美元），价格表由人维护，写明来源与读取日期。
 
@@ -20,7 +21,7 @@
 
 ## 运行
 
-需要 Docker、本仓 `.env` 中的平台模型配置，以及干净的工作区（镜像与基准必须是同一提交）。
+需要 Docker、平台模型配置，以及干净的工作区（镜像与基准必须是同一提交）。复核模型名、端点、密钥和推理强度均须配置。
 
 ```bash
 bench/deep-audit/run.sh --revision m6 --jobs 4

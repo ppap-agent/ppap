@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 
 from documents.files.text_rows import scanned_pages
 from documents.table.address import ref
@@ -27,21 +29,25 @@ from audit.checker_lib.uaes.msa import (
     _DECLARED_NA,
     _HUMAN,
     _PLACEHOLDERS,
-    _VARIABLE,
+    LocatedMethod,
     MsaFacts,
     PlanMethod,
+    PlanOperation,
     PlanRow,
+    PlanScope,
     Report,
     Statement,
     SupportRole,
     _c,
     _fmt,
     _spec_identity,
+    attribute_instrument,
     characteristic_match,
     declared_kind,
     gauge_family,
     gauge_kind,
     literal_rating,
+    measurement_techniques,
     plan_feature_match,
     read_statements,
     spec_tokens,
@@ -341,11 +347,12 @@ def _plan_field(read: MsaFacts, row: PlanRow, name: str) -> Read[str] | Unread:
 
 def plan_coverage(read: MsaFacts, selection: PlanCoverage) -> ClauseProof:
     ctx = read.scope
-    rows, tables = read.plans(ctx, read.target)
+    places: list[str] = []
+    rows, tables = read.plans(ctx, read.target, unread=places)
     if not tables:
         if pages := read.unread_pages():
             return table_unread(read, "plan-table-unread", "测量系统分析计划表", f"原件第{'、'.join(map(str, pages))}页没有文字层（扫描件），尚不能确认本文件是否含测量系统分析计划表，需人工复核。")
-        if places := read.unreadable_lists(ctx, read.target):
+        if places:
             return table_unread(
                 read, "plan-table-headings", "测量系统分析计划表", f"{'、'.join(places)}量具表的列头有看不清的格（扫描页机器两次转写不一致），尚不能确认它是不是测量系统分析计划表，需对照原件。"
             )
@@ -353,6 +360,8 @@ def plan_coverage(read: MsaFacts, selection: PlanCoverage) -> ClauseProof:
     problems, notes = [], []
     read_as: list[str] = []
     gaps: list[Undetermined] = []
+    if places:
+        gaps.append(_gap("plan-table-headings", "计划表范围", f"{'、'.join(places)}量具表的列头有看不清的格，尚不能确认是否还有计划行。", read.searched_sources()))
     limitation = read.facts.coverage_gap(read.target)
     if limitation:
         gaps.append(_gap("plan-coverage", "计划表范围", limitation, read.searched_sources()))
@@ -479,7 +488,7 @@ def plan_coverage(read: MsaFacts, selection: PlanCoverage) -> ClauseProof:
                 techniques.setdefault(text, []).append(place)
                 plan_names[id(place)] = original_name(plan)
         # An unlisted instrument requires a closed search on the plan side.
-        complete = not limitation and len(gauges) == len(rows)
+        complete = not places and not limitation and len(gauges) == len(rows)
         planned = {gauge_family(fact.raw) or _c(fact.raw) for fact in gauges}
         missing_gauges: list[str] = []
         skipped = []
@@ -489,22 +498,18 @@ def plan_coverage(read: MsaFacts, selection: PlanCoverage) -> ClauseProof:
         uses: dict[str, list] = {}
         # What the control plan writes for each gauge family, as written (「投影」, not the family's name 投影仪).
         written_as: dict[str, list[str]] = {}
-        for technique, used_at in ((part, techniques[text]) for text in techniques for part in re.split(r"[；;、+，,\n]", text) if part.strip()):
+        for technique, families, used_at in ((part, found, places) for text, places in techniques.items() for part, found in measurement_techniques(text)):
             words = _c(technique)
             # Out of scope by the clause: destructive chemical / metallographic tests, the equipment's internal process parameters.
             if any(term in words for term in ("金相", "化学", "光谱", "设备参数")):
                 skipped.append(technique)
                 continue
-            families = {canonical for table in (_VARIABLE, _ATTRIBUTE) for canonical, spellings in table.items() if any(spelling in words for spelling in spellings)}
-            if "检具" in families and families - {"检具"}:
-                families.discard("检具")
             if families:
-                for family in families:
+                for family, spelling in families.items():
                     uses.setdefault(family, []).extend(used_at)
                     # The words the original writes for the gauge (「投影」 in 「投影 CMM」), or the whole entry.
-                    spellings = [spelling for table in (_VARIABLE, _ATTRIBUTE) for spelling in table.get(family, ()) if spelling in words]
-                    found = next((hit.group(0) for spelling in spellings if (hit := re.search(r"\s*".join(map(re.escape, spelling)), technique, re.IGNORECASE))), None)
-                    written_as.setdefault(family, []).append(found or " ".join(technique.split()))
+                    hit = re.search(r"\s*".join(map(re.escape, spelling)), technique, re.IGNORECASE)
+                    written_as.setdefault(family, []).append(hit.group(0) if hit else " ".join(technique.split()))
                 missing_gauges.extend(missing(sorted(families), planned | set(missing_gauges)))
             elif any(term in words for term in _HUMAN) and not any(term in words for term in ("自动", "传感")):
                 skipped.append(technique)
@@ -605,9 +610,114 @@ def _with_study_checks(proof: ClauseProof, studies: Iterable[ClauseProof]) -> Cl
     )
 
 
+class _StudyKey(NamedTuple):
+    """Instrument numbers determine quantity, never whether the study matches the plan."""
+
+    gauge: str
+    part: str
+    candidates: tuple[str, ...]
+    feature: str
+
+
+@dataclass(frozen=True)
+class _GaugeInventory:
+    """One part, feature and gauge family. Keep all locations even when a number occurs in several files."""
+
+    instruments: dict[str, list[PlanRow]]
+    unidentified: tuple[PlanRow, ...]
+
+    @classmethod
+    def collect(cls, rows: list[PlanRow]) -> _GaugeInventory:
+        instruments: dict[str, list[PlanRow]] = {}
+        unidentified = []
+        for row in rows:
+            if number := row.instrument_number:
+                instruments.setdefault(number, []).append(row)
+            else:
+                unidentified.append(row)
+        return cls(instruments, tuple(unidentified))
+
+    def different_copies(self) -> str:
+        """Describe conflicting copies only for the same plan entry, never distinct rows of one file."""
+        entries: dict[tuple[str, str], dict[str, list[PlanRow]]] = {}
+        for number, rows in self.instruments.items():
+            for row in rows:
+                serial = _c(row.values.get("序号"))
+                if serial:
+                    entries.setdefault((serial, _c(row.gauge)), {}).setdefault(number, []).append(row)
+        conflicts = []
+        for numbers in entries.values():
+            if len(numbers) < 2:
+                continue
+            by_file: dict[str, set[str]] = defaultdict(set)
+            for number, group in numbers.items():
+                for row in group:
+                    by_file[version_of(row.item)].add(number)
+            if len({frozenset(keys) for keys in by_file.values()}) < 2:
+                continue
+            parts = []
+            for group in numbers.values():
+                files = "》《".join(dict.fromkeys(original_name(r.item) for r in group))
+                parts.append(f"《{files}》写{group[0].values['量具编号']}")
+            conflicts.append("，".join(parts))
+        return "；".join(conflicts)
+
+
+class _StudyCount(NamedTuple):
+    verified: int
+    possible: int
+    sites: tuple[EvidenceSource, ...]
+
+
+def _independent_count(studies: list[tuple[str, str, date]], needed: int) -> int:
+    """A study sharing one identifier with each of two independent studies must not displace both."""
+    if len(studies) <= 1 or needed <= 1:
+        return min(needed, len(studies))
+    limit = min(needed, *(len(set(column)) for column in zip(*studies, strict=True)))
+    if limit == len(studies):
+        return limit
+    best = 1
+    for index, (person, sample, day) in enumerate(studies):
+        if best == limit or len(studies) - index <= best:
+            break
+        rest = [s for s in studies[index + 1 :] if s[0] != person and s[1] != sample and s[2] != day]
+        best = max(best, 1 + _independent_count(rest, limit - 1))
+    return best
+
+
+def _count_studies(read: MsaFacts, reports: list[Report], needed: int) -> _StudyCount:
+    """File names, page numbers and gauge numbers cannot establish independent replications."""
+    if len(reports) <= 1:
+        return _StudyCount(len(reports), len(reports), ())
+    sites: list[EvidenceSource] = []
+    known: set[tuple[str, str, date]] = set()
+    unresolved = 0
+    for report in reports:
+        keys = []
+        for role in ("appraiser", "sample", "study_date"):
+            values = {v for v, _ in report.observations.get(role, ())}
+            if len(values) != 1 or not (sources := read.cited_observations(report, role, values)):
+                break
+            value = _c(next(iter(values)))
+            if not value or UNREADABLE in value or value in _PLACEHOLDERS | _DECLARED_NA:
+                break
+            sites.extend(sources)
+            keys.append(value)
+        if len(keys) == 3 and (day := re.fullmatch(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:00:00:00)?", keys[2])):
+            try:
+                known.add((keys[0], keys[1], date(*(int(v) for v in day.groups()))))
+                continue
+            except ValueError:
+                pass
+        unresolved += 1
+    # A matching report proves one study even if its replication identifiers are incomplete.
+    verified = max(1, _independent_count(sorted(known), needed))
+    return _StudyCount(verified, len(known) + unresolved, tuple(dict.fromkeys(sites)))
+
+
 def study_coverage(read: MsaFacts, selection: StudyCoverage) -> ClauseProof:
     ctx = read.scope
-    plan, main, scanned = read.suite_plan(ctx)
+    plan, main, scope = read.suite_plan(ctx)
     underlying = read.reports_of(ctx, read.target)
     own = [report for report in underlying if report.kind != "Cgk"]
     study_results = []
@@ -620,12 +730,12 @@ def study_coverage(read: MsaFacts, selection: StudyCoverage) -> ClauseProof:
             requests.extend(required)
     if requests and (facts := read_statements(requests)):
         study_results = [(report, proof_all(*conditions(report, facts, read, selection=selection)) if result.status == "UNABLE" else result) for report, result in study_results]
-    proof = _report_plan_match(read, plan, main, scanned, underlying, study_results, selection)
+    proof = _report_plan_match(read, plan, main, scope, underlying, study_results, selection)
     return _with_study_checks(proof, (proof for _, proof in study_results))
 
 
 def _report_plan_match(
-    read: MsaFacts, plan: list[PlanRow], main: Any, scanned: list[str], underlying: list[Report], study_results: list[tuple[Report, ClauseProof]], selection: StudyCoverage
+    read: MsaFacts, plan: list[PlanRow], main: Any, scope: PlanScope, underlying: list[Report], study_results: list[tuple[Report, ClauseProof]], selection: StudyCoverage
 ) -> ClauseProof:
     ctx = read.scope
     own = [report for report, _result in study_results]
@@ -668,16 +778,16 @@ def _report_plan_match(
     # With a plan in the batch, a Cg/Cgk report writing no gauge number counts as absent here (product owner,
     # 2026-12-06): no defect of this clause lands on it; its gauge's defects go to that gauge's GR&R or Kappa report,
     # else to the plan's file.
-    voided = {id(report) for report in reports if plan and _unnumbered_cgk(report, plan)}
+    voided = {id(report) for report in reports if plan and _unnumbered_cgk(read, report, plan)}
     void = lambda report: id(report) in voided  # noqa: E731
     elsewhere: list[str] = []  # Defects of other files' gauges: not in this file's scope.
     # A suite without any plan table fails in every one of its files (product owner, 2026-11-24).
     if not plan:
-        if scanned:
-            hold(f"同批次《{'》《'.join(scanned)}》有读不清的扫描页（没有文字层，或量具表列头看不清），尚不能确认是否有测量系统分析计划表")
+        if scope.unread:
+            hold(f"同批次《{'》《'.join(scope.unread)}》有读不清的扫描页（没有文字层，或量具表列头看不清），尚不能确认是否有测量系统分析计划表")
         else:
             fail("文件内及同批次文件中没有测量系统分析计划表", "msa-plan-missing", "文件内或同批次文件中有测量系统分析计划表", SUITE_PLAN, read.facts.reads.sources)
-    elif scanned and suite_level:
+    elif scope.incomplete and suite_level:
         hold("同批次量具清单或计划表的配对范围尚未核实，需核对原件。")
     if suite_level:
         if not any(report.kind in ("GRR", "Kappa") for report in reports):
@@ -685,13 +795,15 @@ def _report_plan_match(
                 hold("套件包含扫描页，不能仅根据文本提取断定缺少GR&R或Kappa报告")
             else:
                 fail("文件内及同批次文件中没有重复性及再现性（GR&R）报告或Kappa报告", "msa-report-missing", "文件内或同批次文件中有GR&R报告或Kappa报告", SUITE_REPORT, read.facts.reads.sources)
-    groups: dict[tuple[str, str, tuple[str, ...], str], list[PlanRow]] = {}
+    groups: dict[_StudyKey, list[PlanRow]] = {}
+    unknown_gauges: list[PlanRow] = []
     for row in plan:
         gauge = row.gauge
         where = f"《{original_name(row.item)}》{row.place if row.place is not None else f'“{row.sheet}”第{row.row}行'}"
         key = gauge_family(gauge) or _c(gauge)
         if UNREADABLE in gauge:
             # A name the transcription could not read is no gauge without a report: the item is not audited.
+            unknown_gauges.append(row)
             hold(f"{where}量具名称看不清（扫描页机器两次转写不一致），该项未审，需对照原件")
             continue
         if not _c(gauge) or _c(gauge) in _PLACEHOLDERS:
@@ -702,7 +814,7 @@ def _report_plan_match(
             if read.mine(read.gauge_file(ctx, key, "", main, void)):
                 hold(f"{where}量具名称“{gauge}”跨计数型与计量型，无法判定属哪一类，需人工判断")
             continue
-        groups.setdefault((key, row.part_number, row.part_candidates, row.values.get("特性名称", "")), []).append(row)
+        groups.setdefault(_StudyKey(key, row.part_number, row.part_candidates, row.values.get("特性名称", "")), []).append(row)
     # A passing sibling never authenticates this file's own study.
     for report_index, report in enumerate(own, start=1):
         if report.kind in ("GRR", "Kappa") and not report.names and not _c(report.characteristic):
@@ -726,25 +838,39 @@ def _report_plan_match(
         plan_matches = [row for rows in groups.values() if report.named(rows[0].gauge) for row in rows]
         if not plan_matches or report.kind not in ("GRR", "Kappa"):
             continue
+        open_match = (
+            bool(scope.unread)
+            or any(row.part_open for row in plan_matches)
+            or any(row.part_open or not row.part_sites or report.subject_codes.intersection(row.part_numbers) for row in unknown_gauges)
+        )
         same_part = [row.values.get("特性名称", "") for row in plan_matches if report.subject_codes == {row.part_number}]
         if not same_part:
             code = next(iter(report.subject_codes)) if len(report.subject_codes) == 1 else None
             # A report must differ from every cited candidate before it can be rejected.
-            required = {part: source for row in plan_matches for part, source in row.part_sites}
-            if code and code not in required and all(row.part_sites for row in plan_matches):
+            candidates_by_site = tuple(dict.fromkeys(site for row in plan_matches for site in row.part_sites))
+            required = tuple(dict.fromkeys(part for part, _ in candidates_by_site))
+            if code and code not in required and not open_match and all(row.part_sites for row in plan_matches):
                 actual = read.cited_observations(report, "part", (code,))
                 point = f"{report.where}/part"
                 requirement = "报告的零件号与计划中同量具的零件号一致"
                 if not actual:
                     hold(f"{report.label}未能定位报告中的零件号", point, requirement)
                     continue
+                plan_gauges = [read.located_fields(row, "量具名称") for row in plan_matches]
+                study_gauges = read.cited_observations(report, "gauge", report.names)
+                if not study_gauges or not all(plan_gauges):
+                    hold(f"{report.label}未能定位报告和计划中用于配对的量具名称", point, requirement, actual)
+                    continue
+                gauges = (*dict.fromkeys(s for sites in plan_gauges for s in sites), *study_gauges)
+                parts = tuple(dict.fromkeys(source for _, source in candidates_by_site))
                 mismatch = f"{report.label}所写零件号{code}与计划中该量具的零件号不符"
                 if len(required) == 1:
-                    wanted_part, source = next(iter(required.items()))
-                    evidence = observed_conflict(point, "同量具的零件号", MATCH_KEY, requirement, mismatch, ("测量系统计划", wanted_part, source), ("本报告", code, actual[0]))
+                    evidence = observed_conflict(
+                        point, "同量具的零件号", MATCH_KEY, requirement, mismatch, ("测量系统计划", required[0], parts[0]), ("本报告", code, actual[0]), extra=(*parts[1:], *actual[1:], *gauges)
+                    )
                 else:
                     mismatch += f"（计划写{'、'.join(required)}，报告零件号与每一个都不同）"
-                    evidence = observed_defect(point, requirement, mismatch, MATCH_KEY, (*required.values(), *actual))
+                    evidence = observed_defect(point, requirement, mismatch, MATCH_KEY, (*parts, *actual, *gauges))
                 failures.append(mismatch)
                 said_here.append(mismatch)
                 outcomes.append(evidence)
@@ -755,7 +881,7 @@ def _report_plan_match(
         else:
             checks = [plan_feature_match(feature, report) for feature in same_part]
             if any_of(checks) is not True:
-                if None in checks:
+                if None in checks or (open_match and report.studied):
                     hold(f"{report.label}所判特性未能与同零件、同量具的计划行明确对应")
                 else:
                     fail(
@@ -770,7 +896,7 @@ def _report_plan_match(
         gauge = rows[0].gauge
         kind = gauge_kind(gauge)
         if kind == "unknown":
-            kind = declared_kind(row.values.get("_gauge_type", "") for row in rows)
+            kind = declared_kind(row.values.get("量具类型", "") for row in rows)
         counting = kind == "counting"
         wanted = "Kappa" if counting else "GRR"
         candidates = [r for r in reports if r.kind == wanted and r.named(gauge)]
@@ -782,19 +908,21 @@ def _report_plan_match(
             (bool(undetermined) if others else not part or _c(part) in _DECLARED_NA | _PLACEHOLDERS)
             or not feature
             or _c(feature) in _PLACEHOLDERS
-            or bool(scanned)
+            or scope.incomplete
             or any(not r.subject_codes or (part in r.subject_codes and len(r.subject_codes) > 1) for r in candidates)
             or any(ok is None for _, ok in readings)
         )
-        distinct = {r.signature for r in matched}
-        where = "、".join(row.where or f"第{row.row}行" for row in rows)
+        inventory = _GaugeInventory.collect(rows)
+        instruments = len(inventory.instruments)
+        count = _count_studies(read, matched, instruments + len(inventory.unidentified))
+        where = "、".join(dict.fromkeys(row.where or f"第{row.row}行" for row in rows))
         label = "以评价者为对象的Kappa研究" if counting else "GR&R报告"
         owner = read.gauge_file(ctx, key, wanted, main, void)
         defect = ""
         shortfall = False
         near: list[Report] = []
         # Without any study of the required kind naming this gauge, the missing study is proven whatever the row's part or characteristic.
-        if not matched and unknown and (candidates or scanned):
+        if not matched and unknown and (candidates or scope.incomplete):
             if read.mine(owner):
                 if undetermined:
                     hold(f"计划表{where}“{gauge}”的零件号定不下来（表头写{'、'.join(others)}），{'、'.join(r.label for r in undetermined[:2])}所写零件号是其中之一或未写，未能核实对应关系")
@@ -813,36 +941,37 @@ def _report_plan_match(
                 why = "（同名报告：" + "；".join(described) + "）"
             defect = f"计划表{where}“{gauge}”（零件号{rows[0].values.get('零件号') or '未写'}）没有零件号与量具名称匹配、且写明所判特性的{label}{why}"
         else:
-            # Each distinct gauge number is one gauge; copies of the plan in several files count every number any of
-            # them writes (product owner, 2026-12-06).
-            ids = {number for row in rows for number in (row.copy_numbers or {row.values.get("量具编号", ""): ()})}
-            copies = [(row, row.copy_numbers) for row in rows if row.copy_numbers]
-            inconsistent_plans = len({(r.sheet, r.values.get("序号")) for r in rows}) < len(rows) and len({original_name(r.item) for r in rows}) > 1
-            if len(rows) > 1 and (inconsistent_plans or any(not v or _c(v) in _PLACEHOLDERS | _DECLARED_NA for v in ids) or (len(distinct) < len(ids) and len(matched) >= len(ids))):
-                if read.mine(owner):
-                    hold(f"计划表{where}“{gauge}”的台数或独立研究份数未能确认")
-                continue
-            if len(distinct) < len(ids):
-                if unknown and read.mine(owner):
-                    hold(f"计划表{where}“{gauge}”的报告份数未能核实")
+            copies = inventory.different_copies()
+            # An unidentified occurrence may be another copy or a different instrument. It cannot
+            # reduce a proven shortfall, nor turn an otherwise unverified count into a pass.
+            if read.mine(owner) and inventory.unidentified and count.verified < instruments + len(inventory.unidentified):
+                hold(
+                    f"计划表{where}“{gauge}”有量具编号不明，不能确认实际台数",
+                    f"{key}/{part}/{feature}/numbers",
+                    "量具编号",
+                    (source for row in inventory.unidentified for source in read.located_fields(row, "量具编号")),
+                )
+            if count.verified < instruments:
+                if unknown or count.possible >= instruments:
+                    if read.mine(owner):
+                        hold(f"计划表{where}“{gauge}”的独立报告份数未能核实，请核对评价者、样本编号和测量日期", sources=count.sites)
                     continue
                 shortfall = True
-                defect = f"同类量具报告份数不足：计划表列出{len(ids)}台“{gauge}”（{where}），匹配的{label}只有{len(distinct)}份"
+                limit = "只有" if count.verified == count.possible else "最多"
+                defect = f"同类量具报告份数不足：计划表列出{instruments}台“{gauge}”（{where}），匹配的{label}{limit}{count.possible}份，至少还需补{instruments - count.possible}份"
                 if copies:
-                    written = "；".join(f"{row.where or f'第{row.row}行'}：" + "，".join(f"《{'》《'.join(files)}》写{number}" for number, files in numbers.items()) for row, numbers in copies)
-                    defect += (
-                        f"（计划表在同批几份文件里各有一份副本，各副本写的量具编号不一致：{written}；各副本里出现过的每个不同编号各算一台，台数因此增多。"
-                        f"请核对各副本的量具编号并改成一致，或为另一编号的量具补{label}）"
-                    )
+                    defect += f"（各副本写的量具编号不一致：{copies}。各不同编号各算一台，请核对编号或补齐对应的{label}）"
         titles = Counter(_c(r.where) for r in matched)
-        if not defect and len(distinct) > 1 and any(n > 1 for n in titles.values()) and len({_c(n) for r in matched for n in r.numbers}) < len(matched) and read.mine(owner):
-            notes.append(f"计划表{where}“{gauge}”的{len(matched)}份{label}名称相同，已按评价者、样本或测量日期不同分别计数；请报告按量具编号命名")
+        if not defect and count.verified > 1 and any(n > 1 for n in titles.values()) and len({_c(n) for r in matched for n in r.numbers}) < len(matched) and read.mine(owner):
+            notes.append(f"计划表{where}“{gauge}”的{count.verified}份{label}名称相同，已按评价者、样本编号和测量日期不同分别计数；请报告按量具编号命名")
         if read.mine(owner):
             if defect:
                 failures.append(defect)
                 operands = tuple(src for row in rows for src in read.located_fields(row, "零件号", "量具名称", "特性名称", "量具编号"))
+                if shortfall:
+                    operands += (*count.sites, *(src for report in matched for src in read.report_sources(report)))
                 found_here: list[Violated | Undetermined] = []
-                # A plan alone cannot prove the absence or number of other people's studies.
+                # A plan alone cannot prove the absence or number of other people's count.
                 # Attach only a failed pairing whose two sides can actually be shown.
                 for index, (candidate, matches_feature) in enumerate(readings):
                     refs = read.cited_observations(candidate, "feature", candidate.studied)
@@ -860,21 +989,15 @@ def _report_plan_match(
                 # What the supplier sees, in plain words: what the plan and the studies write, and what to make of it.
                 plain: tuple[str, str, str, tuple[EvidenceSource, ...]] | None = None
                 if shortfall and copies:
-                    # Each row's copies once; a row named again only when the plan lists the gauge on several rows.
-                    written = "；".join(
-                        (f"{row.where or f'第{row.row}行'}：" if len(copies) > 1 else "") + "，".join(f"《{'》《'.join(files)}》写{number}" for number, files in numbers.items())
-                        for row, numbers in copies
-                    )
                     # The number each matched study writes, where it was read: which copy of the plan disagrees with it.
                     studied = [(study, read.cited_observations(study, "number", study.numbers)) for study in matched if study.numbers]
                     said = "；".join(dict.fromkeys(f"{study.label}的{label}写{'、'.join(dict.fromkeys(study.numbers))}" for study, cells in studied if cells))
                     plain = (
                         f"{where}-copies",
                         f"各份计划表{where}“{gauge}”的量具编号改成一致；确有另一台的，为它补{label}",
-                        f"计划表{where}“{gauge}”的量具编号各份写得不一样：{written}" + (f"；{said}" if said else ""),
+                        f"计划表{where}“{gauge}”的量具编号各份写得不一样：{copies}" + (f"；{said}" if said else ""),
                         (
-                            *read.place_sources(place for row in rows for places in row.copy_places.values() for place in places),
-                            *(src for study in matched for src in read.report_sources(study)),
+                            *operands,
                             *(src for _study, cells in studied for src in cells),
                         ),
                     )
@@ -905,7 +1028,7 @@ def _report_plan_match(
                     studies += [f"{study.label}是{shown[study.kind]}，零件号写{'、'.join(sorted(study.subject_codes)) or '空着'}，没写量具名称和所判特性，对不上这一行" for study in blank]
                     # A plan with copies in the suite's other files writes the part number in each: every copy is named
                     # and changed, not only the row of one of them.
-                    copies_at = read.place_sources(place for row in rows for place in row.copy_parts)
+                    copies_at = len({version_of(row.item) for row in rows}) > 1
                     plans = "各份计划表" if copies_at else f"计划表{where}"
                     change = "各份计划表的零件号都改过来" if copies_at else "计划行也改过来"
                     # When the batch's files write other part numbers too, the plan row's may be another part's: the
@@ -925,7 +1048,6 @@ def _report_plan_match(
                         # A blank study at the cell writing its part number: what is filled in it sits beside it.
                         (
                             *operands,
-                            *copies_at,
                             *(src for study in near[:3] for src in read.report_sources(study)),
                             *(src for study in blank for src in read.cited_observations(study, "part", study.subject_codes) or read.report_sources(study)),
                         ),
@@ -946,7 +1068,7 @@ def _report_plan_match(
                     )
                 outcomes.extend(found_here)
             else:
-                matched_here.append(f"计划表{where}“{gauge}”有{len(distinct)}份零件号、量具名称匹配且写明所判特性的{label}（{'、'.join(dict.fromkeys(r.label for r in matched))}）")
+                matched_here.append(f"计划表{where}“{gauge}”有{count.verified}份零件号、量具名称匹配且写明所判特性的{label}（{'、'.join(dict.fromkeys(r.label for r in matched))}）")
         elif defect:
             elsewhere.append(f"“{gauge}”的问题写在《{original_name(owner)}》的意见里")
     if elsewhere:
@@ -1009,7 +1131,7 @@ def plan_gauges(read: MsaFacts, selection: PlanStudy) -> ClauseProof:
         kind = gauge_kind(gauge)
         if kind in {"mixed", "unknown"}:
             mixed.append(f"第{row}行“{name}”测量设备“{gauge}”")
-        elif kind == "counting" and any(term in _c(gauge) for term in ("通止规", "塞规", "塞尺", "检具", "环规", "螺纹规", "计数型", "p/g", "pluggauge")):
+        elif kind == "counting" and attribute_instrument(gauge):
             counting.append((row, name, special, gauge))
     if not counting:
         if plan_gap:
@@ -1105,7 +1227,41 @@ def _located_rows(groups: dict[tuple[str, str, str], set[int]]) -> str:
 
 
 # 出货检验／GP12 类工序, including 终检／最终检验 written without either word.
-_OUTGOING = ("出货检验", "gp12", "终检", "最终检验")
+_OUTGOING_SCOPE = "若控制计划（CP）存在出货检验／GP12 类工序"
+
+
+def _inspection_roles(name: str) -> set[str]:
+    words = _c(name).replace("最终检验", "终检")
+    return {term for term in ("出货检验", "gp12", "终检") if term in words}
+
+
+def _inspector_reports(read: MsaFacts, reports: list[Report], roles: dict[PlanOperation, set[str]]) -> dict[PlanOperation, tuple[Report, tuple[EvidenceSource, ...]]]:
+    """Only a personnel study traceable to one of the plan's operations covers its visual methods."""
+    found: dict[PlanOperation, tuple[Report, tuple[EvidenceSource, ...]]] = {}
+    for report in reports:
+        subjects = [(field, text) for field in ("subject", "gauge") for text, _ in report.observations.get(field, ())]
+        candidates: set[PlanOperation] = set()
+        evidence: list[EvidenceSource] = []
+        for field, subject in [*subjects, ("title", report.title)]:
+            if not any(term in _c(subject) for term in ("人员", "检验员", "检查员", "检测员", "质检员", "inspector")):
+                continue
+            matches = [op for op, tags in roles.items() if tags & _inspection_roles(subject)]
+            # The part cell already names the worksheet. A written study subject needs its own location.
+            if field != "title":
+                if not (refs := read.cited_observations(report, field, (subject,))):
+                    continue
+                evidence.extend(refs)
+            candidates.update([op for op in matches if _c(op.name) in _c(subject)] or matches)
+        if len(candidates) == 1:
+            found.setdefault(candidates.pop(), (report, tuple(evidence)))
+    return found
+
+
+def _shipping_check(op: PlanOperation, entry: LocatedMethod) -> bool:
+    """A sampling frequency, inspector's name or visual method alone says nothing about outgoing inspection."""
+    spec = _c(entry.fields.get("CP规格公差"))
+    shipping = any(word in _c(op.name) for word in ("发货", "交付", "delivery"))
+    return shipping and bool(re.search(r"(?:发货|出货|交付)前.*(?:检验|检测|检查)", spec) or _inspection_roles(spec))
 
 
 def control_gauges(read: MsaFacts, selection: OutgoingStudy) -> ClauseProof:
@@ -1115,7 +1271,6 @@ def control_gauges(read: MsaFacts, selection: OutgoingStudy) -> ClauseProof:
         read.need("控制计划")
         return table_supplied(read, [], ("同批次没有《控制计划》",))
     outcomes: list[PointOutcome] = []
-    successes: list[str] = []
     for plan in plans:
         prefix = f"《{original_name(plan)}》："
 
@@ -1123,7 +1278,7 @@ def control_gauges(read: MsaFacts, selection: OutgoingStudy) -> ClauseProof:
             outcomes.append(_gap(f"{plan.audit_id}/{point}", label, prefix + reason, sources))
 
         try:
-            row_count, named, rows = read.operation_rows(plan, control_plan, "控制计划", "控制计划区", "工序名称", "评价测量技术")
+            row_count, rows, identity = read.operation_rows(plan)
         except ReadAbort as stop:
             if stop.status != "UNABLE":
                 raise
@@ -1131,64 +1286,103 @@ def control_gauges(read: MsaFacts, selection: OutgoingStudy) -> ClauseProof:
             continue
         if gap := read.facts.coverage_gap(plan):
             hold("control-plan-coverage", "控制计划", gap)
-        if not row_count or not named:
+        if not row_count or not rows:
             hold(
                 "control-plan-rows",
                 "控制计划",
                 "控制计划中未读到评价测量技术行，尚不能确认出货检验/GP12工序是否有人为检测" if not row_count else "控制计划缺工序名称列，属文件结构问题，不能当作没有出货检验工序",
             )
             continue
-        manual = [
-            (outgoing, entry)
-            for entry in rows
-            if (outgoing := next((name for name in entry.owners if any(term in _c(name) for term in _OUTGOING)), "")) and any(term in _c(entry.text) for term in _HUMAN)
-        ]
+        roles = {op: tags for entry in rows for op in entry.owners if (tags := _inspection_roles(op.name))}
+        manual: list[tuple[PlanOperation, LocatedMethod]] = []
+        basis: list[EvidenceSource] = []
+        transport: list[str] = []
+        for entry in rows:
+            mark = entry.fields.get("CP特殊特性")
+            if len(entry.owners) == 1 and entry.owners[0] in roles and mark and "gp12" in _c(mark) and (marked := read.place_sources((mark,))):
+                roles[entry.owners[0]].add("gp12")
+                basis.extend(marked)
+            if not any(term in _c(entry.method) for term in _HUMAN):
+                continue
+            if not entry.owners:
+                hold(f"unassigned/{entry.row}", "控制计划的工序名称", f"第{entry.row}行“{entry.method}”未能对应到工序", read.place_sources(entry.positions))
+            for operation in entry.owners:
+                if operation in roles:
+                    manual.append((operation, entry))
+                    continue
+                if not _shipping_check(operation, entry):
+                    continue
+                sources = read.place_sources((*entry.positions, *entry.fields.values()))
+                basis.extend(sources)
+                features = [_c(entry.fields.get(field)) for field in ("CP产品特性", "CP过程特性")]
+                conflicting = any(_inspection_roles(value) for value in entry.fields.values())
+                if not sources:
+                    hold(f"shipping/{entry.row}", "发货工序", "发货前检验要求未能定位到原件")
+                elif not conflicting and any(term in text for text in features for term in ("运输", "搬运", "transportation")):
+                    transport.append(f"第{entry.row}行“{operation.name}”标明运输或搬运，发货前检查不另作出货检验工序")
+                else:
+                    question = f"{prefix}第{entry.row}行“{operation.name}”要求发货前检查且有“{entry.method}”，该工序是否属于出货检验／GP12 类工序？"
+                    point = f"{plan.audit_id}/{operation.sheet}/{entry.row}/shipping"
+                    outcomes.append(Undetermined(gap=RuleGap(point_id=point, merge_scope="batch", rule_quote=_OUTGOING_SCOPE, question=question, sources=sources)))
+        delivery = "".join(f"；{note}" for note in transport)
         if not manual:
             if not str(plan.file_url).lower().endswith(".pdf"):
                 for entry in rows:
-                    read.named(entry.place)
-            successes.append(prefix + "提示：本批次控制计划未发现出货检验/GP12工序，或该类工序没有人工、目视、目测等人为检测方法（客观无检测对象，按条文判通过）")
+                    basis.extend(read.place_sources(entry.positions))
+            else:
+                basis.extend(site for site in read.searched_sources() if site.file_version_id == version_of(plan))
+            summary = prefix + "提示：本批次控制计划未发现出货检验/GP12工序，或该类工序没有人工、目视、目测等人为检测方法（客观无检测对象，按条文判通过）" + delivery
+            if basis:
+                outcomes.append(Met(witnesses=tuple(dict.fromkeys(basis)), summary=summary))
+            else:
+                hold("control-plan-methods", "控制计划", "未能定位工序及评价测量技术")
             continue
-        try:
-            part = read.plan_part(ctx, plan)
-        except ReadAbort:
-            part = None
-        if part is None:
+        if identity is None or not (plan_refs := read.place_sources((identity,))):
             hold("control-plan-part", "控制计划的零件号", "控制计划未能读出唯一的零件号，尚不能确认同零件号的Kappa文件")
             continue
+        part = str(identity)
         all_kappas = [r for r in read.all_reports(ctx) if r.kind == "Kappa"]
         kappas = [r for r in all_kappas if r.subject_codes == {part}]
+        inspectors = _inspector_reports(read, kappas, roles)
         unresolved_part = any(not r.subject_codes or (len(r.subject_codes) > 1 and part in r.subject_codes) for r in all_kappas)
         missing_rows: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         uncertain_rows: dict[tuple[str, str, str], set[int]] = defaultdict(set)
-        traced = []
+        traced: dict[str, list[str]] = defaultdict(list)
         witnesses: dict[tuple[str, str, str], list[EvidenceSource]] = defaultdict(list)
         for operation, entry in manual:
-            read.named(entry.place)
-            for position in entry.owner_places:
-                read.named(position)
-            method, row = entry.text, entry.row
-            exact = next((r for r in kappas if any(_c(name) in {"综合检具", _c(method)} for name in r.names)), None)
-            # A matching Kappa file counts as present whatever its conclusion (its result is judged under MSA:2).
-            witness = exact or next((r for r in kappas if any(term in _c(r.title) for term in ("出货", *_OUTGOING))), None)
-            if witness is not None:
-                read.cite_report(witness)
-                if exact is None:
-                    traced.append((row, method, witness.label))
+            method, row = str(entry.method), entry.row
+            method_refs = read.place_sources(entry.positions)
+            if len(method_refs) != len(entry.positions):
+                hold(f"{operation.sheet}/{row}/method", "控制计划的检测方法", f"第{row}行工序及检测方法无法完整定位", method_refs)
+                continue
+            refs = [*plan_refs, *method_refs]
+            # A matching gauge is sufficient in its own right. MSA:2 alone judges the result.
+            exact = next(((r, name) for r in kappas for name in r.names if _c(name) in {"综合检具", _c(method)}), None)
+            if exact:
+                witness, name = exact
+                subject_refs = read.cited_observations(witness, "gauge", (name,))
+            elif operation in inspectors:
+                witness, subject_refs = inspectors[operation]
+                traced[witness.label].append(f"第{row}行“{method}”")
             else:
                 gaps = uncertain_rows if len(entry.owners) > 1 or unresolved_part else missing_rows
-                key = entry.sheet, operation, method
+                key = operation.sheet, str(operation.name), method
                 gaps[key].add(row)
-                if entry.place.cell:
-                    witnesses[key].append(read.facts.cite(*entry.place.cell))
-                witnesses[key].extend(read.facts.cite(*position.cell) for position in entry.owner_places if position.cell)
-        success = "控制计划出货检验/GP12的人为检测均有同零件号的Kappa文件覆盖"
-        if traced:
-            positions = "、".join(f"第{row}行“{method}”" for row, method, _label in traced[:4]) + (f"等{len(traced)}行" if len(traced) > 4 else "")
-            success += f"；留痕提示：{positions}由{traced[0][2]}覆盖（报告标题指向出货检验/GP12检验人员，与工序名未逐字一致）"
+                witnesses[key].extend(refs)
+                continue
+            part_refs = read.cited_observations(witness, "part", (part,))
+            kappa_refs = read.cited_observations(witness, "method", ("Kappa",))
+            if not part_refs or (exact and not subject_refs) or (not kappa_refs and "kappa" not in _c(witness.title)):
+                hold(f"{operation.sheet}/{row}/study", "Kappa原件", f"{witness.label}的件号、量具或研究类型无法完整定位", refs)
+                continue
+            basis.extend((*refs, *part_refs, *subject_refs, *kappa_refs))
+        success = "控制计划出货检验/GP12的人为检测均有同零件号的Kappa文件覆盖" + delivery
+        for label, positions in traced.items():
+            shown = "、".join(positions[:4]) + (f"等{len(positions)}行" if len(positions) > 4 else "")
+            success += f"；留痕提示：{shown}由{label}覆盖（分析对象对应本工序检验人员）"
         if missing_rows:
             read.need("Kappa报告", part=part)
-            every = [source for key in missing_rows for source in witnesses[key]]
+            every = list(dict.fromkeys(source for key in missing_rows for source in witnesses[key]))
             outcomes.append(
                 observed_defect(
                     f"{plan.audit_id}/missing-kappa",
@@ -1198,7 +1392,7 @@ def control_gauges(read: MsaFacts, selection: OutgoingStudy) -> ClauseProof:
                     every,
                 )
             )
-            for key, row_ids in missing_rows.items():
+            for key in missing_rows:
                 sheet, op, method = key
                 for index, candidate in enumerate(kappas):
                     gauge_refs = read.cited_observations(candidate, "gauge", candidate.names)
@@ -1218,10 +1412,8 @@ def control_gauges(read: MsaFacts, selection: OutgoingStudy) -> ClauseProof:
             for key, row_ids in uncertain_rows.items():
                 sheet, op, method = key
                 hold(f"{sheet}/{op}/{method}", _located_rows({key: row_ids}), problem, witnesses[key])
-        if not missing_rows and not uncertain_rows:
-            successes.append(prefix + success)
-    if not any(isinstance(outcome, (Violated, Undetermined)) for outcome in outcomes):
-        return table_met(read, "；".join(successes) + "。")
+        if basis and not missing_rows and not uncertain_rows:
+            outcomes.append(Met(witnesses=tuple(dict.fromkeys(basis)), summary=prefix + success))
     return table_supplied(read, outcomes)
 
 
@@ -1322,17 +1514,13 @@ def _conclusions(report: Report) -> str:
     return "读到结论栏 " + "，".join(f"{'、'.join(cells)} 写“{value}”" for value, cells in found.items()) if found else ""
 
 
-def _feature_list_facts(read: MsaFacts, ctx: Any, lists: list[Any]) -> str:
+def _feature_list_facts(read: MsaFacts, ctx: Any, lists: list[Any], plan_rows: list[PlanRow]) -> str:
     """What the SQE needs to settle which list rows count, as read: the part numbers the suite's plan writes and where,
     and the part numbers each list's rows write and where. Nothing when they cannot be read."""
     unwritten = _PLACEHOLDERS | _DECLARED_NA
-    try:
-        plan_rows = [row for item in read.suite() for row in read.plans(ctx, item)[0]]
-    except ReadAbort:
-        plan_rows = []
     parts: dict[str, list[PlanRow]] = {}
     for row in plan_rows:
-        for number in (row.part_number, *row.part_candidates):
+        for number in row.part_numbers:
             if _c(number) and _c(number) not in unwritten:
                 parts.setdefault(number.strip(), []).append(row)
     said = []
@@ -1363,10 +1551,51 @@ def _some(names: list[str], shown: int = 6) -> str:
     return "、".join(names[:shown]) + (f"等{len(names)}个" if len(names) > shown else "")
 
 
+def _excluded_studies(read: MsaFacts, gauge: str, part: str, kinds: tuple[str, ...]) -> tuple[EvidenceSource, ...]:
+    """Each suite member must be accounted for. A different gauge, part or study method excludes a report. A conclusion alone cannot."""
+    reports = read.all_reports(read.scope)
+    if {version_of(report.item) for report in reports} != {version_of(item) for item in read.suite()}:
+        return ()
+    exclusions: list[EvidenceSource] = []
+    unnamed: list[Report] = []
+    for report in reports:
+        values: Iterable[str]
+        if report.names and not report.named(gauge):
+            role, values = "gauge", report.names
+        elif report.subject_codes and part not in report.subject_codes:
+            role, values = "part", report.subject_codes
+        elif report.kind == "Kappa" and report.kind not in kinds and not report.mentions_grr:
+            # The metric label identifies the method. A numeric score by itself cannot.
+            role, values = "method", (report.kind,)
+        elif report.kind == "Kappa" and report.subject_codes == {part} and gauge_family(gauge) in _ATTRIBUTE and not (report.names or report.numbers or report.studied or report.limits):
+            unnamed.append(report)
+            continue
+        else:
+            return ()
+        if any(UNREADABLE in value or _c(value) in _PLACEHOLDERS | _DECLARED_NA for value in values):
+            return ()
+        observed = read.observation_sources(report, role, values)
+        if {value for value, _, _ in observed} != set(values):
+            return ()
+        exclusions.extend(source for _, source, _ in observed)
+    # MSA:6 uses the MSA:2 matching key. A same-part evaluator study cannot cover
+    # a physical gauge if the complete original states neither gauge nor feature.
+    for report in unnamed:
+        method = read.cited_observations(report, "method", ("Kappa",))
+        identity = read.cited_observations(report, "part", (part,))
+        if not method or not identity or not (observation := read.study_layout(report)):
+            return ()
+        layout, frame, heading = observation
+        if layout.coverage != "complete" or layout.part_number != part or layout.gauge_names or layout.measured_features:
+            return ()
+        exclusions.extend((*identity, *method, heading, frame))
+    return tuple(dict.fromkeys(exclusions))
+
+
 def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
     ctx = read.scope
     plans = read.batch_files(selection.plan)
-    msa_plan, main, plan_scanned = read.suite_plan(ctx)
+    msa_plan, main, plan_scope = read.suite_plan(ctx)
     plan_gap = ""
     # (where, characteristic, requirement, gauge, part number the characteristic belongs to)
     items: list[tuple[str, str, str, str, str]]
@@ -1403,20 +1632,16 @@ def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
             # One question for the whole suite (the clause asks of 本套件): marked as about the batch, so it is asked once.
             # 本零件号 is what the suite's plan writes (the clause's own reading): said, with where each list writes
             # which numbers, so the SQE settles which rows count by the clause, not by a reading it does not give.
-            ask = f"同批没有 PGQP1，有{len(lists)}份特殊特性清单{titles}。" + _feature_list_facts(read, ctx, lists)
+            ask = f"同批没有 PGQP1，有{len(lists)}份特殊特性清单{titles}。" + _feature_list_facts(read, ctx, lists, msa_plan)
             # Which list, and then this clause's conclusion on its rows: the checker does not run again on the answer,
             # so the question is not left at a file name.
             # Which part number the files write is the supplier's to make one (another clause's finding), not asked here:
             # the SQE says which list and which part's rows, and whether their gauges have qualifying reports.
             ask += "按哪一份清单、取哪个零件号的行核对？按它核对时，这些行的特殊特性所用量具是否都有写明所测特性且结论合格的分析报告？"
-            try:
-                own_rows, own_tables = read.plans(ctx, read.target)
-            except ReadAbort:
-                own_rows, own_tables = [], []  # Only where the question sits: an unreadable plan leaves it at the whole file.
             # At the plan's part-number cells the question is about; the heading only without them.
-            part_cells = [place.cell for row in own_rows if (place := row.fields.get("零件号")) is not None and place.cell is not None]
-            at: list[Any] = list(part_cells) or list(next((table.heading.searched_sources for table in own_tables if table.heading.is_complete), ()))
-            asked = read.question("feature-list", ask, *at, span=True, merge_scope="batch")
+            part_cells = [place.cell for row in msa_plan if read.mine(row.item) and (place := row.fields.get("零件号")) is not None and place.cell is not None]
+            headings = next((table.heading.searched_sources for table in plan_scope.tables if read.mine(table.item) and table.heading.is_complete), ())
+            asked = read.question("feature-list", ask, *(part_cells or headings), span=True, merge_scope="batch")
             sites = (EvidenceSource(file_version_id=asked.file_version_id, kind="structure", locator=asked.locator),) if asked else ()
             return table_unread(read, "feature-list", "特殊特性清单", f"同批次未提交PGQP1，回退的特殊特性清单有{len(lists)}份，尚不能确定按哪一份核对，需人工复核。", sites, (asked,))
         found = read.list_rows(ctx, lists[0])
@@ -1464,17 +1689,12 @@ def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
         # 本零件号: the part numbers the suite's measurement system analysis plan writes; without a plan, those its
         # analysis reports write. Each number the source writes is checked on its own (product owner, 2026-12-06).
         unwritten = _PLACEHOLDERS | _DECLARED_NA
-        plan_documents = []
         if msa_plan:
-            plan_documents = [entry for item in read.suite() if (entry := read.plans(ctx, item))[1]]
-            every_row = [row for rows, _ in plan_documents for row in rows]
-            own_parts = {number.strip() for row in every_row for number in (row.part_number, *row.part_candidates) if _c(number) and _c(number) not in unwritten}
+            own_parts = {number.strip() for row in msa_plan for number in row.part_numbers if _c(number) and _c(number) not in unwritten}
             basis = "测量系统分析计划表写的零件号"
         else:
             own_parts = {code.strip() for report in read.all_reports(ctx) for code in report.subject_codes if _c(code) not in unwritten}
             basis = "测量系统分析报告写的零件号"
-        # A plan possibly on an unread scanned page leaves 本零件号 open.
-        undetermined = not msa_plan and bool(plan_scanned)
         shown = "、".join(sorted(own_parts))
 
         def not_listed(listed: set[str]) -> ClauseProof:
@@ -1505,19 +1725,22 @@ def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
             else:
                 row_parts.append(raw.strip())
         written = {part for part in row_parts if part}
+        if msa_plan and (plan_scope.unread or any(row.part_open for row in msa_plan)) and not header_parts and (not written or written - own_parts):
+            plan_open.append("计划表还有未核实的零件号，尚不能确定已覆盖所有适用的特性行。")
         if len(written) > 1:
             # A list mixing several parts contributes only the rows writing 本零件号, compared literally.
-            if undetermined:
+            if not msa_plan and plan_scope.incomplete:
                 return table_unread(read, "select-listed-part", "适用的特性行", f"{source}列有多个零件号；同批测量系统分析文件有读不清的扫描页，尚不能确认计划表写的本零件号，不能选择适用特性行。")
             if not own_parts and msa_plan:
                 # The plan's identity is a prerequisite, not a second supplier defect. Link only to a
                 # proven MSA:1 finding in a uniquely identified plan, never merely to an absent part number.
-                identity = read.absent_plan_identity(*plan_documents[0]) if len(plan_documents) == 1 and not plan_scanned else ()
+                originals = {version_of(table.item) for table in plan_scope.tables}
+                identity = read.absent_plan_identity(msa_plan, list(plan_scope.tables)) if len(originals) == 1 and not plan_scope.incomplete else ()
                 reason = f"{source}列有多个零件号（{'、'.join(sorted(written))}）；未能从本套件计划表确认本零件号，不能选择适用的清单行，本条对本套件记待审核。"
                 if identity:
                     blocked = BlockedGap(point_id="select-listed-part", dependency_clause_id="MSA:1", dependency_point_id="plan-identity", sources=identity)
                     return table_proof(read, [Undetermined(gap=blocked)], (reason,))
-                part_sites = read.place_sources(row.fields["零件号"] for row in every_row if "零件号" in row.fields)
+                part_sites = read.place_sources(row.fields["零件号"] for row in msa_plan if "零件号" in row.fields)
                 return table_unread(read, "select-listed-part", "适用的特性行", reason, part_sites)
             if not own_parts:
                 return table_unread(
@@ -1650,7 +1873,7 @@ def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
                                 (*refs, *compared_part, *observed_features),
                             )
                         )
-                if not shown_here and refs and (excluded := read.excluded_studies(gauge, part, kinds)):
+                if not shown_here and refs and (excluded := _excluded_studies(read, gauge, part, kinds)):
                     shown_here.append(
                         observed_defect(
                             f"{part}/{where}/{family}/study",
@@ -1714,13 +1937,13 @@ def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
 Item = tuple[str, str, str, str, str]
 
 
-def _unnumbered_cgk(report: Report, plan: list[PlanRow]) -> bool:
+def _unnumbered_cgk(read: MsaFacts, report: Report, plan: list[PlanRow]) -> bool:
     """MSA:2: a Cg/Cgk report whose equipment area leaves 编号 unwritten and which writes none of its gauge's plan
     numbers anywhere else."""
     if report.kind != "Cgk" or not report.unnumbered:
         return False
-    numbers = {_c(number) for row in plan if report.named(row.gauge) for number in (row.copy_numbers or {row.values.get("量具编号", ""): ()})}
-    return not any(number in report.text for number in numbers - ({""} | _PLACEHOLDERS | _DECLARED_NA))
+    numbers = {row.instrument_number for row in plan if report.named(row.gauge)}
+    return not read.cited_observations(report, "identifier", numbers)
 
 
 def _other_nominal(requirement: str, report: Report) -> bool:

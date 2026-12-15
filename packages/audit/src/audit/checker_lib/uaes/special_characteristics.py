@@ -16,6 +16,7 @@ from zipfile import BadZipFile
 from documents.files.text_rows import page_scanned, scanned_pages
 from documents.ocr.observation import ocr_observation_scope
 from documents.original import Original
+from documents.table.address import ref
 from pydantic import Field
 
 from audit.checker_lib.source_facts import MissingFact, UnknownFact
@@ -26,8 +27,9 @@ from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
 from audit.checker_lib.uaes.native import NativeFacts, header
 from audit.checker_lib.uaes.resources import combine, control_plan
 from audit.checker_lib.uaes.resources import special_list as resources
-from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, open_tables, required_section, sheet_extent
+from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, filled_cells, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
+from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
@@ -35,7 +37,7 @@ from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetM
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.fact_questions import PROMPT_LIMIT, FactQuestion
 from audit.kinds import PpapDocumentType
-from audit.models import ModelObservation, PdfPage
+from audit.models import ExcelRange, ModelObservation, PdfPage
 from audit.tools.batch import counterpart_kind_matches, original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.label_binding import LabelBinding, bind_label
@@ -92,7 +94,7 @@ _CLASS_SUFFIX = re.compile(rf"(?<=[一-鿿\s,，、]){_CODE}(?:[\s,，、]+{_COD
 HEADER_FIELDS = {
     "零件号": ("零件号", "零件编号", "物料编号", "partno", "partnumber", "产品件号", "code"),
     "零件名称": ("零件名称", "产品名称", "物料名称", "partname", "name"),
-    "版次或日期": ("版次", "版本", "rev", "revision", "release", "日期", "date", "修订日期", "revisiondate", "releasedate"),
+    "版次或日期": ("版次", "版本", "version", "rev", "revision", "release", "日期", "date", "修订日期", "revisiondate", "releasedate"),
     "编制人": ("编制", "prepared", "madeby", "编制人", "编制者", "preparedby", "作成", "作成者"),
 }
 # "code" and "name" name the part only beside 零件号 or a part name in the same head ("产品名称/零件号 Name / Code").
@@ -333,6 +335,111 @@ def embedded_graphics(path: Path) -> bool | None:
         return None
 
 
+_SIGN_LABELS = {
+    "prepared": ("编制", "编制人", "作成", "作成者", "preparedby", "madeby"),
+    "checked": ("审核", "审核人", "checkedby", "reviewedby"),
+    "approved": ("批准", "批准人", "approvedby"),
+    "stamp": ("共用盖章处", "共同盖章处", "盖章处", "盖章"),
+}
+
+
+def _sign_role(text: object) -> str | None:
+    label = re.split(r"[/：:\n（(]", str(text), maxsplit=1)[0]
+    if prefix := re.match(r"^(?:客户|顾客|customer|uaes)(.*)", normalized(label)):
+        if re.search(r"签|审核|批准|确认|sign|approv|check|review", prefix[1]):
+            return "customer"
+        return "customer_section" if not prefix[1] or prefix[1] in {"方", "栏"} else None
+    name = "".join(ch for ch in label if "一" <= ch <= "鿿") or normalized(label)
+    return next((role for role, labels in _SIGN_LABELS.items() if name.removeprefix("供应商") in labels), None)
+
+
+@dataclass
+class SigningFields:
+    supplier: dict[str, ExcelRange | PdfPage | None] = field(default_factory=dict)
+    customer: list[ExcelRange | PdfPage | None] = field(default_factory=list)
+
+    def add(self, role: str, area: ExcelRange | PdfPage | None) -> None:
+        if role == "customer":
+            self.customer.append(area)
+        else:
+            self.supplier[role] = None if role in self.supplier else area
+
+
+def _signing_role(role: str, preceding: list[str], line: list[str]) -> str | None:
+    if role == "customer_section":
+        return None
+    if "customer_section" in preceding or "customer" in preceding:
+        return "customer" if role != "stamp" else None
+    if role in {"stamp", "customer"} or {"prepared", "checked", "approved"} <= set(line):
+        return role
+    return None
+
+
+def _pdf_signing_fields(doc: Original) -> SigningFields:
+    """A signature box immediately above a printed role cell, bounded by the preceding rule."""
+    import fitz
+
+    fields = SigningFields()
+    with fitz.open(doc.path) as pdf:
+        for page in pdf:
+            labels = [(role, fitz.Rect(word[:4])) for word in page.get_text("words") if (role := _sign_role(word[4]))]
+            if not labels or page.rotation:
+                continue
+            boxes = [p["rect"] for p in page.get_drawings() if len(p["items"]) == 1 and p["items"][0][0] == "re"]
+            for name, label in labels:
+                line = [(name, box) for name, box in labels if box.y0 < label.y1 and box.y1 > label.y0]
+                role = _signing_role(name, [r for r, box in line if box.x0 < label.x0], [r for r, _ in line])
+                if role is None:
+                    continue
+                cells = [box for box in boxes if box.contains(label)]
+                if len(cells) != 1:
+                    fields.add(role, None)
+                    continue
+                cell = cells[0]
+                center = (cell.x0 + cell.x1) / 2
+                top = max((box.y1 for box in boxes if box.x0 < center < box.x1 and box.y1 < cell.y0 and box.width >= cell.width and box.height < label.height), default=None)
+                region = fitz.Rect(cell.x0, top, cell.x1, cell.y1) if top is not None else None
+                fields.add(role, PdfPage(page=page.number + 1, region=tuple(region)) if region and not any(region.intersects(box) for _, box in labels if box != label) else None)
+    return fields
+
+
+def signing_fields(doc: Original, ctx: RuleContext) -> SigningFields:
+    """Locate each signing role and any separate common seal field."""
+    if doc.path.suffix.lower() == ".pdf":
+        return _pdf_signing_fields(doc)
+    fields = SigningFields()
+    for sheet in Table(ctx).find_sheets("特殊特性清单"):
+        labels: dict[int, list[tuple[int, str]]] = {}
+        for cell in filled_cells(sheet):
+            if role := _sign_role(cell.value()):
+                labels.setdefault(cell.row_index, []).append((cell.col_index, role))
+        height, width = sheet_extent(sheet)
+        graphics = drawing_regions(doc, sheet.title, height, width)
+        for row, line in labels.items():
+            roles = [role for _, role in line]
+            # A centred label can extend left of its own cell. Move the shared cut only
+            # through an empty, unmerged cell with no drawing from the neighbouring role.
+            edges = [column for column, _ in line] + [width + 1]
+            for i, (column, _) in enumerate(line):
+                pad = column - 1
+                if pad < 1 or graphics is None or sheet.ws.cell(row, column).alignment.horizontal not in {"center", "right"}:
+                    continue
+                if sheet.ws.cell(row, pad).value is None and not ctx.ops.get_detailed_merge_info(sheet.ws, row, pad) and not any(y0 <= row <= y1 and x0 <= pad <= x1 for y0, x0, y1, x1 in graphics):
+                    edges[i] = pad
+            for i, (column, name) in enumerate(line):
+                role = _signing_role(name, roles[:i], roles)
+                if role is None:
+                    continue
+                left, right = edges[i], edges[i + 1] - 1
+                merged = ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
+                bottom = merged.max_row if merged else row
+                overlaps = graphics is None or any(
+                    y0 <= bottom and y1 >= row and x0 <= right and x1 >= left and not (row <= y0 <= y1 <= bottom and left <= x0 <= x1 <= right) for y0, x0, y1, x1 in graphics
+                )
+                fields.add(role, None if overlaps else ExcelRange(sheet=sheet.title, start=ref(row, left), end=ref(bottom, right)))
+    return fields
+
+
 def _pgqp1_document() -> tuple:
     """The PGQP1 important characteristic list as the UAES PGQP1 resource declares it."""
     rows, columns = resources.WHOLE_SHEET_ROWS, resources.WHOLE_SHEET_COLS
@@ -385,10 +492,15 @@ def bilingual_number_label(value) -> bool:
     return found is not None and all(part.strip(".") in _NUMBER_LABELS - set(_PART_HEAD_ONLY) for part in found.groups() if part)
 
 
+def part_column(label: Any, *, combined: bool = False) -> bool:
+    # In the list body the rule explicitly permits a standalone Code column.
+    return normalized(label) == "code" or number_label(label, combined=combined)
+
+
 def row_numbers(row, columns):
     field = columns["零件"]
     label = row.ws.cell(row.section.header_row, field.header_col).value
-    return (labelled_number if number_label(label) else parts_in)(row.value("零件"))
+    return (labelled_number if part_column(label) else parts_in)(row.value("零件"))
 
 
 _DATE = re.compile(r"(?:19|20)\d{2}\s*[-./年]\s*\d{1,2}(?:\s*[-./月]\s*\d{1,2})?")
@@ -411,11 +523,11 @@ def list_rows(ctx: RuleContext) -> list[tuple[str, Any, dict]]:
                 label = line
                 break
         # A revision record carries its date; a characteristic row above the label without one stays in the table.
-        if label is not None and all(any(cell.value not in (None, "") for cell in sheet[line]) for line in range(row.row_index, label)) and _dated(sheet[row.row_index]):
+        if label == row.row_index or label is not None and all(any(cell.value not in (None, "") for cell in sheet[line]) for line in range(row.row_index, label)) and _dated(sheet[row.row_index]):
             continue
         # The resolver can see a cover field above the table. Only a label in the actual column header
         # makes this a per-row part number (a serial column beneath a Part No. cover field is not one).
-        if "零件" in columns and not number_label(sheet.cell(row.section.header_row, columns["零件"].header_col).value, combined=True):
+        if "零件" in columns and not part_column(sheet.cell(row.section.header_row, columns["零件"].header_col).value, combined=True):
             columns = {k: v for k, v in columns.items() if k != "零件"}
         kept.append((title, row, columns))
     return kept

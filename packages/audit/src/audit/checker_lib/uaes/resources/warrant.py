@@ -140,15 +140,13 @@ MEETS = ("meets_requirements", "这些结果满足所有图样和规范要求（
 SEAL = ("ink_seal", "页面上用印泥盖的实际印章")
 
 
-PROMPT = (
-    "这是一页零件提交保证书（PSW）的原件图像。请把图中可见内容按 JSON Schema 转写，只转写，不判断是否合格。\n"
-    "present：表单上印有该栏位、区域或选项组的标签为 true，没有为 false，看不清为 null。\n"
-    "value：照原样转写栏中填写的内容（打印或手写均可），栏位空白写空字符串，看不清写 null。\n"
-    "options：按表单顺序列出该组的每一个选项；实际被勾选（√、×、涂黑等）为 true，明确未勾选为 false，看不清为 null。\n"
-    "提交结果的四项（尺寸、材料/性能、外观、统计）：checked 为该项勾选框是否被勾选；value 转写该项旁写出的结论或数值，没有写空字符串。\n"
-    "供方代表签字：field_box 只圈出包含供方签字标签及整条填写线的局部区域，不取顾客签字栏。按整张图左、上、右、下各 0–1000 标坐标；无法定位写 null。\n"
-    "Title 的 value 照抄；role_as_written 只抄实际表示该人职务的原文字段内容，不从公司名、部门或邮箱推定职务；没有可辨识的职务写 null。\n"
-)
+_READING = {
+    ChoiceField: "options 按表单顺序逐个照抄选项；有√、×或涂黑等明确勾选填true，明确未选填false，看不清填null。",
+    ResultField: "checked 只记录该结果项是否勾选，value 只抄该项旁的结论或数值。",
+    SignatureField: "field_box 圈供方签字标签和整条填写线，排除顾客签字栏。",
+    TitleField: "role_as_written 只抄职务原文。不从公司名、部门或邮箱推断，无可辨职务填null。",
+    WeightField: "净重照抄数值、末尾的零及该栏声明的单位。precision_as_written 照抄该栏明示的小数位要求，明确未设写空字符串，看不清填null。",
+}
 
 # Each request fits one region of a single page. Label, output type and membership
 # are declared together so that the prompt and the required fields cannot diverge.
@@ -165,7 +163,9 @@ PARTS: tuple[Region, ...] = (
         SIGNATURE: SignatureField,
         **{pair: TitleField if pair[0] == "title" else WrittenField for pair in CONTACT.items()},
     },
-    {REASON: ChoiceField, REASON_OTHER: WrittenField, LEVEL: ChoiceField, RESULTS_AREA: PrintedField, **dict.fromkeys(RESULTS.items(), ResultField), MEETS: ChoiceField},
+    {REASON: ChoiceField, REASON_OTHER: WrittenField},
+    {LEVEL: ChoiceField},
+    {RESULTS_AREA: PrintedField, **dict.fromkeys(RESULTS.items(), ResultField), MEETS: ChoiceField},
 )
 
 
@@ -173,12 +173,13 @@ def part_request(region: Region, native: Mapping[str, object]) -> tuple[str, dic
     """Only fields that still need a visual reading on this page."""
     fields: dict[str, Any] = {name: (kind, ...) for (name, _), kind in region.items() if name not in native}
     labels = "\n".join(f"{name}: {label}" for name, label in region if name in fields)
-    prompt = PROMPT + "本次只转写下列字段，字段与表单标签的对应：\n" + labels
-    prompt += (
-        "\n净重照抄数值和该栏自己明确声明的单位，不从其他栏目推断。"
-        "保留显示的小数末尾的零。precision_as_written 照抄本净重栏模板明示的小数位要求；清楚未设要求写空字符串，看不清写null，不按经验猜。"
-        "每个存在的字段用 bbox 圈出它在本页的标签和对应值或整组选项（0–1000坐标），无法定位写null。没有字段时 present=false 仅表示在本页完整核实没有。"
+    kinds = {kind for (name, _), kind in region.items() if name in fields}
+    prompt = (
+        "逐栏转写此页零件提交保证书（PSW），只记录事实，不判断合格。只读取下列字段，不借用邻栏内容。\n"
+        "present 表示本页印有该栏标签，完整核实没有才填false。value 照抄本栏内容，空白写空字符串，看不清填null。\n"
+        "bbox 圈出标签和值或整组选项。所有框按整页左、上、右、下各0–1000定位。看不清、无法定位填null。\n"
     )
+    prompt += "".join(text + "\n" for kind, text in _READING.items() if kind in kinds) + labels
     return prompt, create_model("WarrantRegion", __base__=ModelObservation, **fields).model_json_schema()
 
 

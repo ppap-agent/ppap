@@ -439,7 +439,14 @@ DELIVERY = DetailTableLayout(
 
 
 def delivery_attachments(customer: str) -> DetailRows:
-    return DetailRows(EachRow(customer, "项目", ("附件",), NonEmptyExpect()), ("", "零件认证相关"), ("备注", "remarks"), nonempty="workbook")
+    return DetailRows(
+        EachRow(customer, "项目", ("附件",), NonEmptyExpect()),
+        ("",),
+        ("备注", "remarks", "备注remarks", "备注/remarks"),
+        stop_in="key_label",
+        nonempty="workbook",
+        exempt_key="零件认证相关",
+    )
 
 
 WEIGHT_ALIASES = ("重量(kg):", "重量(kg)", "weight (kg）", "weight (kg)", "weight(kg)", "重量")

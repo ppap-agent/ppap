@@ -237,6 +237,7 @@ def run_audit_manifest(inputs: Path, work: Path, credentials: Path) -> None:
             programs,
             result["findings"],
             runner_for=runner_for,
+            audit_at=datetime.fromisoformat(manifest["audit_at"]),
             work=work / "deep-review",
             unavailable=unavailable,
             review_seconds=job.review_seconds,

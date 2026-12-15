@@ -8,7 +8,7 @@ import logging
 import shutil
 import tempfile
 import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
@@ -32,8 +32,9 @@ class CheckerRuntime:
     callers explicitly enable tools inside the initiating user's model scope.
     """
 
-    def __init__(self, *, allow_model_tools: bool = False) -> None:
+    def __init__(self, *, allow_model_tools: bool = False, vision_wait: Callable[[], AbstractContextManager[None]] = nullcontext) -> None:
         self.allow_model_tools = allow_model_tools
+        self._vision_wait = vision_wait
         self._cache: dict[Any, Any] = {}
         self._failed: dict[Any, BaseException] = {}
         self._closeables: list[Any] = []
@@ -80,7 +81,12 @@ class CheckerRuntime:
         from documents.ocr.observation import current_ocr_observation
 
         key = ("ocr", current_ocr_observation(), tuple(hashlib.sha256(image).hexdigest() for image in images), prompt, json.dumps(response_schema, sort_keys=True))
-        return self._once(key, lambda: request_ocr_visual_facts(images=images, prompt=prompt, response_schema=response_schema))
+
+        def request() -> dict[str, Any]:
+            with self._vision_wait():
+                return request_ocr_visual_facts(images=images, prompt=prompt, response_schema=response_schema)
+
+        return self._once(key, request)
 
     def readable_pdf(self, path: str | Path) -> tuple[str, Manifest]:
         """The copy of a PDF whose scanned table pages the vision model transcribed, once per content in this run.

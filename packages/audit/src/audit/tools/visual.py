@@ -17,7 +17,7 @@ from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.rule_engine.context import unable as unread_field
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
-from audit.models import FileSpan, Locator, ModelObservation, public_locator
+from audit.models import ExcelRange, FileSpan, Locator, ModelObservation, PdfPage, public_locator
 from audit.proofs import ClauseProof, ImageReading, OpticalField, ReadScope, ScopeDefect, Undetermined, UnreadGap
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.read import evidence_source, retain_source
@@ -114,8 +114,17 @@ def _request_image(images: list[bytes], prompt: str, response_schema: dict) -> d
     return request(images=images, prompt=prompt, response_schema=response_schema)
 
 
+@dataclass(frozen=True)
+class SupplementalView:
+    """Plan-selected regions. The host reselects them without rendering or calling the model."""
+
+    render: Callable[[], list[bytes]]
+
+
 @overload
-def transcribe(images: list[bytes], prompt: str, schema: type[_Reading], *, name: str = "transcription", frames: tuple[EvidenceSource, ...], output_correction: str | None = None) -> _Reading: ...
+def transcribe(
+    images: list[bytes] | SupplementalView, prompt: str, schema: type[_Reading], *, name: str = "transcription", frames: tuple[EvidenceSource, ...], output_correction: str | None = None
+) -> _Reading: ...
 
 
 @overload
@@ -123,29 +132,45 @@ def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "t
 
 
 def transcribe(
-    images: list[bytes], prompt: str, schema: dict | type[_Reading], *, name: str = "transcription", frames: tuple[EvidenceSource, ...], output_correction: str | None = None
+    images: list[bytes] | SupplementalView,
+    prompt: str,
+    schema: dict | type[_Reading],
+    *,
+    name: str = "transcription",
+    frames: tuple[EvidenceSource, ...],
+    output_correction: str | None = None,
 ) -> dict | _Reading:
     """Transcribe the supplied original images. Only an invalid answer can trigger a supplied correction."""
     from documents.ai import AIError
 
-    if not frames or len(frames) != len(images) or any(frame.kind != "visual" for frame in frames):
+    if not frames or any(frame.kind != "visual" for frame in frames) or (not isinstance(images, SupplementalView) and len(frames) != len(images)):
         raise VisualFactsUnavailable("每幅图像都须绑定原件位置。")
     run = active_clause.get()
     operation = name if isinstance(schema, dict) else schema.__name__
-    if run and run.supplied is not None:
+    if run and run.supplied is not None and not (run.inspect_gaps and len(run.image_readings) >= len(run.supplied.image_readings) and isinstance(images, SupplementalView)):
         index = len(run.image_readings)
         if index >= len(run.supplied.image_readings):
             raise VisualFactsUnavailable("该原件范围没有已核实的转写。")
         reading = run.supplied.image_readings[index]
         if reading.operation != operation or reading.frames != frames:
             raise VisualFactsUnavailable("图像范围或转写角色与本次请求不符。")
+        # A supplied answer is immutable. Only a fresh view can be requested again.
+        output_correction = None
 
         def response(instructions: str):
             return reading.facts
     else:
+        if isinstance(images, SupplementalView):
+            if not run or not run.inspect_gaps:
+                raise VisualFactsUnavailable("当前读取不允许增补观察。")
+            inputs = images.render()
+            if len(inputs) != len(frames) or not all(inputs):
+                raise VisualFactsUnavailable("补读范围未取得完整图像。")
+        else:
+            inputs = images
 
         def response(instructions: str):
-            return _request_image(images, instructions, response_schema)
+            return _request_image(inputs, instructions, response_schema)
 
     from jsonschema import Draft202012Validator
     from pydantic import ValidationError
@@ -174,7 +199,7 @@ def transcribe(
     try:
         return observe_image(prompt)
     except AIError as exc:
-        if (run and run.supplied is not None) or exc.code != "invalid_output" or output_correction is None:
+        if exc.code != "invalid_output" or output_correction is None:
             raise
     return observe_image(prompt + "\n" + output_correction)
 
@@ -229,6 +254,7 @@ def observe(
     operation: str,
     cache: dict | None = None,
     existential_fields: Collection[str] = (),
+    region: ExcelRange | PdfPage | None = None,
 ) -> VisualReading:
     """Send each source location to witness; report unreadable and unavailable facts separately."""
     from audit.checker_lib.visual_facts import read_original_visual_facts
@@ -245,22 +271,24 @@ def observe(
         field, coverage = locator.get("fact"), locator.get("coverage")
         has_observation = "observed_value" in locator
         observed_value = locator.get("observed_value")
+        source = evidence_source(version or original.audit_id, locator, value, visual=visual)
+        if region is not None and (source.locator != region or source.file_version_id != original.audit_id):
+            return
         if witness is not None:
             witness(locator, value, version, visual=visual)
-        source = evidence_source(version or original.audit_id, locator, value, visual=visual)
         retain_source(sources, source)
         if visual and isinstance(field, str) and isinstance(coverage, str) and has_observation:
             observations.append(VisualObservation(field, coverage, observed_value, source))
 
     with unreadable_facts() as unreadable:
         try:
-            if Path(original.file_url).suffix.lower() == ".pdf":
+            if region is None and Path(original.file_url).suffix.lower() == ".pdf":
                 values: dict[str, Any] = {name: read_pdf_presence(original, field=name, description=fields[name], witness=observe_at, cache=cache, operation=operation) for name in existential_fields}
                 rest = {name: description for name, description in fields.items() if name not in values}
                 if rest:
                     values.update(read_original_pdf_visual_facts(original, rest, observe_at, operation=operation, cache=cache))
             else:
-                values = read_original_visual_facts(original, fields, observe_at, operation=operation, cache=cache, existential_fields=frozenset(existential_fields))
+                values = read_original_visual_facts(original, fields, observe_at, operation=operation, cache=cache, existential_fields=frozenset(existential_fields), region=region)
         except VisualFactsUnavailable as exc:
             return VisualReading(dict.fromkeys(fields), frozenset(unreadable), tuple(sources), str(exc), tuple(item for item in observations if item.source in sources))
         except Exception as exc:
@@ -317,10 +345,12 @@ class OpticalReads:
         return Read(item.value, item.source)
 
 
-def read_visual_fields(item: AuditInput, fields: dict[str, str], *, native: bool, existential_fields: Collection[str] = ()) -> tuple[VisualReading, ReadAbort | None]:
+def read_visual_fields(
+    item: AuditInput, fields: dict[str, str], *, native: bool, existential_fields: Collection[str] = (), region: ExcelRange | PdfPage | None = None
+) -> tuple[VisualReading, ReadAbort | None]:
     """Keep located facts when a visual read stops or the model is unavailable."""
     try:
-        reading = observe(item, fields, operation="uaes_original_visual_facts", existential_fields=existential_fields)
+        reading = observe(item, fields, operation="uaes_original_visual_facts", existential_fields=existential_fields, region=region)
     except VisualReadError as exc:
         cause = exc.cause
         reading = VisualReading(dict.fromkeys(fields), frozenset(), exc.sources)

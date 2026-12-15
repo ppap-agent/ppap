@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic, TypeVar, assert_never, overload
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar, assert_never, overload
 
 from documents.model_access import ModelUnavailable
 from documents.original import Original
@@ -26,9 +26,11 @@ from audit.proofs import (
     ClauseProof,
     DeclaredObligation,
     DeliveryRecord,
+    DrawingCoverage,
     FieldCriterion,
     FileFormat,
     FormColumns,
+    ImageReading,
     Met,
     ObservedSearch,
     OrderSignatures,
@@ -41,6 +43,7 @@ from audit.proofs import (
     Submission,
     SupplyDefect,
     TableCriterion,
+    TableHeader,
     TraceableAreas,
     Undetermined,
     UnreadGap,
@@ -149,7 +152,7 @@ class SearchInput(Generic[_Search]):
 
 def _with_observations(result: CheckResult, run: ClauseExecution) -> CheckResult:
     proof = result.proof if isinstance(result, PreparedProof) else result
-    proof = proof.model_copy(update={"text_readings": tuple(run.text_readings), "image_readings": tuple(run.image_readings)})
+    proof = proof.model_copy(update={"text_readings": tuple(run.text_readings), "image_readings": tuple(run.image_readings), "table_headers": tuple(run.table_headers)})
     return replace(result, proof=proof) if isinstance(result, PreparedProof) else proof
 
 
@@ -246,7 +249,7 @@ class Clause:
         return AuditResultItem(clause_id=self.identifier, classification=category, item=self.title or category, priority=prepared.priority or priority, **fields)
 
 
-def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rule: str, identifier: str, observed: FrozenObservations | None = None) -> CheckResult:
+def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rule: str, identifier: str, observed: FrozenObservations | None = None, *, inspect_gaps: bool = False) -> CheckResult:
     """Both execution and verification interpret the same immutable plan."""
     from audit.tools.visual import rendering_original
 
@@ -255,6 +258,7 @@ def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rul
         set(),
         doc.file_version_id,
         observed,
+        inspect_gaps=inspect_gaps,
         collect_images=not isinstance(plan, (FileFormat, Warrant, ObservedSearch)),
     )
     token = active_clause.set(run)
@@ -273,7 +277,7 @@ def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rul
                 if exc.code not in ModelUnavailable.UNGRANTED:
                     raise ClauseReadError(read_failure(exc).message, None) from exc
                 return _read_gap("model_unavailable", "model-unavailable", "模型服务")
-            if run.text_readings or run.image_readings:
+            if run.text_readings or run.image_readings or run.table_headers:
                 result = _with_observations(result, run)
             if isinstance(result, PreparedProof):
                 proof = aggregate_unread_gaps(result.proof)
@@ -367,9 +371,68 @@ def _derive(plan: BoundObligation, doc: Original, batch: GroupContextInput, rule
     assert_never(plan)
 
 
+def _unread_points(proof: ClauseProof) -> set[str]:
+    return {point.point_id for point in proof.proof_points() if isinstance(point, UnreadGap)}
+
+
+def inspection_kind(plan: BoundObligation, baseline: ClauseProof, filename: str | Path) -> Literal["table", "visual"] | None:
+    """Offer only views the bound layout can acquire from this original."""
+    from audit.proofs import ControlledImprint, FeatureStudies, InspectionSymbols, RequiredSearch, ResultsOrPlan
+    from audit.tools.carrier_proofs import DetailTableLayout
+
+    if baseline.status == "ERR" or baseline.fact_questions or baseline.fact_evaluation is not None:
+        return None
+    suffix = Path(filename).suffix.lower()
+    if isinstance(plan, DrawingCoverage):
+        # The table belongs to a companion drawing, not necessarily to the report.
+        return "table"
+    if isinstance(plan, BoundReport) and isinstance(plan.layout, DetailTableLayout):
+        return "table" if suffix in {".xlsx", ".xlsm", ".xls"} else None
+    if not _unread_points(baseline):
+        return None
+    if isinstance(plan, (ControlledImprint, InspectionSymbols)):
+        return "visual" if suffix == ".pdf" else None
+    if isinstance(plan, ResultsOrPlan):
+        return "visual" if suffix in {".xlsx", ".xlsm"} else None
+    if isinstance(plan, FeatureStudies) or isinstance(plan, RequiredSearch) and plan.domain in {"nodes", "history"}:
+        return "visual"
+    return None
+
+
+def inspect_original(
+    plan: BoundObligation,
+    doc: Original,
+    batch: GroupContextInput,
+    rule: str,
+    baseline: ClauseProof,
+    additions: tuple[ImageReading | TableHeader, ...] | None = None,
+) -> ClauseProof | None:
+    """Acquire extra views in Deep, or re-derive from the exact guest delta without model access."""
+    kind = inspection_kind(plan, baseline, doc.path)
+    if not kind:
+        return None
+    headers = tuple(v for v in additions or () if isinstance(v, TableHeader))
+    images = tuple(v for v in additions or () if isinstance(v, ImageReading))
+    observed = FrozenObservations(baseline.text_readings, baseline.image_readings + images, baseline.optical_fields, headers)
+    result = evaluate(plan, doc, _target_batch(doc, batch), rule, "", observed, inspect_gaps=additions is None)
+    proof = result.proof if isinstance(result, PreparedProof) else result
+    if proof.status == "ERR" or proof.text_readings != baseline.text_readings or proof.optical_fields != baseline.optical_fields:
+        return None
+    old = len(baseline.image_readings)
+    if proof.image_readings[:old] != baseline.image_readings:
+        return None
+    delta = (*proof.table_headers, *proof.image_readings[old:])
+    if not delta or additions is not None and delta != additions:
+        return None
+    if kind == "visual" and proof.status == baseline.status and not (_unread_points(baseline) - _unread_points(proof)):
+        return None
+    return _bind_supply(proof, tuple(sorted(batch.by_audit_id)))
+
+
 def verify_plan(plan: BoundObligation, doc: Original, batch: GroupContextInput, rule: str, proof: ClauseProof) -> ClauseProof | None:
+    """Rebuild a finding from frozen observations without granting another model call."""
     batch = _target_batch(doc, batch)
-    observed = FrozenObservations(proof.text_readings, proof.image_readings, proof.optical_fields)
+    observed = FrozenObservations(proof.text_readings, proof.image_readings, proof.optical_fields, proof.table_headers)
     try:
         result = evaluate(plan, doc, batch, rule, "", observed)
     except (ClauseReadError, UnreadableOriginal):

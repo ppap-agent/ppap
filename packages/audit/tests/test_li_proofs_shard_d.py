@@ -533,6 +533,20 @@ def test_psw_without_a_deliverable_sheet_or_rows_is_ng(tmp_path):
     assert run("L17", 1, empty, tmp_path, name="empty.xlsx").status == "NG"
 
 
+def test_psw_only_skips_the_exact_exemption_and_complete_repeated_header(tmp_path):
+    book = psw()
+    sheet = book.active
+    sheet["A5"] = "特殊备注资料"
+    sheet.append(["零件认证相关说明", None])
+    sheet.append(["项目", "附件"])
+    sheet.append(["项目", None])
+    sheet.append(["备注 / Remarks：无", None])
+    sheet.append(["表外说明", None])
+    item = run("L17", 1, book, tmp_path)
+    assert item.status == "NG"
+    assert {point.source.locator.cell for point in item.proof.proof_points()} == {"B5", "B6", "B8"}
+
+
 def test_every_shard_d_clause_is_declared_with_its_leaf_formats():
     expected = {"L14": 6, "L15": 4, "L16": 6, "L17": 10}
     for leaf, count in expected.items():

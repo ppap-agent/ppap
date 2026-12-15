@@ -80,11 +80,19 @@ def xls_pictures(path: str, sheet: str) -> list[tuple[tuple[int, int, int, int],
 def xlsx_pictures(path: str, sheet: str) -> list[tuple[tuple[int, int, int, int], bytes | None]]:
     from openpyxl import load_workbook
 
+    from documents.excel.visual import sheet_rich_cells
+
     workbook = load_workbook(path)
     try:
-        return _worksheet_pictures(workbook[sheet])
+        found = _worksheet_pictures(workbook[sheet])
     finally:
         workbook.close()
+    for cell in sheet_rich_cells(path, sheet):
+        if cell.area is None:
+            raise ValueError("Unlocated in-cell image")
+        # openpyxl exposes no pixels for rich values. File order does not identify their media.
+        found.append((cell.area, None))
+    return found
 
 
 def _worksheet_pictures(sheet):

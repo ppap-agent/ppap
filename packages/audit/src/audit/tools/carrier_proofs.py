@@ -96,6 +96,7 @@ from audit.proofs import (
     StepMarks,
     StructuralPrerequisite,
     SupplyDefect,
+    TableHeader,
     TargetCheckpoint,
     TargetDefect,
     TextPattern,
@@ -198,7 +199,6 @@ class CarrierOpenIssue:
 
     kind: Literal["unable", "missing_table", "ambiguous_table"]
     reason: str
-    artifact: ConversionArtifact | None = None
 
 
 def _norm_docx_text(value: object) -> str:
@@ -805,6 +805,7 @@ class DetailBand:
     columns: Mapping[str, tuple[int, int]]
     key_labels: tuple[str, ...]
     labels: Mapping[str, Read[Any] | Unread] = field(default_factory=dict)
+    end: int | None = None  # First row of the next section, even if it cannot bind all columns.
 
 
 @dataclass(frozen=True)
@@ -832,6 +833,12 @@ class ScannedTable:
         assert isinstance(locator, ExcelRange)
         return _coord_to_row_col(locator.start)[0] + self.header_band
 
+    @property
+    def header_start(self) -> int:
+        # A vertically merged key can begin above the leaf captions.
+        top = self.data_start - self.header_band
+        return min([top, *(_coord_to_row_col(s.locator.cell)[0] for s in self.headers.values() if isinstance(s.locator, ExcelCell))])
+
     def column(self, role: str) -> int:
         locator = self.headers[role].locator
         assert isinstance(locator, ExcelCell)
@@ -855,6 +862,7 @@ def read_table(
     required: Sequence[str],
     *,
     max_header_row: int,
+    min_header_row: int = 1,
     max_col: int = 80,
     exact: Collection[str] = (),
     inherit: Sequence[str] = (),
@@ -874,6 +882,7 @@ def read_table(
             columns=columns,
             required_columns=required,
             header_max_row=max_header_row,
+            header_min_row=min_header_row,
             header_band=band,
             header_only=header_only,
             max_cols=max_col,
@@ -1014,44 +1023,148 @@ class DetailTableLayout:
     header_cols: int = 80
     docx: DocxTableContract | None = None
     adjacent: tuple[tuple[str, str], ...] = ()
+    # A title match takes precedence over header discovery only for declared fallback layouts.
+    fallback_header_hits: int | None = None
+
+
+def _header_rows(sheet: Worksheet, key: ColumnBindSpec, other: Collection[str], inspecting: bool) -> Iterator[tuple[int, int, int, bool, bool]]:
+    """Seek captions in occupied cells, including sheets with very large formatted regions."""
+    primary = key.matcher()
+    keys = {compact(label) for label in key.aliases}
+    supplemental = {compact(label) for label in other}
+    exact_keys: set[int] = set()
+    companions: set[int] = set()
+    merged = {(m.min_row, m.min_col): m.max_row for m in sheet.merged_cells.ranges}
+    rows: dict[int, int] = {}
+    widths: dict[int, int] = {}
+    for cell in sheet._cells.values():
+        if cell.value is None:
+            continue
+        widths[cell.row] = max(widths.get(cell.row, 0), cell.column)
+        if cell.data_type == "s":
+            label = compact(cell.value)
+            if primary(cell.value):
+                last = merged.get((cell.row, cell.column), cell.row)
+                rows[cell.row] = max(rows.get(cell.row, 0), last)
+                if label in keys:
+                    exact_keys.add(cell.row)
+            elif label in supplemental:
+                companions.add(cell.row)
+                if inspecting:
+                    rows.setdefault(cell.row, 0)
+    for row, bottom in sorted(rows.items()):
+        last = bottom or row
+        yield row, last, max(widths.get(r, 0) for r in range(row, last + 2)), bool(bottom), row in exact_keys and row in companions
+
+
+def _detail_key(grid: WorksheetFacts, row: int, col: int, domain: DetailRows) -> tuple[Read[Any] | Unread, str, bool]:
+    stops = tuple(compact(token) for token in domain.stops if compact(token))
+    last = col if domain.stop_in == "key_label" else grid.max_col
+    cells = tuple(grid.text(row, c).strip().casefold() for c in range(1, last + 1))
+    lead = next((v for v in cells if v), "")
+    key = grid.read(row, col)
+    if domain.stop_in == "key_label":
+        stopped = isinstance(key, Read) and compact((str(key.raw).strip() or lead).replace("：", ":").partition(":")[0]) in stops
+    else:
+        lead_key = compact(lead)
+        stopped = any(stop in lead_key for stop in stops) or (domain.stop_in == "row" and any(stop in compact(cell) for cell in cells for stop in stops))
+    return key, lead, stopped
 
 
 def _detail_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout: DetailTableLayout) -> DetailLayout:
     required = domain.row.columns
     aliases = dict(layout.columns)
     sheets, scope = carrier.select_sheets(exclude=layout.exclude, fallback_all=True)
-    bands = []
+    run = active_clause.get()
+    native = carrier.source_format in {"xlsx", "xlsm", "xls"}
+    selected = {sheet.title for sheet in sheets}
+    inspecting = native and run is not None and run.inspect_tables
+    if inspecting:
+        # A second inventory starts from the original tab list, not the program's selected sheets.
+        assert carrier.workbook is not None
+        sheets = tuple(sheet for sheet in carrier.workbook.worksheets if not any(compact(term) in compact(sheet.title) for term in layout.exclude))
+    if layout.fallback_header_hits is not None:
+        named_sheets = tuple(sheet for sheet in sheets if any(compact(t) in compact(sheet.title) for t in layout.titles))
+        sheets = named_sheets or same_row_header(sheets, aliases, min_hits=layout.fallback_header_hits, max_rows=layout.header_rows, max_cols=layout.header_cols)
+    bands: list[DetailBand] = []
     failures: list[PointOutcome] = []
     missing_columns: dict[str, tuple[str, ...]] = {}
     searched: list[EvidenceSource] = []
     incomplete: list[tuple[HeaderGap, tuple[EvidenceSource, ...]]] = []
     for sheet in sheets:
         # Titles alone miss renamed continuation sheets. Independently recognise the column pattern.
-        table = read_table(
-            carrier, sheet, aliases, required, max_header_row=layout.header_rows, max_col=layout.header_cols, exact=aliases.keys() if layout.exact else (), header_only=True, adjacent=layout.adjacent
-        )
-        named = any(compact(t) in compact(sheet.title) for t in layout.titles)
+        exact = aliases.keys() if layout.exact else ()
+        table = read_table(carrier, sheet, aliases, required, max_header_row=layout.header_rows, max_col=layout.header_cols, exact=exact, header_only=True, adjacent=layout.adjacent)
+        additional: dict[int, ScannedTable] = {}
+        titled = any(compact(t) in compact(sheet.title) for t in layout.titles)
+        named = layout.fallback_header_hits is not None or titled
+        discovered = sheet.title not in selected
+        if native or carrier.source_format == "pdf":
+            # Each complete caption row binds its own columns. Never borrow a role from
+            # another row. Review can discover a key from the other mandatory captions.
+            others = tuple(label for role in aliases if role != domain.key for label in aliases[role])
+            bounded = layout.fallback_header_hits is not None and not titled
+            key_spec = ColumnBindSpec(aliases[domain.key], exact=layout.exact)
+            prior = table
+            for row, bottom, width, keyed, paired in _header_rows(sheet, key_spec, others, inspecting):
+                continuation = table.present(required)
+                if continuation and table.header_start <= row < table.data_start:
+                    continue
+                if not continuation and bounded and row > layout.header_rows:
+                    break
+                in_window = not continuation and bottom <= layout.header_rows and width <= layout.header_cols
+                if in_window and not inspecting:
+                    continue
+                candidate = read_table(
+                    carrier,
+                    sheet,
+                    aliases,
+                    required,
+                    min_header_row=row,
+                    max_header_row=bottom,
+                    max_col=layout.header_cols if bounded else width,
+                    exact=exact,
+                    header_only=True,
+                    adjacent=layout.adjacent,
+                )
+                complete = candidate.present(required)
+                if not complete and not paired:
+                    # A second caption can itself be unreadable. Keep that uncertainty
+                    # only when the key is explicit, never from a loose substring hit.
+                    key_label = candidate.headers.get(domain.key)
+                    if not key_label or compact(key_label.excerpt) not in map(compact, key_spec.aliases) or isinstance(header_failure(candidate.scope), MissingTableHeader):
+                        continue
+                # Inside an open table, part names and values can resemble captions.
+                # Require the full heading unless the key moved or the prior section ended.
+                if continuation and row >= prior.data_start and domain.key in candidate.headers and candidate.column(domain.key) == prior.column(domain.key):
+                    if not complete or any(compact(candidate.headers[name].excerpt) not in {compact(prior.headers[name].excerpt), *(compact(a) for a in aliases[name])} for name in required):
+                        grid = WorksheetFacts(sheet, carrier.file_version_id, carrier.uncomputed)
+                        if not any(_detail_key(grid, r, prior.column(domain.key), domain)[2] for r in range(prior.data_start, row)):
+                            continue
+                if not complete:
+                    additional[row] = candidate
+                    continue
+                found = candidate.band(aliases[domain.key])
+                if found.columns[domain.key][0] != row:
+                    continue
+                if continuation:
+                    additional[candidate.header_start] = candidate
+                else:
+                    table = candidate
+                prior = candidate
+                discovered |= not keyed or in_window
         searched.extend(table.scope.searched_sources)
         if not named and not (domain.key in table.headers and any(role in table.headers for role in required if role != domain.key)):
             gap = header_failure(table.scope)
             if gap is not None and not isinstance(gap, MissingTableHeader):
                 incomplete.append((gap, table.scope.searched_sources))
             continue
-        missing = [role for role in required if role not in table.headers]
-        if missing:
-            failure = header_failure(table.scope)
-            point = f"{sheet.title}/表头"
-            if isinstance(failure, MissingTableHeader):
-                missing_columns[point] = tuple(missing)
-                failures.append(
-                    violated_scope(carrier, point_id=point, requirement="应包括" + "、".join(failure.missing), observation=failure.reason, rule_text=rule, sources=table.scope.searched_sources)
-                )
-            else:
-                failures.append(undetermined_unread(carrier, point_id=point, scope_label=layout.title, reason=failure.reason if failure else "表头无法定位", sources=table.scope.searched_sources))
-            continue
-        band = table.band(aliases[domain.key])
-        if layout.group and not any(
-            compact(layout.group) in compact(value) for row in sheet.iter_rows(max_row=band.header, max_col=min(sheet.max_column, layout.header_cols), values_only=True) for value in row
+        if (
+            table.present(required)
+            and layout.group
+            and not any(
+                compact(layout.group) in compact(value) for row in sheet.iter_rows(max_row=table.data_start - 1, max_col=min(sheet.max_column, layout.header_cols), values_only=True) for value in row
+            )
         ):
             failures.append(
                 violated_scope(
@@ -1064,16 +1177,39 @@ def _detail_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layou
                 )
             )
             continue
-        for issue in table.incomplete:
-            failures.append(undetermined_unread(carrier, point_id=f"{sheet.title}/{issue.scope_label}", scope_label=issue.scope_label, reason=issue.reason, sources=issue.sources, structural=True))
-        if carrier.source_format == "pdf":
-            labels: dict[str, Read[Any] | Unread] = {}
-            for role in required:
-                source = table.headers[role]
-                if isinstance(source.locator, ExcelCell) and (printed := carrier.printed_cell(source.locator)) and any(compact(alias) in compact(printed.excerpt) for alias in aliases[role]):
-                    labels[role] = Read(printed.excerpt, printed)
-            band = DetailBand(sheet, band.header, band.columns, band.key_labels, labels)
-        bands.append(band)
+        sections = additional if table.present(required) else {}
+        sections[table.header_start] = table
+        starts = sorted(sections)
+        for i, start in enumerate(starts):
+            current = sections[start]
+            if not current.present(required):
+                failure = header_failure(current.scope)
+                point = f"{sheet.title}/表头" if len(starts) == 1 else f"{sheet.title}!R{start}/表头"
+                if isinstance(failure, MissingTableHeader):
+                    missing_columns[point] = tuple(role for role in required if role not in current.headers)
+                    failures.append(
+                        violated_scope(carrier, point_id=point, requirement="应包括" + "、".join(failure.missing), observation=failure.reason, rule_text=rule, sources=current.scope.searched_sources)
+                    )
+                else:
+                    failures.append(
+                        undetermined_unread(carrier, point_id=point, scope_label=layout.title, reason=failure.reason if failure else "表头无法定位", sources=current.scope.searched_sources)
+                    )
+                continue
+            for issue in current.incomplete:
+                issue_point = f"{sheet.title}/{issue.scope_label}" if len(starts) == 1 else f"{sheet.title}!R{start}/{issue.scope_label}"
+                failures.append(undetermined_unread(carrier, point_id=issue_point, scope_label=issue.scope_label, reason=issue.reason, sources=issue.sources, structural=True))
+            section = current.band(aliases[domain.key])
+            if discovered and run:
+                key = ExcelCell(sheet=sheet.title, cell=ref(*section.columns[domain.key]))
+                run.table_headers.append(TableHeader(file_version_id=carrier.file_version_id, key=key))
+            if carrier.source_format == "pdf":
+                labels: dict[str, Read[Any] | Unread] = {}
+                for role in required:
+                    site = ExcelCell(sheet=sheet.title, cell=ref(*section.columns[role]))
+                    if (printed := carrier.printed_cell(site)) and any(compact(alias) in compact(printed.excerpt) for alias in aliases[role]):
+                        labels[role] = Read(printed.excerpt, printed)
+                section = DetailBand(sheet, section.header, section.columns, section.key_labels, labels)
+            bands.append(replace(section, end=starts[i + 1]) if i + 1 < len(starts) else section)
     for gap, area in incomplete:
         failures.append(undetermined_unread(carrier, point_id=gap.point_id, scope_label=layout.title, reason=gap.reason, sources=area, structural=gap.structural))
     if not bands and not failures:
@@ -1133,7 +1269,15 @@ def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout:
     each = domain.row
     rows: list[tuple[str, DetailRow]] = []
     outcomes = list(layout.layout)
-    for band in layout.bands:
+    exempt: list[EvidenceSource] = []
+    start = 0
+    previous = None
+    for i, band in enumerate(layout.bands):
+        if i == 0 or layout.bands[i - 1].sheet is not band.sheet:
+            start = len(rows)
+            previous = None
+        following = layout.bands[i + 1] if i + 1 < len(layout.bands) else None
+        continuation = following if following and following.sheet is band.sheet else None
         grid = WorksheetFacts(band.sheet, carrier.file_version_id, carrier.uncomputed)
         columns = dict(band.columns)
         if domain.fallback_key and domain.key not in columns:
@@ -1147,25 +1291,32 @@ def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout:
         merged = grid.merges.get((header, col))
         first = max(band.header, merged.max_row if merged else header) + 1
         labels = {compact(token) for token in (*band.key_labels, grid.text(header, col)) if compact(token)}
-        other_labels = tuple((c, caption) for name in each.columns for h, c in (columns[name],) if c != col and (caption := compact(grid.text(h, c))))
+        # A printed continuation repeats all levels of the header, often under one merged key.
+        other_labels = [(h - header, c, compact(grid.text(h, c))) for name, (h, c) in columns.items() if c != col and name in each.columns]
         stops = tuple(compact(token) for token in domain.stops if compact(token))
         previous = None
-        start = len(rows)
+        band_end = band.end or (grid.max_row + 1)
         resume_at = first
-        for r in range(first, grid.max_row + 1):
+        for r in range(first, band_end):
             if r < resume_at:
                 continue
             point = f"{band.sheet.title}!R{r}"
             cells = tuple(grid.text(r, c).strip().casefold() for c in range(1, grid.max_col + 1))
-            lead = next((text for text in cells if text), "")
+            lead_limit = col if domain.stop_in == "key_label" else grid.max_col
+            lead = next((text for text in cells[:lead_limit] if text), "")
             key = grid.read(r, col)
-            key_text = cells[col - 1]
-            if isinstance(key, Read) and compact(key_text) in labels:
-                previous = None
-                continue
+            key_text = cells[col - 1] if col <= len(cells) else ""
             if domain.section_headers and detail_section_header_merge(band.sheet, r, table_left=left, table_right=right) is not None:
                 continue
             merge = grid.merges.get((r, col))
+            if isinstance(key, Read) and compact(key.raw) in labels:
+                if not other_labels:
+                    previous = None
+                    continue
+                anchor = merge.min_row if merge else r
+                if r - anchor < first - header and all(label and 0 < anchor + offset < band_end and compact(grid.text(anchor + offset, c)) == label for offset, c, label in other_labels):
+                    previous = None
+                    continue
             full_width = merge and merge.min_row == r and min_bound_col < max_bound_col and merge.min_col <= min_bound_col and merge.max_col >= max_bound_col
             spanning_note = merge and merge.min_col != merge.max_col and any(marker in key_text for marker in domain.spanning_notes)
             if spanning_note or (full_width and not compact(key_text).startswith(stops)):
@@ -1177,21 +1328,29 @@ def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout:
             fresh_key = isinstance(key, Read) and key_text not in domain.blanks and (merge is None or merge.min_row == r) and not compact(key_text).startswith(stops)
             active_row = fresh_key and any(c != col and grid.is_filled(r, c) for c in bound_columns)
             lead_key = compact(lead)
-            if (any(stop in lead_key for stop in stops) and (lead_key.startswith(stops) or not active_row)) or (
-                domain.stop_in == "row" and not fresh_key and any(stop in compact(cell) for cell in cells for stop in stops)
-            ):
+            if domain.stop_in == "key_label":
+                is_stop = isinstance(key, Read) and compact((str(key.raw).strip() or lead).replace("：", ":").partition(":")[0]) in stops
+            else:
+                is_stop = (any(stop in lead_key for stop in stops) and (lead_key.startswith(stops) or not active_row)) or (
+                    domain.stop_in == "row" and not fresh_key and any(stop in compact(cell) for cell in cells for stop in stops)
+                )
+            if is_stop:
                 trailing_unread = False
-                end = grid.max_row
-                for following in range(r + 1, grid.max_row + 1):
-                    following_key = grid.read(following, col)
-                    following_text = grid.text(following, col).strip().casefold()
-                    if isinstance(following_key, Read) and compact(following_text) in labels and any(compact(grid.text(following, c)) == label for c, label in other_labels):
-                        resume_at = following
+                tail_end = band_end - 1
+                for next_row in range(r + 1, band_end):
+                    following_key = grid.read(next_row, col)
+                    following_text = grid.text(next_row, col).strip().casefold()
+                    if (
+                        isinstance(following_key, Read)
+                        and compact(following_text) in labels
+                        and any(label and 0 < next_row + offset < band_end and compact(grid.text(next_row + offset, c)) == label for offset, c, label in other_labels)
+                    ):
+                        resume_at = next_row
                         break
-                    if distinct_table_heading(grid, following, grid.max_col):
-                        end = following - 1
+                    if distinct_table_heading(grid, next_row, grid.max_col):
+                        tail_end = next_row - 1
                         break
-                    if following_text not in domain.blanks and any(isinstance(grid.read(following, c), Unread) for c in bound_columns):
+                    if following_text not in domain.blanks and any(isinstance(grid.read(next_row, c), Unread) for c in bound_columns):
                         trailing_unread = True
                 if resume_at > r:
                     previous = None
@@ -1203,7 +1362,7 @@ def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout:
                             point_id=f"{band.sheet.title}/表尾未闭合",
                             scope_label="表尾后续区域",
                             reason="结束标记之后仍有无法核实的明细行",
-                            sources=(grid.region(r + 1, 1, end, grid.max_col),),
+                            sources=(grid.region(r + 1, 1, tail_end, grid.max_col),),
                             structural=True,
                         )
                     )
@@ -1212,7 +1371,10 @@ def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout:
                 continue
             if domain.continuation == "after_first" and previous is not None and isinstance(key, Unread):
                 key = previous
-            if isinstance(key, Read):
+            elif isinstance(key, Read):
+                if domain.exempt_key is not None and str(key.raw).strip() == domain.exempt_key:
+                    exempt.append(key.source)
+                    continue
                 if key_text in domain.blanks:
                     if domain.continuation == "after_first" and previous is not None:
                         if not lead and not any(grid.is_filled(r, columns[name][1]) for name in each.fields):
@@ -1252,6 +1414,8 @@ def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout:
                     fact = Read(fact.raw, fact.source, label.source)
                 fields[name] = carrier.translate_fact(fact)
             rows.append((point, DetailRow(r, fields, {})))
+        if continuation:
+            continue
         if domain.nonempty == "sheet" and len(rows) == start:
             outcomes.append(
                 violated_scope(
@@ -1276,6 +1440,8 @@ def prove_bands(carrier: CarrierWorkbook, rule: str, domain: DetailRows, layout:
         outcomes.append(
             violated_scope(carrier, point_id=domain.key, requirement=f"至少应有一条有效的{domain.key}记录", observation=f"没有找到{domain.key}有内容的数据行", rule_text=rule, sources=regions)
         )
+    if exempt:
+        outcomes.append(met_outcome(carrier, *exempt, summary=f"按条文排除{len(exempt)}行{domain.exempt_key}"))
     return _prove_selected_rows(carrier, rule, each, SelectedRows(tuple(rows), tuple(outcomes)))
 
 
@@ -2872,7 +3038,7 @@ def open_carrier_workbook(
                         doc=doc,
                         workbook=None,
                         source_format="pdf",
-                        issue=CarrierOpenIssue(kind="unable", reason="当前原件未取得可确认的表格证据，需核对原件。", artifact=artifact),
+                        issue=CarrierOpenIssue(kind="unable", reason="当前原件未取得可确认的表格证据，需核对原件。"),
                         conversion_artifact=artifact,
                     )
                     yield carrier

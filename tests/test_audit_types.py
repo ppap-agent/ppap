@@ -269,8 +269,8 @@ def test_missing_required_operand_and_wrong_domain_do_not_compile():
         replace(clause_6.obligations, layout=SheetDomain.CONTROL)
 
 
-def test_second_control_sheet_is_an_independent_obligation(tmp_path):
-    from audit.checkers.nio.N03.checker import clause_4
+def test_control_plan_sheet_quantifier_is_selected_by_the_obligation(tmp_path):
+    from audit.checkers.nio.N03.checker import clause_3, clause_4
 
     book = Workbook()
     sheet = book.active
@@ -285,11 +285,54 @@ def test_second_control_sheet_is_an_independent_obligation(tmp_path):
     path = tmp_path / "plan.xlsx"
     book.save(path)
     assert clause_4(path).status == "PASS"
-    second["I3"] = None
+    second["I3"] = second["F3"] = None
     book.save(path)
-    result = clause_4(path)
+    # N03:4 is scoped to the first frequency sheet, N03:3 to every matching control plan.
+    assert clause_4(path).status == "PASS"
+    result = clause_3(path)
     assert result.status == "NG"
     assert any(getattr(source.locator, "sheet", None) == second.title for source in result.proof.cited_sources())
+
+
+def test_all_matching_tables_and_title_fallback_are_distinct_obligations(tmp_path):
+    from audit.checkers.li.L04.checker import clause_1 as li_weight
+    from audit.checkers.nio.N08.checker import clause_1 as nio_weight
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "主表"
+    sheet.append(["零件号", "单件重量"])
+    sheet.append(["P-1", 1.1234])
+    other = book.copy_worksheet(sheet)
+    other.title = "其他数据"
+    other["B2"] = 1
+    path = tmp_path / "parts.xlsx"
+    book.save(path)
+    assert nio_weight(path).status == "PASS"
+    sheet.title = "首批数据"
+    book.save(path)
+    assert nio_weight(path).status == "NG"
+    sheet.title, other.title = "主表", "主表二"
+    book.save(path)
+    assert li_weight(path).status == nio_weight(path).status == "NG"
+
+
+def test_frozen_criterion_cannot_change_its_operands_or_scale():
+    from audit.checker_lib.capacity import RISK
+    from audit.checkers.li.L14.checker import clause_4
+    from audit.proofs import RelationCriterion, ValueComparison
+
+    with pytest.raises(ValueError):
+        replace(RISK, fields=())
+    with pytest.raises(ValueError):
+        replace(RISK, fields=("风险", "风险"))
+    with pytest.raises(ValueError):
+        RelationCriterion(left_role="计划", right_role="计划", target_side="left", comparison=ValueComparison.TEXT)
+    plan = clause_4.obligations
+    with pytest.raises(ValueError):
+        replace(plan.criterion, percentages=(plan.criterion.key,))
+    with pytest.raises(TypeError):
+        replace(plan, layout=replace(plan.layout, columns=plan.layout.columns + (plan.layout.columns[0],)))
 
 
 @pytest.mark.parametrize("operator", ["text", "image"])

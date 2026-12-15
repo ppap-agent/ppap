@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from xml.etree import ElementTree
 
-from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.table.reader import EvidenceBudget, TableReader
 
@@ -28,7 +27,6 @@ from audit.checker_lib.uaes.resources import control_plan as resources
 from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import DrawnDimension, dimension_text, read_dimension, shown_number, transcribe_field
-from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
@@ -39,6 +37,7 @@ from audit.tools.batch import candidate_files, original_name, related_files, ver
 from audit.tools.compare import compact, part_number_in_excerpt, same_unique
 from audit.tools.part_consensus import has_batch_part_consensus
 from audit.tools.text import read_facts
+from audit.tools.visual import VisualReading, read_visual_fields
 
 _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分析", "E12"
 
@@ -81,11 +80,7 @@ _NOT_DIMENSION = ("粗糙度", "泄漏", "测漏", "硬度", "清洁度", "材�
 
 
 # Operations that re-check a dimension rather than make it (inspections, tests, audits) or only hold and move parts.
-# An in-process inspection (过程检验, 巡检) belongs to the manufacturing it watches.
 _RECHECK = ("检验", "检查", "检测", "测试", "试验", "审核", "认可", "gp12", "iqc", "oqc", "inspection", "audit")
-
-
-_IN_PROCESS = ("过程检验", "过程检查", "巡检", "inprocess")
 
 
 _NOT_MAKING = ("入库", "出库", "仓", "储存", "存储", "包装", "出货", "发货", "出荷", "交付", "storage", "stock", "packag", "delivery", "shipping")
@@ -96,7 +91,7 @@ def _manufacturing(operation: str) -> bool:
     text = compact(operation)
     if not text or any(word in text for word in _NOT_MAKING):
         return False
-    return any(word in text for word in _IN_PROCESS) or not any(word in text for word in _RECHECK)
+    return not any(word in text for word in (*_RECHECK, "巡检"))
 
 
 def _dimension(text: str) -> bool:
@@ -316,11 +311,12 @@ def anchored_pictures(path, title):
 # CP:2 traceability carriers and FIFO words (批次号／炉号／序列号／流转卡等; "按批次管理" or "可追溯" alone is no carrier).
 
 
-# CP:2 stages: 出货 and 发运 are one stage; 出入库 covers warehousing and issuing.
+# Only storage movements, not storage and picking alone, belong to both obligations.
 _STAGES = (
-    ("进料", ("进料", "来料", "收货", "原材料", "原料", "物料检验", "iqc", "incoming")),
-    ("出入库", ("入库", "出库", "仓", "库存", "储存", "存储", "存放", "领用", "领料", "发料", "storage", "stock", "warehouse")),
     ("出货", ("出货", "发货", "发运", "出荷", "交付", "delivery", "shipping", "outgoing")),
+    ("出入库", ("入库", "出库")),
+    ("仓储或领用", ("仓", "库存", "储存", "存储", "存放", "领用", "领料", "发料", "storage", "stock", "warehouse")),
+    ("进料", ("进料", "来料", "收货", "原材料", "原料", "物料检验", "iqc", "incoming")),
 )
 
 
@@ -569,10 +565,6 @@ class DrawingTitle(ModelObservation):
     approved: str | None
 
 
-class StampImage(ModelObservation):
-    seal: bool | None
-
-
 _TITLE_PROMPT = (
     "只转写这份原件的标题栏字段，不判断，不从图形中的数字或其他字段推断。"
     "part=物料编号或零件号；drawing_number=图号；name=零件名称或名称/Designation；"
@@ -589,6 +581,14 @@ class History(NamedTuple):
 
 def _label_cell(value):
     return any(header_label(value, (key,))[0] for key in _LABEL_KEYS)
+
+
+def _boxed_placeholder(value):
+    """Printed bilingual caption and separate placeholder inside one form box."""
+    label, *rest = re.split(r"\n|[ \t]{2,}", str(value).strip())
+    if rest and _fold(rest[-1]) in _PLACEHOLDERS and _has_cjk(label):
+        return " ".join([label, *rest[:-1]]), rest[-1].strip()
+    return "", ""
 
 
 class DrawingFeature(NamedTuple):
@@ -930,7 +930,6 @@ class PlanFacts(TableRead):
         sheets = self.plan_sheets(ctx)
         checked, unseen, places = {}, [], []
         sources: list[EvidenceSource] = []
-        unlocated = False
         plain = {"样件", "试生产", "量产", "sop", "prototype", "pre-launch", "prelaunch", "production"}
         for sheet in sheets:
             header = self.section(sheet, "控制计划区").resolved.header_row
@@ -947,7 +946,7 @@ class PlanFacts(TableRead):
                     if (stage := _plan_stage(caption)) and state:
                         checked[stage] = caption
                         places.append(f"“{sheet.title}”类型复选框")
-                        unlocated = True
+                        sources.append(self.facts.reads.record({"kind": "xlsx_sheet", "sheet": sheet.title}, None))
             _, width = sheet_extent(sheet)
             for cell in sheet.scan_non_empty(row_min=1, row_max=header, col_min=1, col_max=width):
                 raw = unicodedata.normalize("NFKC", str(cell.value()))
@@ -969,51 +968,7 @@ class PlanFacts(TableRead):
                         checked[_plan_stage(text) or text] = text.strip()
                 sources.append(source)
                 places.append(f"“{sheet.title}”{cell.ws.cell(cell.row_index, cell.col_index).coordinate}")
-        return list(checked.values()), unseen, "、".join(places), () if unlocated else tuple(sources)
-
-    def pdf_without_stamp(self) -> str | None:
-        """For a PDF original, why no page carries a stamp; None when some page could.
-
-        A page could carry one where its text layer says 受控, where it draws or writes in any colour
-        other than black and grey, or where one of its pictures is not confirmed to hold no seal.
-        Each distinct picture is cut out and described alone: a whole page leaves a small seal unclear.
-        """
-        path = str(self.doc.path)
-        # A scanned page is not read (scanned PDFs are left to a person).
-        if not path.lower().endswith(".pdf") or scanned_pages(str(self.doc.path)):
-            return None
-        import fitz
-
-        def grey(color: Any) -> bool:
-            return color is None or len(set(round(part, 2) for part in color)) <= 1
-
-        seen: dict[bytes, bool | None] = {}
-        with fitz.open(path) as document:
-            for page in document:
-                if "受控" in compact(page.get_text()):
-                    return None
-                if not all(grey(drawing.get(key)) for drawing in page.get_drawings() for key in ("color", "fill")):
-                    return None
-                spans = (span for block in page.get_text("dict")["blocks"] for line in block.get("lines", []) for span in line["spans"])
-                if not all(grey((span["color"] >> 16 & 255, span["color"] >> 8 & 255, span["color"] & 255)) for span in spans):
-                    return None
-                for image in page.get_image_info():
-                    area = (fitz.Rect(image["bbox"]) + (-2, -2, 2, 2)) & page.rect
-                    picture = page.get_pixmap(dpi=min(600, max(144, int(600 * 72 / max(area.width, 1)))), clip=area).tobytes("png")
-                    if picture not in seen:
-                        seen[picture] = transcribe_field(
-                            picture, resources.PICTURE_PROMPT, StampImage, f"第{page.number + 1}页上的图片", location=PdfPage(page=page.number + 1, region=tuple(area * page.derotation_matrix))
-                        ).seal
-                    seal = seen[picture]
-                    locator = {"kind": "pdf_region", "page": page.number + 1, "bbox": list(area), "engine": "ocr_llm", "fact": "controlled_stamp"}
-                    self.facts.reads.record(locator, "有印章" if seal else "没有印章" if seal is False else "看不清", visual=True)
-                    if seal is not False:
-                        return None
-            count = len(document)
-            for number in range(1, count + 1):
-                self.facts.reads.record({"kind": "pdf_page", "page": number}, None)
-        pictures = f"{len(seen)}种嵌入图片经逐一核对均没有印章" if seen else "没有图片"
-        return f"原件共{count}页，各页均没有受控章：页面只有黑白文字和表格线，{pictures}。"
+        return list(checked.values()), unseen, "、".join(places), tuple(sources)
 
     def operations(self, ctx: RuleContext) -> list[str]:
         return [name for name in dict.fromkeys(row.operation for row in self.plan(ctx)) if name]
@@ -1320,25 +1275,75 @@ class PlanFacts(TableRead):
             found[kind] = item
         return found, missing, notes, unknown
 
-    def _resource_graphic(self, sheet, row, col):
-        path = str(self.doc.path)
-        if path.lower().endswith(".pdf"):
-            return self.drawn(sheet, row, col) is not False
-        if not path.lower().endswith((".xlsx", ".xlsm")):
-            return False
-        if "_resource_shapes" not in self.__dict__:
-            self._resource_shapes = {}
-        if sheet.title not in self._resource_shapes:
-            self._resource_shapes[sheet.title] = drawing_regions(path, sheet.title)
-        shapes = self._resource_shapes[sheet.title]
-        return shapes is None or any(lo <= row <= hi and left <= col <= right for lo, left, hi, right in shapes)
+    def header_windows(self, sheets: list[Sheet]) -> tuple[list[tuple[Sheet, int, int]], tuple[PdfPage, ...]]:
+        """A stitched sheet can repeat the form. Bound each occurrence by its own original column headings."""
+        headers = [(sheet, 1, self.section(sheet, "控制计划区").resolved.header_row - 1) for sheet in sheets]
+        if self.doc.path.suffix.lower() != ".pdf":
+            return headers, ()
+        import fitz
 
-    def _fields(self, sheet, aliases, *, stop=None):
+        windows: dict[int, tuple[Sheet, int, int]] = {}
+        regions: dict[int, PdfPage] = {}
+        with fitz.open(self.doc.path) as pdf:
+            for sheet, _, end in headers:
+                section = self.section(sheet, "控制计划区")
+                cols = [section.column(role).header_col for role in ("工序名称", "评价测量技术")]
+                headings = [compact(sheet.cell(end + 1, c).value()) for c in cols]
+                if not all(headings):
+                    return headers, ()
+                for row in range(end + 1, sheet_extent(sheet)[0] + 1):
+                    if [compact(sheet.cell(row, c).value()) for c in cols] != headings:
+                        continue
+                    process, method = (self.page_region(sheet, row, c) for c in cols)
+                    if not process or not method or process[0] != method[0]:
+                        return headers, ()
+                    number = process[0]
+                    page = pdf[number - 1]
+                    bottom = min(process[1][1], method[1][1])
+                    if page.rotation or not 0 < bottom < page.rect.height:
+                        return headers, ()
+                    region = PdfPage(page=number, region=(0, 0, page.rect.width, bottom))
+                    if number in regions:
+                        if regions[number] != region:
+                            return headers, ()
+                        continue
+                    merges = [sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, c) for c in cols]
+                    stop = min(m.min_row if m else row for m in merges) - 1
+                    start = stop + 1
+                    while start > 1 and (area := self.page_region(sheet, start - 1, cols[0])) and area[0] == number:
+                        start -= 1
+                    if start > stop:
+                        return headers, ()
+                    windows[number] = sheet, start, stop
+                    regions[number] = region
+            if len(windows) != len(pdf):
+                return headers, ()
+        return list(windows.values()), tuple(regions.values())
+
+    def header_slots(self, regions: tuple[PdfPage, ...], roles: list[str]) -> tuple[list[VisualReading], ReadAbort | None]:
+        fields = {role: f"此页控制计划表头是否设有“{role}”的独立填写格，空格也算有。只有标题、没有值区，或只写在别的字段里算没有。看不全表头、标签或格线不清填 null。" for role in roles}
+        observations = []
+        if fields:
+            for region in regions:
+                reading, error = read_visual_fields(self.target, fields, native=False, region=region)
+                self.facts.reads.include_visual(reading)
+                if error:
+                    return [], error
+                observations.append(reading)
+        return observations, None
+
+    def _fields(self, sheet, aliases, *, start=1, stop=None):
         """An explicit field label and the inline value or a directly aligned field area."""
         rows, cols = sheet_extent(sheet)
         end = min(rows, stop) if stop is not None else rows
-        for cell in sheet.scan_non_empty(row_min=1, row_max=end, col_min=1, col_max=cols):
-            whole, inline = header_label(cell.value(), aliases)
+        for cell in sheet.scan_non_empty(row_min=start, row_max=end, col_min=1, col_max=cols):
+            label = str(cell.value()).strip()
+            whole, inline = header_label(label, aliases)
+            # Some forms put the entered value on a second line of the same box. Read a
+            # placeholder there before considering a neighbouring field or a signature.
+            caption, placeholder = _boxed_placeholder(label)
+            if caption and header_label(caption, aliases) == (True, ""):
+                whole, inline = True, placeholder
             if not whole:
                 continue
             row, col = cell.row_index, cell.col_index
@@ -1355,8 +1360,12 @@ class PlanFacts(TableRead):
                 if y > end or x > cols:
                     continue
                 nxt = ws.cell(y, x)
-                if _label_cell(nxt.value):
+                if _label_cell(nxt.value) or _boxed_placeholder(nxt.value)[0]:
                     continue
+                if x > col and row > start and re.search(r"/\(?\d{3,5}[)-]*\d{6,}", _fold(nxt.value)):
+                    # Contact details can be below a multiline contact header, beside the plan number.
+                    if any("电话" in _fold(c.value) or "phone" in _fold(c.value) for c in ws[row - 1][:x]):
+                        continue
                 adjacent.append(nxt)
             present = next((candidate for candidate in adjacent if candidate.value not in (None, "")), None)
             slot = present if present is not None else next((candidate for candidate in adjacent if candidate.has_style), None)
@@ -1579,7 +1588,7 @@ class PlanFacts(TableRead):
                     continue
                 # A tabular restatement cannot certify completeness if its native shapes could
                 # cover columns the control plan would rely on. Do not equate text with graphics.
-                locations = drawing_regions(source_path, inventory[0].title)
+                locations = self.sheet_drawings(inventory[0])
                 if locations is None or locations:
                     unresolved.append(f"{title}包含未逐项核实的图形标注")
                     continue

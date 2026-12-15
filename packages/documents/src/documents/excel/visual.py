@@ -3,6 +3,7 @@
 import io
 import posixpath
 import zipfile
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -10,6 +11,7 @@ from xml.etree import ElementTree as ET
 import fitz
 from openpyxl.utils.cell import absolute_coordinate, range_boundaries
 
+from documents.excel.drawing_anchors import RichCell, rich_cell_regions
 from documents.excel.legacy import convert_excel
 from documents.excel.loader import ExcelLoader
 from documents.word.legacy import LegacyDocConversionLimits
@@ -85,7 +87,7 @@ def _region_print_copy(content: bytes, *, sheet_name: str, cell_range: str | Non
         return output.getvalue()
 
 
-def _sheet_part(archive, sheet_name):
+def _sheet_part(archive: zipfile.ZipFile, sheet_name: str) -> str:
     workbook = ET.fromstring(archive.read("xl/workbook.xml"))
     rels = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
     for sheet in workbook.findall(f"{{{_MAIN}}}sheets/{{{_MAIN}}}sheet"):
@@ -96,13 +98,35 @@ def _sheet_part(archive, sheet_name):
     raise ExcelRegionRenderError("sheet_binding_failed", "未找到请求的工作表")
 
 
+def sheet_rich_cells(path: str, sheet_name: str) -> Iterator[RichCell]:
+    with zipfile.ZipFile(path) as archive:
+        worksheet = ET.fromstring(archive.read(_sheet_part(archive, sheet_name)))
+    return rich_cell_regions(worksheet)
+
+
+def cells_only_workbook(path: Path) -> bool:
+    """No worksheet relationships for placed objects or headers, and no in-cell images."""
+    if path.suffix.lower() != ".xlsx":
+        return False
+    with zipfile.ZipFile(path) as archive:
+        return not any(name.lower().startswith(("xl/worksheets/_rels/", "xl/media/", "xl/richdata/", "xl/drawings/", "xl/chartsheets/")) for name in archive.namelist())
+
+
 def has_region_graphics(content: bytes, *, sheet_name: str, cell_range: str | None) -> bool:
+    """Whether a graphic could occupy the requested cells, including merged cells."""
     left, top, right, bottom = range_boundaries(cell_range) if cell_range is not None else (1, 1, 16384, 1048576)
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
         part = _sheet_part(archive, sheet_name)
         worksheet = ET.fromstring(archive.read(part))
         if any(node.tag.rsplit("}", 1)[-1] == "control" for node in worksheet.iter()):
             return True
+        for cell in rich_cell_regions(worksheet):
+            area = cell.area
+            if area is None:
+                return True
+            y0, x0, y1, x1 = area
+            if x0 <= right and left <= x1 and y0 <= bottom and top <= y1:
+                return True
         rel_path = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
         if rel_path not in archive.namelist():
             return False

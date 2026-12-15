@@ -9,6 +9,11 @@ import fitz
 import pytest
 from documents.excel import visual
 from documents.excel.loader import ExcelLoader, ExcelLoadOptions
+from documents.excel.pictures import xlsx_pictures
+from documents.extractors.excel import ExcelExtractor
+from documents.files.text_rows import original_text, worksheet_rows
+from documents.original import Original
+from documents.table.reader import displayed_excel_error, effective
 from openpyxl import Workbook
 from PIL import Image
 
@@ -50,6 +55,74 @@ def test_print_copy_cannot_choose_first_sheet_when_requested_sheet_is_missing():
     with pytest.raises(visual.ExcelRegionRenderError) as error:
         visual._region_print_copy(converted_book(), sheet_name="missing", cell_range="A4:D4", max_bytes=1000000)
     assert error.value.code == "sheet_binding_failed"
+
+
+def in_cell_workbook(merged=False):
+    from xlsxwriter import Workbook as DrawingWorkbook
+
+    stream, png = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (16, 16)).save(png, "PNG")
+    with DrawingWorkbook(stream, {"in_memory": True}) as book:
+        book.add_worksheet("other").write("C3", "text")
+        sheet = book.add_worksheet("form")
+        if merged:
+            sheet.merge_range("C3:D4", "", book.add_format({"align": "center"}))
+        sheet.embed_image("C3", "mark.png", {"image_data": png})
+        sheet.write_formula("E3", '=VALUE("text")', None, "#VALUE!")
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_in_cell_image_only_affects_its_own_sheet_and_cell_area(tmp_path, merged):
+    data = in_cell_workbook(merged)
+    assert visual.has_region_graphics(data, sheet_name="form", cell_range=None)
+    assert visual.has_region_graphics(data, sheet_name="form", cell_range="B2:C3")
+    assert visual.has_region_graphics(data, sheet_name="form", cell_range="D4") is merged
+    assert not visual.has_region_graphics(data, sheet_name="form", cell_range="E3:F5")
+    assert not visual.has_region_graphics(data, sheet_name="other", cell_range=None)
+    path = tmp_path / "embedded.xlsx"
+    path.write_bytes(data)
+    other, form = Original("input", path).snapshot["tables"]
+    assert not other.get("visual_evidence")
+    (mark,) = form["visual_evidence"]
+    area = [3, 3, 4, 4] if merged else [3, 3, 3, 3]
+    assert mark["range"] == area and not mark["content_observed"]
+    assert mark["source"]["part"] == "xl/worksheets/sheet2.xml"
+    assert effective(form, 3, 3)["state"] == "unknown_visual_evidence"
+    assert (effective(form, 4, 4)["state"] == "unknown_visual_evidence") is merged
+    assert displayed_excel_error(effective(form, 3, 3)) is None
+    assert displayed_excel_error(effective(form, 3, 5)) == "#VALUE!"
+    assert [region for region, _ in xlsx_pictures(str(path), "form")] == [tuple(area)]
+
+
+def test_in_cell_image_is_not_formula_error_text(tmp_path):
+    path = tmp_path / "embedded.xlsx"
+    data = in_cell_workbook()
+    path.write_bytes(data)
+    text = ExcelExtractor().extract_text(data)
+    assert text.count("#VALUE!") == 1 and 'address="E3">#VALUE!' in text
+    assert original_text(str(path)) == "text\n#VALUE!"
+    rows = {sheet: list(content) for sheet, content in worksheet_rows(str(path))}
+    assert rows["form"][2][2:] == ("", "", "#VALUE!")
+
+
+def test_unlocated_in_cell_image_has_no_invented_footprint(tmp_path):
+    path = tmp_path / "unknown.xlsx"
+    with zipfile.ZipFile(io.BytesIO(in_cell_workbook())) as source, zipfile.ZipFile(path, "w") as target:
+        for name in source.namelist():
+            content = source.read(name)
+            if name == "xl/worksheets/sheet2.xml":
+                sheet = ET.fromstring(content)
+                del sheet.find(".//{*}c[@vm]").attrib["r"]
+                sheet.find(".//{*}c[@r='E3']").set("vm", "1")  # Metadata does not make the actual formula disappear.
+                content = ET.tostring(sheet)
+            target.writestr(name, content)
+    other, form = Original("input", path).snapshot["tables"]
+    assert not other.get("visual_evidence")
+    assert form["visual_evidence"][0]["range"] is None
+    assert effective(form, 3, 1)["state"] == "unknown_visual_evidence"
+    assert displayed_excel_error(effective(form, 3, 5)) == "#VALUE!"
+    assert visual.has_region_graphics(path.read_bytes(), sheet_name="form", cell_range="E1")
 
 
 def test_xls_cells_come_from_the_original_without_libreoffice(monkeypatch):

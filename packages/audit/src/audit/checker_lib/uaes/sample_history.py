@@ -17,11 +17,12 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.table.reader import displayed_excel_error
 
-from audit.checker_lib.uaes.diagnostic_sites import native_range_site, native_text_table
+from audit.checker_lib.uaes.diagnostic_sites import native_range_site
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED
 from audit.checker_lib.uaes.resources.sample_history import RESOURCE
 from audit.checker_lib.uaes.tables import cell_text, cited_cell, filled_cells
+from audit.checker_lib.uaes.workbook_drawings import native_text_table
 from audit.clauses import UnreadableOriginal
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine import RuleContext, Sheet

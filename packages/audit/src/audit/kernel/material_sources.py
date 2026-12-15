@@ -39,11 +39,10 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput, selecti
     reads = OriginalReads(doc)
     errors: list[str] = []
     try:
-        stamp, observation = controlled_stamp(doc, batch.by_audit_id[doc.file_version_id], reads)
+        stamp, observation, stamp_sources = controlled_stamp(doc, batch.by_audit_id[doc.file_version_id], reads)
     except ClauseReadError as exc:
         errors.append(str(exc))
-        stamp, observation = "unknown", str(exc)
-    stamp_sources = tuple(reads.sources)
+        stamp, observation, stamp_sources = "unknown", str(exc), tuple(reads.sources)
     stamp_outcome: PointOutcome
     if stamp == "present" and stamp_sources:
         stamp_outcome = Met(witnesses=stamp_sources, summary=observation)

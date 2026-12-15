@@ -35,6 +35,10 @@ class Ratio:
     denominators: tuple[str, ...]
     tolerance: Decimal
 
+    def __post_init__(self) -> None:
+        if not self.denominators or not self.tolerance.is_finite() or self.tolerance < 0:
+            raise ValueError("invalid_ratio")
+
     @property
     def operands(self) -> tuple[str, ...]:
         return self.numerator, *self.denominators
@@ -59,6 +63,10 @@ class RoundedProduct:
     operands: tuple[str, ...]
     displayed_factors: tuple[str, ...] = ()
     cross_check: Ratio | None = None
+
+    def __post_init__(self) -> None:
+        if not set(self.displayed_factors) <= set(self.operands) or (self.cross_check and self.cross_check.result not in self.operands):
+            raise ValueError("invalid_product_precision")
 
     def discrepancy(self, values: Mapping[str, Decimal], displayed: bool) -> str | None:
         if displayed and self.cross_check and all(key in values for key in self.cross_check.operands):

@@ -14,6 +14,13 @@ GEOMETRIC_STANDARD_PREFIXES = ("位置度", "同轴度", "圆柱度", "平面度
 PURE_NOMINAL_STANDARD_RE = re.compile(r"(?:\d+\s*[xX×]\s*)?[Φφ]?-?\d+(?:\.\d+)?")
 
 
+_COMPARISONS = str.maketrans("〈〉＜＞≦≧", "<><>≤≥")
+
+
+def normalize_comparisons(text: str) -> str:
+    return text.translate(_COMPARISONS)
+
+
 def normalize_quality_standard_text(value: Any) -> str:
     normalized = str(value or "").strip()
     replacements = {
@@ -30,7 +37,33 @@ def normalize_quality_standard_text(value: Any) -> str:
     }
     for src, target in replacements.items():
         normalized = normalized.replace(src, target)
-    return normalized
+    return normalize_comparisons(normalized)
+
+
+_LIMIT = re.compile(r"(≤|<=|<|≥|>=|>)\s*([-+]?\d+\.?\d*)")
+
+
+def comparison_range(text: str, unit: str) -> BoundsCriterion | None:
+    """Intersect complete comparisons. A disjunction is not a single interval."""
+    terms = list(_LIMIT.finditer(text))
+    if not terms or terms[0].start() or terms[-1].end() != len(text):
+        return None
+    if any(not re.fullmatch(r"\s*(?:且|并且|和|and|[,，;；&])\s*", text[a.end() : b.start()], re.I) for a, b in zip(terms, terms[1:])):
+        return None
+    lower = upper = None
+    for term in terms:
+        sign, value = term[1], Decimal(term[2])
+        if sign in ("<", "<=", "≤"):
+            high = (value, sign != "<")
+            upper = high if upper is None else min(upper, high)
+        else:
+            low = (value, sign == ">")
+            lower = low if lower is None else max(lower, low)
+    lo, lower_open = lower or (None, False)
+    hi, upper_closed = upper or (None, True)
+    if lo is not None and hi is not None and (lo > hi or lo == hi and (lower_open or not upper_closed)):
+        return None
+    return BoundsCriterion(unit=unit, lower=lo, upper=hi, lower_inclusive=not lower_open, upper_inclusive=upper_closed)
 
 
 def parse_quality_standard_range(value: Any) -> BoundsCriterion | None:
@@ -73,13 +106,8 @@ def parse_quality_standard_range(value: Any) -> BoundsCriterion | None:
         base, lower_tol = map(Decimal, match.groups())
         return BoundsCriterion(unit="原值", lower=base - lower_tol, upper=base)
 
-    match = re.fullmatch(r"(?:≤|<=)\s*(-?\d+\.?\d*)", s)
-    if match:
-        return BoundsCriterion(unit="原值", upper=Decimal(match.group(1)))
-
-    match = re.fullmatch(r"(?:<|＜)\s*(-?\d+\.?\d*)", s)
-    if match:
-        return BoundsCriterion(unit="原值", upper=Decimal(match.group(1)), upper_inclusive=False)
+    if s.startswith(("<", "≤", ">", "≥")):
+        return comparison_range(s, "原值")
 
     match = re.fullmatch(r"[rR][aA]?\s*(\d+\.?\d*)", s)
     if match:

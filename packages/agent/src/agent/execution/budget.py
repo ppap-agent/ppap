@@ -5,7 +5,8 @@ import os
 from audit.policy import DEEP_REVIEW_CONCURRENCY, DEEP_REVIEW_CONCURRENCY_RANGE, DEEP_REVIEW_SECONDS, DEEP_REVIEW_SECONDS_RANGE
 
 # Checking one file: its Suite programs, in standard and deep rounds alike. Clauses it cannot start in time are technical errors.
-CHECK_SECONDS = 3 * 60
+# A scanned form can require several independent visual checks, each still bounded by the clause deadline.
+CHECK_SECONDS = 6 * 60
 
 
 # One deep task: the review of one file after its programs ran. It keeps its program result when unfinished.

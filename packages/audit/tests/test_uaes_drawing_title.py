@@ -33,3 +33,29 @@ def test_the_material_number_is_transcribed_only_from_its_own_field(tmp_path, mo
         assert evidence.file_version_id == "drawing" and evidence.locator.page == 1
         assert evidence.locator.kind == "pdf_page" and evidence.locator.region is not None
     assert len(seen) == 1
+
+
+@pytest.mark.parametrize(("second", "expected"), [("P-101", "P-101"), ("P-102", None), ("", None)])
+def test_a_printed_but_unresolved_part_number_never_inherits_the_drawing_number(monkeypatch, second, expected):
+    from audit.checker_lib.uaes.materials import drawing_part, title_block
+    from audit.checker_lib.uaes.visual import transcribe_field
+
+    def title(part):
+        return dict(
+            kind="drawing",
+            number=dict(label="图号", value="D-222", bbox=[130, 110, 340, 250]),
+            part_number=dict(label="零件号", value=part, bbox=[130, 350, 340, 460]),
+            name=None,
+            project=None,
+            status=None,
+        )
+
+    malformed = title("P-900")
+    malformed["part_number"]["bbox"] = [125, 350, 125, 460]
+    observations = iter((malformed, title("P-101"), title(second)))
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: next(observations))
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((360, 770), "D-222 P-101")
+        record = title_block(transcribe_field, page, "第一页", [], "drawing")
+    assert drawing_part(record)[0] == expected

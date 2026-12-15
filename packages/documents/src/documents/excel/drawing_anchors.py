@@ -5,16 +5,20 @@ from __future__ import annotations
 import functools
 import posixpath
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 from xml.etree import ElementTree as ET
 
+from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
+
 from documents.read_limits import ReadLimits, within
+from documents.table.address import ref
 
 _XLSX_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _XLSX_SS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _XLSX_DRAWING = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+_DRAWINGML = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 # DrawingML ST_Coordinate, integer EMUs (ISO/IEC 29500-1 §20.1.10.16).
 _XLSX_COORDINATE_MIN = -27273042329600
 _XLSX_COORDINATE_MAX = 27273042316900
@@ -43,8 +47,49 @@ def _archive_target(part: str, target: str) -> str:
     return result
 
 
-def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[str, Any]]]:
-    """Keep uninterpreted OOXML objects; no shape-to-business-value mapping.
+class WorksheetMarkup(NamedTuple):
+    drawings: list[dict[str, Any]]
+    empty_string_results: frozenset[str]
+    rich_placeholders: frozenset[str]
+
+
+class RichCell(NamedTuple):
+    anchor_index: int
+    area: tuple[int, int, int, int] | None
+    placeholder: str | None
+
+
+def rich_value_placeholder(cell: ET.Element) -> bool:
+    """Excel substitutes an error for rich values in readers that only understand scalars."""
+    return cell.get("vm", "0") != "0" and cell.get("t") == "e" and cell.findtext(f"{{{_XLSX_SS}}}v") == "#VALUE!" and cell.find(f"{{{_XLSX_SS}}}f") is None
+
+
+def rich_cell_regions(sheet: ET.Element) -> Iterator[RichCell]:
+    """Keep the scalar's implicit address separate from a graphic's explicit footprint."""
+    merges = None
+    row_tag, cell_tag = f"{{{_XLSX_SS}}}row", f"{{{_XLSX_SS}}}c"
+    row, previous = 0, ""
+    for index, cell in enumerate(sheet.iter(), 1):
+        if cell.tag == row_tag:
+            row, previous = int(cell.get("r") or row + 1), ""
+        if cell.tag != cell_tag:
+            continue
+        address = cell.get("r")
+        previous = address or ref(row, coordinate_to_tuple(previous)[1] + 1 if previous else 1)
+        if cell.get("vm", "0") == "0":
+            continue
+        placeholder = previous if rich_value_placeholder(cell) else None
+        if not address:
+            yield RichCell(index, None, placeholder)
+            continue
+        if merges is None:
+            merges = {node.attrib["ref"].partition(":")[0]: node.attrib["ref"] for node in sheet.iter(f"{{{_XLSX_SS}}}mergeCell")}
+        left, top, right, bottom = range_boundaries(merges.get(address, address))
+        yield RichCell(index, (top, left, bottom, right), placeholder)
+
+
+def worksheet_markup(path: Path, limits: ReadLimits) -> dict[str, WorksheetMarkup]:
+    """Preserve native worksheet facts lost when openpyxl reads a workbook.
 
     A two-cell anchor gives a cell intersection when its offsets fit the
     measured cells. Other placements that name cells get bounds: every cell
@@ -53,7 +98,7 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
     Offsets use integer EMUs; unit-qualified lengths are unsupported.
     No archive member is extracted and no external relationship is followed.
     """
-    result: dict[str, list[dict[str, Any]]] = {}
+    result: dict[str, WorksheetMarkup] = {}
     count = 0
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
@@ -102,6 +147,7 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
             location: ET.Element | None = None,
             extents: _XlsxExtents | None = None,
             markers: tuple[dict[str, int] | None, dict[str, int] | None] | None = None,
+            textbox_text: str | None = None,
         ) -> None:
             nonlocal count
             count += 1
@@ -140,6 +186,9 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
                 else:
                     item["bounds"], item["bound_emu"] = bounded
                     item["unresolved_reason"] = "imprecise_anchor_geometry"
+            if textbox_text and (item["range"] is not None or "bounds" in item):
+                # The text belongs to this layer. It does not resolve any underlying or overlapping cell.
+                item["textbox_text"] = textbox_text
             references = []
             for child in node.iter():
                 for attribute, identity in child.attrib.items():
@@ -164,11 +213,28 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
                             and relation.get("Type") == _XLSX_REL + "/image"
                             and relation.get("TargetMode") == "External"
                         ):
-                            references.append({"relationship_id": identity, "state": "external_unavailable"})
+                            # Only an embed on this same picture can supply its local pixels.
+                            reference = {"relationship_id": identity, "state": "external_unavailable"}
+                            if cache := child.get(f"{{{_XLSX_REL}}}embed"):
+                                reference["cached_by"] = cache
+                            references.append(reference)
                             continue  # Keep the unavailable source without opening or exposing its target.
                         references.append({"relationship_id": identity, "part": related(part, rels, identity)})
             if references:
                 item["references"] = references
+            # Literal labels are useful to inventory a sheet. They cannot establish
+            # a control state, the value under the object, or the plotted values.
+            frame = _drawing_object(node, "graphicFrame")
+            if frame is not None and frame.find(".//{*}chart") is not None and len(references) == 1 and references[0].get("part", "").endswith(".xml"):
+                chart = xml(references[0]["part"])
+                within(sum(1 for _ in chart.iter()), limits.blocks, "chart XML nodes")
+                if (labels := _plot_labels(chart)) is not None:
+                    item["graphic_labels"] = labels
+            elif kind == "control" and len(references) == 1 and references[0].get("part", "").endswith(".xml"):
+                if xml(references[0]["part"]).get("objectType") in {"Radio", "CheckBox"}:
+                    item["graphic_labels"] = [node.get("name", "")]
+            elif not references and (labels := _shape_labels(node, textbox_text)) is not None:
+                item["graphic_labels"] = labels
             items.append(item)
 
         workbook = "xl/workbook.xml"
@@ -176,7 +242,24 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
         for sheet in xml(workbook).iter(f"{{{_XLSX_SS}}}sheet"):
             sheet_part = related(workbook, workbook_rels, sheet.get(f"{{{_XLSX_REL}}}id"))
             sheet_xml, sheet_rels = xml(sheet_part), relationships(sheet_part)
-            items = result.setdefault(str(sheet.attrib["name"]), [])
+            # A cached string result <v/> is distinct from an absent result or an empty numeric cache.
+            empty_strings = frozenset(
+                cell.attrib["r"]
+                for cell in sheet_xml.iterfind(f".//{{{_XLSX_SS}}}c[@t='str']")
+                if "r" in cell.attrib and cell.find(f"{{{_XLSX_SS}}}f") is not None and cell.findtext(f"{{{_XLSX_SS}}}v") == ""
+            )
+            items: list[dict[str, Any]] = []
+            placeholders = set()
+            for index, area, placeholder in rich_cell_regions(sheet_xml):
+                count += 1
+                within(count, limits.blocks, "visual objects")
+                if placeholder:
+                    placeholders.add(placeholder)
+                visual: dict[str, Any] = {"source": {"part": sheet_part, "anchor_index": index}, "kind": "richValue", "content_observed": False, "range": list(area) if area else None}
+                if area is None:
+                    visual["unresolved_reason"] = "unsupported_anchor_geometry"
+                items.append(visual)
+            result[sheet.attrib["name"]] = WorksheetMarkup(items, empty_strings, frozenset(placeholders))
             extents = _xlsx_sheet_extents(sheet_xml)
             # Follow the original ZIP relationships even when openpyxl drops
             # unsupported shapes. Images/charts remain source references only.
@@ -190,8 +273,9 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
                     kind = node.tag.rsplit("}", 1)[-1]
                     # Each alternate representation carries its own anchor.
                     placements = [child for child in node.iter() if child.tag.rsplit("}", 1)[-1] in _XLSX_ANCHORS] if kind == "AlternateContent" else []
+                    text = _textbox_text(node) if kind in {"oneCellAnchor", "twoCellAnchor"} else None
                     for placement in placements or [node]:
-                        add(items, part, index, placement.tag.rsplit("}", 1)[-1], placement, rels=drawing_rels, extents=extents)
+                        add(items, part, index, placement.tag.rsplit("}", 1)[-1], placement, rels=drawing_rels, extents=extents, textbox_text=text)
             background = sheet_xml.find(f"{{{_XLSX_SS}}}picture")
             fallback_references = _placed_control_references(sheet_xml)
             for index, control in enumerate(sheet_xml.iter(), 1):
@@ -219,6 +303,51 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
     return result
 
 
+def _plot_labels(chart: ET.Element) -> list[str] | None:
+    """A cached plot without a data table or additional drawings. Never follow series links."""
+    namespace = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+    plot = chart.find(f"{namespace}chart/{namespace}plotArea")
+    if plot is None or not plot.findall(f".//{namespace}ser"):
+        return None
+    if any(node.tag.endswith("Chart") and node.tag not in {namespace + "lineChart", namespace + "barChart"} for node in plot):
+        return None
+    for node in chart.iter():
+        name = node.tag.rsplit("}", 1)[-1]
+        if name == "externalData":
+            update = node.find(namespace + "autoUpdate")
+            if update is None or update.get("val") not in {"0", "false"}:
+                return None
+        elif name in {"blip", "userShapes", "dTable", "pic", "fld"} or any(key.startswith("{" + _XLSX_REL + "}") for key in node.attrib):
+            return None
+        if name in {"numRef", "strRef"} and node.find(namespace + name[:-3] + "Cache") is None:
+            return None
+        if name in {"strCache", "numCache", "strLit", "numLit"}:
+            count = node.find(namespace + "ptCount")
+            if count is None or count.get("val") != str(len(node.findall(namespace + "pt/" + namespace + "v"))):
+                return None
+    labels = ["".join(part.itertext()) for part in chart.iter(_DRAWINGML + "p")]
+    labels.extend(node.text for node in chart.iter(namespace + "v") if node.text and any(char.isalpha() for char in node.text))
+    return labels
+
+
+def _shape_labels(node: ET.Element, text: str | None) -> list[str] | None:
+    if node.tag == "{urn:schemas-microsoft-com:vml}shape":
+        if any(child.get("ObjectType") in {"Radio", "Checkbox"} for child in node.iter()) and not any(child.get("src") for child in node.iter()):
+            return ["".join(label.itertext()) for label in node.iter("{urn:schemas-microsoft-com:vml}textbox")]
+        return None
+    shape = _drawing_object(node, "sp")
+    if shape is None or shape.get("textlink") or shape.find(".//{*}blip") is not None:
+        return None
+    if text:
+        return [text]
+    geometry = shape.find(".//{*}prstGeom")
+    if geometry is not None and geometry.get("prst") == "line" and shape.find(".//{*}txBody") is None:
+        return []
+    if any(prop.get("hidden") == "1" for prop in shape.iter(f"{{{_XLSX_DRAWING}}}cNvPr")):
+        return ["".join(part.itertext()) for part in shape.iter(_DRAWINGML + "p")]
+    return None
+
+
 def _placed_control_references(sheet: ET.Element) -> set[ET.Element]:
     """An empty fallback can reference the same control already placed by its alternate."""
     mc = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
@@ -235,12 +364,43 @@ def _placed_control_references(sheet: ET.Element) -> set[ET.Element]:
     return duplicates
 
 
+def _drawing_object(anchor: ET.Element, kind: str) -> ET.Element | None:
+    drawing = f"{{{_XLSX_DRAWING}}}"
+    objects = [node for node in anchor if node.tag not in {drawing + "from", drawing + "to", drawing + "clientData", drawing + "ext"}]
+    return objects[0] if len(objects) == 1 and objects[0].tag == drawing + kind else None
+
+
+def _textbox_text(anchor: ET.Element) -> str | None:
+    """Preserve literal text runs and line breaks in a single, directly anchored text box."""
+    drawing = f"{{{_XLSX_DRAWING}}}"
+    shape = _drawing_object(anchor, "sp")
+    if shape is None or shape.get("textlink"):
+        return None
+    props = shape.find(f"{drawing}nvSpPr/{drawing}cNvSpPr")
+    identity = shape.find(f"{drawing}nvSpPr/{drawing}cNvPr")
+    if props is None or props.get("txBox") not in {"1", "true"} or identity is None or identity.get("hidden") in {"1", "true"}:
+        return None
+    paragraphs = []
+    for paragraph in shape.iterfind(f"{drawing}txBody/{_DRAWINGML}p"):
+        parts = []
+        for run in paragraph:
+            if run.tag == _DRAWINGML + "r":
+                parts.append(run.findtext(_DRAWINGML + "t", ""))
+            elif run.tag == _DRAWINGML + "br":
+                parts.append("\n")
+            elif run.tag not in {_DRAWINGML + "pPr", _DRAWINGML + "endParaRPr"}:
+                # A field may have a stale display cache. Dropping it would splice its neighbours together.
+                return None
+        paragraphs.append("".join(parts))
+    text = "\n".join(paragraphs)
+    return text if text.strip() else None
+
+
 def _unlabelled_connector(anchor: ET.Element) -> bool:
     drawing = f"{{{_XLSX_DRAWING}}}"
-    objects = [node for node in anchor if node.tag not in {drawing + "from", drawing + "to", drawing + "clientData"}]
-    if len(objects) != 1 or objects[0].tag != drawing + "cxnSp":
+    connector = _drawing_object(anchor, "cxnSp")
+    if connector is None:
         return False
-    connector = objects[0]
     geometry = connector.find(f"{drawing}spPr/{{*}}prstGeom")
     if geometry is None or geometry.get("prst") not in _CONNECTOR_GEOMETRIES:
         return False

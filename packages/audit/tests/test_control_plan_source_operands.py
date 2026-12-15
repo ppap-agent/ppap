@@ -133,17 +133,95 @@ def test_each_receiving_row_needs_own_carrier(tmp_path, carrier, expected):
     assert item.status == expected, item.suggestions
 
 
-def test_explicit_stage_without_checkbox(tmp_path):
-    p = plan(tmp_path, ("控制计划类型", "样件"), (OP, MEASURE), ("拉伸", "量规"))
+def test_traceability_does_not_hide_fifo_or_treat_an_inspection_as_dispatch(tmp_path):
+    p = plan(
+        tmp_path,
+        (OP, MEASURE, "规格/描述", "控制方法"),
+        ("进料", "", "外观", ""),
+        ("入库", "目视", "批次号", "先进先出"),
+        ("仓储", "目视", "库龄不超过7天", ""),
+        ("出货检验", "千分尺", "10±0.2", ""),
+        ("发运", "目视", "按批次管理", "Hold"),
+    )
+    item = cp.clause_2(p)
+    points = defects(item.proof)
+    findings = {(p.rule_quote, next(s.locator.cell for s in p.sources if s.locator.cell.startswith("C"))) for p in points}
+    assert findings == {(plan_proofs.CP2_TRACE_QUOTE, "C2"), (plan_proofs.CP2_TRACE_QUOTE, "C6"), (plan_proofs.CP2_FIFO_QUOTE, "C4"), (plan_proofs.CP2_FIFO_QUOTE, "C6")}
+
+
+def test_missing_trace_column_still_checks_batch_order(tmp_path):
+    p = plan(tmp_path, (OP, MEASURE), ("进料", "目视"), ("入库", "目视"), ("出货", "目视"))
+    points = defects(cp.clause_2(p).proof)
+    assert {p.point_id.split(":")[0] for p in points} == {"spec-column", "order"}
+    assert len([p for p in points if p.rule_quote == plan_proofs.CP2_FIFO_QUOTE]) == 2
+
+
+def test_fifo_order_in_a_separate_storage_or_picking_row_is_not_a_fourth_trace_stage(tmp_path):
+    p = plan(
+        tmp_path,
+        (OP, MEASURE, "规格/描述", "控制方法"),
+        ("来料检验", "目视", "批号", ""),
+        ("原料入库", "目视", "批号", "检查标签，先进先出"),
+        ("仓储", "仓库", "存放", "先进先出"),
+        ("领料", "目视", "防潮", "FIFO"),
+        ("发运", "目视", "序列号", "FIFO"),
+    )
+    assert cp.clause_2(p).status == "PASS"
+
+
+def test_capability_separates_inspection_from_manufacturing_and_keeps_temperature_reminder(tmp_path):
+    headings = (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法")
+    rows = (("过程检验", "量规", "孔径", "18±0.2", "SC", "抽样"), ("热处理", "热电偶", "温度", "280±5", "SC", "巡查"))
+    item = cp.clause_5(plan(tmp_path, headings, *rows))
+    assert item.status == "NA" and "温度" in item.suggestions and "书面" in item.suggestions
+    item = cp.clause_5(plan(tmp_path, headings, *rows, ("车削", "量规", "孔径", "18±0.2", "SC", "抽样")))
+    assert item.status == "NG" and "温度" in item.suggestions
+    (point,) = defects(item.proof)
+    assert any(s.locator.cell == "C4" for s in point.sources)
+
+
+def pictured_plan(tmp, stage):
+    from openpyxl import load_workbook
+    from openpyxl.drawing.image import Image
+    from PIL import Image as Picture
+
+    path = plan(tmp, ("控制计划类型", stage), (OP, MEASURE), ("拉伸", "量规"))
+    picture = path.with_suffix(".png")
+    Picture.new("RGB", (20, 20)).save(picture)
+    wb = load_workbook(path)
+    wb.active.add_image(Image(picture), "B3")
+    wb.save(path)
+    wb.close()
+    return path
+
+
+@pytest.mark.parametrize(
+    ("stage", "stamp", "expected"),
+    [
+        ("样件", None, {"production-type"}),
+        ("样件", False, {"production-type", "controlled-stamp"}),
+        ("样件", True, {"production-type"}),
+        ("量产", False, {"controlled-stamp"}),
+        ("量产", True, set()),
+    ],
+)
+def test_type_and_stamp_need_independent_observations(tmp_path, monkeypatch, stage, stamp, expected):
+    def observe(item, fields, witness, **kwargs):
+        if stamp is not None:
+            witness({"kind": "xlsx_range", "sheet": "供应商控制计划", "start": "A1", "end": "B3", "fact": "controlled_stamp", "coverage": "complete", "observed_value": stamp}, "", visual=True)
+        return {"controlled_stamp": stamp}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
+    p = pictured_plan(tmp_path, stage)
     item = cp.clause_3(p)
-    assert item.status == "NG" and "样件" in item.suggestions
-    proof = item.proof
-    assert [point.point_id for point in defects(proof)] == ["production-type"]
-    assert not complete(proof)  # the independent stamp was not read
+    assert item.status == ("NG" if expected else "PASS"), item.suggestions
+    assert {point.point_id for point in defects(item.proof)} == expected
+    assert complete(item.proof) == (stamp is not None)
 
 
-def test_undetermined_plan_type_asks_for_no_repair(tmp_path):
-    p = plan(tmp_path, ("控制计划类型", "小批量"), (OP, MEASURE), ("拉伸", "量规"))
+def test_undetermined_plan_type_asks_for_no_repair(tmp_path, monkeypatch):
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda *args, **kwargs: {"controlled_stamp": None})
+    p = pictured_plan(tmp_path, "小批量")
     item = cp.clause_3(p)
     assert item.status == "UNABLE"
     assert not [point for point in item.proof.proof_points() if point.point_id == "production-type"]
@@ -211,6 +289,52 @@ def test_independent_header_values_have_disjoint_original_slots(tmp_path, collid
     d = book(tmp_path / "sheet.xlsx", "数据页", [PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-18")])
     item = cp.clause_6(p, batch(图纸=d))
     assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize("second", ["absent", "present", "unreadable", "other_region", "no_plan_header"])
+def test_pdf_header_absence_requires_every_original_title_area(tmp_path, monkeypatch, second):
+    import fitz
+
+    path = tmp_path / "form.pdf"
+    with fitz.open() as doc:
+        for n, height in enumerate((30, 40), 1):
+            page = doc.new_page(width=420, height=360)
+            rows = [("供应商名称", "本厂"), ("供应商代码", "N/A"), (OP, MEASURE), ("车削", "卡尺"), ("版本号", "履历")]
+            if n == 2 and second == "no_plan_header":
+                rows[2] = ("签字", "记录")
+            for x in (30, 210, 390):
+                page.draw_line((x, 20), (x, 20 + len(rows) * height))
+            for i in range(len(rows) + 1):
+                page.draw_line((30, 20 + i * height), (390, 20 + i * height))
+            for i, row in enumerate(rows):
+                for x, label in zip((36, 216), row, strict=True):
+                    page.insert_text((x, 38 + i * height), label, fontname="china-s")
+        doc.save(path)
+
+    def observe(item, fields, witness, *, region, **kwargs):
+        assert region.region == (0, 0, 420, 80 if region.page == 1 else 100)
+        facts = dict.fromkeys(fields, False)
+        if region.page == 2:
+            facts["版本号"] = {"present": True, "unreadable": None}.get(second, False)
+        for field, value in facts.items():
+            box = (0, 0, 420, 360) if second == "other_region" and field == "版本号" and region.page == 2 else region.region
+            where = {"kind": "pdf_region", "page": region.page, "bbox": list(box), "coordinate_system": "pdf_points_unrotated"}
+            witness({**where, "fact": field, "coverage": "complete" if value is not None else "unreadable", "observed_value": value}, "", visual=True)
+        return facts
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
+    item = cp.clause_6(path)
+    found = {p.point_id: p for p in defects(item.proof)}
+    assert "header:供应商代码" in found
+    if second == "no_plan_header":
+        assert "header:编制人" not in found
+    else:
+        assert {s.locator.page for s in found["header:编制人"].sources} == {1, 2}
+    if second == "absent":
+        assert {(s.locator.page, s.locator.region[3]) for s in found["header:版本号"].sources} == {(1, 80), (2, 100)}
+    else:
+        assert "header:版本号" not in found
+        assert any(isinstance(p, UnreadGap) and "版本号" in p.reason for p in item.proof.proof_points())
 
 
 @pytest.mark.parametrize(("kind", "expected"), [("未知", "PASS"), ("Unknown", "PASS"), ("未知类型", "PASS"), ("客户专用报告", "NG")])
@@ -293,6 +417,35 @@ def test_abbreviation_is_not_an_excluded_operation(tmp_path, op, expected):
     p = plan(tmp_path, PART, (OP, MEASURE), (op, "量规"))
     item = cp.clause_7(p, related(tmp_path, "粗磨", []))
     assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [("Deburring\n去毛刺", "PASS"), ("去毛刺 (25T) 2#", "PASS"), ("M410 去毛刺 (#A2)", "PASS"), ("去毛刺检查", "NG"), ("未执行去毛刺", "NG"), ("去毛刺前清洗", "NG")],
+)
+def test_qualified_operation_compares_the_complete_process_name(tmp_path, operation, expected):
+    p = plan(tmp_path, PART, (OP, MEASURE), (operation, "量规"))
+    item = cp.clause_7(p, related(tmp_path, "去毛刺", []))
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("same_row", "expected"), [(True, "PASS"), (False, "NG")])
+def test_purchase_process_description_needs_its_own_analysis(tmp_path, same_row, expected):
+    operation = "末工位试验"
+    description = "绝缘测试（50V）电阻≥20MΩ"
+    p = plan(
+        tmp_path,
+        PART,
+        (OP, MEASURE, "产品特性", "规格/描述"),
+        (operation, "电阻表", "绝缘测试", description if same_row else "其他"),
+        ("外观", "目视", "漆面", "无划痕" if same_row else description),
+    )
+    group = related(tmp_path, operation, [])
+    purchase(tmp_path, PART, ("Process/工艺", "Description/描述"), ("绝缘性能试验", description))
+    item = cp.clause_7(p, group)
+    assert item.status == expected, item.suggestions
+    if same_row:
+        assert {"B3", "C3", "D3"} <= cells_of(item)
 
 
 @pytest.mark.parametrize(("add_qualitative", "expected"), [(False, "PASS"), (True, "NG")])
@@ -692,14 +845,10 @@ def test_observations_name_only_the_words_looked_for(tmp_path):
     item = cp.clause_2(path)
     proof = item.proof
     assert item.status == "NG" and not complete(proof)
-    # “发运” is written but the row went to 出入库 by “仓”: nothing is said of the rows.
+    # An explicitly named dispatch is still dispatch when the operation also involves storage.
     path = plan(tmp_path, *rows, ("成品仓储及发运", "", "批次号", "先进先出"))
     item = cp.clause_2(path)
-    proof = item.proof
-    assert item.status == "NG" and not complete(proof)
-    assert not [point for point in proof.proof_points() if point.point_id == "stage:出货"]
-    (unsettled,) = [point for point in defects(proof) if point.point_id == "stage-unsettled:出货"]
-    assert "工序名称都不含" not in unsettled.observation and unsettled.observation.startswith(plan_proofs.PLAN_ROWS_READ + "中，未读到单独归入出货环节的行")
+    assert item.status == "PASS", item.suggestions
 
 
 def test_header_and_history_observations_name_the_labels_searched(tmp_path):
@@ -757,15 +906,22 @@ def test_name_and_tolerance_in_one_characteristic_cell_states_no_repair(tmp_path
     assert not defects(proof)
 
 
-def test_a_proved_header_failure_opens_no_drawing(tmp_path, monkeypatch):
-    def opened(*args):
-        raise AssertionError("drawing read after a proved failure")
-
-    monkeypatch.setattr(PlanFacts, "drawing_identity", opened)
-    p = plan(tmp_path, ("控制计划编号", "CP-1"), ("供方名称", "甲公司"), ("零件名称", "壳"), PART, (OP, MEASURE), ("车削", "量规"))
-    d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("零件名称", "壳"), ("审核日期", "2025-05-18")])
+def test_header_problem_does_not_hide_independent_date_comparison(tmp_path):
+    p = plan(
+        tmp_path,
+        ("供应商代码\nN/A", "其他字段"),
+        ("零件名称", "壳"),
+        PART,
+        (OP, MEASURE),
+        ("车削", "量规"),
+        extra=("变更履历", [("变更日期", "修改说明"), ("2025-05-20", "首次发行")]),
+    )
+    d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("零件名称", "壳"), ("审核日期", "2025-05-21")])
     item = cp.clause_6(p, batch(图纸=d))
-    assert item.status == "NG" and not complete(item.proof), item.suggestions
+    findings = {v.point_id: v for v in defects(item.proof)}
+    assert {"header:供应商代码", "revision-date"} <= set(findings)
+    assert findings["header:供应商代码"].rule_quote == plan_proofs.CP6_EMPTY_QUOTE
+    assert {s.file_version_id for s in findings["revision-date"].sources} == {p.name, d.stem}
 
 
 def _opened_after_selection(monkeypatch):
@@ -844,7 +1000,8 @@ def test_missing_purchase_plan_remains_one_package_need_in_all_three_required_cl
 
 
 def test_unlocated_control_plan_type_does_not_create_a_defect_from_other_cells(tmp_path, monkeypatch):
-    target = plan(tmp_path, ("控制计划类型", "样件"), (OP, MEASURE), ("车削", "量规"))
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda *args, **kwargs: {"controlled_stamp": None})
+    target = pictured_plan(tmp_path, "样件")
     monkeypatch.setattr(PlanFacts, "plan_type", lambda self, ctx: (["样件"], [], "类型复选框", ()))
     proof = cp.clause_3(target).proof
     assert proof.status == "UNABLE"

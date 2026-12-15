@@ -14,28 +14,40 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, PairObservation, ProofChecker, ScalarObservation, proof_text_reader, review_observations
-from audit.models import EvidenceSource, ExcelCell, ExcelRange, Locator, coerce_locator, public_locator
+from audit.clauses import ClauseReadError, UnreadableOriginal, inspect_original, inspection_kind
+from audit.models import Artifact, EvidenceSource, ExcelCell, ExcelRange, Locator, coerce_locator, public_locator
 from audit.proofs import (
     BlockedGap,
     BoundObligation,
     ClauseProof,
+    ImageReading,
     RuleGap,
+    TableHeader,
     TargetDefect,
 )
+from audit.tools.survey import InterruptedSurvey
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from agent.execution.guest_model import InvalidModelArtifact, ModelProtocolError
+
+if TYPE_CHECKING:
+    from audit.contracts import GroupContextInput
+    from documents.original import Original
 
 logger = logging.getLogger(__name__)
 
 Decision = Literal["confirmed", "corrected", "amend_evidence"]
 # Why one target was not deep-reviewed; it keeps its program result.
 DEGRADE_REASONS = frozenset({"deep_timeout", "deep_review_failed", "deep_review_invalid", "deep_input_missing"})
+_REVIEW_DETAILS = ("ModelProtocolError", "InvalidModelArtifact", "ValueError", "ValidationError", *(f"pi_{reason}" for reason in ModelProtocolError.STOP_REASONS))
 REVIEW_ATTEMPTS = 2
 MAX_EVIDENCE = 12
 _IMAGES = frozenset({"png", "jpg", "jpeg", "webp"})
@@ -54,6 +66,14 @@ class PointEdit(BaseModel):
     excerpt: str = Field(min_length=1, max_length=500)
 
 
+class DiscoveredSource(Artifact):
+    """A spot to recheck. Only the frozen plan can establish its role and relevance."""
+
+    file_version_id: str = Field(min_length=1)
+    locator: ExcelCell
+    excerpt: str = Field(min_length=1, max_length=500)
+
+
 class ClauseReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -62,6 +82,7 @@ class ClauseReview(BaseModel):
     base_receipt: str | None = None
     patches: list[PointEdit] = Field(default_factory=list)
     reason: str = Field(min_length=1, max_length=2000)
+    discovery: DiscoveredSource | None = None
     observations: list[ScalarObservation | PairObservation] = Field(default_factory=list, max_length=MAX_EVIDENCE)
 
 
@@ -115,13 +136,35 @@ class OriginalReader:
             path.write_bytes(self._sources[version])
             self._paths[version] = path
 
-    def search_inputs(self, version: str):
+    def search_inputs(self, version: str) -> tuple[Original, GroupContextInput]:
         from agent.execution.audit_runtime import original_group
 
         with self._lock:
             for identity in self.inputs:
                 self._stage(identity)
             return self._read.original(version), original_group(self.snapshot, self._paths, self._audit_at)
+
+    def inspect(
+        self,
+        version: str,
+        plan: BoundObligation,
+        rule: str,
+        baseline: ClauseProof,
+        additions: tuple[ImageReading | TableHeader, ...] | None = None,
+    ) -> ClauseProof | None:
+        """Native document access stays exclusive, including PDF views of spreadsheets."""
+        inputs = self.search_inputs(version)
+        with self._lock:
+            return inspect_original(plan, *inputs, rule, baseline, additions)
+
+    @contextmanager
+    def vision_wait(self) -> Iterator[None]:
+        """Only detached image bytes are in use during this request."""
+        self._lock.release()
+        try:
+            yield
+        finally:
+            self._lock.acquire()
 
     def excel_error(self, version: str, locator: Locator) -> str | None:
         with self._lock:
@@ -436,6 +479,30 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
     return None
 
 
+_READ_FAILURES = (OSError, ClauseReadError, UnreadableOriginal)
+
+
+def _inspection_failure(record: Mapping[str, Any], error: Exception, *, deadline: float | None = None) -> dict[str, Any]:
+    """Keep the original finding and all independent corrections. Never log document text."""
+    cause: BaseException = error
+    code = getattr(cause, "code", "")
+    while cause.__cause__ is not None:
+        cause = cause.__cause__
+        code = code or getattr(cause, "code", "")
+    timed_out = isinstance(cause, TimeoutError) or code in ("timeout", "conversion_timeout") or (deadline is not None and time.monotonic() >= deadline)
+    failure = "inspection_timeout" if timed_out else "inspection_failed"
+    reason = {"invalid_output": "补读结果不符合字段要求", "provider_status": "补读服务返回错误", "request_failed": "补读请求失败"}.get(code, "补读失败")
+    logger.warning("deep_%s %s %s", failure, record["clause_id"], type(cause).__name__)
+    return {
+        "clause_id": record["clause_id"],
+        "program_status": record["program_status"],
+        "decision": "rejected",
+        "proposed_status": None,
+        "rejection": failure,
+        "reason": "补读超时，保留初审。" if timed_out else f"{reason}，保留初审。",
+    }
+
+
 def check_review(
     review: DeepReview,
     *,
@@ -444,6 +511,8 @@ def check_review(
     reader: OriginalReader,
     unavailable: frozenset[str],
     send_delta: bool = False,
+    criteria: Mapping[str, BoundObligation] | None = None,
+    table_reads: dict[str, ClauseProof | None] | None = None,
 ) -> list[dict[str, Any]]:
     """One record per program clause. Raises ValueError when the clause set differs."""
     by_clause = {item.clause_id: item for item in review.reviews}
@@ -455,9 +524,39 @@ def check_review(
     rules_by_id = {str(rule["id"]): str(rule.get("rule_to_check") or "") for rule in target.rules.get("rules", ()) if isinstance(rule, Mapping) and "id" in rule}
     allowed_versions = frozenset(reader.inputs) - unavailable
 
-    for clause, finding in program.items():
+    def check_clause(clause: str, finding: Mapping[str, Any]) -> dict[str, Any]:
         item = by_clause[clause]
         record: dict[str, Any] = {"clause_id": clause, "program_status": finding["status"], "reason": item.reason.strip()}
+        if item.discovery is not None:
+            try:
+                if item.decision != "corrected" or item.patches or item.observations or item.base_receipt is not None:
+                    raise ValueError("mixed_observations")
+                site = item.discovery
+                if site.file_version_id not in allowed_versions or not finding.get("proof") or criteria is None or clause not in criteria:
+                    raise ValueError("unbound_review_obligation")
+                raw = reader(site.file_version_id, site.locator)
+                if site.excerpt != raw:
+                    raise ValueError("excerpt_mismatch")
+                prior = ClauseProof.model_validate(finding["proof"])
+                if prior.fact_questions or prior.fact_evaluation is not None:
+                    raise ValueError("unresolved_obligations")
+                plan = criteria[clause]
+                if inspection_kind(plan, prior, reader.inputs[target.file_version_id].filename) != "table":
+                    raise ValueError("unsupported_discovery")
+                fresh = reader.inspect(target.file_version_id, plan, rules_by_id[clause], prior)
+                if table_reads is not None:
+                    table_reads[clause] = fresh
+                if fresh is None:
+                    raise ValueError("no_new_evidence")
+                new_sites = set(fresh.cited_sources()).difference(prior.cited_sources())
+                if not any(source.kind == "structure" and source.file_version_id == site.file_version_id and source.locator == site.locator and source.excerpt == site.excerpt for source in new_sites):
+                    raise ValueError("irrelevant_discovery")
+                record.update(decision="corrected", discovery=site.model_dump(mode="json"), reason=fresh.derive_reason()[:2000])
+                if not send_delta:
+                    record.update(status=fresh.status, proof=fresh.model_dump(mode="json"))
+            except (ValueError, KeyError) as exc:
+                record.update(decision="rejected", proposed_status=None, rejection=str(exc) if type(exc) is ValueError else "invalid_discovery")
+            return record
         if item.decision == "amend_evidence":
             try:
                 if item.observations:
@@ -473,18 +572,14 @@ def check_review(
                 if not checked.ok:
                     raise ValueError(checked.errors[0])
             except ValueError as exc:
-                records.append({**record, "decision": "rejected", "proposed_status": None, "rejection": str(exc)})
-                continue
-            records.append({**record, "decision": "amended", "base_receipt": item.base_receipt, "patches": patch_dicts})
-            continue
+                return {**record, "decision": "rejected", "proposed_status": None, "rejection": str(exc)}
+            return {**record, "decision": "amended", "base_receipt": item.base_receipt, "patches": patch_dicts}
         if item.decision == "confirmed":
             if item.patches or item.base_receipt is not None:
-                records.append({**record, "decision": "rejected", "proposed_status": None, "rejection": "unexpected_point_edit"})
+                return {**record, "decision": "rejected", "proposed_status": None, "rejection": "unexpected_point_edit"}
             elif item.observations:
-                records.append({**record, "decision": "rejected", "proposed_status": None, "rejection": "confirmation_cannot_amend"})
-            else:
-                records.append({**record, "decision": "confirmed"})
-            continue
+                return {**record, "decision": "rejected", "proposed_status": None, "rejection": "confirmation_cannot_amend"}
+            return {**record, "decision": "confirmed"}
 
         proposed_status = None
         try:
@@ -510,9 +605,15 @@ def check_review(
             if not checked.ok or checked.proof is None:
                 raise ValueError(checked.errors[0])
             result = {"observations": [o.model_dump(mode="json") for o in item.observations]} if send_delta else {"status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")}
-            records.append({**record, "decision": "corrected", **result})
+            return {**record, "decision": "corrected", **result}
         except ValueError as exc:
-            records.append({**record, "decision": "rejected", "proposed_status": proposed_status, "rejection": "invalid_observation" if isinstance(exc, ValidationError) else str(exc)})
+            return {**record, "decision": "rejected", "proposed_status": proposed_status, "rejection": "invalid_observation" if isinstance(exc, ValidationError) else str(exc)}
+
+    for clause, finding in program.items():
+        try:
+            records.append(check_clause(clause, finding))
+        except _READ_FAILURES as exc:
+            records.append(_inspection_failure({"clause_id": clause, "program_status": finding["status"]}, exc))
     return records
 
 
@@ -588,6 +689,7 @@ def review_targets(
     findings: Sequence[Mapping[str, Any]],
     *,
     runner_for: Callable[[str], Any],
+    audit_at: datetime,
     work: Path,
     unavailable: frozenset[str],
     review_seconds: int,
@@ -600,6 +702,9 @@ def review_targets(
     ``runner_for(file_version_id)`` gives the runner for one file. The originals of the round are read by one reader.
     ``on_task(index)`` reports each task as it starts, one call at a time.
     """
+    from agent.execution.audit_runtime import _host_criteria
+
+    criteria = _host_criteria(snapshot, programs, audit_at)
     reported = threading.Lock()
 
     def started(index: int) -> None:
@@ -607,20 +712,103 @@ def review_targets(
             on_task(index)
 
     with tempfile.TemporaryDirectory(prefix="ppap-deep-originals-") as scratch:
-        reader = OriginalReader(snapshot, sources, Path(scratch))
+        reader = OriginalReader(snapshot, sources, Path(scratch), audit_at=audit_at)
         review = lambda index: _review_target(  # noqa: E731
-            index, snapshot, sources, programs, findings, runner_for=runner_for, reader=reader, work=work, unavailable=unavailable, review_seconds=review_seconds, started=started
+            index,
+            snapshot,
+            sources,
+            criteria[snapshot.targets[index].file_version_id],
+            findings,
+            runner_for=runner_for,
+            reader=reader,
+            work=work,
+            unavailable=unavailable,
+            review_seconds=review_seconds,
+            started=started,
         )
         with ThreadPoolExecutor(max_workers=max(1, concurrency), thread_name_prefix="deep-review") as pool:
             states = list(pool.map(review, range(len(snapshot.targets))))
     return {target.file_version_id: state for target, state in zip(snapshot.targets, states, strict=True)}
 
 
+def _inspect_originals(
+    review: DeepReview,
+    program: Mapping[str, Mapping[str, Any]],
+    reader: OriginalReader,
+    target: FrozenTarget,
+    criteria: Mapping[str, BoundObligation],
+    unavailable: frozenset[str],
+    runner: Any,
+    deadline: float,
+) -> list[dict[str, Any]]:
+    """Look for missed objects even on decided reports. Only unresolved visual gaps need model access."""
+    from audit.engine.runtime import bind_clause_deadline, bind_runtime
+
+    from agent.execution.checker_runtime import CheckerRuntime
+
+    # A rejected location can still have led to an independent inventory of the right table.
+    table_reads: dict[str, ClauseProof | None] = {}
+    records = check_review(review, target=target, program=program, reader=reader, unavailable=unavailable, send_delta=True, criteria=criteria, table_reads=table_reads)
+    for item in records:
+        if item["decision"] not in {"confirmed", "rejected"} or item["program_status"] == "ERR":
+            continue
+        clause = item["clause_id"]
+        finding = program[clause]
+        plan = criteria[clause]
+        if not finding.get("proof"):
+            continue
+        initial_rejection = item.get("rejection")
+        if initial_rejection in {"inspection_timeout", "inspection_failed"}:
+            continue
+        extra: tuple[TableHeader | ImageReading, ...] = ()
+        try:
+            baseline = ClauseProof.model_validate(finding["proof"])
+            kind = inspection_kind(plan, baseline, reader.inputs[target.file_version_id].filename)
+            if not kind:
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            rule = next(r["rule_to_check"] for r in target.rules["rules"] if r["id"] == clause)
+            if clause in table_reads:
+                proof = table_reads[clause]
+            elif kind == "table":
+                proof = reader.inspect(target.file_version_id, plan, rule, baseline)
+            else:
+                with (
+                    runner.grant.access_scope(),
+                    runner.grant.record_calls(),
+                    closing(CheckerRuntime(allow_model_tools=True, vision_wait=reader.vision_wait)) as runtime,
+                    bind_runtime(runtime),
+                    bind_clause_deadline(deadline - time.monotonic()),
+                ):
+                    proof = reader.inspect(target.file_version_id, plan, rule, baseline)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            if proof is None:
+                continue
+            extra = (*proof.table_headers, *proof.image_readings[len(baseline.image_readings) :])
+            reason = proof.derive_reason()[:2000]
+        except InterruptedSurvey as exc:
+            failure = _inspection_failure(item, exc, deadline=deadline)
+            item["interruption"] = failure["rejection"]
+            extra = exc.readings
+            reason = failure["reason"]
+        except Exception as exc:
+            item.update(_inspection_failure(item, exc, deadline=deadline))
+        if extra:
+            item.pop("rejection", None)
+            item.pop("proposed_status", None)
+            item.update(decision="corrected", survey=[r.model_dump(mode="json") for r in extra], reason=reason)
+        if initial_rejection and item.get("rejection") != initial_rejection:
+            item["proposal_rejection"] = initial_rejection
+    return records
+
+
 def _review_target(
     index: int,
     snapshot: ExecutionSnapshot,
     sources: Mapping[str, bytes],
-    programs: Mapping[str, Mapping[str, bytes]],
+    criteria: Mapping[str, BoundObligation],
     findings: Sequence[Mapping[str, Any]],
     *,
     runner_for: Callable[[str], Any],
@@ -630,8 +818,6 @@ def _review_target(
     review_seconds: int,
     started: Callable[[int], None],
 ) -> dict[str, Any]:
-    from agent.execution.guest_model import InvalidModelArtifact, ModelProtocolError
-
     target = snapshot.targets[index]
     started(index)
     program = {str(item["clause_id"]): item for item in findings if item["file_version_id"] == target.file_version_id}
@@ -656,14 +842,15 @@ def _review_target(
         prompt = stage_review(stage, snapshot, sources, target, program, unavailable, feedback)
         try:
             review = runner.run(stage, prompt, DeepReview, deadline)
-            state = {"state": "completed", "reviews": check_review(review, target=target, program=program, reader=reader, unavailable=unavailable, send_delta=True)}
+            records = _inspect_originals(review, program, reader, target, criteria, unavailable, runner, deadline)
+            state = {"state": "completed", "reviews": records}
             break
         except ValueError as exc:
             timed_out = time.monotonic() >= deadline
             state = {
                 "state": "degraded",
                 "reason": "deep_timeout" if timed_out else ("deep_review_failed" if isinstance(exc, ModelProtocolError) else "deep_review_invalid"),
-                "detail": type(exc).__name__,
+                "detail": exc.detail if isinstance(exc, ModelProtocolError) else type(exc).__name__,
             }
             # Pi owns transport retries. Only a completed review can correct its output.
             if isinstance(exc, ModelProtocolError) and not isinstance(exc, InvalidModelArtifact):
@@ -687,7 +874,7 @@ def _evidence_format(filename: str) -> str | None:
     return kind if kind in {"xlsx", "xls", "xlsm", "pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "txt", "md"} else None
 
 
-def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, reader: OriginalReader, unavailable: frozenset[str]) -> dict[str, Any]:
+def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, reader: OriginalReader, unavailable: frozenset[str], plan: BoundObligation | None = None) -> dict[str, Any]:
     """Re-check the guest record and its proof against the frozen rules and inputs."""
     if not isinstance(raw, dict) or raw.get("program_status") != finding["status"] or not isinstance(raw.get("reason"), str) or not raw["reason"].strip():
         raise ValueError("record")
@@ -695,17 +882,32 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
     base = {"clause_id": raw["clause_id"], "program_status": finding["status"], "reason": raw["reason"][:2000]}
     if decision == "confirmed" and set(raw) == {"clause_id", "decision", "program_status", "reason"}:
         return {**base, "decision": "confirmed"}
-    if decision == "rejected" and set(raw) == {"clause_id", "decision", "program_status", "reason", "proposed_status", "rejection"}:
+    if "proposal_rejection" in raw and ("survey" in raw or raw.get("rejection") in ("inspection_failed", "inspection_timeout")):
+        base["proposal_rejection"] = str(raw["proposal_rejection"])[:100]
+    if decision == "rejected" and set(raw) == {*base, "decision", "proposed_status", "rejection"}:
         return {**base, "decision": "rejected", "proposed_status": raw["proposed_status"], "rejection": str(raw["rejection"])[:100]}
+    if "survey" in raw and raw.get("interruption") in ("inspection_failed", "inspection_timeout"):
+        base["interruption"] = raw["interruption"]
+    if decision == "corrected" and plan is not None and set(raw) == {*base, "decision", "survey"}:
+        baseline = ClauseProof.model_validate(finding["proof"])
+        readings = tuple(TableHeader.model_validate(entry) if "key" in entry else ImageReading.model_validate(entry) for entry in raw["survey"])
+        rule = next(r["rule_to_check"] for r in target.rules["rules"] if r["id"] == base["clause_id"])
+        proof = reader.inspect(target.file_version_id, plan, rule, baseline, readings)
+        if proof is None:
+            if "interruption" in base:
+                base["rejection"] = base.pop("interruption")
+                return {**base, "decision": "rejected", "proposed_status": None}
+            raise ValueError("invalid_survey")
+        return {**base, "decision": "corrected", "reason": proof.derive_reason()[:2000], "status": proof.status, "proof": proof.model_dump(mode="json")}
     if decision == "amended" and set(raw) == {"clause_id", "decision", "program_status", "reason", "base_receipt", "patches"}:
         proposal = ClauseReview(clause_id=base["clause_id"], reason=base["reason"], decision="amend_evidence", base_receipt=raw["base_receipt"], patches=raw["patches"])
-    elif decision == "corrected" and set(raw) == {"clause_id", "decision", "program_status", "reason", "observations"}:
-        proposal = ClauseReview(clause_id=base["clause_id"], reason=base["reason"], decision="corrected", observations=raw["observations"])
+    elif decision == "corrected" and set(raw) - {*base, "decision"} in ({"observations"}, {"discovery"}):
+        proposal = ClauseReview.model_validate({key: value for key, value in raw.items() if key != "program_status"})
     else:
         raise ValueError("record")
 
     review = DeepReview(file_version_id=target.file_version_id, reviews=[proposal])
-    (verified,) = check_review(review, target=target, program={proposal.clause_id: finding}, reader=reader, unavailable=unavailable)
+    (verified,) = check_review(review, target=target, program={proposal.clause_id: finding}, reader=reader, unavailable=unavailable, criteria={proposal.clause_id: plan} if plan else None)
     return verified
 
 
@@ -753,8 +955,8 @@ def merge_reviews(
         if isinstance(state, dict) and isinstance(state.get("usage"), dict):
             logger.info("deep_review_usage %s %s", version, json.dumps(state["usage"]))
         if isinstance(state, dict) and state.get("state") == "degraded" and state.get("reason") in DEGRADE_REASONS:
-            if state.get("detail"):
-                logger.warning("deep_review_degraded %s %s: %s", version, state["reason"], str(state["detail"])[:300])
+            if state.get("detail") in _REVIEW_DETAILS:
+                logger.warning("deep_review_degraded %s %s: %s", version, state["reason"], state["detail"])
             states[version] = {"state": "degraded", "reason": state["reason"]}
             findings.extend(program)
             continue
@@ -766,12 +968,37 @@ def merge_reviews(
             if any(not isinstance(item, dict) for item in reviews) or sorted(item["clause_id"] for item in reviews) != sorted(by_clause):
                 raise ValueError("clauses")
             for item in reviews:
-                finding = by_clause[item["clause_id"]]
+                prior = by_clause[item["clause_id"]]
+                finding = prior
                 try:
-                    record = _host_record(item, finding, target, reader, unavailable)
+                    record = _host_record(item, finding, target, reader, unavailable, criteria[version].get(item["clause_id"]))
+                    review_baseline: ClauseProof | None = None
+                    if record["decision"] == "corrected":
+                        if _evidence_format(originals[version].filename) is None:
+                            record = {key: record[key] for key in ("clause_id", "program_status", "reason")} | {
+                                "decision": "rejected",
+                                "proposed_status": record["status"],
+                                "rejection": "evidence_format",
+                            }
+                        else:
+                            review_baseline = ClauseProof.model_validate(finding["proof"]) if "observations" in item else None
+                            if finding["status"] != "ERR":
+                                record["program_reason"] = finding["suggestions"]
+                            finding = {key: finding[key] for key in ("clause_id", "classification", "item", "priority")} | {"proof": record["proof"]}
+                    elif record["decision"] == "amended":
+                        finding = _amended_item(finding, record)
+                    if record["decision"] in {"corrected", "amended"}:
+                        finding = validate_finding(finding, target=target, originals=originals, text_reader=reader, clause_field_criteria=criteria[version], review_of=review_baseline)
+                        if finding["status"] != record.get("status", record["program_status"]):
+                            record = {k: record[k] for k in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record.get("status"), "rejection": "invalid_proof"}
+                            finding = prior
+                except _READ_FAILURES as exc:
+                    record = _inspection_failure(item, exc)
+                    finding = prior
                 except (ValueError, KeyError, TypeError):
-                    if item.get("decision") not in {"corrected", "amended"} or item.get("program_status") != finding["status"]:
+                    if item.get("decision") not in {"corrected", "amended"} or item.get("program_status") != prior["status"]:
                         raise
+                    finding = prior
                     record = {
                         "clause_id": item["clause_id"],
                         "program_status": finding["status"],
@@ -780,22 +1007,6 @@ def merge_reviews(
                         "reason": "订正未通过核验",
                         "rejection": "invalid_proof",
                     }
-                review_baseline: ClauseProof | None = None
-                if record["decision"] == "corrected":
-                    if _evidence_format(originals[version].filename) is None:
-                        record = {key: record[key] for key in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record["status"], "rejection": "evidence_format"}
-                    else:
-                        review_baseline = ClauseProof.model_validate(finding["proof"])
-                        if finding["status"] != "ERR":
-                            record["program_reason"] = finding["suggestions"]
-                        finding = {key: finding[key] for key in ("clause_id", "classification", "item", "priority")} | {"proof": record["proof"]}
-                elif record["decision"] == "amended":
-                    finding = _amended_item(finding, record)
-                if record["decision"] in {"corrected", "amended"}:
-                    finding = validate_finding(finding, target=target, originals=originals, text_reader=reader, clause_field_criteria=criteria[version], review_of=review_baseline)
-                    if finding["status"] != record.get("status", record["program_status"]):
-                        record = {k: record[k] for k in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record.get("status"), "rejection": "invalid_proof"}
-                        finding = by_clause[record["clause_id"]]
                 by_clause[record["clause_id"]] = finding
                 records[(version, record["clause_id"])] = {key: value for key, value in record.items() if key != "proof"}
             findings.extend(by_clause.values())

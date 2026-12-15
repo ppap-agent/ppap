@@ -33,6 +33,12 @@ EFFORT = r"^(|none|minimal|low|medium|high|xhigh)$"
 class ModelProtocolError(ValueError):
     """The model CLI did not return a valid terminal protocol message."""
 
+    STOP_REASONS = ("length", "aborted", "error", "missing_final", "sdk_exception", "missing_terminal", "log_limit")
+
+    def __init__(self, message: str, *, stop_reason: object = None) -> None:
+        super().__init__(message)
+        self.detail = f"pi_{stop_reason}" if stop_reason in self.STOP_REASONS else type(self).__name__
+
 
 class InvalidModelArtifact(ModelProtocolError):
     """Pi finished successfully but its receipt or output file needs correction."""
@@ -259,16 +265,17 @@ class PiRunner(ModelRunner):
             )
             relay = ActivityRelay(logs / "stdout.jsonl", self.activity, self.activity_target, self.activity_originals) if self.activity is not None else None
             try:
-                while process.poll() is None:
-                    if time.monotonic() >= deadline:
+                while True:
+                    finished = process.poll() is not None
+                    if not finished and time.monotonic() >= deadline:
                         raise TimeoutError("Model stage deadline exceeded")
                     if stdout.tell() > 16 * 1024 * 1024 or stderr.tell() > 1024 * 1024:
-                        raise ModelProtocolError("Model log limit exceeded")
+                        raise ModelProtocolError("Model log limit exceeded", stop_reason="log_limit")
                     if relay is not None:
                         relay.pump()
+                    if finished:
+                        break
                     time.sleep(0.05)
-                if relay is not None:
-                    relay.pump()
             finally:
                 if separate_session:
                     try:
@@ -295,7 +302,7 @@ class PiRunner(ModelRunner):
                     raise ModelProtocolError("Duplicate terminal model result")
                 terminal = event
         if terminal is None:
-            raise ModelProtocolError(f"Missing terminal model result (exit {process.returncode})")
+            raise ModelProtocolError(f"Missing terminal model result (exit {process.returncode})", stop_reason="missing_terminal")
         # Usage and tool counts are observations. Missing counts never reject a stage.
         usage = terminal.get("usage")
         counts = [usage.get(name) if isinstance(usage, dict) else None for name in ("input_tokens", "output_tokens")]
@@ -309,5 +316,5 @@ class PiRunner(ModelRunner):
             if type(value) is int and value >= 0:
                 setattr(self, name, getattr(self, name) + value)
         if process.returncode != 0 or terminal.get("stop_reason") != "end_turn" or terminal.get("is_error") is not False or terminal.get("subtype") != "success":
-            raise ModelProtocolError(f"Model stage failed (exit {process.returncode})")
+            raise ModelProtocolError(f"Model stage failed (exit {process.returncode})", stop_reason=terminal.get("stop_reason"))
         return terminal

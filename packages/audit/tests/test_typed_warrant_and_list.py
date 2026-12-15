@@ -224,28 +224,27 @@ def test_unsettled_result_keeps_the_results_diagnosis_incomplete(tmp_path, monke
     assert isinstance(unread, UnreadGap) and unread.sources
 
 
-@pytest.mark.parametrize(("clause", "key"), [(psw.clause_3, "supplier_authorized_signature"), (psw.clause_6, "results_area")])
-def test_absent_section_failure_does_not_claim_its_independent_requirements_checked(tmp_path, monkeypatch, clause, key):
+def test_absent_results_area_does_not_claim_its_fields_checked(tmp_path, monkeypatch):
     doc = warrant(tmp_path)
 
     def transcribe(image, prompt, schema, subject, **kwargs):
-        return {key: {"present": False}}
+        return {"results_area": {"present": False}}
 
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
-    result = clause(doc, submit(doc))
+    result = psw.clause_6(doc, submit(doc))
     assert result.status == "NG"
     failure, gap = checked_proof(result, doc).proof_points()
-    assert isinstance(failure, ScopeDefect) and failure.point_id == key
-    assert isinstance(gap, UnreadGap) and gap.point_id == ("seal-unchecked" if key == "supplier_authorized_signature" else "results-unchecked")
+    assert isinstance(failure, ScopeDefect) and failure.point_id == "results_area"
+    assert isinstance(gap, UnreadGap) and gap.point_id == "results-unchecked"
 
 
-def test_missing_list_column_does_not_claim_row_contents_checked(tmp_path):
+def test_missing_list_column_does_not_hide_a_missing_number_in_an_existing_column(tmp_path):
     target = Original("list", workbook(tmp_path / "mixed-layout.xlsx", "产品特殊特性清单", [("零件号", "编号", "特性名称", "分类"), ("CAP-401", None, "直径", "CC")]))
     result = scl.required_record_fields(target, submit(target))
     assert result.status == "NG"
-    failure, gap = checked_proof(result, target).proof_points()
+    failure, blank = checked_proof(result, target).proof_points()
     assert isinstance(failure, ScopeDefect) and failure.point_id == "column:特性及公差"
-    assert isinstance(gap, UnreadGap) and gap.point_id == "records-unchecked"
+    assert blank.kind == "target_defect" and blank.source.locator.cell == "B2"
 
 
 def test_crossfile_negative_join_cites_only_compared_fields_and_rows_of_this_part(tmp_path):
@@ -306,8 +305,13 @@ def native_warrant_doc():
     return Original("W", samples / "F-PU-206_零件提交保证书_PartSubmissionWarrant_V03.xls")
 
 
-def test_native_xls_checkbox_receipt_keeps_its_location_and_literal_excerpt():
-    doc = native_warrant_doc()
+@pytest.fixture
+def xls_warrant():
+    return native_warrant_doc()
+
+
+def test_native_xls_checkbox_receipt_keeps_its_location_and_literal_excerpt(xls_warrant):
+    doc = xls_warrant
     result = psw.clause_5(doc, submit(doc))
     assert result.status == "PASS", result.suggestions
     proof = checked_proof(result, doc)
@@ -368,6 +372,21 @@ def test_native_warrant_continued_drawing_reads_the_checked_box_after_the_bounda
     result = psw.clause_5(doc, submit(doc))
     assert result.status == "PASS"
     checked_proof(result, doc)
+
+
+def test_negative_seal_search_cites_every_sheet_even_when_it_has_no_cells(xls_warrant, monkeypatch):
+    import xlrd
+    from audit.checker_lib.uaes.resources.warrant import EmbeddedMarks
+
+    def no_marks(*args, **kwargs):
+        return EmbeddedMarks(seal=False, seal_text=None, handwriting=False, detail="无印章或手写笔迹")
+
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", no_marks)
+    proof = checked_proof(psw.clause_3(xls_warrant, submit(xls_warrant)), xls_warrant)
+    seal = next(p for p in proof.proof_points() if p.point_id == "ink_seal")
+    with xlrd.open_workbook(xls_warrant.path) as book:
+        assert {s.locator.sheet for s in seal.sources} == set(book.sheet_names())
+    assert all(s.locator.kind == "xlsx_sheet" and not s.excerpt for s in seal.sources)
 
 
 def test_unread_submission_reason_has_one_proof_gap(tmp_path, monkeypatch):

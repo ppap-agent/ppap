@@ -322,7 +322,49 @@ def test_reordered_complete_header_pairs_are_accepted():
     assert page.header == (("编制", "甲"), ("复核", "乙"))
 
 
-def test_host_rebuilds_the_scanned_plan_from_both_observations(tmp_path):
+@pytest.mark.parametrize(("second_part", "expected"), [("零件编号", ("F1-1234",)), ("适用范围", ())])
+def test_scanned_row_identity_requires_both_column_readings_even_with_a_page_id(tmp_path, second_part, expected):
+    from audit.checker_lib.uaes.msa import MsaFacts
+    from audit.contracts import AuditInput, GroupContextInput
+
+    def answer(columns):
+        table = {"title": None, "columns": columns, "rows": [["卡尺", "长度", "F1-1234", ""]]}
+        return {"title": "MSA计划表", "header": [{"label": "零件号", "value": "F1-0000"}], "tables": [table]}
+
+    # Even when no label agrees literally, the first two roles are unambiguous. The empty fourth
+    # column has no cell in the sparse grid. Agreement on scope alone cannot prove row identity.
+    readings = {150: answer(["量具名称", "测量特性", "零件号", ""]), 200: answer(["测量工具名称", "检验项目", second_part, ""])}
+    source = scanned_pdf(tmp_path / "plan.pdf")
+    output = tmp_path / "copy.pdf"
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings=readings))
+    runtime = SimpleNamespace(readable_pdf=lambda _: (str(output), manifest), convert_pdf_to_excel=lambda file, spec, doc_type: convert_pdf_to_excel_auto(file, spec=spec, doc_type=doc_type))
+    doc = Original("plan", source)
+    item = AuditInput(audit_id="plan", file_url=str(source))
+    with bind_runtime(runtime), open_tables(doc, combine(), (PER_PAGE,)) as facts:
+        rows, _ = MsaFacts(doc, GroupContextInput(by_audit_id={"plan": item}), facts).plans(facts.scope, item)
+    (row,) = rows
+    assert row.values["量具名称"] == "卡尺" and row.values["特性名称"] == "长度"
+    assert row.part_numbers == expected
+
+
+def test_unreadable_data_row_cannot_borrow_the_roles_of_an_indistinguishable_header():
+    def reading(title, value):
+        return st._Reading.of({"title": None, "header": [], "tables": [{"title": None, "columns": [title], "rows": [[value]]}]})
+
+    pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=(reading("量具名称", "千分尺"), reading("测量工具名称", "卡尺")))
+    assert not pair.disputed_headings({1: st.UNREADABLE})
+
+
+@pytest.mark.parametrize(
+    ("second_heading", "expected"),
+    [
+        ("测量参数", "NG"),
+        ("测量参数 / Measurement", "NG"),
+        ("测量工具名称", "UNABLE"),
+        ("测量参数 / 量具编号", "UNABLE"),
+    ],
+)
+def test_host_rebuilds_the_scanned_plan_from_both_observations(tmp_path, second_heading, expected):
     from audit.checker_core import ProofChecker, proof_text_reader
     from audit.checkers.uaes.U05 import checker
     from audit.contracts import GroupContextInput
@@ -331,14 +373,16 @@ def test_host_rebuilds_the_scanned_plan_from_both_observations(tmp_path):
     source = scanned_pdf(tmp_path / "plan.pdf")
     table = {"title": None, "columns": ["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型"], "rows": [["1", "AB-4", "卡尺", "G1", "长度", "GR&R"]]}
     answer = {"title": "MSA计划表", "header": [], "tables": [table]}
+    second = copy.deepcopy(answer)
+    second["tables"][0]["columns"][4] = second_heading
     output = tmp_path / "converted.pdf"
-    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={150: answer, 200: answer}))
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={150: answer, 200: second}))
     runtime = SimpleNamespace(readable_pdf=lambda _: (str(output), manifest), convert_pdf_to_excel=lambda file, spec, doc_type: convert_pdf_to_excel_auto(file, spec=spec, doc_type=doc_type))
     group = GroupContextInput()
     doc = Original("study", source)
     with bind_runtime(runtime):
         proof = checker.clause_2(doc, group).proof
-    assert proof.status == "NG"
+    assert proof.status == expected
     output.unlink()
     rule = next(c.text for c in preset_rule("UAES", "U05").clauses if c.id == "MSA:2")
 

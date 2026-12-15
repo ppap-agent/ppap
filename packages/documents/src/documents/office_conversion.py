@@ -39,6 +39,10 @@ def convert_office(content: bytes, *, source_suffix: str, target_suffix: str, ou
             str(source),
         )
         environment = dict(_local_environment(work))
+        if output_filter.startswith("pdf:calc_"):
+            # Calc otherwise sizes its import pool for all host CPUs. A chart-heavy
+            # workbook can exhaust the converter's address-space limit on thread arenas.
+            environment["MAX_CONCURRENCY"] = "1"
         fonts = ET.Element("fontconfig")
         for directory in ("/usr/share/fonts", "/usr/local/share/fonts", "/System/Library/Fonts", "/Library/Fonts"):
             if Path(directory).is_dir():

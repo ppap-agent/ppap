@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from documents.files.text_rows import scanned_pages
@@ -70,13 +70,15 @@ from audit.proofs import (
 )
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, registered_counterparts
 from audit.tools.compare import compact
-from audit.tools.form_fields import FormFields, filled, presence, selected
+from audit.tools.form_fields import FieldRead, FormFields, filled, presence, selected
 from audit.tools.read import evidence_source
 
 _SUBJECT = "零件提交保证书"
 
 
 _NO_VALUE = {compact(word) for word in ("N/A", "/", "-")}
+_INITIAL_REASON = re.compile(r"(?:(?:全新开发)?首次提交|初次提交)(?:/?initialsubmission|\(initialsubmission\))?|initialsubmission")
+_CHANGE_REASON = re.compile(r"(?:其他|附加)?(?:工程更改|工程变更|设变)|(?:additional)?engineeringchanges?")
 _NO_POINTER = {compact(word) for word in ("无", "见附件", "详见附页", "见附页", "详见附件")}
 
 
@@ -185,6 +187,7 @@ def _stated(fields: FormFields, reason: str) -> str:
 
 
 _IDENTITY_QUOTE = "除“安全及政府条例”的选项字段外，列出的信息字段均须有值"
+_INITIAL_EXEMPTION = "全新开发首次提交且确无附加设变的，“其他工程更改”栏填“N/A”“/”“-”不构成缺项，其余字段不适用此豁免"
 _CONTROL_PLAN_NUMBER = "“客户零件号”须与同批次控制计划表头的“零件号”完全一致（归一后逐字符相等）"
 _CONTROL_PLAN_NAME = "“零件名称”须与同批次控制计划表头一致，允许双语并列、简称扩展与全半角差异，不允许语义不同"
 _RESULT_VALUES = "尺寸结果、材料／性能结果、外观结果、统计过程数据四项均有勾选或明确取值"
@@ -285,12 +288,7 @@ def proof(
     receipts = original_receipts(source, tuple(source.reads.sources))
     if not outcomes:
         outcomes = [Met(witnesses=receipts, summary=passed)] if receipts else [unread(source, "form-evidence", _SUBJECT, "未取得可追溯的原件事实")]
-    gaps = tuple(outcome.gap for outcome in outcomes if isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap))
-    return ClauseProof(
-        outcomes=tuple(outcomes),
-        notes=notes,
-        scope=ReadScope(total=len(outcomes), checked=len(outcomes) - len(gaps), unread=gaps, searched_sources=receipts),
-    )
+    return ClauseProof.from_points(outcomes, receipts, notes=notes)
 
 
 def field_requirements(
@@ -308,6 +306,31 @@ def field_requirements(
 
 # PSW:1: a field holding only one of these words has a value, with a reminder naming the field.
 _PENDING = re.compile(r"待定|tbd|x{2,}|待补|后续提供")
+
+
+def _initial_without_changes(reason: Mapping) -> FieldRead[bool]:
+    """Initial submission alone says neither 'new development' nor 'no extra change'."""
+    options = (reason.get("options") or []) if reason.get("present") is True else []
+    initial = [o for o in options if _INITIAL_REASON.fullmatch(compact(o.get("label")))]
+    checked = initial[0].get("checked") if len(initial) == 1 else None
+    changes = []
+    for option in options:
+        label = compact(option.get("label"))
+        if any(_CHANGE_REASON.fullmatch(part) for part in re.split(r"[/()]", label)):
+            if option.get("checked") is True:
+                return FieldRead(False, excerpt=f"已勾选“{option['label']}”")
+            changes.append(option.get("checked"))
+        elif not label and option.get("checked") is not False:
+            changes.append(None)
+    if checked is False:
+        return FieldRead(False, excerpt="首次提交选项未勾选")
+    if checked is None:
+        return FieldRead(None, excerpt="首次提交选项未核实")
+    if "全新开发" not in compact(initial[0]["label"]):
+        return FieldRead(None, excerpt="已勾选首次提交，尚未核实全新开发且无附加工程更改")
+    if not changes or any(change is not False for change in changes):
+        return FieldRead(None, excerpt="已勾选全新开发首次提交，附加工程更改选项未核实")
+    return FieldRead(True, excerpt="已勾选全新开发首次提交，工程更改选项未勾选")
 
 
 def _identity_fields(source: WarrantFacts, policy: SubmissionIdentity) -> ClauseProof:
@@ -329,10 +352,6 @@ def _identity_fields(source: WarrantFacts, policy: SubmissionIdentity) -> Clause
             fields.issue(*policy.explanation, None, "说明栏有文字但未核实具体提交信息：“" + value + "”")
             return
 
-        if fields.failed:
-            # Another field already fails; the referenced attachment is not opened.
-            skipped.append(value)
-            return
         reference = source.read_reference(value)
         if isinstance(reference, ReferenceIssue):
             fields.issue(*policy.explanation, False if reference.state == "missing" else None, reference.reason)
@@ -351,15 +370,26 @@ def _identity_fields(source: WarrantFacts, policy: SubmissionIdentity) -> Clause
     fields = FormFields(source.transcription(), source.note)
     observations: dict[str, str] = {}
     pending: list[str] = []
-    skipped: list[str] = []
-    options = (fields.raw.get(REASON[0]) or {}).get("options") or []
-    exempt = any(option.get("checked") is True and any(word in compact(option.get("label")) for word in ("首次提交", "initialsubmission")) for option in options)
+    exceptions: list[PointOutcome] = []
     waived = False
-    for name, label in policy.required:
-        if name == "additional_engineering_changes" and exempt:
-            # 全新开发首次提交且确无附加设变: N/A, /, - in 其他工程更改 is no missing item.
-            changes = fields.require(name, label, filled, blank=HOLLOW)
-            waived = changes is not None and compact(changes) in _NO_VALUE
+    for name, label in (*policy.required, *policy.when_present):
+        raw = fields.raw.get(name) or {}
+        if (name, label) in policy.when_present and raw.get("present") is False:
+            continue
+        if name == "additional_engineering_changes" and raw.get("present") and compact(raw.get("value")) in _NO_VALUE:
+            # Only this placeholder requires the initial-submission observation.
+            reason_field, _ = policy.initial_submission
+            exception = _initial_without_changes(fields.raw.get(reason_field) or {})
+            source.note(name, raw["value"])
+            source.note(reason_field, exception.excerpt or "")
+            receipts = original_receipts(source, (*source.sources_for(name), *source.sources_for(reason_field)))
+            if exception.satisfied is True:
+                waived = True
+            elif exception.satisfied is False:
+                observed = f"其他工程更改栏仅填“{raw['value']}”，提交原因中{exception.excerpt}"
+                exceptions.append(scope_defect(name, _TARGETS[name], observed, _INITIAL_EXEMPTION, receipts))
+            else:
+                exceptions.append(Undetermined(gap=UnreadGap(point_id=name, scope_label=label, reason=f"其他工程更改栏为占位值，{exception.excerpt}，无法判断豁免", sources=receipts)))
             continue
         field = fields.require(name, label, filled, blank=HOLLOW, empty=_NO_VALUE)
         if field is not None and _PENDING.fullmatch(unicodedata.normalize("NFKC", field).strip().casefold()):
@@ -394,19 +424,14 @@ def _identity_fields(source: WarrantFacts, policy: SubmissionIdentity) -> Clause
                     source.note(policy.weight[0], f"{weight}；{declaration or places[0]}")
             elif "precision_as_written" in raw_weight and declaration is None:
                 fields.issue(*policy.weight, None, "模板净重栏的小数位规定看不清")
-    for name, label in policy.when_present:
-        # Only a template without the field exempts it; an unread field stays unknown.
-        if (fields.raw.get(name) or {}).get("present") is not False:
-            fields.require(name, label, filled, blank=HOLLOW)
     explained = (fields.raw.get(policy.explanation[0]) or {}).get("present") is not False
     if explained:
         explanation = fields.require(*policy.explanation, filled, blank=HOLLOW)
         if explanation is not None:
             inspect_reference(explanation)
     filled_parts = "零件净重、说明栏均已填写" if explained else "零件净重已填写（未见说明栏，不据此判缺项）"
-    exemption = "；首次提交，其他工程更改按豁免处理" if waived else ""
-    extra = (unread(source, "reference-unchecked", policy.explanation[1], "已有必填项不符合，说明栏引用的附件尚未核对", field=policy.explanation[0]),) if skipped else ()
-    return field_requirements(fields, source, f"零件身份、工程更改级别及两个日期、{filled_parts}，安全及政府条例恰好勾选一项{exemption}。", tuple(pending), observations, extra=extra)
+    exemption = "；全新开发首次提交且无附加设变，其他工程更改按豁免处理" if waived else ""
+    return field_requirements(fields, source, f"零件身份、工程更改级别及两个日期、{filled_parts}，安全及政府条例恰好勾选一项{exemption}。", tuple(pending), observations, extra=tuple(exceptions))
 
 
 def _parties(source: WarrantFacts, policy: SubmissionParties) -> ClauseProof:
@@ -428,44 +453,46 @@ def _parties(source: WarrantFacts, policy: SubmissionParties) -> ClauseProof:
     return field_requirements(fields, source, "供方公司名称、买方三项资料、材料信息恰好勾选一项与IMDS均已填写。", extra=skipped)
 
 
+def _only_company_words(role: str, supplier: str) -> bool:
+    """A company name or its short form in the title box does not establish a job title."""
+
+    def words(value: str) -> list[str]:
+        return re.findall(r"\w+", unicodedata.normalize("NFKC", value).casefold())
+
+    title, company = words(role), words(supplier)
+    return bool(title and company and title[0] == company[0] and set(title) <= set(company))
+
+
 def _endorsement(source: WarrantFacts, policy: Endorsement) -> ClauseProof:
     fields = FormFields(source.transcription(), source.note)
-    failed, unknown = fields.failed, fields.unknown
     name, label = policy.signature
-
-    def seal_unchecked() -> Undetermined:
-        return unread(source, "seal-unchecked", "印章", "签字未满足要求，印章尚未核对", field=name)
-
-    if (fields.raw.get(name) or {}).get("present") is False:
-        source.note(name, "未见供方代表签字栏")
-        msg = "零件提交保证书中未见“供方代表签字”栏。"
-        # The independent seal check has not run. Do not imply that the missing signature is the only defect.
-        return proof(source, [field_point(source, name, label, False, msg, "未见“供方代表签字”栏"), seal_unchecked()])
     contact, invalid, errors = [], [], []
-    # Contact details are reported, but the conclusion rests on the signature field, the handwriting and the seal.
-    decided_failed, decided_unknown = len(failed), len(unknown)
+    # Only the signature and the seal are mandatory.
     for field, words in policy.advisory:
         value = fields.require(field, words, filled, blank=HOLLOW)
         if value is None:
             continue
         text = unicodedata.normalize("NFKC", value)
-        if field == "title" and source.has_transcribed_roles:
-            role = fields.raw[field].get("role_as_written")
+        if field == "title":
+            role = fields.raw[field].get("role_as_written") if source.has_transcribed_roles else value
+            supplier = (fields.raw.get(SUPPLIER_NAME[0]) or {}).get("value")
             if role is None:
                 invalid.append(f"职务（Title）只写“{value}”，未见职务")
             elif not isinstance(role, str) or not role.strip() or compact(role) not in compact(value):
-                unknown.append(f"Title 原文“{value}”中可辨识的职务")
+                fields.unknown.append(f"Title 原文“{value}”中可辨识的职务")
+            elif supplier and _only_company_words(role, supplier):
+                source.note(SUPPLIER_NAME[0], supplier)
+                fields.unknown.append(f"职务栏“{value}”只见公司名称中的字词，未能确认职务")
         if field == "phone" and len(re.sub(r"\D", "", text)) < 7:
             invalid.append(f"电话号码“{value}”格式不合法")
         elif field == "email" and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}", text.strip()):
             invalid.append(f"电子邮箱“{value}”格式不合法")
         elif field == "signed_date" and not SIGNED_DATE.search(text):
-            unknown.append(f"签署日期“{value}”是否为日期")
+            fields.unknown.append(f"签署日期“{value}”是否为日期")
         contact.append(f"{words.split('（')[0]}{value}")
-    incomplete = [*(_stated(fields, item) for item in failed[decided_failed:]), *invalid]
-    unclear = unknown[decided_unknown:]
-    del failed[decided_failed:], unknown[decided_unknown:]
-    fields.issues.clear()  # The contact block is advisory; it never becomes a required correction.
+    incomplete = [*(_stated(fields, item) for item in fields.failed), *invalid]
+    unclear = fields.unknown
+    fields = FormFields(fields.raw, source.note)
     notes = []
     if incomplete:
         notes.append("另：签署区联系信息不完整：" + "、".join(incomplete) + "，请补全（不影响本条结论）")
@@ -487,24 +514,21 @@ def _endorsement(source: WarrantFacts, policy: Endorsement) -> ClauseProof:
             fields.issue(name, label, False, f"{label}未见手写签名")
         elif signed is None:
             fields.issue(name, label, None, f"{label}是否手写")
-    # A signature proved not handwritten ends the clause; the seal is not read, so the points do not cover it.
-    complete = not failed
-    if complete:
-        try:
-            seen = source.seal()
-        except ReadAbort as stop:
-            if stop.decision == Decision.ERR:
-                errors.append(stop.message)
-            elif stop.decision != Decision.UNABLE:
-                raise
-            seen = None
-        if seen is False:
-            fields.issue(*policy.seal, False, _NO_SEAL)
-        elif seen is None:
-            fields.issue(*policy.seal, None, "原件上是否有印章")
+    try:
+        seen = source.seal()
+    except ReadAbort as stop:
+        if stop.decision == Decision.ERR:
+            errors.append(stop.message)
+        elif stop.decision != Decision.UNABLE:
+            raise
+        seen = None
+    if seen is False:
+        fields.issue(*policy.seal, False, _NO_SEAL)
+    elif seen is None:
+        fields.issue(*policy.seal, None, "原件上是否有印章")
     extra = "".join(f"{note}。" for note in notes)
     if errors:
-        defect = "；已证实：" + "；".join(failed) if failed else ""
+        defect = "；已证实：" + "；".join(fields.failed) if fields.failed else ""
         raise ClauseReadError("；".join(dict.fromkeys(message.rstrip("。") for message in errors)) + defect + "。" + extra, source.reads.evidence, priority="P1")
     written = f"，签署区{'、'.join(contact)}" if contact else ""
     return field_requirements(
@@ -512,7 +536,6 @@ def _endorsement(source: WarrantFacts, policy: Endorsement) -> ClauseProof:
         source,
         f"零件提交保证书有供方代表手写签字和印章{written}。",
         tuple(notes),
-        extra=() if complete else (seal_unchecked(),),
     )
 
 
@@ -695,6 +718,17 @@ def _results(source: WarrantFacts, policy: WarrantResults) -> ClauseProof:
     return proof(source, outcomes, passed="提交结果区四项结果均已勾选或取值，结论勾选“是”，结果中没有不合格项。")
 
 
+def _name_forms(value: str) -> set[str]:
+    """Compare complete printed alternatives, including a declared abbreviation."""
+    alias = re.fullmatch(r"(.+?)\s*[（(]\s*(?:简称|又称|别名|亦称|aka)\s*[:：]?\s*([^()（）]+)[)）]", value.strip(), re.I)
+    if alias:
+        return {compact(alias[1]), compact(alias[2])}
+    parts = [part.strip() for part in re.split(r"[/／\n]|\s+[|]\s+", value) if part.strip()]
+    if len(parts) == 2 and sum(bool(re.search(r"[一-鿿]", part)) for part in parts) == 1 and any(re.fullmatch(r"[A-Za-z][A-Za-z -]{2,}", part) for part in parts):
+        return {compact(part) for part in parts}
+    return {compact(value)}
+
+
 def _control_plan(source: WarrantFacts, policy: PartIdentity) -> ClauseProof:
     plans, unavailable_plan = registered_counterparts(source.batch, source.audit_file.audit_id, policy.counterpart)
     if not plans:
@@ -752,9 +786,11 @@ def _control_plan(source: WarrantFacts, policy: PartIdentity) -> ClauseProof:
                 cite,
             ):
                 identified = unique(header["number"], _identity, "零件号", document, cite)
+                wrong_part = False
                 if identified is not None and number is not None:
                     theirs, where, actual = identified
                     if _identity(number) != _identity(theirs):
+                        wrong_part = True
                         message = f"客户零件号“{number}”与{where}零件号“{theirs}”不一致"
                         basis = original_receipts(source, source.sources_for("customer_part_number"))
                         if actual is not None and actual.file_version_id != source.original.file_version_id and written_in(theirs, actual):
@@ -778,19 +814,14 @@ def _control_plan(source: WarrantFacts, policy: PartIdentity) -> ClauseProof:
                 if named is None or name is None:
                     continue
                 title, at, actual = named
-                ours, other = compact(name), compact(title)
-
-                # Compare complete printed alternatives. Never discard differentiating letters or numbers.
-                def alternatives(value: str) -> set[str]:
-                    parts = [part.strip() for part in re.split(r"[/／\n]|\s+[|]\s+", value) if part.strip()]
-                    if len(parts) == 2 and sum(bool(re.search(r"[一-鿿]", part)) for part in parts) == 1 and any(re.fullmatch(r"[A-Za-z][A-Za-z -]{2,}", part) for part in parts):
-                        return {compact(part) for part in parts}
-                    return {compact(value)}
-
-                if ours == other or alternatives(name) & alternatives(title):
+                ours, other = _name_forms(name), _name_forms(title)
+                if ours & other:
                     matched.append(f"零件名称“{name}”与{at}“{title}”一致")
-                elif ours in other or other in ours:
-                    unsure.append(f"零件名称“{name}”与{at}“{title}”字面不同、一方包含另一方，是否属简称扩展")
+                elif wrong_part or any(one in two or two in one or bool(re.search("[一-鿿]", one)) != bool(re.search("[一-鿿]", two)) for one in ours for two in other):
+                    first = original_receipts(source, source.sources_for("part_name"))
+                    pair = (*first, actual) if actual is not None else first
+                    reason = ("请先核对客户零件号错配，再确认" if wrong_part else "请确认") + f"零件名称“{name}”与{at}“{title}”是否同义或属简称扩展。"
+                    outcomes.append(Undetermined(gap=UnreadGap(point_id=occurrence("part_name", pair), scope_label="零件名称", reason=reason, sources=pair)))
                 else:
                     message = f"零件名称“{name}”与{at}“{title}”不一致"
                     first = original_receipts(source, source.sources_for("part_name"))
@@ -848,7 +879,7 @@ def prove_submission(plan: Submission, doc: Original, batch: GroupContextInput, 
     match plan:
         case SubmissionIdentity():
             required = (*plan.required, plan.exclusive, plan.weight, *plan.when_present, plan.explanation)
-            if dict(plan.required) != IDENTITY or plan.when_present != (ORDER, TOOLING):
+            if dict(plan.required) != IDENTITY or plan.when_present != (ORDER, TOOLING) or plan.initial_submission != REASON or _INITIAL_EXEMPTION not in rule:
                 raise ClauseReadError("保证书身份及条件字段不完整。", None)
         case SubmissionParties():
             required = (plan.supplier, plan.supplier_name, plan.customer_area, *plan.required, plan.exclusive, plan.declaration)

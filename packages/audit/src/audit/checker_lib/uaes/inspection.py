@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import math
 import re
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,12 +22,14 @@ from audit.checker_lib.uaes.resources.inspection import CUSTOMER_MARKERS, OK_VAL
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell_text, filled_cells, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import picture_png
 from audit.contracts import EvidenceSource, GroupContextInput
+from audit.engine.checkers.dimension_measurement_policy import comparable_unit, comparison_range, in_unit, normalize_comparisons, quantity_unit
 from audit.engine.rule_engine import Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import ExcelRange, ModelObservation
+from audit.proofs import NumericInterval
 from audit.tools.batch import version_of
-from audit.tools.compare import Interval, compact
+from audit.tools.compare import compact
 from audit.tools.read import evidence_source
 from audit.tools.visual import transcribe, visual_frame
 
@@ -39,91 +41,98 @@ def unfilled(value: Any) -> bool:
     return isinstance(value, str) and unicodedata.normalize("NFKC", value).strip() == "/"
 
 
-_GEOMETRIC = ("◎", "⊥", "○", "⌖", "∥", "//", "⌒", "⌓", "↗", "⏥", "⌯", "▱")
+_DATUM = r"[丨|]?\s*[A-Z](?:[\s\-丨|]*[A-Z])*"
+_ZONE = re.compile(rf"(?P<symbol>//|[◎⊥○⌖∥⌒⌓↗⏥⌯▱])?\s*[ΦφØø]?\s*(?P<limit>{_NUMBER})\s*(?P<datum>{_DATUM})?")
 
 
 def numeric_text(value: Any) -> str:
     text = unicodedata.normalize("NFKC", "" if value is None else str(value))
-    return text.replace("〈", "<").replace("〉", ">").replace("≦", "≤").replace("≧", "≥")
+    return normalize_comparisons(text)
 
 
-def limits(requirement: Any) -> Interval | None:
-    """The range a requirement as written on the report allows; None when it states no readable range."""
-    if isinstance(requirement, (int, float)):
+def _closed(lower: Decimal, upper: Decimal, unit: str = "原值") -> NumericInterval | None:
+    return NumericInterval(unit=unit, lower=lower, upper=upper) if lower <= upper else None
+
+
+# A property symbol may contain digits (Rp0.2). Only the comparison carries the limit.
+_PROPERTY = re.compile(r"^(?:[A-Z][a-z]?|[一-龥]+(?:[力度率]|\s*\([A-Za-z]+\d*(?:\.\d+)?\)))\s*(?=[<≤>≥])")
+
+
+def limits(requirement: Any) -> NumericInterval | None:
+    """Read the whole requirement in its written unit, without borrowing an adjacent standard."""
+    if not isinstance(requirement, str):
         return None
     text = numeric_text(requirement).strip()
-    match = re.search(rf"[(]\s*({_NUMBER})\s*[-~～]\s*({_NUMBER})\s*[)]", text)
-    if match and not re.search(r"[±]", text):
-        return Interval(float(match.group(1)), float(match.group(2)))
-    comparator = rf"(≤|<=|<|≥|>=|>)\s*({_NUMBER})"
-    terms = list(re.finditer(comparator, text))
-    if terms:
-        # Consume the whole expression. In particular, do not take the first half of a disjunction as a limit.
-        prefix = text[: terms[0].start()].strip().rstrip(":").strip().casefold()
-        if prefix not in {"", "要求", "requirement"} or text[terms[-1].end() :].strip() not in {"", "%", "°"}:
+    if re.search("[<≤>≥]", text):
+        expr, unit = quantity_unit(text)
+        if comparable_unit(unit, "", set())[1]:
             return None
-        if any(not re.fullmatch(r"\s*(?:且|并且|和|and|[,，;；&])\s*", text[a.end() : b.start()], re.I) for a, b in zip(terms, terms[1:])):
-            return None
-        lower, upper = (-math.inf, False), (math.inf, False)
-        for term in terms:
-            sign, value = term[1], float(term[2])
-            if sign in ("<", "<=", "≤"):
-                upper = min(upper, (value, sign == "<"), key=lambda bound: (bound[0], not bound[1]))
-            else:
-                lower = max(lower, (value, sign == ">"))
-        if lower[0] > upper[0] or lower[0] == upper[0] and (lower[1] or upper[1]):
-            return None
-        return Interval(lower[0], upper[0], lower[1], upper[1])
-    if any(text.startswith(symbol) for symbol in _GEOMETRIC):
-        match = re.match(rf"^\D*?({_NUMBER})", text)
-        return Interval(0.0, float(match.group(1))) if match else None
-    match = re.match(rf"^R[az]\s*max\s*({_NUMBER})", text, re.I)
+        expr = re.sub(r"^(?:要求|requirement)\s*:?\s*", "", expr, flags=re.I)
+        if unit:
+            expr = _PROPERTY.sub("", expr)
+        return comparison_range(expr, unit or "原值")
+    body, unit = quantity_unit(text)
+    match = re.fullmatch(rf"(?:[A-Z][a-z]?|其他)?\s*\(\s*({_NUMBER})\s*[-~～]\s*({_NUMBER})\s*\)", body)
+    if match and not comparable_unit(unit, "", set())[1]:
+        low, high = map(Decimal, match.groups())
+        return NumericInterval(unit=unit or "原值", lower=low, upper=high) if low <= high else None
+    # A zone needs a geometric symbol or datum letters. A single capital M can be a datum.
+    if unit not in {"mm", "μm", "um", "毫米", "微米"}:
+        body, unit = text, ""
+    match = _ZONE.fullmatch(body)
+    if match and (match["symbol"] or match["datum"]):
+        return _closed(Decimal(0), Decimal(match["limit"]), unit or "原值")
+    match = re.fullmatch(rf"(?i:R[az]\s*max)\s*({_NUMBER})\s*(?:{_DATUM})?", body)
     if match:
-        return Interval(0.0, float(match.group(1)))
-    # A tolerance value followed by datum letters ("Φ0.1A-B G", "0.1MA-BC", "0.15 丨K") is a geometric tolerance zone.
-    match = re.fullmatch(rf"[ΦφØø]?\s*({_NUMBER})\s*[丨|]?\s*([A-Z](?:[\s\-丨|]*[A-Z])*)", text)
-    if match:
-        return Interval(0.0, float(match.group(1)))
+        return _closed(Decimal(0), Decimal(match.group(1)), unit or "原值")
     body = re.sub(r"^\*?\s*(?:\d+\s*[*xX×]\s*)?[ΦφØøR]?\s*", "", text)
     body = re.sub(r"\s*\*\s*\d+(?:\.\d+)?\s*°\s*$", "", body).strip()
     match = re.fullmatch(rf"({_NUMBER})\s*±\s*({_NUMBER})", body)
     if match:
-        nominal, tolerance = float(match.group(1)), abs(float(match.group(2)))
-        return Interval(nominal - tolerance, nominal + tolerance)
+        nominal, tolerance = Decimal(match.group(1)), abs(Decimal(match.group(2)))
+        return _closed(nominal - tolerance, nominal + tolerance)
     match = re.fullmatch(rf"(\d+(?:\.\d+)?)\s*({_NUMBER})\s*/\s*({_NUMBER})", body)
     if match:
-        nominal, first, second = (float(item) for item in match.groups())
-        return Interval(nominal + min(first, second), nominal + max(first, second))
+        nominal, first, second = (Decimal(item) for item in match.groups())
+        return _closed(nominal + min(first, second), nominal + max(first, second))
     match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*\+\s*(\d+(?:\.\d+)?)", body)
     if match:
-        nominal, tolerance = float(match.group(1)), float(match.group(2))
-        return Interval(nominal, nominal + tolerance)
+        nominal, tolerance = Decimal(match.group(1)), Decimal(match.group(2))
+        return _closed(nominal, nominal + tolerance)
     return None
 
 
-def bare(requirement: Any) -> bool:
+def bare_nominal(requirement: Any) -> Decimal | None:
     """A nominal written without any tolerance ("49.2", "40°", "6"): the report states no interval for it."""
-    if isinstance(requirement, (int, float)):
-        return True
-    return bool(re.fullmatch(rf"[ΦφØøR]?\s*{_NUMBER}\s*°?", numeric_text(requirement).strip()))
+    if type(requirement) in (int, float):
+        return Decimal(str(requirement))
+    match = re.fullmatch(rf"[ΦφØøR]?\s*({_NUMBER})\s*°?", numeric_text(requirement).strip())
+    return Decimal(match[1]) if match else None
 
 
-def reading(value: Any, number_format: str, percent: bool) -> tuple[float, float] | None:
+def reading(value: Any, number_format: str, unit: str) -> NumericInterval | None:
+    """An unqualified number uses the column's unit. Preserve the open end of a reported limit."""
     if isinstance(value, bool) or value is None:
         return None
+    target = "" if unit == "原值" else unit
     if isinstance(value, (int, float)):
-        number = float(value) * (100 if percent and "%" in number_format else 1)
-        return number, number
-    text = numeric_text(value).strip().rstrip("%").strip()
-    if re.fullmatch(_NUMBER, text):
-        return float(text), float(text)
-    match = re.fullmatch(rf"(≤|<=|<)\s*({_NUMBER})", text)
-    if match:
-        return -math.inf, float(match.group(2))
-    match = re.fullmatch(rf"(≥|>=|>)\s*({_NUMBER})", text)
-    if match:
-        return float(match.group(2)), math.inf
-    return None
+        actual_unit = "%" if "%" in number_format else ""
+        number = Decimal(str(value)) * (100 if actual_unit else 1)
+        sign = ""
+    else:
+        body, actual_unit = quantity_unit(numeric_text(value).strip())
+        match = re.fullmatch(rf"(≤|<=|<|≥|>=|>)?\s*({_NUMBER})", body)
+        if not match:
+            return None
+        sign, number = match[1] or "", Decimal(match[2])
+    if actual_unit and (not target or comparable_unit(target, "", {actual_unit})[1]):
+        return None
+    number = in_unit(number, actual_unit, target)
+    if sign in ("≤", "<=", "<"):
+        return NumericInterval(unit=unit, upper=number, upper_inclusive=sign != "<")
+    if sign:
+        return NumericInterval(unit=unit, lower=number, lower_inclusive=sign != ">")
+    return NumericInterval(unit=unit, lower=number, upper=number)
 
 
 @dataclass

@@ -18,7 +18,12 @@ from audit.proofs import (
 )
 
 
-@clause("SCL:1", title="物料字段、表头字段与签署闭环", formats=FORMATS, obligations=SignedHeader(fields=tuple(HEADER_FIELDS), signatures=MappingProxyType(SIGNATURES)))
+@clause(
+    "SCL:1",
+    title="物料字段、表头字段与签署闭环",
+    formats=FORMATS,
+    obligations=SignedHeader(fields=tuple(HEADER_FIELDS), signatures=MappingProxyType(SIGNATURES), customer_signature="客户签署栏有手写签字（含电子手写签名图层），打印体姓名不算签字"),
+)
 def required_fields_and_marks() -> None:
     return None
 

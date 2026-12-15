@@ -19,7 +19,7 @@ def _parts(row: EachRow) -> DetailRows:
     return DetailRows(row, ("", "/", "-", "—", "na"), (), spanning_notes=("注：", "注:", "note:", "签字", "signature"))
 
 
-_LAYOUT = DetailTableLayout(PpapDocumentType.SUB_SUPPLIER_LIST, "材料、产品及分供方清单", SUPPLIER_SHEETS, tuple(SUPPLIER_ALIASES.items()), SUPPLIER_EXCLUDE, header_rows=20)
+_LAYOUT = DetailTableLayout(PpapDocumentType.SUB_SUPPLIER_LIST, "材料、产品及分供方清单", SUPPLIER_SHEETS, tuple(SUPPLIER_ALIASES.items()), SUPPLIER_EXCLUDE, header_rows=20, fallback_header_hits=2)
 
 
 _STRUCTURE = StructuralPrerequisite(sheet_clause_id="N08:1", table_clause_id="N08:1", table_columns=("零件号", "单件重量"), rows_clause_id="N08:1")

@@ -74,6 +74,37 @@ def test_unsubmitted_and_unread_sources_are_not_equivalent(tmp_path):
     assert reciprocal_coverage(source, GroupContextInput(by_audit_id={unresolved.audit_id: unresolved})).status == "UNABLE"
 
 
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+def test_scl_unread_table_does_not_hide_a_missing_signature_in_the_pdf(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    import fitz
+
+    path = tmp_path / "signatures.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=340, height=160)
+        page.draw_rect((20, 60, 320, 61), color=None, fill=(0, 0, 0))
+        for x, label in ((20, "Approvedby"), (120, "Checkedby"), (220, "Preparedby")):
+            page.draw_rect((x, 120, x + 100, 140), color=None, fill=(0.9, 0.9, 0.9))
+            page.insert_text((x + 4, 134), label)
+        pdf.save(path)
+
+    def read(*, images, prompt, response_schema):
+        # Only the approval cell bears the seal. Neither of the other signatures can fill the preparer's cell.
+        assert len(images) == 1 and sum(label in prompt for label in ("Approvedby", "Checkedby", "Preparedby")) == 1
+        return {key: ("Approvedby" in prompt if key == "stamp" else "Preparedby" not in prompt) for key in response_schema["schema"]["properties"]}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.tables.table_view", lambda *args: nullcontext((None, None, "未定位表格")))
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.can_observe_images", lambda: True)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", read)
+    item = required_fields_and_marks(path)
+    assert item.status == "NG", item.suggestions
+    points = item.proof.proof_points()
+    assert any(isinstance(p, UnreadGap) and "表头" in p.scope_label for p in points)
+    (missing,) = (p for p in points if isinstance(p, ScopeDefect))
+    assert "编制" in missing.requirement and missing.sources[0].locator.region == (220, 61, 320, 140)
+
+
 def test_mixed_ids_cannot_prove_presence_for_the_whole_batch(tmp_path):
     source = submitted(tmp_path, [["Valve-81", "1", "行程", "25±0.3", "CC"], ["Valve-82", None, "长度", "11±1", None], ["Valve-81", "3", "宽度", "5±1", "SC"]])
     result = required_record_fields(source)
@@ -98,6 +129,27 @@ def test_a_master_list_of_many_part_numbers_is_asked_briefly_and_stays_unable(tm
     assert result.status == "UNABLE"
     (question,) = result.fact_questions
     assert question.prompt.startswith("清单按零件号分开读到") and "Valve-007的1行（第10行）都填了；另有112个零件号的行。" in question.prompt
+
+
+def test_body_code_is_a_part_column_even_when_the_cover_has_no_number(tmp_path):
+    source = submitted(tmp_path, [["Valve-81", "1", "行程", "25±0.3", "CC"]], ("Code", "编号", "特性名称", "规格/公差", "分类"))
+    item = required_record_fields(source)
+    assert item.status == "PASS" and "按本件号Valve-81过滤" in item.suggestions
+
+
+def test_missing_tolerance_column_keeps_process_rows_and_checks_their_numbers(tmp_path):
+    source = submitted(tmp_path, [["Valve-81", "1", "行程", None, "CC"], ["Valve-81", None, None, "温度", "SC"]], ("零件号", "编号", "产品特殊特性", "过程特殊特性", "分类"))
+    item = required_record_fields(source)
+    assert "参与判定2行" in item.suggestions
+    points = checked_proof(item, source.name).proof_points()
+    assert [p.point_id for p in points if isinstance(p, ScopeDefect)] == ["column:特性及公差"]
+    assert [p.source.locator.cell for p in points if isinstance(p, TargetDefect)] == ["B4"]
+
+
+def test_revision_caption_is_not_an_extra_numbered_feature(tmp_path):
+    source = submitted(tmp_path, [["Valve-81", "1", "行程", "25±0.3", "CC"], [None, 1, "首版", "2026/06/01", "A"], [None, "序号", "改版理由", "日期", "版本"]])
+    item = required_record_fields(source)
+    assert item.status == "PASS" and "参与判定1行" in item.suggestions
 
 
 def test_one_part_number_with_blank_rows_is_not_asked_as_a_mixed_list(tmp_path):

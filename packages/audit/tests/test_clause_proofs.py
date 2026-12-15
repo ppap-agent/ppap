@@ -17,6 +17,7 @@ from audit.proofs import (
     Met,
     NonEmptyExpect,
     NotApplicable,
+    NumericInterval,
     ReadScope,
     RelationCriterion,
     RuleGap,
@@ -36,6 +37,13 @@ from pydantic import ValidationError
 
 RULE = "结果必须填写有效值。"
 VERSIONS = {"target", "reference"}
+
+
+@pytest.mark.parametrize(("lo", "hi", "expected"), [(9, 9, True), (10, 10, False), (9, 10, None), (6, 8, None), (6, 7, False)])
+def test_measurement_must_be_wholly_in_or_wholly_out_to_decide(lo, hi, expected):
+    allowed = BoundsCriterion(unit="N", lower=Decimal(8), upper=Decimal(10), upper_inclusive=False)
+    assert allowed.holds(NumericInterval(unit="N", lower=Decimal(lo), upper=Decimal(hi))) is expected
+    assert allowed.holds(NumericInterval(unit="kg", lower=Decimal(lo), upper=Decimal(hi))) is None
 
 
 def cell(excerpt, *, version="target", address="A1", kind="structure"):
@@ -145,8 +153,12 @@ def test_a_and_b_or_c_and_scope_coverage():
     assert (defect.scope.total, defect.scope.checked) == (3, 3)
     assert defect.sources == (cell("", address="B1"), cell("", address="C1"))
     assert check_proof(rejected).ok
-    mixed = proof_all(bad_a, open_branch, notes=("需复核剩余备选项",))
+    mixed = proof_all(bad_a, open_branch, scope=ReadScope(total=1, checked=1), notes=("需复核剩余备选项",))
     assert mixed.status == "NG" and mixed.proof_points() == (*bad_a.proof_points(), gap)
+    assert mixed.scope.unread == (gap,) and not mixed.scope.is_complete
+    with_exemption = proof_all(mixed, ClauseProof(outcomes=(NotApplicable(basis="无对应图纸"),)))
+    assert with_exemption.status == "NG" and "无对应图纸" in with_exemption.derive_reason()
+    assert with_exemption.proof_points() == mixed.proof_points()
     assert "原件字迹模糊" in mixed.derive_reason()
     assert mixed.derive_reason().endswith("需复核剩余备选项。")
 
@@ -936,3 +948,19 @@ def test_numeric_violation_cannot_supply_a_different_display_string():
     assert _actual_matches_source(point, "2")
     changed = point.model_copy(update={"actual": "2.0000mm"})
     assert not _actual_matches_source(changed, "2")
+
+
+def test_from_points_counts_only_determined_outcomes_as_checked():
+    from audit.contracts import proof_result_fields
+
+    source = cell("checked")
+    blocked = BlockedGap(point_id="list-header", dependency_clause_id="SCL:2", dependency_point_id="list-columns", sources=(source,))
+    unread = UnreadGap(point_id="signatures", scope_label="签署", reason="未读到印章", sources=(source,))
+
+    with_blocked = ClauseProof.from_points((Undetermined(gap=blocked), Met(witnesses=(source,))), (source,))
+    assert with_blocked.scope is not None and not with_blocked.scope.is_complete
+    assert proof_result_fields(with_blocked, source_format="xlsx", clause_id="SCL:1")["scope"] == {"total": 2, "checked": 1, "unknown": 1}
+
+    with_unread = ClauseProof.from_points((Undetermined(gap=unread), Met(witnesses=(source,))), (source,))
+    assert with_unread.scope is not None and not with_unread.scope.is_complete and with_unread.scope.unread == (unread,)
+    assert proof_result_fields(with_unread, source_format="xlsx", clause_id="SCL:1")["scope"] == {"total": 2, "checked": 1, "unknown": 1}

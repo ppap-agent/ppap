@@ -1,6 +1,6 @@
 """The actual rejection column, approval route and the selected part's deviation list."""
 
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 from audit.checker_core import ProofChecker
@@ -74,26 +74,34 @@ def test_confirmed_rejection_survives_another_missing_category(tmp_path):
     assert [s.locator.cell for s in veto.sources] == ["D5"]
 
 
-@pytest.mark.parametrize(("answer", "expected"), [(True, "NG"), (None, "UNABLE")])
-def test_coloured_reject_cell_requires_located_visual_fact(tmp_path, monkeypatch, answer, expected):
+@pytest.mark.parametrize(("answer", "unreadable", "expected"), [(True, False, "NG"), (None, False, "UNABLE"), (None, True, "NG")])
+def test_coloured_reject_cell_requires_located_visual_fact(tmp_path, monkeypatch, answer, unreadable, expected):
+    from audit.engine.checkers.ocr_visual_facts import note_unreadable
+
     book = Workbook()
     sheet = cover(book, "完全认可")
     sheet["D5"].fill = PatternFill("solid", fgColor="FF8080")
+    book.create_sheet("附件")
 
-    def marks(item, fields, witness, **kwargs):
+    def marks(item, fields, witness, *, region, **kwargs):
+        if unreadable:
+            note_unreadable(fields)
+            return dict.fromkeys(fields)
         observed_fields_map = {key: answer if key == "材料" else False for key in fields}
         for key, value in observed_fields_map.items():
-            witness(
-                {"kind": "xlsx_cell", "sheet": "封面", "cell": "D5", "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"}, "材料否决栏", visual=True
-            )
+            if value is not None and region is not None:
+                witness({**region.model_dump(), "fact": key, "observed_value": value, "coverage": "complete"}, f"{key}否决栏", visual=True)
         return observed_fields_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", marks)
     result = clause_1(save(book, tmp_path / "认可.xlsx"))
     assert result.status == expected
-    assert any(s.kind == "visual" for s in result.evidence.sources)
+    assert any(s.kind == "visual" and s.locator.sheet == "封面" for s in result.evidence.sources)
     if answer:
         assert "材料有否决标记" in result.suggestions
+    if unreadable:
+        assert "人工复核" in result.suggestions and "材料有否决标记" not in result.suggestions
+        assert len(verified(result, tmp_path / "认可.xlsx").proof_points()) == 4
 
 
 @pytest.mark.parametrize("other", [False, None])
@@ -102,8 +110,8 @@ def test_veto_stops_before_reading_the_approval_route(tmp_path, monkeypatch, oth
     sheet = cover(book, "完全认可")
     sheet["D5"].fill = PatternFill("solid", fgColor="FF8080")
 
-    def marks(item, fields, witness, **kwargs):
-        witness({"kind": "xlsx_cell", "sheet": "封面", "cell": "D5", "fact": "材料", "coverage": "complete", "observed_value": True}, "材料否决栏", visual=True)
+    def marks(item, fields, witness, *, region, **kwargs):
+        witness({**region.model_dump(), "fact": "材料", "coverage": "complete", "observed_value": True}, "材料否决栏", visual=True)
         return {key: True if key == "材料" else other for key in fields}
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", marks)
@@ -275,9 +283,8 @@ def test_independent_deadline_and_list_obligations(tmp_path, monkeypatch, has_de
     result = clause_1(save(book, tmp_path / "工程认可.xlsx"))
 
     assert result.status == ("PASS" if has_deadline and has_list else "NG")
-    # A proved missing deadline ends the clause before the list is looked for.
     points = verified(result, tmp_path / "工程认可.xlsx").proof_points()
-    assert any(isinstance(point, SupplyDefect) for point in points) is (has_deadline and not has_list)
+    assert any(isinstance(point, SupplyDefect) for point in points) is (not has_list)
     fields = [point for point in points if point.point_id == "deadline"]
     assert len(fields) == (0 if has_deadline else 1)
     if not has_deadline:
@@ -289,7 +296,7 @@ def test_independent_deadline_and_list_obligations(tmp_path, monkeypatch, has_de
         assert point.sources[0].locator.cell == "A9"
 
 
-def test_missing_deadline_stops_before_the_expired_list(tmp_path, monkeypatch):
+def test_missing_deadline_does_not_hide_expired_list_entries(tmp_path, monkeypatch):
     book = Workbook()
     cover(book, "偏差认可")
     deviation(book, "偏差清单", "P1", "2001-01-01")
@@ -298,22 +305,78 @@ def test_missing_deadline_stops_before_the_expired_list(tmp_path, monkeypatch):
     result = clause_1(save(book, tmp_path / "工程认可.xlsx"))
 
     assert result.status == "NG"
-    assert "缺期限" in result.suggestions and "2001-01-01" not in result.suggestions
-    (point,) = verified(result, tmp_path / "工程认可.xlsx").proof_points()
-    assert isinstance(point, ScopeDefect)
-    assert (point.point_id, point.sources[0].locator.cell) == ("deadline", "A9")
-    assert all(source.locator.sheet != "偏差清单" for source in result.evidence.sources)
+    points = verified(result, tmp_path / "工程认可.xlsx").proof_points()
+    assert {point.sources[0].locator.cell for point in points if isinstance(point, ScopeDefect)} == {"A9", "D4", "D5"}
+
+
+@pytest.mark.parametrize(("today", "expired"), [(date(2024, 1, 1), 0), (date(2024, 1, 5), 1), (date(2024, 1, 22), 2)])
+def test_joint_list_shared_validity_and_commitment_are_checked_independently(tmp_path, monkeypatch, today, expired):
+    book = Workbook()
+    cover(book, "部分项目超差，本次予以条件认可，须在2024/1/5前完成整改，预计整改时间2024/1/2。")
+    deviation(book, "偏差清单", "P2/P1", "24.1.22")
+    sheet = book["偏差清单"]
+    sheet["B2"] = "外壳 / 壳体"
+    sheet.append(["尺寸Y", "认可", "需要"])
+    sheet.merge_cells("D4:D5")
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", lambda remarks, promise: "current_commitment")
+    path = save(book, tmp_path / "认可.xlsx")
+    result = clause_1(path, GroupContextInput(audit_at=datetime.combine(today, datetime.min.time())))
+    points = verified(result, path).proof_points()
+    assert result.status == "NG"
+    assert len(points) == 1 + expired
+    by_id = {point.point_id: point for point in points}
+    conflict = by_id["deadline-agreement"]
+    assert isinstance(conflict, ScopeDefect)
+    assert [s.locator.cell for s in conflict.sources] == ["A9", "D4"]
+    assert ("cover-validity" in by_id) is (expired >= 1)
+    assert any(key.startswith("list-validity") for key in by_id) is (expired == 2)
+
+
+@pytest.mark.parametrize(("labels", "shared", "extra"), [("壳体/外壳", True, ""), ("外壳/壳体", False, ""), ("外壳/壳体", True, "；临时偏差至2099-12-31")])
+def test_joint_list_cannot_pair_different_parts_or_borrow_another_rows_date(tmp_path, monkeypatch, labels, shared, extra):
+    book = Workbook()
+    cover(book, "偏差认可，截止2099-12-31")
+    deviation(book, "偏差清单", "P2/P1", "2001-01-01" + extra)
+    sheet = book["偏差清单"]
+    sheet["B2"] = labels
+    sheet.append(["尺寸Y", "认可", "需要", "临时偏差至2099-12-31"])
+    if shared:
+        sheet.merge_cells("D4:D5")
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", lambda remarks, promise: "current_commitment")
+    path = save(book, tmp_path / "认可.xlsx")
+    result = clause_1(path)
+    assert result.status == "UNABLE"
+    (gap,) = verified(result, path).proof_points()
+    assert isinstance(gap, UnreadGap)
+
+
+def test_unresolved_scope_of_a_deviation_cannot_trigger_a_demand_for_a_new_list(tmp_path, monkeypatch):
+    book = Workbook()
+    cover(book, "本次完全认可。附件另述尺寸超差，所属批次待核。")
+    facts = [
+        RemarkFact(kind="full_approval", assertion="affirmed", scope="current_approval", quote="本次完全认可"),
+        RemarkFact(kind="out_of_tolerance", assertion="affirmed", scope="unclear", quote="附件另述尺寸超差，所属批次待核"),
+    ]
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", lambda _: facts)
+    path = save(book, tmp_path / "认可.xlsx")
+    result = clause_1(path)
+    assert result.status == "UNABLE"
+    (gap,) = verified(result, path).proof_points()
+    assert isinstance(gap, UnreadGap)
 
 
 @pytest.mark.parametrize(
-    ("leader", "approved", "order_gap"),
+    ("leader", "approved", "order_issue"),
     [
-        (("张三", None), date(2024, 6, 20), True),
-        (("", date(2024, 6, 1)), date(2024, 6, 1), False),  # 审核 after 批准 is read but not listed.
-        (("", date(2024, 6, 1)), date(2024, 6, 20), False),
+        (("张三", None), date(2024, 6, 20), UnreadGap),
+        (("张三", None), date(2024, 6, 1), ScopeDefect),
+        (("", date(2024, 6, 1)), date(2024, 6, 1), ScopeDefect),
+        (("", date(2024, 6, 1)), date(2024, 6, 20), type(None)),
     ],
 )
-def test_full_approval_sign_off_preserves_an_unread_order(tmp_path, monkeypatch, leader, approved, order_gap):
+def test_sign_off_gap_keeps_independent_date_order_evidence(tmp_path, monkeypatch, leader, approved, order_issue):
     book = Workbook()
     cover(book, "完全认可")
 
@@ -328,7 +391,7 @@ def test_full_approval_sign_off_preserves_an_unread_order(tmp_path, monkeypatch,
     proof = verified(result, tmp_path / "认可.xlsx")
     points = {point.point_id: point for point in proof.proof_points()}
     assert isinstance(points["sign-off:组长"], ScopeDefect)
-    assert isinstance(points.get("sign-off-order"), UnreadGap) is order_gap
+    assert isinstance(points.get("sign-off-order"), order_issue)
     assert any(isinstance(outcome, NotApplicable) for outcome in proof.outcomes)
 
 
@@ -434,18 +497,29 @@ def test_pdf_cover_transcription_binds_each_field_to_its_own_observation(tmp_pat
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    import fitz
     from audit.checker_lib.uaes.evidence import OriginalReads
     from audit.engine.runtime import bind_runtime
 
     original = Original("target", tmp_path / "cover.pdf")
+    with fitz.open() as doc:
+        page = doc.new_page(width=250, height=250)
+        page.insert_text((120, 35), "否决", fontname="china-s")
+        page.insert_text((110, 49), "Reject")
+        page.insert_text((30, 177), "Tryout")
+        for x in (90, 180):
+            page.draw_line((x, 15), (x, 188))
+        for y in (57, 90, 118, 148, 188):
+            page.draw_line((15, y), (188, y))
+        page.draw_polyline([(115, 100), (123, 108), (141, 98)])
+        doc.save(original.path)
     marks = {"尺寸": False, "材料": True, "性能": None, "试装": False}
     roles = {role: {"signed": True, "date": f"2025-03-0{i}"} for i, role in enumerate(ROLES, 1)}
     model = Mock(side_effect=[marks, roles])
     with ExitStack() as opened, bind_runtime(SimpleNamespace(read_ocr_visual_facts=model)):
         report = ApprovalReport(original, GroupContextInput(), SimpleNamespace(reads=OriginalReads(original)), opened, ())
-        monkeypatch.setattr(report, "rejected", lambda *_: None)
+        monkeypatch.setattr(report, "rejected", lambda *_: report.drawn_reject())
         monkeypatch.setattr(report, "cover_signatures", lambda *_: None)
-        monkeypatch.setattr(report, "page_image", lambda: b"original")
         results, failure = report.read_marks(None, None)
         assert not failure
         assert {k: v.state for k, v in results.items()} == {"尺寸": "absent", "材料": "present", "性能": "unreadable", "试装": "absent"}

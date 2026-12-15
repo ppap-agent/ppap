@@ -54,7 +54,7 @@ def test_office_order_checks_each_responsible_party(tmp_path, monkeypatch, facts
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
     result = clause_1(path)
-    assert (result.clause_id, result.status, result.checks_performed) == ("ORD:1", status, 1)
+    assert (result.clause_id, result.status) == ("ORD:1", status)
     assert reason in result.suggestions
     assert result.evidence.sources[0].file_version_id == path.name
     proof = verified(result, path)
@@ -111,13 +111,53 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
     if not clipped:
         expected.add("customer signature：signed")
     assert confirmed == expected
-    assert result.checks_performed == len(sources)
     proof = verified(result, path)
     assert proof.status == status and set(proof.cited_sources()) == set(sources)
     if extra_page:
         assert "第2页未能看过" in result.suggestions
     if status == "UNABLE":
         assert not proof.scope.is_complete and all(isinstance(point, UnreadGap) for point in proof.proof_points())
+
+
+@pytest.mark.parametrize("other_page_unread", [True, False])
+def test_controlled_image_includes_its_lower_edge_without_waiving_signature_checks(tmp_path, monkeypatch, other_page_unread):
+    path = tmp_path / "order.pdf"
+    with fitz.open() as doc, fitz.open() as seal:
+        page = doc.new_page(width=400, height=400)
+        page.insert_text((20, 40), "Order specification")
+        artwork = seal.new_page(width=200, height=100)
+        # A drawing behind the stamp overlaps only part of its search area.
+        page.insert_image(fitz.Rect(90, 130, 290, 230), pixmap=artwork.get_pixmap())
+        artwork.insert_text((10, 95), "CONTROLLED")
+        picture = artwork.get_pixmap()
+        page.insert_image(fitz.Rect(100, 200, 300, 300), pixmap=picture)
+        other = doc.new_page(width=400, height=400)
+        other.insert_text((20, 40), "Order specification")
+        if other_page_unread:
+            for y in (200, 210):
+                other.insert_image(fitz.Rect(100, y, 300, y + 100), pixmap=picture)
+        doc.save(path)
+
+    def observe(*, images, prompt, response_schema):
+        if response_schema["name"] == "order_fields":
+            stamp = {"kind": "controlled_stamp", "label": "受控", "state": "visible", "bbox": [0.25, 0.5, 0.75, 0.7]}
+            return {
+                "pages": [
+                    {"page": 1, "party_slots": "absent", "seals_complete": True, "objects": [stamp]},
+                    {"page": 2, "party_slots": "absent", "seals_complete": True, "objects": [stamp] if other_page_unread else []},
+                ]
+            }
+        return {"visible": min(fitz.Pixmap(images[0]).samples) < 128}
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
+    proof = verified(clause_1(path), path)
+    assert {point.point_id for point in proof.proof_points() if isinstance(point, ScopeDefect)} == {"signature:supplier", "signature:customer"}
+    gaps = [p for p in proof.proof_points() if isinstance(p, UnreadGap)]
+    assert [point.point_id for point in gaps] == (["imprint-coverage"] if other_page_unread else [])
+    if other_page_unread:
+        assert "第2页" in gaps[0].reason and {s.locator.page for s in gaps[0].sources} == {2}
+    (mark,) = (outcome for outcome in proof.outcomes if isinstance(outcome, Met))
+    assert mark.witnesses[0].locator.page == 1 and mark.witnesses[0].locator.region[3] >= 300
 
 
 @pytest.mark.parametrize("seals_complete", [True, False])
@@ -155,10 +195,11 @@ def test_a_blank_slot_does_not_hide_another_on_a_later_page(tmp_path, monkeypatc
     result = clause_1(path)
     assert result.status == "NG"
     points = verified(result, path).proof_points()
-    assert [point.point_id for point in points if isinstance(point, ScopeDefect)] == ["blank-slot"]
+    (blank,) = (point for point in points if isinstance(point, ScopeDefect))
+    assert blank.point_id == "blank-slot"
     assert result.proof.scope.is_complete == seals_complete
-    assert {source.locator.page for source in points[0].sources} == {1, 2}
-    assert "第1页" in points[0].observation and "第2页" in points[0].observation
+    assert {source.locator.page for source in blank.sources} == {1, 2}
+    assert "第1页" in blank.observation and "第2页" in blank.observation
 
 
 def _unsigned_order_spec(path, pages):

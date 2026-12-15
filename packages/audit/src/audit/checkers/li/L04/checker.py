@@ -23,7 +23,7 @@ _LAYOUT = DetailTableLayout(
     "材料、产品及分供方清单",
     ("主表", "清单", "总成", "电机"),
     tuple(SUPPLIER_COLUMNS.items()),
-    ("更新履历", "修订历史", "版本", "说明", "template", "模板", "备注"),
+    ("更新履历", "修订历史", "版本历史", "版本记录", "说明", "template", "模板", "备注"),
     header_rows=20,
     adjacent=(("通过何种质量管理体系认证", "材料供应商名称"),),
 )

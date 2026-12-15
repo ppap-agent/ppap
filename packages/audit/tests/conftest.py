@@ -68,6 +68,16 @@ def text_model(monkeypatch):
 
 
 @pytest.fixture
+def psw_rules(leaf):
+    from audit.contracts import RuleInput
+    from audit.customer_leaves import leaf_rules
+
+    customer, entry = leaf.split("/")
+    published = leaf_rules({"li": "理想", "nio": "蔚来"}[customer], entry)
+    return RuleInput(rule_id="confirmed-psw-rules", type=published["type"], rules=published["rules"])
+
+
+@pytest.fixture
 def run_checks():
     """Run a leaf's declared @clause functions over the given rules."""
     import importlib

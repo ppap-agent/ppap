@@ -3,7 +3,6 @@
 import re
 import unicodedata
 from collections.abc import Callable, Collection, Hashable, Iterable, Iterator
-from dataclasses import dataclass
 from typing import TypeVar
 
 from audit.models import Artifact, _Text
@@ -112,21 +111,6 @@ def same_unique(left: Iterable[_T], right: Iterable[_T], *, key: Callable[[_T], 
     """Compare two uniquely identified values. No values, or multiple different keys, leave identity open."""
     a, b = {key(value) for value in left}, {key(value) for value in right}
     return a == b if len(a) == len(b) == 1 else None
-
-
-@dataclass(frozen=True)
-class Interval:
-    """An observed closed interval is wholly inside, disjoint from, or partly overlaps these bounds."""
-
-    lower: float
-    upper: float
-    lower_open: bool = False
-    upper_open: bool = False
-
-    def holds(self, low: float, high: float) -> bool | None:
-        inside = (low > self.lower or (low == self.lower and not self.lower_open)) and (high < self.upper or (high == self.upper and not self.upper_open))
-        outside = high < self.lower or (high == self.lower and self.lower_open) or low > self.upper or (low == self.upper and self.upper_open)
-        return True if inside else False if outside else None
 
 
 def match_by_keys(left: Iterable[_T], right: Iterable[_T], *, keys: Callable[[_T], Iterable[_K]]) -> Iterator[tuple[_T, _T | None]]:

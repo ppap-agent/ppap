@@ -2,9 +2,12 @@
 
 import json
 from collections.abc import Iterator, Mapping
-from typing import Any, TypeVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import replace
+from typing import Any, Self, TypeVar
 
-from pydantic import ValidationError, create_model
+from pydantic import ModelWrapValidatorHandler, ValidationError, ValidationInfo, create_model, model_validator
 
 from audit.clause_execution import active_clause
 from audit.engine.rule_engine import Decision, ReadAbort
@@ -63,7 +66,7 @@ def read_facts(task: str, *, sources: dict[str, str] | str, instructions: str, r
             max_tokens=max_tokens,
             timeout=timeout,
         ).output
-        observed = result.model_validate(response)
+        observed = result.model_validate(response, context="model")
         if run is not None:
             run.text_readings.append(TextReading(operation=task, spans=sources, facts=observed.model_dump(mode="json", by_alias=True)))
         return observed
@@ -87,15 +90,35 @@ def read_indexed(task: str, sources: Mapping[str, tuple[str, type[_T]]], *, inst
     return {key: getattr(result, key) for key in sources}
 
 
-class QuotedState(ModelObservation):
-    quote: str
+class CellState(ModelObservation):
+    """The host binds the entire source cell to this key in TextReading.spans."""
+
     state: str
+
+
+class _IndependentCells(ModelObservation):
+    @model_validator(mode="wrap")
+    @classmethod
+    def isolate_unread_cells(cls, data: Any, handler: ModelWrapValidatorHandler[Self], info: ValidationInfo) -> Self:
+        # Only the initial model response may be partial. Frozen readings must already be complete and typed.
+        try:
+            return handler(data)
+        except ValidationError as exc:
+            if info.context != "model" or not isinstance(data, dict):
+                raise
+            cells = data.copy()
+            for error in exc.errors():
+                loc = error["loc"]
+                if not loc or loc[0] not in cls.model_fields:
+                    raise
+                cells[loc[0]] = {"state": "unknown"}
+            return handler(cells)
 
 
 _Cell = tuple[str, str]
 
 
-def _cell_batches(cells: Mapping[_Cell, type[QuotedState]]) -> Iterator[dict[str, _Cell]]:
+def _cell_batches(cells: Mapping[_Cell, type[CellState]]) -> Iterator[dict[str, _Cell]]:
     batch: dict[str, _Cell] = {}
     size = 1
     for i, cell in enumerate(cells):
@@ -103,7 +126,7 @@ def _cell_batches(cells: Mapping[_Cell, type[QuotedState]]) -> Iterator[dict[str
         key = f"{role}:{i}"
         # Count one JSON member with its separator, leaving field content intact.
         length = len(json.dumps({key: text}, ensure_ascii=False, separators=(",", ":"))) - 1
-        if batch and (len(batch) == 24 or size + length > _MAX_PROMPT):
+        if batch and (len(batch) == 20 or size + length > _MAX_PROMPT):
             yield batch
             batch, size = {}, 1
         batch[key] = cell
@@ -112,18 +135,41 @@ def _cell_batches(cells: Mapping[_Cell, type[QuotedState]]) -> Iterator[dict[str
         yield batch
 
 
-def read_cells(task: str, cells: Mapping[_Cell, type[QuotedState]], *, instructions: str) -> dict[_Cell, str]:
+def read_cells(task: str, cells: Mapping[_Cell, type[CellState]], *, instructions: str) -> dict[_Cell, str]:
     """Classify independent cells only. Never split one cell or join a record across requests."""
-    known = {}
-    for batch in _cell_batches(cells):
+
+    def read(batch: dict[str, _Cell]) -> dict[_Cell, str]:
         try:
-            facts = read_indexed(task, {key: (cell[1], cells[cell]) for key, cell in batch.items()}, instructions=instructions + "每个字段独立读取，quote 须照录该字段完整原文，包括否定和限定。")
+            fields: dict[str, Any] = {key: (cells[cell], ...) for key, cell in batch.items()}
+            facts = read_facts(
+                task,
+                sources={key: cell[1] for key, cell in batch.items()},
+                result=create_model("CellObservations", __base__=_IndependentCells, **fields),
+                instructions=instructions + "每个键代表一个独立字段。阅读全文，包括否定和限定。按原键仅返回该字段的状态，不复制原文。",
+                max_tokens=6000,
+                seconds=120,
+            )
         except ReadAbort as exc:
             if exc.decision != Decision.UNABLE:
                 raise
-            continue
-        for key, cell in batch.items():
-            fact = facts[key]
-            if fact.quote == cell[1] and fact.state != "unknown":
-                known[cell] = fact.state
+            return {}
+        return {cell: state for key, cell in batch.items() if (state := getattr(facts, key).state) != "unknown"}
+
+    batches = list(_cell_batches(cells))
+    run = active_clause.get()
+    if len(batches) < 2 or run is None or run.supplied is not None or not getattr(get_runtime(), "allow_model_tools", False):
+        return {cell: value for batch in batches for cell, value in read(batch).items()}
+
+    # Collect independent service calls in source order. The verifier consumes the same spans serially.
+    known = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pending = []
+        for batch in batches:
+            context = copy_context()
+            child = replace(run, text_readings=[])
+            context.run(active_clause.set, child)
+            pending.append((pool.submit(context.run, read, batch), child))
+        for future, child in pending:
+            known.update(future.result())
+            run.text_readings.extend(child.text_readings)
     return known

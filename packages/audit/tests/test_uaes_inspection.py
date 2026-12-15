@@ -189,11 +189,99 @@ def test_unreadable_file_identifies_the_actual_clause(clause, tmp_path):
     assert result.status == "ERR" and result.suggestions.startswith(clause.identifier)
 
 
-@pytest.mark.parametrize(("actual", "expected"), [((9.0, 9.0), True), ((10.0, 10.0), False), ((9.0, 10.0), None), ((6.0, 8.0), None)])
-def test_closed_measurement_interval_against_open_upper_limit(actual, expected):
-    from audit.tools.compare import Interval
+@pytest.mark.parametrize("clause", [clause_1, clause_2])
+def test_numbered_sample_without_a_requirement_is_not_a_copy_of_the_previous_row(tmp_path, clause):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book["尺寸报告"]
+    sheet.insert_rows(4)
+    sheet["A4"], sheet["C4"], sheet["F4"] = 2, 11, "OK"
+    book.save(path)
+    proof = sound(clause(path), path)
+    assert proof.status == "UNABLE"
+    (gap,) = proof.proof_points()
+    assert isinstance(gap, UnreadGap) and gap.sources[0].locator.cell == "C4"
+    sheet["B4"] = "11±0.1"
+    book.save(path)
+    book.close()
+    assert sound(clause(path), path).status == "PASS"
 
-    assert Interval(8.0, 10.0, upper_open=True).holds(*actual) is expected
+
+def test_wrong_column_count_does_not_discharge_an_independent_deviation(tmp_path):
+    path = original(tmp_path, values=(11, None, 10))
+    proof = sound(clause_1(path), path)
+    assert points(proof, "measurement-column-count")
+    (outside,) = points(proof, "measurement-outside")
+    assert {source.locator.cell for source in outside.sources} == {"B3", "C3"}
+    repaired = sound(clause_1(original(tmp_path, values=(10, None, 10))), path)
+    assert points(repaired, "measurement-column-count") and not points(repaired, "measurement-outside")
+
+
+def measurement_proof(tmp_path, title, requirement, values, *, percent=False):
+    """Keep the other three reports conforming and the supplier's evaluation at OK."""
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book[title]
+    sheet["B3"] = requirement
+    for column, value in enumerate(values, start=3):
+        cell = sheet.cell(3, column, value)
+        if percent and isinstance(value, float):
+            cell.number_format = "0.00%"
+    book.save(path)
+    book.close()
+    return sound(clause_2(path), path)
+
+
+def test_yield_strength_requires_every_reading_to_exceed_the_printed_limit_despite_ok(tmp_path):
+    requirement = "屈服强度(Rp0.2)〉130Mpa"
+    proof = measurement_proof(tmp_path, "功能报告", requirement, (105, 153, 151))
+    assert proof.status == "NG", "Rp0.2 是强度标识，限值是 130 MPa。其余两次合格不能抵消 105。"
+    (outside,) = proof.proof_points()
+    assert {(s.locator.sheet, s.locator.cell, s.excerpt) for s in outside.sources} == {("功能报告", "B3", requirement), ("功能报告", "C3", "105")}
+
+
+@pytest.mark.parametrize(
+    "requirement, value, expected",
+    [
+        ("⊥ Φ0.15 A-B", 0.15, "PASS"),
+        ("⊥ Φ0.15 A-B 且 ∥0.03", 0.15, "UNABLE"),
+        ("Ra max 1.6 μm", 1.7, "NG"),
+        ("RZmax1.6丨F", 1.6, "PASS"),
+        ("Ra max 1.6 且 Rz max 1.2", 1.6, "UNABLE"),
+        (10, 10, "PASS"),
+        (10, "/", "UNABLE"),
+    ],
+)
+def test_dimension_result_needs_the_entire_standard_and_a_reading(tmp_path, requirement, value, expected):
+    proof = measurement_proof(tmp_path, "尺寸报告", requirement, (value,) * 3)
+    assert proof.status == expected, "不能截取第一项标准放行，也不能把空读数解释为等于名义值。"
+
+
+@pytest.mark.parametrize("last, expected", [("〈0.05%", "PASS"), ("≤0.05%", "UNABLE"), ("0.05%", "NG"), (0.0005, "NG")])
+def test_material_percentage_uses_excel_scale_and_the_printed_open_bound(tmp_path, last, expected):
+    proof = measurement_proof(tmp_path, "材料报告", "Mg〈0.05%", (0.0001, "〈0.01%", last), percent=True)
+    assert proof.status == expected, "0.05% 超差，≤0.05% 同时包含合格和超差的可能值。"
+    if expected == "NG":
+        (outside,) = proof.proof_points()
+        assert {(s.locator.cell, s.excerpt) for s in outside.sources} == {("B3", "Mg〈0.05%"), ("E3", str(last))}
+
+
+@pytest.mark.parametrize(
+    "requirement, values, expected",
+    [
+        ("≥8且<10", (8, 9, 9.99), "PASS"),
+        ("≥8且<10", (8, 9, 10), "NG"),
+        ("0.8±0.1", (0.7, 0.8, 0.9), "PASS"),
+        ("0.8±0.1", (0.7, 0.8, 0.9001), "NG"),
+        ("压力〉130MPa", ("151 MPa", 153, 151), "PASS"),
+        ("压力〉130MPa", ("151 mm", 153, 151), "UNABLE"),
+        ("压力〉130MPa，温度〈60℃", (151, 153, 151), "UNABLE"),
+        ("≥8且<10或≤2", (8, 9, 1), "UNABLE"),
+    ],
+)
+def test_functional_report_requires_an_unambiguous_range_and_compatible_units(tmp_path, requirement, values, expected):
+    proof = measurement_proof(tmp_path, "功能报告", requirement, values)
+    assert proof.status == expected, "每个读数须满足完整判准。不能截取某个数字或忽略冲突单位。"
 
 
 @pytest.mark.parametrize("value, status", [(12, "NG"), (10, "UNABLE")])
@@ -327,7 +415,8 @@ def test_drawing_comparison_cannot_drop_the_tolerances_from_the_original_operand
     truncated = relation.model_copy(update={"left_value": "10", "right_value": "10", "right_source": right})
     if substitute_comparison:
         truncated = truncated.model_copy(update={"comparison": ValueComparison.TEXT, "left_inline_label": None})
-    forged = proof.model_copy(update={"relation_checks": (truncated,), "outcomes": (Met(witnesses=(truncated.left_source, right)),)})
+    clean_scope = proof.scope.model_copy(update={"checked": proof.scope.total, "unread": ()}) if proof.scope is not None else None
+    forged = proof.model_copy(update={"relation_checks": (truncated,), "outcomes": (Met(witnesses=(truncated.left_source, right)),), "scope": clean_scope})
     assert forged.status == "PASS"
     paths = {report.name: report, "drawing": drawing}
     checked = ProofChecker.check_evidence(

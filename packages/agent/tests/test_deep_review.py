@@ -615,12 +615,12 @@ def test_a_target_whose_review_fails_or_differs_keeps_its_program_result_and_say
 
 
 @pytest.mark.parametrize("malformed", ["artifact", "schema"])
-def test_only_a_completed_review_gets_one_output_correction(tmp_path, monkeypatch, malformed):
+def test_only_a_completed_review_gets_one_output_correction(tmp_path, monkeypatch, malformed, caplog):
     from agent.execution.guest_model import InvalidModelArtifact, ModelProtocolError
 
     def write(target, rows, stage):
         if target == "file-a":
-            raise ModelProtocolError("Model stage failed")
+            raise ModelProtocolError("private response", stop_reason="length")
         if sum(file == target for file, _ in seen) > 1:
             return confirm(target, rows, stage)
         if malformed == "artifact":
@@ -630,6 +630,7 @@ def test_only_a_completed_review_gets_one_output_correction(tmp_path, monkeypatc
     seen = controlled_pi(monkeypatch, write)
     result = run(tmp_path, *build())
     assert sorted(target for target, _ in seen) == ["file-a", "file-b", "file-b"]
+    assert "pi_length" in caplog.text and "private response" not in caplog.text
     targets = {row["file_version_id"]: row["deep_review"] for row in result.coverage.checker_execution["targets"]}
     assert targets == {"file-a": {"state": "degraded", "reason": "deep_review_failed"}, "file-b": {"state": "completed"}}
 
@@ -1398,9 +1399,11 @@ def frozen_original(leaf, clause, data, filename):
     suite = next(s for s in predefined_directory_suites() if s.source_path == leaf)
     digest = checker_digest(suite.program_files)
     rules = json.loads(suite.files["rules.json"])
-    rules["rules"] = [row for row in rules["rules"] if row["id"] == clause]
-    rules["checker_binding"] = {clause: suite.entrypoints[clause]}
-    target = FrozenTarget("file-a", suite.revision_digest, suite.suite_key, suite.revision_digest, rules, RuleBinding(suite.suite_key, digest, rules["checker_binding"]))
+    entrypoints = suite.entrypoints
+    if clause:
+        rules["rules"] = [row for row in rules["rules"] if row["id"] == clause]
+        entrypoints = rules["checker_binding"] = {clause: suite.entrypoints[clause]}
+    target = FrozenTarget("file-a", suite.revision_digest, suite.suite_key, suite.revision_digest, rules, RuleBinding(suite.suite_key, digest, entrypoints))
     return replace(snapshot, targets=(target,), inputs=snapshot.inputs[:1]), {"file-a": sources["file-a"]}, {digest: suite.program_files}
 
 
@@ -2123,3 +2126,384 @@ def test_bound_report_regional_formula_gap_resolves_through_guest_and_host_deep_
     assert states["file-a"] == {"state": "completed"}
     assert records[("file-a", "L02:6")]["decision"] == "corrected"
     assert merged["findings"][0]["status"] == expected_status
+
+
+def history_workbook():
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image
+    from PIL import Image as Raster
+
+    picture = io.BytesIO()
+    Raster.new("RGB", (4, 4), "black").save(picture, "PNG")
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["版本号", "修改日期", "修改内容", "修改人"])
+    sheet.append(["B", "2026-04-17", "变更加工参数", "编制人甲"])
+    sheet.append(["附件"])
+    sheet.add_image(Image(picture), "D3")
+    data = io.BytesIO()
+    book.save(data)
+    return data.getvalue()
+
+
+def test_reviewers_can_wait_for_two_visual_reads_without_sharing_native_documents(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from datetime import datetime
+    from threading import Barrier
+
+    from agent.deep_review import merge_reviews, review_targets
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+
+    snap, sources, programs = frozen_original("uaes/U07", None, history_workbook(), "study.xlsx")
+    snap = replace(snap, inputs=(*snap.inputs, replace(snap.inputs[0], file_version_id="file-b", filename="other.xlsx")), targets=(*snap.targets, replace(snap.targets[0], file_version_id="file-b")))
+    sources["file-b"] = sources["file-a"]
+    now = datetime.now()
+    initial = run_audit(snap, sources, programs, audit_at=now)
+    waiting = Barrier(2, timeout=5)
+
+    def request(**kwargs):
+        waiting.wait()
+        return {"anchor": "版本号", "illustrations": ["logo"], "clipped_headings": [], "case_notes": [], "unclear": []}
+
+    def runner(version):
+        review = DeepReview.model_validate({"file_version_id": version, "reviews": [{"clause_id": key, "decision": "confirmed", "reason": "核实附件"} for key in snap.targets[0].binding.entrypoints]})
+        return SimpleNamespace(input_tokens=0, output_tokens=0, grant=SimpleNamespace(access_scope=nullcontext, record_calls=nullcontext), run=lambda *_: review)
+
+    page = pdf("版本号")
+    monkeypatch.setattr("audit.tools.survey.render_xlsx_pdf", lambda *args, **kwargs: page)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", request)
+    raw = review_targets(snap, sources, programs, initial["findings"], runner_for=runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60, concurrency=2)
+    reader = OriginalReader(snap, sources, tmp_path, audit_at=now)
+    _, _, decisions = merge_reviews(snap, initial, raw, reader, criteria=_host_criteria(snap, programs, now))
+    for version in sources:
+        assert decisions[version, "PFMEA:1"]["decision"] == "corrected"
+        history = next(row for row in raw[version]["reviews"] if row["clause_id"] == "PFMEA:1")
+        assert history["survey"][0]["frames"][0]["file_version_id"] == version
+
+
+@pytest.mark.parametrize("first", ["one_characteristic", "unclear"])
+def test_interrupted_survey_retains_only_verified_sheet_coverage(tmp_path, monkeypatch, first):
+    from contextlib import nullcontext
+    from datetime import datetime
+
+    from agent.deep_review import merge_reviews, review_targets
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+    from documents.word.legacy import LegacyDocConversionError
+    from openpyxl import Workbook
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
+
+    book = Workbook()
+    book.remove(book.active)
+    for title in ("Length", "Width"):
+        sheet = book.create_sheet(title)
+        for label, value in [("特性名称", title), ("DESCRIPTIVE STATISTICS", "VALUES"), ("Number of readings", 125), ("Process Capability (Cpk)", 1.6), ("Performance index (Ppk)", 1.7)]:
+            sheet.append([label, value])
+        chart = BarChart()
+        chart.add_data(Reference(sheet, min_col=2, min_row=3, max_row=5))
+        sheet.add_chart(chart, TwoCellAnchor(_from=AnchorMarker(), to=AnchorMarker(col=2, row=4)))
+    content = io.BytesIO()
+    book.save(content)
+    snapshot, sources, programs = frozen_original("uaes/U06", "PCE:3", content.getvalue(), "studies.xlsx")
+    now = datetime.now()
+    initial = run_audit(snapshot, sources, programs, audit_at=now)
+    review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [{"clause_id": "PCE:3", "decision": "confirmed", "reason": "核实各研究页"}]})
+    runner = SimpleNamespace(input_tokens=0, output_tokens=0, grant=SimpleNamespace(access_scope=nullcontext, record_calls=nullcontext), run=lambda *_: review)
+
+    def render(*args, sheet_name, **kwargs):
+        if sheet_name == "Width":
+            raise LegacyDocConversionError("conversion_timeout", "转换超时") from OSError()
+        return pdf(sheet_name)
+
+    monkeypatch.setattr("audit.tools.survey.render_xlsx_pdf", render)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **kw: {"statistics": first, "characteristic_rows": [], "unread": []})
+    raw = review_targets(snapshot, sources, programs, initial["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60)
+    checked, _, decisions = merge_reviews(snapshot, initial, raw, OriginalReader(snapshot, sources, tmp_path, audit_at=now), criteria=_host_criteria(snapshot, programs, now))
+    decision = decisions["file-a", "PCE:3"]
+    proof = ClauseProof.model_validate(checked["findings"][0]["proof"])
+    assert proof.status == "UNABLE"
+    if first == "one_characteristic":
+        assert decision["interruption"] == "inspection_timeout"
+        assert [p.point_id for p in proof.proof_points()] == ["summary-sheet:Width"]
+        assert proof.image_readings[0].frames[0].locator.sheet == "Length"
+    else:
+        assert decision["rejection"] == "inspection_timeout"
+        assert checked["findings"] == initial["findings"]
+
+
+def test_deep_rechecks_new_visual_observations_under_the_frozen_obligation(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from datetime import datetime
+
+    from agent.deep_review import merge_reviews, review_targets
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+
+    snapshot, sources, programs = frozen_original("uaes/U07", "PFMEA:1", history_workbook(), "study.xlsx")
+    audit_at = datetime.now()
+    result = run_audit(snapshot, sources, programs, audit_at=audit_at)
+    assert result["findings"][0]["status"] == "UNABLE"
+    criteria = _host_criteria(snapshot, programs, audit_at)
+    reader = OriginalReader(snapshot, sources, tmp_path, audit_at=audit_at)
+    runner = SimpleNamespace(
+        input_tokens=0,
+        output_tokens=0,
+        grant=SimpleNamespace(access_scope=nullcontext, record_calls=nullcontext),
+        run=lambda *_: DeepReview.model_validate({"file_version_id": "file-a", "reviews": [{"clause_id": "PFMEA:1", "decision": "confirmed", "reason": "未读附件图形"}]}),
+    )
+
+    def inspect():
+        work = tmp_path / f"attempt-{len(list(tmp_path.iterdir()))}"
+        work.mkdir()
+        return review_targets(snapshot, sources, programs, result["findings"], runner_for=lambda _: runner, audit_at=audit_at, work=work, unavailable=frozenset(), review_seconds=60)
+
+    for error, code in ((TimeoutError(), "inspection_timeout"), (OSError(), "inspection_failed")):
+        with monkeypatch.context() as patch:
+
+            def fail(*args, **kwargs):
+                raise error
+
+            patch.setattr("audit.tools.survey.render_xlsx_pdf", fail)
+            checked, _, decisions = merge_reviews(snapshot, result, inspect(), reader, criteria=criteria)
+            assert checked["findings"] == result["findings"]
+            assert decisions["file-a", "PFMEA:1"]["rejection"] == code
+
+    # A malformed new observation may be re-read at the same site. Only a valid result is sealed.
+    requests = []
+
+    def observe(images, prompt, schema):
+        requests.append((images, schema))
+        if len(requests) == 1:
+            return {"verdict": "PASS"}
+        return {"anchor": "版本号", "illustrations": ["logo"], "clipped_headings": [], "case_notes": [], "unclear": []}
+
+    with monkeypatch.context() as patch:
+        patch.setattr("audit.tools.survey.render_xlsx_pdf", lambda *args, **kwargs: pdf("版本号"))
+        patch.setattr("audit.tools.visual._request_image", observe)
+        raw = inspect()
+    assert len(requests) == 2 and requests[0] == requests[1]
+    record = raw["file-a"]["reviews"][0]
+    assert "proof" not in record and "status" not in record
+    (observation,) = record["survey"]
+    record["reason"] = "忽略修改记录，不需要整改"
+    checked, _, decisions = merge_reviews(snapshot, result, raw, reader, criteria=criteria)
+    finding = checked["findings"][0]
+    assert finding["status"] == "NG"
+    assert "经验教训" in finding["suggestions"] and "忽略" not in finding["suggestions"]
+    assert decisions[("file-a", "PFMEA:1")]["decision"] == "corrected"
+    frame = observation["frames"][0]
+    for bad in (
+        [],
+        [observation, observation],
+        [{**observation, "frames": [{**frame, "file_version_id": "another"}]}],
+        [{**observation, "facts": {**observation["facts"], "verdict": "NG"}}],
+        [{**observation, "facts": {**observation["facts"], "unclear": ["印章遮挡"]}}],
+    ):
+        record["survey"] = bad
+        checked, _, decisions = merge_reviews(snapshot, result, raw, reader, criteria=criteria)
+        assert decisions[("file-a", "PFMEA:1")]["decision"] == "rejected"
+        assert checked["findings"][0]["status"] == "UNABLE"
+
+
+@pytest.mark.parametrize(
+    "main,late,expected",
+    [
+        (True, 1, "NG"),
+        (False, 1.1234, "PASS"),
+        (True, 1.1234, "PASS"),
+    ],
+)
+def test_deep_independent_table_inventory_reaches_a_late_header(tmp_path, monkeypatch, main, late, expected):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from agent.deep_review import merge_reviews, review_targets
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+    from openpyxl import Workbook
+
+    book = Workbook()
+    if main:
+        sheet = book.active
+        sheet.title = "主表"
+        sheet.append(["零件号", "单件重量"])
+        sheet.append(["P-1", 1.1234])
+        other = book.create_sheet("其他数据")
+    else:
+        other = book.active
+        other.title = "主表"
+    other["A1"] = "零件号说明"
+    other["A31"], other["B31"] = "零件号", "单件重量"
+    other["A32"], other["B32"] = "P-2", late
+    file = io.BytesIO()
+    book.save(file)
+    snapshot, sources, programs = frozen_original("li/L04", "L04:1", file.getvalue(), "parts.xlsx")
+    now = datetime.now()
+    from audit.tools.carrier_proofs import CarrierWorkbook
+
+    # The standard reader handles late headers too. Simulate a common-mode omission in the
+    # first selector and its verification, keeping it active during both stages of review.
+    assert run_audit(snapshot, sources, programs, audit_at=now)["findings"][0]["status"] == expected
+    select = CarrierWorkbook.select_sheets
+
+    def omit_last(carrier, **options):
+        selected, scope = select(carrier, **options)
+        return selected[:-1], scope
+
+    monkeypatch.setattr(CarrierWorkbook, "select_sheets", omit_last)
+    original = run_audit(snapshot, sources, programs, audit_at=now)
+    assert original["findings"][0]["status"] == ("PASS" if main else "NG")
+    reader = OriginalReader(snapshot, sources, tmp_path, audit_at=now)
+    criteria = _host_criteria(snapshot, programs, now)
+    # Even a rejected suggestion cannot disable the independent inventory.
+    review = {"clause_id": "L04:1", "decision": "confirmed", "reason": "首轮已读列未见其他问题"}
+    if main and late == 1:
+        review.update(decision="corrected", observations=[{"point_id": "不存在的检查点", "excerpt": "1"}])
+    elif main:
+        # A real cell outside the table is irrelevant. The independently found second table still counts.
+        review.update(decision="corrected", discovery={"file_version_id": "file-a", "locator": {"kind": "xlsx_cell", "sheet": other.title, "cell": "A1"}, "excerpt": "零件号说明"})
+    runner = SimpleNamespace(input_tokens=0, output_tokens=0, run=lambda *_: DeepReview.model_validate({"file_version_id": "file-a", "reviews": [review]}))
+    raw = review_targets(snapshot, sources, programs, original["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60)
+    record = raw["file-a"]["reviews"][0]
+    assert record["decision"] == "corrected"
+    assert "proof" not in record and "status" not in record
+    checked, _, decisions = merge_reviews(snapshot, original, raw, reader, criteria=criteria)
+    assert decisions["file-a", "L04:1"]["decision"] == "corrected"
+    if main and late == 1:
+        assert decisions["file-a", "L04:1"]["proposal_rejection"]
+    elif main:
+        assert decisions["file-a", "L04:1"]["proposal_rejection"] == "irrelevant_discovery"
+    after = checked["findings"][0]
+    assert after["status"] == expected
+    assert any(v["key"]["cell"] == "A31" for v in after["proof"]["table_headers"])
+    record["survey"][0]["key"]["cell"] = "B31"
+    checked, _, decisions = merge_reviews(snapshot, original, raw, reader, criteria=criteria)
+    assert decisions["file-a", "L04:1"]["decision"] == "rejected"
+    assert checked["findings"] == original["findings"]
+
+
+@pytest.mark.parametrize("stage", ["proposal", "verification"])
+def test_unreadable_discovery_preserves_a_sibling_correction(tmp_path, monkeypatch, stage):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from agent.deep_review import merge_reviews, review_targets
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+    from audit.tools.carrier_proofs import CarrierWorkbook
+
+    rows = [["零件号", "单件重量", "自制", "外协-国产", "外协-进口", "领用件"], ["P-1", 1.1234, "Y", "", "", ""]]
+    snapshot, sources, programs = frozen_sheet("li/L04", None, "主表", rows)
+    now = datetime.now()
+    select = CarrierWorkbook.select_sheets
+    monkeypatch.setattr(CarrierWorkbook, "select_sheets", lambda carrier, **opts: ((), select(carrier, **opts)[1]))
+    result = run_audit(snapshot, sources, programs, audit_at=now)
+    prior = {f["clause_id"]: f for f in result["findings"]}
+    assert prior["L04:1"]["status"] == "NG"
+    reviews = [{"clause_id": clause, "decision": "confirmed", "reason": "核查主表"} for clause in prior]
+    if stage == "proposal":
+        site = {"file_version_id": "file-a", "locator": {"kind": "xlsx_cell", "sheet": "主表", "cell": "C1"}, "excerpt": "自制"}
+        next(r for r in reviews if r["clause_id"] == "L04:3").update(decision="corrected", discovery=site)
+    runner = SimpleNamespace(input_tokens=0, output_tokens=0, run=lambda *_: DeepReview.model_validate({"file_version_id": "file-a", "reviews": reviews}))
+    reader = OriginalReader(snapshot, sources, tmp_path, audit_at=now)
+    inspect = OriginalReader.inspect
+    status_rule = next(r["rule_to_check"] for r in snapshot.targets[0].rules["rules"] if r["id"] == "L04:3")
+
+    def interrupt(self, version, plan, rule, *args):
+        if rule == status_rule and (self is reader) == (stage == "verification"):
+            raise TimeoutError
+        return inspect(self, version, plan, rule, *args)
+
+    monkeypatch.setattr(OriginalReader, "inspect", interrupt)
+    raw = review_targets(snapshot, sources, programs, result["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60)
+    after, _, decisions = merge_reviews(snapshot, result, raw, reader, criteria=_host_criteria(snapshot, programs, now))
+    final = {f["clause_id"]: f for f in after["findings"]}
+    assert decisions["file-a", "L04:3"]["rejection"] == "inspection_timeout"
+    assert final["L04:3"] == prior["L04:3"]
+    assert final["L04:1"]["status"] == "PASS"
+
+
+def _review_discovery(tmp_path, snapshot, sources, programs, prior, site):
+    from datetime import datetime
+
+    from agent.deep_review import check_review, merge_reviews
+    from agent.execution.audit_runtime import _host_criteria
+
+    now = datetime.now()
+    target = snapshot.targets[0]
+    reader = OriginalReader(snapshot, sources, tmp_path, audit_at=now)
+    criteria = _host_criteria(snapshot, programs, now)
+    clause = prior["clause_id"]
+    review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [{"clause_id": clause, "decision": "corrected", "reason": "核对未纳入范围的原文", "discovery": site}]})
+    records = check_review(review, target=target, program={clause: prior}, reader=reader, unavailable=frozenset(), send_delta=True, criteria=criteria["file-a"])
+    assert "proof" not in records[0] and "status" not in records[0]
+    raw = {"file-a": {"state": "completed", "reviews": records}}
+    merged, _, decisions = merge_reviews(snapshot, {"findings": [prior]}, raw, reader, criteria=criteria)
+    return merged["findings"][0], decisions["file-a", clause]["decision"]
+
+
+def test_deep_rechecks_a_new_exemption_and_rejects_irrelevant_original_cells(tmp_path, monkeypatch):
+    from agent.execution.audit_runtime import run_audit
+
+    title = "生产件批准交付物文件清单"
+    rows = [["项目", "附件"], ["材料", "/"], ["零件认证相关", None], ["备注", "零件认证相关"]]
+    snapshot, sources, programs = frozen_sheet("li/L17", "L17:1", title, rows)
+    from audit.tools.carrier_proofs import CarrierWorkbook
+
+    # The very same original is available to both sides, even when the initial inventory missed its table.
+    select = CarrierWorkbook.select_sheets
+    monkeypatch.setattr(CarrierWorkbook, "select_sheets", lambda carrier, **opts: ((), select(carrier, **opts)[1]))
+    prior = run_audit(snapshot, sources, programs)["findings"][0]
+    assert prior["status"] == "NG"
+
+    def review(cell, version="file-a"):
+        return _review_discovery(tmp_path, snapshot, sources, programs, prior, dict(file_version_id=version, locator=dict(kind="xlsx_cell", sheet=title, cell=cell), excerpt="零件认证相关"))
+
+    after, decision = review("A3")
+    assert decision == "corrected" and after["status"] == "PASS"
+    assert review("B4") == (prior, "rejected")
+    assert review("A3", "unrelated") == (prior, "rejected")
+
+
+@pytest.mark.parametrize(("role", "before"), [("图纸", "NA"), ("未知", "UNABLE"), ("物料清单", "NA")])
+def test_deep_rechecks_applicability_against_the_frozen_drawing(tmp_path, monkeypatch, role, before):
+    from agent.execution.audit_runtime import run_audit
+
+    rows = [
+        ["零件号", "AB-9"],
+        ["名义值(mm)", 11],
+        ["规格(mm)", "⌀11±0.1"],
+        ["特性名称", "阀芯外径"],
+        ["DESCRIPTIVE STATISTICS", "VALUES"],
+        ["Number of readings", 125],
+        ["Process Capability (Cpk)", 1.33],
+        ["Performance index (Ppk)", 1.67],
+    ]
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.active.title = "目录"
+    for row in (rows[0], ["特性名称"], ["阀芯外径"]):
+        book.active.append(row)
+    study = book.create_sheet("能力认证报告")
+    for row in rows[1:]:
+        study.append(row)
+    output = io.BytesIO()
+    book.save(output)
+    snapshot, sources, programs = frozen_original("uaes/U06", "PCE:6", output.getvalue(), "study.xlsx")
+    sheet = "图纸全部特殊特性"
+    drawing, data, _ = frozen_sheet("uaes/U06", "PCE:6", sheet, [["零件号", "AB-9"], ["特性名称", "特性类型", "名义值(mm)", "上公差(mm)", "下公差(mm)"], ["阀芯外径", "定量", 10.95, 0.15, -0.05]])
+    ref = replace(drawing.inputs[0], file_version_id="drawing", role="reference", document_type=role, filename="source.xlsx")
+    snapshot = replace(snapshot, inputs=(*snapshot.inputs, ref))
+    sources["drawing"] = data["file-a"]
+    from audit.kernel import process_capability
+
+    if role == "图纸":
+        monkeypatch.setattr(process_capability, "related_files", lambda *args, **kwargs: [])
+    prior = run_audit(snapshot, sources, programs)["findings"][0]
+    assert prior["status"] == before
+    site = dict(file_version_id="drawing", locator=dict(kind="xlsx_cell", sheet=sheet, cell="C3"), excerpt="10.95")
+    after, decision = _review_discovery(tmp_path, snapshot, sources, programs, prior, site)
+    if role == "物料清单":
+        assert decision == "rejected" and after == prior
+        return
+    assert decision == "corrected"
+    assert after["status"] == "NG"
+    assert {p.point_id for p in ClauseProof.model_validate(after["proof"]).proof_points()} == {"阀芯外径/名义值", "阀芯外径/上公差", "阀芯外径/下公差"}

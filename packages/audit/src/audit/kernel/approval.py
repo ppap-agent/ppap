@@ -14,8 +14,7 @@ from audit.clauses import ClauseReadError, PreparedProof
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
 from audit.kernel.table_receipts import finish_table, unread_point
-from audit.models import Locator
-from audit.proofs import ApprovalRoute, ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, SupplyDefect, Undetermined, Violated, observed_defect
+from audit.proofs import ApprovalRoute, ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, SupplyDefect, Violated, observed_defect
 from audit.tools.batch import version_of
 
 _ROUTE = "备注写明本次认可结论，能归入“完全认可”或“偏差认可／条件认可”之一，且前后表述不冲突"
@@ -119,16 +118,16 @@ def _approval_outcomes(report: ApprovalReport, route: ApprovalRoute) -> tuple[li
         ]
         ordered = [(role, *signed[role]) for role in route.signers if role in signed]
         sites = tuple(dict.fromkeys(source for role in route.signers for source in report.signature_sources.get(role, ())))
-        if points:
-            if any(day is None for _, _, day in ordered):
-                points.append(unread_point("sign-off-order", "组长、审核、批准的签署日期次序", "尚未读齐三方日期", sites))
-            return [*points, inapplicable], ()
         if len(ordered) != len(route.signers):
-            return [unread_point("sign-off", "组长、审核、批准的签名与日期", "尚未定位全部签署栏", sites), inapplicable], ()
-        signature_summary = "，".join(f"{role}{name} {day}" for role, name, day in ordered)
+            return [*points, unread_point("sign-off", "组长、审核、批准的签名与日期", "尚未定位全部签署栏", sites), inapplicable], ()
+        signature_summary = "，".join(f"{role}{name} {day}" for role, name, day in ordered if day is not None)
         days = [day for _role, _name, day in ordered if day is not None]
         if days != sorted(days):
-            return [observed_defect("sign-off-order", "签字日期满足组长≤审核≤批准", f"签字日期依次为：{signature_summary}", _SIGN_ORDER, sites), inapplicable], ()
+            points.append(observed_defect("sign-off-order", "签字日期满足组长≤审核≤批准", f"已读签字日期依次为：{signature_summary}", _SIGN_ORDER, sites))
+        elif len(days) != len(route.signers):
+            points.append(unread_point("sign-off-order", "组长、审核、批准的签署日期次序", "尚未读齐三方日期", sites))
+        if points:
+            return [*points, inapplicable], ()
         if any(not report.signature_sources.get(role) for role in route.signers):
             return [unread_point("sign-off", "组长、审核、批准的签名与日期", "缺少可定位的原件依据"), inapplicable], ()
         return [Met(witnesses=sites, summary=f"封面完全认可，{signature_summary}，签名及日期齐全且组长≤审核≤批准"), inapplicable], ()
@@ -158,8 +157,7 @@ def _deviation_outcomes(report: ApprovalReport, sheet: Sheet, remarks: str, rema
         if not undated and max([*current, *(promise.day for promise in unsure if promise.day)]) <= today:
             others = "及其他待确认的期限均" if unsure else ""
             points.append(observed_defect("cover-validity", _COVER_VALIDITY, f"封面整改承诺的最晚期限{latest}{others}不晚于当前日期{today}", _COVER_VALIDITY, (remark_source,)))
-            return points, notes
-        if deadline is not None:
+        elif deadline is not None:
             points.append(Met(witnesses=(remark_source,), summary=f"封面整改承诺最晚期限{deadline}晚于当前日期"))
     elif readings and not undated and not unsure:
         written = "、".join(f"“{promise.text}”" for promise, _reading in readings)
@@ -169,7 +167,7 @@ def _deviation_outcomes(report: ApprovalReport, sheet: Sheet, remarks: str, rema
         reason = f"封面备注“{remarks}”中写有日期，但未能读出整改承诺的最晚期限（…前完成／截止…；预计整改时间不算），需人工复核"
         points.append(unread_point("cover-deadline-reading", "封面本次整改承诺期限", reason, (remark_source,)))
     elif not readings:
-        return [observed_defect("deadline", "在封面写明整改承诺的完成期限", "封面备注缺期限", _COVER_DEADLINE, (remark_source,))], notes
+        points.append(observed_defect("deadline", "在封面写明整改承诺的完成期限", "封面备注缺期限", _COVER_DEADLINE, (remark_source,)))
 
     try:
         part, name = report.identity(ctx, sheet)
@@ -203,7 +201,8 @@ def _deviation_outcomes(report: ApprovalReport, sheet: Sheet, remarks: str, rema
         if len(lists) != 1:
             return points, notes
 
-    item, selected = lists[0]
+    selected = lists[0]
+    item = selected.item
     gap = report.tables.coverage_gap(item) if item is not None else report.tables.limitation
     if gap:
         points.append(unread_point("list-coverage", "偏差清单完整范围", "所选偏差清单未能读全，不能确认所有项目或最晚期限：" + gap))
@@ -214,16 +213,14 @@ def _deviation_outcomes(report: ApprovalReport, sheet: Sheet, remarks: str, rema
         if stop.status != Decision.UNABLE:
             raise
         return [*points, unread_point("list-validity-read", "偏差清单临时偏差有效期", stop.message)], notes
-    read_gaps: dict[str, Undetermined] = {}
     for row, source in unread_dates.items():
         point_id = occurrence("list-date-reading", (source,))
-        read_gaps[point_id] = unread_point(point_id, f"清单第{row}行临时偏差有效期", "“临时偏差至”后的日期未能读取，需人工复核", (source,))
-    points.extend(read_gaps.values())
-    by_cell: dict[tuple[str, Locator], tuple[EvidenceSource, set[date]]] = {}
-    for day, _, source in listed:
+        points.append(unread_point(point_id, f"清单第{row}行临时偏差有效期", "“临时偏差至”后的日期未能读取，需人工复核", (source,)))
+    by_cell: dict[EvidenceSource, set[date]] = {}
+    for day, source in listed:
         if day <= today:
-            by_cell.setdefault((source.file_version_id, source.locator), (source, set()))[1].add(day)
-    for source, dates in by_cell.values():
+            by_cell.setdefault(source, set()).add(day)
+    for source, dates in by_cell.items():
         points.append(
             observed_defect(
                 occurrence("list-validity", (source,)),
@@ -235,11 +232,11 @@ def _deviation_outcomes(report: ApprovalReport, sheet: Sheet, remarks: str, rema
         )
 
     if deadline is not None and not unread_dates and not gap and not list_issues:
-        latest_listed = max((day for day, _, _ in listed), default=None)
+        latest_listed = max((day for day, _ in listed), default=None)
         if latest_listed is None:
             points.append(unread_point("deadline-agreement", "封面与清单的期限一致性", f"清单备注中没有“临时偏差至<日期>”，封面期限{deadline}没有可比的清单期限，需人工复核", (remark_source,)))
         else:
-            latest_sources = tuple(source for day, _, source in listed if day == latest_listed)
+            latest_sources = tuple(source for day, source in listed if day == latest_listed)
             if deadline != latest_listed:
                 points.append(_deadline_conflict(deadline, latest_listed, remark_source, latest_sources))
             elif not by_cell:

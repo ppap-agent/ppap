@@ -106,6 +106,8 @@ try {
   modelRuntime.registerProvider("ppap", {
     baseUrl: config.base_url, api: "openai-responses", apiKey: config.token,
     models: [{ id: config.model, name: config.model, reasoning: true, input: ["text", "image"], contextWindow: 500000, maxTokens: 32768,
+      // Pi caps custom models at high unless they advertise xhigh.
+      thinkingLevelMap: { xhigh: "xhigh" },
       // Required SDK metadata. PPAP records provider tokens and does not publish these price estimates.
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
   });
@@ -133,32 +135,35 @@ try {
     if (event.type === "message_end" && event.message.role === "assistant") {
       lastMessage = event.message as unknown as AssistantMessage;
       recordUsage(lastMessage.usage);
-      emit({ ...event, message: { ...lastMessage, usage: withoutCost(lastMessage.usage) } });
+      emit({ type: event.type, message: { role: "assistant", usage: withoutCost(lastMessage.usage) } });
     } else if (event.type === "tool_execution_start") {
       toolCalls += 1;
-      emit(event);
+      // Only these starts feed the guest's live activity relay.
+      if (event.toolName === "read" || event.toolName === "bash") {
+        emit({ type: event.type, toolName: event.toolName, args: event.args });
+      }
     } else if (event.type === "tool_execution_end") {
       completedToolCalls += 1;
-      emit(event);
     } else if (event.type === "compaction_end" && event.result) {
       compactions += 1;
       const result = event.result as { usage?: TokenUsage };
       recordUsage(result.usage);
-      emit({ ...event, result: { ...event.result, usage: withoutCost(result.usage) } });
     }
   });
   await session.prompt(readFileSync(config.prompt, "utf8"));
   // prompt resolves after automatic work settles. End-of-turn alone is insufficient.
   const final: AssistantMessage | undefined = lastMessage;
-  const success = final?.stopReason === "stop";
+  const reason = final?.stopReason;
+  const success = reason === "stop";
+  const failure = reason === "length" || reason === "aborted" || reason === "error" ? reason : "missing_final";
   emit({ type: "result", subtype: success ? "success" : "error", is_error: !success,
-    stop_reason: success ? "end_turn" : "error", usage_known: usageKnown,
-    result: final?.content.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n") ?? "",
+    stop_reason: success ? "end_turn" : failure, usage_known: usageKnown,
+    result: success ? final?.content.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n") : undefined,
     num_turns: turns, usage, tool_calls: toolCalls, completed_tool_calls: completedToolCalls, compactions });
   process.exitCode = success ? 0 : 1;
 } catch {
   // Raw SDK errors can include headers, provider responses, or credentials.
-  emit({ type: "result", subtype: "error", is_error: true, stop_reason: "error",
+  emit({ type: "result", subtype: "error", is_error: true, stop_reason: "sdk_exception",
     usage_known: usageKnown, num_turns: turns, usage,
     tool_calls: toolCalls, completed_tool_calls: completedToolCalls, compactions });
   process.exitCode = 1;

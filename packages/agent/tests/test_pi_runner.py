@@ -55,9 +55,12 @@ def launch(events, *, returncode=0, write_output=False):
 
 def test_pi_uses_scoped_grant_and_accounts_for_completed_work(tmp_path, guest):
     runner = PiRunner(GRANT)
-    with patch("agent.execution.guest_model.subprocess.Popen", side_effect=launch([terminal()], write_output=True)) as process:
+    runner.activity = tmp_path / "activity.jsonl"
+    read = {"type": "tool_execution_start", "toolName": "read", "args": {"path": "rules.json"}}
+    with patch("agent.execution.guest_model.subprocess.Popen", side_effect=launch([read, terminal()], write_output=True)) as process:
         output = runner.run(tmp_path, "review", Receipt, 10**12)
     assert output == Receipt(verdict="PASS")
+    assert json.loads(runner.activity.read_text())["action"] == "load_rules"
     assert (runner.input_tokens, runner.output_tokens, runner.usage_known) == (13, 5, True)
     assert (runner.tool_calls, runner.completed_tool_calls, runner.compactions) == (2, 1, 1)
     command = process.call_args.args[0]
@@ -77,19 +80,37 @@ def test_pi_uses_scoped_grant_and_accounts_for_completed_work(tmp_path, guest):
 
 
 @pytest.mark.parametrize(
-    "events,returncode",
+    "events,returncode,detail",
     [
-        ([], 0),
-        ([terminal(), terminal()], 0),
-        ([terminal()], 1),
-        ([terminal(is_error=True)], 0),
-        ([terminal(stop_reason="length")], 0),
+        ([], 0, "pi_missing_terminal"),
+        ([terminal(), terminal()], 0, "ModelProtocolError"),
+        ([terminal()], 1, "ModelProtocolError"),
+        ([terminal(is_error=True)], 0, "ModelProtocolError"),
+        ([terminal(stop_reason="private provider text")], 0, "ModelProtocolError"),
+        *(([terminal(stop_reason=reason)], 0, f"pi_{reason}") for reason in ("length", "aborted", "error", "missing_final", "sdk_exception")),
     ],
 )
-def test_pi_rejects_missing_failed_or_invalid_completion(tmp_path, guest, events, returncode):
+def test_pi_rejects_missing_failed_or_invalid_completion(tmp_path, guest, events, returncode, detail):
     with patch("agent.execution.guest_model.subprocess.Popen", side_effect=launch(events, returncode=returncode)):
-        with pytest.raises(ModelProtocolError):
+        with pytest.raises(ModelProtocolError) as failure:
             PiRunner(GRANT)._run(tmp_path, "review", 10**12, reasoning_effort="low")
+    assert failure.value.detail == detail
+
+
+@pytest.mark.parametrize(("stream", "limit"), [("stdout", 16 * 1024 * 1024), ("stderr", 1024 * 1024)])
+def test_pi_checks_both_log_limits_even_when_the_child_has_already_exited(tmp_path, guest, stream, limit):
+    def finished(command, **kwargs):
+        process = launch([terminal()], write_output=True)(command, **kwargs)
+        log = kwargs[stream]
+        log.seek(limit)
+        log.write(b"\n")
+        log.flush()
+        return process
+
+    with patch("agent.execution.guest_model.subprocess.Popen", side_effect=finished):
+        with pytest.raises(ModelProtocolError) as failure:
+            PiRunner(GRANT).run(tmp_path, "review", Receipt, 10**12)
+    assert failure.value.detail == "pi_log_limit"
 
 
 def test_failed_pi_output_is_not_accepted_even_when_written(tmp_path, guest):

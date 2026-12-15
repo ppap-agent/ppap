@@ -255,8 +255,7 @@ def test_independent_header_and_history_failures_are_retained_together(tmp_path)
     assert "独立表头字段未见以登记标签命名的字段格或视为未填" in item.suggestions
     assert "未读到变更履历；表头日期不能替代最后一条变更日期" in item.suggestions
     assert {"change-history", "header:编制人"} <= {point.point_id for point in defects(item.proof)}
-    # The proved failures end the reading: the drawing (items 3 and 4) is not looked for, so the diagnosis stays open.
-    assert "图纸身份或日期核查未完成" not in item.suggestions and not complete(item.proof)
+    assert any(isinstance(point, SupplyDefect) and point.document == "图纸" for point in defects(item.proof))
 
 
 def _submit_workbook(path, sheets):
@@ -292,7 +291,7 @@ def test_unreadable_continuation_does_not_erase_two_failed_resource_alternatives
         assert any(getattr(source.locator, "cell", None) == "B2" and source.excerpt == "" for source in item.evidence.sources)
 
 
-def test_proved_independent_defects_leave_a_broken_drawing_unopened(tmp_path):
+def test_broken_drawing_keeps_independent_defects_and_cannot_prove_non_submission(tmp_path):
     from audit.checkers.uaes.U08.checker import clause_6
 
     plan = _submit_workbook(
@@ -302,8 +301,8 @@ def test_proved_independent_defects_leave_a_broken_drawing_unopened(tmp_path):
     drawing = tmp_path / "drawing.xlsx"
     drawing.write_bytes(b"partial upload")
     item = clause_6(plan, _same_round(图纸=drawing))
-    assert item.status == "NG" and not complete(item.proof)  # proved before the drawing would be opened
-    assert "图纸身份或日期核查未完成" not in item.suggestions
+    assert item.status == "NG" and not complete(item.proof)
+    assert "图纸身份或日期核查未完成" in item.suggestions
     assert "独立表头字段未见以登记标签命名的字段格或视为未填" in item.suggestions and "未读到变更履历；表头日期不能替代" in item.suggestions
     assert not any(isinstance(point, SupplyDefect) for point in item.proof.proof_points()) and "未提交图纸" not in item.suggestions
 

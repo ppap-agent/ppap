@@ -13,7 +13,7 @@ import re
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from contextvars import copy_context
@@ -118,6 +118,19 @@ class ScanPair(Artifact):
     rotation: Rotation
     dpis: tuple[int, int]
     readings: tuple[_Reading, _Reading]
+
+    def disputed_headings(self, printed: Mapping[int, str]) -> dict[int, tuple[str, str]]:
+        """Recover competing labels for one uniquely identifiable table. The printed cell stays unread."""
+
+        def matches(row: tuple[str, ...]) -> bool:
+            return sum(bool(text.strip()) for text in row) == len(printed) and all(1 <= i <= len(row) and same_text(row[i - 1], text) for i, text in printed.items())
+
+        page, _ = compare(*self.readings)
+        candidates = [i for i, (_, columns, _) in enumerate(page.tables) if matches(columns)]
+        if len(candidates) != 1 or any(matches(row) for _, _, rows in page.tables for row in rows):
+            return {}
+        left, right = (reading.tables[candidates[0]].columns for reading in self.readings)
+        return {i: (a, b) for i, (a, b) in enumerate(zip(left, right, strict=True), 1) if printed.get(i) == UNREADABLE and a and b}
 
     def header_tokens(self, label: re.Pattern[str]) -> tuple[str, ...] | None:
         """A repeated or bilingual label may span lines. Compare the entire role, never its common subset."""

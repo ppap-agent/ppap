@@ -32,13 +32,12 @@ def prove_signatures(doc: Original, rule: OrderSignatures, facts: SignatureFacts
     sources = tuple(facts.evidence.sources)
     outcomes: list[PointOutcome] = []
 
-    def gap(key: str, role: str, reason: str) -> None:
-        outcomes.append(Undetermined(gap=UnreadGap(point_id=key, scope_label=role, reason=reason, sources=sources)))
+    def gap(key: str, role: str, reason: str, unclear: list[int] | None = None) -> None:
+        receipts = sources if unclear is None else tuple(s for s in sources if isinstance(s.locator, PdfPage) and s.locator.page in unclear and s.locator.region is None)
+        outcomes.append(Undetermined(gap=UnreadGap(point_id=key, scope_label=role, reason=reason, sources=receipts)))
 
     def finish() -> PreparedProof:
-        unread = tuple(o.gap for o in outcomes if isinstance(o, Undetermined) and isinstance(o.gap, UnreadGap))
-        extent = ReadScope(total=len(sources), checked=len(sources), unread=unread, searched_sources=sources)
-        return PreparedProof(ClauseProof(outcomes=tuple(outcomes), scope=extent), evidence=facts.evidence, priority="P1")
+        return PreparedProof(ClauseProof.from_points(outcomes, sources), evidence=facts.evidence, priority="P1")
 
     if isinstance(reading, ReadAbort):
         if reading.status == "ERR":
@@ -59,10 +58,14 @@ def prove_signatures(doc: Original, rule: OrderSignatures, facts: SignatureFacts
         absent = {key: reading.witnesses(key, False) for key in roles if reading.state(key) == "absent"}
         missing_signatures = any(reading.state(key) in ("unknown", "unreadable") for key in (*roles, "blank"))
         alternatives = ("controlled", "contract")
+        confirmed = tuple(s for key in alternatives if reading.state(key) == "present" for s in reading.witnesses(key, True))
         no_seal = all(reading.state(key) == "absent" for key in alternatives)
         negative = tuple(s for key in alternatives for s in reading.witnesses(key, False)) if no_seal else ()
         missing_seals = (not no_seal and not any(reading.state(key) == "present" for key in alternatives)) or reading.state("unreadable_imprint") in ("unknown", "unreadable")
-        reason = "原件印迹尚未核实。"
+        if missing_seals:
+            gap("imprint-coverage", "印迹可辨性", "原件印迹尚未核实。")
+        if missing_signatures:
+            gap("signature-coverage", "供需双方责任签署栏", "供需双方责任签署栏尚未全部核实。")
     else:
         import fitz
 
@@ -88,28 +91,30 @@ def prove_signatures(doc: Original, rule: OrderSignatures, facts: SignatureFacts
         if not missing_signatures:
             absent = {key: slots for key in roles if not any(m.kind == key + "_slot" for m in marks)}
             signature_basis = f"已逐页看过原件全部{count}页，未见{'、'.join(roles[key] for key in absent)}责任签署栏的负责人签字（未见设栏）"
-        negative = seals if not missing_seals and not any(m.kind in ("controlled_stamp", "contract_seal") for m in marks) else ()
-        unclear = [row.page for row in reading if row.slots is None]
-        reason = "；".join(
-            part for part in (pages_text(unread) + "未能看过" if unread else "", pages_text(unclear) + "有未能核实的责任签署栏" if unclear else "", "印迹尚未全部核实" if missing_seals else "") if part
-        )
+        confirmed = tuple(m.source for m in marks if m.kind in ("controlled_stamp", "contract_seal"))
+        negative = seals if not missing_seals and not confirmed else ()
+        for key, role, unclear in (
+            ("imprint-coverage", "印迹", [row.page for row in reading if row.seals is None]),
+            ("signature-coverage", "责任签署栏", [row.page for row in reading if row.slots is None]),
+        ):
+            if unread or unclear:
+                reason = "；".join(filter(None, (pages_text(unread) + "未能看过" if unread else "", f"{pages_text(unclear)}有未能核实的{role}" if unclear else "")))
+                gap(key, role, reason, unclear)
 
     if blanks:
         outcomes.append(observed_defect("blank-slot", "供需双方已设的责任签署栏都由对应负责人签字", blank_basis, rule.signoff_quote, blanks))
     if illegible or negative:
         observation = "原件存在疑似印迹但章内标识不可辨，请人工复核。" if illegible else seal_basis
         outcomes.append(observed_defect("imprint", "盖受控章，或在供方签署栏盖合同章；章内文字和受控标识清晰可辨", observation, rule.imprint_quote, illegible or negative))
-    if missing_seals:
-        gap("imprint-coverage", "印迹可辨性", reason)
     for key, witnesses in absent.items():
         name = roles[key]
         outcomes.append(observed_defect(f"signature:{key}", f"设{name}责任签署栏，并由{name}负责人签字", f"没有{name}负责人签字。{signature_basis}", rule.signoff_quote, witnesses))
-    if missing_signatures:
-        gap("signature-coverage", "供需双方责任签署栏", reason if isinstance(reading, tuple) else "供需双方责任签署栏尚未全部核实。")
     if facts.failure:
         if not any(isinstance(o, Violated) for o in outcomes):
             raise ClauseReadError(facts.failure, facts.evidence, checks_performed=len(sources), priority="P1")
         gap("read-error", "后续图像读取", facts.failure)
+    if outcomes and confirmed:
+        outcomes.append(Met(witnesses=confirmed, summary="已核实受控章或供方签署栏合同章的印迹。"))
     if not outcomes:
         if sources:
             outcomes.append(Met(witnesses=sources, summary="受控章或供方签署栏合同章已核实，供需双方均签字且无空白责任栏。"))

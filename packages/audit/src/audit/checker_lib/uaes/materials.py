@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from xml.etree import ElementTree
 
 import fitz
@@ -18,16 +18,16 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 
-from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, native_pdf_locator
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, native_pdf_locator, readable_text
 from audit.checker_lib.uaes.resources import DATE_HEAD, PREPARED, REVISION_HEAD, SIGN_PHRASES, VERSION_FIELD, drawing_for_materials
-from audit.checker_lib.uaes.resources.material_list import PART_NUMBER, SIGNATURES
+from audit.checker_lib.uaes.resources.material_list import DOCUMENT, PART_NUMBER, SIGNATURES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
-from audit.models import PdfPage
+from audit.models import ModelObservation, NormalizedBox, PdfPage
 from audit.tools.batch import original_name, unidentified_files, version_of
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source
@@ -217,23 +217,19 @@ CORNER = (300 * MM, 120 * MM)
 PAGES = 6
 
 
-_BOX = {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}
+class TitleField(ModelObservation):
+    label: str
+    value: str
+    bbox: NormalizedBox
 
 
-_FIELD = {
-    "type": ["object", "null"],
-    "additionalProperties": False,
-    "required": ["label", "value", "bbox"],
-    "properties": {"label": {"type": "string"}, "value": {"type": "string"}, "bbox": _BOX},
-}
-
-
-SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["kind", *TITLE],
-    "properties": {"kind": {"type": "string", "enum": ["drawing", "unknown"]}, **dict.fromkeys(TITLE, _FIELD)},
-}
+class DrawingTitle(ModelObservation):
+    kind: Literal["drawing", "unknown"]
+    number: TitleField | None
+    part_number: TitleField | None
+    name: TitleField | None
+    project: TitleField | None
+    status: TitleField | None
 
 
 PROMPT = (
@@ -251,39 +247,27 @@ def corner(page: Any) -> fitz.Rect:
     return fitz.Rect(max(rect.x0, rect.x1 - CORNER[0]), max(rect.y0, rect.y1 - CORNER[1]), rect.x1, rect.y1)
 
 
-def _box(raw: Any) -> tuple[int, int, int, int] | None:
-    """A place in whole per-mille coordinates of the image: neither a point nor the whole image."""
-    if not isinstance(raw, list) or len(raw) != 4 or any(type(v) is not int for v in raw):
-        return None
-    x0, y0, x1, y1 = raw
-    if not (0 <= x0 and x0 + 5 <= x1 <= 1000 and 0 <= y0 and y0 + 5 <= y1 <= 1000) or (x1 - x0) * (y1 - y0) >= 900_000:
-        return None
-    return (x0, y0, x1, y1)
-
-
 def _key(field: str, value: str) -> str:
     return layout_id(value) if field == "number" else " ".join(value.split())
 
 
-def _observed(raw: Any) -> tuple[bool, dict[str, tuple[str, str, tuple[int, int, int, int]]], set[str]]:
-    """One observation: whether it saw a drawing title block, each field printed under that field's own label, and
-    every field whose own label it saw (also one left unread)."""
-    if not isinstance(raw, dict):
-        return False, {}, set()
+def _observed(raw: DrawingTitle) -> tuple[bool, dict[str, TitleField], set[str]]:
+    """Bind each value to its own printed label. A printed but unread field still exists."""
     found, printed = {}, set()
     for field in TITLE:  # noqa: F402
-        record = raw.get(field)
-        if not isinstance(record, dict) or title_key(record.get("label")) != field:
+        record: TitleField | None = getattr(raw, field)
+        if record is None or title_key(record.label) != field:
             continue
         printed.add(field)
-        value, box = record.get("value"), _box(record.get("bbox"))
-        if not isinstance(value, str) or not value.strip() or box is None:
+        value = record.value.strip()
+        x0, y0, x1, y1 = record.bbox
+        if not value or min(x1 - x0, y1 - y0) < 5 or (x1 - x0) * (y1 - y0) >= 900_000:
             continue
         # A drawing number is letters and digits in layout groups; a label or a sentence in its place is not one.
         if field == "number" and not (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ./\-]*", value.strip()) and re.search(r"\d", value)):
             continue
-        found[field] = (str(record["label"]).strip(), value.strip(), box)
-    return raw.get("kind") == "drawing", found, printed
+        found[field] = record
+    return raw.kind == "drawing", found, printed
 
 
 def title_block(read_image, page: Any, where: str, cites: list, version: str) -> dict[str, Any]:
@@ -297,7 +281,16 @@ def title_block(read_image, page: Any, where: str, cites: list, version: str) ->
     seen = []
     for number in (1, 2):
         with ocr_observation_scope(number):
-            seen.append(_observed(read_image(image, PROMPT, SCHEMA, f"{where}的标题栏", location=PdfPage(page=page.number + 1, region=tuple(area)), version=version)))
+            reading = read_image(
+                image,
+                PROMPT,
+                DrawingTitle,
+                f"{where}的标题栏",
+                location=PdfPage(page=page.number + 1, region=tuple(area)),
+                version=version,
+                output_correction="按原图重新核对每栏位置和字段。缺栏填 null。已见的栏目只填 label、value 和本图内左上至右下的四个千分坐标 bbox。",
+            )
+            seen.append(_observed(reading))
         if not ({"number", "part_number"} & seen[0][1].keys()):
             return {"kind": "unknown", "where": f"{where}（标题栏未读出图号）"}
     (drawing_1, first, printed_1), (drawing_2, second, printed_2) = seen
@@ -306,7 +299,8 @@ def title_block(read_image, page: Any, where: str, cites: list, version: str) ->
     for field in TITLE:  # noqa: F402
         if field not in first or field not in second:
             continue
-        (label, value, a), (_label, other, b) = first[field], second[field]
+        label, value, other = first[field].label.strip(), first[field].value.strip(), second[field].value.strip()
+        a, b = first[field].bbox, second[field].bbox
         if _key(field, value) != _key(field, other):
             if field == "number":
                 return {"kind": "unknown", "where": f"{where}（两次读取的图号不一致：{value}、{other}）"}
@@ -468,13 +462,15 @@ def stated_identity(path: str) -> dict[str, list[tuple[str, dict[str, Any]]]]:
     return found
 
 
-def untyped_drawings(batch: GroupContextInput | None, own: str, *, read_image, witness, cache: dict) -> tuple[list[tuple[AuditInput, list]], list[str]]:
+def untyped_drawings(batch: GroupContextInput | None, own: str, *, read_image, witness, cache: dict, known_tables: frozenset[str] = frozenset()) -> tuple[list[tuple[AuditInput, list]], list[str]]:
     """Same-round originals of no recognised type (a comparison file included) that are drawings, as PCE:6 finds them:
     one whose page shows a drawing title block is a drawing, a titled parts list throughout is not; the places of any
     other one stay listed as unresolved, since it cannot be ruled out as a drawing."""
     drawings = []
     unresolved: list[str] = []
     for item in unidentified_files(batch, own):
+        if item.audit_id in known_tables:
+            continue
         try:
             pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
         except ReadAbort as stop:
@@ -945,6 +941,26 @@ class MaterialList:
 
     def header_area(self, sheet: Sheet, header_row: int) -> list:
         return [cell for cell in self.cells_of(sheet, 1, header_row - 1)]
+
+    def first_field_row(self, sheet: Sheet, top: list, header_row: int) -> int:
+        """Exclude a separate form-title strip only when its sole graphic fits the blank box beside the title."""
+        if not sheet.ctx.ops or self.doc.path.suffix.lower() not in {".xlsx", ".xlsm"}:
+            return 1
+        merge = sheet.ctx.ops.get_detailed_merge_info
+        box = merge(sheet.ws, 1, 1)
+        if not box or box.max_row + 1 >= header_row:
+            return 1
+        titles = [cell for cell in top if cell.row_index <= box.max_row]
+        if len(titles) != 1 or titles[0].row_index != 1 or titles[0].col_index != box.max_col + 1:
+            return 1
+        title = merge(sheet.ws, 1, titles[0].col_index)
+        words = compact(titles[0].value())
+        if not title or title.max_row < box.max_row or not any(re.fullmatch(re.escape(key) + r"[a-z&/-]*", words) for key in DOCUMENT[0][0].include_keywords):
+            return 1
+        images = [anchor for anchor in self.pictures(sheet) or () if anchor[0] <= box.max_row]
+        if len(images) != 1 or images[0][2] > box.max_row or images[0][3] > box.max_col:
+            return 1
+        return box.max_row + 1 if readable_text(self.doc, sheet.title, 1, box.max_row) else 1
 
     def cells_of(self, sheet: Sheet, first: int, last: int) -> list:
         _rows, columns = sheet_extent(sheet)

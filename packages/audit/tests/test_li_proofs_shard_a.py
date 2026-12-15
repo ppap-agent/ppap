@@ -331,6 +331,94 @@ def test_approval_checks_the_full_supplier_list(tmp_path, layout):
     assert (defect.source.locator.sheet, defect.source.locator.cell, defect.actual) == (*expected, "N")
 
 
+@pytest.mark.parametrize("continuation", ["moved", "new_sheet", "template", "valid", "after_signature"])
+def test_supplier_headers_bind_each_continuation_to_its_own_columns(tmp_path, continuation):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "主表"
+    sheet.append(["零件号", "单件重量"])
+    sheet.append(["A", 1.2345])
+    if continuation == "after_signature":
+        sheet.append(["供应商负责工程师签字："])
+    current = book.create_sheet("主表-版本B" if continuation == "new_sheet" else "主表模板") if continuation in {"new_sheet", "template"} else sheet
+    header = 4 if continuation == "after_signature" else 3
+    current[f"C{header}"], current[f"D{header}"] = "零件号", "单件重量"
+    current[f"C{header + 1}"], current[f"D{header + 1}"] = "B", 1.2345 if continuation == "valid" else 1
+    path = tmp_path / "parts.xlsx"
+    book.save(path)
+    rule = next(r for r in leaf_rules("理想", "L04")["rules"] if r["id"] == "L04:1")
+    proof = _proof(Original("target", path), "L04:1", rule["rule_to_check"])
+    assert proof.status == ("PASS" if continuation in {"template", "valid"} else "NG")
+    cited = {(source.locator.sheet, source.locator.cell) for source in proof.cited_sources() if source.locator.kind == "xlsx_cell"}
+    assert ("主表", "B2") in cited
+    assert ((current.title, f"D{header + 1}") in cited) == (continuation != "template")
+
+
+@pytest.mark.parametrize(("caption", "expected"), [(None, "NG"), ("=Z100", "UNABLE"), ("单件重量", "PASS")])
+def test_supplier_each_main_section_must_bind_its_own_weight(tmp_path, caption, expected):
+    from openpyxl.worksheet.cell_range import CellRange
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "主表"
+    sheet.append(["零件号", "单件重量"])
+    sheet.append(["零件号", 1.2345])  # A valid part name alone does not start a new section.
+    sheet.append([None, None, "零件号", caption, "材料标准" if caption is None else None])
+    sheet.append([None, None, "B", 1.2345, "X"])
+    path = tmp_path / "parts.xlsx"
+    book.save(path)
+    rule = next(r for r in leaf_rules("理想", "L04")["rules"] if r["id"] == "L04:1")
+    proof = _proof(Original("target", path), "L04:1", rule["rule_to_check"])
+    assert proof.status == expected
+    assert any(getattr(source.locator, "cell", None) == "B2" for source in proof.cited_sources())
+    if expected != "PASS":
+        (point,) = proof.proof_points()
+        assert any(loc.kind == "xlsx_range" and "D3" in CellRange(f"{loc.start}:{loc.end}") for loc in (s.locator for s in point.sources))
+
+
+@pytest.mark.parametrize(("clause", "row", "expected"), [("L04:1", ["零件号ABC", "单件重量说明"], "NG"), ("L04:3", ["零件号", None, "自制"], "PASS")])
+def test_caption_like_part_data_in_an_open_section_stays_in_scope(tmp_path, clause, row, expected):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "主表"
+    sheet.append(["零件号", "单件重量", "自制", "国产", "进口", "领用件"])
+    sheet.append(["A", 1.2345, "√"])
+    sheet.append(row)
+    path = tmp_path / "parts.xlsx"
+    book.save(path)
+    rule = next(r for r in leaf_rules("理想", "L04")["rules"] if r["id"] == clause)
+    proof = _proof(Original("target", path), clause, rule["rule_to_check"])
+    assert proof.status == expected
+    assert any(getattr(source.locator, "cell", None) == "A3" for source in proof.cited_sources())
+
+
+@pytest.mark.parametrize("shift,second_mark", [(0, None), (0, "√"), (6, "√")])
+def test_repeated_group_header_does_not_hide_a_part_named_like_the_key(tmp_path, shift, second_mark):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "主表"
+    for row in (1, 5):
+        sheet.append(["零件/分部件零件号\nPart/Component Number", "部件状态"])
+        sheet.append([None, "自制", "外协", None, "领用件"])
+        sheet.append([None, None, "国产", "进口"])
+        sheet.merge_cells(f"A{row}:A{row + 2}")
+        sheet.merge_cells(f"B{row}:E{row}")
+        sheet.merge_cells(f"C{row + 1}:D{row + 1}")
+        sheet.append(["P1", "√"] if row == 1 else ["零件号", "√", second_mark])
+    if shift:
+        for area in ("A5:A7", "B5:E5", "C6:D6"):
+            sheet.unmerge_cells(area)
+        sheet.move_range("A5:E8", cols=shift)
+        for area in ("G5:G7", "H5:K5", "I6:J6"):
+            sheet.merge_cells(area)
+    path = tmp_path / "parts.xlsx"
+    book.save(path)
+    rule = next(r for r in leaf_rules("理想", "L04")["rules"] if r["id"] == "L04:3")
+    proof = _proof(Original("target", path), "L04:3", rule["rule_to_check"])
+    assert proof.status == ("NG" if second_mark else "PASS")
+    assert any(getattr(source.locator, "cell", None) == ("H8" if shift else "B8") for source in proof.cited_sources())
+
+
 @pytest.mark.parametrize(("divider", "status", "cells"), [("注：以下是说明", "NG", ["M2", "M5"]), ("供应商负责工程师签字：", "PASS", ["M2"])])
 def test_approval_skips_a_repeated_header_and_distinguishes_notes_from_signature(tmp_path, divider, status, cells):
     book = Workbook()

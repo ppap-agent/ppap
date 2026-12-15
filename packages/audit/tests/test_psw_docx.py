@@ -6,8 +6,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import pytest
-from audit.contracts import AuditInput, RuleInput
-from audit.customer_leaves import leaf_rules
+from audit.contracts import AuditInput
 from audit.engine.runtime import bind_runtime
 from audit.kinds import PpapDocumentType
 from audit.models import WordCell
@@ -113,13 +112,6 @@ class WordVisualRuntime:
 @pytest.fixture(params=["li/L17", "nio/N17"])
 def leaf(request):
     return request.param
-
-
-@pytest.fixture
-def psw_rules(leaf):
-    customer, entry = leaf.split("/")
-    published = leaf_rules({"li": "理想", "nio": "蔚来"}[customer], entry)
-    return RuleInput(rule_id="confirmed-psw-rules", type=published["type"], rules=published["rules"])
 
 
 @pytest.fixture

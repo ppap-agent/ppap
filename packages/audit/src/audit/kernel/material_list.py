@@ -4,7 +4,7 @@ import re
 from functools import partial
 from typing import Any
 
-from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, native_text_table, occurrence, sites
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, occurrence, sites
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import labelled_number, other_project
 from audit.checker_lib.uaes.materials import (
@@ -35,6 +35,7 @@ from audit.checker_lib.uaes.resources.material_list import (
     SUPPLIER_ROLES,
 )
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
+from audit.checker_lib.uaes.workbook_drawings import native_text_table
 from audit.engine.rule_engine import Decision, ReadAbort
 from audit.models import EvidenceSource, ExcelCell
 from audit.proofs import (
@@ -45,7 +46,6 @@ from audit.proofs import (
     NonEmptyExpect,
     NotApplicable,
     ProcessTrace,
-    ReadScope,
     RelationCheckpoint,
     RelationCriterion,
     RequiredColumns,
@@ -55,7 +55,6 @@ from audit.proofs import (
     Undetermined,
     UnreadGap,
     Violated,
-    distinct_points,
     observed_defect,
 )
 from audit.tools.audit_diagnostics import visual_witnesses
@@ -118,20 +117,14 @@ def examined(form: MaterialList, sheet, top: int, left: int, bottom: int, right:
 
 
 def proof(form: MaterialList, outcomes, notes=(), *, relation_checks: tuple[RelationCheckpoint, ...] = ()) -> ClauseProof:
-    """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
-    sources = tuple(form.tables.reads.sources)
-    count = max(1, len(sources))
-    return ClauseProof(
-        outcomes=distinct_points(outcomes), notes=tuple(note for note in notes if note), scope=ReadScope(total=count, checked=count, searched_sources=sources), relation_checks=relation_checks
-    )
+    return ClauseProof.from_points(outcomes, form.tables.reads.sources, notes=notes, relation_checks=relation_checks)
 
 
 def met(form: MaterialList, summary: str, notes=(), extra: tuple[EvidenceSource, ...] = ()) -> ClauseProof:
     sources = tuple(dict.fromkeys((*form.tables.reads.sources, *extra)))
     if not sources:
         return proof(form, [gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。")])
-    count = max(1, len(sources))
-    return ClauseProof(outcomes=(Met(witnesses=sources, summary=summary),), notes=tuple(note for note in notes if note), scope=ReadScope(total=count, checked=count, searched_sources=sources))
+    return ClauseProof.from_points((Met(witnesses=sources, summary=summary),), sources, notes=notes)
 
 
 def undecided(form: MaterialList, point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = (), notes=()) -> ClauseProof:
@@ -236,7 +229,7 @@ def required_columns(form: MaterialList, selection: RequiredColumns) -> ClausePr
             if not seen and name in dict(selection.header):
                 missing_headers.append(name)
         if missing_headers:
-            area = checked_text_range(form.tables, sheet, 1, 1, header - 1, sheet_extent(sheet)[1])
+            area = checked_text_range(form.tables, sheet, form.first_field_row(sheet, top, header), 1, header - 1, sheet_extent(sheet)[1])
             for name in missing_headers:
                 absent(name, "表头", f"表头设“{name}”栏并填写", area)
         # Record columns, named by the header rows above the data.

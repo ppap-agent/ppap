@@ -74,7 +74,8 @@ def workbook(path, caption, frame, ink=0xFF0000, text_options=0):
         ("受控：", (0, 0, 20, 20), False, False, "NG", 1),
         ("受控", None, None, False, "UNABLE", 1),
         ("受控", (30, 30, 50, 50), None, False, "UNABLE", 1),
-        ("?", None, None, True, "NG", 1),
+        ("?", None, None, True, "NG", 2),
+        ("?", None, None, None, "UNABLE", 2),
     ],
 )
 def test_flow_chart_checks_the_actual_imprint(tmp_path, monkeypatch, caption, frame, observed, unreadable, status, calls):
@@ -84,9 +85,9 @@ def test_flow_chart_checks_the_actual_imprint(tmp_path, monkeypatch, caption, fr
 
     def visual(item, fields, witness, **_):
         observed_fields.extend(fields)
-        if unreadable:
+        if unreadable is not False and "controlled_stamp" in fields:
             note_unreadable(fields)
-        observed_fields_map = {"controlled_stamp": observed}
+        observed_fields_map = {key: observed if key == "controlled_stamp" else unreadable for key in fields}
         for key, value in observed_fields_map.items():
             witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "C3", "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"}, caption, visual=True)
         return observed_fields_map

@@ -14,6 +14,7 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.utils.datetime import from_excel, from_ISO8601
 from openpyxl.xml.functions import iterparse
 
+from ..excel.drawing_anchors import rich_value_placeholder
 from ..excel.loader import ExcelLoader, ExcelLoadError, ExcelLoadOptions
 from .base import BaseExtractor, ExtractionError
 
@@ -56,7 +57,7 @@ class ExcelExtractor(BaseExtractor):
             parsed_row, column = row_index, previous_column + 1
 
         data_type = element.get("t", "n")
-        raw_value = element.findtext(_VALUE_TAG) or None
+        raw_value = None if rich_value_placeholder(element) else element.findtext(_VALUE_TAG) or None
         value: Any = None
         if data_type == "inlineStr":
             inline_string = element.find(_INLINE_STRING_TAG)

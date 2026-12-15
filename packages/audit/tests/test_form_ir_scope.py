@@ -399,7 +399,7 @@ def test_unread_reason_selection_is_one_open_point(tmp_path, monkeypatch):
     assert [point.point_id for point in result.proof.proof_points()] == ["reason_for_submission"]
 
 
-def test_a_proved_field_failure_does_not_open_the_explanation_reference(tmp_path, monkeypatch):
+def test_missing_explanation_attachment_and_invalid_selection_both_need_repair(tmp_path, monkeypatch):
     doc = warrant_pdf(tmp_path / "form.pdf")
     facts = {
         **{k: {"present": True, "value": "A-1"} for k in IDENTITY},
@@ -407,14 +407,14 @@ def test_a_proved_field_failure_does_not_open_the_explanation_reference(tmp_path
         "safety_government_regulation": checked(("是", True), ("否", True)),
         "purchase_order": {"present": False},
         "tooling_number": {"present": False},
-        "explanation": {"present": True, "value": "见附页1"},
+        "explanation": {"present": True, "value": "见《生产节拍.xlsx》"},
     }
-    opened: list[str] = []
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", reply(facts))
-    monkeypatch.setattr("audit.checker_lib.uaes.warrant.WarrantFacts.read_reference", lambda self, value: opened.append(value))
     result = warrant.clause_1(doc)
-    assert result.status == "NG" and not opened and result.proof is not None
-    assert any(isinstance(point, UnreadGap) for point in result.proof.proof_points())
+    assert result.status == "NG" and result.proof is not None
+    defects = {p.point_id for p in result.proof.proof_points() if not isinstance(p, UnreadGap)}
+    assert defects == {"safety_government_regulation", "explanation"}
+    assert "生产节拍.xlsx" in result.suggestions
 
 
 @pytest.mark.parametrize("mode", ["full", "other_row", "bad_second", "long"])

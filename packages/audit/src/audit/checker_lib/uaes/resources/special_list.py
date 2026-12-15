@@ -18,7 +18,7 @@ DOCUMENT = (
             header_search_max_row=WHOLE_SHEET_ROWS,
             header_search_max_col=WHOLE_SHEET_COLS,
             # A characteristic row is any row that numbers, names or values a characteristic.
-            row_anchors=("特性编号", "特性名称", "特性值"),
+            row_anchors=("特性编号", "特性名称", "过程特性名称", "特性值"),
             row_anchor_match="any",
             row_stop_on_first_blank=False,
             row_max_blank_streak=WHOLE_SHEET_ROWS,

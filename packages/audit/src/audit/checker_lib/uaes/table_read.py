@@ -12,7 +12,9 @@ from documents.pdf.observations import graphic_inside
 
 from audit.checker_lib.excel import load_workbook
 from audit.checker_lib.uaes.evidence import OriginalReads
+from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 from audit.checker_lib.uaes.tables import TableFacts, open_tables
+from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.rule_engine.contracts import RuleResource
@@ -43,6 +45,7 @@ class TableRead:
         self.target = batch.by_audit_id[doc.file_version_id]
         self._formulas: dict[str, Any] = {}
         self.documents: list[MissingDocument | DocumentPart] = []
+        self._drawings: dict[tuple[str, str], set[tuple[int, int, int, int]] | None] = {}
 
     def batch_files(self, *kinds: str) -> list[AuditInput]:
         return list({item.audit_id: item for kind in kinds for item in self.batch.get_files_by_type(kind) if item.audit_id != self.target.audit_id}.values())
@@ -61,13 +64,28 @@ class TableRead:
         """Locate the merged anchor in the source PDF, never use a converted workbook address as PDF evidence."""
         return self.facts.pdf_cell(sheet.ws, row, column)[0]
 
+    def sheet_drawings(self, sheet: Sheet) -> set[tuple[int, int, int, int]] | None:
+        """One native inventory per original and worksheet. An unresolved footprint cannot prove a field empty."""
+        version = self.scope.version_for_worksheet(sheet.ws)
+        key = version, sheet.title
+        if key not in self._drawings:
+            original, _ = self.facts.originals[version]
+            self._drawings[key] = drawing_regions(original, sheet.title, WHOLE_SHEET_ROWS, WHOLE_SHEET_COLS)
+        return self._drawings[key]
+
     def drawn(self, sheet: Sheet, row: int, column: int) -> bool | None:
         version = self.scope.version_for_worksheet(sheet.ws)
         original, _ = self.facts.originals[version]
-        if original.path.suffix.lower() != ".pdf":
-            return False
-        region, tolerance = self.facts.pdf_cell(sheet.ws, row, column)
-        return None if region is None else graphic_inside(str(original.path), *region, tolerance)
+        if original.path.suffix.lower() == ".pdf":
+            region, tolerance = self.facts.pdf_cell(sheet.ws, row, column)
+            return None if region is None else graphic_inside(str(original.path), *region, tolerance)
+
+        regions = self.sheet_drawings(sheet)
+        if not regions:
+            return None if regions is None else False
+        merged = self.scope.ops.get_detailed_merge_info(sheet.ws, row, column)
+        top, left, bottom, right = (merged.min_row, merged.min_col, merged.max_row, merged.max_col) if merged else (row, column, row, column)
+        return any(y0 <= bottom and top <= y1 and x0 <= right and left <= x1 for y0, x0, y1, x1 in regions)
 
     def uncomputed(self, sheet: Sheet, row: int, column: int) -> bool:
         version = self.scope.version_for_worksheet(sheet.ws)

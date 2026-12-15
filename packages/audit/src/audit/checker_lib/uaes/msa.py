@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -16,6 +16,7 @@ from documents.table.address import col_number, ref
 from fitz import FileDataError
 
 from audit.checker_lib.uaes.control_plan import PlanFacts, operation_owners
+from audit.checker_lib.uaes.diagnostic_sites import drawing_rows, readable_text
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import pair_identity, parts_in
 from audit.checker_lib.uaes.resources import capability, combine, control_plan, pgqp1
@@ -26,15 +27,16 @@ from audit.checker_lib.uaes.tables import PLACEHOLDERS, required_section, sheet_
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.fact_questions import PROMPT_LIMIT, FactQuestion
-from audit.models import ExcelCell, ExcelRange, FileSpan, Locator
+from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, ModelObservation
 from audit.proofs import ReadScope, UnreadGap
+from audit.tools import survey
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
 from audit.tools.read import evidence_source
 from audit.tools.row_fields import header_rows, split_unit_header
 from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, page_span
-from audit.tools.text import QuotedState, read_cells
+from audit.tools.text import CellState, read_cells
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
 
@@ -57,10 +59,6 @@ _ANALYSIS = ("gr&r", "grr", "r&r", "kappa", "cgk", "稳定性", "偏倚", "线�
 
 
 _PLAN_END = ("编制", "审核", "批准", "备注")
-
-
-# Gauge words. Counting (attribute) gauges per MSA:2; variable gauges as spelled in UAES originals.
-_COUNTING = ("人工", "目视", "目测", "通止规", "塞规", "塞尺", "综合检具", "检具", "visual", "p/g")
 
 
 _VARIABLE = {
@@ -114,19 +112,45 @@ def _fmt(value: Decimal | None) -> str:
     return "无" if value is None else format(round(value, 4).normalize(), "f")
 
 
-def gauge_family(name: str) -> str | None:
-    """The gauge a written name stands for (卡尺, CMM, 塞规 …); None when the name names none of them."""
+def gauge_families(name: str) -> dict[str, str]:
+    """Keep the families and the spellings that identify each one in this measurement field."""
     words = _c(name)
-    found = {canonical for table in (_VARIABLE, _ATTRIBUTE) for canonical, spellings in table.items() if any(spelling in words for spelling in spellings)}
-    if "检具" in found and found - {"检具"}:
-        found.discard("检具")
+    found: dict[str, str] = {}
+    for table in (_VARIABLE, _ATTRIBUTE):
+        for family, spellings in table.items():
+            if spelling := next((word for word in spellings if word in words), None):
+                found[family] = spelling
+    if len(found) > 1:
+        found.pop("检具", None)
+    return found
+
+
+def gauge_family(name: str) -> str | None:
+    """A single gauge name must identify just one family."""
+    found = gauge_families(name)
     return next(iter(found)) if len(found) == 1 else None
+
+
+def measurement_techniques(cell: str) -> Iterator[tuple[str, dict[str, str]]]:
+    """Keep ambiguous translations only as aliases of a gauge named in the same cell."""
+    terms = {part: gauge_families(part) for part in re.split(r"[；;、+，,\n]", cell) if part.strip()}
+    named = {family for families in terms.values() for family in families}
+    for part, families in terms.items():
+        if _c(part) == "projection" and "投影仪" in named:
+            continue
+        yield part, families
+
+
+def attribute_instrument(name: str) -> bool:
+    """PGQP1 asks for instruments. Manual inspection alone has no instrument."""
+    words = _c(name)
+    return "计数型" in words or any(term in words for spellings in _ATTRIBUTE.values() for term in spellings)
 
 
 def gauge_kind(name: str) -> str:
     """counting, variable, mixed (written across both kinds: MSA:2 hands it to engineering) or unknown."""
     words = _c(name)
-    counting = any(term in words for term in (*_COUNTING, "计数型", "环规", "螺纹规"))
+    counting = attribute_instrument(words) or any(term in words for term in _HUMAN)
     variable = any(spelling in words for spellings in _VARIABLE.values() for spelling in spellings)
     # "通止塞规" reads as a go/no-go gauge or as a combined fixture: written across kinds.
     if ("通止" in words and "通止规" not in words and "计数型" not in words) or "+" in words:
@@ -195,7 +219,36 @@ def _same_gauge(left: str, right: str) -> bool:
     return False
 
 
+_STUDY_FIELDS = {
+    compact(label): role
+    for role, labels in (
+        ("appraiser", ("测量人员", "评价人员", "评价者", "Analysing staff", "Measure staff", "Appraiser")),
+        ("sample", ("样本编号", "样本号", "Sample No.", "Sample Number")),
+        ("study_date", ("测量日期", "分析日期", "Analysing date", "Measuring date", "日期", "Date")),
+    )
+    for label in labels
+}
+
+
 _GRR_TERMS = ("重复性和再现性", "重复性与再现性", "重复性及再现性", "repeatability", "r&r", "grr")
+
+
+class StudyLayout(ModelObservation):
+    coverage: Literal["complete", "uncertain"]
+    part_number: str
+    appraiser_heading: str
+    gauge_names: list[str]
+    measured_features: list[str]
+
+
+_STUDY_LAYOUT = (
+    "检查完整工作表。有放大图时，它与全图是同一张表，以放大图核对身份栏。"
+    "逐字照录零件号值 part_number 和第一个评价者栏标题 appraiser_heading（保留标题文字，不能只填组号或人名）。"
+    "从表头、表体、图形、备注中逐一摘录实际量具名称 gauge_names 和所判的具体特性或尺寸 measured_features。"
+    "零件名、表单编号、分析方法、评价者、通用试验结果类别和统计量均不能替代这两种原文。没有写的文字字段填空串，列表填空数组。"
+    "不需要抄录每次试验的数值。只有完整看清研究对象的标识与所有可能补充说明的区域才填 complete，"
+    "相关区域遮挡、截断、模糊、含混或有多份研究均填 uncertain。"
+)
 
 
 @dataclass
@@ -212,10 +265,9 @@ class Report:
     limits: tuple[str, ...] = ()
     subject_codes: frozenset[str] = frozenset()
     study_cells: tuple = ()
-    text: str = ""
+    mentions_grr: bool = False
     title: str = ""
     conclusions: list[str] = field(default_factory=list)
-    signature: tuple = ()
     place: Any = None
     # Separately anchored conclusion and metric evidence.
     result_cells: tuple = ()
@@ -271,19 +323,43 @@ class Report:
 
 
 @dataclass(frozen=True)
-class LocatedMethod:
-    owners: tuple[str, ...]
-    text: str
-    place: Place
-    owner_places: tuple[Place, ...]
-    row: int
+class PlanOperation:
+    """Keep distinct operations separate even when their printed names repeat."""
+
     sheet: str
+    anchor: int
+    name: Place
+    step: Place | None
+
+
+@dataclass(frozen=True)
+class LocatedMethod:
+    owners: tuple[PlanOperation, ...]
+    method: Place
+    row: int
+    fields: dict[str, Place]
+
+    @property
+    def positions(self) -> tuple[Place, ...]:
+        return (self.method, *(place for op in self.owners for place in (op.name, op.step) if place is not None))
 
 
 @dataclass(frozen=True)
 class _PendingJoin:
     gap: UnreadGap
     possible: frozenset[str]
+
+
+@dataclass(frozen=True)
+class PlanScope:
+    """Unseen lists can add rows. A pending join can only supply fields of existing rows."""
+
+    unread: tuple[str, ...]
+    tables: tuple[PlanTable, ...]
+
+    @property
+    def incomplete(self) -> bool:
+        return bool(self.unread) or any(table.pending for table in self.tables)
 
 
 @dataclass(frozen=True)
@@ -299,15 +375,6 @@ class PlanTable:
     places: tuple[Place, ...]
 
 
-@dataclass(frozen=True)
-class PlanSubject:
-    serial: str
-    gauge: str
-    part: str
-    candidates: tuple[str, ...]
-    feature: str
-
-
 @dataclass
 class PlanRow:
     item: Any
@@ -319,13 +386,7 @@ class PlanRow:
     part_sites: tuple[tuple[str, EvidenceSource], ...] = ()
     # The row as a supplier finds it: "第12行" on a spreadsheet, "第1页序号8" on a PDF page.
     where: str = ""
-    # When copies of the plan in several suite files write different gauge numbers on this row: each number written
-    # and the files writing it. Not knowing which copy is wrong, each number counts as one gauge (product owner, 2026-12-06).
-    copy_numbers: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    # Where each copy writes that number: the 量具编号 cells, number -> places.
-    copy_places: dict[str, tuple[Place, ...]] = field(default_factory=dict)
-    # The 零件号 fields of this row's copies in the suite's other files: a part number is changed in every copy.
-    copy_parts: tuple[Place, ...] = ()
+    part_open: bool = False
 
     @property
     def part_numbers(self) -> tuple[str, ...]:
@@ -346,40 +407,17 @@ class PlanRow:
         return self.values.get("量具名称", "")
 
     @property
-    def subject(self) -> PlanSubject:
-        return PlanSubject(_c(self.values.get("序号")), _c(self.gauge), self.part_number, self.part_candidates, _c(self.values.get("特性名称")))
-
-
-def _plan_copies(rows: list[PlanRow]) -> list[PlanRow]:
-    """Only copies of one subject across files can share a plan entry. Retain every instrument number."""
-    first = rows[0]
-    if all(row.item == first.item for row in rows):
-        return rows
-    parts = tuple(row.fields["零件号"] for row in rows if row.item != first.item and "零件号" in row.fields)
-    spelling: dict[str, str] = {}
-    numbers: dict[str, list[str]] = {}
-    places: dict[str, list[Place]] = {}
-    for row in rows:
-        number = _text(row.values.get("量具编号"))
-        if not _c(number) or _c(number) in _PLACEHOLDERS | _DECLARED_NA or UNREADABLE in number:
-            continue
-        number = spelling.setdefault(_c(number), number)
-        files = numbers.setdefault(number, [])
-        if (name := original_name(row.item)) not in files:
-            files.append(name)
-        if place := row.fields.get("量具编号"):
-            places.setdefault(number, []).append(place)
-    if len(numbers) <= 1:
-        return [replace(first, copy_parts=parts)]
-    return [replace(first, copy_parts=parts, copy_numbers={key: tuple(files) for key, files in numbers.items()}, copy_places={key: tuple(refs) for key, refs in places.items()})]
+    def instrument_number(self) -> str | None:
+        written = self.values.get("量具编号", "")
+        if not _c(written) or _c(written) in _PLACEHOLDERS | _DECLARED_NA or UNREADABLE in written:
+            return None
+        return _number_key(written)
 
 
 @dataclass
 class _Segment:
-    """One heading row of a gauge list on one sheet (a PDF page), the rows under it and the first row above it that
-    is not another table's."""
+    """One gauge list heading, its rows and the start of its own header area."""
 
-    index: int
     ws: Any
     grid: dict
     header: int
@@ -396,6 +434,13 @@ class _Segment:
 
 
 _GaugeRow = tuple[_Segment, int]
+
+
+@dataclass(frozen=True)
+class _PartColumns:
+    ids: tuple[int, ...]
+    names: tuple[int, ...]
+    possible_id: bool
 
 
 @dataclass(frozen=True)
@@ -434,9 +479,9 @@ def _continues(previous: _Segment, grid: dict, header: int, columns: dict[str, i
     return {role: c for c, role in sorted(merged.items())}
 
 
-def _same_number(left: str, right: str) -> bool:
-    """Gauge numbers compared as written; only layout spaces are not a difference."""
-    return "".join(_text(left).split()) == "".join(_text(right).split())
+def _number_key(value: str) -> str:
+    """Compare supplied numbers literally, apart from layout spaces."""
+    return "".join(_text(value).split())
 
 
 def _serial_order(serial: str) -> tuple[int, str]:
@@ -498,11 +543,11 @@ _SUPPORT = {compact(k): v for k, v in _SUPPORT.items()}
 _RESULT = {"结论", "conclusion", "conclude", "判定", "judgement", "judgment"}
 
 
-class _Conclusion(QuotedState):
+class _Conclusion(CellState):
     state: Literal["accept", "reject", "marginal", "unknown"]
 
 
-class _Support(QuotedState):
+class _Support(CellState):
     state: Literal["documented", "absent", "unknown"]
 
 
@@ -550,7 +595,7 @@ Statement = tuple[Literal["conclusion"] | SupportRole, str]
 
 def read_statements(requests: Iterable[Statement]) -> dict[tuple[str, str], str]:
     """Only transcribe the exact fields requested by the metric obligations."""
-    candidates: dict[tuple[str, str], type[QuotedState]] = {}
+    candidates: dict[tuple[str, str], type[CellState]] = {}
     for role, value in requests:
         if role == "conclusion":
             if literal_rating(value) is None:
@@ -655,15 +700,6 @@ class MsaFacts(TableRead):
         what another document says this file writes."""
         return list(dict.fromkeys(site for row in self.plans(ctx, self.target)[0] for site in row.part_sites))
 
-    def plan_part(self, ctx: RuleContext, plan) -> str | None:
-        """The one part number the same-round control plan states; None when it is not legible."""
-        with self.open_item(plan, control_plan):
-            reader = PlanFacts(self.doc, self.batch, self.facts)
-            try:
-                return reader.part_number(ctx)
-            except ReadAbort:
-                return None
-
     def column_values(self, item: AuditInput, layout: Any, sheet_name: str, section_name: str, column: str) -> list[tuple[str, Place]]:
         """Read this labelled table column, possibly spanning several sheets: each written value with the cell it is in."""
         values: list[tuple[str, Place]] = []
@@ -740,24 +776,19 @@ class MsaFacts(TableRead):
         self.facts.reads.include(found)
         return tuple(found)
 
-    def operation_rows(
-        self,
-        item: AuditInput,
-        layout: Any,
-        sheet_name: str,
-        section_name: str,
-        owner: str,
-        method: str,
-    ) -> tuple[int, bool, list[LocatedMethod]]:
-        """Original measurement methods with the operation names owning each row and their positions."""
+    def operation_rows(self, item: AuditInput) -> tuple[int, list[LocatedMethod], Place | None]:
+        """Bind the plan part, operation boundaries and measurement fields in one reading of the same original."""
+        section_name, owner, method = "控制计划区", "工序名称", "评价测量技术"
+        detail = ("CP特殊特性", "CP产品特性", "CP过程特性", "CP规格公差")
         observed: list[LocatedMethod] = []
-        count, has_owner = 0, False
-        with self.open_item(item, layout) as ctx:
-            for sheet in Table(ctx).find_sheets(sheet_name):
+        count = 0
+        part = None
+        with self.open_item(item, control_plan) as ctx:
+            for sheet in Table(ctx).find_sheets("控制计划"):
                 try:
                     section = sheet.section(section_name)
-                    columns = section.columns(optional=(owner,))
-                    rows = list(section.rows(method))
+                    columns = section.columns(method, optional=(owner, "CP工序号", *detail))
+                    rows = list(section.rows_from(columns))
                 except ReadAbort as stop:
                     if stop.failed:
                         raise
@@ -769,23 +800,38 @@ class MsaFacts(TableRead):
                 if owner not in columns:
                     self.facts.unread_section(item, sheet, owner)
                     continue
-                has_owner = True
                 owner_col = columns[owner].header_col
                 anchor_rows: dict[int, tuple[int, ...]] = {}
                 owners = operation_owners(sheet, owner_col, range(rows[0].row_index, rows[-1].row_index + 1), set(), anchors=anchor_rows)
+                operations: dict[int, PlanOperation] = {}
                 for row in rows:
                     idx = row.row_index
+                    for anchor, name in zip(anchor_rows[idx], owners[idx], strict=True):
+                        if anchor in operations:
+                            continue
+                        step = None
+                        if "CP工序号" in columns:
+                            col = columns["CP工序号"].header_col
+                            if value := _text(sheet.cell(anchor, col).value()):
+                                step = Place.of(value, sheet, anchor, col)
+                        operations[anchor] = PlanOperation(sheet.title, anchor, Place.of(name, sheet, anchor, owner_col), step)
                     observed.append(
                         LocatedMethod(
-                            owners.get(idx, ()),
-                            _text(row.value(method)),
-                            Place.of(f"“{sheet.title}”第{idx}行", sheet, idx, row.columns[method].header_col),
-                            tuple(Place.of(f"“{sheet.title}”第{anchor}行", sheet, anchor, owner_col) for anchor in anchor_rows.get(idx, ())),
+                            tuple(operations[anchor] for anchor in anchor_rows[idx]),
+                            Place.of(_text(row.value(method)), sheet, idx, columns[method].header_col),
                             idx,
-                            sheet.title,
+                            {role: Place.of(value, sheet, idx, columns[role].header_col) for role in detail if role in columns and (value := _text(row.value(role)))},
                         )
                     )
-        return count, has_owner, observed
+            reader = PlanFacts(self.doc, self.batch, self.facts)
+            try:
+                number = reader.part_number(ctx)
+                # When a plan has no human inspection the part is not an operand; defer locating its PDF cell.
+                part = next((Place.of(number, *place.cell) for place in reader.part_places if place.cell), None)
+            except ReadAbort as stop:
+                if stop.failed:
+                    raise
+        return count, observed, part
 
     def grid(self, ctx: RuleContext, ws: Any) -> dict[tuple[int, int], str]:
         """Every written cell of a sheet as text. A formula error elsewhere on the sheet (a scratch area) is plain text
@@ -883,16 +929,32 @@ class MsaFacts(TableRead):
             return nullcontext(ctx)
         return self.open_item(item, resources, allow_empty_pdf=allow_empty_pdf)
 
-    @staticmethod
-    def _plan_headings(grid: dict) -> Iterator[tuple[int, dict[str, int]]]:
-        return header_rows(grid, resources.PLAN_COLUMNS, require=(), exact=("序号",), exclude={"量具名称": ("编号", "代码")}, normalize=_c)
+    def _heading_readings(self, ws: Any, row: int, labels: dict[int, str]) -> dict[int, tuple[str, str]]:
+        column = next((c for c, text in labels.items() if UNREADABLE in text), None)
+        if column is None or not (page := self.facts.page_of(ws, row, column)):
+            return {}
+        scan = self.facts.transcribed_page(self.scope.version_for_worksheet(ws), page)
+        return scan.pair.disputed_headings(labels) if scan else {}
 
-    @classmethod
-    def list_headers(cls, grid: dict) -> list[tuple[int, dict[str, int]]]:
+    def _plan_headings(self, ws: Any, grid: dict) -> Iterator[tuple[int, dict[str, int]]]:
+        disputed = {row for (row, _), text in grid.items() if UNREADABLE in text}
+
+        def readings(row: int) -> dict[int, tuple[str, str]]:
+            return self._heading_readings(ws, row, {c: value for (r, c), value in grid.items() if r == row}) if row in disputed else {}
+
+        return header_rows(grid, resources.PLAN_COLUMNS, require=(), exact=("序号",), exclude={"量具名称": ("编号", "代码")}, normalize=_c, alternatives=readings if disputed else None)
+
+    def list_headers(self, ws: Any, grid: dict, uncertain: dict[tuple[Any, int], int] | None = None) -> list[tuple[int, dict[str, int]]]:
         """Heading rows of gauge lists: each names a gauge. Only there, the heading right after the gauge name that
         writes only 「编号」 or 「编号/No.」 numbers the gauge."""
         found = []
-        for row, columns in cls._plan_headings(grid):
+        for row, columns in self._plan_headings(ws, grid):
+            # A label followed by an unread report value is not a table heading.
+            if uncertain is not None and len(columns) >= 2 and len({"量具名称", "特性名称"}.intersection(columns)) == 1:
+                for (r, col), text in grid.items():
+                    if r == row and col not in columns.values() and UNREADABLE in text:
+                        uncertain[ws, row] = col
+                        break
             if "量具名称" not in columns:
                 continue
             if "量具编号" not in columns:
@@ -901,11 +963,6 @@ class MsaFacts(TableRead):
                     columns = {**columns, "量具编号": after}
             found.append((row, columns))
         return found
-
-    @classmethod
-    def plan_headers(cls, grid: dict) -> list[tuple[int, dict[str, int]]]:
-        """Heading rows of plan tables: a gauge list that also names a characteristic."""
-        return [(row, columns) for row, columns in cls.list_headers(grid) if "特性名称" in columns]
 
     def reports_of(self, ctx: RuleContext, item: Any) -> list[Report]:
         cache = self.__dict__.setdefault("_reports_cache", {})
@@ -926,46 +983,67 @@ class MsaFacts(TableRead):
     def all_reports(self, ctx: RuleContext) -> list[Report]:
         return [report for item in self.suite() for report in self.reports_of(ctx, item)]
 
-    def excluded_studies(self, gauge: str, part: str, kinds: tuple[str, ...]) -> tuple[EvidenceSource, ...]:
-        """Each suite member must be accounted for. A different gauge, part or study method excludes a report. A conclusion alone cannot."""
-        reports = self.all_reports(self.scope)
-        if {version_of(report.item) for report in reports} != {version_of(item) for item in self.suite()}:
-            return ()
-        exclusions: list[EvidenceSource] = []
-        for report in reports:
-            values: Iterable[str]
-            if report.names and not report.named(gauge):
-                role, values = "gauge", report.names
-            elif report.subject_codes and part not in report.subject_codes:
-                role, values = "part", report.subject_codes
-            elif report.kind == "Kappa" and report.kind not in kinds and not any(term in report.text for term in _GRR_TERMS):
-                # The metric label identifies the method. A numeric score by itself cannot.
-                role, values = "method", (report.kind,)
-            else:
-                return ()
-            if any(UNREADABLE in value or _c(value) in _PLACEHOLDERS | _DECLARED_NA for value in values):
-                return ()
-            observed = self.observation_sources(report, role, values)
-            if {value for value, _, _ in observed} != set(values):
-                return ()
-            exclusions.extend(source for _, source, _ in observed)
-        return tuple(dict.fromkeys(exclusions))
+    def study_layout(self, report: Report) -> tuple[StudyLayout, EvidenceSource, EvidenceSource] | None:
+        """Re-read the whole original once, even when several features depend on the same study."""
+        version = version_of(report.item)
+        cache = self.__dict__.setdefault("_study_layouts", {})
+        if version in cache:
+            return cache[version]
+        if not survey.enabled(StudyLayout) or not report.identity_cells or self.facts.coverage_gap(report.item):
+            return None
+        doc, _ = self.facts.originals[version]
+        ws = report.identity_cells[0][0]
+        # An additional sheet may identify the studied feature. A single view cannot rule it out.
+        if doc.path.suffix.lower() not in {".xls", ".xlsx", ".xlsm"} or len(ws.parent.sheetnames) != 1 or ws.sheet_state != "visible":
+            return None
+        extent = sheet_extent(Sheet(self.scope, ws))
+        if extent != (ws.max_row, ws.max_column) or drawing_rows(doc, ws.title, *extent) is None or not readable_text(doc, ws.title, 1, extent[0]):
+            return None
+        grid = self.grid(self.scope, ws)
+        if any(UNREADABLE in value or gauge_family(value) for value in (ws.title, *grid.values())):
+            return None
+        labels = ("评价者", "评价人", "评估人", "appraiser")
+        headings = {cell: _c(value) for cell, value in grid.items() if any(label in _c(value) for label in labels)}
+        if not headings:
+            return None
+        # Numeric trial grids can make the identifying fields illegible at sheet scale.
+        # Keep the full view and enlarge the part and appraiser fields together.
+        top_heading = min(headings)
+        bottom = max(top_heading[0], *(row for _ws, row, _col in report.identity_cells)) + 1
+        detail = None
+        if bottom * 2 < extent[0]:
+            right = max(col for row, col in grid if row <= bottom)
+            right = max([right, *(merged.max_col for merged in ws.merged_cells.ranges if merged.min_row <= bottom)])
+            detail = f"A1:{ref(bottom, right)}"
+        cache[version] = None
+        reading = survey.read_sheet(doc, ws.title, f"A1:{ref(*extent)}", _STUDY_LAYOUT, StudyLayout, detail=detail)
+        if reading is None:
+            return None
+        layout, frame = reading
+        heading = _c(layout.appraiser_heading)
+        if any(label in heading for label in labels):
+            for (row, column), value in headings.items():
+                if heading in value:
+                    self.facts.reads.include((frame,))
+                    cache[version] = layout, frame, self.facts.cite(ws, row, column)
+                    break
+        return cache[version]
 
-    def suite_plan(self, ctx: RuleContext) -> tuple[list[PlanRow], Any, list[str]]:
-        """(the union of the suite's plan rows, the suite's main file, files whose scanned pages leave open whether they
-        hold a plan: pages without a text layer, or a gauge list heading the transcription could not read)."""
-        subjects: dict[PlanSubject, list[PlanRow]] = {}
+    def suite_plan(self, ctx: RuleContext) -> tuple[list[PlanRow], Any, PlanScope]:
+        """All plan rows, their main file, and the original tables including those without rows."""
+        rows: list[PlanRow] = []
+        tables: list[PlanTable] = []
+        unread: list[str] = []
         suite = self.suite()
-        main, scanned = None, []
         for item in suite:
-            found, tables = self.plans(ctx, item)
-            if tables and main is None:
-                main = item
-            if any(t.pending for t in tables) or (not tables and (self.unread_pages(item) or self.unreadable_lists(ctx, item))):
-                scanned.append(original_name(item))
-            for row in found:
-                subjects.setdefault(row.subject, []).append(row)
-        return [row for group in subjects.values() for row in _plan_copies(group)], main or suite[0], scanned
+            places: list[str] = []
+            found, listed = self.plans(ctx, item, unread=places)
+            if places or self.unread_pages(item):
+                unread.append(original_name(item))
+            rows.extend(found)
+            tables.extend(listed)
+        main = tables[0].item if tables else suite[0]
+        return rows, main, PlanScope(tuple(unread), tuple(tables))
 
     def file_gauges(self, ctx: RuleContext, item: Any, void: Callable[[Report], bool] | None = None) -> list[str]:
         """The gauges a suite file is about: those its reports name, then the one its file name names. A file whose
@@ -1185,7 +1263,7 @@ class MsaFacts(TableRead):
                 out.append(PlanMethod(name, place, line, feature, _independent_name(feature, spec), spec_tokens(spec), technique, tuple(cells)))
         return out, part
 
-    def plans(self, ctx: RuleContext, item: Any) -> tuple[list[PlanRow], list[PlanTable]]:
+    def plans(self, ctx: RuleContext, item: Any, *, unread: list[str] | None = None) -> tuple[list[PlanRow], list[PlanTable]]:
         """(rows, tables) of every MSA plan table in `item`: a list whose heading row names a gauge and a characteristic.
 
         Two gauge lists of one file whose rows agree one by one on 序号 and 量具编号 are
@@ -1196,7 +1274,8 @@ class MsaFacts(TableRead):
         tables: list[PlanTable] = []
         # An MSA original can be a native-PDF study or note without any optional plan table.
         with self.workbook_of(ctx, item, allow_empty_pdf=True):
-            lists = self._gauge_lists(ctx, item)
+            uncertain: dict[tuple[Any, int], int] = {}
+            lists = self._gauge_lists(ctx, item, uncertain)
             taken: set[int] = set()
             for plan in lists:
                 if "特性名称" not in plan[0].columns or id(plan) in taken:
@@ -1212,35 +1291,55 @@ class MsaFacts(TableRead):
                     if isinstance(match, _Joined):
                         matches.append(match)
                     elif isinstance(match, UnreadGap):
-                        pending.append(_PendingJoin(match, frozenset(other[0].columns) | {"零件号"}))
+                        pending.append(_PendingJoin(match, self._possible_fields(item, other)))
                     elif match.reason:
                         apart.append(f"{self._list_where(plan)}与{self._list_where(other)}两张量具表未合起来读：{match.reason}")
                 if len(matches) > 1 or (matches and pending):
                     sites = tuple(self.facts.cite(s.ws, s.header, s.columns["量具编号"]) for m in matches for s in m.partner)
                     gap = UnreadGap(point_id=f"{self._list_where(plan)}/multiple", scope_label="计划表配对", reason="有量具表逐行匹配，但仍有其他候选表，无法唯一确定补充字段的来源。", sources=sites)
-                    pending.append(_PendingJoin(gap, frozenset(role for m in matches for role in m.partner[0].columns) | {"零件号"}))
+                    pending.append(_PendingJoin(gap, frozenset(role for m in matches for role in self._possible_fields(item, m.partner))))
                 joined = matches[0] if len(matches) == 1 and not pending else None
                 if joined:
                     taken.add(id(joined.partner))
                 found_rows, table = self._read_list(item, plan, joined, tuple(pending), apart)
                 rows.extend(found_rows)
                 tables.append(table)
+            if unread is not None and uncertain:
+                # Continued pages and a proven companion are already covered by their plan.
+                for listed in lists:
+                    if id(listed) in taken:
+                        for segment in listed:
+                            uncertain.pop((segment.ws, segment.header), None)
+                for (ws, row), col in uncertain.items():
+                    self.facts.cite(ws, row, col)
+                    page = self.facts.page_of(ws, row, col)
+                    unread.append(f"第{page}页" if page else f"“{ws.title}”第{row}行")
         return rows, tables
 
-    def _gauge_lists(self, ctx: RuleContext, item: Any) -> list[list[_Segment]]:
+    def _possible_fields(self, item: Any, segments: list[_Segment]) -> frozenset[str]:
+        fields = frozenset(segments[0].columns)
+        if "零件号" not in fields and (any(self._part_columns(segment).possible_id for segment in segments) or self._header_parts(item, segments)[2]):
+            return fields | {"零件号"}
+        return fields
+
+    def _gauge_lists(self, ctx: RuleContext, item: Any, uncertain: dict[tuple[Any, int], int]) -> list[list[_Segment]]:
         """The gauge lists of the open workbook of `item`, each a list continued over the PDF pages it runs on."""
         pdf = str(item.file_url).lower().endswith(".pdf")
         lists: list[list[_Segment]] = []
-        for index, ws in enumerate(ctx.workbook.worksheets if ctx.workbook is not None else ()):
+        for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
             grid = self.grid(ctx, ws)
-            found = [(header, columns) for header, columns in self.list_headers(grid) if "特性名称" in columns or {"序号", "量具编号"} <= columns.keys()]
+            found = [(header, columns) for header, columns in self.list_headers(ws, grid, uncertain) if "特性名称" in columns or {"序号", "量具编号"} <= columns.keys()]
             last, top = max((r for r, _c in grid), default=0), 1
             for n, (header, columns) in enumerate(found):
                 end = found[n + 1][0] - 1 if n + 1 < len(found) else last
                 previous = lists[-1][-1] if lists else None
-                # Each PDF page is a sheet: a list continued on the next page repeats its heading there.
-                joined = _continues(previous, grid, header, columns) if pdf and n == 0 and previous is not None and previous.index == index - 1 else None
-                segment = _Segment(index, ws, grid, header, joined or columns, top, self._list_rows(grid, header, joined or columns, end))
+                # Conversion may group several original pages into a single worksheet.
+                joined = None
+                if pdf and previous is not None and previous.rows:
+                    last_page = self.facts.page_of(previous.ws, previous.rows[-1], previous.columns["量具名称"])
+                    if last_page is not None and self.facts.page_of(ws, header, columns["量具名称"]) == last_page + 1:
+                        joined = _continues(previous, grid, header, columns)
+                segment = _Segment(ws, grid, header, joined or columns, top, self._list_rows(grid, header, joined or columns, end))
                 top = (segment.rows[-1] if segment.rows else header) + 1
                 if joined is not None:
                     for earlier in lists[-1]:
@@ -1249,24 +1348,6 @@ class MsaFacts(TableRead):
                 else:
                     lists.append([segment])
         return lists
-
-    def unreadable_lists(self, ctx: RuleContext, item: Any) -> list[str]:
-        """Either identifying heading can be unreadable before the plan selector finds a table."""
-        places: dict[str, None] = {}
-        with self.workbook_of(ctx, item, allow_empty_pdf=True):
-            for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
-                grid = self.grid(ctx, ws)
-                unknown = {row: col for (row, col), text in grid.items() if UNREADABLE in text}
-                if not unknown:
-                    continue
-                for row, columns in self._plan_headings(grid):
-                    if row not in unknown or len({"量具名称", "特性名称"}.intersection(columns)) != 1:
-                        continue
-                    col = unknown[row]
-                    self.facts.cite(ws, row, col)
-                    page = self.facts.page_of(ws, row, col)
-                    places[f"第{page}页" if page else f"“{ws.title}”第{row}行"] = None
-        return list(places)
 
     @staticmethod
     def _list_rows(grid: dict, header: int, columns: dict[str, int], end: int) -> list[int]:
@@ -1336,7 +1417,7 @@ class MsaFacts(TableRead):
                 return _Separate(f"序号{serial}的量具编号有空白")
             if x is None or y is None:
                 continue
-            if not _same_number(x, y):
+            if _number_key(x) != _number_key(y):
                 return _Separate(f"序号{serial}的量具编号两表不同（“{x or '空'}”与“{y or '空'}”）")
             pairs.append((a, b))
         if unread:
@@ -1419,6 +1500,20 @@ class MsaFacts(TableRead):
                     places.append(Place.at(f"第{page_number}页表头", source))
         return sites, places, labelled
 
+    def _part_columns(self, segment: _Segment) -> _PartColumns:
+        # A possible row-specific ID rules out a page-wide default. Both readings must name an ID
+        # column before we use its cells. A scope label (e.g. product name) alone is insufficient.
+        ids = {compact(label) for label in resources.PART_NUMBER_FIELDS}
+        names = {compact(label) for label in resources.PLAN_NAME_COLUMNS_WITH_PART}
+        headings = segment.headings
+        disputed = self._heading_readings(segment.ws, segment.header, headings)
+        labels = {c: {compact(s) for s in disputed.get(c, (text,))} for c, text in headings.items()}
+        own = tuple(c for c, values in labels.items() if values <= ids)
+        fallback = () if own else tuple(c for c, values in labels.items() if values <= names)
+        possible = {label for c, values in labels.items() if c in disputed or c == segment.columns.get("零件号") for label in values}
+        possible_id = bool(own or possible & ids) or any(word in label for label in possible for word in _PART_NUMBER_HEADING)
+        return _PartColumns(own, fallback, possible_id)
+
     def _read_list(
         self,
         item: Any,
@@ -1432,15 +1527,8 @@ class MsaFacts(TableRead):
         segments = [*plan, *partner]
         sources: list[tuple[_GaugeRow, ...]] = [*joined.rows] if joined else [((segment, row),) for segment in plan for row in segment.rows]
         roles = list(dict.fromkeys(role for segment in segments for role in segment.columns))
-        ids = {compact(label) for label in resources.PART_NUMBER_FIELDS}
-        names = {compact(label) for label in resources.PLAN_NAME_COLUMNS_WITH_PART}
-        id_columns = {id(segment): [c for c, label in segment.headings.items() if compact(label).rstrip(":") in ids] for segment in segments}
-        # Without a part-number column, a named name column may write the part; only its single ID atom counts.
-        name_columns = {id(segment): [] if id_columns[id(segment)] else [c for c, label in segment.headings.items() if compact(label).rstrip(":") in names] for segment in segments}
-        # A plan header's part number serves a table without a part-number column of its own (product owner, 2026-12-04);
-        # a scope or name column (适用范围, 产品名称) is not one.
-        scope_headings = [_c(segment.headings.get(segment.columns["零件号"], "")) for segment in segments if "零件号" in segment.columns]
-        in_table = any(id_columns.values()) or any(word in heading for heading in scope_headings for word in _PART_NUMBER_HEADING)
+        part_columns = {id(segment): self._part_columns(segment) for segment in segments}
+        in_table = any(columns.possible_id for columns in part_columns.values())
         header_sites, header_places, header_labelled = ([], [], False) if in_table else self._header_parts(item, segments)
         header_parts = list(dict.fromkeys(value for value, _ in header_sites))
         # A list continued over pages repeats its heading: a heading cell one page's transcription could not read is
@@ -1471,17 +1559,18 @@ class MsaFacts(TableRead):
                 fields[role] = Place.of(role, segment.ws, row, segment.columns[role])
             empty = [_text(text) for (key, c), text in extra.items() for segment, row in cells if id(segment) == key and not segment.grid.get((row, c))]
             values["_extra"] = "；".join(dict.fromkeys(empty))
-            typed = [segment.grid.get((row, c), "") for (key, c), text in extra.items() for segment, row in cells if id(segment) == key and any(t in _c(text) for t in resources.PLAN_GAUGE_TYPE)]
-            values["_gauge_type"] = next((value for value in typed if value.strip()), "")
             segment, row = cells[0]
             basis, where = self._row_where(segment, row)
             place = Place.of(basis, segment.ws, row, segment.columns.get("量具名称") or segment.columns.get("序号") or 1)
             sites = header_sites.copy()
+            part_open = any("零件号" in join.possible for join in pending)
             for segment_, row_ in cells:
-                own = id_columns[id(segment_)]
-                for c in (*own, *name_columns[id(segment_)]):
+                columns = part_columns[id(segment_)]
+                part_open |= columns.possible_id and not columns.ids
+                for c in (*columns.ids, *columns.names):
                     raw = segment_.grid.get((row_, c), "").strip()
-                    atoms = [raw] if c in own else sorted(parts_in(raw))
+                    part_open |= UNREADABLE in raw
+                    atoms = [raw] if c in columns.ids else sorted(parts_in(raw))
                     if not atoms:
                         continue
                     self.cite(segment_.ws, segment_.header, c)
@@ -1492,7 +1581,7 @@ class MsaFacts(TableRead):
                         part_place.source = observed
             if header_parts and not values.get("零件号", "").strip():
                 values["零件号"], fields["零件号"] = "、".join(header_parts), header_places[0]
-            found.append(PlanRow(item, segment.ws.title, row, values, place, fields, tuple(sites), where))
+            found.append(PlanRow(item, segment.ws.title, row, values, place, fields, tuple(sites), where, part_open))
         notes = list(apart)
         if partner:
             notes.insert(0, f"{self._list_where(plan)}与{self._list_where(partner)}两张量具表的序号和量具编号逐行一致，合起来按一张计划表读")
@@ -1569,11 +1658,12 @@ class MsaFacts(TableRead):
         if not grid:
             return None
         words = [_c(text) for text in grid.values()]
-        title = f"{ws.title} " + " ".join(text for (r, _c2), text in sorted(grid.items()) if r <= 4)
         has = lambda *terms: any(term in word for word in words for term in terms)  # noqa: E731
         if any(word.startswith("cgk=") or word == "cgk" for word in words):
             kind = "Cgk"
-        elif ("kappa" in _c(ws.title) or "kappa" in words) and (not self.plan_headers(grid) or any(compact(_text(value).partition(":")[0]) in _RESULT for value in grid.values())):
+        elif ("kappa" in _c(ws.title) or "kappa" in words) and (
+            not any("特性名称" in roles for _, roles in self.list_headers(ws, grid)) or any(compact(_text(value).partition(":")[0]) in _RESULT for value in grid.values())
+        ):
             kind = "Kappa"
         elif has("计数型") and any(_CONCLUSION_LABEL.match(word) for word in words):
             kind = "Attr"
@@ -1581,9 +1671,13 @@ class MsaFacts(TableRead):
             kind = "GRR"
         else:
             return None
-        report = Report(kind, item, f"“{ws.title}”", title=title)
-        text = " ".join(grid.values())
-        report.text = _c(text)
+        report = Report(kind, item, f"“{ws.title}”", title=ws.title, mentions_grr=has(*_GRR_TERMS))
+        if kind == "Kappa":
+            subjects = self.label_cells(grid, ("分析对象", "研究对象"))
+            first = min(grid)
+            if "kappa" in _c(grid[first]):
+                subjects.append((*first, grid[first]))
+            report.observations["subject"] = [(value, (ws, r, c)) for r, c, value in subjects]
         area_cells = self.area_label_cells(grid)
         gauge_cells = [(r, c, value) for r, c, value in self.label_cells(grid, (*resources.GAUGE_NAME, "测量工具名称")) if _c(value) not in _PLACEHOLDERS]
         gauge_cells += [(r, c, value) for (r, c, value), field in area_cells if field == "gauge" and _c(value) not in _PLACEHOLDERS]
@@ -1592,13 +1686,16 @@ class MsaFacts(TableRead):
         if kind == "Cgk":
             # The gauge number of a Cg/Cgk record is its equipment area's 编号 field, or a gauge-number label elsewhere;
             # a bilingual label ("编号: Equipment No.:") is no number.
-            equipment = [value for (_r, _c2, value), field in self.area_label_cells(grid, blank=True) if field == "number"]
-            report.numbers = [value for value in (*equipment, *self.glabel(grid, resources.GAUGE_NUMBER)) if _c(value) and _c(value) not in _PLACEHOLDERS]
-            report.unnumbered = bool(equipment) and not report.numbers
+            equipment = [cell for cell, field in self.area_label_cells(grid, blank=True) if field == "number"]
+            number_cells = [cell for cell in (*equipment, *self.label_cells(grid, resources.GAUGE_NUMBER)) if _c(cell[2]) and _c(cell[2]) not in _PLACEHOLDERS]
+            report.unnumbered = bool(equipment) and not number_cells
+            if report.unnumbered:
+                # A plan number written elsewhere must be a whole identifier in a single cell.
+                report.observations["identifier"] = [(token, (ws, r, c)) for (r, c), raw in grid.items() for token in sorted(parts_in(raw) | {_number_key(raw)})]
         else:
             number_cells = [(r, c, value) for r, c, value in self.label_cells(grid, (*resources.GAUGE_NUMBER, "编号")) if _c(value) not in _PLACEHOLDERS]
-            report.numbers = [value for _r, _c2, value in number_cells]
-            report.observations["number"] = [(value, (ws, r, c)) for r, c, value in number_cells]
+        report.numbers = [value for _r, _c2, value in number_cells]
+        report.observations["number"] = [(value, (ws, r, c)) for r, c, value in number_cells]
         # A dimension unit belongs to a declared measurement field or to an
         # explicit measurement-unit field, never to the gauge range or the plan.
         dimension_labels = {compact(label): field for field, aliases in resources.MEASUREMENT_FIELDS.items() for label in aliases}
@@ -1702,9 +1799,6 @@ class MsaFacts(TableRead):
         report.observations["part"] = [(value, (ws, r, c)) for r, c, value in subject_cells]
         report.identity_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _value in (*subject_cells, *gauge_cells)))
         report.characteristic = " ".join(value for value in characteristic if _c(value) not in _PLACEHOLDERS)
-        people = self.glabel(grid, ("测量人员", "评价人员", "Analysing staff", "Measure staff", "测量日期", "分析日期", "Analysing date", "Measuring date", "日期", "Date"))
-        report.signature = (kind, tuple(_c(p) for p in people), tuple(report.studied))
-        # A different file name or gauge number alone does not prove a distinct study.
         report.place = Place.of(report.where, ws, 1, 1) if self.mine(item) else None
 
         def original(row: int, column: int) -> str:
@@ -1715,6 +1809,12 @@ class MsaFacts(TableRead):
             word = _c(cell)
             fields = re.split("[:：]", original(row, column), maxsplit=1)
             label, inline = fields[0], fields[1].strip() if len(fields) > 1 else ""
+            if role := _STUDY_FIELDS.get(compact(label)):
+                merged = ctx.ops.get_detailed_merge_info(ws, row, column)
+                field_col = column if inline else (merged.max_col if merged else column) + 1
+                field_value = inline or grid.get((row, field_col), "")
+                if field_value and compact(field_value) not in _STUDY_FIELDS:
+                    report.observations.setdefault(role, []).append((field_value, (ws, row, field_col)))
             if kind == "GRR":
                 if compact(label) in _RESULT:
                     # Read the actual result field, not a rubric or an unselected
@@ -1805,9 +1905,14 @@ class MsaFacts(TableRead):
             text = " ".join(lines)
             head = " ".join(lines[:3])
 
-            def after(label: str, offset: int = 1) -> str:
+            def after(label: str, offset: int, role: str) -> str:
                 index = next((i for i, line in enumerate(lines) if _c(line).rstrip(":") == _c(label)), None)
-                return lines[index + offset] if index is not None and index + offset < len(lines) else ""
+                if index is None or index + offset >= len(regions):
+                    return ""
+                box, value = regions[index + offset]
+                cite_value(report, box, label, value)
+                report.observations.setdefault(role, []).append((value, report.pdf_evidence[-1]))
+                return value
 
             def row_values(box):
                 # Production PDFs can encode the label and its value as separate text runs.
@@ -1824,17 +1929,22 @@ class MsaFacts(TableRead):
                 report.pdf_evidence.append(evidence_source(version, locator, raw))
 
             if any("重复性及再现性分析报告" in _c(line) or "gr&r报告" == _c(line) for line in lines):
-                report = Report("GRR", item, f"第{number}页", title=head, text=_c(text))
+                report = Report("GRR", item, f"第{number}页", title=head)
                 for box, raw in regions:
                     label, _sep, inline = re.split(r"([:：=])", raw, maxsplit=1) if re.search(r"[:：=]", raw) else (raw, "", "")
                     role = compact(label)
-                    if role not in _RESULT | _SUPPORT.keys() | {"零件代号", "零件号", "量具名称", "量具编号", "特性", "测量参数", "%r&r", "%grr", "ndc"}:
+                    if role not in _RESULT | _SUPPORT.keys() | _STUDY_FIELDS.keys() | {"零件代号", "零件号", "量具名称", "量具编号", "特性", "测量参数", "%r&r", "%grr", "ndc"}:
                         continue
                     adjacent = row_values(box)
                     value = inline.strip()
                     where = box
                     if not value and adjacent:
                         where, value = adjacent[0]
+                    if role in _STUDY_FIELDS:
+                        if value and compact(value) not in _STUDY_FIELDS:
+                            cite_value(report, where, label, raw if inline.strip() else value)
+                            report.observations.setdefault(_STUDY_FIELDS[role], []).append((value, report.pdf_evidence[-1]))
+                        continue
                     if role in _RESULT:
                         if value:
                             report.conclusions.append(value)
@@ -1870,12 +1980,13 @@ class MsaFacts(TableRead):
                             pair = "ndc", Decimal(_c(value))
                         elif role in {"零件号", "零件代号"}:
                             pair = "part", value
+                        elif role == "量具名称":
+                            pair = "gauge", value
                         elif role in _SUPPORT:
                             pair = _SUPPORT[role], value
                         else:
                             continue
                         report.observations.setdefault(pair[0], []).append((pair[1], witness))
-                report.signature = ("GRR", tuple(report.numbers), _c(report.characteristic), number)
                 found.append(report)
             elif "Attribute Report" in head:
                 record = re.search(r"Record No:\s*(\S+)", text)
@@ -1897,17 +2008,17 @@ class MsaFacts(TableRead):
                             report.subject_codes |= {value.strip()}
                             cite_value(report, target, label, value)
                             report.observations.setdefault("part", []).append((value.strip(), report.pdf_evidence[-1]))
-                    report.names = [after("Gage Name", 3)] if after("Gage Name", 3) else []
-                    gauge_number = after("Gage Number", 3)
+                    gauge = after("Gage Name", 3, "gauge")
+                    report.names = [gauge] if gauge else []
+                    gauge_number = after("Gage Number", 3, "number")
                     report.numbers = [gauge_number] if _c(gauge_number) not in _PLACEHOLDERS else []
-                    report.characteristic = after("Denote Requirement", 5)
+                    report.characteristic = after("Denote Requirement", 5, "feature")
                     report.studied = (report.characteristic,) if report.characteristic else ()
-                    report.signature = ("Attr", key)
                     records[key] = report
                     found.append(report)
                 else:
                     report = existing
-                report.text += _c(text)
+                report.mentions_grr |= any(term in _c(text) for term in _GRR_TERMS)
                 for box, line in regions:
                     word = _c(line)
                     if word in {"kappa", "overallkappa"}:

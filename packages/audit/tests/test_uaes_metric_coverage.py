@@ -84,11 +84,13 @@ def sources_of(point):
     return point.sources
 
 
-def source(path, sections):
+def source(path, sections, *, hidden=()):
     book = Workbook()
     book.remove(book.active)
     for name, rows in sections.items():
         tab = book.create_sheet(name)
+        if name in hidden:
+            tab.sheet_state = "hidden"
         for row in rows:
             tab.append(row)
         if name == "PGQP1":
@@ -137,7 +139,7 @@ def test_count_and_indices_have_inclusive_bounds_and_independent_evidence(tmp_pa
 
 
 def test_statistics_checkpoints_follow_the_published_metric_and_source_cell(tmp_path):
-    path = source(tmp_path / "metrics.xlsx", {"OP10": report(125, 1.33, 1.67), "OP20": report(130, 1.50, "待定")})
+    path = source(tmp_path / "metrics.xlsx", {"OP10": report(125, 1.33, 1.67), "OP20": report(130, 1.50, "待定")}, hidden=("OP20",))
     clauses = {r["id"]: r["rule_to_check"] for r in leaf_rules("UAES", "U06")["rules"]}
     for entry, expected, fields in ((minimum_count_and_value, "PASS", {"读数次数": "B5", "Cpk": "B6"}), (explicit_minimum_value, "NG", {"Ppk": "B7"})):
         proof = entry(path).proof
@@ -256,7 +258,8 @@ def test_an_unclassified_pdf_is_read_for_its_own_role(tmp_path, lines, expected)
 def test_native_study_cites_measured_index_not_only_the_directory(tmp_path):
     location = source(
         tmp_path / "renamed.xlsx",
-        {"目录": [["零件号", "Valve-X"], ["特性名称", "过程", "特性类型"], ["阀芯外径", "√", "定量"]], "独立页": report()},
+        {"说明": [["封面"]], "目录": [["零件号", "Valve-X"], ["特性名称", "过程", "特性类型"], ["阀芯外径", "√", "定量"]], "独立页": report()},
+        hidden=("目录", "独立页"),
     )
     plan = source(tmp_path / "plan.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
     result = directory_and_record_coverage(location, audit_batch(E12=plan))
@@ -268,7 +271,8 @@ def test_drawing_full_roles_can_be_printed_on_a_renamed_sheet(tmp_path):
     path = source(tmp_path / "sample.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "不同页签名": report()})
     drawing = source(
         tmp_path / "source.xlsx",
-        {"改名页": [["图纸全部特殊特性"], ["零件号", "AB-9"], ["特性名称", "类型", "尺寸规格(mm)"], ["阀芯外径", "定量", "11+0.1/-0.1"]]},
+        {"改名页": [["图纸全部特殊特性"], ["零件号", "AB-9"], ["特性名称", "类型", "尺寸规格(mm)"], ["阀芯外径", "定量", "11+0.1/-0.1"]], "辅助": [["单位换算"]]},
+        hidden=("辅助",),
     )
     result = complete_key_agreement(path, audit_batch(图纸=drawing))
     assert result.status == "PASS"
@@ -571,7 +575,7 @@ def _review_ppk(path, baseline, *outcomes):
 
 
 def test_low_ppk_does_not_claim_complete_coverage_with_an_unread_study(tmp_path):
-    path = source(tmp_path / "split.xlsx", {"能力认证报告A": report(ppk=1.34), "能力认证报告B": [["标题未定位"]]})
+    path = source(tmp_path / "split.xlsx", {"能力认证报告A": report(ppk=1.34), "能力认证报告B": [["标题未定位"]]}, hidden=("能力认证报告B",))
     result = explicit_minimum_value(path)
     assert result.status == "NG"
     assert [(type(p), p.field) for p in found(result, TargetDefect)] == [(TargetDefect, "Ppk")]
@@ -851,9 +855,117 @@ def test_an_error_value_in_a_capability_cell_is_a_defect_at_that_cell_not_a_numb
     assert point.actual == point.source.excerpt == "#DIV/0!"
 
 
-def test_unread_cells_cannot_prove_a_missing_summary(tmp_path):
-    result = row_targets_or_plan(source(tmp_path / "incomplete.xlsx", {"说明": [["无"]], "计算": [["=A2"]]}))
-    assert result.status == "UNABLE"
+@pytest.mark.parametrize(("extra", "status"), [([["=A2"]], "UNABLE"), ([["单位换算"]], "NG"), ([["特性名称", "结果CPK", "结果PPK"], ["外径", 1.33, 1.67]], "PASS")])
+def test_summary_search_covers_hidden_sheets_by_content(tmp_path, extra, status):
+    result = row_targets_or_plan(source(tmp_path / "book.xlsx", {"说明": [["无"]], "附表": extra}, hidden=("附表",)))
+    assert result.status == status
+    if status == "NG":
+        (absent,) = found(result, ScopeDefect)
+        assert {site.locator.sheet for site in absent.sources} == {"说明", "附表"}
+
+
+def test_unread_summary_does_not_hide_an_independent_row_defect(tmp_path):
+    tables = {"附表": [["特性名称", "结果CPK", "结果CPK", "结果PPK"]], "清单": [["特性名称", "结果CPK", "结果PPK"], ["外径", 1.2, 1.67]]}
+    result = row_targets_or_plan(source(tmp_path / "report.xlsx", tables, hidden=("附表",)))
+    assert result.status == "NG" and found(result, UnreadGap)
+    (low,) = found(result, ScopeDefect)
+    assert ("report.xlsx", "清单", "B2") in where(low)
+
+
+@pytest.mark.parametrize("case", ["unknown_layout", "first_unread", "other_table", "incomplete", "unlocated_chart", "chart_detail", "wide_label", "clipped_text", "unbound_text"])
+def test_deep_missing_summary_needs_every_study_and_its_graphics(tmp_path, case):
+    from audit.clauses import inspect_original, verify_plan
+    from audit.models import ExcelRange
+    from audit.presets import preset_clause_text
+    from audit.proofs import ImageReading
+    from audit.tools.visual import visual_frame
+    from openpyxl import load_workbook
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.drawing.spreadsheet_drawing import AbsoluteAnchor, AnchorMarker, TwoCellAnchor
+
+    path = source(tmp_path / "study.xlsx", {"直径": report(), "深度": report()})
+    book = load_workbook(path)
+    book.active["H7"] = 10
+    if case == "wide_label":
+        book.active["F3"] = "Ppk"
+        book.active.merge_cells("F3:G3")
+    chart = BarChart()
+    chart.add_data(Reference(book.active, min_col=2, min_row=5, max_row=7))
+    book.active.add_chart(chart, AbsoluteAnchor() if case == "unlocated_chart" else TwoCellAnchor(_from=AnchorMarker(), to=AnchorMarker(col=3, row=4)))
+    book.save(path)
+    book.close()
+    doc = Original("report", path)
+    batch = GroupContextInput(by_audit_id={"report": AuditInput(audit_id="report", file_url=str(path))})
+    baseline = row_targets_or_plan(doc, batch).proof
+    assert baseline.status == "UNABLE"
+    views = []
+    for title, end in [("直径", "G7" if case == "wide_label" else "C7"), ("深度", "B7")]:
+        frames = (visual_frame(ExcelRange(sheet=title, start="A1", end=end), version="report"),)
+        rows = [{"bbox": [200, 350, 600, 400], "characteristic": "孔深", "heading": "Ppk"}] if case == "other_table" and title == "深度" else []
+        unread = [{"kind": "graphic", "fragment": "标题"}] if case == "first_unread" and title == "直径" else []
+        if title == "深度":
+            if case == "unknown_layout":
+                unread = [{"kind": "graphic", "fragment": "阀芯外径"}]
+            elif case in {"clipped_text", "unbound_text"}:
+                unread = [{"kind": "clipped_cell", "fragment": "阀芯外径" if case == "clipped_text" else "阀芯内径"}]
+        views.append(ImageReading(operation="StudySheetLayout", frames=frames, facts={"statistics": "one_characteristic", "characteristic_rows": rows, "unread": unread}))
+    rule = preset_clause_text("UAES", "PCE:3")
+    observations = tuple(views[:1] if case == "incomplete" else views)
+    proof = inspect_original(row_targets_or_plan.obligations, doc, batch, rule, baseline, observations)
+    if case == "unlocated_chart":
+        assert proof is None
+        return
+    assert {s.locator.sheet for point in baseline.proof_points() for s in point.sources} == {"直径", "深度"}
+    assert proof is not None and verify_plan(row_targets_or_plan.obligations, doc, batch, rule, proof) is not None
+    if case in {"chart_detail", "clipped_text", "wide_label"}:
+        assert proof.status == "NG"
+        sites = proof.proof_points()[0].sources
+        assert {s.locator for s in sites if s.kind == "visual"} == {view.frames[0].locator for view in views}
+        assert {(s.locator.sheet, s.locator.end) for s in sites if s.kind == "structure"} == {("直径", "H7"), ("深度", "B7")}
+    else:
+        # A confirmed region survives another sheet's unread portion. A partial set can never prove absence.
+        assert proof.status == "UNABLE" and proof.image_readings == observations
+        (gap,) = proof.proof_points()
+        remaining = "直径" if case == "first_unread" else "深度"
+        assert remaining in gap.reason and {s.locator.sheet for s in gap.sources} == {remaining}
+        assert {s.locator.sheet for s in proof.scope.searched_sources} == {"直径", "深度"}
+
+
+@pytest.mark.parametrize("surface", ["plot", "data_table", "unread", "possible_list"])
+def test_only_a_native_plot_with_its_labels_can_exclude_an_additional_table(tmp_path, surface):
+    from openpyxl import load_workbook
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.chart.data_source import NumData, NumVal
+    from openpyxl.chart.plotarea import DataTable
+    from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
+
+    rows = report()
+    rows[2][0] = "试验对象"
+    path = source(tmp_path / "study.xlsx", {"直径": rows})
+    book = load_workbook(path)
+    sheet = book.active
+    sheet["H7"] = 10
+    chart = BarChart()
+    chart.add_data(Reference(sheet, min_row=7, max_row=7, min_col=8))
+    if surface != "unread":
+        chart.series[0].val.numRef.numCache = NumData(ptCount=1, pt=[NumVal(idx=0, v=10)])
+    if surface == "data_table":
+        chart.plot_area.dTable = DataTable()
+    if surface == "possible_list":
+        chart.title = "特性汇总"
+    sheet.add_chart(chart, TwoCellAnchor(_from=AnchorMarker(col=4, row=2), to=AnchorMarker(col=7, row=6)))
+    book.save(path)
+    book.close()
+
+    summary = row_targets_or_plan(path)
+    directory = directory_marked_records(path)
+    assert len(found(directory, SupplyDefect)) == 1
+    if surface == "plot":
+        assert [p.point_id for p in found(summary)] == ["summary-missing"]
+        assert [p.point_id for p in found(directory, ScopeDefect)] == ["directory-page"]
+    else:
+        assert summary.status == "UNABLE" and found(summary, UnreadGap)
+        assert found(directory, UnreadGap) and not found(directory, ScopeDefect)
 
 
 def test_a_list_missing_from_the_report_and_a_study_missing_for_a_drawing_feature_are_scope_defects(tmp_path):
@@ -874,7 +986,11 @@ def test_a_list_missing_from_the_report_and_a_study_missing_for_a_drawing_featur
 def test_a_report_without_a_directory_page_is_a_scope_defect_of_the_directory_clauses(tmp_path):
     plan = source(tmp_path / "plan.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
     for entry in (directory_marked_records, directory_and_record_coverage):
-        result = entry(source(tmp_path / "report.xlsx", {"研究": report()}), audit_batch(E12=plan))
+        report_path = source(tmp_path / "report.xlsx", {"研究": report()})
+        missing_both = entry(report_path)
+        assert [p.point_id for p in found(missing_both, ScopeDefect)] == ["directory-page"]
+        assert len(found(missing_both, SupplyDefect)) == 1
+        result = entry(report_path, audit_batch(E12=plan))
         (point,) = found(result)
         assert result.status == "NG" and (point.point_id, point.rule_quote) == ("directory-page", "过程能力分析报告必须包含目录页")
 
@@ -892,6 +1008,7 @@ def test_unread_pdf_directory_is_not_a_missing_page_or_an_excuse_to_ignore_missi
     missing = entry(original)
     assert missing.status == "NG"
     assert [need.part_number for need in found(missing, SupplyDefect)] == [None]
+    assert found(missing, UnreadGap)
 
 
 @pytest.mark.parametrize(("fault", "expected"), [(None, "NG"), ("missing", "UNABLE"), ("extra", "UNABLE"), ("image", "UNABLE")])
@@ -955,3 +1072,85 @@ def test_summary_proof_covers_every_characteristic_and_its_own_alternative(tmp_p
     current = row_targets_or_plan(Original("report", path), batch).proof
     assert current.status == "NG" and verify(current).ok
     assert not verify(original).ok
+
+
+@pytest.mark.parametrize(
+    ("picture", "cpk", "ppk", "remark", "status"),
+    [
+        (None, 0.7, 1.78, None, "NG"),
+        ("E2", 0.7, 1.78, None, "UNABLE"),
+        ("E2", 0.7, 1.78, "返工复检", "PASS"),
+        ("E2", 1.5, 1.78, None, "PASS"),
+        ("B2", None, 1.78, None, "UNABLE"),
+        ("C2", 1.5, None, None, "UNABLE"),
+        ("G2", 1.5, 1.78, None, "UNABLE"),
+        ("G2", 1.5, 1.78, "返工复检", "PASS"),
+        ("A3", 1.5, 1.78, None, "UNABLE"),
+    ],
+)
+def test_summary_picture_cannot_prove_a_blank_or_cancel_a_satisfied_alternative(tmp_path, picture, cpk, ppk, remark, status):
+    from io import BytesIO
+
+    from openpyxl.drawing.image import Image
+
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "汇总"
+    sheet.append(["特性名称", "结果CPK", "结果PPK", "反应计划", None, "备注", "目标CPK"])
+    sheet.append(["外径", cpk, ppk, None, None, remark])
+    sheet.merge_cells("D2:E2")
+    if picture:
+        pixels = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
+        pixels.clear_with(80)
+        sheet.add_image(Image(BytesIO(pixels.tobytes())), picture)
+    book.save(path)
+    book.close()
+    result = row_targets_or_plan(path)
+    assert result.status == status, result.suggestions
+    if status == "UNABLE":
+        (gap,) = found(result, UnreadGap)
+        assert (path.name, "汇总", "D2" if picture == "E2" else picture) in where(gap)
+    if remark:
+        assert {s.locator.cell for s in result.proof.outcomes[0].witnesses} == {"A2", "F2"}
+        assert "全部达标" not in result.suggestions
+
+
+@pytest.mark.parametrize(("textbox", "expected"), [("B5", "UNABLE"), ("A6", "UNABLE"), ("C5", "NG"), ("C6", "NG")])
+def test_missing_directory_entry_needs_a_readable_name_column_in_each_volume(tmp_path, textbox, expected):
+    from xlsxwriter import Workbook as DrawingWorkbook
+
+    directory = [["零件号", "AB-5"], ["报告组号", "SET-A"], ["特性名称", "过程", "特性类型"]]
+    target = source(tmp_path / "main.xlsx", {"目录": [*directory, ["外径", None, "定性"]]})
+    other = tmp_path / "other.xlsx"
+    with DrawingWorkbook(other) as book:
+        sheet = book.add_worksheet("目录")
+        for row, values in enumerate([*directory, ["孔深", None, "定性"]]):
+            sheet.write_row(row, 0, values)
+        sheet.merge_range("A5:B5", "", book.add_format({"align": "center"}))
+        sheet.write("C5", "定性")
+        sheet.insert_textbox(textbox, "色泽", {"width": 42, "height": 16})
+    pg = source(tmp_path / "pg.xlsx", {"PGQP1": [["零件号", "AB-5"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["色泽", "√", "√", "定性"]]})
+    for entry in (directory_marked_records, directory_and_record_coverage):
+        result = entry(target, audit_batch(E12=pg, 过程能力研究=other))
+        assert result.status == expected, result.suggestions
+
+
+@pytest.mark.parametrize(("part", "expected"), [("Valve-X", "UNABLE"), ("Valve-Y", "PASS")])
+def test_only_a_matching_pgqp1_graphic_blocks_report_target_fallback(tmp_path, part, expected):
+    from xlsxwriter import Workbook as DrawingWorkbook
+
+    target = source(tmp_path / "report.xlsx", {"汇总": [["零件号", "Valve-X"], ["特性名称", "目标CPK", "结果CPK", "结果PPK"], ["外径", 1.33, 1.5, 1.78]]})
+    plan = tmp_path / "plan.xlsx"
+    with DrawingWorkbook(plan) as book:
+        sheet = book.add_worksheet("PGQP1")
+        sheet.write_row("A1", ["零件号", part])
+        sheet.write_row("A2", ["特性名称", "目标CPK"])
+        sheet.write("A3", "外径")
+        sheet.merge_range("B3:C3", "", book.add_format({"align": "center"}))
+        sheet.insert_textbox("C3", "1.67", {"width": 42, "height": 16})
+    result = row_targets_or_plan(target, audit_batch(E12=plan))
+    assert result.status == expected, result.suggestions
+    if expected == "UNABLE":
+        (gap,) = found(result, UnreadGap)
+        assert (plan.stem, "PGQP1", "B3") in where(gap)

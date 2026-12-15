@@ -61,6 +61,13 @@ class Operation:
 
 
 @dataclass(frozen=True)
+class Arrow:
+    start: tuple[int, int]
+    end: tuple[int, int]
+    starts_on_top_edge: bool
+
+
+@dataclass(frozen=True)
 class Drawing:
     """A placed drawing: its cell range (first row, first column, last row, last column) when known."""
 
@@ -69,6 +76,24 @@ class Drawing:
     picture: bool = False
     text: str = ""
     plain_line_source: tuple[str, int] | None = None
+    arrow: Arrow | None = None
+
+
+def _arrow(placement: tuple[int, int, int, int], line: ET.Element, transform: ET.Element, top_offset: str | None) -> Arrow | None:
+    """Read directed straight lines. A rotated or double-ended segment has no unique downward edge."""
+    if transform.get("rot", "0") != "0":
+        return None
+    left, right = placement[1], placement[3]
+    if transform.get("flipH") in ("1", "true"):
+        left, right = right, left
+    top, bottom = (placement[0], left), (placement[2], right)
+    head = line.find("{*}headEnd")
+    tail = line.find("{*}tailEnd")
+    first, last = (end.get("type", "none") if end is not None else "none" for end in (head, tail))
+    if "none" not in (first, last) or not {"triangle", "stealth", "arrow"}.intersection((first, last)):
+        return None
+    down = (first == "none") != (transform.get("flipV") in ("1", "true"))
+    return Arrow(top, bottom, top_offset == "0") if down else Arrow(bottom, top, False)
 
 
 class FlowChart:
@@ -91,8 +116,7 @@ class FlowChart:
         self.lanes = tuple(sorted(set(range(self.step + 1, self.operation)) | self.code_columns))
         if not self.lanes:
             raise unable(f"过程流程图“{self.sheet.title}”未能定位符号或分类代码栏，不能断言工序漏标。")
-        identification = ctx.optional_column(section.resolved, "标识")
-        self.identification = [] if identification is None else [identification.header_col]
+        self.identification = [col for col in range(1, columns + 1) if compact(self.text(self.header, col)) in resources.IDENTIFICATION_HEADERS]
         self._drawings: list[Drawing] | None = None
         self.unread_operations: list[str] = []
         self.operations, self.end = self._operations()
@@ -217,16 +241,21 @@ class FlowChart:
                 lanes[column] = name
         return lanes if len(lanes) == len(set(self.lanes) - self.code_columns) else {}
 
-    def key_operation(self) -> bool | None:
-        """True for a key-operation mark; False when none of the rule's mark forms is present; None when only an image could tell."""
+    def key_marks(self) -> dict[str, tuple[int, int]]:
+        """One original occurrence per distinct key-operation symbol."""
         columns = [self.step, *self.lanes, self.operation, *self.identification]
-        rows = self.operation_rows()
-        for row in rows:
+        found: dict[str, tuple[int, int]] = {}
+        for row in self.operation_rows():
             for column in columns:
-                if _KEY_MARK.search(self.text(row, column)):
-                    return True
+                for match in _KEY_MARK.finditer(self.text(row, column)):
+                    found.setdefault(match[0], (row, column))
+        return found
+
+    def styled_key_operation(self) -> bool | None:
         if self.pdf:
             return self._pdf_marks()
+        columns = [self.step, *self.lanes, self.operation, *self.identification]
+        rows = self.operation_rows()
         if self.drawings_in((rows[0], min(columns), rows[-1], max(columns))):
             return None
         return None if self._distinguished(rows, (self.step, self.operation)) else False
@@ -438,7 +467,11 @@ def _xlsx_drawings(path: str, title: str) -> list[Drawing]:
                     and not text.strip()
                     and not pictures
                 )
-                found.append(Drawing(place, connector and not pictures, pictures, text, (part, index) if plain_line else None))
+                transform = node.find("xdr:sp/xdr:spPr/{*}xfrm", namespaces)
+                arrow = None
+                if plain_line and place and line is not None and transform is not None and start is not None:
+                    arrow = _arrow(place, line, transform, start.findtext("xdr:rowOff", namespaces=namespaces))
+                found.append(Drawing(place, connector and not pictures, pictures, text, (part, index) if plain_line else None, arrow))
         return found
 
 
@@ -505,45 +538,6 @@ def _xls_drawings(path: str, title: str) -> list[Drawing]:
             found.append(Drawing(place, bool(types) and types <= _XLS_CONNECTORS, types == {_XLS_PICTURE}))
         break
     return found
-
-
-def carries_pictures(path: str) -> bool:
-    """Whether a spreadsheet original stores any picture: in its media, its picture store or its page headers."""
-    if not path.lower().endswith(".xls"):
-        with zipfile.ZipFile(path) as archive:
-            if any(name.startswith(("xl/media/", "xl/embeddings/", "xl/charts/")) for name in archive.namelist()):
-                return True
-            # A stamp drawn as a shape or text box lives in the drawing layer.
-            drawn = (archive.read(name).decode("utf-8", "ignore") for name in archive.namelist() if name.startswith("xl/drawings/") and name.endswith(".xml"))
-            return any(re.search(r"受控|controlled", re.sub(r"<[^>]+>", "", text), re.I) for text in drawn)
-    from xlrd import compdoc
-
-    with open(path, "rb") as handle:
-        document = compdoc.CompDoc(handle.read(), logfile=open("/dev/null", "w"))
-    stream = document.get_named_stream("Workbook") or document.get_named_stream("Book")
-    blob, position, previous = bytearray(), 0, None
-    while position + 4 <= len(stream):
-        kind, size = struct.unpack("<HH", stream[position : position + 4])
-        payload = stream[position + 4 : position + 4 + size]
-        position += 4 + size
-        # A header/footer picture (HFPicture).
-        if kind == 0x0866:
-            return True
-        if kind == 0x00EB or kind == 0x003C and previous == 0x00EB:
-            blob.extend(payload)
-        if kind != 0x003C:
-            previous = kind
-
-    def pictures(start, end):
-        while start + 8 <= end:
-            header, kind, size = struct.unpack("<HHI", blob[start : start + 8])
-            # A BLIP store entry (OfficeArtFBSE) is one stored picture.
-            if kind == 0xF007 or header & 0xF == 0xF and pictures(start + 8, min(start + 8 + size, end)):
-                return True
-            start += 8 + size
-        return False
-
-    return pictures(0, len(blob))
 
 
 def _fill(cell):

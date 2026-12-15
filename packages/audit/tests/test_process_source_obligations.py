@@ -7,10 +7,13 @@ import pytest
 from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checker_lib.uaes.fmea import TABLES
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
-from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_marks_and_legend
+from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_imprint, require_marks_and_legend
+from audit.clauses import inspect_original
 from audit.contracts import AuditInput, GroupContextInput
-from audit.presets import preset_rule
-from audit.proofs import ClauseProof
+from audit.models import ExcelRange, PdfPage
+from audit.presets import preset_clause_text, preset_rule
+from audit.proofs import ClauseProof, ImageReading
+from audit.tools.visual import visual_frame
 from documents.original import Original
 from openpyxl import Workbook
 
@@ -49,13 +52,20 @@ def verify(clause, proof, path, context):
     )
 
 
-def write_book(path, *sheets):
+def write_book(path, *sheets, picture=None):
     book = Workbook()
     for i, (name, rows) in enumerate(sheets):
         sheet = book.create_sheet(name) if i else book.active
         sheet.title = name
         for row in rows:
             sheet.append(row)
+    if picture:
+        from openpyxl.drawing.image import Image
+        from PIL import Image as Raster
+
+        image = path.with_suffix(".png")
+        Raster.new("RGB", (4, 4), "black").save(image)
+        book.active.add_image(Image(image), picture)
     book.save(path)
     book.close()
     return path
@@ -74,31 +84,25 @@ def test_complete_revision_after_thirty_partial_records(tmp_path):
     assert any(s.excerpt == "修订压接" for s in result.evidence.sources)
 
 
+def pictured_pfmea(tmp_path, anchor, has_revision=True, heading=None):
+    rows = [
+        ["版本号", "修改日期", "修改内容", "修改人"],
+        ["A", "2026-12-01", "变更尺寸", "测试" if has_revision else None],
+        [heading],
+        ANALYSIS,
+        ["工序10", "尺寸", "偏移", "夹具定位", 5, 3, 4],
+        ["工序20", "角度", "超差", "旋转", 5, 3, 4],
+        ["附件"],
+    ]
+    return write_book(tmp_path / "study.xlsx", ("PFMEA", rows), picture=anchor)
+
+
 @pytest.mark.parametrize(
     ("anchor", "has_revision", "expected"),
     [("D5", True, "NG"), ("B2", True, "UNABLE"), ("C9", True, "UNABLE"), ("D5", False, "NG")],
 )
 def test_pfmea_citation_and_revision_search_their_own_graphic_regions(tmp_path, anchor, has_revision, expected):
-    from openpyxl.drawing.image import Image
-    from PIL import Image as Raster
-
-    path = tmp_path / "study.xlsx"
-    image = tmp_path / "annotation.png"
-    Raster.new("RGB", (4, 4), "black").save(image)
-    book = Workbook()
-    sheet = book.active
-    sheet.title = "PFMEA"
-    sheet.append(["版本号", "修改日期", "修改内容", "修改人"])
-    sheet.append(["A", "2026-12-01", "变更尺寸", "测试" if has_revision else None])
-    sheet.append([])
-    sheet.append(ANALYSIS)
-    sheet.append(["工序10", "尺寸", "偏移", "夹具定位", 5, 3, 4])
-    sheet.append(["工序20", "角度", "超差", "旋转", 5, 3, 4])
-    sheet.append(["附件"])
-    sheet.add_image(Image(image), anchor)
-    book.save(path)
-    book.close()
-
+    path = pictured_pfmea(tmp_path, anchor, has_revision)
     item = checked(require_citation_and_record, path)
     assert item.status == expected, item.suggestions
     defects = [outcome.defect for outcome in item.proof.outcomes if outcome.kind == "violated"]
@@ -111,6 +115,314 @@ def test_pfmea_citation_and_revision_search_their_own_graphic_regions(tmp_path, 
         assert not defects
         assert anchor in item.suggestions
     assert any(outcome.kind == "met" and "修改记录有效" in outcome.summary for outcome in item.proof.outcomes) == has_revision
+
+
+def supplement(clause, path, baseline, *views):
+    original = Original(path.name, path)
+    group = GroupContextInput(by_audit_id={path.name: AuditInput(audit_id=path.name, file_url=str(path))})
+    proof = inspect_original(clause.obligations, original, group, preset_clause_text("UAES", clause.identifier), baseline, views)
+    if proof:
+        verified = verify(clause, proof, path, group)
+        assert verified.ok, verified.errors
+    return proof
+
+
+@pytest.mark.parametrize("illegible_seal", [False, True])
+def test_partial_imprint_must_match_its_signing_field_and_the_rest_of_the_page(tmp_path, monkeypatch, illegible_seal):
+    path = tmp_path / "flow.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=500, height=500)
+        mark = fitz.Pixmap(fitz.csRGB, (0, 0, 60, 30), 0)
+        mark.clear_with(180)
+        page.insert_image((100, 100, 160, 130), pixmap=mark)
+        page.insert_image((200, 100, 260, 130), pixmap=mark)
+        page.insert_text((105, 148), "作成", fontname="china-s")
+        page.insert_text((205, 148), "批准", fontname="china-s")
+        page = doc.new_page(width=500, height=500)
+        if illegible_seal:
+            page.insert_image((100, 100, 160, 130), pixmap=mark)
+        else:
+            page.insert_text((40, 40), "Second sheet")
+        doc.save(path)
+    possible = dict(fully_examined=True, seal_present=True, controlled_stamp=None, bbox=[200, 200, 270, 260])
+    other = [possible, dict(seal_present=True, text="", legible=False)] if illegible_seal else [dict(fully_examined=True, seal_present=False, controlled_stamp=False, bbox=[])]
+    readings = iter([possible, dict(seal_present=False, text="", legible=None), *other])
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: next(readings))
+    prior = checked(require_imprint, path).proof
+    assert prior.status == ("NG" if illegible_seal else "UNABLE")
+    assert "stamp-pages" in {point.point_id for point in prior.proof_points()}
+    frames = tuple(visual_frame(PdfPage(page=1, region=box), version=path.name) for box in (None, (70, 40, 290, 190)))
+
+    def review(**changes):
+        facts = dict(signature_fields=["作成", "批准"], other_seals=False)
+        return supplement(require_imprint, path, prior, ImageReading(operation="ImprintContext", frames=frames, facts={**facts, **changes}))
+
+    proof = review()
+    assert proof.status == "NG"
+    (defect,) = proof.proof_points()
+    if illegible_seal:
+        assert defect.point_id == "unreadable-imprint" and defect in prior.proof_points()
+        assert {source.locator.page for source in defect.sources} == {2}
+    else:
+        assert {source.locator.page for source in defect.sources} == {1, 2}
+    assert review(signature_fields=["批准", "作成"]) is None
+    assert review(signature_fields=["作成"]) is None
+    assert review(other_seals=True) is None
+
+
+@pytest.mark.parametrize("record", ["aligned", "split_row", "extra_version"])
+def test_pdf_history_distinguishes_a_signed_revision_from_an_unread_citation(tmp_path, record):
+    path = tmp_path / "history.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=500, height=500)
+        for x in (28, 138, 260, 372, 490):
+            page.draw_line((x, 79), (x, 162))
+        for y in (79, 108, 138, 162):
+            page.draw_line((28, y), (372 if y == 108 else 490, y))
+        for x, label in [(40, "日期"), (160, "修改内容"), (280, "版本"), (390, "作成")]:
+            page.insert_text((x, 153), label, fontname="china-s")
+        page.insert_text((40, 130), "2025-04-21")
+        page.insert_text((160, 100 if record == "split_row" else 130), "更改工艺", fontname="china-s")
+        page.insert_text((280, 130), "B")
+        if record == "extra_version":
+            page.insert_text((280, 100), "A")
+        mark = fitz.Pixmap(fitz.csRGB, (0, 0, 40, 20), 0)
+        mark.clear_with(180)
+        page.insert_image((390, 90, 430, 110), pixmap=mark)
+        doc.save(path)
+    prior = checked(require_citation_and_record, path).proof
+    assert prior.status == "UNABLE"
+    frames = tuple(visual_frame(PdfPage(page=1, region=box), version=path.name) for box in (None, (390, 90, 430, 110)))
+
+    def review(**changes):
+        facts = dict(anchor="修改内容", illustrations=["signature"], clipped_headings=[], case_notes=[], unclear=[], signed_revision=[780, 180, 860, 220])
+        return supplement(require_citation_and_record, path, prior, ImageReading(operation="PageHistoryLayout", frames=frames, facts={**facts, **changes}))
+
+    proof = review()
+    assert proof.status == "NG"
+    both = {"lesson-citation:input", "revision-record:history"}
+    if record != "aligned":
+        assert {x.point_id for x in proof.proof_points()} == both
+        return
+    assert [x.point_id for x in proof.proof_points()] == ["lesson-citation:input"]
+    unresolved = review(case_notes=["历史投诉"])
+    assert unresolved.status == "UNABLE" and [x.point_id for x in unresolved.proof_points()] == ["lesson-citation:input"]
+    for incomplete in (review(signed_revision=None), review(signed_revision=[100, 180, 180, 220])):
+        assert {x.point_id for x in incomplete.proof_points()} == both
+
+
+@pytest.mark.parametrize("anchor", ["C3", "C9"])
+def test_deep_citation_absence_requires_the_whole_drawing_and_all_appendices(tmp_path, anchor):
+    path = pictured_pfmea(tmp_path, anchor)
+    baseline = checked(require_citation_and_record, path).proof
+    assert baseline.status == "UNABLE"
+
+    def view(start, end, label, **changes):
+        frame = visual_frame(ExcelRange(sheet="PFMEA", start=start, end=end), version=path.name)
+        facts = dict(anchor=label, illustrations=["logo"] if start == "A1" else [], clipped_headings=[], case_notes=[], unclear=[])
+        return ImageReading(operation="HistoryLayout", frames=(frame,), facts={**facts, **changes})
+
+    header = view("A1", "H3", "版本号")
+    appendix = view("A7", "H7", "附件")
+    proof = supplement(require_citation_and_record, path, baseline, header, appendix)
+    if anchor == "C9":
+        assert proof is None  # The drawing extends beyond the last row of cells.
+        return
+    assert proof.status == "NG"
+    (missing,) = proof.proof_points()
+    assert missing.point_id.startswith("lesson-citation:")
+    assert {source.locator.start for source in missing.sources} == {"A1", "A7"}
+    assert supplement(require_citation_and_record, path, baseline, header) is None
+    assert supplement(require_citation_and_record, path, baseline, header, view("A7", "H7", "附件", case_notes=["8D 客诉"])) is None
+
+
+def test_clipped_company_name_only_closes_the_gap_when_supported_by_the_same_header(tmp_path):
+    path = pictured_pfmea(tmp_path, "C3", heading="示例制造有限公司")
+    baseline = checked(require_citation_and_record, path).proof
+
+    def observe(start, end, label, **changes):
+        frame = visual_frame(ExcelRange(sheet="PFMEA", start=start, end=end), version=path.name)
+        facts = dict(anchor=label, illustrations=[], clipped_headings=[], case_notes=[], unclear=[])
+        return ImageReading(operation="HistoryLayout", frames=(frame,), facts={**facts, **changes})
+
+    def review(text, **changes):
+        header = observe("A1", "H3", "修改日期", clipped_headings=[{"role": "company", "visible_text": text}], **changes)
+        return supplement(require_citation_and_record, path, baseline, header, observe("A7", "H7", "附件"))
+
+    assert baseline.status == "UNABLE"
+    assert review("示例制造").status == "NG"
+    assert review("示例制造", anchor="版本号修改日期") is None
+    assert review("其他公司") is None
+    assert review("修改内容") is None
+    assert review("示例制造", unclear=[{"role": "revision", "location": "修改说明被遮挡"}]) is None
+    assert review("示例制造", illustrations=["other"]) is None
+
+
+def test_visual_coverage_requires_explicit_observations_of_arrows_and_clipping():
+    from audit.checker_lib.uaes.fmea import HistoryLayout
+    from audit.kernel.process_flow import FlowLayout
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="links"):
+        FlowLayout.model_validate(dict(steps=["10", "20"], branch_labels=[], disposition_notes=[], unresolved=[]))
+    with pytest.raises(ValidationError, match="clipped_headings"):
+        HistoryLayout.model_validate(dict(anchor="修改日期", illustrations=[], case_notes=[], unclear=[]))
+
+
+@pytest.mark.parametrize("anchor", ["B2", "B9"])
+def test_deep_flow_absence_requires_the_exact_route_without_a_disposition_branch(tmp_path, monkeypatch, anchor):
+    rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "出货检验"], ["30", "○", "成品入库"]]
+    path = write_book(tmp_path / "flow.xlsx", ("过程流程图", rows), picture=anchor)
+    with fitz.open() as pdf:
+        pdf.new_page()
+        page = pdf.tobytes()
+    monkeypatch.setattr("documents.excel.visual.render_xlsx_pdf", lambda *args, **kwargs: page)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **kwargs: {"box": None, "fully_examined": False})
+    baseline = checked(cover_groups, path).proof
+    assert baseline.status == "UNABLE"
+    frame = visual_frame(ExcelRange(sheet="过程流程图", start="A1", end="C4"), version=path.name)
+
+    def review(**changes):
+        facts = dict(steps=["10", "20", "30"], links=[], branch_labels=[], disposition_notes=[], unresolved=[])
+        return supplement(cover_groups, path, baseline, ImageReading(operation="FlowLayout", frames=(frame,), facts={**facts, **changes}))
+
+    proof = review()
+    if anchor == "B9":
+        assert proof is None
+        return
+    assert review(steps=["10", "30"]) is None
+    assert review(branch_labels=["不合格 → 隔离"]) is None
+    assert review(unresolved=[{"role": "branch", "location": "工序20的分支去向不清"}]) is None
+    assert proof.status == "NG"
+    (missing,) = proof.proof_points()
+    assert missing.point_id == "node:异常处理" and frame in missing.sources
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_flow_detail_binds_the_visual_route_to_each_native_arrow(tmp_path, monkeypatch, reverse):
+    from xml.etree import ElementTree as ET
+    from zipfile import ZipFile
+
+    from audit.tools import survey
+
+    rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "出货检验"], ["30", "○", "成品入库"]]
+    path = write_book(tmp_path / "flow.xlsx", ("过程流程图", rows), picture="B2")
+    with ZipFile(path) as archive:
+        parts = {name: archive.read(name) for name in archive.namelist()}
+    drawing = ET.fromstring(parts["xl/drawings/drawing1.xml"])
+    for index in (1, 2):
+        drawing.append(
+            ET.fromstring(f"""
+            <twoCellAnchor xmlns="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                <from><col>1</col><colOff>12000</colOff><row>{index}</row><rowOff>120000</rowOff></from>
+                <to><col>1</col><colOff>12000</colOff><row>{index + 1}</row><rowOff>40000</rowOff></to>
+                <sp><spPr><a:xfrm flipV="{int(reverse and index == 2)}"/><a:prstGeom prst="line"/>
+                <a:ln><a:tailEnd type="triangle"/></a:ln></spPr></sp><clientData/>
+            </twoCellAnchor>""")
+        )
+    parts["xl/drawings/drawing1.xml"] = ET.tostring(drawing)
+    with ZipFile(path, "w") as archive:
+        for name, source in parts.items():
+            archive.writestr(name, source)
+    with fitz.open() as pdf:
+        pdf.new_page()
+        page = pdf.tobytes()
+    monkeypatch.setattr("documents.excel.visual.render_xlsx_pdf", lambda *args, **kwargs: page)
+    monkeypatch.setattr(survey, "render_xlsx_pdf", lambda *args, **kwargs: page)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **kwargs: {"box": None, "fully_examined": False})
+    baseline = checked(cover_groups, path).proof
+    assert baseline.status == "UNABLE"
+    frames = tuple(visual_frame(ExcelRange(sheet="过程流程图", start=start, end="C4"), version=path.name) for start in ("A1", "A2"))
+
+    def review(dest, views=frames):
+        links = [dict(origin="10", destination="20"), dict(origin="20", destination=dest)]
+        facts = dict(steps=["10", "20", "30"], links=links, branch_labels=[], disposition_notes=[], unresolved=[])
+        return supplement(cover_groups, path, baseline, ImageReading(operation="FlowLayout", frames=views, facts=facts))
+
+    assert review("10") is None
+    assert review("30", frames[:1]) is None
+    if reverse:
+        assert review("30") is None
+    else:
+        assert review("30").status == "NG"
+
+
+def test_deep_flow_checks_every_page_of_an_unclassified_attachment_before_excluding_a_waiver(tmp_path):
+    path = write_book(tmp_path / "flow.xlsx", ("过程流程图", [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "出货检验"], ["30", "○", "成品入库"]]))
+    note = tmp_path / "attachment.pdf"
+    with fitz.open() as pdf:
+        for title in ("DRAWING", "NOTES"):
+            pdf.new_page().insert_text((30, 50), title)
+        pdf.save(note)
+    doc = Original(path.name, path)
+    group = GroupContextInput(by_audit_id={p.name: AuditInput(audit_id=p.name, file_url=str(p)) for p in (path, note)})
+    baseline = checked(cover_groups, path, group).proof
+    assert baseline.status == "UNABLE"
+
+    def view(number, title, *notes):
+        frame = visual_frame(PdfPage(page=number), version=note.name)
+        facts = dict(anchor=title, declarations=list(notes), unclear=[])
+        return ImageReading(operation="StatementLayout", frames=(frame,), facts=facts)
+
+    def review(*views):
+        return inspect_original(cover_groups.obligations, doc, group, preset_clause_text("UAES", "PFD:4"), baseline, views)
+
+    first = view(1, "DRAWING")
+    assert review(first) is None
+    assert review(first, view(2, "NOTES", "本产品无异常处理工序")) is None
+    assert review(first, view(2, "DRAWING")) is None
+    proof = review(first, view(2, "NOTES"))
+    assert proof.status == "NG"
+    assert verify(cover_groups, proof, path, group).ok
+    assert {s.locator.page for s in proof.cited_sources() if s.file_version_id == note.name} == {1, 2}
+
+
+@pytest.mark.parametrize("heading", ["提交说明", "其他附件"])
+def test_a_native_waiver_cannot_be_erased_by_an_unrelated_legend_or_an_empty_visual_reading(tmp_path, heading):
+    path = write_book(tmp_path / "flow.xlsx", ("过程流程图", [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "出货检验"], ["30", "○", "成品入库"]]))
+    note = tmp_path / "attachment.pdf"
+    statement = "本流程不设异常处理工序"
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((40, 60), f"{heading}\n{statement}。图例", fontname="china-s")
+        pdf.save(note)
+    group = GroupContextInput(by_audit_id={p.name: AuditInput(audit_id=p.name, file_url=str(p)) for p in (path, note)})
+    baseline = checked(cover_groups, path, group).proof
+    if heading == "提交说明":
+        assert baseline.status == "PASS"
+        assert {s.excerpt for s in baseline.cited_sources() if s.file_version_id == note.name} == {heading, f"{statement}。图例"}
+        return
+    assert baseline.status == "UNABLE"
+    view = ImageReading(operation="StatementLayout", frames=(visual_frame(PdfPage(page=1), version=note.name),), facts=dict(anchor=heading, declarations=[], unclear=[]))
+    assert inspect_original(cover_groups.obligations, Original(path.name, path), group, preset_clause_text("UAES", "PFD:4"), baseline, (view,)) is None
+
+
+def test_deep_flow_steps_cannot_be_borrowed_from_the_next_pdf_page(tmp_path, monkeypatch):
+    path = tmp_path / "flow.pdf"
+    with fitz.open() as pdf:
+        for steps in ([("10", "进货检验"), ("20", "出货检验")], [("30", "成品入库")]):
+            page = pdf.new_page(width=500, height=350)
+            rows = [("STP工序号", "加工", "OPERATION DESCRIPTION过程描述"), *((number, "", label) for number, label in steps)]
+            for x in (20, 125, 210, 480):
+                page.draw_line((x, 20), (x, 20 + 40 * len(rows)))
+            for i in range(len(rows) + 1):
+                page.draw_line((20, 20 + 40 * i), (480, 20 + 40 * i))
+            for i, row in enumerate(rows):
+                for x, value in zip((30, 140, 220), row, strict=True):
+                    page.insert_text((x, 45 + 40 * i), value, fontname="china-s" if not value.isdigit() else "helv", fontsize=9)
+        pdf.save(path)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: {"box": None, "fully_examined": False})
+    baseline = checked(cover_groups, path).proof
+    assert baseline.status == "UNABLE"
+
+    def view(page, *steps):
+        frame = visual_frame(PdfPage(page=page), version=path.name)
+        return ImageReading(operation="FlowLayout", frames=(frame,), facts=dict(steps=list(steps), links=[], branch_labels=[], disposition_notes=[], unresolved=[]))
+
+    assert supplement(cover_groups, path, baseline, view(1, "10"), view(2, "20", "30")) is None
+    proof = supplement(cover_groups, path, baseline, view(1, "10", "20"), view(2, "30"))
+    assert proof.status == "NG"
+    assert {s.locator.page for s in proof.proof_points()[0].sources} == {1, 2}
 
 
 @pytest.mark.parametrize("layout", ["adjacent", "parallel", "footer"])
@@ -311,6 +623,34 @@ def test_effective_and_proposed_exemptions(tmp_path, note, expected):
         assert {getattr(s.locator, "cell", None) for s in result.evidence.sources} >= {"A1", "A2", "A3", "A4"}
 
 
+@pytest.mark.parametrize(("peer", "expected"), [("气密性检测", "PASS"), ("包装", "UNABLE")])
+def test_scanned_test_station_needs_both_peer_identities_for_the_exception(tmp_path, monkeypatch, peer, expected):
+    path = tmp_path / "scan.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((32, 90), "70 气检 △", fontname="china-s")
+        page.insert_text((32, 130), "△ 搬运", fontname="china-s")
+        raster = page.get_pixmap()
+        with fitz.open() as scan:
+            scan.new_page().insert_image(page.rect, pixmap=raster)
+            scan.save(path)
+    raw = {
+        "operations_fully_examined": True,
+        "legend_fully_examined": True,
+        "standard_references": [],
+        "operations": [{"step": "70", "description": "气检", "activity_label": "", "form": "glyph", "marks": ["△"], "quote": "70 气检 △", "bbox": [40, 85, 250, 116], "marks_fully_examined": True}],
+        "legend": [{"mark": "△", "glyph": "△", "activity": "搬运", "quote": "△ 搬运", "bbox": [40, 135, 250, 165]}],
+    }
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: raw)
+    pfmea = write_book(tmp_path / "pfmea.xlsx", ("PFMEA", [["工序号", "工序名称", "失效模式"], ["70", "气密", "漏气"]]))
+    cp = write_book(tmp_path / "cp.xlsx", ("CP", [["工序号", "工序名称"], ["70", peer]]))
+    items = {p.stem: AuditInput(audit_id=p.stem, file_url=str(p)) for p in (pfmea, cp)}
+    group = GroupContextInput(by_doc_type={"潜在过程失效模式及后果分析": [items["pfmea"]], "控制计划": [items["cp"]]}, by_audit_id=items)
+    result = checked(compare_symbols, path, group)
+    assert result.status == expected, result.suggestions
+    assert {s.file_version_id for s in result.proof.scope.searched_sources} >= {"pfmea", "cp", path.name}
+
+
 @pytest.mark.parametrize(("used", "coverage", "expected"), [("□", True, "PASS"), ("○", True, "NG"), ("?", False, "UNABLE")])
 def test_pdf_symbols_are_compared_in_code_against_located_legend(tmp_path, monkeypatch, used, coverage, expected):
     path = tmp_path / "diagram.pdf"
@@ -334,6 +674,70 @@ def test_pdf_symbols_are_compared_in_code_against_located_legend(tmp_path, monke
     assert next(answers, None) is None
     assert result.status == expected, result.suggestions
     assert any(s.excerpt == f"70 最终检验 {used}" and getattr(s.locator, "page", None) == 1 for s in result.evidence.sources)
+
+
+@pytest.mark.parametrize(
+    ("step", "activity", "symbols", "first", "expected"),
+    [
+        ("20", "最终检验", "□", None, "NG"),
+        ("20", "压装", "□", "◇", "PASS"),
+        ("20", "压装", "□", "", "PASS"),
+        ("OP20", "最终检验", "□", "□◇", "NG"),
+        ("20A", "最终检验", "□◇", "◇", "PASS"),
+    ],
+)
+def test_pdf_native_process_row_requires_its_own_complete_symbol_reading(tmp_path, monkeypatch, step, activity, symbols, first, expected):
+    path = tmp_path / "flow.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        for x in (40, 100, 200, 360, 395):
+            page.draw_line((x, 40), (x, 160))
+        for y in (40, 80, 120, 160):
+            page.draw_line((40, y), (395, y))
+        page.insert_text((362, 65), "特性", fontname="china-s")
+        page.insert_text((362, 145), "◇", fontname="china-s")
+        for y, values in [(65, ("步骤", "流程", "过程描述")), (105, ("10", "◇", "来料检验")), (145, (step, symbols, activity))]:
+            for x, text in zip((50, 110, 210), values, strict=True):
+                page.insert_text((x, y), text, fontname="china-s")
+        page.insert_text((40, 210), "◇ 检验   □ 加工", fontname="china-s")
+        page.insert_text((40, 260), "99")
+        page.insert_text((70, 260), "□", fontname="china-s")
+        doc.save(path)
+
+    def operation(number, description, marks, top):
+        return dict(
+            step=number,
+            description=description,
+            marks=list(marks),
+            quote=f"{number} {description} {marks}",
+            form="glyph",
+            bbox=[100, top, 900, top + 120],
+            activity_label="",
+            marks_fully_examined=True,
+        )
+
+    operations = [operation("10", "来料检验", "◇", 267)]
+    if first is not None:
+        operations.append({**operation(step, activity, first or symbols, 400), "marks_fully_examined": bool(first)})
+    legend = [dict(mark=m, glyph=m, activity=n, quote=f"{m} {n}", bbox=[100, 600, 650, 750]) for m, n in [("◇", "检验"), ("□", "加工")]]
+    receipt = dict(operations=operations, legend=legend, operations_fully_examined=True, legend_fully_examined=True, standard_references=[])
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: receipt)
+    baseline = checked(compare_symbols, path).proof
+    assert baseline.status == "UNABLE"
+    frames = tuple(visual_frame(PdfPage(page=1, region=area), version=path.name) for area in (None, (40, 120, 360, 160)))
+
+    def review(**changes):
+        facts = dict(step=step, description=activity, marks=list(symbols), form="glyph", marks_fully_examined=True)
+        return supplement(compare_symbols, path, baseline, ImageReading(operation="OperationMarks", frames=frames, facts={**facts, **changes}))
+
+    assert review(step="10") is None
+    assert review(description="另一道工序") is None
+    assert review(marks=["◇"]) is None
+    assert review(marks=["□"] if len(symbols) > 1 else ["□", "◇"]) is None
+    assert review(marks_fully_examined=False) is None
+    proof = review()
+    assert proof.status == expected
+    assert any(s.locator == frames[1].locator and s.excerpt == " ".join((step, *symbols, activity)) for s in proof.cited_sources())
 
 
 @pytest.mark.parametrize(("lane", "expected"), [("活动", "UNABLE"), ("加工", "NG")])
@@ -479,6 +883,7 @@ def test_unreadable_pdf_does_not_erase_a_known_missing_step_in_another_original(
         (False, "proposed", "NG"),
         (False, "typed-note", "PASS"),
         (False, "control-plan", "NG"),
+        (False, "registered", "NG"),
         (True, "unavailable", "PASS"),
     ],
 )
@@ -489,15 +894,15 @@ def test_pfd4_missing_node_depends_on_the_frozen_submission(tmp_path, remaining,
     flow = write_book(tmp_path / "flow.xlsx", ("过程流程图", rows))
     primary = AuditInput(audit_id=flow.name, file_url=str(flow))
     items = {primary.audit_id: primary}
-    if related in {"unknown", "declaration", "proposed", "typed-note", "control-plan"}:
+    if related in {"unknown", "declaration", "proposed", "typed-note", "control-plan", "registered"}:
         path = write_book(
             tmp_path / "other.xlsx",
-            ("提交说明" if related not in {"unknown", "control-plan"} else "附件", [["不设独立异常处理工序" if related in {"declaration", "typed-note"} else "拟不设独立异常处理工序"]]),
+            ("提交说明" if related not in {"unknown", "control-plan", "registered"} else "附件", [["不设独立异常处理工序" if related in {"declaration", "typed-note"} else "拟不设独立异常处理工序"]]),
         )
         items[path.name] = AuditInput(audit_id=path.name, file_url=str(path))
     context = GroupContextInput(
         by_audit_id=items,
-        by_doc_type={"控制计划": [items["other.xlsx"]]} if related in {"typed-note", "control-plan"} else {},
+        by_doc_type={("E01" if related == "registered" else "控制计划"): [items["other.xlsx"]]} if related in {"typed-note", "control-plan", "registered"} else {},
         unavailable_files={"lost": None if related == "unavailable" else "控制计划"} if related in {"unavailable", "typed-unavailable"} else {},
     )
     result = checked(cover_groups, flow, context)

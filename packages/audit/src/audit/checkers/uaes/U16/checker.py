@@ -28,7 +28,7 @@ def compare_symbols() -> None:
     return None
 
 
-@clause("PFD:3", title="受控章", formats=FORMATS, obligations=ControlledImprint(text="受控", field="controlled_stamp"))
+@clause("PFD:3", title="受控章", formats=FORMATS, obligations=ControlledImprint(field="controlled_stamp"))
 def require_imprint() -> None:
     return None
 

@@ -30,8 +30,6 @@ DOCUMENT = (
     (
         ColumnModel(canonical_name="工序号", section_name="流程区", aliases=("STP工序号", "步骤\nStep")),
         ColumnModel(canonical_name="过程描述", section_name="流程区", aliases=("OPERATION DESCRIPTION过程描述", "过程描述\nProcess description")),
-        # DP4Z marks key operations in its own column.
-        ColumnModel(canonical_name="标识", section_name="流程区", aliases=("标识Identification",)),
     ),
 )
 
@@ -39,6 +37,7 @@ PDF_SPECS = (STITCHED, PER_PAGE)
 
 # Activity symbols of the charts and their legends.
 SYMBOLS = "◇○△□▽"
+IDENTIFICATION_HEADERS = frozenset({"标识", "标识identification", "关键工序", "关键工序标识", "keyoperation", "keyprocess"})
 CODE_HEADERS = frozenset({"过程分类代码", "工序分类代码", "活动代码", "过程代码", "processcode", "activitycode"})
 CODE_DEFINITION = r"(?:^|[：:，,；;、\n])\s*([A-Za-z0-9_-]+)\s*[=＝]\s*([^\w\s])\s*([^，,；;、\n]+)"
 # Key operation marks named in the rule remarks: K, K1…, ★, ◆.

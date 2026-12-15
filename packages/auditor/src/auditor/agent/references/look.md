@@ -4,7 +4,7 @@
 
 写命令时注意：
 
-- 工作表名、要查的词里有空格或 `&`、`(`、`)`、`#`、`*`、`<`、`>`、`%` 这类符号时加引号：`--sheet 'PFD (2)'`、`look find 文件 'GR&R' '%GRR'`。不加引号，shell 会把它拆开。
+- 工作表名、要查的词里有空格或 `&`、`(`、`)`、`#`、`*`、`<`、`>`、`%` 这类符号时加引号：`--sheet '清单 (2)'`、`look find 文件 'A&B' '50%'`。不加引号，shell 会把它拆开。
 - 每个命令的选项只有下面列出的这些。要过滤输出用 `grep`（没有 `rg`）。
 - 不要写脚本去读 `files.json`、`clauses.json` 或原件：文件清单在任务说明里，别的条款用 `look clause` 查，原件用下面的命令读。
 
@@ -22,7 +22,7 @@ look outline 文件
 look cells 文件 --sheet 工作表名                 # 从头读，一次最多 80 行
 look cells 文件 --sheet 工作表名 --range A61:Q140 # 接着读，或只读某个区域
 look cells 文件 --sheet 工作表名 --range F1:F300 --rows 300   # 只扫一列，可一次读更多行
-look cells 文件 --sheet '*' --range T57 T72 P70:T73          # 每一张表的同几块，一次读完
+look cells 文件 --sheet '*' --range A2 B3 C4:D5          # 每一张表的同几块，一次读完
 look cells 文件 --sheet 表甲 表乙 --range A1:H12             # 指定的几张表
 ```
 
@@ -42,7 +42,7 @@ look page 文件 3 --table 1 --start 40  # 一页太长时接着读
 look page 文件 3 --raw                 # 文字层的原顺序
 ```
 
-- 有表格的页按 `行号 | 列号=内容` 给出，空格不列出，所以哪一列空着一目了然。表头常占几行，先看表头确定每个列号是什么。
+- 有表格的页按 `行号 | 列号=内容` 给出。先看多行表头确定列号。跨行格的全文列在首行，同行印字标明字在页面上的位置。缺列号可能是空白、合并或错位。判漏填前用 `look render --clip` 核对该行和相邻行。
 - `〔图 p3-2〕`是放在那一格里的图片（贴成图片的尺寸、符号、签名）；后面带「转写」的是视觉模型读的，关键内容要 `look picture` 取出来自己看。
 - 表格线画得不规整时行列可能错位：内容对不上表头时，`look render` 看页面图。
 - 扫描页没有文字层：`look page` 会给出已有的整页转写，内容要看图确认。
@@ -58,7 +58,7 @@ look table 文件 1           # 第 1 张表
 
 ```sh
 look find 文件 词 [词 ...]     # 一份文件，一次可查多个词
-look find '*' 受控 PGQP 量产   # 本批全部文件
+look find '*' 词甲 词乙   # 本批全部文件
 look find 文件 词 --sheet 工作表名   # 只查一张工作表（这样查过的不能声明为整份文件查过）
 ```
 
@@ -91,14 +91,16 @@ look ocr 文件 --picture p1-3
 
 ## 案卷和记录
 
+只在阅卷时记事实。下列示例中的值和位置仅演示命令写法。
+
 ```sh
-look clause MSA:3         # 这份文件另一条条款的原文；不写编号列出全部条款
-look notes --topic 零件号 # 在案卷里筛选（案卷全文已在任务说明里，不必整份重读）
-look note --topic 客户零件号 --fact "AB12C345，字段名 零件号Part No." --file 文件 --where 'P0!H4' --quote AB12C345
-look note --topic 受控章 --fact "第 1 页右上有红色受控章" --file 文件 --where page:1 --quote "受控文件" --seen
+look clause 条款编号         # 这份文件另一条条款的原文；不写编号列出全部条款
+look notes --topic 主题 # 在案卷里筛选（案卷全文已在任务说明里，不必整份重读）
+look note --topic 表名 --fact "表的标题为示例表" --file 文件 --where '工作表名!B2' --quote 示例表
+look note --topic 图形 --fact "第 1 页右上有蓝色圆形" --file 文件 --where page:1 --quote "蓝色圆形" --seen
 look submit -             # 从标准输入提交结论；也可以给 JSON 文件的路径
 look status               # 条款有没有结论
-look uphold PFD:1 "复看了 P0!A6:L25 和全部图片，结论成立"
+look uphold 条款编号 "写明维持原判断的依据"
 ```
 
 `searched` 里声明的范围以这些命令看过的为准：`cells` 读过的区域、`page` 读完的页、按 `--page` 整页的 `render`（不带 `--clip`、`--sheet`）、`paragraphs` 和 `table` 读到的行、`pictures`、`picture`、不带 `--sheet` 的 `find` 查过的每个词。

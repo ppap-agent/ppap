@@ -57,10 +57,8 @@ class Task:
         self.answers_for = set((os.environ.get("AUDIT_ANSWERS_FOR") or self.phase).split(",")) | {self.phase}
         # What is derived from the originals (renders, transcriptions) is shared by every auditor of the batch.
         self.cache = Path(os.environ.get("AUDIT_CACHE") or self.work / "scratch")
-        # The dossier is the batch's too: a fact one auditor notes is there for the next.
         self.dossier = Path(os.environ.get("AUDIT_DOSSIER") or self.state / "notes.jsonl")
-        # What is read back from the dossier: the batch's snapshot when there is one, so a fact noted
-        # by one auditor does not reach the others while they work (it is kept for the next run).
+        # Only reader observations enter the frozen batch dossier.
         self.snapshot = Path(os.environ.get("AUDIT_SNAPSHOT") or self.dossier)
         self._originals: dict[str, Original] = {}
 
@@ -71,7 +69,7 @@ class Task:
         for known, path in self.files.items():
             if Path(file) == path or Path(file).name == known or Path(file).name == path.name:
                 return known
-        raise Unreadable(f"本批没有这份文件：{file}；本批文件见 files.json")
+        raise Unreadable(f"本批没有这份原件：{file}。按任务说明的文件清单逐一填写实际文件名，不能用 * 或清单文件本身代替原件。")
 
     def original(self, file: str) -> Original:
         name = self.name(file)
@@ -259,7 +257,9 @@ class Task:
         if result == "unmet":
             if basis == "absence":
                 if not any(not x["where"].startswith("find:") and x["where"] != "pictures" for x in looked):
-                    problems.append("断言缺项要查完条款要求的原件范围；关键词未命中或图片目录不能证明缺失")
+                    problems.append(
+                        "断言缺项要查完条款要求的原件范围；关键词未命中或图片目录不能证明缺失。跨文件缺件应逐份核实相关原件的文件身份，在 searched 中列出实际读过的表头或页面范围。查不全记 unknown。"
+                    )
             elif basis != "observed" or not cited:
                 problems.append("直接违反要有可定位证据；缺项应写 basis: absence 并列出完整查过的范围")
         if result in ("unknown", "na") and not str(point.get("why") or "").strip():

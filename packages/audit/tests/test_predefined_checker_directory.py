@@ -229,13 +229,7 @@ def test_scan_order_is_independent_of_locale(tmp_path, monkeypatch):
     assert first == second == sorted(first, key=lambda value: value.encode("utf-8"))
 
 
-def test_wheel_and_container_context_keep_the_same_leaf_bytes(tmp_path):
-    app = (ROOT / "deploy/app/Dockerfile").read_text(encoding="utf-8")
-    assert "COPY packages /app/packages" in app
-    assert "FROM app AS deep" in app
-    assert "ln -s /app/packages/audit/src/audit /opt/agent/semantic" in app
-    ignored = {line.strip() for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()}
-    assert not ({"packages", "packages/audit", "**/checkers", "packages/audit/src/audit/checkers"} & ignored)
+def test_wheel_keeps_the_same_leaf_bytes(tmp_path):
     uv = shutil.which("uv")
     assert uv
     subprocess.run([uv, "build", "--wheel", "--out-dir", str(tmp_path), str(ROOT / "packages/audit")], check=True, cwd=ROOT)

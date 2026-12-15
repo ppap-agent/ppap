@@ -66,7 +66,7 @@ def _transcription_proof(tables: TableFacts, proof: ClauseProof, branch: str = "
             point_id = affected[0] if len(affected) == 1 else f"{branch}-unreadable-{index}"
         gap = UnreadGap(point_id=point_id, scope_label=f"{where}扫描页", reason=f"有看不清的格（机器两次转写不一致），需对照原件。程序读到的情况：{reason}", sources=tuple(cited))
         outcomes.append(Undetermined(gap=gap))
-    return proof.model_copy(update={"outcomes": tuple(outcomes)})
+    return proof.with_unread_points(tuple(outcomes))
 
 
 def finish_table(tables: TableFacts, proof: ClauseProof, *, priority: str | None = None) -> PreparedProof:
@@ -83,7 +83,7 @@ def finish_table(tables: TableFacts, proof: ClauseProof, *, priority: str | None
             strategies.extend(backend for backend in receipt.conversion_strategies if backend not in strategies)
     if proof.status == "PASS" and tables.limitation:
         gap = UnreadGap(point_id="table-conversion-limitation", scope_label="原件表格转换", reason=tables.limitation, sources=proof.cited_sources()[:5])
-        proof = proof.model_copy(update={"outcomes": (Undetermined(gap=gap),)})
+        proof = proof.with_unread_points((Undetermined(gap=gap),))
     if tables._transcribed:
         proof = _transcription_proof(tables, proof)
         notes = [f"{tables._where(version)}第{page_span(tables._readable[version][1].pages)}页是扫描页，内容由机器转写，请对照原件核实。" for version in tables._transcribed]
@@ -219,11 +219,10 @@ def table_proof(
     chosen = distinct_points(pending_outcomes(observed)) or (table_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。"),)
     sources = read.searched_sources()
     count = len(observed) or len(chosen)
-    gaps = tuple(outcome.gap for outcome in chosen if isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap))
     return ClauseProof(
         outcomes=chosen,
         notes=tuple(dict.fromkeys(note.strip() for note in notes if note and note.strip())),
-        scope=ReadScope(total=count, checked=count, unread=gaps, searched_sources=sources),
+        scope=ReadScope(total=count, checked=count, searched_sources=sources),
         fact_questions=tuple(question for question in questions if question is not None),
         relation_checks=relation_checks,
     )

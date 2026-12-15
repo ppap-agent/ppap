@@ -905,7 +905,7 @@ class WarrantFacts:
         if isinstance(document, WarrantDocument):
             return document.seal()
         complete = True
-        for sheet_name in (self._sheet.sheet.name, *(name for name in self._sheet.extents if name != self._sheet.sheet.name)):
+        for sheet_name in self._sheet.book.sheet_names():
             try:
                 drawing = self._sheet.drawing if sheet_name == self._sheet.sheet.name else sheet_shapes(str(self.audit_file.file_url), sheet_name)
                 shapes = drawing.shapes
@@ -916,19 +916,15 @@ class WarrantFacts:
             for shape in shapes:
                 if shape.kind in {_CHECKBOX, 0x19}:  # Form controls and BIFF cell comments are not applied marks.
                     continue
-                self.field_witness(SEAL[0], self._range(shape, sheet_name), "待核对印章的绘图对象", visual=True)
                 marks = self._picture(shape, sheet_name)
                 mark = marks.seal_present if marks else None
                 if marks and mark is True:
                     self.witness(self._range(shape, sheet_name), f"印文“{marks.seal_text}”；{marks.detail}", visual=True)
                     return True
                 if mark is None:
+                    self.field_witness(SEAL[0], self._range(shape, sheet_name), "待核对印章的绘图对象", visual=True)
                     complete = False
-            self.field_witness(
-                SEAL[0],
-                {"kind": "xlsx_range", "sheet": sheet_name, "start": "A1", "end": _cell_name(*self._sheet.extents[sheet_name]), "scope": "worksheet_drawing_inventory"},
-                f"核对该表绘图对象，共 {len(shapes)} 个",
-            )
+            self.field_witness(SEAL[0], {"kind": "xlsx_sheet", "sheet": sheet_name}, "")
         return False if complete else None
 
     def _picture(self, shape: _Shape, sheet_name: str | None = None) -> EmbeddedMarks | None:

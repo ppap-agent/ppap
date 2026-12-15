@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import fitz
+from documents.table.address import ref
+from openpyxl.utils.cell import coordinate_to_tuple
 
-from audit.checker_lib.uaes.diagnostic_sites import checked_text_range, examined_range, native_pdf_locator
+from audit.checker_lib.uaes.diagnostic_sites import checked_text_range, examined_range, native_pdf_locator, native_range_site
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, labelled_number
 from audit.checker_lib.uaes.materials import drawing_pages
@@ -20,6 +23,7 @@ from audit.checker_lib.uaes.resources.capability import _NAME, _TOL, DIRECTORY_S
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
+from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
@@ -27,12 +31,22 @@ from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
 from audit.tools.batch import has_unavailable_counterpart
 from audit.tools.compare import compact
 from audit.tools.quantity_ir import TextAt, parse_spec
-from audit.tools.read import evidence_source
+from audit.tools.read import evidence_source, worksheets
 from audit.tools.records import single
 from audit.tools.row_fields import header_roles, split_unit_header
 from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE
 
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+@dataclass(frozen=True)
+class StudyRegion:
+    original: EvidenceSource
+    area: str
+    graphics: tuple[str, ...]
+    statistics: tuple[tuple[str, str], ...]
+    text: str
+    graphic_labels: tuple[str, ...] | None
 
 
 @dataclass
@@ -357,18 +371,21 @@ class ReportTableReads(TableRead):
     def is_table(item: AuditInput, *, formats: frozenset[str] = TABLE_FORMATS) -> bool:
         return Path(item.file_url).suffix.lower() in formats
 
-    def sheets(self, ctx=None):
-        ctx = self.scope if ctx is None else ctx
-        if ctx.workbook is None:
+    def drawing_sheet(self) -> Sheet | None:
+        """Only the separate drawing layout requires a single visible sheet."""
+        return single([sheet for sheet in worksheets(self.scope) if sheet.ws.sheet_state == "visible"])
+
+    def _inventory_sheets(self) -> list[Sheet]:
+        """A negative search needs the whole report, including hidden worksheets."""
+        if self.pdf or self.scope.workbook is None:
             return []
-        return [Sheet(ctx, ws) for ws in ctx.workbook.worksheets if ws.sheet_state == "visible"]
+        sheets = worksheets(self.scope)
+        return sheets if len(sheets) == len(self.scope.workbook.sheetnames) else []
 
     def inventory(self) -> tuple[EvidenceSource, ...]:
         """Locate the worksheet ranges of a completed native report search."""
-        if self.pdf:
-            return ()
         ranges = []
-        for sheet in self.sheets():
+        for sheet in self._inventory_sheets():
             rows, columns = sheet_extent(sheet)
             if (rows, columns) != (sheet.ws.max_row, sheet.ws.max_column) or sheet.ws._images:
                 return ()
@@ -377,6 +394,49 @@ class ReportTableReads(TableRead):
                 return ()
             ranges.append(area)
         return tuple(ranges)
+
+    def study_regions(self) -> dict[str, StudyRegion]:
+        """Read the entire sheet natively. One view covers its text, graphics and measured indices."""
+        if self.doc.path.suffix.lower() not in {".xlsx", ".xlsm"}:
+            return {}
+        sheets = self._inventory_sheets()
+        tables = self.doc.snapshot["tables"]
+        if len(sheets) != len(tables):
+            return {}
+        columns = {compact(label) for key in ("Cpk", "Ppk", "tCpk", "tPpk", "plan") for label in capability.SUMMARY_FIELDS[key]}
+        regions = {}
+        for sheet, table in zip(sheets, tables, strict=True):
+            rows, cols = sheet_extent(sheet)
+            if sheet.title != table["id"] or (rows, cols) != (table["rows"], table["cols"]) or sheet.ws._images:
+                return {}
+            graphics = drawing_regions(self.doc, sheet.title, rows, cols)
+            if graphics is None:
+                return {}
+            cells = table["cells"]
+            if any(compact(c["value"]) in columns for c in cells.values()) or any(term in compact(sheet.title) for term in ("目录", "目次", "contents")):
+                return {}
+            if any(cell["state"] != "known" for cell in cells.values()):
+                return {}
+            report = self.statistics_in_sheet(sheet)
+            if report is None or not {"Cpk", "Ppk"} <= report.values.keys():
+                return {}
+            # Only numeric or empty helper columns may fall outside the visual frame.
+            labels = {key: cell["value"] for key, cell in cells.items() if isinstance(cell["value"], str) and cell["value"].strip()}
+            right = max(
+                *(col for _, _, col in report.cells.values()),
+                *(coordinate_to_tuple(key)[1] for key in labels),
+                *(box[3] for box in graphics),
+                *(box[3] for box in table["merges"]),
+            )
+            statistics = tuple((role, ref(row, col)) for role, (_, row, col) in report.cells.items())
+            source = native_range_site(self.doc, sheet.title, 1, 1, rows, cols)
+            if not source:
+                return {}
+            areas = tuple(f"{ref(top, left)}:{ref(bottom, end)}" for top, left, bottom, end in sorted(graphics))
+            objects = table.get("visual_evidence", ())
+            captions = tuple(text for item in objects for text in item["graphic_labels"]) if all("graphic_labels" in item for item in objects) else None
+            regions[sheet.title] = StudyRegion(source, f"A1:{ref(rows, right)}", areas, statistics, "\n".join(labels.values()), captions)
+        return regions
 
     def reports(self, ctx: RuleContext) -> list[Report]:
         if ctx.workbook is None:
@@ -606,8 +666,10 @@ class ReportTableReads(TableRead):
         return report
 
     def native_studies(self, ctx):
+        if ctx.workbook is None:
+            return
         titles = {compact(title) for title in capability.STUDY_TITLES}
-        for sheet in self.sheets(ctx):
+        for sheet in worksheets(ctx):
             try:
                 report = self.statistics_in_sheet(sheet)
             except ReadAbort as stop:
@@ -618,8 +680,8 @@ class ReportTableReads(TableRead):
             if report is not None:
                 yield sheet, report
                 continue
-            if self._optional_section(sheet, "实测数据区") is not None:
-                for report in self.grid_reports(sheet):
+            if self._optional_section(sheet, "实测数据区") is not None and (grids := self.grid_reports(sheet)):
+                for report in grids:
                     yield sheet, report
                 continue
             headings = [cell for row in sheet.ws.iter_rows() for cell in row if compact(cell.value) in titles]
@@ -747,10 +809,24 @@ class ReportTableReads(TableRead):
             ws = sheet.ws
             if compact(ws.title) in title_words:
                 return True
-            rows = ws.iter_rows(max_row=min(4, ws.max_row), max_col=min(ws.max_column, 20))
-            return any(compact(cell.value) in title_words for row in rows for cell in row)
+            rows, columns = sheet_extent(sheet)
+            # Only recognised titles select a sheet. A failed measurement belongs to its own field.
+            positions = sheet.ctx.ops.iter_filled_cell_positions(ws, row_min=1, row_max=rows, col_min=1, col_max=columns)
+            return any(compact(ws.cell(row, col).value) in title_words for row, col in positions)
 
-        return [sheet for sheet in self.sheets(ctx) if is_directory(sheet)]
+        return [sheet for sheet in worksheets(ctx) if is_directory(sheet)] if ctx.workbook is not None else []
+
+    def characteristic_rows(self, sheet: Sheet, header: int, name: int) -> tuple[range, Callable[[int, int], bool]]:
+        """Read through the last possible name, including drawings beyond the stored grid."""
+        doc, _ = self.facts.originals[self.scope.version_for_worksheet(sheet.ws)]
+        native = doc.path.suffix.lower() in TABLE_FORMATS
+        regions = self.sheet_drawings(sheet) if native else set()
+        last = max((bottom for _, left, bottom, right in regions or () if left <= name <= right), default=0)
+
+        def unread(row: int, column: int) -> bool:
+            return native and (self.drawn(sheet, row, column) is not False or (sheet.ws.cell(row, column).value is None and self.uncomputed(sheet, row, column)))
+
+        return range(header + 1, max(sheet.ws.max_row, last) + 1), unread
 
     def directory_scope(self, ctx) -> tuple[EvidenceSource, ...]:
         """Bind the checked native directory column and each observed entry, never an absent row."""
@@ -760,15 +836,17 @@ class ReportTableReads(TableRead):
         sheet = dirs[0]
         version = self.scope.version_for_worksheet(sheet.ws)
         source_doc, _layout = self.facts.originals[version]
-        if source_doc.path.suffix.lower() not in {".xlsx", ".xlsm", ".xls"} or sheet.ws._images:
-            return ()  # A converted/image directory does not certify an exhaustive scope.
+        if source_doc.path.suffix.lower() not in TABLE_FORMATS:
+            return ()
         row, columns = header
         column = columns["name"]
+        rows, unread = self.characteristic_rows(sheet, row, column)
         try:
             refs = [self.facts.cite(sheet, row, column)]
-            for index in range(row + 1, sheet.ws.max_row + 1):
+            for index in rows:
                 cell = sheet.ws.cell(index, column)
-                if cell.data_type == "e" or (cell.value is None and self.uncomputed(sheet, index, column)):
+                if cell.data_type == "e" or unread(index, column):
+                    self.cite(sheet, index, column)
                     return ()
                 if compact(cell.value) not in _EMPTY | _NAME:
                     refs.append(self.facts.cite(sheet, index, column))
@@ -909,16 +987,17 @@ def counted_fields(ctx):
         yield sheet, plans
 
 
-def target_table_rows(read: TableRead, sheet, section, metrics):
-    """Yield authored index targets, including formulas whose values were not cached."""
+def target_table_rows(read: ReportTableReads, sheet, section, metrics):
+    """Keep targets hidden by graphics or uncached formulas distinct from absent targets."""
     for key in metrics:
         table = declared_header(sheet, section, "name", key)
         if table:
             start, cols = table
-            for r in range(start + 1, sheet.ws.max_row + 1):
+            rows, unread = read.characteristic_rows(sheet, start, cols["name"])
+            for r in rows:
                 name = compact(sheet.ws.cell(r, cols["name"]).value)
                 cell = sheet.ws.cell(r, cols[key])
-                if name and (compact(cell.value) not in _EMPTY or (cell.value is None and read.uncomputed(sheet, r, cell.column))):
+                if name and (compact(cell.value) not in _EMPTY or unread(r, cell.column)):
                     yield name, key, cell
 
 

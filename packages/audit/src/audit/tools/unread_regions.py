@@ -48,6 +48,38 @@ def source_covers(outer: EvidenceSource, inner: EvidenceSource) -> bool:
     return outer.file_version_id == inner.file_version_id and outer.kind == inner.kind and locator_covers(outer.locator, inner.locator)
 
 
+def sources_cover(outers: Iterable[EvidenceSource], inner: EvidenceSource) -> bool:
+    pool = tuple(outers)
+    if any(source_covers(outer, inner) for outer in pool):
+        return True
+    if not isinstance(inner.locator, ExcelRange):
+        return False
+    sheet = inner.locator.sheet
+    pending = [_Rectangle.of(inner.locator)]
+    for outer in pool:
+        if outer.file_version_id != inner.file_version_id or outer.kind != inner.kind or not isinstance(outer.locator, (ExcelCell, ExcelRange)) or outer.locator.sheet != sheet:
+            continue
+        cover = _Rectangle.of(outer.locator)
+        remaining: list[_Rectangle] = []
+        for cur in pending:
+            if cover.right < cur.left or cover.left > cur.right or cover.bottom < cur.top or cover.top > cur.bottom:
+                remaining.append(cur)
+                continue
+            if cover.top > cur.top:
+                remaining.append(_Rectangle(cur.top, cur.left, cover.top - 1, cur.right))
+            if cover.bottom < cur.bottom:
+                remaining.append(_Rectangle(cover.bottom + 1, cur.left, cur.bottom, cur.right))
+            top, bottom = max(cur.top, cover.top), min(cur.bottom, cover.bottom)
+            if cover.left > cur.left:
+                remaining.append(_Rectangle(top, cur.left, bottom, cover.left - 1))
+            if cover.right < cur.right:
+                remaining.append(_Rectangle(top, cover.right + 1, bottom, cur.right))
+        pending = remaining
+        if not pending:
+            return True
+    return not pending
+
+
 def independent_gap_ids(proof: ClauseProof) -> set[str]:
     ids = {r.point_id for r in proof.relation_checks}
     ids.update(q.field for q in proof.fact_questions)
@@ -198,6 +230,7 @@ def aggregate_unread_gaps(proof: ClauseProof) -> ClauseProof:
         if _physical_gap(gap, independent):
             gap = outcome_regions.get((gap.merge_scope, gap.reason, tuple(s.location_key for s in gap.sources)), gap)
         unread.append(gap)
-    if tuple(unread) == proof.scope.unread:
+    deduped = tuple(dict.fromkeys(unread))
+    if deduped == proof.scope.unread:
         return result
-    return result.model_copy(update={"scope": proof.scope.model_copy(update={"unread": tuple(unread)})})
+    return result.model_copy(update={"scope": proof.scope.model_copy(update={"unread": deduped})})

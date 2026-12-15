@@ -1,6 +1,7 @@
 """Locate table headings by declared column roles, independently of sheet title or index."""
 
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from itertools import groupby
 
@@ -27,21 +28,34 @@ def header_roles(
     unit_roles: Collection[str] = (),
     exclude: Mapping[str, Sequence[str]] | None = None,
     normalize: Callable[[str], str] = compact,
+    alternatives: Callable[[int], Mapping[int, tuple[str, str]]] | None = None,
 ) -> Iterator[tuple[int, dict[int, tuple[str, ...]]]]:
     """Expose every matching role, preserving its actual column and declaration order."""
+
+    def match(label: str) -> tuple[str, ...]:
+        text = normalize(label)
+        plain_label = normalize(split_unit_header(label)[0]) if unit_roles else text
+        return tuple(
+            field
+            for field, synonyms in aliases.items()
+            if not any(word in text for word in (exclude or {}).get(field, ()))
+            and ((text in synonyms or field in unit_roles and plain_label in synonyms) if field in exact else any(term in text for term in synonyms))
+        )
+
     for row, positions in groupby(sorted(cells), key=lambda at: at[0]):
-        found = {}
-        for position in positions:
-            text = normalize(cells[position])
-            plain_label = normalize(split_unit_header(cells[position])[0]) if unit_roles else text
-            roles = tuple(
-                field
-                for field, synonyms in aliases.items()
-                if not any(word in text for word in (exclude or {}).get(field, ()))
-                and ((text in synonyms or field in unit_roles and plain_label in synonyms) if field in exact else any(term in text for term in synonyms))
-            )
-            if roles:
-                found[position[1]] = roles
+        found = {pos[1]: roles for pos in positions if (roles := match(cells[pos]))}
+        if alternatives:
+            # Agree on the column's declared role, without accepting either disputed transcription as data.
+            extra: dict[int, str] = {}
+            for column, pair in alternatives(row).items():
+                left, right = map(match, pair)
+                if column not in found and left == right and len(left) == 1:
+                    extra[column] = left[0]
+            occupied = {role for roles in found.values() for role in roles}
+            counts = Counter(extra.values())
+            for column, role in extra.items():
+                if role not in occupied and counts[role] == 1:
+                    found[column] = (role,)
         yield row, found
 
 
@@ -53,9 +67,10 @@ def header_rows(
     exact: Collection[str] = (),
     exclude: Mapping[str, Sequence[str]] | None = None,
     normalize: Callable[[str], str] = compact,
+    alternatives: Callable[[int], Mapping[int, tuple[str, str]]] | None = None,
 ) -> Iterator[tuple[int, dict[str, int]]]:
     """Match columns on the same physical row. Each cell can acquire at most one new role."""
-    for row, hit_columns in header_roles(cells, aliases, exact=exact, exclude=exclude, normalize=normalize):
+    for row, hit_columns in header_roles(cells, aliases, exact=exact, exclude=exclude, normalize=normalize, alternatives=alternatives):
         found: dict[str, int] = {}
         for column, roles in hit_columns.items():
             if (role := next((field for field in roles if field not in found), None)) is not None:

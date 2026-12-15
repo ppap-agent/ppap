@@ -9,31 +9,84 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
 from documents.table.address import ref
 from documents.table.reader import visual_region
 
-from audit.checker_lib.uaes.diagnostic_sites import examined_range, native_pdf_locator, native_text_table, sites
+from audit.checker_lib.uaes.diagnostic_sites import drawing_rows, examined_range, native_pdf_locator, readable_text
 from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.flowchart import placed_drawings
 from audit.checker_lib.uaes.identity import other_project, pair_identity, parts_in
 from audit.checker_lib.uaes.resources import combine, flowchart, pgqp1, special_list
 from audit.checker_lib.uaes.resources import pfmea as resources
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import PLACEHOLDER_WORDS, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import DrawnDimension, dimension_text, read_dimension, shown_number
-from audit.checker_lib.uaes.workbook_drawings import drawing_regions
+from audit.checker_lib.uaes.workbook_drawings import native_text_table
 from audit.contracts import AuditInput, EvidenceSource, UnavailableSourceError
 from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
+from audit.models import ModelObservation, NormalizedBox
 from audit.proofs import SearchHit
+from audit.tools import survey
 from audit.tools.batch import has_unavailable_counterpart, original_name, unidentified_files, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, labelled_values
-from audit.tools.row_fields import header_rows
+from audit.tools.row_fields import header_roles, header_rows
+
+
+class ClippedHeading(ModelObservation):
+    role: Literal["company", "form_title"]
+    visible_text: str
+
+
+class HistoryGap(ModelObservation):
+    role: Literal["header", "appendix", "revision", "annotation", "unknown"]
+    location: str
+
+
+class HistoryLayout(ModelObservation):
+    anchor: str
+    illustrations: list[Literal["legend", "logo", "signature", "stamp", "selection", "grid", "diagram", "other"]]
+    clipped_headings: list[ClippedHeading]
+    case_notes: list[str]
+    unclear: list[HistoryGap]
+
+
+class PageHistoryLayout(HistoryLayout):
+    signed_revision: NormalizedBox | None
+
+
+@dataclass(frozen=True)
+class PdfHistory:
+    citation_scope: tuple[EvidenceSource, ...]
+    revision: SearchHit | None
+    revision_headings: tuple[EvidenceSource, ...]
+
+
+_HISTORY_LAYOUT = (
+    "这是分区截取的表格，已另行检查单元格文字。本次只核对选区内的图形、手写内容、批注及历史案例来源。"
+    "anchor 在同一格同一行选最清晰的连续二到四个汉字逐字抄录。没有中文才抄单一原文词组，不跨格拼接、不改拼写。"
+    "illustrations 逐项记图例或特性符号 legend、标志 logo、签字 signature、印章 stamp、勾选框 selection、纯表格线或底纹 grid、"
+    "当前工序分析中的零件示意图或尺寸图 diagram、其他 other。示意图如带有历史案例线索仍须摘录。"
+    "case_notes 只摘录引用实际过往问题、其他产品经验、客户投诉、8D 或与此有关的疑似线索的原话。"
+    "本件的编号、名称、人员、日期、版本、栏目标题、当前失效后果假设本身不是历史案例。"
+    "仅公司名 company 或表单标题 form_title 自身被截断或与框线重叠时，clipped_headings 逐项抄可读的连续原文。"
+    "unclear 记录无法排除历史引用的位置及角色：表头 header、附录 appendix、履历或修订说明 revision、批注 annotation，"
+    "用途不明、遮挡其他文字且无法排除案例线索时填 unknown。仅核对案例引用，不需要解释失效分析中的尺寸符号或零件编号、"
+    "推断当前失效后果是否实际发生或辨认签字姓名。不要猜测选区外的内容。各项无对应内容用空数组。"
+)
+
+_PAGE_HISTORY = _HISTORY_LAYOUT + (
+    "另查本页修订履历，数据可能在表头上方。signed_revision 只框出修订记录中修改人（作成或 Made by）栏的手写签名图。"
+    "以第一张完整页面左上角为原点，返回签名图的[左,上,右,下]，水平和垂直各按整页的 0 至 1000 表示。"
+    "不用局部放大图坐标，不辨认姓名，不抄日期、版本或修改内容。不能用批准人、审核人或编制区签名代替。未见或不确定填 null。"
+)
+
 
 # A special characteristic list is frozen under its document type or its UAES preset code.
 _LISTS, _PGQP1 = ("过程特殊特性清单", "T12"), "E12"
@@ -63,7 +116,7 @@ def meaningful(value: Any) -> str:
 
 
 def own_class(name: Any) -> str:
-    """The class the 776/A40 forms append to a characteristic's numbered name: "71#平行度5" is 5, "72#位置度3,5" is 3,5."""
+    """A category appended to a numbered characteristic name: "71#平行度5" is 5, "72#位置度3,5" is 3,5."""
     match = re.search(r"^\s*\d+#.*[一-鿿]\s*(\d+(?:\s*[,，]\s*\d+)*)\s*$", str(name or ""))
     return match.group(1) if match else ""
 
@@ -77,6 +130,7 @@ class Item:
     values: dict[str, str] = field(default_factory=dict)
     columns: dict[str, int] = field(default_factory=dict)
     unresolved: frozenset[str] = frozenset()
+    score_sites: dict[str, EvidenceSource] = field(default_factory=dict)
 
     def where(self) -> str:
         return f"PFMEA“{self.sheet.title}”第{self.row}行"
@@ -213,7 +267,8 @@ def operation_labels(text: str) -> set[str]:
     value = " ".join(unicodedata.normalize("NFKC", text).split())
     labels = {_norm(value)}
     # Only split two complete translations; do not discard an object, qualifier or sub-operation in a compound name.
-    for pattern in (r"([a-z][a-z \-]*?)\s*([一-鿿]+)", r"([一-鿿]+)\s*([a-z][a-z \-]*)"):
+    english = r"([a-z][a-z \-]*(?:/[a-z][a-z \-]*)*)"
+    for pattern in (english + r"\s*([一-鿿]+)", r"([一-鿿]+)\s*" + english):
         if match := re.fullmatch(pattern, value, re.I):
             labels.update(_norm(x) for x in match.groups())
     return labels - {""}
@@ -321,7 +376,33 @@ class Rows(TableRead):
             raise unable(f"{reason + '，' if reason else ''}未能定位PFMEA失效分析表（失效模式、失效起因、严重度、频度、探测度表头），检查程序未能读取，需人工复核。")
         return sheets
 
-    def items(self, ctx: RuleContext, *, allow_unresolved: tuple[str, ...] = ()) -> list[Item]:
+    def score_in_row(self, item: Item, name: str, risk_column: int | None) -> EvidenceSource | None:
+        """Split a vertically merged PDF score only where the original risk cell fixes the row's boundaries."""
+        import fitz
+
+        if not risk_column:
+            return None
+        score = self.page_region(item.sheet, item.row, item.columns[name])
+        risk = self.page_region(item.sheet, item.row, risk_column)
+        if not score or not risk or score[0] != risk[0]:
+            return None
+        column, row = fitz.Rect(score[1]), fitz.Rect(risk[1])
+        if not column.y0 <= row.y0 < row.y1 <= column.y1 or row.height >= column.height:
+            return None
+        band = fitz.Rect(column.x0, row.y0, column.x1, row.y1)
+        with fitz.open(self.doc.path) as doc:
+            page = doc[score[0] - 1]
+            if page.rotation or not page.rect.contains(band):
+                return None
+            words = page.get_text("words", clip=column)
+            if [word[4] for word in words] != item.values[name].split():
+                return None
+            matches = [word for word in words if band.intersects(fitz.Rect(word[:4]))]
+            if len(matches) != 1 or not band.contains(fitz.Rect(matches[0][:4])):
+                return None
+            return self.facts.reads.record(native_pdf_locator(page, band), matches[0][4])
+
+    def items(self, ctx: RuleContext, *, allow_unresolved: tuple[str, ...] = (), by_step: bool = False) -> list[Item]:
         """Every failure item of every PFMEA table, the trailing legend/revision rows removed."""
         found: list[Item] = []
         for sheet in self.sheets(ctx):
@@ -331,7 +412,12 @@ class Rows(TableRead):
                 raise unable(f"PFMEA“{sheet.title}”未能定位{'、'.join(missing)}列，检查程序未能读取，需人工复核。")
             items: list[Item] = []
             previous: dict[str, str] = {}
+            step_col = self.step_column(sheet) if by_step else None
+            step = ""
             for row in section.rows_from(columns):
+                if step_col and (written := _norm(self.raw(sheet, row.row_index, step_col))) and written != step:
+                    # A new numbered operation cannot borrow an unmerged function or failure from its predecessor.
+                    step, previous = written, {}
                 cells, unresolved = {}, set()
                 for name in columns:
                     try:
@@ -452,7 +538,8 @@ class Rows(TableRead):
                         if cited := self.lesson(block[4]):
                             source = self.facts.reads.record({"kind": "pdf_region", "page": page.number + 1, "bbox": list(block[:4])}, cited)
                             return SearchHit((source,), f"PFMEA第{page.number + 1}页引用经验教训：{cited}")
-        if reason := self.unreadable():
+        # PDF coverage is verified on the original pages independently of table conversion.
+        elif reason := self.unreadable():
             raise unable(f"{reason}，可读文字中没有经验教训引用，其余内容尚未读取，需人工复核。")
         if vague:
             sheet, row, col = vague
@@ -460,28 +547,136 @@ class Rows(TableRead):
             raise unable(f"“{sheet.title}”{ref(row, col)}只写了笼统的经验表述，无法确定所指的具体问题、批次或产品，需人工复核。")
         return None
 
-    def pdf_citation_search(self) -> tuple[EvidenceSource, ...]:
-        """Locate a complete negative search. Native text alone cannot account for pictured or outlined text."""
+    @cached_property
+    def pdf_history(self) -> PdfHistory:
+        """A signed revision is a local witness. Citation absence requires every page."""
         import fitz
         from documents.pdf.observations import native_form_text
 
         regions: list[EvidenceSource] = []
+        complete = True
+        revision = None
+        headings: list[EvidenceSource] = []
         with fitz.open(self.doc.path) as document:
             for page in document:
                 text = native_form_text(page)
+                if text:
+                    heading = next((line for line in text.splitlines() if re.search(r"(?:修改|更改|修订|变更)(?:履历|记录)|revisionhistory|changelog", _norm(line))), None)
+                    if heading:
+                        headings.append(evidence_source(self.doc.file_version_id, native_pdf_locator(page), heading.strip()))
                 if text is None:
-                    return ()
+                    text = page.get_text()
+                    view = survey.read_page(self.doc, page, _PAGE_HISTORY, PageHistoryLayout, magnify_figures=True) if text.strip() else None
+                    if view and not revision and view[0].signed_revision and "signature" in view[0].illustrations and not any(g.role in {"unknown", "revision"} for g in view[0].unclear):
+                        revision = self._signed_revision(page, view[0].signed_revision, view[1])
+                    if not view or not self._history_layout(view[0], text):
+                        complete = False
+                        continue
+                    regions.append(view[1])
                 # Check the whole page, including text outside converted tables and citations split across blocks.
                 # An unresolved citation anywhere precludes a complete negative search.
                 joined = _norm(text)
                 if any(_norm(word) in joined for word in _LESSONS) or self.vague(text):
-                    return ()
+                    complete = False
                 # A cited corrective-action report may identify the case without a "lessons learned" heading.
                 if any(re.search(r"(?<![a-z0-9])8D(?![a-z0-9])", block[4], re.I) for block in self.outside_failure_table(page.get_text("blocks"))):
-                    return ()
+                    complete = False
                 regions.append(evidence_source(self.doc.file_version_id, native_pdf_locator(page, page.rect), ""))
         self.facts.reads.include(regions)
-        return tuple(regions)
+        return PdfHistory(tuple(regions) if complete else (), revision, tuple(headings))
+
+    def _signed_revision(self, page, box: NormalizedBox, frame: EvidenceSource) -> SearchHit | None:
+        """A merged signature cell binds only one populated, aligned revision row."""
+        import fitz
+
+        if page.rotation:
+            return None
+        region = fitz.Rect(*(v * scale / 1000 for v, scale in zip(box, (page.rect.width, page.rect.height) * 2, strict=True)))
+        images = [fitz.Rect(im["bbox"]) for im in page.get_image_info()]
+        matches = [image for image in images if region.intersects(image)]
+        if len(matches) != 1 or not matches[0].contains((region.tl + region.br) / 2):
+            return None
+        (image,) = matches
+        names = {name: tuple(map(_norm, aliases)) for name, aliases in resources.REVISION_FIELDS.items()}
+        for table in page.find_tables().tables:
+            data = table.extract()
+            cells = {(i, j): value for i, row in enumerate(data) for j, value in enumerate(row) if value}
+            for h, roles in header_roles(cells, names, normalize=_norm):
+                fields = {role: col for col, labels in roles.items() for role in labels}
+                if fields.keys() != names.keys() or len(roles) != len(names) or any(len(labels) != 1 for labels in roles.values()):
+                    continue
+                headers = table.rows[h].cells
+                title = headers[fields.pop("修改人")]
+                slots = [cell for cell in table.cells if cell[::2] == title[::2] and (cell[3] == title[1] or cell[1] == title[3]) and fitz.Rect(cell).contains(image)]
+                if len(slots) != 1:
+                    continue
+                (slot,) = slots
+                rows = [(i, row.cells) for i, row in enumerate(table.rows) if any((cell := row.cells[j]) and slot[1] <= cell[1] < slot[3] and data[i][j] for j in fields.values())]
+                if len(rows) != 1:
+                    continue
+                ((i, row_cells),) = rows
+                values = {name: data[i][j] for name, j in fields.items()}
+                if not all(map(substantive, values.values())) or not _DATE.fullmatch(values["日期"]):
+                    continue
+                if any(row_cells[j][::2] != headers[j][::2] or row_cells[j][3] > slot[3] or any(im.intersects(row_cells[j]) for im in images) for j in fields.values()):
+                    continue
+                if len({row_cells[j][1::2] for j in fields.values()}) != 1:
+                    continue
+                sources = [self.facts.reads.record(native_pdf_locator(page, row_cells[j]), data[i][j]) for j in fields.values()]
+                signature = self.facts.reads.record(native_pdf_locator(page, image), "修改人栏签名", visual=True)
+                return SearchHit((*sources, signature, frame), f"第{page.number + 1}页修改记录：{values['版本']}，{values['日期']}，{values['内容']}，修改人栏已签字。")
+        return None
+
+    @staticmethod
+    def _history_layout(layout: HistoryLayout, text: str) -> bool:
+        if layout.case_notes or layout.unclear or "other" in layout.illustrations:
+            return False
+        # Decorative clipping is irrelevant only when the native title itself corroborates it.
+        for title in layout.clipped_headings:
+            fragment = _norm(title.visible_text)
+            role = r"公司|company|co\.?[,]?ltd" if title.role == "company" else r"失效模式|pfmea|processfailuremode"
+            if len(fragment) < 2 or not any(fragment in _norm(line) and re.search(role, _norm(line)) for line in text.splitlines()):
+                return False
+        return survey.has_anchor(layout.anchor, text)
+
+    def history_views(self, sheet: Sheet, spans: tuple[tuple[int, int], ...], excluded: tuple[range, frozenset[int]]) -> tuple[EvidenceSource, ...]:
+        """Reconcile the printed header and appendices with the same original cells."""
+        if not survey.enabled(HistoryLayout) or sheet.ws.sheet_state != "visible":
+            return ()
+        reader = native_text_table(self.doc, sheet.title)
+        if not reader:
+            return ()
+        width = reader.table["cols"]
+        drawings = drawing_rows(self.doc, sheet.title, sheet.ws.max_row, width, excluded=excluded)
+        if drawings is None:
+            return ()
+        # A graphic beside the analysis columns can belong to a note or a revision.
+        extra = sorted((top, bottom) for top, bottom in drawings if not any(a <= top <= bottom <= b for a, b in spans))
+        labels = [d for d in placed_drawings(str(self.doc.path), sheet.title) if d.text.strip()]
+        views = []
+        for first, last in (*spans, *extra):
+            if first > last:
+                continue
+            if not readable_text(self.doc, sheet.title, first, last):
+                return ()
+            lines = [str(c.value()) for c in sheet.scan_non_empty(row_min=first, row_max=last, col_min=1, col_max=width)]
+            for label in labels:
+                if label.place is None:
+                    return ()
+                if first <= label.place[0] and label.place[2] <= last:
+                    if self.lesson(label.text) or self.vague(label.text):
+                        return ()
+                    lines.append(label.text)
+            text = "\n".join(lines)
+            if not text or re.search(r"(?<![a-z0-9])8D(?![a-z0-9])", text, re.I):
+                return ()
+            area = f"A{first}:{ref(last, width)}"
+            view = survey.read_sheet(self.doc, sheet.title, area, _HISTORY_LAYOUT, HistoryLayout)
+            if not view or not self._history_layout(view[0], text):
+                return ()
+            views.append(view[1])
+        self.facts.reads.include(tuple(views))
+        return tuple(views)
 
     @staticmethod
     def failure_area(sheet: Sheet) -> tuple[range, frozenset[int]]:
@@ -547,9 +742,9 @@ class Rows(TableRead):
         """Step-6 and risk columns found by their labels in the table header band (header row and the two rows below)."""
         section = self.section(sheet, "PFMEA失效区")
         header = section.resolved.header_row
-        _rows, columns = sheet_extent(sheet)
+        rows, columns = sheet_extent(sheet)
         labels: dict[int, str] = {}
-        for row in range(max(1, header - 1), header + 3):
+        for row in range(max(1, header - 1), min(rows, header + 2) + 1):
             for column in range(1, columns + 1):
                 value = sheet.ws.cell(row, column).value
                 if value is not None and str(value).strip():
@@ -1134,42 +1329,21 @@ class Rows(TableRead):
                         classified.extend(rows)
         return classified, unresolved, legends
 
-    def known_header_sites(self, items: list[Item]) -> tuple[EvidenceSource, ...]:
-        """A lookup miss proves nothing about unknown headers. Only publish an entirely identified header."""
+    def known_header_site(self, first: Item) -> EvidenceSource | None:
+        """Only an entirely identified original header proves that it lacks a column."""
         if self.doc.path.suffix.lower() not in {".xlsx", ".xlsm"}:
-            return ()
+            return None
+        sheet, cols = first.sheet, first.columns
+        header = self.section(sheet, "PFMEA失效区").resolved.header_row
+        if first.row != header + 1 or set(cols.values()) != set(range(1, sheet.ws.max_column + 1)):
+            return None
         aliases = {spec.canonical_name: {_norm(term) for term in (*spec.aliases, spec.canonical_name)} for spec in resources.DOCUMENT[2]}
-        first = {id(item.sheet.ws): item for item in reversed(items)}
-        result: list[EvidenceSource | None] = []
-        for sheet in self.sheets(self.scope):
-            first_item = first.get(id(sheet.ws))
-            header = self.section(sheet, "PFMEA失效区").resolved.header_row
-            if first_item is None or first_item.row != header + 1:
-                return ()
-            cols = first_item.columns
-            if set(cols.values()) != set(range(1, sheet.ws.max_column + 1)):
-                return ()
-            header_item = replace(first_item, row=header)
-            try:
-                if any(_norm(sheet.ws.cell(header, col).value) not in aliases[name] or self.graphic_at(header_item, col) for name, col in cols.items()):
-                    return ()
-            except (BadZipFile, KeyError, ValueError, TypeError, OSError, ParseError):
-                return ()  # Optional annotation cannot change the independently established verdict.
-            result.append(examined_range(self, sheet, header, 1, header, sheet.ws.max_column))
-        return sites(*result)
-
-    def graphic_at(self, item, column):
-        """Do not call an apparently empty native cell blank if some DrawingML covers it."""
-        path = str(self.doc.path)
-        if path.lower().endswith(".pdf"):
-            return self.drawn(item.sheet, item.row, column) is not False
-        if not path.lower().endswith((".xlsx", ".xlsm")):
-            return True
-        inventory = self.__dict__.setdefault("_category_regions", {})
-        if item.sheet.title not in inventory:
-            inventory[item.sheet.title] = drawing_regions(path, item.sheet.title)
-        regions = inventory[item.sheet.title]
-        return regions is None or any(top <= item.row <= bottom and left <= column <= right for top, left, bottom, right in regions)
+        try:
+            if any(_norm(sheet.ws.cell(header, col).value) not in aliases[name] or self.drawn(sheet, header, col) is not False for name, col in cols.items()):
+                return None
+        except (BadZipFile, KeyError, ValueError, TypeError, OSError, ParseError):
+            return None
+        return examined_range(self, sheet, header, 1, header, sheet.ws.max_column)
 
 
 FORMATS = Rows.SUPPORTED_EXTENSIONS

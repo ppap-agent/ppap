@@ -38,6 +38,15 @@ def located(page, values: list[float]):
     return fitz.Rect(x * page.rect.width, y * page.rect.height, r * page.rect.width, b * page.rect.height)
 
 
+def stamp_crop(page, box):
+    """Include a clipped edge only when the proposed crop isolates one printed image."""
+    import fitz
+
+    images = (fitz.Rect(rect) & page.rect for kind, rect in page.get_bboxlog() if kind == "fill-image")
+    candidates = [image for image in images if (image & box).get_area() > 0.5 * max(image.get_area(), box.get_area())]
+    return candidates[0] | box if len(candidates) == 1 else box
+
+
 def upright(page):
     return [
         (s["text"].strip(), s["bbox"])
@@ -190,9 +199,12 @@ def _page_signatures(path: Path, witness) -> tuple[tuple[PageMarks, ...], str]:
                     ):
                         doubt[1] = True
                         continue
-                    elif not local_read(page, box, kind, state):
-                        doubt[1] = True
-                        continue
+                    else:
+                        if kind == "controlled_stamp":
+                            box = stamp_crop(page, box)
+                        if not local_read(page, box, kind, state):
+                            doubt[1] = True
+                            continue
                     source = witness({"kind": "pdf_region", "page": n, "bbox": list(box), "coordinate_system": "pdf_points_unrotated"}, f"{obj.label}：{state}", visual=True)
                     verified.append((kind, state, box, source))
                 # Conflicting observations at the same located slot cannot prove it is signed OR blank.

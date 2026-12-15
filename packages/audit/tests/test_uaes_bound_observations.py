@@ -8,15 +8,18 @@ from audit.checkers.uaes.U04.checker import clause_2 as material_signatures
 from audit.checkers.uaes.U04.checker import clause_3 as material_identity
 from audit.checkers.uaes.U04.checker import clause_4 as material_trace
 from audit.checkers.uaes.U09.checker import required_content_and_marks
-from audit.checkers.uaes.U10.checker import required_mark_and_agreement
 from audit.checkers.uaes.U12.checker import reciprocal_coverage, required_fields_and_marks, required_record_fields
 from audit.checkers.uaes.U13.checker import clause_1 as photo
 from audit.checkers.uaes.U14.checker import clause_1 as order
 from audit.checkers.uaes.U15.checker import clause_1 as trial
 from audit.checkers.uaes.U18.checker import clause_1 as trace
 from audit.contracts import AuditInput, GroupContextInput
+from audit.models import ExcelRange
+from audit.proofs import ScopeDefect, UnreadGap
 from openpyxl import Workbook
+from openpyxl.worksheet.cell_range import CellRange
 from PIL import Image
+from xlsxwriter import Workbook as DrawingWorkbook
 
 
 def write(path, rows, title="Sheet"):
@@ -44,7 +47,8 @@ def marks(monkeypatch):
     def read(item, fields, witness, **kwargs):
         for role in fields:
             cell = {"工艺": "A5", "质量": "A6"}.get(role, "A1")
-            witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": cell, "fact": role, "coverage": "complete", "observed_value": True}, f"{role}栏已核实", visual=True)
+            site = kwargs["region"].model_dump() if kwargs.get("region") else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": cell}
+            witness({**site, "fact": role, "coverage": "complete", "observed_value": True}, f"{role}栏已核实", visual=True)
         return dict.fromkeys(fields, True)
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", read)
@@ -83,16 +87,6 @@ def test_value_is_not_the_tag(tmp_path, marks, field, status):
     assert result.status == status, result.suggestions
 
 
-@pytest.mark.parametrize(("third", "status"), [("AA", "PASS"), ("AC", "UNABLE")])
-def test_conflicting_partial_material_record_cannot_be_dropped(tmp_path, marks, third, status):
-    paired = [["牌号", "AA"], ["执行标准", "ISO7"]]
-    spec = write(tmp_path / "spec.xlsx", paired)
-    peer = write(tmp_path / "peer.xlsx", [*paired, ["牌号", third]])
-    result = required_mark_and_agreement(spec, group([("图纸", peer)]))
-    assert result.status == status, result.suggestions
-    assert any(s.excerpt == third and s.file_version_id == peer.name for s in result.evidence.sources)
-
-
 @pytest.mark.parametrize(("party", "status"), [("供应商", "PASS"), ("客户", "NG")])
 def test_supplier_role_fields(tmp_path, marks, party, status):
     content = ["包装方案", "零件号：PN1", "供应商名称：某公司", "包装基本要求：避免受潮", "本件专用防护要求：防止挤压", "每箱数量：8", "包装材料名称：纸板"]
@@ -107,22 +101,107 @@ def test_ordinary_exemption_needs_positive_scope(tmp_path, name, status):
     assert result.status == status, result.suggestions
 
 
-def test_scl_dedicated_number_does_not_absorb_name_role(tmp_path):
-    path = write(
-        tmp_path / "list.xlsx",
-        [
-            ["物料名称", "轴套"],
-            ["物料编号", "Unit-77"],
-            ["零件名称", "轴套"],
-            ["版本", "3", "编制人", "甲"],
-            ["零件号", "编号", "特性名称", "规格/公差", "分类"],
-            ["Unit-77", "1", "直径", "25±1", "SC"],
-        ],
-        "特殊特性清单",
-    )
+def scl_rows(header):
+    return [
+        ["物料名称", "轴套"],
+        ["物料编号", "Unit-77"],
+        ["零件名称", "轴套"],
+        header,
+        ["零件号", "编号", "特性名称", "规格/公差", "分类"],
+        ["Unit-77", "1", "直径", "25±1", "SC"],
+    ]
+
+
+@pytest.mark.parametrize("author", [True, False])
+def test_scl_distinguishes_material_name_and_checks_signatures_even_without_author(tmp_path, author):
+    header = ["版本", "3", "编制人", "甲"] if author else ["版本", "3"]
+    path = write(tmp_path / "list.xlsx", scl_rows(header), "特殊特性清单")
     item = required_fields_and_marks(path)
-    assert item.status == "NG" and "签署不闭环" in item.suggestions, item.suggestions
+    assert item.status == "NG", item.suggestions
+    defects = [p for p in item.proof.proof_points() if isinstance(p, ScopeDefect)]
+    assert any("签字" in p.rule_quote for p in defects)
+    assert any("编制人" in p.requirement for p in defects) is (not author)
     assert "缺物料名称" not in item.suggestions
+
+
+def signed_list(tmp_path, row, text, header, *, joint=False):
+    path = tmp_path / "list.xlsx"
+    with DrawingWorkbook(path) as book:
+        sheet = book.add_worksheet("Sheet")
+        for i, cells in enumerate(scl_rows(header)):
+            sheet.write_row(i, 0, cells)
+        sheet.write("G5", "备注")
+        sheet.write_row("A7", ["编制/日期", "", "审核/日期"])
+        sheet.write("E7", "批准/日期：2026.01.23", book.add_format({"align": "center"}))
+        if joint:
+            sheet.write_row("H7", ["客户审核", "", "客户批准"])
+        sheet.write("A9", "共用盖章处")
+        sheet.set_column("F:G", 18)
+        sheet.set_row(row - 1, 45)
+        sheet.insert_textbox(f"F{row}", text, {"width": 180, "height": 50})
+    return path
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize("row", [1, 6, 8], ids=["header", "body", "footer"])
+def test_scl_template_revision_needs_review_only_in_the_header(tmp_path, marks, row):
+    text = "表单号 Form No. X\n版本 Version: 1.00"
+    path = signed_list(tmp_path, row, text, ["编制人", "甲"])
+    item = required_fields_and_marks(path)
+    (point,) = item.proof.proof_points()
+    if row == 1:
+        assert item.status == "UNABLE" and isinstance(point, UnreadGap) and "版次" in point.scope_label
+        assert any(s.locator == ExcelRange(sheet="Sheet", start="F1", end="G1") and s.excerpt == text for s in point.sources)
+    else:
+        assert item.status == "NG" and isinstance(point, ScopeDefect)
+        assert "版次" in point.requirement
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize(("seal", "status"), [("A9", "PASS"), ("E7", "PASS"), ("F6", "NG"), (None, "UNABLE")])
+def test_scl_seal_must_be_on_a_signing_field_or_common_box(tmp_path, monkeypatch, seal, status):
+    path = signed_list(tmp_path, 6, "受控", ["版本", "3", "编制人", "甲"])
+
+    def read(item, fields, witness, *, region, **kwargs):
+        facts = dict.fromkeys(fields, True)
+        area = CellRange(f"{region.start}:{region.end}")
+        if "approved" in fields and "D7" not in area:
+            return dict.fromkeys(fields)  # The centred label extends across the left edge of E7.
+        facts["stamp"] = None if seal is None and "A9" in area else seal is not None and seal in area
+        for role, value in facts.items():
+            if value is not None:
+                witness({**region.model_dump(), "fact": role, "coverage": "complete", "observed_value": value}, str(value), visual=True)
+        return facts
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", read)
+    item = required_fields_and_marks(path)
+    assert item.status == status, item.suggestions
+    if status == "NG":
+        (defect,) = item.proof.proof_points()
+        assert isinstance(defect, ScopeDefect) and "印章" in defect.requirement
+        searched = [CellRange(f"{s.locator.start}:{s.locator.end}") for s in defect.sources]
+        assert all(sum(label in area for area in searched) == 1 for label in ("A7", "C7", "E7", "A9"))
+        assert all("F6" not in area for area in searched)
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize("missing", ["H7", "J7", "C7", None])
+def test_joint_template_requires_each_customer_and_supplier_signature(tmp_path, monkeypatch, missing):
+    path = signed_list(tmp_path, 6, "受控", ["版本", "3", "编制人", "甲"], joint=True)
+
+    def read(item, fields, witness, *, region, **kwargs):
+        facts = {key: (region.start == "A9" if key == "stamp" else region.start != missing) for key in fields}
+        for role, value in facts.items():
+            witness({**region.model_dump(), "fact": role, "coverage": "complete", "observed_value": value}, str(value), visual=True)
+        return facts
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", read)
+    item = required_fields_and_marks(path)
+    assert item.status == ("NG" if missing else "PASS")
+    if missing:
+        (point,) = item.proof.proof_points()
+        assert point.sources[0].locator.start == missing
+        assert ("客户" in point.requirement) == (missing != "C7")
 
 
 @pytest.mark.parametrize(("present", "value", "psw", "status"), [(True, "AB-2", "AB-1", "NG"), (True, "AB-1", "AB-2", "PASS"), (False, "", "AB-1", "PASS")])

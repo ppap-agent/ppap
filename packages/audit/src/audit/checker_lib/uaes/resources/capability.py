@@ -13,7 +13,7 @@ _WHOLE: dict[str, Any] = dict(header_search_max_row=WHOLE_SHEET_ROWS, header_sea
 # 574 PDF a "Ppk能力值汇总" page followed by one report page per characteristic.
 DOCUMENT = (
     (
-        SheetModel(canonical_name="能力目录", include_keywords=("目录", "目次", "contents", "table of contents"), match_mode="exact", visible_only=True),
+        SheetModel(canonical_name="能力目录", include_keywords=("目录", "目次", "contents", "table of contents"), match_mode="exact"),
         # Found by name (目录) or by its result/target header row (574 page 1, "Ppk能力值汇总").
         SheetModel(canonical_name="能力汇总表", include_keywords=("目录", "汇总")),
         # Report sheets are named after their characteristic ("2#电机舱直径", "14.2( 0 -0.1)") and are

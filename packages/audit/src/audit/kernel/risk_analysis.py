@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from math import prod
 from typing import Any
 
@@ -39,7 +39,7 @@ from audit.checker_lib.uaes.tables import sheet_extent
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
-from audit.kernel.table_receipts import supply_defects, table_met, table_proof
+from audit.kernel.table_receipts import supply_defects, table_gap, table_met, table_proof
 from audit.kinds import PpapDocumentType
 from audit.models import FileSpan
 from audit.proofs import (
@@ -63,9 +63,9 @@ from audit.proofs import (
     UnreadGap,
     Violated,
 )
-from audit.tools.audit_ir import Read, check_scalar
+from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.batch import original_name, registered_counterparts
-from audit.tools.compare import any_of, same_unique
+from audit.tools.compare import same_unique
 from audit.tools.relations import matching_rows
 
 _SCORED = "均为 1～10 的整数且不得为空"
@@ -100,11 +100,11 @@ def _proof(
     gaps: Iterable[str] = (),
     summary: str = "",
     notes: Iterable[str] = (),
-    met: Iterable[Met] = (),
+    pending: Iterable[Undetermined] = (),
 ) -> ClauseProof:
     outcomes: list[PointOutcome] = [Violated(defect=point) for point in dict.fromkeys(defects)]
     outcomes.extend(Undetermined(gap=UnreadGap(point_id=f"pfmea-unread:{index}", scope_label="PFMEA 条款范围", reason=reason)) for index, reason in enumerate(dict.fromkeys(gaps), start=1))
-    outcomes.extend(met)
+    outcomes.extend(pending)
     return table_met(read, summary, notes) if summary and not outcomes else table_proof(read, outcomes, notes)
 
 
@@ -122,7 +122,7 @@ def _failed_at(read: Rows, code: str, quote: str, requirement: str, observed: st
     )
 
 
-def _supply_failure(read: Rows, reason: str, quote: str, *, gaps: Iterable[str] = ()) -> ClauseProof:
+def _supply_failure(read: Rows, reason: str, quote: str) -> ClauseProof:
     defects: list[Defect] = []
     for defect in supply_defects(read):
         found = "".join((defect.found_part_number or "").split())
@@ -130,7 +130,7 @@ def _supply_failure(read: Rows, reason: str, quote: str, *, gaps: Iterable[str] 
             defects.append(defect)
         else:
             defects.append(_failed_at(read, defect.point_id, quote, defect.document, reason, *defect.sources).model_copy(update={"point_id": defect.point_id}))
-    return _proof(read, defects=defects or (_failed_at(read, "batch-counterpart", quote, "提交符合条文要求的同批文件", reason),), gaps=gaps, notes=(reason,) if defects else ())
+    return _proof(read, defects=defects or (_failed_at(read, "batch-counterpart", quote, "提交符合条文要求的同批文件", reason),), notes=(reason,) if defects else ())
 
 
 def _absent_action(name: str, label: str | None, raw: object) -> str:
@@ -167,7 +167,7 @@ def _risk_actions(labels: Mapping[str, str], combined: bool, present: Mapping[st
 def _column_label(sheet: Sheet, header: int, column: int, words: tuple[str, ...], fallback: str) -> str:
     """A column's own name in the original's header band, from the heading cell that names it (one of ``words``): its
     Chinese words (「责任者与目标完成日期」), else that cell's text; ``fallback`` without such a cell."""
-    for row in range(max(1, header - 1), header + 3):
+    for row in range(max(1, header - 1), min(sheet.ws.max_row, header + 2) + 1):
         value = sheet.ws.cell(row, column).value
         text = " ".join(str(value or "").split())
         if text and any(word in _norm(text) for word in words):
@@ -191,6 +191,8 @@ def _ranges(read: Rows, items: list[Item], *roles: str) -> tuple[EvidenceSource 
 def _record_site(read: Rows, item: Item | PdfStepItem, field: str) -> EvidenceSource | None:
     if isinstance(item, PdfStepItem):
         return item.sources.get(field)
+    if field in item.score_sites:
+        return item.score_sites[field]
     col = item.columns.get(field)
     if col is None:
         return None
@@ -201,25 +203,25 @@ def _record_site(read: Rows, item: Item | PdfStepItem, field: str) -> EvidenceSo
 
 def excluded_values(s, o, d):
     """(field, forbidden categories, NG explanation, the target state the supplier must reach, scores the rule reads)."""
-    if s < 9:
+    if s is not None and s < 9:
         yield EFFECT, {"safety"}, f"安全或法规后果，S={s}低于9", "安全或法规后果的 S 评 9～10", ("严重度",)
-    if not 2 <= s <= 4:
+    if s is not None and not 2 <= s <= 4:
         yield EFFECT, {"minor_only"}, f"仅轻微外观后果，S={s}不在2～4", "仅轻微外观后果的 S 评 2～4", ("严重度",)
-    if o <= 3:
+    if o is not None and o <= 3:
         yield PREVENT, {"absent", "instruction_only"}, f"无预防控制或仅人工指导书，O={o}≤3", "无预防控制或只有人工指导书的，O 不评 3 及以下", ("频度",)
-    if o >= 8:
+    if o is not None and o >= 8:
         yield PREVENT, {"physical"}, f"有物理防错，O={o}≥8", "有物理防错的，O 不评 8 及以上", ("频度",)
-    if s >= 9 and o == 1:
+    if s is not None and s >= 9 and o == 1:
         yield PREVENT, {"absent", "instruction_only", "other"}, f"S={s}≥9，未设物理防错或全自动锁死，O=1", "S≥9 而没有物理防错或全自动锁死的，O 不评 1", ("严重度", "频度")
-    if d < 10:
+    if d is not None and d < 10:
         yield DETECT, {"absent"}, f"无探测措施，D={d}<10", "无探测措施的，D 评 10", ("探测度",)
-    if d <= 3:
+    if d is not None and d <= 3:
         yield DETECT, {"manual_spot"}, f"人工抽检，D={d}≤3", "人工抽检的，D 不评 3 及以下", ("探测度",)
-    if d >= 8:
+    if d is not None and d >= 8:
         yield DETECT, {"automatic_poka"}, f"自动防错，D={d}≥8", "自动防错的，D 不评 8 及以上", ("探测度",)
 
 
-def _history_search(read: Rows, role: str) -> SearchHit | ClosedSearch:
+def _history_search(read: Rows, criterion: SearchCriterion, role: str) -> SearchResult:
     ctx = read.scope
     citation = role == "lesson"
     partial: list[str] = []
@@ -228,7 +230,7 @@ def _history_search(read: Rows, role: str) -> SearchHit | ClosedSearch:
             return hit
         observation = "表头、附录、变更履历和修订说明的已读文字中没有写明具体问题、批次或产品的经验教训"
         if read.doc.path.suffix.lower() == ".pdf":
-            pages = read.pdf_citation_search()
+            pages = read.pdf_history.citation_scope
             if not pages:
                 raise incomplete("经验教训的检索区域含未读内容，尚不能确认缺少引用。")
             return ClosedSearch(pages, observation)
@@ -244,6 +246,14 @@ def _history_search(read: Rows, role: str) -> SearchHit | ClosedSearch:
                 unlocated = True
             elif len(partial) < 3:
                 partial.append(where)
+        if read.doc.path.suffix.lower() == ".pdf":
+            history = read.pdf_history
+            if history.revision:
+                return history.revision
+            if history.revision_headings:
+                point = criterion.roles[role]
+                reason = "已定位履历标题，尚未核实版本、日期、修改内容和修改人是否属于同一条记录，需对照履历行与签署位置。"
+                return (UnreadGap(point_id=point.point_id, scope_label=point.requirement, reason=reason, sources=history.revision_headings),)
         if unlocated:
             raise incomplete("修改记录所需字段未全部定位到原件。")
         if read.doc.path.suffix.lower() == ".pdf":
@@ -259,11 +269,14 @@ def _history_search(read: Rows, role: str) -> SearchHit | ClosedSearch:
         if (height, width) != (ws.max_row, ws.max_column):
             raise incomplete(f"部分表格超出已读范围，需核对未读行列中的{label}。")
         excluded = read.failure_area(sheet) if citation else None
-        if place := read.unread_graphic(sheet, excluded):
-            raise incomplete(f"{label}检索未完成，{place}。")
         # Failure descriptions are not historical inputs. The revision block can occur anywhere.
         body = excluded[0] if excluded else range(0)
         spans = ((1, body.start - 1), (body.stop, height)) if body else ((1, height),)
+        if place := read.unread_graphic(sheet, excluded):
+            if excluded and (views := read.history_views(sheet, spans, excluded)):
+                regions.extend(views)
+                continue
+            raise incomplete(f"{label}检索未完成，{place}。")
         for first, last in spans:
             if first > last:
                 continue
@@ -280,7 +293,7 @@ def require_citation_and_record(criterion: SearchCriterion, read: Rows) -> Searc
     results: dict[str, SearchResult] = {}
     for name, role in criterion.roles.items():
         try:
-            results[name] = _history_search(read, name)
+            results[name] = _history_search(read, criterion, name)
         except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
@@ -333,14 +346,15 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
     ctx = read.scope
     # A row may prove a numeric defect without successfully reading what its scoring describes.
     items = read.items(ctx, allow_unresolved=(EFFECT, PREVENT, DETECT))
-    deferred_descriptions = []
+    constraints = []
     gaps: list[str] = []
+    pending: list[Undetermined] = []
     low_detection: list[str] = []
     middle_occurrence: list[str] = []
 
     points: list[Defect] = []
     score_proofs: list[ClauseProof] = []
-    all_scored = True
+    fully_scored = 0
 
     def check_score(source: EvidenceSource, label: str, where: str, quote: str) -> bool:
         check = check_scalar(Read(source.excerpt, source), selection.bounds, point_id=f"{where}/score-{label}", field=f"初始{label}", rule_quote=quote)
@@ -351,15 +365,45 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
     def fail(kind: str, code: str, requirement: str, observation: str, *sources: EvidenceSource | None) -> None:
         points.append(_failed_at(read, code, _SCORE_RULES[kind], requirement, observation, *sources))
 
+    def check_actions(item: Item, extra: dict[str, int], why: str, roles: tuple[str, ...]) -> None:
+        sheet = item.sheet
+        # A high-risk item requires all three facts in the same row. A combined owner/date column
+        # must actually contain each; its mere non-emptiness cannot supply the absent fact.
+        action, owner, date = (read.raw(sheet, item.row, extra[name]) if name in extra else None for name in action_fields)
+        combined = extra.get("责任人") is not None and extra["责任人"] == extra.get("目标日期")
+        text = "" if owner is None else str(owner)
+        present = {
+            "建议措施": substantive(action),
+            "责任人": substantive(owner) and (not combined or bool(re.search(r"[一-鿿a-zA-Z]", _DATE.sub("", text)))),
+            "目标完成日期": bool(_DATE.search(text)) if combined else substantive(date),
+        }
+        if not all(present.values()):
+            for name in action_fields:
+                if name in extra:
+                    read.cite(sheet, item.row, extra[name])
+            header = read.section(sheet, "PFMEA失效区").resolved.header_row
+            headings = {"建议措施": ("建议措施", "recommend"), "责任人": ("责任", "responsib"), "目标日期": ("完成日期", "targetcompletion", "targetdate")}
+            labels = {name: _column_label(sheet, header, extra[name], headings[name], "责任人及目标完成日期" if combined and name != "建议措施" else name) for name in action_fields if name in extra}
+            shown, needs = _risk_actions(labels, combined, present, {"建议措施": action, "责任人": owner, "目标完成日期": owner if combined else date})
+            fail(
+                "高风险",
+                "risk-action",
+                needs,
+                f"{why}，属高风险项，{shown}",
+                *(_record_site(read, item, role) for role in roles),
+                *(cell_site(read, sheet, item.row, extra.get("目标日期" if name == "目标完成日期" else name)) for name, seen in present.items() if not seen),
+            )
+
     columns_by_sheet: dict[str, dict[str, int]] = {}
     by_condition: dict[tuple[str, ...], tuple[Item, tuple[int, int, int]]] = {}
     risk_order = {"L": 0, "M": 1, "H": 2}
     action_fields = ("建议措施", "责任人", "目标日期")
     for item in items:
         sheet = item.sheet
-        extra = columns_by_sheet.setdefault(sheet.title, read.header_columns(sheet))
+        if sheet.title not in columns_by_sheet:
+            columns_by_sheet[sheet.title] = read.header_columns(sheet)
+        extra = columns_by_sheet[sheet.title]
         where = item.where()
-        gaps.extend(f"{where}的{role}未读清" for role in sorted(item.unresolved))
         # 6. Each failure-cause row writes its own initial S, O and D; blank and placeholder are separate problems.
         cause_column = item.columns.get("失效起因")
         cause_row = cause_column is not None and read.anchored_here(sheet, item.row, cause_column) and meaningful(read.raw(sheet, item.row, cause_column))
@@ -392,11 +436,14 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
                 continue
             if not value:
                 continue
-            number = read.integer(value)
             if raw is not None and str(raw).strip():
                 if str(read.doc.path).lower().endswith(".pdf") and re.fullmatch(r"\d+(\s+\d+)+", value):
-                    gaps.append(f"{where}{letter}读出“{' '.join(value.split())}”，一格中有多个数字，未能确定本行评分")
-                    continue
+                    site = read.score_in_row(item, name, extra.get("RPN", extra.get("AP")))
+                    if site is None:
+                        gaps.append(f"{where}{letter}读出“{' '.join(value.split())}”，一格中有多个数字，未能确定本行评分")
+                        continue
+                    item.score_sites[name] = site
+                    value = site.excerpt
                 source = _record_site(read, item, name)
                 if source is None:
                     gaps.append(f"{where}未能将初始{letter}评分定位到原件")
@@ -404,19 +451,22 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
                 if not check_score(source, letter, where, _SCORED):
                     continue
             # A carried score was checked at the earlier row where it was written.
-            if number is not None and selection.bounds.accepts(str(number)):
+            if (number := read.integer(value)) is not None and selection.bounds.accepts(str(number)):
                 scores[name] = number
-        if len(scores) < 3:
-            all_scored = False  # The score-dependent checks could not run for this row.
-            continue
-        s, o, d = scores["严重度"], scores["频度"], scores["探测度"]
-        initial = s, o, d
-        deferred_descriptions.append((item, *initial))
+        # An unread score blocks the product, not checks whose own operands are available.
+        s, o, d = scores.get("严重度"), scores.get("频度"), scores.get("探测度")
+        constraints.append((item, tuple(condition for condition in excluded_values(s, o, d) if condition[0] not in item.unresolved)))
         # Reminders only; neither changes the conclusion.
-        if d < 3:
+        if d is not None and d < 3:
             low_detection.append(where)
-        if 4 <= o <= 7 and PREVENT not in item.unresolved and written_absent(read, item, PREVENT):
+        if o is not None and 4 <= o <= 7 and PREVENT not in item.unresolved and written_absent(read, item, PREVENT):
             middle_occurrence.append(f"{where}O={o}")
+        if s is not None and s >= 9:
+            check_actions(item, extra, f"S={s}", ("严重度",))
+        if s is None or o is None or d is None:
+            continue
+        fully_scored += 1
+        initial = s, o, d
         # 5. Same failure mode and same controls, same scores.
         same_fields = ("失效模式", "失效起因", "预防控制", "探测控制")
         if not item.unresolved.intersection(same_fields):
@@ -439,7 +489,6 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
         risk_value = prod(initial)
         use_rpn, use_ap = "RPN" in extra, "AP" in extra and "RPN" not in extra
         ap = _action_priority(*initial) if use_ap else None
-        high_risk = any_of((s >= 9, use_rpn and risk_value > 100, use_ap and ap == "H"))
         if use_rpn:
             raw = read.raw(sheet, item.row, extra["RPN"])
             rpn = read.integer(raw) if meaningful(raw) else None
@@ -470,36 +519,9 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
                     *(_record_site(read, item, role) for role in selection.roles),
                 )
 
-        # A high-risk item requires all three facts in the same row. A combined owner/date column
-        # must actually contain each; its mere non-emptiness cannot supply the absent fact.
-        if high_risk is True:
-            action, owner, date = (read.raw(sheet, item.row, extra[name]) if name in extra else None for name in action_fields)
-            combined = extra.get("责任人") is not None and extra["责任人"] == extra.get("目标日期")
-            text = "" if owner is None else str(owner)
-            present = {
-                "建议措施": substantive(action),
-                "责任人": substantive(owner) and (not combined or bool(re.search(r"[一-鿿a-zA-Z]", _DATE.sub("", text)))),
-                "目标完成日期": bool(_DATE.search(text)) if combined else substantive(date),
-            }
-            if not all(present.values()):
-                for name in action_fields:
-                    if name in extra:
-                        read.cite(sheet, item.row, extra[name])
-                why = f"S={s}" if s >= 9 else (f"S×O×D={s}×{o}×{d}={risk_value}>100" if use_rpn else f"按S/O/D={s}/{o}/{d}查表AP=H")
-                header = read.section(sheet, "PFMEA失效区").resolved.header_row
-                headings = {"建议措施": ("建议措施", "recommend"), "责任人": ("责任", "responsib"), "目标日期": ("完成日期", "targetcompletion", "targetdate")}
-                labels = {
-                    name: _column_label(sheet, header, extra[name], headings[name], "责任人及目标完成日期" if combined and name != "建议措施" else name) for name in action_fields if name in extra
-                }
-                shown, needs = _risk_actions(labels, combined, present, {"建议措施": action, "责任人": owner, "目标完成日期": owner if combined else date})
-                fail(
-                    "高风险",
-                    "risk-action",
-                    needs,
-                    f"{why}，属高风险项，{shown}",
-                    *(_record_site(read, item, role) for role in selection.roles),
-                    *(cell_site(read, sheet, item.row, extra.get("目标日期" if name == "目标完成日期" else name)) for name, seen in present.items() if not seen),
-                )
+        if s < 9 and ((use_rpn and risk_value > 100) or ap == "H"):
+            why = f"S×O×D={s}×{o}×{d}={risk_value}>100" if use_rpn else f"按S/O/D={s}/{o}/{d}查表AP=H"
+            check_actions(item, extra, why, tuple(selection.roles))
         # Step 6 actions taken: complete revised scores, no higher risk, S' below S only on a design change.
         taken = read.raw(sheet, item.row, extra["采取的措施"]) if "采取的措施" in extra else None
         if substantive(taken):
@@ -563,33 +585,29 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
                         )
                     elif change is None:
                         gaps.append(f"{where}采取的措施“{taken}”未能确认设计变更已经实施")
-    early_ng = bool(points)
-    skipped_checks = early_ng and (
-        any(any(field not in item.unresolved for field, *_ in excluded_values(s, o, d)) for item, s, o, d in deferred_descriptions)
-        or any(not {"AP", "RPN"}.intersection(columns) for columns in columns_by_sheet.values())
-    )
-    if not early_ng:
-        for title, columns in columns_by_sheet.items():
-            if not {"AP", "RPN"}.intersection(columns):
-                gaps.append(f"工作表“{title}”未定位用于核对风险值的RPN或AP列")
-        constraints = [(item, tuple(condition for condition in excluded_values(s, o, d) if condition[0] not in item.unresolved)) for item, s, o, d in deferred_descriptions]
-        lookup = read_categories(read, ((item, dict.fromkeys(field for field, *_ in conditions)) for item, conditions in constraints))
+    for title, columns in columns_by_sheet.items():
+        if not {"AP", "RPN"}.intersection(columns):
+            gaps.append(f"工作表“{title}”未定位用于核对风险值的RPN或AP列")
+    if constraints:
+        lookup = read_categories(
+            read,
+            ((item, dict.fromkeys(field for field, *_ in conditions), any(field == DETECT and forbidden != {"absent"} for field, forbidden, *_ in conditions)) for item, conditions in constraints),
+        )
         for item, conditions in constraints:
-            for field in dict.fromkeys(field for field, *_ in conditions):
-                kind, quote = lookup(item, field)
-                if kind is None or kind == "unknown":
-                    gaps.append(f"{item.where()}的{field}未读清")
+            for field in dict.fromkeys((*sorted(item.unresolved), *(field for field, *_ in conditions))):
+                description = lookup(item, field)
+                if isinstance(description, Unread):
+                    pending.append(table_gap(f"{item.where()}/{field}", field, f"{item.where()}的{field}{description.reason}。", (description.source,)))
                     continue
+                quote = description.source.excerpt.strip()
                 for role, forbidden, explanation, target, scores in conditions:
-                    if role == field and kind in forbidden:
-                        for score in scores:
-                            read.at(item, score)
+                    if role == field and description.raw in forbidden:
                         fail(
                             {EFFECT: "2", PREVENT: "3", DETECT: "4"}[field],
                             f"description-{field}-{'-'.join(sorted(forbidden))}",
                             target,
                             f"{field}写的是“{quote}”，{explanation}" if quote else f"{field}空着，{explanation}",
-                            _record_site(read, item, field),
+                            description.source,
                             *(_record_site(read, item, score) for score in scores),
                         )
     # Each sheet is checked by the column it has: RPN where present, otherwise AP.
@@ -613,86 +631,59 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
     if low_detection:
         reminders += f"提醒：{'、'.join(low_detection[:3])}{f'等{len(low_detection)}处' if len(low_detection) > 3 else ''}的D低于3，请复核探测度评分。"
     if points:
-        if not all_scored:
-            gaps.append("S/O/D 未齐或无效的行未核对评分关联项。")
-        if skipped_checks:
-            gaps.append("发现评分缺陷后，未继续核对描述与分值或缺少栏位的风险值。")
+        if fully_scored < len(items):
+            gaps.append("S/O/D 未齐或无效的行未核对需三项评分的风险值及评分一致性。")
         if untaken:
             gaps.append(f"工作表“{'”“'.join(untaken)}”未定位采取的措施列，措施后评分未核对。")
         if uncaused:
             gaps.append(f"工作表“{'”“'.join(uncaused)}”未定位失效起因列，第6项未核对。")
     summary = (
-        f"已核对{len(deferred_descriptions)}个S/O/D齐全的失效项：均为1～10的整数，{blanks}；未触发严重度与后果、O与预防控制、D与探测控制的倒挂线"
+        f"已核对{fully_scored}个S/O/D齐全的失效项：均为1～10的整数，{blanks}；未触发严重度与后果、O与预防控制、D与探测控制的倒挂线"
         f"（描述与评分无矛盾）；失效模式、失效起因与控制都相同的行评分一致；{basis}；{closure}。"
     )
-    proof = _proof(read, defects=points, gaps=gaps, summary=summary, notes=(reminders,))
+    proof = _proof(read, defects=points, gaps=gaps, pending=pending, summary=summary, notes=(reminders,))
     witnesses = tuple(outcome for item in score_proofs for outcome in item.outcomes if isinstance(outcome, Met))
     return proof.model_copy(update={"target_checks": tuple(check for item in score_proofs for check in item.target_checks), "outcomes": (*proof.outcomes, *witnesses)})
 
 
 def cover_by_identity_and_keys(read: Rows, selection: FeatureLists) -> ClauseProof:
-    ctx = read.scope
-    # A confirmed missing batch document cannot be cured by a readable symbol on the PFMEA.
-    # Conversely, an unclassified or unreadable source might be that document; do not call it missing.
-    other = read.untyped()
-    counterpart_error = None
+    """A missing classification and a missing batch list are independent obligations."""
+    items: list[Item] = []
+    outcomes: list[PointOutcome] = []
     try:
-        read.require_readable(selection.documents)
-        lists = read.batch_files(*selection.documents)
-    except OSError as exc:
-        counterpart_error, lists = exc, []
-    local_gap: ReadAbort | None = None
-    try:
-        items = read.items(ctx)
-        # The shared list reader strips glyph-only classes from item.values. Restore the exact
-        # dedicated-cell value here so signed marks such as ★ remain actual evidence.
-        for item in items:
-            if "类别" in item.columns:
-                raw = read.raw(item.sheet, item.row, item.columns["类别"])
-                mark = str(raw or "").strip()
-                item.values["类别"] = mark
-        comparison_gap = "尚未与同批特殊特性清单核对。"
-        if not any("类别" in item.columns for item in items):
-            header = read.known_header_sites(items)
-            gaps = [comparison_gap]
-            if not header:
-                gaps.append("有表头字段用途未确认，需核对是否为分类栏。")
-                first = {id(item.sheet.ws): item for item in reversed(items)}
-                header = tuple(
-                    source
-                    for item in first.values()
-                    for col in sorted(set(item.columns.values()))
-                    if (source := cell_site(read, item.sheet, read.section(item.sheet, "PFMEA失效区").resolved.header_row, col)) is not None
-                )
-            defect = _failed_at(read, "classification-column", _CLASSIFICATION, "表头设“特殊特性”列或“分类”列", "已识别的表头没有“特殊特性”列或“分类”列", *header)
-            return _proof(read, defects=(defect,), gaps=gaps)
-        if not any(mark_tokens(item.values.get("类别", "")) for item in items):
-            if read.unreadable() or any(read.graphic_at(item, item.columns["类别"]) for item in items if "类别" in item.columns):
-                raise incomplete("PFMEA特殊特性/分类列中的原件图形或页面未能读取，不能确认该列是否空白。")
-            defect = _failed_at(
-                read,
-                "classification-symbols",
-                _CLASSIFICATION,
-                "“特殊特性”列或“分类”列给关键、重要或特殊特性标上符号：CC／SC／YC／YS／★ 等，或同批特殊特性清单图例定义的符号",
-                "已读失效项行的“特殊特性”列或“分类”列都没有类别符号",
-                *_ranges(read, items, "类别"),
-            )
-            return _proof(read, defects=(defect,), gaps=(comparison_gap,))
-        if missing := missing_value_at_marked_row(read, items):
-            return missing
+        items = read.items(read.scope)
+        outcomes.extend(_classification_points(read, items))
     except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
-        local_gap = stop
-    if counterpart_error is None and not lists and not other:
+        outcomes.append(table_gap("classification-unread", "特殊特性标识", stop.message))
+    try:
+        comparison = _list_comparison(read, selection, items)
+    except ReadAbort as stop:
+        if stop.decision != Decision.UNABLE:
+            raise
+        outcomes.append(table_gap("feature-list-unread", "同批特殊特性清单", stop.message))
+        return table_proof(read, outcomes)
+    except OSError:
+        if not any(isinstance(point, Violated) for point in outcomes):
+            raise
+        outcomes.append(table_gap("feature-source-unread", "同批特殊特性清单", "同批原件读取失败，清单尚未核完。"))
+        return table_proof(read, outcomes)
+    return table_proof(read, (*outcomes, *comparison.outcomes), comparison.notes) if outcomes else comparison
+
+
+def _list_comparison(read: Rows, selection: FeatureLists, items: list[Item]) -> ClauseProof:
+    ctx = read.scope
+    other = read.untyped()
+    read.require_readable(selection.documents)
+    lists = read.batch_files(*selection.documents)
+    if not lists and not other:
         read.need("特殊特性清单")
-        return _supply_failure(read, "同批未提交独立特殊特性清单（第2项）。", _LIST_PART, gaps=(local_gap.message,) if local_gap else ())
-    if local_gap:
-        raise local_gap
-    if counterpart_error:
-        raise counterpart_error
+        return _supply_failure(read, "同批未提交独立特殊特性清单（第2项）。", _LIST_PART)
     if not lists:
         raise incomplete(f"同批{len(other)}份原件类型未确定，不能判定特殊特性清单是否缺件。")
+    if not items:
+        raise incomplete("PFMEA 失效项未读全，不能核对同批清单的逐项对应关系。")
     part, unread = read.part_number(ctx)
     if not part:
         raise incomplete(f"{unread}，无法确认本物料的清单范围。")
@@ -745,18 +736,14 @@ def cover_by_identity_and_keys(read: Rows, selection: FeatureLists) -> ClausePro
             rows.append((f"{label}第{number}行", name, spec, mark, cell, row_operation))
     compare_columns(read, rows, items, points, notes, pending, strict_keys=True, legends=legends, named=len(lists) > 1)
     drawings: list[Any] = []
-    if visual_input and not points:
+    if visual_input:
         not_placed, drawings = read.with_drawn_rows(visual_input)
         placed = [(f"{label}第{number}行", name, spec, mark, cells["mark"], "") for label, number, name, spec, mark, cells in not_placed]
         rows.extend(placed)
         compare_columns(read, placed, items, points, notes, pending, strict_keys=True, legends=legends, named=len(lists) > 1)
-    elif visual_input:
-        pending.append("已证实特性缺陷，清单中的图片行未继续读取。")
-    if drawings and not points:
+    if drawings:
         image_facts = read.item_dimensions(items) if any(name and spec for _, name, spec, _, _ in drawings) else {}
         compare_pictured_values(read, drawings, items, image_facts, points, notes, pending)
-    elif drawings:
-        pending.append("已证实特性缺陷，未继续定位 PFMEA 中对应的图片。")
     pending.extend(unresolved)
     skipped = sum(history_row(row[1], row[3]) for row in rows)
     count = len(rows) - skipped + len(drawings) + qualitative
@@ -875,7 +862,7 @@ def cover_by_number_and_name(read: Rows, selection: OperationSources) -> ClauseP
     if pfd_gaps and not operations:
         raise incomplete(f"过程流程图{'、'.join(pfd_gaps)}的工序未能读取，需人工复核。")
     pfmea_gaps: list[str] = []
-    items = read.items(ctx)
+    items = read.items(ctx, by_step=True)
     steps: dict[str, list[Item | PdfStepItem]] = {}
     unnumbered: list[Item] = []
     step_columns = []
@@ -1015,9 +1002,8 @@ def cover_by_number_and_name(read: Rows, selection: OperationSources) -> ClauseP
     if unnumbered:
         pending.append("未编号的 PFMEA 行未按工序号核对。")
     synonyms = f"其中按核心工艺语义归并：{'；'.join(merged)}。" if merged else ""
-    if pending and covered:
-        pending.append(f"已确认{covered}道主工序。{synonyms}")
-    return _proof(read, defects=points, gaps=pending, notes=(reminder,), summary=f"PFD全部{covered}道主工序均在PFMEA中有核心工艺相同的失效分析。{synonyms}")
+    progress = f"已确认{covered}道主工序。{synonyms}" if covered and (pending or points) else ""
+    return _proof(read, defects=points, gaps=pending, notes=(reminder, progress), summary=f"PFD全部{covered}道主工序均在PFMEA中有核心工艺相同的失效分析。{synonyms}")
 
 
 def temporary_storage(description: str) -> bool:
@@ -1028,7 +1014,7 @@ def temporary_storage(description: str) -> bool:
 def same_named_operation(description: str, item: Item | PdfStepItem) -> str | None:
     """The same process under another number: the same name (or a confirmed alias) and a substantive failure mode."""
     function, mode = item.values.get("功能", ""), item.values.get("失效模式", "")
-    if not substantive(mode):
+    if not substantive(mode) or different_operation(description, function):
         return None
     if operation_labels(description) & operation_labels(function) or confirmed_same_operation(description, function):
         return f"“{' '.join(function.split())}”，失效模式“{mode}”"
@@ -1038,6 +1024,8 @@ def same_named_operation(description: str, item: Item | PdfStepItem) -> str | No
 def match_same_operation(read: Rows, description: str, characteristic: str, item: Item | PdfStepItem) -> str | None:
     """The same-number row must show both a matching operation and a substantive failure mode."""
     if not substantive(mode := item.values.get("失效模式", "")):
+        return None
+    if different_operation(description, item.values.get("功能", "")):
         return None
     if found := match_written_operation(description, characteristic, item.values):
         return found
@@ -1059,6 +1047,16 @@ def match_written_operation(description: str, characteristic: str, fields: Mappi
     source, target = operation_labels(description), operation_labels(function)
     if source & target:
         return f"“{function}”，失效模式“{mode}”"
+    cause, prevention = fields.get("失效起因", ""), fields.get("预防控制", "")
+    for operation in source:
+        if not re.fullmatch(r"[一-鿿]{2,}", operation):
+            continue
+        # A differently titled step may explicitly analyse that process in both the cause and its control.
+        if all(re.match(operation + r"(?!(?:工序)?(?:前|后|之前|之后|完成后))", _norm(text)) for text in (cause, prevention)):
+            return f"失效起因“{cause}”与预防控制“{prevention}”均写明该工艺，失效模式“{mode}”"
+        # Some rows place the inspection in the mode cell and the actual failure in the cause cell.
+        if not function and _norm(mode) in {operation + ending for ending in ("检测", "检验", "性检测", "性检验")} and re.match(r"泄漏|漏气|超差|超限|不足|不合格", _norm(cause)):
+            return f"失效模式栏“{mode}”，同一行失效起因“{cause}”"
     # A named inspection may be identified via its *specific inspection object*, not the word 'check'.
     if source & {"gp12", "检验", "检查", "inspection", "check"}:
         for name in operation_labels(characteristic):
@@ -1383,14 +1381,45 @@ def compare_row_keys(read: Rows, items, name, spec, mark, operation, local):
     return codes == {resolved_class(mark, local)}
 
 
-def missing_value_at_marked_row(read: Rows, items):
+def _classification_points(read: Rows, items: list[Item]) -> Iterator[PointOutcome]:
+    # The shared item reader treats marks consisting of glyphs alone as non-text.
+    for item in items:
+        if "类别" in item.columns:
+            raw = read.raw(item.sheet, item.row, item.columns["类别"])
+            item.values["类别"] = str(raw if raw is not None else "").strip()
+    first = {item.sheet.title: item for item in reversed(items)}
+    for title, row in first.items():
+        if "类别" in row.columns:
+            continue
+        if header := read.known_header_site(row):
+            yield Violated(defect=_failed_at(read, "classification-column", _CLASSIFICATION, "表头设“特殊特性”列或“分类”列", f"“{title}”的表头没有“特殊特性”列或“分类”列", header))
+        else:
+            yield table_gap("classification-header", "分类栏", f"“{title}”有表头字段用途未确认，需核对是否为分类栏。")
+    items = [item for item in items if "类别" in item.columns]
+    if not items:
+        return
+    if not any(mark_tokens(item.values.get("类别", "")) for item in items):
+        if read.unreadable() or any(read.drawn(item.sheet, item.row, item.columns["类别"]) is not False for item in items):
+            yield table_gap("classification-graphics", "分类栏", "PFMEA特殊特性/分类列中的原件图形或页面未能读取，不能确认该列是否空白。")
+            return
+        yield Violated(
+            defect=_failed_at(
+                read,
+                "classification-symbols",
+                _CLASSIFICATION,
+                "“特殊特性”列或“分类”列给关键、重要或特殊特性标上符号：CC／SC／YC／YS／★ 等，或同批特殊特性清单图例定义的符号",
+                "已读失效项行的“特殊特性”列或“分类”列都没有类别符号",
+                *_ranges(read, items, "类别"),
+            )
+        )
+        return
+
     conventions = set()
     for item in items:
         suffix = own_class(item.values.get("功能", ""))
-        code = read.raw(item.sheet, item.row, item.columns["类别"]) if "类别" in item.columns else ""
+        code = item.values.get("类别", "")
         if suffix and code and not unknown_marks(code) and mark_class(suffix) == mark_class(code):
             conventions.add((id(item.sheet.ws), mark_class(suffix)))
-
     for item in items:
         name, name_col = item.values.get("功能", ""), item.columns.get("功能")
         suffix = own_class(name)
@@ -1399,18 +1428,21 @@ def missing_value_at_marked_row(read: Rows, items):
         category = item.columns.get("类别")
         if name_col is None or category is None or str(read.raw(item.sheet, item.row, name_col) or "").strip() != name:
             continue
-        if read.raw(item.sheet, item.row, category) not in (None, ""):
+        if item.values["类别"]:
             continue
-        if read.graphic_at(item, category):
-            raise incomplete(f"{read.at(item, '功能', '类别')}的类别栏可能含图形，不能认定漏标，需人工复核。")
-        defect = _failed_at(
-            read,
-            "marked-row-classification",
-            _CLASSIFICATION,
-            f"在本行“特殊特性”列或“分类”列标出类别{suffix}",
-            f"特性名称“{name}”带类别号{suffix}，本行类别栏空着",
-            cell_site(read, item.sheet, item.row, name_col),
-            cell_site(read, item.sheet, item.row, category),
+        named = cell_site(read, item.sheet, item.row, name_col)
+        marked = cell_site(read, item.sheet, item.row, category)
+        if not named or not marked or read.drawn(item.sheet, item.row, category) is not False:
+            yield table_gap("classification-unread", "特殊特性标识", f"{item.where()}的类别栏或图形未读清，不能认定漏标，需人工复核。", (named, marked))
+            continue
+        yield Violated(
+            defect=_failed_at(
+                read,
+                "marked-row-classification",
+                _CLASSIFICATION,
+                f"在本行“特殊特性”列或“分类”列标出类别{suffix}",
+                f"特性名称“{name}”带类别号{suffix}，本行类别栏空着",
+                named,
+                marked,
+            )
         )
-        return _proof(read, defects=(defect,), gaps=("证实本行漏标后，未继续核对其余行及同批清单。",))
-    return None

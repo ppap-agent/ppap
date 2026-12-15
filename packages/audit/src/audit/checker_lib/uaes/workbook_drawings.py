@@ -1,63 +1,52 @@
-"""Native DrawingML placement for fields that can be filled by text or a shape."""
+"""Locate native worksheet cells and every drawing that could supply a field's value."""
 
-from __future__ import annotations
+from collections.abc import Iterable, Sequence
 
-from posixpath import dirname, join, normpath
-from xml.etree import ElementTree
-from zipfile import ZipFile
+from documents.original import Original
+from documents.table.reader import EvidenceBudget, TableReader, visual_region
 
 
-def drawing_regions(path, title):
-    """Inclusive 1-based ranges of drawing anchors in this sheet; None for unknown coverage."""
-    relation_id = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
-    with ZipFile(path) as archive:
+def native_text_table(doc: Original, sheet_name: str) -> TableReader | None:
+    """Read cells and their overlapping drawings from the original worksheet."""
+    if doc.path.suffix.lower() not in {".xls", ".xlsx", ".xlsm"}:
+        return None
+    try:
+        table = next((t for t in doc.snapshot.get("tables", ()) if t["id"] == sheet_name), None)
+        return TableReader(table, EvidenceBudget()) if table is not None else None
+    except (ValueError, OSError):
+        return None
 
-        def targets(part):
-            relations = join(dirname(part), "_rels", part.rsplit("/", 1)[-1] + ".rels")
-            if relations not in archive.namelist():
-                return {}
-            return {
-                node.attrib["Id"]: normpath(join(dirname(part), value)) if not value.startswith("/") else value.lstrip("/")
-                for node in ElementTree.fromstring(archive.read(relations))
-                if node.attrib.get("TargetMode") != "External" and (value := node.attrib.get("Target"))
-            }
 
-        workbook = "xl/workbook.xml"
-        sheets = ElementTree.fromstring(archive.read(workbook)).findall(".//{*}sheet")
-        ref = next((sheet.get(relation_id) for sheet in sheets if sheet.get("name") == title), None)
-        sheet_part = targets(workbook).get(ref)
-        if sheet_part is None:
+def drawing_regions(doc: Original, sheet: str, height: int, width: int) -> set[tuple[int, int, int, int]] | None:
+    """Return every possible graphic footprint, or None if the view could omit an object."""
+    reader = native_text_table(doc, sheet)
+    if not reader or reader.table.get("hidden_rows") or reader.table.get("hidden_columns"):
+        return None
+    regions: Iterable[Sequence[int] | None]
+    if doc.path.suffix.lower() == ".xls":
+        import xlrd
+
+        from audit.checker_lib.uaes.flowchart import placed_drawings
+
+        # The XLS snapshot carries cached cell values only. Check native visibility
+        # and OfficeArt anchors before accepting the converted print view.
+        original = xlrd.open_workbook(file_contents=doc.content, formatting_info=True).sheet_by_name(sheet)
+        if original.visibility or any(row.hidden for row in original.rowinfo_map.values()) or any(col.hidden for col in original.colinfo_map.values()):
             return None
-        relationships = targets(sheet_part)
-        data = ElementTree.fromstring(archive.read(sheet_part))
-        anchors = []
-        if (legacy := data.find("{*}legacyDrawing")) is not None:
-            part = relationships.get(legacy.get(relation_id))
-            if part is None:
+        regions = (drawing.place for drawing in placed_drawings(str(doc.path), sheet))
+    else:
+        graphics = reader.table.get("visual_evidence", ())
+        for graphic in graphics:
+            # A linked picture's anchor survives even when the file contains no pixels to print.
+            if any(r.get("state") == "external_unavailable" and not r.get("cached_by") for r in graphic.get("references", ())):
                 return None
-            vml = ElementTree.fromstring(archive.read(part))
-            for shape in vml.iterfind(".//{*}shape"):
-                client = shape.find("{*}ClientData")
-                if client is None:
-                    return None
-                marker = client.findtext("{*}Anchor")
-                if not marker:
-                    return None
-                cells = [int(value.strip()) for value in marker.split(",")]
-                if len(cells) != 8:
-                    return None
-                anchors.append((cells[2] + 1, cells[0] + 1, cells[6] + 1, cells[4] + 1))
-        if (drawing := data.find("{*}drawing")) is None:
-            return anchors
-        part = relationships.get(drawing.get(relation_id))
-        if part is None:
+        regions = (visual_region(graphic) for graphic in graphics)
+    boxes = set()
+    for region in regions:
+        if region is None:
             return None
-        for anchor in ElementTree.fromstring(archive.read(part)).iter():
-            kind = anchor.tag.rsplit("}", 1)[-1]
-            if kind not in {"twoCellAnchor", "oneCellAnchor", "absoluteAnchor"}:
-                continue  # AlternateContent is a container, not an independent unlocated drawing.
-            start, end = anchor.find("{*}from"), anchor.find("{*}to")
-            if start is None or end is None:
-                return None  # An absolute or size-only shape may cover more than its anchor cell.
-            anchors.append(tuple(int(marker.findtext("{*}" + key)) + 1 for marker in (start, end) for key in ("row", "col")))
-        return anchors
+        top, left, bottom, right = region
+        if not (1 <= top <= bottom <= height and 1 <= left <= right <= width):
+            return None
+        boxes.add((top, left, bottom, right))
+    return boxes

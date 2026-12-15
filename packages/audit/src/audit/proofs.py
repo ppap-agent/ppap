@@ -12,7 +12,7 @@ from enum import Enum, IntEnum, StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
-from pydantic import Field, JsonValue, StrictBool, StrictStr, field_validator, model_serializer, model_validator
+from pydantic import Field, JsonValue, StrictBool, StrictStr, ValidationInfo, field_validator, model_serializer, model_validator
 
 from audit.clause_execution import record_checkpoint
 from audit.engine.checkers.date_utils import deadline_values, normalize_excel_date
@@ -171,17 +171,45 @@ class FutureDatesExpect(Artifact):
         return self.violation(actual) is not None
 
 
-class BoundsCriterion(Artifact):
-    kind: Literal["in_bounds"] = "in_bounds"
+class NumericInterval(Artifact):
+    """A quantity as written, including a one-sided or censored measurement."""
+
     unit: _Text
-    allowed_tokens: tuple[str, ...] = ()
-    require_number: bool = False
-    integer_only: bool = False
     lower: Decimal | None = Field(default=None, allow_inf_nan=False)
     upper: Decimal | None = Field(default=None, allow_inf_nan=False)
     lower_inclusive: bool = True
     upper_inclusive: bool = True
 
+    @model_validator(mode="after")
+    def nonempty_interval(self) -> Self:
+        if self.lower is None and self.upper is None:
+            raise ValueError("target_bound_required")
+        if self.lower is not None and self.upper is not None and (self.lower > self.upper or self.lower == self.upper and not (self.lower_inclusive and self.upper_inclusive)):
+            raise ValueError("target_bounds_empty")
+        return self
+
+    def holds(self, measured: NumericInterval) -> bool | None:
+        """All possible readings inside, all outside, or insufficient precision."""
+        if measured.unit != self.unit:
+            return None
+        lo, hi = self.lower, self.upper
+        a, b = measured.lower, measured.upper
+        if lo is not None and b is not None and (b < lo or b == lo and not (self.lower_inclusive and measured.upper_inclusive)):
+            return False
+        if hi is not None and a is not None and (a > hi or a == hi and not (self.upper_inclusive and measured.lower_inclusive)):
+            return False
+        if lo is not None and (a is None or a < lo or a == lo and measured.lower_inclusive and not self.lower_inclusive):
+            return None
+        if hi is not None and (b is None or b > hi or b == hi and measured.upper_inclusive and not self.upper_inclusive):
+            return None
+        return True
+
+
+class BoundsCriterion(NumericInterval):
+    kind: Literal["in_bounds"] = "in_bounds"
+    allowed_tokens: tuple[str, ...] = ()
+    require_number: bool = False
+    integer_only: bool = False
     operands: BoundOperands | None = None
 
     @property
@@ -190,7 +218,6 @@ class BoundsCriterion(Artifact):
 
     @model_validator(mode="after")
     def valid_interval(self) -> Self:
-        validate_bounds(self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
         if self.operands is not None:
             if self.operands.bounds() != (self.lower, self.upper):
                 raise ValueError("measurement_formula_bounds_mismatch")
@@ -210,7 +237,7 @@ class BoundsCriterion(Artifact):
             return False if self.require_number else None
         if self.integer_only and amount != amount.to_integral_value():
             return False
-        return not violates_bounds(amount, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
+        return self.holds(NumericInterval(unit=self.unit, lower=amount, upper=amount))
 
 
 @dataclass(frozen=True)
@@ -235,21 +262,6 @@ class InBoundsExpect(BoundsCriterion):
 
     def is_violated_by(self, actual: str) -> bool:
         return bound_value(actual, self.unit) == self.value and not self.accepts(actual)
-
-
-def validate_bounds(lower: Decimal | None, upper: Decimal | None, lower_inclusive: bool, upper_inclusive: bool) -> None:
-    if lower is None and upper is None:
-        raise ValueError("target_bound_required")
-    if any(bound is not None and not bound.is_finite() for bound in (lower, upper)):
-        raise ValueError("target_bound_requires_finite_number")
-    if lower is not None and upper is not None and (lower > upper or lower == upper and not (lower_inclusive and upper_inclusive)):
-        raise ValueError("target_bounds_empty")
-
-
-def violates_bounds(value: Decimal, lower: Decimal | None, upper: Decimal | None, lower_inclusive: bool, upper_inclusive: bool) -> bool:
-    below = lower is not None and (value < lower or value == lower and not lower_inclusive)
-    above = upper is not None and (value > upper or value == upper and not upper_inclusive)
-    return below or above
 
 
 class EqualsExpect(Artifact):
@@ -406,6 +418,10 @@ class RelationCriterion:
     comparison: ValueComparison
     merge_scope: MergeScope = "clause"
     authority_side: Literal["left", "right"] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.left_role or not self.right_role or self.left_role == self.right_role or self.target_side not in ("left", "right"):
+            raise ValueError("distinct_relation_roles_required")
 
     def accepts(self, relation: RelationCheckpoint, target_version: str) -> bool:
         target = relation.left_source if self.target_side == "left" else relation.right_source
@@ -665,7 +681,11 @@ def distinct_points(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...
             key = outcome.defect.point_id if isinstance(outcome, Violated) else outcome.gap.point_id
             seen[key] += 1
             if seen[key] > 1:
-                rename = {"point_id": f"{key}#{seen[key]}"}
+                while f"{key}#{seen[key]}" in seen:
+                    seen[key] += 1
+                point_id = f"{key}#{seen[key]}"
+                seen[point_id] = 1
+                rename = {"point_id": point_id}
                 outcome = Violated(defect=outcome.defect.model_copy(update=rename)) if isinstance(outcome, Violated) else Undetermined(gap=outcome.gap.model_copy(update=rename))
         result.append(outcome)
     return tuple(result)
@@ -767,7 +787,15 @@ class ImageReading(Artifact):
     facts: dict[str, JsonValue]
 
 
+class TableHeader(Artifact):
+    """A key heading observed outside the initial selection, never a claim of completeness."""
+
+    file_version_id: _Text
+    key: ExcelCell
+
+
 class ClauseProof(Artifact):
+    table_headers: tuple[TableHeader, ...] = Field(default=(), exclude_if=lambda items: not items)
     image_readings: tuple[ImageReading, ...] = Field(default=(), exclude_if=lambda items: not items)
     text_readings: tuple[TextReading, ...] = Field(default=(), exclude_if=lambda items: not items)
     optical_fields: tuple[OpticalField, ...] = Field(default=(), exclude_if=lambda fields: not fields)
@@ -781,6 +809,54 @@ class ClauseProof(Artifact):
     composition: AllOf | AnyOf | None = Field(default=None, exclude_if=lambda value: value is None)
     severity: Literal["A", "B", "C"] | None = None
     severity_reason: str | None = Field(default=None, max_length=500)
+
+    @classmethod
+    def from_points(
+        cls,
+        outcomes: Iterable[PointOutcome],
+        sources: Iterable[EvidenceSource],
+        *,
+        notes: Iterable[str] = (),
+        questions: tuple[FactQuestion, ...] = (),
+        relation_checks: tuple[RelationCheckpoint, ...] = (),
+    ) -> Self:
+        """One check per enumerated point. Several citations can support the same check."""
+        points = distinct_points(outcomes)
+        checked = sum(not isinstance(point, Undetermined) for point in points)
+        return cls(
+            outcomes=points,
+            notes=tuple(dict.fromkeys(note for note in notes if note)),
+            fact_questions=questions,
+            scope=ReadScope(total=len(points), checked=checked, searched_sources=tuple(sources)),
+            relation_checks=relation_checks,
+        )
+
+    @field_validator("scope")
+    @classmethod
+    def include_unread_points(cls, scope: ReadScope | None, info: ValidationInfo) -> ReadScope | None:
+        if scope is None:
+            return None
+        from audit.tools.unread_regions import sources_cover
+
+        existing = scope.unread
+        existing_ids = {gap.point_id for gap in existing}
+        existing_sources = tuple(outer for prior in existing for outer in prior.sources)
+        has_fact_obligations = bool(info.data.get("fact_questions")) or info.data.get("fact_evaluation") is not None
+
+        def covered(gap: UnreadGap) -> bool:
+            if gap.point_id in existing_ids:
+                return True
+            if has_fact_obligations or not gap.sources:
+                return False
+            return all(sources_cover(existing_sources, inner) for inner in gap.sources)
+
+        gaps = (point.gap for point in info.data.get("outcomes", ()) if isinstance(point, Undetermined) and isinstance(point.gap, UnreadGap) and not covered(point.gap))
+        unread = tuple(dict.fromkeys((*existing, *gaps)))
+        return scope if unread == existing else scope.model_copy(update={"unread": unread})
+
+    def with_unread_points(self, outcomes: tuple[PointOutcome, ...]) -> Self:
+        """A failed transcription can invalidate a previously observed point and its coverage."""
+        return self.model_validate({**dict(self), "outcomes": outcomes})
 
     @property
     def status(self) -> Literal["PASS", "NG", "UNABLE", "NA", "ERR"]:
@@ -967,7 +1043,9 @@ class ClauseProof(Artifact):
             else:
                 statements = [f"原件仅核查 {self.scope.checked}/{self.scope.total} 项，尚不能判为通过", *self.notes]
             return "。".join(dict.fromkeys(statement.rstrip("。") for statement in statements)) + "。"
-        unresolved = [outcome for outcome in self.outcomes if isinstance(outcome, (Violated, Undetermined))]
+        unresolved: list[PointOutcome] = [outcome for outcome in self.outcomes if isinstance(outcome, (Violated, Undetermined))]
+        if unresolved:
+            unresolved.extend(outcome for outcome in self.outcomes if isinstance(outcome, NotApplicable))
         statements = [*(_outcome_reason(outcome) for outcome in unresolved or self.outcomes), *self.notes]
         return "。".join(dict.fromkeys(statement.rstrip("。") for statement in statements)) + "。"
 
@@ -1421,6 +1499,7 @@ class SubmissionIdentity:
     weight: tuple[str, str]
     when_present: tuple[tuple[str, str], ...]
     explanation: tuple[str, str]
+    initial_submission: tuple[str, str]
 
 
 @dataclass(frozen=True)
@@ -1585,7 +1664,7 @@ class StageTrace:
 @dataclass(frozen=True)
 class ProductionPlan:
     stage: Literal["production"]
-    stamp: str
+    stamp: Literal["controlled_stamp"]
 
 
 @dataclass(frozen=True)
@@ -1679,6 +1758,7 @@ class DeliveryRecord:
 class SignedHeader:
     fields: tuple[str, ...]
     signatures: Mapping[str, str]
+    customer_signature: str
 
 
 @dataclass(frozen=True)
@@ -1732,8 +1812,7 @@ class InspectionSymbols:
 
 @dataclass(frozen=True)
 class ControlledImprint:
-    text: str
-    field: str
+    field: Literal["controlled_stamp"]
 
 
 @dataclass(frozen=True)
@@ -1996,6 +2075,10 @@ class RowCondition:
     matches: InSetExpect | NonEmptyExpect
     required: NonEmptyExpect | None = None
 
+    def __post_init__(self) -> None:
+        if not self.fields or len(set(self.fields)) != len(self.fields) or not all(self.fields):
+            raise ValueError("distinct_guard_fields_required")
+
 
 @dataclass(frozen=True)
 class TextPattern:
@@ -2124,7 +2207,7 @@ class EachRow:
     when: RowCondition | None = None
 
     def __post_init__(self) -> None:
-        if not self.fields or (self.when and not self.when.fields) or len(set(self.columns)) != len(self.columns):
+        if not self.fields or len(set(self.columns)) != len(self.columns):
             raise ValueError("distinct_row_operands_required")
 
     @property
@@ -2294,6 +2377,10 @@ class RowSummary:
     written: NonEmptyExpect
     always_follow_up: bool
 
+    def __post_init__(self) -> None:
+        if not self.allowed_phrases or self.conclusion == self.follow_up:
+            raise ValueError("summary_requires_conclusion_and_follow_up")
+
     @property
     def columns(self) -> tuple[str, ...]:
         return (self.key, *self.when.fields) if self.key else self.when.fields
@@ -2369,9 +2456,14 @@ class DetailRows:
     notes: tuple[str, ...] = ()
     spanning_notes: tuple[str, ...] = ()
     nonempty: Literal["sheet", "workbook", "optional"] = "sheet"
-    stop_in: Literal["lead", "row"] = "lead"
+    stop_in: Literal["lead", "row", "key_label"] = "lead"
     section_headers: bool = False
     fallback_key: str | None = None
+    exempt_key: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.exempt_key is not None and (not self.exempt_key.strip() or self.exempt_key.casefold() in self.blanks):
+            raise ValueError("exemption_requires_written_key")
 
     @property
     def key(self) -> str:
@@ -2488,6 +2580,10 @@ class BoundReport:
     def __post_init__(self) -> None:
         from audit.tools.carrier_proofs import ColumnLayout, DetailTableLayout, GridLayout, KeyTableLayout, LabelLayout, NumberedLayout, ReportLayout, SectionLayout, WarrantLayout
 
+        if isinstance(self.layout, (KeyTableLayout, DetailTableLayout, NumberedLayout)):
+            columns = dict(self.layout.columns)
+            if len(columns) != len(self.layout.columns) or any(not name or not spec for name, spec in columns.items()):
+                raise TypeError("incompatible_report_layout")
         match self.layout:
             case SheetDomain():
                 valid = self.layout.accepts(self.criterion)
@@ -2497,7 +2593,13 @@ class BoundReport:
                 if isinstance(self.criterion, ReportHeader):
                     valid = set(self.criterion.fields) <= dict(self.layout.header).keys()
                 else:
-                    valid = isinstance(self.criterion, (EachRow, RowSummary, RowCalculation)) and set(self.criterion.columns) <= dict(self.layout.columns).keys()
+                    each = self.criterion
+                    valid = (
+                        isinstance(each, (EachRow, RowSummary, RowCalculation))
+                        and (each.key is None or each.key == self.layout.key)
+                        and {self.layout.key, *each.columns} <= dict(self.layout.columns).keys()
+                        and (not isinstance(each, RowSummary) or {each.conclusion, each.follow_up} <= dict(self.layout.header).keys())
+                    )
             case ColumnLayout():
                 valid = isinstance(self.criterion, KeyedColumn) and {self.criterion.key, self.criterion.field} <= set(self.layout.columns)
             case WarrantLayout():

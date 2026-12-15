@@ -14,12 +14,13 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Literal
 
+from documents.model_access import current_model_access
 from documents.ocr.observation import current_ocr_observation, ocr_observation_scope
 from pydantic import Field, ValidationError
 
 from audit.clause_execution import active_clause
 from audit.engine.checkers.psw_checkbox_evidence import OPTION_MARK_FIELDS, OPTION_MARKS
-from audit.engine.runtime import get_runtime
+from audit.engine.runtime import clause_seconds_left, get_runtime
 from audit.models import ModelObservation, coerce_locator
 from audit.proofs import ImageReading
 from audit.tools.visual import visual_frame
@@ -85,9 +86,14 @@ async def read_visual_facts(images: list[bytes], prompt: str, *, response_schema
     from documents.model_calls import ocr_request
 
     schema = {**response_schema["schema"], "title": response_schema.get("name", "answer")}
+    remaining = clause_seconds_left()
+    timeout = 120.0 if remaining is None else min(120.0, remaining)
+    if timeout <= 0:
+        raise TimeoutError("原件图像读取超时。")
+
     # Its record (#360) carries the identity offline replay matches this call by.
     replay = lambda: ("ocr", ocr_request(images, prompt, response_schema, max_output_tokens))  # noqa: E731
-    completed = await run_json_async("ocr_evidence", purpose="vision", prompt=prompt, images=images, schema=schema, max_tokens=max_output_tokens, timeout=20, replay=replay)
+    completed = await run_json_async("ocr_evidence", purpose="vision", prompt=prompt, images=images, schema=schema, max_tokens=max_output_tokens, timeout=timeout, replay=replay)
     return completed.output
 
 
@@ -97,7 +103,10 @@ def request_ocr_visual_facts(*, images: list[bytes], prompt: str, response_schem
     This is the app runtime's transport hook. It deliberately does not consult
     the runtime again, and never routes images through the text model.
     """
-    operation = read_visual_facts(images, prompt, response_schema=response_schema, max_output_tokens=4096)
+    # Even a single box may exhaust the visible answer budget in reasoning. An
+    # unspecified effort lets the provider reason. Replay must see the sent limit.
+    budget = 4096 if current_model_access("vision").reasoning_effort == "none" else 16384
+    operation = read_visual_facts(images, prompt, response_schema=response_schema, max_output_tokens=budget)
     try:
         asyncio.get_running_loop()
     except RuntimeError:

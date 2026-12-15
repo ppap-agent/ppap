@@ -25,7 +25,7 @@ def test_every_passage_the_checker_quotes_is_in_its_clause():
             *("GRR_CONCLUSION", "KAPPA_CONCLUSION", "GRR_LIMIT", "GRR_APPROVAL", "NDC_LIMIT", "KAPPA_LIMIT"),
         ),
         "MSA:3": ("PGQP1_PLAN", "KAPPA_FILE"),
-        "MSA:4": ("OUTGOING_KAPPA",),
+        "MSA:4": ("OUTGOING_KAPPA", "_OUTGOING_SCOPE"),
         "MSA:5": ("CG_PAIR", "CG_LIMIT", "CG_VALUES", "CG_CONFLICT"),
         "MSA:6": ("SC_SOURCE", "SC_REPORT", "SC_COVERAGE"),
     }
@@ -224,9 +224,7 @@ def test_ndc_uses_all_readings_and_attributes_the_waiver_to_its_own_study(tmp_pa
     waiver_text = "本次壁厚研究已获公差带豁免 WS-13"
     if waiver:
         rows.append(["公差带豁免说明", waiver_text])
-    monkeypatch.setattr(
-        "audit.tools.text.read_facts", lambda _task, *, sources, result, **kwargs: result.model_validate({key: {"quote": value, "state": "documented"} for key, value in sources.items()})
-    )
+    monkeypatch.setattr("audit.tools.text.read_facts", lambda _task, *, sources, result, **kwargs: result.model_validate({key: {"state": "documented"} for key in sources}))
     study = source(tmp_path, "study", [("研究", rows), ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "卡尺", "S1", "GR&R"]])])
     report = clause_2(study)
     assert report.status == expected, report.suggestions
@@ -248,7 +246,7 @@ def test_a_failed_metric_does_not_close_another_studys_approval_requirement(tmp_
     def read_support(_task, *, prompt, **kwargs):
         sources = json.loads(prompt)
         observed.extend(sources.values())
-        return SimpleNamespace(output={key: {"quote": value, "state": "absent"} for key, value in sources.items()})
+        return SimpleNamespace(output={key: {"state": "absent"} for key in sources})
 
     monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
     monkeypatch.setattr("documents.ai.run_json", read_support)
@@ -401,6 +399,55 @@ def test_repeated_kappa_gaps_keep_every_location_beyond_the_evidence_budget(tmp_
     assert ("控制计划A", "B3") in places and ("控制计划A", "B92") in places
 
 
+@pytest.mark.parametrize(("feature", "expected"), [("运输", "PASS"), ("发货前测量", "UNABLE"), ("运输及出货检验", "UNABLE")])
+def test_kappa_distinguishes_a_shipping_check_from_the_inspection_operation(tmp_path, feature, expected):
+    study = source(tmp_path, "study", [("GP12检验人员 Kappa分析", [["零件号", "AB-1"], ["Kappa", 0.3]])])
+    rows = [
+        ["零件号", "AB-1"],
+        ["工序号", "工序名称/操作描述", "产品特性", "特殊特性", "规格/描述", "评价/测量技术", "频率"],
+        [150, "出货检验", "外观", "外观GP12", None, "目视", "每批"],
+        [160, "Delivery 发货", feature, None, "发货前按检查基准书检测尺寸", "目测、CMM", "每批"],
+    ]
+    plan = source(tmp_path, "plan", [("控制计划", rows)])
+    result = clause_4(study, group(("测量系统分析评价", [study]), ("控制计划", [plan])))
+    assert result.status == expected, result.suggestions
+    if expected == "PASS":
+        cited = {(s.file_version_id, s.locator.cell) for s in result.proof.outcomes[0].witnesses}
+        assert {("plan", cell) for cell in ("B1", "A3", "B3", "D3", "F3", "A4", "B4", "C4", "E4", "F4")} <= cited
+        assert ("study", "B1") in cited and "GP12" in result.suggestions
+    else:
+        assert found(result, RuleGap) and not supplies(result)
+
+
+def test_kappa_shipping_scope_question_cannot_erase_a_missing_study(tmp_path):
+    study = source(tmp_path, "study", [("GP12检验人员 Kappa分析", [["零件号", "AB-1"], ["Kappa", 0.9]])])
+    rows = [
+        ["零件号", "AB-1"],
+        ["工序名称/操作描述", "规格/描述", "评价/测量技术", "特殊特性"],
+        ["出货检验", "标签", "目视"],
+        ["发货", "发货前检验尺寸", "目测"],
+        ["铆接", "连接", "机器", "GP12"],
+    ]
+    plan = source(tmp_path, "plan", [("控制计划", rows)])
+    result = clause_4(study, group(("测量系统分析评价", [study]), ("控制计划", [plan])))
+    assert result.status == "NG" and found(result, RuleGap)
+    assert supplies(result) == [("Kappa报告", "AB-1")]
+
+
+@pytest.mark.parametrize(("field", "value", "expected"), [("备注", "终检人员", "NG"), ("分析对象", "终检人员", "PASS"), ("量具名称", "综合检具", "PASS")])
+def test_kappa_personnel_cover_only_the_corresponding_inspection(tmp_path, field, value, expected):
+    gp12 = source(tmp_path, "first", [("GP12检验人员 Kappa分析", [["零件号", "AB-1"], ["Kappa", 0.8]])])
+    other = source(tmp_path, "second", [("Kappa", [["零件号", "AB-1"], [field, value], ["结论", "不合格"]])])
+    rows = [["零件号", "AB-1"], ["工序名称/操作描述", "评价/测量技术"], ["GP12", "目视"], ["最终检验", "感官检验"]]
+    plan = source(tmp_path, "plan", [("控制计划", rows)])
+    result = clause_4(gp12, group(("测量系统分析评价", [gp12, other]), ("控制计划", [plan])))
+    assert result.status == expected, result.suggestions
+    if expected == "NG":
+        assert "最终检验" in result.suggestions and "第3行" not in result.suggestions
+    else:
+        assert any(s.file_version_id == "second" and s.excerpt == value for s in result.proof.outcomes[0].witnesses)
+
+
 @pytest.mark.parametrize(
     ("tolerance_heading", "nominal", "tol", "status"),
     [("参数规格(μm)", "6.6", "+200/-100", "PASS"), ("参数规格(μm)", "6.6", "+0.2/-0.1", "NG"), ("参数规格", "6.6", "+0.2/-0.1", "PASS"), ("参数规格(μm)", "6.6 μm", "+200/-100", "UNABLE")],
@@ -512,7 +559,7 @@ def test_plan_may_specify_a_scope_but_cannot_lend_its_name_as_a_report_part_numb
     assert clause_2(original).status == "UNABLE"
 
 
-def converted_plan(monkeypatch, prepared, name, *, title="MSA", header=None, page_two=None):
+def converted_plan(monkeypatch, prepared, name, *, title="MSA", header=None, page_two=None, page_breaks=()):
     """The converted cells must point to the same text on the original page."""
     import fitz
     from documents.contracts import ConversionArtifact
@@ -528,9 +575,11 @@ def converted_plan(monkeypatch, prepared, name, *, title="MSA", header=None, pag
             if header and not index:
                 page.insert_text((40, 70), header, fontname="china-s")
             for row in sheet.iter_rows():
+                if (index, row[0].row) in page_breaks:
+                    page = pdf.new_page(width=2600, height=842)
                 for cell in row:
                     x, y = 40 + 420 * (cell.column - 1), 360 + 45 * cell.row
-                    cells[index, cell.row, cell.column] = (index + 1, [x, y, x + 410, y + 40])
+                    cells[index, cell.row, cell.column] = (page.number + 1, [x, y, x + 410, y + 40])
                     if cell.value is not None:
                         page.insert_text((x + 4, y + 15), str(cell.value), fontsize=8, fontname="china-s")
         if page_two is not None:
@@ -612,14 +661,14 @@ def test_a_counting_gauge_without_any_kappa_study_naming_it_fails_even_with_an_u
     assert "塞规" in outcome.suggestions
 
 
-@pytest.mark.parametrize(("feature", "status"), [("2#螺栓孔", "PASS"), (None, "NG")])
-def test_a_kappa_study_that_states_no_characteristic_covers_none(tmp_path, feature, status):
+@pytest.mark.parametrize(("gauge", "feature", "status"), [("塞规", "2#螺栓孔", "PASS"), ("塞规", None, "NG"), ("Plug Gauge", "2#螺栓孔", "PASS"), ("Plug Gauge", None, "NG")])
+def test_a_kappa_study_that_states_no_characteristic_covers_none(tmp_path, gauge, feature, status):
     """MSA:3 requires a Kappa file 「载明覆盖该量具所判特性」; a study stating no characteristic covers no PGQP1 item."""
     from audit.checkers.uaes.U05.checker import clause_3
 
     rows = [["Kappa"], ["零件号", "F1-0042"], ["量具名称", "塞规"], ["测量参数", feature], ["结论", "可接受"]]
     target = source(tmp_path, "study", [("Kappa", rows)])
-    pg = source(tmp_path, "pg", [("PGQP1", [["Part No/零件号:", "F1-0042"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["2#螺栓孔", "SC", "塞规"]])])
+    pg = source(tmp_path, "pg", [("PGQP1", [["Part No/零件号:", "F1-0042"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["2#螺栓孔", "SC", gauge]])])
     outcome = clause_3(target, group(("测量系统分析评价", [target]), ("E12", [pg])))
     assert outcome.status == status, outcome.suggestions
 
@@ -707,7 +756,7 @@ def test_a_plan_header_part_number_serves_a_table_without_a_part_column(tmp_path
     if status == "NG":
         assert "报告零件号与每一个都不同" in outcome.suggestions
         point = next(p for p in found(outcome, ScopeDefect) if p.point_id.endswith("/part"))
-        assert {(s.locator.sheet, s.excerpt) for s in point.sources} >= {("计划", header), ("统计", code)}
+        assert {(s.locator.sheet, s.excerpt) for s in point.sources} >= {("计划", header), ("统计", code), ("计划", "卡尺"), ("统计", "卡尺")}
     assert clause_1(target).status == "UNABLE"  # 零件号/适用范围 is written either way; no control plan in the batch
 
 
@@ -725,19 +774,25 @@ def test_a_pdf_plan_reads_the_part_number_written_above_its_table(tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    ("p1_heading", "p2_heading", "p2_first", "status"),
-    [("检验项目", "〔看不清〕", 3, "UNABLE"), ("〔看不清〕", "检验项目", 3, "UNABLE"), ("检验项目", "检验项目", 3, "UNABLE"), ("检验项目", "检验项目", 1, "NG")],
+    ("p1_heading", "p2_heading", "p2_first", "grouped", "status"),
+    [
+        ("检验项目", "〔看不清〕", 3, False, "UNABLE"),
+        ("〔看不清〕", "检验项目", 3, True, "UNABLE"),
+        ("检验项目", "检验项目", 3, False, "UNABLE"),
+        ("检验项目", "检验项目", 1, True, "NG"),
+    ],
 )
-def test_a_pdf_list_continued_on_the_next_page_is_one_list_even_with_an_unreadable_heading(tmp_path, monkeypatch, p1_heading, p2_heading, p2_first, status):
-    """Each PDF page is a sheet. Page 2 repeats page 1's heading (one heading cell the transcription could not read) and
-    goes on with its serial numbers: pages 1–2 are one gauge list, merged with the plan of page 3."""
+def test_a_pdf_list_continued_on_the_next_page_is_one_list_even_with_an_unreadable_heading(tmp_path, monkeypatch, p1_heading, p2_heading, p2_first, grouped, status):
+    """The same page sequence can occupy one or two sheets. A serial restart begins a separate list."""
     heading = ["序号/S/N", "量具名称/Gauge name", "编号/No."]
+    first = [[*heading, p1_heading], [1, "卡尺 Caliper", "G-1", "长度"], [2, "塞规 Pin Gauge", "P-2", "孔径"]]
+    second = [[*heading, p2_heading], [p2_first, "塞尺 Feeler", "S-3", "间隙"]]
+    pages = [("Unknown", first + second)] if grouped else [("Unknown", first), ("Unknown_2", second)]
     prepared = source(
         tmp_path,
         "prepared",
         [
-            ("Unknown", [[*heading, p1_heading], [1, "卡尺 Caliper", "G-1", "长度"], [2, "塞规 Pin Gauge", "P-2", "孔径"]]),
-            ("Unknown_2", [[*heading, p2_heading], [p2_first, "塞尺 Feeler", "S-3", "间隙"]]),
+            *pages,
             (
                 "Unknown_3",
                 [
@@ -749,7 +804,8 @@ def test_a_pdf_list_continued_on_the_next_page_is_one_list_even_with_an_unreadab
             ),
         ],
     )
-    result = clause_1(converted_plan(monkeypatch, prepared, "suite", header="产品编号：F1-0042"))
+    breaks = [(0, len(first) + 1)] if grouped else []
+    result = clause_1(converted_plan(monkeypatch, prepared, "suite", header="产品编号：F1-0042", page_breaks=breaks))
     assert result.status == status, result.suggestions
     if status == "UNABLE":
         assert "第1–2页与第3页两张量具表的序号和量具编号逐行一致" in result.suggestions
@@ -1008,6 +1064,19 @@ def test_control_plan_techniques_left_to_a_person_are_asked_beside_the_verdict(t
     assert question.locator.model_dump(mode="json") == {"kind": "xlsx_range", "sheet": "计划", "start": "B1", "end": "D1"}
 
 
+def test_bilingual_gauge_names_cannot_resolve_another_cells_uncertain_technique(tmp_path):
+    plan = source(tmp_path, "msa", [("计划", [["量具名称", "量具编号", "测量参数", "分析类型"], ["卡尺", "G1", "长度", "GR&R"]])])
+    methods = [["工序名称/操作描述", "评价/测量技术"], ["成型", "卡尺、投影\nCaliper, projection、外部实验室"], ["焊接", "projection"]]
+    control = source(tmp_path, "control", [("控制计划", methods)])
+    result = clause_1(plan, group(("控制计划", [control])))
+    (missing,) = [p for p in found(result) if p.point_id == "control-plan-gauges"]
+    assert "投影" in missing.observation and "卡尺" not in missing.observation
+    assert [s.locator.cell for s in missing.sources if s.file_version_id == "control"] == ["B2"]
+    (question,) = result.fact_questions
+    assert "外部实验室" in question.prompt and "projection" in question.prompt
+    assert "B3" in question.prompt and question.prompt.count("B2") == 1
+
+
 def test_a_plan_without_a_core_column_says_so_at_its_heading(tmp_path):
     plan = source(tmp_path, "msa", [("计划", [["序号", "零件号", "量具名称", "量具编号", "测量参数"], [1, "AB-4", "卡尺", "G1", "长度"]])])
     controls = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], ["成型", "卡尺"]])])
@@ -1046,6 +1115,103 @@ def test_a_report_count_shortfall_does_not_point_at_another_characteristics_stud
 
 def _grr(part, gauge, feature):
     return [["重复性与再现性"], ["零件号", part], ["量具名称", gauge], ["测量参数(mm)", feature], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+
+
+@pytest.mark.parametrize(
+    ("extra", "status", "conflict"),
+    [
+        ([["序号", "量具名称", "量具编号", "评价方法"], [1, "卡尺", "G1", "GR&R"]], "NG", True),
+        ([["零件号", "F1-0042"], ["序号", "量具名称", "量具编号", "评价方法"], [1, "卡尺", "G1", "GR&R"]], "UNABLE", False),
+        ([["序号", "量具名称", "量具编号", "件号"], [1, "卡尺", "G1", "F1-0042"]], "UNABLE", False),
+        ([["序号", "量具名称", "量具编号", "零件号", "〔看不清〕"], [2, "卡尺", "G2", "F1-0042", "长度"]], "UNABLE", False),
+        # A second row might match the report. The first row still has no report of its own.
+        ([["序号", "量具名称", "量具编号", "零件号", "测量特性"], [2, "〔看不清〕", "G2", "F1-0042", "长度"]], "NG", False),
+    ],
+)
+def test_report_part_conflict_requires_excluding_every_possible_plan_match(tmp_path, extra, status, conflict):
+    """Uncertain pairing alone cannot change the part if the other list supplies no part identity."""
+    plan = [["产品编号", "F1-0043 F1-0044"], ["序号", "量具名称", "量具编号", "测量特性"], [1, "卡尺", "〔看不清〕", "6.5–6.8 mm"]]
+    target = source(tmp_path, "measurement", [("计划", plan), ("补充", extra), ("统计", _grr("F1-0042", "卡尺", "6.6"))])
+    result = clause_2(target)
+    assert result.status == status, result.suggestions
+    assert found(result, UnreadGap)
+    points = [p for p in found(result, ScopeDefect) if p.point_id.endswith("/part")]
+    assert bool(points) == conflict
+    if conflict:
+        assert {s.excerpt for s in points[0].sources} >= {"F1-0042", "F1-0043 F1-0044", "卡尺"}
+
+
+@pytest.mark.parametrize(
+    ("numbers", "status"),
+    [
+        (("G-1", "G-1", "G- 1"), "PASS"),
+        (("G-1", "G-1", "G-1", "G-2", "G-2"), "NG"),
+        (("G-1", "g-1"), "NG"),
+        (("G-1", "〔看不清〕"), "UNABLE"),
+        (("〔看不清〕", "G-1"), "UNABLE"),
+        (("G-1", "G-2", "〔看不清〕"), "NG"),
+    ],
+)
+def test_instrument_count_and_plan_occurrences_are_separate(tmp_path, numbers, status):
+    head = ["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"]
+    copies = []
+    for index, number in enumerate(numbers):
+        sheets = [("计划", [head, [1, "F1-0042", "6.5–6.8 mm", "卡尺", number, "GR&R"]])]
+        if not index:
+            sheets.append(("统计", [*_grr("F1-0042", "卡尺", "6.6"), ["量具编号", "R-3"]]))
+        copies.append(source(tmp_path, f"copy{index}", sheets))
+    result = clause_2(copies[0], group(("测量系统分析评价", copies)))
+    assert result.status == status, result.suggestions
+    sites = {s.file_version_id for s in result.proof.scope.searched_sources if getattr(s.locator, "cell", None) == "E2"}
+    assert sites == {d.file_version_id for d in copies}
+    if status == "NG":
+        assert "2台" in result.suggestions and "只有1份" in result.suggestions
+        assert len(found(result, ScopeDefect)) == 1
+    if "〔看不清〕" in numbers:
+        assert any(s.file_version_id == f"copy{numbers.index('〔看不清〕')}" for gap in found(result, UnreadGap) for s in gap.sources)
+
+
+def _named_study(tmp_path, name, instrument, operator, specimen, day):
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "6.5–6.8 mm", "卡尺", instrument, "GR&R"]]
+    study = [*_grr("F1-0042", "卡尺", "6.6"), ["评价人员", operator], ["样本编号", specimen], ["测量日期", day]]
+    return source(tmp_path, name, [("计划", plan), ("GRR", study)])
+
+
+@pytest.mark.parametrize(("last_day", "expected"), [("2025-01-03", "PASS"), ("2025-01-02", "UNABLE")])
+def test_only_a_pair_of_whole_independent_studies_can_cover_two_instruments(tmp_path, last_day, expected):
+    # The first report overlaps both others. Only the latter two can establish independence.
+    first = _named_study(tmp_path, "first", "G1", "张", "A", "2025-01-01")
+    second = _named_study(tmp_path, "second", "G1", "张", "B", "2025-01-02")
+    third = _named_study(tmp_path, "third", "G2", "李", "A", last_day)
+    result = clause_2(first, group(("测量系统分析评价", [first, second, third])))
+    assert result.status == expected, result.suggestions
+
+
+@pytest.mark.parametrize(
+    ("person", "sample", "day", "expected"),
+    [
+        ("张", "A", "2025-01-01", "NG"),
+        ("李", "B", "2025-01-02", "PASS"),
+        ("张", "A", "2025-01-02", "UNABLE"),
+        ("李", None, "2025-01-02", "UNABLE"),
+    ],
+)
+def test_repeated_report_title_requires_independent_study_evidence(tmp_path, person, sample, day, expected):
+    first = _named_study(tmp_path, "first", "G1", "张", "A", "2025-01-01")
+    second = _named_study(tmp_path, "second", "G2", person, sample, day)
+    result = clause_2(first, group(("测量系统分析评价", [first, second])))
+    assert result.status == expected
+    if expected == "PASS":
+        positions = {(s.file_version_id, getattr(s.locator, "cell", None)) for s in result.proof.scope.searched_sources if getattr(s.locator, "sheet", None) == "GRR"}
+        assert {(file, cell) for file in ("first", "second") for cell in ("B9", "B10", "B11")} <= positions
+
+
+@pytest.mark.parametrize(("other_number", "expected"), [("G-1", "NG"), ("G-10", "PASS"), ("AG-1", "PASS")])
+def test_blank_equipment_number_can_only_be_recovered_from_a_complete_identifier(tmp_path, other_number, expected):
+    cgk = source(tmp_path, "cgk", [("能力", [["测量设备"], ["名称 Object", "卡尺"], ["编号 Equipment No."], ["Cg", 1.5], ["Cgk", 1.6], ["备注", other_number]])])
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-1", "GR&R"]]
+    other = source(tmp_path, "plan", [("计划", plan), ("统计", _grr("F1-0042", "千分尺", "6.6"))])
+    assert clause_2(cgk, group(("测量系统分析评价", [cgk, other]))).status == expected
 
 
 def test_plan_copies_writing_different_gauge_numbers_say_which_file_writes_which_and_where(tmp_path):
@@ -1387,6 +1553,66 @@ def test_missing_feature_study_needs_the_entire_candidate_inventory(tmp_path):
     assert check(second, study("d", None)).status == "UNABLE"
 
 
+@pytest.mark.parametrize("gap", [None, "outside", "hidden", "uncached", "large"])
+def test_only_a_fully_identified_appraiser_study_can_exclude_an_unnamed_gauge(tmp_path, gap):
+    from io import BytesIO
+
+    from audit.checkers.uaes.U05.checker import clause_6
+    from audit.clauses import inspect_original
+    from audit.models import ExcelRange
+    from audit.presets import preset_clause_text
+    from audit.proofs import ImageReading
+    from audit.tools.visual import visual_frame
+    from openpyxl import load_workbook
+    from openpyxl.drawing.image import Image
+    from PIL import Image as Raster
+
+    target = source(tmp_path, "gauge", [("报告", [["量具名称", "塞规", "计数型分析"], ["零件号", "AB-2"], ["零件号", "AB-3"], ["结论", "可接受"]])])
+    other = source(tmp_path, "people", [("Kappa", [["零件号", "AB-4"], ["评价者", "A"], ["Kappa", 0.9], ["结论", "可接受"]])])
+    if gap:
+        book = load_workbook(other.path)
+        if gap == "outside":
+            image = BytesIO()
+            Raster.new("RGB", (4, 4), "black").save(image, "PNG")
+            book.active.add_image(Image(image), "C9")
+        elif gap == "hidden":
+            book.active.row_dimensions[3].hidden = True
+        elif gap == "large":
+            book.active.merge_cells("B2:F2")
+            book.active["B80"] = 1
+        else:
+            book.active["B2"] = '="A"'
+        book.save(other.path)
+        book.close()
+    pg = source(tmp_path, "features", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["孔径", "SC", "塞规"]])])
+    batch = group(("测量系统分析评价", [target, other]), ("E12", [pg]))
+    baseline = clause_6(target, batch).proof
+    assert baseline.status == "UNABLE"
+    frame = visual_frame(ExcelRange(sheet="Kappa", start="A1", end="F80" if gap == "large" else "B4"), version="people")
+    detail = visual_frame(ExcelRange(sheet="Kappa", start="A1", end="F3"), version="people")
+    frames = (frame, detail) if gap == "large" else (frame,)
+
+    def review(with_frames=frames, **changes):
+        facts = dict(coverage="complete", part_number="AB-4", appraiser_heading="评价者", gauge_names=[], measured_features=[])
+        addition = ImageReading(operation="StudyLayout", frames=with_frames, facts={**facts, **changes})
+        return inspect_original(clause_6.obligations, target, batch, preset_clause_text("UAES", "MSA:6"), baseline, (addition,))
+
+    if gap == "large":
+        assert review((detail,)) is None
+        assert review(part_number="AB-40") is None
+    elif gap:
+        assert review() is None
+        return
+    assert review(coverage="uncertain") is None
+    assert review(measured_features=["孔径"]) is None
+    assert review(appraiser_heading="不存在的评价者栏") is None
+    proof = review()
+    assert proof.status == "NG"
+    (defect,) = proof.proof_points()
+    assert frame in defect.sources
+    assert {s.locator.cell for s in defect.sources if s.file_version_id == "gauge"} == {"B2", "B3"}
+
+
 @pytest.mark.parametrize(("gauge", "extra", "expected"), [("千分尺", None, "NG"), ("塞规", None, "UNABLE"), ("千分尺", "%GRR", "UNABLE")])
 def test_exclusion_requires_an_identified_incompatible_study(tmp_path, gauge, extra, expected):
     from audit.checkers.uaes.U05.checker import clause_6
@@ -1414,6 +1640,18 @@ def test_plan_coverage_needs_every_gauge_site_before_declaring_a_missing_row(tmp
         assert {(s.locator.sheet, s.locator.cell) for s in defect.sources} >= {("甲", "C2"), ("乙", "C2"), ("控制计划", "B2")}
     else:
         assert not missing
+
+
+def test_unresolved_second_plan_cannot_prove_a_control_plan_gauge_is_missing(tmp_path):
+    head = ["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型"]
+    first = [head, [1, "PX-A", "卡尺", "G1", "步距", "GR&R"]]
+    other = [[*head[:2], "〔看不清〕", *head[3:]], [2, "PX-A", "千分尺", "G2", "厚度", "GR&R"]]
+    target = source(tmp_path, "msa", [("甲", first), ("乙", other)])
+    control = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], ["成型", "千分尺"]])])
+    result = clause_1(target, group(("控制计划", [control])))
+    assert result.status == "UNABLE"
+    assert any(p.point_id == "plan-table-headings" for p in found(result, UnreadGap))
+    assert not any(p.point_id == "control-plan-gauges" for p in found(result))
 
 
 def test_question_names_each_unclassified_control_plan_technique(tmp_path):

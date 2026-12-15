@@ -34,7 +34,7 @@ const textItem = { type: "message", id: "msg_1", role: "assistant", status: "com
 const writeItem = { type: "function_call", id: "fc_1", call_id: "call_1", name: "write",
   arguments: JSON.stringify({ path: "checker.py", content: '@clause("C1")\ndef check_clause(doc, batch): return None\n' }) };
 
-async function runFixture(t, handler, addressSpaceLimit = false, { workAgents = false, homeAgents = true } = {}) {
+async function runFixture(t, handler, addressSpaceLimit = false, { workAgents = false, homeAgents = true, effort = "low" } = {}) {
   const work = await mkdtemp(join(tmpdir(), "ppap-pi-test-"));
   t.after(() => rm(work, { recursive: true, force: true }));
   let calls = 0;
@@ -58,7 +58,7 @@ async function runFixture(t, handler, addressSpaceLimit = false, { workAgents = 
   await writeFile(join(work, "request.json"), JSON.stringify({
     home: join(work, "home"), prompt: join(work, "prompt.txt"), token: "test-grant-secret",
     base_url: `http://127.0.0.1:${server.address().port}/v1`, model: "test-model",
-    reasoning_effort: "low",
+    reasoning_effort: effort,
   }));
   const command = addressSpaceLimit ? "prlimit" : runner;
   const args = [...(addressSpaceLimit ? ["--as=1610612736", "--core=0", "--", runner] : []), join(work, "request.json")];
@@ -89,7 +89,7 @@ test("production launcher completes HTTP and file work under the 1536 MiB guest 
 });
 
 test("Pi SDK writes the actual file, settles, and counts cached input once", async (t) => {
-  const run = await runFixture(t, (response, calls) => respond(response, calls === 1 ? writeItem : textItem, calls));
+  const run = await runFixture(t, (response, calls) => respond(response, calls === 1 ? writeItem : textItem, calls), false, { effort: "xhigh" });
   assert.equal(run.code, 0);
   assert.equal(run.calls, 2);
   assert.equal(run.result.is_error, false);
@@ -99,12 +99,14 @@ test("Pi SDK writes the actual file, settles, and counts cached input once", asy
   assert.equal(run.result.completed_tool_calls, 1);
   assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def check_clause/);
   assert.equal(run.bodies[0].model, "test-model");
+  assert.deepEqual(run.bodies.map((body) => body.reasoning.effort), ["xhigh", "xhigh"]);
   assert.ok(run.events.filter((event) => event.type === "message_end").every((event) => !("cost" in event.message.usage)));
 });
 
 test("A completed stage without provider token usage is still a success", async (t) => {
   const run = await runFixture(t, (response, calls) => respond(response, calls === 1 ? writeItem : textItem, calls, "completed", false));
   assert.equal(run.code, 0);
+  assert.equal(run.bodies[0].reasoning.effort, "low");
   assert.equal(run.result.is_error, false);
   assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def check_clause/);
 });
@@ -112,11 +114,13 @@ test("A completed stage without provider token usage is still a success", async 
 test("A transient provider failure is retried a bounded number of times, then fails", async (t) => {
   const run = await runFixture(t, (response) => {
     response.writeHead(503, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ error: { message: "unavailable" } }));
+    response.end(JSON.stringify({ error: { message: "unavailable: private provider detail" } }));
   });
   assert.equal(run.calls, 3);
   assert.equal(run.code, 1);
   assert.equal(run.result.is_error, true);
+  assert.equal(run.result.stop_reason, "error");
+  assert.ok(!JSON.stringify(run.events).includes("private provider detail"));
 });
 
 test("A retried provider failure can still complete the stage", async (t) => {
@@ -134,10 +138,13 @@ test("A retried provider failure can still complete the stage", async (t) => {
 });
 
 test("Pi cannot report success for truncated output", async (t) => {
-  const run = await runFixture(t, (response, calls) => respond(response, textItem, calls, "incomplete"));
+  const truncated = { ...textItem, content: [{ ...textItem.content[0], text: "partial review text" }] };
+  const run = await runFixture(t, (response, calls) => respond(response, truncated, calls, "incomplete"));
   assert.equal(run.calls, 1);
   assert.equal(run.code, 1);
   assert.equal(run.result.is_error, true);
+  assert.equal(run.result.stop_reason, "length");
+  assert.ok(!JSON.stringify(run.events).includes("partial review text"));
 });
 
 test("Pi loads the shipped AGENTS.md and skills natively and names them", async (t) => {
@@ -154,6 +161,8 @@ test("A context file in the work directory is never loaded: the stage fails befo
   assert.equal(run.calls, 0);
   assert.equal(run.code, 1);
   assert.equal(run.result.is_error, true);
+  assert.equal(run.result.stop_reason, "sdk_exception");
+  assert.ok(!JSON.stringify(run.events).includes("Unexpected Pi context files"));
 });
 
 test("Without the shipped AGENTS.md the stage fails before any model call", async (t) => {

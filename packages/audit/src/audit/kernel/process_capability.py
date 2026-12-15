@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
+from typing import Literal
 
 from audit.checker_lib.uaes.capability import (
     _EMPTY,
@@ -18,6 +19,7 @@ from audit.checker_lib.uaes.capability import (
     REPORT_LAYOUTS,
     Report,
     ReportTableReads,
+    StudyRegion,
     _placed,
     column_rows,
     counted_fields,
@@ -34,12 +36,13 @@ from audit.checker_lib.uaes.materials import drawing_identity as drawing_identit
 from audit.checker_lib.uaes.materials import layout_id, untyped_drawings
 from audit.checker_lib.uaes.process_capability_rules import _MIN_READINGS, _STATISTICS
 from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, MEASURED_FIELDS, PLAN_SECTION, SUMMARY_FIELDS, SUMMARY_SECTION
+from audit.clause_execution import active_clause
 from audit.contracts import AuditInput
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.kernel.table_receipts import observed_conflict, table_met, table_not_applicable, table_proof, table_supplied, table_unread
 from audit.kernel.table_receipts import table_gap as _gap
-from audit.models import EvidenceSource
+from audit.models import EvidenceSource, ExcelCell, ModelObservation, NormalizedBox
 from audit.proofs import (
     BoundsCriterion,
     ClauseProof,
@@ -52,16 +55,19 @@ from audit.proofs import (
     ReadScope,
     RelationCheckpoint,
     ResultsOrPlan,
+    TableHeader,
     Undetermined,
     Violated,
     observed_defect,
     proof_all,
 )
+from audit.tools import survey
 from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
 from audit.tools.audit_ir import Read, Unread, check_scalar
-from audit.tools.batch import original_name, related_files
+from audit.tools.batch import kind_matches, original_name, related_files, unidentified_files
 from audit.tools.compare import all_of, any_of, compact, inline_field_value, missing
 from audit.tools.quantity_ir import TextAt, format_amount, parse_spec
+from audit.tools.read import worksheets
 from audit.tools.records import single
 from audit.tools.table_layout import strict_section
 
@@ -173,9 +179,8 @@ def count_reminders(read: ReportTableReads, reports) -> list[str]:
 
 
 def explicit_minimum_value(read: ReportTableReads, requirement: PerformanceLimit) -> ClauseProof:
-    ctx = read.scope
     reminders_here: list[str] = []
-    reports = read.indexed_reports(ctx)
+    reports = read.indexed_reports(read.scope)
     parts = [_metric_proof(read, report, field, limit) for report in reports for field, limit in requirement.fields.items()]
     for report in reports:
         # The sample size is PCE:1's count; this clause sets none of its own and only reminds where the
@@ -185,11 +190,6 @@ def explicit_minimum_value(read: ReportTableReads, requirement: PerformanceLimit
             count = f"最多{readings}" if report.bounded else str(readings)
             reminders_here.append(f"提醒：{report.where}规定样本数125与实际读数{count}不符")
     reminders = count_reminders(read, reports)
-    if not read.pdf:
-        located = {str(report.where) for report in reports}
-        for ws in ctx.workbook.worksheets:
-            if ws.sheet_state == "visible" and f"“{ws.title}”" not in located and "能力认证报告" in compact(ws.title):
-                parts.append(ClauseProof(outcomes=(_gap(f"{ws.title}/Ppk/unread", "相关页的Ppk", f"另有“{ws.title}”研究页，尚未核实其Ppk。"),)))
     if read.unreadable_pdf():
         parts.append(ClauseProof(outcomes=(_gap("ppk-unobserved", "相关页的Ppk", "另有未读页面，其Ppk未核实。"),)))
     return _report_proof(read, parts, reminders[:3] + reminders_here[:3])
@@ -203,7 +203,7 @@ def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tup
         name_of_source = f"《{original_name(item)}》"
         try:
             with read.reading(item, PLAN_LAYOUTS, ("PGQP1",)):
-                for sheet in read.sheets():
+                for sheet in worksheets(read.scope):
                     if compact(sheet.title) != "pgqp1":
                         continue
                     for name, key, cell in target_table_rows(read, sheet, SUMMARY_SECTION, ("tCpk", "tPpk")):
@@ -268,29 +268,126 @@ def row_targets_or_plan(read: ReportTableReads, requirement: ResultsOrPlan) -> C
     return table_proof(read, outcomes, notes)
 
 
+class CharacteristicRow(ModelObservation):
+    bbox: NormalizedBox
+    characteristic: str
+    heading: str
+
+
+class StudyObstruction(ModelObservation):
+    kind: Literal["clipped_cell", "graphic", "table", "unknown"]
+    fragment: str
+
+
+class StudySheetLayout(ModelObservation):
+    statistics: Literal["one_characteristic", "multiple", "unclear"]
+    characteristic_rows: list[CharacteristicRow]
+    unread: list[StudyObstruction]
+
+
+def _native_study_only(region: StudyRegion) -> bool:
+    """A plot is not a second table. Ambiguous graphics or table headings require a separate read."""
+    if region.graphic_labels is None:
+        return False
+    if any(re.search(r"[cp]pk", compact(label)) for label in region.graphic_labels):
+        return False
+    titles = r"目录|目次|汇总|contents|特性名称|特性清单|characteristic|反应计划|[cp]pk(?:目标|结果|实测)"
+    return not any(compact(label) in _NAME or re.search(titles, compact(label)) for label in (*region.text.splitlines(), *region.graphic_labels))
+
+
+def _directory_check(read: ReportTableReads) -> PointOutcome:
+    sites: tuple[EvidenceSource, ...] = ()
+    if not read.pdf and read.scope.workbook is not None:
+        if any(table.get("visual_evidence") for table in read.doc.snapshot["tables"]):
+            regions = read.study_regions()
+            if regions and all(_native_study_only(region) for region in regions.values()):
+                sites = tuple(region.original for region in regions.values())
+        else:
+            sites = read.inventory()
+    if not sites:
+        return _gap("directory-unread", "过程能力报告的目录", "原件目录未能完整定位，不能确定是否缺页。", read.searched_sources())
+    read.facts.reads.include(sites)
+    return observed_defect("directory-page", "过程能力分析报告包含目录页", "过程能力报告没有目录页。", DIRECTORY_PAGE, sites)
+
+
+def _summary_inventory(read: ReportTableReads) -> list[PointOutcome]:
+    # A complete cell inventory alone says nothing about a table drawn on top.
+    graphics = not read.pdf and any(table.get("visual_evidence") for table in read.doc.snapshot["tables"])
+    sites = [] if graphics else list(read.inventory())
+    regions = read.study_regions() if graphics else {}
+    if not sites and not regions:
+        return [_gap("summary-search", "能力值汇总清单", "原件的表格或图形未能完整读取，尚不能确认是否含能力值汇总清单。", read.searched_sources())]
+    gaps: list[PointOutcome] = []
+    for title, region in regions.items():
+        if _native_study_only(region):
+            sites.append(region.original)
+            continue
+        positions = "、".join(f"{role} 在 {cell}" for role, cell in region.statistics)
+        view = survey.read_sheet(
+            read.doc,
+            title,
+            region.area,
+            f"只识别版式。整表单元格已读取，纵向统计位于{positions}。图中范围 {region.area}，原生图层位置为{'、'.join(region.graphics) or '无'}。"
+            "检查各图层、表格和边缘。statistics 记录图表围绕一个特性、多个特性或不清。"
+            "characteristic_rows 逐行抄出横向表格里同一行的特性标识、Cpk 或 Ppk 目标或结果的列头及整图位置 bbox（0..1000 左上右下）。"
+            "包括目录、单行、单指数，无此行填 []。纵向统计、规格公差、测量子组和图表曲线不属于这种行。"
+            "unread 逐处记录版式无法辨认的图形、疑似表格或不明遮挡。单元格截断用 clipped_cell 并抄连续原文。"
+            "能辨明版式时不必读曲线刻度、数据点、控件状态或装饰小字。图内另有表格仍逐行抄录，无法分辨就列入 unread。",
+            StudySheetLayout,
+        )
+        sources = (region.original, view[1]) if view else (region.original,)
+        sites.extend(sources)
+        if not view:
+            reason = "图形尚未核对"
+        elif view[0].characteristic_rows:
+            reason = "疑有按特性逐行列出的能力值，需核对表头、目标及结果"
+        elif view[0].statistics != "one_characteristic":
+            reason = "无法确认统计区仅记录一项特性"
+        elif any(area.kind != "clipped_cell" or not survey.has_anchor(area.fragment, region.text) for area in view[0].unread):
+            reason = "仍有遮挡或截断的内容未能核实"
+        else:
+            continue
+        gaps.append(_gap(f"summary-sheet:{title}", "能力值汇总清单", f"工作表「{title}」{region.area} {reason}，不能确认是否有汇总清单。", sources))
+    read.facts.reads.include(tuple(sites))
+    return gaps or [observed_defect("summary-missing", "文件包含能力值汇总清单", "文件中没有能力值汇总清单。", SUMMARY_REQUIRED, sites)]
+
+
 def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], notes: list[str], requirement: ResultsOrPlan) -> str:
     """The rows' defects and open readings go to ``outcomes``; the summary a passing list earns is returned."""
     ctx = read.scope
-    low_rows = unwritten_rows = covered_without_threshold = 0
-    opens = []
+    low_rows = unwritten_rows = covered_without_comparison = 0
+    opens: list[Undetermined] = []
     saw_summary = False
     if ctx.workbook is None:
         outcomes.append(_gap("summary-unread", "能力值汇总清单", "原件汇总清单未能读出。"))
         return ""
-    for sheet in read.sheets():
+    for sheet in worksheets(ctx):
         ws = sheet.ws
         # Four target/result columns themselves establish a summary, independent of its title.
-        table = declared_header(sheet, SUMMARY_SECTION, "name", "Cpk", "Ppk")
+        try:
+            table = declared_header(sheet, SUMMARY_SECTION, "name", "Cpk", "Ppk") or declared_header(sheet, SUMMARY_SECTION, "name", "Ppk") or declared_header(sheet, SUMMARY_SECTION, "name", "Cpk")
+        except ReadAbort as stop:
+            if not stop.unread:
+                raise
+            opens.append(_gap("summary-open", "能力汇总的表头", stop.message))
+            continue
         if not table:
-            table = declared_header(sheet, SUMMARY_SECTION, "name", "Ppk") or declared_header(sheet, SUMMARY_SECTION, "name", "Cpk")
-            if not table:
-                if "汇总" in compact(ws.title):
-                    opens.append(f"“{ws.title}”疑似能力汇总，但未能核实结果列")
-                continue
+            if "汇总" in compact(ws.title):
+                opens.append(_gap("summary-open", "能力汇总的表头", f"“{ws.title}”疑似能力汇总，但未能核实结果列。"))
+            continue
         saw_summary = True
         start, cols = table
         overrides, target_sources, target_gaps = target_overrides(read, read.identity(sheet, PART_LABELS))
-        rows = [r for r in range(start + 1, ws.max_row + 1) if (n := compact(ws.cell(r, cols["name"]).value)) not in _EMPTY and n not in _NAME]
+        candidates, unread = read.characteristic_rows(sheet, start, cols["name"])
+        rows = []
+        for r in candidates:
+            cell = ws.cell(r, cols["name"])
+            name = compact(cell.value)
+            if cell.data_type == "e" or (name in _EMPTY and unread(r, cell.column)):
+                site = read.facts.cite(sheet, r, cell.column)
+                opens.append(_gap(f"{ws.title}/{r}/name", "能力汇总的特性名称", f"{read.place(sheet, r, cell.column)}特性名称未能核实。", (site,)))
+            elif name not in _EMPTY | _NAME:
+                rows.append(r)
         # A reaction-plan or remark column the PDF conversion did not keep is read under its printed header (574's 备注).
         marks = {key: read.pdf_column_marks(sheet, start, cols, rows, SUMMARY_FIELDS[key]) for key in requirement.alternatives if key not in cols}
         # A completely read header without a CPK column: the list writes no CPK result on any row (m6 PCE-3 review).
@@ -308,8 +405,9 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                 if key in cols:
                     cell = ws.cell(r, cols[key])
                     record = read.facts.cite(sheet, r, cell.column)
-                    if cell.value is None and read.uncomputed(sheet, r, cell.column):
+                    if compact(cell.value) in _EMPTY and unread(r, cell.column):
                         pending_reaction = True
+                        reactions.append(record)
                         continue
                     written = cell.data_type != "e" and compact(cell.value) not in _EMPTY
                 elif (marked := marks.get(key)) is not None:
@@ -338,7 +436,7 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                 outcomes.append(observed_defect(f"{ws.title}/{r}/results-or-reaction", _ON_TARGET, seen, quote, (*operands, *row_evidence, *reactions)))
 
             # No CPK result is not a result at or above its target, whatever the target: the row is not on target.
-            cpk_blank = cpk_absent or ("Cpk" in cols and compact(raw.get("Cpk")) in {"", "/"} and not read.uncomputed(sheet, r, cols["Cpk"]))
+            cpk_blank = cpk_absent or ("Cpk" in cols and compact(raw.get("Cpk")) in {"", "/"} and not unread(r, cols["Cpk"]))
             if cpk_blank and planned is False:
                 operand = read.facts.cite(sheet, r, cols["Cpk"] if "Cpk" in cols else cols["name"])
                 failed_row(unwritten_cpk(at, raw["name"], cpk_absent), unwritten_cpk_seen(raw.get("Cpk"), cpk_absent), operand, hint=_CPK_HINT, named=not cpk_absent, quote=SUMMARY_CPK_BLANK)
@@ -348,9 +446,10 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                 # branch. Otherwise an incomplete higher-precedence source can
                 # neither establish default compliance nor disprove it.
                 if planned is not True:
-                    opens.append(f"{at}客户能力目标未核全：" + "；".join(dict.fromkeys(target_gaps)))
+                    reason = f"{at}客户能力目标未核全：" + "；".join(dict.fromkeys(target_gaps))
+                    opens.append(_gap(f"{ws.title}/{r}/target", "能力汇总的客户目标", reason, (identity, *reactions)))
                 else:
-                    covered_without_threshold += 1
+                    covered_without_comparison += 1
                     established()
                 continue
             below, unresolved = [], []
@@ -366,7 +465,7 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                 else:
                     stated = raw.get(target_key)
                     column = cols.get(target_key)
-                    if column is not None and (compact(stated) not in _EMPTY or (stated is None and read.uncomputed(sheet, r, column))):
+                    if column is not None and (compact(stated) not in _EMPTY or unread(r, column)):
                         row_evidence.append(read.facts.cite(sheet, r, column))
                         target = metric(stated, target=True)
                     else:
@@ -383,7 +482,7 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                         below.append((key, actual, target))
             # A blank Ppk result, or one that only writes "/", is left empty, not an unread value: with Cpk on
             # target and neither a reaction plan nor a remark on the row, the row fails.
-            ppk_blank = "Ppk" in cols and (raw.get("Ppk") is None or compact(raw.get("Ppk")) in {"", "/"}) and not read.uncomputed(sheet, r, cols["Ppk"])
+            ppk_blank = "Ppk" in cols and compact(raw.get("Ppk")) in {"", "/"} and not unread(r, cols["Ppk"])
             if ppk_blank and comparisons[0] is True and planned is False:
                 operand = read.facts.cite(sheet, r, cols["Ppk"])
                 failed_row(
@@ -406,27 +505,31 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                 low_rows += 1
             elif cpk_blank and row_state:
                 unwritten_rows += 1
+            elif unresolved and row_state:
+                covered_without_comparison += 1
             if row_state is True:
                 established()
             else:
-                if not unresolved:
-                    unresolved.append("反应计划或备注")
-                opens.append(f"{at}{'、'.join(unresolved)}目标或结果未能核实")
+                fields = [f"{key}目标或结果" for key in unresolved]
+                if pending_reaction:
+                    fields.append("反应计划或备注")
+                label = "、".join(fields)
+                opens.append(_gap(f"{ws.title}/{r}/results-or-reaction", label, f"{at}{label}未能核实。", (*row_evidence, *reactions)))
     if opens:
-        outcomes.extend(_gap("summary-open", "能力汇总的目标或结果", text + "，不能按达标处理") for text in opens)
+        outcomes.extend(opens)
         return ""
     if not saw_summary:
         if read.unreadable_pdf() or (read.pdf and read.pdf_mentions("汇总")):
             outcomes.append(_gap("summary-pdf", "PDF汇总清单", "PDF汇总清单结构未能完整读取。"))
         else:
-            outcomes.append(observed_defect("summary-missing", "文件包含能力值汇总清单", "文件中没有能力值汇总清单。", SUMMARY_REQUIRED, read.inventory()))
+            outcomes.extend(_summary_inventory(read))
         return ""
     checked = len(outcomes)
     if not checked:
         outcomes.append(_gap("summary-rows", "能力汇总的特性行", "能力汇总没有可确认的特性行。"))
         return ""
-    if covered_without_threshold:
-        return f"能力汇总共核对{checked}行；其中{covered_without_threshold}行客户目标未核全，但已有反应计划或备注。其他行达到目标或已有反应计划。"
+    if covered_without_comparison:
+        return f"能力汇总共核对{checked}行，其中{covered_without_comparison}行结果或目标未核全，但已有反应计划或备注。其他行达到目标或已有反应计划。"
     if low_rows or unwritten_rows:
         counted = "、".join(part for part in (f"{low_rows}行低于目标" if low_rows else "", f"{unwritten_rows}行未写CPK结果" if unwritten_rows else "") if part)
         return f"能力汇总共核对{checked}行，{counted}，均有反应计划或备注。"
@@ -618,24 +721,25 @@ class DirectorySources:
 def directory_sources(read: ReportTableReads, *, process_only: bool) -> DirectorySources | ClauseProof:
     ctx = read.scope
     plans = read.batch_files(_PGQP1)
-    if not plans and read.unavailable(_PGQP1):
-        return table_unread(read, "pgqp1-unavailable", "采购件质量计划", "同批有未能读取的资料，尚不能确认是否已提交采购件质量计划。")
+    # Presence of a directory and submission of PGQP1 are independent. Matching requires both.
+    points: list[PointOutcome] = []
+    try:
+        own = read.directory(ctx)
+    except ReadAbort as stop:
+        if stop.decision != Decision.UNABLE:
+            raise
+        own = None
+        points.append(_gap("directory-unread", "过程能力报告的目录", stop.message, read.searched_sources()))
+    if not own and not points:
+        points.append(_directory_check(read))
     if not plans:
-        # None of the type is in the batch: one PGQP1 is missing whichever part is submitted, as every clause needing
-        # it says; a part number is named only when PGQP1s are there but none is this part's (below). The report's own
-        # directory is still read first, as before: what it reads and how it fails are this clause's.
-        try:
-            read.directory(ctx)
-        except ReadAbort as stop:
-            if stop.decision != Decision.UNABLE:
-                raise
+        if read.unavailable(_PGQP1):
+            points.append(_gap("pgqp1-unavailable", "采购件质量计划", "同批有未能读取的资料，尚不能确认是否已提交采购件质量计划。"))
+            return table_proof(read, points)
         read.need("采购件质量计划（PGQP1）")
-        return table_supplied(read, [], ("同批次没有《采购件质量计划》独立文件（整份未交）",))
-    own = read.directory(ctx)
+        return table_supplied(read, points, ("同批次没有《采购件质量计划》独立文件（整份未交）",))
     if not own:
-        if read.pdf or read.scope.workbook is None:
-            return table_unread(read, "directory-unread", "过程能力报告的目录", "原件目录未能完整定位，不能确定是否缺页。")
-        return table_proof(read, [observed_defect("directory-page", "过程能力分析报告包含目录页", "过程能力报告没有目录页。", DIRECTORY_PAGE, read.inventory())])
+        return table_proof(read, points)
     part, family, local = own
     if not part:
         return table_unread(read, "directory-part", "报告目录的零件号", "报告目录未能唯一确定零件号码。")
@@ -668,10 +772,9 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
         source = f"《{original_name(item)}》"
         try:
             with read.reading(item, PLAN_LAYOUTS, ("PGQP1",)):
-                for ws in ctx.workbook.worksheets:
-                    if compact(ws.title) != "pgqp1":
+                for sheet in worksheets(ctx):
+                    if compact(sheet.title) != "pgqp1":
                         continue
-                    sheet = Sheet(ctx, ws)
                     p = read.identity(sheet, PART_LABELS)
                     if not p:
                         scope_gaps.append(f"{source}PGQP1零件号未能唯一读取")
@@ -683,7 +786,7 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
                     expected, exhaustive = expected_rows(sheet, process_only=process_only)
                     plan_sheet = sheet
                     for position, _category in expected.values():
-                        cell = ws[position]
+                        cell = sheet.ws[position]
                         read.cite(sheet, cell.row, cell.column)
         except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
@@ -704,6 +807,8 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
     if absent:
         if absent <= scoped.possible or scoped.wholly_unread:
             outcomes: list[PointOutcome] = [_gap("directory-merge", "同套报告的目录", "目录尚缺条目，但同批报告分册的归属未核实，不能确认合并范围。")]
+        elif not scoped.directory_scopes:
+            outcomes = [_gap("directory-search", "目录特性名称", "目录名称列未能完整核实，不能确定是否漏列。", read.searched_sources())]
         else:
             lacking = [name for name in scoped.expected if name in absent - scoped.possible]
             outcomes = []
@@ -724,7 +829,7 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
                         f"过程能力分析报告目录按PGQP1写的名称列出“{written[name]}”",
                         f"目录没有列出“{written[name]}”",
                         quote,
-                        (required, *scoped.directory_scopes) if scoped.directory_scopes else (),
+                        (required, *scoped.directory_scopes),
                     )
                 )
             listed = "、".join(f"{scoped.expected[name][0]}“{written[name]}”" for name in lacking[:5]) + (f"等{len(lacking)}项" if len(lacking) > 5 else "")
@@ -767,11 +872,28 @@ def complete_key_agreement(read: ReportTableReads, requirement: DrawingCoverage)
     drawings: list[AuditInput] = []
     unresolved: list[str] = []
     read_pages: dict[str, list] = {}
+    run = active_clause.get()
+    recovered: set[str] = set()
     if group is not None:
         if read.unavailable(*requirement.document_types):
             unresolved.append("同批次有无法读取的原件，尚不能排除其中有图纸")
         drawings.extend(related_files(group, read.target.audit_id, requirement.document_types, customer="UAES"))
-        classified, pending = untyped_drawings(group, read.target.audit_id, read_image=read.transcribe, witness=read.facts.reads.record, cache={})
+        if run and run.inspect_tables:
+            # Unknown spreadsheets have no PDF title block. Only an explicit declaration
+            # of the full feature table can nominate one; unrelated frozen roles stay out.
+            eligible = {item.audit_id for item in unidentified_files(group, read.target.audit_id)}
+            eligible.update(item.audit_id for kind, files in group.by_doc_type.items() if kind_matches(kind, requirement.document_types, customer="UAES") for item in files)
+            eligible.difference_update([read.target.audit_id, *(file.audit_id for file in drawings)])
+            titles = {compact(title) for title in ctx.resource.sheets[DRAWING_TABLE].include_keywords}
+            for key, item in group.by_audit_id.items():
+                if key not in eligible or not read.is_table(item, formats=frozenset({".xlsx"})):
+                    continue
+                with read.reading(item, REPORT_LAYOUTS):
+                    tab = read.drawing_sheet()
+                    if tab and compact(tab.title) in titles:
+                        recovered.add(key)
+                        drawings.append(item)
+        classified, pending = untyped_drawings(group, read.target.audit_id, read_image=read.transcribe, witness=read.facts.reads.record, cache={}, known_tables=frozenset(recovered))
         for item, pages in classified:
             drawings.append(item)
             read_pages[item.audit_id] = pages
@@ -811,7 +933,7 @@ def complete_key_agreement(read: ReportTableReads, requirement: DrawingCoverage)
     studies = read.report_studies(ctx, inventory_gaps=inventory_gaps)
     inventory = read.inventory()
     with read.reading(drawings[0], REPORT_LAYOUTS):
-        sheet = single(read.sheets())
+        sheet = read.drawing_sheet()
         if sheet is None:
             return table_unread(read, "drawing-table", "图纸的特殊特性标注表", "图纸未能识别为完整的特殊特性标注表。")
         # Without a part-number field, the drawing's 图号 states its part number (identity.drawing_parts).
@@ -834,6 +956,9 @@ def complete_key_agreement(read: ReportTableReads, requirement: DrawingCoverage)
         titles = {compact(title) for title in ctx.resource.sheets[DRAWING_TABLE].include_keywords}
         if compact(sheet.title) not in titles and not any(compact(cell.value()) in titles for cell in sheet.scan_non_empty(row_min=1, row_max=header_row, col_min=1, col_max=sheet.ws.max_column)):
             return table_unread(read, "drawing-declared", "图纸的特殊特性标注表", "图纸原件未声明可逐项核对的全量特殊特性标注表。")
+        if run and drawings[0].audit_id in recovered:
+            anchor = sheet.ws.cell(header_row, columns["图纸:name"].header_col)
+            run.table_headers.append(TableHeader(file_version_id=drawings[0].audit_id, key=ExcelCell(sheet=sheet.title, cell=anchor.coordinate)))
         incomplete, count = list(unresolved), 0
         outcomes: list[PointOutcome] = []
         relations: list[RelationCheckpoint] = []

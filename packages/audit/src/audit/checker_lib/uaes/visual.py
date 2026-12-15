@@ -6,17 +6,18 @@ import re
 import unicodedata
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
-from typing import Any, TypeVar, overload
+from typing import Any, NamedTuple, TypeVar, overload
 
 from documents.excel.emf import placed_inscriptions
+from documents.excel.visual import cells_only_workbook
 from documents.original import Original
 from documents.table.address import ref
 
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.clauses import ClauseReadError, read_failure
-from audit.contracts import AuditInput
+from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import unable as unread_field
-from audit.models import Locator, ModelObservation, PdfPage
+from audit.models import ExcelSheet, Locator, ModelObservation, PdfPage
 from audit.tools.visual import Presence, read_visual_fields, visual_frame
 
 
@@ -28,32 +29,52 @@ def controlled_label(text: str) -> bool:
     return "受控" in compact or "encontrol" in compact or bool(re.search(r"\bcontrolled\b", label))
 
 
-def controlled_stamp(doc: Original, item: AuditInput, reads: OriginalReads) -> tuple[Presence, str]:
+class StampReading(NamedTuple):
+    state: Presence
+    observation: str
+    sources: tuple[EvidenceSource, ...]
+
+
+def controlled_stamp(doc: Original, item: AuditInput, reads: OriginalReads, *, field: str = "controlled_stamp", verify_illegible: bool = True) -> StampReading:
     """Check for a placed stamp inscription or a visual witness. Only an inspected, illegible mark can fail for illegibility."""
     try:
+        if cells_only_workbook(doc.path):
+            sheets = doc.snapshot["tables"]
+            if sheets and all(not sheet.get("visual_evidence") for sheet in sheets):
+                sources = tuple(reads.record(ExcelSheet(sheet=sheet["id"]), "") for sheet in sheets)
+                return StampReading("absent", f"已核对全部{len(sheets)}张工作表，原件没有可承载印章的图形或图片。", sources)
         for table, visual, text in placed_inscriptions(doc.path, doc.snapshot):
             area = visual.get("range") or visual.get("bounds") or ([visual["from"]["row"], visual["from"]["column"]] * 2 if "from" in visual else None)
             legend = "".join(unicodedata.normalize("NFKC", text).split()).casefold()
             if legend in {"受控", "controlled"} and area:
                 first_row, first_column, last_row, last_column = area
-                reads.record({"kind": "xlsx_range", "sheet": table["id"], "start": ref(first_row, first_column), "end": ref(last_row, last_column)}, text, visual=True)
-                return "present", "原件中盖有受控章（图片内文字“" + text.strip() + "”）。"
+                source = reads.record({"kind": "xlsx_range", "sheet": table["id"], "start": ref(first_row, first_column), "end": ref(last_row, last_column)}, text, visual=True)
+                return StampReading("present", "原件中盖有受控章（图片内文字“" + text.strip() + "”）。", (source,))
     except Exception as exc:
         raise ClauseReadError("原件读取失败，尚未取得业务结论。", reads.evidence, checks_performed=len(reads.sources), priority="P1") from exc
-    fields = {"controlled_stamp": "原件中存在真实的受控印迹。非受控、不受控等否定印文不是受控章；只有“受控章/受控/盖章处”标签或空白栏也不算。"}
-    reading, error = read_visual_fields(item, fields, native=False, existential_fields=("controlled_stamp",))
-    reads.include_visual(reading)
-    if error:
-        if error.status == "ERR":
+
+    def observe(field: str, description: str) -> Presence:
+        reading, error = read_visual_fields(item, {field: description}, native=False, existential_fields=(field,))
+        reads.include_visual(reading)
+        if error and error.status == "ERR":
             raise ClauseReadError(error.message, reads.evidence, checks_performed=len(reads.sources), priority="P1")
-        return "unknown", error.message
-    state = reading.state("controlled_stamp")
-    return state, {
+        return "unknown" if error else reading.state(field)
+
+    state = observe(field, "原件中存在真实的受控印迹。非受控、不受控等否定印文、打印标签或空白栏不算。疑似盖印但字迹无法辨认或未看全时填 null。")
+    if state == "unreadable":
+        # An incomplete view does not prove that an actual seal is illegible.
+        detail = "能明确定位到实际或疑似盖印图形，且章内文字或受控标识确实不可辨。只有页面模糊、未能确定有盖印时填 null。"
+        if not verify_illegible or observe("illegible_imprint", detail) != "present":
+            state = "unknown"
+    observation = {
         "present": "已从原件核实受控章。",
         "absent": "原件没有受控章。",
         "unreadable": "原件上的受控章无法辨识，需人工复核。",
         "unknown": "检查程序未能核实受控章，需人工复核。",
     }[state]
+    if state == "unreadable":
+        return StampReading(state, observation, reads.witnesses("illegible_imprint", True))
+    return StampReading(state, observation, reads.witnesses(field, state == "present") if state != "unknown" else ())
 
 
 _Reading = TypeVar("_Reading", bound=ModelObservation)

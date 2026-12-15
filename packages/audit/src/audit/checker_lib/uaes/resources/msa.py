@@ -14,11 +14,9 @@ PLAN_COLUMNS = {
     "特性名称": ("测量项目", "测量参数", "测量特性", "特性名称", "检验项目", "inspectionitem"),
     "量具名称": ("量具名称", "测量工具名称", "测量设备名称", "工具名称", "设备名称", "gaugename", "gagename"),
     "量具编号": ("量具编号", "工具编号", "测量设备编号", "设备编号", "设备代码", "量具代码", "gaugeno", "gageno"),
+    "量具类型": ("量具类型", "gaugetype"),
     "计划分析类型": ("计划分析类型", "分析类型", "分析方法", "研究类型", "msa类型", "分析项目", "评价方法", "evaluatedmethod"),
 }
-
-# A plan column declaring each gauge 计量型 or 计数型 ("量具类型（计量型或计数型）/Gauge Type (variable or attribute)").
-PLAN_GAUGE_TYPE = ("量具类型", "gaugetype")
 
 # Unlike plan scope (which may be a model or project name), an identity match requires a part-number field.
 PART_NUMBER_FIELDS = ("零件号", "件号", "零件代号", "零件编号", "零件号码", "Part No.", "Part No", "Part No/零件号", "Part Number", "Product number")

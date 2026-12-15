@@ -597,6 +597,9 @@ def test_n17_seal_and_signature_are_not_invented_for_a_workbook_without_pictures
     [
         (0, {"delivery": [["尺寸报告", None], ["备注", None]]}, "NG"),
         (0, {"delivery": [["零件认证相关", None], ["备注", None]]}, "NG"),
+        (0, {"delivery": [["项目", "附件"], ["备注", None]]}, "NG"),
+        (0, {"delivery": [["尺寸报告", "/"], ["=A1", "备注"]]}, "UNABLE"),
+        (0, {"delivery": [["尺寸报告", "/"], ["项目", "=B3"]]}, "UNABLE"),
         (0, {"delivery": [["尺寸报告", "NA"], ["备注", None]]}, "PASS"),
         (1, {"weight_format": "General"}, "NG"),
         (1, {"values": {"重量(kg)": "0.12345kg"}}, "NG"),

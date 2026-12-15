@@ -17,15 +17,20 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import os
 import pickle
 import re
 import subprocess
 import tempfile
+import threading
 import zipfile
+from collections.abc import Iterator
+from concurrent.futures import Executor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -129,14 +134,28 @@ class Sheet:
     # Formula cells that carry no cached value: their value is unknown, not blank.
     formulas: dict[tuple[int, int], str] = field(default_factory=dict)
     hidden: bool = False
+    comments: dict[tuple[int, int], str] = field(default_factory=dict)
+    rich_cells: frozenset[tuple[int, int]] = frozenset()
+
+    def occupied(self, anchor: tuple[int, int]) -> bool:
+        return anchor in self.values or anchor in self.formulas or anchor in self.rich_cells
+
+    def _occupied(self) -> Iterator[tuple[int, int]]:
+        yield from self.values
+        yield from self.formulas
+        yield from self.comments
+        yield from self.rich_cells
+        for r1, c1, r2, c2 in self.merged:
+            if self.occupied((r1, c1)):
+                yield r2, c2
 
     @cached_property
     def rows(self) -> int:
-        return max((row for row, _ in [*self.values, *self.formulas]), default=0)
+        return max((row for row, _ in self._occupied()), default=0)
 
     @cached_property
     def columns(self) -> int:
-        return max((column for _, column in [*self.values, *self.formulas]), default=0)
+        return max((column for _, column in self._occupied()), default=0)
 
     def anchor(self, row: int, column: int) -> tuple[int, int]:
         for r1, c1, r2, c2 in self.merged:
@@ -144,8 +163,36 @@ class Sheet:
                 return r1, c1
         return row, column
 
-    def text(self, row: int, column: int) -> str:
-        return shown(self.values.get(self.anchor(row, column)))
+    def text(self, row: int, column: int) -> str | None:
+        anchor = self.anchor(row, column)
+        return None if anchor in self.rich_cells else shown(self.values.get(anchor))
+
+
+def _separate_rich_values(path: Path, sheets: list[Sheet]) -> None:
+    """Excel stores a compatibility error for embedded values. A metadata index is not a media filename."""
+    candidates = {sheet.name: sheet for sheet in sheets if "#VALUE!" in sheet.values.values()}
+    if not candidates:
+        return
+    with zipfile.ZipFile(path) as archive:
+        parts = _relationships(archive, "xl/workbook.xml")
+        for tab in ET.fromstring(archive.read("xl/workbook.xml")).iter(f"{_MAIN}sheet"):
+            sheet = candidates.get(tab.get("name", ""))
+            if sheet is None:
+                continue
+            _, part = parts[tab.attrib[f"{_R}id"]]
+            row_number = 0
+            rich = set()
+            for row in ET.fromstring(archive.read(part)).iter(f"{_MAIN}row"):
+                row_number = int(row.get("r") or row_number + 1)
+                previous = ""
+                for cell in row.iterfind(f"{_MAIN}c"):
+                    previous = cell.get("r") or cell_name(row_number, parse_cell(previous)[1] + 1 if previous else 1)
+                    if cell.get("vm", "0") == "0" or cell.get("t") != "e" or cell.findtext(f"{_MAIN}v") != "#VALUE!" or cell.find(f"{_MAIN}f") is not None:
+                        continue
+                    key = parse_cell(previous)
+                    sheet.values.pop(key, None)
+                    rich.add(key)
+            sheet.rich_cells = frozenset(rich)
 
 
 def _xlsx_sheets(path: Path) -> list[Sheet]:
@@ -156,10 +203,16 @@ def _xlsx_sheets(path: Path) -> list[Sheet]:
     sheets = []
     for sheet in cached.worksheets:
         # _cells holds only the cells the file stores, so a sheet formatted to a million rows stays cheap.
-        values = {key: cell.value for key, cell in sheet._cells.items() if cell.value not in (None, "")}
+        values, comments = {}, {}
+        for key, cell in sheet._cells.items():
+            if cell.value not in (None, ""):
+                values[key] = cell.value
+            if cell.comment and cell.comment.text:
+                comments[key] = cell.comment.text
         formulas = {key: str(getattr(cell.value, "text", cell.value)) for key, cell in raw[sheet.title]._cells.items() if cell.data_type == "f" and key not in values}
         merged = [(area.min_row, area.min_col, area.max_row, area.max_col) for area in sheet.merged_cells.ranges]
-        sheets.append(Sheet(sheet.title, values, merged, formulas, sheet.sheet_state != "visible"))
+        sheets.append(Sheet(sheet.title, values, merged, formulas, sheet.sheet_state != "visible", comments))
+    _separate_rich_values(path, sheets)
     return sheets
 
 
@@ -191,7 +244,8 @@ def _xls_sheets(path: Path) -> list[Sheet]:
                     value = f"#错误({value})"
                 values[(row + 1, column + 1)] = value
         merged = [(r1 + 1, c1 + 1, r2, c2) for r1, r2, c1, c2 in getattr(sheet, "merged_cells", [])]
-        sheets.append(Sheet(sheet.name, values, merged, hidden=bool(getattr(sheet, "visibility", 0))))
+        comments = {(r + 1, c + 1): note.text for (r, c), note in sheet.cell_note_map.items() if note.text}
+        sheets.append(Sheet(sheet.name, values, merged, hidden=bool(getattr(sheet, "visibility", 0)), comments=comments))
     return sheets
 
 
@@ -402,6 +456,18 @@ def _workbook_controls(path: Path) -> list[dict[str, Any]]:
     return found
 
 
+# MuPDF shares native state within a process. Keep opening, reading and closing in the same critical section.
+_pdf_lock = threading.Lock()
+
+
+@contextmanager
+def _pdf(path: Path) -> Iterator[Any]:
+    import fitz
+
+    with _pdf_lock, fitz.open(path) as document:
+        yield document
+
+
 class Original:
     """One frozen original. ``scratch`` holds what is derived from it; the original is never written."""
 
@@ -413,7 +479,7 @@ class Original:
         self.scratch = Path(scratch) / ".derived" / self.path.name
         self._tables: dict[int, list[dict[str, Any]]] = {}
         self._pictures: dict[int, list[dict[str, Any]]] = {}
-        self._sheet_pages: dict[tuple[str, str], Any] = {}
+        self._sheet_pages: dict[tuple[str, str], tuple[Path, int]] = {}
 
     @cached_property
     def sha256(self) -> str:
@@ -444,7 +510,7 @@ class Original:
             page = int(rest)
             locator: dict[str, Any] = {"kind": "pdf_page", "page": page}
             if region := parse_clip(clip):
-                box = self._pdf[page - 1].rect
+                box = self.page_rect(page)
                 locator["region"] = [box.x0 + region[0] * box.width, box.y0 + region[1] * box.height, box.x0 + region[2] * box.width, box.y0 + region[3] * box.height]
             return locator
         if head == "image" and self.suffix == ".pdf":
@@ -465,7 +531,11 @@ class Original:
         kept = self.scratch / f"cells-{stat.st_size}-{stat.st_mtime_ns}.pickle"
         try:
             with kept.open("rb") as stream:
-                return list(pickle.load(stream))
+                sheets = list(pickle.load(stream))
+                if all(hasattr(sheet, "comments") for sheet in sheets):
+                    if self.suffix != ".xls" and any("rich_cells" not in vars(sheet) for sheet in sheets):
+                        _separate_rich_values(self.path, sheets)
+                    return sheets
         except (OSError, pickle.PickleError, EOFError, AttributeError, ValueError):
             pass
         try:
@@ -511,23 +581,31 @@ class Original:
     # Pages
 
     @cached_property
-    def _pdf(self) -> Any:
-        import fitz
-
+    def _pdf_path(self) -> Path:
         if self.suffix == ".pdf":
-            return fitz.open(self.path)
+            return self.path
         if self.suffix in IMAGES:
             raise Unreadable(f"{self.path.name} 是图片，没有页")
-        return fitz.open(convert(self.path, "pdf", self.scratch))
+        return convert(self.path, "pdf", self.scratch)
 
-    @property
+    @cached_property
     def pages(self) -> int:
-        return 1 if self.suffix in IMAGES else len(self._pdf)
+        if self.suffix in IMAGES:
+            return 1
+        with _pdf(self._pdf_path) as document:
+            return len(document)
+
+    def page_rect(self, page: int) -> Any:
+        with _pdf(self._pdf_path) as document:
+            return document[page - 1].rect
 
     def page_text(self, page: int) -> str:
         if not 1 <= page <= self.pages:
             raise Unreadable(f"{self.path.name} 没有第 {page} 页（共 {self.pages} 页）")
-        return "" if self.suffix in IMAGES else self._pdf[page - 1].get_text()
+        if self.suffix in IMAGES:
+            return ""
+        with _pdf(self._pdf_path) as document:
+            return str(document[page - 1].get_text())
 
     def page_tables(self, page: int) -> list[dict[str, Any]]:
         """The ruled tables of a PDF page: rows of cell texts, with each cell's rectangle (None where merged away)."""
@@ -536,29 +614,63 @@ class Original:
         if page not in self._tables:
             found = []
             try:
-                for table in self._pdf[page - 1].find_tables().tables:
-                    found.append({"bbox": tuple(table.bbox), "rows": [[(cell or "").strip() for cell in row] for row in table.extract()], "cells": [list(row.cells) for row in table.rows]})
+                with _pdf(self._pdf_path) as document:
+                    for table in document[page - 1].find_tables().tables:
+                        found.append({"bbox": tuple(table.bbox), "rows": [[(cell or "").strip() for cell in row] for row in table.extract()], "cells": [list(row.cells) for row in table.rows]})
             except Exception:
                 # Table finding is a reading aid: a page it cannot analyse is still read as text.
                 found = []
             self._tables[page] = found
         return self._tables[page]
 
+    def spanning_cells(self, page: int, table: dict[str, Any]) -> dict[int, dict[int, str]]:
+        """Show which printed words line up with each row in a tall cell. Never split its original quotation."""
+        from bisect import bisect_left
+
+        rows = table["cells"]
+        tops = [min(rect[1] for rect in row if rect) for row in rows]
+        spans: dict[int, dict[int, str]] = {}
+        words = None
+        for i, row in enumerate(rows):
+            for j, rect in enumerate(row):
+                if not rect or not table["rows"][i][j]:
+                    continue
+                left, top, right, bottom = rect
+                stop = bisect_left(tops, bottom, i + 1)
+                if stop == i + 1:
+                    continue
+                if words is None:
+                    with _pdf(self._pdf_path) as document:
+                        sheet = document[page - 1]
+                        words = [((x0 + x1) / 2, (y0 + y1) / 2, text) for x0, y0, x1, y1, text, *_ in sheet.get_text("words", sort=True)] if not sheet.rotation else []
+                inside = [(y, text) for x, y, text in words if left <= x < right and top <= y < bottom]
+                for r in range(i, stop):
+                    end = tops[r + 1] if r + 1 < stop else bottom
+                    here = " ".join(text for y, text in inside if tops[r] <= y < end)
+                    hint = f"同行印字 {here}" if here else "须看原图"
+                    spans.setdefault(r + 1, {})[j + 1] = f"〔跨行{i + 1}–{stop}，{hint}〕"
+        return spans
+
     def page_pictures(self, page: int) -> list[dict[str, Any]]:
         """Every picture placed on a PDF page, top to bottom: name, rectangle, and the table cell it sits in."""
         if self.suffix != ".pdf":
             return []
         if page not in self._pictures:
-            sheet = self._pdf[page - 1]
-            placed = []
-            for image in sheet.get_images(full=True):
-                try:
-                    placed += [rect for rect in sheet.get_image_rects(image[0]) if rect.width > 0 and rect.height > 0]
-                except Exception:
-                    continue
-            unique = sorted({(round(rect.y0, 1), round(rect.x0, 1), round(rect.y1, 1), round(rect.x1, 1)) for rect in placed})
+            with _pdf(self._pdf_path) as document:
+                sheet = document[page - 1]
+                # Rounded positions keep existing image IDs stable. Measurements use the unrounded placement.
+                placed: dict[tuple[float, float, float, float], set[tuple[float, float, int, int]]] = {}
+                for image in sheet.get_images(full=True):
+                    try:
+                        rects = sheet.get_image_rects(image[0])
+                    except Exception:
+                        continue
+                    for rect in rects:
+                        if rect.width > 0 and rect.height > 0:
+                            key = (round(rect.y0, 1), round(rect.x0, 1), round(rect.y1, 1), round(rect.x1, 1))
+                            placed.setdefault(key, set()).add((rect.width, rect.height, image[2], image[3]))
             found = []
-            for number, (y0, x0, y1, x1) in enumerate(unique, 1):
+            for number, ((y0, x0, y1, x1), sizes) in enumerate(sorted(placed.items()), 1):
                 at = None
                 middle = ((x0 + x1) / 2, (y0 + y1) / 2)
                 for index, table in enumerate(self.page_tables(page), 1):
@@ -566,7 +678,7 @@ class Original:
                         for column, box in enumerate(cells, 1):
                             if box and box[0] <= middle[0] <= box[2] and box[1] <= middle[1] <= box[3]:
                                 at = (index, row, column)
-                found.append({"name": f"p{page}-{number}", "page": page, "rect": (x0, y0, x1, y1), "cell": at, "sheet": None})
+                found.append({"name": f"p{page}-{number}", "page": page, "rect": (x0, y0, x1, y1), "cell": at, "sheet": None, "sizes": sorted(sizes)})
             self._pictures[page] = found
         return self._pictures[page]
 
@@ -574,10 +686,11 @@ class Original:
         """The text of a PDF page that lies outside its tables."""
         boxes = [table["bbox"] for table in self.page_tables(page)]
         kept = []
-        for block in self._pdf[page - 1].get_text("blocks"):
-            x, y = (block[0] + block[2]) / 2, (block[1] + block[3]) / 2
-            if block[6] == 0 and not any(box[0] <= x <= box[2] and box[1] <= y <= box[3] for box in boxes):
-                kept.append(str(block[4]).strip())
+        with _pdf(self._pdf_path) as document:
+            for block in document[page - 1].get_text("blocks"):
+                x, y = (block[0] + block[2]) / 2, (block[1] + block[3]) / 2
+                if block[6] == 0 and not any(box[0] <= x <= box[2] and box[1] <= y <= box[3] for box in boxes):
+                    kept.append(str(block[4]).strip())
         return "\n".join(text for text in kept if text)
 
     def transcription(self, page: int) -> str | None:
@@ -585,10 +698,8 @@ class Original:
         note = _cached(self.scratch / f"page-{page}-200.png", "")
         return note.read_text(encoding="utf-8") if note.is_file() else None
 
-    def sheet_pages(self, sheet: str, area: str | None = None) -> Any:
+    def sheet_pages(self, sheet: str, area: str | None = None) -> tuple[Path, int]:
         """One worksheet as printed pages of its own; with ``area``, that cell range alone on a single page."""
-        import fitz
-
         if self.suffix not in SPREADSHEETS:
             raise Unreadable(f"{self.path.name} 不是表格文件，没有工作表；按页看用 --page")
         key = (sheet, area or "")
@@ -608,7 +719,9 @@ class Original:
                     raise Unreadable(f"{self.path.name} 的工作表「{sheet}」画不出来；用 look render --page 看整本的排版页") from None
                 convert(copy, "pdf", self.scratch)
                 copy.unlink(missing_ok=True)
-            self._sheet_pages[key] = fitz.open(self.scratch / f"{stem}.pdf")
+            path = self.scratch / f"{stem}.pdf"
+            with _pdf(path) as document:
+                self._sheet_pages[key] = (path, len(document))
         return self._sheet_pages[key]
 
     def render(self, page: int = 1, dpi: int = 110, clip: tuple[float, float, float, float] | None = None, grid: bool = False, sheet: str | None = None, area: str | None = None) -> Path:
@@ -620,8 +733,7 @@ class Original:
         import fitz
         from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-        document = self.sheet_pages(sheet, area) if sheet else None
-        count = len(document) if document is not None else self.pages
+        path, count = self.sheet_pages(sheet, area) if sheet else (None, self.pages)
         if not 1 <= page <= count:
             raise Unreadable(f"{self.path.name}{'「' + sheet + '」' if sheet else ''} 没有第 {page} 页（共 {count} 页）")
         if clip and not (0 <= clip[0] < clip[2] <= 1 and 0 <= clip[1] < clip[3] <= 1):
@@ -636,19 +748,20 @@ class Original:
             if clip:
                 image = image.crop((int(clip[0] * image.width), int(clip[1] * image.height), int(clip[2] * image.width), int(clip[3] * image.height)))
         else:
-            leaf = (document if document is not None else self._pdf)[page - 1]
-            box = leaf.rect
-            if area:
-                # A range seldom fills its page: keep the part that has ink, so the range fills the picture.
-                probe = Image.open(io.BytesIO(leaf.get_pixmap(dpi=36).tobytes("png"))).convert("RGB")
-                inked = ImageChops.difference(probe, Image.new("RGB", probe.size, (255, 255, 255))).getbbox()
-                if inked:
-                    across, down = box.width / probe.width, box.height / probe.height
-                    box = fitz.Rect(max(box.x0, inked[0] * across - 6), max(box.y0, inked[1] * down - 6), min(box.x1, inked[2] * across + 6), min(box.y1, inked[3] * down + 6))
-            if clip:
-                box = fitz.Rect(box.x0 + clip[0] * box.width, box.y0 + clip[1] * box.height, box.x0 + clip[2] * box.width, box.y0 + clip[3] * box.height)
-            pixels = leaf.get_pixmap(dpi=dpi, clip=box)
-            image = Image.open(io.BytesIO(pixels.tobytes("png"))).convert("RGB")
+            with _pdf(path or self._pdf_path) as document:
+                leaf = document[page - 1]
+                box = leaf.rect
+                if area:
+                    # A range seldom fills its page: keep the part that has ink, so the range fills the picture.
+                    probe = Image.open(io.BytesIO(leaf.get_pixmap(dpi=36).tobytes("png"))).convert("RGB")
+                    inked = ImageChops.difference(probe, Image.new("RGB", probe.size, (255, 255, 255))).getbbox()
+                    if inked:
+                        across, down = box.width / probe.width, box.height / probe.height
+                        box = fitz.Rect(max(box.x0, inked[0] * across - 6), max(box.y0, inked[1] * down - 6), min(box.x1, inked[2] * across + 6), min(box.y1, inked[3] * down + 6))
+                if clip:
+                    box = fitz.Rect(box.x0 + clip[0] * box.width, box.y0 + clip[1] * box.height, box.x0 + clip[2] * box.width, box.y0 + clip[3] * box.height)
+                pixels = leaf.get_pixmap(dpi=dpi, clip=box)
+                image = Image.open(io.BytesIO(pixels.tobytes("png"))).convert("RGB")
         image.thumbnail((MAX_PIXELS, MAX_PIXELS))
         if grid:
             pen = ImageDraw.Draw(image)
@@ -721,8 +834,9 @@ class Original:
             # Drawn from the page, so masks, rotation and what is written over the picture come out as printed.
             x0, y0, x1, y1 = placed[name]["rect"]
             zoom = min(10.0, max(2.0, 700 / max(x1 - x0, y1 - y0)))
-            pixels = self._pdf[placed[name]["page"] - 1].get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=fitz.Rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2))
-            _save(Image.open(io.BytesIO(pixels.tobytes("png"))).convert("RGB"), out)
+            with _pdf(self._pdf_path) as document:
+                pixels = document[placed[name]["page"] - 1].get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=fitz.Rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2))
+                _save(Image.open(io.BytesIO(pixels.tobytes("png"))).convert("RGB"), out)
             return out
         with zipfile.ZipFile(self._package) as archive:
             content = archive.read(name)
@@ -744,11 +858,9 @@ class Original:
         note = _cached(self.scratch / (name.replace("/", "_").rsplit(".", 1)[0] + ".png"), "")
         return note.read_text(encoding="utf-8") if note.is_file() else None
 
-    def warm(self, read: bool = True, limit: int = 60) -> dict[str, int]:
+    def warm(self, vision: Executor | None, limit: int = 60) -> dict[str, int]:
         """Make once what every auditor of the batch would otherwise make again: conversions, page tables,
         and the vision model's reading of scanned pages and embedded pictures."""
-        from concurrent.futures import ThreadPoolExecutor
-
         made = {"pages": 0, "pictures": 0, "transcriptions": 0}
         wanted: list[Path] = []
         try:
@@ -774,7 +886,7 @@ class Original:
                     continue
         except Unreadable:
             return made
-        if read and wanted:
+        if vision is not None and wanted:
 
             def one(picture: Path) -> int:
                 try:
@@ -782,8 +894,8 @@ class Original:
                 except Unreadable:
                     return 0
 
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                made["transcriptions"] = sum(pool.map(one, wanted))
+            # Several drawing anchors can point at the same embedded picture. Keep the anchors, read the picture once.
+            made["transcriptions"] = sum(vision.map(one, dict.fromkeys(wanted)))
         return made
 
     # Citations
@@ -830,7 +942,8 @@ class Original:
                 for control in self.controls
                 if control["sheet"] == sheet.name and r1 <= parse_range(control["cell"])[0] <= r2 and c1 <= parse_range(control["cell"])[1] <= c2
             ]
-            return "\n".join([*(shown(sheet.values.get(cell)) for cell in cells), *ticks])
+            text = "\n".join([*(shown(sheet.values.get(cell)) for cell in cells), *ticks])
+            return None if not text.strip() and sheet.rich_cells.intersection(cells) else text
         raise Unreadable(f"位置写法不对：{where}（应如 工作表名!B7、page:3、paragraph:12、table:1:3:2、image:名称）")
 
 
@@ -850,7 +963,7 @@ def _save(image: Any, out: Path) -> None:
 
 
 def _cached(picture: Path, ask: str) -> Path:
-    return picture.with_name(f"{picture.name}.{hashlib.sha1(ask.encode()).hexdigest()[:8]}.txt")
+    return picture.with_name(f"{picture.name}.output.{hashlib.sha1(ask.encode()).hexdigest()[:8]}.txt")
 
 
 def transcribe(picture: Path, ask: str = "") -> str:
@@ -858,8 +971,6 @@ def transcribe(picture: Path, ask: str = "") -> str:
 
     The same picture and question are asked once: the answer is kept beside the picture.
     """
-    import httpx
-
     kept = _cached(picture, ask)
     if kept.is_file():
         return kept.read_text(encoding="utf-8")
@@ -868,23 +979,51 @@ def transcribe(picture: Path, ask: str = "") -> str:
     if not (base and key and model):
         raise Unreadable("没有配置视觉模型，不能转写；请直接查看图片")
     prompt = ask or "逐字转写图中能看清的全部文字，保持原有行序和表格的行列关系。看不清的字写成□，不要补全、纠正或猜测。"
-    encoded = base64.b64encode(picture.read_bytes()).decode("ascii")
+    text = _transcribe(picture.read_bytes(), prompt, base, model, os.environ.get("PPAP_MODEL_VISION_REASONING_EFFORT", ""))
+    with tempfile.NamedTemporaryFile(dir=kept.parent, delete=False) as part:
+        part.write(text.encode("utf-8"))
+    os.replace(part.name, kept)
+    return text
+
+
+@lru_cache(maxsize=128)
+def _transcribe(image: bytes, prompt: str, base: str, model: str, effort: str) -> str:
+    """Identical inputs across a sitting share a transcription, never a citation or a judgment."""
+    import httpx
+
+    key = os.environ["PPAP_MODEL_VISION_API_KEY"]
+    encoded = base64.b64encode(image).decode("ascii")
     request: dict[str, Any] = {
         "model": model,
         "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}, {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}", "detail": "high"}]}],
-        "max_output_tokens": 8000,
+        # The response budget includes reasoning before the actual transcription.
+        "max_output_tokens": 32768,
     }
-    if effort := os.environ.get("PPAP_MODEL_VISION_REASONING_EFFORT"):
+    if effort:
         request["reasoning"] = {"effort": effort}
+    usage: dict[str, Any] = {}
     try:
-        response = httpx.post(f"{base.rstrip('/')}/responses", json=request, headers={"Authorization": f"Bearer {key}"}, timeout=180)
+        response = httpx.post(f"{base.rstrip('/')}/responses", json=request, headers={"Authorization": f"Bearer {key}"}, timeout=360)
         response.raise_for_status()
-        output = response.json().get("output", [])
+        result = response.json()
+        usage = result.get("usage") or {}
+        if result.get("status") == "incomplete":
+            raise Unreadable("视觉模型未完成转写；请直接查看图片")
+        output = result.get("output", [])
     except (httpx.HTTPError, ValueError) as error:
         raise Unreadable(f"转写失败（{type(error).__name__}）；请直接查看图片") from None
-    text = "".join(part.get("text", "") for item in output if isinstance(item, dict) for part in item.get("content") or [] if isinstance(part, dict)).strip()
-    if text:
-        part = kept.with_name(f".{os.getpid()}-{kept.name}")
-        part.write_text(text, encoding="utf-8")
-        os.replace(part, kept)
+    finally:
+        # One receipt per network attempt, including incomplete answers. Cache hits never enter this function.
+        if path := os.environ.get("AUDIT_VISION_USAGE"):
+            counts = {
+                "model": model,
+                "input_tokens": usage.get("input_tokens"),
+                "cached_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens", 0),
+                "output_tokens": usage.get("output_tokens"),
+            }
+            with Path(path).open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(counts) + "\n")
+    text = "".join(part.get("text", "") for item in output if item.get("type") == "message" for part in item.get("content") or [] if part.get("type") == "output_text").strip()
+    if not text:
+        raise Unreadable("视觉模型未返回转写正文，请直接查看图片")
     return text

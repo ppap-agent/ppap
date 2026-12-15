@@ -175,6 +175,8 @@ def detail_rows(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], d
                     fields[name] = carrier.translate_fact(Read(item.raw, item.source))
             else:
                 rows.append((point, DetailRow(row.index, fields, {})))
+        if domain is SheetDomain.FREQUENCY:
+            break
     if not rows and not layout:
         if tables:
             observation = "控制计划数据区没有任何明细行"

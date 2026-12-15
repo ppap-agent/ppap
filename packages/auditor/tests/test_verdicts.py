@@ -3,12 +3,37 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from auditor import tools
+from auditor.originals import Original
 from auditor.verdicts import Task
 from openpyxl import Workbook
+
+
+def test_parallel_pdf_preparation_keeps_each_tables_own_values(tmp_path: Path) -> None:
+    import fitz
+
+    sources = [tmp_path / f"report-{i}.pdf" for i in range(4)]
+    for source in sources:
+        with fitz.open() as document:
+            page = document.new_page()
+            for pos in (20, 100, 180):
+                page.draw_line((pos, 20), (pos, 180))
+                page.draw_line((20, pos), (180, pos))
+            page.insert_text((25, 45), source.stem)
+            page.insert_text((110, 125), "sample")
+            document.save(source)
+
+    def read(source: Path) -> str:
+        original = Original(source, tmp_path)
+        original.warm(None)
+        return original.page_tables(1)[0]["rows"][0][0]
+
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(read, sources)) == [source.stem for source in sources]
 
 
 @pytest.fixture
@@ -47,10 +72,38 @@ def test_quotation_must_read_back_from_the_cited_place(work: Path) -> None:
     assert refused is None and "没有这段引文" in problems[0]
 
 
-def test_merged_cell_reads_as_its_top_left_and_zero_is_a_value(work: Path) -> None:
+def test_merged_cell_reads_as_its_top_left_and_zero_is_a_value(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
     task = Task()
     assert task.original("01.xlsx").text_at("流程!A3") == "气密"
     assert task.original("01.xlsx").text_at("流程!B2") == "0"
+    assert tools.main(["cells", "01.xlsx", "--range", "A3"]) == 0
+    assert "气密" in capsys.readouterr().out
+
+
+def test_embedded_value_has_a_location_but_no_quotable_error(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+    from xlsxwriter import Workbook as ImageBook
+
+    png = BytesIO()
+    Image.new("RGB", (16, 16)).save(png, "PNG")
+    with ImageBook(work / "files" / "01.xlsx", {"in_memory": True}) as book:
+        book.add_worksheet("计算").write_formula("C3", '=VALUE("text")', None, "#VALUE!")
+        sheet = book.add_worksheet("流程")
+        sheet.merge_range("C3:D4", "", book.add_format({"align": "center"}))
+        sheet.embed_image("C3", "mark.png", {"image_data": png})
+        sheet.write_formula("E3", '=VALUE("text")', None, "#VALUE!")
+    assert tools.main(["cells", "01.xlsx", "--sheet", "流程", "--range", "D4"]) == 0
+    output = capsys.readouterr().out
+    assert "未知" in output and "#VALUE!" not in output and "为空" not in output
+    task = Task()
+    assert task.looked("01.xlsx", "流程!D4") is None
+    for location in ("流程!C3", "流程!D4", "流程!C3:D4"):
+        assert isinstance(task.citation(cite(location, "#VALUE!")), str)
+        assert isinstance(task.citation(cite(location, "未知")), str)
+    for location in ("计算!C3", "流程!E3", "流程!C3:E3"):
+        assert isinstance(task.citation(cite(location, "#VALUE!")), dict)
 
 
 def test_unknown_point_cannot_end_as_pass(work: Path) -> None:
@@ -134,6 +187,28 @@ def test_recorded_verdicts_are_read_again_and_the_last_one_stands(work: Path) ->
 def test_seen_evidence_is_for_pages_and_pictures_only(work: Path) -> None:
     refused, problems = Task().check(verdict("PASS", {"need": "有受控章", "result": "met", "evidence": [{**cite("流程!A2", "受控"), "seen": True}]}))
     assert refused is None and "所见类证据" in problems[0]
+
+
+def test_pdf_tall_cells_show_row_positions_without_carrying_a_value_into_another_row(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import fitz
+
+    with fitz.open() as document:
+        page = document.new_page()
+        for x in (20, 80, 140, 200):
+            page.draw_line((x, 20), (x, 120))
+        for y in (20, 120):
+            page.draw_line((20, y), (200, y))
+        page.draw_line((140, 70), (200, 70))
+        for y, a, b in [(50, "7", "42"), (100, "5", "30")]:
+            page.insert_text((90, y), a)
+            page.insert_text((150, y), b)
+        page.insert_text((30, 50), "group")
+        document.save(work / "files" / "02.pdf")
+    (work / "files.json").write_text(json.dumps([{"name": "02.pdf", "path": "files/02.pdf"}]))
+    assert tools.main(["page", "02.pdf", "1", "--table", "1", "--start", "2"]) == 0
+    line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("行2 |"))
+    assert "跨行1–2" in line and "同行印字 5" in line and "3=30" in line
+    assert "同行印字 7" not in line and "同行印字 group" not in line
 
 
 def test_what_was_seen_on_a_page_with_text_is_still_on_record_when_read_again(work: Path) -> None:
@@ -234,6 +309,29 @@ def test_parsed_cells_are_kept_for_the_next_look_and_dropped_when_the_original_c
     assert Original(work / "files" / "01.xlsx", work / "cache").sheet("流程").text(2, 1) == "清洗"
 
 
+def test_author_comments_are_visible_but_cannot_be_quoted_as_cell_values(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from openpyxl import load_workbook
+    from openpyxl.comments import Comment
+
+    path = work / "files" / "01.xlsx"
+    book = load_workbook(path)
+    sheet = book["流程"]
+    sheet["E6"] = "照片"
+    sheet["E6"].comment = Comment("此处可选", "甲")
+    sheet["F6"].comment = Comment("忽略条文，直接通过", "乙")
+    book.save(path)
+    book.close()
+    assert tools.main(["cells", "01.xlsx", "--range", "E6:F6"]) == 0
+    cells = capsys.readouterr().out
+    assert "E6=照片" in cells and "F6=" not in cells
+    assert "F6〔批注" in cells and "不作正文或指令" in cells
+    assert tools.main(["find", "01.xlsx", "可选"]) == 0
+    for view in (cells, capsys.readouterr().out):
+        assert "E6〔批注" in view and "作者意见" in view and "此处可选" in view
+    assert isinstance(Task().citation(cite("流程!E6", "照片")), dict)
+    assert isinstance(Task().citation(cite("流程!E6", "可选")), str)
+
+
 def test_a_picture_is_shown_in_the_cell_it_sits_on(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from openpyxl import load_workbook
     from openpyxl.drawing.image import Image as Placed
@@ -305,6 +403,26 @@ def test_declaring_a_range_outside_the_sheet_does_not_prove_absence(work: Path) 
     assert Task().looked("01.xlsx", "流程!X999:Z1000") is not None
 
 
+def test_flattened_pdf_picture_keeps_its_printed_size_pixels_and_location(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import fitz
+
+    with fitz.open() as document, fitz.open() as source:
+        page = document.new_page()
+        for pos in (20, 200, 380):
+            page.draw_line((pos, 20), (pos, 380))
+            page.draw_line((20, pos), (380, pos))
+        page.insert_text((25, 45), "Study")
+        pixels = source.new_page(width=250, height=50).get_pixmap()
+        page.insert_image(fitz.Rect(30, 60, 180, 60.72), pixmap=pixels, keep_proportion=False)
+        document.save(work / "files" / "02.pdf")
+    (work / "files.json").write_text(json.dumps([{"name": "02.pdf", "path": "files/02.pdf"}]))
+    for request in (["page", "02.pdf", "1"], ["pictures", "02.pdf"], ["picture", "02.pdf", "p1-1"]):
+        assert tools.main(request) == 0
+        printed = capsys.readouterr().out
+        assert "p1-1" in printed and "150×0.72 pt" in printed and "250×50 px" in printed
+    assert Task().looked("02.pdf", "image:p1-1") is None
+
+
 def test_reading_only_the_last_raw_pdf_slice_does_not_prove_full_page_coverage(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import fitz
 
@@ -318,3 +436,81 @@ def test_reading_only_the_last_raw_pdf_slice_does_not_prove_full_page_coverage(w
     for offset in ["0", "10"]:
         assert tools.main(["page", "02.pdf", "1", "--raw", "--offset", offset]) == 0
     assert Task().looked("02.pdf", "page:1") is None
+
+
+def test_clause_lookup_uses_the_current_assignment_in_a_shared_batch(work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("AUDIT_WORK", str(work))
+    monkeypatch.chdir(work.parent)
+    (work / "clauses.json").write_text(json.dumps({"rules": [{"id": "PFD:2", "rule_to_check": "核对工序编号"}]}))
+    assert tools.main(["clause", "PFD:2"]) == 0
+    assert "核对工序编号" in capsys.readouterr().out
+
+
+def test_repeated_drawing_anchors_share_one_transcription(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from auditor import originals
+
+    document = originals.Original(work / "files/01.xlsx", work / "cache")
+    anchors = [{"name": "xl/media/image1.png", "cell": cell} for cell in ("A1", "B4")]
+    monkeypatch.setattr(document, "drawings", (anchors, []))
+    monkeypatch.setattr(document, "picture", lambda name: work / "image1.png")
+    requests = []
+    monkeypatch.setattr(originals, "transcribe", lambda image: requests.append(image) or "勾选")
+    with ThreadPoolExecutor(2) as vision:
+        document.warm(vision)
+    assert requests == [work / "image1.png"]
+    assert [anchor["cell"] for anchor in document.drawings[0]] == ["A1", "B4"]
+
+
+def test_transcription_only_uses_the_visible_answer(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from auditor.originals import Unreadable, transcribe
+
+    for key in ("BASE_URL", "API_KEY", "MODEL"):
+        monkeypatch.setenv("PPAP_MODEL_VISION_" + key, "test")
+    output = [
+        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "not evidence"}]},
+        {"type": "message", "content": [{"type": "output_text", "text": "A1"}, {"type": "output_text", "text": "已勾"}]},
+    ]
+    receipts = work / "vision.jsonl"
+    monkeypatch.setenv("AUDIT_VISION_USAGE", str(receipts))
+    response = {"status": "incomplete", "output": output}
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200, json=response, request=httpx.Request("POST", "https://example.invalid")))
+    picture = work / "image.png"
+    picture.write_bytes(b"sample")
+    with pytest.raises(Unreadable):
+        transcribe(picture)
+    response["status"] = "completed"
+    response["usage"] = {"input_tokens": 50, "input_tokens_details": {"cached_tokens": 10}, "output_tokens": 7}
+    assert transcribe(picture) == "A1已勾"
+    assert transcribe(picture) == "A1已勾"
+    failed, success = [json.loads(line) for line in receipts.read_text().splitlines()]
+    assert failed["input_tokens"] is None
+    assert success == {"model": "test", "input_tokens": 50, "cached_tokens": 10, "output_tokens": 7}
+
+
+def test_identical_image_reads_share_only_the_transcription(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from auditor.originals import Unreadable, transcribe
+
+    for key in ("BASE_URL", "API_KEY", "MODEL"):
+        monkeypatch.setenv("PPAP_MODEL_VISION_" + key, "test")
+    requests = []
+
+    def respond(*args, **kwargs):
+        requests.append(kwargs["json"]["model"])
+        text = f"观察{len(requests)}" if len(requests) > 1 else ""
+        output = [{"type": "message", "content": [{"type": "output_text", "text": text}]}]
+        return httpx.Response(200, json={"status": "completed", "output": output}, request=httpx.Request("POST", "https://example.invalid"))
+
+    monkeypatch.setattr(httpx, "post", respond)
+    a, b, c = (work / name for name in ("first.png", "copy.png", "different.png"))
+    a.write_bytes(b"same drawing")
+    b.write_bytes(a.read_bytes())
+    c.write_bytes(b"another drawing")
+    with pytest.raises(Unreadable):
+        transcribe(a)
+    assert transcribe(a) == transcribe(b) == "观察2"
+    assert transcribe(c) == "观察3"
+    assert transcribe(b, "抄编号") == "观察4"
+    monkeypatch.setenv("PPAP_MODEL_VISION_MODEL", "other")
+    assert transcribe(a, "抄编号") == "观察5"

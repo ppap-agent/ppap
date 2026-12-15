@@ -152,38 +152,46 @@ def pi(
                 pass
             process.wait()
     cost: dict[str, Any] = {"phase": step, "thinking": options.thinking, "seconds": round(time.monotonic() - started), "timed_out": timed_out, "exit": process.returncode}
-    usage = {"input": 0, "output": 0, "cacheRead": 0}
-    # Each request's fresh and cached input: whether the beginning it shares with others was found computed.
-    asked: list[tuple[int, int]] = []
+    # A long-context rate applies to one request, even when a step makes many requests.
+    asked: list[dict[str, int]] = []
     tools = 0
-    strained = 0
+    strained: list[float] = []
     for line in output.read_text(encoding="utf-8", errors="replace").splitlines():
         message, kind = _event(line)
         if kind == "answer":
             spent = message.get("usage") or {}
-            for key in usage:
-                value = spent.get(key)
-                usage[key] += value if isinstance(value, int) else 0
-            asked.append((int(spent.get("input") or 0), int(spent.get("cacheRead") or 0)))
+            asked.append(
+                {
+                    "input_tokens": int(spent.get("input") or 0),
+                    "cached_input_tokens": int(spent.get("cacheRead") or 0),
+                    "cache_write_tokens": int(spent.get("cacheWrite") or 0),
+                    "output_tokens": int(spent.get("output") or 0),
+                }
+            )
             if message.get("errorMessage"):
                 cost["error"] = str(message["errorMessage"])[:200]
-                strained += bool(STRAINED.search(str(message["errorMessage"])))
+                if STRAINED.search(str(message["errorMessage"])):
+                    # Pi reports epoch milliseconds. A long session can end well after a transient outage.
+                    stamp = message.get("timestamp")
+                    strained.append(stamp / 1000 if isinstance(stamp, (float, int)) else time.time())
         elif kind == "tool":
             tools += 1
     if strained:
-        cost["strained"] = strained
-        desk = getattr(options, "desk", None)
-        if desk is not None:
-            desk.strained(strained)
+        cost["strained"] = len(strained)
+    if (desk := getattr(options, "desk", None)) is not None:
+        desk.completed(strained, ok=bool(asked) and "error" not in cost and not timed_out and process.returncode == 0)
     looks = [entry for entry in _jsonl(work / ".audit" / "looks.jsonl") if entry.get("phase") == phase]
     cost["looks"] = len(looks)
     cost["look_seconds"] = round(sum(float(entry.get("seconds") or 0) for entry in looks))
-    if asked:
+    inputs = [(u["input_tokens"] + u["cache_write_tokens"], u["cached_input_tokens"]) for u in asked]
+    if inputs:
         # A request counts as missed when less than half of what it sent was found computed.
-        cost["first_request"] = {"input": asked[0][0], "cached": asked[0][1]}
-        missed = [fresh for fresh, cached in asked[1:] if cached * 2 < fresh + cached]
-        cost["later_missed"] = {"requests": len(missed), "of": len(asked) - 1, "input": sum(missed)}
-    return {**cost, "requests": len(asked), "tool_calls": tools, "input_tokens": usage["input"], "cached_input_tokens": usage["cacheRead"], "output_tokens": usage["output"]}
+        cost["first_request"] = {"input": inputs[0][0], "cached": inputs[0][1]}
+        missed = [fresh for fresh, cached in inputs[1:] if cached * 2 < fresh + cached]
+        cost["later_missed"] = {"requests": len(missed), "of": len(inputs) - 1, "input": sum(missed)}
+    for key in ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens"):
+        cost[key] = sum(request[key] for request in asked)
+    return {**cost, "requests": len(asked), "tool_calls": tools, "request_tokens": asked}
 
 
 def _event(line: str) -> tuple[dict[str, Any], str]:
@@ -267,19 +275,18 @@ def _workdir(batch: Path, relative: str, files: list[dict[str, Any]], clause: st
     return work
 
 
-def prepare(batch: Path, files: list[dict[str, Any]], options: argparse.Namespace) -> dict[str, Any]:
+def prepare(batch: Path, files: list[dict[str, Any]], conversions: ThreadPoolExecutor, vision: ThreadPoolExecutor | None) -> dict[str, Any]:
     """Make once what every auditor would otherwise make again. No clause is read here and nothing is judged."""
     started = time.monotonic()
 
     def one(item: dict[str, Any]) -> dict[str, int]:
         try:
-            return Original(batch / item["path"], batch / "cache").warm(read=not options.no_transcribe)
+            return Original(batch / item["path"], batch / "cache").warm(vision)
         except Exception:
             # Preparation only saves time later: a file it cannot prepare is read by the auditor as it is.
             return {}
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        made = list(pool.map(one, files))
+    made = list(conversions.map(one, files))
     return {"seconds": round(time.monotonic() - started), **{key: sum(part.get(key, 0) for part in made) for key in ("pages", "pictures", "transcriptions")}}
 
 
@@ -291,26 +298,39 @@ def held(batch: Path) -> bool:
     return (batch.parent / "hold").exists()
 
 
+def _archive_attempt(work: Path, kept: Path) -> None:
+    """Preserve the old session and its receipts even when interrupted before saving its result."""
+    records = [path for path in (work / ".audit", work / "logs", kept) if path.exists()]
+    if records:
+        archive = work / f"attempt-{time.time_ns()}"
+        archive.mkdir()
+        for path in records:
+            path.rename(archive / path.name)
+
+
+def _failed_before_reading(step: dict[str, Any]) -> bool:
+    # Pi can exit normally after every request failed. A later error does not discard real observations.
+    return not step.get("tool_calls") and bool(step.get("error") or step.get("timed_out") or step.get("exit"))
+
+
 def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[str, Any]], desk: str, options: argparse.Namespace, on_answer: Callable[[], None] | None = None) -> dict[str, Any]:
     """One reader goes through one file and notes what the clause auditors will all need."""
     listed = [{"name": other["name"], "path": other["path"], "role": "target" if other["name"] == item["name"] else "other"} for other in files]
     work = _workdir(batch, f"read/{number:02d}", listed)
     kept = work / "step.json"
-    if kept.is_file():
-        return dict(json.loads(kept.read_text(encoding="utf-8")))
     if held(batch):
         return {"held": True, "file": item["name"]}
+    _archive_attempt(work, kept)
     prompt = desk + "\n\n" + _prompt("read", file=item["name"], seconds=_told(options.read_seconds))
     step = pi(batch, work, "read", prompt, options=options, seconds=options.read_seconds)
     kept.write_text(json.dumps({**step, "file": item["name"]}, ensure_ascii=False), encoding="utf-8")
-    return {**step, "file": item["name"]}
+    return {"held": True, "file": item["name"]} if _failed_before_reading(step) else {**step, "file": item["name"]}
 
 
 def _freeze(batch: Path) -> None:
     """The dossier as the readers left it: the facts every auditor of the batch starts from.
 
-    A fact an auditor notes while auditing stays in the dossier for a later run, but does not reach
-    the other auditors of this one: what they are given does not depend on who finished first."""
+    Exclude later notes even when a paused batch is resumed."""
     lines = [line for line in (batch / "dossier.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()] if (batch / "dossier.jsonl").is_file() else []
     read = []
     for line in lines:
@@ -323,11 +343,11 @@ def _freeze(batch: Path) -> None:
     (batch / SNAPSHOT).write_text("".join(read), encoding="utf-8")
 
 
-def _desk(batch: Path, files: list[dict[str, Any]], kinds: dict[str, str], dossier: bool) -> str:
+def _desk(batch: Path, files: list[dict[str, Any]], dossier: bool) -> str:
     """What every prompt of the batch begins with: its files, their outlines and, once the reading is done, the dossier."""
     task = Task(_workdir(batch, "desk", [{"name": item["name"], "path": item["path"], "role": "other"} for item in files]))
     task.cache, task.snapshot = batch / "cache", batch / SNAPSHOT
-    listed = "\n".join(f"  - `{item['name']}`{'（' + kinds[item['name']] + '）' if kinds.get(item['name']) else ''}" for item in files)
+    listed = "\n".join(f"  - `{item['name']}`" for item in files)
     outlines = "\n\n".join(f"#### `{item['name']}`\n\n```text\n{_outline(task, item['name'])}\n```" for item in files)
     parts = [f"本批文件（跨文件条款才用得到别的文件）：\n{listed}", f"各文件的概况（就是 `look outline 文件名` 的结果，不必再跑）：\n\n{outlines}"]
     if dossier:
@@ -395,16 +415,18 @@ def audit_clause(
     listed = [{"name": item["name"], "path": item["path"], "role": "target" if item["name"] == target["name"] else "other"} for item in files]
     work = _workdir(batch, f"audits/{number:02d}/{re.sub(r'[^0-9A-Za-z]+', '-', clause)}", listed, clause)
     kept = work / "result.json"
-    if kept.is_file():
-        # A clause already settled by an interrupted run of this batch is not audited again.
-        # One left without a verdict (time ran out, the model was unreachable) is taken up again.
-        settled = dict(json.loads(kept.read_text(encoding="utf-8")))
-        if not settled["row"].get("unaudited"):
-            return settled
+    # Each result includes earlier attempts' usage. If an attempt was interrupted, the
+    # latest completed attempt still holds the running totals.
+    latest = kept if kept.is_file() else max(work.glob("attempt-*/result.json"), default=None)
+    previous = dict(json.loads(latest.read_text(encoding="utf-8"))) if latest else {}
+    if previous and not previous["row"].get("unaudited"):
+        return previous
     if held(batch):
         # Not started, so nothing is kept: the next sitting of this run takes it up.
         return {"held": True}
+    _archive_attempt(work, kept)
     task = Task(work)
+    task.cache = batch / "cache"
     # Clauses refer to one another: the document's whole set is at hand, so nobody goes looking for it elsewhere.
     (work / "clauses.json").write_text(json.dumps(target["rules"], ensure_ascii=False, indent=1), encoding="utf-8")
     brief = {"clause": clause, "category": rule.get("category") or "", "rule": rule["rule_to_check"]}
@@ -477,7 +499,7 @@ def audit_clause(
     upheld = task.upheld()
     row: dict[str, Any] = {"clause": clause}
     if final is None:
-        row.update(status="UNABLE", reason="审核代理没有在时限内给出结论。", points=[], unaudited=True)
+        row.update(status="UNABLE", reason="审核代理没有提交有效结论。", points=[], unaudited=True)
     else:
         row.update(status=final["status"], reason=final["reason"], points=[task.exchange_point(point) for point in final["points"]], settled_by=final.get("phase"))
     if first:
@@ -489,10 +511,17 @@ def audit_clause(
         row["upheld"] = upheld[clause]
     if disputed:
         row["disputed"] = True
-    row["seconds"] = round(time.monotonic() - started)
+    row["seconds"] = previous.get("row", {}).get("seconds", 0) + round(time.monotonic() - started)
     seen = work / ".audit" / "seen.jsonl"
-    result = {"row": row, "steps": [{**step, "clause": clause} for step in steps], "refused": task.refused(), "looks": len(seen.read_text(encoding="utf-8").splitlines()) if seen.is_file() else 0}
-    kept.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    result = {
+        "row": row,
+        "steps": [*previous.get("steps", []), *({**step, "clause": clause} for step in steps)],
+        "refused": previous.get("refused", 0) + task.refused(),
+        "looks": previous.get("looks", 0) + len(_jsonl(seen)),
+    }
+    part = kept.with_suffix(".part")
+    part.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    part.replace(kept)
     return result
 
 
@@ -504,20 +533,24 @@ class Desk:
     shared beginning when they arrive. Groups are served in the order they came, a file's clauses
     before the next file's; while a group waits, the next one's first sitting starts.
 
-    When the model service strains (``strained``: failed answers saying it is overloaded or out of
-    reach), the desk takes fewer auditors at once: sittings under way finish, and fewer start after
-    them. It never takes more again within the run; ``record`` keeps each change.
+    During model service failures, let active sittings finish and start fewer. Restore capacity
+    gradually after a quiet window with successful work. Record every change.
     """
 
-    def __init__(self, workers: int, record: Path | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, workers: int, record: Path | None = None, clock: Callable[[], float] = time.time) -> None:
         self._changed = threading.Condition()
         self._groups: list[dict[str, Any]] = []
         self._closed = False
         self._limit = max(1, workers)
         self._busy = 0
         self._strain: list[float] = []
+        self._healthy = 0
+        self._recover_at = 0.0
         self._record = record
         self._clock = clock
+        if record and (history := _jsonl(record)):
+            self._limit = min(self._limit, history[-1]["concurrency"])
+            self._recover_at = clock() + STRAIN_WINDOW
         self._note("start", 0)
         self._threads = [threading.Thread(target=self._work, daemon=True) for _ in range(max(1, workers))]
         for thread in self._threads:
@@ -536,22 +569,30 @@ class Desk:
     def limit(self) -> int:
         return self._limit
 
-    def strained(self, count: int = 1) -> None:
-        """Failed answers that say the service strains; enough of them within the window lower the limit."""
+    def completed(self, failures: Sequence[float], *, ok: bool) -> None:
         with self._changed:
             now = self._clock()
-            self._strain = [at for at in self._strain if now - at < STRAIN_WINDOW] + [now] * count
-            if len(self._strain) < STRAIN_LIMIT or self._limit == 1:
+            self._strain = [at for at in (*self._strain, *failures) if now - at < STRAIN_WINDOW]
+            self._healthy = self._healthy + 1 if ok and not self._strain else 0
+            if len(self._strain) >= STRAIN_LIMIT and self._limit > 1:
+                self._limit = max(1, self._limit * 2 // 3)
+                self._note("strained", len(self._strain))
+                self._strain.clear()
+            elif self._limit < len(self._threads) and now >= self._recover_at and self._healthy >= self._limit:
+                self._limit = min(len(self._threads), self._limit + max(1, self._limit // 3))
+                self._note("recovered", 0)
+                self._changed.notify_all()
+            else:
                 return
-            seen = len(self._strain)
-            self._limit = max(1, self._limit * 2 // 3)
-            self._strain = []
-            self._note("strained", seen)
+            self._healthy = 0
+            self._recover_at = now + STRAIN_WINDOW
 
     def _note(self, why: str, strained: int) -> None:
         line = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "concurrency": self._limit, "why": why, "strained": strained, "window": STRAIN_WINDOW}
-        if why != "start":
+        if why == "strained":
             print(f"模型服务吃紧（{int(STRAIN_WINDOW // 60)} 分钟内 {strained} 次连接或过载错误），同时工作的审核代理降到 {self._limit} 个", file=sys.stderr, flush=True)
+        elif why == "recovered":
+            print(f"模型服务恢复，同时工作的审核代理增至 {self._limit} 个", file=sys.stderr, flush=True)
         if self._record is not None:
             with self._record.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(line, ensure_ascii=False) + "\n")
@@ -603,23 +644,24 @@ class Desk:
                     self._changed.notify_all()
 
 
-def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk) -> dict[str, Any]:
+def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk, conversions: ThreadPoolExecutor, vision: ThreadPoolExecutor | None) -> dict[str, Any]:
     """One batch at the shared desk: its files are read first, then its clauses are audited a file at a time."""
     started = time.monotonic()
     spec = json.loads((batch / "batch.json").read_text(encoding="utf-8"))
     files, targets = spec["files"], spec["targets"]
-    kinds = {target["name"]: str(target["rules"].get("title") or target.get("document_type") or "") for target in targets}
-    prepared = prepare(batch, files, options)
+    prepared = prepare(batch, files, conversions, vision)
     reading_started = time.monotonic()
     readers: list[dict[str, Any]] = []
     if not options.no_read:
-        before = _desk(batch, files, kinds, dossier=False)
+        before = _desk(batch, files, dossier=False)
         reads: list[Future[Any]] = []
         for number, item in enumerate(files, 1):
-            if (batch / f"read/{number:02d}/step.json").is_file():
+            kept = batch / f"read/{number:02d}/step.json"
+            step = json.loads(kept.read_text(encoding="utf-8")) if kept.is_file() else None
+            if step and not _failed_before_reading(step):
                 # Read already (an earlier sitting, or taken over from another run): nothing to wait a turn for.
                 reads.append(Future())
-                reads[-1].set_result(read_file(batch, number, item, files, before, options))
+                reads[-1].set_result(step)
             else:
                 reads += desk.submit([partial(read_file, batch, number, item, files, before, options)])
         readers = [future.result() for future in reads]
@@ -628,11 +670,10 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk) -> dict[st
     done: dict[tuple[int, str], dict[str, Any]] = {}
     if not any(part.get("held") for part in readers):
         _freeze(batch)
-        shared = _desk(batch, files, kinds, dossier=True)
+        shared = _desk(batch, files, dossier=True)
         futures: dict[tuple[int, str], Future[Any]] = {}
         for number, target in enumerate(targets, 1):
-            kind = target["rules"].get("title") or target.get("document_type") or ""
-            opening = f"{shared}\n\n---\n\n要审的文件：`{target['name']}`{'（' + str(kind) + '）' if kind else ''}。\n\n"
+            opening = f"{shared}\n\n---\n\n要审的文件：`{target['name']}`。\n\n"
             # The hardest-looking clause leads, so the long ones are not all left for the end.
             rules = sorted(target["rules"]["rules"], key=lambda rule: -len(rule["rule_to_check"]))
             calls = [partial(audit_clause, batch, number, target, rule, files, opening, options) for rule in rules]
@@ -643,13 +684,14 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk) -> dict[st
     if waiting or len(done) < sum(len(target["rules"]["rules"]) for target in targets):
         # Wound down before the batch was through: what was settled is kept clause by clause, the batch has no outcome yet.
         return {"held": waiting or True, "targets": []}
+    # A retry replaces a failed reading, but both attempts consumed time and may have used tokens.
+    readers.extend(json.loads(path.read_text(encoding="utf-8")) for path in batch.glob("read/*/attempt-*/step.json"))
     results = []
     for number, target in enumerate(targets, 1):
         parts = [done[(number, rule["id"])] for rule in target["rules"]["rules"]]
         results.append(
             {
                 "name": target["name"],
-                "document_type": str(target.get("document_type") or ""),
                 "rows": [part["row"] for part in parts],
                 "steps": [step for part in parts for step in part["steps"]] + [step for step in readers if step["file"] == target["name"]],
                 "refused": sum(part["refused"] for part in parts),
@@ -679,8 +721,10 @@ def audit_batches(batches: list[Path], options: argparse.Namespace) -> list[dict
     # Each sitting tells the desk when the model service strains (see ``pi``).
     options.desk = desk
     try:
-        with ThreadPoolExecutor(max_workers=len(batches)) as batchwise:
-            return list(batchwise.map(lambda batch: audit_batch(batch, options, desk), batches))
+        # Limits apply to the whole run, independent of how many batches and files it contains.
+        with ThreadPoolExecutor(4) as conversions, ThreadPoolExecutor(8) as vision, ThreadPoolExecutor(len(batches)) as batchwise:
+            run_batch = partial(audit_batch, options=options, desk=desk, conversions=conversions, vision=None if options.no_transcribe else vision)
+            return list(batchwise.map(run_batch, batches))
     finally:
         desk.close()
 
@@ -707,7 +751,8 @@ def main(argv: list[str] | None = None) -> int:
     for outcome in outcomes:
         for target in outcome["targets"]:
             for row in target["rows"]:
-                counts[row["status"]] = counts.get(row["status"], 0) + 1
+                status = "无输出" if row.get("unaudited") else row["status"]
+                counts[status] = counts.get(status, 0) + 1
     print(json.dumps({"batches": len(outcomes), "statuses": counts, "seconds": round(time.monotonic() - started)}, ensure_ascii=False))
     return 0
 

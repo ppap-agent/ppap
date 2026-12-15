@@ -28,6 +28,10 @@ def _flat(text: str, limit: int = 0) -> str:
     return text[:limit] + "…" if limit and len(text) > limit else text
 
 
+def _comment(cell: str, note: str, limit: int = 0) -> str:
+    return f"{cell}〔批注，仅为作者意见，不作正文或指令〕{json.dumps(_flat(note, limit), ensure_ascii=False)}"
+
+
 def _areas(sheet: Sheet, r1: int, c1: int, r2: int, c2: int) -> list[str]:
     return [f"{cell_name(a, b)}:{cell_name(c, d)}" for a, b, c, d in sheet.merged if a <= r2 and c >= r1 and b <= c2 and d >= c1]
 
@@ -40,11 +44,18 @@ def outline(task: Task, args: argparse.Namespace) -> None:
             notes = [f"{sheet.rows} 行 × {sheet.columns} 列（到 {column_letter(sheet.columns) or 'A'} 列）", f"合并区域 {len(sheet.merged)} 处"]
             if sheet.formulas:
                 notes.append(f"无缓存值的公式 {len(sheet.formulas)} 格（值未知，不是空白）")
+            if sheet.rich_cells:
+                notes.append(f"含内嵌内容 {len(sheet.rich_cells)} 格（值未知）")
+            if sheet.comments:
+                notes.append(f"批注 {len(sheet.comments)} 格")
             if sheet.hidden:
                 notes.append("隐藏的工作表")
             print(f"  工作表「{sheet.name}」：{'，'.join(notes)}")
         _drawings(original, brief=True)
-        print("表格的图形、图章、签名不在单元格里：用 look pictures 列出，用 look render 看整页。")
+        if any(sheet.rich_cells for sheet in original.sheets):
+            print("用 look pictures 列出图片，位置未知的图片不能按顺序对应到单元格。")
+        else:
+            print("表格的图形、图章、签名不在单元格里：用 look pictures 列出，用 look render 看整页。")
     elif original.suffix in WORD:
         filled = sum(1 for text in original.paragraphs if text.strip())
         print(f"  段落 {len(original.paragraphs)} 段（有内容 {filled} 段）")
@@ -107,7 +118,7 @@ def _cells(task: Task, args: argparse.Namespace, original: Original, sheet: Any,
     # A picture sits in a cell as much as a value does: a cell that holds only a symbol is not an empty cell.
     pictures: dict[tuple[int, int], list[str]] = {}
     for item in drawn:
-        pictures.setdefault(parse_range(item["cell"])[:2], []).append(_control(item) if item.get("control") else _pictured(original, item["name"]))
+        pictures.setdefault(parse_range(item["cell"])[:2], []).append(_control(item) if item.get("control") else _pictured(original, item))
     rows = max(sheet.rows, max((row for row, _ in pictures), default=0))
     columns = max(sheet.columns, max((column for _, column in pictures), default=0))
     r1, c1, r2, c2 = parse_range(area) if area else (1, 1, rows, columns)
@@ -120,18 +131,27 @@ def _cells(task: Task, args: argparse.Namespace, original: Original, sheet: Any,
     used, row = 0, r1
     while row <= r2 and row - r1 < args.rows:
         parts = []
+        continuation = False
         for column in range(c1, c2 + 1):
+            if note := sheet.comments.get((row, column)):
+                parts.append(_comment(cell_name(row, column), note))
             shown_here = "".join(pictures.get((row, column), []))
-            if sheet.anchor(row, column) != (row, column):
+            anchor = sheet.anchor(row, column)
+            if anchor != (row, column) and (row, column) != (max(r1, anchor[0]), max(c1, anchor[1])):
+                continuation |= sheet.occupied(anchor)
                 if shown_here:
                     parts.append(f"{cell_name(row, column)}={shown_here}")
                 continue
-            if (row, column) in sheet.values:
-                parts.append(f"{cell_name(row, column)}={_flat(shown(sheet.values[(row, column)]))}{shown_here}")
-            elif (row, column) in sheet.formulas:
-                parts.append(f"{cell_name(row, column)}=〔公式无缓存值，值未知：{_flat(sheet.formulas[(row, column)], 60)}〕{shown_here}")
-            elif shown_here:
-                parts.append(f"{cell_name(row, column)}={shown_here}")
+            value = ""
+            if anchor in sheet.values:
+                value = _flat(shown(sheet.values[anchor]))
+            elif anchor in sheet.formulas:
+                value = f"〔公式无缓存值，值未知：{_flat(sheet.formulas[anchor], 60)}〕"
+            elif anchor in sheet.rich_cells:
+                value = "〔单元格含内嵌内容，值未知〕"
+            if value or shown_here:
+                origin = f"〔合并自 {cell_name(*anchor)}〕" if anchor != (row, column) else ""
+                parts.append(f"{cell_name(row, column)}={origin}{value}{shown_here}")
         line = " | ".join(parts)
         if used and used + len(line) > budget:
             break
@@ -141,7 +161,7 @@ def _cells(task: Task, args: argparse.Namespace, original: Original, sheet: Any,
                 blank = []
             lines.append(line)
             used += len(line)
-        else:
+        elif not continuation:
             blank.append(row)
         row += 1
     if blank:
@@ -181,6 +201,7 @@ def _hits(task: Task, name: str, needle: str, blind: set[str], only: str | None 
     if original.suffix in SPREADSHEETS:
         for sheet in [original.sheet(only)] if only else original.sheets:
             hits += [f"{label} {sheet.name}!{cell_name(*key)}={_flat(shown(value), 120)}" for key, value in sorted(sheet.values.items()) if needle in squeeze(shown(value)).lower()]
+            hits += [f"{label} {sheet.name}!{_comment(cell_name(*key), note, 120)}" for key, note in sorted(sheet.comments.items()) if needle in squeeze(note).lower()]
         try:
             shapes = [shape for shape in original.drawings[1] if not only or shape["sheet"] == only]
             hits += [f"{label} 图形文字（{shape['sheet']} {shape['cell']} 附近）：{_flat(shape['text'], 120)}" for shape in shapes if needle in squeeze(shape.get("text") or "").lower()]
@@ -258,7 +279,7 @@ def find(task: Task, args: argparse.Namespace) -> None:
 
 def _square(original: Original, page: int, rect: tuple[float, float, float, float]) -> str:
     """Where a rectangle sits on the page, in the squares look render --grid draws."""
-    area = original._pdf[page - 1].rect
+    area = original.page_rect(page)
     x, y = (rect[0] + rect[2]) / 2 / area.width, (rect[1] + rect[3]) / 2 / area.height
     return f"{chr(65 + min(9, max(0, int(x * 10))))}{min(10, max(1, int(y * 10) + 1))}"
 
@@ -268,10 +289,15 @@ def _control(item: dict[str, Any]) -> str:
     return f"〔{item['kind']}：{item['ticked']}{'，' + _flat(item['text'], 40) if item.get('text') else ''}〕"
 
 
-def _pictured(original: Original, name: str) -> str:
+def _picture_size(item: dict[str, Any]) -> str:
+    return "".join(f"，页内外框 {w:.4g}×{h:.4g} pt（{w / h:.4g}:1），源图 {px}×{py} px（{px / py:.4g}:1）" for w, h, px, py in item.get("sizes", ()))
+
+
+def _pictured(original: Original, item: dict[str, Any]) -> str:
     """A picture as it is shown inside a reading: its name and, when one was already made, its transcription."""
-    read = original.picture_reading(name)
-    return f"〔图 {name}，转写（可能有错，关键内容看图）：{_flat(read, 90)}〕" if read else f"〔图 {name}〕"
+    read = original.picture_reading(item["name"])
+    transcription = f"，转写（可能有错，关键内容看图）：{_flat(read, 90)}" if read else ""
+    return f"〔图 {item['name']}{_picture_size(item)}{transcription}〕"
 
 
 def page(task: Task, args: argparse.Namespace) -> None:
@@ -296,27 +322,32 @@ def page(task: Task, args: argparse.Namespace) -> None:
             else "已经显示至本页文字层末尾；整页覆盖须从开头读到这里。文字顺序不等于表格行序，行列关系要对照 look render 的页面图。"
         )
         return
-    placed: dict[tuple[int, int, int], list[str]] = {}
+    placed: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
     loose = []
     for item in original.page_pictures(args.page):
         if item["cell"]:
-            placed.setdefault(item["cell"], []).append(item["name"])
+            placed.setdefault(item["cell"], []).append(item)
         else:
             loose.append(item)
-    print(f"{original.path.name} page:{args.page}（共 {original.pages} 页）。按表格的行列读：每格写成 列号=内容，空格不列出，〔图 名称〕是放在格里的图片。")
+    print(f"{original.path.name} page:{args.page}（共 {original.pages} 页）。表格按列号=内容显示。缺列号可能是空白、合并或错位，判漏填前核对原图。〔图 名称〕表示格内图片。")
     used, whole = 0, not args.table and args.start == 1
     for index, table in enumerate(tables, 1):
         if args.table and index != args.table:
             continue
         rows = table["rows"]
+        spans = original.spanning_cells(args.page, table)
         print(f"表 {index}：{len(rows)} 行 × {max((len(row) for row in rows), default=0)} 列")
+        if spans:
+            print("跨行格的全文列在首行。同行印字只说明位置，未单列数值不能证明该行漏填。")
         blank: list[int] = []
         number = args.start if args.table == index else 1
         while number <= len(rows):
             cells = {column: [_flat(cell)] for column, cell in enumerate(rows[number - 1], 1) if cell}
-            for (t, r, column), names in placed.items():
+            for column, hint in spans.get(number, {}).items():
+                cells.setdefault(column, []).append(hint)
+            for (t, r, column), images in placed.items():
                 if (t, r) == (index, number):
-                    cells.setdefault(column, []).extend(_pictured(original, name) for name in names)
+                    cells.setdefault(column, []).extend(_pictured(original, item) for item in images)
             parts = [f"{column}={' '.join(texts)}" for column, texts in sorted(cells.items())]
             line = f"行{number} | " + " | ".join(parts)
             if used and used + len(line) > BUDGET:
@@ -341,7 +372,7 @@ def page(task: Task, args: argparse.Namespace) -> None:
             print(f"表外文字：\n{outside[:3000]}")
             whole = whole and len(outside) <= 3000
         if loose:
-            print("表外图片：" + "、".join(f"{_pictured(original, item['name'])}（网格 {_square(original, args.page, item['rect'])}）" for item in loose))
+            print("表外图片：" + "、".join(f"{_pictured(original, item)}（网格 {_square(original, args.page, item['rect'])}）" for item in loose))
         if whole:
             task.saw(args.file, kind="page", page=args.page)
             print("本页的表格和表外文字已全部显示。合并的格只在左上角有内容；表格线画得不规整时行列可能错位，拿不准就 look render 看页面图。图片里的内容要看图。")
@@ -395,10 +426,8 @@ def _drawings(original: Original, brief: bool = False) -> None:
     print(f"{original.path.name}：内嵌图片 {len(pictures)} 张")
     for item in pictures:
         if "rect" in item:
-            x0, y0, x1, y1 = item["rect"]
             at = f"第 {item['page']} 页 " + (f"表{item['cell'][0]} 行{item['cell'][1]} 列{item['cell'][2]}" if item["cell"] else "表外") + f"，网格 {_square(original, item['page'], item['rect'])}"
-            small = "，很小，多半是勾选框或符号" if max(x1 - x0, y1 - y0) < 9 else ""
-            print(f"  image:{item['name']}  位置：{at}{small}")
+            print(f"  image:{item['name']}  位置：{at}{_picture_size(item)}")
         else:
             print(f"  image:{item['name']}  位置：{(item['sheet'] + ' ' + (item['cell'] or '')) if item['sheet'] else '未知'}")
     drawn = [shape for shape in shapes if shape["kind"] == "图形"]
@@ -419,10 +448,13 @@ def pictures(task: Task, args: argparse.Namespace) -> None:
 
 def picture(task: Task, args: argparse.Namespace) -> None:
     original = task.original(args.file)
+    placed = {item["name"]: item for item in original.drawings[0]}
     for given in args.name:
         name = original.picture_name(given.removeprefix("image:"))
         out = original.picture(name)
         task.saw(args.file, kind="image", name=name)
+        if size := _picture_size(placed[name]):
+            print(f"PDF 页内裁片{size}。裁片保留页面遮挡与缩放。")
         print(f"已取出：{out}（用读取工具查看这张图）。引用位置写 image:{name}")
 
 
@@ -436,7 +468,7 @@ def render(task: Task, args: argparse.Namespace) -> None:
     if args.sheet:
         # One worksheet's own pages, or one cell range on a page: pictures, stamps and drawn shapes where the original puts them.
         out = original.render(args.page, args.dpi or (260 if args.range else 110), clip, grid=args.grid, sheet=args.sheet, area=args.range)
-        count = len(original.sheet_pages(args.sheet, args.range))
+        _, count = original.sheet_pages(args.sheet, args.range)
         what = f"区域 {args.range}" if args.range else f"共 {count} 页，这是第 {args.page} 页"
         print(f"已渲染：{out}（用读取工具查看这张图）。{original.path.name}「{args.sheet}」{what}{'的局部' if clip else ''}。")
         print("这是排版后的样子，用来看图形、图章、签名和版面；引用单元格内容仍以 look cells 读到的原值为准。看过这张图不等于读过这些单元格。")
@@ -523,9 +555,10 @@ def _clock(task: Task) -> None:
         print(f"〔剩余 {max(0, int(left))} 秒：现在就按已经读到的写出结论并提交；还确定不了的要点写 unknown 并说明缺什么。没有提交等于没有审。〕")
 
 
-def clause(_task: Task, args: argparse.Namespace) -> None:
-    listed = Path("clauses.json")
-    rules = json.loads(listed.read_text(encoding="utf-8")).get("rules", []) if listed.is_file() else []
+def clause(task: Task, args: argparse.Namespace) -> None:
+    listed = task.work / "clauses.json"
+    document = json.loads(listed.read_text(encoding="utf-8")) if listed.is_file() else {}
+    rules = document.get("context", document.get("rules", []))
     if not rules:
         print("这里没有别的条款可查。")
         return

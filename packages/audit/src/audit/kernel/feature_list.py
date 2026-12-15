@@ -10,12 +10,11 @@ from documents.files.text_rows import scanned_pages
 from documents.table.address import col_number, ref
 
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
-from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, occurrence, sites
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, occurrence, sites, textbox_sites
 from audit.checker_lib.uaes.identity import labelled_number, parts_in
 from audit.checker_lib.uaes.resources.special_list import PART_NAME, PART_NUMBER
 from audit.checker_lib.uaes.special_characteristics import (
     NAMES,
-    NO_PART_COLUMN,
     PGQP1_LAYOUTS,
     FeatureList,
     described,
@@ -25,12 +24,13 @@ from audit.checker_lib.uaes.special_characteristics import (
     labelled_cells,
     mark_tokens,
     normalized,
-    number_label,
     pair_keys,
+    part_column,
     position_key,
     process_reference,
     row_observations,
     self_declared_class,
+    signing_fields,
 )
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import ClauseReadError
@@ -60,7 +60,6 @@ from audit.proofs import (
     UnreadGap,
     Violated,
 )
-from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, original_name, version_of
 from audit.tools.compare import compact
@@ -79,6 +78,7 @@ COLUMN_FORMS = {"编号/序号": "“编号/序号”", "特性名称": "“产�
 _MATERIAL = "特殊特性清单中“物料名称”和“物料编号”两个字段都必须有非空内容"
 _HEADER = "表头须有零件号、零件名称、版次或日期、编制人四类字段"
 _SIGNATURE = "供应商侧的编制、审核、批准栏须有手写签字并加盖印章（受控章或公章均可）"
+_JOINT_SIGNATURE = "联合签署版（客户与供应商共同签署）按模板要求逐栏签署"
 _COLUMNS = "特殊特性清单必须包含“编号/序号”“产品特性/过程特性/特殊特性名称”“特性及公差/特性值”“特性类型/特性类别”四类列"
 _RECORD = "每一条“编号/序号”有值的记录中，同行其余三类列的内容也必须非空"
 _REQUIRED = "缺少任何必需列或任何应填内容即不通过"
@@ -184,14 +184,7 @@ def proof(
     receipts = tuple(form.tables.reads.sources)
     if not outcomes:
         outcomes = [Met(witnesses=receipts, summary=passed)] if receipts else [unread(form, "list-evidence", "特殊特性清单", "未取得可追溯的原件事实")]
-    gaps = tuple(outcome.gap for outcome in outcomes if isinstance(outcome, Undetermined))
-    return ClauseProof(
-        outcomes=tuple(outcomes),
-        notes=notes,
-        fact_questions=questions,
-        scope=ReadScope(total=len(outcomes), checked=len(outcomes) - len(gaps), unread=tuple(gap for gap in gaps if isinstance(gap, UnreadGap)), searched_sources=receipts),
-        relation_checks=relation_checks,
-    )
+    return ClauseProof.from_points(outcomes, receipts, notes=notes, questions=questions, relation_checks=relation_checks)
 
 
 def conflict_or_scope(
@@ -268,10 +261,19 @@ def searched_columns(form: FeatureList, rows, fields: tuple[str, ...]) -> tuple[
 
 
 def required_fields_and_marks(form: FeatureList, selection: SignedHeader) -> ClauseProof:
+    outcomes: list[PointOutcome]
+    if form.tables.scope.workbook is None:
+        scope = "未定位清单表格"
+        outcomes = [unread(form, "list-table", "物料与表头字段", "PDF原件未能读出表格，物料与表头字段尚未核实")]
+    else:
+        outcomes, scope = _list_fields(form, selection)
+    signatures = list(_signature_outcomes(form, selection))
+    notes = (scope, "签署不闭环") if any(isinstance(item, Violated) for item in signatures) else (scope,)
+    return proof(form, [*outcomes, *signatures], passed=f"{scope}；物料字段和表头字段齐全；签署：已从原件核实编制、审核、批准签字与印章。", notes=notes)
+
+
+def _list_fields(form: FeatureList, selection: SignedHeader) -> tuple[list[PointOutcome], str]:
     ctx = form.tables.scope
-    if ctx.workbook is None:
-        return proof(form, [unread(form, "list-table", "表头与签署", "PDF原件未能读出表格，表头与签署尚未读取，需人工复核")])
-    # Header fields and signatures are checked once; per-row material fields wait for the part filter.
     try:
         _, rows, scope = form.scoped(ctx)
         open_scope = ""
@@ -281,14 +283,13 @@ def required_fields_and_marks(form: FeatureList, selection: SignedHeader) -> Cla
         rows, scope, open_scope = [], "本件号未能确定", stop.message
     located_cells(form, form.identity_places)
     outcomes: list[PointOutcome] = []
-    problems: list[str] = []
     per_row = [(title, row, cols["零件"]) for title, row, cols in rows if "零件" in cols]
     if open_scope:
         outcomes.append(unread(form, "part-scope-selection", "本件号行范围", open_scope))
     elif per_row:
         named: set[str] = set()
         for title, row, field in per_row:
-            if number_label(row.ws.cell(row.section.header_row, field.header_col).value):
+            if part_column(row.ws.cell(row.section.header_row, field.header_col).value):
                 # A dedicated number column establishes the part. The header must identify its material name.
                 if title in named:
                     continue
@@ -308,7 +309,6 @@ def required_fields_and_marks(form: FeatureList, selection: SignedHeader) -> Cla
                 else:
                     msg = f"“{title}”未读到物料名称（表头以上无行，表体物料名称列未核对）"
                     receipts = sites(cell_site(form.tables, row.ws, row.section.header_row, field.header_col))
-                problems.append(msg)
                 if receipts:
                     outcomes.append(scope_defect(f"material:{title}:{row.row_index}", "写明物料名称", msg, _MATERIAL, receipts))
                 else:
@@ -322,7 +322,6 @@ def required_fields_and_marks(form: FeatureList, selection: SignedHeader) -> Cla
             written = form.tables.cite(row.ws, row.row_index, field.header_col)
             if not identifiers or not re.search(r"[一-鿿A-Za-z]{2,}", name):
                 missing = "编号" if not identifiers else "名称"
-                problems.append(f"“{title}”第{row.row_index}行产品名称/零件号“{text.strip()}”未读出物料{missing}")
                 outcomes.append(
                     scope_defect(
                         f"material:{title}:{row.row_index}",
@@ -332,7 +331,6 @@ def required_fields_and_marks(form: FeatureList, selection: SignedHeader) -> Cla
                         (written,),
                     )
                 )
-                break
     else:
         sheets = worksheets(ctx)
         missing_fields_in_header = []
@@ -344,57 +342,85 @@ def required_fields_and_marks(form: FeatureList, selection: SignedHeader) -> Cla
                 missing_fields_in_header.append(label)
         if missing_fields_in_header:
             missing = "、".join(missing_fields_in_header)
-            problems.append(f"各工作表未见{missing}")
             receipts = tuple(source for sheet in sheets for source in area_receipts(form, sheet, 1, *sheet_extent(sheet)))
             outcomes.append(scope_defect("labelled-material", "写明物料名称和物料编号，两栏都填内容", f"各工作表都没有{missing}", _MATERIAL, receipts or original_receipts(form), total=len(sheets)))
     sheets = Table(ctx).find_sheets("特殊特性清单")
     if sheets:
         sheet = sheets[0]
-        top = required_section(sheet, "特殊特性区").resolved.header_row
+        try:
+            top = required_section(sheet, "特殊特性区").resolved.header_row
+        except ReadAbort as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+            outcomes.append(unread(form, "list-header", "清单表头", stop.message))
+            return outcomes, scope
         _rows, columns = sheet_extent(sheet)
         named = {field for cell in sheet.scan_non_empty(row_min=1, row_max=top, col_min=1, col_max=columns) for field in header_fields(cell.value())}
-        absent = [field for field in selection.fields if field not in named]
         header_receipts = area_receipts(form, sheet, 1, top, columns)
-        if absent:
-            problems.append(f"“{sheet.title}”表头（第1～{top}行）未见{'、'.join(absent)}字段")
-            outcomes.extend(scope_defect(f"header:{field}", f"表头写明{field}", f"表头没有{field}", _HEADER, header_receipts or original_receipts(form), total=top) for field in absent)
+        if absent := [field for field in selection.fields if field not in named]:
+            boxes = [(source, header_fields(source.excerpt)) for source in textbox_sites(form.doc, sheet.title, first=1, last=top)]
+            for field in absent:
+                candidates = tuple(source for source, labels in boxes if field in labels)
+                if candidates:
+                    form.tables.reads.include(candidates)
+                    outcomes.append(unread(form, f"header:{field}", field, f"表头文本框中有{field}，未核实它属于本清单还是表单模板", candidates))
+                else:
+                    outcomes.append(scope_defect(f"header:{field}", f"表头写明{field}", f"表头没有{field}", _HEADER, header_receipts or original_receipts(form), total=top))
     elif reason := form.unreadable():
-        return proof(form, [unread(form, "list-header", "表头与签署", f"{reason}，表头与签署尚未读取，需人工复核")], notes=(scope,))
+        outcomes.append(unread(form, "list-header", "清单表头", f"{reason}，表头字段未核对"))
     elif header_sources := _list_header_sources(form):
         outcomes.append(Undetermined(gap=BlockedGap(point_id="list-header", dependency_clause_id="SCL:2", dependency_point_id="list-columns", sources=header_sources)))
     else:
         outcomes.append(unread(form, "list-header", "清单表头", "未定位清单表头，表头字段未核对"))
-    header_basis = f"“{sheets[0].title}”表头字段齐全" if sheets else "未定位清单表头，表头字段未核对"
-    material_basis = "各行物料字段待本件号确定后核对" if open_scope else f"物料字段齐全；{header_basis}"
-    if problems:
-        outcomes.append(unread(form, "signature-unchecked", "签署", "物料或表头字段不符合要求，签署尚未核对"))
-        return proof(form, outcomes, notes=(scope, *problems))
+
+    return outcomes, scope
+
+
+def _signature_outcomes(form: FeatureList, selection: SignedHeader) -> Iterator[PointOutcome]:
+    fields = signing_fields(form.doc, form.tables.scope)
+    slots = [(key, key, requirement, fields.supplier.get(key)) for key, requirement in selection.signatures.items()]
+    slots.extend(("customer", f"customer:{i}", selection.customer_signature, area) for i, area in enumerate(fields.customer, 1))
     if embedded_graphics(form.doc.path) is False:
         inventory = evidence_source(form.doc.file_version_id, {"kind": "file_version"}, "已核对原件目录：未含绘图、媒体或嵌入对象")
         form.tables.reads.include((inventory,))
-        outcomes.extend(scope_defect(key, requirement, "文件里没有任何签字、签名或印章的图片", _SIGNATURE, (inventory,)) for key, requirement in selection.signatures.items())
-        return proof(form, outcomes, notes=(scope, material_basis, "原件未含任何图片、绘图或嵌入对象，签署不闭环。"))
-    if open_scope:
-        outcomes.append(unread(form, "signature-unchecked", "签署", "本件号未确定，签署尚未核对"))
-        return proof(form, outcomes, notes=(header_basis,))
-    observed, error = read_visual_fields(form.batch.by_audit_id[form.doc.file_version_id], dict(selection.signatures), native=False)
-    form.tables.reads.include(observed.sources)
-    if error:
-        if error.status == "ERR":
+        for key, point, requirement, _ in slots:
+            yield scope_defect(point, requirement, "文件里没有任何签字、签名或印章的图片", _JOINT_SIGNATURE if key == "customer" else _SIGNATURE, (inventory,))
+        return
+    seals: list[bool | None] = []
+    searched: list[EvidenceSource] = []
+    for key, point, requirement, region in slots:
+        if key == "stamp" and key not in fields.supplier:
+            continue
+        customer = key == "customer"
+        if region is None:
+            if not customer:
+                seals.append(None)
+            if key != "stamp":
+                yield unread(form, point, requirement, "未能单独定位签署栏")
+            continue
+        questions = {} if customer else {"stamp": "仅核对此栏内的受控章或公章，预印文字、标识和手签不算印章。"}
+        if key != "stamp":
+            questions[key] = requirement
+        observed, error = read_visual_fields(form.batch.by_audit_id[form.doc.file_version_id], questions, native=False, region=region)
+        form.tables.reads.include(observed.sources)
+        if error and error.status == "ERR":
             raise ClauseReadError(error.message, form.tables.reads.evidence, priority="P1")
-        outcomes.append(unread(form, "signature-read", "签署", error.message))
-        return proof(form, outcomes, notes=(scope, material_basis))
-    for key, requirement in selection.signatures.items():
+        if not customer:
+            seals.append(is_present(observed.state("stamp"), unreadable=None))
+            searched.extend(observed.witnesses("stamp", False))
+        if key == "stamp":
+            continue
         present = is_present(observed.state(key), unreadable=None)
         if present is False:
-            receipts = visual_witnesses(observed, key, False)
-            outcomes.append(scope_defect(key, requirement, UNSIGNED[key], _SIGNATURE, receipts) if receipts else unread(form, key, requirement, "未取得否定观察的原件位置"))
-        elif present is None or not observed.sources:
-            outcomes.append(unread(form, key, requirement, "尚未从原件核实"))
-    if outcomes:
-        signature_note = ("签署不闭环",) if any(isinstance(outcome, Violated) for outcome in outcomes) else ()
-        return proof(form, outcomes, notes=(scope, material_basis, *signature_note))
-    return proof(form, outcomes, passed=f"{scope}；{material_basis}；签署：已从完整原件核实编制、审核、批准签字与印章。")
+            yield scope_defect(point, requirement, "客户栏没有手写签字" if customer else UNSIGNED[key], _JOINT_SIGNATURE if customer else _SIGNATURE, observed.witnesses(key, False))
+        elif present is None:
+            yield unread(form, point, requirement, error.message if error else "尚未从原件核实", observed.sources)
+    # One seal suffices. Absence requires a complete reading of each field, including a separate shared box.
+    if True not in seals:
+        if None in seals:
+            yield unread(form, "stamp", selection.signatures["stamp"], "签署区印章尚未全部核实")
+        else:
+            yield scope_defect("stamp", selection.signatures["stamp"], UNSIGNED["stamp"], _SIGNATURE, tuple(searched), total=len(seals))
 
 
 def _list_header_sources(form: FeatureList) -> tuple[EvidenceSource, ...]:
@@ -428,52 +454,52 @@ def required_record_fields(form: FeatureList, selection: FeatureRecords) -> Clau
             raise
         return proof(form, [unread(form, "part-scope-selection", "本件号行范围", stop.message)])
     located_cells(form, form.identity_places)
+    outcomes: list[PointOutcome] = []
+    names = {"编号": "编号/序号", "特性类型": "特性类型/类别"}
+    fields = {names.get(label, label): aliases for label, aliases in selection.fields}
     scoped_sheets = {title for title, _, _ in rows}
     for sheet in sheets:
         if rows and sheet.title not in scoped_sheets:
             continue
-        columns = required_section(sheet, "特殊特性区").columns(optional=("特性编号", *NAMES, "特性值", "特性类别"))
-        missing = missing_fields(columns, {"编号/序号": ("特性编号",), "特性名称": NAMES, "特性及公差": ("特性值",), "特性类型/类别": ("特性类别",)})
-        if missing:
-            reminder = "；" + NO_PART_COLUMN.strip("（）") if NO_PART_COLUMN in scope else ""
-            header = required_section(sheet, "特殊特性区").resolved.header_row
-            msg = f"按本件号{part}过滤。特殊特性清单“{sheet.title}”表头（第{header}行）未见{'、'.join(missing)}列；按列结构判定，参与逐行必填判定0行（不表示表体无记录）{reminder}。"
+        section = required_section(sheet, "特殊特性区")
+        columns = section.columns(optional=tuple(name for aliases in fields.values() for name in aliases))
+        if missing := missing_fields(columns, fields):
+            header = section.resolved.header_row
             region = area_receipts(form, sheet, header, header, sheet_extent(sheet)[1]) or original_receipts(form)
-            outcomes: list[PointOutcome] = [scope_defect(f"column:{field}", f"清单设{COLUMN_FORMS[field]}列", f"没有{field}列", _COLUMNS, region) for field in missing]
-            outcomes.append(unread(form, "records-unchecked", "清单行", "表头缺列，未核对行内必填内容", region))
-            return proof(form, outcomes, notes=(scope, msg))
-    outcomes = []
+            outcomes.extend(scope_defect(f"column:{field}", f"清单设{COLUMN_FORMS[field]}列", f"没有{field}列", _COLUMNS, region) for field in missing)
     if not rows:
         receipts = tuple(source for sheet in sheets for source in area_receipts(form, sheet, 1, *sheet_extent(sheet)))
-        return proof(form, [scope_defect("part-records", "清单填写本件号的特性记录", "已读清单行中未见本件号的特性行，应填内容缺失", _REQUIRED, receipts or original_receipts(form))], notes=(scope,))
+        outcomes.append(scope_defect("part-records", "清单填写本件号的特性记录", "已读清单行中未见本件号的特性行，应填内容缺失", _REQUIRED, receipts or original_receipts(form)))
+        return proof(form, outcomes, notes=(scope,))
     problems, ordinary, exempt = [], [], []
-    unscreened = False
     for title, row, columns in rows:
         name = next((str(row.value(column)).strip() for column in NAMES if filled(row, column, columns)), "")
         value = str(row.value("特性值")).strip() if filled(row, "特性值", columns) else ""
         mark = str(row.value("特性类别") or "").strip() if "特性类别" in columns else ""
         where = f"“{title}”第{row.row_index}行" + (f"（{name or value}）" if name or value else "")
-        blank = [label for present, label in ((filled(row, "特性编号", columns), "编号/序号"), (bool(name), "特性名称"), (bool(value), "特性及公差")) if not present]
+        # A missing column is one schema defect. Existing columns retain their own row requirements.
+        blank = [label for label, aliases in fields.items() if "特性类别" not in aliases and any(alias in columns for alias in aliases) and not any(filled(row, alias, columns) for alias in aliases)]
         own = ""
-        if normalized(mark) in selection.ordinary:
+        if "特性类别" in columns and normalized(mark) in selection.ordinary:
             if own := self_declared_class(name):
-                blank.append("特性类型/类别（名称自标类别" + own + "）")
-            elif not blank:
+                blank.append("特性类型/类别")
+            elif name and value:
                 exempt.append((row, columns, name, value))
             else:
-                # The row already fails on a blank field; whether its class should be filled was not screened.
-                unscreened = True
+                anchor = sites(cell_site(form.tables, row.ws, row.row_index, columns["特性类别"].header_col))
+                outcomes.append(unread(form, f"class:{title}:{row.row_index}", where + "特性分类", "名称或特性值不全，不能与控制计划配对核实普通行豁免", anchor))
         if blank:
+            confirmed = []
             for label in blank:
-                candidates = {
-                    "编号/序号": ("特性编号",),
-                    "特性及公差": ("特性值",),
-                    "特性名称": NAMES,
-                }.get(label, ("特性类别",))
+                candidates = fields[label]
                 coords = [columns[key].header_col for key in candidates if key in columns]
                 receipts = located_cells(form, ((row.ws, row.row_index, col) for col in coords))
                 point_id = f"record:{title}:{row.row_index}:{candidates[0]}"
                 typed = label.startswith("特性类型")
+                if len(receipts) != len(set(coords)):
+                    outcomes.append(unread(form, point_id, where + label, "原件格未定位或存在未读图形，不能认定缺填", receipts))
+                    continue
+                confirmed.append(label)
                 if typed:
                     names_at = located_cells(form, ((row.ws, row.row_index, columns[col].header_col) for col in NAMES if filled(row, col, columns)))
                     receipts = (*receipts, *names_at)
@@ -481,24 +507,23 @@ def required_record_fields(form: FeatureList, selection: FeatureRecords) -> Clau
                 if len(receipts) == 1 and len(coords) == 1 and not receipts[0].excerpt.strip() and receipts[0].file_version_id == form.doc.file_version_id and not typed:
                     outcomes.append(Violated(defect=TargetDefect(point_id=point_id, field=label, source=receipts[0], actual="", expect=NonEmptyExpect(), rule_quote=quote)))
                 else:
-                    located = receipts or located_cells(form, ((row.ws, row.section.header_row, col) for col in coords)) or original_receipts(form)
                     outcomes.append(
                         scope_defect(
                             point_id,
                             "属管控项的行，特性类型/特性类别列不留空、不填“/”" if typed else f"每条特性记录填写{label}",
                             f"特性名称“{name}”自标类别{own}，特性类型/类别{'填“/”' if mark else '空着'}" if typed else f"{label}空着",
                             quote,
-                            located,
+                            receipts,
                         )
                     )
-            empty = [label for label in blank if not (label.startswith("特性类型") and mark)]
+            empty = [label for label in confirmed if not (label.startswith("特性类型") and mark)]
             stated = [f"{'、'.join(empty)}为空"] if empty else []
-            stated += [f"特性类型/类别填“{mark}”，未填名称自标的类别{own}" for label in blank if label.startswith("特性类型") and mark]
-            problems.append(where + "，".join(stated))
+            stated += [f"特性类型/类别填“{mark}”，未填名称自标的类别{own}" for label in confirmed if label.startswith("特性类型") and mark]
+            if stated:
+                problems.append(where + "，".join(stated))
     wanted = {(_independent_name(name, value), _spec_key(value)) for _row, _columns, name, value in exempt}
-    skipped_plan = bool(problems and exempt)
-    marked, pending = form.plan_marks(part, wanted) if not problems else ({}, set())
-    for row, columns, name, value in exempt if not skipped_plan else ():
+    marked, pending = form.plan_marks(part, wanted)
+    for row, columns, name, value in exempt:
         key = (_independent_name(name, value), _spec_key(value))
         if key in marked:
             written = tuple(form.tables.cite(row.ws, row.row_index, columns[field].header_col) for field in (*NAMES, "特性值", "特性类别") if field in columns)
@@ -521,8 +546,6 @@ def required_record_fields(form: FeatureList, selection: FeatureRecords) -> Clau
         else:
             ordinary.append(f"第{row.row_index}行")
             located_cells(form, ((row.ws, row.row_index, columns[field].header_col) for field in (*NAMES, "特性值", "特性类别") if field in columns))
-    if skipped_plan or unscreened:
-        outcomes.append(unread(form, "class-screening", "其余特性分类", "已有行内必填项不符合要求，未完成与控制计划的分类核对"))
     note = f"{'、'.join(ordinary[:5])}{f'等{len(ordinary)}行' if len(ordinary) > 5 else ''}为仅作过程参考的普通行，特性类别留空或“/”，按规填写并留痕" if ordinary else ""
     if outcomes:
         return proof(form, outcomes, notes=(scope, *problems[:5], *((note,) if note else ())))
@@ -540,6 +563,15 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
     # independent of which rows of a mixed list would have been in scope.
     group = form.batch
     plans, drawings = form.peers("E12"), form.drawings()
+
+    def reference_basis(has_drawing: bool) -> tuple[str, ...]:
+        if not group or group.unavailable_files:
+            return ()
+        if not plans and has_drawing:
+            return ("同批次未提交PGQP1，仅以图纸为比对基准。",)
+        if plans and not has_drawing:
+            return ("同批次未提交图纸，仅以PGQP1为比对基准。",)
+        return ()
 
     def part_scope_failure(reason: str, listed: set[str], peers: set[str], *, unread_ids: bool) -> ClauseProof:
         header_places: list[tuple] = []
@@ -585,7 +617,8 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
         if unread_ids:
             outcomes.append(unread(form, "peer-identities", "其余比对文件件号", "还有比对文件的件号尚未核实"))
         outcomes.append(unread(form, "coverage-unchecked", "三方特殊特性", "本件号未确定，未做双向覆盖比较"))
-        return proof(form, outcomes, notes=(reason,))
+        scope = f"按本件号{next(iter(peers))}过滤，参与判定0行" if len(peers) == 1 and listed.isdisjoint(peers) and not unread_ids else "本件号未能唯一确定，未进入逐行比对"
+        return proof(form, outcomes, notes=(scope, *reference_basis(bool(drawing_ids)), reason))
 
     if not plans and not drawings:
         if not group or group.unavailable_files or any(not kind or normalized(kind) in {"unknown", "未知"} for kind in group.by_doc_type):
@@ -760,6 +793,7 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
     if not plans and not possible_draw:
         basis = f"{scope}。同批次未提交图纸与PGQP1，本条不适用，不记作通过，缺件只在包级计一次。"
         return ClauseProof(outcomes=(NotApplicable(basis=basis, witnesses=tuple(form.tables.reads.sources)),))
+    notes.extend(reference_basis(possible_draw))
     if mismatched:
         for role, value, bound in identities:
             doc_name = "采购件质量计划（PGQP1）" if role == "PGQP1" else "图纸"
@@ -801,11 +835,14 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
         if pending:
             outcomes.append(unread(form, "peer-scope", "其他比对来源", "；".join(pending)))
         outcomes.append(unread(form, "coverage-unchecked", "三方特殊特性", "比对源件号不一致，未逐格比较"))
-        return proof(form, outcomes, notes=(f"{scope}。零件号不一致：{'；'.join(mismatched)}，与本件号{part}不同；请提交零件号一致的PGQP1和图纸。",))
-    if not plans:
-        notes.append("同批次未提交PGQP1，以已确认同号的图纸为唯一基准")
-    if plans and not possible_draw:
-        notes.append("同批次未提交图纸，以PGQP1为唯一基准")
+        return proof(
+            form,
+            outcomes,
+            notes=(
+                *notes,
+                f"{scope}。零件号不一致：{'；'.join(mismatched)}，与本件号{part}不同；请提交零件号一致的PGQP1和图纸。",
+            ),
+        )
     list_gap = form.unreadable()
     if not list_gap and not rows:
         sheets = Table(ctx).find_sheets("特殊特性清单")

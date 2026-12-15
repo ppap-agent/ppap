@@ -223,6 +223,19 @@ def test_independent_grade_mismatch_survives_unread_execution_standard(specifica
         assert {item.excerpt for item in result.evidence.sources} >= {"AA", "BB"}
 
 
+@pytest.mark.parametrize(("third", "status"), [("AA", "PASS"), ("AC", "UNABLE")])
+def test_conflicting_partial_material_record_cannot_be_dropped(tmp_path, specification, third, status):
+    peer = tmp_path / "peer.xlsx"
+    workbook = Workbook()
+    for row in [["牌号", "AA"], ["执行标准", "STD 1"], ["牌号", third]]:
+        workbook.active.append(row)
+    workbook.save(peer)
+    workbook.close()
+    result, sources = check(specification, peer)
+    assert result.status == status, result.suggestions
+    assert any(loc.get("cell") == "B3" and text == third for loc, text in sources)
+
+
 def test_two_partial_material_records_do_not_choose_one_grade(specification, tmp_path):
     path = tmp_path / "图纸.docx"
     doc = Document()

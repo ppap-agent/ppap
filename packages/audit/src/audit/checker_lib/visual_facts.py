@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 import fitz
 
+from audit.models import ExcelRange, PdfPage
 from audit.tools.visual import VisualFactsUnavailable
 
 _MAX_SCOPES = 10
@@ -45,23 +46,27 @@ def _policy_identity(audit, cache):
     return policy
 
 
-def _pdf_images(audit, digest):
+def _pdf_images(audit, digest, region: PdfPage | None = None):
     from audit.engine.checkers.ocr_visual_facts import OcrImage
 
     images, context = [], {}
     with fitz.open(audit.file_url) as document:
         if document.needs_pass or not 1 <= len(document) <= _MAX_SCOPES:
             raise VisualFactsUnavailable("原件不能完整读取，或超过十页视觉读取范围。")
-        pixel_budget = min(_MAX_IMAGE_PIXELS, _MAX_TOTAL_PIXELS / len(document))
-        for number, page in enumerate(document, 1):
+        if region and (region.page > len(document) or not region.region or None in region.region):
+            raise VisualFactsUnavailable("未定位原页区域。")
+        pages = [region.page] if region else range(1, len(document) + 1)
+        pixel_budget = min(_MAX_IMAGE_PIXELS, _MAX_TOTAL_PIXELS / len(pages))
+        for number in pages:
+            page = document[number - 1]
             # Mutate only this private in-memory page, never the frozen file.
             page.set_rotation(0)
-            bounds = page.rect
+            bounds = fitz.Rect(region.region) if region else page.rect
             area = bounds.width * bounds.height
-            if not math.isfinite(area) or area <= 0:
+            if not math.isfinite(area) or area <= 0 or not page.rect.contains(bounds):
                 raise VisualFactsUnavailable("原页尺寸无效。")
-            scale = min(2, math.sqrt(pixel_budget / area), 4096 / max(bounds.width, bounds.height))
-            pixels = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            scale = min(12 if region else 2, math.sqrt(pixel_budget / area), 4096 / max(bounds.width, bounds.height))
+            pixels = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=bounds, alpha=False)
             scope = f"pdf:{number}"
             images.append(
                 OcrImage(
@@ -81,7 +86,7 @@ def _pdf_images(audit, digest):
                     pixels.height,
                 )
             )
-            context[scope] = page.get_text()
+            context[scope] = page.get_textbox(bounds) if region else page.get_text()
     return images, context
 
 
@@ -120,7 +125,7 @@ def _raster_images(audit, digest):
     ], {}
 
 
-def _excel_facts(audit, fields, cache, witness, existential_fields):
+def _excel_facts(audit, fields, cache, witness, existential_fields, area: ExcelRange | None = None):
     from documents.excel.visual import ExcelRegionRenderError, has_region_graphics
     from openpyxl.utils.cell import range_boundaries
 
@@ -134,7 +139,7 @@ def _excel_facts(audit, fields, cache, witness, existential_fields):
     # The neutral region reader pins one original per cache. Keep that cache
     # local to this file version, even if the caller shares its parent cache.
     region_cache = cache.setdefault(("directory_excel_regions", audit.audit_id, str((audit.file_metadata or {}).get("file_version_id") or audit.audit_id)), {})
-    sheets = workbook.worksheets
+    sheets = [sheet for sheet in workbook.worksheets if not area or sheet.title == area.sheet]
     if not 1 <= len(sheets) <= _MAX_SCOPES:
         raise VisualFactsUnavailable("工作簿超出十个工作表的视觉读取范围。")
     selected = fields if len(sheets) == 1 else {field: description for field, description in fields.items() if field in existential_fields}
@@ -143,7 +148,7 @@ def _excel_facts(audit, fields, cache, witness, existential_fields):
     readings = []
     original = Path(audit.file_url).read_bytes()
     for sheet in sheets:
-        region = sheet.calculate_dimension()
+        region = f"{area.start}:{area.end}" if area else sheet.calculate_dimension()
         left, top, right, bottom = range_boundaries(region)
         if (right - left + 1) * (bottom - top + 1) > 50_000:
             raise VisualFactsUnavailable("工作表区域超过有界视觉读取范围。")
@@ -157,7 +162,9 @@ def _excel_facts(audit, fields, cache, witness, existential_fields):
         # controls. Clear the print-area crop when their full extent is unknown.
         # The existing renderer prints the selected complete worksheet to one
         # bounded image; its original source and native range remain distinct.
-        rendered_region = None if not original.startswith(b"PK") or has_region_graphics(original, sheet_name=sheet.title, cell_range=None) else region
+        rendered_region = region
+        if not area and (not original.startswith(b"PK") or has_region_graphics(original, sheet_name=sheet.title, cell_range=None)):
+            rendered_region = None
         try:
             readings.append(observe_excel_region(audit, sheet, rendered_region, selected, labels, cache=region_cache, witness=witness, whole_field=True))
         except ExcelRegionRenderError as error:
@@ -189,6 +196,7 @@ def read_original_visual_facts(
     cache: dict,
     operation="directory_original_visual_facts",
     existential_fields: frozenset[str] = frozenset(),
+    region: ExcelRange | PdfPage | None = None,
 ) -> dict[str, object]:
     """Read original graphics once, retaining failures and their frozen inputs.
 
@@ -208,6 +216,11 @@ def read_original_visual_facts(
     suffix = Path(audit.file_url).suffix.casefold()
     if suffix not in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".xlsx", ".xlsm", ".xls"}:
         raise VisualFactsUnavailable("这份原件没有能定位的图片证据，需人工核对。")
+    excel = suffix in {".xlsx", ".xlsm", ".xls"}
+    excel_area = region if isinstance(region, ExcelRange) else None
+    page_area = region if isinstance(region, PdfPage) else None
+    if (excel_area and not excel) or (page_area and suffix != ".pdf"):
+        raise VisualFactsUnavailable("读取范围与原件格式不符。")
     digest = _source_identity(audit, cache)
     policy = _policy_identity(audit, cache)
     key = (
@@ -218,6 +231,7 @@ def read_original_visual_facts(
         policy,
         tuple(sorted(fields.items())),
         tuple(sorted(existential_fields)),
+        region,
     )
     if key not in cache:
         sources = []
@@ -226,12 +240,12 @@ def read_original_visual_facts(
             sources.append((args, kwargs))
 
         try:
-            if suffix in {".xlsx", ".xlsm", ".xls"}:
-                facts = _excel_facts(audit, fields, cache, collect, existential_fields)
+            if excel:
+                facts = _excel_facts(audit, fields, cache, collect, existential_fields, excel_area)
             else:
                 facts = dict.fromkeys(fields)
                 selected = fields
-                if suffix == ".pdf":
+                if suffix == ".pdf" and region is None:
                     with fitz.open(audit.file_url) as document:
                         if document.needs_pass or not 1 <= len(document) <= _MAX_SCOPES:
                             raise VisualFactsUnavailable("原件不能完整读取，或超过十页视觉读取范围。")
@@ -239,7 +253,7 @@ def read_original_visual_facts(
                             selected = {field: description for field, description in fields.items() if field in existential_fields}
                 missing = {field: description for field, description in selected.items() if facts[field] is None}
                 if missing:
-                    images, context = _pdf_images(audit, digest) if suffix == ".pdf" else _raster_images(audit, digest)
+                    images, context = _pdf_images(audit, digest, page_area) if suffix == ".pdf" else _raster_images(audit, digest)
                     facts.update(observe_ocr_images(images, missing, collect, context_by_scope=context, request_cache=cache, any_fields=existential_fields))
             _source_identity(audit, cache)
             _policy_identity(audit, cache)

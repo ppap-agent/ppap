@@ -38,7 +38,12 @@ from audit.proofs import (
 FORMATS = frozenset({".xlsx", ".xls", ".xlsm", ".docx", ".pdf"})
 
 
-@clause("PSW:1", title="PSW基础字段两个日期法规唯一勾选净重与说明栏", formats=FORMATS, obligations=SubmissionIdentity(tuple(IDENTITY.items()), SAFETY, WEIGHT, (ORDER, TOOLING), EXPLANATION))
+@clause(
+    "PSW:1",
+    title="PSW基础字段两个日期法规唯一勾选净重与说明栏",
+    formats=FORMATS,
+    obligations=SubmissionIdentity(tuple(IDENTITY.items()), SAFETY, WEIGHT, (ORDER, TOOLING), EXPLANATION, initial_submission=REASON),
+)
 def clause_1() -> None:
     return None
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import filecmp
 import hashlib
 import json
 import os
@@ -133,18 +134,20 @@ def _corpus(customer: str) -> dict[str, Any]:
 
 def compared(meta: dict[str, Any]) -> dict[str, Any]:
     given = _corpus(meta["corpus"]) if meta.get("corpus") else _revision(meta["revision"])
-    if only := set(meta.get("only") or []):
-        # A run of a few clauses: the other clauses of the same files are neither audited nor compared.
-        for target in given["targets"].values():
-            target["rules"] = [rule for rule in target["rules"] if rule["id"] in only]
-        given["reference"] = {key: row for key, row in given["reference"].items() if key[2] in only}
-    if meta.get("rows"):
-        # A run of chosen rows (one clause of one file of one batch each), such as the rows an earlier run differed on.
-        rows = {tuple(row) for row in meta["rows"]}
+    only = set(meta.get("only") or [])
+    rows = {tuple(row) for row in meta.get("rows") or []}
+    if only or rows:
+
+        def selected(key: tuple[str, str, str]) -> bool:
+            return (not only or key[2] in only) and (not rows or key in rows)
+
+        # Keep related clauses available when a session audits only a subset.
         for (batch, source), target in given["targets"].items():
-            target["rules"] = [rule for rule in target["rules"] if (batch, source, rule["id"]) in rows]
-        given["reference"] = {key: row for key, row in given["reference"].items() if key in rows}
-        given["batches"] = [batch for batch in given["batches"] if any(row[0] == batch for row in rows)]
+            target["context"] = target["rules"]
+            target["rules"] = [rule for rule in target["context"] if selected((batch, source, rule["id"]))]
+        given["reference"] = {key: row for key, row in given["reference"].items() if selected(key)}
+        if rows:
+            given["batches"] = [batch for batch in given["batches"] if any(row[0] == batch for row in rows)]
     return given
 
 
@@ -152,27 +155,67 @@ def prepare(given: dict[str, Any], batch: str, out: Path) -> dict[str, str]:
     """Lay out one batch for the auditor. Returns the auditor's file name → repository path.
 
     Files get neutral names: sample file and folder names describe planted defects, and a name is
-    not evidence. A target's clauses and document type come from the source, since recognition is
-    not what this bench measures.
+    not evidence. The host selects clauses by document type but does not reveal that assignment.
     """
     if batch not in given["files"]:
         sys.exit(f"没有批次 {batch}")
-    (out / "files").mkdir(parents=True, exist_ok=True)
     names, files = {}, []
     for number, source_path in enumerate(sorted(given["files"][batch]), 1):
         name = f"{number:02d}{Path(source_path).suffix.lower()}"
-        if not (out / "files" / name).is_file():
-            shutil.copyfile(ROOT / source_path, out / "files" / name)
-            (out / "files" / name).chmod(0o444)
         names[name] = source_path
         files.append({"name": name, "path": f"files/{name}"})
     targets = []
     for name, source_path in names.items():
         target = given["targets"].get((batch, source_path))
         if target and target["rules"]:
-            targets.append({"name": name, "document_type": target["document_type"], "rules": {"title": target["title"], "rules": target["rules"]}})
-    (out / "batch.json").write_text(json.dumps({"files": files, "targets": targets}, ensure_ascii=False, indent=1), encoding="utf-8")
+            rules = {"rules": target["rules"]}
+            if "context" in target:
+                rules["context"] = target["context"]
+            targets.append({"name": name, "rules": rules})
+    spec = {"files": files, "targets": targets}
+    manifest = out / "batch.json"
+    if manifest.exists():
+        if json.loads(manifest.read_text(encoding="utf-8")) != spec:
+            sys.exit("已有批次的条款或审核范围不同，请另取运行名")
+        _check_originals(out, names)
+        return names
+    (out / "files").mkdir(parents=True, exist_ok=True)
+    for name, source in names.items():
+        shutil.copyfile(ROOT / source, out / "files" / name)
+        (out / "files" / name).chmod(0o444)
+    manifest.write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
     return names
+
+
+def _check_originals(work: Path, names: dict[str, str]) -> None:
+    if json.loads(_names(work).read_text(encoding="utf-8")) != names or not all(filecmp.cmp(ROOT / source, work / "files" / name, shallow=False) for name, source in names.items()):
+        sys.exit("本批原件或编号有变，请重新阅卷")
+
+
+def _reuse_reading(previous: Path, work: Path, names: dict[str, str], *, with_dossier: bool) -> None:
+    """Share views of identical originals. A run without readers gets no previous notes or sessions."""
+    _check_originals(previous, names)
+    snapshot = previous / "dossier-v0.jsonl"
+    if with_dossier and not snapshot.exists():
+        sys.exit("本批阅卷尚未完成")
+    if (previous / "cache").is_dir():
+        shutil.copytree(previous / "cache", work / "cache")
+    if not with_dossier:
+        return
+    shutil.copyfile(snapshot, work / "dossier.jsonl")
+    for step in previous.glob("read/*/step.json"):
+        dest = work / step.relative_to(previous)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps({**json.loads(step.read_text(encoding="utf-8")), "reused": True}, ensure_ascii=False), encoding="utf-8")
+
+
+def _names(work: Path) -> Path:
+    # Completed runs can still have the mapping beside their originals.
+    return work / "names.json" if (work / "names.json").is_file() else work.with_suffix(".names.json")
+
+
+def _control(out: Path) -> Path:
+    return out / "control" if (out / "control").is_dir() else out
 
 
 def _environment(main: Path) -> dict[str, str]:
@@ -187,9 +230,11 @@ def _environment(main: Path) -> dict[str, str]:
     return env
 
 
-def _check_settings(meta: dict[str, Any], model: str, effort: str) -> None:
+def _check_settings(meta: dict[str, Any], model: str, effort: str, vision: dict[str, str] | None = None) -> None:
     if meta["model"] != model or meta["thinking"] != effort or meta.get("hard_thinking", effort) != effort:
         sys.exit("已有结果的 Coding 模型或推理强度不同，请另取运行名重新阅卷和审核")
+    if "vision" in meta and meta["vision"] != vision:
+        sys.exit("视觉模型或推理强度已变，请另取运行名重新阅卷和审核")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -202,15 +247,20 @@ def run(args: argparse.Namespace) -> None:
         chosen = args.chosen
     else:
         chosen = [json.loads(line) for line in Path(args.rows).read_text(encoding="utf-8").splitlines() if line.strip()] if args.rows else []
+    if args.rows and not chosen:
+        sys.exit("定向重审清单为空")
     given = compared({"revision": args.revision, "corpus": args.corpus, "only": args.only, "rows": chosen})
     env = _environment(_main_checkout())
     model, effort = coding_settings(env)
+    vision = {"model": env.get("PPAP_MODEL_VISION_MODEL", ""), "thinking": env.get("PPAP_MODEL_VISION_REASONING_EFFORT", "")}
     reading: dict[str, Path] = {}
     if args.reading_from:
         # The reading of an earlier run of the same batches (the files, what was derived from them, the dossier) serves again.
         source = HERE / "runs" / args.reading_from
         previous = json.loads((source / "meta.json").read_text(encoding="utf-8"))
-        _check_settings(previous, model, effort)
+        _check_settings(previous, model, effort, vision)
+        if "types" not in previous:
+            sys.exit("原阅卷含基准类型，不能作为盲审案卷")
         listed = previous["batches"]
         reading = {batch: source / f"batch-{number:0{max(2, len(str(len(listed))))}d}" for number, batch in enumerate(listed, 1)}
     if args.all:
@@ -233,9 +283,13 @@ def run(args: argparse.Namespace) -> None:
             collect(out, quiet=True)
         if (out / "meta.json").is_file():
             earlier = json.loads((out / "meta.json").read_text(encoding="utf-8"))
-            _check_settings(earlier, model, effort)
-            if earlier.get("revision") != args.revision:
-                sys.exit(f"{out} 是对照另一修订的基准跑的，不能接着跑；换一个 --name")
+            _check_settings(earlier, model, effort, vision)
+            if earlier.get("corpus") != args.corpus or earlier.get("revision") != args.revision or earlier["batches"] != args.batch:
+                sys.exit("续跑的对照或批次与原运行不同，请另取运行名")
+            if "types" not in earlier:
+                sys.exit("原运行含基准类型，请另取运行名重新盲审")
+            if earlier["read"] != (not args.no_read):
+                sys.exit("续跑不能改变阅卷方式，请另取运行名")
             if earlier.get("clauses") and earlier["clauses"] != given["clauses"]:
                 sys.exit(f"{out} 开跑后条文改过（{earlier['clauses']} → {given['clauses']}），接着跑就是两套条文审出来的；换一个 --name")
         out.mkdir(parents=True, exist_ok=True)
@@ -249,8 +303,11 @@ def run(args: argparse.Namespace) -> None:
             "reading_from": args.reading_from,
             "corpus": args.corpus,
             "batches": args.batch,
+            # Only the host uses the benchmark's file roles. Never include them in a model prompt or mount.
+            "types": {batch: {source: target["document_type"] for (group, source), target in given["targets"].items() if group == batch and target["rules"]} for batch in args.batch},
             "model": model,
             "thinking": effort,
+            "vision": vision,
             "seconds": args.seconds,
             "concurrency": args.concurrency,
             "read": not args.no_read,
@@ -263,34 +320,35 @@ def run(args: argparse.Namespace) -> None:
             },
             "commit": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
         }
-        (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-        names = {}
         for number, batch in enumerate(args.batch, 1):
             work = out / f"batch-{number:0{width}d}"
-            if (work / "names.json").is_file():
-                names[batch] = json.loads((work / "names.json").read_text(encoding="utf-8"))
-            else:
-                if batch in reading and not work.exists():
-                    shutil.copytree(reading[batch], work, symlinks=True, ignore=shutil.ignore_patterns("audits", "results.json", "batch.json", "names.json"))
-                    for kept in work.glob("read/*/step.json"):
-                        # Taken over, not read again: the summary leaves it out of this run's time and cost.
-                        kept.write_text(json.dumps({**json.loads(kept.read_text(encoding="utf-8")), "reused": args.reading_from}, ensure_ascii=False), encoding="utf-8")
-                names[batch] = prepare(given, batch, work)
-                (work / "names.json").write_text(json.dumps(names[batch], ensure_ascii=False, indent=1), encoding="utf-8")
+            mapping = work.with_suffix(".names.json")
+            names = prepare(given, batch, work)
+            if not mapping.exists():
+                if batch in reading:
+                    _reuse_reading(reading[batch], work, names, with_dossier=not args.no_read)
+                mapping.write_text(json.dumps(names, ensure_ascii=False, indent=1), encoding="utf-8")
+        (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
         # A resume may take up only some of the run's batches first; their folders keep the run's numbering.
         part = getattr(args, "part", None) or args.batch
         if unknown := [batch for batch in part if batch not in args.batch]:
             sys.exit(f"{name} 没有这些批次：{unknown}")
         numbers = [number for number, batch in enumerate(args.batch, 1) if batch in part]
         # One container for the whole run: every batch draws on the same pool of auditors.
-        (out / "hold").unlink(missing_ok=True)
+        (out / "control").mkdir(exist_ok=True)
+        (_control(out) / "hold").unlink(missing_ok=True)
         # Detached and named after the run: it outlives whoever started it, and pause, stop and status find it by name.
-        command = ["docker", "run", "--detach", "--name", _container(name), "--user", "10001:10001"]
+        # LibreOffice leaves orphaned GnuPG children. Reap them without exhausting the workers' shared process quota.
+        command = ["docker", "run", "--init", "--detach", "--name", _container(name), "--user", "10001:10001"]
         for key in env:
             command += ["-e", key]
         # A crash in native code (exit 139) leaves no Python traceback otherwise: this prints each thread's stack to the log.
-        command += ["-e", "PYTHONFAULTHANDLER=1"]
-        command += ["-v", f"{out}:/work/run"]
+        command += ["-e", "PYTHONFAULTHANDLER=1", "-e", "AUDIT_VISION_USAGE=/work/run/vision-usage.jsonl"]
+        # Only the neutral batches and the pause/concurrency files belong in the blind run.
+        command += ["-v", f"{_control(out)}:/work/run"]
+        for number in numbers:
+            folder = f"batch-{number:0{width}d}"
+            command += ["-v", f"{out / folder}:/work/run/{folder}"]
         if args.source:
             command += ["-v", f"{ROOT / 'packages' / 'auditor' / 'src'}:/opt/auditor:ro"]
         options = ["--seconds", str(args.seconds), "--concurrency", str(args.concurrency)]
@@ -362,7 +420,7 @@ def state(name: str) -> dict[str, Any]:
     container = _container_state(name)
     batches = _progress(out)
     if container == "running":
-        stage = "winding_down" if (out / "hold").exists() else "running"
+        stage = "winding_down" if (_control(out) / "hold").exists() else "running"
     elif container == "exited":
         stage = "ended"
     else:
@@ -385,8 +443,8 @@ def state(name: str) -> dict[str, Any]:
 def _concurrency(out: Path) -> dict[str, Any]:
     """How many auditors work at once: as started, and now if the run took fewer when the model service strained."""
     planned = json.loads((out / "meta.json").read_text(encoding="utf-8"))["concurrency"]
-    changes = _jsonl(out / "concurrency.jsonl") if (out / "concurrency.jsonl").is_file() else []
-    # The last sitting's own lines: each sitting starts again at the planned number.
+    changes = _jsonl(_control(out) / "concurrency.jsonl") if (_control(out) / "concurrency.jsonl").is_file() else []
+    # Count reductions since the most recent start, which can retain an earlier reduced limit.
     starts = [index for index, line in enumerate(changes) if line.get("why") == "start"]
     current = changes[starts[-1] :] if starts else []
     lowered = [line for line in current if line.get("why") == "strained"]
@@ -408,7 +466,7 @@ def collect(out: Path, quiet: bool = False) -> None:
         earlier = [*earlier, _sitting(name, True)]
         (out / "wall.json").write_text(json.dumps(earlier), encoding="utf-8")
         subprocess.run(["docker", "rm", _container(name)], capture_output=True)
-    (out / "hold").unlink(missing_ok=True)
+    (_control(out) / "hold").unlink(missing_ok=True)
     width = max(2, len(str(len(meta["batches"]))))
     rows: list[dict[str, Any]] = [{"kind": "run", "seconds": sum(earlier), "sittings": len(earlier)}]
     for number, batch in enumerate(meta["batches"], 1):
@@ -418,12 +476,14 @@ def collect(out: Path, quiet: bool = False) -> None:
                 print(f"{batch}：没有跑完，见 {out / 'container.log'}", file=sys.stderr)
             rows.append({"kind": "failed", "batch": batch})
             continue
-        names = json.loads((work / "names.json").read_text(encoding="utf-8"))
+        names = json.loads(_names(work).read_text(encoding="utf-8"))
         result = json.loads((work / "results.json").read_text(encoding="utf-8"))
         rows.append({"kind": "batch", "batch": batch, "wall": result["wall"], "prepare": result["prepare"], "notes": result["notes"], "steps": result["other_steps"]})
         for target in result["targets"]:
             source = names[target["name"]]
-            rows.append({"kind": "file", "batch": batch, "file": source, "document_type": target["document_type"], "steps": target["steps"], "refused": target["refused"], "looks": target["looks"]})
+            rows.append(
+                {"kind": "file", "batch": batch, "file": source, "document_type": meta["types"][batch][source], "steps": target["steps"], "refused": target["refused"], "looks": target["looks"]}
+            )
             rows += [{"kind": "verdict", "batch": batch, "file": source, **row} for row in target["rows"]]
     (out / "results.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
     if meta.get("revision"):
@@ -444,12 +504,12 @@ def _as_candidate_run(out: Path, meta: dict[str, Any], rows: list[dict[str, Any]
     found: list[dict[str, Any]] = []
     for number, batch in enumerate(meta["batches"], 1):
         work = out / f"batch-{number:0{width}d}"
-        if not (work / "names.json").is_file():
+        if not _names(work).is_file():
             continue
-        names = json.loads((work / "names.json").read_text(encoding="utf-8"))
-        kinds = {target["name"]: target["document_type"] for target in json.loads((work / "batch.json").read_text(encoding="utf-8"))["targets"]}
+        names = json.loads(_names(work).read_text(encoding="utf-8"))
+        kinds = meta["types"][batch]
         for name, source in names.items():
-            found.append({"kind": "recognition", "batch": batch, "source": source, "state": "matched" if name in kinds else "reference", "document_type": kinds.get(name, ""), "notices": [told]})
+            found.append({"kind": "recognition", "batch": batch, "source": source, "state": "matched" if source in kinds else "reference", "document_type": kinds.get(source, ""), "notices": [told]})
     found += [
         {"kind": "finding", "batch": row["batch"], "source": row["file"], "clause": row["clause"], "status": row["status"], "reason": row["reason"]}
         for row in rows
@@ -500,13 +560,15 @@ def _detail(name: str) -> dict[str, Any]:
     for number, batch in enumerate(meta["batches"], 1):
         work = out / f"batch-{number:0{width}d}"
         spec = json.loads((work / "batch.json").read_text(encoding="utf-8")) if (work / "batch.json").is_file() else {"targets": []}
-        names = json.loads((work / "names.json").read_text(encoding="utf-8")) if (work / "names.json").is_file() else {}
+        names = json.loads(_names(work).read_text(encoding="utf-8")) if _names(work).is_file() else {}
         files = []
         # The auditor keeps a clause under the target's place among the batch's targets, not under its file's name.
         for place, target in enumerate(spec["targets"], 1):
             folder = work / "audits" / f"{place:02d}"
             clauses = [{"id": rule["id"], **_clause_state(folder / re.sub(r"[^0-9A-Za-z]+", "-", rule["id"]), since)} for rule in target["rules"]["rules"]]
-            files.append({"file": names.get(target["name"], target["name"]), "type": target["document_type"], "clauses": clauses})
+            source = names.get(target["name"], target["name"])
+            kind = meta.get("types", {}).get(batch, {}).get(source, target.get("document_type", ""))
+            files.append({"file": source, "type": kind, "clauses": clauses})
         batches.append({"batch": batch, "files": files})
     return {"since": since, "now": time.time(), "detail": batches}
 
@@ -598,7 +660,7 @@ def runs(args: argparse.Namespace) -> None:
 def pause(args: argparse.Namespace) -> None:
     if _container_state(args.name) != "running":
         sys.exit(f"{args.name} 没有在跑")
-    (HERE / "runs" / args.name / "hold").write_text("", encoding="utf-8")
+    (_control(HERE / "runs" / args.name) / "hold").write_text("", encoding="utf-8")
     print(f"{args.name}：正在审的审完就停，不再开始新的")
 
 
@@ -623,26 +685,53 @@ def resume(args: argparse.Namespace) -> None:
     run(argparse.Namespace(**options, name=args.name, chosen=meta["rows"], rows=None, resume=True, build=False, detach=not args.wait, repeat=1, part=args.batch))
 
 
-def _cost(steps: list[dict[str, Any]], prices: dict[str, Any], model: str) -> float:
-    price = prices.get(model.removeprefix("local/"))
-    if not price:
-        return 0.0
+def _cost(steps: list[dict[str, Any]], price: dict[str, Any]) -> float:
+    """Estimate at list price. Older steps with only aggregate usage use the base rate."""
     total = 0.0
     for step in steps:
-        fresh = step["input_tokens"]
-        total += (fresh * price["input"] + step["cached_input_tokens"] * price["cached_input"] + step["output_tokens"] * price["output"]) / 1e6
-    return total
+        for request in step.get("request_tokens", [step]):
+            fresh, cached, writes = request["input_tokens"], request["cached_input_tokens"], request.get("cache_write_tokens", 0)
+            rate = price
+            if "long_prompt_tokens" in price and ("request_tokens" in step or step["requests"] == 1) and fresh + cached + writes > price["long_prompt_tokens"]:
+                rate = price["long"]
+            total += fresh * rate["input"] + cached * rate["cached_input"] + writes * rate.get("cache_write", rate["input"]) + request["output_tokens"] * rate["output"]
+    return total / 1e6
+
+
+def _vision_usage(run_dir: Path, prices: dict[str, Any]) -> dict[str, Any] | None:
+    path = _control(run_dir) / "vision-usage.jsonl"
+    if not path.is_file():
+        return None
+    requests = _jsonl(path)
+    counted = []
+    for request in requests:
+        rate = prices.get(request["model"].removeprefix("local/"))
+        if rate and request["input_tokens"] is not None and request["output_tokens"] is not None:
+            cached = request["cached_tokens"]
+            usage = {**request, "input_tokens": request["input_tokens"] - cached, "cached_input_tokens": cached, "requests": 1}
+            counted.append(_cost([usage], rate))
+    return {"requests": len(requests), "unpriced": len(requests) - len(counted), "priced_usd": round(sum(counted), 8) if counted else None}
 
 
 def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, str, str], dict[str, Any]]]:
     meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
     rows = _jsonl(run_dir / "results.jsonl")
     given = compared(meta)
-    ran = {row["batch"] for row in rows if row["kind"] == "verdict"}
-    reference = {key: row for key, row in given["reference"].items() if key[0] in ran}
-    verdicts = {(row["batch"], row["file"], row["clause"]): row for row in rows if row["kind"] == "verdict"}
+    reference = {key: row for key, row in given["reference"].items() if key[0] in meta["batches"]}
+    # The corpus may bind a clause which has no independent judgment yet.
+    planned = reference.keys() | {(batch, source, rule["id"]) for (batch, source), target in given["targets"].items() if batch in meta["batches"] for rule in target["rules"]}
+    # A failed session carries an UNABLE placeholder. It is not a judgment, even if the reference is UNABLE.
+    verdicts = {}
+    for row in rows:
+        if row["kind"] != "verdict" or row.get("unaudited"):
+            continue
+        key = row["batch"], row["file"], row["clause"]
+        if key in verdicts:
+            sys.exit("同一批次、原件和条款有多个有效结论，无法计分")
+        if key in planned:
+            verdicts[key] = row
     prices = json.loads(PRICES.read_text(encoding="utf-8"))["models"]
-    priced = meta["model"].removeprefix("local/") in prices
+    price = prices.get(meta["model"].removeprefix("local/"))
     # A reading taken over from another run (--reading-from) was paid for there: it is not this run's time or cost.
     files = [{**row, "steps": [step for step in row["steps"] if not step.get("reused")]} for row in rows if row["kind"] == "file"]
     batches = [{**row, "steps": [step for step in row["steps"] if not step.get("reused")]} for row in rows if row["kind"] == "batch"]
@@ -659,7 +748,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
             differences.append((key, expected, verdict))
     cited = [item for verdict in verdicts.values() for point in verdict.get("points", []) for item in point["evidence"]]
     seen = [item for item in cited if item["verified"] == "seen"]
-    by_phase: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    by_phase: defaultdict[str, dict[str, float]] = defaultdict(lambda: defaultdict(int))
     for step in steps:
         phase = by_phase[step["phase"]]
         phase["runs"] += 1
@@ -670,8 +759,11 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         phase["look_seconds"] += step.get("look_seconds", 0)
         phase["cached"] += step["cached_input_tokens"]
         phase["output"] += step["output_tokens"]
-        if priced:
-            phase["cents"] += round(_cost([step], prices, meta["model"]) * 100)
+        if price:
+            phase["cost_usd"] += _cost([step], price)
+    if price:
+        for phase in by_phase.values():
+            phase["cost_usd"] = round(phase["cost_usd"], 8)
     whole = next((row for row in rows if row["kind"] == "run"), None)
     wall = {key: sum(row["wall"][key] for row in batches) for key in ("total", "prepare", "read", "audit")} if batches else {}
     if wall and whole:
@@ -692,30 +784,32 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
     spent = sorted(verdict["seconds"] for verdict in verdicts.values() if "seconds" in verdict)
     # By document type: where the auditor and the reference part ways, a type at a time.
     by_type: dict[str, Counter[str]] = defaultdict(Counter)
-    types = {(row["batch"], row["file"]): row["document_type"] for row in files}
+    types = {key: target["document_type"] for key, target in given["targets"].items()}
+    by_clause: dict[str, Counter[str]] = defaultdict(Counter)
     for key, expected in reference.items():
         verdict = verdicts.get(key, {"status": "无输出"})
-        kind = by_type[types.get(key[:2], "?")]
-        kind["rows"] += 1
-        kind["agree"] += verdict["status"] == expected["verdict"]
-        kind["unaudited"] += bool(verdict.get("unaudited")) or verdict["status"] == "无输出"
-        kind["pass_ng"] += {verdict["status"], expected["verdict"]} == {"PASS", "NG"}
+        for counts in (by_type[types.get(key[:2], "?")], by_clause[key[2]]):
+            counts["rows"] += 1
+            counts["agree"] += verdict["status"] == expected["verdict"]
+            counts["unaudited"] += verdict["status"] == "无输出"
+            counts["pass_ng"] += {verdict["status"], expected["verdict"]} == {"PASS", "NG"}
     per_file = []
     for row in files:
         mine = {key: verdict for key, verdict in verdicts.items() if key[:2] == (row["batch"], row["file"])}
-        own = list(mine.values())
-        done = [verdict for verdict in own if not verdict.get("unaudited")]
+        assigned = sum(key[:2] == (row["batch"], row["file"]) for key in planned)
         agree = sum(1 for key, verdict in mine.items() if reference.get(key, {}).get("verdict") == verdict["status"])
-        dollars = round(_cost(row["steps"], prices, meta["model"]), 2) if priced else "—"
-        per_file.append(f"| {Path(row['file']).name[:40]} | {row['document_type']} | {len(own)} | {len(done)} | {agree} | {sum(step['seconds'] for step in row['steps'])} | {dollars} |")
+        dollars = round(_cost(row["steps"], price), 6) if price else "—"
+        per_file.append(f"| {Path(row['file']).name[:40]} | {row['document_type']} | {assigned} | {len(mine)} | {agree} | {sum(step['seconds'] for step in row['steps'])} | {dollars} |")
     summary = {
         "name": meta["name"],
+        "planned": len(planned),
+        "without_reference": len(planned - reference.keys()),
         "rows": len(reference),
         "agree": final_agree,
         "agree_first": first_agree,
         "statuses": dict(Counter(verdict["status"] for verdict in verdicts.values())),
         "reference_statuses": dict(Counter(row["verdict"] for row in reference.values())),
-        "unaudited": sum(1 for verdict in verdicts.values() if verdict.get("unaudited")),
+        "unaudited": len(planned - verdicts.keys()),
         "disputed": sum(1 for verdict in verdicts.values() if verdict.get("disputed")),
         "challenged": sum(1 for verdict in verdicts.values() if verdict.get("challenged")),
         "challengeable": sum(1 for verdict in verdicts.values() if "challenged" in verdict),
@@ -735,17 +829,25 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         "prepare": {key: sum(row["prepare"].get(key, 0) for row in batches) for key in ("pages", "pictures", "transcriptions")},
         "notes": sum(row["notes"] for row in batches),
         "clause_seconds": {"median": spent[len(spent) // 2], "max": spent[-1]} if spent else {},
-        "cost_usd": round(_cost(steps, prices, meta["model"]), 3) if priced else None,
-        "tokens": {key: sum(step[key] for step in steps) for key in ("input_tokens", "cached_input_tokens", "output_tokens")},
+        "cost_usd": round(_cost(steps, price), 8) if price else None,
+        "tokens": {key: sum(step.get(key, 0) for step in steps) for key in ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens")},
         "cache": cache,
         "phases": {phase: dict(counts) for phase, counts in by_phase.items()},
         "table": {f"{expected}→{got}": count for (expected, got), count in sorted(table.items())},
         "human": given["human"],
         "types": {kind: dict(counts) for kind, counts in sorted(by_type.items())},
+        "clauses": {clause: dict(counts) for clause, counts in sorted(by_clause.items())},
     }
+    vision = _vision_usage(run_dir, prices)
+    summary["vision_usage"] = vision
+    vision_label = "未取得视觉转写的独立用量记录。"
+    if vision:
+        vision_label = f"视觉转写共 {vision['requests']} 次，其中 {vision['unpriced']} 次用量或单价未知。"
+        if vision["priced_usd"] is not None:
+            vision_label += f"可计价部分按价格表另计约 {vision['priced_usd']} 美元。"
     hard = meta.get("hard_thinking", meta["thinking"])
     extra = f"（专审与裁决 {hard}）" if hard != meta["thinking"] else ""
-    cost_label = f"按公开价约 {summary['cost_usd']} 美元" if priced else "模型未定价，费用未知"
+    cost_label = f"按公开价约 {summary['cost_usd']} 美元" if price else "模型未定价，费用未知"
     lines = [
         f"# {meta['name']}",
         "",
@@ -763,15 +865,17 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
             if wall
             else []
         ),
-        f"- 对照行数：{summary['rows']}；与参考一致：{final_agree}（第一遍审核后为 {first_agree}）",
+        f"- 应审 {summary['planned']} 项，已得到结论 {len(verdicts)} 项。无独立参考 {summary['without_reference']} 项，只计覆盖情况。",
+        f"- 对照行数：{summary['rows']}；与参考一致：{final_agree}（质证前含专审为 {first_agree}）",
         f"- 结论分布：{'、'.join(f'{STATUS.get(key, key)} {value}' for key, value in summary['statuses'].items())}；"
         f"参考：{'、'.join(f'{STATUS.get(key, key)} {value}' for key, value in summary['reference_statuses'].items())}",
-        f"- 未在时限内给出结论：{summary['unaudited']} 条；质证到 {summary['challenged']}/{summary['challengeable']} 条，改变结论 {summary['changed_after_first']} 条，其中交裁决 {summary['disputed']} 条",  # noqa: E501
+        f"- 无输出：{summary['unaudited']} 条；质证到 {summary['challenged']}/{summary['challengeable']} 条，改变结论 {summary['changed_after_first']} 条，其中交裁决 {summary['disputed']} 条",
         f"- 提交被退回 {summary['refused_submissions']} 次；查看原件 {summary['looks']} 次",
         f"- 模型请求平均 {summary['seconds_per_request']} 秒一次；会话报错 {sum(errors.values())} 次"
         + ("：" + "；".join(f"{text} ×{count}" for text, count in errors.most_common(5)) if errors else ""),
         f"- 证据：逐字核对通过 {summary['citations']['text']} 项；所见类 {summary['citations']['seen']} 项，其中经视觉模型转写印证 {summary['citations']['seen_transcription_agrees']}/{summary['citations']['seen_checked']} 项",  # noqa: E501
-        f"- 用量：输入 {summary['tokens']['input_tokens']}（另缓存命中 {summary['tokens']['cached_input_tokens']}），输出 {summary['tokens']['output_tokens']}；{cost_label}（不含转写）",  # noqa: E501
+        f"- 用量为新输入 {summary['tokens']['input_tokens']}、缓存读 {summary['tokens']['cached_input_tokens']}、缓存写 {summary['tokens']['cache_write_tokens']}、输出 {summary['tokens']['output_tokens']}。{cost_label}（不含转写）",  # noqa: E501
+        f"- {vision_label}",
         *(
             [
                 f"- 缓存：会话首个请求 {cache['first_requests']} 次，没命中 {cache['first_missed']} 次；之后的请求 {cache['later_requests']} 次，没命中 {cache['later_missed']} 次，"
@@ -784,13 +888,20 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         "| 步骤 | 次数 | 合计秒 | 其中工具秒 | 超时 | 模型请求 | 工具调用 | 缓存输入 | 输出 | 约美元 |",
         "|---|---|---|---|---|---|---|---|---|---|",
         *(
-            f"| {phase} | {counts['runs']} | {counts['seconds']} | {counts['look_seconds']} | {counts['timed_out']} | {counts['requests']} | {counts['tool_calls']} | {counts['cached']} | {counts['output']} | {round(counts['cents'] / 100, 2) if priced else '—'} |"  # noqa: E501
+            f"| {phase} | {counts['runs']} | {counts['seconds']} | {counts['look_seconds']} | {counts['timed_out']} | {counts['requests']} | {counts['tool_calls']} | {counts['cached']} | {counts['output']} | {counts.get('cost_usd', '—')} |"  # noqa: E501
             for phase, counts in by_phase.items()
         ),
         "",
         "| 文件类型 | 对照行数 | 与参考一致 | 通过与不通过相反 | 没有结论 |",
         "|---|---|---|---|---|",
         *(f"| {kind} | {counts['rows']} | {counts['agree']} | {counts['pass_ng']} | {counts['unaudited']} |" for kind, counts in sorted(by_type.items())),
+        "",
+        "| 条款 | 对照行数 | 与参考一致 | 一致率 | 通过与不通过相反 | 无输出 |",
+        "|---|---|---|---|---|---|",
+        *(
+            f"| {clause} | {counts['rows']} | {counts['agree']} | {counts['agree'] / counts['rows']:.2%} | {counts['pass_ng']} | {counts['unaudited']} |"
+            for clause, counts in sorted(by_clause.items())
+        ),
         "",
         "| 文件 | 类型 | 条款 | 有结论 | 与参考一致 | 会话秒 | 约美元 |",
         "|---|---|---|---|---|---|---|",
@@ -804,7 +915,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         "",
     ]
     for (batch, file, clause), expected, verdict in differences:
-        trail = f"（第一遍 {STATUS.get(verdict['first_status'], verdict['first_status'])}）" if verdict.get("first_status") not in (None, verdict["status"]) else ""
+        trail = f"（质证前 {STATUS.get(verdict['first_status'], verdict['first_status'])}）" if verdict.get("first_status") not in (None, verdict["status"]) else ""
         lines += [
             f"### {clause}《{Path(file).name}》",
             f"- 批次：{batch}",
@@ -852,7 +963,7 @@ def main() -> None:
     sub.add_argument("--batch", action="append", default=[], help="批次名（基准的 batches.jsonl，或人工判定表的组合ID）；可重复")
     sub.add_argument("--only", action="append", default=[], help="只审这条条款（如 PCE:2）；可重复。同一文件的其他条款不审也不对照")
     sub.add_argument("--rows", help="只审这个文件列出的行：每行一个 JSON 数组 [批次, 原件路径, 条款]；配 --all 时只跑有行的批次")
-    sub.add_argument("--reading-from", help="沿用另一次运行对相同批次的阅卷（文件、派生物、案卷），不重读")
+    sub.add_argument("--reading-from", help="复用同批原件的派生视图与阅卷案卷，配合 --no-read 时只复用视图")
     sub.add_argument("--name")
     sub.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限（默认：质量优先于时间）")
     sub.add_argument("--read-seconds", type=int, default=0, help="阅卷一份文件的时限，0 为不限")

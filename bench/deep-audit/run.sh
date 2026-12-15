@@ -5,8 +5,8 @@
 #
 # --revision is required: the run is read against that revision's benchmark, whose reference follows the rule mainline.
 #
-# Non-secret deep configuration is the deployed one (deploy/tke/current.yaml); the model endpoints
-# and keys come from the repository-root .env. The models are the configured ones; only the
+# Deep limits come from deploy/tke/current.yaml. Model settings come from the environment
+# or the repository-root .env. The models are the configured ones; only the
 # review's reasoning effort (--effort) and how many files a round reviews side by side (--concurrency) can change.
 # --limits deep runs each shard under the production deep container's CPU and memory limits (deploy/tke/current.yaml);
 # the shard also runs recognition and the bench itself, so it is stricter than production. Every run samples each
@@ -47,7 +47,36 @@ if [[ -n "$(git status --porcelain --untracked-files=no -- packages apps/api app
 fi
 # Fails when the revision has no benchmark; never falls back to another revision.
 [[ -f "assets/uaes/rulebook/v1.0/candidates/$REVISION/benchmark/expected-rows.jsonl" ]] || { echo "修订 $REVISION 没有基准" >&2; exit 2; }
+ENV_FILE=$(mktemp)
+trap 'rm -f "$ENV_FILE"' EXIT
+uv run --no-sync python - "$EFFORT" "$CONCURRENCY" >"$ENV_FILE" <<'PY'
+import os
+import subprocess
+import sys
+
+from dotenv import dotenv_values
+
+pattern = "^PPAP_(MODEL_[A-Z_]+_REASONING_EFFORT|DEEP_SANDBOX_PROFILE|DEEP_EXECUTOR_REVISION|DEEP_REVIEW_SECONDS|DEEP_REVIEW_CONCURRENCY)$"
+deployed = subprocess.check_output(["deploy/tke/configmap-env.sh", pattern], text=True)
+env = dict(line.split("=", 1) for line in deployed.splitlines())
+local = dotenv_values(".env")
+for purpose in ("TEXT", "VISION", "CODING"):
+    for field in ("MODEL", "BASE_URL", "API_KEY", "REASONING_EFFORT"):
+        key = f"PPAP_MODEL_{purpose}_{field}"
+        env[key] = os.environ.get(key, local.get(key, env.get(key)) or "")
+if sys.argv[1]:
+    env["PPAP_MODEL_CODING_REASONING_EFFORT"] = sys.argv[1]
+if sys.argv[2]:
+    env["PPAP_DEEP_REVIEW_CONCURRENCY"] = sys.argv[2]
+for key, value in env.items():
+    if key.startswith("PPAP_MODEL_CODING_") and not value:
+        sys.exit(f"Missing {key}")
+    if "\n" in value or "\r" in value:
+        sys.exit(f"Expected a single line for {key}")
+    print(f"{key}={value}")
+PY
 SHA=$(git rev-parse HEAD)
+echo "PPAP_BUILD_SHA=$SHA" >>"$ENV_FILE"
 IMAGE="ppap-deep:${SHA}"
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   PPAP_BUILD_SHA="$SHA" docker buildx bake --load deep
@@ -58,21 +87,6 @@ OUT="$ROOT/bench/deep-audit/runs/$NAME"
 mkdir -p "$OUT"
 chmod 0777 "$OUT"
 
-ENV_FILE=$(mktemp)
-trap 'rm -f "$ENV_FILE" "$ENV_FILE.next"' EXIT
-deploy/tke/configmap-env.sh '^PPAP_(MODEL_[A-Z_]+_REASONING_EFFORT|DEEP_SANDBOX_PROFILE|DEEP_EXECUTOR_REVISION|DEEP_REVIEW_SECONDS|DEEP_REVIEW_CONCURRENCY)$' >"$ENV_FILE"
-grep -E '^PPAP_MODEL_(TEXT|VISION|CODING)_(API_KEY|BASE_URL|MODEL)=' .env >>"$ENV_FILE"
-echo "PPAP_BUILD_SHA=$SHA" >>"$ENV_FILE"
-if [[ -n "$EFFORT" ]]; then
-  grep -v '^PPAP_MODEL_CODING_REASONING_EFFORT=' "$ENV_FILE" >"$ENV_FILE.next"
-  echo "PPAP_MODEL_CODING_REASONING_EFFORT=$EFFORT" >>"$ENV_FILE.next"
-  mv "$ENV_FILE.next" "$ENV_FILE"
-fi
-if [[ -n "$CONCURRENCY" ]]; then
-  grep -v '^PPAP_DEEP_REVIEW_CONCURRENCY=' "$ENV_FILE" >"$ENV_FILE.next"
-  echo "PPAP_DEEP_REVIEW_CONCURRENCY=$CONCURRENCY" >>"$ENV_FILE.next"
-  mv "$ENV_FILE.next" "$ENV_FILE"
-fi
 # The deep container's limits as deployed, e.g. "--cpus 1 --memory 2g".
 LIMIT_ARGS=()
 if [[ "$LIMITS" == deep ]]; then
@@ -97,7 +111,7 @@ EOF
 
 pids=()
 for ((shard = 0; shard < JOBS; shard++)); do
-  docker run --rm --name "ppap-bench-$$-$shard" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} --user 0:0 --env-file "$ENV_FILE" \
+  docker run --init --rm --name "ppap-bench-$$-$shard" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} --user 0:0 --env-file "$ENV_FILE" \
     -e PYTHONPATH=/repo/tests/corpus/contracts/src \
     -v "$ROOT:/repo:ro" -v "$OUT:/out" -w /repo \
     --entrypoint /app/.venv/bin/python "$IMAGE" \

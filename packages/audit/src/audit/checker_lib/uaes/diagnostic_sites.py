@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 import fitz
 from documents.original import Original
 from documents.table.address import ref
-from documents.table.reader import EvidenceBudget, TableReader
+from documents.table.reader import visual_region
 
 from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import TableFacts
+from audit.checker_lib.uaes.workbook_drawings import drawing_regions, native_text_table
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import ReadAbort, Sheet
+from audit.models import ExcelRange
 from audit.tools.read import evidence_source
 
 
@@ -43,15 +45,34 @@ def examined_range(read: TableRead | TableFacts, sheet: Sheet, top: int, left: i
     return site
 
 
-def native_text_table(doc: Original, sheet_name: str) -> TableReader | None:
-    """Read cells and their overlapping drawings from the original worksheet."""
-    if doc.path.suffix.lower() not in {".xls", ".xlsx", ".xlsm"}:
+def textbox_sites(doc: Original, sheet: str, *, first: int, last: int) -> Iterator[EvidenceSource]:
+    """A floating label belongs to its drawing region, never to the cell under it."""
+    reader = native_text_table(doc, sheet)
+    if reader is None:
+        return
+    for graphic in reader.table.get("visual_evidence", ()):
+        text = graphic.get("textbox_text")
+        region = visual_region(graphic)
+        if text and region and first <= region[0] <= region[2] <= last:
+            area = ExcelRange(sheet=sheet, start=ref(*region[:2]), end=ref(*region[2:]))
+            yield evidence_source(doc.file_version_id, area, text, visual=True)
+
+
+def drawing_rows(doc: Original, sheet: str, height: int, width: int, *, excluded: tuple[range, frozenset[int]] = (range(0), frozenset())) -> set[tuple[int, int]] | None:
+    """Return every row band a graphic can occupy outside an explicitly excluded body."""
+    boxes = drawing_regions(doc, sheet, height, width)
+    if boxes is None:
         return None
-    try:
-        table = next((t for t in doc.snapshot.get("tables", ()) if t["id"] == sheet_name), None)
-        return TableReader(table, EvidenceBudget()) if table is not None else None
-    except (ValueError, OSError):
-        return None
+    body, columns = excluded
+    return {(top, bottom) for top, left, bottom, right in boxes if not (body.start < top <= bottom < body.stop and all(c in columns for c in range(left, right + 1)))}
+
+
+def readable_text(doc: Original, sheet: str, top: int, bottom: int) -> bool:
+    """A second view accounts for floating graphics, never a cell with an unknown value."""
+    from openpyxl.utils.cell import coordinate_to_tuple
+
+    reader = native_text_table(doc, sheet)
+    return bool(reader and all(cell["state"] == "known" for key, cell in reader.table["cells"].items() if top <= coordinate_to_tuple(key)[0] <= bottom))
 
 
 def checked_text_range(read: TableRead | TableFacts, sheet: Sheet, top: int, left: int, bottom: int, right: int) -> EvidenceSource | None:

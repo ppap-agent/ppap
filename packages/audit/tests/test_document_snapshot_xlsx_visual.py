@@ -54,6 +54,30 @@ def workbook(tmp_path, anchors=None, *, cells=None, merge=None):
     return path
 
 
+def test_explicit_empty_string_is_readable_but_missing_results_and_overlays_are_not(tmp_path):
+    from audit.evidence import inspect_text_window
+
+    path = workbook(tmp_path, cells={address: '=""' for address in ("A2", "A3", "A4", "B2")})
+    with ZipFile(path) as archive:
+        parts = {name: archive.read(name) for name in archive.namelist()}
+    part = "xl/worksheets/sheet1.xml"
+    xml = ET.fromstring(parts[part])
+    for address in ("A2", "A3", "B2"):
+        cell = xml.find(f".//{{*}}c[@r='{address}']")
+        cell.set("t", "str")
+        if address == "A3":
+            cell.remove(cell.find("{*}v"))
+    parts[part] = ET.tostring(xml)
+    rewrite(path, parts)
+    source = snapshot(path)
+    table = source["tables"][0]
+    assert effective(table, 2, 1)["value"] == ""
+    assert effective(table, 2, 2)["state"] == "unknown_visual_evidence"
+    for address in ("A2", "A3", "A4"):
+        evidence = ExcelRange(sheet="Process", start=address, end=address)
+        assert inspect_text_window(source, evidence).supports() == (address == "A2")
+
+
 def image_workbook(tmp_path, *, cells=None, two_cell=False):
     from base64 import b64decode
     from io import BytesIO
@@ -359,6 +383,39 @@ def test_end_offset_includes_its_cell_and_a_boundary_end_does_not(tmp_path):
     assert boundary_end["tables"][0]["visual_evidence"][0]["range"] == [2, 2, 2, 2]
 
 
+def textbox(placement):
+    body = (
+        '<txBody xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:bodyPr/>'
+        "<a:p><a:r><a:t>Form 17</a:t></a:r></a:p>"
+        "<a:p><a:r><a:t>版本 </a:t></a:r><a:r><a:t>Version: 1.00</a:t></a:r><a:br/><a:r><a:t>Draft</a:t></a:r></a:p></txBody>"
+    )
+    return placement.replace("<cNvSpPr/>", '<cNvSpPr txBox="1"/>').replace("</sp>", body + "</sp>")
+
+
+def test_textbox_keeps_its_own_text_and_anchor_without_filling_or_uncovering_cells(tmp_path):
+    box = textbox(anchor((2, 2), (2, 2), first_offsets=(1, 1), offsets=(1000, 1000000)))
+    path = sized_workbook(tmp_path, [anchor(), box], column_width=20, cells={"C2": "native"})
+    table, other = snapshot(path)["tables"]
+    drawing = table["visual_evidence"][1]
+    assert table["id"] == "Process" and drawing["source"] == {"part": "xl/drawings/drawing1.xml", "anchor_index": 2}
+    assert drawing["textbox_text"] == "Form 17\n版本 Version: 1.00\nDraft"
+    assert drawing["range"] is None and drawing["bounds"] == [2, 2, 2, 3]
+    assert effective(table, 2, 2)["state"] == "unknown_visual_evidence"
+    assert effective(table, 2, 2)["source"]["visual_evidence"] == [0, 1]
+    assert effective(table, 2, 3)["value"] == "native"
+    assert effective(other, 2, 2)["state"] == "known"
+
+
+def test_hidden_or_dynamic_text_is_not_a_literal_worksheet_inscription(tmp_path):
+    box = textbox(anchor())
+    hidden = box.replace("<cNvPr ", '<cNvPr hidden="1" ')
+    linked = box.replace("<sp>", '<sp textlink="Other!F8">')
+    field = box.replace("<a:br/>", '<a:fld id="{00000000-0000-0000-0000-000000000001}"><a:t>cached</a:t></a:fld>')
+    table = snapshot(workbook(tmp_path, [hidden, linked, field]))["tables"][0]
+    assert all("textbox_text" not in drawing for drawing in table["visual_evidence"])
+    assert effective(table, 2, 2)["source"]["visual_evidence"] == [0, 1, 2]
+
+
 @pytest.mark.parametrize(
     "placement,size,bounds",
     [
@@ -447,6 +504,9 @@ def test_native_image_and_navigation_relationships_preserve_visual_sources_witho
 def test_linked_images_remain_explicitly_unavailable_without_external_reads(tmp_path, monkeypatch, cached, scheme):
     import builtins
 
+    from audit.checker_lib.uaes.workbook_drawings import drawing_regions
+    from documents.original import Original
+
     external_path = tmp_path / "external-private.png"
     external_path.write_bytes(b"must not be read")
     target = "https://example.invalid/image.png" if scheme == "https" else external_path.as_uri()
@@ -468,11 +528,16 @@ def test_linked_images_remain_explicitly_unavailable_without_external_reads(tmp_
     monkeypatch.setattr(builtins, "open", guarded_open)
     monkeypatch.setattr("socket.socket.connect", unexpected_network)
     monkeypatch.setattr("socket.socket.connect_ex", unexpected_network)
-    observed = snapshot(path)
+    doc = Original("linked", path)
+    observed = doc.snapshot
     table = observed["tables"][0]
+    assert drawing_regions(doc, "Process", 8, 6) == ({(2, 2, 3, 4)} if cached else None)
     visual = table["visual_evidence"][0]
     expected = [{"relationship_id": "rId1", "part": "xl/media/image1.png"}] if cached else []
-    assert visual["references"] == [*expected, {"relationship_id": "linked0", "state": "external_unavailable"}]
+    link = {"relationship_id": "linked0", "state": "external_unavailable"}
+    if cached:
+        link["cached_by"] = "rId1"
+    assert visual["references"] == [*expected, link]
     assert visual["source"] == {"part": "xl/drawings/drawing1.xml", "anchor_index": 1}
     assert visual["content_observed"] is False
     assert target not in json.dumps(observed)
@@ -484,6 +549,27 @@ def test_linked_images_remain_explicitly_unavailable_without_external_reads(tmp_
     assert path.read_bytes() == original
     assert observed["source"]["sha256"] == hashlib.sha256(original).hexdigest()
     assert not calls
+
+
+@pytest.mark.parametrize("both_cached", [True, False])
+def test_grouped_pictures_cannot_share_a_cache_by_proximity(tmp_path, both_cached):
+    from audit.checker_lib.uaes.workbook_drawings import drawing_regions
+    from documents.original import Original
+
+    path = linked_image_workbook(tmp_path, cached=True, count=2)
+    part = "xl/drawings/drawing1.xml"
+    with ZipFile(path) as archive:
+        drawing = ET.fromstring(archive.read(part))
+    first, second = drawing
+    group = ET.Element(f"{{{XDR}}}grpSp")
+    group.extend((first[2], second[2]))
+    first[2] = group
+    drawing.remove(second)
+    if not both_cached:
+        blip = next(group[1].iter("{http://schemas.openxmlformats.org/drawingml/2006/main}blip"))
+        del blip.attrib[f"{{{REL}}}embed"]
+    change_part(path, part, ET.tostring(drawing))
+    assert drawing_regions(Original("group", path), "Process", 8, 6) == ({(2, 2, 3, 4)} if both_cached else None)
 
 
 @pytest.mark.parametrize("defect", ["missing_relation", "hyperlink_type", "internal_hyperlink_type", "missing_cache", "invalid_cache_path"])

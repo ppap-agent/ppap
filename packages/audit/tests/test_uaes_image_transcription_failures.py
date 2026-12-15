@@ -83,7 +83,14 @@ def test_warrant_seal_after_six_unrelated_images(tmp_path, monkeypatch):
         output = BytesIO()
         Image.new("RGB", (20, 20), (row, 0, 0)).save(output, format="PNG")
         shapes.append(_Shape(_PICTURE, (row, 1, row, 2), picture=output.getvalue()))
-    facts._sheet = SimpleNamespace(sheet=SimpleNamespace(name="PSW"), extents={"PSW": (7, 2)}, drawing=_Drawing(shapes))
+    facts._sheet = SimpleNamespace(
+        sheet=SimpleNamespace(name="PSW"),
+        book=SimpleNamespace(sheet_names=lambda: ["PSW", "附件"]),
+        extents={"PSW": (7, 2), "附件": (7, 2)},
+        drawing=_Drawing(shapes[:6]),
+        shapes=shapes[:6],
+    )
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.sheet_shapes", lambda path, name: _Drawing(shapes[6:]))
     monkeypatch.setattr(facts, "transcription", lambda: {})
 
     def observe(*, images, **_):
@@ -93,6 +100,7 @@ def test_warrant_seal_after_six_unrelated_images(tmp_path, monkeypatch):
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
     assert facts.seal() is True
+    assert facts.reads.sources[-1].locator.sheet == "附件"
     assert facts.reads.sources[-1].locator.start == "A7"
 
 

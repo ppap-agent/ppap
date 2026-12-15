@@ -91,6 +91,23 @@ def test_unknown_part_identity_is_not_a_proved_mismatch_but_name_is_independent(
         assert {"P-111", "P-999"} <= {source.excerpt for source in result.evidence.sources}
 
 
+@pytest.mark.parametrize(
+    "number, title, expected",
+    [("P-999", "Actuator housing", "NG"), ("P-111", "阀体", "UNABLE"), ("P-111", "阀体（简称：Valve body）", "PASS")],
+)
+def test_part_number_mismatch_does_not_prove_a_name_conflict(tmp_path, number, title, expected):
+    doc = warrant(tmp_path / "warrant.pdf", "Customer Part Number: P-111", "Part Name: Valve body")
+    submission = plan(tmp_path, "plan", ("零件号", number), ("零件名称", title))
+    result = clause_7(doc, group(doc, submission))
+    points = checked_proof(result, doc, submission).proof_points()
+    assert result.status == expected
+    assert not any(isinstance(p, ConflictDefect) for p in points)
+    if expected != "PASS":
+        (gap,) = (p for p in points if isinstance(p, UnreadGap))
+        assert {s.file_version_id for s in gap.sources} == {doc.file_version_id, submission.audit_id}
+        assert any(isinstance(p, SupplyDefect) for p in points) is (number != "P-111")
+
+
 @pytest.mark.parametrize(("role", "status"), [("控制计划", "ERR"), ("过程流程图", "NA")])
 def test_only_an_unreadable_potential_plan_blocks_non_applicability(tmp_path, role, status):
     doc = warrant(tmp_path / "warrant.pdf", "Customer Part Number: P-111", "Part Name: Valve body")
@@ -175,26 +192,25 @@ def test_verified_negative_needs_approval_even_if_another_result_is_unreadable(t
         assert result.evidence and any(source.excerpt == "否" for source in result.evidence.sources)
 
 
-def test_a_printed_signature_ends_the_clause_before_the_seal_is_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("signature_field", [False, True])
+def test_missing_or_printed_signature_does_not_hide_the_missing_seal(tmp_path, monkeypatch, signature_field):
     doc = warrant(tmp_path / "warrant.pdf")
-    subjects: list[str] = []
 
     def transcribe(image, prompt, schema, subject, **kwargs):
-        subjects.append(subject)
+        if schema is StampSearch:
+            return StampSearch(fully_examined=True, candidates=[])
         if schema is SignatureCrop:
             return SignatureCrop(label="Supplier Authorized Signature", entire_field=True, mark="printed_text", detail="签署线只有打印体姓名")
-        data = {"supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]}}
+        data = {"supplier_authorized_signature": {"present": signature_field, "field_box": [130, 630, 470, 690]}}
         return {key: {**fact, "bbox": [100, 600, 450, 618]} for key, fact in data.items()}
 
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
 
     result = clause_3(doc)
 
-    assert result.status == "NG" and "未见手写签名" in result.suggestions
-    assert "印章全页分区定位" not in subjects
+    assert result.status == "NG"
     proof = checked_proof(result, doc)
-    (gap,) = (p for p in proof.proof_points() if isinstance(p, UnreadGap))
-    assert gap.point_id == "seal-unchecked" and "印章尚未核对" in result.suggestions
+    assert {p.point_id for p in proof.proof_points() if not isinstance(p, UnreadGap)} == {"supplier_authorized_signature", "ink_seal"}
     assert any("联系信息未能辨识" in note for note in proof.notes)
 
 
@@ -235,6 +251,31 @@ def test_unseen_contact_field_is_stated_as_unseen_not_missing(tmp_path, monkeypa
     assert "没有“电话号码”栏" in result.suggestions and "缺少" not in result.suggestions
 
 
+@pytest.mark.parametrize(("title", "needs_review"), [("Example Ltd", True), ("Example quality engineer", False)])
+def test_company_name_in_title_needs_clarification_without_overruling_the_signature(tmp_path, monkeypatch, title, needs_review):
+    doc = warrant(tmp_path / "warrant.pdf")
+
+    def transcribe(image, prompt, schema, subject, **kwargs):
+        if schema is SignatureCrop:
+            return SignatureCrop(label="Supplier Authorized Signature", entire_field=True, mark="handwriting", detail="签署线确有笔迹")
+        if schema is StampSearch:
+            return StampSearch(fully_examined=True, candidates=[])
+        data = {
+            "supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]},
+            "supplier_name": {"present": True, "value": "Example Manufacturing Ltd"},
+            "title": {"present": True, "value": title, "role_as_written": title},
+        }
+        return {key: {**fact, "bbox": [100, 600 + i * 20, 450, 618 + i * 20]} for i, (key, fact) in enumerate(data.items())}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
+    result = clause_3(doc)
+    proof = checked_proof(result, doc)
+    assert {point.point_id for point in proof.proof_points()} == {"ink_seal"}
+    assert ("未能确认职务" in result.suggestions) is needs_review
+    if needs_review:
+        assert {s.excerpt for s in result.evidence.sources} >= {"Example Manufacturing Ltd", title}
+
+
 def test_unrecognised_signing_date_is_unclear_not_invalid(tmp_path, monkeypatch):
     doc = warrant(tmp_path / "warrant.pdf")
 
@@ -262,8 +303,23 @@ def test_unrecognised_signing_date_is_unclear_not_invalid(tmp_path, monkeypatch)
     assert "签署日期“12-May-2024”是否为日期" in result.suggestions
 
 
-@pytest.mark.parametrize(("changes", "waived"), [("N/A", True), ("ECN-2024-01", False)])
-def test_first_submission_exemption_is_stated_only_when_used(tmp_path, monkeypatch, changes, waived):
+@pytest.mark.parametrize(
+    ("changes", "option", "initial", "other", "order", "status"),
+    [
+        ("N/A", "首次提交（Initial Submission）", True, ("迁厂", True), "PO-1", "UNABLE"),
+        ("/", "首次提交", False, None, "PO-1", "NG"),
+        ("-", "首次提交", None, None, "PO-1", "UNABLE"),
+        ("-", "非首次提交", True, None, "PO-1", "UNABLE"),
+        ("N/A", "首次提交", True, ("附加工程更改/Additional engineering change", True), "PO-1", "NG"),
+        ("N/A", "全新开发首次提交", True, ("工程更改", None), "PO-1", "UNABLE"),
+        ("N/A", "首次提交", True, ("工程更改", False), "PO-1", "UNABLE"),
+        ("N/A", "全新开发首次提交", True, None, "PO-1", "UNABLE"),
+        ("N/A", "全新开发首次提交", True, ("工程更改", False), "PO-1", "PASS"),
+        ("N/A", "首次提交", True, ("工程更改", False), "N/A", "NG"),
+        ("ECN-2024-01", "首次提交", None, None, "PO-1", "PASS"),
+    ],
+)
+def test_first_submission_exemption_is_stated_only_when_used(tmp_path, monkeypatch, changes, option, initial, other, order, status):
     doc = warrant(tmp_path / "warrant.pdf")
 
     def transcribe(image, prompt, schema, subject, **kwargs):
@@ -277,18 +333,35 @@ def test_first_submission_exemption_is_stated_only_when_used(tmp_path, monkeypat
             "additional_engineering_changes": changes,
             "additional_engineering_changes_date": "2026-09-02",
             "weight": "0.25 kg",
-            "purchase_order": "PO-1",
+            "purchase_order": order,
             "tooling_number": "T-1",
             "explanation": "生产节拍: 30秒",
         }
         data = {key: {"present": True, "value": value} for key, value in values.items()}
         data["safety_government_regulation"] = {"present": True, "options": [{"label": "是", "checked": True}, {"label": "否", "checked": False}]}
-        data["reason_for_submission"] = {"present": True, "options": [{"label": "首次提交", "checked": True}]}
+        if "reason_for_submission" in schema["properties"] and changes == "ECN-2024-01":
+            raise ReadAbort(Decision.ERR, "读取不相关的提交原因失败")
+        options = [{"label": option, "checked": initial}]
+        if other:
+            options.append({"label": other[0], "checked": other[1]})
+        data["reason_for_submission"] = {"present": True, "options": options}
         return {key: {**fact, "bbox": [100, 300 + i * 20, 450, 318 + i * 20]} for i, (key, fact) in enumerate(data.items()) if key in schema["properties"]}
 
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
 
     result = clause_1(doc)
 
-    assert result.status == "PASS", result.suggestions
-    assert ("按豁免处理" in result.suggestions) is waived
+    assert result.status == status, result.suggestions
+    assert ("按豁免处理" in result.suggestions) is (initial is True and status == "PASS")
+    proof = checked_proof(result, doc)
+    if status != "PASS":
+        points = {p.point_id: p for p in proof.proof_points()}
+        if order == "N/A":
+            missing = points.pop("purchase_order")
+            assert not isinstance(missing, UnreadGap) and missing.sources[0].excerpt == order
+            assert isinstance(points["additional_engineering_changes"], UnreadGap)
+        assert set(points) == {"additional_engineering_changes"}
+        point = points["additional_engineering_changes"]
+        assert changes in {s.excerpt for s in point.sources}
+        assert any(("工程更改" if other else "首次提交") in s.excerpt for s in point.sources)
+        assert len({s.locator for s in point.sources}) == 2

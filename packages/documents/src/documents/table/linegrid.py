@@ -8,6 +8,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -404,7 +405,7 @@ class LineGridReconstructor:
             else:
                 band_boundaries[row_idx] = collapsed
 
-        return self._close_small_boundary_gaps(
+        bands = self._close_small_boundary_gaps(
             rows,
             band_boundaries,
             candidate_boundaries,
@@ -413,6 +414,31 @@ class LineGridReconstructor:
             text_boxes,
             collapse_tolerance,
         )
+        if len(global_cols) >= 3 and text_boxes:
+            self._restore_open_edges(rows, bands, global_cols, horizontal_lines, text_boxes)
+        return bands
+
+    def _restore_open_edges(self, rows: List[float], bands: Dict[int, List[float]], cols: List[float], lines: List[Line], spans: List[Any]) -> None:
+        """Retain a written outer cell whose side border stops and resumes in the same column."""
+        for edge, adjacent in ((0, 1), (-1, -2)):
+            outer, inner = cols[edge], cols[adjacent]
+            left, right = sorted((outer, inner))
+            anchors = [r for r, band in bands.items() if abs(band[edge] - outer) <= self.tolerance and abs(band[adjacent] - inner) <= self.tolerance]
+            for before, stop in pairwise(anchors):
+                start = before + 1
+                if start == stop or any(abs(bands[r][edge] - inner) > self.tolerance for r in range(start, stop)):
+                    continue
+                # Only full-width rules separate cells. A shorter rule may divide the next column alone.
+                bounds = [r for r in range(start, stop + 1) if self._has_horizontal_line_at(lines, rows[r], left, right)]
+                if not bounds or bounds[0] != start or bounds[-1] != stop:
+                    continue
+                for top, bottom in pairwise(bounds):
+                    if not any(left <= s.x0 < s.x1 <= right and rows[top] <= s.y0 < s.y1 <= rows[bottom] and s.text.strip() for s in spans):
+                        continue
+                    if any(self._has_boundary_text_conflict(x, rows[top], rows[bottom], spans) for x in (left, right)):
+                        continue
+                    for r in range(top, bottom):
+                        bands[r].insert(0 if edge == 0 else len(bands[r]), outer)
 
     def _close_small_boundary_gaps(
         self,

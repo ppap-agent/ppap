@@ -359,6 +359,19 @@ class ColumnBindSpec:
     exclude: tuple[str, ...] = ()
     adjacent_to: str | None = None
 
+    def matcher(self) -> Callable[[str], bool]:
+        """Use the same caption grammar for finding a table and binding its actual columns."""
+        aliases = frozenset(key for alias in self.aliases if (key := compact(alias)))
+        exclude = tuple(key for word in self.exclude if (key := compact(word)))
+
+        def matches(text: str) -> bool:
+            key = compact(text)
+            if not key or any(word in key for word in exclude):
+                return False
+            return key in aliases if self.exact else any(alias in key for alias in aliases)
+
+        return matches
+
 
 @dataclass(frozen=True, slots=True)
 class DetailRow:
@@ -374,23 +387,16 @@ class _Column:
     unit: str | None
 
 
-def _matches(spec: ColumnBindSpec, aliases: frozenset[str], exclude: tuple[str, ...], text: str) -> bool:
-    key = compact(text)
-    if not key or any(word in key for word in exclude):
-        return False
-    return key in aliases if spec.exact else any(alias in key for alias in aliases)
-
-
-def _header_match(grid: WorksheetFacts, labels: Sequence[tuple[int, int, str]], spec: ColumnBindSpec, aliases: frozenset[str], exclude: tuple[str, ...]) -> tuple[bool, str | None]:
+def _header_match(labels: Sequence[tuple[int, int, str]], spec: ColumnBindSpec, matches: Callable[[str], bool]) -> tuple[bool, str | None]:
     """Whether a column's header (its own, bottom label, or its parent and own label together) names this role."""
     own = labels[-1][2]
     variants = [own] if len(labels) == 1 else [own, "".join(label[2] for label in labels)]
     for variant in variants:
         if spec.unit_header:
             plain, unit = split_unit_header(variant)
-            if unit is not None and _matches(spec, aliases, exclude, plain):
+            if unit is not None and matches(plain):
                 return True, unit
-        if _matches(spec, aliases, exclude, variant):
+        if matches(variant):
             return True, None
     return False, None
 
@@ -444,6 +450,7 @@ def scan_detail_rows(
     columns: Mapping[str, ColumnBindSpec],
     required_columns: Collection[str] = (),
     header_max_row: int = 40,
+    header_min_row: int = 1,
     header_band: int = 1,
     header_only: bool = False,
     max_cols: int = 60,
@@ -473,7 +480,7 @@ def scan_detail_rows(
     title = sheet.title
     last_col = min(grid.max_col, max_cols)
     band = max(1, header_band)
-    compiled = {role: (frozenset(key for alias in spec.aliases if (key := compact(alias))), tuple(key for word in spec.exclude if (key := compact(word)))) for role, spec in columns.items()}
+    compiled = {role: spec.matcher() for role, spec in columns.items()}
 
     def header_labels(row: int, col: int) -> list[tuple[int, int, str]]:
         labels: list[tuple[int, int, str]] = []
@@ -485,8 +492,9 @@ def scan_detail_rows(
         return labels
 
     # One candidate header start row at a time; every column is matched by its own label and, under a merged parent, parent plus own.
-    best: tuple[tuple[bool, int, int], int, dict[str, dict[tuple[int, int], tuple[int, str, str | None]]]] | None = None
-    for start in range(1, min(grid.max_row, header_max_row) + 1):
+    required = frozenset(required_columns)
+    best: tuple[tuple[bool, int, int], int, dict[str, dict[tuple[int, int], tuple[int, str, str | None]]], tuple[str, ...]] | None = None
+    for start in range(header_min_row, min(grid.max_row, header_max_row) + 1):
         if start + band - 1 > grid.max_row:
             break
         found: dict[str, dict[tuple[int, int], tuple[int, str, str | None]]] = {role: {} for role in columns}
@@ -495,7 +503,7 @@ def scan_detail_rows(
             if not labels:
                 continue
             for role, spec in columns.items():
-                hit, unit = _header_match(grid, labels, spec, *compiled[role])
+                hit, unit = _header_match(labels, spec, compiled[role])
                 if hit:
                     found[role].setdefault(labels[-1][:2], (col, labels[-1][2], unit))
         # Repeated captions can denote different roles. Bind by the declared
@@ -506,24 +514,32 @@ def scan_detail_rows(
                 if len(neighbours) == 1:
                     col = next(iter(neighbours.values()))[0]
                     found[role] = {pos: hit for pos, hit in found[role].items() if hit[0] == col + 1}
-        satisfied = all(len(found.get(role, {})) == 1 for role in required_columns)
+        # Required roles need separate leaf columns. A merged parent or optional alias can be shared.
+        by_column: dict[int, list[str]] = {}
+        for role, hits in found.items():
+            if role in required and len(hits) == 1:
+                by_column.setdefault(next(iter(hits))[1], []).append(role)
+        satisfied = len(by_column) == len(required)
         score = (satisfied, sum(1 for hits in found.values() if hits), -start)
         if any(found.values()) and (best is None or score > best[0]):
-            best = (score, start, found)
+            shared = tuple(role for roles in by_column.values() if len(roles) > 1 for role in roles)
+            best = (score, start, found, shared)
             # A later continuation with more optional fields cannot erase an earlier table.
             if required_columns and satisfied and band == 1:
                 break
 
     if best is None:
-        searched = grid.region(1, 1, min(grid.max_row, header_max_row + band - 1), last_col)
+        searched = grid.region(header_min_row, 1, min(grid.max_row, header_max_row + band - 1), last_col)
         return _failure(grid, f"工作表“{title}”前{header_max_row}行未找到明细表头", searched, {}, missing=tuple(required_columns))
-    _, start, found = best
+    _, start, found, shared = best
     searched_header = grid.region(start, 1, start + band - 1, last_col)
 
     bound: dict[str, _Column] = {}
     ambiguous: dict[str, EvidenceSource] = {}
     header_sources: dict[str, EvidenceSource] = {}
     for role, hits in found.items():
+        if role in shared:
+            continue
         if len(hits) == 1:
             (anchor_row, anchor_col), (_, text, unit) = next(iter(hits.items()))
             header = grid.source(anchor_row, anchor_col, text)
@@ -534,10 +550,12 @@ def scan_detail_rows(
             ambiguous[role] = grid.source(anchor_row, anchor_col, text)
     missing = [role for role in required_columns if role not in found or not found[role]]
     duplicated = [role for role in required_columns if role in ambiguous]
-    if missing or duplicated:
+    if missing or duplicated or shared:
         parts = [f"缺少必需列{'、'.join(missing)}"] if missing else []
         parts += [f"必需列{'、'.join(duplicated)}在表头出现多处"] if duplicated else []
-        return _failure(grid, f"工作表“{title}”表头未能确定：" + "；".join(parts), searched_header, header_sources, missing=tuple(missing))
+        if shared:
+            parts.append(f"必需列{'、'.join(shared)}未分列填写")
+        return _failure(grid, f"工作表“{title}”表头未能确定：" + "；".join(parts), searched_header, header_sources, missing=(*missing, *shared))
 
     data_start = start + band
     header_scope = ReadScope(total=1, checked=1, unread=(), searched_sources=(searched_header,))
@@ -556,7 +574,7 @@ def scan_detail_rows(
         matches = {}
         for role, column in bound.items():
             labels = header_labels(row, column.col)
-            if labels and labels[0][0] == row and _header_match(grid, labels, columns[role], *compiled[role])[0]:
+            if labels and labels[0][0] == row and _header_match(labels, columns[role], compiled[role])[0]:
                 matches[role] = labels[-1][:2]
         return len(set(matches.values())) >= 2 and (bool(required_columns) and all(role in matches for role in required_columns) or (not anchors or any(role in matches for role in anchor_columns)))
 
