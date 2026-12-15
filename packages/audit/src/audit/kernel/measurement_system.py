@@ -351,7 +351,7 @@ def plan_coverage(read: MsaFacts, selection: PlanCoverage) -> ClauseProof:
     rows, tables = read.plans(ctx, read.target, unread=places)
     if not tables:
         if pages := read.unread_pages():
-            return table_unread(read, "plan-table-unread", "测量系统分析计划表", f"原件第{'、'.join(map(str, pages))}页没有文字层（扫描件），尚不能确认本文件是否含测量系统分析计划表，需人工复核。")
+            return table_unread(read, "plan-table-unread", "测量系统分析计划表", f"原件第{'、'.join(map(str, pages))}页扫描内容未读全，尚不能确认本文件是否含测量系统分析计划表，需人工复核。")
         if places:
             return table_unread(
                 read, "plan-table-headings", "测量系统分析计划表", f"{'、'.join(places)}量具表的列头有看不清的格（扫描页机器两次转写不一致），尚不能确认它是不是测量系统分析计划表，需对照原件。"
@@ -784,7 +784,7 @@ def _report_plan_match(
     # A suite without any plan table fails in every one of its files (product owner, 2026-11-24).
     if not plan:
         if scope.unread:
-            hold(f"同批次《{'》《'.join(scope.unread)}》有读不清的扫描页（没有文字层，或量具表列头看不清），尚不能确认是否有测量系统分析计划表")
+            hold(f"同批次《{'》《'.join(scope.unread)}》有扫描页未读全或量具表列头看不清，尚不能确认是否有测量系统分析计划表")
         else:
             fail("文件内及同批次文件中没有测量系统分析计划表", "msa-plan-missing", "文件内或同批次文件中有测量系统分析计划表", SUITE_PLAN, read.facts.reads.sources)
     elif scope.incomplete and suite_level:
@@ -1438,11 +1438,11 @@ def gauge_capability(read: MsaFacts, selection: GaugeCapability) -> ClauseProof:
         return table_unread(read, "cgk-pdf-unread", "Cg/Cgk评定区", "PDF原件文字层提到Cgk，检查程序尚不能从PDF读出Cg/Cgk评定区，需人工复核。")
     if not header:
         if pages := read.unread_pages():
-            return table_unread(read, "cgk-pages-unread", "Cg/Cgk评定区", f"原件第{'、'.join(map(str, pages))}页没有文字层，尚不能确认是否含Cg/Cgk评定区，需人工复核。")
+            return table_unread(read, "cgk-pages-unread", "Cg/Cgk评定区", f"原件第{'、'.join(map(str, pages))}页扫描内容未读全，尚不能确认是否含Cg/Cgk评定区，需人工复核。")
         return table_not_applicable(read, "本文件不是含Cg/Cgk评定区的测量能力报告（文件名、工作表名和表头均无Cgk、能力指数、Capability Index）。")
     if not groups:
         if pages := read.unread_pages():
-            return table_unread(read, "cgk-pages-unread", "Cg/Cgk评定区", f"原件第{'、'.join(map(str, pages))}页没有文字层，尚不能读出Cg/Cgk评定区，需人工复核。")
+            return table_unread(read, "cgk-pages-unread", "Cg/Cgk评定区", f"原件第{'、'.join(map(str, pages))}页扫描内容未读全，尚不能读出Cg/Cgk评定区，需人工复核。")
         if any(re.search(r"cgk?(?![a-z])", text) for text in written):
             return table_unread(read, "cgk-block-unread", "Cg/Cgk评定区", f"《{name}》写有Cg/Cgk，但检查程序未能按“Cg/Cgk 标签＋实测值”读出评定区，需人工复核。")
         return table_proof(read, [observed_defect("cgk-block", "文件内有Cg与Cgk评定区", f"《{name}》属Cg/Cgk测量能力报告，但文件中没有Cg与Cgk评定区。", CG_PAIR, (_site(read),))])

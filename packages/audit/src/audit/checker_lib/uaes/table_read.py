@@ -5,7 +5,6 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
-from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 from documents.pdf.observations import graphic_inside
@@ -100,8 +99,7 @@ class TableRead:
         return self._formulas[version][sheet.title].cell(row, column).data_type == "f"
 
     def unread_pages(self, item: AuditInput | None = None) -> list[int]:
-        """Pages of this file (or `item`) still without a text layer: scanned pages the vision model could not transcribe."""
-        return scanned_pages(self.facts.readable_path(item or self.target))
+        return self.facts.unread_pages(item or self.target)
 
     def readable_path(self, item: AuditInput | None = None) -> str:
         """The file a PDF text reader opens for this file (or `item`); scanned pages transcribed into it are noted in the basis."""

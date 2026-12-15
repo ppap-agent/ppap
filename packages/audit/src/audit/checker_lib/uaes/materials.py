@@ -14,7 +14,6 @@ from typing import Any, Literal
 from xml.etree import ElementTree
 
 import fitz
-from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 
@@ -1017,7 +1016,7 @@ class MaterialList:
     def lists(self, ctx: RuleContext) -> list[Sheet]:
         sheets = Table(ctx).find_sheets("材料清单")
         if not sheets:
-            if ctx.workbook is None or scanned_pages(self.tables.readable_path(self.doc)):
+            if ctx.workbook is None or self.tables.unread_pages(self.doc):
                 raise unable("PDF原件未能读出表格，检查程序未能读取材料及分供方清单，需人工复核。")
             raise unable("检查程序未能找到“材料及分供方清单”工作表，需人工复核。")
         return sheets

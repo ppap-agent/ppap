@@ -105,16 +105,163 @@ def test_a_third_reading_settles_a_table_shape_the_first_two_disagree_on(tmp_pat
     assert manifest.transcribed[0].unreadable == ()
 
 
-def test_a_page_whose_table_shape_no_two_readings_share_stays_scanned(tmp_path):
+def test_exhausted_scans_keep_the_most_confirmed_data_without_unioning_readings(tmp_path):
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    output = tmp_path / "copy.pdf"
+    rows = [["A", "8"], ["B", "9"], ["C", "7"]]
+    readings = {dpi: {"title": None, "header": [], "tables": [dict(title=None, columns=["编号", "分数"], rows=rows[:count])]} for count, dpi in enumerate(st.READING_DPIS, 1)}
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings=readings))
+    (page,) = manifest.transcribed
+    assert page.pair.dpis == (200, 250)
+    rendered, _ = st.compare(*page.pair.readings)
+    assert rendered.tables[0][2] == (("A", "8"), ("B", "9"), (st.UNREADABLE, st.UNREADABLE))
+    assert st.unread_scan_pages(output, manifest) == [1]
+
+
+def test_identical_values_under_disputed_headings_do_not_establish_a_score_role():
+    from audit.tools.row_fields import header_rows
+
+    def reading(title):
+        return st._Reading.of({"title": None, "header": [], "tables": [dict(title=None, columns=["编号", title], rows=[["A", "8"]])]})
+
+    pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=(reading("S"), reading("O")))
+    page, _ = st.compare(*pair.readings)
+    _, headings, _ = page.tables[0]
+    assert headings == ("编号", st.UNREADABLE)
+    grid = {(1, i): label for i, label in enumerate(headings, 1)}
+    roles = {"编号": ("编号",), "严重度": ("s",), "频度": ("o",)}
+    alternatives = pair.disputed_headings(dict(enumerate(headings, 1)))
+    assert list(header_rows(grid, roles, require=("编号",), alternatives=lambda _: alternatives)) == [(1, {"编号": 1})]
+
+
+def test_different_row_counts_keep_an_independent_match_but_do_not_prove_coverage(tmp_path):
     source = scanned_pdf(tmp_path / "scan.pdf")
     short, wide = copy.deepcopy(READING), copy.deepcopy(READING)
     short["tables"][0]["rows"].pop()
     wide["tables"][0]["columns"].append("备注")
     output = tmp_path / "copy.pdf"
     manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={200: short, 250: wide}))
+    (page,) = manifest.transcribed
+    with fitz.open(output) as document:
+        text = document[0].get_text()
+    assert "G-01" in text and "G-02" not in text and st.UNREADABLE in text
+    assert page.unreadable and st.unread_scan_pages(output, manifest) == [1]
+    # Position is the page. A verified row does not certify the extent of the table.
+    runtime = SimpleNamespace(readable_pdf=lambda _: (str(output), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto)
+    with bind_runtime(runtime), open_tables(Original("gauge", source), combine(), (PER_PAGE,)) as facts:
+        witness = facts.cite(*cell(facts, "G-01"))
+        proof = finish_table(facts, ClauseProof(outcomes=(Met(witnesses=(witness,), summary="全部编号已填写。"),))).proof
+    assert proof.status == "UNABLE" and "第1页" in proof.derive_reason()
+    assert witness.locator.page == 1 and witness.locator.region is None
+
+
+def test_incompatible_tables_are_not_combined_into_a_readable_page(tmp_path):
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    other = copy.deepcopy(READING)
+    other["tables"][0].update(columns=["名称", "编号"], rows=[["卡尺", "G-02"]])
+    output = tmp_path / "copy.pdf"
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={200: other, 250: RuntimeError()}))
     assert manifest.transcribed == ()
     assert manifest.failed == (st.FailedPage(1, "table_shape_mismatch"),)
     assert not output.exists()
+
+
+def test_inserted_column_and_row_keep_both_sides_of_the_gap_on_frozen_replay(tmp_path):
+    from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
+    from audit.tools.carrier_proofs import open_carrier_workbook
+
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    wider = copy.deepcopy(READING)
+    table = wider["tables"][0]
+    table["columns"].insert(1, "存放处")
+    for row in table["rows"]:
+        row.insert(1, "某车间")
+    table["rows"].insert(1, ["A100", "未知", "游标卡尺", "另一个地点"])
+    output = tmp_path / "copy.pdf"
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={200: wider, 250: RuntimeError()}))
+    run = ClauseExecution("test", None, target="gauge", collect_images=True)
+    token = active_clause.set(run)
+    try:
+        with bind_runtime(SimpleNamespace(readable_pdf=lambda _: (str(output), manifest))):
+            st.readable_pdf(source, version="gauge")
+    finally:
+        active_clause.reset(token)
+    (receipt,) = run.image_readings
+    assert receipt.facts["readings"] == [READING, wider]
+    output.unlink()
+
+    frozen = FrozenObservations((), (receipt,))
+    replay = ClauseExecution("test", None, target="gauge", supplied=frozen, collect_images=True)
+    token = active_clause.set(replay)
+    try:
+        with replay.resources, bind_runtime(SimpleNamespace()):
+            copy_path, rebuilt = st.readable_pdf(source, version="gauge")
+            assert rebuilt.transcribed[0].unreadable == manifest.transcribed[0].unreadable
+            with fitz.open(copy_path) as document:
+                text = document[0].get_text()
+            assert "G-01" in text and "G-02" in text and "车间B" in text and st.UNREADABLE in text
+            assert "存放处" not in text and "某车间" not in text and "A100" not in text
+            assert not rebuilt.transcribed[0].pair.disputed_headings({1: "编号", 2: st.UNREADABLE, 3: "名称", 4: "使用地点"})
+            with open_carrier_workbook(Original("gauge", source)) as carrier:
+                assert carrier.issue.kind == "unable" and "第1页" in carrier.issue.reason
+    finally:
+        active_clause.reset(token)
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (["A", "B", "C"], ["C", "A"]),
+        (["A", "B", "C"], ["A", "D"]),
+        (["A", "A"], ["A"]),
+        (["", "A"], [""]),
+        ([None, "A"], [None]),
+    ],
+)
+def test_repeated_blank_or_crossed_rows_do_not_anchor_a_shift(left, right):
+    def observation(rows):
+        return st._Reading.of({"title": None, "header": [], "tables": [dict(title=None, columns=["编号"], rows=[[value] for value in rows])]})
+
+    with pytest.raises(ValueError, match="incompatible_scan_readings"):
+        st.ScanPair(rotation=0, dpis=(150, 200), readings=(observation(left), observation(right)))
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (["上限", "下限"], ["下限", "上限"]),
+        (["编号", "上限", "上限"], ["编号", "上限"]),
+        (["编号", "", "下限"], ["编号", "下限"]),
+        (["序号", "上限", "下限"], ["上限", "下限", "备注"]),
+    ],
+)
+def test_equal_values_cannot_resolve_ambiguous_column_positions(left, right):
+    def observation(columns):
+        return st._Reading.of({"title": None, "header": [], "tables": [dict(title=None, columns=columns, rows=[["10"] * len(columns)])]})
+
+    with pytest.raises(ValueError, match="incompatible_scan_readings"):
+        st.ScanPair(rotation=0, dpis=(150, 200), readings=(observation(left), observation(right)))
+
+
+def test_default_reader_keeps_diagnostic_scope_and_rejects_unconfirmed_fields(tmp_path, monkeypatch):
+    from audit.tools import visual
+    from documents.model_calls import current_scope, model_call_scope
+
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    observed = []
+    answer = reader(source, readings={150: {**READING, "note": "irrelevant"}, 200: {**READING, "header": "invalid"}})
+
+    def ask(images, prompt, schema):
+        observed.append(current_scope())
+        return answer(images, prompt, schema["schema"], schema["name"])
+
+    monkeypatch.setattr(visual, "_request_image", ask)
+    with model_call_scope(target="gauge", clause="test"):
+        manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf")
+    assert manifest.transcribed[0].pair.dpis == (150, 250)
+    assert all(call["scan_page"] == "1" and call["target"] == "gauge" and call["clause"] == "test" for call in observed)
+    assert any(call["scan_stage"] == "orientation" for call in observed)
+    assert {call["scan_dpi"] for call in observed if call["scan_stage"] == "transcription"} == {"150", "200", "250"}
 
 
 def test_a_failed_reading_keeps_the_scan_with_a_code_not_model_text(tmp_path):
@@ -254,13 +401,22 @@ def test_only_a_defect_depending_on_an_unreadable_scan_becomes_a_gap(transcribed
     assert ProofChecker.check_evidence(proof, target_version="v1", allowed_versions={"v1"}, rule_text="量具清单和使用地点").ok
 
 
-def test_repeated_ragged_rows_cannot_confirm_a_table(tmp_path):
+@pytest.mark.parametrize("ragged", [["G-02", "车间B"], ["G-02", "卡尺", "车间B", "多出来的格"]])
+def test_ragged_rows_never_supply_even_an_apparently_agreed_cell(tmp_path, ragged):
     source = scanned_pdf(tmp_path / "scan.pdf")
     malformed = copy.deepcopy(READING)
-    malformed["tables"][0]["rows"][1].pop()
-    manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=reader(source, readings=dict.fromkeys(st.READING_DPIS, malformed)))
-    assert not manifest.transcribed
-    assert len(manifest.failed) == 1
+    malformed["tables"][0]["rows"][1] = ragged
+    output = tmp_path / "copy.pdf"
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings=dict.fromkeys(st.READING_DPIS, malformed)))
+    (page,) = manifest.transcribed
+    assert st.unread_scan_pages(output, manifest) == [1]
+    with fitz.open(output) as document:
+        text = document[0].get_text()
+    assert "G-01" in text and "车间A" in text and st.UNREADABLE in text
+    assert not any(token in text for token in ragged)
+    frozen = st.ScanPair.model_validate_json(page.pair.model_dump_json())
+    assert frozen.readings[0].tables[0].rows[1] == ragged
+    assert st.compare(*frozen.readings) == st.compare(*page.pair.readings)
 
 
 @pytest.mark.parametrize(
@@ -574,3 +730,19 @@ def test_scanned_capability_report_is_checked_on_the_original_page_and_requires_
     assert not verify(proof.model_copy(update={"image_readings": ()})).ok
     without_readings = checker.clause_1(doc, group)
     assert without_readings.status == "UNABLE" and "第1页" in without_readings.suggestions
+
+
+def test_repeated_heading_does_not_hide_other_unique_fields_on_the_same_row():
+    def reading(headings):
+        table = dict(title="sheet", columns=headings, rows=[["A", "8", "9", "10"], ["B", "9", "8", "11"]])
+        return st._Reading.model_validate(dict(title=None, header=[], tables=[table]))
+
+    first = reading(["编号", "上限", "上限", "读数"])
+    second = reading(["编号", "下限", "上限", "读数"])
+    pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=(first, second))
+    for readings in (pair.readings, reversed(pair.readings)):
+        page, _ = st.compare(*readings)
+        _, columns, rows = page.tables[0]
+        assert columns == ("编号", st.UNREADABLE, st.UNREADABLE, "读数")
+        assert rows[0] == ("A", st.UNREADABLE, st.UNREADABLE, "10")
+        assert not pair.disputed_headings(dict(enumerate(columns, 1)))

@@ -13,7 +13,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from typing import Any
@@ -24,8 +24,9 @@ os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
 import httpx2  # noqa: E402
 from openai import AsyncOpenAI  # noqa: E402
-from pydantic_ai import Agent, BinaryContent, NativeOutput, PromptedOutput, StructuredDict  # noqa: E402
-from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError, TransportPhase, UnexpectedModelBehavior  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+from pydantic_ai import Agent, BinaryContent, ModelMessage, ModelResponse, NativeOutput, PromptedOutput, StructuredDict, capture_run_messages  # noqa: E402
+from pydantic_ai.exceptions import ContentFilterError, ModelConnectionError, ModelHTTPError, TransportPhase, UnexpectedModelBehavior  # noqa: E402
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings  # noqa: E402
 from pydantic_ai.providers.openai import OpenAIProvider  # noqa: E402
 
@@ -157,6 +158,31 @@ def _error_code(exc: BaseException) -> str:
     return "request_failed"
 
 
+def _output_reason(exc: BaseException, messages: Sequence[ModelMessage]) -> str:
+    """Classify the last response only. No provider text, input, field names or exception messages."""
+    last = messages[-1] if messages else None
+    if isinstance(exc, ContentFilterError):
+        return "content_filter"
+    if isinstance(last, ModelResponse):
+        if last.finish_reason == "length":
+            return "token_limit"
+        if not last.parts:
+            return "empty_response"
+    if isinstance(exc, AIError):  # _run received a non-object
+        return "non_object"
+    # Streaming supplies the parser error directly. Non-streaming wraps it in an output retry.
+    cause = exc.__cause__
+    if cause and not isinstance(cause, ValidationError):
+        cause = cause.__cause__
+    if isinstance(cause, ValidationError):
+        for error in cause.errors(include_input=False, include_context=False, include_url=False):
+            if not error["loc"] and error["type"] == "json_invalid":
+                return "invalid_json"
+            if not error["loc"] and error["type"] == "dict_type":
+                return "non_object"
+    return "unexpected_response"
+
+
 async def run_json_async(
     task: str,
     *,
@@ -182,18 +208,19 @@ async def run_json_async(
     observer = _OBSERVER.get()
     try:
         async with asyncio.timeout(timeout):
-            result = await _run(
-                access,
-                purpose=purpose,
-                instructions=instructions or "",
-                prompt=prompt,
-                images=images,
-                schema=schema,
-                max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
-                timeout=timeout,
-                reasoning_effort=reasoning_effort,
-                call_id=call_id,
-            )
+            with capture_run_messages() if recorder is not None else nullcontext(()) as messages:
+                result = await _run(
+                    access,
+                    purpose=purpose,
+                    instructions=instructions or "",
+                    prompt=prompt,
+                    images=images,
+                    schema=schema,
+                    max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
+                    timeout=timeout,
+                    reasoning_effort=reasoning_effort,
+                    call_id=call_id,
+                )
     except BaseException as exc:
         seconds = time.monotonic() - started
         if observer is not None:
@@ -201,11 +228,12 @@ async def run_json_async(
         interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError))
         # Provider bodies may echo a credential or the document; keep only a code.
         code = "cancelled" if interrupted else _error_code(exc)
+        status = exc.status_code if isinstance(exc, ModelHTTPError) else None
         if recorder is not None and call_id is not None:
-            _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, None, seconds, code)
+            reason = _output_reason(exc, messages) if code == "invalid_output" else None
+            _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, None, seconds, code, reason, status)
         if interrupted:
             raise
-        status = exc.status_code if isinstance(exc, ModelHTTPError) else None
         phase = exc.phase if isinstance(exc, ModelConnectionError) else None
         raise AIError(code, status, phase=phase) from None
     seconds = time.monotonic() - started
@@ -233,9 +261,15 @@ def _record(
     result: AIResult | None,
     seconds: float,
     code: str,
+    output_reason: str | None = None,
+    http_status: int | None = None,
 ) -> None:
     """Hand one call's record to the recorder. Nothing here changes the call's result."""
     record: dict[str, Any] = {"format": FORMAT, "call_id": call_id, "task": task, "purpose": purpose, "code": code}
+    if output_reason is not None:
+        record["output_reason"] = output_reason
+    if type(http_status) is int and 100 <= http_status <= 599:
+        record["http_status"] = http_status
     try:
         kind, request = replay() if replay is not None else (purpose, text_request(task, instructions=instructions, prompt=prompt, schema=schema, max_tokens=max_tokens))
         answer = json.dumps(result.output, ensure_ascii=False) if result is not None else None

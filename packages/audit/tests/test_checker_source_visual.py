@@ -335,3 +335,66 @@ def test_visual_operation_binds_output_type_and_retries_only_invalid_data():
         with pytest.raises(AIError, match="invalid_output"):
             transcribe([b"page"], "只读印章", Stamp, frames=frames)
     assert reader.call_count == 3
+
+
+def test_fresh_observation_discards_only_annotations_and_keeps_canonical_frozen_facts():
+    from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
+    from audit.models import ModelObservation, NormalizedBox, PdfPage
+    from audit.tools.visual import transcribe, visual_frame
+
+    class Mark(ModelObservation):
+        bbox: NormalizedBox
+        note: str
+
+    frames = (visual_frame(PdfPage(page=1)),)
+    raw = {"bbox": [20.0, 40, 100.0, 200], "note": "字段原文", "comment": "额外解释"}
+    reader = Mock(return_value=raw)
+    run = ClauseExecution("mark", None)
+    with bind_runtime(SimpleNamespace(read_ocr_visual_facts=reader)):
+        token = active_clause.set(run)
+        try:
+            observed = transcribe([b"original"], "读取标记", Mark, frames=frames)
+        finally:
+            active_clause.reset(token)
+        assert observed.note == raw["note"] and type(observed.bbox[0]) is int
+        assert type(raw["bbox"][0]) is float and "comment" in raw
+        (reading,) = run.image_readings
+        assert reading.facts == {"bbox": [20, 40, 100, 200], "note": raw["note"]}
+        # An old or forged observation must never be repaired or trigger a new request.
+        supplied = FrozenObservations((), (reading.model_copy(update={"facts": raw}),))
+        token = active_clause.set(ClauseExecution("mark", None, supplied=supplied))
+        try:
+            with pytest.raises(AIError, match="invalid_output"):
+                transcribe([b"original"], "读取标记", Mark, frames=frames, output_correction="回看")
+        finally:
+            active_clause.reset(token)
+    reader.assert_called_once()
+
+
+@pytest.mark.parametrize("value", [10.5, True, "10", -1.0, 1001.0])
+def test_bad_box_cannot_gain_an_evidence_location(value):
+    from audit.models import ModelObservation, NormalizedBox, PdfPage
+    from audit.tools.visual import transcribe, visual_frame
+
+    class Mark(ModelObservation):
+        bbox: NormalizedBox
+
+    reader = Mock(return_value={"bbox": [value, 20, 30, 40], "note": "额外说明"})
+    with bind_runtime(SimpleNamespace(read_ocr_visual_facts=reader)), pytest.raises(AIError, match="invalid_output"):
+        transcribe([b"page"], "定位", Mark, frames=(visual_frame(PdfPage(page=1)),))
+
+
+def test_missing_fact_gets_one_new_read_of_the_same_image_and_never_a_default():
+    from audit.models import ModelObservation, PdfPage
+    from audit.tools.visual import transcribe, visual_frame
+
+    class Seal(ModelObservation):
+        present: bool | None
+
+    frames = (visual_frame(PdfPage(page=1)),)
+    reader = Mock(side_effect=[{}, {"present": None}, {}, {}])
+    with bind_runtime(SimpleNamespace(read_ocr_visual_facts=reader)):
+        assert transcribe([b"page"], "印章", Seal, frames=frames).present is None
+        with pytest.raises(AIError, match="invalid_output"):
+            transcribe([b"page"], "印章", Seal, frames=frames)
+    assert reader.call_count == 4 and all(call.kwargs["images"] == [b"page"] for call in reader.call_args_list)

@@ -52,3 +52,48 @@ def test_valid_stamp_does_not_hide_illegible_imprint_on_next_page(tmp_path, monk
     (point,) = result.proof.proof_points()
     assert point.point_id == "unreadable-imprint"
     assert {s.locator.page for s in point.sources} == {2}
+
+
+def test_stamp_unknown_extra_requires_rereading_the_page_and_checking_the_crop(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    path = tmp_path / "stamp.pdf"
+    with fitz.open() as document:
+        document.new_page().insert_text((80, 100), "controlled")
+        document.save(path)
+    located = dict(fully_examined=True, seal_present=True, controlled_stamp=True, bbox=[80, 70, 370, 220])
+    extra = {**located, "unrequested_field": "untrusted marker"}
+    crop = dict(seal_present=True, legible=True, text="controlled")
+    reader = Mock(side_effect=[extra, located, crop])
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", reader)
+    result = require_imprint(path)
+    assert result.status == "PASS"
+    first, corrected, local = [c.kwargs for c in reader.call_args_list]
+    assert first["images"] == corrected["images"] != local["images"]
+    assert "untrusted marker" not in corrected["prompt"]
+    assert result.evidence.sources[0].excerpt == "controlled"
+
+    rejected = Mock(return_value=extra)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", rejected)
+    assert require_imprint(path).status == "ERR" and rejected.call_count == 2
+
+
+def test_stamp_schema_echo_does_not_replace_or_invalidate_observed_fields(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    path = tmp_path / "stamp.pdf"
+    with fitz.open() as document:
+        document.new_page().insert_text((80, 100), "controlled")
+        document.save(path)
+    located = dict(fully_examined=True, seal_present=True, controlled_stamp=True, bbox=[80, 70, 370, 220], additionalProperties=False)
+    crop = dict(seal_present=True, legible=True, text="controlled")
+    reader = Mock(side_effect=[located, crop])
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", reader)
+    result = require_imprint(path)
+    assert result.status == "PASS"
+    assert result.evidence.sources[0].excerpt == "controlled"
+
+    for flag in (True, 0, "false", {"verdict": "PASS"}):
+        rejected = Mock(return_value={**located, "additionalProperties": flag})
+        monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", rejected)
+        assert require_imprint(path).status == "ERR"

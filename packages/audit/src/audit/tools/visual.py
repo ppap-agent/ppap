@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -96,6 +97,42 @@ class VisualFactsUnavailable(ValueError):
 
 
 _Reading = TypeVar("_Reading", bound=ModelObservation)
+_logger = logging.getLogger(__name__)
+
+
+def normalize_observation(schema: type[_Reading], raw: object) -> _Reading:
+    """Adapt only fresh OCR output. Frozen readings and the final facts keep their strict types."""
+    from pydantic import ValidationError
+
+    try:
+        return schema.model_validate(raw)
+    except ValidationError as error:
+        if not isinstance(raw, dict):
+            raise
+        # Deal only with fields the declared type rejected. Never remove a declared note,
+        # coerce a string/boolean, or round a coordinate to make an observation fit.
+        clean = raw.copy()
+        for issue in error.errors(include_context=False, include_url=False, include_input=False):
+            match issue["type"], issue["loc"]:
+                case "extra_forbidden", (str(key),) if key not in schema.model_fields:
+                    # Models can echo the closed-object schema flag as a member of the answer.
+                    flag = key == "additionalProperties" and raw.get(key) is False
+                    annotation = key in {"notes", "note", "comment", "explanation"} and isinstance(raw.get(key), str)
+                    if not (flag or annotation):
+                        raise
+                    clean.pop(key)
+                case "int_type", (str(key), int(index)) if isinstance(raw.get(key), list) and 0 <= index < len(raw[key]):
+                    value = raw[key][index]
+                    if not isinstance(value, float) or not value.is_integer() or abs(value) >= 2**53:
+                        raise
+                    if clean[key] is raw[key]:
+                        clean[key] = raw[key].copy()
+                    clean[key][index] = int(value)
+                case _:
+                    raise
+        observed = schema.model_validate(clean)
+        _logger.info("ocr_observation_normalized")
+        return observed
 
 
 def visual_frame(locator: Locator, *, version: str | None = None) -> EvidenceSource:
@@ -147,7 +184,9 @@ def transcribe(
         raise VisualFactsUnavailable("每幅图像都须绑定原件位置。")
     run = active_clause.get()
     operation = name if isinstance(schema, dict) else schema.__name__
-    if run and run.supplied is not None and not (run.inspect_gaps and len(run.image_readings) >= len(run.supplied.image_readings) and isinstance(images, SupplementalView)):
+    frozen = run is not None and run.supplied is not None and not (run.inspect_gaps and len(run.image_readings) >= len(run.supplied.image_readings) and isinstance(images, SupplementalView))
+    if frozen:
+        assert run is not None and run.supplied is not None
         index = len(run.image_readings)
         if index >= len(run.supplied.image_readings):
             raise VisualFactsUnavailable("该原件范围没有已核实的转写。")
@@ -179,12 +218,15 @@ def transcribe(
     response_schema = {"name": name, "schema": schema if isinstance(schema, dict) else schema.model_json_schema()}
 
     def observe_image(instructions: str) -> dict | _Reading:
+        nonlocal output_correction
         raw = response(instructions)
         result: dict | _Reading
         if not isinstance(schema, dict):
             try:
-                result = schema.model_validate(raw)
-            except ValidationError:
+                result = schema.model_validate(raw) if frozen else normalize_observation(schema, raw)
+            except ValidationError as error:
+                if not frozen and output_correction is None and any(item["type"] == "missing" for item in error.errors(include_input=False)):
+                    output_correction = "回看同一原图，按给定结构返回所有必填字段。只能抄取可见事实，看不清时按原要求表示未知，不得补猜。"
                 raise AIError("invalid_output") from None
             data = result.model_dump(mode="json", by_alias=True)
         else:
@@ -201,7 +243,10 @@ def transcribe(
     except AIError as exc:
         if exc.code != "invalid_output" or output_correction is None:
             raise
-    return observe_image(prompt + "\n" + output_correction)
+    from documents.model_calls import model_call_scope
+
+    with model_call_scope(ocr_step="correction"):
+        return observe_image(prompt + "\n" + output_correction)
 
 
 class VisualReadError(RuntimeError):

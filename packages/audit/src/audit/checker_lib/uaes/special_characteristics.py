@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 from zipfile import BadZipFile
 
-from documents.files.text_rows import page_scanned, scanned_pages
+from documents.files.text_rows import page_scanned
 from documents.ocr.observation import ocr_observation_scope
 from documents.original import Original
 from documents.table.address import ref
@@ -729,8 +729,8 @@ class FeatureList:
     def unreadable(self) -> str | None:
         if self.tables.scope.workbook is None:
             return "PDF原件未能读出表格"
-        if pages := scanned_pages(self.tables.readable_path(self.doc)):
-            return f"原件第{'、'.join(map(str, pages))}页没有文字层"
+        if pages := self.tables.unread_pages(self.doc):
+            return f"原件第{'、'.join(map(str, pages))}页扫描内容未读全"
         return None
 
     def drawings(self):

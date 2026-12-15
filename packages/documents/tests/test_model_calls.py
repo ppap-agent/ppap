@@ -9,6 +9,7 @@ from documents.ai import AIError, run_json
 from documents.model_access import ModelAccess, model_access_scope
 from documents.model_calls import CALL_HEADER, FORMAT, image_sha256, model_call_recorder, model_call_scope, request_sha256, text_request
 from pydantic import SecretStr
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 
 # Shaped like a real provider key; split so no source line carries one.
 KEY = "sk-" + "live-0123456789abcdefABCDEF"
@@ -79,7 +80,9 @@ def test_every_call_leaves_one_record_and_none_holds_a_credential(wire):
             run_json("rule_text_evidence", prompt="再问一次")
 
     assert [record["code"] for record in kept.records] == ["ok", "ok", "provider_status"]
+    assert all("output_reason" not in record for record in kept.records)
     first, second, third = kept.records
+    assert third["http_status"] == 500 and "http_status" not in second
     # Each record is one replay entry: the call's own request, its digest and the answer, plus what answered it.
     assert first["request"] == text_request("rule_text_evidence", instructions="judge", prompt="原文片段", max_tokens=50)
     assert first["request_sha256"] == request_sha256(first["request"]) and json.loads(first["answer"]) == text.output
@@ -97,6 +100,43 @@ def test_every_call_leaves_one_record_and_none_holds_a_credential(wire):
     assert [request.headers[CALL_HEADER] for request in sent] == [record["call_id"] for record in kept.records]
     stored = json.dumps(kept.records, ensure_ascii=False)
     assert KEY not in stored and not CREDENTIAL.search(stored)
+
+
+@pytest.mark.parametrize("reason", ["invalid_json", "non_object", "empty_response", "token_limit", "content_filter"])
+def test_invalid_vision_output_reports_only_the_final_safe_reason(wire, reason):
+    sent, answers = wire
+    private = f"private-field-{KEY}"
+    text = {"non_object": json.dumps([private]), "empty_response": ""}.get(reason, '{"' + private)
+    body = reply(text)
+    if reason == "content_filter":
+        body["output"][0]["content"] = [{"type": "refusal", "refusal": private}]
+    if reason == "token_limit":
+        body.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+    # A previous attempt must not mask the reason for the final failure.
+    answers.extend([httpx.Response(200, json=reply("null" if reason != "non_object" else "not JSON")), httpx.Response(200, json=body)])
+    kept = Kept()
+    with model_access_scope(scoped), model_call_recorder(kept), model_call_scope(target="file-1", clause="PFD:3"), model_call_scope(page="2"):
+        with pytest.raises(AIError, match="^invalid_output$"):
+            run_json("ocr_evidence", purpose="vision", prompt="read", images=[PNG], schema={"type": "object", "properties": {}})
+    (record,) = kept.records
+    assert len(sent) == 2
+    assert record["code"] == "invalid_output" and record["output_reason"] == reason
+    assert record["answer"] is None and record["scope"] == {"target": "file-1", "clause": "PFD:3", "page": "2"}
+    stored = json.dumps(record)
+    assert "private-field" not in stored and not CREDENTIAL.search(stored)
+
+
+def test_unclassified_output_failure_does_not_infer_a_reason_from_exception_text(monkeypatch):
+    async def fail(*args, **kwargs):
+        raise UnexpectedModelBehavior(f"length {KEY}", body=f"json_invalid {KEY}")
+
+    monkeypatch.setattr("documents.ai._run", fail)
+    kept = Kept()
+    with model_access_scope(scoped), model_call_recorder(kept), pytest.raises(AIError, match="^invalid_output$"):
+        run_json("probe", prompt="read")
+    (record,) = kept.records
+    assert record["output_reason"] == "unexpected_response"
+    assert KEY not in json.dumps(record)
 
 
 def test_without_a_recorder_nothing_is_recorded_or_named(wire):

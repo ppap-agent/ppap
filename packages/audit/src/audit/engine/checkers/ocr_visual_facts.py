@@ -103,9 +103,10 @@ def request_ocr_visual_facts(*, images: list[bytes], prompt: str, response_schem
     This is the app runtime's transport hook. It deliberately does not consult
     the runtime again, and never routes images through the text model.
     """
-    # Even a single box may exhaust the visible answer budget in reasoning. An
-    # unspecified effort lets the provider reason. Replay must see the sent limit.
-    budget = 4096 if current_model_access("vision").reasoning_effort == "none" else 16384
+    # A full table can exceed the short field budget even without reasoning.
+    # Replay must identify the request by the same limit sent to the model.
+    short_answer = response_schema.get("name") != "scanned_table" and current_model_access("vision").reasoning_effort == "none"
+    budget = 4096 if short_answer else 16384
     operation = read_visual_facts(images, prompt, response_schema=response_schema, max_output_tokens=budget)
     try:
         asyncio.get_running_loop()

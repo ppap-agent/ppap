@@ -6,7 +6,6 @@ from collections.abc import Iterator
 from itertools import groupby
 from typing import Any
 
-from documents.files.text_rows import scanned_pages
 from documents.table.address import col_number, ref
 
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
@@ -731,7 +730,7 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
     for plan in plans:
         if mismatched:
             break  # A source of another number already fails the clause; no further original is read.
-        if scanned_pages(form.tables.readable_path(plan)):
+        if form.tables.unread_pages(plan):
             pending.append(f"PGQP1“{original_name(plan)}”含扫描页，未证明全表已阅")
         with form.tables.reading(plan, PGQP1_LAYOUTS, ("PGQP1",)):
             sheets = Table(ctx).find_sheets("PGQP1")

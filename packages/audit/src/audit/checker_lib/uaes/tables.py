@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 from documents.pdf.observations import workbook_cell_sources
@@ -123,14 +124,22 @@ class TableFacts:
         if self._readable_of(version, path)[1].transcribed:
             self._transcribed.setdefault(version, "" if version == self.reads.doc.file_version_id else name)
 
-    def readable_path(self, item: AuditInput | Original) -> str:
-        """The file a PDF text reader opens for `item`: its readable copy when scanned pages were transcribed."""
+    def _copy_of(self, item: AuditInput | Original) -> tuple[str, Manifest]:
         if isinstance(item, Original):
             version, path, name = item.file_version_id, item.path, item.path.name
         else:
             version, path, name = version_of(item), Path(item.file_url), original_name(item)
         self._note_read(version, path, name)
-        return self._readable_of(version, path)[0]
+        return self._readable[version]
+
+    def readable_path(self, item: AuditInput | Original) -> str:
+        """A readable copy can supply individual witnesses even on a partly transcribed page."""
+        return self._copy_of(item)[0]
+
+    def unread_pages(self, item: AuditInput | Original) -> list[int]:
+        """Excluding a table or a field requires coverage beyond the copy's text layer."""
+        path, manifest = self._copy_of(item)
+        return sorted(set(scanned_pages(path)).union(manifest.partial_pages))
 
     def transcribed_page(self, version: str, page: int) -> TranscribedPage | None:
         return self._readable[version][1].page(page) if version in self._readable else None

@@ -3021,7 +3021,7 @@ def open_carrier_workbook(
                 yield carrier
                 return
 
-            if target and (unread := unread_scan_pages(readable)):
+            if target and (unread := unread_scan_pages(readable, scans)):
                 reason = f"第{page_span(unread)}页扫描内容未读清，请核实原页。"
                 carrier = CarrierWorkbook(doc=doc, workbook=None, source_format="pdf", scans=scans, issue=CarrierOpenIssue(kind="unable", reason=reason))
                 yield carrier

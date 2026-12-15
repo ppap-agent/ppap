@@ -80,3 +80,18 @@ def test_model_usage_survives_async_thread_bridge_and_unknown_usage(monkeypatch,
         assert receipt["model_name"] == "configured-ocr"
         assert receipt["operation"] == "ocr_evidence"
         assert receipt["elapsed_seconds"] >= 0
+
+
+def test_full_table_has_room_for_more_than_a_single_field_and_records_its_actual_limit(monkeypatch):
+    from audit.tools.scan_transcription import TRANSCRIPTION_SCHEMA
+
+    access = ModelAccess(SecretStr("test"), model="vision", base_url="https://controlled.invalid", reasoning_effort="none")
+
+    async def run(task, **kwargs):
+        assert kwargs["max_tokens"] > 4096
+        assert kwargs["replay"]()[1]["max_output_tokens"] == kwargs["max_tokens"]
+        return AIResult({"title": None, "header": [], "tables": []})
+
+    monkeypatch.setattr("documents.ai.run_json_async", run)
+    with model_access_scope(access):
+        request_ocr_visual_facts(images=[b"page"], prompt="Read", response_schema={"name": "scanned_table", "schema": TRANSCRIPTION_SCHEMA})

@@ -366,7 +366,7 @@ class Rows(TableRead):
         if self.scope.workbook is None:
             return "PDF原件未能读出表格"
         if pages := self.unread_pages():
-            return f"原件第{'、'.join(map(str, pages))}页没有文字层"
+            return f"原件第{'、'.join(map(str, pages))}页扫描内容未读全"
         return None
 
     def sheets(self, ctx: RuleContext) -> list[Sheet]:

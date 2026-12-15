@@ -338,7 +338,14 @@ class Chart(TableRead):
             for page in document:
                 n, rect = page.number + 1, page.rect
                 locator = {**native_pdf_locator(page), "engine": "ocr_llm", "fact": "controlled_stamp"}
-                whole = transcribe_field(page.get_pixmap(dpi=150).tobytes("png"), STAMP_PROMPT, StampPage, f"第{n}页的受控章", location=PdfPage(page=n))
+                whole = transcribe_field(
+                    page.get_pixmap(dpi=150).tobytes("png"),
+                    STAMP_PROMPT,
+                    StampPage,
+                    f"第{n}页的受控章",
+                    location=PdfPage(page=n),
+                    output_correction="请重新查看同一原页，只返回 fully_examined、seal_present、controlled_stamp、bbox 四项。不要增加字段，不能确认的印迹不得猜测。",
+                )
                 box = whole.bbox
                 if whole.seal_present is not True or len(box) != 4 or not (0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
                     yield n, whole, None, locator, None

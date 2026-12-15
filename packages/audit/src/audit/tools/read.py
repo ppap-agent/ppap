@@ -73,7 +73,7 @@ def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvide
         with closing(artifact):
             conversion = _page_only(evidence_from_conversion(artifact, file_version_id=doc.file_version_id), set(manifest.pages), doc.file_version_id)
             _, gap = conversion_limitation(artifact, doc.file_version_id)
-            if unread := unread_scan_pages(readable):
+            if unread := unread_scan_pages(readable, manifest):
                 gap = f"第{page_span(unread)}页扫描内容未读清，请核实原页。" + gap
             if artifact.success and artifact.xlsx_path:
                 book = load_excel_workbook(artifact.xlsx_path)

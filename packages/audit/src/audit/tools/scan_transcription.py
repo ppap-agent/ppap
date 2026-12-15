@@ -18,12 +18,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import dataclass
-from itertools import batched
+from itertools import batched, combinations
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal, Self
 
 import fitz
+from documents.model_calls import model_call_scope
 from pydantic import ValidationError, model_validator
 
 from audit.clause_execution import ClauseExecution, active_clause
@@ -76,11 +77,16 @@ class _Table(ModelObservation):
     columns: list[str | None]
     rows: list[list[str | None]]
 
-    @model_validator(mode="after")
-    def rectangular(self) -> Self:
-        if not self.columns or any(len(row) != len(self.columns) for row in self.rows):
-            raise ValueError("table_shape_mismatch")
-        return self
+    def same_grid(self, other: Self) -> bool:
+        width = len(self.columns)
+        if not width or width != len(other.columns) or len(self.rows) != len(other.rows):
+            return False
+        if any(len(row) != width for table in (self, other) for row in table.rows):
+            return False
+        # A heading may be worded differently, but an identified column cannot move.
+        left, right = ([compact(label or "") for label in table.columns] for table in (self, other))
+        shared = set(left).intersection(right) - {""}
+        return all(a == b or (a not in shared and b not in shared) for a, b in zip(left, right, strict=True))
 
 
 class _Reading(ModelObservation):
@@ -95,9 +101,8 @@ class _Reading(ModelObservation):
         except ValidationError:
             return None
 
-    @property
-    def shape(self) -> tuple:
-        return tuple((len(table.columns), len(table.rows)) for table in self.tables)
+    def same_grid(self, other: Self) -> bool:
+        return len(self.tables) == len(other.tables) and all(a.same_grid(b) for a, b in zip(self.tables, other.tables, strict=True))
 
     @property
     def empty(self) -> bool:
@@ -130,6 +135,8 @@ class ScanPair(Artifact):
         if len(candidates) != 1 or any(matches(row) for _, _, rows in page.tables for row in rows):
             return {}
         left, right = (reading.tables[candidates[0]].columns for reading in self.readings)
+        if not self.readings[0].tables[candidates[0]].same_grid(self.readings[1].tables[candidates[0]]):
+            return {}  # Positions from one grid do not identify columns in a different grid.
         return {i: (a, b) for i, (a, b) in enumerate(zip(left, right, strict=True), 1) if printed.get(i) == UNREADABLE and a and b}
 
     def header_tokens(self, label: re.Pattern[str]) -> tuple[str, ...] | None:
@@ -149,7 +156,7 @@ class ScanPair(Artifact):
     @model_validator(mode="after")
     def comparable(self) -> Self:
         first, second = self.readings
-        if not set(self.dpis) <= set(READING_DPIS) or self.dpis[0] >= self.dpis[1] or first.shape != second.shape or (first.empty and second.empty):
+        if not set(self.dpis) <= set(READING_DPIS) or self.dpis[0] >= self.dpis[1] or (first.empty and second.empty) or not _compatible(first, second):
             raise ValueError("incompatible_scan_readings")
         return self
 
@@ -182,6 +189,11 @@ class Manifest:
     @property
     def pages(self) -> tuple[int, ...]:
         return tuple(page.page for page in self.transcribed)
+
+    @property
+    def partial_pages(self) -> tuple[int, ...]:
+        """These pages have confirmed cells but an incomplete table inventory."""
+        return tuple(page.page for page in self.transcribed if not page.pair.readings[0].same_grid(page.pair.readings[1]))
 
 
 def readable_pdf(path: str | Path, *, version: str | None = None) -> tuple[str, Manifest]:
@@ -248,22 +260,29 @@ def page_span(pages: Sequence[int]) -> str:
     return "、".join(str(run[0]) if len(run) == 1 else f"{run[0]}–{run[-1]}" for run in runs)
 
 
-def unread_scan_pages(path: str | Path) -> list[int]:
-    """Resolve the same remaining image pages during execution and host replay."""
+def unread_scan_pages(path: str | Path, manifest: Manifest) -> list[int]:
+    """A partly aligned page can supply evidence but cannot prove complete coverage."""
     from documents.files.text_rows import page_scanned
 
+    gaps = set(manifest.partial_pages)
     with fitz.open(path) as document:
-        return [page.number + 1 for page in document if page.get_image_info() and page_scanned(page)]
+        gaps.update(page.number + 1 for page in document if page.get_image_info() and page_scanned(page))
+    return sorted(gaps)
 
 
 def _default_read(images: list[bytes], prompt: str, schema: dict, name: str) -> dict:
     from documents.ai import AIError
     from jsonschema import Draft202012Validator
 
-    from audit.tools.visual import _request_image
+    from audit.tools.visual import _request_image, normalize_observation
 
     # The receipt is the pair of readings bound to this page, not an individual orientation vote.
     raw = _request_image(images, prompt, {"name": name, "schema": schema})
+    if name == "scanned_table":
+        try:
+            return normalize_observation(_Reading, raw).model_dump(mode="json")
+        except ValidationError:
+            raise AIError("invalid_output") from None
     if not Draft202012Validator(schema).is_valid(raw):
         raise AIError("invalid_output")
     return raw
@@ -374,12 +393,92 @@ def _outside(first: _Reading, second: _Reading, unreadable: list[str]) -> tuple[
     return title, tuple(header)
 
 
+def _align(left: _Table, right: _Table) -> tuple[_Table, _Table] | None:
+    """Keep the original grid if possible. Otherwise align only unique ordered columns and rows.
+
+    The larger grid must have been observed as a whole. Never zip after an insertion,
+    infer which cell a short row omitted, or combine a wider table with a taller one.
+    Only the drawing uses these projections. The receipt retains both raw observations.
+    """
+    if left.same_grid(right):
+        return left, right
+    if left.title != right.title:
+        return None
+    if len(left.columns) < len(right.columns) or (len(left.columns) == len(right.columns) and len(left.rows) < len(right.rows)):
+        left, right = right, left
+    if len(left.rows) < len(right.rows) or not right.columns:
+        return None
+
+    labels = [compact(label or "") for label in left.columns]
+    other = [compact(label or "") for label in right.columns]
+    if len(labels) == len(other):
+        # A repeated heading need not invalidate unique columns on the same row.
+        # Exclude every disputed position. A moved heading rules out positional alignment.
+        counts, other_counts = Counter(labels), Counter(other)
+        unique = {key: i for i, key in enumerate(labels) if key and counts[key] == other_counts[key] == 1}
+        if any(key in unique and unique[key] != i for i, key in enumerate(other)):
+            return None
+        shared = selected = list(unique.values())
+    else:
+        # A missing column requires a complete, unambiguous subsequence of labels.
+        indices = {label: i for i, label in enumerate(labels) if label}
+        if len(indices) != len(labels) or not set(other) <= indices.keys():
+            return None
+        shared = [indices[label] for label in other]
+        if shared != sorted(set(shared)):
+            return None
+        selected = list(range(len(other)))
+
+    def keys(table: _Table, selected: list[int]) -> list[tuple[str | None, ...] | None]:
+        result = []
+        for row in table.rows:
+            values = tuple(row[i] for i in selected) if len(row) == len(table.columns) else ()
+            result.append(values if any(value and value.strip() for value in values) else None)
+        return result
+
+    a = keys(left, shared)
+    b = keys(right, selected)
+    counts_a, counts_b = Counter(a), Counter(b)
+    matches = {key: i for i, key in enumerate(b) if key is not None and counts_a[key] == counts_b[key] == 1}
+    # No row visible only in the second observation may disappear. With equal
+    # heights a disputed row occupies its slot. Otherwise prove a full subsequence.
+    if not matches:
+        return None
+    if len(a) == len(b):
+        if any(matches[key] != i for i, key in enumerate(a) if key in matches):
+            return None
+    elif [matches[key] for key in a if key in matches] != list(range(len(b))):
+        return None
+    # A ragged or unmatched row has no dependable column identity, even for leading cells.
+    unknown: list[str | None] = [None] * len(left.columns)
+    positions = dict(zip(shared, selected, strict=True))
+    right_rows = []
+    for key in a:
+        if key is None or key not in matches:
+            right_rows.append(unknown)
+            continue
+        row = right.rows[matches[key]]
+        right_rows.append([row[positions[i]] if i in positions else None for i in range(len(left.columns))])
+    return (
+        _Table(title=left.title, columns=left.columns, rows=[row if len(row) == len(left.columns) else unknown for row in left.rows]),
+        _Table(title=right.title, columns=[right.columns[positions[i]] if i in positions else None for i in range(len(left.columns))], rows=right_rows),
+    )
+
+
+def _compatible(first: _Reading, second: _Reading) -> bool:
+    return len(first.tables) == len(second.tables) and all(_align(a, b) is not None for a, b in zip(first.tables, second.tables, strict=True))
+
+
 def compare(first: _Reading, second: _Reading) -> tuple[_Page, list[str]]:
-    """Cell by cell, keeping the first reading's text where both agree. Both readings have the same table shape."""
+    """Compare frozen observations, keeping only values bound to the same position in both."""
     unreadable: list[str] = []
     title, header = _outside(first, second, unreadable)
     tables = []
-    for number, (a_table, b_table) in enumerate(zip(first.tables, second.tables, strict=True), 1):
+    for number, (left, right) in enumerate(zip(first.tables, second.tables, strict=True), 1):
+        aligned = _align(left, right)
+        if aligned is None:
+            raise ValueError("incompatible_scan_readings")
+        a_table, b_table = aligned
         table_title = _agreed(a_table.title, b_table.title, f"表{number}标题", unreadable) if (a_table.title or b_table.title) else ""
         columns = tuple(_agreed(a, b, f"表{number}列头第{index}列", unreadable) for index, (a, b) in enumerate(zip(a_table.columns, b_table.columns, strict=True), 1))
         rows = []
@@ -486,7 +585,7 @@ def transcribe_scanned_pages(source: Path, output: Path, *, pages: Sequence[int]
     """Write `output`, the readable copy of `source`, when at least one scanned page could be transcribed.
 
     `pages` defaults to the same scans selected for classification. Each reading runs on the bounded pool; PyMuPDF stays
-    on this thread. A page whose reading fails, disagrees on its orientation or its table shape keeps its scan.
+    on this thread. Pages without a dependable orientation or a comparable pair keep their scans.
     """
     from documents.files.text_rows import page_scanned
 
@@ -547,7 +646,8 @@ def _orient(document: fitz.Document, pages: list[int], pool: _Pool, failed: dict
     pages = list(views)
 
     def ask(number: int, order: tuple[Rotation, ...]):
-        return pool.submit([views[number][turn] for turn in order], ORIENTATION_PROMPT, ORIENTATION_SCHEMA, "page_orientation")
+        with model_call_scope(scan_page=str(number), scan_stage="orientation"):
+            return pool.submit([views[number][turn] for turn in order], ORIENTATION_PROMPT, ORIENTATION_SCHEMA, "page_orientation")
 
     votes: dict[int, list[Rotation | None]] = {number: [] for number in pages}
     errors: dict[int, str] = {}
@@ -579,7 +679,7 @@ def _orient(document: fitz.Document, pages: list[int], pool: _Pool, failed: dict
 
 
 def _transcribe(document: fitz.Document, rotation: dict[int, Rotation], pool: _Pool, failed: dict[int, str], seconds: dict[int, list[float]]):
-    """Two readings of the same table shape for each page: the first two, or a third that agrees with one of them."""
+    """Prefer a complete pair. Only after the last read can a partial alignment be used."""
     readings: dict[int, list[tuple[int, _Reading | str]]] = {number: [] for number in rotation}
 
     def collect(number: int, dpi: int, future) -> None:
@@ -594,7 +694,8 @@ def _transcribe(document: fitz.Document, rotation: dict[int, Rotation], pool: _P
         except Exception:
             failed[number] = "render_failed"
             return None
-        return pool.submit([image], TRANSCRIPTION_PROMPT, TRANSCRIPTION_SCHEMA, "scanned_table")
+        with model_call_scope(scan_page=str(number), scan_dpi=str(dpi), scan_stage="transcription"):
+            return pool.submit([image], TRANSCRIPTION_PROMPT, TRANSCRIPTION_SCHEMA, "scanned_table")
 
     first = {number: [(dpi, ask(number, dpi)) for dpi in READING_DPIS[:2]] for number in rotation}
     for number, futures in first.items():
@@ -622,8 +723,24 @@ def _transcribe(document: fitz.Document, rotation: dict[int, Rotation], pool: _P
 
 def _pair(readings: list[tuple[int, _Reading | str]]):
     done = [(dpi, reading) for dpi, reading in readings if isinstance(reading, _Reading)]
-    for index, (dpi, reading) in enumerate(done):
-        for other_dpi, other in done[index + 1 :]:
-            if reading.shape == other.shape:
-                return (dpi, reading), (other_dpi, other)
-    return None
+    for left, right in combinations(done, 2):
+        if left[1].same_grid(right[1]):
+            return left, right
+    if len(readings) < len(READING_DPIS):
+        return None
+    # Keep one pair, never a union. Ties follow the fixed DPI order, not request completion.
+    best, most = None, -1
+    for left, right in combinations(done, 2):
+        if not _compatible(left[1], right[1]):
+            continue
+        page, _ = compare(left[1], right[1])
+        known = sum(
+            1
+            for _, columns, rows in page.tables
+            for row in rows
+            for heading, value in zip(columns, row, strict=True)
+            if heading.strip() and heading != UNREADABLE and value.strip() and value != UNREADABLE
+        )
+        if known > most:
+            best, most = (left, right), known
+    return best
