@@ -117,6 +117,8 @@ stages:
                   --provenance=false --metadata-file /tmp/ppap-current-images.json --push; do
                   test "$attempt" -lt 3
                   attempt=$((attempt + 1))
+                  # Retry against Docker Hub with the same digest-pinned images if the mirror is down.
+                  sed -i 's|docker-image://docker.m.daocloud.io/library/|docker-image://docker.io/library/|g' /tmp/ppap-current-cache.json
                   sleep 20
                 done
                 python3 - <<'PY'
