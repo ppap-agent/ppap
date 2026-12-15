@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -18,6 +19,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 from api import create_app
+from api import ops as ops_routes
 from api.web_contract import OpsChanges, OpsConfig, OpsModelCheck, OpsRunning, OpsTenantModels
 from fastapi.testclient import TestClient
 from product import model_check
@@ -441,6 +443,38 @@ def test_feishu_project_work_names_its_member_and_entrance_and_nameless_work_sti
     page = client.get("/ops/tenants/isolated-dev-a").json()
     assert (items[submitted]["known"], items[submitted]["name"], items[submitted]["hint"]) == (True, page["name"], page["hint"]) and page["hint"]
     assert (items[stray]["known"], items[stray]["hint"]) == (False, None)
+
+
+def test_the_running_list_answers_within_the_name_wait_while_feishu_does_not(ops, monkeypatch):
+    """The list waits for Feishu's enterprise names at most `NAME_WAIT_SECONDS` (5 s) and then answers without them:
+    an unanswered name read does not hold the page."""
+    _, _, _, store, settings, _ = ops
+    reached, released = threading.Event(), threading.Event()
+
+    def feishu(_request: httpx.Request) -> httpx.Response:
+        reached.set()
+        released.wait(60)
+        return httpx.Response(504)
+
+    wait = 0.5
+    monkeypatch.setattr(ops_routes, "NAME_WAIT_SECONDS", wait)
+    store.save_app_ticket(APP_ID, "ticket")
+    client = TestClient(create_app(settings, lambda _s: {"state": "ok"}, lambda _s: {"state": "ok"}, store, httpx.Client(transport=httpx.MockTransport(feishu))))
+    now = datetime.now(timezone.utc)
+    client.cookies.set(SESSION_COOKIE, store.create_session(store.principal_for_fixture("alice"), UserTokens("user-access", "user-refresh", now + timedelta(hours=1), now + timedelta(days=7))))
+    with connect(settings, "migrator") as conn:
+        running = _audit(conn, store.principal_for_fixture("carol"), "running", ("控制计划.xlsx",), minutes_ago=3, job="leased")
+    try:
+        started = time.monotonic()
+        answer = client.get("/ops/running")
+        took = time.monotonic() - started
+        assert reached.is_set() and not released.is_set()
+        items = {row["id"]: row for row in TypeAdapter(OpsRunning).validate_python(answer.json())["items"]}
+        # Without a name, told apart as on the other pages; the page does not wait for Feishu to give up.
+        assert items[running]["name"] is None and items[running]["hint"]
+        assert took < wait + 5
+    finally:
+        released.set()
 
 
 def test_a_model_switch_waits_for_paused_intake_no_open_work_and_current_instances(ops):

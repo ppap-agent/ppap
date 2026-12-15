@@ -11,6 +11,23 @@ from playwright.sync_api import expect
 WEB = os.environ.get("PPAP_WEB_URL", "http://127.0.0.1:4173").rstrip("/")
 expect.set_options(timeout=20_000)
 
+# Text shorter than this many line heights is never a squeezed column; a sliver this narrow holds one or two characters.
+SQUEEZED = """() => {
+  const found = []
+  for (const el of document.querySelectorAll('body *')) {
+    const text = [...el.childNodes].filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent.trim()).join('')
+    if (text.length < 3) continue
+    const box = el.getBoundingClientRect()
+    if (!box.width || !box.height || getComputedStyle(el).visibility === 'hidden') continue
+    const style = getComputedStyle(el)
+    const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4
+    if (box.width < 70 && box.height > line * 3.2) found.push(`${text.slice(0, 24)} (${Math.round(box.width)}x${Math.round(box.height)})`)
+  }
+  const width = document.documentElement.scrollWidth
+  if (width > innerWidth + 1) found.push(`页面横向溢出 ${width}px > ${innerWidth}px`)
+  return found
+}"""
+
 
 def route_api_address(page) -> None:
     """Point the Web at the controlled API under the same origin."""

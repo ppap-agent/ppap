@@ -3,7 +3,7 @@
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from .conftest import TASK, VERSION, WEB, round_report_routes, route_api_address
+from .conftest import SQUEEZED, TASK, VERSION, WEB, round_report_routes, route_api_address
 
 WIDTHS = (375, 437, 768, 1024, 1279)
 DRAFT = "00000000-0000-4000-8000-0000000000d1"
@@ -20,23 +20,6 @@ CUSTOMER = {
     "key": "UAES",
     "coverage": {"version": "V3.33", "effective_from": "2026-11-18", "types": [{"code": "T08", "rule_type": "过程能力研究"}], "template_types": ["T08"], "rule_types": []},
 }
-
-# Text shorter than this many line heights is never a squeezed column; a sliver this narrow holds one or two characters.
-SQUEEZED = """() => {
-  const found = []
-  for (const el of document.querySelectorAll('body *')) {
-    const text = [...el.childNodes].filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent.trim()).join('')
-    if (text.length < 3) continue
-    const box = el.getBoundingClientRect()
-    if (!box.width || !box.height || getComputedStyle(el).visibility === 'hidden') continue
-    const style = getComputedStyle(el)
-    const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4
-    if (box.width < 70 && box.height > line * 3.2) found.push(`${text.slice(0, 24)} (${Math.round(box.width)}x${Math.round(box.height)})`)
-  }
-  const width = document.documentElement.scrollWidth
-  if (width > innerWidth + 1) found.push(`页面横向溢出 ${width}px > ${innerWidth}px`)
-  return found
-}"""
 
 
 def file_entry(version, name, document_type, customer):
