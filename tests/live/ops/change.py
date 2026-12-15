@@ -3,13 +3,15 @@ free points to T+1, sees it take effect without a restart, and reverts it. Not p
 approves each run. Run it from the repository root with `uv run --no-sync python tests/live/ops/change.py`.
 
 The writes are the operator's own clicks in the back office, signed in in the built-in browser. This runner only reads:
-the cluster (`get`, read-only `exec`), the live database (read-only transactions) and the pages the snippets send to
-its local listener. Page answers go from the browser to the listener into DIR (0700, files 0600), never through the
-browser tool's answer, which carries only counts, points, revision numbers and booleans; the verdict deletes them.
+the cluster (`get`, read-only `exec`), the live database (read-only transactions) and the pages the snippets hand back.
+A page comes back as the browser tool's answer, padded so the tool keeps it in a file; `take` moves it into DIR (0700,
+files 0600), deletes that file and prints only counts, points, revision numbers and booleans; the verdict deletes the
+pages. When a run stops early, delete by hand any answer file not taken.
 
     change.py init --run DIR --commit TESTED     # DIR new; TESTED deployed; tests/live/ops committed; contract tests
-    change.py serve --run DIR                    # in the background until the verdict: keeps what the snippets send
-    change.py snippet --name STAGE-KIND          # one capture's JavaScript, run with the browser tool's javascript call
+    change.py snippet --name STAGE-KIND          # one capture's JavaScript, run with the browser tool's javascript call;
+                                                 # the tool keeps its answer in a file FILE
+    change.py take --run DIR --name STAGE-KIND FILE   # right after: keeps the capture when its stage admits it
     change.py room --run DIR                     # once, before check start: the own points of the last 24 hours
     change.py idle --run DIR                     # right before every write (read-only query); a write counts on the
                                                  # last read at most 2 minutes before it; wait at most 60 min
@@ -24,7 +26,7 @@ browser tool's answer, which carries only counts, points, revision numbers and b
 Where each KIND is taken: config in any back-office tab (step 1: the 「设置」 tab showing the refusal); usage in a tab that
 opened /usage, reloaded once right before each capture; overview in a tab that opened /ops afresh; settings on
 /ops/<own>?tab=settings; tenant-changes on /ops/<own>?tab=changes; changes on /ops/changes; dialog on /ops/changes with
-the revert dialog open. One run, in order:
+the revert dialog open. Each capture named below is its snippet, then `take` with that name. One run, in order:
 
     start   start-config, start-usage, start-overview; instances start; room; check start (not held: do not run,
             没证明; it also holds the own free points left to at least the last 24 hours' own points and 500 more)
@@ -48,8 +50,10 @@ the revert dialog open. One run, in order:
     clean
 
 A stage's captures open with the write or check before it and close with its check (steps 2 and 3 also with their
-instance read and 5 minutes after the write); the listener answers 409 outside that, 429 over the /usage budget (10
-reads in any 5 minutes) and keeps every capture: the latest of each kind is judged, all go into the plaintext check.
+instance read and 5 minutes after the write); `take` refuses a capture the page read outside that (by the moment the
+snippet read it), one taken after its stage's check, the end or the plaintext check it would have missed, and one over
+the /usage budget (10 reads in any 5 minutes); it keeps every other capture: the latest of each kind is judged, all go
+into the plaintext check.
 No write, instance or own-use read, check or plaintext check is recorded twice, so a run cannot be re-done to
 piece a proof together. Each check item is true, false or null (unread). O4 is 证明了 only when every item of every
 stage held, the plaintext check found none in what it read, and the only revisions after the start one R are step 2's
@@ -61,14 +65,12 @@ this run's checks recorded, never by a name.
 from __future__ import annotations
 
 import argparse
-import http.server
 import json
 import re
 import secrets
 import shutil
 import subprocess
 import sys
-import threading
 import time
 import urllib.parse
 from datetime import datetime
@@ -80,8 +82,6 @@ import run as o1
 ROOT = o3.ROOT
 NAME = "FEISHU_TRIAL_QUOTA_OVERRIDES"
 SITE = o3.SITE
-# O3 listens on 58113, O12 on 58112, O1c on 58118.
-PORT = 58114
 # A round still queued or running this long after it was created is stuck, not in progress (no round runs this long).
 STALE_HOURS = 6
 WINDOW = 300
@@ -165,7 +165,6 @@ ROOM = (
     " AND u.created_at > clock_timestamp() - interval '%d hours');"
 ) % POSSIBLE_USE_HOURS
 READ_ONLY_PSQL = "PGOPTIONS='-c default_transaction_read_only=on' psql -U ${POSTGRES_USER:-postgres} -d ppap -At -v ON_ERROR_STOP=1"
-_LOCK = threading.Lock()
 
 
 def _write(path: Path, value) -> None:
@@ -274,10 +273,10 @@ def instances(run: Path, stage: str) -> None:
     print(json.dumps({"instances": len(found), "failed": failed}))
 
 
-# ---- the pages: the snippets send them to the listener -----------------------------------------------------------
+# ---- the pages: the snippets hand them back, `take` keeps them -----------------------------------------------------
 
-# Waits until the page has read its data, takes what the kind needs, posts it to the local listener and answers only
-# counts, points, revision numbers and booleans.
+# Waits until the page has read its data, takes what the kind needs and answers it, with the counts, points, revision
+# numbers and booleans `take` prints, padded so the browser tool keeps it in a file.
 CAPTURE = r"""(async () => {
   const name = __NAME__, kind = __KIND__;
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -296,8 +295,7 @@ CAPTURE = r"""(async () => {
   const page = {kind, path: location.pathname, search: location.search};
   let shown = {};
   __COLLECT__
-  const status = await fetch('http://127.0.0.1:__PORT__/take/' + name, {method: 'POST', body: JSON.stringify(page)}).then(r => r.status, () => 0);
-  return {name, stored: status === 204, status, ...shown};
+  return JSON.stringify({name, origin: location.origin, captured_at: Date.now() / 1000, page, shown}) + ' '.repeat(120000);
 })()"""
 COLLECT = {
     # The configuration, its change log and who is signed in, as the page reads them; whether the refusal is shown.
@@ -391,13 +389,13 @@ def snippet(name: str) -> str:
         sys.exit("name a capture: " + ", ".join(f"{stage}-{kind}" for stage, kinds in KINDS.items() for kind in kinds))
     kind = found["kind"]
     collect = COLLECT["log" if kind in ("tenant-changes", "changes") else kind]
-    return CAPTURE.replace("__COLLECT__", collect).replace("__NAME__", json.dumps(name)).replace("__KIND__", json.dumps(kind)).replace("__PORT__", str(PORT))
+    return CAPTURE.replace("__COLLECT__", collect).replace("__NAME__", json.dumps(name)).replace("__KIND__", json.dumps(kind))
 
 
 def _captures(run: Path, stage: str, kind: str) -> list[tuple[float, dict]]:
-    """Every capture of one kind in one stage, oldest first, as (received, page)."""
+    """Every capture of one kind in one stage, oldest first, as (captured, page): when the snippet read it."""
     found = [json.loads(path.read_text()) for path in run.glob(f"page-{stage}-{kind}-*.json")]
-    return sorted(((row["received"], row["page"]) for row in found), key=lambda pair: pair[0])
+    return sorted(((row["captured"], row["page"]) for row in found), key=lambda pair: pair[0])
 
 
 def _latest(run: Path, stage: str, kind: str) -> tuple[float, dict] | None:
@@ -406,91 +404,82 @@ def _latest(run: Path, stage: str, kind: str) -> tuple[float, dict] | None:
 
 
 def _usage_times(run: Path) -> list[float]:
-    return [json.loads(path.read_text())["received"] for path in run.glob("page-*-usage-*.json")]
+    return [json.loads(path.read_text())["captured"] for path in run.glob("page-*-usage-*.json")]
 
 
-def _admit(run: Path, stage: str, kind: str) -> int:
-    """204 when a capture may be kept now; 409 outside its stage or for a second enterprise list in it; 429 over the
-    /usage budget."""
+def _by(run: Path, name: str, at: float) -> bool:
+    """A record of this run made by the moment given (its own time)."""
+    record = _read(run, name)
+    return record is not None and record["at"] <= at
+
+
+def _admit(run: Path, stage: str, kind: str, at: float) -> int:
+    """204 when a capture read at `at` may be kept now; 409 outside its stage (by when it was read), after what judged
+    its stage without it, or for a second enterprise list in it; 429 over the /usage budget."""
     if _has(run, "verdict") or stage != "close" and _has(run, "check-end"):
         return 409
     # The plaintext check has read every change log page and the dialog: none comes after it.
     if _has(run, "leak") and (kind == "dialog" or stage in ("step2", "step3")):
         return 409
     if kind == "dialog":
-        return 204 if _has(run, "check-pre3") and not _has(run, "step3-written") else 409
+        return 204 if _by(run, "check-pre3", at) and not _by(run, "step3-written", at) and not _has(run, "check-step3") else 409
     opener = OPENED_BY[stage]
-    if opener and not _has(run, opener) or _has(run, f"check-{stage}"):
+    if opener and not _by(run, opener, at) or _has(run, f"check-{stage}"):
         return 409
-    if stage in ("step2", "step3") and _closed(run, stage):
+    if stage in ("step2", "step3") and _closed(run, stage, at):
         return 409
     # The end's pages come after the last step taken: once its pages are closed.
-    last = _last_step(run)
-    if stage == "end" and last and not _closed(run, last):
+    last = _last_step(run, at)
+    if stage == "end" and last and not _closed(run, last, at):
         return 409
     if kind == "overview" and _captures(run, stage, kind):
         return 409
-    if kind == "usage" and sum(at > time.time() - WINDOW for at in _usage_times(run)) >= USAGE_READS:
+    usage = [*_usage_times(run), at]
+    if kind == "usage" and any(sum(start <= other < start + WINDOW for other in usage) > USAGE_READS for start in usage):
         return 429
     return 204
 
 
-def _last_step(run: Path) -> str | None:
-    return next((stage for stage in ("step3", "step2", "step1") if _has(run, f"{stage}-written")), None)
+def _last_step(run: Path, at: float | None = None) -> str | None:
+    at = time.time() if at is None else at
+    return next((stage for stage in ("step3", "step2", "step1") if _by(run, f"{stage}-written", at)), None)
 
 
-def _closed(run: Path, stage: str) -> bool:
-    """A step's pages are closed: by its check, or (steps 2 and 3) by its instance read or 5 minutes after its write."""
-    if _has(run, f"check-{stage}"):
+def _closed(run: Path, stage: str, at: float | None = None) -> bool:
+    """A step's pages are closed by the moment given (now by default): by its check, or (steps 2 and 3) by its instance
+    read or 5 minutes after its write."""
+    at = time.time() if at is None else at
+    if _by(run, f"check-{stage}", at):
         return True
     written = _read(run, f"{stage}-written")
-    return stage in ("step2", "step3") and (_has(run, f"{stage}-instances") or written is not None and time.time() > written["at"] + WINDOW)
+    return stage in ("step2", "step3") and (_by(run, f"{stage}-instances", at) or written is not None and at > written["at"] + WINDOW)
 
 
-class _Take(http.server.BaseHTTPRequestHandler):
-    run: Path
-
-    def _headers(self, status: int) -> None:
-        self.send_response(status)
-        self.send_header("Access-Control-Allow-Origin", SITE)
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Allow-Methods", "POST")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def do_OPTIONS(self) -> None:  # noqa: N802
-        self._headers(204)
-
-    def do_POST(self) -> None:  # noqa: N802
-        name = self.path.removeprefix("/take/")
-        found = CAPTURE_NAME.fullmatch(name)
-        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        if self.headers.get("Origin") != SITE or not found or found["kind"] not in KINDS[found["stage"]]:
-            self._headers(403)
-            return
-        try:
-            page = json.loads(body)
-        except ValueError:
-            self._headers(400)
-            return
-        with _LOCK:
-            status = _admit(self.run, found["stage"], found["kind"])
-            if status == 204:
-                count = len(list(self.run.glob(f"page-{name}-*.json")))
-                _write(self.run / f"page-{name}-{count + 1}.json", {"received": time.time(), "page": page})
-        self._headers(status)
-
-    def log_message(self, *args) -> None:
-        pass
-
-
-def serve(run: Path) -> None:
+def take(run: Path, name: str, answer: Path) -> None:
+    """Keep one capture when its stage admits it, by the moment the snippet read the page; the answer file goes."""
+    data = o3.answer_file(answer)
     _start(run)
-    _Take.run = run
-    with http.server.ThreadingHTTPServer(("127.0.0.1", PORT), _Take) as server:
-        server.timeout = 1
-        while run.exists() and not _has(run, "verdict"):
-            server.handle_request()
+    found = CAPTURE_NAME.fullmatch(name)
+    if not found or found["kind"] not in KINDS[found["stage"]]:
+        sys.exit("name a capture: " + ", ".join(f"{stage}-{kind}" for stage, kinds in KINDS.items() for kind in kinds))
+    page, at = data.get("page"), data.get("captured_at")
+    if data.get("name") != name or data.get("origin") != SITE or not isinstance(page, dict) or page.get("kind") != found["kind"]:
+        sys.exit(f"the answer is not of `snippet --name {name}` on {SITE}: run it again")
+    # The page's clock is this machine's (the built-in browser runs here): read after `init`, not later than now.
+    if not isinstance(at, (int, float)) or not (run / "run.json").stat().st_mtime <= at <= time.time() + 5:
+        sys.exit("the capture's time is not within this run: run the snippet again")
+    kept = sorted(run.glob(f"page-{name}-*.json"))
+    if any(json.loads(path.read_text())["captured"] == at for path in kept):
+        sys.exit(f"this {name} capture is taken already")
+    status = _admit(run, found["stage"], found["kind"], at)
+    if status == 429:
+        sys.exit("over the /usage budget (10 reads in any 5 minutes): not kept; wait before the next reload")
+    if status != 204:
+        sys.exit(f"not kept: {name} was read outside its stage, its stage was judged already, or it is a second list")
+    _write(run / f"page-{name}-{len(kept) + 1}.json", {"captured": at, "page": page})
+    shown = data.get("shown") if isinstance(data.get("shown"), dict) else {}
+    # Counts, points, revision numbers and booleans only: no text of the page.
+    print(json.dumps({"kept": name, **{key: value for key, value in shown.items() if value is None or isinstance(value, (bool, int, float))}}, sort_keys=True))
 
 
 # ---- reading the captures ---------------------------------------------------------------------------------------
@@ -998,9 +987,13 @@ def main() -> None:
     one = sub.add_parser("init")
     one.add_argument("--run", type=Path, required=True)
     one.add_argument("--commit", required=True)
-    for name in ("serve", "idle", "room", "leak", "clean"):
+    for name in ("idle", "room", "leak", "clean"):
         sub.add_parser(name).add_argument("--run", type=Path, required=True)
     sub.add_parser("snippet").add_argument("--name", required=True)
+    one = sub.add_parser("take")
+    one.add_argument("--run", type=Path, required=True)
+    one.add_argument("--name", required=True)
+    one.add_argument("answer", type=Path)
     for name, stages in (("instances", INSTANCE_STAGES), ("written", (*WRITES, "refused")), ("check", tuple(OPENED_BY))):
         one = sub.add_parser(name)
         one.add_argument("--run", type=Path, required=True)
@@ -1015,8 +1008,10 @@ def main() -> None:
     elif args.command == "clean":
         shutil.rmtree(args.run)
         print("cleaned")
-    elif args.command in ("serve", "idle", "room", "leak"):
-        {"serve": serve, "idle": idle, "room": room, "leak": leak}[args.command](args.run)
+    elif args.command == "take":
+        take(args.run, args.name, args.answer)
+    elif args.command in ("idle", "room", "leak"):
+        {"idle": idle, "room": room, "leak": leak}[args.command](args.run)
     else:
         {"instances": instances, "written": written, "check": check}[args.command](args.run, args.stage)
 

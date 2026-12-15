@@ -5,20 +5,24 @@ approves the run. Run it from the repository root with `uv run --no-sync python 
     config.py init --run DIR --commit TESTED   # DIR new; TESTED deployed everywhere; this folder committed; the
                                                # Story's contract tests on TESTED
     config.py reference --run DIR              # the first reference, before the first page opens
-    config.py serve --run DIR                  # in the background: takes each page once, until `verdict`
     (browser, the operator signed in, window 1440x900) open /ops/config and run what `config.py snippet --page models`
-    prints with the browser tool's javascript call; then, on that same page, P=billing, P=feishu and P=deploy (each
-    switches to its tab first); open /ops and run P=list (it also lines up the enterprises whose 「设置」 shows anything);
-    open /ops/people and run P=people; then P=next, which opens the next lined-up enterprise's 「设置」, and P=settings
-    there, until P=next answers {"left": -1}
+    prints with the browser tool's javascript call; the tool keeps its answer in a file FILE, and
+    `config.py take --run DIR --name models FILE` keeps the page once. Then, on that same page, P=billing, P=feishu and
+    P=deploy (each switches to its tab first); open /ops and P=list (it also lines up the enterprises whose 「设置」
+    shows anything); open /ops/people and P=people; each taken with `take --name P` right after it ran. Then
+    P=next, which opens the next lined-up enterprise's 「设置」 (its answer is short, nothing to take), and P=settings
+    there, taken as `take --name settings`, until P=next answers {"left": -1}. A tab snippet that answers
+    {"error": "already_open"} found its tab open before it switched, so it cannot time it: that tab is read again only
+    by opening /ops/config afresh (the tabs then come from two openings: 没证明)
     config.py reference --run DIR              # the second reference, after the last page, with the cluster's pods
     config.py verdict --run DIR                # once: O3's verdict and the evidence to record; deletes the pages
     config.py clean --run DIR
 
 Nothing leaves a container but counts, salted digests (HMAC with a one-off key of this run, passed on stdin) and
-fingerprints. Page answers go from the browser to the local listener into DIR (0700, files 0600), never through the
-browser tool's answer; `verdict` deletes them. Printed evidence is counts and booleans only. Each verdict item is true
-(consistent), false (inconsistent) or null (unread); O3 is proven only when every item is true.
+fingerprints. A page comes back as the browser tool's answer, padded so the tool keeps it in a file; `take` moves it
+into DIR (0700, files 0600) and deletes that file, and `verdict` deletes the pages. Printed evidence is counts and
+booleans only. When a run stops early, delete by hand any answer file not taken. Each verdict item is true (consistent),
+false (inconsistent) or null (unread); O3 is proven only when every item is true.
 
 The reference is read in a running API container (read-only transaction): the current revision (non-secret values as
 digests, secrets as their stored fingerprints, not opened), the plugin credentials and the clause reviewers opened
@@ -32,7 +36,6 @@ from __future__ import annotations
 
 import argparse
 import hmac
-import http.server
 import json
 import re
 import secrets
@@ -50,7 +53,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 NAMESPACE = "ppap-test"
 SITE = "https://ppap.icoastline.com"
-PORT = 58113
 # The containers that read the configuration, by the Deployment's pod label (公共约定「读配置的实例」).
 SERVICES = {"ppap-current-api": ("api",), "ppap-current-worker": ("worker", "deep")}
 SCRIPTS = ("tests/live/ops/config.py", "tests/live/ops/run.py")
@@ -433,57 +435,71 @@ def reference(run: Path) -> None:
     print(json.dumps({"stage": stage, "read": bool(found.get("ok")), **({"error": found.get("error")} if not found.get("ok") else {})}, sort_keys=True))
 
 
-class _Take(http.server.BaseHTTPRequestHandler):
-    run: Path
-
-    def _headers(self, status: int) -> None:
-        self.send_response(status)
-        self.send_header("Access-Control-Allow-Origin", SITE)
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Allow-Methods", "POST")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def do_OPTIONS(self) -> None:  # noqa: N802
-        self._headers(204)
-
-    def do_POST(self) -> None:  # noqa: N802
-        name = self.path.removeprefix("/take/")
-        if self.headers.get("Origin") != SITE or not re.fullmatch(r"(models|billing|feishu|deploy|list|people|settings-\d{1,3})", name):
-            self._headers(403)
-            return
-        path = self.run / f"page-{name}.json"
-        if path.exists():
-            # Each page is taken once: a second capture would replace what was read.
-            self._headers(409)
-            return
-        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        try:
-            page = json.loads(body)
-        except ValueError:
-            self._headers(400)
-            return
-        _write(path, {"received": time.time(), "page": page})
-        self._headers(204)
-
-    def log_message(self, *args) -> None:
-        pass
+def answer_file(answer: Path) -> dict:
+    """A snippet's value from the browser tool's answer file: a JSON list of {type, text} whose first text is the
+    value's JSON padded with spaces (more lines may follow). The file goes whether it is read or not; nothing of it is
+    printed."""
+    try:
+        raw = answer.read_text()
+    except OSError:
+        sys.exit("no such answer file")
+    finally:
+        answer.unlink(missing_ok=True)
+    try:
+        content = json.loads(raw)
+        text = content[0]["text"] if isinstance(content, list) else raw
+        value, _ = json.JSONDecoder().raw_decode(text.strip())
+        data = json.loads(value) if isinstance(value, str) else value
+    except (ValueError, KeyError, IndexError, TypeError):
+        sys.exit("the answer is not the snippet's JSON")
+    if not isinstance(data, dict):
+        sys.exit("the answer is not the snippet's JSON")
+    return data
 
 
-def serve(run: Path) -> None:
+def take(run: Path, name: str, answer: Path) -> None:
+    """Keep one page once, as it came from the site, read where it is meant after the first reference; a page read
+    elsewhere or earlier is refused before it takes the name, so the snippet can run again."""
+    data = answer_file(answer)
     _start(run)
     if not (run / "reference-before.json").exists():
-        sys.exit("serve after the first reference")
-    _Take.run = run
-    with http.server.ThreadingHTTPServer(("127.0.0.1", PORT), _Take) as server:
-        server.timeout = 1
-        while not (run / "verdict.json").exists() and run.exists():
-            server.handle_request()
+        sys.exit("take after the first reference")
+    if (run / "verdict.json").exists():
+        sys.exit("the verdict is given: no more pages")
+    page = data.get("name")
+    if data.get("origin") != SITE or not isinstance(page, str) or not (page == name if name != "settings" else re.fullmatch(r"settings-\d{1,3}", page)):
+        sys.exit(f"the answer is not of `snippet --page {name}` on {SITE}: run it again")
+    if data.get("error") == "already_open":
+        sys.exit("its tab was open before the snippet switched to it, so it was not timed: open /ops/config afresh (没证明)")
+    if data.get("error"):
+        sys.exit("the snippet did not read the page (its tab was not found): run it again")
+    if not isinstance(data.get("captured_at"), (int, float)):
+        sys.exit("the answer is not the snippet's JSON")
+    at = (data.get("path"), data.get("search"))
+    if not (_tenant(at[0]) is not None and at[1] == "?tab=settings" if name == "settings" else at == PAGES[name][0]):
+        sys.exit(f"the page is not where {name} is read: open it there and run the snippet again")
+    if not _read(run / "reference-before.json")["at_local"] < data["captured_at"] <= time.time():
+        sys.exit("the page was read before the first reference: run the snippet again")
+    path = run / f"page-{page}.json"
+    if path.exists():
+        # Each page is taken once: a second capture would replace what was read.
+        sys.exit(f"the page {page} is taken once")
+    _write(path, {"captured": data["captured_at"], "page": data})
+    shown = {
+        "kept": page,
+        "ready": data.get("ready") is True,
+        "wide": data.get("width", 0) >= 1280,
+        "shown_ms": data.get("shown_ms") if isinstance(data.get("shown_ms"), (int, float)) else None,
+        "table_rows": [len(table.get("rows") or []) for table in data.get("tables") or []],
+        "answers_read": [answer.get("ok") is True for answer in data.get("answers") or []],
+    }
+    print(json.dumps(shown))
 
 
 # Waits until the page has read its data, then takes its text, tables and sections, when it had each of its own
-# back-office reads, which back-office paths it called, and the API answers named, and posts them to the local listener.
-# On the configuration page already open, it first switches to the tab named, and times from the switch.
+# back-office reads, which back-office paths it called, and the API answers named, and answers them padded so the browser
+# tool keeps them in a file. On the configuration page already open, it first switches to the tab named, and times from
+# the switch.
 CAPTURE = """(async () => {
   const name = __NAME__, tab = __TAB__;
   const busy = () => document.querySelector('main [role=status][aria-label^="正在读取"]');
@@ -492,6 +508,8 @@ CAPTURE = """(async () => {
   if (tab) {
     const trigger = [...document.querySelectorAll('main [role=tablist][aria-label="配置分类"] [role=tab]')].find(node => node.innerText.trim() === tab);
     if (!trigger) return {name, error: 'no_tab'};
+    // A tab already open reads nothing on the press, so it could not be timed: not read here.
+    if (trigger.getAttribute('aria-selected') === 'true' || trigger.getAttribute('data-state') === 'active') return {name, error: 'already_open'};
     since = performance.now();
     // The tab list switches on a press of the main button, as a person's click starts.
     trigger.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true, button: 0}));
@@ -523,7 +541,7 @@ CAPTURE = """(async () => {
   const main = document.querySelector('main');
   const sections = {};
   for (const node of main?.querySelectorAll('section[aria-labelledby], section[aria-label]') || []) sections[node.getAttribute('aria-labelledby') || node.getAttribute('aria-label')] = node.innerText;
-  const page = {name, tab, path: location.pathname, search: location.search, opened: performance.timeOrigin, width: innerWidth, ready: quiet >= 2 && !busy(),
+  const page = {name, tab, origin: location.origin, path: location.pathname, search: location.search, opened: performance.timeOrigin, width: innerWidth, ready: quiet >= 2 && !busy(),
     shown_ms: shown === null ? null : Math.round(shown - since), requests: [...requests],
     text: main?.innerText || '', tables: [...(main?.querySelectorAll('table') || [])].map(read), sections,
     revision_time: main?.querySelector('header time')?.getAttribute('datetime') || null};
@@ -538,9 +556,8 @@ CAPTURE = """(async () => {
     const response = await fetch(base + path, {credentials: 'include', cache: 'no-store'}).catch(() => null);
     page.answers.push({path, ok: !!response?.ok, text: response ? await response.text() : ''});
   }
-  const stored = await fetch('http://127.0.0.1:__PORT__/take/' + name, {method: 'POST', body: JSON.stringify(page)}).then(r => r.ok, () => false);
-  return {name: name.replace(/-\\d+$/, ''), ready: page.ready, width: innerWidth, shown_ms: page.shown_ms, tables: page.tables.map(t => [t.label, t.rows.length]),
-    answers: page.answers.map(answer => answer.ok), stored};
+  page.captured_at = Date.now() / 1000;
+  return JSON.stringify(page) + ' '.repeat(120000);
 })()"""
 # The enterprise list may span pages: each next page is opened with the pager, read when loaded, and added; then the
 # enterprises whose 「设置」 shows anything are lined up for P=next.
@@ -581,7 +598,7 @@ def snippet(page: str) -> str:
     else:
         name, paths, more = json.dumps(page), json.dumps(list(PAGES[page][1])), LIST_PAGES if page == "list" else ""
         tab = json.dumps(TAB_NAMES[page]) if page in TAB_NAMES else "null"
-    return CAPTURE.replace("__NAME__", name).replace("__TAB__", tab).replace("__MORE__", more).replace("__PATHS__", paths).replace("__PORT__", str(PORT))
+    return CAPTURE.replace("__NAME__", name).replace("__TAB__", tab).replace("__MORE__", more).replace("__PATHS__", paths)
 
 
 # ---- reading the pages ----------------------------------------------------------------------------------------------
@@ -689,11 +706,11 @@ def verdict(run: Path) -> None:  # noqa: C901 - one Story's items, each in its o
     d = lambda value: _digest(key, value)  # noqa: E731
     classes = config["classes"]
     pages: dict[str, dict] = {}
-    received: list[float] = []
+    captured: list[float] = []
     for path in run.glob("page-*.json"):
         taken = _read(path)
         pages[path.stem.removeprefix("page-")] = taken["page"]
-        received.append(taken["received"])
+        captured.append(taken["captured"])
     settings_pages = {name: page for name, page in pages.items() if name.startswith("settings-")}
     items: dict[str, bool | None] = {}
 
@@ -710,7 +727,7 @@ def verdict(run: Path) -> None:  # noqa: C901 - one Story's items, each in its o
         items["revision_settled_5_minutes"] = settled.total_seconds() >= SETTLED_SECONDS
     else:
         items["revision_settled_5_minutes"] = None
-    items["pages_in_window"] = bool(received) and all(before["at_local"] < at < after["at_local"] for at in received)
+    items["pages_in_window"] = bool(captured) and all(before["at_local"] < at < after["at_local"] for at in captured)
     # The browser only read: no page called a path only a change calls, and nothing it could change changed.
     called = {path for page in pages.values() for path in page.get("requests", [])}
     wrote = any(WRITE_ONLY.fullmatch(path) for path in called)
@@ -1022,10 +1039,14 @@ def main() -> None:
     start = sub.add_parser("init")
     start.add_argument("--run", type=Path, required=True)
     start.add_argument("--commit", required=True)
-    for name in ("reference", "serve", "verdict", "clean"):
+    for name in ("reference", "verdict", "clean"):
         sub.add_parser(name).add_argument("--run", type=Path, required=True)
     page = sub.add_parser("snippet")
     page.add_argument("--page", choices=(*PAGES, "next", "settings"), required=True)
+    keep = sub.add_parser("take")
+    keep.add_argument("--run", type=Path, required=True)
+    keep.add_argument("--name", choices=(*PAGES, "settings"), required=True)
+    keep.add_argument("answer", type=Path)
     args = parser.parse_args()
     if args.command == "snippet":
         print(snippet(args.page))
@@ -1035,7 +1056,10 @@ def main() -> None:
             sys.exit("give the full 40-character commit")
         init(args.run, args.commit)
         return
-    {"reference": reference, "serve": serve, "verdict": verdict, "clean": clean}[args.command](args.run)
+    if args.command == "take":
+        take(args.run, args.name, args.answer)
+        return
+    {"reference": reference, "verdict": verdict, "clean": clean}[args.command](args.run)
 
 
 if __name__ == "__main__":

@@ -3,44 +3,49 @@ sees who signed in through the Feishu app (and by which channels, when), the Fei
 used them. Not part of CI; changes nothing (the Story's budget: the two enterprise pages opened once each).
 
     entries.py init --run DIR --commit TESTED   # DIR new; TESTED deployed; this folder committed; contract tests on TESTED
-    entries.py serve --run DIR                  # in the background, until `verdict`: takes the pages, gives the next one
     (browser, the operator signed in, width 1280 or more) on any /ops page: what `entries.py snippet --page me` prints,
-    with the browser tool's javascript call
+    with the browser tool's javascript call; the tool keeps its answer in a file FILE
+    entries.py take --run DIR --name me FILE    # the page's sign-in: the own enterprise and the operator
     entries.py ref --run DIR                    # three times: before the first opening, between the two, after the second;
                                                 # the first also chooses the foreign enterprise, by the reference only
-    (browser) `snippet --page next`: opens the next enterprise's 「入口」 (the own enterprise first) at the address the
-    listener gives; once it has loaded, `snippet --page entries` in that tab: waits until the page has read its data and
-    hands it to the listener
+    (browser) `entries.py snippet --run DIR --page next`, once per enterprise (the own enterprise first): in the page it
+    finds the enterprise by this run's salted digest among those the back office lists and opens its 「入口」 (counting
+    the openings in the tab); once it has loaded, `snippet --run DIR --page entries` in that tab waits until the page
+    has read its data
+    entries.py take --run DIR --name entries FILE   # only a page opened after that `next` was given
     entries.py verdict --run DIR                # O1c's verdict and the evidence; deletes the references and the pages
     entries.py clean --run DIR
 
 The reference is read in a running API container, in a read-only transaction, without the back office's code: the
 enterprise keys, the operator and the salt arrive on stdin; only counts and salted digests (HMAC with a one-off key of
-this run) leave it, and the foreign enterprise's key, which only the listener hands to the browser. Page answers go
-from the browser to the local listener into DIR (0700, files 0600), never through the browser tool's answer. Printed
-evidence is counts and booleans only. Each item is true (consistent), false (inconsistent) or null (unread). Run it
+this run) leave it, and the foreign enterprise's key, which stays in DIR: no enterprise key is in a snippet or an
+argument. A page comes back as the browser tool's answer, padded so the tool keeps it in a file; `take` moves it into
+DIR (0700, files 0600) and deletes that file. When a run stops early, delete by hand any answer file not taken. An
+enterprise page opened other than once by `next` in its tab leaves that enterprise's items null. Printed evidence is
+counts and booleans only. Each item is true (consistent), false (inconsistent) or null (unread). Run it
 from the repository root with `uv run --no-sync python tests/live/ops/entries.py`.
 """
 
 from __future__ import annotations
 
 import argparse
-import http.server
+import hashlib
 import json
 import re
 import secrets
 import shutil
 import sys
+import time
 import urllib.parse
 from collections import Counter
 from pathlib import Path
 
+import config as o3
 import release as o12
 import run as o1
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-PORT = 58118
 SHOWN_MS = 30_000
 TEST_FILES = ("apps/api/tests/test_ops_config.py", "apps/api/tests/test_ops_tenants.py", "apps/api/tests/test_meego.py")
 # The Story's 前提, each by the tests that prove it.
@@ -143,25 +148,40 @@ print(json.dumps(out))
 """
 )
 
-# Snippets: the browser hands each answer to the local listener; the browser tool's answer carries only counts.
+# Snippets: each answer that carries a page is padded so the browser tool keeps it in a file, for `take`.
 ME = """(async () => {
   const config = await (await fetch('/ops/runtime-config.json', {cache: 'no-store'})).json();
   const response = await fetch(String(config.api_url || '').replace(/\\/$/, '') + '/me', {credentials: 'include', cache: 'no-store'});
   const me = response.ok ? await response.json() : {};
-  const body = JSON.stringify({tenant_key: me.identity?.tenant_key || null, user_id: me.user_id || null});
-  const stored = await fetch('http://127.0.0.1:%d/take/me', {method: 'POST', body}).then(r => r.ok, () => false);
-  return {signed_in: response.ok, stored};
+  return JSON.stringify({kind: 'me', origin: location.origin, signed_in: response.ok, tenant_key: me.identity?.tenant_key || null, user_id: me.user_id || null}) + ' '.repeat(120000);
 })()"""
+# Opens the next enterprise's 「入口」 from inside the page: the enterprise is the one whose key matches the run's salted
+# digest among the page's own sign-in and the enterprises the back office lists (the key never appears in the snippet or
+# its answer).
 NEXT = """(async () => {
-  const answer = await fetch('http://127.0.0.1:%d/next').then(r => r.ok ? r.json() : null, () => null);
-  if (!answer) return {opened: false};
-  setTimeout(() => location.assign(answer.path), 50);
+  const runtime = await fetch('/ops/runtime-config.json', {cache: 'no-store'}).then(r => r.json(), () => ({}));
+  const api = String(runtime.api_url || '').replace(/\\/$/, '');
+  const get = path => fetch(api + path, {credentials: 'include', cache: 'no-store'}).then(r => r.ok ? r.json() : null, () => null);
+  const hex = async text => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('');
+  const nav = __NAV__;
+  const keys = new Set([(await get('/me'))?.identity?.tenant_key, ...((await get('/ops/usage'))?.tenants || []).map(t => t.tenant_key),
+    ...((await get('/ops/meego-spaces'))?.spaces || []).map(s => s.tenant_key)].filter(Boolean));
+  let key = null;
+  for (const candidate of keys) if (await hex(nav.salt + candidate) === nav.digest) key = candidate;
+  if (!key) return {opened: false};
+  const counts = JSON.parse(sessionStorage.getItem('o1c-opened') || '{}');
+  counts[nav.digest] = (counts[nav.digest] || 0) + 1;
+  sessionStorage.setItem('o1c-opened', JSON.stringify(counts));
+  setTimeout(() => location.assign('/ops/' + encodeURIComponent(key) + '?tab=entries'), 50);
   return {opened: true};
 })()"""
 # Waits until 「入口」 has read its data and shows its three parts; the time it took to show is the navigation's own clock
 # at that moment, or, when it had already shown, the end of the last of its two reads. Only a page opened at this address
-# (not reached in the page) is timed.
+# (not reached in the page) is timed. It also hands back when the page was opened, how many times `next` opened this
+# enterprise in the tab (by the run's salted digest), and when it was read.
 ENTRIES = """(async () => {
+  const salt = __SALT__;
+  const hex = async text => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('');
   const busy = () => document.querySelector('main [role=status][aria-label^="正在读取"]');
   const parts = () => ['ops-entry-feishu', 'ops-entry-meego', 'ops-entry-members'].map(id => document.querySelector(`main section[aria-labelledby="${id}"]`));
   const waiting = () => !!busy() || parts().some(part => !part);
@@ -183,11 +203,13 @@ ENTRIES = """(async () => {
       text: cell.innerText.trim(), badges: [...cell.querySelectorAll('[data-slot=badge]')].map(badge => badge.innerText.trim()),
       mono: [...cell.querySelectorAll('.font-mono')].map(node => node.innerText.trim())})))};
   };
-  const page = {path: location.pathname, search: location.search, width: innerWidth, ready, fresh, shown_ms,
+  const page = {kind: 'entries', origin: location.origin, path: location.pathname, search: location.search, width: innerWidth, ready, fresh, shown_ms,
     sections: parts().map(part => part?.innerText || null), text: document.querySelector('main')?.innerText || '',
     feishu: table('飞书应用登录过的人'), spaces: table('飞书项目空间'), members: table('飞书项目里用过的人')};
-  const stored = await fetch('http://127.0.0.1:%d/take/entries', {method: 'POST', body: JSON.stringify(page)}).then(r => r.ok, () => false);
-  return {ready, fresh, shown_s: shown_ms === null ? null : Math.round(shown_ms / 100) / 10, rows: [page.feishu, page.spaces, page.members].map(t => t ? t.rows.length : null), stored};
+  page.opened = performance.timeOrigin / 1000;
+  page.opened_count = JSON.parse(sessionStorage.getItem('o1c-opened') || '{}')[await hex(salt + key)] || 0;
+  page.captured_at = Date.now() / 1000;
+  return JSON.stringify(page) + ' '.repeat(120000);
 })()"""
 
 
@@ -197,52 +219,6 @@ def _path(key: str) -> str:
 
 def _count(run: Path, prefix: str) -> int:
     return len(list(run.glob(f"{prefix}-*.json")))
-
-
-class _Take(o12._Take):
-    """The listener: the operator's sign-in once, each enterprise page once, and the next address in turn (only after
-    the reference before it was read)."""
-
-    def _json(self, value) -> None:
-        body = json.dumps(value).encode()
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", o12.SITE)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self) -> None:  # noqa: N802
-        queue = o12._read(self.run / "queue.json")
-        served = _count(self.run, "page")
-        if self.path != "/next" or self.headers.get("Origin") != o12.SITE or not queue or queue["served"] != served or _count(self.run, "ref") != served + 1 or served >= len(queue["paths"]):
-            self._headers(409)
-            return
-        o12._write(self.run / "queue.json", {**queue, "served": served + 1})
-        self._json({"path": queue["paths"][served]})
-
-    def do_POST(self) -> None:  # noqa: N802
-        name = self.path.removeprefix("/take/")
-        queue = o12._read(self.run / "queue.json") or {"paths": [], "served": 0}
-        if self.headers.get("Origin") != o12.SITE or name not in ("me", "entries"):
-            self._headers(403)
-            return
-        index = queue["served"] - 1
-        path = self.run / ("me.json" if name == "me" else f"page-{index}.json")
-        # Each answer is taken once, and a page only right after its address was given.
-        if path.exists() or (name == "entries" and (index < 0 or _count(self.run, "page") != index)):
-            self._headers(409)
-            return
-        try:
-            page = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
-        except ValueError:
-            self._headers(400)
-            return
-        if name == "entries" and urllib.parse.unquote(f"{page.get('path')}{page.get('search')}") != urllib.parse.unquote(queue["paths"][index]):
-            self._headers(409)
-            return
-        o12._write(path, {"received": o12._now().isoformat(), **({"tenant_key": page.get("tenant_key"), "user_id": page.get("user_id")} if name == "me" else {"page": page})})
-        self._headers(204)
 
 
 def init(run: Path, commit: str) -> None:
@@ -261,14 +237,50 @@ def init(run: Path, commit: str) -> None:
     print("may start" if ok else "do not start")
 
 
-def serve(run: Path) -> None:
+def next_snippet(run: Path) -> str:
+    """The next enterprise's opening, given once per enterprise: only after the reference before it was read and the
+    page before it was taken."""
+    queue = o12._read(run / "queue.json")
+    served = _count(run, "page")
+    if not queue or queue["served"] != served or _count(run, "ref") != served + 1 or served >= len(queue["keys"]):
+        sys.exit("not now: each enterprise is opened once, after the reference before it and the page before it")
+    o12._write(run / "queue.json", {**queue, "served": served + 1, "given_at": time.time()})
+    nav = {"salt": queue["salt"], "digest": hashlib.sha256((queue["salt"] + queue["keys"][served]).encode()).hexdigest()}
+    return NEXT.replace("__NAV__", json.dumps(nav))
+
+
+def take(run: Path, name: str, answer: Path) -> None:
+    """Keep the operator's sign-in once, and each enterprise page once, right after its opening was given: only at the
+    address given, opened after it was given and read by now (an answer read before is not this opening's)."""
+    data = o3.answer_file(answer)
     if not o12._read(run / "run.json"):
         sys.exit("init first")
-    _Take.run = run
-    with http.server.ThreadingHTTPServer(("127.0.0.1", PORT), _Take) as server:
-        server.timeout = 1
-        while run.exists() and not (run / "verdict.json").exists():
-            server.handle_request()
+    if (run / "verdict.json").exists():
+        sys.exit("the verdict is given: nothing more is taken")
+    if data.pop("origin", None) != o12.SITE or data.pop("kind", None) != name:
+        sys.exit(f"the answer is not of `snippet --page {name}` on {o12.SITE}: run it again")
+    if name == "me":
+        if (run / "me.json").exists():
+            sys.exit("the sign-in is taken once")
+        if not data.get("tenant_key") or not data.get("user_id"):
+            sys.exit("the page is not signed in: sign in and run the snippet again")
+        o12._write(run / "me.json", {"received": o12._now().isoformat(), "tenant_key": data["tenant_key"], "user_id": data["user_id"]})
+        print(json.dumps({"signed_in": data.get("signed_in") is True}))
+        return
+    queue = o12._read(run / "queue.json") or {"keys": [], "served": 0}
+    index = queue["served"] - 1
+    path = run / f"page-{index}.json"
+    if index < 0 or path.exists() or _count(run, "page") != index:
+        sys.exit("not now: a page is taken once, right after `snippet --page next` opened it")
+    if urllib.parse.unquote(f"{data.get('path')}{data.get('search')}") != urllib.parse.unquote(_path(queue["keys"][index])):
+        sys.exit("the page is not the 「入口」 `snippet --page next` opened: run the snippet in the tab it opened")
+    opened, at = data.get("opened"), data.get("captured_at")
+    if not isinstance(opened, (int, float)) or not isinstance(at, (int, float)) or not queue["given_at"] <= opened <= at <= time.time():
+        sys.exit("the page was not opened by the latest `next` (or is read later than now): not this opening's page")
+    o12._write(path, {"received": o12._now().isoformat(), "page": data})
+    shown_ms = data.get("shown_ms") if isinstance(data.get("shown_ms"), (int, float)) else None
+    rows = [len(table["rows"]) if isinstance(table, dict) else None for table in (data.get("feishu"), data.get("spaces"), data.get("members"))]
+    print(json.dumps({"ready": data.get("ready") is True, "fresh": data.get("fresh") is True, "shown_s": None if shown_ms is None else round(shown_ms / 1000, 1), "rows": rows}))
 
 
 def ref(run: Path) -> None:
@@ -287,7 +299,7 @@ def ref(run: Path) -> None:
         sys.exit(f"the reference was not read ({found.get('error')}); run ref again")
     if index == 0:
         picked = found.pop("picked", None)
-        o12._write(run / "queue.json", {"paths": [_path(me["tenant_key"]), *([_path(picked)] if picked else [])], "foreign": picked, "served": 0})
+        o12._write(run / "queue.json", {"keys": [me["tenant_key"], *([picked] if picked else [])], "foreign": picked, "served": 0, "salt": secrets.token_hex(16)})
     o12._write(run / f"ref-{index}.json", found)
     print(json.dumps({"ref": index, "app_known": found["app_known"], "foreign_found": "foreign" in found["tenants"], "candidates": found.get("candidates")}))
 
@@ -406,7 +418,7 @@ def verdict(run: Path) -> None:
     key = o12._key(run)
     refs = [o12._read(run / f"ref-{index}.json") for index in range(3)]
     pages = [(o12._read(run / f"page-{index}.json") or {}).get("page") for index in range(2)]
-    queue = o12._read(run / "queue.json") or {"paths": []}
+    queue = o12._read(run / "queue.json") or {"keys": []}
     items: dict = {
         "contract_tests_pass": config["contract_tests_pass"] is True,
         "started_on_tested_release": all(config["deployed"][name] for name in ("version_matches", "manifest_build_matches", "pods_match")),
@@ -414,13 +426,16 @@ def verdict(run: Path) -> None:
         "app_known": True if refs[0] and refs[0]["app_known"] else None,
         # A foreign enterprise paying for a registered space, chosen by the reference
         # (none on the live site: not provable, so unread rather than inconsistent).
-        "foreign_chosen": True if len(queue["paths"]) == 2 else None,
+        "foreign_chosen": True if len(queue["keys"]) == 2 else None,
     }
     evidence: dict = {"commit": config["commit"]}
     totals = Counter()
     for index, role in enumerate(("own", "foreign")):
         before, after = ((refs[index] or {}).get("tenants") or {}).get(role), ((refs[index + 1] or {}).get("tenants") or {}).get(role)
         found, counts = _compare(key, pages[index], before, after)
+        # Opened other than once by `next` in its tab: its reads are not this opening's alone (没证明).
+        if pages[index] and pages[index].get("opened_count") != 1:
+            found = dict.fromkeys(found)
         if not items["app_known"]:
             found |= {"people_listed": None, "people_times_and_channels": None}
         items |= {f"{role}.{name}": value for name, value in found.items()}
@@ -442,30 +457,40 @@ def verdict(run: Path) -> None:
     print(json.dumps(result, ensure_ascii=False))
 
 
-def snippet(page: str) -> str:
-    return {"me": ME, "next": NEXT, "entries": ENTRIES}[page] % PORT
+def snippet(page: str, run: Path | None) -> str:
+    if page == "me":
+        return ME
+    queue = o12._read(run / "queue.json") if run else None
+    if not queue:
+        sys.exit("--run DIR of a run past its first reference: the enterprise is known by the run's salted digest")
+    return next_snippet(run) if page == "next" else ENTRIES.replace("__SALT__", json.dumps(queue["salt"]))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("init", "serve", "ref", "verdict", "clean"):
+    for name in ("init", "take", "ref", "verdict", "clean"):
         command = sub.add_parser(name)
         command.add_argument("--run", type=Path, required=True)
         if name == "init":
             command.add_argument("--commit", required=True)
-    sub.add_parser("snippet").add_argument("--page", required=True, choices=("me", "next", "entries"))
+        if name == "take":
+            command.add_argument("--name", required=True, choices=("me", "entries"))
+            command.add_argument("answer", type=Path)
+    shown = sub.add_parser("snippet")
+    shown.add_argument("--page", required=True, choices=("me", "next", "entries"))
+    shown.add_argument("--run", type=Path)
     args = parser.parse_args()
     if args.command == "init":
         init(args.run, args.commit)
-    elif args.command == "serve":
-        serve(args.run)
+    elif args.command == "take":
+        take(args.run, args.name, args.answer)
     elif args.command == "ref":
         ref(args.run)
     elif args.command == "verdict":
         verdict(args.run)
     elif args.command == "snippet":
-        print(snippet(args.page))
+        print(snippet(args.page, args.run))
     else:
         shutil.rmtree(args.run)
         print("cleaned")
