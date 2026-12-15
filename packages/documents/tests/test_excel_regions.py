@@ -168,3 +168,133 @@ def test_render_crops_text_and_its_marker_instead_of_a_fixed_header(monkeypatch)
         # The black marker is retained to the right of the locating text.
         gray = image.convert("L")
         assert min(gray.crop((gray.width // 2, 0, gray.width, gray.height)).getdata()) == 0
+
+
+def test_xlsx_pictures_extracts_group_shapes_ole_previews_and_vml_images(tmp_path):
+    book = Workbook()
+    ws = book.active
+    ws.title = "form"
+    ws["A1"] = "header"
+    path = tmp_path / "complex_carriers.xlsx"
+    book.save(path)
+    book.close()
+
+    grp_bytes = io.BytesIO()
+    Image.new("RGB", (6, 6), "red").save(grp_bytes, "PNG")
+    ole_bytes = io.BytesIO()
+    Image.new("RGB", (6, 6), "green").save(ole_bytes, "PNG")
+    vml_bytes = io.BytesIO()
+    Image.new("RGB", (6, 6), "blue").save(vml_bytes, "PNG")
+
+    sheet_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+               xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+               xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+               xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing">
+      <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>header</t></is></c></row></sheetData>
+      <drawing r:id="rIdDraw"/>
+      <legacyDrawing r:id="rIdVml"/>
+      <oleObjects>
+        <mc:AlternateContent>
+          <mc:Choice Requires="x14">
+            <oleObject progId="AcroExch.Document" shapeId="1025">
+              <objectPr r:id="rIdOlePrev">
+                <anchor moveWithCells="1">
+                  <from><xdr:col>2</xdr:col><xdr:row>1</xdr:row></from>
+                  <to><xdr:col>3</xdr:col><xdr:row>2</xdr:row></to>
+                </anchor>
+              </objectPr>
+            </oleObject>
+          </mc:Choice>
+          <mc:Fallback>
+            <oleObject progId="AcroExch.Document" shapeId="1025"/>
+          </mc:Fallback>
+        </mc:AlternateContent>
+      </oleObjects>
+    </worksheet>"""
+    sheet_rels = """<?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+      <Relationship Id="rIdVml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/>
+      <Relationship Id="rIdOlePrev" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/ole_preview.png"/>
+    </Relationships>"""
+    drawing_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+              xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+              xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>0</xdr:col><xdr:row>0</xdr:row></xdr:from>
+        <xdr:to><xdr:col>1</xdr:col><xdr:row>1</xdr:row></xdr:to>
+        <xdr:grpSp>
+          <xdr:pic><xdr:blipFill><a:blip r:embed="rIdGrp"/></xdr:blipFill></xdr:pic>
+        </xdr:grpSp>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </xdr:wsDr>"""
+    drawing_rels = """<?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rIdGrp" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/grp.png"/>
+    </Relationships>"""
+    vml_xml = """<xml xmlns:v="urn:schemas-microsoft-com:vml"
+                      xmlns:o="urn:schemas-microsoft-com:office:office"
+                      xmlns:x="urn:schemas-microsoft-com:office:excel">
+      <v:shape id="_x0000_s1025"><x:ClientData ObjectType="Pict"><x:Anchor>2, 0, 1, 0, 3, 0, 2, 0</x:Anchor></x:ClientData></v:shape>
+      <v:shape id="_x0000_s1030">
+        <v:imagedata o:relid="rIdVmlImg"/>
+        <x:ClientData ObjectType="Pict"><x:Anchor>4, 0, 5, 0, 6, 0, 7, 0</x:Anchor></x:ClientData>
+      </v:shape>
+      <v:shape id="_x0000_s1099">
+        <x:ClientData ObjectType="Note"><x:Anchor>0, 0, 0, 0, 1, 0, 1, 0</x:Anchor></x:ClientData>
+      </v:shape>
+    </xml>"""
+    vml_rels = """<?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rIdVmlImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/vml.png"/>
+    </Relationships>"""
+
+    raw = path.read_bytes()
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as src, zipfile.ZipFile(out, "w") as dst:
+        for item in src.namelist():
+            if item == "xl/worksheets/sheet1.xml":
+                continue
+            dst.writestr(item, src.read(item))
+        dst.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        dst.writestr("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels)
+        dst.writestr("xl/drawings/drawing1.xml", drawing_xml)
+        dst.writestr("xl/drawings/_rels/drawing1.xml.rels", drawing_rels)
+        dst.writestr("xl/drawings/vmlDrawing1.vml", vml_xml)
+        dst.writestr("xl/drawings/_rels/vmlDrawing1.vml.rels", vml_rels)
+        dst.writestr("xl/media/grp.png", grp_bytes.getvalue())
+        dst.writestr("xl/media/ole_preview.png", ole_bytes.getvalue())
+        dst.writestr("xl/media/vml.png", vml_bytes.getvalue())
+    path.write_bytes(out.getvalue())
+
+    extracted = xlsx_pictures(str(path), "form")
+    assert extracted == [
+        ((1, 1, 2, 2), grp_bytes.getvalue()),
+        ((2, 3, 3, 4), ole_bytes.getvalue()),
+        ((6, 5, 8, 7), vml_bytes.getvalue()),
+    ]
+    assert visual.has_region_graphics(path.read_bytes(), sheet_name="form", cell_range=None)
+
+
+def test_biff_dib_and_metafile_blip_helpers_decode_streams():
+    import struct
+    import zlib
+
+    from documents.excel.pictures import _dib_to_bmp, _metafile_blip
+
+    bmp_buf = io.BytesIO()
+    Image.new("RGB", (4, 4), "purple").save(bmp_buf, "BMP")
+    bmp_raw = bmp_buf.getvalue()
+    rebuilt = _dib_to_bmp(bmp_raw[14:])
+    assert rebuilt is not None
+    with Image.open(io.BytesIO(rebuilt)) as img:
+        assert img.size == (4, 4)
+
+    emf_payload = b"EMF-VECTOR-PAYLOAD-TEST"
+    compressed = zlib.compress(emf_payload)
+    header = struct.pack("<i4iiiIBB", len(emf_payload), 0, 0, 100, 100, 100, 100, len(compressed), 0, 0xFE)
+    blob = (b"\x11" * 16) + header + compressed
+    assert _metafile_blip(blob, 0x3D4) == emf_payload

@@ -118,7 +118,7 @@ def has_region_graphics(content: bytes, *, sheet_name: str, cell_range: str | No
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
         part = _sheet_part(archive, sheet_name)
         worksheet = ET.fromstring(archive.read(part))
-        if any(node.tag.rsplit("}", 1)[-1] == "control" for node in worksheet.iter()):
+        if any(node.tag.rsplit("}", 1)[-1] in {"control", "oleObject"} for node in worksheet.iter()):
             return True
         for cell in rich_cell_regions(worksheet):
             area = cell.area

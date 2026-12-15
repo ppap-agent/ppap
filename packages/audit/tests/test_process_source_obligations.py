@@ -934,3 +934,113 @@ def test_submission_note_uses_the_same_statement_and_scope_as_the_flow(tmp_path,
         assert [(source.locator.page, source.excerpt) for source in cited] == [(2, statement)]
     if expected == "NG":
         assert {source.locator.page for source in cited} == {1, 2}
+
+
+@pytest.mark.parametrize(
+    ("pfd_desc", "pfmea_func", "zero_model_status", "expect_checkpoint"),
+    [
+        ("绕线", "自动绕线", "UNABLE", True),
+        ("绕线", "绕线（Winding）", "UNABLE", True),
+        ("绕线", "绕线后去毛刺", "UNABLE", False),
+        ("喷砂", "喷丸", "NG", False),
+    ],
+)
+def test_pfmea_near_operation_pair_emits_verifiable_relation_checkpoint(tmp_path, pfd_desc, pfmea_func, zero_model_status, expect_checkpoint):
+    from audit.checker_core import PairObservation, review_observations
+
+    flow = write_book(
+        tmp_path / "flow.xlsx",
+        ("过程流程图", [["STP工序号", "过程描述\nProcess description"], ["10", "压接"], ["20", pfd_desc]]),
+    )
+    pfmea = write_book(
+        tmp_path / "study.xlsx",
+        (
+            "PFMEA",
+            [
+                ["工序号", *ANALYSIS],
+                ["10", "压接", "", "连接松脱", "夹持偏移", 5, 4, 6, "SC"],
+                ["20", pfmea_func, "", "断线开路", "张力波动", 6, 3, 4, ""],
+            ],
+        ),
+    )
+    context = batch("过程流程图", flow)
+    result = checked(cover_by_number_and_name, pfmea, context)
+    assert result.status == zero_model_status
+    if not expect_checkpoint:
+        assert result.proof.relation_checks == ()
+        return
+
+    assert len(result.proof.relation_checks) == 1
+    rel = result.proof.relation_checks[0]
+    assert rel.point_id == "operation-pair:20"
+    assert rel.left_source.excerpt == pfd_desc
+    assert rel.right_source.excerpt == pfmea_func
+
+    paths = {pfmea.name: pfmea, "counterpart-native": flow}
+    reader = proof_text_reader(paths, group=context)
+    resolved = review_observations(
+        result.proof,
+        [PairObservation(point_id="operation-pair:20", left_excerpt=pfd_desc, right_excerpt=pfmea_func)],
+        reader,
+    )
+    assert resolved.status == "PASS"
+    rule = next(row for row in preset_rule("UAES", "U07").clauses if row.id == cover_by_number_and_name.identifier)
+    verified = ProofChecker.verify_clause_proof(
+        resolved,
+        target_version=pfmea.name,
+        allowed_versions=paths,
+        rule_text=rule.text,
+        text_reader=reader,
+        field_criteria=cover_by_number_and_name.criteria_at(context.audit_at),
+        review_of=result.proof,
+    )
+    assert verified.ok, verified.errors
+
+
+@pytest.mark.parametrize(("has_unplaced", "expected"), [(False, [(3, 2, 4, 3), (5, 4, 6, 5)]), (True, None)])
+def test_materials_drawing_anchors_handles_ole_and_vml_shapes(tmp_path, has_unplaced, expected):
+    import io
+    import zipfile
+
+    from audit.checker_lib.uaes.materials import drawing_anchors
+
+    path = write_book(tmp_path / "ole_anchors.xlsx", ("清单", [["标题"]]))
+    extra_ole = '<oleObject progId="Package" shapeId="1099"/>' if has_unplaced else ""
+    sheet_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+               xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+               xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+               xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing">
+      <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>标题</t></is></c></row></sheetData>
+      <legacyDrawing r:id="rIdVml"/>
+      <oleObjects>
+        <mc:AlternateContent>
+          <mc:Choice Requires="x14">
+            <oleObject progId="Package" shapeId="1025">
+              <objectPr><anchor><from><xdr:col>1</xdr:col><xdr:row>2</xdr:row></from><to><xdr:col>2</xdr:col><xdr:row>3</xdr:row></to></anchor></objectPr>
+            </oleObject>
+          </mc:Choice>
+          <mc:Fallback><oleObject progId="Package" shapeId="1025"/></mc:Fallback>
+        </mc:AlternateContent>
+        {extra_ole}
+      </oleObjects>
+    </worksheet>"""
+    sheet_rels = """<?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rIdVml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/>
+    </Relationships>"""
+    vml_xml = """<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">
+      <v:shape id="_x0000_s1030"><v:imagedata o:relid="rIdImg"/><x:ClientData ObjectType="Pict"><x:Anchor>3, 0, 4, 0, 4, 0, 5, 0</x:Anchor></x:ClientData></v:shape>
+    </xml>"""
+    raw = path.read_bytes()
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as src, zipfile.ZipFile(out, "w") as dst:
+        for item in src.namelist():
+            if item != "xl/worksheets/sheet1.xml":
+                dst.writestr(item, src.read(item))
+        dst.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        dst.writestr("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels)
+        dst.writestr("xl/drawings/vmlDrawing1.vml", vml_xml)
+    path.write_bytes(out.getvalue())
+
+    assert drawing_anchors(str(path), "清单") == expected

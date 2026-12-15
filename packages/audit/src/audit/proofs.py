@@ -2684,9 +2684,19 @@ def part_identity_criterion(left_role: str, right_role: str) -> RelationCriterio
     return RelationCriterion(left_role=left_role, right_role=right_role, target_side="left", comparison=ValueComparison.TEXT, merge_scope="file")
 
 
+OPERATION_PAIR_CRITERION = RelationCriterion(
+    left_role="过程流程图",
+    right_role="潜在过程失效模式及后果分析",
+    target_side="right",
+    comparison=ValueComparison.NORMALIZED_CONTAINMENT,
+)
+
+
 def declared_fields(plan: BoundObligation) -> Mapping[str, FieldCriterion] | None:
     if isinstance(plan, BoundReport):
         return plan.criterion.declarations()
+    if isinstance(plan, OperationSources):
+        return {OPERATION_PAIR_CRITERION.left_role: (OPERATION_PAIR_CRITERION,)}
     if isinstance(plan, PfmeaCoverage):
         return {"控制计划": (part_identity_criterion("控制计划", "潜在过程失效模式及后果分析"),)}
     if isinstance(plan, ListCoverage):

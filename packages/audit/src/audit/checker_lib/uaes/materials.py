@@ -42,7 +42,7 @@ def placeholder(value: str) -> bool:
 
 
 def drawing_anchors(path: str, title: str) -> list[tuple[int, int, int, int]] | None:
-    """(first row, first column, last row, last column), 1-based, of every DrawingML object on an .xlsx sheet; None for other formats."""
+    """(first row, first column, last row, last column), 1-based, of every placed graphic/OLE object on an .xlsx sheet; None for other formats or unlocated objects."""
     if not path.lower().endswith((".xlsx", ".xlsm")):
         return None
     ns = {
@@ -50,6 +50,8 @@ def drawing_anchors(path: str, title: str) -> list[tuple[int, int, int, int]] | 
         "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
         "p": "http://schemas.openxmlformats.org/package/2006/relationships",
         "x": "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+        "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+        "ve": "urn:schemas-microsoft-com:office:excel",
     }
 
     def target(base: str, rels: str, rid: str) -> str:
@@ -59,26 +61,101 @@ def drawing_anchors(path: str, title: str) -> list[tuple[int, int, int, int]] | 
                 return location.lstrip("/") if location.startswith("/") else posixpath.normpath(posixpath.join(posixpath.dirname(base), location))
         raise KeyError(rid)
 
+    def marker_pair(node: ElementTree.Element) -> tuple[int, int, int, int] | None:
+        start = next((c for c in node if c.tag.rsplit("}", 1)[-1] == "from"), None)
+        if start is None:
+            return None
+        end_node = next((c for c in node if c.tag.rsplit("}", 1)[-1] == "to"), None)
+        end = end_node if end_node is not None else start
+
+        def xy(el: ElementTree.Element) -> tuple[int, int]:
+            vals = {c.tag.rsplit("}", 1)[-1]: int(c.text or 0) for c in el if c.tag.rsplit("}", 1)[-1] in {"row", "col"}}
+            return vals.get("row", 0) + 1, vals.get("col", 0) + 1
+
+        r1, c1 = xy(start)
+        r2, c2 = xy(end)
+        return (min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2))
+
     with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
         workbook = ElementTree.fromstring(archive.read("xl/workbook.xml"))
         rid = next((sheet.get(f"{{{ns['r']}}}id") for sheet in workbook.iterfind("m:sheets/m:sheet", ns) if sheet.get("name") == title), None)
         if rid is None:
             return None
         part = target("xl/workbook.xml", "xl/_rels/workbook.xml.rels", rid)
-        drawing = ElementTree.fromstring(archive.read(part)).find("m:drawing", ns)
-        if drawing is None:
-            return []
+        sheet_xml = ElementTree.fromstring(archive.read(part))
         rels = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
-        drawing_part = target(part, rels, drawing.get(f"{{{ns['r']}}}id", ""))
-        anchors = []
-        for anchor in ElementTree.fromstring(archive.read(drawing_part)):
-            start, end = anchor.find("x:from", ns), anchor.find("x:to", ns)
-            if start is None:
-                # An absolute anchor has no cell position: nothing can be excluded.
+        anchors: list[tuple[int, int, int, int]] = []
+
+        for drawing in sheet_xml.findall("m:drawing", ns):
+            drawing_part = target(part, rels, drawing.get(f"{{{ns['r']}}}id", ""))
+            for top in ElementTree.fromstring(archive.read(drawing_part)):
+                local = top.tag.rsplit("}", 1)[-1]
+                if local == "AlternateContent":
+                    choice = top.find("mc:Choice", ns)
+                    fallback = top.find("mc:Fallback", ns)
+                    branch = choice if choice is not None and len(choice) else fallback
+                    items = list(branch) if branch is not None else []
+                else:
+                    items = [top]
+                for item in items:
+                    box = marker_pair(item)
+                    if box is None:
+                        # An absolute anchor has no cell position: nothing can be excluded.
+                        return None
+                    anchors.append(box)
+
+        ole_shapes: set[str] = set()
+        unlocated_ole_shapes: set[str] = set()
+        fallback_oles: set[ElementTree.Element] = set()
+        for alt in sheet_xml.iter(f"{{{ns['mc']}}}AlternateContent"):
+            placed = {ole.get("shapeId") for ole in alt.findall("mc:Choice/m:oleObject", ns) if ole.get("shapeId") and any(n.tag.rsplit("}", 1)[-1] == "anchor" for n in ole.iter())}
+            fallback_oles.update(ole for ole in alt.findall("mc:Fallback/m:oleObject", ns) if ole.get("shapeId") in placed)
+        for ole in sheet_xml.iter(f"{{{ns['m']}}}oleObject"):
+            if ole in fallback_oles:
+                continue
+            sid = (ole.get("shapeId") or "").rsplit("_s", 1)[-1]
+            anchor_el = next((n for n in ole.iter() if n.tag.rsplit("}", 1)[-1] == "anchor"), None)
+            box = marker_pair(anchor_el) if anchor_el is not None else None
+            if box is not None:
+                anchors.append(box)
+                if sid:
+                    ole_shapes.add(sid)
+            elif sid:
+                unlocated_ole_shapes.add(sid)
+            else:
                 return None
-            first = (int(start.findtext("x:row", "0", ns)) + 1, int(start.findtext("x:col", "0", ns)) + 1)
-            last = (int(end.findtext("x:row", "0", ns)) + 1, int(end.findtext("x:col", "0", ns)) + 1) if end is not None else first
-            anchors.append((first[0], first[1], last[0], last[1]))
+
+        for legacy in sheet_xml.findall("m:legacyDrawing", ns):
+            if rels not in names:
+                continue
+            vml_part = target(part, rels, legacy.get(f"{{{ns['r']}}}id", ""))
+            vml_xml = ElementTree.fromstring(archive.read(vml_part))
+            for shape in vml_xml.iter():
+                if shape.tag.rsplit("}", 1)[-1] not in {"shape", "image", "rect", "roundrect", "group"}:
+                    continue
+                if any(c.get("ObjectType") == "Note" for c in shape.iter()):
+                    continue
+                raw_id = shape.get("{urn:schemas-microsoft-com:office:office}spid") or shape.get("id") or ""
+                sid = raw_id.rsplit("_s", 1)[-1] if "_s" in raw_id else raw_id
+                if sid and sid in ole_shapes:
+                    continue
+                has_img = any(c.tag.rsplit("}", 1)[-1] == "imagedata" for c in shape.iter())
+                if not has_img and not (sid and sid in unlocated_ole_shapes):
+                    continue
+                anchor_text = next((n.text for n in shape.iter(f"{{{ns['ve']}}}Anchor") if n.text), None)
+                if not anchor_text:
+                    return None
+                nums = [p.strip() for p in anchor_text.split(",")]
+                if len(nums) != 8 or not all(p.isdigit() for p in nums):
+                    return None
+                c1, _dx1, r1, _dy1, c2, _dx2, r2, _dy2 = (int(p) for p in nums)
+                anchors.append((min(r1, r2) + 1, min(c1, c2) + 1, max(r1, r2) + 1, max(c1, c2) + 1))
+                if sid:
+                    unlocated_ole_shapes.discard(sid)
+
+        if unlocated_ole_shapes:
+            return None
         return anchors
 
 

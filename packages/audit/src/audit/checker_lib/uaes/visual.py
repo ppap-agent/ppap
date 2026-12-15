@@ -81,7 +81,7 @@ _Reading = TypeVar("_Reading", bound=ModelObservation)
 
 
 def picture_png(data: bytes | None) -> bytes | None:
-    """Decode one original picture. An unsupported embedded image remains unknown."""
+    """Decode one original picture (including EMF/WMF vector previews). An unsupported embedded image remains unknown."""
     from PIL import Image
 
     if not data:
@@ -90,9 +90,23 @@ def picture_png(data: bytes | None) -> bytes | None:
     try:
         with Image.open(BytesIO(data)) as image:
             image.convert("RGB").save(output, format="PNG")
+        return output.getvalue()
     except (ValueError, OSError):
-        return None
-    return output.getvalue()
+        pass
+    is_emf = len(data) >= 88 and data[:4] == b"\x01\x00\x00\x00" and data[40:44] == b" EMF"
+    is_wmf = len(data) >= 18 and data[:4] in (b"\xd7\xcd\xc6\x9a", b"\x01\x00\x09\x00", b"\x02\x00\x09\x00")
+    if is_emf or is_wmf:
+        from documents.office_conversion import convert_office
+        from documents.word.legacy import LegacyDocConversionError
+
+        try:
+            rendered = convert_office(data, source_suffix="emf" if is_emf else "wmf", target_suffix="png", output_filter="png", label="Picture")
+            with Image.open(BytesIO(rendered)) as image:
+                image.convert("RGB").save(output, format="PNG")
+            return output.getvalue()
+        except (LegacyDocConversionError, ValueError, OSError):
+            return None
+    return None
 
 
 @overload

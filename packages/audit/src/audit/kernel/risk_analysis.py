@@ -41,8 +41,9 @@ from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
 from audit.kernel.table_receipts import supply_defects, table_gap, table_met, table_proof
 from audit.kinds import PpapDocumentType
-from audit.models import FileSpan
+from audit.models import ExcelCell, FileSpan, PdfCell, PdfPage, WordCell
 from audit.proofs import (
+    OPERATION_PAIR_CRITERION,
     ClauseProof,
     ClosedSearch,
     Defect,
@@ -53,6 +54,7 @@ from audit.proofs import (
     PlanFeatures,
     PointOutcome,
     ReadScope,
+    RelationCheckpoint,
     RiskScores,
     ScopeDefect,
     SearchCriterion,
@@ -65,7 +67,7 @@ from audit.proofs import (
 )
 from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.batch import original_name, registered_counterparts
-from audit.tools.compare import same_unique
+from audit.tools.compare import contains_match, normalized_text_key, same_unique
 from audit.tools.relations import matching_rows
 
 _SCORED = "均为 1～10 的整数且不得为空"
@@ -101,11 +103,12 @@ def _proof(
     summary: str = "",
     notes: Iterable[str] = (),
     pending: Iterable[Undetermined] = (),
+    relation_checks: tuple[RelationCheckpoint, ...] = (),
 ) -> ClauseProof:
     outcomes: list[PointOutcome] = [Violated(defect=point) for point in dict.fromkeys(defects)]
     outcomes.extend(Undetermined(gap=UnreadGap(point_id=f"pfmea-unread:{index}", scope_label="PFMEA 条款范围", reason=reason)) for index, reason in enumerate(dict.fromkeys(gaps), start=1))
     outcomes.extend(pending)
-    return table_met(read, summary, notes) if summary and not outcomes else table_proof(read, outcomes, notes)
+    return table_met(read, summary, notes) if summary and not outcomes else table_proof(read, outcomes, notes, relation_checks=relation_checks)
 
 
 def _failed_at(read: Rows, code: str, quote: str, requirement: str, observed: str, *required: EvidenceSource | None) -> ScopeDefect:
@@ -900,6 +903,8 @@ def cover_by_number_and_name(read: Rows, selection: OperationSources) -> ClauseP
     unsure: list[Any]
     unsure, covered, moves, merged, held, renumbered, same_numbered = [], 0, [], [], [], [], 0
     points: list[ScopeDefect] = []
+    candidate_pairs: list[tuple[str, EvidenceSource, EvidenceSource, str]] = []
+    used_pair_ids: set[str] = set()
     step_of = {id(item): step for step, group in steps.items() for item in group}
     described: dict[str, list[str]] = {}
     for written, description, _name, _characteristic in operations:
@@ -985,9 +990,19 @@ def cover_by_number_and_name(read: Rows, selection: OperationSources) -> ClauseP
                     )
                 continue
             first = analyzed[0]
-            unsure.append(f"工序{step}（PFD“{description}”/产品特性“{characteristic}”，{first.where()}“{first.values.get('功能', '')}”/失效模式“{first.values.get('失效模式', '')}”）")
+            detail = f"工序{step}（PFD“{description}”/产品特性“{characteristic}”，{first.where()}“{first.values.get('功能', '')}”/失效模式“{first.values.get('失效模式', '')}”）"
+            handed_off = _select_candidate_operation_pair(read, step, description, characteristic, analyzed, used_pair_ids)
+            if handed_off is not None:
+                candidate_pairs.append(handed_off)
+            else:
+                unsure.append(detail)
     if pfd_errors and not points:
         raise pfd_errors[0]
+    relations: list[RelationCheckpoint] = []
+    pair_gaps: list[Undetermined] = []
+    for pid, left_src, right_src, pair_reason in candidate_pairs:
+        relations.append(OPERATION_PAIR_CRITERION.checkpoint(pid, "工序名称", left=Read(left_src.excerpt.strip(), left_src), right=Read(right_src.excerpt.strip(), right_src)))
+        pair_gaps.append(Undetermined(gap=UnreadGap(point_id=pid, scope_label=f"工序{pid.split(':', 1)[1]}主工序覆盖", reason=pair_reason, sources=(left_src, right_src))))
     reminder = f"提醒：PFD中只负责转运的工序{('、'.join(moves[:5]))}不要求失效分析，请留意其在PFMEA中是否体现。" if moves else ""
     if held:
         reminder += f"PFD中工序之间的暂存工序{'、'.join(held[:5])}不算主工序，不要求失效分析。"
@@ -1002,8 +1017,91 @@ def cover_by_number_and_name(read: Rows, selection: OperationSources) -> ClauseP
     if unnumbered:
         pending.append("未编号的 PFMEA 行未按工序号核对。")
     synonyms = f"其中按核心工艺语义归并：{'；'.join(merged)}。" if merged else ""
-    progress = f"已确认{covered}道主工序。{synonyms}" if covered and (pending or points) else ""
-    return _proof(read, defects=points, gaps=pending, notes=(reminder, progress), summary=f"PFD全部{covered}道主工序均在PFMEA中有核心工艺相同的失效分析。{synonyms}")
+    progress = f"已确认{covered}道主工序。{synonyms}" if covered and (pending or pair_gaps or points) else ""
+    return _proof(
+        read,
+        defects=points,
+        gaps=pending,
+        pending=pair_gaps,
+        relation_checks=tuple(relations),
+        notes=(reminder, progress),
+        summary=f"PFD全部{covered}道主工序均在PFMEA中有核心工艺相同的失效分析。{synonyms}",
+    )
+
+
+def _scalar_pair_source(source: EvidenceSource | None) -> bool:
+    if source is None or source.kind != "structure" or not source.excerpt.strip():
+        return False
+    loc = source.locator
+    return isinstance(loc, (ExcelCell, PdfCell, WordCell)) or (isinstance(loc, PdfPage) and loc.region is not None and None not in loc.region)
+
+
+def _sequential_step_containment(shorter: str, longer: str) -> bool:
+    escaped = re.escape(shorter)
+    return bool(re.search(escaped + r"(?:工序)?(?:前|后|之前|之后|完成后)", longer))
+
+
+def _select_candidate_operation_pair(
+    read: Rows,
+    step: str,
+    description: Any,
+    characteristic: str,
+    analyzed: Sequence[Item | PdfStepItem],
+    used_ids: set[str],
+) -> tuple[str, EvidenceSource, EvidenceSource, str] | None:
+    """Emit a verifiable cross-table candidate checkpoint when a same-numbered PFMEA row has a substantive failure mode and near/bilingual alignment."""
+    left_src = _place_site(read, description)
+    if not _scalar_pair_source(left_src):
+        return None
+    assert left_src is not None
+    left_key = normalized_text_key(left_src.excerpt)
+    if len(left_key) < 2:
+        return None
+    best: tuple[Item | PdfStepItem, EvidenceSource] | None = None
+    for cand in analyzed:
+        mode = cand.values.get("失效模式", "")
+        func = cand.values.get("功能", "")
+        if not substantive(mode) or different_operation(str(description), func):
+            continue
+        right_candidates: list[EvidenceSource | None] = [_record_site(read, cand, "功能")]
+        if isinstance(cand, Item):
+            op_name, op_col = read.recorded_operation(cand)
+            if op_col is not None and op_name:
+                op_src = cell_site(read, cand.sheet, cand.row, op_col)
+                if op_src is not None and _norm(op_src.excerpt) == _norm(op_name):
+                    right_candidates.append(op_src)
+        for right_src in right_candidates:
+            if (
+                not _scalar_pair_source(right_src)
+                or right_src is None
+                or right_src.file_version_id != read.doc.file_version_id
+                or (left_src.file_version_id, left_src.locator) == (right_src.file_version_id, right_src.locator)
+            ):
+                continue
+            right_key = normalized_text_key(right_src.excerpt)
+            if len(right_key) >= 2 and contains_match(left_src.excerpt, right_src.excerpt):
+                shorter, longer = (left_key, right_key) if len(left_key) <= len(right_key) else (right_key, left_key)
+                if _sequential_step_containment(shorter, longer):
+                    continue
+                read.at(cand, "工序号", "功能", "失效模式")
+                best = (cand, right_src)
+                break
+        if best is not None:
+            break
+    if best is None:
+        return None
+    cand, right_src = best
+    pid = f"operation-pair:{step}"
+    if pid in used_ids:
+        seq = 2
+        while f"{pid}:{seq}" in used_ids:
+            seq += 1
+        pid = f"{pid}:{seq}"
+    used_ids.add(pid)
+    cand_func = cand.values.get("功能", "")
+    cand_mode = cand.values.get("失效模式", "")
+    reason = f"原文尚不能确认同一核心工艺及对应失效分析：工序{step}（PFD“{description}”/产品特性“{characteristic}”，{cand.where()}“{cand_func}”/失效模式“{cand_mode}”）"
+    return pid, left_src, right_src, reason
 
 
 def temporary_storage(description: str) -> bool:
