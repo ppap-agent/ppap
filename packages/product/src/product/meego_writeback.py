@@ -142,8 +142,6 @@ class Steps:
 
     def __init__(self, client, item: WorkItemRef, round_id: str, phase: str, contract: Mapping, delivery: Mapping | None = None):
         self.contract = contract
-        self.review_revision = 0
-        self.previous_steps: dict = {}
         self.delivery = delivery
         self.outputs = delivery["outputs"] if delivery else contract["outputs"]
         self._catalogs: dict[str, list[dict]] = {}
@@ -152,8 +150,6 @@ class Steps:
     def _key(self, user_key: str, step: str, detail: str = "") -> str:
         if self.delivery:
             detail = f"{self.delivery['revision']}:{detail}"
-        if self.review_revision:
-            detail = f"review-{self.review_revision}:{detail}"
         return step_id(self.round_id, self.phase, step, user_key, detail)
 
     def materials(self, kept: Sequence[Mapping], current: Mapping | None, listed: Mapping) -> dict:
@@ -334,10 +330,7 @@ class Steps:
             if self.phase == "open" and heading.startswith(result):
                 return {"state": "kept"}
             # Same stage with different content: wait for a complete read, never overwrite a different record.
-            previous = self.previous_steps.get(step, {}).get("digest")
-            if previous and text_digest(current) != previous:
-                return {"state": "unknown"}
-            if not previous and any(heading.startswith(mark) and expected.startswith(mark) for mark in (invalid, *result, open_mark(number))):
+            if any(heading.startswith(mark) and expected.startswith(mark) for mark in (invalid, *result, open_mark(number))):
                 return {"state": "unknown"}
         return self._write_text(user_key, key, markdown, step, current, adjacent, reader_key=reader_key, materials=materials, notices=notices, note_notices=note_notices)
 

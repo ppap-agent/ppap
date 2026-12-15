@@ -149,6 +149,17 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
     assert (unbound["files"], unbound["bound_field_keys"]) == ([], []) and [other["field_key"] for other in unbound["others"]] == ["field_cp", "field_design", "field_tests", "field_report"]
 
 
+def test_a_hidden_reference_is_distinct_from_a_visible_empty_field():
+    definitions = [attachment("cp", "控制计划"), attachment("drawing", "图纸")]
+    bound = {"cp": {"type_code": "T11", "reference": False}, "drawing": {"type_code": "图纸", "reference": True}}
+    files = {"cp": [file("cp1", "CP.xlsx")]}
+    for values, visible in ((files, {"cp"}), ({**files, "drawing": []}, {"cp", "drawing"})):
+        adapter, _ = client(work_item_answers(values, definitions))
+        package = adapter.work_item_files(OWNER, ITEM, bound, scope=WORK_ITEM_SCOPE)
+        assert package["audit_fields_available"]
+        assert set(package["bound_field_keys"]) == visible
+
+
 def test_only_the_selected_node_supplies_files_counts_visibility_and_refresh_keys():
     scope = {"kind": "node", "template_id": "71", "node_id": "state_1"}
     bound = {"field_cp": {"type_code": "T11", "reference": False}}
@@ -169,7 +180,7 @@ def test_only_the_selected_node_supplies_files_counts_visibility_and_refresh_key
     assert [f["uid"] for f in read["files"]] == ["inside"]
     assert {f["field_key"] for f in read["others"]} == {"extra"}
     assert read["visible_sources"] == {("field_cp", "inside"), ("extra", "extra-file")}
-    assert set(read["watch_field_keys"]) == {"field_cp", "extra"}
+    assert set(read["bound_field_keys"]) == {"field_cp"}
     nodes[1]["fields"] = []
     empty = adapter.work_item_files(OWNER, ITEM, bound, scope=scope)
     assert empty["files"] == [] and not empty["audit_fields_available"]

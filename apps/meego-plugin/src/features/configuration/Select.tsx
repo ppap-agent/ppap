@@ -4,7 +4,7 @@ import { useContext, useLayoutEffect, useRef } from 'react';
 import { ClientUI } from '../../shared/client-ui';
 
 // Older hosts can still edit a mapping without the desktop client library.
-type Choice = Pick<ISelectProps, 'filter' | 'multiple' | 'disabled' | 'placeholder' | 'showClear' | 'optionList' | 'value' | 'style'> & {
+type Choice = Pick<ISelectProps, 'filter' | 'disabled' | 'placeholder' | 'showClear' | 'optionList' | 'value'> & {
   'aria-labelledby': string;
   invalid?: boolean;
   onChange: (value: string | string[] | undefined) => void;

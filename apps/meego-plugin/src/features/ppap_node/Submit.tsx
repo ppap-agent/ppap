@@ -4,10 +4,9 @@ import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
 import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
-import { Review } from './Review';
 import { ReadButton } from './Reader';
 import { AuditDetails } from './Items';
-import { NodeInfo, Report } from './NodeInfo';
+import { Report, SavedFiles } from './NodeInfo';
 import { REFRESH, view, type Submission, type Summary } from './status';
 
 type Props = Face & {
@@ -29,7 +28,6 @@ async function readBack(path: string): Promise<Receipt | null> {
 
 export default function Submit({ at, item, summary, behind, reload, beforeWrite, patch, onRefused }: Props) {
   const [busy, setBusy] = useState(false);
-  const [reviewing, setReviewing] = useState(false);
   const [doubt, setDoubt] = useState(false);
   // Check a missing receipt by its original request id. A newer submission or changed selection supersedes it.
   const unconfirmed = useRef<{ command: SubmitCommand; before: string | null } | null>(null);
@@ -123,16 +121,11 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
     <Head shown={shown} standard={summary.standard} behind={behind}>
       {read && summary.round ? <ReadButton key={'read/' + summary.round.id} item={item} round={summary.round.id} /> : null}
       {!behind && shown.tag && summary.report_available && summary.round && !summary.evidence_limited && !summary.checking_materials &&
-        <Report key={summary.round.id} item={item} round={summary.round} reviewed={!!summary.review_revision}
+        <Report key={summary.round.id} item={item} round={summary.round}
           beforeWrite={beforeWrite} onRefused={onRefused} reload={reload} />}
       {at !== 'full' && button}
     </Head>
-    <NodeInfo summary={summary} behind={behind} />
-    {shown.tag && summary.can_review && summary.round && !summary.evidence_limited && !summary.checking_materials &&
-      <div hidden={behind}>
-        <Review key={summary.round.id} item={item} summary={summary} round={summary.round.id}
-          onReviewing={setReviewing} beforeWrite={beforeWrite} onRefused={onRefused} reload={reload} />
-      </div>}
-    <AuditDetails reviewing={reviewing} item={item} summary={summary} showItems={shown.showItems} reload={reload} onRefused={onRefused} />
+    {!behind && !!summary.materials?.entries?.length && <SavedFiles entries={summary.materials.entries} />}
+    <AuditDetails item={item} summary={summary} showItems={shown.showItems} reload={reload} onRefused={onRefused} />
   </Frame>;
 }

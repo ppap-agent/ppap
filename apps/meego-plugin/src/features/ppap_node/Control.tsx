@@ -26,8 +26,6 @@ export type Props = {
 type Screen = { kind: 'loading' } | { kind: 'error'; text: string; retry: boolean } | { kind: 'new' } | { kind: 'ready'; item: Item; summary: Summary };
 
 const POLL_MS = 5000;
-// The host rejects a whole listener if one field is unsupported by onWorkItemFormValueChanged.
-const unsupported = new Set(['multi_text', 'signal', 'multi_signal', 'vote_boolean', 'vote_option', 'vote_option_multi']);
 
 export default function Control(props: Props) {
   // A host may reuse the iframe. Mount a fresh form, including a new session and empty inputs.
@@ -175,19 +173,14 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
   }, [active, load]);
 
   // A different template can have different attachment fields on the same work-item type.
-  const watched = JSON.stringify(ready?.summary.watch_fields ??
-    (ready?.summary.watch_field_keys ?? []).map(key => ({ key, type: 'multi_file' })));
+  const watched = JSON.stringify(ready?.summary.watch_field_keys ?? []);
   const where = ready ? itemPath(ready.item) : '';
   useEffect(() => {
     if (!where || !watch) return;
     let live = true;
     const stops: Off[] = [];
-    // A role notification invalidates this view. Only the server can grant access again.
-    void watch({ watchKeys: [{ key: 'role_owners', type: 'control' }] }, () => {
-      if (live && !denied.current) refuse('工作项角色已变更，请刷新后继续。', true);
-    }).then(stop => { if (live) stops.push(stop); else stop(); }).catch(() => undefined);
     void (async () => {
-      const keys = (JSON.parse(watched) as WatchKey[]).filter(f => f.key !== 'role_owners' && !unsupported.has(f.type));
+      const keys = (JSON.parse(watched) as string[]).map(key => ({ key, type: 'multi_file' }));
       // The host accepts at most ten fields per listener.
       for (let i = 0; i < keys.length && live; i += 10) {
         const stop = await watch({ watchKeys: keys.slice(i, i + 10) }, soon).catch(() => undefined);
@@ -200,7 +193,7 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
       live = false;
       stops.forEach(stop => stop());
     };
-  }, [where, watched, watch, soon, refuse]);
+  }, [where, watched, watch, soon]);
 
   const patch = useCallback((change: (summary: Summary) => Summary) => {
     setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: change(previous.summary) } : previous));

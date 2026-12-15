@@ -69,8 +69,8 @@ function ItemList({ groups, round }: { groups: ItemGroup[]; round: number }) {
 type Refuse = (text: string, retry?: boolean) => void;
 type Read = 'reading' | 'failed' | 'stale' | RoundItems;
 
-function RoundDetails({ where, round, summary, reviewing, reload, onRefused }: {
-  where: string; round: string; summary: Summary; reviewing?: boolean; reload: () => Promise<void>; onRefused: Refuse;
+function RoundDetails({ where, round, summary, reload, onRefused }: {
+  where: string; round: string; summary: Summary; reload: () => Promise<void>; onRefused: Refuse;
 }) {
   const [read, setRead] = useState<Read>('reading');
   const [retries, setRetries] = useState(0);
@@ -117,19 +117,14 @@ function RoundDetails({ where, round, summary, reviewing, reload, onRefused }: {
       <ItemList groups={groups} round={number} />
     </section>}
     {(checkText || (!waiting && checks_state === 'unavailable')) && <section aria-label="PPAP 核对项">
-      {reviewing && checkText ? <details>
-        <summary>查看本轮核对项全文</summary>
-        {checkText}
-      </details> : <>
-        {(!!groups.length || (structured && structured.length > 1)) && <h3>核对项</h3>}
-        {checkText ?? <Text type="secondary">当前无法查看核对项。</Text>}
-      </>}
+      {(!!groups.length || (structured && structured.length > 1)) && <h3>核对项</h3>}
+      {checkText ?? <Text type="secondary">当前无法查看核对项。</Text>}
     </section>}
   </>;
 }
 
-export function AuditDetails({ item, summary, showItems, reviewing, reload, onRefused }: {
-  item: Item; summary: Summary; showItems: boolean; reviewing?: boolean; reload: () => Promise<void>; onRefused: Refuse;
+export function AuditDetails({ item, summary, showItems, reload, onRefused }: {
+  item: Item; summary: Summary; showItems: boolean; reload: () => Promise<void>; onRefused: Refuse;
 }) {
   if (summary.evidence_limited || summary.checking_materials) return null;
   const outside = summary.unaudited_fields;
@@ -144,7 +139,7 @@ export function AuditDetails({ item, summary, showItems, reviewing, reload, onRe
         {outside.map(({ name, count }, index) => <li key={index}><span>{name}</span><span className="ppap-count">{count} 份</span></li>)}
       </ul>
     </section>}
-    {round && <RoundDetails reviewing={reviewing} key={round + '/' + (summary.review_revision ?? 0) + '/' + waiting} where={itemPath(item)} round={round} summary={summary}
+    {round && <RoundDetails key={round + '/' + waiting} where={itemPath(item)} round={round} summary={summary}
       reload={reload} onRefused={onRefused} />}
   </div>;
 }

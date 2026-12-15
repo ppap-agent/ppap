@@ -295,7 +295,7 @@ class MeegoClient:
         payload = self._post(f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/query", query, user_key, "work_item")
         return _item_row(payload, item)
 
-    def work_item_files(self, user_key: str, item: WorkItemRef, bound: Mapping[str, Mapping], *, scope: Mapping, row: dict | None = None, definitions_read: list[dict] | None = None) -> dict:
+    def work_item_files(self, user_key: str, item: WorkItemRef, bound: Mapping[str, Mapping], *, scope: Mapping, row: dict | None = None) -> dict:
         """Read only the chosen form. The instance defines its form fields, the catalog their types."""
         node_scope = scope["kind"] == "node"
         if row is None:
@@ -310,13 +310,12 @@ class MeegoClient:
             if len(matches) != 1 or not isinstance(matches[0].get("fields"), list):
                 raise MeegoError("meego_work_item_failed")
             fields = matches[0]["fields"]
-        if definitions_read is None:
-            definitions_read = self.field_catalog(user_key, item.project_key, item.work_item_type_key)
-        catalog = {f["field_key"]: f for f in definitions_read if not f.get("is_obsoleted")}
-        definitions = {key: f for key, f in catalog.items() if f.get("field_type_key") == "multi_file"}
         included = {f.get("field_key") for f in fields if isinstance(f, dict)}
-        if node_scope:
-            definitions = {key: f for key, f in definitions.items() if key in included}
+        definitions = {
+            f["field_key"]: f
+            for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key)
+            if f["field_key"] in included and not f.get("is_obsoleted") and f["field_type_key"] == "multi_file"
+        }
         held: dict[str, list[dict]] = {}
         for field in fields:
             if not isinstance(field, dict) or field.get("field_key") not in definitions:
@@ -348,13 +347,11 @@ class MeegoClient:
         ]
         others = [{"field_key": key, "name": str(f.get("field_name") or ""), "count": len(held[key])} for key, f in definitions.items() if key not in bound and held.get(key)]
         # A field listed in the catalog may be hidden from this person. A visible empty field still has a key.
-        audit_fields_available = all(key in definitions and key in included for key, binding in bound.items() if not binding.get("reference"))
+        audit_fields_available = all(key in definitions for key, binding in bound.items() if not binding.get("reference"))
         return {
             "name": str(row.get("name") or ""),
             "files": files,
             "bound_field_keys": present,
-            "watch_field_keys": list(definitions),
-            **({"catalog": catalog, "node_fields": {f["field_key"]: f for f in fields if isinstance(f, dict) and f.get("field_key")}} if node_scope else {}),
             "visible_sources": {(key, str(file["uid"])) for key, values in held.items() for file in values},
             "audit_fields_available": audit_fields_available,
             "others": others,

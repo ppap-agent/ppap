@@ -125,13 +125,12 @@ def materials_changed(store, plugin_id: str, event_key: str, space, work_item_id
         return _event_rounds(store, plugin_id, event_key, space, work_item_ids, "TRUE")
     kept = "jsonb_array_elements(s.materials) m"
     affected = f"""(EXISTS (SELECT 1 FROM {kept} WHERE m->>'field_key' = ANY(%s))
-                    OR (s.contract #> '{{outputs,handoff,basis_fields}}') ?| %s::text[]
                     OR EXISTS (SELECT 1 FROM product.meego_type_fields f
                                WHERE f.tenant_id = s.tenant_id AND f.plugin_id = s.plugin_id AND f.meego_tenant_key = s.meego_tenant_key
                                  AND f.project_key = split_part(s.object_ref, '/', 1) AND f.work_item_type_key = split_part(s.object_ref, '/', 2)
                                  AND f.template_id = COALESCE(s.contract #>> '{{scope,template_id}}', '')
                                  AND f.field_key = ANY(%s)))"""
-    return _event_rounds(store, plugin_id, event_key, space, work_item_ids, affected, (field_keys, field_keys, field_keys))
+    return _event_rounds(store, plugin_id, event_key, space, work_item_ids, affected, (field_keys, field_keys))
 
 
 def queue_settings_changed(conn, space, type_key: str, template_id: str, confirmation: dict | None = None) -> None:
@@ -304,33 +303,17 @@ def close_open(store, round_id: str) -> dict:
 
 
 def stored_opinion(conn, round_id: str) -> dict | None:
-    """Work-item projections follow authorized reviews, without modifying the frozen machine opinion."""
-    row = conn.execute("SELECT payload->'opinion', payload ? 'review_revision' FROM engine.jobs WHERE id = %s AND kind = %s", (job_id(round_id, RESULT), KIND)).fetchone()
-    if row and row[1]:
-        from product.store.meego_review import effective_opinion
-
-        return effective_opinion(conn, round_id)
+    """Only the frozen opinion delivered by this round."""
+    row = conn.execute("SELECT payload->'opinion' FROM engine.jobs WHERE id = %s AND kind = %s", (job_id(round_id, RESULT), KIND)).fetchone()
     return row[0] if row and isinstance(row[0], dict) else None
 
 
-def opinion_answers(conn, round_id: str) -> int:
-    """How many of the round's fact answers its opinion was computed from (`round_opinion`), once the result writeback
-    froze it; 0 before that, for a failed audit's opinion, and for a round written nowhere."""
-    row = conn.execute("SELECT payload->'opinion'->'answers'->'round' FROM engine.jobs WHERE id = %s AND kind = %s", (job_id(round_id, RESULT), KIND)).fetchone()
-    return row[0] if row and type(row[0]) is int else 0
-
-
 def kept_items(conn, round_id: str) -> tuple[dict, int] | None:
-    """The effective sheet and the round it belongs to."""
+    """The frozen sheet and the round it belongs to."""
     row = conn.execute(
-        "SELECT payload->'sheet', payload->'opinion'->'number',payload ? 'review_revision' FROM engine.jobs WHERE id = %s AND kind = %s AND payload ? 'sheet'",
+        "SELECT payload->'sheet', payload->'opinion'->'number' FROM engine.jobs WHERE id = %s AND kind = %s AND payload ? 'sheet'",
         (job_id(round_id, RESULT), KIND),
     ).fetchone()
-    if row and row[2]:
-        from product.store.meego_review import effective_opinion
-
-        opinion = effective_opinion(conn, round_id)
-        return (opinion["sheet"], opinion["number"]) if opinion else None
     return (row[0], row[1]) if row and isinstance(row[0], dict) and isinstance(row[1], int) else None
 
 
@@ -527,30 +510,25 @@ def delivered(conn, round_id: str, outputs: dict) -> dict:
     redirected = (jobs[RESULT] or {}).get("payload", {}).get("delivery")
     for phase in (RESULT,) if redirected else (OPEN, RESULT):
         payload = (jobs[phase] or {}).get("payload", {})
-        steps = {**payload.get("previous_steps", {}), **payload.get("steps", {})}
+        steps = payload.get("steps", {})
         for role in ("opinion", "checks"):
             if steps.get(role, {}).get("digest"):
                 delivered[role] = steps[role]
         if phase == RESULT and steps.get("conclusion", {}).get("state") in {"written", "unchanged"}:
-            delivered["conclusion"] = outputs["conclusion"]["options"].get(steps["conclusion"].get("code") or payload["opinion"]["conclusion"])
+            delivered["conclusion"] = outputs["conclusion"]["options"].get(payload["opinion"]["conclusion"])
     return delivered
 
 
-def _bundle(store, reader: Principal, round_id: str, *, machine_only: bool) -> tuple[dict, dict, int] | None:
-    """Read one round with all fact answers known when the opinion is frozen."""
-    from product.store.fact_answers import answer_count, confirmed_results
+def _bundle(store, reader: Principal, round_id: str) -> tuple[dict, dict] | None:
+    """Use the audit as completed, without answers collected through other entry points."""
     from product.store.task_view import round_file_audits
 
     round = store.get_round(round_id)
     if round is None or not round.get("source_draft_id"):
         return None
-    with store._conn() as conn:
-        # Counted first: an answer confirmed meanwhile is left out of both.
-        answers = 0 if machine_only else answer_count(conn, round_id)
-        round["fact_results"] = confirmed_results(conn, round_id, answers=answers)
     task = store.get_audit_task(reader, round["source_draft_id"])
     audits = round_file_audits(round, {item["file_version_id"] for item in round["inputs"]}, for_report=True)
-    return round, {"audits": audits, "files": task["files"], "round_inputs": round["inputs"]}, answers
+    return round, {"audits": audits, "files": task["files"], "round_inputs": round["inputs"]}
 
 
 def labeled_files(files: list[dict], materials: list[dict] | None) -> list[dict]:
@@ -574,12 +552,12 @@ def round_opinion(store, round_id: str, head: dict, number: int):
     """Compute once. Retries use the stored sheet, even if a fact was later answered elsewhere."""
     from product.opinion_sheet import build_opinion
 
-    current = _bundle(store, head["reader"], round_id, machine_only="handoff" in head["contract"]["outputs"])
+    current = _bundle(store, head["reader"], round_id)
     if current is None:
         raise ValueError("round_without_task")
-    round, bundle, answers = current
+    round, bundle = current
     customer = head["contract"]["customer"]
     bundle["files"] = labeled_files(bundle["files"], head["materials"])
     opinion = build_opinion(number=number, customer=customer, execution=round["execution"], **bundle)
-    facts = {"number": number, "conclusion": opinion.conclusion, "counts": opinion.counts, "summary": opinion.summary, "answers": {"round": answers}}
+    facts = {"number": number, "conclusion": opinion.conclusion, "counts": opinion.counts, "summary": opinion.summary}
     return opinion, facts

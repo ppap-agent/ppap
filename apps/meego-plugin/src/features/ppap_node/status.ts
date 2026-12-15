@@ -23,13 +23,8 @@ export type Round = {
 export type SavedFile = { field_name: string; name: string; reference: boolean };
 export type Summary = {
   annual?: boolean;
-  required_missing?: string[];
-  completion?: { state: 'blocked' | 'eligible' | 'unknown' | 'unchanged'; message: string } | null;
   report_available?: boolean;
   report_pending?: boolean;
-  can_review?: boolean;
-  review_revision?: number;
-  watch_fields?: { key: string; type: string }[];
   /** Files to audit and files to compare. The change flags refer to the round and to the waiting submission. */
   materials: { entries?: SavedFile[]; count: number; references?: number; changed?: boolean | null; submission_changed?: boolean } | null;
   submission: Submission | null;
@@ -117,7 +112,7 @@ export type View = {
 export type Reason = (code: string | null | undefined, message?: string | null) => string;
 
 const again: Action = { label: REFRESH, primary: false, reload: true };
-const UNREADABLE = new Set(['meego_unavailable', 'meego_unreadable']);
+const UNREADABLE = new Set(['meego_unavailable', 'meego_unreadable', 'audit_fields_unavailable']);
 const conclusionColors = { 符合: 'green', 不符合: 'red', 待审核: 'orange' } as const;
 
 /** 「约 5 分钟」 for the files, from the slower end of the measured time; empty without an estimate. */
@@ -223,13 +218,6 @@ export function view(summary: Summary, { unconfirmed = false, reason }: { unconf
   // The host may have replaced a file while a previous conclusion or receipt is still on screen.
   if (summary.block?.code === 'unsupported_attachment_format') {
     return line(reason(summary.block.code, summary.block.message) || '附件格式不支持，请核对原件。');
-  }
-  if ((!summary.audit_conclusion || filesChanged(summary)) && !moving(summary) && !workItemEnded(summary)) {
-    const code = summary.block?.code;
-    if (code === 'node_input_unknown' || code === 'basis_unavailable')
-      return line(reason(code, summary.block?.message) || '暂时无法确认本节点的审核资料。', { tone: 'warning', action: again });
-    if (summary.required_missing?.length)
-      return line('请在节点表单补齐必填项并保存。', { tone: 'warning', action: again });
   }
   const shown = unconfirmed && !workItemEnded(summary)
     ? line('暂未确认是否收到审核申请。重试会先核对记录，查不到时会重新发送同一申请。', {

@@ -140,17 +140,8 @@ body:has(.ppap-reading) { overflow: visible; }
   .ppap-opinion { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .ppap-opinion dd + dt { margin-top: 6px; }
 }
-.ppap-completion, .ppap-scope-files { margin-block-start: 6px; }
-.ppap-caution {
-  padding-inline-start: 10px;
-  border-inline-start: 3px solid var(--semi-color-warning);
-}
+.ppap-scope-files { margin-block-start: 6px; }
 .ppap-report-error { flex-basis: 100%; color: var(--semi-color-danger); }
-.ppap-node .ppap-missing {
-  padding-inline-start: 1.4em;
-  list-style: disc;
-  margin-block-start: 4px;
-}
 .ppap-node summary {
   width: fit-content;
   cursor: pointer;
@@ -170,17 +161,3 @@ body:has(.ppap-reading) { overflow: visible; }
   .ppap-scope-files li { grid-template-columns: 3.5em minmax(0, 1fr); }
   .ppap-scope-files .ppap-file-meta { grid-column: 2; }
 }
-.ppap-review, .ppap-fact {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-  margin-top: 10px;
-}
-.ppap-review .semi-button { justify-self: start; }
-.ppap-fact { padding-block-start: 10px; border-top: 1px solid var(--semi-color-border); }
-.ppap-full .ppap-fact .semi-radio {
-  min-block-size: 44px;
-  min-inline-size: 5em;
-  align-items: center;
-}
-.ppap-fact strong { font-weight: 600; }

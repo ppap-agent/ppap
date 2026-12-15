@@ -62,26 +62,12 @@ test('a read-back must match the complete binding, including node and option ide
   assert.ok(!same(uaes, { ...uaes, outputs: { ...outputs, conclusion: { ...outputs.conclusion, options: { PASS: 'bad', NG: 'ok', UNKNOWN: 'manual' } } } }));
 });
 
-test('C-class handoff binds explicit, independent fields and changes which audit can be delivered', () => {
-  const available = {
-    ...plan,
-    output_catalog: [...plan.output_catalog, { ...field('grade', 'select'), options: ['a', 'b', 'c'].map(option) }],
-    basis_catalog: ['part', 'product', 'grade', 'quality'].map(option),
-  };
-  const handoff = { class_field: 'grade', class_options: { A: 'a', B: 'b', C: 'c' }, sqe_role: 'sqe', basis_fields: ['part', 'product'] };
-  const configured = change => ({ ...uaes, outputs: { ...outputs, handoff: { ...handoff, ...change } } });
-  assert.equal(problem(available, configured({})), '');
-  for (const change of [
-    { class_field: 'quality' }, { class_options: { A: 'a', B: 'b', C: 'a' } }, { sqe_role: '' },
-    ...[[], ['part', 'part'], ['grade'], ['quality'], ['unknown']].map(basis_fields => ({ basis_fields })),
-  ]) assert.ok(problem(available, configured(change)));
-  assert.ok(!sameInputs(uaes, configured({})));
-  const original = configured({ basis_fields: ['part', 'product', 'factory'] });
-  assert.ok(same(original, configured({ basis_fields: ['part', 'factory', 'product'] })));
-  assert.ok(!sameInputs(original, configured({ basis_fields: ['factory', 'part', 'product'] })));
-  assert.ok(!sameInputs(original, configured({ basis_fields: ['part', 'product'] })));
-  for (const change of [{ basis_fields: ['product', 'part'] }, { sqe_role: 'another' }, { class_options: { A: 'b', B: 'a', C: 'c' } }]) {
-    assert.ok(!sameInputs(configured({}), configured(change)));
-    assert.ok(!same(configured({}), configured(change)));
-  }
+test('changing the delivery destination keeps the same inputs, changing the material scope does not', () => {
+  const next = { ...uaes, outputs: { ...outputs, feedback: {} } };
+  assert.ok(sameInputs(uaes, next));
+  assert.ok(!same(uaes, next));
+  assert.ok(!sameInputs(uaes, { ...uaes, type_fields: [cp] }));
+  assert.ok(!sameInputs(uaes, { ...uaes, type_fields: [cp, input('other', '图纸', true)] }));
+  const cpOnly = { ...uaes, type_fields: [cp] };
+  assert.ok(!sameInputs(cpOnly, { ...cpOnly, customer: 'li' }));
 });

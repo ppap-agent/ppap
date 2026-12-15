@@ -16,7 +16,8 @@ from typing import Any
 import httpx
 import pytest
 from api import create_app
-from audit.models import EvidenceSource, FileSpan
+from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+from audit.models import EvidenceSource, ExcelCell, FileSpan
 from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from fastapi.testclient import TestClient
 from product.feishu import UserTokens
@@ -822,12 +823,13 @@ class NativeSpace:
         checks: str = "field_checks",
         opinion: str = "field_opinion",
         confirm_delivery: bool = False,
+        scope: dict | None = None,
     ) -> dict:
         self.acting(self.admin_key)
         rows = [{"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False}] if type_fields is None else type_fields
         outputs = output_bindings(opinion=opinion, checks=checks, feedback=feedback)
         path = "/integrations/meego/configuration"
-        body = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN, "project_key": "A", "work_item_type_key": "story", "scope": {"kind": "work_item"}}
+        body = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN, "project_key": "A", "work_item_type_key": "story", "scope": scope or {"kind": "work_item"}}
         current = self.client.post(path, json={**body, "operation": "read"}).json()["settings"]
         settings = {"customer": customer, "type_fields": rows, "outputs": outputs}
         configured = self.client.post(path, json={**body, "operation": "save", "expected_revision": current["revision"] if current else 0, "settings": settings, "confirm_delivery": confirm_delivery})
@@ -1549,8 +1551,7 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
         with space.seed._conn() as conn:
             stored = meego_writebacks.stored_opinion(conn, first)
         label = {"PASS": "符合", "NG": "不符合", "UNKNOWN": "待审核"}[stored["conclusion"]]
-        # The fact answers it counted are kept with it, so confirming one later does not change what was written.
-        assert (stored["number"], stored["answers"]) == (1, {"round": 0}) and "required_from" not in stored
+        assert stored["number"] == 1
         assert host.values["field_ppap"] == next(option["value"] for option in options if option["label"] == label)
         assert host.values["field_opinion"].startswith(f"**{stored['summary']}**") and stored["summary"].startswith("PPAP 第 1 轮意见")
         shown = client.get(ITEM + "/summary", headers=supplier).json()
@@ -1636,6 +1637,15 @@ def test_a_writeback_waits_out_feishu_project_being_unreachable_and_leaves_a_con
         assert host.values["field_ppap"] == "701" and host.values["field_opinion"].startswith("**PPAP 第 1 轮意见")
 
 
+def signature_question(file_id: str, clause: str, rule_text: str) -> ClauseProof:
+    locator = ExcelCell(sheet="控制计划", cell="B2")
+    source = EvidenceSource(file_version_id=file_id, kind="visual", locator=locator, excerpt="签字栏")
+    absent = ScopeDefect(point_id=clause, requirement=rule_text, observation="原件缺少签字", rule_quote=rule_text, scope=ReadScope(total=1, checked=1), sources=(source,))
+    question = FactQuestion(file_version_id=file_id, field=clause, prompt="原件此处是否有签字？", answer_type="boolean", locator=locator, when_false=absent)
+    gap = UnreadGap(point_id=clause, scope_label="签字", reason="签字待核实", sources=(source,))
+    return ClauseProof(outcomes=(Undetermined(gap=gap),), fact_questions=(question,), fact_evaluation=BooleanFactEvaluation(file_version_id=file_id, facts={clause: None}, description="已签字"))
+
+
 class WrittenSpace(NativeSpace):
     """A native space with every PPAP field, and the steps a test takes to have its rounds written."""
 
@@ -1660,7 +1670,7 @@ class WrittenSpace(NativeSpace):
         approved = self.client.post(APPROVALS, json={"scope": "space"}, headers=self.admin)
         assert approved.status_code == 201, approved.text
 
-    def finish_round(self, *, ng: int = 0, unable: int = 0, passed: bool = False, reports: bool | None = False) -> str:
+    def finish_round(self, *, ng: int = 0, unable: int = 0, passed: bool = False, reports: bool | None = False, ask_signature: bool = False) -> str:
         """The Worker ends the round under way. Told nothing, it leaves every clause undecided; otherwise each audited
         file's first ``ng`` clauses are not met, its next ``unable`` could not be decided, and the rest are met."""
         audit = self.worker.claim_job("test-worker")
@@ -1694,7 +1704,7 @@ class WrittenSpace(NativeSpace):
                         outcome = Undetermined(gap=UnreadGap(point_id=cid, scope_label="签字", reason="需要核对签字是否齐全"))
                     else:
                         outcome = Met(witnesses=(source,), summary="本项符合要求")
-                    proof = ClauseProof(outcomes=(outcome,))
+                    proof = signature_question(fid, cid, rule_text) if ask_signature and status == "UNABLE" else ClauseProof(outcomes=(outcome,))
                     semantic = {
                         "rule_version_id": rule["id"],
                         "clause_id": cid,
@@ -2425,9 +2435,7 @@ class FormSpace(ApprovedSpace):
 
 
 def test_the_package_report_freezes_the_same_items_the_work_items_opinion_was_written_from(auth_store_factory, monkeypatch):
-    """#385: a Feishu Project round's package report reads the round as its opinion does (the task's files, their
-    attachment labels, the original facts confirmed by then), so before any fact is answered both say the same items:
-    numbers, problems, locations and fixes, the same checks and the same conclusion."""
+    """The package and work item share original attachment labels, item numbers, checks and conclusion."""
     from product.opinion_sheet import Row, sheet_from_json
     from product.store import meego_writebacks
     from psycopg.types.json import Jsonb
@@ -2458,80 +2466,54 @@ def test_the_package_report_freezes_the_same_items_the_work_items_opinion_was_wr
         assert {group.file for group in sheet.groups if group.kind == "file"} == {label} == {row["name"] for row in content["files"] if row["role"] == "target"}
 
 
-def test_a_package_report_made_later_counts_original_facts_as_far_as_the_work_items_opinion_did(auth_store_factory, monkeypatch):
-    """#385: a round's package report made after it ended (a round from before package reports, opened now) counts the
-    original facts answered since only as far as its Feishu Project opinion counted them when that was frozen, and none
-    before then, as its files' reports froze it at completion. So it never renumbers the opinion's items."""
-    from unittest.mock import patch
+def test_enterprise_answer_before_delivery_does_not_change_frozen_checks_or_package_report(auth_store_factory, monkeypatch):
+    from product.store import package_reports
 
-    from product.opinion_sheet import sheet_from_json
-    from product.package_report import build_package_input
-    from product.store import meego_writebacks, package_reports
-    from product.store.fact_answers import confirmed_results
-    from psycopg.types.json import Jsonb
-
-    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+    with ApprovedSpace(auth_store_factory, monkeypatch) as space:
         space.submit_round()
-        space.approve()
         space.write_all()
-        round_id = space.finish_round(ng=1, unable=2)
+        round_id = space.finish_round(unable=1, ask_signature=True)
+        charges = space.charged()
 
         def package() -> dict:
             with space.seed._conn() as conn:
                 (content,) = conn.execute("SELECT payload->'package_input' FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s", (round_id,)).fetchone()
             return content
 
-        def made_now() -> dict:
-            """The round ended before package reports: opening its report page makes one now."""
-            with space.seed._conn() as conn:
-                made = "SELECT id FROM engine.jobs WHERE kind = 'package_report_pdf' AND audit_round_id = %s"
-                conn.execute(f"DELETE FROM engine.attempts WHERE job_id IN ({made})", (round_id,))
-                conn.execute(f"DELETE FROM engine.jobs WHERE id IN ({made})", (round_id,))
-            with space.api._conn() as conn, conn.transaction():
-                assert package_reports.queue(space.api, conn, space.tenant_id, round_id, backfill=True)
-            made = package()
-            # Made after the round's file reports: it does not claim they say the same (r4content-1).
-            assert made["backfilled"] is True
-            return made
+        original = package()
+        assert original["conclusion"] == "UNKNOWN" and len(original["checks"]) == 1
+        reader, _ = feishu_login(space.api, space.host.enterprise, "enterprise-reviewer")
+        view = space.api.read_fact_answers(reader, round_id)
+        (question,) = view["questions"]
+        receipt = space.api.apply_fact_answer(
+            reader,
+            round_id,
+            {
+                "operation_id": str(uuid.uuid4()),
+                "expected_revision": view["revision"],
+                "file_version_id": question["file_version_id"],
+                "field": question["field"],
+                "expected_question_fingerprint": question["fingerprint"],
+                "value": True,
+            },
+        )
+        assert receipt["results"][0]["status"] == "PASS"
 
-        def settled(revision: int, item_key: str) -> None:
-            """A person confirms the original fact a clause could not be decided on, and the clause is met."""
-            result = {"item_key": item_key, "status": "PASS", "suggestions": [], "confirmed_by": "SQE", "confirmed_at": "2026-12-14T00:00:00+00:00", "sources": []}
-            with space.seed._conn() as conn:
-                (creator,) = conn.execute("SELECT created_by FROM product.audit_rounds WHERE id = %s", (round_id,)).fetchone()
-                conn.execute(
-                    """INSERT INTO product.original_fact_answers (operation_id, tenant_id, round_id, file_version_id, field, revision, request, answer, receipt, answered_by)
-                       VALUES (%s, %s, %s, %s, %s, %s, '{}', '{}', %s, %s)""",
-                    (uuid.uuid4(), space.tenant_id, round_id, item_key.split(":")[0], f"签字{revision}", revision, Jsonb({"results": [result]}), creator),
-                )
-
-        def numbered(content: dict) -> list[tuple]:
-            return [(check["number"], check["location"], check["check"]) for check in content["checks"]]
-
-        completed = package()
-        with space.seed._conn() as conn:
-            undecided = [key for (key,) in conn.execute("SELECT item_key FROM product.findings WHERE round_id = %s AND status = 'UNABLE' ORDER BY item_key", (round_id,)).fetchall()]
-        assert len(undecided) >= 2 and len(completed["checks"]) >= 2
-        settled(1, undecided[0])
-        # No opinion frozen yet: no fact counts, as in the files' reports frozen at completion.
-        before = made_now()
-        assert numbered(before) == numbered(completed) and before["counts"] == completed["counts"]
-        # The opinion is frozen with the one answer known then; a later answer counts in neither.
         space.write_all()
-        _status, payload, _ = space.job(round_id, meego_writebacks.RESULT)
-        assert payload["opinion"]["answers"] == {"round": 1}
-        settled(2, undecided[1])
-        with space.seed._conn() as conn:
-            assert len(confirmed_results(conn, round_id)) == 2
-        later = made_now()
-        sheet = sheet_from_json(payload["sheet"])
-        assert numbered(later) == [(check.number, check.location, check.check) for check in sheet.checks]
-        assert len(later["checks"]) == len(completed["checks"]) - 1 and later["counts"]["checks"] == len(sheet.checks)
-        assert later["conclusion"] == payload["opinion"]["conclusion"]
-        # Its report says its numbers follow the work item's opinion: the round came from one (server3-2).
-        with space.api._conn() as conn, patch("product.package_report.build_package_input", wraps=build_package_input) as built:
-            package_reports.package_input(space.api, conn, space.tenant_id, round_id, backfilled=True)
-        assert built.call_args.kwargs["meego"] is True
+        shown = space.summary()
+        assert shown["audit_conclusion"] == "待审核" and shown["pending"] == 1
+        assert space.host.values["field_ppap"] == output_bindings()["conclusion"]["options"]["UNKNOWN"]
+        (check,) = original["checks"]
+        (delivered,) = [row for group in space.items(round_id)["check_groups"] for row in group["rows"]]
+        assert all(delivered[key] == check[key] for key in ("number", "check", "location"))
+        assert check["number"] in space.host.values["field_checks"]
+        assert package() == original and space.charged() == charges
+
+        # A package produced on demand after the reply must still agree with the original.
+        with space.api._conn() as conn:
+            later = package_reports.package_input(space.api, conn, space.tenant_id, round_id, backfilled=True)
+        assert later["meego"] and later["backfilled"]
+        assert later["checks"] == original["checks"] and later["conclusion"] == original["conclusion"]
 
 
 def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fields_are_not_read_or_charged(auth_store_factory, monkeypatch):

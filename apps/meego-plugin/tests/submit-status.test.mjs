@@ -153,18 +153,16 @@ test('contract coverage replaces the per-file quote for initial and replacement 
   }
 });
 
-test('missing native inputs prevent audit, but a pending C-class audit only blocks node completion', () => {
-  const value = summary({ completion: { state: 'blocked', message: '待审核' } });
-  assert.ok(show(value).action?.primary);
-  assert.equal(show({ ...value, required_missing: ['工程更改'], can_submit: false }).action?.reload, true);
-  assert.equal(show({ ...value, completion: { state: 'unknown', message: '未确认分级' } }).action?.primary, true);
-});
-
-test('unreadable inputs are never described as missing files or a ready replacement', () => {
-  for (const code of ['node_input_unknown', 'basis_unavailable']) {
-    const output = show(summary({ can_submit: false, block: { code, message: '暂时无法读取。' }, materials: { changed: true, count: 0 } }));
+test('an unreadable selection offers refresh without a submission or an old result', () => {
+  for (const code of ['meego_unavailable', 'meego_unreadable', 'audit_fields_unavailable']) {
+    const output = show(summary({
+      can_submit: false, block: { code, message: '暂时无法读取。' }, materials: { changed: null, count: 0 },
+      round, audit_conclusion: '符合', items_round: round.id,
+    }));
     assert.equal(output.text, '暂时无法读取。');
     assert.ok(output.action?.reload);
+    assert.equal(output.tag, null);
+    assert.equal(output.showItems, false);
   }
 });
 

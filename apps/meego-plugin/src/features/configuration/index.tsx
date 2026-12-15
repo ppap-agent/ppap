@@ -7,7 +7,7 @@ import { toast } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { PpapError, refused, replyError, say } from '../../shared/ppap';
 import { edit, emptySettings, problem, same, sameInputs, sameScope, type Plan, type Scope, type Settings } from './settings';
-import { Choice, Destinations, Mappings, HandoffSetup } from './Mappings';
+import { Choice, Destinations, Mappings } from './Mappings';
 import './style.css';
 
 type Target = { work_item_type_key?: string; scope?: Scope };
@@ -189,7 +189,6 @@ function Configuration() {
       {props && <>
         <Mappings {...props} />
         <Destinations {...props} />
-        {node && <HandoffSetup {...props} />}
       </>}
     </>}
     <div className="configuration-actions">

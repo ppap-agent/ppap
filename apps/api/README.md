@@ -36,19 +36,18 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 ### 插件接口
 
 - `POST /integrations/meego/configuration` 每次用新授权码鉴权。用 `operation` 区分 `read`、`save` 和 `disable`。管理员明确选择工作项表单或流程模板中的资料节点，绑定标准、送审及比对原件、结论选项、意见、核对项和可选的逐栏反馈。该接口只读飞书字段目录，保存和停用仅变更 PPAP 绑定。保存与停用须带 `expected_revision`，首次为 0。完整定义见[插件契约](../meego-plugin/README.md)。
-- 工作项接口位于 `/integrations/meego/work-items/{空间}/{类型}/{工作项}/`。 `GET …/summary` 返回当前附件范围、用点上限、提交、轮次、写回及可用操作。 `block` 给出不能提交的原因。`annual` 表示总包覆盖，`required_missing` 仅列本人可补齐的必填项。本人可见的附件格式提示与必填缺项可同时出现。`report_pending` 仅在本人可读的本轮整包报告仍生成时为真，下载入口以 `report_available` 为准。`completion` 表示附加递交条件，与能否送审相互独立。当前结论来自审核内核及获准的工作项复核结果。摘要返回标准和可监听的字段键，不含核对项原文。
+- 工作项接口位于 `/integrations/meego/work-items/{空间}/{类型}/{工作项}/`。 `GET …/summary` 返回当前附件范围、用点上限、提交、轮次、写回及可用操作。 `block` 给出不能提交的原因。`annual` 表示总包覆盖。`report_pending` 仅在本人可读的本轮整包报告仍生成时为真，下载入口以 `report_available` 为准。当前结论来自本轮审核内核。摘要返回标准和可监听的字段键，不含核对项原文。
 - `POST …/submissions` 接收 `request_id` 和 `expected_basis`，后者使用摘要返回的 `submission_basis`。依据变化返回 409。回执不明时用 `GET …/submissions/{request_id}` 读回原请求。 `audit_points` 是按所列被审附件数计算的上限，正式受理按冻结后去重的文件数计点。
 - `GET …/items?round_id=…` 从当前轮次的有效投影返回按原件分组的整改明细，保留编号、依据、定位和交叉引用。轮次以摘要的 `items_round` 为准。无法核实本人仍可读取原件和比对资料时，隐藏结论、计数及明细。核对项要求本人可读本轮已写入的原生栏，内容吻合时返回结构化分组，人工修改后只返回可见原文。
 - `GET …/report?round_id=…` 仅交付本工作项、当前依据及结果对应的冻结整包 PDF。报告包含核对项时重新验证本人能读取本轮写回内容。报告不含后续复核，不能作为原生流转许可。
-- `GET …/review?round_id=…` 和 `POST …/review` 要求当前工作项绑定角色、原件和核对项权限。写入指定本轮、原件、问题指纹、预期修订、答复、理由及 `operation_id`。复用内核复算，记录证据和办理人，按修订重投有效结果，保留原判。
 - `/integrations/meego/spaces/{空间}/approvals` 读写批准计划。批准和撤回需要本人签字。计划显示企业可用点数、批准上限、已用量、待受理提交和待处理写回。批准响应的 `settled` 记录本次覆盖的等待请求的处理结果。
 
 ### 写回和作废
 
 - API 进程从 `engine.jobs` 执行 `meego_writeback`。轮次受理时清除旧结论，标记审核中。完成时分别写意见、核对项和结论。审核未完成时写明重提要求，结论留空。用已记录的写入前值保护审核期间由他人设置的结论。只有最新轮次可以写入。提交时冻结配置和原件。更换输出后暂停交付，管理员在保存时显式设置 `confirm_delivery` 才能向新目标补写仍有效的结果，不另发起审核。
-- 意见与核对项来自同一份已保存的 `opinion_sheet.Sheet`。`payload.sheet` 保存条目，`payload.opinion` 保存结论和计数。复核后的明细和重投采用对应修订的有效结果。富文本省略长内容时标明未列数量。明确对应单份原件的整改意见可以写入该附件栏旁的专用字段。
+- 意见与核对项来自同一份已保存的 `opinion_sheet.Sheet`。`payload.sheet` 保存条目，`payload.opinion` 保存结论和计数。富文本省略长内容时标明未列数量。明确对应单份原件的整改意见可以写入该附件栏旁的专用字段。
 - 写回按轮次、步骤和写入人使用 `X-IDEM-UUID`。按批准人和已核实空间管理员的顺序尝试。保存绑定的管理员可承担总包首次写回。平台明确拒绝个人权限时可换人，拒绝参数时记录失败。回执未知时先读回。管理员可以从批准计划继续待处理的写回。
-- `POST /integrations/meego/events` 接收字段变更（1009），用插件 ID、`request_time` 和 `PPAP_MEEGO_EVENT_TOKENS` 对应 token 的 SHA-256 验签，时间窗口为 20 分钟。字段事件按插件和 `idempotent_key` 去重，保留三天。字段事件只定位工作项，摘要读取也可安排复核。完成节点拦截（2001）每次重读当前依据，不复用上次放行结果。参见[节点启用条件](../meego-plugin/README.md#在供应商节点送审)。 [验签说明](https://project.feishu.cn/b/helpcenter/1p8d7djs/kztn7qno)
+- `POST /integrations/meego/events` 接收字段变更（1009），用插件 ID、`request_time` 和 `PPAP_MEEGO_EVENT_TOKENS` 对应 token 的 SHA-256 验签，时间窗口为 20 分钟。字段事件按插件和 `idempotent_key` 去重，保留三天。字段事件只定位工作项，摘要读取也可安排资料重查。 [验签说明](https://project.feishu.cn/b/helpcenter/1p8d7djs/kztn7qno)
 - 作废以实际读回为准，比较已选标准、附件身份、栏位、类型和用途，包括比对资料。确认依据变化后清空结论，在意见和核对项中标明重提要求。部分权限下的读回不足以证明资料变更。原轮次保留，只有新的明确提交可以重新受理和计点。 [业务约束](../../docs/adr/0003-meego-agent-driven-ppap-flow.md)
 
 ## MCP

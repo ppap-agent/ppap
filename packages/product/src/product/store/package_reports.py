@@ -22,7 +22,7 @@ from product.checker_verification import frozen_checker_verification
 from product.customers import type_code
 from product.identity import Principal
 from product.logs import emit
-from product.store.meego_writebacks import labeled_files, opinion_answers, submitted_materials, work_item_rounds
+from product.store.meego_writebacks import labeled_files, submitted_materials, work_item_rounds
 
 KIND = "package_report_pdf"
 # A round's frozen report PDFs: each file's and the package's.
@@ -218,7 +218,6 @@ def package_input(store, conn, tenant_id: str, round_id: str, *, backfilled: boo
     only what both the Worker and the API may read; raises when the content cannot be built. `backfilled`: built after
     the round's completion transaction, which froze its file reports."""
     from product.package_report import build_package_input
-    from product.store.fact_answers import confirmed_results
 
     head = conn.execute(
         """SELECT r.source_draft_id, r.case_context, r.execution, r.result_attempt, r.coverage, r.created_at,
@@ -230,9 +229,6 @@ def package_input(store, conn, tenant_id: str, round_id: str, *, backfilled: boo
     task_id, context, execution, attempt, coverage, created_at, day, sequence, predecessor, customer, revision = head
     task_id = str(task_id)
     round, ended_at = frozen_round(conn, round_id, execution, attempt, coverage)
-    # The original facts the round's Feishu Project opinion was frozen with (`meego_writebacks._bundle`), so both give
-    # the same items the same numbers; none for a round without one, as its files' reports froze it at completion.
-    round["fact_results"] = confirmed_results(conn, round_id, answers=opinion_answers(conn, round_id))
     analysis = store._frozen_analysis(conn, task_id, revision)
     files = frozen_files(conn, tenant_id, round_id, task_id, analysis)
     # A file audited against a rule is of that rule's type; a comparison document is of the type recognition gave it,

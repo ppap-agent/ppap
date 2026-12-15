@@ -47,19 +47,6 @@ class _Ended(Exception):
     """The submission ended without being accepted; the reason is recorded."""
 
 
-def _checked_materials(client: MeegoClient, user_key: str, item: WorkItemRef, contract: dict) -> dict:
-    current, listed = submissions.read_bound(client, user_key, item, submissions.bindings(contract))
-    if listed.get("basis_unavailable"):
-        raise ValueError("basis_unavailable")
-    if listed.get("required_unknown"):
-        raise ValueError("node_input_unknown")
-    if listed.get("required_missing"):
-        raise ValueError("node_input_missing")
-    if current["scope"] != contract["scope"]:
-        raise ValueError("meego_material_changed")
-    return listed
-
-
 def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[Mapping], settings: Callable[[], dict]) -> Callable[[str, set[str]], None]:
     """Re-read all source identities, types and roles under the submitting person's rights before charging."""
 
@@ -70,7 +57,7 @@ def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[
         except ValueError:
             raise ValueError("meego_material_unavailable") from None
         try:
-            listed = _checked_materials(client, user_key, item, chosen)
+            listed = submissions.read_bound(client, user_key, item, chosen)
         except MeegoError as exc:
             if exc.unknown or exc.code not in NO_ACCESS:
                 raise
@@ -217,7 +204,7 @@ class SubmissionPreparer:
         if not contract:
             raise ValueError("submission_changed")
         chosen = submissions.space_settings(self.store, space, item.work_item_type_key, contract["scope"].get("template_id", ""))
-        if not chosen or chosen != submissions.bindings(contract):
+        if chosen != contract:
             raise ValueError("submission_changed")
         return contract
 
@@ -233,15 +220,9 @@ class SubmissionPreparer:
         if files is None:
             try:
                 chosen = self._settings(row)
-                bound = submissions.bound_fields(chosen)
             except ValueError as exc:
                 self._end(sid, str(exc))
-            if not bound:
-                self._end(sid, "no_bound_fields")
-            try:
-                listed = _checked_materials(client, user_key, item, chosen)
-            except ValueError as exc:
-                self._end(sid, str(exc))
+            listed = submissions.read_bound(client, user_key, item, chosen)
             if not listed["audit_fields_available"]:
                 self._end(sid, "audit_fields_unavailable")
             if not listed["bound_field_keys"]:

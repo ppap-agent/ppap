@@ -145,12 +145,10 @@ def test_original_answer_persists_without_new_round_or_model_call(auth_store_fac
     assert reopened.read_fact_answers(alice, rid)["answers"] == [receipt["answer"]]
     assert reopened.get_round(rid) == original
     # The task view reads the confirmed result per clause; the machine finding stays UNABLE.
-    from product.store.fact_answers import answer_count, confirmed_results
+    from product.store.fact_answers import confirmed_results
 
     with store._conn() as conn:
         assert {key: result["status"] for key, result in confirmed_results(conn, rid).items()} == {"R1": "PASS"}
-        # Counted as they stood before the answer (as a Feishu Project opinion sheet keeps them), the result is unchanged.
-        assert answer_count(conn, rid) == 1 and confirmed_results(conn, rid, answers=0) == {}
     exported = reopened.export_fact_answers(alice, rid)
     assert [item["status"] for item in exported["machine_findings"]] == ["UNABLE", "PASS"]
     assert exported["training_eligible"] is False
@@ -230,14 +228,17 @@ def test_only_the_answer_used_by_the_frozen_condition_owns_the_result(auth_store
 
     store, api, alice, rid, _, _ = prepare_fact_round(auth_store_factory, tmp_path, monkeypatch, note=True)
     fields = [("note", "见原件备注"), ("visual.sop", True)]
-    receipts = {field: api.apply_fact_answer(alice, rid, answer_request(api, alice, rid, value, field=field)) for field, value in (fields if note_first else reversed(fields))}
+    receipts = {}
+    for field, value in fields if note_first else reversed(fields):
+        receipts[field] = api.apply_fact_answer(alice, rid, answer_request(api, alice, rid, value, field=field))
+        with store._conn() as conn:
+            assert set(confirmed_results(conn, rid)) == ({"R1"} if "visual.sop" in receipts else set())
     assert receipts["note"]["results"] == []
     (result,) = receipts["visual.sop"]["results"]
     assert result["answer_ids"] == [receipts["visual.sop"]["operation_id"]]
     assert result["confirmed_at"] == receipts["visual.sop"]["answer"]["answered_at"]
     assert [source["field"] for source in result["sources"]] == ["visual.sop"]
     with store._conn() as conn:
-        assert confirmed_results(conn, rid, answers=1) == ({} if note_first else {"R1": result})
         assert confirmed_results(conn, rid) == {"R1": result}
 
 

@@ -20,7 +20,6 @@ from product.files import FileVersion
 from product.identity import PROVIDER_MEEGO, Principal
 from product.meego import MeegoClient, MeegoError, WorkItemRef, sources_visible
 from product.meego_feedback import attachment_names, identify_originals
-from product.meego_node import node_inputs, output_keys
 from product.meego_writeback import basis_key
 from product.store.meego_approvals import Space, close_other_drafts, in_flight, lock_space
 from product.store.meego_writebacks import (
@@ -36,6 +35,7 @@ from product.store.meego_writebacks import (
 )
 
 KIND = "meego_submission"
+OUTPUT_KEYS = ("conclusion", "opinion", "checks", "feedback")
 # A submission still preparing after this long is ended: something it waits for is not coming.
 PREPARATION_LIMIT = timedelta(hours=6)
 # What a submission keeps of each file it read (``meego_submissions.materials``).
@@ -46,9 +46,6 @@ MATERIAL_KEYS = ("field_key", "field_name", "uid", "name", "type_code", "referen
 REASONS = {
     "meego_contract_inactive": "当前没有生效的年度总包，请联系管理员确认。不会自动按次扣点。",
     "meego_contract_changed": "送审费用依据已变化，本次未受理。请核对后重新提交。",
-    "node_input_missing": "请在节点表单补齐必填资料并保存。",
-    "node_input_unknown": "暂时无法确认本节点的必填资料，请保存后刷新或联系空间管理员核对权限。",
-    "basis_unavailable": "无法确认零件号或审核范围，请核对上游信息及读取权限。",
     "meego_space_not_configured": "请联系空间管理员为这类工作项配置 PPAP 审核。",
     "no_bound_fields": "空间管理员还没有选定从哪些栏读文件，请联系空间管理员。",
     "audit_fields_unavailable": "审核所需的附件栏当前不可用，请联系空间管理员核对附件栏映射。",
@@ -154,7 +151,7 @@ def _space_settings(conn, space: Space, type_key: str, template_id: str = "") ->
         "customer": cfg["customer"],
         "scope": _scope(template_id, cfg["node_id"]),
         "revision": cfg["revision"],
-        "outputs": cfg["outputs"],
+        "outputs": {key: cfg["outputs"][key] for key in OUTPUT_KEYS},
         "type_fields": _ordered(cfg["customer"], [row for row in rows if row["field_key"] is not None]),
     }
 
@@ -163,12 +160,6 @@ def space_settings(product, space: Space, type_key: str, template_id: str = "") 
     """An exact lookup. Unknown templates never inherit work-item bindings."""
     with product._conn() as conn:
         return _space_settings(conn, space, type_key, template_id)
-
-
-def bound_fields(settings: Mapping | None) -> dict[str, dict]:
-    """The fields a space's settings bind, as ``MeegoClient.work_item_files`` takes them: ``{field_key: {"type_code",
-    "reference"}}`` in the order they are read. Empty without settings."""
-    return bound_of((settings or {}).get("type_fields") or [])
 
 
 def configured_scopes(product, space: Space, type_key: str) -> list[dict]:
@@ -187,7 +178,7 @@ def _identifier(value: object) -> bool:
 
 
 def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]) -> None:
-    if not isinstance(outputs, dict) or (set(outputs) - {"handoff"}) != {"conclusion", "opinion", "checks", "feedback"}:
+    if not isinstance(outputs, dict) or set(outputs) != set(OUTPUT_KEYS):
         raise SettingsRefused("invalid_space_settings", _INVALID)
     conclusion, feedback = outputs["conclusion"], outputs["feedback"]
     if not isinstance(conclusion, dict) or set(conclusion) != {"field_key", "options"} or not isinstance(feedback, dict):
@@ -209,23 +200,6 @@ def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]
         raise SettingsRefused("invalid_output_field", "结果字段已停用、已删除或类型不符，请重新选择。")
     if len(set(options.values())) != 3 or set(options.values()) - {o["key"] for o in choice.get("options", [])}:
         raise SettingsRefused("invalid_conclusion_options", "请为三种审核结论分别选择不同的有效选项。")
-
-
-def _check_handoff(outputs: dict, node: str | None, choices: Sequence[Mapping], basis_catalog: Sequence[Mapping]) -> None:
-    if "handoff" not in outputs:
-        return
-    policy = outputs["handoff"]
-    if not node or not isinstance(policy, dict) or set(policy) != {"class_field", "class_options", "basis_fields", "sqe_role"}:
-        raise SettingsRefused("invalid_space_settings", "请在递交节点配置分级和复核角色。")
-    key, options, inputs = policy["class_field"], policy["class_options"], policy["basis_fields"]
-    if not _identifier(key) or not _identifier(policy["sqe_role"]) or key in output_keys(outputs):
-        raise SettingsRefused("invalid_space_settings", "请独立指定上游分级字段和工作项复核角色。")
-    available = {o["key"] for f in choices if f["field_key"] == key and f["type"] == "select" for o in f["options"]}
-    if not isinstance(options, dict) or set(options) != {"A", "B", "C"} or not all(_identifier(v) for v in options.values()) or len(set(options.values())) != 3 or set(options.values()) - available:
-        raise SettingsRefused("invalid_space_settings", "请给三种分级分别绑定不同的有效选项。")
-    allowed = {f["key"] for f in basis_catalog} - output_keys(outputs) - {key}
-    if not isinstance(inputs, list) or not inputs or not all(_identifier(v) and v in allowed for v in inputs) or len(inputs) != len(set(inputs)):
-        raise SettingsRefused("invalid_space_settings", "请选择零件号和影响审核范围的字段，不能重复使用分级或输出字段。")
 
 
 def _checked_settings(settings: object, catalog: Sequence[Mapping], output_catalog: Sequence[Mapping]) -> tuple[str, list[dict], dict]:
@@ -274,7 +248,6 @@ def save_space_settings(
     scope: dict,
     expected_revision: int,
     confirm_delivery: bool = False,
-    basis_catalog: Sequence[Mapping] = (),
 ) -> dict | None:
     """Serialize scope changes, revision checks and the delivery recheck in one transaction."""
     if principal.provider != PROVIDER_MEEGO or principal.tenant_id != space.tenant_id:
@@ -302,12 +275,6 @@ def save_space_settings(
             )
         else:
             customer, rows, outputs = _checked_settings(settings, catalog, output_catalog)
-            _check_handoff(outputs, node, output_catalog, basis_catalog)
-            if current and (previous := current["outputs"].get("handoff")) and (policy := outputs.get("handoff")):
-                # Only the first field identifies the part. Keep the frozen order for equivalent selections.
-                old, new = previous["basis_fields"], policy["basis_fields"]
-                if old[0] == new[0] and set(old[1:]) == set(new[1:]):
-                    outputs = {**outputs, "handoff": {**policy, "basis_fields": old}}
             if conn.execute(
                 """SELECT 1 FROM product.meego_space_settings
                    WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s AND work_item_type_key = %s
@@ -338,20 +305,14 @@ def save_space_settings(
         saved = _space_settings(conn, space, type_key, template)
         confirmation = None
         if confirm_delivery:
-            if (
-                confirm_delivery is not True
-                or not saved
-                or not current
-                or saved["outputs"].get("handoff") != current["outputs"].get("handoff")
-                or any(saved[key] != current[key] for key in ("scope", "customer", "type_fields"))
-            ):
+            if confirm_delivery is not True or not saved or not current or any(saved[key] != current[key] for key in ("scope", "customer", "type_fields")):
                 raise SettingsRefused("invalid_space_settings", "仅可为相同范围、标准和资料用途补写结果。")
             confirmation = {"revision": saved["revision"], "outputs": saved["outputs"], "confirmed_by": str(principal.user_id)}
         queue_settings_changed(conn, space, type_key, template, confirmation)
         return saved
 
 
-def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, user_key: str, *, required: bool = False) -> tuple[dict | None, dict]:
+def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, user_key: str) -> tuple[dict | None, dict]:
     """Resolve the actual template as the viewer, never from a control's location or request."""
     kind = item.work_item_type_key
     scopes = configured_scopes(product, space, kind)
@@ -362,24 +323,12 @@ def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, 
     template = str(row["template_id"]) if workflow else ""
     chosen = space_settings(product, space, kind, template) if scopes else None
     if chosen is None:
-        return None, {"name": "", "files": [], "visible_sources": set(), "bound_field_keys": [], "watch_field_keys": [], "others": [], "ended": False, "audit_fields_available": False}
-    return read_bound(client, user_key, item, chosen, row=row, required=required)
+        return None, {"name": "", "files": [], "visible_sources": set(), "bound_field_keys": [], "others": [], "ended": False, "audit_fields_available": False}
+    return chosen, read_bound(client, user_key, item, chosen, row=row)
 
 
-def read_bound(client: MeegoClient, user_key: str, item: WorkItemRef, chosen: dict, *, row: dict | None = None, required: bool = True) -> tuple[dict, dict]:
-    scope = chosen["scope"]
-    if row is None:
-        row = client.work_item_row(user_key, item, workflow=scope["kind"] == "node")
-    listed = client.work_item_files(user_key, item, bound_fields(chosen), scope=scope, row=row)
-    if scope["kind"] == "node":
-        actual = node_inputs(client, user_key, item, chosen, row, listed, required=required)
-        chosen = {**chosen, "scope": actual}
-    return chosen, listed
-
-
-def bindings(contract: dict) -> dict:
-    """Compare the configuration separately from the work item's frozen input values."""
-    return {**contract, "scope": {key: value for key, value in contract["scope"].items() if key != "basis_digest"}}
+def read_bound(client: MeegoClient, user_key: str, item: WorkItemRef, chosen: dict, *, row: dict | None = None) -> dict:
+    return client.work_item_files(user_key, item, bound_of(chosen["type_fields"]), scope=chosen["scope"], row=row)
 
 
 # Submissions -------------------------------------------------------------------
@@ -434,7 +383,7 @@ def submit(
                 raise ValueError("idempotency_conflict")
             return public(conn, product, known, visible), False
         kind = WorkItemRef.parse(object_ref).work_item_type_key
-        if _space_settings(conn, space, kind, settings["scope"].get("template_id", "")) != bindings(settings):
+        if _space_settings(conn, space, kind, settings["scope"].get("template_id", "")) != settings:
             raise ValueError("submission_changed")
         if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s OR id = %s", (request_id, _job_id(request_id))).fetchone():
             raise ValueError("idempotency_conflict")
