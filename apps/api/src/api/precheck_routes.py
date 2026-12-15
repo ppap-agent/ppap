@@ -26,6 +26,8 @@ class PrecheckFinding(TypedDict):
     action: str
     responsibility: str
     scope: Literal["file", "content"]
+    action_kind: NotRequired[Literal["complete_field", "verify", "supply"]]
+    mismatch_file_version_id: NotRequired[str]
 
 
 class PrecheckSourceMismatch(TypedDict):
@@ -40,21 +42,6 @@ class PrecheckSourceMismatch(TypedDict):
     found_filename: str
 
 
-class PrecheckMissingPeer(TypedDict):
-    """S04: the peer this file is compared against is not in the batch."""
-
-    document: str
-    document_type: str
-    part_number: NotRequired[str]
-
-
-class PrecheckCoverage(TypedDict):
-    """S06: `judged` of the `total` criteria the precheck should decide for this file."""
-
-    judged: int
-    total: int
-
-
 class PrecheckStatus(TypedDict):
     code: str
     scope: NotRequired[str]
@@ -62,8 +49,6 @@ class PrecheckStatus(TypedDict):
     filename: str
     note: str
     source_mismatch: NotRequired[PrecheckSourceMismatch]
-    missing: NotRequired[PrecheckMissingPeer]
-    coverage: NotRequired[PrecheckCoverage]
 
 
 class PrecheckCriterion(TypedDict):
@@ -104,7 +89,7 @@ class AuditTaskPrecheck(TypedDict):
     blocks: list[PrecheckFinding]
     warnings: list[PrecheckFinding]
     statuses: list[PrecheckStatus]
-    # Number of clauses deferred to formal audit. Old snapshots retain their original count.
+    # Number of clauses deferred to formal audit.
     unreviewed: int
     counts: PrecheckCounts
     # When this precheck was made: the acceptance freeze once accepted, else now (IXD §3.17 P11 生成时间).

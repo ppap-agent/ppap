@@ -24,7 +24,6 @@ from documents.audit_pdf import file_summary
 from product.customers import RegisteredCustomer, by_key, customer_name, input_type, type_names
 from product.files import original_filename
 from product.opinion_sheet import SUPPLIER_ACTIONS, Check, Row, project_round
-from product.precheck_snapshot import file_warnings
 from product.store.task_view import report_eligible, round_file_audits
 
 VERSION = 1
@@ -41,7 +40,7 @@ FAILED = "未取得完整结果"
 # A file the round made no report for, though its results would have one today (#385 content3-1).
 NOT_MADE = "这一轮结束时没有为它生成单份报告。"
 # What a file report's chapter one says of its file (``file_summary``).
-FIGURES = ("conclusion", "rating", "ng", "pending", "warnings")
+FIGURES = ("conclusion", "rating", "ng", "pending")
 
 
 def _type_name(registered: RegisteredCustomer | None, code: str | None) -> str | None:
@@ -175,7 +174,6 @@ def build_package_input(
     audited_at: str,
     excluded_files: list[dict],
     recognition: dict[str, dict],
-    precheck: dict | None,
     type_codes: dict[str, str | None],
     previous: dict | None,
     file_reports: dict[str, dict],
@@ -189,7 +187,7 @@ def build_package_input(
     otherwise (as its file reports); ``files`` the task's file rows in draft
     order, reference files included, as the round's opinion reads them (``file``, ``match`` and, for a Feishu Project
     round, the attachment's ``display_name``); ``customer`` the chosen rule set's key; ``round_number`` the number its
-    items carry; ``recognition`` each file's frozen recognition; ``precheck`` the round's frozen precheck snapshot;
+    items carry; ``recognition`` each file's frozen recognition;
     ``type_codes`` each input's type code; ``previous`` the ``package_summary`` of the round it re-audits;
     ``file_reports`` each audited file the round's result attempt has a report job for, by file version, with the
     figures that job's frozen content gives (``file_summary`` of its ``report_input``); ``meego`` whether the round
@@ -215,34 +213,19 @@ def build_package_input(
 
     listed: list[dict] = []
     no_result: list[dict] = []
-    warnings: list[dict] = []
     for fid in targets:
-        # A round that did not run to its end lists nothing to fix, as its opinion: not even the precheck's warnings.
-        file_own = [] if incomplete else file_warnings(precheck, fid)
-        for warning in file_own:
-            warnings.append(
-                {
-                    "number": warning.get("number") or f"W-{len(warnings) + 1:02d}",
-                    "file": names[fid],
-                    "code": warning["code"],
-                    "title": warning["title"],
-                    "problem": warning["problem"],
-                    "action": str(warning.get("action") or "").strip(),
-                    "location": warning["location"],
-                }
-            )
         audit = audits.get(fid)
         facts = False
         if incomplete:
-            figures: dict = {"conclusion": INCOMPLETE, "rating": None, "ng": None, "pending": None, "warnings": None}
+            figures: dict = {"conclusion": INCOMPLETE, "rating": None, "ng": None, "pending": None}
         elif audit:
-            figures = file_summary({"audit": audit, "precheck_warnings": file_own})
+            figures = file_summary({"audit": audit})
             facts = _settled_by_facts(audit)
             # As a round that did not run to its end: no 待审核 without the clauses it could not run (#385 content3-2).
             if audit["execution"] == "review_failed" and not figures["ng"]:
                 figures.update(conclusion=FAILED, rating=FAILED, ng=None, pending=None)
         else:
-            figures = {"conclusion": None, "rating": None, "ng": 0, "pending": 0, "warnings": len(file_own)}
+            figures = {"conclusion": None, "rating": None, "ng": 0, "pending": 0}
         # The report the round made, never one today's rules would make (#385 content3-1).
         made = file_reports.get(fid)
         if made is not None:
@@ -266,7 +249,6 @@ def build_package_input(
                 "rating": None,
                 "ng": 0,
                 "pending": 0,
-                "warnings": 0,
                 "facts": False,
                 "differs": False,
                 "report": {"filename": None, "reason": REFERENCE_REASON},
@@ -358,7 +340,7 @@ def build_package_input(
         "rule_group": customer_name(customer),
         "recognition": _identity(recognition, targets),
         "scope": {"targets": len(targets), "references": len(references)},
-        "counts": {"findings": len(findings), "fixes": fixes, "missing": len(missing_rows), "checks": len(sheet.checks), "warnings": len(warnings)},
+        "counts": {"findings": len(findings), "fixes": fixes, "missing": len(missing_rows), "checks": len(sheet.checks)},
         "missing": {
             "documents": [{"number": row.number, "problem": row.problem, "fix": row.fix} for row in missing_rows],
             "not_submitted": [{"name": str(item.get("name") or ""), "reason": str(item.get("reason") or "")} for item in excluded_files]
@@ -370,7 +352,6 @@ def build_package_input(
         "previous": previous,
         "files": listed,
         "findings": findings,
-        "warnings": warnings,
         "checks": [{"number": check.number, "file": check.file, "location": check.location, "check": check.check} for check in sheet.checks],
         "details": details,
     }

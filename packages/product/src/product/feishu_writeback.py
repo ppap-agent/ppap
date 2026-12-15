@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from audit.audits import ERR, EXEC_COMPLETED, FINDING_STATUSES, NA, NG, PASS, TARGET, UNABLE
 from audit.models import public_locator
-from documents.package_pdf import check_cells, conclusion_line, counts_line, file_cells, files_note, finding_cells, level_word, marks, missing_parts, previous_line, scope_line, warning_cells
+from documents.package_pdf import check_cells, conclusion_line, counts_line, file_cells, files_note, finding_cells, level_word, marks, missing_parts, previous_line, scope_line
 
 from product.customers import customer_name
 from product.feishu_drive import OPEN_API
@@ -616,13 +616,13 @@ def _package_blocks(round_body: dict, package: dict) -> list[dict]:
     rules = {item["file_version_id"]: (item.get("rule") or {}).get("title") for item in round_body["inputs"] if item.get("role") == TARGET}
     blocks.append(_heading2("逐文件结果"))
     for entry in package["files"]:
-        name, _type, conclusion, rating, ng, pending, warnings, report = file_cells(entry)
+        name, _type, conclusion, rating, ng, pending, report = file_cells(entry)
         named = name + (f"（{entry['type']}）" if entry["type"] else "")
         if entry["role"] != TARGET:
             blocks.append(_bullet(f"{named}：{report}"))
             continue
         rule = rules.get(entry["file_version_id"])
-        figures = f"结论 {conclusion}，总评 {rating}；不符合 {ng} 条，待审核 {pending} 项，预检警告 {warnings} 项" + "".join(f"（{mark}）" for mark in marks(entry))
+        figures = f"结论 {conclusion}，总评 {rating}；不符合 {ng} 条，待审核 {pending} 项" + "".join(f"（{mark}）" for mark in marks(entry))
         blocks.append(_bullet(f"{named}：{figures}；单份报告 {report}" + (f"；规则：{rule}" if rule else "")))
     blocks.append(_text(files_note(package)))
     blocks.extend([_heading2("问题简表"), _text(counts_line(package))])
@@ -630,14 +630,11 @@ def _package_blocks(round_body: dict, package: dict) -> list[dict]:
         # The supplier's items and the reviewer's checks are named apart, as the PDF's columns are.
         numbers = [f"{label} {value}" for label, value in (("整改项", fixes), ("待核对", checks)) if value != "—"]
         blocks.append(_bullet(f"{level} · {name} · {clause}：{problem}（{'，'.join([*numbers, f'谁处理：{who}'])}）"))
-    # A precheck warning by its own number, never as an item of the opinion (#385 content3-3).
-    for warning, (level, name, _clause, problem, _fixes, _checks, who) in zip(package["warnings"], warning_cells(package), strict=True):
-        blocks.append(_bullet(f"{level} · {name} · {warning['title']}：{problem}（预检警告 {warning['number']}，谁处理：{who}）"))
     blocks.append(_heading3(f"待核对项 · {len(package['checks'])} 项"))
     blocks.extend(_bullet(f"{number} · {name} · {place}：{check}") for number, name, place, check in check_cells(package))
-    details, precheck_warnings = package.get("details") or (), package.get("warnings") or ()
+    details = package.get("details") or ()
     blocks.append(_heading2("问题明细"))
-    if not details and not precheck_warnings:
+    if not details:
         blocks.append(_text("本轮没有需要整改的条款。"))
     for detail in details:
         blocks.append(_heading3(detail["file"] + (f"（{detail['type']}）" if detail.get("type") else "")))
@@ -655,11 +652,6 @@ def _package_blocks(round_body: dict, package: dict) -> list[dict]:
             if clause["checks"]:
                 blocks.append(_text(f"另需审核员核对：{'、'.join(clause['checks'])}（见待核对项）。"))
             blocks.append(_text(f"复验依据：{clause['recheck']}。"))
-    if precheck_warnings:
-        blocks.append(_heading3("预检警告"))
-        for row in precheck_warnings:
-            fix = f" → {row['action']}" if row["action"] else ""
-            blocks.append(_bullet(f"{row['number']} · {row['file']} · {row['location']}：{row['code']} · {row['title']}：{row['problem']}{fix}"))
     reviewed = [(name, number, row) for name, rows in _group_findings(round_body) for number, row in enumerate(rows, 1) if (row.get("review") or {}).get("judgment")]
     if reviewed:
         blocks.append(_heading2("人工复核记录"))

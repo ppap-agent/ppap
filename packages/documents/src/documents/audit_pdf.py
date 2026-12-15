@@ -118,18 +118,13 @@ def _pending(audit: dict) -> int:
     return sum(_code(check) in PENDING for check in audit["checks"])
 
 
-def _warnings(source: dict) -> list[dict]:
-    """The audited file's own precheck warnings; in the audit report they are C-class problems (PRD §2.11 四)."""
-    return list(source.get("precheck_warnings") or [])
-
-
 def _results(audit: dict) -> dict[str, int]:
     codes = [_code(check) for check in audit["checks"]]
     return {"PASS": codes.count("PASS"), "NG": codes.count("NG"), "待审核": sum(code in PENDING for code in codes), "不适用": codes.count("NA")}
 
 
 def _rating(source: dict) -> str:
-    """PRD §2.11 四 with the owner's ruling: an A / B or an unleveled NG fails; otherwise any C (warnings included)
+    """PRD §2.11 四 with the owner's ruling: an A / B or an unleveled NG fails; otherwise any C
     passes with conditions; no problem passes. 待审核 clauses are named beside it, never counted as PASS."""
     audit = source["audit"]
     levels, conclusion = _ng_levels(audit), _conclusion(audit)
@@ -137,14 +132,13 @@ def _rating(source: dict) -> str:
         return CONCLUSION.get(conclusion, conclusion)
     if any(level != "C" for level in levels):
         return "不通过"
-    return "有条件通过" if levels or _warnings(source) else "通过"
+    return "有条件通过" if levels else "通过"
 
 
 def file_summary(source: dict) -> dict:
     """Chapter one's figures of one audited file, as the report words them, all from the clauses' outcomes: its file
     conclusion and rating, its NGs (NG clauses, and one for results that name no clause), its 待审核 clauses (no
-    verdict or not covered; a technical error is neither) and its precheck warnings. ``source`` holds its ``audit`` and
-    ``precheck_warnings``. The package report counts every file with this."""
+    verdict or not covered; a technical error is neither). The package report counts every file with this."""
     audit = source["audit"]
     conclusion = _conclusion(audit)
     return {
@@ -152,7 +146,6 @@ def file_summary(source: dict) -> dict:
         "rating": _rating(source),
         "ng": len(_ng_levels(audit)),
         "pending": _pending(audit),
-        "warnings": len(_warnings(source)),
     }
 
 
@@ -229,14 +222,6 @@ def _ng_block(source: dict, number: int, check: dict) -> list:
     return [table, *([f"<p class='meta'>{'<br/>'.join(text(note) for note in notes if note)}</p>"] if any(notes) else [])]
 
 
-def _warning_block(number: str, warning: dict) -> Table:
-    code, title = warning["code"], warning["title"]
-    problem = f"{text(warning['problem'])}<br/>证据：{text(warning.get('evidence') or '(空)')}"
-    action = warning.get("action")
-    fix = text(action.strip()) if isinstance(action, str) and action.strip() else "—"
-    return Table(f"{number}　预检 {code} · {title}　C", ("问题", "怎么改", "位置"), [(problem, fix, breakable(warning["location"]))])
-
-
 def _cover(source: dict, checked_on: str) -> str:
     # The frozen recognition as the file wrote it; its customer is the file's, never the chosen rule set.
     recognition = source.get("recognition") or {}
@@ -254,18 +239,13 @@ def _cover(source: dict, checked_on: str) -> str:
     )
 
 
-def _problem_levels(source: dict) -> list[str | None]:
-    """The level of every problem: each NG (``_ng_levels``), then each precheck warning (C)."""
-    return _ng_levels(source["audit"]) + ["C"] * len(_warnings(source))
-
-
 def _summary(source: dict) -> list:
     audit = source["audit"]
     results = _results(audit)
-    levels = _problem_levels(source)
+    levels = _ng_levels(audit)
     note = _pending_note(source)
     figures = file_summary(source)
-    rating, conclusion, warnings = figures["rating"], figures["conclusion"], figures["warnings"]
+    rating, conclusion = figures["rating"], figures["conclusion"]
     unleveled = levels.count(None)
     stats = "　".join(f"{level} 类 {levels.count(level)} 项" for level in LEVELS) + (f"　未定级 {unleveled} 项" if unleveled else "")
     if not levels:
@@ -274,7 +254,7 @@ def _summary(source: dict) -> list:
         judgement = f"本文件发现 {len(levels)} 个问题，总评「{rating}」" + (f"；另 {results['待审核']} 项待审核，见第六章。" if note else "。")
     blocks = [
         f"<p>总评：<b>{_text(rating)}</b>{'　' + _text(note) if note else ''}　文件结论：<b>{_text(conclusion)}</b></p>"
-        f"<p>问题统计：{stats}；问题总数 {len(levels)} 项" + (f"（C 类含预检警告 {warnings} 项）" if warnings else "") + "。</p>"
+        f"<p>问题统计：{stats}；问题总数 {len(levels)} 项。</p>"
         f"<p>结果计数（共 {len(audit['checks'])} 项审核项）：" + "，".join(f"{label} {results[label]} 项" for label, _color in STAT_COLORS) + "。</p>",
         "<table><tr>" + "".join(f"<td style='text-align:center'>{label}<br/><b style='color:{color}; font-size:16pt'>{results[label]}</b></td>" for label, color in STAT_COLORS) + "</tr></table>",
         f"<p>{_text(judgement)}</p>",
@@ -322,11 +302,9 @@ def _overview(source: dict) -> list:
             [(str(len(audit["checks"])), *(str(results[label]) for label, _color in STAT_COLORS))],
         )
     ]
-    levels = _problem_levels(source)
+    levels = _ng_levels(audit)
     if levels:
         blocks.append(Table("表 3-2 问题严重程度", ("A 类", "B 类", "C 类", "未定级"), [tuple(str(levels.count(level)) for level in (*LEVELS, None))]))
-        if _warnings(source):
-            blocks.append(f"<p class='meta'>C 类含本文件的预检警告 {len(_warnings(source))} 项。</p>")
         if None in levels:
             blocks.append("<p class='meta'>未定级的不符合项按「不通过」计入总评。</p>")
     supplies = _report_supplies(source)
@@ -335,18 +313,13 @@ def _overview(source: dict) -> list:
 
 
 def _problems(source: dict, levels: set) -> list:
-    """One block per NG clause of these levels in clause order; in chapter five each precheck warning after them."""
+    """One block per NG clause of these levels in clause order."""
     blocks: list = [block for number, check in _failed(source["audit"]) if _level(check) in levels for block in _ng_block(source, number, check)]
-    if "C" in levels:
-        # A warning keeps its precheck number (W-01 …), apart from the clause numbers.
-        blocks += [_warning_block(warning.get("number") or f"W-{index:02d}", warning) for index, warning in enumerate(_warnings(source), 1)]
     named = "A · B 类" if "A" in levels else "C 类"
     if not blocks:
         return [f"<p>本次无{named}问题。</p>"]
     if None in levels and any(_level(check) is None for _number, check in _failed(source["audit"])):
         blocks.append("<p class='meta'>级别为「未定级」的不符合项尚未定级，列入本章，按「不通过」计入总评。</p>")
-    if "C" in levels and _warnings(source):
-        blocks.append("<p class='meta'>标为「预检」的是本文件在预检中的警告项，按 C 类计入。</p>")
     return blocks
 
 
@@ -394,15 +367,13 @@ def _ng_actions(source: dict, check: dict) -> list[tuple[dict, str]]:
 def _remediation_items(source: dict) -> list[dict]:
     """Every problem as a remediation point, ordered by priority and then by the clause order of the file.
 
-    One obligation is one point with all its bases. Precheck has its own input scope;
-    similar warning prose is not proof that it refers to the same obligation."""
+    One obligation is one point with all its bases."""
     items: list[dict] = []
     by_action: dict[tuple[str, ...], dict] = {}
 
-    def add(level, location: str, action: str, basis: str, self_check: str, identity: tuple[str, ...] | None = None, places: tuple[str, ...] = ()) -> None:
-        key = identity or ("at_location", location, action)
-        if (found := by_action.get(key)) is None:
-            found = by_action[key] = {"level": level, "location": location, "action": action, "basis": [], "self_check": [], "related": {}}
+    def add(level, location: str, action: str, basis: str, self_check: str, identity: tuple[str, ...], places: tuple[str, ...]) -> None:
+        if (found := by_action.get(identity)) is None:
+            found = by_action[identity] = {"level": level, "location": location, "action": action, "basis": [], "self_check": [], "related": {}}
             items.append(found)
         elif (*LEVELS, None).index(level) < (*LEVELS, None).index(found["level"]):
             found["level"] = level  # The shared point takes the most urgent level among its problems.
@@ -419,22 +390,16 @@ def _remediation_items(source: dict) -> list[dict]:
         for row, location in _ng_actions(source, check):
             self_check = {"complete_field": "已对照原件补齐并复核该项", "supply": label + "已满足", "verify": "已核对原件和条文要求，结论以复验为准"}[row["action_kind"]]
             add(_level(check), location, row["instruction"], label, self_check, tuple(row["obligation_key"]), (location,) if legacy_places is None else legacy_places)
-    for warning in _warnings(source):
-        basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
-        # For precheck, the upstream warning owns the action. Its problem
-        # text alone cannot authorize a different or historical recommendation.
-        if isinstance(recorded_action := warning.get("action"), str) and recorded_action.strip():
-            add("C", warning["location"], recorded_action.strip(), basis, self_check)
     order = (*LEVELS, None)
     return sorted(items, key=lambda item: order.index(item["level"]))
 
 
 def _remediation(source: dict) -> list:
     """PRD §2.11 六: 速览 first, then P1 → P2 → P3 with the five elements, then the self-check list.
-    Only frozen results and the file's precheck warnings: no rewritten advice, no model call."""
+    Uses the frozen audit results."""
     items = _remediation_items(source)
     if not items:
-        if _failed(source["audit"]) or _warnings(source):
+        if _failed(source["audit"]):
             return ["<p>仍有不符合项；现有证据未确定可具体指派的整改，请对照问题明细复核。</p>"]
         return ["<p>本次未发现问题项，无需整改。</p>"]
     marks = "①②③④⑤⑥⑦⑧⑨⑩"

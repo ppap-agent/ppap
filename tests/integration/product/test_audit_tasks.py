@@ -637,7 +637,7 @@ def test_acceptance_freezes_the_precheck_and_every_later_read_uses_it(warned_tas
     process_claimed(worker, worker.claim_job("precheck-audit"), "precheck-audit")
     report_job = worker.claim_job("precheck-pdf")
     assert report_job.kind == "report_pdf"
-    assert report_job.payload["report_input"]["precheck_warnings"] == []
+    assert "precheck_warnings" not in report_job.payload["report_input"]
     process_claimed(worker, report_job, "precheck-pdf")
     assert client.get(path).json()["files"][0]["audit"]["report"]["state"] == "ready"
 
@@ -650,11 +650,19 @@ def test_a_round_without_a_precheck_snapshot_still_gets_its_report(warned_task):
         conn.execute("UPDATE product.audit_rounds SET precheck = NULL WHERE source_draft_id = %s", (path.rsplit("/", 1)[1],))
     process_claimed(worker, worker.claim_job("legacy-audit"), "legacy-audit")
     report_job = worker.claim_job("legacy-pdf")
-    assert report_job.kind == "report_pdf" and report_job.payload["report_input"]["precheck_warnings"] == []
+    assert report_job.kind == "report_pdf" and "precheck_warnings" not in report_job.payload["report_input"]
     process_claimed(worker, report_job, "legacy-pdf")
     assert client.get(path).json()["files"][0]["audit"]["report"]["state"] == "ready"
-    # Its precheck page still reads the task as it stands.
+    # Its precheck page still reads the task as it stands, including when an older outline row is stored.
     assert client.get(path + "/precheck").status_code == 200
+    with migrator._conn() as conn:
+        conn.execute(
+            "UPDATE product.audit_rounds SET precheck = %s::jsonb WHERE source_draft_id = %s",
+            ('{"generated_at":"2026-01-01 00:00","precheck":{"outline_version":"older","unreviewed":[]}}', path.rsplit("/", 1)[1]),
+        )
+    fallback = client.get(path + "/precheck")
+    assert fallback.status_code == 200 and fallback.json()["outline_version"] == "clause-precheck v1"
+    assert client.get(path + "/precheck/report").status_code == 200
 
 
 @pytest.mark.parametrize("report_state", ["pending", "ready"])

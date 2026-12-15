@@ -1,6 +1,7 @@
 from hashlib import sha256
 from types import SimpleNamespace
 
+import pytest
 from product import precheck, precheck_snapshot
 
 
@@ -75,14 +76,20 @@ def test_precheck_reads_same_name_copies_through_the_principal(monkeypatch):
     assert snapshot["precheck"] == {"warnings": []} and snapshot["generated_at"]
 
 
-def test_file_warnings_are_the_audited_files_own_and_absent_without_a_snapshot():
-    snapshot = {"precheck": {"warnings": [{"file_version_id": "a", "code": "W02"}, {"file_version_id": "b", "code": "W01"}]}}
-    assert precheck_snapshot.file_warnings(snapshot, "a") == [{"file_version_id": "a", "code": "W02"}]
-    assert precheck_snapshot.file_warnings(None, "a") == []
-    snapshot["precheck"]["outline_version"] = "PPAP-00 v0.21"
-    assert precheck_snapshot.file_warnings(snapshot, "a") == [{"file_version_id": "a", "code": "W02"}]
-    snapshot["precheck"]["outline_version"] = "clause-precheck v1"
-    assert precheck_snapshot.file_warnings(snapshot, "a") == []
+def test_file_only_precheck_runs_admission_gates_without_running_content_checks(monkeypatch):
+    def run(*_args):
+        pytest.fail("file-only precheck ran clause checks")
+
+    monkeypatch.setattr(precheck, "run_zero_model_precheck", run)
+    precheck._CONTENT_CACHE.clear()
+    valid, invalid = row("a"), row("b")
+    invalid["file"]["original_filename"] = "损坏.xlsx"
+    invalid["validation"] = {"state": "invalid", "reasons": ["文件损坏"]}
+    store = Store({"a": b"x"})
+    task = {"customer_preference": "理想", "files": [valid, invalid]}
+    snapshot = precheck_snapshot.current_precheck(store, "alice", task, include_content=False)
+    assert [(block["code"], block["file_version_id"]) for block in snapshot["precheck"]["blocks"]] == [("B01", "b")]
+    assert not snapshot["precheck"]["warnings"] and store.reads == []
 
 
 def test_the_cover_customer_is_the_one_the_files_write_never_the_chosen_rule_set():

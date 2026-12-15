@@ -4947,16 +4947,6 @@ export interface components {
             /** Warn */
             warn: number;
         };
-        /**
-         * PrecheckCoverage
-         * @description S06: `judged` of the `total` criteria the precheck should decide for this file.
-         */
-        PrecheckCoverage: {
-            /** Judged */
-            judged: number;
-            /** Total */
-            total: number;
-        };
         /** PrecheckCriterion */
         PrecheckCriterion: {
             /** Code */
@@ -5000,6 +4990,11 @@ export interface components {
         PrecheckFinding: {
             /** Action */
             action: string;
+            /**
+             * Action Kind
+             * @enum {string}
+             */
+            action_kind?: "complete_field" | "verify" | "supply";
             /** Code */
             code: string;
             /** Evidence */
@@ -5015,6 +5010,8 @@ export interface components {
             level: "block" | "warn";
             /** Location */
             location: string;
+            /** Mismatch File Version Id */
+            mismatch_file_version_id?: string;
             /** Number */
             number: string;
             /** Problem */
@@ -5028,18 +5025,6 @@ export interface components {
             scope: "file" | "content";
             /** Title */
             title: string;
-        };
-        /**
-         * PrecheckMissingPeer
-         * @description S04: the peer this file is compared against is not in the batch.
-         */
-        PrecheckMissingPeer: {
-            /** Document */
-            document: string;
-            /** Document Type */
-            document_type: string;
-            /** Part Number */
-            part_number?: string;
         };
         /**
          * PrecheckSourceMismatch
@@ -5065,12 +5050,10 @@ export interface components {
         PrecheckStatus: {
             /** Code */
             code: string;
-            coverage?: components["schemas"]["PrecheckCoverage"];
             /** File Version Id */
             file_version_id: string;
             /** Filename */
             filename: string;
-            missing?: components["schemas"]["PrecheckMissingPeer"];
             /** Note */
             note: string;
             /** Scope */

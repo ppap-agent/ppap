@@ -191,19 +191,39 @@ def test_the_quote_is_what_confirming_starts_and_next_never_confirms_by_itself()
     assert view["result"]["summary"] == "已准备好：标准模式审核 1 份文件，预计扣 2 点。你同意后才会开始。"
 
 
-def test_a_precheck_finding_holds_the_start_only_when_the_file_itself_is_blocked():
-    state = w.apply(prepared("a", "b"), {"type": "audit_created"})
-    content = {"code": "B05", "level": "block", "scope": "content", "problem": "缺字段", "action": "补齐", "filename": "a", "file_version_id": "v-a", "number": "B-01"}
-    warning = {"code": "W01", "level": "warn", "scope": "file", "problem": "缺少同零件文件", "filename": "b", "file_version_id": "v-b", "number": "W-01"}
-    facts = {**checks(a="valid", b="valid"), "audit": audit(audit_row("a"), audit_row("b"))}
-    told = w.project(TASK, state, {**facts, "precheck": {"blocks": [content], "warnings": [warning]}})
-    # Neither holds the start, so neither is called a block; each is answered with more material the user gives (#349).
-    shown = [i for i in told["issues"] if i["code"] != "SOURCES"]
-    assert told["phase"] == "ready_to_confirm" and [(i["severity"], [a["id"] for a in i["allowed_actions"]]) for i in shown] == [("warning", ["add_source"]), ("info", ["add_source"])]
-    assert "正式审核" in shown[0]["impact"]
-    held = w.project(TASK, state, {**facts, "precheck": {"blocks": [{**content, "scope": "file"}], "warnings": []}})
-    (issue,) = [i for i in held["issues"] if i["code"] != "SOURCES"]
-    assert held["phase"] == "awaiting_decision" and issue["blocking"] and [a["id"] for a in issue["allowed_actions"]] == ["exclude", "add_source"] and issue["subject"]["key"] == "t-a"
+@pytest.mark.parametrize(("code", "actions"), [("B01", ["exclude", "add_source"]), ("B02", ["exclude"]), ("B03", ["exclude", "add_source"])])
+def test_file_precheck_blocks_hold_the_start_and_offer_actions_for_their_cause(code, actions):
+    state = w.apply(prepared("a"), {"type": "audit_created"})
+    block = {"code": code, "level": "block", "scope": "file", "problem": "文件受理阻断", "filename": "a", "file_version_id": "v-a", "number": "B-01"}
+    facts = {**checks(a="valid"), "audit": audit(audit_row("a")), "precheck": {"conclusion": "fail", "blocks": [block], "warnings": []}}
+    view = w.project(TASK, state, facts)
+    (issue,) = [item for item in view["issues"] if item["code"].startswith("PRECHECK_")]
+    assert view["phase"] == "awaiting_decision" and issue["blocking"] and issue["severity"] == "blocking"
+    assert [action["id"] for action in issue["allowed_actions"]] == actions
+    assert issue["subject"]["key"] == "t-a"
+
+
+def test_precheck_issues_offer_input_actions_and_the_stage_counts_other_clause_warnings():
+    state = w.apply(prepared("a"), {"type": "audit_created"})
+    warning = {"level": "warn", "problem": "需要核对", "filename": "a", "file_version_id": "v-a"}
+    warnings = [
+        {**warning, "code": "SCAN", "scope": "file", "number": "W-01"},
+        {**warning, "code": "READ", "scope": "file", "number": "W-02"},
+        {**warning, "code": "CP:1", "scope": "content", "action_kind": "supply", "number": "W-03"},
+        {**warning, "code": "CP:2", "scope": "content", "action_kind": "complete_field", "number": "W-04"},
+        {**warning, "code": "CP:3", "scope": "content", "action_kind": "verify", "number": "W-05"},
+    ]
+    facts = {**checks(a="valid"), "audit": audit(audit_row("a")), "precheck": {"conclusion": "pass", "blocks": [], "warnings": warnings, "unreviewed": 4}}
+    view = w.project(TASK, state, facts)
+    shown = [item for item in view["issues"] if item["code"].startswith("PRECHECK_")]
+    assert view["phase"] == "ready_to_confirm"
+    assert [(item["code"], item["severity"], [action["id"] for action in item["allowed_actions"]]) for item in shown] == [
+        ("PRECHECK_SCAN", "info", ["add_source"]),
+        ("PRECHECK_READ", "info", ["add_source"]),
+        ("PRECHECK_CP:1", "info", ["add_source"]),
+    ]
+    (stage,) = [stage for stage in view["result"]["stages"] if stage["stage"] == "precheck"]
+    assert stage == {"stage": "precheck", "state": "completed", "conclusion": "pass", "content_warnings": 2, "unreviewed": 4}
 
 
 def test_a_finished_audit_asks_its_open_questions_and_then_points_at_the_results():

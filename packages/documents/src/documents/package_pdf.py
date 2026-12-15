@@ -2,7 +2,7 @@
 
 It renders the frozen ``package_input`` only (INV-11, INV-14): one package conclusion, what is missing in four kinds
 each counted apart, every file's figures as a report's chapter one counts them (a file whose figures are not its own
-report's says so), the problem table (A, B, 未定级, C, then the precheck warnings under their own numbers; a finding's
+report's says so), the problem table (A, B, 未定级, C, with a finding's
 items and its checks apart) and the problem details. A type of the customer's type set that no input has
 is listed as not submitted, never as complete and never counted as missing; no wording says nothing is missing. A
 round that did not run to its end says, as its opinion, to submit again, and lists no items. ``file_version_id`` keys
@@ -26,7 +26,7 @@ ABSENT = "未提交，是否必交以本次提交等级为准，不计入缺件�
 NOT_DECIDED = "系统不逐项判断上一轮问题是否已解决"
 CHAPTERS = ("整包结论与缺失", "逐文件结果", "问题简表", "问题明细")
 COVER_FIELDS = (("customer", "客户"), ("project", "项目"), ("model", "车型"), ("part_number", "零件号"), ("part", "零件名称"))
-FILE_HEAD = ("序号", "文件 / 类型 / 单份报告", "结论", "总评", "不符合", "待审核", "预检警告")
+FILE_HEAD = ("序号", "文件 / 类型 / 单份报告", "结论", "总评", "不符合", "待审核")
 PROBLEM_HEAD = ("级别", "文件", "条款", "问题", "整改项", "待核对", "谁处理")
 # A file whose clauses original facts confirmed after the audit settled: its figures are not its own report's.
 FACTS = "已按确认的原件事实计数"
@@ -85,17 +85,15 @@ def conclusion_line(package: dict) -> str:
     """The package conclusion in one sentence; a round that did not run to its end gives none and is submitted again."""
     counts = package["counts"]
     items, missing, checks = counts["fixes"] + counts["missing"], counts["missing"], counts["checks"]
-    # Precheck warnings are C problems for the supplier too: no sentence says there is nothing to change while they stand.
-    warned = f"另有预检警告 {counts['warnings']} 项（C 类），见问题简表。" if counts["warnings"] else ""
     match package["conclusion"]:
         case "INCOMPLETE":
             return f"审核未完成，本轮不给整包结论，请重新提交。{len(package['missing']['no_result'])} 份送审文件没有取得结果，见「已送审但无法判断的文件」。"
         case "NG":
-            return f"整包结论：不符合。需供应商整改 {items} 项" + (f"（含补交文件 {missing} 份）" if missing else "") + (f"，另有 {checks} 项待核对。" if checks else "。") + warned
+            return f"整包结论：不符合。需供应商整改 {items} 项" + (f"（含补交文件 {missing} 份）" if missing else "") + (f"，另有 {checks} 项待核对。" if checks else "。")
         case "UNKNOWN":
-            return f"整包结论：待审核。没有不符合的条款，{checks} 项待核对。" + warned
+            return f"整包结论：待审核。没有不符合的条款，{checks} 项待核对。"
         case _:
-            return "整包结论：符合。没有不符合的条款，也没有待核对项。" + warned
+            return "整包结论：符合。没有不符合的条款，也没有待核对项。"
 
 
 def scope_line(package: dict) -> str:
@@ -163,8 +161,8 @@ def file_cells(entry: dict) -> tuple[str, ...]:
     """One file's figures as its report's chapter one counts them; a reference file is not audited, and a file of a
     round that did not run to its end has no figures."""
     if entry["role"] != "target":
-        return (entry["name"], entry["type"] or "—", "比对资料", "—", "—", "—", "—", report_cell(entry))
-    figures = tuple("—" if entry[key] is None else str(entry[key]) for key in ("ng", "pending", "warnings"))
+        return (entry["name"], entry["type"] or "—", "比对资料", "—", "—", "—", report_cell(entry))
+    figures = tuple("—" if entry[key] is None else str(entry[key]) for key in ("ng", "pending"))
     return (entry["name"], entry["type"] or "—", entry["conclusion"] or "—", entry["rating"] or "—", *figures, report_cell(entry))
 
 
@@ -212,21 +210,14 @@ def finding_cells(package: dict) -> list[tuple[str, ...]]:
     ]
 
 
-def warning_cells(package: dict) -> list[tuple[str, ...]]:
-    """One row per precheck warning, its own number where a finding names its clause: a warning is no item of the
-    opinion and is counted apart from them (#385 content3-3)."""
-    return [("C", row["file"], f"预检 {row['number']} · {row['title']}", row["problem"], "—", "—", "供应商") for row in package["warnings"]]
-
-
 def problem_cells(package: dict) -> list[tuple[str, ...]]:
-    """The problem table: the findings, then the precheck warnings."""
-    return finding_cells(package) + warning_cells(package)
+    return finding_cells(package)
 
 
 def problems_note(package: dict) -> str:
     """Below the problem table: its order and what each column is for; on a Feishu Project round, that its numbers are
     the opinion's."""
-    order = "按 A、B、未定级、C 排序，预检警告排在 C 类之后，条款格写它的预检编号，不计入整改项。"
+    order = "按 A、B、未定级、C 排序。"
     columns = "「整改项」由供应商整改；「待核对」列是同一条款上审核员要核对的事，见表 3-2；连续的编号写成「1-10～1-60」。"
     return order + columns + ("整改项和待核对编号沿用飞书项目审核意见的编号。" if package["meego"] else "")
 
@@ -242,7 +233,7 @@ def counts_line(package: dict) -> str:
     missing = f"（含补交文件 {counts['missing']} 份）" if counts["missing"] else ""
     return (
         f"发现 {counts['findings']} 条（一份文件里一条不符合的条款；没有对应条款的不符合结果按文件计一条），整改项 {counts['fixes'] + counts['missing']} 项{missing}，"
-        f"待核对 {counts['checks']} 项，预检警告 {counts['warnings']} 项。一个整改项可能对应多条发现，它在每条发现里都写出编号，但只计一次。"
+        f"待核对 {counts['checks']} 项。一个整改项可能对应多条发现，它在每条发现里都写出编号，但只计一次。"
     )
 
 
@@ -278,13 +269,13 @@ def _conclusion_and_missing(package: dict) -> list:
 def _files(package: dict) -> list:
     rows = []
     for index, entry in enumerate(package["files"], 1):
-        name, kind, conclusion, rating, ng, pending, warnings, report = file_cells(entry)
+        name, kind, conclusion, rating, ng, pending, report = file_cells(entry)
         # One cell for the file, its type and its report's name (what each file is matched by once the links no longer
         # open): MuPDF gives a column only what the others leave, and would fold a type name a character a line.
         lines = [breakable(name), *([text(f"类型：{kind}")] if kind != "—" else []), breakable(f"单份报告：{report}" if entry["report"]["filename"] else report)]
         lines += [text(mark) for mark in marks(entry)]
-        rows.append((str(index), "<br/>".join(lines), *(text(cell) for cell in (conclusion, rating, ng, pending, warnings))))
-    return [Table("表 2-1 逐文件结果", FILE_HEAD, rows, empty="本轮没有送审文件。", nowrap=(0, 2, 3, 4, 5, 6)), f"<p class='meta'>{text(files_note(package))}</p>"]
+        rows.append((str(index), "<br/>".join(lines), *(text(cell) for cell in (conclusion, rating, ng, pending))))
+    return [Table("表 2-1 逐文件结果", FILE_HEAD, rows, empty="本轮没有送审文件。", nowrap=(0, 2, 3, 4, 5)), f"<p class='meta'>{text(files_note(package))}</p>"]
 
 
 def _problems(package: dict) -> list:
@@ -297,7 +288,7 @@ def _problems(package: dict) -> list:
     checks = [(text(number), breakable(name), breakable(place), text(check)) for number, name, place, check in check_cells(package)]
     return [
         f"<p>{text(counts_line(package))}</p>",
-        Table("表 3-1 问题简表", PROBLEM_HEAD, rows, empty="本轮没有不符合的条款，也没有预检警告。", nowrap=(0, 4, 5, 6)),
+        Table("表 3-1 问题简表", PROBLEM_HEAD, rows, empty="本轮没有不符合的条款。", nowrap=(0, 4, 5, 6)),
         f"<p class='meta'>{text(problems_note(package))}</p>",
         Table("表 3-2 待核对项", CHECK_HEAD, checks, empty="本轮没有待核对项。", nowrap=(0,)),
         "<p class='meta'>待核对项由审核员核实证据或由业务负责人澄清条款，不是补件指令。</p>",
@@ -334,12 +325,6 @@ def _details(package: dict) -> list:
             notes = [f"另需审核员核对：{'、'.join(clause['checks'])}（见表 3-2）。"] if clause["checks"] else []
             notes.append(f"复验依据：{clause['recheck']}。")
             blocks.append(f"<p class='meta'>{'<br/>'.join(text(note) for note in notes)}</p>")
-    if package["warnings"]:
-        rows = [
-            (text(row["number"]), breakable(row["file"]), text(f"{row['code']} · {row['title']}：{row['problem']}"), text(row["action"] or "—"), breakable(row["location"]))
-            for row in package["warnings"]
-        ]
-        blocks.append(Table("预检警告", ("编号", "文件", "问题", "怎么改", "位置"), rows, nowrap=(0,)))
     return blocks or ["<p>本轮没有需要整改的条款。</p>"]
 
 

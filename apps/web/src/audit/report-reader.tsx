@@ -1,4 +1,4 @@
-// Report reader: the cover and ten chapters on the left, the fixed PDF on the right. Pages render locally with pdf.js.
+// Report reader: the cover and chapters on the left, the fixed PDF on the right. Pages render locally with pdf.js.
 import {useEffect, useRef, useState, type CSSProperties, type FormEvent, type RefObject} from 'react'
 import {iconAnglesLeft, iconAnglesRight, iconMagnifyingGlass, iconMinus, iconPlus} from '../components/icons'
 import {Icon} from '../components/ui/icon'

@@ -234,7 +234,9 @@ def test_quick_precheck_counts_pending_clauses_and_deduplicates_advisory_obligat
         "scope": "content",
         "file_version_id": "a",
         "filename": "控制计划.xlsx",
-        "obligation_key": ["document", "missing_document", "采购件质量计划", "P1"],
+        "action_kind": "supply",
+        "mismatch_file_version_id": "drawing",
+        "obligation_key": ["document", "wrong_part", "图纸", "P1"],
     }
     pending = {"criterion_id": "CP:7", "result": "待正式审核", "unread": True}
     result = precheck_task(

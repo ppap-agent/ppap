@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from product.precheck import is_legacy_precheck, precheck_task, run_task_content_precheck
+from product.precheck import precheck_task, run_task_content_precheck
 
 COVER_FIELDS = ("customer", "project", "model", "part_number", "part")
 
@@ -39,19 +39,12 @@ def _original(store, principal):
     return read
 
 
-def current_precheck(store, principal, task: dict) -> dict[str, Any]:
-    """The task's precheck as it stands now: ``generated_at``, cover ``recognition`` and the ``precheck`` result."""
+def current_precheck(store, principal, task: dict, *, include_content: bool = True) -> dict[str, Any]:
+    """Current precheck with its generation time and cover recognition, optionally limited to file checks."""
     read = _original(store, principal)
     return {
         "generated_at": datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M"),
         "recognition": cover_recognition(task),
         # Same-name copies are compared cell by cell from their originals (R-03 evidence).
-        "precheck": precheck_task(task, run_task_content_precheck(task, read), read=read),
+        "precheck": precheck_task(task, run_task_content_precheck(task, read) if include_content else None, read=read),
     }
-
-
-def file_warnings(snapshot: dict | None, file_version_id: str) -> list[dict]:
-    """Read the audited file's precheck tail only for historical rounds."""
-    if not is_legacy_precheck(snapshot):
-        return []
-    return [item for item in ((snapshot or {}).get("precheck") or {}).get("warnings") or [] if item.get("file_version_id") == file_version_id]

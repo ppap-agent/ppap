@@ -650,23 +650,6 @@ def test_copied_report_text_is_the_text_the_report_wrote():
     assert not variants, variants
 
 
-def _warning(code: str, problem: str, location: str = "尺寸检验报告.xlsx", scope: str = "file") -> dict:
-    titles = {"W01": "缺项", "W02": "字段为空或未识别", "W03": "写法不规范"}
-    return {
-        "code": code,
-        "title": titles[code],
-        "level": "warn",
-        "file_version_id": "version-one",
-        "filename": "尺寸检验报告.xlsx",
-        "location": location,
-        "evidence": "(空)",
-        "problem": problem,
-        "action": "",
-        "responsibility": "材料侧",
-        "scope": scope,
-    }
-
-
 def test_a_pass_with_pending_clauses_passes_and_names_them_and_an_uncovered_clause_is_pending():
     source = report_source()
     audit = source["audit"]
@@ -683,34 +666,6 @@ def test_a_pass_with_pending_clauses_passes_and_names_them_and_an_uncovered_clau
     assert "2·签字待审核本条要求未完成自动检查。" in _chapter(text, "六、状态登记")
     assert "2·签字待审核—必须有供应商签字" in _chapter(text, "九、附录 · 检查项全量结果")
     assert "本次未发现问题项，无需整改。" in _chapter(text, "七、整改建议汇总")
-
-
-def test_precheck_warnings_are_c_class_problems_with_concrete_remediation():
-    source = report_source()
-    audit = source["audit"]
-    audit["conclusion"] = "PASS"
-    audit["checks"][0]["finding"] = {"status": "PASS", "suggestions": "已核实。"}
-    source["precheck_warnings"] = [
-        {**_warning("W02", "文件中未识别到图号。"), "action": "增补：在《尺寸检验报告.xlsx》表头填写零件号"},
-        {**_warning("W03", "C3 日期写法：应为 yyyy-mm-dd，请核实。", "尺寸检验报告.xlsx › 封面!B4", "content"), "action": "按 yyyy-mm-dd 写日期"},
-    ]
-    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
-        text = "".join(_pages(document))
-        summary = _chapter_page(document, "一、结论摘要")
-    # No audit NG: the file stays PASS; the warnings make the report pass with conditions (C only).
-    assert "总评：有条件通过文件结论：PASS" in summary and "C类2项" in summary and "C类含预检警告2项" in summary
-    chapter_five = _chapter(text, "五、C 类问题明细")
-    # Each warning is a block of its own under its precheck number: its problem and evidence, its action, its place.
-    assert "W-01预检W02·字段为空或未识别C问题怎么改位置文件中未识别到图号。证据：(空)增补：在《尺寸检验报告.xlsx》表头填写零件号尺寸检验报告.xlsx" in chapter_five
-    assert "W-02预检W03·写法不规范C" in chapter_five
-    assert "A类B类C类未定级002" in _chapter(text, "三、问题总览")
-    remediation = _chapter(text, "七、整改建议汇总")
-    assert "本次无P1项" in remediation and "本次无P2项" in remediation
-    assert "P3增补：在《尺寸检验报告.xlsx》表头填写零件号尺寸检验报告.xlsx15个工作日" in remediation
-    assert "按yyyy-mm-dd写日期" in remediation and "图号" not in remediation
-    assert "请核实" not in remediation and "同上" not in remediation
-    # Warnings are not audit items: the four result values count only the clauses.
-    assert "PASS1NG0待审核0不适用0" in summary
 
 
 def test_a_row_taller_than_a_page_runs_on_over_pages_without_losing_evidence():
@@ -968,7 +923,6 @@ def test_long_unspaced_ascii_locations_wrap_within_single_file_report_margins():
             ],
         }
     }
-    source["precheck_warnings"] = [{"number": "W-01", "code": "W01", "title": "表头缺项", "problem": "未读到图号", "action": "补填图号", "location": f"{long_file} · 工作表「{long_sheet}」AB128"}]
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         right = 595 - 51
         for page in document:

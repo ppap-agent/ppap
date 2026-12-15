@@ -435,17 +435,17 @@ class SubmissionPreparer:
                 submissions.block(self.store, sid, str(exc), states=("waiting",))
 
     def _precheck_holds(self, who, task: dict, targets: set[str]) -> list[str]:
-        """A file-level precheck block on a file to be audited holds the submission; content-level ones go to the audit."""
+        """Check the file admission gates for the files to be audited."""
         from product.precheck_snapshot import current_precheck
 
         try:
-            report = current_precheck(self.store, who, task)
+            report = current_precheck(self.store, who, task, include_content=False)
         except Exception:  # noqa: BLE001 - the free precheck never decides by failing
             return []
         return [
             f"《{block.get('filename') or '文件'}》{block.get('problem') or block.get('title') or ''}".strip()
             for block in (report.get("precheck") or {}).get("blocks") or []
-            if block.get("scope") == "file" and block.get("file_version_id") in targets
+            if block.get("file_version_id") in targets
         ]
 
 

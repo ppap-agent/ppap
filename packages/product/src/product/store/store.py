@@ -3834,9 +3834,7 @@ class AuthStore:
                 return True
 
     def _queue_file_reports(self, conn, claimed: ClaimedJob, result: dict) -> None:
-        from product.precheck_snapshot import file_warnings
-
-        head = conn.execute("SELECT source_draft_id, precheck, case_context FROM product.audit_rounds WHERE id = %s AND tenant_id = %s", (claimed.round_id, claimed.tenant_id)).fetchone()
+        head = conn.execute("SELECT source_draft_id, case_context FROM product.audit_rounds WHERE id = %s AND tenant_id = %s", (claimed.round_id, claimed.tenant_id)).fetchone()
         if not head or not head[0] or not conn.execute("SELECT id FROM product.audit_drafts WHERE id = %s AND task_fingerprint IS NOT NULL", (head[0],)).fetchone():
             return
         rows = conn.execute(
@@ -3889,14 +3887,11 @@ class AuthStore:
                     "filename": originals[frozen["file_version_id"]],
                     "originals": originals,
                     "roles": {entry["file_version_id"]: entry["role"] for entry in inputs},
-                    "excluded_files": (head[2] or {}).get("excluded_files", []),
+                    "excluded_files": (head[1] or {}).get("excluded_files", []),
                     "audit": audit,
                     # Frozen recognition, never later display corrections.
                     "recognition": recognition.get(frozen["file_version_id"], dict.fromkeys(DISPLAY_FIELDS)),
                     "audited_at": audited_at,
-                    # The audited file's own warnings in the precheck frozen at acceptance join the report's
-                    # C class (PRD §2.11 四); a Round accepted before the snapshot existed has none.
-                    "precheck_warnings": file_warnings(head[1], frozen["file_version_id"]),
                 },
             }
             conn.execute(
@@ -4707,9 +4702,12 @@ class AuthStore:
 
     def round_precheck(self, principal: Principal, round_id: str) -> dict | None:
         """The precheck frozen with an accepted Round of the caller's tenant; the caller already authorized the task."""
+        from product.precheck import OUTLINE_VERSION
+
         with self._conn() as conn:
             row = conn.execute("SELECT precheck FROM product.audit_rounds WHERE id = %s AND tenant_id = %s", (round_id, principal.tenant_id)).fetchone()
-        return row[0] if row else None
+        snapshot = row[0] if row else None
+        return snapshot if isinstance(snapshot, dict) and (snapshot.get("precheck") or {}).get("outline_version") == OUTLINE_VERSION else None
 
     def _check_usage_policy(self, conn, principal, policy, charge_points: int = 0) -> None:
         """``charge_points`` is what this action bills; what the trial does not cover must fit the person's quota."""

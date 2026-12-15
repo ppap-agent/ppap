@@ -605,9 +605,10 @@ def _audit_issues(task_id: str, state: dict, facts: dict, add: list[dict]) -> li
             )
         precheck = facts.get("precheck") or {}
         for item in precheck.get("blocks") or []:
-            found.append(_precheck_issue(task_id, item, by_version, editable, add))
+            found.append(_precheck_issue(task_id, item, by_version, editable, add, blocking=True))
         for item in precheck.get("warnings") or []:
-            found.append(_precheck_issue(task_id, item, by_version, editable, add))
+            if item.get("scope") == "file" or item.get("action_kind") == "supply":
+                found.append(_precheck_issue(task_id, item, by_version, editable, add, blocking=False))
     if audited(audit):
         for row in audit.get("files", []):
             review = row.get("audit") or {}
@@ -691,17 +692,12 @@ def check_name(finding: dict) -> str:
     return name if len(name) <= 40 else name[:39] + "…"
 
 
-def _precheck_issue(task_id: str, item: dict, by_version: dict[str, str], editable: bool, add: list[dict]) -> dict:
-    """A precheck finding as what it does to starting (the Web's rule): only a file-level block holds the start, until
-    the file is left out; a content-level block goes to the formal audit; a warning holds nothing."""
+def _precheck_issue(task_id: str, item: dict, by_version: dict[str, str], editable: bool, add: list[dict], *, blocking: bool) -> dict:
+    """Describe the finding's effect on starting and the actions available before confirmation."""
     token = by_version.get(item.get("file_version_id") or "")
-    holds = item.get("level") == "block" and item.get("scope") == "file"
-    # Missing or wrong material is answered with more material: a file or folder the user gives (#349).
-    more = add if editable else []
-    if holds:
+    more = add if editable and item.get("code") != "B02" else []
+    if blocking:
         severity, impact, actions = "blocking", "这份文件不移除就不能开始审核。", ([_EXCLUDE] if editable and token else []) + more
-    elif item.get("level") == "block":
-        severity, impact, actions = "warning", "不阻止开始审核，正式审核会按规则核对这一点。", more
     else:
         severity, impact, actions = "info", "不影响开始审核。", more
     return _issue(
@@ -789,12 +785,21 @@ def project(task_id: str, state: dict, facts: dict) -> dict:
         stages = []
     else:
         ingest = "pending" if state["manifest"] is None else "running" if len(imported) + len(failed) < len(kept) or checking else "partial" if failed else "completed"
+        precheck_stage = _stage("precheck", "pending", conclusion=None)
+        if precheck_data := facts.get("precheck"):
+            precheck_stage = _stage(
+                "precheck",
+                "completed",
+                conclusion=precheck_data.get("conclusion"),
+                content_warnings=sum(1 for item in precheck_data.get("warnings") or [] if item.get("scope") == "content" and item.get("action_kind") != "supply"),
+                unreviewed=int(precheck_data.get("unreviewed") or 0),
+            )
         stages = [
             _stage("discover", "failed" if state["discover_error"] else "running" if state["manifest"] is None else "completed", found=len(state["manifest"] or []), not_read=len(state["skipped"])),
             _stage("ingest", ingest, total=len(kept), imported=len(imported), failed=len(failed), excluded=sum(1 for e in files.values() if e["excluded"])),
             _stage("snapshot", "completed" if state["audit"] else "waiting_input" if stage_issue("snapshot") else "pending", files=len(audit.get("files", [])) if audit else 0),
             _stage("recognize", "pending" if not audit else "running" if audit.get("state") == "matching" else "waiting_input" if stage_issue("recognize") else "completed"),
-            _stage("precheck", "completed" if facts.get("precheck") else "pending", conclusion=(facts.get("precheck") or {}).get("conclusion")),
+            precheck_stage,
             _stage("quote", "completed" if price and not blocking else "waiting_input" if price else "pending"),
         ]
     result: dict[str, Any] = {"phase": phase, "source": state["source"], "sources": sources(state), "stages": stages, "files": _file_lines(state, facts)}

@@ -880,7 +880,20 @@ def test_a_draft_revision_conflict_can_preserve_local_and_remote_selections_with
 
 
 @pytest.mark.parametrize(
-    "width, mode", [(1366, "mixed"), (390, "mixed"), (1366, "reference"), (390, "unmatched"), (1366, "cancel"), (390, "cancel"), (390, "failed"), (1366, "failed"), (1366, "quick")]
+    "width, mode",
+    [
+        (1366, "mixed"),
+        (390, "mixed"),
+        (1366, "reference"),
+        (390, "unmatched"),
+        (1366, "cancel"),
+        (390, "cancel"),
+        (390, "failed"),
+        (1366, "failed"),
+        (1366, "quick"),
+        (390, "quick"),
+        (1366, "mismatch"),
+    ],
 )
 def test_precheck_reports_readiness_and_supports_preview_and_download(width, mode):
     def item(version, name, state, kind):
@@ -893,6 +906,16 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
             "match": {"state": state, "document_type": kind, "metadata": {"customer": None, "part": None, "part_number": None, "model": None}, "rule": None, "gaps": []},
         }
 
+    def excel_bytes(rows, title):
+        with BytesIO() as stream:
+            book = Workbook()
+            book.active.title = title
+            for row in rows:
+                book.active.append(row)
+            book.save(stream)
+            book.close()
+            return stream.getvalue()
+
     files = []
     bodies = {}
     if mode == "quick":
@@ -902,15 +925,22 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
         warrant = item("psw", "零件提交保证书.pdf", "matched", "零件提交保证书")
         warrant["match"]["rule"] = {"id": "R2", "title": "零件提交保证书", "body": {"kind": "engine", "rules": [], "customers": ["理想"], "preset_key": "L17"}}
         files.extend((plan, warrant))
-        with BytesIO() as stream:
-            book = Workbook()
-            book.active.append(["控制计划", "零件号 P-1"])
-            book.save(stream)
-            book.close()
-            bodies["plan"] = stream.getvalue()
+        bodies["plan"] = excel_bytes([["控制计划", "零件号 P-1"]], "Sheet")
         with pymupdf.open() as document:
             document.new_page()
             bodies["psw"] = document.tobytes()
+    if mode == "mismatch":
+        msl = item("msl", "分供清单.xlsx", "matched", "T04")
+        msl["match"]["rule"] = {"id": "R-U04", "title": "装配件材料及分供方清单", "body": {"kind": "engine", "rules": [], "customers": ["UAES"], "preset_key": "U04"}}
+        msl["file"]["content_type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        drawing = item("drawing", "图纸.xlsx", "reference", "图纸")
+        drawing["file"]["content_type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        files.extend((msl, drawing))
+        bodies["msl"] = excel_bytes(
+            [["UAES项目编号：\nUAES Project No.:", "P75"], ["零件名称:\nPart Name:", "衬套"], ["零件号:\nPart No:", "b75-X"]],
+            "装配件 材料及分供方清单",
+        )
+        bodies["drawing"] = excel_bytes([["图纸"], ["项目", "P75"], ["零件号", "B75-X"], ["名称", "衬套"]], "原图")
     if mode in {"mixed", "reference"}:
         files.append(item("peer", "质量计划.pdf", "reference", "E12"))
     if mode in {"mixed", "unmatched"}:
@@ -933,25 +963,27 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
         "updated_at": "2026-12-14T00:00:00Z",
         "input_revision": 0,
         "recognition_request_id": TASK,
-        "confirmation_basis_digest": "a" * 64 if mode == "quick" else None,
+        "confirmation_basis_digest": "a" * 64 if mode in {"quick", "mismatch"} else None,
         "round_id": None,
         "customer_preference": "理想" if mode == "quick" else "UAES",
         "completion_reason": None,
-        "estimated_points": len(files) if mode == "quick" else int(mode == "cancel"),
+        "estimated_points": 2 if mode == "quick" else 1 if mode in {"cancel", "mismatch"} else 0,
         "confirmation_scope": {
-            "target_file_version_ids": ["plan", "psw"] if mode == "quick" else ["plan"] if mode == "cancel" else [],
-            "reference_file_version_ids": ["peer"] if mode in {"mixed", "reference"} else [],
+            "target_file_version_ids": ["plan", "psw"] if mode == "quick" else ["msl"] if mode == "mismatch" else ["plan"] if mode == "cancel" else [],
+            "reference_file_version_ids": ["drawing"] if mode == "mismatch" else ["peer"] if mode in {"mixed", "reference"} else [],
             "excluded_files": [{"file_version_id": "other", "reason": "未匹配到生效规则"}] if mode in {"mixed", "unmatched"} else [],
         },
         "files": files,
     }
     generated = "2026-12-14 08:00"
     posts = []
-    quick = run_task_content_precheck(http.task, lambda row: bodies[row["file"]["id"]]) if mode == "quick" else None
+    quick = run_task_content_precheck(http.task, lambda row: bodies[row["file"]["id"]]) if mode in {"quick", "mismatch"} else None
     chapters = ["封面", "一、结论摘要与文件集", "二、文件级受理阻断", "三、快速预审发现的问题", "四、待正式审核核实范围与说明"]
 
     def report_pdf(route):
-        content = render_precheck_pdf({"task_number": http.task["number"], "generated_at": generated, "precheck": precheck_task(http.task, quick), "type_names": {"E12": "采购件质量计划"}})
+        content = render_precheck_pdf(
+            {"task_number": http.task["number"], "generated_at": generated, "precheck": precheck_task(http.task, quick), "type_names": {"E12": "采购件质量计划", "T04": "装配件材料及分供方清单"}}
+        )
         route.fulfill(body=content, content_type="application/pdf")
 
     def end(route):
@@ -973,8 +1005,24 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
         page.route(path + "/precheck/report", report_pdf)
         page.goto(f"{WEB}/tasks/{TASK}")
         report = page.get_by_role("region", name="预检报告", exact=True)
+        if mode == "mismatch":
+            expect(page.get_by_role("region", name="有预审提示", exact=True)).to_be_visible()
+            expect(page.get_by_text("图纸.xlsx", exact=False).first).to_be_visible()
+            expect(page.get_by_role("list", name="预检发现")).to_have_count(0)
+            with page.expect_download() as downloaded:
+                report.get_by_role("button", name="下载预检报告(PDF)").click()
+            with pymupdf.open(downloaded.value.path()) as document:
+                pdf_text = "\n".join(sheet.get_text() for sheet in document)
+                assert "MSL:3" in pdf_text and "B75-X" in pdf_text
+            assert posts == []
+            browser.close()
+            return
         if mode == "quick":
             expect(page.get_by_role("button", name="开始审核", exact=True)).to_be_enabled()
+            expect(page.get_by_role("region", name="有预审提示", exact=True)).to_be_visible()
+            expect(page.get_by_role("region", name="可送审", exact=True)).to_be_visible()
+            expect(page.get_by_text("合规文件")).to_have_count(0)
+            expect(page.get_by_text("警告级")).to_have_count(0)
             expect(page.get_by_role("list", name="预检发现").first).to_contain_text("L08:1")
             expect(page.get_by_role("list", name="预检发现").first).to_contain_text("填写控制计划类型")
             expect(report).to_contain_text("待正式审核核实")

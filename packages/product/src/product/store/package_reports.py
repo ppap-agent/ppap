@@ -1,7 +1,7 @@
 """The round's whole-package report (#385), frozen like a file's report.
 
 Its content (`package_input`) is built once from the round's frozen rows (inputs, machine findings, coverage, the task's
-files and recognition, the precheck snapshot, its files' report jobs and whether it came from a Feishu Project work
+files and recognition, its files' report jobs and whether it came from a Feishu Project work
 item), read as the Feishu Project opinion reads them, never from reviews or display corrections, and kept in its
 `package_report_pdf` job's payload; the Worker only renders it. Original facts
 count as far as the round's opinion counted them once frozen, and not at all before: the same snapshot as the opinion
@@ -221,13 +221,13 @@ def package_input(store, conn, tenant_id: str, round_id: str, *, backfilled: boo
     from product.store.fact_answers import confirmed_results
 
     head = conn.execute(
-        """SELECT r.source_draft_id, r.precheck, r.case_context, r.execution, r.result_attempt, r.coverage, r.created_at,
+        """SELECT r.source_draft_id, r.case_context, r.execution, r.result_attempt, r.coverage, r.created_at,
                   d.task_day, d.task_sequence, d.predecessor_id, d.customer_preference, d.input_revision
            FROM product.audit_rounds r JOIN product.audit_drafts d ON d.id = r.source_draft_id
            WHERE r.id = %s AND r.tenant_id = %s""",
         (round_id, tenant_id),
     ).fetchone()
-    task_id, precheck, context, execution, attempt, coverage, created_at, day, sequence, predecessor, customer, revision = head
+    task_id, context, execution, attempt, coverage, created_at, day, sequence, predecessor, customer, revision = head
     task_id = str(task_id)
     round, ended_at = frozen_round(conn, round_id, execution, attempt, coverage)
     # The original facts the round's Feishu Project opinion was frozen with (`meego_writebacks._bundle`), so both give
@@ -260,7 +260,6 @@ def package_input(store, conn, tenant_id: str, round_id: str, *, backfilled: boo
         audited_at=ended_at or created_at.isoformat(),
         excluded_files=(context or {}).get("excluded_files", []),
         recognition={version: dict(values["recognition"]) for version, values in analysis.items()},
-        precheck=precheck,
         type_codes=type_codes,
         previous=_previous(store, conn, tenant_id, str(predecessor)) if predecessor else None,
     )

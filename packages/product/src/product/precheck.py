@@ -78,13 +78,6 @@ def _part(row: dict) -> str | None:
     return None if text in _NO_IDENTITY else text
 
 
-def is_legacy_precheck(precheck_or_snapshot: Mapping[str, Any] | None) -> bool:
-    inner = precheck_or_snapshot
-    if isinstance(inner, Mapping) and "precheck" in inner:
-        inner = inner.get("precheck")
-    return isinstance(inner, Mapping) and str(inner.get("outline_version") or "PPAP-00").startswith("PPAP-00")
-
-
 def _entry(customer: str | None, match: Mapping[str, Any]) -> str | None:
     return resolve_precheck_entry(customer, match.get("document_type"), (match.get("rule") or {}).get("body"))
 

@@ -262,8 +262,9 @@ def _diagnostic_check(finding: dict, available: set[str]) -> dict:
     return check
 
 
-def _source_mismatches(check: dict, target: PrecheckInput, inputs: Mapping[str, PrecheckInput]) -> list[dict]:
+def _source_mismatches(check: dict, target: PrecheckInput, inputs: Mapping[str, PrecheckInput]) -> tuple[list[dict], dict[str, str]]:
     statuses = []
+    mismatch_peer_by_point_id: dict[str, str] = {}
     for point in check["finding"]["locator"]["semantic"]["proof_points"]:
         if point["kind"] != "supply_defect" or point["mode"] != "wrong_part":
             continue
@@ -273,6 +274,7 @@ def _source_mismatches(check: dict, target: PrecheckInput, inputs: Mapping[str, 
             peer = inputs.get(source.file_version_id)
             if peer is None or peer.file_version_id == target.file_version_id or not defect.identifies_part(source.excerpt):
                 continue
+            mismatch_peer_by_point_id.setdefault(point["point_id"], peer.file_version_id)
             statuses.append(
                 {
                     "code": "S07",
@@ -291,17 +293,17 @@ def _source_mismatches(check: dict, target: PrecheckInput, inputs: Mapping[str, 
                     },
                 }
             )
-    return statuses
+    return statuses, mismatch_peer_by_point_id
 
 
-def _warning(target: PrecheckInput, item: dict, action: dict, inputs: Mapping[str, PrecheckInput]) -> dict:
+def _warning(target: PrecheckInput, item: dict, action: dict, inputs: Mapping[str, PrecheckInput], *, mismatch_peer: str | None = None) -> dict:
     location, excerpt = item["location"], item["evidence"]
     if source := next(iter(action.get("sources") or ()), None):
         location, excerpt = place_label(source.get("locator")), source.get("excerpt")
         peer = inputs.get(str(source.get("file_version_id") or ""))
         if location and peer is not None and peer != target:
             location = f"{peer.filename} › {location}"
-    return {
+    warning = {
         "code": item["criterion_id"],
         "title": item["criterion"],
         "level": "warn",
@@ -315,6 +317,11 @@ def _warning(target: PrecheckInput, item: dict, action: dict, inputs: Mapping[st
         "scope": "content",
         "obligation_key": action.get("obligation_key"),
     }
+    if action.get("action_kind") in {"complete_field", "verify", "supply"}:
+        warning["action_kind"] = action["action_kind"]
+    if mismatch_peer:
+        warning["mismatch_file_version_id"] = mismatch_peer
+    return warning
 
 
 def _project(outputs: dict[str, TargetFastPrecheck], verified: list[dict], inputs: Mapping[str, PrecheckInput], available: set[str]) -> None:
@@ -330,14 +337,15 @@ def _project(outputs: dict[str, TargetFastPrecheck], verified: list[dict], input
         # These are the supplier action kinds in the formal schema 2 projection.
         actions = [action for action in check["diagnostic_actions"] if action["action_kind"] in {"complete_field", "verify", "supply"}]
         points = check["finding"]["locator"]["semantic"]["proof_points"]
+        statuses, mismatch_peer_by_point_id = _source_mismatches(check, target, inputs)
         if not actions and not any(point["kind"] == "blocked_gap" for point in points):
             actions = [{"problem": item["reason"], "fix": "对照客户规则核实并修正该条款要求的内容。"}]
         for action in actions:
             key = tuple(action.get("obligation_key") or [fid, clause, action.get("point_id")])
             if key not in warnings_seen:
                 warnings_seen.add(key)
-                outputs[fid]["warnings"].append(_warning(target, item, action, inputs))
-        for status in _source_mismatches(check, target, inputs):
+                outputs[fid]["warnings"].append(_warning(target, item, action, inputs, mismatch_peer=mismatch_peer_by_point_id.get(action.get("point_id", ""))))
+        for status in statuses:
             mismatch = status["source_mismatch"]
             key = (fid, mismatch["found_file_version_id"], mismatch["value"], mismatch["found_value"])
             if key not in mismatches_seen:

@@ -38,8 +38,8 @@ def test_frozen_version_qualification_stays_internal_and_out_of_user_outputs(sta
     assert "符合 1 项" in text and disclosure["notice"] not in text and "frozen-suite-3" not in text and "样本" not in text
     files = [{"file": {"id": "file-1", "original_filename": "原件.xlsx"}, "match": {"document_type": None}}]
     frozen = {"customer": "UAES", "task_number": "001", "round_number": 1, "audited_at": "2026-12-14T00:00:00+00:00", "excluded_files": [], "recognition": {}, "meego": False, "backfilled": False}
-    made = {"file-1": file_summary({"audit": audit, "precheck_warnings": []})}
-    package = build_package_input(round=round, files=files, precheck=None, type_codes={"file-1": None}, previous=None, file_reports=made, **frozen)
+    made = {"file-1": file_summary({"audit": audit})}
+    package = build_package_input(round=round, files=files, type_codes={"file-1": None}, previous=None, file_reports=made, **frozen)
     blocks = report_blocks(round, package=package)
     text = "\n".join(part["text_run"]["content"] for block in blocks for value in block.values() if isinstance(value, dict) for part in value["elements"])
     assert "整包结论：符合" in text and disclosure["notice"] not in text and "frozen-suite-3" not in text and "file-1" not in text and "rule-1" not in text

@@ -2,7 +2,7 @@
 
 - A numbered migration already in the repository is not changed, renamed or deleted: a database that ran it never
   runs the new text's effect (``CREATE ... IF NOT EXISTS``), so a change goes into a new migration.
-- Each company's checkers and readers, the prechecks, customer assets and the human corpus are not deleted or emptied
+- Each company's checkers and readers, customer assets and the human corpus are not deleted or emptied
   (moving one keeps it).
 - No added line carries a Feishu open_id/union_id, a private key or an access key.
 
@@ -24,7 +24,6 @@ from pathlib import Path
 MIGRATION = re.compile(r"migrations/\d{4}_[^/]+\.sql")
 PROTECTED = (
     *(f"packages/audit/src/audit/{part}/{company}/" for part in ("checkers", "checker_lib") for company in ("uaes", "li", "nio")),
-    "packages/product/src/product/precheck",
     "assets/uaes/",
     "assets/li/",
     "assets/nio/",

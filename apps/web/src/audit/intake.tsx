@@ -405,9 +405,8 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const submitted = canEnd ? 0 : task ? submittedCount(task, recognitionDirty) : null
   // The precheck is read on the confirm page, and again when a task with nothing to submit has completed there (its report stays available).
   const precheck = usePrecheck(adapter.precheck, task, (step === 'match' && task?.state === 'pending_confirm') || (task?.state === 'completed' && !task.round_id))
-  // A file-level block (unreadable, several versions) on a file that would enter the audit holds the start; content-level findings are
-  // reported for the formal audit and never hold it, and other files are already excluded.
-  const precheckHolds = precheck.result?.blocks.filter(item => item.scope === 'file' && scope?.target_file_version_ids.includes(item.file_version_id)) ?? []
+  // A block is file-level (unreadable, several versions); on a file that would enter the audit it holds the start, and other files are already excluded.
+  const precheckHolds = precheck.result?.blocks.filter(item => scope?.target_file_version_ids.includes(item.file_version_id)) ?? []
   // Recognized files by precheck level, as on the precheck page; without a precheck the levels come from matching alone.
   // Cards stay where recognition put them, so a file taken out of the audit keeps its unchecked box until it is recognized again.
   const shownMatchRows = task ? task.files.filter(row => row.selection === 'selected').flatMap(row => {const local = files.find(file => file.file.id === row.file.id); return local?.selection === 'removed' ? [] : [local ?? row]}) : []
@@ -422,23 +421,16 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     return level === 'warn' ? 'warn' : 'ok'
   }
   const sectionSpec = [
-    {key: 'ok', title: precheck.result ? '合规文件' : '已匹配', note: '可送审', selectable: true, card: 'ok', tone: 'text-success'},
-    {key: 'warn', title: '警告级', note: '标黄，仍可勾选送审', selectable: true, card: 'warn', tone: 'text-warning'},
-    {key: 'block', title: '阻断级', note: '文件级阻断移除后才能开始审核', selectable: false, card: 'block', tone: 'text-destructive'},
+    {key: 'ok', title: precheck.result ? '可送审' : '已匹配', note: precheck.result ? '快速预审未见问题' : '可送审', selectable: true, card: 'ok', tone: 'text-success'},
+    {key: 'warn', title: '有预审提示', note: '仍可勾选送审', selectable: true, card: 'warn', tone: 'text-warning'},
+    {key: 'block', title: '文件级阻断', note: '移除后才能开始审核', selectable: false, card: 'block', tone: 'text-destructive'},
     {key: 'handle', title: '需要处理', note: '', selectable: false, card: 'soft', tone: 'text-warning'},
     {key: 'outside', title: '范围外', note: '不在本客户的审核范围内，不送审、不计费', selectable: false, card: 'soft', tone: 'text-muted-foreground'},
     {key: 'unmatched', title: '未匹配：无适配规则', note: '开始审核时不送审、不计费', selectable: false, card: 'soft', tone: 'text-muted-foreground'},
     {key: 'reference', title: '比对资料', note: '不单独审核或收费', selectable: false, card: 'soft', tone: 'text-primary'},
     {key: 'pending', title: '等待识别', note: '', selectable: false, card: 'soft', tone: 'text-muted-foreground'},
   ] as const
-  // Only a file-level block keeps a file out of the audit; content-level blocks are checked by the audit itself.
-  const fileBlocked = (row: AuditTaskFile) => Boolean(precheck.result?.blocks.some(item => item.file_version_id === row.file.id && item.scope === 'file'))
-  const matchSections = sectionSpec
-    .map(section => {
-      const rows = shownMatchRows.filter(row => sectionOf(row) === section.key)
-      return {...section, rows, note: section.key === 'block' && !rows.some(fileBlocked) ? '内容级阻断不阻止开始审核，正式审核将核对' : section.note}
-    })
-    .filter(section => section.rows.length)
+  const matchSections = sectionSpec.map(section => ({...section, rows: shownMatchRows.filter(row => sectionOf(row) === section.key)})).filter(section => section.rows.length)
   const [deepSaving, setDeepSaving] = useState<string | null>(null), [deepError, setDeepError] = useState<{taskId: string; message: string} | null>(null)
   async function changeDeepMode(current: AuditTask, value: boolean) {
     if (!adapter.deepMode) return

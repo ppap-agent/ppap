@@ -90,7 +90,7 @@ class ReportBlocksTests(unittest.TestCase):
             "rule_group": "联电科技/UAES",
             "recognition": {key: {"values": [], "unread": 1} for key in ("customer", "project", "model", "part")} | {"part_number": {"values": [{"value": "L120-01", "files": 1}], "unread": 0}},
             "scope": {"targets": 1, "references": 1},
-            "counts": {"findings": 1, "fixes": 0, "missing": 1, "checks": 0, "warnings": 0},
+            "counts": {"findings": 1, "fixes": 0, "missing": 1, "checks": 0},
             "missing": {
                 "documents": [{"number": "1-1", "problem": "缺少零件号 L120-01 的《采购件质量计划》（《控制计划》要用到）", "fix": "补交。"}],
                 "not_submitted": [{"name": "reference.xlsx", "reason": "比对资料，不单独审核"}],
@@ -109,7 +109,6 @@ class ReportBlocksTests(unittest.TestCase):
                     "rating": "不通过",
                     "ng": 1,
                     "pending": 0,
-                    "warnings": 0,
                     "facts": False,
                     "differs": False,
                     "report": {"filename": "audit.xlsx-审核报告.pdf", "reason": None},
@@ -123,7 +122,6 @@ class ReportBlocksTests(unittest.TestCase):
                     "rating": None,
                     "ng": 0,
                     "pending": 0,
-                    "warnings": 0,
                     "facts": False,
                     "differs": False,
                     "report": {"filename": None, "reason": "比对资料，不单独审核"},
@@ -141,7 +139,6 @@ class ReportBlocksTests(unittest.TestCase):
                     "checks": [],
                 }
             ],
-            "warnings": [],
             "checks": [],
             "details": [],
         }
@@ -160,7 +157,7 @@ class ReportBlocksTests(unittest.TestCase):
             "检查程序证实的缺件：1 份",
             "1-1）缺少零件号 L120-01 的《采购件质量计划》（《控制计划》要用到） → 补交。",
             "客户类型集合（V3.33）里本包没有的类型：1 类，未提交，是否必交以本次提交等级为准，不计入缺件数",
-            "audit.xlsx（控制计划）：结论 NG，总评 不通过；不符合 1 条，待审核 0 项，预检警告 0 项；单份报告 audit.xlsx-审核报告.pdf；规则：客户规则",
+            "audit.xlsx（控制计划）：结论 NG，总评 不通过；不符合 1 条，待审核 0 项；单份报告 audit.xlsx-审核报告.pdf；规则：客户规则",
             "reference.xlsx：比对资料，不单独审核",
             "A · audit.xlsx · R1 · 签字：缺少零件号 L120-01 的《采购件质量计划》（整改项 1-1，谁处理：供应商）",
             "audit.xlsx · R1 · 资料：人工复核 接受",
@@ -210,12 +207,11 @@ class ReportBlocksTests(unittest.TestCase):
         self.assertIn("A · audit.xlsx · R1 · 签字：缺少零件号 L120-01 的《采购件质量计划》（整改项 1-1，待核对 1-S1，谁处理：供应商；审核员核对）", text)
         self.assertIn("未定级 · audit.xlsx · R2 · 签字：缺少零件号 L120-01 的《采购件质量计划》（待核对 1-S2，谁处理：审核员）", text)
         self.assertNotIn("1-1、1-S1", text)
-        self.assertIn("结论 NG，总评 不通过；不符合 1 条，待审核 0 项，预检警告 0 项（已按确认的原件事实计数）；单份报告", text)
+        self.assertIn("结论 NG，总评 不通过；不符合 1 条，待审核 0 项（已按确认的原件事实计数）；单份报告", text)
         self.assertIn("没有标注的文件，结论、总评和各项计数与该文件单份报告的第一章一致；标「已按确认的原件事实计数」的，审核后确认的原件事实定了它的部分条款，单份报告不含这些事实；", text)
 
-    def test_a_warning_a_report_counted_otherwise_and_a_failed_file_are_worded_as_in_the_package_report_pdf(self):
-        """#385 content3-1, content3-2, content3-3: a file whose report froze under the rules of its day says so, a file
-        whose audit failed has no figures, and a precheck warning is named by its own number, never as an item."""
+    def test_a_report_counted_otherwise_and_a_failed_file_are_worded_as_in_the_package_report_pdf(self):
+        """#385 content3-1, content3-2: flag different counts and show unavailable figures for a failed file."""
         package = self.package()
         package["files"][0]["differs"] = True
         package["files"].insert(
@@ -229,19 +225,15 @@ class ReportBlocksTests(unittest.TestCase):
                 "rating": "未取得完整结果",
                 "ng": None,
                 "pending": None,
-                "warnings": 1,
                 "differs": False,
                 "report": {"filename": None, "reason": "本文件审核执行失败，未取得完整结果。"},
             },
         )
-        package["warnings"] = [{"number": "W-01", "file": "flow.pdf", "code": "W02", "title": "字段为空或未识别", "problem": "未识别到图号。", "action": "在表头填写图号", "location": "flow.pdf"}]
         text = "\n".join(text_of(block) for block in report_blocks(self.body(), package=package))
-        self.assertIn("audit.xlsx（控制计划）：结论 NG，总评 不通过；不符合 1 条，待审核 0 项，预检警告 0 项（与单份报告的数字不同：单份报告按当时的口径生成）；单份报告 audit.xlsx-审核报告.pdf", text)
-        self.assertIn("flow.pdf（过程流程图）：结论 未取得完整结果，总评 未取得完整结果；不符合 — 条，待审核 — 项，预检警告 1 项；单份报告 无正式报告：本文件审核执行失败，未取得完整结果。", text)
+        self.assertIn("audit.xlsx（控制计划）：结论 NG，总评 不通过；不符合 1 条，待审核 0 项（与单份报告的数字不同：单份报告按当时的口径生成）；单份报告 audit.xlsx-审核报告.pdf", text)
+        self.assertIn("flow.pdf（过程流程图）：结论 未取得完整结果，总评 未取得完整结果；不符合 — 条，待审核 — 项；单份报告 无正式报告：本文件审核执行失败，未取得完整结果。", text)
         self.assertIn("标「与单份报告的数字不同」的，本表按本轮的结果计数，单份报告是本轮结束时按当时的口径生成的；", text)
-        self.assertIn("C · flow.pdf · 字段为空或未识别：未识别到图号。（预检警告 W-01，谁处理：供应商）", text)
-        self.assertIn("W-01 · flow.pdf · flow.pdf：W02 · 字段为空或未识别：未识别到图号。 → 在表头填写图号", text)
-        self.assertNotIn("整改项 W-01", text)
+        self.assertNotIn("预检警告", text)
 
     def test_problem_details_include_supplier_fixes_locations_and_recheck_basis_in_feishu_document(self):
         package = self.package()

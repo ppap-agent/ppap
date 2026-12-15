@@ -47,7 +47,7 @@ def package():
             "part": identity(("支架", 2)),
         },
         "scope": {"targets": 2, "references": 1},
-        "counts": {"findings": 3, "fixes": 1, "missing": 1, "checks": 1, "warnings": 1},
+        "counts": {"findings": 3, "fixes": 1, "missing": 1, "checks": 1},
         "missing": {
             "documents": [{"number": "1-1", "problem": PGQP, "fix": "补交。"}],
             "not_submitted": [{"name": "说明.docx", "reason": "不属于本次提交的文件类型"}, {"name": "图纸.pdf", "reason": "比对资料，不单独审核"}],
@@ -66,7 +66,6 @@ def package():
                 "rating": "不通过",
                 "ng": 2,
                 "pending": 0,
-                "warnings": 1,
                 "facts": False,
                 "differs": False,
                 "report": {"filename": "控制计划.xlsx-审核报告.pdf", "reason": None},
@@ -80,7 +79,6 @@ def package():
                 "rating": "有条件通过",
                 "ng": 1,
                 "pending": 1,
-                "warnings": 0,
                 "facts": False,
                 "differs": False,
                 "report": {"filename": "过程流程图.pdf-审核报告.pdf", "reason": None},
@@ -94,7 +92,6 @@ def package():
                 "rating": None,
                 "ng": 0,
                 "pending": 0,
-                "warnings": 0,
                 "facts": False,
                 "differs": False,
                 "report": {"filename": None, "reason": "比对资料，不单独审核"},
@@ -105,7 +102,6 @@ def package():
             {"level": "B", "file": "控制计划.xlsx", "file_version_id": PLAN, "clause": "CP:7", "title": "采购件质量", "problem": PGQP, "fixes": ["1-1"], "checks": []},
             {"level": "C", "file": "过程流程图.pdf", "file_version_id": CHART, "clause": "PFD:2", "title": "签字", "problem": "核对签字", "fixes": [], "checks": ["1-S1"]},
         ],
-        "warnings": [{"number": "W-01", "file": "控制计划.xlsx", "code": "W02", "title": "字段为空或未识别", "problem": "未识别到图号。", "action": "在表头填写图号", "location": "控制计划.xlsx"}],
         "checks": [{"number": "1-S1", "file": "过程流程图.pdf", "location": "第 2 页", "check": "核对签字"}],
         "details": [
             {
@@ -189,8 +185,7 @@ def test_one_missing_document_two_clauses_need_is_one_document_to_hand_in_and_bo
     with pymupdf.open(stream=render_package_report_pdf(package()), filetype="pdf") as document:
         text = "".join(_pages(document))
     first = _chapter(text, "一、整包结论与缺失")
-    # The precheck warnings are C problems for the supplier too: the sentence names them (#385 F6).
-    assert "整包结论：不符合。需供应商整改2项（含补交文件1份），另有1项待核对。另有预检警告1项（C类），见问题简表。" in first
+    assert "整包结论：不符合。需供应商整改2项（含补交文件1份），另有1项待核对。" in first
     assert "客户规则：联电科技/UAES；送审2份，比对资料1份；审核日期2026-12-14。机器初审" in first
     # The four kinds of what is missing are counted apart; types nobody handed in are never "nothing missing".
     for title in (
@@ -204,13 +199,12 @@ def test_one_missing_document_two_clauses_need_is_one_document_to_hand_in_and_bo
     assert "另有待审核项1项：各文件里没有结论的条款（逐文件结果「待审核」列之和），有单份报告的见该报告第六章。它与待核对项口径不同" in first
     assert first.count(PGQP.replace(" ", "")) == 1 and "零件提交保证书" in first and "零缺失" not in text
     problems = _chapter(text, "三、问题简表")
-    assert "整改项2项（含补交文件1份），待核对1项，预检警告1项" in problems
-    # Both findings name the one item; A, B, then C, and the precheck warning after the C rows under its own number.
+    assert "整改项2项（含补交文件1份），待核对1项" in problems
+    # Both findings name the one item; A, B, then C.
     assert problems.count("1-1—供应商") == 2
-    rows = ("A控制计划.xlsxCP:8·采购件特性", "B控制计划.xlsxCP:7·采购件质量", "C过程流程图.pdfPFD:2·签字核对签字—1-S1审核员", "C控制计划.xlsx预检W-01·字段为空或未识别")
+    rows = ("A控制计划.xlsxCP:8·采购件特性", "B控制计划.xlsxCP:7·采购件质量", "C过程流程图.pdfPFD:2·签字核对签字—1-S1审核员")
     assert [problems.index(row) for row in rows] == sorted(problems.index(row) for row in rows)
-    # #385 content3-3: a warning's number is no item: 整改项 and 待核对 stay empty.
-    assert "C控制计划.xlsx预检W-01·字段为空或未识别未识别到图号。——供应商" in problems and "W-01—" not in problems
+    assert "预检警告" not in text
     assert "表3-2待核对项编号文件位置核对内容1-S1过程流程图.pdf第2页核对签字" in problems
     details = _chapter(text, "四、问题明细")
     assert "控制计划.xlsx·CP:7·采购件质量B条款：控制计划须覆盖采购件质量计划的特性编号问题怎么改位置1-1" in details
@@ -220,17 +214,17 @@ def test_one_missing_document_two_clauses_need_is_one_document_to_hand_in_and_bo
     assert "复验依据：重审时重新核对《控制计划》CP:8。" in details
     assert "本条没有供应商整改项。另需审核员核对：1-S1（见表3-2）。" in details
     files = _chapter(text, "二、逐文件结果")
-    assert "1控制计划.xlsx类型：控制计划单份报告：控制计划.xlsx-审核报告.pdfNG不通过201" in files and "图纸.pdf比对资料，不单独审核比对资料————" in files
+    assert "1控制计划.xlsx类型：控制计划单份报告：控制计划.xlsx-审核报告.pdfNG不通过20" in files and "图纸.pdf比对资料，不单独审核比对资料———" in files
 
 
 def incomplete():
     source = package()
     reason = "审核执行失败，请重新审核。"
-    source.update(execution="failed", conclusion="INCOMPLETE", findings=[], warnings=[], details=[], checks=[])
-    source["counts"] = {"findings": 0, "fixes": 0, "missing": 0, "checks": 0, "warnings": 0}
+    source.update(execution="failed", conclusion="INCOMPLETE", findings=[], details=[], checks=[])
+    source["counts"] = {"findings": 0, "fixes": 0, "missing": 0, "checks": 0}
     source["missing"].update(documents=[], no_result=[{"name": "控制计划.xlsx", "reason": reason}, {"name": "过程流程图.pdf", "reason": reason}], pending=None)
     for entry in source["files"][:2]:
-        entry.update(conclusion="审核未完成", rating=None, ng=None, pending=None, warnings=None, report={"filename": None, "reason": reason})
+        entry.update(conclusion="审核未完成", rating=None, ng=None, pending=None, report={"filename": None, "reason": reason})
     return source
 
 
@@ -246,7 +240,7 @@ def test_a_round_that_did_not_run_to_its_end_says_to_submit_again_as_its_opinion
     assert "第六章" not in text and "待审核项" not in first
     assert "检查程序证实的缺件：0份审核未完成，检查程序没有给出缺件结果。" in first and "见问题简表" not in first
     files = _chapter(text, "二、逐文件结果")
-    assert f"1控制计划.xlsx类型：控制计划无正式报告：{reason}审核未完成————" in files
+    assert f"1控制计划.xlsx类型：控制计划无正式报告：{reason}审核未完成———" in files
     problems = _chapter(text, "三、问题简表")
     assert "本轮审核未完成，没有问题简表和待核对项；请按第一章重新提交。" in problems and "1-S" not in problems and "飞书项目审核意见" not in problems
     assert "本轮审核未完成，没有问题明细。" in _chapter(text, "四、问题明细")
@@ -299,16 +293,17 @@ def test_what_is_missing_never_reads_as_nothing_missing():
         assert wrong not in first, wrong
 
 
-def test_a_round_without_problems_but_with_precheck_warnings_does_not_say_there_is_nothing_to_change():
+def test_a_round_without_problems_lists_no_nonconforming_clauses():
     source = package()
     source["conclusion"] = "PASS"
     source["counts"].update(findings=0, fixes=0, missing=0, checks=0)
     source["missing"].update(documents=[], pending=0)
     source.update(findings=[], checks=[], details=[])
     with pymupdf.open(stream=render_package_report_pdf(source), filetype="pdf") as document:
-        first = _chapter("".join(_pages(document)), "一、整包结论与缺失")
-    assert "整包结论：符合。没有不符合的条款，也没有待核对项。另有预检警告1项（C类），见问题简表。" in first
-    assert "没有需供应商整改" not in first
+        text = "".join(_pages(document))
+    first = _chapter(text, "一、整包结论与缺失")
+    assert "整包结论：符合。没有不符合的条款，也没有待核对项。" in first
+    assert "本轮没有不符合的条款。" in _chapter(text, "三、问题简表")
 
 
 def test_the_cover_names_a_part_only_when_every_audited_file_reads_it():
@@ -391,7 +386,7 @@ def test_a_file_settled_by_confirmed_original_facts_says_its_figures_are_not_its
     with pymupdf.open(stream=render_package_report_pdf(source), filetype="pdf") as document:
         assert _overflow(document) == [] and _crossing(document) == []
         files = _chapter("".join(_pages(document)), "二、逐文件结果")
-    assert "2过程流程图.pdf类型：过程流程图单份报告：过程流程图.pdf-审核报告.pdf已按确认的原件事实计数NG有条件通过110" in files
+    assert "2过程流程图.pdf类型：过程流程图单份报告：过程流程图.pdf-审核报告.pdf已按确认的原件事实计数NG有条件通过11" in files
     assert files.count("已按确认的原件事实计数") == 2
     assert "没有标注的文件，结论、总评和各项计数与该文件单份报告的第一章一致；标「已按确认的原件事实计数」的，审核后确认的原件事实定了它的部分条款，单份报告不含这些事实；「不符合」" in files
 
@@ -401,7 +396,7 @@ def test_only_a_feishu_project_round_says_its_numbers_are_its_opinions():
     source = package()
     with pymupdf.open(stream=render_package_report_pdf(source), filetype="pdf") as document:
         problems = _chapter("".join(_pages(document)), "三、问题简表")
-    assert "预检警告排在C类之后，条款格写它的预检编号，不计入整改项。「整改项」由供应商整改；" in problems and "飞书项目" not in problems
+    assert "按A、B、未定级、C排序。「整改项」由供应商整改；" in problems and "飞书项目" not in problems
     source["meego"] = True
     with pymupdf.open(stream=render_package_report_pdf(source), filetype="pdf") as document:
         problems = _chapter("".join(_pages(document)), "三、问题简表")
@@ -417,7 +412,7 @@ def test_a_file_names_only_the_report_its_round_made_and_marks_figures_its_repor
     with pymupdf.open(stream=render_package_report_pdf(source), filetype="pdf") as document:
         assert _overflow(document) == [] and _crossing(document) == []
         files = _chapter("".join(_pages(document)), "二、逐文件结果")
-    assert "1控制计划.xlsx类型：控制计划单份报告：控制计划.xlsx-审核报告.pdf与单份报告的数字不同：单份报告按当时的口径生成NG不通过201" in files
-    assert "2过程流程图.pdf类型：过程流程图无正式报告：这一轮结束时没有为它生成单份报告。未取得完整结果未取得完整结果——0" in files
+    assert "1控制计划.xlsx类型：控制计划单份报告：控制计划.xlsx-审核报告.pdf与单份报告的数字不同：单份报告按当时的口径生成NG不通过20" in files
+    assert "2过程流程图.pdf类型：过程流程图无正式报告：这一轮结束时没有为它生成单份报告。未取得完整结果未取得完整结果——" in files
     assert files.count("与单份报告的数字不同") == 2 and "已按确认的原件事实计数" not in files
     assert "没有标注的文件，结论、总评和各项计数与该文件单份报告的第一章一致；标「与单份报告的数字不同」的，本表按本轮的结果计数，单份报告是本轮结束时按当时的口径生成的；「不符合」" in files

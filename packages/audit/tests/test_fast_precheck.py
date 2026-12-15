@@ -78,6 +78,8 @@ def test_annual_check_uses_the_formal_slash_rule_and_proven_remediation(tmp_path
         assert warning["location"] == "工作表「年度试验」C5"
         assert warning["problem"] == "“试验要求”没有填写"
         assert warning["action"] == "需要：“试验要求”填写实际内容。"
+        assert warning["action_kind"] == "complete_field"
+        assert "mismatch_file_version_id" not in warning
         assert {row["code"] for row in result["warnings"]} == {"L16:5"}
 
 
@@ -165,7 +167,11 @@ def test_verified_wrong_part_reports_the_actual_peer_and_missing_bytes_do_not_pr
         "found_file_version_id": "drawing",
         "found_filename": "图纸.xlsx",
     }
-    assert any(item["code"] == "MSL:3" and "B75-X" in item["problem"] for item in result["warnings"])
+    (warning,) = [item for item in result["warnings"] if item["code"] == "MSL:3"]
+    assert "B75-X" in warning["problem"]
+    assert warning["action_kind"] == "supply" and warning["mismatch_file_version_id"] == "drawing"
+    assert all("mismatch_file_version_id" not in item for item in result["warnings"] if item is not warning)
     unread = run_zero_model_precheck([target, peer], {"target": body})["target"]
     assert unread["statuses"] == []
     assert criteria(unread)["MSL:3"]["result"] == "待正式审核"
+    assert all("mismatch_file_version_id" not in item for item in unread["warnings"])
