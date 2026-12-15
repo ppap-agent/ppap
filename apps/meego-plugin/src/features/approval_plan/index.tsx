@@ -347,7 +347,7 @@ function ApprovalPlan() {
         <SpaceBalance approval={spaceApproval} balance={plan.points.remaining} step={step} />
         {capEditor(spaceApproval)}
       </> : <>
-        <Text type="secondary">{enterpriseBalance(plan.points.remaining)}，每份文件 {number(step)} 点。批准后，额度内的提交自动开始审核。</Text>
+        <Text type="secondary">{enterpriseBalance(plan.points.remaining)}，每份文件 {number(step)} 点。批准后，企业余额和空间额度都足够时，提交自动开始审核。</Text>
         <div className="ppap-row">
           <Text>上限</Text>
           <Cap value={spaceCap} step={step} onChange={setSpaceCap} />

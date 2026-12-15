@@ -59,7 +59,6 @@
   color: var(--semi-color-text-1);
   line-height: 20px;
 }
-.plan-rate b { margin-inline-start: 4px; color: var(--semi-color-text-0); font-weight: 500; }
 .plan-rate > span + span { padding-inline-start: 12px; border-inline-start: 1px solid var(--semi-color-border); }
 .plan-attribution { gap: 2px 6px; }
 .plan-attribution time { white-space: nowrap; margin-inline-start: 6px; color: var(--semi-color-text-2); }
