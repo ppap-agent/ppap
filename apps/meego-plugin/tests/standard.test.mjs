@@ -76,6 +76,10 @@ test('C-class handoff binds explicit, independent fields and changes which audit
     ...[[], ['part', 'part'], ['grade'], ['quality'], ['unknown']].map(basis_fields => ({ basis_fields })),
   ]) assert.ok(problem(available, configured(change)));
   assert.ok(!sameInputs(uaes, configured({})));
+  const original = configured({ basis_fields: ['part', 'product', 'factory'] });
+  assert.ok(same(original, configured({ basis_fields: ['part', 'factory', 'product'] })));
+  assert.ok(!sameInputs(original, configured({ basis_fields: ['factory', 'part', 'product'] })));
+  assert.ok(!sameInputs(original, configured({ basis_fields: ['part', 'product'] })));
   for (const change of [{ basis_fields: ['product', 'part'] }, { sqe_role: 'another' }, { class_options: { A: 'b', B: 'a', C: 'c' } }]) {
     assert.ok(!sameInputs(configured({}), configured(change)));
     assert.ok(!same(configured({}), configured(change)));

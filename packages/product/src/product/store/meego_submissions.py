@@ -303,6 +303,11 @@ def save_space_settings(
         else:
             customer, rows, outputs = _checked_settings(settings, catalog, output_catalog)
             _check_handoff(outputs, node, output_catalog, basis_catalog)
+            if current and (previous := current["outputs"].get("handoff")) and (policy := outputs.get("handoff")):
+                # Only the first field identifies the part. Keep the frozen order for equivalent selections.
+                old, new = previous["basis_fields"], policy["basis_fields"]
+                if old[0] == new[0] and set(old[1:]) == set(new[1:]):
+                    outputs = {**outputs, "handoff": {**policy, "basis_fields": old}}
             if conn.execute(
                 """SELECT 1 FROM product.meego_space_settings
                    WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s AND work_item_type_key = %s

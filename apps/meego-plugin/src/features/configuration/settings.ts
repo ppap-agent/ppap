@@ -55,7 +55,7 @@ export function edit({ customer, type_fields, outputs }: Settings): Settings {
 export function sameInputs(a: Settings, b: Settings) {
   const rows = (s: Settings) => s.type_fields.map(f => JSON.stringify([f.field_key, f.type_code, f.reference])).sort();
   const policy = ({ outputs: { handoff } }: Settings) => handoff &&
-    [handoff.class_field, grades.map(grade => handoff.class_options[grade]), handoff.sqe_role, handoff.basis_fields];
+    [handoff.class_field, grades.map(grade => handoff.class_options[grade]), handoff.sqe_role, handoff.basis_fields[0], handoff.basis_fields.slice(1).sort()];
   return a.customer === b.customer && JSON.stringify(rows(a)) === JSON.stringify(rows(b))
     && JSON.stringify(policy(a)) === JSON.stringify(policy(b));
 }

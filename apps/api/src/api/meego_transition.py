@@ -7,11 +7,11 @@ native completion condition and a lock on the approved inputs.
 from __future__ import annotations
 
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 
 from product.identity import PROVIDER_FEISHU
 from product.meego import MeegoError, work_item
-from product.meego_node import completion, node_inputs, transition_inputs
+from product.meego_node import completion, node_inputs, part_class, transition_inputs
 from product.meego_writeback import basis_key
 from product.store import meego_submissions as submissions
 from product.store import meego_writebacks as writes
@@ -40,6 +40,9 @@ def check_completion(store, client, installation, data: dict, *, deadline: float
         for entry in entries:
             if not isinstance(entry, dict):
                 return _reply(unknown)
+            if time.monotonic() >= deadline:
+                # No further class can be established within the host deadline.
+                break
             kind = entry.get("work_item_type_key") or data.get("work_item_type_key")
             if not isinstance(kind, str) or not installation.allows_type(kind):
                 continue
@@ -54,34 +57,45 @@ def check_completion(store, client, installation, data: dict, *, deadline: float
                 continue
             try:
                 item = work_item(installation.project_key, kind, str(entry.get("work_item_id") or ""))
-                space = Space(scopes[0][0], client.plugin_id, installation.meego_tenant_key, item.project_key)
-                node_ids = {row[2] for row in scopes}
-                if len(node_ids) > 1 or time.monotonic() >= deadline:
-                    return _reply(unknown)
-                node_id = node_ids.pop()
-                current = _READS.submit(client.work_item_row, user, item, workflow=True)
-                fields = _READS.submit(client.field_catalog, user, item.project_key, kind)
-                inputs = _READS.submit(transition_inputs, client, user, item, node_id)
-                _, pending = wait([current, fields, inputs], timeout=max(0, deadline - time.monotonic()))
-                if pending:
-                    for call in pending:
-                        call.cancel()
-                    return _reply(unknown)
-                row = current.result()
-                if not row.get("template_id"):
-                    return _reply(unknown)
-                config = submissions.space_settings(store, space, kind, str(row["template_id"]))
-            except (MeegoError, ValueError):
+            except ValueError:
                 return _reply(unknown)
-            if not config or config["scope"].get("node_id") not in changed or not config["outputs"].get("handoff"):
-                continue
+            space = Space(scopes[0][0], client.plugin_id, installation.meego_tenant_key, item.project_key)
+            node_ids = {row[2] for row in scopes}
+            # Overlap platform reads within the callback budget, but only C parts depend on the form.
+            current = _READS.submit(client.work_item_row, user, item, workflow=True)
+            fields = _READS.submit(client.field_catalog, user, item.project_key, kind)
+            node_id = node_ids.pop() if len(node_ids) == 1 else None
+            inputs = _READS.submit(transition_inputs, client, user, item, node_id) if node_id else None
             try:
-                listed = client.work_item_files(user, item, submissions.bound_fields(config), scope=config["scope"], row=row, definitions_read=fields.result())
-                scope = node_inputs(client, user, item, config, row, listed, required=True, requirements=inputs.result())
-            except MeegoError:
+                try:
+                    row = current.result(timeout=max(0, deadline - time.monotonic()))
+                except (MeegoError, TimeoutError):
+                    continue
+                if not row.get("template_id"):
+                    continue
+                config = submissions.space_settings(store, space, kind, str(row["template_id"]))
+                if not config or config["scope"].get("node_id") not in changed or not config["outputs"].get("handoff"):
+                    continue
+                policy = config["outputs"]["handoff"]
+                if part_class(policy, row) != "C":
+                    continue
+                if inputs is None or node_id != config["scope"]["node_id"]:
+                    if inputs is not None:
+                        inputs.cancel()
+                    inputs = _READS.submit(transition_inputs, client, user, item, config["scope"]["node_id"])
+                definitions = fields.result(timeout=max(0, deadline - time.monotonic()))
+                if part_class(policy, row, definitions) != "C":
+                    continue
+                listed = client.work_item_files(user, item, submissions.bound_fields(config), scope=config["scope"], row=row, definitions_read=definitions)
+                required = inputs.result(timeout=max(0, deadline - time.monotonic()))
+                scope = node_inputs(client, user, item, config, row, listed, required=True, requirements=required)
+            except (MeegoError, TimeoutError):
                 return _reply(unknown)
-            if listed.get("part_class") != "C":
-                continue
+            finally:
+                current.cancel()
+                fields.cancel()
+                if inputs is not None:
+                    inputs.cancel()
             ref = item.object_ref()
             latest = submissions.latest_round(conn, space.tenant_id, ref)
             opinion = None
@@ -92,7 +106,7 @@ def check_completion(store, client, installation, data: dict, *, deadline: float
                     opinion = writes.stored_opinion(conn, rid)
             if not opinion:
                 return _reply("C 类零件须先取得当前资料的整包符合结论。请查看 PPAP 审核。")
-            decision = completion(config["outputs"]["handoff"], listed, opinion)
+            decision = completion(policy, listed, opinion)
             if not decision or decision["state"] != "eligible":
                 return _reply(decision["message"] if decision else unknown)
     return _reply()

@@ -1,7 +1,8 @@
 import { Button, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState } from 'react';
+import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
-import { evidenceUnavailable, lostAccess, reportPdf, say } from '../../shared/ppap';
+import { evidenceUnavailable, lostAccess, refused, reportPdf, say } from '../../shared/ppap';
 import type { Face } from './Frame';
 import type { Round, Summary } from './status';
 
@@ -13,9 +14,12 @@ export function NodeInfo({ summary, behind }: { summary: Summary; behind: boolea
   return <>
     {summary.audit_conclusion && summary.block?.message && ['node_input_unknown', 'node_input_missing', 'basis_unavailable'].includes(summary.block.code) &&
       <div className="ppap-completion ppap-caution">{summary.block.message}</div>}
-    {!!missing?.length && <ul aria-label="待补齐的必填项" className="ppap-missing">
-      {missing.map((name, i) => <li key={i}>{name}</li>)}
-    </ul>}
+    {!!missing?.length && <div>
+      {summary.block?.code === 'unsupported_attachment_format' && '请同时补齐以下必填项并保存。'}
+      <ul aria-label="待补齐的必填项" className="ppap-missing">
+        {missing.map((name, i) => <li key={i}>{name}</li>)}
+      </ul>
+    </div>}
     {completion?.message && <div className={warning ? 'ppap-completion ppap-caution' : 'ppap-completion'} role="status" aria-label="节点递交条件">
       <Typography.Text type={warning ? undefined : 'secondary'}>{completion.message}</Typography.Text>
     </div>}
@@ -31,7 +35,7 @@ export function NodeInfo({ summary, behind }: { summary: Summary; behind: boolea
 }
 
 /** Download only the authorized PDF, without opening a PPAP account session or sharing a link. */
-export function Report({ item, round, reviewed, beforeWrite: checkContext, onRefused }: Pick<Face, 'item' | 'beforeWrite' | 'onRefused'> & { round: Round; reviewed: boolean }) {
+export function Report({ item, round, reviewed, beforeWrite: checkContext, onRefused, reload }: Pick<Face, 'item' | 'beforeWrite' | 'onRefused' | 'reload'> & { round: Round; reviewed: boolean }) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState('');
   const live = useRef(true);
@@ -57,7 +61,10 @@ export function Report({ item, round, reviewed, beforeWrite: checkContext, onRef
     } catch (error) {
       if (!live.current) return;
       if (lostAccess(error)) onRefused(say(error), evidenceUnavailable(error));
-      else setFailure(say(error));
+      else if (refused(error)) {
+        toast('error', say(error));
+        await reload();
+      } else setFailure(say(error));
     } finally {
       if (live.current) setBusy(false);
     }

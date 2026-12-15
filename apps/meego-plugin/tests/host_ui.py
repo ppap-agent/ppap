@@ -677,20 +677,32 @@ def test_unsupported_attachments_block_the_control_at_open_and_on_change_until_c
 
         def reject(name):
             problem = f"「控制计划」里的《{name}》不支持压缩包。请先解压，再将原件分放到对应附件栏，移除压缩包。"
-            case.fresh_audit(can_submit=False, materials={"count": 2, "changed": True}, block={"code": "unsupported_attachment_format", "message": problem})
+            case.fresh_audit(can_submit=False, required_missing=["变更说明"], materials={"count": 2, "changed": True}, block={"code": "unsupported_attachment_format", "message": problem})
 
         reject("补充资料.rar")
         case.open()
         card = control(page)
-        expect(audit_summary(card)).to_contain_text("补充资料.rar")
+        missing = card.get_by_role("list", name="待补齐的必填项")
+        expect(missing).to_contain_text("变更说明")
+        expect(card).to_contain_text("必填")
+        for detail in ("控制计划", "补充资料.rar", "解压", "分放"):
+            expect(audit_summary(card)).to_contain_text(detail)
         expect(submit_button(card)).to_have_count(0)
         case.fits()
-        case.fresh_audit(materials={"count": 1}, audit_points=500)
+        case.summary.update(materials={"count": 1}, block={"code": "node_input_missing", "message": None})
         change_field(page, "field_trace")
-        expect(submit_button(card)).to_be_enabled()
+        expect(audit_summary(card)).not_to_contain_text("补充资料.rar")
+        expect(missing).to_contain_text("变更说明")
+        expect(submit_button(card)).to_have_count(0)
         reject("同前缀" * 12 + "补充资料.ZIP")
         change_field(page, "field_trace")
         expect(audit_summary(card)).to_contain_text("补充资料.ZIP")
+        expect(missing).to_contain_text("变更说明")
+        case.summary.update(required_missing=[])
+        with page.expect_response(lambda response: response.url.endswith("/summary")):
+            change_field(page, "field_trace")
+        expect(audit_summary(card)).not_to_contain_text("暂未刷新")
+        expect(missing).to_have_count(0)
         expect(audit_summary(card)).to_contain_text("解压")
         expect(submit_button(card)).to_have_count(0)
         case.fits()
@@ -2053,28 +2065,102 @@ def test_native_node_checks_saved_inputs_and_discloses_annual_coverage(browser, 
         page.close()
 
 
-def test_only_the_authorized_current_round_offers_a_report(browser, dist):
+@pytest.mark.parametrize("late_pdf", [False, True])
+def test_only_the_authorized_current_round_offers_a_report(browser, dist, late_pdf):
     page = host_page(browser, 820)
     try:
+        page.clock.install()
         case = Host(page, dist)
+        case.summary.update(report_available=not late_pdf, report_pending=late_pdf, review_revision=1, writeback="done" if late_pdf else "pending")
         case.handlers.append(lambda method, path, body: (200, b"%PDF-1.6") if (method, path) == ("GET", ITEM + "/report") else None)
         case.open()
         card = control(page)
         expect(audit_summary(card)).to_contain_text("不符合")
         download = card.get_by_role("button", name=re.compile("整包报告"))
-        expect(download).to_have_count(0)
         expect(card.get_by_role("button", name=re.compile("复核"))).to_have_count(0)
-        case.summary.update(report_available=True, review_revision=1)
-        change_field(page, "field_trace")
+        if late_pdf:
+            expect(download).to_have_count(0)
+            expect(audit_summary(card)).to_contain_text("生成整包报告")
+            # PDF generation does not change a field or the host context.
+            case.summary.update(report_available=True, report_pending=False)
+            page.clock.run_for(10000)
+        else:
+            expect(download).to_be_visible()
+            case.summary.update(writeback="done")
+            change_field(page, "field_trace")
+            expect(audit_summary(card)).not_to_contain_text("正在将结果写入飞书")
         expect(download).to_contain_text("原始")
+        expect(audit_summary(card)).not_to_contain_text("生成整包报告")
         with page.expect_download() as downloaded:
             download.click()
         assert downloaded.value.path().read_bytes() == b"%PDF-1.6"
         assert ("GET", ITEM + "/report", "round_id=round-2") in case.queries
+        reads = case.count("GET", ITEM + "/summary")
+        page.clock.run_for(20000)
+        assert case.count("GET", ITEM + "/summary") == reads
         case.summary.update(materials={"count": 4, "changed": True}, can_submit=True, block=None)
         change_field(page, "field_trace")
         expect(submit_button(card)).to_be_visible()
         expect(download).to_have_count(0)
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_report_refusal_refreshes_the_node_without_resubmitting(browser, dist, changed):
+    page = host_page(browser, 820)
+    try:
+        case = Host(page, dist)
+        case.summary.update(report_available=True)
+        case.open()
+        card = control(page)
+        download = card.get_by_role("button", name=re.compile("整包报告"))
+        expect(download).to_be_visible()
+        case.summary.update(report_available=False)
+        if changed:
+            case.summary.update(materials={"count": 4, "changed": True}, can_submit=True, block=None)
+        status, code, reason = (409, "submission_changed", "当前轮次已变化。") if changed else (403, "report_unavailable", "无权读取报告。")
+        case.handlers.append(lambda method, path, body: (status, {"error": code, "message": reason}) if (method, path) == ("GET", ITEM + "/report") else None)
+        download.click()
+        expect(download).to_have_count(0)
+        if changed:
+            expect(submit_button(card)).to_be_visible()
+        else:
+            expect(audit_summary(card)).to_contain_text("不符合")
+        assert ("error", reason) in case.toasts()
+        assert case.count("GET", ITEM + "/report") == 1 and not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("access_revoked", [False, True])
+def test_report_unavailable_after_generation_stops_refreshing(browser, dist, access_revoked):
+    page = host_page(browser, 375)
+    try:
+        page.clock.install()
+        case = Host(page, dist)
+        case.summary.update(report_available=False, report_pending=True)
+        case.open()
+        card = control(page)
+        expect(audit_summary(card)).to_contain_text("不符合")
+        if access_revoked:
+            case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == ITEM + "/summary" else None)
+        else:
+            case.summary.update(report_pending=False)
+        with page.expect_response(lambda response: response.url.endswith("/summary")):
+            page.clock.run_for(10000)
+        if access_revoked:
+            expect(card.get_by_role("alert")).to_be_visible()
+        else:
+            expect(audit_summary(card)).to_contain_text("不符合")
+        reads = case.count("GET", ITEM + "/summary")
+        page.clock.run_for(20000)
+        assert case.count("GET", ITEM + "/summary") == reads
+        expect(card.get_by_role("button", name=re.compile("整包报告"))).to_have_count(0)
+        assert not case.posts
         case.checked()
     finally:
         page.close()

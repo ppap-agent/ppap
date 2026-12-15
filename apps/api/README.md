@@ -32,7 +32,7 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 ### 插件接口
 
 - `POST /integrations/meego/configuration` 每次用新授权码鉴权。用 `operation` 区分 `read`、`save` 和 `disable`。管理员明确选择工作项表单或流程模板中的资料节点，绑定标准、送审及比对原件、结论选项、意见、核对项和可选的逐栏反馈。该接口只读飞书字段目录，保存和停用仅变更 PPAP 绑定。保存与停用须带 `expected_revision`，首次为 0。完整定义见[插件契约](../meego-plugin/README.md)。
-- 工作项接口位于 `/integrations/meego/work-items/{空间}/{类型}/{工作项}/`。 `GET …/summary` 返回当前附件范围、用点上限、提交、轮次、写回及可用操作。 `block` 给出不能提交的原因。`annual` 表示总包覆盖，`required_missing` 仅列本人可补齐的必填项。`completion` 表示附加递交条件，与能否送审相互独立。当前结论来自审核内核及获准的工作项复核结果。摘要返回标准和可监听的字段键，不含核对项原文。
+- 工作项接口位于 `/integrations/meego/work-items/{空间}/{类型}/{工作项}/`。 `GET …/summary` 返回当前附件范围、用点上限、提交、轮次、写回及可用操作。 `block` 给出不能提交的原因。`annual` 表示总包覆盖，`required_missing` 仅列本人可补齐的必填项。本人可见的附件格式提示与必填缺项可同时出现。`report_pending` 仅在本人可读的本轮整包报告仍生成时为真，下载入口以 `report_available` 为准。`completion` 表示附加递交条件，与能否送审相互独立。当前结论来自审核内核及获准的工作项复核结果。摘要返回标准和可监听的字段键，不含核对项原文。
 - `POST …/submissions` 接收 `request_id` 和 `expected_basis`，后者使用摘要返回的 `submission_basis`。依据变化返回 409。回执不明时用 `GET …/submissions/{request_id}` 读回原请求。 `audit_points` 是按所列被审附件数计算的上限，正式受理按冻结后去重的文件数计点。
 - `GET …/items?round_id=…` 从当前轮次的有效投影返回按原件分组的整改明细，保留编号、依据、定位和交叉引用。轮次以摘要的 `items_round` 为准。无法核实本人仍可读取原件和比对资料时，隐藏结论、计数及明细。核对项要求本人可读本轮已写入的原生栏，内容吻合时返回结构化分组，人工修改后只返回可见原文。
 - `GET …/report?round_id=…` 仅交付本工作项、当前依据及结果对应的冻结整包 PDF。报告包含核对项时重新验证本人能读取本轮写回内容。报告不含后续复核，不能作为原生流转许可。

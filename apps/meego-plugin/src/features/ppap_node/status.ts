@@ -26,6 +26,7 @@ export type Summary = {
   required_missing?: string[];
   completion?: { state: 'blocked' | 'eligible' | 'unknown' | 'unchanged'; message: string } | null;
   report_available?: boolean;
+  report_pending?: boolean;
   can_review?: boolean;
   review_revision?: number;
   watch_fields?: { key: string; type: string }[];
@@ -193,6 +194,7 @@ function auditStatus(summary: Summary, reason: Reason): View {
       reference_count ? `${reference_count} 份仅用于比对` : ''];
     const decision = [fixes ? `需修改 ${fixes} 处` : '', pending ? `${pending} 项需人工判断` : ''];
     const written = writeback === 'pending' ? '正在将结果写入飞书。' : writeback === 'failed' ? '结果未写入飞书，请联系空间管理员。' : '';
+    const report = summary.report_pending ? '正在生成整包报告。' : '';
     const detailsUnavailable = (fixes > 0 || pending > 0) && summary.items_round !== round.id;
     const details = detailsUnavailable ? '暂时无法读取审核明细，请刷新。' : '';
     return describe(line('', {
@@ -201,7 +203,7 @@ function auditStatus(summary: Summary, reason: Reason): View {
       action: detailsUnavailable ? again : null,
     }), { text: decision.filter(Boolean).join(' · '), emphasis: 'decision' },
     { text: context.filter(Boolean).join(' · '), emphasis: 'meta' },
-    { text: written + details, emphasis: 'note' });
+    { text: written + details + report, emphasis: 'note' });
   }
 
   if (round?.settled === false && round.state === 'completed') return quiet('正在整理审核结果。', { spinning: true });
@@ -254,5 +256,5 @@ export function moving(summary: Summary): boolean {
     (submission?.state === 'waiting' && !materials?.submission_changed && !summary.annual && summary.block?.code !== 'meego_contract_inactive');
   if (pending || (checking_materials && !voided)) return true;
   if (evidence_limited) return Boolean(voided && summary.block?.code === 'work_item_audit_in_progress');
-  return running(summary) || round?.settled === false || writeback === 'pending';
+  return running(summary) || round?.settled === false || writeback === 'pending' || summary.report_pending === true;
 }

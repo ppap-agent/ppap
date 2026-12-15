@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Literal
 
 import psycopg
 from fastapi import Depends, FastAPI, Request
@@ -521,9 +522,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 (contract is not None and not annual, "meego_contract_inactive"),
                 (listed.get("basis_unavailable"), "basis_unavailable"),
                 (listed.get("required_unknown"), "node_input_unknown"),
+                # Missing fields are also shown individually. Keep the visible file and its remedy in the notice.
+                (bool(format_problem), "unsupported_attachment_format"),
                 (listed.get("required_missing"), "node_input_missing"),
                 (not listed["audit_fields_available"], "audit_fields_unavailable"),
-                (bool(format_problem), "unsupported_attachment_format"),
                 (limited and not voided, "meego_evidence_unavailable"),
                 (not listed["bound_field_keys"], "no_bound_fields"),
                 (not count, "materials_empty"),
@@ -593,26 +595,32 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 may_review = bool(policy and listed.get("reviewer") and (result["pending"] or opinion.get("revision")))
                 readable = checks_readable(seen, accepted, facts) if may_review else None
                 result["can_review"] = bool(readable)
-                result["report_available"] = package_pdf(conn, seen, latest["id"], facts, accepted, readable) is not None
+                report = package_pdf(conn, seen, latest["id"], facts, accepted, readable)
+                result["report_pending"] = report == "pending"
+                result["report_available"] = isinstance(report, tuple)
             return result, (latest or {}).get("id"), contract["id"] if contract and annual else None
 
-    def package_pdf(conn, seen: Seen, round_id: str, facts: dict, accepted: dict | None, readable: bool | None = None) -> tuple[dict, str] | None:
+    def package_pdf(conn, seen: Seen, round_id: str, facts: dict, accepted: dict | None, readable: bool | None = None) -> tuple[dict, str] | Literal["pending"] | None:
         """Resolve only this task's frozen package and current attempt. A report can contain internal checks."""
         row = conn.execute(
             """SELECT r.source_draft_id::text, r.result_attempt, j.id::text, j.result #>> '{artifact,artifact_id}',
-                      jsonb_array_length(COALESCE(j.payload #> '{package_input,checks}', '[]'::jsonb)) > 0
+                      jsonb_array_length(COALESCE(j.payload #> '{package_input,checks}', '[]'::jsonb)) > 0, j.status
                FROM product.audit_rounds r JOIN engine.jobs j ON j.audit_round_id=r.id AND j.tenant_id=r.tenant_id
                JOIN product.meego_submissions s ON s.round_id=r.id AND s.tenant_id=r.tenant_id
                WHERE r.tenant_id=%s AND r.id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND s.object_ref=%s AND s.voided_at IS NULL
-                 AND j.kind='package_report_pdf' AND j.status='succeeded' AND j.payload->>'task_id'=r.source_draft_id::text
+                 AND j.kind='package_report_pdf' AND j.status IN ('queued','leased','succeeded') AND j.payload->>'task_id'=r.source_draft_id::text
                  AND j.payload->>'result_attempt'=r.result_attempt::text""",
             (seen.principal.tenant_id, round_id, seen.space.plugin_id, seen.space.meego_tenant_key, seen.item.object_ref()),
         ).fetchone()
-        if not row or not row[3] or not seen.settings:
+        if not row or not seen.settings or not seen.listed["audit_fields_available"]:
             return None
         if not accepted or accepted["voided"] or (facts["delivery_outputs"] or accepted["contract"]["outputs"]) != seen.settings["outputs"]:
             return None
         if row[4] and not (readable if readable is not None else checks_readable(seen, accepted, facts)):
+            return None
+        if row[5] != "succeeded":
+            return "pending"
+        if not row[3]:
             return None
         return {"scope": "package", "task_id": row[0], "round_id": round_id, "result_attempt": row[1], "report_id": row[2]}, row[3]
 
@@ -729,7 +737,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     return refuse("report_unavailable", 403, "当前资料或访问权限已变更。")
                 accepted = meego_writebacks.kept_materials(conn, round_id, tenant_id=seen.principal.tenant_id, space=seen.space)
                 report = package_pdf(conn, seen, round_id, facts, accepted)
-            if not report:
+            if not isinstance(report, tuple):
                 return refuse("report_unavailable", 403, "报告尚未生成，或当前账号无法读取完整核对项。")
             try:
                 _, pdf = store.audit_report_pdf(seen.principal, *report)

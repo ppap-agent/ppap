@@ -124,7 +124,7 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
       {read && summary.round ? <ReadButton key={'read/' + summary.round.id} item={item} round={summary.round.id} /> : null}
       {!behind && shown.tag && summary.report_available && summary.round && !summary.evidence_limited && !summary.checking_materials &&
         <Report key={summary.round.id} item={item} round={summary.round} reviewed={!!summary.review_revision}
-          beforeWrite={beforeWrite} onRefused={onRefused} />}
+          beforeWrite={beforeWrite} onRefused={onRefused} reload={reload} />}
       {at !== 'full' && button}
     </Head>
     <NodeInfo summary={summary} behind={behind} />

@@ -125,6 +125,10 @@ def not_auditable_reason(file: Mapping, reasons: str) -> str:
     return f"{in_field(file)}不能审核：{detail}。这次没有开始审核，也没有计点。"
 
 
+def conflicting_fields(first: Mapping, second: Mapping) -> bool:
+    return first["field_key"] != second["field_key"] and not (first["reference"] and second["reference"])
+
+
 def two_fields_reason(first: Mapping, second: Mapping) -> str:
     return f"同一份文件放进了两个栏：{in_field(first)}和{in_field(second)}。这次没有开始审核，也没有计点，请只在对的那个栏里留一份后重新提交。"
 
@@ -254,15 +258,13 @@ class SubmissionPreparer:
         keep = {"files": files}
         # A file to compare against that could not be fetched stays out for good, so every attempt prepares the same task.
         left_out = set(claimed.get("left_out") or [])
-        # One attachment is one file. Listed in two fields, nothing says which of them it belongs to: the submission
-        # ends, naming both, rather than audit it as either.
-        entries: list[dict] = []
+        # Keep every source in the submission for permission and change checks. Import each attachment just once.
+        by_uid: dict[str, dict] = {}
         for file in files:
-            listed_as = next((taken for taken in entries if taken["uid"] == file["uid"]), None)
-            if listed_as is not None and listed_as["field_key"] != file["field_key"]:
+            listed_as = by_uid.setdefault(file["uid"], file)
+            if conflicting_fields(listed_as, file):
                 self._end(sid, "file_in_two_fields", two_fields_reason(listed_as, file))
-            if listed_as is None and file["uid"] not in left_out:
-                entries.append(file)
+        entries = [file for uid, file in by_uid.items() if uid not in left_out]
 
         def leave_out(file: dict) -> None:
             left_out.add(file["uid"])
@@ -328,7 +330,7 @@ class SubmissionPreparer:
                 # started without it, since its conclusion would then pass over a file selected for audit.
                 self._end(sid, "file_not_auditable", not_auditable_reason(file, reasons))
             same = seen.get(version.sha256)
-            if same is not None and same["field_key"] != file["field_key"] and not (same["reference"] and file["reference"]):
+            if same is not None and conflicting_fields(same, file):
                 # The same content in two fields, at least one of them audited (the other may only be compared
                 # against): the submitter must correct the attachment field.
                 self._end(sid, "file_in_two_fields", two_fields_reason(same, file))

@@ -1457,7 +1457,7 @@ class WrittenSpace(NativeSpace):
         approved = self.client.post(APPROVALS, json={"scope": "space"}, headers=self.admin)
         assert approved.status_code == 201, approved.text
 
-    def finish_round(self, *, ng: int = 0, unable: int = 0, passed: bool = False, reports: bool = False) -> str:
+    def finish_round(self, *, ng: int = 0, unable: int = 0, passed: bool = False, reports: bool | None = False) -> str:
         """The Worker ends the round under way. Told nothing, it leaves every clause undecided; otherwise each audited
         file's first ``ng`` clauses are not met, its next ``unable`` could not be decided, and the rest are met."""
         audit = self.worker.claim_job("test-worker")
@@ -1512,15 +1512,19 @@ class WrittenSpace(NativeSpace):
                     )
             result = {"findings": findings, "coverage": {"rule_items": coverage}}
         assert self.worker.complete_job(audit, "test-worker", result, "succeeded")
-        # Delivery does not wait for PDF rendering. Exercise the renderer only when the caller requests it.
+        if reports is not None:
+            self.finish_reports(render=reports)
+        return round_id
+
+    def finish_reports(self, *, render: bool) -> None:
+        """Delivery can finish before the PDF worker picks up this round."""
         while (report := self.worker.claim_job("test-worker")) is not None:
-            if reports:
+            if render:
                 from worker import process_claimed
 
                 process_claimed(self.worker, report, "test-worker")
                 continue
             assert report.kind in {"report_pdf", "package_report_pdf"} and self.worker.complete_job(report, "test-worker", {"error": "report_pdf_failed"}, "failed")
-        return round_id
 
     def written_round(self, **ended) -> str:
         """One round from the supplier's click to its result on the work item."""
@@ -2429,6 +2433,36 @@ def test_only_unsupported_targets_block_the_entire_submission_before_import(auth
         space.submit_round()
         rounds, usage = space.charged()
         assert rounds == 1 and [points for _, points, _, _ in usage] == [500, 500]
+
+
+@pytest.mark.parametrize("same_uid", [False, True])
+def test_two_reference_fields_freeze_duplicate_content_once_without_charging_for_it(auth_store_factory, monkeypatch, same_uid):
+    with FormSpace(auth_store_factory, monkeypatch) as space:
+        space.configure(
+            [
+                {"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False},
+                {"field_key": "field_drawing", "type_code": "图纸", "reference": True},
+                {"field_key": "field_other", "type_code": "图纸", "reference": True},
+            ]
+        )
+        drawing = space.host.attachments["field_drawing"][0]
+        duplicate = dict(drawing)
+        if not same_uid:
+            duplicate["uid"] = "another-copy"
+            space.contents[duplicate["uid"]] = space.contents[drawing["uid"]]
+        space.host.attachments["field_other"] = [duplicate]
+        space.submit_round()
+        rounds, usage = space.charged()
+        assert rounds == 1 and [entry[1] for entry in usage] == [500]
+        space.write_all()
+        rid = space.finish_round(passed=True)
+        space.write_all()
+        assert sorted(row["role"] for row in space.api.get_round(rid)["inputs"]) == ["reference", "target"]
+        result = space.summary()
+        assert result["audit_conclusion"] == "符合" and result["reference_count"] == 1
+        assert not result["report_available"] and not result.get("report_pending")
+        space.host.hidden[space.supplier_key] = {"field_other"}
+        assert space.summary()["evidence_limited"]
 
 
 def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_submission_naming_it(auth_store_factory, monkeypatch):

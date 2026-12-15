@@ -1,6 +1,7 @@
 """One native supplier node, upstream part fields and the Feishu Project completion callback."""
 
 import httpx
+import pytest
 
 from apps.api.tests.test_meego import CONTROL_PLAN, CUSTOMER_PLUGIN, EVENTS, ITEM, ApprovedSpace, output_bindings, signed_event
 
@@ -8,6 +9,7 @@ from apps.api.tests.test_meego import CONTROL_PLAN, CUSTOMER_PLUGIN, EVENTS, ITE
 class NodeSpace(ApprovedSpace):
     grade = "C"
     part = "P-1"
+    model = "M1"
     required = None
     sqe = True
 
@@ -16,6 +18,8 @@ class NodeSpace(ApprovedSpace):
         self.host.definitions.extend(
             [
                 {"field_key": "part", "field_type_key": "text", "field_name": "零件号"},
+                {"field_key": "model", "field_type_key": "text", "field_name": "车型"},
+                {"field_key": "factory", "field_type_key": "text", "field_name": "工厂"},
                 {"field_key": "grade", "field_type_key": "select", "field_name": "零件分级", "options": [{"label": k, "value": k, "is_disabled": 2} for k in "ABC"]},
                 {"field_key": "explanation", "field_type_key": "text", "field_name": "变更说明"},
             ]
@@ -58,6 +62,8 @@ class NodeSpace(ApprovedSpace):
                 item["fields"].extend(
                     [
                         {"field_key": "part", "field_value": self.part},
+                        {"field_key": "model", "field_value": self.model},
+                        {"field_key": "factory", "field_value": "F1"},
                         {"field_key": "grade", "field_value": {"value": self.grade}},
                         {"field_key": "role_owners", "field_value": [{"role": "review-role", "owners": [self.admin_key] if self.sqe else []}]},
                     ]
@@ -126,6 +132,28 @@ def test_finish_reads_current_inputs_before_any_field_notification(auth_store_fa
         assert space.charged()[0] == 1
 
 
+def test_finish_applies_a_failed_required_check_only_to_confirmed_c_parts(auth_store_factory, monkeypatch):
+    with NodeSpace(auth_store_factory, monkeypatch) as space:
+        space.written_round(passed=True)
+        space.required = False
+        for grade, state in (("A", "unchanged"), ("B", "unchanged"), (None, "unknown"), ("new-grade", "unknown"), ("C", "blocked")):
+            space.grade = grade
+            assert space.intercepted() == (grade == "C"), grade
+            assert space.summary()["completion"]["state"] == state
+        grade_field = next(field for field in space.host.definitions if field["field_key"] == "grade")
+        c = next(option for option in grade_field["options"] if option["value"] == "C")
+        c["is_disabled"] = 1
+        assert not space.intercepted() and space.summary()["completion"]["state"] == "unknown"
+        uid = space.host.files[0].pop("uid")
+        assert not space.intercepted()
+        c["is_disabled"] = 2
+        space.required = []
+        assert space.intercepted()
+        space.host.files[0]["uid"] = uid
+        assert not space.intercepted()
+        assert space.charged()[0] == 1
+
+
 def test_node_report_is_bound_to_the_work_item_inputs_and_native_checks(auth_store_factory, monkeypatch):
     with NodeSpace(auth_store_factory, monkeypatch) as space:
         rid = space.written_round(ng=1, unable=1, reports=True)
@@ -141,6 +169,75 @@ def test_node_report_is_bound_to_the_work_item_inputs_and_native_checks(auth_sto
         space.unread_fields.clear()
         space.host.files[0]["uid"] = "replacement"
         assert space.client.get(path, headers=space.supplier).status_code == 403
+
+
+def test_report_can_finish_after_delivery_only_for_the_authorized_round(auth_store_factory, monkeypatch):
+    with NodeSpace(auth_store_factory, monkeypatch) as space:
+        rid = space.written_round(unable=1, reports=None)
+        charged = space.charged()
+        shown = space.summary()
+        assert shown["writeback"] == "done" and not shown["report_available"] and shown.get("report_pending")
+        path = ITEM + "/report?round_id=" + rid
+        assert space.client.get(path, headers=space.supplier).status_code == 403
+        space.unread_fields.add("field_checks")
+        assert not space.summary().get("report_pending")
+        space.unread_fields.clear()
+        space.finish_reports(render=True)
+        shown = space.summary()
+        assert shown["report_available"] and not shown.get("report_pending")
+        assert space.client.get(path, headers=space.supplier).content.startswith(b"%PDF-")
+        assert space.charged() == charged
+
+
+def test_missing_fields_and_unsupported_files_can_be_corrected_together(auth_store_factory, monkeypatch):
+    with NodeSpace(auth_store_factory, monkeypatch) as space:
+        space.required = [{"class": "field", "key": "explanation", "finished": False}]
+        for filename in ("资料.rar", "替换.zip"):
+            space.host.files[0]["name"] = filename
+            shown = space.summary()
+            assert not shown["can_submit"] and shown["required_missing"] == ["变更说明"]
+            assert all(part in shown["block"]["message"] for part in ("控制计划", filename, "解压", "附件栏"))
+            assert space.submit(space.supplier).status_code == 409
+        space.host.hidden[space.supplier_key] = {"field_files"}
+        assert "替换.zip" not in str(space.summary())
+        space.host.hidden.clear()
+        space.host.files[0]["name"] = "计划.xlsx"
+        assert space.summary()["block"]["code"] == "node_input_missing"
+        space.required = []
+        assert space.summary()["can_submit"]
+        assert not space.downloaded and space.charged() == (0, [])
+
+
+@pytest.mark.parametrize("change", ["model_value", "primary_field"])
+def test_reordering_only_additional_fields_preserves_current_delivery_and_completion(auth_store_factory, monkeypatch, change):
+    with NodeSpace(auth_store_factory, monkeypatch) as space:
+
+        def bind(*fields):
+            space.acting(space.admin_key)
+            space.command["expected_revision"] += 1
+            space.policy["basis_fields"] = list(fields)
+            response = space.client.post("/integrations/meego/configuration", json=space.command)
+            assert response.status_code == 200, response.text
+            space.write_all()
+
+        bind("part", "model", "factory")
+        space.written_round(passed=True, reports=True)
+        charged = space.charged()
+        for extra in (("model", "factory"), ("factory", "model")):
+            bind("part", *extra)
+            summary = space.summary()
+            assert not summary["voided"] and summary.get("audit_conclusion") == "符合"
+            assert summary["report_available"] and space.host.values["field_ppap"] == "701"
+            assert not space.intercepted() and space.charged() == charged
+        if change == "model_value":
+            space.model = "M2"
+        else:
+            bind("factory", "model", "part")
+        assert space.intercepted()
+        assert not space.summary()["report_available"]
+        space.write_all()
+        assert space.summary()["voided"] and space.host.values["field_ppap"] is None
+        assert space.charged() == charged
 
 
 def test_wrong_grade_binding_and_duplicate_use_of_part_number_are_rejected(auth_store_factory, monkeypatch):
@@ -182,26 +279,34 @@ def test_replacement_during_delivery_never_writes_a_stale_pass(auth_store_factor
         assert space.intercepted() and space.summary()["voided"]
 
 
-def test_overdue_platform_read_answers_with_an_interception(auth_store_factory, monkeypatch):
+def test_finish_on_slow_or_unreadable_inputs_depends_on_the_current_class(auth_store_factory, monkeypatch):
     from threading import Event
 
-    from product.meego import MeegoClient
+    class SlowNode(NodeSpace):
+        unavailable = None
 
-    with NodeSpace(auth_store_factory, monkeypatch) as space:
+        def route(self, request):
+            if request.url.path == self.unavailable:
+                self.release.wait(5)
+                return httpx.Response(503)
+            return super().route(request)
+
+    with SlowNode(auth_store_factory, monkeypatch) as space:
         space.written_round(passed=True)
         assert not space.intercepted()
-        release = Event()
-        original = MeegoClient.field_catalog
-
-        def slow(*args, **kwargs):
-            release.wait(5)
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(MeegoClient, "field_catalog", slow)
-        try:
-            assert space.intercepted()
-        finally:
-            release.set()
+        for path, c_known in (("/open_api/work_item/transition_required_info/get", True), ("/open_api/A/field/all", True), ("/open_api/A/work_item/story/query", False)):
+            space.unavailable = path
+            space.release = Event()
+            try:
+                space.grade = "C"
+                assert space.intercepted() == c_known
+                space.grade = "B"
+                assert not space.intercepted()
+            finally:
+                space.release.set()
+            for grade in ("A", "B", None, "C"):
+                space.grade = grade
+                assert space.intercepted() == (grade == "C" and c_known)
 
 
 def test_a_pending_points_request_must_be_reconfirmed_when_a_contract_starts(auth_store_factory, monkeypatch):

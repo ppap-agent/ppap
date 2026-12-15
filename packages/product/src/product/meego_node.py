@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 from product.meego import MeegoClient, MeegoError, WorkItemRef
 from product.meego_fields import active_options
@@ -50,6 +50,18 @@ def _required(data: dict, user_key: str, outputs: Mapping, visible: dict, catalo
     return list(missing.values()), unknown
 
 
+def part_class(policy: Mapping, row: dict, definitions: Iterable[dict] | None = None) -> str | None:
+    """Match only the configured upstream option. A retired option no longer identifies a class."""
+    key = policy["class_field"]
+    value = next((f.get("field_value") for f in row["fields"] if isinstance(f, dict) and f.get("field_key") == key), None)
+    option = value.get("value") if isinstance(value, dict) else value
+    if definitions is not None:
+        field = next((f for f in definitions if f.get("field_key") == key and not f.get("is_obsoleted")), {})
+        if option not in active_options(field).values():
+            return None
+    return next((name for name, assigned in policy["class_options"].items() if assigned == option), None)
+
+
 def node_inputs(client: MeegoClient, user_key: str, item: WorkItemRef, settings: Mapping, row: dict, listed: dict, *, required: bool, requirements: dict | None = None) -> dict:
     """Resolve the current node under one identity. Keep only a digest of business inputs in the audit contract."""
     scope = settings["scope"]
@@ -63,10 +75,7 @@ def node_inputs(client: MeegoClient, user_key: str, item: WorkItemRef, settings:
     fields = {f.get("field_key"): f.get("field_value") for f in row["fields"] if isinstance(f, dict)}
     if policy:
         key = policy["class_field"]
-        value = fields.get(key)
-        option = value.get("value") if isinstance(value, dict) else value
-        if option in active_options(catalog.get(key, {})).values():
-            listed["part_class"] = next((name for name, assigned in policy["class_options"].items() if assigned == option), None)
+        listed["part_class"] = part_class(policy, row, catalog.values())
         roles = fields.get("role_owners")
         listed["reviewer"] = isinstance(roles, list) and any(
             isinstance(role, dict) and role.get("role") == policy["sqe_role"] and isinstance(role.get("owners"), list) and user_key in role["owners"] for role in roles
