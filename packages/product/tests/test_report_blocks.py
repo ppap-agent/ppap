@@ -256,6 +256,18 @@ class ReportBlocksTests(unittest.TestCase):
         self.assertIn("结论 NG，总评 不通过；不符合 1 条，待审核 0 项（已按确认的原件事实计数）；单份报告", text)
         self.assertIn("没有标注的文件，结论、总评和各项计数与该文件单份报告的第一章一致；标「已按确认的原件事实计数」的，审核后确认的原件事实定了它的部分条款，单份报告不含这些事实；", text)
 
+    def test_delivered_document_names_only_the_file_that_kept_its_standard_result(self):
+        package = self.package()
+        target = package["files"][0]
+        package["files"].insert(1, {**target, "file_version_id": "v3", "name": "flow.pdf", "deep_review": {"state": "completed"}})
+        target["deep_review"] = {"state": "degraded", "reason": "deep_timeout"}
+        lines = [text_of(block) for block in report_blocks(self.body(), package=package)]
+        affected = [line for line in lines if "深度复核未完成，已保留标准审核结果" in line]
+        self.assertEqual(len(affected), 1)
+        self.assertIn("audit.xlsx", affected[0])
+        self.assertIn("结论 NG", affected[0])
+        self.assertNotIn("deep_timeout", "".join(lines))
+
     def test_a_report_counted_otherwise_and_a_failed_file_are_worded_as_in_the_package_report_pdf(self):
         """#385 content3-1, content3-2: flag different counts and show unavailable figures for a failed file."""
         package = self.package()

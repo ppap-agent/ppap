@@ -17,6 +17,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from documents.audit_pdf import deep_review_notice
 from documents.report_layout import Chapter, Table, breakable, chapter_title, render_report, text
 
 KIND = "PPAP 整包审核报告"
@@ -176,8 +177,11 @@ def file_cells(entry: dict) -> tuple[str, ...]:
 
 
 def marks(entry: dict) -> list[str]:
-    """Why a file's figures are not its own report's, as its row says it."""
-    return [mark for mark, said in ((FACTS, entry["facts"]), (DIFFERS, entry["differs"])) if said]
+    """Qualifications of this file's result, shared by PDF and Feishu."""
+    notes = [mark for mark, said in ((FACTS, entry["facts"]), (DIFFERS, entry["differs"])) if said]
+    if notice := deep_review_notice(entry.get("deep_review")):
+        notes.append(notice)
+    return notes
 
 
 def files_note(package: dict) -> str:

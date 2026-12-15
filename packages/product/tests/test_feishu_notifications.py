@@ -318,6 +318,26 @@ def test_completed_card_uses_actual_counts_without_changing_ng_or_inventing_pass
     assert card["header"]["template"] != "green"
 
 
+def test_completion_card_identifies_the_file_that_kept_its_standard_conclusion() -> None:
+    def target(name, state):
+        return {"selection": "selected", "file": {"original_filename": name}, "deep_review": {"state": state}, "audit": {"execution": "completed", "conclusion": "NG", "report": {"state": "ready"}}}
+
+    affected = target("控制计划.xlsx", "degraded")
+    affected["deep_review"]["reason"] = "deep_timeout"
+    normal = target("流程图.xlsx", "completed")
+    task = {"id": "task-a", "number": "001", "files": [normal, affected]}
+    warning = "深度复核未完成，已保留标准审核结果"
+    body = _text(task_notification_card(task, "completed", "https://ppap.example.test"))
+    before, after = body.split("控制计划.xlsx")
+    assert warning not in before and warning in after and "不符合" in after and "deep_timeout" not in body
+    assert warning not in _text(task_notification_card(task, "started", "https://ppap.example.test"))
+
+    task["files"] = [target("长文件名" * 25 + f"{i}.xlsx", "completed") for i in range(120)] + [affected]
+    bounded = task_notification_card(task, "completed", "https://ppap.example.test")
+    assert len(json.dumps(bounded, ensure_ascii=False).encode()) <= 26000
+    assert warning in _text(bounded) and "完整文件与原因" in _text(bounded)
+
+
 def test_completed_card_names_pending_clauses_beside_the_aggregated_file_label() -> None:
     audit = {"execution": "completed", "conclusion": "PASS", "counts": {"pass_count": 3, "ng_count": 0, "unknown_count": 1, "not_covered_count": 1, "error_count": 0}, "report": {"state": "ready"}}
     task = {"id": "task-a", "number": "001", "files": [{"selection": "selected", "file": {"id": "version-0", "original_filename": "控制计划.xlsx"}, "audit": audit}]}

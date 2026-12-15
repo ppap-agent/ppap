@@ -271,6 +271,14 @@ def file_round_audit(round: dict, frozen: dict) -> dict:
     return audit
 
 
+def deep_reviews(coverage: dict) -> dict[str, dict]:
+    """Each target's committed deep review state; absent until a result is committed."""
+    execution = coverage.get("checker_execution") or {}
+    if execution.get("analysis_mode") != "deep":
+        return {}
+    return {str(target["file_version_id"]): dict(target["deep_review"]) for target in execution.get("targets") or [] if isinstance(target.get("deep_review"), dict)}
+
+
 def round_file_audits(round: dict, visible_file_ids: set[str], *, for_report: bool = False) -> dict[str, dict]:
     """Resolve explicitly related obligations across only the targets this reader can see in this round."""
     audits = {
@@ -278,6 +286,10 @@ def round_file_audits(round: dict, visible_file_ids: set[str], *, for_report: bo
         for item in round["inputs"]
         if item["role"] == "target" and item.get("rule") and item["file_version_id"] in visible_file_ids
     }
+    if for_report:
+        for version, review in deep_reviews(round.get("coverage") or {}).items():
+            if version in audits and review.get("state") == "degraded":
+                audits[version]["deep_review"] = {"state": "degraded"}
     resolve_diagnostic_dependencies(check for audit in audits.values() for check in audit["checks"])
     return audits
 

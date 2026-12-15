@@ -3,8 +3,9 @@
 import json
 from copy import deepcopy
 
-from documents.audit_pdf import file_summary
-from documents.package_pdf import file_cells, files_note, problem_cells
+import pymupdf
+from documents.audit_pdf import file_summary, render_audit_pdf
+from documents.package_pdf import file_cells, files_note, problem_cells, render_package_report_pdf
 from product.opinion_sheet import Row, SeeAlso, build_opinion
 from product.package_report import build_package_input, package_summary
 from product.store.task_view import report_eligible, round_file_audits
@@ -113,6 +114,38 @@ def package(round, *, previous=None, excluded=(), number=1, recognition=None, la
         meego=meego,
         backfilled=backfilled,
     )
+
+
+def test_only_the_file_that_fell_back_to_standard_carries_the_notice_in_both_pdfs():
+    round = frozen(
+        [target(PLAN, [("CP:7", "采购件质量")]), target(CHART, [("PFD:1", "工序号")]), reference(DRAWING)],
+        [result(PLAN, "CP:7", "PASS"), result(CHART, "PFD:1", "PASS")],
+    )
+    before = package(round)
+    round["coverage"]["checker_execution"] = {
+        "analysis_mode": "deep",
+        "targets": [
+            {"file_version_id": CHART, "deep_review": {"state": "completed"}},
+            {"file_version_id": PLAN, "deep_review": {"state": "degraded", "reason": "deep_timeout"}},
+        ],
+    }
+    stamp = "2026-12-15T10:00:00+08:00"
+    notice = "深度复核未完成，已保留标准审核结果"
+
+    def read(data):
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            return "".join("".join(page.get_text() for page in document).split())
+
+    audits = round_file_audits(round, {PLAN, CHART, DRAWING}, for_report=True)
+    for fid in (PLAN, CHART):
+        text = read(render_audit_pdf({"audit": audits[fid], "generated_at": stamp, "filename": NAMES[fid], "originals": {fid: NAMES[fid]}}))
+        assert (notice in text) == (fid == PLAN)
+    after = package(round)
+    assert [file_cells(row) for row in after["files"]] == [file_cells(row) for row in before["files"]]
+    text = read(render_package_report_pdf({**after, "generated_at": stamp}))
+    assert text.count(notice) == 1
+    assert text.index(NAMES[PLAN]) < text.index(notice) < text.index(NAMES[CHART])
+    assert "deep_timeout" not in text
 
 
 def test_one_missing_document_two_clauses_need_is_one_document_to_hand_in_and_two_findings():

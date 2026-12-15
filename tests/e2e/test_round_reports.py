@@ -1,5 +1,6 @@
 """Read a frozen Round's existing report from its Task in the authorized native UI."""
 
+import copy
 import json
 import re
 import time
@@ -72,6 +73,41 @@ def test_task_opens_its_package_report_first_and_one_return_restores_the_result_
         expect(page.get_by_role("region", name="专注复核", exact=True)).to_be_visible()
         expect(page.get_by_role("heading", name="第 1 条 · 原签字要求", exact=True)).to_be_visible()
         assert all(method == "GET" for method, _path in calls)
+        browser.close()
+
+
+def test_package_and_file_report_views_mark_only_the_file_that_kept_the_standard_result():
+    def respond(route, task):
+        task.update(deep_mode=True, progress={"completed": 2, "total": 2})
+        original = task["files"][0]
+        original["deep_review"] = {"state": "degraded", "reason": "deep_timeout"}
+        other = copy.deepcopy(original)
+        other["deep_review"] = {"state": "completed"}
+        other["file"].update(id="other-version", file_id="other-file", original_filename="其他控制计划.xlsx")
+        other["audit"]["file_version_id"] = "other-version"
+        other["audit"]["report"]["report_id"] = "other-report"
+        other["audit"]["report"]["artifact"].update(artifact_id="other-report:1", filename="其他控制计划.xlsx-审核报告.pdf")
+        task["files"].append(other)
+        route.fulfill(json=task)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        round_report_routes(page, task_reply=respond)
+        page.goto(WEB + f"/tasks/{TASK}?report=package")
+        current = page.get_by_role("region", name="当前报告", exact=True)
+        reports = page.get_by_role("list", name="逐文件报告清单")
+        timed_out = page.get_by_role("button", name="原控制计划.xlsx", exact=True)
+        completed = page.get_by_role("button", name="其他控制计划.xlsx", exact=True)
+        notice = re.compile("深度复核未完成.*保留标准审核结果")
+        expect(current.get_by_role("heading", name="整包审核报告", exact=True)).to_be_visible()
+        expect(reports.get_by_role("listitem").filter(has=timed_out).get_by_text(notice)).to_be_visible()
+        expect(reports.get_by_role("listitem").filter(has=completed).get_by_text(notice)).to_have_count(0)
+        timed_out.click()
+        expect(current.get_by_role("heading", name="原控制计划.xlsx", exact=True)).to_be_visible()
+        expect(timed_out).to_have_accessible_description(notice)
+        expect(completed).not_to_have_accessible_description(notice)
+        expect(page.get_by_role("img", name="原控制计划.xlsx-审核报告.pdf · 第 1 页", exact=True)).to_be_visible()
         browser.close()
 
 

@@ -106,7 +106,7 @@ from product.store.package_reports import queue as queue_package_report
 from product.store.package_reports import valid_reference as valid_report_reference
 from product.store.package_reports import view as package_report_view
 from product.store.provider_auth import ProviderAuthStore, create_authorization
-from product.store.task_view import file_round_audit, has_execution_error, report_eligible, round_file_audits, round_read_view, task_round_view
+from product.store.task_view import deep_reviews, file_round_audit, has_execution_error, report_eligible, round_file_audits, round_read_view, task_round_view
 from product.store.upload_preparation import (
     EXTRA_EXCLUSIONS_KEY,
     PENDING_UPLOAD_KEY,
@@ -167,14 +167,6 @@ def _as_uuid(value: str) -> str | None:
 def _review_public(judgment, rationale, next_step, version, citations, severity) -> dict:
     """One version of a human review as readers see it; severity only when the reviewer changed it."""
     return {"judgment": judgment, "rationale": rationale, "next_step": next_step, "version": version, "citations": citations or [], **({"severity": severity} if severity else {})}
-
-
-def _deep_reviews(coverage: dict) -> dict[str, dict]:
-    """Each target's committed deep review state; absent until a result is committed."""
-    execution = coverage.get("checker_execution") or {}
-    if execution.get("analysis_mode") != "deep":
-        return {}
-    return {str(target["file_version_id"]): dict(target["deep_review"]) for target in execution.get("targets") or [] if isinstance(target.get("deep_review"), dict)}
 
 
 def _executor_public(payload) -> dict:
@@ -5196,7 +5188,7 @@ class AuthStore:
         reviews = {review[0]: _review_public(*review[1:]) for review in reviews_read.fetchall()}
         if coverage.get("rule_items"):
             coverage["rule_items"] = [{**item, "review": reviews.get(f"coverage:{item.get('file_version_id')}:{item.get('id')}")} for item in coverage["rule_items"]]
-        deep_reviews = _deep_reviews(coverage) if row[11] else {}
+        reviews_by_file = deep_reviews(coverage) if row[11] else {}
         body = {
             "id": str(row[0]),
             "execution": row[1],
@@ -5225,7 +5217,7 @@ class AuthStore:
                     "rule_version_id": str(item[5]) if item[5] else None,
                     "rule": {"id": str(item[5]), "title": item[6], "body": item[7]} if item[5] else None,
                     "checker_verification": frozen_checker_verification(item[11]),
-                    **({"deep_review": deep_reviews.get(str(item[1]))} if row[11] and item[0] == "target" else {}),
+                    **({"deep_review": reviews_by_file.get(str(item[1]))} if row[11] and item[0] == "target" else {}),
                 }
                 for item in inputs
             ],

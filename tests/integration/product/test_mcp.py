@@ -642,6 +642,8 @@ def test_a_report_on_a_round_with_review_hints_is_published(mcp_app, core_system
 
 
 def test_an_interrupted_document_is_checked_before_continuing_the_signed_delivery(mcp_app, core_system):
+    import hashlib
+
     class LostReply(Drive):
         def handler(self, request):
             path = request.url.path
@@ -649,17 +651,26 @@ def test_an_interrupted_document_is_checked_before_continuing_the_signed_deliver
                 return httpx.Response(200, json={"code": 0, "data": {"document": {"document_id": "approved-report", "revision_id": 2}}})
             if request.method == "GET" and path.endswith("/children"):
                 return httpx.Response(200, json={"code": 0, "data": {"items": self.written[1][1]["children"], "has_more": False}})
+            if request.method == "GET" and path.endswith("/public"):
+                return httpx.Response(200, json={"code": 0, "data": {"permission_public": self.permissions[-1]}})
+            if request.method == "GET" and path.endswith("/blocks"):
+                items = [{"block_type": 23, "block_id": block, "file": {"token": token}} for block, token in self.bound]
+                return httpx.Response(200, json={"code": 0, "data": {"items": items, "has_more": False}})
             first = len(self.written) == 1
             reply = super().handler(request)
             if first and len(self.written) == 2:
                 raise httpx.ReadTimeout("lost after append")
+            if request.method == "PATCH" and (path.endswith("/public") or len(self.bound) == 1):
+                raise httpx.ReadTimeout("lost after setting permission or binding the first attachment")
             return reply
 
     _, store = mcp_app
     drive = LostReply()
     with folder_client(store, drive) as (_, client, token, _):
         task, _ = audited_folder(client, store, token, core_system)
-        round_id = client.get(f"/audit-tasks/{task}").json()["round_id"]
+        detail = client.get(f"/audit-tasks/{task}").json()
+        round_id = detail["round_id"]
+        expected = [detail["package_report"]["fingerprint"], detail["files"][0]["audit"]["report"]["fingerprint"]]
         path = f"/integrations/feishu/rounds/{round_id}/report"
         initial = client.post(path, json=web_body(client, {"path": path})).json()["report"]
         assert initial["status"] == "unknown" and not drive.blocks
@@ -673,10 +684,17 @@ def test_an_interrupted_document_is_checked_before_continuing_the_signed_deliver
             conn.execute("UPDATE product.report_exports SET lease_until=now()-interval '1 second' WHERE id=%s", (ident,))
         pending = client.get(path).json()["report"]
         assert pending["status"] == "unknown" and "body" in pending["retry"]
-        done = client.post(path + "/retry", json=retry).json()["report"]
+        resumed = client.post(path + "/retry", json=retry).json()["report"]
+        assert resumed["id"] == ident and resumed["read_only"]["state"] == "set"
+        assert resumed["attachments"][0]["state"] == "unknown"
+        done = client.post(path + "/retry", json={"report_id": ident, "step": "attachments"}).json()["report"]
         assert done["id"] == ident and done["status"] == "ready" and all(item["state"] == "attached" for item in done["attachments"])
         assert client.post(path + "/retry", json=retry).status_code == 409
         assert len(drive.written) == 2 and len(drive.blocks) == len(drive.bound) == 2
+        assert drive.permissions == [{"external_access_entity": "closed", "link_share_entity": "tenant_readable"}]
+        assert [hashlib.sha256(pdf).hexdigest()[:12] for _, pdf in drive.uploads] == expected
+        headings = [block["heading2"]["elements"][0]["text_run"]["content"] for block in drive.written[1][1]["children"] if "heading2" in block]
+        assert [heading for heading in headings if heading in {"整包结论与缺失", "逐文件结果", "问题简表", "问题明细"}] == ["整包结论与缺失", "逐文件结果", "问题简表", "问题明细"]
 
 
 def test_a_delivered_report_is_read_only_for_others_and_attaches_its_frozen_pdfs(mcp_app, core_system):

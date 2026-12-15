@@ -246,7 +246,10 @@ def build_package_input(
         # Facts say why a file's figures are not its report's; otherwise the report counted under its day's rules.
         differs = made is not None and not facts and any(figures[key] != made[key] for key in FIGURES)
         document = documents.get(fid) or _type_name(registered, type_codes.get(fid))
-        listed.append({"file_version_id": fid, "name": names[fid], "type": document, "role": "target", **figures, "facts": facts, "differs": differs, "report": report})
+        file_entry = {"file_version_id": fid, "name": names[fid], "type": document, "role": "target", **figures, "facts": facts, "differs": differs, "report": report}
+        if audit and "deep_review" in audit:
+            file_entry["deep_review"] = audit["deep_review"]
+        listed.append(file_entry)
     for fid in references:
         listed.append(
             {

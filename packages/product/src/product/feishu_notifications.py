@@ -6,6 +6,8 @@ import json
 import uuid
 from urllib.parse import quote, urlencode
 
+from documents.audit_pdf import deep_review_notice
+
 from product.customers import customer_name
 from product.feishu_drive import OPEN_API
 from product.workflow import PACKAGE_STATES
@@ -61,6 +63,7 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
     title = {"confirmation": "规则匹配结果待确认", "started": "审核已开始", "completed": "审核已结束", "zip_ready": "报告 ZIP 已就绪"}[stage]
     archive_package = bool(stage == "zip_ready" and report_package and any(reference.get("task_id", task["id"]) != task["id"] for reference in report_package["reports"]))
     blocks: list[str] = []
+    review_notices: dict[str, str] = {}
     if stage == "confirmation":
         scope = task.get("confirmation_scope")
         excluded = {row["file_version_id"]: row["reason"] for row in scope["excluded_files"]} if scope else {}
@@ -128,7 +131,11 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
                 detail += f" 另 {pending} 项待审核"
             if audit.get("counts"):
                 detail += " " + _counts_text(audit["counts"])
-            blocks.append("**" + _markdown(row["file"]["original_filename"]) + "**<br>" + detail)
+            block = "**" + _markdown(row["file"]["original_filename"]) + "**<br>" + detail
+            if notice := deep_review_notice(row.get("deep_review")):
+                block += "<br>" + notice
+                review_notices[block] = notice
+            blocks.append(block)
     # The card body names the chosen rule set by its registered name; automatic mode names none.
     if stage != "zip_ready" and task.get("customer_preference"):
         blocks.insert(1, "审核客户：" + _markdown(customer_name(task["customer_preference"])))
@@ -201,11 +208,15 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
             },
         )
         opened["type"] = "default"
+    omitted_reviews = 0
+    omitted_notice = ""
     while blocks and len(json.dumps(card, ensure_ascii=False).encode()) > 26000:
         elements[1:] = [opened]
         opened["type"] = "primary_filled"
-        blocks.pop()
-        body["content"] = "\n\n".join([*blocks, "完整文件与原因请打开审核查看。"])
+        if omitted := review_notices.get(blocks.pop()):
+            omitted_reviews += 1
+            omitted_notice = f"未列出的文件中有 {omitted_reviews} 份{omitted}。"
+        body["content"] = "\n\n".join([*blocks, omitted_notice + "完整文件与原因请打开审核查看。"])
     if len(json.dumps(card, ensure_ascii=False).encode()) > 26000:
         raise ValueError("notification_card_too_large")
     return card

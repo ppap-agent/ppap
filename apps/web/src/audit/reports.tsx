@@ -17,6 +17,7 @@ import {ReportGeneration, ReportPreview} from './report-preview'
 import {ReportShareDialog} from './report-share'
 import {useShareActions} from './share-actions'
 import {FeishuReportDocument} from './feishu-report'
+import {deepReviewNotice} from './deep-mode'
 import {conclusionLabel, fileReportLabel, reportShortLabel as labels, resultTone} from './status-labels'
 import {useDocumentTypeLabel} from './review-content'
 import type {AuditSharingAdapter} from './sharing-contract'
@@ -120,6 +121,8 @@ export function AuditReports({task, initialReport, onChoose, onRead, busy, readE
   const list = <div className="space-y-2"><div className="flex items-center gap-2 px-1 text-xs text-muted-foreground">{/* Select all reports that can be packed or shared together. */}<Checkbox aria-label="全选可下载报告" title="勾选报告后可打包下载或分享" disabled={!readyKeys.length} checked={readyKeys.length > 0 && readyKeys.every(key => checked.includes(key)) ? true : checked.length ? 'indeterminate' : false} onCheckedChange={value => setChecked(value === true ? readyKeys : [])}/>全选<span className="ml-auto tabular-nums">共 {rows.length + (wholeReport ? 1 : 0)} 份</span></div>{wholeCard}<ul aria-label="逐文件报告清单" className="grid gap-2">{rows.map(row => {
     const ready = reportReady(task, row)
     const status = statusFor(row)
+    const notice = deepReviewNotice(row.deep_review)
+    const statusId = `${listId}-${row.file.id}`
     const duplicates = rows.filter(file => file.file.original_filename === row.file.original_filename)
     const suffix = duplicates.length > 1 ? ` · 同名文件 ${duplicates.findIndex(file => file.file.id === row.file.id) + 1}/${duplicates.length}` : ''
     const outcome = outcomeFor(reportReference(task, row))
@@ -127,10 +130,12 @@ export function AuditReports({task, initialReport, onChoose, onRead, busy, readE
     const type = row.match?.document_type ? documentTypeLabel(row.match.document_type) : '', generated = row.audit?.report.generated_at ? displayTime(row.audit.report.generated_at) : ''
     return <li key={row.file.id} data-ready={ready || undefined} data-selected={file?.file.id === row.file.id || undefined} className={card}>
       <div className="flex h-5.5 shrink-0 items-center"><Checkbox aria-label={`选择报告 ${row.file.original_filename}${suffix}`} disabled={!ready} checked={checked.includes(row.file.id)} onCheckedChange={value => check(row.file.id, value === true)}/></div>
-      <div className="min-w-0 flex-1"><span id={`${listId}-${row.file.id}`} hidden>{status}{suffix}</span><button type="button" aria-label={row.file.original_filename} aria-describedby={`${listId}-${row.file.id}`} aria-pressed={file?.file.id === row.file.id} className="flex w-full items-start gap-2 rounded-sm text-left focus-visible:outline-ring" onClick={choose}>
+      <div className="min-w-0 flex-1"><span id={statusId} hidden>{status}{suffix}</span><button type="button" aria-label={row.file.original_filename} aria-describedby={notice ? `${statusId} ${statusId}-notice` : statusId} aria-pressed={file?.file.id === row.file.id} className="flex w-full items-start gap-2 rounded-sm text-left focus-visible:outline-ring" onClick={choose}>
         <span className="min-w-0 flex-1 space-y-1"><span className={`block text-sm leading-5.5 [overflow-wrap:anywhere] ${ready ? 'text-primary' : ''}`}>{row.audit?.report.artifact?.filename || auditReportFilename(row.file.original_filename)}</span><span className="block text-xs text-muted-foreground">{[type || '类型未定', generated, suffix.slice(3)].filter(Boolean).join(' · ')}</span></span>
         {ready ? <Badge shape="square" variant={resultTone(row.audit?.conclusion)}>{row.audit?.conclusion ? conclusionLabel[row.audit.conclusion] ?? '结果未知' : '结果未知'}</Badge> : <Badge shape="square" variant="outline">{status}</Badge>}
-      </button>{outcome?.state === 'failed' && <p className="pt-1 text-xs text-destructive">上次打包：{outcome.reason}</p>}</div>
+      </button>
+      {notice && <p id={`${statusId}-notice`} className="pt-1 text-xs text-warning">{notice}</p>}
+      {outcome?.state === 'failed' && <p className="pt-1 text-xs text-destructive">上次打包：{outcome.reason}</p>}</div>
     </li>
   })}</ul></div>
   const packages = packageRequest ? <LinkedReportPackage key={packageRequest} task={task} requestId={packageRequest} adapter={adapter} nameFor={reference => describe(reference).name} busy={downloading} onDownload={job => void downloadZip(job)} onExit={leaveLinkedPackage} downloadError={zipDownloadError}/> : packageScopeIssue ? <Alert variant="destructive"><AlertTitle>ZIP 不属于当前任务</AlertTitle><AlertDescription><p>{packageScopeIssue} 未读取或下载该包，已有 PDF 不受影响。</p><Button variant="outline" size="sm" disabled={busy} onClick={onRead}>重新读取报告状态</Button></AlertDescription></Alert> : <ReportPackage job={job} nameFor={reference => describe(reference).name} busy={actions.packageBusy || downloading} onRead={() => void actions.readPackage()} onDownload={() => void downloadZip()} onRetry={() => {if (job?.state === 'failed' && job.retry_allowed) void actions.createPackage(job.reports)}} downloadError={zipDownloadError}/>

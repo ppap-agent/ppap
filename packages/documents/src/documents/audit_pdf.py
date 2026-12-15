@@ -239,6 +239,10 @@ def _cover(source: dict, checked_on: str) -> str:
     )
 
 
+def deep_review_notice(review: dict | None) -> str:
+    return "深度复核未完成，已保留标准审核结果" if review and review.get("state") == "degraded" else ""
+
+
 def _summary(source: dict) -> list:
     audit = source["audit"]
     results = _results(audit)
@@ -260,6 +264,8 @@ def _summary(source: dict) -> list:
         f"<p>{_text(judgement)}</p>",
         "<p class='meta'>「待审核」项不计入 A / B / C 与问题总数，也不计为 PASS。</p>",
     ]
+    if notice := deep_review_notice(audit.get("deep_review")):
+        blocks.insert(1, f"<p><b>{text(notice)}。</b></p>")
     scopes = [check["scope"] for check in audit["checks"] if check.get("scope")]
     if scopes:
         blocks.append(f"<p>检查范围：已查 {sum(scope['checked'] for scope in scopes)}/{sum(scope['total'] for scope in scopes)}，未知 {sum(scope['unknown'] for scope in scopes)}。</p>")
