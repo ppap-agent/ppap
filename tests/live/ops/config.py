@@ -12,8 +12,8 @@ approves the run. Run it from the repository root with `uv run --no-sync python 
     shows anything); open /ops/people and P=people; each taken with `take --name P` right after it ran. Then
     P=next, which opens the next lined-up enterprise's 「设置」 (its answer is short, nothing to take), and P=settings
     there, taken as `take --name settings`, until P=next answers {"left": -1}. A tab snippet that answers
-    {"error": "already_open"} found its tab open before it switched, so it cannot time it: that tab is read again only
-    by opening /ops/config afresh (the tabs then come from two openings: 没证明)
+    {"error": "already_open"} found its tab open, or switched to before in this opening, so it cannot time it: that tab
+    is read again only by opening /ops/config afresh (the tabs then come from two openings: 没证明)
     config.py reference --run DIR              # the second reference, after the last page, with the cluster's pods
     config.py verdict --run DIR                # once: O3's verdict and the evidence to record; deletes the pages
     config.py clean --run DIR
@@ -101,6 +101,8 @@ EFFORT_WORDS = {"none": "不推理", "minimal": "最少", "low": "低", "medium"
 SPACE_STATES = {"生效": "active", "已停用": "disabled", "插件已卸载": "uninstalled"}
 NOT_SIGNED_IN = "未登录过 PPAP 的人员"
 UNNAMED = "未取得名称"
+# The back office's own pages under /ops/: no enterprise is named by them.
+RESERVED = {"config", "changes", "people", "running"}
 # What an API answer may say about a secret: whether it is set and its fingerprint, besides the item's own description.
 SECRET_FIELDS = {"name", "label", "group", "kind", "secret", "execution", "set", "value", "fingerprint", "default"}
 PLUGIN_FIELDS = {"plugin_id", "default", "secret_fingerprint", "event_token_fingerprint"}
@@ -469,10 +471,8 @@ def take(run: Path, name: str, answer: Path) -> None:
     page = data.get("name")
     if data.get("origin") != SITE or not isinstance(page, str) or not (page == name if name != "settings" else re.fullmatch(r"settings-\d{1,3}", page)):
         sys.exit(f"the answer is not of `snippet --page {name}` on {SITE}: run it again")
-    if data.get("error") == "already_open":
-        sys.exit("its tab was open before the snippet switched to it, so it was not timed: open /ops/config afresh (没证明)")
     if data.get("error"):
-        sys.exit("the snippet did not read the page (its tab was not found): run it again")
+        sys.exit("the snippet answered that it did not read the page: see its answer")
     if not isinstance(data.get("captured_at"), (int, float)):
         sys.exit("the answer is not the snippet's JSON")
     at = (data.get("path"), data.get("search"))
@@ -508,8 +508,11 @@ CAPTURE = """(async () => {
   if (tab) {
     const trigger = [...document.querySelectorAll('main [role=tablist][aria-label="配置分类"] [role=tab]')].find(node => node.innerText.trim() === tab);
     if (!trigger) return {name, error: 'no_tab'};
-    // A tab already open reads nothing on the press, so it could not be timed: not read here.
-    if (trigger.getAttribute('aria-selected') === 'true' || trigger.getAttribute('data-state') === 'active') return {name, error: 'already_open'};
+    // A tab already open, or switched to before in this opening, may read nothing on the press, so it could not be
+    // timed: not read here (a reload starts a new opening).
+    const switched = window.__o3Switched = window.__o3Switched || [];
+    if (switched.includes(tab) || trigger.getAttribute('aria-selected') === 'true' || trigger.getAttribute('data-state') === 'active') return {name, error: 'already_open'};
+    switched.push(tab);
     since = performance.now();
     // The tab list switches on a press of the main button, as a person's click starts.
     trigger.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true, button: 0}));
@@ -632,7 +635,7 @@ def _tenant(href: str | None) -> str | None:
     if not href:
         return None
     parts = urllib.parse.urlsplit(href).path.split("/")
-    return urllib.parse.unquote(parts[2]) if len(parts) == 3 and parts[1] == "ops" and parts[2] else None
+    return urllib.parse.unquote(parts[2]) if len(parts) == 3 and parts[1] == "ops" and parts[2] and parts[2] not in RESERVED else None
 
 
 def _first_link(row: dict, column: str) -> str | None:

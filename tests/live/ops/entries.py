@@ -21,8 +21,8 @@ enterprise keys, the operator and the salt arrive on stdin; only counts and salt
 this run) leave it, and the foreign enterprise's key, which stays in DIR: no enterprise key is in a snippet or an
 argument. A page comes back as the browser tool's answer, padded so the tool keeps it in a file; `take` moves it into
 DIR (0700, files 0600) and deletes that file. When a run stops early, delete by hand any answer file not taken. An
-enterprise page opened other than once by `next` in its tab leaves that enterprise's items null. Printed evidence is
-counts and booleans only. Each item is true (consistent), false (inconsistent) or null (unread). Run it
+enterprise page opened other than once by `next` in its tab, or not by that opening (a plain navigation at most 30
+seconds after `next` assigned it), leaves that enterprise's items null. Printed evidence is counts and booleans only. Each item is true (consistent), false (inconsistent) or null (unread). Run it
 from the repository root with `uv run --no-sync python tests/live/ops/entries.py`.
 """
 
@@ -47,6 +47,8 @@ import run as o1
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SHOWN_MS = 30_000
+# `next` assigns an address and the page opens there within this many seconds, or the opening is not its own.
+OPENED_WITHIN = 30
 TEST_FILES = ("apps/api/tests/test_ops_config.py", "apps/api/tests/test_ops_tenants.py", "apps/api/tests/test_meego.py")
 # The Story's 前提, each by the tests that prove it.
 CONTRACT_TESTS = (
@@ -170,15 +172,16 @@ NEXT = """(async () => {
   for (const candidate of keys) if (await hex(nav.salt + candidate) === nav.digest) key = candidate;
   if (!key) return {opened: false};
   const counts = JSON.parse(sessionStorage.getItem('o1c-opened') || '{}');
-  counts[nav.digest] = (counts[nav.digest] || 0) + 1;
+  counts[nav.digest] = {count: (counts[nav.digest]?.count || 0) + 1, assigned_at: Date.now() / 1000};
   sessionStorage.setItem('o1c-opened', JSON.stringify(counts));
   setTimeout(() => location.assign('/ops/' + encodeURIComponent(key) + '?tab=entries'), 50);
   return {opened: true};
 })()"""
 # Waits until 「入口」 has read its data and shows its three parts; the time it took to show is the navigation's own clock
 # at that moment, or, when it had already shown, the end of the last of its two reads. Only a page opened at this address
-# (not reached in the page) is timed. It also hands back when the page was opened, how many times `next` opened this
-# enterprise in the tab (by the run's salted digest), and when it was read.
+# (not reached in the page) is timed. It also hands back when the page was opened and how (both by the wall clock, as
+# `next` and `take` read it), how many times `next` opened this enterprise in the tab and when it last did (by the run's
+# salted digest), and when it was read.
 ENTRIES = """(async () => {
   const salt = __SALT__;
   const hex = async text => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -206,8 +209,11 @@ ENTRIES = """(async () => {
   const page = {kind: 'entries', origin: location.origin, path: location.pathname, search: location.search, width: innerWidth, ready, fresh, shown_ms,
     sections: parts().map(part => part?.innerText || null), text: document.querySelector('main')?.innerText || '',
     feishu: table('飞书应用登录过的人'), spaces: table('飞书项目空间'), members: table('飞书项目里用过的人')};
-  page.opened = performance.timeOrigin / 1000;
-  page.opened_count = JSON.parse(sessionStorage.getItem('o1c-opened') || '{}')[await hex(salt + key)] || 0;
+  page.opened = (Date.now() - performance.now()) / 1000;
+  page.navigation = navigation?.type || null;
+  const assigned = JSON.parse(sessionStorage.getItem('o1c-opened') || '{}')[await hex(salt + key)] || {};
+  page.opened_count = assigned.count || 0;
+  page.assigned_at = assigned.assigned_at ?? null;
   page.captured_at = Date.now() / 1000;
   return JSON.stringify(page) + ' '.repeat(120000);
 })()"""
@@ -413,6 +419,14 @@ def _compare(key: str, page: dict | None, before: dict | None, after: dict | Non
     return items, counts
 
 
+def _opened_once(page: dict) -> bool:
+    """The page is `next`'s one opening of its enterprise in the tab: once, a plain navigation, at most 30 seconds after
+    `next` assigned the address (both by the browser's wall clock)."""
+    opened, assigned = page.get("opened"), page.get("assigned_at")
+    timed = isinstance(opened, (int, float)) and isinstance(assigned, (int, float))
+    return page.get("opened_count") == 1 and page.get("navigation") == "navigate" and timed and 0 <= opened - assigned <= OPENED_WITHIN
+
+
 def verdict(run: Path) -> None:
     config = o12._read(run / "run.json")
     key = o12._key(run)
@@ -433,8 +447,9 @@ def verdict(run: Path) -> None:
     for index, role in enumerate(("own", "foreign")):
         before, after = ((refs[index] or {}).get("tenants") or {}).get(role), ((refs[index + 1] or {}).get("tenants") or {}).get(role)
         found, counts = _compare(key, pages[index], before, after)
-        # Opened other than once by `next` in its tab: its reads are not this opening's alone (没证明).
-        if pages[index] and pages[index].get("opened_count") != 1:
+        # Opened other than once by `next` in its tab, or not by that opening: its reads are not this opening's alone
+        # (没证明).
+        if pages[index] and not _opened_once(pages[index]):
             found = dict.fromkeys(found)
         if not items["app_known"]:
             found |= {"people_listed": None, "people_times_and_channels": None}
