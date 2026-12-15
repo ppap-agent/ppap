@@ -1773,6 +1773,7 @@ class Configuration:
             self.saved = body["settings"] | {"scope": scope, "revision": body["expected_revision"] + 1}
         if operation == "disable":
             self.saved = None
+            scope = None
         if self.lost == operation:
             return 0, "abort"
         template = (scope or {}).get("template_id")
@@ -1803,6 +1804,10 @@ def pick(page, combobox, option):
 
 def choose_source(page, *, node=False):
     pick(page, "工作项类型", "零件送审")
+    bind_source(page, node=node)
+
+
+def bind_source(page, *, node):
     pick(page, "资料范围", "指定节点" if node else "工作项")
     if node:
         pick(page, "流程模板", "机械件")
@@ -1853,8 +1858,10 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
             expect(page.get_by_text(label, exact=True)).to_be_visible()
         page.get_by_role("button", name="停用", exact=True).click()
         page.get_by_role("button", name="确认停用").click()
-        expect(chosen(page, "审核标准")).to_be_visible()
-        assert api.requests[-1]["expected_revision"] == 1 and api.saved is None
+        expect(page.get_by_role("button", name="停用", exact=True)).to_have_count(0)
+        assert [r["expected_revision"] for r in api.requests if r["operation"] == "disable"] == [1] and api.saved is None
+        bind_source(page, node=node)
+        expect(chosen(page, "原生附件栏")).to_contain_text("项目控制文件")
         assert len({request["code"] for request in api.requests}) == len(api.requests)
         assert not case.sessions
         case.checked()

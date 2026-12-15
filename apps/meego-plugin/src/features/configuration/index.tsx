@@ -110,7 +110,9 @@ function Configuration() {
         result = await request(spaceId, next, { operation: 'read' });
       }
       if (latest.current !== id) return;
-      setTarget(next); setPlan(result);
+      // Disabling returns the type overview, even if the old node no longer exists.
+      setTarget(operation === 'disable' && !configured(result) ? { work_item_type_key: next.work_item_type_key } : next);
+      setPlan(result);
       const current = result.settings && next.scope && sameScope(result.settings.scope, next.scope) ? result.settings : null;
       setDraft(null);
       if (stale) {
