@@ -110,7 +110,8 @@ class FingerprintTests(unittest.TestCase):
         package_pdf = {"filename": "PPAP-20261214-001-整包审核报告.pdf", "fingerprint": "1" * 12, "url": "https://ppap.example/tasks/t1?report=package"}
         original = {"filename": "audit.xlsx-审核报告.pdf", "fingerprint": report_fingerprint(SHA), "url": "https://ppap.example/tasks/t1?report=v1"}
         package = package_of([{"number": "1-S1", "file": "audit.xlsx", "location": "工作表「Sheet1」A1", "check": "核对签字"}])
-        blocks = report_blocks(body, "https://ppap.example/tasks/t1?report=package", customer="UAES", originals=[package_pdf, original], package=package)
+        return_url = "https://ppap.example/tasks/t1"
+        blocks = report_blocks(body, return_url, customer="UAES", originals=[package_pdf, original], package=package)
         self.assertEqual(
             [text_of(block) for block in blocks[1:3]],
             ["以 PPAP 原件为准 · PPAP-20261214-001-整包审核报告.pdf · 查看原件 · 指纹 111111111111", f"以 PPAP 原件为准 · audit.xlsx-审核报告.pdf · 查看原件 · 指纹 {SHA[:12]}"],
@@ -118,7 +119,10 @@ class FingerprintTests(unittest.TestCase):
         lines = [text_of(block) for block in blocks]
         self.assertIn("整包结论：待审核。没有不符合的条款，1 项待核对。", lines)
         self.assertIn("1-S1 · audit.xlsx · 工作表「Sheet1」A1：核对签字", lines)
-        self.assertEqual(lines[-3:-1], ["查看审核与原件：https://ppap.example/tasks/t1?report=package", "报告原件（PDF）"])
+        self.assertEqual(lines[-3:-1], ["查看审核与原件", "报告原件（PDF）"])
+        link = blocks[-3]["text"]["elements"][0]["text_run"]
+        self.assertEqual(link["content"], "查看审核与原件")
+        self.assertEqual(unquote(link["text_element_style"]["link"]["url"]), return_url)
 
 
 class ReadOnlyTests(unittest.TestCase):

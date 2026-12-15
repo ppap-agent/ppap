@@ -211,7 +211,8 @@ class ReportBlocksTests(unittest.TestCase):
             "下一步：补签",
         ):
             self.assertIn(expected, text)
-        self.assertEqual(lines[-1], "查看审核与原件：https://example.test/tasks/t1?report=package")
+        self.assertEqual(lines[-1], "查看审核与原件")
+        self.assertNotIn("/tasks/t1", text)
         # The round summary and each file's clause texts give way to the package's chapters.
         for gone in ("本轮摘要", "匹配规则", "本轮已发布规则有效正文", "来源：", "零缺失"):
             self.assertNotIn(gone, text)

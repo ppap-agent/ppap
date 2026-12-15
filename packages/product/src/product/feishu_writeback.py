@@ -653,6 +653,10 @@ def _text_run(content: str, **style: object) -> dict:
     return {"text_run": run}
 
 
+def _link_run(label: str, url: str) -> dict:
+    return _text_run(label, link={"url": quote(url, safe="")})
+
+
 def _heading2(content: str) -> dict:
     return {"block_type": 4, "heading2": {"elements": [_text_run(content)]}}
 
@@ -703,7 +707,7 @@ def original_line(original: dict, *, named: bool) -> dict:
     """「以 PPAP 原件为准 · 查看原件 · 指纹 …」(#359): the link opens the file's PPAP report page, which shows the same
     fingerprint. `named` puts the report's name in when a round has more than one."""
     lead = "以 PPAP 原件为准 · " + (str(original["filename"]) + " · " if named else "")
-    link = {"text_run": {"content": "查看原件", "text_element_style": {"link": {"url": quote(str(original["url"]), safe="")}}}}
+    link = _link_run("查看原件", str(original["url"]))
     return {"block_type": 2, "text": {"elements": [_text_run(lead), link, _text_run(" · 指纹 " + str(original["fingerprint"]))]}}
 
 
@@ -727,7 +731,7 @@ def report_blocks(round_body: dict, return_url: str = "", customer: str = "", or
     ]
     blocks.extend(_package_blocks(round_body, package))
     if return_url:
-        blocks.append(_text("查看审核与原件：" + return_url))
+        blocks.append({"block_type": 2, "text": {"elements": [_link_run("查看审核与原件", return_url)]}})
     if originals:
         # The PDFs themselves are attached under this heading once the document is written.
         blocks.append(_heading2(ORIGINALS_HEADING))
