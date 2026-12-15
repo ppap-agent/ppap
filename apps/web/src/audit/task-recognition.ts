@@ -2,7 +2,7 @@ import {useRef, useState} from 'react'
 import {requestTrace} from '../api.ts'
 import type {components} from '../generated/openapi'
 import {sameSnapshot} from './result-projection.ts'
-import {rememberRequest} from './routes.ts'
+import {forgetRejectedRecognition, rememberRequest} from './routes.ts'
 
 type Task = components['schemas']['AuditTask']
 export type AuditRecognitionRead = components['schemas']['AuditRecognitionRead']
@@ -72,6 +72,7 @@ export function createTaskRecognition(adapter: AuditRecognitionAdapter, onAccept
       if (operations.get(key) !== operation) return
       const status = failure instanceof Error && 'status' in failure ? failure.status : null
       const rejected = !readOnly && (status === 400 || status === 409)
+      if (rejected) forgetRejectedRecognition(taskId, requestId)
       const traceId = requestTrace(failure) || trace.traceId
       remember(key, frozen, {requestId, taskId, ...(traceId ? {traceId} : {}), phase: rejected ? 'rejected' : 'unknown', message: rejected ? '本次识别请求已明确拒绝。文件与选择已保留；请核对输入，再明确重新开始识别。' : unknownMessage})
     }

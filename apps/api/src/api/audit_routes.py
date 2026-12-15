@@ -58,6 +58,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 "task_not_zero_match",
                 "task_revision_conflict",
                 "task_confirmation_changed",
+                "duplicate_target_name",
                 "meego_submit_in_work_item",
                 "suite_artifact_missing",
                 "task_file_provenance_required",
@@ -264,7 +265,11 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
         if denied:
             return denied
         try:
-            return JSONResponse(store.end_unmatched_task(principal, task_id, cast(int, body.get("expected_revision")), body.get("removals", []), body.get("unselected_file_version_ids")))
+            return JSONResponse(
+                store.end_unmatched_task(
+                    principal, task_id, cast(int, body.get("expected_revision")), body.get("removals", []), body.get("unselected_file_version_ids"), body.get("expected_upload_revision")
+                )
+            )
         except (KeyError, ValueError) as exc:
             return fail(exc)
 
@@ -488,7 +493,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
             return denied
         started = time.monotonic()
         try:
-            draft = store.save_draft(principal, draft_id, body.get("upload_preparation"), body.get("expected_revision"), body.get("writeback_target"))
+            draft = store.save_draft(principal, draft_id, body.get("upload_preparation"), body.get("expected_revision"), body.get("writeback_target"), task_revision=body.get("task_revision"))
         except (KeyError, ValueError) as exc:
             code = str(exc) if str(exc) in {"draft_revision_conflict", "upload_preparation_identity_conflict", "invalid_upload_preparation"} else "rejected"
             emit("upload_preparation", draft_id=draft_id, stage="save", outcome=code, elapsed_ms=int((time.monotonic() - started) * 1000))

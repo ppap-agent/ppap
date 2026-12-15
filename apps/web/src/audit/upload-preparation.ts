@@ -8,7 +8,7 @@ type Draft = components['schemas']['Draft']
 export type PreparationAdapter = {
   recognize?: (id: string, revision: number) => Promise<components['schemas']['DraftRecognition'][]>
   read: (id: string) => Promise<Draft>
-  save: (id: string, revision: number | null, value: UploadPreparation) => Promise<Draft>
+  save: (id: string, revision: number | null, value: UploadPreparation, taskRevision?: number) => Promise<Draft>
   readFile: (fileId: string, versionId: string) => Promise<components['schemas']['FileVersion']>
 }
 
@@ -40,36 +40,46 @@ export function createUploadPreparation(adapter: PreparationAdapter) {
   const pending = new Map<string, Promise<Draft>>()
   const blocked = new Set<string>()
   function accept(id: string, draft: Draft) {
-    if (draft.id === id && draft.task_id === id) {known.set(id, draft); return draft}
-    if (draft.id !== id || !draft.upload_preparation || !Number.isSafeInteger(draft.preparation_revision) || draft.preparation_revision! < 0) throw new Error('上传准备结果不匹配。请查看原准备记录。')
-    known.set(id, draft)
+    if (draft.id !== id || draft.task_id && draft.task_id !== id || (!draft.task_id || draft.task_revision !== undefined) && (!draft.upload_preparation || !Number.isSafeInteger(draft.preparation_revision) || draft.preparation_revision! < 0)) throw new Error('上传准备结果不匹配。请查看原准备记录。')
+    known.set(id, draft); blocked.delete(id)
     return draft
   }
-  async function read(id: string) {const next = accept(id, await adapter.read(id)); blocked.delete(id); return next}
-  function save(id: string, value: UploadPreparation): Promise<Draft> {
+  async function read(id: string, inspectOnly = false) {
+    await pending.get(id)?.catch(() => {})
+    // Reading another tab's changes does not authorize overwriting them.
+    if (inspectOnly) blocked.add(id)
+    const next = await adapter.read(id)
+    if (next.id !== id) throw new Error('上传准备结果不匹配。请查看原准备记录。')
+    return inspectOnly ? next : accept(id, next)
+  }
+  function save(id: string, value: UploadPreparation, taskRevision?: number): Promise<Draft> {
     const frozen: UploadPreparation = JSON.parse(JSON.stringify(value))
     const before = pending.get(id) ?? Promise.resolve(known.get(id)!)
     const command = before.then(async () => {
       if (blocked.has(id)) throw new Error('准备资料保存结果待确认，请先查看原准备记录。')
-      const current = known.get(id)
-      if (current?.task_id) throw new Error('这份准备已开始识别，请读取现有任务。')
+      const saved = known.get(id)
+      // Promotion ends the initial draft. Each recognized revision starts its own edit sequence.
+      const current = taskRevision === undefined || saved?.task_revision === taskRevision ? saved : undefined
+      if (taskRevision === undefined && current?.task_id) throw new Error('这份准备已开始识别，请读取现有任务。')
       if (current && sameSnapshot(current.upload_preparation, frozen)) return current
-      const revision = current?.preparation_revision ?? null
+      const revision = current?.preparation_revision ?? (taskRevision === undefined ? null : 0)
+      const acknowledges = (next: Draft) => next.id === id && next.task_revision === taskRevision && (next.task_id ?? null) === (taskRevision === undefined ? null : id)
+        && next.preparation_revision === (revision === null ? 0 : revision + 1) && sameSnapshot(next.upload_preparation, frozen)
       try {
-        const next = await adapter.save(id, revision, frozen)
-        if (next.preparation_revision !== (revision === null ? 0 : revision + 1) || next.task_id || !sameSnapshot(next.upload_preparation, frozen)) throw new Error('preparation_receipt_mismatch')
+        const next = await adapter.save(id, revision, frozen, taskRevision)
+        if (!acknowledges(next)) throw new Error('preparation_receipt_mismatch')
         return accept(id, next)
       } catch {
         blocked.add(id)
         // A lost write reply grants one read, never a replacement write.
-        const observed = accept(id, await adapter.read(id))
-        if (observed.task_id || observed.preparation_revision !== (revision === null ? 0 : revision + 1) || !sameSnapshot(observed.upload_preparation, frozen)) throw new Error('准备资料保存结果待确认；当前选择仍保留，请先查看原准备记录。')
-        blocked.delete(id); return observed
+        const observed = await adapter.read(id)
+        if (!acknowledges(observed)) throw new Error('准备资料保存结果待确认；当前选择仍保留，请先查看原准备记录。')
+        return accept(id, observed)
       }
     })
     pending.set(id, command)
     void command.finally(() => {if (pending.get(id) === command) pending.delete(id)}).catch(() => {})
     return command
   }
-  return {read, save, peek: (id: string) => known.get(id)}
+  return {read, save, accept, peek: (id: string) => known.get(id)}
 }

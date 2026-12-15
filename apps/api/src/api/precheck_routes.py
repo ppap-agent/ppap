@@ -109,6 +109,8 @@ def register_precheck_routes(app: FastAPI, store: AuthStore, principal_of) -> No
             task = store.get_audit_task(principal, task_id)
         except (KeyError, ValueError):
             return None, JSONResponse({"error": "access_denied"}, status_code=403)
+        if task.get("pending_upload_revision"):
+            return None, JSONResponse({"error": "task_revision_conflict"}, status_code=409, headers=HEADERS)
         # An accepted task reads the precheck frozen with its acceptance; before that, and for Rounds accepted
         # before snapshots existed, the task as it stands.
         frozen = store.round_precheck(principal, task["round_id"]) if task.get("round_id") else None

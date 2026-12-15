@@ -817,9 +817,9 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
             return self.store.finalize_version(version)
 
         first, other = imported("document-one"), imported("document-two")
-        _, old_task, _ = self.prepared_display_task(files=[first, other])
+        _, old_task, _ = self.prepared_display_task(files=[first, other], part_numbers=("P-1", "P-2"))
         newer = imported("document-one")
-        _, new_task, _ = self.prepared_display_task(files=[newer, self.upload("same.xlsx")])
+        _, new_task, _ = self.prepared_display_task(files=[newer, self.upload("same.xlsx")], part_numbers=("P-1", "P-3"))
         response = self.display_client.get("/audit-archive")
         self.assertEqual(response.status_code, 200)
         page = response.json()
@@ -1029,7 +1029,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         self.assertEqual(new["document_id"], old["document_id"])
         self.assertEqual(self.store.list_usage_events(self.alice), before)
 
-    def prepared_display_task(self, files=None, *, complete_audit=True, per_file_rules=False, confirm=True, predecessor_id=None):
+    def prepared_display_task(self, files=None, *, part_numbers=None, complete_audit=True, per_file_rules=False, confirm=True, predecessor_id=None):
         from api.audit_routes import register_audit_routes
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
@@ -1038,6 +1038,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         self.settings.usage_charge_enabled = False
         worker = build_product_store(self.settings, objects=self.store.objects, role="worker")
         files = files or [self.upload(name) for name in ("first.xlsx", "second.xlsx")]
+        parts = {file.id: part for file, part in zip(files, part_numbers if part_numbers is not None else ["P-1"] * len(files), strict=True)}
         entries = ("L08", "L09", "L10")[: len(files)] if per_file_rules else ("L08",) * len(files)
         release = self.install_release(*dict.fromkeys(entries))
         rules = {file.id: release[entry] for file, entry in zip(files, entries, strict=True)}
@@ -1063,7 +1064,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
                     "matching_status": "matched",
                     "matched_rule_id": rules[job.payload["source_file_version_id"]]["id"],
                     "document_type": rules[job.payload["source_file_version_id"]]["type"],
-                    "metadata": {"customer": "测试客户", "model": "M1", "part_number": "P-1", "part": "原零件"},
+                    "metadata": {"customer": "测试客户", "model": "M1", "part_number": parts[job.payload["source_file_version_id"]], "part": "原零件"},
                     "notices": [],
                 },
                 "succeeded",
@@ -1281,7 +1282,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
             version = self.store.create_staging(self.alice, filename, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", len(raw))
             self.store.put_blob(version, raw)
             versions.append(self.store.finalize_version(version))
-        _files, task, worker = self.prepared_display_task(versions, complete_audit=False, per_file_rules=len(versions) > 1)
+        _files, task, worker = self.prepared_display_task(versions, part_numbers=[value for _, value in documents], complete_audit=False, per_file_rules=len(versions) > 1)
         job = worker.claim_job("verified-query")
         work = worker.round_work(task["round_id"])
         spec = spec_from_work(work, job.payload["executor"], job.payload["executor_revision"], DEEP_PROTOCOL_REVISION).model_copy(update={"job_id": job.id, "attempt": job.attempt})

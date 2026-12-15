@@ -15,6 +15,9 @@ from product.customers import by_key
 from product.files import MAX_UPLOAD_BYTES
 
 PREPARATION_KEY = "_native_upload_preparation"
+PENDING_UPLOAD_KEY = "_pending_task_upload"
+EXTRA_EXCLUSIONS_KEY = "_additional_transfer_exclusions"
+PRIVATE_UPLOAD_KEYS = {PREPARATION_KEY, PENDING_UPLOAD_KEY, EXTRA_EXCLUSIONS_KEY}
 
 
 def _uuid(value) -> str:
@@ -139,7 +142,7 @@ def preparation_inputs(preparation: dict) -> dict:
 def transfer_exclusions(preparation: dict) -> list[dict]:
     versions = {row["file_version_id"] for row in preparation.get("files", [])}
     return [
-        {"request_id": row["request_id"], "name": row["name"], "stage": row.get("failure_stage", "transfer"), "reason": row.get("reason", "传输期间已排除")}
+        {"request_id": row["request_id"], "name": row["name"], "stage": row.get("failure_stage", "receipt"), "reason": row.get("reason", "传输期间已排除")}
         for row in preparation.get("uploads", [])
         if row["removed"] and row["request_id"] not in versions and row.get("failure_stage") != "duplicate"
     ]

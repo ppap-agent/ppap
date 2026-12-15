@@ -54,6 +54,25 @@ test('an ambiguous or conflicting write blocks later writes until explicit readb
   assert.equal((await controller.read('original-draft')).upload_preparation?.customer_preference, '其他页面')
 })
 
+test('a lost edit receipt is recovered once and a later inspection cannot grant a conflicting edit', async () => {
+  const id = 'original-draft'
+  const calls: unknown[] = []
+  let remote = {...draft(1, value, id), task_revision: 0}
+  const controller = createUploadPreparation({readFile: noFile, read: async () => remote,
+    save: async (_id, revision, _input, taskRevision) => {calls.push([revision, taskRevision]); throw new Error('lost_reply')}})
+  assert.equal((await controller.save(id, value, 0)).preparation_revision, 1)
+  remote = {...draft(2, {...value, customer_preference: '另一页'}, id), task_revision: 0}
+  await assert.rejects(controller.save(id, {...value, customer_preference: '本页'}, 0))
+  const inspected = await controller.read(id, true)
+  assert.equal(inspected.preparation_revision, 2)
+  await assert.rejects(controller.save(id, value, 0))
+  assert.deepEqual(calls, [[0, 0], [1, 0]])
+  controller.accept(id, inspected)
+  remote = {...draft(3, value, id), task_revision: 0}
+  assert.equal((await controller.save(id, value, 0)).preparation_revision, 3)
+  assert.deepEqual(calls.at(-1), [2, 0])
+})
+
 test('a promoted draft is read as its existing task and cannot be saved again', async () => {
   const controller = createUploadPreparation({readFile: noFile, read: async () => draft(null, value, 'original-draft'), save: async () => {throw new Error('unexpected_write')}})
   assert.equal((await controller.read('original-draft')).task_id, 'original-draft')

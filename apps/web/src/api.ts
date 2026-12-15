@@ -178,6 +178,6 @@ export async function uploadLocalVersion(file: File, requestId: string, onStaged
     }
   }
 }
-export function originalUrl(file: Material, roundId?: string) {
+export function originalUrl(file: Pick<Material, 'file_id' | 'file_version_id'>, roundId?: string) {
   return `${apiUrl}${roundId ? `/rounds/${encodeURIComponent(roundId)}` : ''}/files/${encodeURIComponent(file.file_id)}/versions/${encodeURIComponent(file.file_version_id)}/download`
 }

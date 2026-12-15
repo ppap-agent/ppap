@@ -3486,6 +3486,8 @@ export interface components {
             /** Objection */
             objection?: boolean;
             package_report?: components["schemas"]["AuditPackageReport"] | null;
+            /** Pending Upload Revision */
+            pending_upload_revision?: number;
             /** Predecessor Id */
             predecessor_id?: string;
             /** Predecessor Task Id */
@@ -4063,6 +4065,8 @@ export interface components {
             status: string;
             /** Task Id */
             task_id?: string | null;
+            /** Task Revision */
+            task_revision?: number;
             /** Updated At */
             updated_at: string;
             upload_preparation?: components["schemas"]["AuditUploadPreparation"] | null;
@@ -7804,6 +7808,8 @@ export interface operations {
                     expected_draft_revision?: number;
                     /** Expected Revision */
                     expected_revision?: number;
+                    /** Expected Upload Revision */
+                    expected_upload_revision?: number;
                     /** Files */
                     files: {
                         /** File Version Id */
@@ -8137,6 +8143,8 @@ export interface operations {
                 "application/json": {
                     /** Expected Revision */
                     expected_revision: number;
+                    /** Expected Upload Revision */
+                    expected_upload_revision?: number;
                     /** Removals */
                     removals?: {
                         /** File Version Id */
@@ -8808,6 +8816,8 @@ export interface operations {
                 "application/json": {
                     /** Expected Revision */
                     expected_revision: number;
+                    /** Task Revision */
+                    task_revision?: number;
                     /** AuditUploadPreparation */
                     upload_preparation: {
                         /** Customer Preference */

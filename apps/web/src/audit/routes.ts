@@ -51,6 +51,15 @@ export function rememberRequest(taskId: string, kind: 'recognitionRequest' | 'ac
   if (route.surface === 'audit' && (!route.taskId || route.taskId === taskId)) writeAuditAddress(requestAddress(url, taskId, kind, requestId))
 }
 
+export function forgetRejectedRecognition(taskId: string, requestId: string) {
+  if (typeof window === 'undefined') return
+  const url = new URL(location.href)
+  if (readAuditRoute(url).taskId !== taskId || url.searchParams.get('recognitionRequest') !== requestId) return
+  url.searchParams.delete('recognitionRequest')
+  if (url.searchParams.get('uploadDraft') === taskId) url.pathname = taskAddress(null)
+  writeAuditAddress(url)
+}
+
 export function readAuditRoute(url: URL): {surface: ProductSurface; taskId: string | null} {
   const path = url.pathname.replace(/\/$/, '') || '/'
   if (path === taskListAddress) return {surface: 'audit', taskId: null}

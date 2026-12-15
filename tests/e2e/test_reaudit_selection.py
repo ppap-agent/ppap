@@ -1,5 +1,6 @@
 """Native re-audit input choices through controlled public HTTP responses."""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from urllib.parse import urlsplit
 
@@ -83,8 +84,11 @@ def reaudit_routes(page, *, accept=False):
         elif preparation and path == "/drafts/" + preparation["id"] and request.method in ("GET", "PUT"):
             if request.method == "PUT":
                 body = request.post_data_json
-                assert preparation["task_id"] is None
-                assert body["expected_revision"] == preparation["preparation_revision"]
+                if preparation["task_id"]:
+                    assert body["task_revision"] == task["input_revision"]
+                    preparation["task_revision"] = body["task_revision"]
+                    task.update(pending_upload_revision=body["expected_revision"] + 1, confirmation_basis_digest=None, confirmation_scope=None)
+                assert body["expected_revision"] == (preparation["preparation_revision"] or 0)
                 assert body["upload_preparation"]["predecessor_id"] == ROUND
                 preparation.update(upload_preparation=deepcopy(body["upload_preparation"]), preparation_revision=body["expected_revision"] + 1)
             route.fulfill(json=deepcopy(preparation))
@@ -377,13 +381,28 @@ def _reconcile_rule(rule_id: str, title: str, checks: list[dict]) -> dict:
     }
 
 
-def test_reaudit_reconciliation_follows_explicit_replacement_and_jumps_to_clauses():
-    r1_checks = [
-        _reconcile_clause("v1-cp", "L08:1", "控制计划阶段", "表头阶段勾选生产。", "NG"),
-        _reconcile_clause("v1-cp", "L08:2", "特殊特性控制方法", "每行特殊特性均须填写控制方法与检具。", "NG"),
-        _reconcile_clause("v1-cp", "L08:3", "抽样容量与频次", "每道检验工序写明抽样容量与频次。", "PASS"),
-        _reconcile_clause("v1-cp", "L08:4", "反应计划条款", "旧版条文要求。", "PASS"),
-    ]
+def _reconcile_audit(round_id, version, rule, checks):
+    ng_count = sum(row["finding"]["status"] == "NG" for row in checks)
+    conclusion = "NG" if ng_count else "PASS"
+    return {
+        "round_id": round_id,
+        "file_version_id": version,
+        "result_attempt": 1,
+        "rule": rule,
+        "execution": "completed",
+        "progress": {"completed": len(checks), "total": len(checks)},
+        "failure": None,
+        "conclusion": conclusion,
+        "counts": {"pass_count": len(checks) - ng_count, "ng_count": ng_count, "unknown_count": 0, "not_covered_count": 0, "error_count": 0},
+        "checks": checks,
+        "unmapped_findings": [],
+        "summary": {"conclusion": conclusion, "text": f"不符合 {ng_count} 项。" if ng_count else "符合。", "corrective_actions": [], "extended_suggestions": []},
+        "report": {"state": "not_eligible", "report_id": None, "reason": "测试不读报告"},
+    }
+
+
+@contextmanager
+def _reconciliation_page(r1_checks, r2_checks):
     r1_rule = _reconcile_rule("rule-r1", "控制计划规则", r1_checks)
     v1_file = {"id": "v1-cp", "file_id": "shared-file-id", "original_filename": "10-控制计划.pdf", "status": "ready", "content_type": "application/pdf", "byte_size": 100, "sha256": None}
     r1_round = {
@@ -417,34 +436,15 @@ def test_reaudit_reconciliation_follows_explicit_replacement_and_jumps_to_clause
                     "role": "target",
                     "file": v1_file,
                     "rule": r1_rule,
-                    "audit": {
-                        "round_id": ROUND,
-                        "file_version_id": "v1-cp",
-                        "result_attempt": 1,
-                        "rule": r1_rule,
-                        "execution": "completed",
-                        "progress": {"completed": 4, "total": 4},
-                        "failure": None,
-                        "conclusion": "NG",
-                        "counts": {"pass_count": 2, "ng_count": 2, "unknown_count": 0, "not_covered_count": 0, "error_count": 0},
-                        "checks": r1_checks,
-                        "unmapped_findings": [],
-                        "summary": {"conclusion": "NG", "text": "不符合 2 项。", "corrective_actions": [], "extended_suggestions": []},
-                        "report": {"state": "not_eligible", "report_id": None, "reason": "测试不读旧报告"},
-                    },
+                    "audit": _reconcile_audit(ROUND, "v1-cp", r1_rule, r1_checks),
                 }
             ],
         },
     }
-    r2_checks = [
-        _reconcile_clause("v2-cp", "L08:1", "控制计划阶段", "表头阶段勾选生产。", "PASS"),
-        _reconcile_clause("v2-cp", "L08:2", "特殊特性控制方法", "每行特殊特性均须填写控制方法与检具。", "NG"),
-        _reconcile_clause("v2-cp", "L08:3", "抽样容量与频次", "每道检验工序写明抽样容量与频次。", "NG"),
-        _reconcile_clause("v2-cp", "L08:4", "反应计划条款", "修订后条文要求立即停线隔离。", "NG"),
-    ]
     new_checks = [_reconcile_clause("v2-new", "L13:1", "新增附表签署", "底部须有批准签字。", "NG")]
     r2_rule = _reconcile_rule("rule-r2", "控制计划规则", r2_checks)
     new_rule = _reconcile_rule("rule-new", "新增附表规则", new_checks)
+    r2_round = "00000000-0000-4000-8000-000000000023"
     r2_task = {
         "id": "00000000-0000-4000-8000-000000000022",
         "number": "PPAP-重审对账",
@@ -455,7 +455,7 @@ def test_reaudit_reconciliation_follows_explicit_replacement_and_jumps_to_clause
         "updated_at": "2026-10-21T00:05:00Z",
         "source_draft_id": "00000000-0000-4000-8000-000000000022",
         "input_revision": 1,
-        "round_id": "00000000-0000-4000-8000-000000000023",
+        "round_id": r2_round,
         "predecessor_id": ROUND,
         "customer_preference": "UAES",
         "completion_reason": "processed",
@@ -470,21 +470,7 @@ def test_reaudit_reconciliation_follows_explicit_replacement_and_jumps_to_clause
                 "file": {"id": "v2-cp", "file_id": "file-v2", "original_filename": "10-控制计划-修订版.pdf", "status": "ready", "content_type": "application/pdf", "byte_size": 120, "sha256": None},
                 "validation": {"state": "valid", "reasons": []},
                 "match": {"state": "matched", "document_type": "控制计划", "metadata": {"customer": "UAES", "model": None, "part": "支架", "part_number": "P-1"}, "rule": r2_rule, "gaps": []},
-                "audit": {
-                    "round_id": "00000000-0000-4000-8000-000000000023",
-                    "file_version_id": "v2-cp",
-                    "result_attempt": 1,
-                    "rule": r2_rule,
-                    "execution": "completed",
-                    "progress": {"completed": 4, "total": 4},
-                    "failure": None,
-                    "conclusion": "NG",
-                    "counts": {"pass_count": 1, "ng_count": 3, "unknown_count": 0, "not_covered_count": 0, "error_count": 0},
-                    "checks": r2_checks,
-                    "unmapped_findings": [],
-                    "summary": {"conclusion": "NG", "text": "不符合 3 项。", "corrective_actions": [], "extended_suggestions": []},
-                    "report": {"state": "not_eligible", "report_id": None, "reason": "测试不读报告"},
-                },
+                "audit": _reconcile_audit(r2_round, "v2-cp", r2_rule, r2_checks),
             },
             {
                 "selection": "selected",
@@ -492,21 +478,7 @@ def test_reaudit_reconciliation_follows_explicit_replacement_and_jumps_to_clause
                 "file": {"id": "v2-new", "file_id": "shared-file-id", "original_filename": "10-控制计划.pdf", "status": "ready", "content_type": "application/pdf", "byte_size": 90, "sha256": None},
                 "validation": {"state": "valid", "reasons": []},
                 "match": {"state": "matched", "document_type": "控制计划", "metadata": {"customer": "UAES", "model": None, "part": "支架", "part_number": "P-1"}, "rule": new_rule, "gaps": []},
-                "audit": {
-                    "round_id": "00000000-0000-4000-8000-000000000023",
-                    "file_version_id": "v2-new",
-                    "result_attempt": 1,
-                    "rule": new_rule,
-                    "execution": "completed",
-                    "progress": {"completed": 1, "total": 1},
-                    "failure": None,
-                    "conclusion": "NG",
-                    "counts": {"pass_count": 0, "ng_count": 1, "unknown_count": 0, "not_covered_count": 0, "error_count": 0},
-                    "checks": new_checks,
-                    "unmapped_findings": [],
-                    "summary": {"conclusion": "NG", "text": "不符合 1 项。", "corrective_actions": [], "extended_suggestions": []},
-                    "report": {"state": "not_eligible", "report_id": None, "reason": "测试不读报告"},
-                },
+                "audit": _reconcile_audit(r2_round, "v2-new", new_rule, new_checks),
             },
         ],
     }
@@ -558,6 +530,24 @@ def test_reaudit_reconciliation_follows_explicit_replacement_and_jumps_to_clause
 
         page.route("**/api/**", api)
         page.goto(WEB + "/tasks/" + r2_task["id"])
+        yield page, r2_task
+        browser.close()
+
+
+def test_reaudit_reconciliation_follows_explicit_replacement_and_jumps_to_clauses():
+    r1_checks = [
+        _reconcile_clause("v1-cp", "L08:1", "控制计划阶段", "表头阶段勾选生产。", "NG"),
+        _reconcile_clause("v1-cp", "L08:2", "特殊特性控制方法", "每行特殊特性均须填写控制方法与检具。", "NG"),
+        _reconcile_clause("v1-cp", "L08:3", "抽样容量与频次", "每道检验工序写明抽样容量与频次。", "PASS"),
+        _reconcile_clause("v1-cp", "L08:4", "反应计划条款", "旧版条文要求。", "PASS"),
+    ]
+    r2_checks = [
+        _reconcile_clause("v2-cp", "L08:1", "控制计划阶段", "表头阶段勾选生产。", "PASS"),
+        _reconcile_clause("v2-cp", "L08:2", "特殊特性控制方法", "每行特殊特性均须填写控制方法与检具。", "NG"),
+        _reconcile_clause("v2-cp", "L08:3", "抽样容量与频次", "每道检验工序写明抽样容量与频次。", "NG"),
+        _reconcile_clause("v2-cp", "L08:4", "反应计划条款", "修订后条文要求立即停线隔离。", "NG"),
+    ]
+    with _reconciliation_page(r1_checks, r2_checks) as (page, r2_task):
         summary = page.get_by_role("region", name="与上次审核对比", exact=True)
         expect(summary.get_by_role("button", name="已解决 1", exact=True)).to_be_visible()
         expect(summary.get_by_role("button", name="仍为不符合 1", exact=True)).to_be_visible()
@@ -586,4 +576,33 @@ def test_reaudit_reconciliation_follows_explicit_replacement_and_jumps_to_clause
         page.get_by_role("button", name="全部文件", exact=True).click()
         expect(summary.get_by_role("button", name="已解决 1", exact=True)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-        browser.close()
+
+
+def test_reaudit_reconciliation_distinguishes_an_omitted_nonconformity_from_identical_results():
+    r1_checks = [
+        _reconcile_clause("v1-cp", "L08:1", "控制计划阶段", "表头阶段勾选生产。", "PASS"),
+        _reconcile_clause("v1-cp", "L08:2", "特殊特性控制方法", "每行特殊特性均须填写控制方法与检具。", "NG"),
+    ]
+    r2_checks = [_reconcile_clause("v2-cp", "L08:1", "控制计划阶段", "表头阶段勾选生产。", "PASS")]
+    with _reconciliation_page(r1_checks, r2_checks) as (page, task):
+        comparison = page.get_by_role("region", name="与上次审核对比", exact=True)
+        for width in (1440, 390):
+            if width == 390:
+                page.set_viewport_size({"width": width, "height": 844})
+                page.get_by_role("button", name="全部文件", exact=True).click()
+            omitted = comparison.get_by_role("button", name="本轮未覆盖的上轮条款", exact=True)
+            expect(omitted).to_have_accessible_description("1")
+            expect(comparison).to_contain_text("已解决 0")
+            omitted.click()
+            expect(page).to_have_url(WEB + f"/tasks/{task['id']}?file=v2-cp")
+            expect(comparison).to_contain_text("本轮未覆盖")
+            expect(comparison).to_contain_text("1 项条款")
+            expect(comparison).not_to_contain_text("结果相同")
+            expect(comparison).not_to_contain_text("已解决")
+            comparison.get_by_role("button", name="查看上轮条款").click()
+            expect(comparison.get_by_text("特殊特性控制方法", exact=False)).to_be_visible()
+            expect(comparison).to_contain_text("上轮不符合")
+            current = page.get_by_role("region", name="审核项", exact=True)
+            expect(current).to_contain_text("控制计划阶段")
+            expect(current).not_to_contain_text("特殊特性控制方法")
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

@@ -8,6 +8,7 @@ from documents.package_pdf import file_cells, files_note, problem_cells
 from product.opinion_sheet import Row, SeeAlso, build_opinion
 from product.package_report import build_package_input, package_summary
 from product.store.task_view import report_eligible, round_file_audits
+from product.store.upload_preparation import transfer_exclusions
 
 PLAN, CHART, MSA, DRAWING = "1f0c6a2e-0000-4000-8000-00000000a001", "1f0c6a2e-0000-4000-8000-00000000a002", "1f0c6a2e-0000-4000-8000-00000000a003", "1f0c6a2e-0000-4000-8000-00000000a004"
 NAMES = {PLAN: "控制计划.xlsx", CHART: "过程流程图.pdf", MSA: "测量系统分析.xlsx", DRAWING: "图纸.pdf"}
@@ -224,14 +225,35 @@ def test_a_file_whose_clause_could_not_be_checked_has_no_formal_report_and_says_
     assert report["missing"]["pending"] == 0
 
 
-def test_what_was_not_submitted_or_only_compared_is_listed_by_name():
+def test_exclusions_keep_each_files_receipt_status_separate_from_the_audited_files():
     round = frozen(
         [target(PLAN, [("CP:1", "件号")]), target(MSA, [("MSA:1", "分析")]), reference(DRAWING)], [result(PLAN, "CP:1", "NG", suggestions="件号写错", severity="C"), result(MSA, "MSA:1", "PASS")]
     )
-    excluded = [{"name": "说明.docx", "reason": "不属于本次提交的文件类型"}]
+    preparation = {
+        "uploads": [
+            {"request_id": "blocked", "name": "压缩包.rar", "removed": True, "failure_stage": "selection", "reason": "请先解压"},
+            {"request_id": "failed", "name": "备份.pdf", "removed": True, "failure_stage": "transfer", "reason": "连接中断"},
+            {"request_id": "lost", "name": "明细.pdf", "removed": True, "failure_stage": "receipt", "reason": "没有回执"},
+            {"request_id": "cancelled", "name": "草图.pdf", "removed": True},
+            {"request_id": CHART, "name": "说明.docx", "removed": True},
+        ],
+        "files": [{"file_version_id": CHART}],
+    }
+    excluded = transfer_exclusions(preparation) + [{"file_version_id": CHART, "name": "说明.docx", "reason": "本次未选择"}, {"name": "旧件.pdf", "reason": "用户排除"}]
     recognition = {PLAN: {"customer": "联电", "part_number": "L120-01"}, MSA: {"customer": "联电", "part_number": "L120-02 "}}
     report = package(round, excluded=excluded, recognition=recognition)
-    assert report["missing"]["not_submitted"] == [{"name": "说明.docx", "reason": "不属于本次提交的文件类型"}, {"name": "图纸.pdf", "reason": "比对资料，不单独审核"}]
+    # A later upload or rename cannot supply the missing evidence for this round.
+    excluded[0].update(name="已解压.pdf", file_version_id="new")
+    assert report["missing"]["not_submitted"] == [
+        {"name": "压缩包.rar", "stage": "selection", "reason": "请先解压"},
+        {"name": "备份.pdf", "stage": "transfer", "reason": "连接中断"},
+        {"name": "明细.pdf", "stage": "receipt", "reason": "没有回执"},
+        {"name": "草图.pdf", "stage": "receipt", "reason": "传输期间已排除"},
+        {"name": "说明.docx", "stage": "uploaded", "reason": "本次未选择"},
+        {"name": "旧件.pdf", "stage": "unknown", "reason": "用户排除"},
+        {"name": "图纸.pdf", "stage": "uploaded", "reason": "比对资料，不单独审核"},
+    ]
+    assert report["scope"] == {"targets": 2, "references": 1}
     assert report["files"][0]["rating"] == "有条件通过"
     assert "warnings" not in report and "warnings" not in report["counts"]
     assert all("warnings" not in entry for entry in report["files"])
