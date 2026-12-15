@@ -269,6 +269,7 @@ class CaseContext(TypedDict):
 
 
 class Draft(TypedDict):
+    task_revision: NotRequired[int]
     id: str
     status: str
     items: list[MaterialWire]
@@ -351,6 +352,7 @@ class WritebackTargetRequest(TypedDict):
 
 
 class DraftSaveRequest(TypedDict):
+    task_revision: NotRequired[int]
     upload_preparation: AuditUploadPreparation
     expected_revision: int
     writeback_target: NotRequired[WritebackTargetRequest | None]
@@ -1304,6 +1306,7 @@ class AuditTaskIdentity(TypedDict):
 
 
 class AuditRecognitionRequest(TypedDict):
+    expected_upload_revision: NotRequired[int]
     added_uploads: NotRequired[list[AuditPreparedUpload]]
     request_id: str
     # The registered customer key whose rule set the task uses; a task without one is refused with customer_required.
@@ -1343,6 +1346,7 @@ class AuditRecognitionRead(TypedDict):
 
 
 class AuditTaskEndRequest(TypedDict):
+    expected_upload_revision: NotRequired[int]
     unselected_file_version_ids: NotRequired[list[str]]
     expected_revision: int
     removals: NotRequired[list[AuditTaskRemoval]]
@@ -1442,6 +1446,7 @@ class AuditRun(TypedDict):
 class AuditTask(AuditTaskIdentity):
     """Persisted Task/Round view; optional delivery operations need their own API."""
 
+    pending_upload_revision: NotRequired[int]
     excluded_transfers: NotRequired[list[ExcludedTransfer]]
     confirmation_basis_digest: str | None
     confirmation_scope: AuditTaskConfirmationScope | None

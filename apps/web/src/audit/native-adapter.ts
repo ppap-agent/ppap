@@ -255,6 +255,7 @@ const encoded = encodeURIComponent
 const taskPath = (id: string) => `/audit-tasks/${encoded(id)}`
 const removals = (task: AuditTask) => task.files.filter(row => row.selection === 'removed').map(row => ({file_version_id: row.file.id, removal_reason: row.removal_reason || ''}))
 const confirmationRefusals: Record<string, string> = {
+  duplicate_target_name: '同一零件有多份同名文件，审核没有开始。请只保留一份有效文件，移除其余同名文件后重新确认。',
   ...usageRefusals,
   audit_task_charging_unavailable: '当前环境尚未开放本次审核计费，审核没有开始。',
   meego_submit_in_work_item: '这次审核来自飞书项目工作项，审核没有开始。请在工作项里点「提交预审」。',
@@ -299,7 +300,7 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
   return {
     events: nativeTaskEvents,
     precheck: {
-      read: (id, signal) => request(`${taskPath(id)}/precheck`, 'GET', undefined, signal),
+      read: (id, signal) => readWithDeadline(deadline => request(`${taskPath(id)}/precheck`, 'GET', undefined, signal ? AbortSignal.any([deadline, signal]) : deadline), '预检超时，请重新读取。'),
       report: id => readWithDeadline(async signal => {
         const response = await fetch(`${apiUrl}${taskPath(id)}/precheck/report`, {method: 'GET', credentials: 'include', signal})
         if (!response.ok) {
@@ -329,9 +330,9 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
     preparation: {
       recognize: (id, revision) => request(`/drafts/${encoded(id)}/recognition?revision=${revision}`, 'POST', {}, AbortSignal.timeout(30000)),
       read: id => request(`/drafts/${encoded(id)}`, 'GET', undefined, AbortSignal.timeout(30000)),
-      save: (id, revision, value) => revision === null
+      save: (id, revision, value, taskRevision) => revision === null
         ? request('/drafts', 'POST', {request_id: id, upload_preparation: value}, AbortSignal.timeout(30000))
-        : request(`/drafts/${encoded(id)}`, 'PUT', {expected_revision: revision, upload_preparation: value}, AbortSignal.timeout(30000)),
+        : request(`/drafts/${encoded(id)}`, 'PUT', {expected_revision: revision, task_revision: taskRevision, upload_preparation: value}, AbortSignal.timeout(30000)),
       readFile: (fileId, versionId) => request(`/files/${encoded(fileId)}/versions/${encoded(versionId)}`, 'GET', undefined, AbortSignal.timeout(30000)),
     },
     ...nativeUploads,
@@ -364,7 +365,7 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
     match: (files, customer, previous, requestId, predecessorId, preparation, addedUploads) => request<AuditTask>('/audit-tasks', 'POST', {
       request_id: requestId,
       customer_preference: customer,
-      ...(addedUploads?.length ? {added_uploads: addedUploads} : {}),
+      ...(previous && preparation ? {expected_upload_revision: preparation.revision} : addedUploads?.length ? {added_uploads: addedUploads} : {}),
       ...(previous ? {task_id: previous.id, expected_revision: previous.input_revision ?? 0} : {}),
       ...(!previous && preparation ? {source_draft_id: preparation.id, expected_draft_revision: preparation.revision} : {}),
       ...((previous?.predecessor_id || predecessorId) ? {predecessor_id: previous?.predecessor_id || predecessorId} : {}),
@@ -387,7 +388,7 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
       }
     },
     deepMode: (task, deepMode) => request<AuditTask>(`${taskPath(task.id)}/deep-mode`, 'PUT', {deep_mode: deepMode, expected_revision: task.input_revision ?? 0}),
-    endTask: task => request<AuditTask>(`${taskPath(task.id)}/end`, 'POST', {expected_revision: task.input_revision ?? 0, removals: removals(task), unselected_file_version_ids: task.files.filter(row => row.selection === 'unselected').map(row => row.file.id)}),
+    endTask: task => request<AuditTask>(`${taskPath(task.id)}/end`, 'POST', {expected_revision: task.input_revision ?? 0, expected_upload_revision: task.pending_upload_revision, removals: removals(task), unselected_file_version_ids: task.files.filter(row => row.selection === 'unselected').map(row => row.file.id)}),
     listTasks: ({q, state, offset, signal}) => request(`/audit-tasks?${new URLSearchParams({q, state: state || '', offset: String(offset)})}`, 'GET', undefined, signal),
     authenticate: async () => {await request('/me')},
   }

@@ -50,7 +50,7 @@ def package():
         "counts": {"findings": 3, "fixes": 1, "missing": 1, "checks": 1},
         "missing": {
             "documents": [{"number": "1-1", "problem": PGQP, "fix": "补交。"}],
-            "not_submitted": [{"name": "说明.docx", "reason": "不属于本次提交的文件类型"}, {"name": "图纸.pdf", "reason": "比对资料，不单独审核"}],
+            "not_submitted": [{"name": "说明.docx", "stage": "uploaded", "reason": "不属于本次提交的文件类型"}, {"name": "图纸.pdf", "stage": "uploaded", "reason": "比对资料，不单独审核"}],
             "no_result": [],
             "absent_types": {"version": "V3.33", "types": [{"code": "T17", "name": "零件提交保证书"}, {"code": "E01", "name": "初始样品检验报告"}]},
             "pending": 1,
@@ -190,7 +190,7 @@ def test_one_missing_document_two_clauses_need_is_one_document_to_hand_in_and_bo
     # The four kinds of what is missing are counted apart; types nobody handed in are never "nothing missing".
     for title in (
         "检查程序证实的缺件：1份",
-        "已上传但没送审的文件：2份",
+        "未送审的文件：2份（已上传2份）",
         "已送审但无法判断的文件：0份",
         "客户类型集合（V3.33）里本包没有的类型：2类，未提交，是否必交以本次提交等级为准，不计入缺件数",
     ):
@@ -215,6 +215,34 @@ def test_one_missing_document_two_clauses_need_is_one_document_to_hand_in_and_bo
     assert "本条没有供应商整改项。另需审核员核对：1-S1（见表3-2）。" in details
     files = _chapter(text, "二、逐文件结果")
     assert "1控制计划.xlsx类型：控制计划单份报告：控制计划.xlsx-审核报告.pdfNG不通过20" in files and "图纸.pdf比对资料，不单独审核比对资料———" in files
+
+
+def test_excluded_transfers_and_unknown_receipts_are_not_counted_as_uploaded():
+    source = package()
+    source["missing"]["not_submitted"].extend(
+        [
+            {"name": "附件.rar", "stage": "selection", "reason": "请先解压"},
+            {"name": "计划.pdf", "stage": "transfer", "reason": "连接中断"},
+            {"name": "记录.pdf", "stage": "receipt", "reason": "回执超时"},
+            {"name": "历史.pdf", "reason": "本次未选择"},
+        ]
+    )
+    with pymupdf.open(stream=render_package_report_pdf(source), filetype="pdf") as document:
+        text = "".join(_pages(document))
+        assert not _overflow(document) and not _crossing(document)
+    first = _chapter(text, "一、整包结论与缺失")
+    for count in ("未送审的文件：6份", "未传输1份", "传输失败1份", "接收未确认2份", "已上传2份"):
+        assert count in first
+    for row in (
+        "附件.rar未传输请先解压",
+        "计划.pdf传输失败连接中断",
+        "记录.pdf接收未确认回执超时",
+        "历史.pdf接收未确认本次未选择",
+        "说明.docx已上传不属于本次提交的文件类型",
+        "图纸.pdf已上传比对资料，不单独审核",
+    ):
+        assert row in first
+    assert "附件.rar" not in _chapter(text, "二、逐文件结果")
 
 
 def incomplete():

@@ -106,7 +106,17 @@ from product.store.package_reports import valid_reference as valid_report_refere
 from product.store.package_reports import view as package_report_view
 from product.store.provider_auth import ProviderAuthStore, create_authorization
 from product.store.task_view import file_round_audit, has_execution_error, report_eligible, round_file_audits, round_read_view, task_round_view
-from product.store.upload_preparation import PREPARATION_KEY, check_transfers, normalize_preparation, preparation_inputs, transfer_exclusions, validate_preparation_update
+from product.store.upload_preparation import (
+    EXTRA_EXCLUSIONS_KEY,
+    PENDING_UPLOAD_KEY,
+    PREPARATION_KEY,
+    PRIVATE_UPLOAD_KEYS,
+    check_transfers,
+    normalize_preparation,
+    preparation_inputs,
+    transfer_exclusions,
+    validate_preparation_update,
+)
 from product.writeback_targets import MeegoFirstTaskExists, normalize_external_ref, public_target
 
 # Display corrections cover these recognized fields. Receipts saved before
@@ -1382,6 +1392,10 @@ class AuthStore:
         if target and (revising or (promoting and meego_first_target is None)):
             raise ValueError("writeback_target_conflict")
         inputs: dict[str, Any] = {"files": normalized, "customer_preference": customer}
+        if "expected_upload_revision" in body:
+            if not revising or type(body["expected_upload_revision"]) is not int or body["expected_upload_revision"] < 1:
+                raise ValueError("invalid_draft_revision")
+            inputs["expected_upload_revision"] = body["expected_upload_revision"]
         if "added_uploads" in body:
             if not revising:
                 raise ValueError("invalid_task_request")
@@ -1423,14 +1437,27 @@ class AuthStore:
                 previous = {str(row[0]) for row in conn.execute("SELECT file_version_id FROM product.draft_items WHERE draft_id = %s", (task_id,)).fetchall()}
                 if not previous.issubset({row["file_version_id"] for row in normalized}):
                     raise ValueError("task_file_provenance_required")
-                if "added_uploads" in inputs:
-                    context = draft["case_context"] or {}
-                    previous_preparation = context.get(PREPARATION_KEY)
-                    if not previous_preparation or self.draft_writeback(conn, task_id):
+                context = dict(draft["case_context"] or {})
+                pending = context.pop(PENDING_UPLOAD_KEY, {})
+                if pending.get("revision") != inputs.get("expected_upload_revision"):
+                    raise ValueError("draft_revision_conflict")
+                if pending:
+                    # Consume exactly the saved choices under the same lock as recognition.
+                    additions = pending["preparation"]
+                    if preparation_inputs(additions) != {key: inputs[key] for key in ("files", "customer_preference", "predecessor_id") if key in inputs} or "added_uploads" in inputs:
+                        raise ValueError("upload_preparation_input_conflict")
+                if pending or "added_uploads" in inputs:
+                    if self.draft_writeback(conn, task_id):
                         raise ValueError("task_input_locked")
                     check_transfers(additions, lambda key: self.get_upload_request(principal, key))
-                    merged = normalize_preparation({**previous_preparation, "customer_preference": customer, "files": normalized, "uploads": previous_preparation["uploads"] + additions["uploads"]})
-                    conn.execute("UPDATE product.audit_drafts SET case_context=%s WHERE id=%s", (Jsonb({**context, PREPARATION_KEY: merged}), task_id))
+                    # The original preparation identifies tasks promoted from a draft.
+                    # After a rematch only exclusions need storage outside the recognized inputs.
+                    prior_ids = {item["request_id"] for item in context.get(PREPARATION_KEY, {}).get("uploads", []) + context.get(EXTRA_EXCLUSIONS_KEY, [])}
+                    if any(item["request_id"] in prior_ids for item in additions["uploads"]):
+                        raise ValueError("upload_preparation_identity_conflict")
+                    if excluded := transfer_exclusions(additions):
+                        context.setdefault(EXTRA_EXCLUSIONS_KEY, []).extend(excluded)
+                    conn.execute("UPDATE product.audit_drafts SET case_context=%s WHERE id=%s", (Jsonb(context), task_id))
                 revision = expected + 1
                 self._recognition_inputs(conn, principal, task_id, normalized, customer, revision, request_id, fingerprint)
                 conn.execute(
@@ -2311,7 +2338,9 @@ class AuthStore:
                 return self._recognition_public(conn, principal, parsed_task)
             except ValueError as error:
                 reasons = {
+                    "task_revision_conflict": "任务资料已更新，本次未受理。请读取当前任务并核对送审范围。",
                     "task_confirmation_changed": "审核依据已更新，本次未受理。请刷新并核对后重新确认。",
+                    "duplicate_target_name": "同一零件有多份同名文件，审核没有开始。请只保留一份有效文件，移除其余同名文件后重新确认。",
                     "meego_material_changed": "受理前「PPAP 资料」有变动，本次未受理，请重新提交预审。",
                     "meego_material_unavailable": "受理前读不到「PPAP 资料」，本次未受理，请稍后重新提交预审。",
                     "meego_submit_in_work_item": "这次审核来自飞书项目工作项，本次未受理。请在工作项里点「提交预审」。",
@@ -2623,7 +2652,11 @@ class AuthStore:
                     **({"preferred_rule_version_id": str(row["rule_version_id"])} if row["rule_version_id"] else {}),
                     **({"replacement_of_file_version_id": replacement} if replacement else {}),
                     **({"rule_options": self._original_rule_label(original_rules.get(replacement or vid))} if original_rules else {}),
-                    **({"reference_only": True} if row["role"] == "reference" and (draft["predecessor_id"] or (row["analysis_payload"] or {}).get("reference_only")) else {}),
+                    **(
+                        {"reference_only": True}
+                        if row["role"] == "reference" and (row["selection"] != "selected" or draft["predecessor_id"] or (row["analysis_payload"] or {}).get("reference_only"))
+                        else {}
+                    ),
                 }
             )
         selected = [row for row in files if row["selection"] == "selected"]
@@ -2651,7 +2684,8 @@ class AuthStore:
             "deep_mode": draft["deep_mode"],
             "deep_mode_option": self._deep_mode_option(conn, principal.tenant_id),
         }
-        excluded = transfer_exclusions((draft["case_context"] or {}).get(PREPARATION_KEY, {}))
+        context = draft["case_context"] or {}
+        excluded = transfer_exclusions(context.get(PREPARATION_KEY, {})) + context.get(EXTRA_EXCLUSIONS_KEY, [])
         if excluded:
             task["excluded_transfers"] = excluded
         # Where the task came from, as a way back: a Feishu Project work item opens at its own address.
@@ -2734,6 +2768,11 @@ class AuthStore:
             share = ReportShareStore(self).latest_for_task(conn, principal, task)
             if share:
                 task["report_share"] = share
+            return task
+        pending = (draft["case_context"] or {}).get(PENDING_UPLOAD_KEY)
+        if pending:
+            task["estimated_points"] = None
+            task["pending_upload_revision"] = pending["revision"]
             return task
         # Preview the same repository artifact that acceptance will freeze.
         # Already accepted tasks returned above keep their original snapshot.
@@ -2942,12 +2981,15 @@ class AuthStore:
                 for row in rows
             ]
 
-    def end_unmatched_task(self, principal: Principal, task_id: str, expected_revision: int, removals: list, unselected_file_version_ids: list | None = None) -> dict:
+    def end_unmatched_task(
+        self, principal: Principal, task_id: str, expected_revision: int, removals: list, unselected_file_version_ids: list | None = None, expected_upload_revision: int | None = None
+    ) -> dict:
         with self._conn() as conn, conn.transaction():
             draft = self._task_draft(conn, principal, task_id, lock=True, modify=True)
             if type(expected_revision) is not int or expected_revision < 0:
                 raise ValueError("invalid_task_revision")
-            if draft["input_revision"] != expected_revision:
+            pending = (draft["case_context"] or {}).get(PENDING_UPLOAD_KEY)
+            if draft["input_revision"] != expected_revision or expected_upload_revision is not None and type(expected_upload_revision) is not int:
                 raise ValueError("task_revision_conflict")
             task = self._recognition_public(conn, principal, task_id)
             if not isinstance(removals, list):
@@ -2978,6 +3020,26 @@ class AuthStore:
                 removed[vid] = reason.strip()
             if task["completion_reason"] == "no_matching_rules":
                 return task
+            if (pending or {}).get("revision") != expected_upload_revision:
+                raise ValueError("task_revision_conflict")
+            if pending:
+                # Ending without rematching is safe only for exclusions from the recognized set.
+                prepared = pending["preparation"]
+                choices = {row["file_version_id"]: row for row in prepared["files"]}
+                if prepared["uploads"] or prepared["customer_preference"] != task["customer_preference"] or len(choices) != len(task["files"]):
+                    raise ValueError("task_revision_conflict")
+                for row in task["files"]:
+                    vid = row["file"]["id"]
+                    choice = choices.get(vid, {})
+                    selection = "unselected" if vid in unselected else "removed" if vid in removed else row["selection"]
+                    if (
+                        choice.get("selection") != selection
+                        or choice.get("removal_reason") != removed.get(vid, row["removal_reason"])
+                        or any(choice.get(key) != row.get(key) for key in ("validation_id", "preferred_rule_version_id", "reference_only", "replacement_of_file_version_id"))
+                        or bool(choice.get("photo")) != bool(row.get("validation_scope"))
+                    ):
+                        raise ValueError("task_revision_conflict")
+                conn.execute("UPDATE product.audit_drafts SET case_context=case_context - %s::text WHERE id=%s", (PENDING_UPLOAD_KEY, task_id))
             if not task["customer_preference"]:
                 raise ValueError("customer_required")
             selected = [row for row in task["files"] if row["selection"] == "selected" and row["file"]["id"] not in unselected]
@@ -3151,12 +3213,42 @@ class AuthStore:
                 self._require_preparation_owner(conn, principal, parsed)
             return draft
 
-    def save_draft(self, principal: Principal, draft_id: str, upload_preparation, expected_revision, writeback_target=None) -> dict:
+    def _save_task_upload(self, conn, principal: Principal, task_id: str, task_revision: int, expected_revision: int, value) -> dict:
+        # Keep the previous recognition intact. Only a successful rematch replaces
+        # its inputs; a second tab cannot approve it while changes are pending.
+        task = self._task_draft(conn, principal, task_id, lock=True, modify=True)
+        context = task["case_context"] or {}
+        pending = context.get(PENDING_UPLOAD_KEY)
+        if task["status"] != DRAFT_OPEN or task["task_completion_reason"] or self.draft_writeback(conn, task_id):
+            raise ValueError("task_input_locked")
+        if type(task_revision) is not int or task_revision != task["input_revision"] or type(expected_revision) is not int or expected_revision != (pending["revision"] if pending else 0):
+            raise ValueError("draft_revision_conflict")
+        if (self._task_confirmation_receipt(conn, principal, task_id) or {}).get("state") == "pending":
+            raise ValueError("task_input_locked")
+        preparation = normalize_preparation(value)
+        if preparation["predecessor_id"] != (str(task["predecessor_id"]) if task["predecessor_id"] else None):
+            raise ValueError("upload_preparation_input_conflict")
+        if pending:
+            validate_preparation_update(pending["preparation"], preparation)
+        else:
+            previous = {str(row[0]) for row in conn.execute("SELECT file_version_id FROM product.draft_items WHERE draft_id = %s", (task_id,))}
+            if not previous.issubset({row["file_version_id"] for row in preparation["files"]}):
+                raise ValueError("task_file_provenance_required")
+        self._preparation_items(conn, principal, preparation)
+        context[PENDING_UPLOAD_KEY] = {"revision": expected_revision + 1, "preparation": preparation}
+        conn.execute("UPDATE product.audit_drafts SET case_context=%s, updated_at=now() WHERE id=%s", (Jsonb(context), task_id))
+        return cast(dict, self._draft_public(conn, task_id))
+
+    def save_draft(self, principal: Principal, draft_id: str, upload_preparation, expected_revision, writeback_target=None, *, task_revision=None) -> dict:
         parsed = _as_uuid(draft_id)
         if not parsed:
             raise KeyError("missing")
         with self._conn() as conn:
             with conn.transaction():
+                if task_revision is not None:
+                    if writeback_target is not None:
+                        raise ValueError("task_input_locked")
+                    return self._save_task_upload(conn, principal, parsed, task_revision, expected_revision, upload_preparation)
                 draft = conn.execute(
                     "SELECT tenant_id, status, task_fingerprint, case_context, input_revision FROM product.audit_drafts WHERE id = %s FOR UPDATE",
                     (parsed,),
@@ -4487,7 +4579,7 @@ class AuthStore:
         predecessor_id = str(owned["predecessor_id"]) if owned["predecessor_id"] else None
         if existing and (str(existing[3]) != task_id or str(existing[4]) != principal.user_id):
             raise ValueError("idempotency_conflict")
-        if owned["input_revision"] != task_revision:
+        if owned["input_revision"] != task_revision or PENDING_UPLOAD_KEY in (owned["case_context"] or {}):
             raise ValueError("task_revision_conflict")
         if owned["task_completion_reason"]:
             raise ValueError("task_input_locked")
@@ -4573,6 +4665,11 @@ class AuthStore:
             if any(item["file_version_id"] not in source_refs for item in prepared):
                 raise ValueError("meego_material_changed")
             live_materials = partial(check_meego_materials, target["object_ref"], set(source_refs.values()))
+        else:
+            from product.precheck import duplicate_target_groups
+
+            if duplicate_target_groups(selected):
+                raise ValueError("duplicate_target_name")
         target_count = sum(1 for item in prepared if item["role"] == "target")
         payer: str | None = principal.user_id
         work_item = target["object_ref"] if target and target["provider"] == "meego" and target["object_kind"] == "work_item" else None
@@ -4649,7 +4746,7 @@ class AuthStore:
                 ),
             )
         SuiteStore(self.settings, self.objects, self.role).save_snapshot(conn, snapshot=snapshot)
-        context = {k: v for k, v in (owned["case_context"] or {}).items() if k != PREPARATION_KEY}
+        context = {k: v for k, v in (owned["case_context"] or {}).items() if k not in PRIVATE_UPLOAD_KEYS}
         exclusions = list(task.get("excluded_transfers", []))
         if not work_item:
             included = {item["file_version_id"] for item in prepared}
@@ -4691,13 +4788,12 @@ class AuthStore:
         return cast(dict, self._round_public(conn, round_id))
 
     def _freeze_precheck(self, principal: Principal, task: dict) -> dict | None:
-        """The precheck P3 shows for the confirmed task, frozen with this acceptance. Unreadable originals keep only
-        their file-level results; a precheck that cannot be computed at all never blocks the audit."""
+        """Freeze the optional report after the file admission checks have passed."""
         from product.precheck_snapshot import current_precheck
 
         try:
             return current_precheck(self, principal, task)
-        except Exception:  # noqa: BLE001 - the free precheck never decides acceptance
+        except Exception:  # noqa: BLE001 - a missing report does not prevent acceptance
             return None
 
     def round_precheck(self, principal: Principal, round_id: str) -> dict | None:
@@ -4804,26 +4900,35 @@ class AuthStore:
         ).fetchone()
         if not row:
             return None
-        items = conn.execute(
-            """
-            SELECT i.role, fv.id, fv.file_id, fv.original_filename, fv.status, i.rule_version_id, r.title, r.body
-            FROM product.draft_items i
-            JOIN product.file_versions fv ON fv.id = i.file_version_id
-            LEFT JOIN product.rule_versions r ON r.id = i.rule_version_id
-            WHERE i.draft_id = %s
-            ORDER BY i.role, fv.original_filename
-            """,
-            (draft_id,),
-        ).fetchall()
+        pending = (row[5] or {}).get(PENDING_UPLOAD_KEY)
+        if pending:
+            items = conn.execute(
+                """SELECT 'reference', id, file_id, original_filename, status, NULL, NULL, NULL
+                FROM product.file_versions WHERE tenant_id=%s AND id=ANY(%s::uuid[])""",
+                (row[1], [f["file_version_id"] for f in pending["preparation"]["files"]]),
+            ).fetchall()
+        else:
+            items = conn.execute(
+                """
+                SELECT i.role, fv.id, fv.file_id, fv.original_filename, fv.status, i.rule_version_id, r.title, r.body
+                FROM product.draft_items i
+                JOIN product.file_versions fv ON fv.id = i.file_version_id
+                LEFT JOIN product.rule_versions r ON r.id = i.rule_version_id
+                WHERE i.draft_id = %s
+                ORDER BY i.role, fv.original_filename
+                """,
+                (draft_id,),
+            ).fetchall()
         return {
             "id": str(row[0]),
             "status": row[2],
             "updated_at": row[3].isoformat(),
             "predecessor_id": str(row[4]) if row[4] else None,
-            "case_context": {key: value for key, value in (row[5] or {}).items() if key != PREPARATION_KEY},
-            "upload_preparation": (row[5] or {}).get(PREPARATION_KEY),
+            "case_context": {key: value for key, value in (row[5] or {}).items() if key not in PRIVATE_UPLOAD_KEYS},
+            "upload_preparation": pending["preparation"] if pending else (row[5] or {}).get(PREPARATION_KEY),
+            **({"task_revision": row[6]} if pending else {}),
             **({"matches": self._draft_matches(conn, draft_id)} if row[7] is None and PREPARATION_KEY in (row[5] or {}) else {}),
-            "preparation_revision": row[6] if PREPARATION_KEY in (row[5] or {}) and row[7] is None else None,
+            "preparation_revision": pending["revision"] if pending else row[6] if PREPARATION_KEY in (row[5] or {}) and row[7] is None else None,
             "task_id": str(row[0]) if row[7] is not None else None,
             "writeback": public_target(self.draft_writeback(conn, str(row[0]))),
             "items": [

@@ -271,16 +271,46 @@ def test_mixed_draft_recognizes_valid_file_but_requires_exclusion_before_admissi
     late = {**bad, "request_id": str(uuid.uuid4()), "name": "more.zip", "removed": False}
     revise = {"request_id": str(uuid.uuid4()), "task_id": draft_id, "expected_revision": 0, "customer_preference": "理想", "files": [good], "added_uploads": [late]}
     assert client.post("/audit-tasks", json=revise).status_code == 409
+    stale = confirmation_command(client, task_path, 0)
+    change = {**upload_preparation([good]), "uploads": [late]}
+    save = {"task_revision": 0, "expected_revision": 0, "upload_preparation": change}
+    assert client.put(path, json=save).status_code == 200
+    restored = client.get(path).json()
+    assert restored["task_id"] == draft_id and restored["task_revision"] == 0
+    assert restored["preparation_revision"] == 1 and restored["upload_preparation"] == change
+    assert client.put(path, json=save).status_code == 409
+    pending = client.get(task_path).json()
+    assert pending["pending_upload_revision"] == 1 and pending["confirmation_basis_digest"] is None
+    assert client.post(task_path + "/confirm", json=stale).status_code == 409
+    assert client.get(task_path, params={"request_id": stale["request_id"]}).json()["acceptance"]["state"] == "rejected"
+    for suffix in ("/precheck", "/precheck/report"):
+        assert client.get(task_path + suffix).status_code == 409
+    assert not rounds_of(worker, client) and not usage_of(worker, client)
+    del revise["added_uploads"]
+    assert client.post("/audit-tasks", json=revise).status_code == 409
+    revise["expected_upload_revision"] = 1
+    assert client.post("/audit-tasks", json=revise).status_code == 409
     late["removed"] = True
+    assert client.put(path, json={**save, "expected_revision": 1}).status_code == 200
+    assert client.post("/audit-tasks", json=revise).status_code == 409
+    revise["expected_upload_revision"] = 2
     for _ in range(2):
         assert client.post("/audit-tasks", json=revise).status_code == 202
+    assert client.put(path, json={**save, "expected_revision": 2}).status_code == 409
+    assert client.get(path).json()["preparation_revision"] is None
     process_claimed(worker, worker.claim_job("revise"), "revise", rule_ai=no_repeat)
     command = confirmation_command(client, task_path, 1)
-    for _ in range(2):
-        assert client.post(task_path + "/confirm", json=command).status_code == 201
+    worker.settings.feishu_free_trial_quota_points = 500
+    charged, http, _calls = billing_client(worker, {"enabled": True, "user_quota": 0, "ai_package_purchased": False})
+    try:
+        for _ in range(2):
+            assert charged.post(task_path + "/confirm", json=command).status_code == 201
+    finally:
+        charged.close()
+        http.close()
     assert len(rounds_of(worker, client)) == 1
-    for name in ("mixed-audit", "mixed-report"):
-        process_claimed(worker, worker.claim_job(name), name)
+    process_claimed(worker, worker.claim_job("mixed-audit"), "mixed-audit")
+    finish_reports(worker, "mixed-report")
     task = client.get(task_path).json()
     assert task["excluded_transfers"] == [{"name": item["name"], "request_id": item["request_id"], "reason": "请先解压", "stage": "selection"} for item in (bad, late)]
     assert len(task["files"]) == 1
@@ -291,6 +321,14 @@ def test_mixed_draft_recognizes_valid_file_but_requires_exclusion_before_admissi
     with fitz.open(stream=pdf.content, filetype="pdf") as doc:
         text = "".join("".join(page.get_text().split()) for page in doc)
     assert "bad.rar" in text and "more.zip" in text and "请先解压" in text and "控制计划.xlsx" in text
+    package = task["package_report"]
+    params = {"round_id": task["round_id"], "scope": "package", "result_attempt": audit["result_attempt"], "artifact_id": package["artifact"]["artifact_id"]}
+    pdf = client.get(task_path + f"/reports/{package['report_id']}/pdf", params=params)
+    with fitz.open(stream=pdf.content, filetype="pdf") as doc:
+        text = "".join("".join(page.get_text().split()) for page in doc)
+    assert "送审1份" in text and "未送审的文件：2份（未传输2份）" in text
+    assert "bad.rar未传输请先解压" in text and "more.zip未传输请先解压" in text
+    assert [(row["file_version_id"], row["consumed_points"]) for row in usage_of(worker, client)] == [(good["file_version_id"], 500)]
 
 
 def test_native_preparation_promotes_the_same_draft_once_and_late_writes_cannot_replace_it(task_system):
@@ -402,10 +440,13 @@ def assert_task_summary(summary, task):
 
 
 class MetadataAI:
+    def __init__(self, part_number="P-1"):
+        self.part_number = part_number
+
     def __call__(self, operation, **request):
         if operation == "document_classification":
             return AIResult({"document_type": "控制计划"})
-        return AIResult({"customer": "测试客户", "model": "M1", "part": "零件A", "part_number": "P-1"})
+        return AIResult({"customer": "测试客户", "model": "M1", "part": "零件A", "part_number": self.part_number})
 
 
 class UnknownTypeAI(MetadataAI):
@@ -1109,6 +1150,64 @@ def test_two_confirmations_cannot_both_spend_the_last_free_allocation(matched_ta
         assert len(usage) == 1
         assert usage[0]["is_free_trial"] is True
         assert usage[0]["consumed_points"] == 500
+    finally:
+        charged.close()
+        http.close()
+
+
+def test_direct_confirmation_rejects_same_part_versions_and_charges_once_after_removal(task_system, released_control_plan, monkeypatch):
+    client, worker = task_system
+    files, parts = [], {}
+    for index, part in enumerate(("P-1", "P-1", "P-2")):
+        book = Workbook()
+        book.active.append(["控制计划", "零件号", part, "版本", index])
+        stream = io.BytesIO()
+        book.save(stream)
+        book.close()
+        file = checked_file(client, worker, content=stream.getvalue())
+        files.append(file)
+        parts[file["file_version_id"]] = part
+
+    def recognize(**change):
+        response = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": files, **change})
+        assert response.status_code == 202, response.text
+        for file in files:
+            if file["selection"] == "selected":
+                job = worker.claim_job("recognition")
+                process_claimed(worker, job, "recognition", rule_ai=MetadataAI(parts[job.payload["source_file_version_id"]]))
+        return response.json()["id"]
+
+    task_id = recognize()
+    path = f"/audit-tasks/{task_id}"
+    charged, http, _ = billing_client(worker, {"enabled": True, "user_quota": 2000, "ai_package_purchased": True})
+    try:
+        # Direct confirmation must enforce the file gate even when clause precheck is unavailable.
+        def interrupted(*_args):
+            raise TimeoutError
+
+        command = confirmation_command(charged, path, 0)
+        with monkeypatch.context() as interrupted_content:
+            interrupted_content.setattr("product.precheck_snapshot.run_task_content_precheck", interrupted)
+            refused = charged.post(path + "/confirm", json=command)
+        assert refused.status_code == 409 and refused.json() == {"error": "duplicate_target_name"}
+        receipt = charged.get(path, params={"request_id": command["request_id"]}).json()["acceptance"]
+        assert receipt["state"] == "rejected" and "同名" in receipt["reason"]
+        blocks = charged.get(path + "/precheck").json()["blocks"]
+        assert {(block["code"], block["file_version_id"]) for block in blocks} == {("B02", file["file_version_id"]) for file in files[:2]}
+        assert charged.post(path + "/confirm", json={**command, "request_id": str(uuid.uuid4())}).status_code == 409
+        assert rounds_of(worker, charged) == [] and usage_of(worker, charged) == []
+        assert worker.claim_job("no-audit") is None
+
+        files[1].update(selection="removed", removal_reason="保留一个版本")
+        assert recognize(task_id=task_id, expected_revision=0) == task_id
+        command = confirmation_command(charged, path, 1)
+        accepted = charged.post(path + "/confirm", json=command)
+        assert accepted.status_code == 201, accepted.text
+        assert charged.post(path + "/confirm", json=command).json()["round_id"] == accepted.json()["round_id"]
+        assert len(rounds_of(worker, charged)) == 1
+        ledger = usage_of(worker, charged)
+        assert {row["file_version_id"] for row in ledger} == {files[0]["file_version_id"], files[2]["file_version_id"]}
+        assert sum(row["consumed_points"] for row in ledger) == 1000
     finally:
         charged.close()
         http.close()
@@ -2256,7 +2355,8 @@ def test_failed_and_unknown_recognition_are_not_definitive_zero_matches(task_sys
     assert rounds_of(worker, client) == []
 
 
-def test_user_can_end_after_unselecting_all_matched_targets(task_system, released_control_plan):
+@pytest.mark.parametrize("saved", [False, True])
+def test_user_can_end_after_unselecting_all_matched_targets(task_system, released_control_plan, saved):
     client, worker = task_system
     file = checked_file(client, worker)
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}).json()
@@ -2266,6 +2366,13 @@ def test_user_can_end_after_unselecting_all_matched_targets(task_system, release
     confirmation = confirmation_command(client, path, 0)
     assert client.post(path + "/end", json={"expected_revision": 0}).status_code == 409
     command = {"expected_revision": 0, "unselected_file_version_ids": [file["file_version_id"]]}
+    if saved:
+        preparation = upload_preparation([{**file, "selection": "unselected"}])
+        change = {"task_revision": 0, "expected_revision": 0, "upload_preparation": preparation}
+        assert client.put("/drafts/" + task["id"], json=change).status_code == 200
+        assert client.post(path + "/end", json=command).status_code == 409
+        assert client.post(path + "/end", json={"expected_revision": 0, "expected_upload_revision": 1}).status_code == 409
+        command["expected_upload_revision"] = 1
     ended = client.post(path + "/end", json=command)
     assert ended.status_code == 200, ended.text
     assert ended.json()["state"] == "completed"
@@ -2283,6 +2390,28 @@ def test_user_can_end_after_unselecting_all_matched_targets(task_system, release
     assert client.post(path + "/confirm", json=confirmation).status_code == 409
     assert rounds_of(worker, client) == []
     assert usage_of(worker, client) == []
+
+
+def test_editing_a_direct_task_keeps_the_initial_receipt_and_inactive_reference_intent(task_system):
+    client, worker = task_system
+    first = checked_file(client, worker)
+    second = checked_file(client, worker, "比对资料.xlsx")
+    key = str(uuid.uuid4())
+    command = {"request_id": key, "customer_preference": "理想", "files": [first, second]}
+    assert client.post("/audit-tasks", json=command).status_code == 202
+    for _ in command["files"]:
+        process_claimed(worker, worker.claim_job("identify"), "identify", rule_ai=MetadataAI())
+    changed = [first, {**second, "selection": "unselected", "reference_only": True}]
+    preparation = upload_preparation(changed)
+    save = {"task_revision": 0, "expected_revision": 0, "upload_preparation": preparation}
+    assert client.put("/drafts/" + key, json=save).status_code == 200
+    revise = {"task_id": key, "expected_revision": 0, "expected_upload_revision": 1, "request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": changed}
+    result = client.post("/audit-tasks", json=revise)
+    assert result.status_code == 202, result.text
+    assert result.json()["files"][1]["reference_only"] is True
+    initial = client.get(f"/audit-tasks/{key}/recognitions/{key}").json()
+    assert initial["state"] == "accepted" and initial["input_revision"] == 0
+    assert initial["task"]["files"][1]["selection"] == "unselected" and initial["task"]["files"][1]["reference_only"] is True
 
 
 def test_zero_target_end_rejects_foreign_or_stale_selection_intent(task_system, released_control_plan):

@@ -21,14 +21,17 @@ export const precheckFileName = (blob: Blob) => blob instanceof File && blob.nam
 /** The precheck follows the recognized task; a changed file set reads it again. */
 export function usePrecheck(adapter: PrecheckAdapter | undefined, task: Task | null | undefined, enabled: boolean) {
   const [state, setState] = useState<{key: string; result: Precheck | null; error: string}>({key: '', result: null, error: ''})
-  const key = task ? `${task.id}:${task.state}:${task.customer_preference ?? ''}:${task.files.map(row => `${row.file.id}.${row.selection}.${row.match?.state ?? ''}.${row.match?.rule?.id ?? ''}.${row.replacement_of_file_version_id ?? ''}`).join('|')}` : ''
+  const [attempt, setAttempt] = useState(0)
+  const key = task ? `${attempt}:${task.id}:${task.input_revision}:${task.confirmation_basis_digest}:${task.state}:${task.customer_preference ?? ''}:${task.files.map(row => `${row.file.id}.${row.selection}.${row.match?.state ?? ''}.${row.match?.rule?.id ?? ''}.${row.replacement_of_file_version_id ?? ''}`).join('|')}` : ''
   useEffect(() => {
     if (!adapter || !task || !enabled) return
     const controller = new AbortController()
-    adapter.read(task.id, controller.signal).then(result => setState({key, result, error: ''})).catch(() => {if (!controller.signal.aborted) setState({key, result: null, error: '预检结果暂时无法读取，不影响识别与审核。'})})
+    adapter.read(task.id, controller.signal).then(result => {
+      if (!controller.signal.aborted) setState({key, result, error: ''})
+    }).catch(() => {if (!controller.signal.aborted) setState({key, result: null, error: '预检结果暂时无法读取。'})})
     return () => controller.abort()
   }, [adapter, key, enabled]) // the key captures every task change the precheck depends on
-  return state.key === key ? state : {key, result: null, error: ''}
+  return {...(enabled && state.key === key ? state : {key, result: null, error: ''}), retry: () => setAttempt(n => n + 1)}
 }
 
 /** What the precheck found for one file, under its name in the matching list. */

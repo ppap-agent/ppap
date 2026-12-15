@@ -12,6 +12,7 @@ are never rendered.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -129,18 +130,26 @@ def pending_note(package: dict) -> str | None:
     )
 
 
+def _transfer_status(row: dict) -> str:
+    # Older package inputs have only a name and a reason. Neither proves receipt.
+    return {"selection": "未传输", "transfer": "传输失败", "uploaded": "已上传"}.get(row.get("stage", ""), "接收未确认")
+
+
 def missing_parts(package: dict) -> list[tuple[str, list[str], str, str | None]]:
     """The four kinds of what is missing, each as its title (with its own count), one line per entry, what it says
     without entries (never that nothing is missing) and a note below it."""
     missing = package["missing"]
     documents = [f"{row['number']}）{row['problem']} → {row['fix']}" for row in missing["documents"]]
-    not_submitted = [f"{row['name']}：{row['reason']}" for row in missing["not_submitted"]]
+    not_submitted = [f"{row['name']}（{_transfer_status(row)}）：{row['reason']}" for row in missing["not_submitted"]]
+    stages = Counter(_transfer_status(row) for row in missing["not_submitted"])
+    breakdown = "、".join(f"{status} {count} 份" for status, count in stages.items())
+    title = f"未送审的文件：{len(not_submitted)} 份" + (f"（{breakdown}）" if breakdown else "")
     no_result = [f"{row['name']}：{row['reason']}" for row in missing["no_result"]]
     # Without a problem table (a round that did not run to its end) nothing points to one.
     unproven = "审核未完成，检查程序没有给出缺件结果。" if package["conclusion"] == "INCOMPLETE" else "检查程序没有单独给出缺少的文件；条款里写到的缺件见问题简表。"
     parts = [
         (f"检查程序证实的缺件：{len(documents)} 份", documents, unproven, None),
-        (f"已上传但没送审的文件：{len(not_submitted)} 份", not_submitted, "没有已上传但没送审的文件。", None),
+        (title, not_submitted, "本轮没有未送审的文件。", None),
         (f"已送审但无法判断的文件：{len(no_result)} 份", no_result, "每份送审文件都取得了结果。", pending_note(package)),
     ]
     if absent := missing.get("absent_types"):
@@ -251,16 +260,15 @@ def _conclusion_and_missing(package: dict) -> list:
     if line := previous_line(package):
         blocks.append(f"<p>{text(line)}</p>")
     missing = package["missing"]
-    named = [[(str(index), breakable(row["name"]), text(row["reason"])) for index, row in enumerate(missing[key], 1)] for key in ("not_submitted", "no_result")]
-    tables: list[tuple[tuple[str, ...], Sequence[tuple[str, ...]]]] = [
-        (("编号", "缺少的文件", "怎么改"), [(text(row["number"]), text(row["problem"]), text(row["fix"])) for row in missing["documents"]]),
-        (("序号", "文件", "原因"), named[0]),
-        (("序号", "文件", "原因"), named[1]),
+    tables: list[tuple[tuple[str, ...], Sequence[tuple[str, ...]], tuple[int, ...]]] = [
+        (("编号", "缺少的文件", "怎么改"), [(text(row["number"]), text(row["problem"]), text(row["fix"])) for row in missing["documents"]], (0,)),
+        (("序号", "文件", "传输状态", "原因"), [(str(i), breakable(row["name"]), _transfer_status(row), breakable(row["reason"])) for i, row in enumerate(missing["not_submitted"], 1)], (0, 2)),
+        (("序号", "文件", "原因"), [(str(i), breakable(row["name"]), text(row["reason"])) for i, row in enumerate(missing["no_result"], 1)], (0,)),
     ]
     if absent := missing.get("absent_types"):
-        tables.append((("序号", "类型"), [(str(index), text(row["name"] or row["code"])) for index, row in enumerate(absent["types"], 1)]))
-    for (title, _lines, empty, note), (head, rows) in zip(missing_parts(package), tables, strict=True):
-        blocks.append(Table(title, head, rows, empty=empty, nowrap=(0,)))
+        tables.append((("序号", "类型"), [(str(index), text(row["name"] or row["code"])) for index, row in enumerate(absent["types"], 1)], (0,)))
+    for (title, _lines, empty, note), (head, rows, nowrap) in zip(missing_parts(package), tables, strict=True):
+        blocks.append(Table(title, head, rows, empty=empty, nowrap=nowrap))
         if note:
             blocks.append(f"<p class='meta'>{text(note)}</p>")
     return blocks

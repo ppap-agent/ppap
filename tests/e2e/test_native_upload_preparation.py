@@ -109,8 +109,13 @@ class PreparationHTTP:
                 route.fulfill(status=503, json={"error": "test_read_unavailable"})
                 return
             if method == "PUT":
-                assert self.draft["task_id"] is None
-                assert body["expected_revision"] == self.draft["preparation_revision"]
+                if self.draft["task_id"]:
+                    assert body["task_revision"] == self.task["input_revision"]
+                    self.draft["task_revision"] = body["task_revision"]
+                    self.task.update(pending_upload_revision=body["expected_revision"] + 1, confirmation_scope=None, confirmation_basis_digest=None)
+                else:
+                    assert "task_revision" not in body
+                assert body["expected_revision"] == (self.draft["preparation_revision"] or 0)
                 self.draft.update(upload_preparation=body["upload_preparation"], preparation_revision=body["expected_revision"] + 1)
             snapshot = copy.deepcopy(self.draft)
             snapshot["items"] = [
@@ -223,6 +228,8 @@ class PreparationHTTP:
             route.fulfill(json={"task_id": self.task["id"], "request_id": self.task["recognition_request_id"], "state": "accepted", "input_revision": 0, "task": self.task})
         elif self.task and path == f"/audit-tasks/{self.task['id']}":
             route.fulfill(json=self.task)
+        elif self.task and path == f"/audit-tasks/{self.task['id']}/precheck":
+            route.fulfill(json=precheck_task(self.task))
         else:
             route.fulfill(status=404, json={"error": "unexpected_test_request"})
 
@@ -746,14 +753,32 @@ def test_switching_a_photo_pdf_back_to_document_retains_its_original():
         browser.close()
 
 
-def test_returning_to_a_matched_task_keeps_the_pdf_purpose_change_and_requires_rematching():
+@pytest.mark.parametrize("source", ["local", "cloud"])
+def test_returning_to_a_matched_task_keeps_the_pdf_purpose_change_and_requires_rematching(source):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         page = browser.new_page(viewport={"width": 1440, "height": 954})
         server = PhotoHTTP()
         server.install(page)
+        imports = []
+        if source == "cloud":
+            page.set_viewport_size({"width": 390, "height": 844})
+
+        def cloud_import(route):
+            key = route.request.post_data_json["request_id"]
+            imports.append(key)
+            server.versions[key] = {"id": key, "file_id": "v-" + key, "sha256": "a" * 64, "byte_size": 40, "original_filename": "scan.pdf", "status": "ready", "content_type": "application/pdf"}
+            route.fulfill(json=server.versions[key])
+
         page.goto(WEB + "/tasks/new")
-        pick_audit_files(page, {"name": "scan.pdf", "mimeType": "application/pdf", "buffer": b"scanned report"})
+        if source == "cloud":
+            page.route(re.compile(r"/feishu/files(?:\?.*)?$"), lambda route: route.fulfill(json={"files": [{"token": "scan", "name": "scan.pdf", "type": "file"}], "next_page_token": None}))
+            page.route("**/feishu/files/import", cloud_import)
+            page.get_by_role("button", name="从飞书云文档选择").click()
+            page.get_by_role("checkbox", name="选择飞书文件 scan.pdf").check()
+            page.get_by_role("button", name="添加 1 份文件").click()
+        else:
+            pick_audit_files(page, {"name": "scan.pdf", "mimeType": "application/pdf", "buffer": b"scanned report"})
         selected = page.get_by_role("checkbox", name="选择 scan.pdf", exact=True)
         review = page.get_by_role("button", name="核对送审范围", exact=True)
         expect(selected).to_be_checked()
@@ -786,7 +811,25 @@ def test_returning_to_a_matched_task_keeps_the_pdf_purpose_change_and_requires_r
         page.get_by_role("button", name="上一步", exact=True).click()
         page.get_by_role("button", name="改回普通文档并重新检查", exact=True).click()
         expect(review).to_be_enabled()
+        page.reload()
+        expect(page.get_by_text("当前为普通文档", exact=False)).to_be_visible()
+        expect(review).to_be_enabled()
+        assert task["pending_upload_revision"] > 0
+        with page.expect_response(
+            lambda response: response.request.method == "PUT" and response.url.endswith("/drafts/" + task["id"]) and response.request.post_data_json["upload_preparation"]["uploads"]
+        ):
+            pick_audit_files(page, {"name": "extra.rar", "mimeType": "application/octet-stream", "buffer": b"rar"})
+        page.reload()
+        expect(page.get_by_text("不支持压缩包", exact=False)).to_be_visible()
+        expect(review).to_be_disabled()
+        expect(page.get_by_role("button", name="开始审核", exact=True)).to_have_count(0)
+        page.get_by_role("button", name="排除 extra.rar", exact=True).click()
+        expect(review).to_be_enabled()
+        page.goto(f"{WEB}/tasks/{task['id']}")
+        expect(page.get_by_role("region", name="已移除文件").get_by_text("已排除", exact=True)).to_be_visible()
+        expect(review).to_be_enabled()
 
+        page.set_viewport_size({"width": 1440, "height": 954})
         page.get_by_role("button", name="展开审核任务", exact=True).click()
         page.get_by_role("button", name="新建审核任务", exact=True).click()
         expect(page.get_by_role("heading", name="新建审核", exact=True)).to_be_visible()
@@ -803,6 +846,8 @@ def test_returning_to_a_matched_task_keeps_the_pdf_purpose_change_and_requires_r
                 return
             command = route.request.post_data_json
             server.task_commands.append(command)
+            assert command["expected_upload_revision"] == task.pop("pending_upload_revision")
+            assert "added_uploads" not in command
             task.update(state="matching", input_revision=1, recognition_request_id=command["request_id"])
             row.pop("validation_scope")
             row.update(validation_id=command["files"][0]["validation_id"], match=None)
@@ -814,7 +859,8 @@ def test_returning_to_a_matched_task_keeps_the_pdf_purpose_change_and_requires_r
         _, command = server.task_commands
         assert command["task_id"] == task["id"] and command["expected_revision"] == 0
         assert [(item["file_version_id"], item["validation_id"]) for item in command["files"]] == [(version_id, server.validation_ids[version_id])]
-        assert len(server.creates) == len(server.blobs) == len(server.photo_commands) == 1
+        assert len(server.creates) == len(server.blobs) == int(source == "local")
+        assert len(imports) == int(source == "cloud") and len(server.photo_commands) == 1
         browser.close()
 
 
@@ -888,11 +934,14 @@ def test_a_draft_revision_conflict_can_preserve_local_and_remote_selections_with
         (390, "unmatched"),
         (1366, "cancel"),
         (390, "cancel"),
+        (1366, "cancel_on_upload"),
         (390, "failed"),
         (1366, "failed"),
         (1366, "quick"),
         (390, "quick"),
         (1366, "mismatch"),
+        (1366, "conflict"),
+        (390, "conflict"),
     ],
 )
 def test_precheck_reports_readiness_and_supports_preview_and_download(width, mode):
@@ -949,7 +998,14 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
         target = item("failed", "待处理.pdf", "failed", None)
         target["match"]["gaps"] = ["rule_matching_failed"]
         files.append(target)
-    if mode == "cancel":
+    if mode == "conflict":
+        for version, digest in (("old", "a"), ("new", "b")):
+            plan = item(version, "计划.xlsx", "matched", "控制计划")
+            plan["file"]["sha256"] = digest * 64
+            plan["match"]["metadata"]["part_number"] = "A-01"
+            plan["match"]["rule"] = {"id": "R1", "title": "控制计划", "body": {"kind": "engine", "rules": []}}
+            files.append(plan)
+    if mode in {"cancel", "cancel_on_upload"}:
         target = item("plan", "计划.pdf", "matched", "控制计划")
         target["match"]["rule"] = {"id": "R1", "title": "控制计划", "body": {"kind": "engine", "rules": []}}
         files.append(target)
@@ -963,13 +1019,13 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
         "updated_at": "2026-12-14T00:00:00Z",
         "input_revision": 0,
         "recognition_request_id": TASK,
-        "confirmation_basis_digest": "a" * 64 if mode in {"quick", "mismatch"} else None,
+        "confirmation_basis_digest": "a" * 64 if mode in {"quick", "mismatch", "conflict"} else None,
         "round_id": None,
         "customer_preference": "理想" if mode == "quick" else "UAES",
         "completion_reason": None,
-        "estimated_points": 2 if mode == "quick" else 1 if mode in {"cancel", "mismatch"} else 0,
+        "estimated_points": 2 if mode in {"quick", "conflict"} else 1 if mode in {"cancel", "cancel_on_upload", "mismatch"} else 0,
         "confirmation_scope": {
-            "target_file_version_ids": ["plan", "psw"] if mode == "quick" else ["msl"] if mode == "mismatch" else ["plan"] if mode == "cancel" else [],
+            "target_file_version_ids": [row["file"]["id"] for row in files if row["match"]["state"] == "matched"],
             "reference_file_version_ids": ["drawing"] if mode == "mismatch" else ["peer"] if mode in {"mixed", "reference"} else [],
             "excluded_files": [{"file_version_id": "other", "reason": "未匹配到生效规则"}] if mode in {"mixed", "unmatched"} else [],
         },
@@ -987,10 +1043,13 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
         route.fulfill(body=content, content_type="application/pdf")
 
     def end(route):
-        if mode == "cancel":
+        if mode in {"cancel", "cancel_on_upload"}:
             assert route.request.post_data_json["unselected_file_version_ids"] == ["plan"]
             files[0]["selection"] = "unselected"
-            http.task["confirmation_scope"]["target_file_version_ids"] = []
+            if mode == "cancel_on_upload":
+                assert route.request.post_data_json["expected_upload_revision"] == http.task.pop("pending_upload_revision")
+            else:
+                http.task["confirmation_scope"]["target_file_version_ids"] = []
         http.task.update(state="completed", completion_reason="no_matching_rules", estimated_points=0)
         route.fulfill(json=http.task)
 
@@ -1003,8 +1062,53 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
         page.route(path + "/end", end)
         page.route(path + "/precheck", lambda route: route.fulfill(json={**precheck_task(http.task, quick), "generated_at": generated}))
         page.route(path + "/precheck/report", report_pdf)
+        if mode == "conflict":
+            held = []
+            page.route(path + "/precheck", lambda route: held.append(route), times=1)
         page.goto(f"{WEB}/tasks/{TASK}")
         report = page.get_by_role("region", name="预检报告", exact=True)
+        if mode == "conflict":
+            start = page.get_by_role("button", name="开始审核", exact=True)
+            expect(page.get_by_text("计划.xlsx", exact=True).first).to_be_visible()
+            expect(start).to_be_disabled()
+            held.pop().fulfill(status=503, json={"error": "unavailable"})
+            retry = page.get_by_role("button", name="重新读取预检")
+            expect(retry).to_be_visible()
+            expect(page.get_by_text("可送审", exact=False)).to_have_count(0)
+            expect(start).to_be_disabled()
+            retry.click()
+            expect(page.get_by_role("region", name="文件级阻断")).to_contain_text("计划.xlsx")
+            expect(page.get_by_text("只保留一份有效文件", exact=False).first).to_be_visible()
+            expect(start).to_be_disabled()
+            assert posts == []
+            expect(page.get_by_role("link", name="下载第 1 份原件")).to_have_attribute("href", re.compile("/files/file-old/versions/old/download$"))
+            expect(page.get_by_role("link", name="下载第 2 份原件")).to_have_attribute("href", re.compile("/files/file-new/versions/new/download$"))
+
+            def rematch(route):
+                value = route.request.post_data_json
+                assert [(row["file_version_id"], row["selection"]) for row in value["files"]] == [("old", "removed"), ("new", "selected")]
+                assert "同名" in value["files"][0]["removal_reason"]
+                files[0].update(selection="removed", removal_reason=value["files"][0]["removal_reason"], match=None)
+                http.task.update(input_revision=1, recognition_request_id=value["request_id"], confirmation_basis_digest="b" * 64, estimated_points=1)
+                http.task["confirmation_scope"]["target_file_version_ids"] = ["new"]
+                http.task["confirmation_scope"]["excluded_files"] = [{"file_version_id": "old", "reason": files[0]["removal_reason"]}]
+                route.fulfill(status=202, json=http.task)
+
+            page.route(f"{WEB}/api/audit-tasks", rematch)
+            page.get_by_role("button", name="移除第 1 份 计划.xlsx").click()
+            expect(start).to_be_disabled()
+            expect(page.get_by_role("region", name="文件级阻断")).to_have_count(0)
+            expect(page.get_by_text("移除此版本")).to_have_count(0)
+            expect(page.get_by_role("region", name="已匹配")).to_contain_text("待重新识别")
+            expect(page.get_by_text("预计 2 点")).to_have_count(0)
+            page.get_by_role("button", name="重新识别", exact=True).click()
+            expect(start).to_be_enabled()
+            expect(page.get_by_text("预计 1 点")).to_be_visible()
+            expect(page.get_by_role("region", name="已移除文件")).to_contain_text("排除同一零件的同名版本")
+            expect(page.get_by_role("region", name="文件级阻断")).to_have_count(0)
+            assert posts == []
+            browser.close()
+            return
         if mode == "mismatch":
             expect(page.get_by_role("region", name="有预审提示", exact=True)).to_be_visible()
             expect(page.get_by_text("图纸.xlsx", exact=False).first).to_be_visible()
@@ -1040,7 +1144,19 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
             assert posts == []
             browser.close()
             return
-        if mode == "cancel":
+        if mode == "cancel_on_upload":
+            expect(report).to_contain_text("可以进入正式审核")
+            http.draft = {"id": TASK, "task_id": TASK, "preparation_revision": None, "status": "open"}
+            http.versions["plan"] = files[0]["file"]
+            http.validation_ids["plan"] = files[0]["validation_id"]
+            page.get_by_role("button", name="上一步", exact=True).click()
+            with page.expect_response(lambda response: response.request.method == "PUT" and response.url.endswith("/drafts/" + TASK)):
+                page.get_by_role("checkbox", name="选择 计划.pdf").uncheck()
+            page.reload()
+            expect(page.get_by_role("checkbox", name="选择 计划.pdf")).not_to_be_checked()
+            page.get_by_role("button", name="查看识别结果").click()
+            expect(page.get_by_text("本批无送审文件。", exact=False).first).to_be_visible()
+        elif mode == "cancel":
             expect(report).to_contain_text("可以进入正式审核")
             page.get_by_role("checkbox", name="送审 计划.pdf").click()
             expect(page.get_by_text("本批无送审文件。", exact=False).first).to_be_visible()

@@ -78,6 +78,16 @@ def _part(row: dict) -> str | None:
     return None if text in _NO_IDENTITY else text
 
 
+def duplicate_target_groups(selected: list[dict]) -> list[list[dict]]:
+    """B02 uses the recognized part and exact filename. Comparing originals only explains the conflict."""
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    replaced = {row.get("replacement_of_file_version_id") for row in selected} - {None}
+    for row in selected:
+        if (row.get("match") or {}).get("state") == "matched" and row["file"]["id"] not in replaced and (part := _part(row)):
+            groups[(part, row["file"]["original_filename"])].append(row)
+    return [rows for rows in groups.values() if len(rows) > 1]
+
+
 def _entry(customer: str | None, match: Mapping[str, Any]) -> str | None:
     return resolve_precheck_entry(customer, match.get("document_type"), (match.get("rule") or {}).get("body"))
 
@@ -294,18 +304,11 @@ def precheck_task(task: dict[str, Any], content: Mapping[str, TargetFastPrecheck
                 if obligation:
                     seen_obligations.add(obligation)
                 findings.append({key: value for key, value in warning.items() if key != "obligation_key"})
-    # 附件 R-03: one part, the very same file name, two or more copies → every copy is B02; no copy is the original.
-    groups: dict[tuple, list[dict]] = defaultdict(list)
-    replaced = {row.get("replacement_of_file_version_id") for row in files} - {None}
-    for row in files:
-        if (row.get("match") or {}).get("state") == "matched" and row["file"]["id"] not in replaced and (part := _part(row)):
-            groups[(part, row["file"]["original_filename"])].append(row)
-    for rows in groups.values():
-        if len(rows) > 1:
-            evidence = _duplicate_evidence(rows, read)
-            problem = f"同一零件提交了 {len(rows)} 份同名文件，无法确定以哪一份为准。"
-            for row in rows:
-                findings.append(_finding("B02", "block", row, problem, evidence, "只保留一份有效文件，移除其余同名文件后再开始审核。", "提交方"))
+    for rows in duplicate_target_groups(files):
+        evidence = _duplicate_evidence(rows, read)
+        problem = f"同一零件提交了 {len(rows)} 份同名文件，无法确定以哪一份为准。"
+        for row in rows:
+            findings.append(_finding("B02", "block", row, problem, evidence, "只保留一份有效文件，移除其余同名文件后再开始审核。", "提交方"))
     by_file: dict[str, str] = {}
     for item in findings:
         current = by_file.get(item["file_version_id"])

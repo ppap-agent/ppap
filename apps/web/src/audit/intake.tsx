@@ -2,7 +2,7 @@ import {ReadSkeleton} from '../components/read-skeleton'
 // Stitch: projects/13261964020862199279/screens/5bc532c5a9a142a8a378434ddfe73fd5
 import {useContext, useEffect, useRef, useState, type ReactNode} from 'react'
 import {createPortal} from 'react-dom'
-import {requestTrace} from '../api'
+import {originalUrl, requestTrace} from '../api'
 import {analysisNotice} from '../helpers'
 import {MatchingFeedback, SourceMismatchNotice, isMatchingReason} from './matching-feedback'
 import {iconAnglesRight, iconArrowLeft, iconArrowRight, iconArrowsRotate, iconBookOpen, iconChartPie, iconCheck, iconChevronDown, iconCircleQuestion, iconCloud, iconFileShield, iconFolderOpen, iconLayerGroup, iconSliders, iconWandMagicSparkles, iconXmark, iconChevronLeft} from '../components/icons'
@@ -278,27 +278,33 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const preparation = useRef<ReturnType<typeof createUploadPreparation> | null>(null)
   if (!preparation.current && adapter.preparation) preparation.current = createUploadPreparation({read: id => latestAdapter.current.preparation!.read(id), save: (...args) => latestAdapter.current.preparation!.save(...args), readFile: (...args) => latestAdapter.current.preparation!.readFile(...args)})
   const [preparationStatus, setPreparationStatus] = useState<{id: string | null; phase: 'idle' | 'reading' | 'saving' | 'ready' | 'error'; message: string; conflict?: boolean}>({id: null, phase: 'idle', message: ''})
+  const preparationId = task?.id ?? activeUploadDraftId.current
+  const preparationPhase = preparationStatus.id === preparationId ? preparationStatus.phase : 'idle'
+  const editingTask = Boolean(task && !task.round_id && (task.pending_upload_revision || preparationPhase !== 'idle'))
   const preparingMatch = useRef<number | null>(null)
   const [preparingMatchEpoch, setPreparingMatchEpoch] = useState<number | null>(null)
   const preparationInput = useRef({files, customer, predecessorId})
+  const saveSequence = useRef(0)
   preparationInput.current = {files, customer, predecessorId}
   function preparationValue(rows: UploadRow[]): UploadPreparation {
     const input = preparationInput.current
     return JSON.parse(JSON.stringify({version: 1, customer_preference: input.customer || null, predecessor_id: input.predecessorId ?? null, uploads: describeUploads(rows), files: preparationFiles(input.files)}))
   }
   async function persistPreparation(rows: UploadRow[]) {
-    const id = activeUploadDraftId.current, session = preparation.current, epoch = draftEpoch.current
+    const id = task?.id ?? activeUploadDraftId.current, session = preparation.current, epoch = draftEpoch.current
     if (!id || !session) return null
     const value = preparationValue(rows)
+    const sequence = ++saveSequence.current
+    const current = () => sequence === saveSequence.current && (activeTaskId.current ?? activeUploadDraftId.current) === id && draftEpoch.current === epoch
     const address = new URL(location.href)
     if (!activeTaskId.current && readAuditRoute(address).surface === 'audit') {address.searchParams.set('uploadDraft', id); writeAuditAddress(address); retainAuditAddress()}
     setPreparationStatus({id, phase: 'saving', message: ''})
     try {
-      const saved = await session.save(id, value)
-      if (activeUploadDraftId.current === id && draftEpoch.current === epoch) setPreparationStatus({id, phase: 'ready', message: ''})
+      const saved = await session.save(id, value, task?.input_revision)
+      if (current()) setPreparationStatus({id, phase: 'ready', message: ''})
       return saved
     } catch (cause) {
-      if (activeUploadDraftId.current === id && draftEpoch.current === epoch) setPreparationStatus({id, phase: 'error', message: cause instanceof Error ? cause.message : '上传准备保存结果待确认，请查看原准备记录。'})
+      if (current()) setPreparationStatus({id, phase: 'error', message: cause instanceof Error ? cause.message : '上传准备保存结果待确认，请查看原准备记录。'})
       throw cause
     }
   }
@@ -328,8 +334,11 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const noMatches = Boolean(task?.state === 'pending_confirm' && !matched.length && files.every(row => row.selection !== 'selected' || row.match?.state === 'unmatched' || row.match?.state === 'reference'))
   const addedUploads = task && !task.round_id ? describeUploads(uploads.rows.filter(row => row.removed && row.failureStage !== 'duplicate' && !files.some(file => file.file.id === row.receipt.request_id) && !task.excluded_transfers?.some(item => item.request_id === row.receipt.request_id))) : []
   const transferChanges = transferBlocked || uploadingCount > 0 || addedUploads.length > 0
-  const recognitionDirty = Boolean(task && !task.round_id && (transferChanges || task.customer_preference !== (customer || null) || !onlyUnmatchedRemovals(task.files, files)))
-  const endInputsDirty = Boolean(task && (transferChanges || task.customer_preference !== (customer || null) || !onlyEndExclusions(task.files, files)))
+  const batchChanged = transferChanges || task?.customer_preference !== (customer || null)
+  const uploadChanged = Boolean(task && (editingTask || batchChanged || !sameSelections(task.files, files)))
+  const recognitionDirty = Boolean(task && !task.round_id && (editingTask || batchChanged || !onlyUnmatchedRemovals(task.files, files)))
+  const editedToEmpty = preparationPhase === 'ready' && !uploads.rows.length && !matchingFiles.length
+  const endInputsDirty = Boolean(task && (editingTask && !editedToEmpty || batchChanged || !onlyEndExclusions(task.files, files)))
   const canEnd = noMatches && !endInputsDirty
   const workbench = task?.state === 'reviewing' || task?.state === 'completed' && task.completion_reason === 'processed'
   function saveTask(next: AuditTask, {activate = false, updateActive = true} = {}) {
@@ -368,6 +377,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       endingTasks.current.delete(next.id)
       setEndStatus(rows => {const nextRows = {...rows}; delete nextRows[next.id]; return nextRows})
       drafts.current.delete(next.id); activeUploadDraftId.current = null
+      uploads.reset(); setPreparationStatus({id: null, phase: 'idle', message: ''})
       setFiles(structuredClone(current.files)); setStep('match'); setError(''); taskAddress(current.id, surfaceRef.current !== 'audit')
     }
   })
@@ -379,12 +389,13 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const recognizing = recognitionLocked || task?.state === 'matching'
   // Everyone in the enterprise opens a task; only its creator confirms rules or starts the audit.
   const foreign = Boolean(task && !task.creator.mine)
-  const inputLocked = recognitionLocked || preparingMatchEpoch === draftEpoch.current || !task && preparationStatus.id === activeUploadDraftId.current && ['reading', 'error'].includes(preparationStatus.phase) || Boolean(task && ['sending', 'unknown'].includes(endStatus[task.id]))
+  const inputLocked = recognitionLocked || preparingMatchEpoch === draftEpoch.current || ['reading', 'error'].includes(preparationPhase) || Boolean(task && ['sending', 'unknown'].includes(endStatus[task.id]))
   useEffect(() => {
-    if (!preparation.current || task || surface !== 'audit' || !activeUploadDraftId.current || ['reading', 'error'].includes(preparationStatus.phase) || preparingMatch.current === draftEpoch.current) return
+    if (!preparation.current || surface !== 'audit' || step !== 'upload' || !preparationId || inputLocked || recognizing || foreign || meegoBound || recovery) return
+    if (task && (task.state !== 'pending_confirm' || !uploadChanged)) return
     if (!files.length && !uploads.rows.length || uploads.rows.some(row => row.busy && row.input.kind === 'local' && !row.input.sha256)) return
     void persistPreparation(uploads.snapshot()).catch(() => {})
-  }, [files, customer, predecessorId, uploads.rows, task, surface])
+  }, [files, customer, predecessorId, uploads.rows, task, surface, step, preparationId, inputLocked, recognizing, foreign, meegoBound, recovery, uploadChanged])
   function readRecognition() {
     recognitionTargets.current.set(recognitionKey, {epoch: draftEpoch.current, uploadId: activeUploadDraftId.current})
     void recognition.read(recognitionKey)
@@ -404,9 +415,11 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const canConfirm = Boolean(task?.customer_preference) && Boolean(scope?.target_file_version_ids.length) && !basisNeedsRefresh && Boolean(task?.confirmation_basis_digest) && task?.state === 'pending_confirm' && matched.length > 0 && matchingFiles.every(row => row.match?.state === 'unmatched' || row.match?.state === 'reference' || row.match?.state === 'matched' && row.match.rule) && !confirmationLocked && !recognitionLocked && !recognitionDirty && recognitionState?.phase !== 'conflict'
   const submitted = canEnd ? 0 : task ? submittedCount(task, recognitionDirty) : null
   // The precheck is read on the confirm page, and again when a task with nothing to submit has completed there (its report stays available).
-  const precheck = usePrecheck(adapter.precheck, task, (step === 'match' && task?.state === 'pending_confirm') || (task?.state === 'completed' && !task.round_id))
+  const precheck = usePrecheck(adapter.precheck, task, (step === 'match' && !recognitionDirty && task?.state === 'pending_confirm') || (task?.state === 'completed' && !task.round_id))
   // A block is file-level (unreadable, several versions); on a file that would enter the audit it holds the start, and other files are already excluded.
+  const waitingForPrecheck = Boolean(adapter.precheck && canConfirm && !precheck.result)
   const precheckHolds = precheck.result?.blocks.filter(item => scope?.target_file_version_ids.includes(item.file_version_id)) ?? []
+  const duplicateTargets = new Set(precheckHolds.filter(item => item.code === 'B02').map(item => item.file_version_id))
   // Recognized files by precheck level, as on the precheck page; without a precheck the levels come from matching alone.
   // Cards stay where recognition put them, so a file taken out of the audit keeps its unchecked box until it is recognized again.
   const shownMatchRows = task ? task.files.filter(row => row.selection === 'selected').flatMap(row => {const local = files.find(file => file.file.id === row.file.id); return local?.selection === 'removed' ? [] : [local ?? row]}) : []
@@ -421,7 +434,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     return level === 'warn' ? 'warn' : 'ok'
   }
   const sectionSpec = [
-    {key: 'ok', title: precheck.result ? '可送审' : '已匹配', note: precheck.result ? '快速预审未见问题' : '可送审', selectable: true, card: 'ok', tone: 'text-success'},
+    {key: 'ok', title: precheck.result ? '可送审' : '已匹配', note: precheck.result ? '快速预审未见问题' : waitingForPrecheck ? '预检尚未确认' : recognitionDirty && !canEnd ? '待重新识别' : '', selectable: true, card: 'ok', tone: 'text-success'},
     {key: 'warn', title: '有预审提示', note: '仍可勾选送审', selectable: true, card: 'warn', tone: 'text-warning'},
     {key: 'block', title: '文件级阻断', note: '移除后才能开始审核', selectable: false, card: 'block', tone: 'text-destructive'},
     {key: 'handle', title: '需要处理', note: '', selectable: false, card: 'soft', tone: 'text-warning'},
@@ -442,6 +455,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     finally {setDeepSaving(null)}
   }
   function confirm(current: AuditTask) {
+    if (!canConfirm || waitingForPrecheck || precheckHolds.length) return
     taskReadEpoch.current.set(current.id, (taskReadEpoch.current.get(current.id) || 0) + 1)
     taskReads.current.delete(current.id)
     void acceptance.confirm(current)
@@ -461,22 +475,31 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     setTasks(rows => rows.map(apply))
   }
   function retainDraft() {
-    if (workbench || recovery) return
+    if (workbench || recovery || preparationPhase === 'reading') return
     const snapshot = {files: structuredClone(files), uploads: uploads.snapshot(), customer, step, predecessorId, meegoReaudit}
     if (task) drafts.current.set(task.id, snapshot)
     else if (activeUploadDraftId.current) uploadDrafts.current.set(activeUploadDraftId.current, snapshot)
   }
   function clearReads() {draftEpoch.current += 1; validationReads.current.clear(); setChecking([]); uploads.reset()}
-  async function readPreparation(id: string, replace = false) {
+  async function readPreparation(id: string, replace = false, editing?: AuditTask) {
     const session = preparation.current, source = latestAdapter.current.preparation
     if (!session || !source) return
     const operation = ++restoreEpoch.current
     setPreparationStatus({id, phase: 'reading', message: ''})
-    const current = () => operation === restoreEpoch.current && activeUploadDraftId.current === id && surfaceRef.current === 'audit'
+    const current = () => operation === restoreEpoch.current && (activeTaskId.current ?? activeUploadDraftId.current) === id && surfaceRef.current === 'audit'
     try {
-      const saved = await session.read(id)
+      const saved = await session.read(id, true)
       if (!current()) return
-      if (saved.task_id) {taskAddress(saved.task_id); void recover(saved.task_id); return}
+      if (saved.task_id && !editing) {taskAddress(saved.task_id); void recover(saved.task_id); return}
+      if (editing && (saved.task_id !== id || saved.task_revision !== editing.input_revision)) {
+        if (!replace) {
+          setPreparationStatus({id, phase: 'error', conflict: true, message: '当前任务已更新或尚未确认保存。载入已保存资料将放弃本页修改，也可另存为新草稿。'})
+          return
+        }
+        drafts.current.delete(id)
+        void recover(id, false, true)
+        return
+      }
       const value = saved.upload_preparation!
       if (!replace && (files.length || uploads.rows.length) && !sameSnapshot(value, preparationValue(uploads.snapshot()))) {
         const local = preparationValue(uploads.snapshot())
@@ -496,17 +519,20 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         const file = versions.find(row => row.id === intent.file_version_id && row.file_id === material?.file_id && row.status === 'ready')
         if (!file) throw new Error('准备记录中的原文件暂不可读取，请核对原准备记录。')
         const original = inherited?.files.find(row => row.file.id === file.id)
-        return {...original, file, selection: intent.selection, removal_reason: intent.removal_reason, validation_id: intent.validation_id ?? undefined,
+        const recognized = editing?.files.find(row => row.file.id === file.id)
+        return {...original, file: recognized?.file ?? file, selection: intent.selection, removal_reason: intent.removal_reason, validation_id: intent.validation_id ?? undefined,
           validation_scope: intent.photo ? photoScope : undefined, preferred_rule_version_id: intent.preferred_rule_version_id ?? undefined, reference_only: intent.reference_only ?? undefined,
           replacement_of_file_version_id: intent.replacement_of_file_version_id ?? undefined, validation: {state: 'pending' as const, reasons: ['正在核对原文件检查结果。']}, match: null}
       })
       const transfers = restoreUploads(value.uploads)
-      const memory = uploadDrafts.current.get(id)
+      const memory = editing ? drafts.current.get(id) : uploadDrafts.current.get(id)
       if (memory && !('taskId' in memory)) for (const row of transfers) {
         const prior = memory.uploads.find(item => item.receipt.request_id === row.receipt.request_id)
         if (prior?.input.kind === 'local' && row.input.kind === 'local' && prior.input.file instanceof File && prior.input.sha256 === row.input.sha256) row.input = prior.input
       }
-      setTask(null); setFiles(restored); setCustomer(value.customer_preference || ''); setPredecessorId(value.predecessor_id || undefined)
+      session.accept(id, saved)
+      if (!editing) setTask(null)
+      setFiles(restored); setCustomer(value.customer_preference || ''); setPredecessorId(value.predecessor_id || undefined)
       setMeegoReaudit(inherited?.source?.kind === 'meego_work_item' || undefined)
       setStep('upload'); setError(''); uploads.restore(transfers)
       setPreparationStatus({id, phase: 'ready', message: ''})
@@ -555,11 +581,13 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     } catch {if (epoch === draftEpoch.current) setError('未能查看原审核的固定输入。原任务没有改变，请返回原任务后重试。')}
     finally {setPreparingReaudit(false)}
   }
-  async function recover(id: string, login = false) {
+  async function recover(id: string, login = false, discardLocal = false) {
     const epoch = ++restoreEpoch.current
     acceptance.suspend(id)
     taskReadEpoch.current.set(id, (taskReadEpoch.current.get(id) || 0) + 1); taskReads.current.delete(id); setReadStatus(rows => ({...rows, [id]: {busy: false}}))
-    retainDraft(); clearReads(); activeTaskId.current = null; activeUploadDraftId.current = null; setTask(null); setFiles([]); setRecovery({id, state: 'loading', message: ''})
+    if (!discardLocal) retainDraft()
+    setPreparationStatus({id: null, phase: 'idle', message: ''})
+    clearReads(); activeTaskId.current = null; activeUploadDraftId.current = null; setTask(null); setFiles([]); setRecovery({id, state: 'loading', message: ''})
     try {
       if (login) await adapter.authenticate()
       const params = new URL(location.href).searchParams
@@ -583,6 +611,14 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       const current = saveTask(next, {activate: true})
       setPredecessorId(current.predecessor_id)
       const saved = !current.round_id && current.acceptance?.state !== 'pending' ? drafts.current.get(current.id) : undefined
+      if (current.pending_upload_revision && current.creator.mine && saved?.step !== 'upload') {
+        setRecovery(null); setStep('upload')
+        void readPreparation(id, true, current)
+        return
+      }
+      if (current.pending_upload_revision && saved && preparation.current?.peek(id)?.preparation_revision !== current.pending_upload_revision) {
+        setPreparationStatus({id, phase: 'error', conflict: true, message: '另一页面已修改任务。请核对保存的资料，或将本页修改另存为新草稿。'})
+      }
       if (saved) uploads.restore(saved.uploads)
       setFiles(structuredClone(saved ? mergeFileIntent(saved.files, current.files) : current.files)); setCustomer(saved?.customer ?? current.customer_preference ?? ''); setStep(saved?.step ?? 'match'); setRecovery(null)
     } catch (failure) {
@@ -628,7 +664,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     const localId = params.get('uploadDraft') || (typeof history.state?.auditUploadDraft === 'string' ? history.state.auditUploadDraft : null)
     retainAuditAddress()
     const unresolvedAcceptance = !task?.round_id && confirmationLocked
-    if (id ? fromOtherSurface && id === activeTaskId.current && !unresolvedAcceptance : localId && localId === activeUploadDraftId.current) return
+    if (preparationPhase !== 'reading' && (id ? fromOtherSurface && id === activeTaskId.current && !unresolvedAcceptance : localId && localId === activeUploadDraftId.current)) return
     if (id) void recover(id)
     else {
       const draftId = localId || crypto.randomUUID()
@@ -794,7 +830,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     setPreparingMatchEpoch(epoch)
     let saved: components['schemas']['Draft'] | null = null
     try {
-      saved = !task ? await persistPreparation(uploads.snapshot()) : null
+      saved = !task || editingTask || step === 'upload' && uploadChanged ? await persistPreparation(uploads.snapshot()) : null
     } catch {
       // The preparation error retains this input and offers readback.
       return
@@ -813,7 +849,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     if (endInputsDirty || recognitionState?.phase === 'conflict') {setError('文件选择或输入版本已有变更。请读取当前任务并重新识别，再开始审核。'); return}
     if (endingTasks.current.has(current.id) || recognitionLocked) return
     endingTasks.current.add(current.id); setEndStatus(rows => ({...rows, [current.id]: 'sending'}))
-    const input = {...current, files: structuredClone(files)}
+    const input = {...current, files: structuredClone(files), pending_upload_revision: editingTask ? preparation.current?.peek(current.id)?.preparation_revision ?? undefined : undefined}
     try {
       const next = await adapter.endTask(input)
       if (next.id !== current.id || next.input_revision !== current.input_revision || next.state !== 'completed' || next.completion_reason !== 'no_matching_rules' || !sameSelections(input.files, next.files)) throw new Error('end_task_receipt_mismatch')
@@ -837,6 +873,11 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       if (current.round_id && !sameFrozenInputs(current, next)) throw new Error('frozen_input_mismatch')
       if (progressRegressed(current, next)) throw new Error('regressive_progress')
       const chosen = saveTask(next)
+      if (chosen.pending_upload_revision && chosen.creator.mine && !editingTask && activeTaskId.current === chosen.id) {
+        setStep('upload')
+        void readPreparation(chosen.id, true, chosen)
+        return true
+      }
       const saved = drafts.current.get(chosen.id)
       if (saved?.step === 'match') saved.files = mergeFileIntent(saved.files, structuredClone(chosen.files))
       if (activeTaskId.current === chosen.id && (stepRef.current === 'match' || stepRef.current === 'upload')) setFiles(rows => mergeFileIntent(rows, structuredClone(chosen.files)))
@@ -1050,6 +1091,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   // One card per file: format, name and where it came from; the recognized facts; then the rule or what to do next.
   const matchRow = (row: typeof matchingFiles[number], grouped = false, tone: keyof typeof cardTone = 'ok', selectable = false) => {
     const [badgeVariant, badgeLabel] = matchBadge(row)
+    const position = files.findIndex(file => file.file.id === row.file.id) + 1
     const notices = row.match?.gaps.filter(gap => !isMatchingReason(gap)).map(gap => analysisNotice(gap)).filter((notice): notice is string => Boolean(notice)) ?? []
     return <section key={row.file.id} className={`flex gap-3 rounded-lg p-3.5 ${cardTone[tone]}`}>
             {selectable && <Checkbox className="mt-0.5" aria-label={`送审 ${row.file.original_filename}`} checked={row.selection === 'selected'} disabled={confirmationLocked} onCheckedChange={value => toggle(row.file.id, value === true)}/>}
@@ -1057,6 +1099,11 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
             <div className="flex flex-wrap items-start justify-between gap-3"><div className="flex min-w-0 flex-1 items-start gap-3"><span aria-hidden="true" className="flex size-9 shrink-0 items-center justify-center rounded-md border bg-card"><FileIcon name={row.file.original_filename}/></span><div className="min-w-0 flex-1 space-y-0.5"><div className="flex flex-wrap items-center gap-2"><h3 className="min-w-0 text-sm font-semibold [overflow-wrap:anywhere]">{row.file.original_filename}</h3><Badge variant="outline">{row.file.origin?.available && row.file.origin.provider === 'feishu' ? '飞书云盘' : '本地上传'}</Badge></div>
             {/* Recognized facts appear once recognition has produced them, never as placeholders. */}
             {!matchPending(row) && <p className="text-xs leading-relaxed text-muted-foreground">{matchFields(row).map(([label, value], index) => <span key={label}>{index > 0 && <span aria-hidden="true" className="mx-1.5 text-muted-foreground/60">·</span>}{label}：{value || '—'}</span>)}</p>}</div></div>{/* A group heading already names matched, unmatched, reference and waiting files. */}{!(grouped && ['已匹配', '未匹配', '比对资料', '等待识别'].includes(badgeLabel)) && <Badge variant={badgeVariant}>{badgeLabel}</Badge>}</div>
+            {duplicateTargets.has(row.file.id) && <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span>文件清单第 {position} 份 · {row.file.byte_size.toLocaleString()} 字节{row.file.sha256 && ` · 摘要 ${row.file.sha256.slice(0, 8)}`}</span>
+              {host.browserDownload && <a className="text-primary underline" href={originalUrl({file_id: row.file.file_id, file_version_id: row.file.id})} download aria-label={`下载第 ${position} 份原件`}>下载原件</a>}
+              <Button variant="outline" size="sm" aria-label={`移除第 ${position} 份 ${row.file.original_filename}`} disabled={confirmationLocked} onClick={() => remove(row.file.id, '排除同一零件的同名版本')}>移除此版本</Button>
+            </div>}
             <PrecheckNotes result={precheck.result} fileVersionId={row.file.id}/>
             {sourceMismatches(precheck.result?.statuses, row.file.id).map(fact => {
               // S07 only: the counterpart is associated but names another part. A missing counterpart (S04) never comes here.
@@ -1121,7 +1168,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   // Reviewing the full batch requires a settled decision on each upload.
   const canStartRecognition = surface === 'audit' && !workbench && active.length > 0 && (!task || recognitionDirty) && task?.state !== 'matching' && !canViewResults
   // Why recognition cannot start now.
-  const recognitionHeld = recognitionHold({recognizing, saving: preparingMatchEpoch === draftEpoch.current, preparationPending: !task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'error', needsCurrent: recognitionNeedsCurrent, customer: customerChosen, transferBlocked, uploading: uploadingCount, checking: waiting.length, exceptions: exceptions.length, selected: selected.length})
+  const recognitionHeld = recognitionHold({recognizing, saving: preparingMatchEpoch === draftEpoch.current, preparationPending: preparationPhase === 'error', needsCurrent: recognitionNeedsCurrent, customer: customerChosen, transferBlocked, uploading: uploadingCount, checking: waiting.length, exceptions: exceptions.length, selected: selected.length})
   const uploadStatus = recognizing ? recognitionHeld : canViewResults || !hasUploadWork ? '' : recognitionHeld
   const setPurpose = (id: string, value: string) => setFiles(rows => rows.map(file => file.file.id === id ? {...file, reference_only: value === 'reference' ? true : undefined, preferred_rule_version_id: undefined} : file))
   // Files that do not enter the audit, each with its reason once. Unmatched files are explained in their own confirm-rules section and are not repeated here.
@@ -1229,18 +1276,19 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
           {precheck.result && adapter.precheck && <PrecheckReport adapter={adapter.precheck} taskId={task.id} result={precheck.result}/>}
           <div className="flex flex-wrap items-center gap-2"><Button onClick={newTask}>返回上传新文件<Icon icon={iconArrowRight}/></Button></div>
         </section> : <>
-        {!task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'reading' && <section role="status" aria-label="正在恢复上传准备" className="space-y-4"><h1 className="sr-only">上传准备</h1><ReadSkeleton label="正在恢复上传的文件…" kind="list" rows={3}/></section>}
-        {!task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'saving' && <ReadSkeleton label="正在保存上传准备…" kind="inline"/>}
-        {!task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'error' && <Alert variant="destructive"><AlertTitle>上传准备待确认</AlertTitle><AlertDescription><p>{preparationStatus.message}</p><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => void readPreparation(activeUploadDraftId.current!)}>读取准备记录</Button>{preparationStatus.conflict && <><Button variant="outline" size="sm" onClick={() => {retainDraft(); void readPreparation(activeUploadDraftId.current!, true)}}>载入已保存资料</Button><Button size="sm" onClick={() => {
-          activeUploadDraftId.current = crypto.randomUUID()
-          void persistPreparation(uploads.snapshot()).catch(() => {})
+        {preparationPhase === 'reading' && <section role="status" aria-label="正在恢复上传准备" className="space-y-4"><h1 className="sr-only">上传准备</h1><ReadSkeleton label="正在恢复上传的文件…" kind="list" rows={3}/></section>}
+        {preparationPhase === 'saving' && <ReadSkeleton label="正在保存上传准备…" kind="inline"/>}
+        {preparationPhase === 'error' && <Alert variant="destructive"><AlertTitle>上传准备待确认</AlertTitle><AlertDescription><p>{preparationStatus.message}</p><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => void readPreparation(preparationId!, false, task ?? undefined)}>读取准备记录</Button>{preparationStatus.conflict && <><Button variant="outline" size="sm" onClick={() => {retainDraft(); void readPreparation(preparationId!, true, task ?? undefined)}}>载入已保存资料</Button><Button size="sm" onClick={() => {
+          activeTaskId.current = null; activeUploadDraftId.current = crypto.randomUUID()
+          setTask(null); setStep('upload'); setPreparationStatus({id: null, phase: 'idle', message: ''})
+          taskAddress(null)
         }}>另存为新草稿</Button></>}</div></AlertDescription></Alert>}
-        <fieldset hidden={preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'reading'} disabled={inputLocked || preparingReaudit || foreign} className={preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'reading' ? 'hidden' : 'contents'}>
+        <fieldset hidden={preparationPhase === 'reading'} disabled={inputLocked || preparingReaudit || foreign} className={preparationPhase === 'reading' ? 'hidden' : 'contents'}>
         <input ref={input} disabled={!customerReady || meegoBound || waitingForReauditSource} type="file" className="sr-only" aria-label="选择审核文件" multiple accept={formats.accept} onChange={event => {receive(Array.from(event.target.files || [])); event.target.value = ''}}/>
         {step === 'upload' ? <PageLayout narrow top={stepper} bottom={(uploadStatus || canStartRecognition || canViewResults) && <>
           {(uploadStatus || canStartRecognition || canViewResults) && <div className="flex flex-wrap items-center justify-end gap-3">
             <p role="status" className="mr-auto text-sm text-muted-foreground">{uploadStatus}</p>
-            {canStartRecognition && <Button disabled={recognizing || recognitionNeedsCurrent || Boolean(blocked) || inputLocked || confirmationLocked || meegoBound} onClick={() => void startMatching()}>核对送审范围<Icon icon={iconArrowRight}/></Button>}
+            {canStartRecognition && <Button disabled={recognizing || recognitionNeedsCurrent || Boolean(blocked) || inputLocked || confirmationLocked || meegoBound || preparationPhase === 'saving'} onClick={() => void startMatching()}>核对送审范围<Icon icon={iconArrowRight}/></Button>}
             {canViewResults && <Button onClick={() => setStep('match')}>查看识别结果<Icon icon={iconArrowRight}/></Button>}
           </div>}
         </>}>
@@ -1277,6 +1325,8 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
           <div className="flex flex-wrap items-center justify-between gap-3">{task.state === 'pending_confirm' && templates.length > 0 ? <div className="flex flex-wrap items-center gap-3"><Label htmlFor="rule-template">客户规则</Label><Select value={templateChoice || undefined} disabled={recognitionLocked || confirmationLocked || Boolean(blocked)} onValueChange={chooseTemplate}><SelectTrigger id="rule-template" aria-describedby="rule-template-note" className="w-64 max-w-full"><SelectValue placeholder="按文件自动匹配"/></SelectTrigger><SelectContent>{templates.map(key => <SelectItem key={key} value={key} description={key === lastTemplate() ? '上次使用' : undefined}>{templateName(key, coverageSource?.customers)}</SelectItem>)}</SelectContent></Select><span id="rule-template-note" className="text-xs text-muted-foreground">改选后将按新规则重新识别本批全部文件</span></div> : <span/>}{stepper}</div></> : <div className="flex justify-end">{stepper}</div>}
         </>} bottom={task && <>
                     <>{noMatches && <p className="text-muted-foreground">本批无送审文件。{zeroTargetNote(files)}点击【开始审核】后任务直接完成，不扣费、不生成审核报告。</p>}
+            {waitingForPrecheck && !precheck.error && <p role="status" className="text-muted-foreground">正在核对送审文件…</p>}
+            {precheck.error && <div role="alert" className="flex flex-wrap items-center gap-2"><span>{precheck.error}</span><Button size="sm" variant="outline" onClick={precheck.retry}>重新读取预检</Button></div>}
             {precheckHolds.length > 0 && !recognitionDirty && <p role="status" className="text-destructive">预检发现 {precheckHolds.length} 项阻断（{[...new Set(precheckHolds.map(item => item.title))].join('、')}），请先处理：{precheckHolds[0].action}</p>}
             {task.state === 'pending_confirm' && scope && !recognitionDirty && !noMatches && !scope.target_file_version_ids.length && !matchingFiles.some(row => row.match?.state === 'failed') && <p role="status" className="text-muted-foreground">没有可接收的待审文件。请先处理排除原因，再核对审核依据。</p>}
             {(noMatches ? endInputsDirty : recognitionDirty) && <div className="flex flex-wrap items-center gap-3"><p role="status" className="text-muted-foreground">文件或规则选择已有变更，请重新识别后再开始审核。</p><Button variant="outline" size="sm" disabled={recognitionLocked || Boolean(blocked)} onClick={() => void startMatching()}>重新识别</Button></div>}
@@ -1286,7 +1336,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
               // Deep mode is part of the start decision, so it sits with it; it does not change the points, so it stays apart from them.
               const control = deepModeControl(task, deepSaving === task.id || confirmationLocked)
               return <div className="flex items-center gap-2 border-l pl-3"><Label htmlFor="deep-mode">{deepModeTitle}</Label><Tooltip><TooltipTrigger asChild><span><Switch id="deep-mode" aria-describedby="deep-mode-description" checked={task.deep_mode} disabled={control.disabled} onCheckedChange={value => void changeDeepMode(task, value)}/></span></TooltipTrigger><TooltipContent className="max-w-80">{deepModeDescription}</TooltipContent></Tooltip><span id="deep-mode-description" className="sr-only">{deepModeDescription}</span>{control.reason && <span role="status" className="text-xs text-muted-foreground">{control.reason}</span>}{deepError?.taskId === task.id && <span role="alert" className="text-xs text-destructive">{deepError.message}</span>}</div>
-            })()}</div>{noMatches ? <Button disabled={Boolean(endStatus[task.id]) || endInputsDirty || !task.customer_preference} onClick={() => void endTask(task)}>{endStatus[task.id] === 'sending' ? '正在提交…' : '开始审核'}<Icon icon={iconArrowRight}/></Button> : <div className="flex flex-wrap gap-2">{confirmation && ['unknown', 'reading'].includes(confirmation.phase) && <Button variant="outline" disabled={confirmation.phase === 'reading'} onClick={() => void acceptance.reconcile(task)}>{confirmation.phase === 'reading' ? '正在读取提交结果…' : '读取提交结果'}</Button>}{task.estimated_points != null && <Tooltip><TooltipTrigger asChild><span tabIndex={0} className="self-center text-sm tabular-nums text-muted-foreground underline decoration-dotted underline-offset-4">预计 {task.estimated_points} 点</span></TooltipTrigger><TooltipContent className="max-w-80">飞书通用AI点数{pointsBasis(task)}</TooltipContent></Tooltip>}<Button disabled={!canConfirm || precheckHolds.length > 0} onClick={() => confirm(task)}>{confirmation?.phase === 'sending' ? '正在确认…' : '开始审核'}<Icon icon={iconArrowRight}/></Button></div>}</div>
+            })()}</div>{noMatches ? <Button disabled={Boolean(endStatus[task.id]) || endInputsDirty || !task.customer_preference} onClick={() => void endTask(task)}>{endStatus[task.id] === 'sending' ? '正在提交…' : '开始审核'}<Icon icon={iconArrowRight}/></Button> : <div className="flex flex-wrap gap-2">{confirmation && ['unknown', 'reading'].includes(confirmation.phase) && <Button variant="outline" disabled={confirmation.phase === 'reading'} onClick={() => void acceptance.reconcile(task)}>{confirmation.phase === 'reading' ? '正在读取提交结果…' : '读取提交结果'}</Button>}{!recognitionDirty && task.estimated_points != null && <Tooltip><TooltipTrigger asChild><span tabIndex={0} className="self-center text-sm tabular-nums text-muted-foreground underline decoration-dotted underline-offset-4">预计 {task.estimated_points} 点</span></TooltipTrigger><TooltipContent className="max-w-80">飞书通用AI点数{pointsBasis(task)}</TooltipContent></Tooltip>}<Button disabled={!canConfirm || waitingForPrecheck || precheckHolds.length > 0} onClick={() => confirm(task)}>{confirmation?.phase === 'sending' ? '正在确认…' : '开始审核'}<Icon icon={iconArrowRight}/></Button></div>}</div>
           </>
         </>}>
         {notices}
@@ -1297,7 +1347,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
             {matchSections.map(section => <section key={section.key} aria-label={section.title} className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="flex items-center gap-2 text-xs font-semibold"><span aria-hidden="true" className={`size-2 rounded-full bg-current ${section.tone}`}/>{section.title} · {section.rows.length} 份{section.note && <span className="font-normal text-muted-foreground"> · {section.note}</span>}</h2>
                 {section.selectable ? <label className="flex items-center gap-1.5 text-xs text-foreground"><Checkbox aria-label={`全选${section.title}`} disabled={confirmationLocked} checked={section.rows.every(row => row.selection === 'selected') ? true : section.rows.some(row => row.selection === 'selected') ? 'indeterminate' : false} onCheckedChange={value => section.rows.forEach(row => toggle(row.file.id, value === true))}/>全选</label>
-                  : (section.key === 'block' || section.key === 'handle' && section.rows.length > 1) && <Button variant="outline" size="sm" disabled={confirmationLocked} onClick={() => section.rows.forEach(row => remove(row.file.id))}>全部移除</Button>}</div>
+                  : (section.key === 'block' && !duplicateTargets.size || section.key === 'handle' && section.rows.length > 1) && <Button variant="outline" size="sm" disabled={confirmationLocked} onClick={() => section.rows.forEach(row => remove(row.file.id))}>全部移除</Button>}</div>
               {(section.key === 'handle' || section.key === 'unmatched' ? sameReasonBatches(section.rows) : section.rows.map(row => [row])).map(batch => batch.length > 1 ? <section key={batch[0].file.id} className="space-y-2">
             <MatchingFeedback gaps={batch[0].match!.gaps} onCheck={() => setStep('upload')} onRules={rules ? () => showSurface('requirements') : undefined} onTemplates={openTemplates}/>
             <ul aria-label="同一原因的文件" className="divide-y rounded-lg bg-card">{batch.map(row => <li key={row.file.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-2"><h3 className="min-w-0 flex-1 basis-64 font-medium"><FileName name={row.file.original_filename}/></h3><dl className="flex flex-wrap gap-x-4 gap-y-1 text-xs">{matchFields(row).filter(([, value]) => value).map(([label, value]) => <div className="flex min-w-0 gap-1.5" key={label}><dt className="text-muted-foreground">{label}</dt><dd className="break-words">{value}</dd></div>)}</dl>{ruleChoiceButton(row)}<Button variant="ghost" size="sm" onClick={() => remove(row.file.id)}>移除</Button>{ruleChoiceOpen(row) && <div className="basis-full pt-2">{ruleChoice(row)}</div>}</li>)}</ul>
@@ -1305,7 +1355,6 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
             </section>)}
           </div>}
           {precheck.result && adapter.precheck && !recognitionDirty && <PrecheckReport adapter={adapter.precheck} taskId={task.id} result={precheck.result}/>}
-          {precheck.error && <p className="text-xs text-muted-foreground">{precheck.error}</p>}
           {removedList}
         </>}
         </PageLayout>}

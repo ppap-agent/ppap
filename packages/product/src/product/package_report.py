@@ -164,6 +164,14 @@ def _absent_types(registered: RegisteredCustomer | None, type_codes: dict[str, s
     return {"version": registered.type_set.version, "types": [{"code": code, "name": _type_name(registered, code)} for code in registered.type_set.types if code not in present]}
 
 
+def _excluded_file(item: dict) -> dict:
+    """Only a frozen file version proves receipt. A request id alone can precede any transfer."""
+    stage = item.get("stage")
+    if stage not in ("selection", "transfer", "receipt"):
+        stage = "uploaded" if item.get("file_version_id") else "unknown"
+    return {"name": str(item.get("name") or ""), "reason": str(item.get("reason") or ""), "stage": stage}
+
+
 def build_package_input(
     *,
     round: dict,
@@ -343,8 +351,7 @@ def build_package_input(
         "counts": {"findings": len(findings), "fixes": fixes, "missing": len(missing_rows), "checks": len(sheet.checks)},
         "missing": {
             "documents": [{"number": row.number, "problem": row.problem, "fix": row.fix} for row in missing_rows],
-            "not_submitted": [{"name": str(item.get("name") or ""), "reason": str(item.get("reason") or "")} for item in excluded_files]
-            + [{"name": names[fid], "reason": REFERENCE_REASON} for fid in references],
+            "not_submitted": [_excluded_file(item) for item in excluded_files] + [{"name": names[fid], "stage": "uploaded", "reason": REFERENCE_REASON} for fid in references],
             "no_result": no_result,
             "absent_types": _absent_types(registered, type_codes),
             "pending": pending,
