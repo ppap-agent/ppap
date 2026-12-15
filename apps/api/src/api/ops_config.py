@@ -241,6 +241,9 @@ def revision_entries(conn, settings: Settings, tenant_key: str | None) -> list[d
                 items.append({"type": "value", "name": name, "label": item.label, "group": item.group, "kind": item.kind, "before": change["before"], "after": change["after"]})
         if tenant_key is not None:
             items = [entry for entry in items if tenant_key in (*entry.get("opened", ()), *entry.get("closed", ()), entry.get("tenant_key"))]
+            # On an enterprise's page an admission change shows that enterprise alone, not every one it opened or closed.
+            own = {"opened", "closed"}
+            items = [{**entry, **{side: [key for key in entry[side] if key == tenant_key] for side in own}} if entry["type"] == "admission" else entry for entry in items]
             if not items:
                 continue
         public = found.public()
