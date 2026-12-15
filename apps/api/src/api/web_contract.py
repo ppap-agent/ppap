@@ -1800,6 +1800,11 @@ class OpsRunningItem(TypedDict):
     # The entrance of an audit: accepted as a Feishu Project submission, or any other; None for other work.
     channel: Literal["meego", "other"] | None
     files: list[str]
+    # Whether the enterprise is on record here (it has an enterprise page); work of one this version does not know is
+    # still listed, by its internal identifier.
+    known: bool
+    # What tells apart an enterprise without a Feishu name, as on the other back-office pages.
+    hint: str | None
 
 
 class OpsRunning(TypedDict):

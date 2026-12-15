@@ -140,14 +140,14 @@ export function TenantKey({tenant}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>
   return <Identifiers label={`${tenantName(tenant)}的飞书企业标识`} rows={[{name: '飞书企业标识', value: tenant.tenant_key}]}/>
 }
 
-/** The enterprise's Feishu name, or that none was found, linking to its usage. */
-/** What tells apart enterprises without a Feishu name: who signed in from it, else the end of its identifier. */
+/** What tells apart enterprises without a Feishu name: a space it pays for or who signed in from it, else the end of its identifier. */
 export const unnamedHint = (key: string, hint?: string | null) => hint || `标识尾号 ${key.slice(-4)}`
 
-export function TenantName({tenant, href, hint}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>; href: string; hint?: string | null}) {
+/** The enterprise's Feishu name, or that none was found, linking to its page when it has one. */
+export function TenantName({tenant, href, hint}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>; href?: string; hint?: string | null}) {
   const name = tenantName(tenant)
   return <span className="inline-flex min-w-0 flex-wrap items-center gap-0.5">
-    <a href={href} title={name} className="min-w-0 truncate text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go(href)}}}>{name}</a>
+    {href ? <a href={href} title={name} className="min-w-0 truncate text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go(href)}}}>{name}</a> : <span title={name} className="min-w-0 truncate">{name}</span>}
     <TenantKey tenant={tenant}/>
     {!tenant.name && <span className="text-xs text-muted-foreground">{unnamedHint(tenant.tenant_key, hint)}</span>}
   </span>

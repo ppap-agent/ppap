@@ -5028,6 +5028,8 @@ export interface components {
             deep_mode: boolean;
             /** Files */
             files: string[];
+            /** Hint */
+            hint: string | null;
             /** Id */
             id: string;
             /** Initiator */
@@ -5037,6 +5039,8 @@ export interface components {
              * @enum {string}
              */
             kind: "audit" | "file_validation" | "file_analysis" | "other";
+            /** Known */
+            known: boolean;
             /** Name */
             name: string | null;
             /**

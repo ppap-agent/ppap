@@ -234,7 +234,8 @@ def register_ops_routes(app: FastAPI, store: Any, settings: Settings, session_of
             return refused
         current = await asyncio.to_thread(store.operator_running)
         found = await asyncio.to_thread(names, sorted({item["tenant_key"] for item in current["items"]}))
-        items = [{**item, "name": found.get(item["tenant_key"])} for item in current["items"]]
+        hints = await asyncio.to_thread(names.hints, {key: name for key, name in found.items() if any(item["known"] and item["tenant_key"] == key for item in current["items"])})
+        items = [{**item, "name": found.get(item["tenant_key"]), "hint": hints.get(item["tenant_key"])} for item in current["items"]]
         return JSONResponse({"as_of": current["as_of"], "timezone": "Asia/Shanghai", "items": items})
 
     @app.get("/ops/usage/{tenant_key}", response_model=wc.OpsTenantUsageDetail)

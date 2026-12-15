@@ -46,7 +46,7 @@ function failureText(failure: Failure): ReactNode {
   const fields = (failure.fields || []).map(name => fieldNames[name] || name).join('、')
   switch (failure.code) {
     case 'reauthentication_required': return '修改企业模型要在 30 分钟内登录过。请重新登录后再保存；填过的内容，重新登录后要重新填写。'
-    case 'tenant_work_unfinished': return <>这家企业还有已受理还没处理完的审核和文件检查 {failure.unfinished ?? 0} 项，现在改会让它们失败，这次没有保存。等它们处理完再改（<Running/>）。</>
+    case 'tenant_work_unfinished': return <>这家企业还有已受理还没处理完的审核、文件检查和资料识别 {failure.unfinished ?? 0} 项，现在改会让它们失败，这次没有保存。等它们处理完再改（<Running/>）。</>
     case 'tenant_model_unchanged': return '和当前设置相同，没有需要保存的改动。'
     case 'tenant_model_key_required': return '请填写密钥：新设或换端点时都要重新填写。'
     case 'model_endpoint_not_allowed': return '这个端点不在模型端点白名单里。'

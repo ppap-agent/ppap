@@ -130,7 +130,7 @@ function TenantSettings({settings, onDenied, onChanged}: {settings: Settings; on
 function AdmissionDialog({name, tenantKey, open, revision, current, unfinished, onClose, onSaved}: {name: string; tenantKey: string; open: boolean; revision: number; current: string[]; unfinished: Settings['unfinished']; onClose: () => void; onSaved: (saved: Saved) => void}) {
   const {busy, failure, save} = useSave(onSaved)
   const next = open ? [...current.filter(key => key !== tenantKey), tenantKey] : current.filter(key => key !== tenantKey)
-  const left = [['已受理还没处理完的审核和文件检查', unfinished.work, '项'], ['飞书项目里没结束的提交', unfinished.submissions, '项'], ['没完成的写回', unfinished.writebacks, '项'], ['待发的通知', unfinished.notifications, '条']] as const
+  const left = [['已受理还没处理完的审核、文件检查和资料识别', unfinished.work, '项'], ['飞书项目里没结束的提交', unfinished.submissions, '项'], ['没完成的写回', unfinished.writebacks, '项'], ['待发的通知', unfinished.notifications, '条']] as const
   const pending = left.filter(([, count]) => count > 0)
   return <Dialog open onOpenChange={value => {if (!value && !busy) onClose()}}>
     <DialogContent>

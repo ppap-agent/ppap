@@ -446,7 +446,7 @@ export function OpsConfig({onDenied}: {onDenied: () => void}) {
       {/* Intake and what the services loaded stay in view on every tab: a model change waits on both. */}
       <section aria-label="受理" className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-md bg-muted px-3.5 py-3 text-sm">
         {data.intake.paused ? <Badge variant="warning">已暂停受理</Badge> : <Badge variant="success">正常受理</Badge>}
-        <span>已受理还没处理完的审核和文件检查 <span className="font-medium tabular-nums">{data.intake.unfinished}</span> 项{data.intake.unfinished > 0 && <> · <a href="/ops/running" className="text-primary hover:underline" onClick={goTo('/ops/running')}>查看进行中</a></>}</span>
+        <span>已受理还没处理完的审核、文件检查和资料识别 <span className="font-medium tabular-nums">{data.intake.unfinished}</span> 项{data.intake.unfinished > 0 && <> · <a href="/ops/running" className="text-primary hover:underline" onClick={goTo('/ops/running')}>查看进行中</a></>}</span>
         <span>{live.length ? <>各服务 <span className="font-medium tabular-nums">{loaded} / {live.length}</span> 已加载当前修订</> : '还没有服务上报'} · <a href="?tab=deploy" className="text-primary hover:underline" onClick={showServices}>查看各服务</a></span>
         {revision && <Button size="sm" variant="outline" className="ml-auto" onClick={() => setIntake({paused: data.intake.paused, revision: revision.id})}>{data.intake.paused ? '恢复受理' : '暂停受理'}</Button>}
         <p className="basis-full text-xs text-muted-foreground">改平台模型的端点、模型或推理强度前先暂停受理，等没处理完的变成 0；改完、各服务加载后再恢复。企业自带模型不用暂停受理。</p>

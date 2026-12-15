@@ -55,7 +55,7 @@ export function OpsRunning({onDenied}: {onDenied: () => void}) {
         <TableHead className="min-w-44">企业</TableHead><TableHead className="min-w-64">内容</TableHead><TableHead>发起人</TableHead><TableHead>入口</TableHead><TableHead>状态</TableHead><TableHead>受理时间</TableHead><TableHead className="text-right">已过</TableHead>
       </TableRow></TableHeader>
       <TableBody>{data.items.map(item => <TableRow key={item.id}>
-        <TableCell lead className="max-w-56 align-top whitespace-normal"><TenantName tenant={item} href={tenantAddress(item.tenant_key)}/></TableCell>
+        <TableCell lead className="max-w-56 align-top whitespace-normal"><TenantName tenant={item} hint={item.hint} href={item.known ? tenantAddress(item.tenant_key) : undefined}/></TableCell>
         <TableCell label="内容" className="max-w-96 align-top whitespace-normal">
           <span className="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">{kinds[item.kind]}{item.deep_mode && <Badge variant="secondary">深度模式</Badge>}</span>
           <Files files={item.files}/>

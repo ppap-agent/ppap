@@ -24,7 +24,8 @@ def operator_running(conn, app_id: str | None, as_of: datetime) -> dict:
                COALESCE((SELECT array_agg(fv.original_filename ORDER BY fv.original_filename) FROM product.round_inputs i
                          JOIN product.file_versions fv ON fv.id = i.file_version_id WHERE i.round_id = w.round_id AND i.role = 'target'),
                         (SELECT ARRAY[fv.original_filename] FROM product.file_versions fv WHERE fv.id = w.file_version_id AND fv.tenant_id = w.tenant_id),
-                        '{}')
+                        '{}'),
+               t.external_key IS NOT NULL
         FROM work w LEFT JOIN product.tenants t ON t.id = w.tenant_id
         -- The person as the enterprise names them: their Feishu identity under this app first, else any other there,
         -- such as the Feishu Project member who submitted the audit (#388).
@@ -46,6 +47,7 @@ def operator_running(conn, app_id: str | None, as_of: datetime) -> dict:
             "initiator": row[6],
             "channel": row[7],
             "files": list(row[8]),
+            "known": row[9],
         }
         for row in rows
     ]

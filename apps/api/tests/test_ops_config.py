@@ -436,6 +436,11 @@ def test_feishu_project_work_names_its_member_and_entrance_and_nameless_work_sti
     assert (items[recognition]["kind"], items[recognition]["initiator"], items[recognition]["channel"], items[recognition]["files"]) == ("file_analysis", "发起人信息不可用", None, ["控制计划.xlsx"])
     assert (items[stray]["kind"], items[stray]["tenant_key"], items[stray]["initiator"], items[stray]["files"]) == ("other", unknown, "发起人信息不可用", [])
     assert client.get("/ops/config").json()["intake"]["unfinished"] == len(items) == 3
+    # An enterprise without a name is told apart as on its own page, which the row links to; one not on record is
+    # listed by its identifier, with no page to link to.
+    page = client.get("/ops/tenants/isolated-dev-a").json()
+    assert (items[submitted]["known"], items[submitted]["name"], items[submitted]["hint"]) == (True, page["name"], page["hint"]) and page["hint"]
+    assert (items[stray]["known"], items[stray]["hint"]) == (False, None)
 
 
 def test_a_model_switch_waits_for_paused_intake_no_open_work_and_current_instances(ops):
