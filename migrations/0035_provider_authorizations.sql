@@ -34,6 +34,7 @@ FROM product.sessions s
 JOIN product.tenants t ON t.id=s.tenant_id
 JOIN product.identities i ON i.user_id=s.user_id AND i.provider=t.provider AND i.tenant_key=t.external_key
 WHERE s.provider_authorization_id IS NULL AND s.revoked_at IS NULL
+AND NOT EXISTS (SELECT FROM product.schema_migrations WHERE version='0035_provider_authorizations.sql')
 AND 1=(SELECT count(*) FROM product.identities j WHERE j.user_id=s.user_id AND j.provider=t.provider AND j.tenant_key=t.external_key);
 
 INSERT INTO product.provider_authorizations(user_id, tenant_id, provider, app_id, subject,
@@ -73,7 +74,9 @@ FROM product.mcp_grants g
 WHERE g.user_id=a.user_id AND g.tenant_id=a.tenant_id AND g.provider=a.provider
 AND g.app_id=a.app_id AND g.subject=a.subject AND g.refresh_token=a.refresh_token
 AND a.refresh_token<>'' AND g.provider_refresh_state<>'ready';
-UPDATE product.sessions SET revoked_at=now() WHERE provider_authorization_id IS NULL AND revoked_at IS NULL;
+-- Later Feishu Project sessions intentionally have no browser authorization.
+UPDATE product.sessions SET revoked_at=now() WHERE provider_authorization_id IS NULL AND revoked_at IS NULL
+AND NOT EXISTS (SELECT FROM product.schema_migrations WHERE version='0035_provider_authorizations.sql');
 UPDATE product.mcp_grants SET revoked_at=now() WHERE provider_authorization_id IS NULL AND revoked_at IS NULL;
 -- No credential copies stay outside provider_authorizations; 0088 drops these columns.
 UPDATE product.sessions SET access_token=NULL, refresh_token=NULL, access_expires_at=NULL, refresh_expires_at=NULL;

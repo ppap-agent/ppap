@@ -2,7 +2,7 @@ import { Button, Spin, Typography } from '@douyinfe/semi-ui';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { itemPath, workItem, type Item } from '../../shared/host';
-import { call, explain, lostAccess, PpapError, refused, say, startSession } from '../../shared/ppap';
+import { call, lostAccess, PpapError, refused, say, startSession } from '../../shared/ppap';
 import { AuditDetails } from './Items';
 import { Frame, Head, type Layout } from './Frame';
 import Submit from './Submit';
@@ -218,7 +218,7 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
 
   const { summary } = screen;
   if (at === 'reader') {
-    const shown = view(summary, { reason: explain });
+    const shown = view(summary);
     if (!shown.tag || !readerRound || summary.round?.id !== readerRound || behind)
       return <p role="alert">无法确认本轮结果，请关闭后在工作项中刷新。</p>;
     return <Frame at={at}>

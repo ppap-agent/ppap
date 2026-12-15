@@ -3224,7 +3224,6 @@ class UsageAcceptanceTests(AuditDatabaseCase):
         first, second = self.checked_upload("入口核对.xlsx"), self.checked_upload("另一份.pdf")
         rule_id = self.install_release("L08")["L08"]["id"]
         accepted = self.accepted({first.id: rule_id, second.id: rule_id})
-        approval, submission = str(uuid.uuid4()), str(uuid.uuid4())
         with connect(self.settings, "migrator") as conn:
             conn.execute(
                 """INSERT INTO product.usage_events (id, tenant_id, user_id, ai_item_id, consumed_points, is_free_trial, external_status)
@@ -3233,15 +3232,10 @@ class UsageAcceptanceTests(AuditDatabaseCase):
             )
             # The round came in from Feishu Project: a submission was accepted as it.
             conn.execute(
-                """INSERT INTO product.meego_approvals (id, tenant_id, plugin_id, meego_tenant_key, project_key, scope, approved_by)
-                VALUES (%s, %s, 'plugin', 'meego-tenant', 'space', 'space', %s)""",
-                (approval, self.alice.tenant_id, self.alice.user_id),
-            )
-            conn.execute(
                 """INSERT INTO product.meego_submissions (id, tenant_id, draft_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref,
-                    input_revision, confirmation_basis_digest, target_count, state, approval_id, round_id, closed_at)
-                VALUES (%s, %s, %s, %s, 'plugin', 'meego-tenant', 'user', 'work-item', 1, 'digest', 2, 'accepted', %s, %s, now())""",
-                (submission, self.alice.tenant_id, accepted["source_draft_id"], self.alice.user_id, approval, accepted["id"]),
+                    input_revision, confirmation_basis_digest, target_count, state, round_id, closed_at)
+                VALUES (%s, %s, %s, %s, 'plugin', 'meego-tenant', 'user', 'work-item', 1, 'digest', 2, 'accepted', %s, now())""",
+                (str(uuid.uuid4()), self.alice.tenant_id, accepted["source_draft_id"], self.alice.user_id, accepted["id"]),
             )
             conn.execute(
                 """INSERT INTO product.trial_cutover_baselines (provider, tenant_key, ai_item_id, consumed_points, source, recorded_at)

@@ -2,9 +2,7 @@
 
 Accepting and finishing an audit each queue a writeback in the same transaction. An attachment or configuration
 change queues a check of the latest audit. The API reads Feishu Project before writing and keeps each step's
-receipt. It tries the points approver and other verified administrators in order. An administrator with write
-access can resume a writeback from the approval plan. The result job keeps the frozen opinion for display and
-retries.
+receipt. It retries temporary failures with backoff and uses administrators verified by the space configuration.
 """
 
 from __future__ import annotations
@@ -23,14 +21,9 @@ OPEN = "open"
 RESULT = "result"
 MATERIALS = "materials"
 PHASES = (OPEN, RESULT, MATERIALS)
-# Every writer refused: tried again a few times (their rights may change) before the writeback waits for a space
-# administrator to open the approval plan.
-RETRIES = 4
-# Feishu Project not answering, or an outcome not known, says nothing about anyone's rights: tried again, never more
-# than this far apart, until it answers. Nobody has to open anything for that.
+# Retry missing write access as well as transient failures, even when no plugin page is open.
 LONGEST_WAIT = timedelta(hours=1)
 MAX_WRITERS = 8
-_FOREVER = "infinity"
 _TARGET = "w.provider = 'meego' AND w.object_kind = 'work_item'"
 _KNOWN_PHASE = f"payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')"
 
@@ -222,33 +215,26 @@ def finish(store, claimed: dict, result: dict) -> None:
     """
     state, attempt = result["state"], claimed["attempt"]
     status = {"written": "succeeded", "not_writable": "cancelled", "failed": "failed"}.get(state, "queued")
-    lease: timedelta | str | None = None
-    payload: dict = {}
+    lease = None
     # Waiting for another writer of the work item is not a failed attempt.
     uncounted = 0
     if state == "retry":
         lease, uncounted = timedelta(seconds=30), 1
-    elif state == "waiting_writer" and attempt <= RETRIES:
-        lease = timedelta(minutes=2**attempt)
-    elif state == "waiting_writer":
-        # Every writer is still refused: the next space administrator to open the approval plan sets it off again, as them.
-        lease = _FOREVER
-        payload = {"preferred": None}
     elif status == "queued":
         lease = min(timedelta(minutes=2 ** min(attempt, 6)), LONGEST_WAIT)
     with store._conn() as conn, conn.transaction():
         ended = conn.execute(
-            f"""UPDATE engine.jobs SET status = %s, result = %s, payload = payload || %s, lease_owner = NULL, updated_at = now(), attempt = attempt - %s,
-               lease_until = {"'infinity'" if lease == _FOREVER else "now() + %s" if lease else "NULL"}
+            f"""UPDATE engine.jobs SET status = %s, result = %s, lease_owner = NULL, updated_at = now(), attempt = attempt - %s,
+               lease_until = now() + %s::interval
                WHERE id = %s AND kind = '{KIND}' AND lease_owner = %s AND status = 'leased' RETURNING 1""",
-            (status, Jsonb(result), Jsonb(payload), uncounted, *([lease] if lease and lease != _FOREVER else []), claimed["id"], claimed["worker"]),
+            (status, Jsonb(result), uncounted, lease, claimed["id"], claimed["worker"]),
         ).fetchone()
         if ended is not None:
             # Feishu Project told of a change while this one ran, maybe after it read the work item: it is set off
             # again from the start, as a change told of now would be (``queue_void``).
             conn.execute(
                 f"""UPDATE engine.jobs SET status = 'queued', result = '{{"state":"queued","reason":null}}'::jsonb, attempt = 0, lease_until = NULL, updated_at = now(),
-                   payload = (CASE WHEN payload->>'phase' = '{MATERIALS}' THEN payload - 'steps' ELSE payload END) - 'again' - 'preferred'
+                   payload = (CASE WHEN payload->>'phase' = '{MATERIALS}' THEN payload - 'steps' ELSE payload END) - 'again'
                    WHERE id = %s AND kind = '{KIND}' AND payload ? 'again'""",
                 (claimed["id"],),
             )
@@ -265,29 +251,26 @@ def _superseded(job: str, round: str) -> str:
                               OR (kr.id = {round}.id AND {phase} = '{RESULT}' AND k.updated_at > {job}.updated_at)))"""
 
 
-def nudge_space(store, tenant_id: str, plugin_id: str, meego_tenant_key: str, project_key: str, user_key: str) -> int:
-    """A space administrator opened the approval plan: what waits to be written in that space is tried now, as them
-    first. So is what Feishu Project refused as a request, from the step it stopped at, unless a later writeback of
-    the work item stands for it (``_superseded``): what made it refuse (a field, an option) may have been put right."""
-    space = f"""j.tenant_id = %s AND j.kind = '{KIND}' AND {_KNOWN_PHASE} AND split_part(j.payload->>'object_ref', '/', 1) = %s
-                AND EXISTS (SELECT 1 FROM product.meego_submissions s WHERE s.round_id = (j.payload->>'round_id')::uuid AND s.state = 'accepted'
-                            AND s.plugin_id = %s AND s.meego_tenant_key = %s)"""
+def record_admin(store, space, user_id: str, user_key: str) -> None:
+    """Refresh a writer verified by Feishu and resume recoverable deliveries for this installation only."""
     with store._conn() as conn, conn.transaction():
-        rows = conn.execute(
-            f"""UPDATE engine.jobs j SET lease_until = NULL, payload = j.payload || %s, updated_at = now()
-               WHERE {space} AND j.status = 'queued' AND j.lease_until IS NOT NULL
-               RETURNING j.id""",
-            (Jsonb({"preferred": user_key}), tenant_id, project_key, plugin_id, meego_tenant_key),
-        ).fetchall()
-        # Its result stays as it was until it is taken up, so the plan still says why it stopped.
-        rows += conn.execute(
-            f"""UPDATE engine.jobs j SET status = 'queued', attempt = 0, lease_until = NULL, payload = j.payload || %s, updated_at = now()
-               FROM product.audit_rounds r
-               WHERE r.id = (j.payload->>'round_id')::uuid AND {space} AND j.status = 'failed' AND NOT {_superseded("j", "r")}
-               RETURNING j.id""",
-            (Jsonb({"preferred": user_key}), tenant_id, project_key, plugin_id, meego_tenant_key),
-        ).fetchall()
-    return len(rows)
+        conn.execute(
+            """INSERT INTO product.meego_space_admins (tenant_id, plugin_id, meego_tenant_key, project_key, user_key, user_id)
+               VALUES (%s, %s, %s, %s, %s, %s)
+               ON CONFLICT (tenant_id, plugin_id, meego_tenant_key, project_key, user_key)
+               DO UPDATE SET user_id = EXCLUDED.user_id, verified_at = now()""",
+            (*space.key, user_key, user_id),
+        )
+        conn.execute(
+            f"""UPDATE engine.jobs j SET status='queued', lease_until=NULL, updated_at=now()
+                FROM product.meego_submissions s JOIN product.audit_rounds r ON r.id=s.round_id
+                WHERE j.tenant_id=s.tenant_id AND j.kind='{KIND}' AND s.state='accepted'
+                  AND j.payload->>'round_id'=s.round_id::text AND j.payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')
+                  AND s.tenant_id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND split_part(s.object_ref,'/',1)=%s
+                  AND ((j.status='queued' AND j.result->>'state'='waiting_writer' AND j.lease_until IS NOT NULL)
+                    OR (j.status='failed' AND NOT {_superseded("j", "r")}))""",
+            space.key,
+        )
 
 
 def close_open(store, round_id: str) -> dict:
@@ -300,12 +283,6 @@ def close_open(store, round_id: str) -> dict:
         )
         row = conn.execute("SELECT payload FROM engine.jobs WHERE id = %s AND kind = %s", (job_id(round_id, OPEN), KIND)).fetchone()
     return row[0] if row else {}
-
-
-def stored_opinion(conn, round_id: str) -> dict | None:
-    """Only the frozen opinion delivered by this round."""
-    row = conn.execute("SELECT payload->'opinion' FROM engine.jobs WHERE id = %s AND kind = %s", (job_id(round_id, RESULT), KIND)).fetchone()
-    return row[0] if row and isinstance(row[0], dict) else None
 
 
 def kept_items(conn, round_id: str) -> tuple[dict, int] | None:
@@ -344,78 +321,25 @@ def jobs_of(conn, round_id: str) -> dict[str, dict | None]:
     """The round's writebacks as they stand, by phase: status, payload (without the kept items) and result, or None when
     there is none."""
     ids = {job_id(round_id, phase): phase for phase in PHASES}
-    rows = conn.execute("SELECT id::text, status, payload - 'sheet', result FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = %s", (list(ids), KIND)).fetchall()
+    rows = conn.execute("SELECT id::text, status, payload - 'sheet', result, payload ? 'sheet' FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = %s", (list(ids), KIND)).fetchall()
     found: dict[str, dict | None] = dict.fromkeys(ids.values())
     for row in rows:
-        found[ids[row[0]]] = {"status": row[1], "payload": row[2] or {}, "result": row[3] or {}}
+        found[ids[row[0]]] = {"status": row[1], "payload": row[2] or {}, "result": row[3] or {}, "has_sheet": row[4]}
     return found
 
 
-def _step(job: dict | None, step: str) -> str | None:
-    return (((job or {}).get("payload") or {}).get("steps") or {}).get(step, {}).get("state")
-
-
-def conclusion_standing(conn, round_id: str, finished: bool, basis: str) -> dict:
-    """Report which conclusion and checks were delivered, and whether the current basis was already cleared."""
-    jobs = jobs_of(conn, round_id)
-    opened, result, materials = jobs[OPEN], jobs[RESULT], jobs[MATERIALS]
-    established = _step(opened, "clear") in {"written", "unchanged", "kept"} or _step(result, "conclusion") in {"written", "unchanged", "kept", "withheld"}
-    read = (((result or {}).get("payload") or {}).get("steps") or {}).get("materials") or {}
-    cleared = (materials is not None and materials["payload"].get("cleared") == basis) or (_step(result, "conclusion") == "withheld" and read.get("basis") == basis)
-    settled = finished and (stored_opinion(conn, round_id) is not None or (result is not None and result["status"] in {"succeeded", "cancelled", "failed"}))
+def conclusion_standing(result: dict | None, finished: bool) -> dict:
+    """The frozen result and the receipt determining access to its checks."""
     payload = (result or {}).get("payload") or {}
+    settled = finished and (isinstance(payload.get("opinion"), dict) or (result is not None and result["status"] in {"succeeded", "cancelled", "failed"}))
     checks = payload.get("steps", {}).get("checks", {})
     return {
-        "established": established,
-        "cleared_for_current": cleared,
         "settled": settled,
         "checks_written": checks.get("state") in {"written", "unchanged"},
         "checks_notice_field": checks.get("notice_field"),
         "checks_digest": checks.get("digest"),
         "delivery_outputs": payload.get("delivery", {}).get("outputs"),
     }
-
-
-# A waiting writeback goes first as whoever opens the approval plan; a refused one is tried again then (``nudge_space``).
-_REASON_WAITING = "打开过本页的空间管理员都不能修改这个工作项，请有修改权限的空间管理员打开本页。"
-_REASON_RETRIED = "，打开本页时会再试一次。"
-
-
-def unfinished(store, space, limit: int = 50) -> list[dict]:
-    """What waits to be written to the space's work items, or stopped because Feishu Project refused the request.
-
-    One that failed is listed until a later writeback of the work item stands for it (``_superseded``), also while it
-    is queued to be tried again (``nudge_space``). Newest first."""
-    with store._conn() as conn, conn.cursor(row_factory=dict_row) as cur:
-        rounds = work_item_rounds("r.tenant_id", "s.meego_tenant_key", "w.object_ref")
-        cur.execute(
-            f"""SELECT j.status, j.result, j.payload->>'object_ref' AS object_ref, s.work_item_name,
-                       (SELECT COUNT(*) FROM {rounds} AND (p.created_at, p.id) <= (r.created_at, r.id)) AS number
-                FROM engine.jobs j
-                JOIN product.audit_rounds r ON r.id = (j.payload->>'round_id')::uuid
-                JOIN product.round_writeback_targets w ON w.round_id = r.id AND {_TARGET}
-                JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted'
-                WHERE j.kind = '{KIND}' AND {_KNOWN_PHASE} AND j.tenant_id = %s AND s.plugin_id = %s AND s.meego_tenant_key = %s AND split_part(w.object_ref, '/', 1) = %s
-                  AND ((j.status = 'queued' AND j.result->>'state' = 'waiting_writer')
-                       OR (j.status IN ('failed', 'queued') AND j.result->>'state' = 'failed' AND NOT {_superseded("j", "r")}))
-                ORDER BY j.updated_at DESC, j.id LIMIT %s""",
-            (*space.key, limit),
-        )
-        rows = cur.fetchall()
-    from product.store.meego_approvals import work_item_link
-
-    found = []
-    for row in rows:
-        failed = (row["result"] or {}).get("state") == "failed"
-        found.append(
-            {
-                "work_item": work_item_link(store.settings, row["object_ref"], row["work_item_name"]),
-                "round_number": row["number"],
-                "state": "failed" if failed else "waiting",
-                "reason": str((row["result"] or {}).get("message") or "飞书项目没有收下这次写入").rstrip("。") + _REASON_RETRIED if failed else _REASON_WAITING,
-            }
-        )
-    return found
 
 
 def round_state(store, tenant_id: str, round_id: str) -> dict | None:
@@ -437,7 +361,7 @@ def round_state(store, tenant_id: str, round_id: str) -> dict | None:
     return {**row, "finished": row["execution"] in {"completed", "failed"}}
 
 
-def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> dict | None:
+def plan(store, tenant_id: str, round_id: str) -> dict | None:
     """The round's submission and parties, and the Feishu Project people the server may write as, in the order to try them.
 
     None for a round no accepted submission of a registered space stands behind: the server has nobody to write as.
@@ -448,12 +372,8 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
         cur.execute(
             """SELECT s.tenant_id, s.created_at, s.submitted_by, s.plugin_id, s.meego_tenant_key, s.user_key,
                       s.customer, s.materials, s.contract,
-                      split_part(s.object_ref, '/', 1) AS project_key, split_part(s.object_ref, '/', 2) AS work_item_type_key,
-                      (SELECT d.user_key FROM product.meego_space_admins d
-                       WHERE d.tenant_id = s.tenant_id AND d.plugin_id = s.plugin_id AND d.meego_tenant_key = s.meego_tenant_key
-                         AND d.project_key = split_part(s.object_ref, '/', 1) AND d.user_id = a.approved_by
-                       ORDER BY d.verified_at DESC LIMIT 1) AS approver_key
-               FROM product.meego_submissions s LEFT JOIN product.meego_approvals a ON a.id = s.approval_id
+                      split_part(s.object_ref, '/', 1) AS project_key, split_part(s.object_ref, '/', 2) AS work_item_type_key
+               FROM product.meego_submissions s
                WHERE s.round_id = %s AND s.tenant_id = %s AND s.state = 'accepted' AND s.contract IS NOT NULL""",
             (round_id, tenant_id),
         )
@@ -462,13 +382,10 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
             return None
         cur.execute(
             """SELECT user_key FROM product.meego_space_admins
-               WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s ORDER BY verified_at DESC, user_key""",
-            (tenant_id, head["plugin_id"], head["meego_tenant_key"], head["project_key"]),
+               WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s ORDER BY verified_at DESC, user_key LIMIT %s""",
+            (tenant_id, head["plugin_id"], head["meego_tenant_key"], head["project_key"], MAX_WRITERS),
         )
-        # The approver answers for the round's spending and comes first (as the space administrator Feishu Project
-        # confirmed when they approved); whoever opened the approval plan to set a waiting writeback off goes before everyone.
-        order = [preferred, head["approver_key"], *(row["user_key"] for row in cur.fetchall())]
-        writers = list(dict.fromkeys(key for key in order if key))[:MAX_WRITERS]
+        writers = [row["user_key"] for row in cur.fetchall()]
         reader = submitter_of(conn, head)
         return {
             "submitted_at": head["created_at"],

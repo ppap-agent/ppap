@@ -5096,8 +5096,6 @@ export interface components {
             meego_tenant_name: string | null;
             /** Plugin Id */
             plugin_id: string;
-            /** Prior Approvals */
-            prior_approvals: boolean;
             /** Project Key */
             project_key: string;
             /** Project Name */

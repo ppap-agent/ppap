@@ -2085,7 +2085,6 @@ class OpsSpaceCandidate(TypedDict):
     admin_found: bool
     types: list[OpsWorkItemType]
     # Approvals left from an earlier registration; registering again is refused.
-    prior_approvals: bool
 
 
 class OpsSpaceCandidates(TypedDict):

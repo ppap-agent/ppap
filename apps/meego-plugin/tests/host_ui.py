@@ -1,6 +1,5 @@
 """Offline Chromium journeys on built plugin entries. Only the host SDK and PPAP's replies (the plugin API) are simulated."""
 
-import copy
 import mimetypes
 import re
 import shutil
@@ -15,13 +14,12 @@ from playwright.sync_api import expect, sync_playwright
 PLUGIN = Path(__file__).resolve().parents[1]
 HOST = "https://fixture.invalid"
 ITEM = "/integrations/meego/work-items/space/story/17"
-PLAN = "/integrations/meego/spaces/space/approvals"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-CORS = {"Access-Control-Allow-Origin": HOST, "Access-Control-Allow-Headers": "Authorization,Content-Type", "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS"}
+CORS = {"Access-Control-Allow-Origin": HOST, "Access-Control-Allow-Headers": "Authorization,Content-Type", "Access-Control-Allow-Methods": "GET,POST,OPTIONS"}
 
 # The host SDK as each entry meets it. Desktop-only shared modules and theme setup are deliberately absent.
 SDK = """
-  window.codes = 0; window.watchers = []; window.toasts = []; window.confirms = []; window.answers = 0;
+  window.codes = 0; window.watchers = []; window.toasts = [];
   window.hostContext = window.hostContext || { spaceId: 'space', workObjectId: 'story', workItemId: 17 };
   // A slow host answers after window.contextDelay milliseconds of the page's clock.
   const later = ms => new Promise(resolve => setTimeout(resolve, ms || 0));
@@ -34,15 +32,8 @@ SDK = """
   window.JSSDK = {
     utils: { getAuthCode: async () => ({ code: 'code-' + (++window.codes) }) },
     control: { getContext: async () => { await later(window.contextDelay); return window.hostContext; }, onWorkItemFormValueChanged: watch },
-    toast: { success: toast('success'), error: toast('error'), warning: toast('warning'), info: toast('info') },
-    // Answers as the administrator would, unless a test sets window.confirmAnswer = false.
-    modal: { confirm: async (options, callback) => {
-      window.confirms.push(options);
-      const yes = window.confirmAnswer !== false;
-      setTimeout(() => { callback({ confirmed: yes, canceled: !yes }); window.answers++; }, 0);
-    } },
+    toast: { success: toast('success'), error: toast('error'), warning: toast('warning') },
     configuration: { getContext: async () => ({ spaceId: 'space' }) },
-    page: { getContext: async () => ({ spaceId: 'space' }) },
     Context: { load: async () => ({
       colorScheme: 'light', loginUser: { id: window.viewer || 'supplier' },
       watch: callback => {
@@ -51,10 +42,6 @@ SDK = """
         return () => window.contextListeners.delete(callback);
       },
     }) },
-    navigation: {
-      open: async url => { window.lastNavigation = url; },
-      openWorkItemDetailPage: async options => { window.lastDetail = options; },
-    },
   };
 """
 
@@ -86,15 +73,15 @@ def host_page(browser, width):
 
 
 def completed_round(**extra):
-    return {"id": "round-2", "number": 2, "state": "completed", "outcome": "complete", "supplier_items": 3, "check_items": 0, "finished_at": "2026-12-09T08:00:00Z", "settled": True} | extra
+    return {"id": "round-2", "number": 2, "state": "completed", "outcome": "complete", "supplier_items": 3, "settled": True} | extra
 
 
 def running_round(number):
-    return completed_round(id=f"round-{number}", number=number, state="running", supplier_items=None, finished_at=None, settled=False)
+    return completed_round(id=f"round-{number}", number=number, state="running", supplier_items=None, settled=False)
 
 
 def submission(request_id, state, **extra):
-    return {"request_id": request_id, "state": state, "reason_code": None, "reason": None, "submitted_at": "2026-12-10T08:00:00Z", "submitted_by": "供应商张三"} | extra
+    return {"request_id": request_id, "state": state, "reason_code": None, "reason": None} | extra
 
 
 def eventually(page, check, timeout_ms=5000):
@@ -152,9 +139,8 @@ class Host:
         return None
 
     def submit(self, request_id):
-        """By default the space's approval is still missing: the submission waits."""
-        self.submissions[request_id] = submission(request_id, "waiting")
-        self.summary["submission"] = self.submissions[request_id]
+        self.submissions[request_id] = submission(request_id, "preparing")
+        self.summary.update(submission=self.submissions[request_id], can_submit=False)
         return 202, {"submission": self.submissions[request_id]}
 
     def fresh_audit(self, **extra):
@@ -210,9 +196,6 @@ class Host:
 
     def toasts(self):
         return [tuple(row) for row in self.page.evaluate("window.toasts")]
-
-    def confirms(self):
-        return self.page.evaluate("window.confirms")
 
     def fits(self):
         assert self.page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
@@ -286,7 +269,7 @@ def items_of(round_id, number):
     }
 
 
-WAITING = "审核申请等待空间管理员批准。"
+PREPARING = "正在准备审核。"
 CHANGED = "资料已变更，可以发起新审核。"
 EMPTY = "没有可审核的文件。请在表单的附件栏上传文件。"
 
@@ -305,7 +288,7 @@ def audit_summary(card):
 
 def actions(card):
     """The control's own actions; a long item's 展开 is not one."""
-    return card.get_by_role("button", name=re.compile(r"^(发起审核|重试审核申请|重试|刷新|查看详情)$"))
+    return card.get_by_role("button", name=re.compile(r"^(发起审核|重试提交|重试|刷新|查看详情)$"))
 
 
 def test_the_host_can_clip_the_control_without_resizing_its_iframe(browser, dist):
@@ -375,13 +358,13 @@ def test_files_changed_after_the_round_ask_for_a_new_submission(browser, dist, i
         case.summary.update(materials={"count": 4, "changed": True}, can_submit=True, block=None)
         if in_flight:
             # A submission made since carries the files as they are now.
-            case.summary["submission"] = submission("q-2", "waiting")
+            case.summary["submission"] = submission("q-2", "preparing")
         case.open()
         card = control(page)
         # A conclusion about replaced files is not shown as the current one.
         expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核)$"))).to_have_count(0)
         if in_flight:
-            expect(audit_summary(card)).to_have_text(WAITING)
+            expect(audit_summary(card)).to_have_text(PREPARING)
             expect(actions(card)).to_have_count(0)
         else:
             expect(audit_summary(card)).to_contain_text(CHANGED)
@@ -418,20 +401,20 @@ def test_a_form_of_a_work_item_not_yet_created_asks_to_create_it_first(browser, 
         page.close()
 
 
-def test_audit_application_sends_only_one_id_and_the_shown_selection(browser, dist):
+def test_submission_sends_only_one_id_and_the_shown_selection(browser, dist):
     page = host_page(browser, 375)
     try:
         case = Host(page, dist)
         case.fresh_audit(audit_points=1500)
         case.open()
         card = control(page)
-        expect(audit_summary(card)).to_contain_text("受理时最多计 1500 点。")
+        expect(audit_summary(card)).to_contain_text(re.compile(r"最多.*1,?500\s*点"))
         submit_button(card).click()
-        expect(audit_summary(card)).to_have_text(WAITING)
+        expect(audit_summary(card)).to_have_text(PREPARING)
         [command] = case.posts
         assert UUID.match(command["request_id"]) and command == {"request_id": command["request_id"], "expected_basis": "shown-selection"}
-        assert case.toasts() == [("success", "已收到审核申请")]
-        # The control reads the work item again after the command; waiting for approval needs nothing from the supplier.
+        assert case.toasts() == [("success", "已收到本次提交")]
+        # A received submission must not offer to send it again.
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 2)
         expect(actions(card)).to_have_count(0)
         expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核)$"))).to_have_count(0)
@@ -458,9 +441,9 @@ def test_stale_selection_updates_the_quote_without_resubmitting(browser, dist):
         case.handlers.append(stale)
         case.open()
         card = control(page)
-        expect(audit_summary(card)).to_contain_text("受理时最多计 500 点")
+        expect(audit_summary(card)).to_contain_text(re.compile(r"最多.*500\s*点"))
         submit_button(card).click()
-        expect(audit_summary(card)).to_contain_text("受理时最多计 1000 点")
+        expect(audit_summary(card)).to_contain_text(re.compile(r"最多.*1,?000\s*点"))
         assert case.toasts() == [("error", reason)]
         assert len(case.posts) == 1 and case.posts[0]["expected_basis"] == "shown-selection"
         case.checked()
@@ -497,16 +480,16 @@ def test_an_unknown_receipt_is_read_back_never_blindly_sent_again(browser, dist,
             assert len(case.posts) == 1
             assert case.count("GET", f"{ITEM}/submissions/{request_id}") == 1
         else:
-            expect(audit_summary(card)).to_contain_text("暂未确认是否收到审核申请")
+            expect(audit_summary(card)).to_contain_text("暂未确认提交结果")
             request_id = case.posts[0]["request_id"]
             assert case.toasts() == []
             # The next click checks that same request first, then sends it under the same id.
-            card.get_by_role("button", name="重试审核申请").click()
+            card.get_by_role("button", name="重试提交").click()
             expect(audit_summary(card)).to_have_text(WORKING)
             assert len(case.posts) == 2 and case.posts[0] == case.posts[1]
             assert case.posts[0]["request_id"] == request_id
             assert case.count("GET", f"{ITEM}/submissions/{request_id}") == 2
-        assert case.toasts() == [("success", "已收到审核申请")]
+        assert case.toasts() == [("success", "已收到本次提交")]
         case.checked()
     finally:
         page.close()
@@ -536,11 +519,18 @@ def test_a_lost_receipt_is_settled_once_the_control_shows_the_submission(browser
         case.open()
         card = control(page)
         submit_button(card).click()
-        expect(audit_summary(card)).to_have_text(WAITING)
+        expect(audit_summary(card)).to_have_text(PREPARING)
         first = case.posts[0]["request_id"]
         assert lost == [f"{ITEM}/submissions/{first}"]
-        # The supplier adds a missing file: the submission that waits will not start, a new one is needed.
-        case.summary["materials"] = {"count": 4, "submission_changed": True}
+        # The round ends and the supplier adds a file. A new selection requires a new request.
+        case.summary.update(
+            submission=submission(first, "accepted"),
+            round=completed_round(),
+            materials={"count": 4, "changed": True},
+            can_submit=True,
+            submission_basis="next-selection",
+            audit_points=2000,
+        )
         change_field(page, "field_trace")
         expect(audit_summary(card)).to_contain_text(CHANGED)
         submit_button(card).click()
@@ -548,9 +538,8 @@ def test_a_lost_receipt_is_settled_once_the_control_shows_the_submission(browser
         second = case.posts[1]["request_id"]
         assert second != first and UUID.match(second)
         assert case.summary["submission"]["request_id"] == second
-        case.summary["materials"] = {"count": 4}
-        change_field(page, "field_trace")
-        expect(audit_summary(card)).to_have_text(WAITING)
+        assert case.posts[1]["expected_basis"] == "next-selection"
+        expect(audit_summary(card)).to_have_text(PREPARING)
         assert case.count("GET", f"{ITEM}/submissions/{first}") == 1
         assert not any(path == f"{ITEM}/submissions/{second}" for _method, path in case.calls)
         case.checked()
@@ -580,9 +569,7 @@ def test_polling_follows_audit_progress_and_confirms_writeback(browser, dist):
         expect(status).to_have_text("正在整理审核结果。")
         expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核)$"))).to_have_count(0)
 
-        case.summary.update(
-            round=completed_round(id="round-1", number=1, supplier_items=0, check_items=1), audit_conclusion="待审核", writeback="pending", audited_count=3, pending=1, items_round="round-1"
-        )
+        case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0), audit_conclusion="待审核", writeback="pending", audited_count=3, pending=1, items_round="round-1")
         case.items = dict(items_of("round-1", 1), groups=[], checks_state="unavailable")
         page.clock.run_for(5000)
         expect(status).to_contain_text("正在将结果写入飞书。")
@@ -622,8 +609,6 @@ def test_a_control_in_a_space_not_registered_sends_members_to_their_space_admin(
     [
         ({"code": "meego_space_not_configured", "message": "空间管理员还没有为这类工作项设置 PPAP 审核，请联系空间管理员。"}, "空间管理员还没有为这类工作项设置 PPAP 审核，请联系空间管理员。"),
         ({"code": "no_bound_fields", "message": "这类工作项还没有设置哪种文件传到哪个栏，请联系空间管理员。"}, "这类工作项还没有设置哪种文件传到哪个栏，请联系空间管理员。"),
-        # Sent without PPAP's own sentence, the control has its own for it.
-        ({"code": "no_bound_fields", "message": None}, "这类工作项还没有设置哪种文件传到哪个栏，请联系空间管理员。"),
         ({"code": "materials_empty", "message": "要审核的栏里还没有文件。"}, EMPTY),
         ({"code": "work_item_ended", "message": "工作项已结束，不能再提交。"}, "工作项已结束。"),
     ],
@@ -696,7 +681,7 @@ def test_unsupported_attachments_block_the_control_at_open_and_on_change_until_c
         assert not case.posts
         case.fresh_audit(materials={"count": 2}, audit_points=1000, submission_basis="corrected")
         change_field(page, "field_trace")
-        expect(audit_summary(card)).to_contain_text("1000 点")
+        expect(audit_summary(card)).to_contain_text(re.compile(r"最多.*1,?000\s*点"))
         submit_button(card).click()
         eventually(page, lambda: len(case.posts) == 1)
         assert case.posts[0]["expected_basis"] == "corrected"
@@ -1120,11 +1105,11 @@ def test_the_phone_page_lists_the_items_by_file_and_submits_at_the_bottom(browse
         expect(last).to_be_in_viewport(ratio=1)
         case.summary.update(materials={"count": 3, "changed": True}, can_submit=True, block=None, audit_points=1500)
         change_field(page, "field_trace")
-        expect(audit_summary(card)).to_contain_text("受理时最多计 1500 点")
+        expect(audit_summary(card)).to_contain_text(re.compile(r"最多.*1,?500\s*点"))
         button = submit_button(card)
         expect(button).to_be_in_viewport(ratio=1)
         button.click()
-        expect(audit_summary(card)).to_have_text(WAITING)
+        expect(audit_summary(card)).to_have_text(PREPARING)
         assert len(case.posts) == 1 and case.posts[0]["expected_basis"] == "shown-selection"
         assert case.count("GET", ITEM + "/items") == 1
         case.fits()
@@ -1159,26 +1144,26 @@ def test_a_submit_ppap_answers_it_could_not_take_says_ppaps_sentence_not_a_doubt
         # PPAP holds no submission under this id and said why: its sentence, and the line stays what it was.
         eventually(page, lambda: case.toasts() == [("error", sentence)])
         expect(audit_summary(card)).to_have_text("将审核 3 份文件。")
-        expect(card).not_to_contain_text("暂未确认是否收到审核申请")
+        expect(card).not_to_contain_text("暂未确认提交结果")
         submit_button(card).click()
-        expect(audit_summary(card)).to_have_text(WAITING)
+        expect(audit_summary(card)).to_have_text(PREPARING)
         assert len(case.posts) == 2 and case.posts[0]["request_id"] != case.posts[1]["request_id"]
         case.checked()
     finally:
         page.close()
 
 
-UNREADABLE = "暂时读不到飞书项目，请稍后再点。"
+UNREADABLE = "暂时读不到送审资料。"
 
 
-def test_feishu_project_not_readable_just_now_is_said_and_only_reading_again_is_offered(browser, dist):
+def test_unreadable_audit_fields_only_offer_a_refresh(browser, dist):
     page = host_page(browser, 1280)
     try:
         case = Host(page, dist)
         case.fresh_audit()
-        normal = copy.deepcopy(case.summary)
-        # PPAP could not read the work item: it does not say a new submission can be made.
-        case.summary = normal | {"can_submit": False, "block": {"code": "meego_unavailable", "message": UNREADABLE}}
+        normal = case.summary
+        # PPAP could not read all the attachments.
+        case.summary = normal | {"can_submit": False, "block": {"code": "audit_fields_unavailable", "message": UNREADABLE}}
         case.open()
         card = control(page)
         expect(audit_summary(card)).to_have_text(UNREADABLE)
@@ -1202,7 +1187,6 @@ def test_feishu_project_not_readable_just_now_is_said_and_only_reading_again_is_
 @pytest.mark.parametrize(
     ("status", "code", "own"),
     [
-        (409, "work_item_busy", "这个工作项正在处理另一次操作，请稍等几秒再点。"),
         (400, "invalid_submission_request", "这次提交没有发出去，请刷新页面后再发起审核。"),
         (404, "meego_work_item_not_found", "找不到这个工作项，可能已被删除，或者你看不到它。"),
     ],
@@ -1294,439 +1278,13 @@ def test_audit_delivers_a_current_result_and_checks_permission_after_replacement
         expect(card.get_by_text("第 1 页", exact=True)).to_have_count(0)
         expect(card.get_by_text("核对控制计划", exact=True)).to_have_count(0)
         if can_submit:
-            expect(audit_summary(card)).to_contain_text("1500 点")
+            expect(audit_summary(card)).to_contain_text(re.compile(r"最多.*1,?500\s*点"))
             card.get_by_role("button", name="发起审核").click()
-            expect(audit_summary(card)).to_contain_text("等待空间管理员批准")
+            expect(audit_summary(card)).to_contain_text(PREPARING)
             assert len(case.posts) == 1 and case.posts[0]["expected_basis"] == "shown-selection"
         else:
             expect(actions(card)).to_have_count(0)
             assert not case.posts
-        case.checked()
-    finally:
-        page.close()
-
-
-# --- The space approval plan ---------------------------------------------------------------------------
-
-
-def waiting_row(ident, name):
-    return {
-        "submission_id": "submission-" + ident,
-        "work_item": {
-            "ref": "space/story/" + ident,
-            "name": name,
-            "url": "https://project.feishu.cn/space/story/detail/" + ident,
-            "project_key": "space",
-            "work_item_type_key": "story",
-            "work_item_id": ident,
-        },
-        "target_count": 2,
-        "points": 1000,
-        "submitted_by": "供应商张三",
-        # 2026-12-09 00:30 in Beijing.
-        "submitted_at": "2026-12-08T16:30:00Z",
-        "covered": False,
-        "reason": None,
-    }
-
-
-def approval(ident, scope, target="", *, max_points=10000, used_points=0, work_item=None):
-    return {
-        "id": ident,
-        "scope": scope,
-        "target": target,
-        "work_item": work_item,
-        "max_points": max_points,
-        "used_points": used_points,
-        "approved_by": "空间管理员李四",
-        # 2026-12-10 07:30 in Beijing.
-        "approved_at": "2026-12-09T23:30:00Z",
-    }
-
-
-def approval_for(region, name):
-    return approval_rows(region).filter(has=region.page.get_by_text(name, exact=True))
-
-
-def approval_rows(region):
-    return region.get_by_role("listitem")
-
-
-class Plan:
-    """The approvals of one space as PPAP keeps them, limited in points. Approving a scope that has an approval in
-    force only changes its limit: the approval keeps its id and the points used under it still count. What the
-    approval covers and waited is then taken oldest first while its limit has room for the submission's points;
-    submissions in `refuse` end without starting. An approval of one submission is no longer listed once that
-    submission stops waiting."""
-
-    def __init__(self, case):
-        self.case, self.sent, self.lose_next, self.refuse = case, [], False, set()
-        self.plan = {
-            "waiting": [waiting_row("17", "支架总成 PPAP"), waiting_row("18", "壳体 PPAP")],
-            "waiting_points": 2000,
-            "approvals": [],
-            "points": {"total": 100000, "used": 2500, "remaining": 97500},
-            "points_per_file": 500,
-            "suggested_max_points": 50000,
-            "writebacks": [],
-        }
-
-    def reply(self):
-        for a in self.plan["approvals"]:
-            a["exhausted"] = a["max_points"] is not None and a["used_points"] >= a["max_points"]
-        return copy.deepcopy(self.plan)
-
-    def __call__(self, method, path, body):
-        if not path.startswith(PLAN):
-            return None
-        if method == "GET" and path == PLAN:
-            return 200, self.reply()
-        if method == "POST" and path == PLAN:
-            self.sent.append(body)
-            scope, target = body["scope"], body.get("target", "")
-            covered = [row for row in self.plan["waiting"] if scope == "space" or target in (row["submission_id"], row["work_item"]["ref"])]
-            current = next((a for a in self.plan["approvals"] if (a["scope"], a["target"]) == (scope, target)), None)
-            if current is None:
-                item = None if scope == "space" else covered[0]["work_item"] if covered else None
-                current = approval(f"approval-{len(self.sent)}", scope, target, work_item=item and copy.deepcopy(item))
-                self.plan["approvals"].append(current)
-            current["max_points"] = body["max_points"]
-            settled = {"accepted": 0, "waiting": 0, "not_accepted": 0}
-            for row in covered:
-                if row["submission_id"] in self.refuse:
-                    settled["not_accepted"] += 1
-                elif current["max_points"] is None or current["used_points"] + row["points"] <= current["max_points"]:
-                    current["used_points"] += row["points"]
-                    settled["accepted"] += 1
-                else:
-                    settled["waiting"] += 1
-                    continue
-                self.plan["waiting"].remove(row)
-            waiting_ids = {row["submission_id"] for row in self.plan["waiting"]}
-            self.plan["approvals"] = [a for a in self.plan["approvals"] if a["scope"] != "submission" or a["target"] in waiting_ids]
-            self.plan["waiting_points"] = sum(row["points"] for row in self.plan["waiting"])
-            if self.lose_next:
-                self.lose_next = False
-                return 0, "abort"
-            return 201, {"approval": copy.deepcopy(current), "settled": settled, **self.reply()}
-        if method == "DELETE":
-            self.plan = {**self.plan, "approvals": [a for a in self.plan["approvals"] if path != f"{PLAN}/{a['id']}"]}
-            return 204, None
-        return None
-
-
-def test_the_approval_plan_is_shown_to_space_admins_only(browser, dist):
-    page = host_page(browser, 375)
-    try:
-        case = Host(page, dist)
-        case.handlers.append(lambda method, path, body: (403, {"code": "meego_space_admin_required", "message": "只有空间管理员可以查看。"}) if path.startswith(PLAN) else None)
-        case.open("page")
-        expect(page.get_by_role("heading", name="PPAP 用点授权")).to_be_attached()
-        expect(page.get_by_text("只有本空间管理员可以查看和批准。")).to_be_visible()
-        expect(page.locator("body")).not_to_contain_text("等待批准")
-        expect(page.get_by_role("region")).to_have_count(0)
-        expect(page.get_by_role("button")).to_have_count(0)
-        assert Counter(case.calls) == Counter([("POST", "/integrations/meego/session"), ("GET", PLAN)])
-        case.checked()
-    finally:
-        page.close()
-
-
-def test_a_space_admin_approves_the_space_with_a_point_limit_changes_it_and_withdraws_it(browser, dist):
-    page = host_page(browser, 1280)
-    try:
-        case = Host(page, dist)
-        plan = Plan(case)
-        case.handlers.append(plan)
-        case.open("page")
-        waiting = page.get_by_role("region", name="等待批准")
-        expect(waiting).to_contain_text("等待批准 · 2 条提交，共 2,000 点")
-        bracket = approval_for(waiting, "支架总成 PPAP")
-        for words in ("支架总成 PPAP", "供应商张三", "2026-12-09 00:30", "2 份文件", "1,000 点"):
-            expect(bracket).to_contain_text(words)
-        expect(page.locator("body")).not_to_contain_text("不符合")
-        bracket.get_by_text("支架总成 PPAP").click()
-        assert page.evaluate("window.lastDetail") == {"spaceId": "space", "workObjectId": "story", "workItemId": 17}
-
-        own = page.get_by_role("region", name="本空间批准")
-        expect(own).to_contain_text("每份文件 500 点")
-        expect(own).to_contain_text("97,500 点")
-        expect(own.get_by_role("button", name="批准本空间")).to_be_enabled()
-        cap = own.get_by_role("spinbutton", name="上限（点）")
-        expect(cap).to_have_value("50,000")
-        cap.fill("30000")
-        own.get_by_role("button", name="批准本空间").click()
-        eventually(page, lambda: plan.sent == [{"scope": "space", "max_points": 30000}])
-        assert len(case.confirms()) == 1
-        assert "30,000 点" in case.confirms()[0]["content"] and case.confirms()[0]["showCancel"]
-        eventually(page, lambda: case.toasts() == [("success", "已批准，2 条提交开始审核")])
-        expect(waiting).to_have_count(0)
-        expect(page.get_by_role("region", name="没写进工作项的结果")).to_have_count(0)
-        expect(own).to_contain_text("已用 2,000 / 30,000 点")
-        expect(own).to_contain_text("企业余额")
-        expect(own).to_contain_text("97,500 点")
-        expect(own).to_contain_text("剩余额度")
-        expect(own).to_contain_text("28,000 点")
-        expect(own).to_contain_text("空间管理员李四 2026-12-10")
-        expect(page.get_by_role("region", name="其他批准")).to_have_count(0)
-
-        # A limit that is not a multiple of a file's points is not sent.
-        own.get_by_role("button", name="修改上限").click()
-        field = own.get_by_role("spinbutton", name="上限（点）")
-        expect(field).to_have_value("30,000")
-        field.fill("1200")
-        expect(own.get_by_role("button", name="保存")).to_be_disabled()
-        expect(own.get_by_role("alert")).to_contain_text("500 的整数倍")
-        assert len(case.confirms()) == 1
-        # Cleared means no limit; the points used still count.
-        field.fill("")
-        own.get_by_role("button", name="保存").click()
-        eventually(page, lambda: plan.sent[-1] == {"scope": "space", "max_points": None})
-        assert all(fact in case.confirms()[-1]["content"] for fact in ("不设上限", "已用 2,000 点"))
-        eventually(page, lambda: case.toasts()[-1:] == [("success", "已修改上限")])
-        expect(own).to_contain_text("已用 2,000 点")
-        expect(own).to_contain_text("不设上限")
-        expect(own.get_by_role("spinbutton")).to_have_count(0)
-
-        own.get_by_role("button", name="撤回").click()
-        eventually(page, lambda: case.count("DELETE", PLAN + "/approval-1") == 1)
-        assert all(fact in case.confirms()[-1]["content"] for fact in ("撤回本空间", "已开始的审核不受影响"))
-        eventually(page, lambda: case.toasts()[-1:] == [("success", "已撤回")])
-        expect(own.get_by_role("button", name="批准本空间")).to_be_visible()
-        case.fits()
-        page.set_viewport_size({"width": 375, "height": 720})
-        case.fits()
-        case.checked()
-    finally:
-        page.close()
-
-
-def test_a_waiting_submission_is_approved_once_or_for_its_work_item(browser, dist):
-    page = host_page(browser, 375)
-    try:
-        case = Host(page, dist)
-        plan = Plan(case)
-        plan.plan["waiting"].reverse()
-        case.handlers.append(plan)
-        case.open("page")
-        waiting = page.get_by_role("region", name="等待批准")
-        # The action stays with the submission and fits without horizontal scrolling.
-        once = approval_for(waiting, "支架总成 PPAP").get_by_role("button", name="只批准这一次")
-        expect(once).to_be_in_viewport(ratio=1)
-        # Cancelled in the host's confirmation: nothing is sent.
-        page.evaluate("window.confirmAnswer = false")
-        once.click()
-        eventually(page, lambda: len(case.confirms()) == 1)
-        prompt = case.confirms()[0]
-        assert "这一次" in prompt["title"] and "直接审核" not in prompt["content"]
-        assert all(fact in prompt["content"] for fact in ("支架总成 PPAP", "2 份", "扣 1,000 点"))
-        assert "1,000 点" in prompt["confirmText"]
-        page.wait_for_function("window.answers === 1")
-        expect(once).to_be_enabled()
-        assert plan.sent == []
-        page.evaluate("window.confirmAnswer = true")
-        once.click()
-        eventually(page, lambda: plan.sent == [{"scope": "submission", "target": "submission-17", "max_points": None}])
-        eventually(page, lambda: case.toasts() == [("success", "已批准，1 条提交开始审核")])
-        expect(approval_for(waiting, "支架总成 PPAP")).to_have_count(0)
-        expect(approval_for(waiting, "壳体 PPAP")).to_be_visible()
-
-        # The receipt of the next approval is lost: the plan is read again, the approval is not sent twice.
-        plan.lose_next = True
-        approval_for(waiting, "壳体 PPAP").get_by_role("button", name="批准这个工作项").click()
-        eventually(page, lambda: len(plan.sent) == 2)
-        prompt = case.confirms()[-1]
-        assert "工作项" in prompt["title"] and "后续提交" in prompt["content"]
-        assert all(fact in prompt["content"] for fact in ("壳体 PPAP", "2 份", "扣 1,000 点", "自动审核", "上限 50,000 点"))
-        assert "1,000 点" in prompt["confirmText"]
-        assert plan.sent[-1] == {"scope": "work_item", "target": "space/story/18", "max_points": 50000}
-        expect(page.get_by_text("未收到批准回执", exact=False)).to_be_visible()
-        others = page.get_by_role("region", name="其他批准")
-        expect(others).to_contain_text("壳体 PPAP")
-        expect(others).to_contain_text("1,000 / 50,000 点")
-        expect(waiting).to_have_count(0)
-        assert len(plan.sent) == 2
-        case.fits()
-        case.checked()
-    finally:
-        page.close()
-
-
-@pytest.mark.parametrize("width", [900, 1160])
-def test_a_waiting_row_keeps_its_files_and_its_actions_apart_beside_feishu_navigation(browser, dist, width):
-    """The page beside Feishu Project's navigation in a 1200 and a 1440 window: no sideways scroll, nothing overlaps."""
-    page = host_page(browser, width)
-    try:
-        case = Host(page, dist)
-        plan = Plan(case)
-        row = waiting_row("17", "PPAP 多文件验收 · F01R10Y776 机加壳体")
-        row.update(target_count=14, points=70000)
-        plan.plan["waiting"] = [row]
-        case.handlers.append(plan)
-        case.open("page")
-        waiting = page.get_by_role("region", name="等待批准")
-        for text in ("供应商张三", "2026-12-09 00:30", "14 份文件"):
-            expect(waiting.get_by_text(text, exact=False)).to_be_in_viewport(ratio=1)
-        files = waiting.get_by_text("14 份文件", exact=False).bounding_box()
-        for name in ("只批准这一次", "批准这个工作项"):
-            action = waiting.get_by_role("button", name=name)
-            expect(action).to_be_in_viewport(ratio=1)
-            action.click(trial=True)
-            button = action.bounding_box()
-            assert any(a[axis] + a[size] <= b[axis] for a, b in ((files, button), (button, files)) for axis, size in (("x", "width"), ("y", "height")))
-        case.fits()
-        case.checked()
-    finally:
-        page.close()
-
-
-def test_an_approval_says_what_it_started_what_did_not_start_and_what_still_waits(browser, dist):
-    page = host_page(browser, 375)
-    try:
-        case = Host(page, dist)
-        plan = Plan(case)
-        plan.plan["waiting"].append(waiting_row("19", "端盖 PPAP"))
-        # The enterprise's points do not cover the oldest one: it ends without starting and leaves the list all the same.
-        plan.refuse = {"submission-17"}
-        case.handlers.append(plan)
-        case.open("page")
-        own = page.get_by_role("region", name="本空间批准")
-        own.get_by_role("spinbutton", name="上限（点）").fill("1000")
-        own.get_by_role("button", name="批准本空间").click()
-        eventually(page, lambda: case.toasts() == [("warning", "已批准，1 条提交开始审核，1 条仍在等待，1 条没有开始，原因见工作项")])
-        waiting = page.get_by_role("region", name="等待批准")
-        expect(approval_for(waiting, "支架总成 PPAP")).to_have_count(0)
-        expect(approval_for(waiting, "壳体 PPAP")).to_have_count(0)
-        expect(approval_for(waiting, "端盖 PPAP")).to_be_visible()
-        case.fits()
-        case.checked()
-    finally:
-        page.close()
-
-
-def test_a_used_up_space_approval_asks_to_raise_its_limit_in_place(browser, dist):
-    page = host_page(browser, 375)
-    try:
-        case = Host(page, dist)
-        plan = Plan(case)
-        plan.plan["approvals"] = [approval("approval-0", "space", max_points=2000, used_points=2000)]
-        plan.plan["waiting"][0]["reason"] = "批准的点数上限不够：还剩 0 点，这次需要 1,000 点。请提高上限，或只批准这一次。"
-        case.handlers.append(plan)
-        case.open("page")
-        own = page.get_by_role("region", name="本空间批准")
-        expect(own).to_contain_text("已用 2,000 / 2,000 点")
-        expect(own.get_by_role("button", name="修改上限")).to_have_count(0)
-        expect(page.get_by_role("region", name="等待批准")).to_contain_text("批准的点数上限不够：还剩 0 点，这次需要 1,000 点。")
-        own.get_by_role("button", name="提高上限").click()
-        field = own.get_by_role("spinbutton", name="上限（点）")
-        expect(field).to_have_value("2,000")
-        field.fill("3000")
-        own.get_by_role("button", name="保存").click()
-        eventually(page, lambda: plan.sent == [{"scope": "space", "max_points": 3000}])
-        assert all(fact in case.confirms()[-1]["content"] for fact in ("上限改为 3,000 点", "已用 2,000 点"))
-        eventually(page, lambda: case.toasts() == [("warning", "已修改上限，1 条提交开始审核，1 条仍在等待")])
-        expect(own).to_contain_text("已用 3,000 / 3,000 点")
-        assert [a["id"] for a in plan.plan["approvals"]] == ["approval-0"]
-        expect(approval_rows(page.get_by_role("region", name="等待批准"))).to_have_count(1)
-        case.fits()
-        case.checked()
-    finally:
-        page.close()
-
-
-def test_a_submission_an_approval_already_covers_offers_nothing_to_decide(browser, dist):
-    page = host_page(browser, 1280)
-    try:
-        case = Host(page, dist)
-        plan = Plan(case)
-        plan.plan["waiting"][1]["covered"] = True
-        case.handlers.append(plan)
-        case.open("page")
-        waiting = page.get_by_role("region", name="等待批准")
-        expect(approval_for(waiting, "支架总成 PPAP").get_by_role("button", name="只批准这一次")).to_be_visible()
-        covered = approval_for(waiting, "壳体 PPAP")
-        expect(covered).to_contain_text("即将开始审核")
-        for action in ("只批准这一次", "批准这个工作项"):
-            expect(covered.get_by_role("button", name=action)).to_have_count(0)
-        case.checked()
-    finally:
-        page.close()
-
-
-def test_results_not_written_into_their_work_items_come_first(browser, dist):
-    page = host_page(browser, 1280)
-    try:
-        case = Host(page, dist)
-        plan = Plan(case)
-        plan.plan["waiting"] = []
-        plan.plan["waiting_points"] = 0
-        plan.plan["writebacks"] = [
-            {
-                "work_item": {
-                    "ref": "space/story/17",
-                    "name": "支架总成 PPAP",
-                    "url": "https://project.feishu.cn/space/story/detail/17",
-                    "project_key": "space",
-                    "work_item_type_key": "story",
-                    "work_item_id": "17",
-                },
-                "round_number": 2,
-                "state": "waiting",
-                "reason": "批准人和其他空间管理员都不能编辑「PPAP 审核结论」，打开本页时会再试一次。",
-            },
-            {"work_item": {"name": "壳体 PPAP", "url": "https://project.feishu.cn/space/story/detail/18"}, "round_number": 1, "state": "failed", "reason": "「PPAP 审核结论」缺少选项「待审核」。"},
-        ]
-        case.handlers.append(plan)
-        case.open("page")
-        unwritten = page.get_by_role("region", name="没写进工作项的结果")
-        rows = approval_rows(unwritten)
-        expect(rows).to_have_count(2)
-        pending = approval_for(unwritten, "支架总成 PPAP")
-        failed = approval_for(unwritten, "壳体 PPAP")
-        expect(pending).to_contain_text("第 2 轮")
-        expect(pending).to_contain_text("等待写入")
-        expect(pending).to_contain_text("批准人和其他空间管理员都不能编辑「PPAP 审核结论」")
-        expect(failed).to_contain_text("第 1 轮")
-        expect(failed).to_contain_text("写入失败")
-        # What needs the admin comes before the space's own approval.
-        assert page.evaluate("""() => {
-            const [a, b] = ['没写进工作项的结果', '本空间批准'].map(name => document.querySelector(`section[aria-label="${name}"]`));
-            return Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-        }""")
-        unwritten.get_by_text("支架总成 PPAP").click()
-        assert page.evaluate("window.lastDetail") == {"spaceId": "space", "workObjectId": "story", "workItemId": 17}
-        # Without its ids the work item opens by its link.
-        unwritten.get_by_text("壳体 PPAP").click()
-        assert page.evaluate("window.lastNavigation") == "https://project.feishu.cn/space/story/detail/18"
-        case.fits()
-        page.set_viewport_size({"width": 320, "height": 720})
-        case.fits()
-        case.checked()
-    finally:
-        page.close()
-
-
-def test_the_plan_reads_again_when_the_admin_comes_back_but_not_on_every_event(browser, dist):
-    page = host_page(browser, 1280)
-    try:
-        page.clock.install()
-        case = Host(page, dist)
-        plan = Plan(case)
-        case.handlers.append(plan)
-        case.open("page")
-        expect(page.get_by_role("region", name="等待批准")).to_be_visible()
-        assert case.count("GET", PLAN) == 1
-        page.evaluate("window.dispatchEvent(new Event('focus'))")
-        page.clock.run_for(1000)
-        assert case.count("GET", PLAN) == 1
-        plan.plan["waiting"] = plan.plan["waiting"][:1]
-        page.clock.run_for(5000)
-        page.evaluate("window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'))")
-        page.clock.run_for(1000)
-        eventually(page, lambda: case.count("GET", PLAN) == 2)
-        expect(approval_rows(page.get_by_role("region", name="等待批准"))).to_have_count(1)
-        page.clock.run_for(60000)
-        assert case.count("GET", PLAN) == 2
         case.checked()
     finally:
         page.close()
@@ -1759,7 +1317,8 @@ NODE = {"kind": "node", "template_id": "mechanical", "node_id": "upload"}
 
 
 class Configuration:
-    def __init__(self, *, lost=None):
+    def __init__(self, *, lost=None, remaining=97500):
+        self.remaining = remaining
         self.requests = []
         self.saved = None
         self.lost = lost
@@ -1778,7 +1337,7 @@ class Configuration:
             return 0, "abort"
         template = (scope or {}).get("template_id")
         return 200, {
-            "space": {"name": "样板间", "allowance": "available"},
+            "space": {"name": "样板间", "points": {"remaining": self.remaining}},
             "work_item_types": [{"key": "parts", "name": "零件送审"}],
             "work_item_type_key": body.get("work_item_type_key"),
             "customers": CUSTOMERS,
@@ -1939,7 +1498,7 @@ def test_changing_standards_does_not_reuse_matching_input_names_or_writeback_fie
 @pytest.mark.parametrize(
     ("code", "text"),
     [
-        ("meego_access_denied", "只有本空间管理员可以修改 PPAP 设置。"),
+        ("meego_space_admin_required", "只有本空间管理员可以修改 PPAP 设置。"),
         # Registering a space is PPAP's to do; its admins cannot.
         ("meego_space_not_registered", "这个空间还没开通 PPAP，请联系 PPAP 开通。"),
     ],
@@ -1966,24 +1525,19 @@ def test_configuration_is_for_space_admins_of_registered_spaces_only(browser, di
         page.close()
 
 
-@pytest.mark.parametrize("view", ["submit", "page", "configuration"])
+@pytest.mark.parametrize("view", ["control", "configuration"])
 def test_resize_inside_the_same_web_host_keeps_record_access(browser, dist, view):
     page = host_page(browser, 1440)
     try:
         case = Host(page, dist)
-        if view == "page":
-            plan = Plan(case)
-            case.handlers.append(plan)
         if view == "configuration":
             case.handlers.append(Configuration())
-        case.open(view if view in ("page", "configuration") else "control")
+        case.open(view)
         if view == "configuration":
             choose_source(page)
-        target = {
-            "submit": page.get_by_text("2-1", exact=True),
-            "configuration": chosen(page, "原生附件栏"),
-            "page": approval_for(page.get_by_role("region", name="等待批准"), "支架总成 PPAP").get_by_role("button", name="只批准这一次"),
-        }[view]
+            target = chosen(page, "原生附件栏")
+        else:
+            target = page.get_by_text("2-1", exact=True)
         expect(target).to_be_visible()
         for width in (1440, 760, 375, 320, 900, 1440):
             page.set_viewport_size({"width": width, "height": 800})
@@ -2002,8 +1556,6 @@ def test_resize_inside_the_same_web_host_keeps_record_access(browser, dist, view
                 return null;
             }""")
             assert not overflow, (view, width, overflow)
-        if view == "page":
-            assert not plan.sent
         assert not case.posts
         case.checked()
     finally:
@@ -2011,12 +1563,12 @@ def test_resize_inside_the_same_web_host_keeps_record_access(browser, dist, view
 
 
 @pytest.mark.parametrize("width", [320, 960])
-def test_native_node_checks_saved_inputs_and_discloses_annual_coverage(browser, dist, width):
+def test_native_node_discloses_saved_inputs_and_the_charge_for_audited_files_only(browser, dist, width):
     page = host_page(browser, width)
     try:
         case = Host(page, dist)
         case.fresh_audit(
-            annual=True,
+            audit_points=500,
             standard="联合汽车电子",
             materials={
                 "count": 1,
@@ -2031,7 +1583,7 @@ def test_native_node_checks_saved_inputs_and_discloses_annual_coverage(browser, 
         case.open()
         card = control(page)
         expect(submit_button(card)).to_be_enabled()
-        expect(audit_summary(card)).to_contain_text("年度总包")
+        expect(audit_summary(card)).to_contain_text(re.compile(r"最多.*500\s*点"))
         expect(audit_summary(card)).to_contain_text("联合汽车电子")
         card.get_by_text("查看已保存的资料").click()
         expect(card.get_by_role("listitem").filter(has_text="控制计划.xlsx")).to_contain_text("过程控制")
@@ -2147,11 +1699,11 @@ def test_report_unavailable_after_generation_stops_refreshing(browser, dist, acc
 
 
 @pytest.mark.parametrize("width", [320, 960])
-def test_direct_points_show_the_quote_and_the_actual_refusal_without_seeking_approval(browser, dist, width):
+def test_insufficient_balance_keeps_the_reason_and_allows_a_fresh_submission(browser, dist, width):
     page = host_page(browser, width)
     try:
         case = Host(page, dist)
-        case.fresh_audit(direct_points=True, audit_points=1000, materials={"count": 2})
+        case.fresh_audit(audit_points=1000, materials={"count": 2})
         reason = "本次需 1,000 点，企业点数不足。未开始审核，未扣点。请联系管理员补足后重新提交。"
 
         def refused(request_id):
@@ -2162,11 +1714,10 @@ def test_direct_points_show_the_quote_and_the_actual_refusal_without_seeking_app
         case.submit = refused
         case.open()
         card = control(page)
-        expect(audit_summary(card)).to_contain_text("受理时直接扣企业点数，最多 1,000 点。")
+        expect(audit_summary(card)).to_contain_text(re.compile(r"最多.*1,?000\s*点"))
         case.fits()
         submit_button(card).click()
         expect(audit_summary(card)).to_contain_text(reason)
-        expect(audit_summary(card)).not_to_contain_text("等待")
         expect(submit_button(card)).to_be_enabled()
         assert len(case.posts) == 1
         case.fits()
@@ -2176,18 +1727,16 @@ def test_direct_points_show_the_quote_and_the_actual_refusal_without_seeking_app
 
 
 @pytest.mark.parametrize(("remaining", "shown"), [(97500, "97,500 点"), (0, "0 点"), (None, "待确认")])
-def test_direct_space_administrator_sees_points_without_a_grant_form(browser, dist, remaining, shown):
+def test_admin_can_read_the_company_balance_before_choosing_an_item_type(browser, dist, remaining, shown):
     page = host_page(browser, 960)
     try:
         case = Host(page, dist)
-        plan = Plan(case)
-        plan.plan.update(direct_points=True, waiting=[], waiting_points=0, points={"remaining": remaining})
-        case.handlers.append(plan)
-        case.open("page")
+        config = Configuration(remaining=remaining)
+        case.handlers.append(config)
+        case.open("configuration")
         expect(page.get_by_text(re.compile(r"企业余额\s*" + re.escape(shown)))).to_be_visible()
-        expect(page.get_by_text(re.compile("500 点"))).to_be_visible()
-        expect(page.get_by_role("button", name=re.compile("批准"))).to_have_count(0)
-        assert not plan.sent
+        assert [request["operation"] for request in config.requests] == ["read"]
+        case.fits()
         case.checked()
     finally:
         page.close()

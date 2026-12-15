@@ -1,7 +1,7 @@
 import { Select as SemiSelect } from '@douyinfe/semi-ui';
 import type { ISelectProps } from '@lark-project/ui-kit-plugin';
 import { useContext, useLayoutEffect, useRef } from 'react';
-import { ClientUI } from '../../shared/client-ui';
+import { ClientUI } from '../../shared/mount-entry';
 
 // Older hosts can still edit a mapping without the desktop client library.
 type Choice = Pick<ISelectProps, 'filter' | 'disabled' | 'placeholder' | 'showClear' | 'optionList' | 'value'> & {

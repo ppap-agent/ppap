@@ -15,10 +15,6 @@
     {
       "id": "REPLACE_WITH_MOBILE_AUDIT_CONTROL_RESOURCE_ID",
       "entry": "./src/features/ppap_node/mobile.tsx"
-    },
-    {
-      "id": "REPLACE_WITH_APPROVAL_PLAN_RESOURCE_ID",
-      "entry": "./src/features/approval_plan/index.tsx"
     }
   ]
 }

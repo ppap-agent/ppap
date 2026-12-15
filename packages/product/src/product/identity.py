@@ -17,8 +17,7 @@ EDITION_COOKIE = "ppap_edition"
 DOCS_TOKEN_PREFIX = "docs_"
 DOCS_SESSION_SECONDS = 7200
 PROVIDER_FEISHU = "feishu"
-# A member of a registered Feishu Project installation, known by the Feishu Project user key alone (#388).
-# Such a person has no Feishu authorization in PPAP: no Feishu calls, no usage of their own.
+# A Feishu Project member identity does not authorize Feishu calls on the member's behalf.
 PROVIDER_MEEGO = "meego"
 
 

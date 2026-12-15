@@ -73,7 +73,8 @@ def never_signed_in(settings, tenant_key: str, trial_baseline: int, *, detail: b
 def _current_tenant(store, conn, tenant_id: str, tenant_key: str, item: str, as_of: datetime, *, detail: bool) -> dict:
     # Initiators are named as this web app knows them, as the enterprise's own usage page names them.
     ledger = store._usage_ledger(conn, tenant_id, "feishu", store.settings.feishu_app_id or None, tenant_key)
-    free = store._usage_free(conn, tenant_id)
+    balance = store._enterprise_points(conn, tenant_id, item)
+    free = store._usage_free(balance)
     # Which audit of its document each file was, as the enterprise's own usage page says it.
     archive = {(str(row[0]), str(row[1])): {"document_id": None, "sequence": row[5]} for row in store._archive_rows(conn, tenant_id)} if detail else {}
     page = usage_page(ledger, ALL_HISTORY, {"id": tenant_id, "name": ""}, free, archive, as_of, every_entry=True)
@@ -95,7 +96,7 @@ def _current_tenant(store, conn, tenant_id: str, tenant_key: str, item: str, as_
         "unattributed_points": page["unattributed"]["points"],
         "channels": {"meego": via_meego, "other": points - via_meego},
         "free": _free(free["free_total"]["value"], free["free_remaining"]["value"]),
-        "legacy_trial_points": store._trial_baseline_consumed(conn, tenant_id, item) if item else 0,
+        "legacy_trial_points": balance["baseline"],
     }
     if not detail:
         return result

@@ -94,7 +94,7 @@ from product.rules import (
 from product.runtime_config import ensure_intake_open
 from product.settings import Settings
 from product.storage import S3Objects
-from product.store.meego_approvals import ApprovalRequired, close_other_drafts, in_flight
+from product.store import meego_submissions
 from product.store.meego_submissions import KIND as MEEGO_SUBMISSION
 from product.store.meego_writebacks import KIND as MEEGO_WRITEBACK
 from product.store.meego_writebacks import queue as queue_meego_writeback
@@ -353,7 +353,7 @@ class AuthStore:
         raise RuntimeError("identity_upsert_conflict")
 
     def upsert_meego_member(self, enterprise_key: str, plugin_id: str, user_key: str, display_name: str = "") -> Principal:
-        """The member of a registered Feishu Project installation, in the enterprise the registration names (#388).
+        """The member of a registered Feishu Project installation, in the enterprise the registration names.
 
         The identity is the plugin and the Feishu Project user key; ``tenant_key`` stays the enterprise's
         own key, as it is for every member of that enterprise.
@@ -545,7 +545,7 @@ class AuthStore:
 
     @staticmethod
     def _round_from_work_item(conn, round_id: str) -> bool:
-        """A round started from a Feishu Project work item: it follows the work item and the enterprise, not its creator (#388)."""
+        """A round started from a Feishu Project work item: it follows the work item and the enterprise, not its creator."""
         return bool(
             _as_uuid(str(round_id))
             and conn.execute("SELECT 1 FROM product.round_writeback_targets WHERE round_id = %s AND provider = 'meego' AND object_kind = 'work_item'", (str(round_id),)).fetchone()
@@ -1529,7 +1529,7 @@ class AuthStore:
             if meego_first_target is not None:
                 item_tasks = self.list_audit_tasks(principal, target=target, projection="item_head", snapshot=conn)
                 # What another person prepared and nobody accepted does not hold the work item: this person may prepare
-                # their own, and whichever is submitted replaces the other (#388). Anything else is continued or re-audited.
+                # their own, and whichever is submitted replaces the other. Anything else is continued or re-audited.
                 if item_tasks and not all(row["state"] != "completed" and not row["round_id"] and not row["creator"]["mine"] for row in item_tasks):
                     current = next((row for row in item_tasks if row["state"] != "completed"), item_tasks[0])
                     raise MeegoFirstTaskExists(current["id"])
@@ -1569,7 +1569,7 @@ class AuthStore:
                     raise KeyError("missing")
                 raise ValueError("idempotency_conflict")
             if principal.provider != PROVIDER_MEEGO:
-                # A Feishu Project member only prepares; the enterprise's own eligibility is checked when it approves (#388).
+                # Feishu Project checks the final billable scope on acceptance.
                 self._check_usage_policy(conn, principal, usage_policy)
             if predecessor:
                 inherited = self._reaudit_source(conn, principal, predecessor)["target"]
@@ -1827,7 +1827,7 @@ class AuthStore:
 
     @staticmethod
     def _display_name(conn, tenant_id, user_id) -> str:
-        """How a member of the enterprise is named there: by their Feishu identity, or their Feishu Project one (#388)."""
+        """How a member of the enterprise is named there: by their Feishu identity, or their Feishu Project one."""
         row = conn.execute(
             """SELECT i.display_name FROM product.identities i JOIN product.tenants t ON t.external_key = i.tenant_key
             WHERE i.user_id = %s AND t.id = %s ORDER BY i.display_name <> '' DESC LIMIT 1""",
@@ -2339,18 +2339,16 @@ class AuthStore:
         expected_confirmation_basis_digest: str | None = None,
         require_confirmation_basis: bool = False,
         check_meego_materials: Callable[[str, set[str]], None] | None = None,
-        approval=None,
+        meego_space: meego_submissions.Space | None = None,
     ) -> dict:
-        """A Feishu Project submission requires an applicable contract or a points approval."""
+        """Confirm exactly the reviewed revision. Replays return the original receipt."""
         parsed_task, key = _as_uuid(task_id), _as_uuid(request_id)
         if not parsed_task or not key or type(expected_revision) is not int or expected_revision < 0:
             raise ValueError("invalid_task_confirmation")
         rejection = None
         with self._conn() as conn, conn.transaction():
-            if approval is not None:
-                # A submission from a work item takes its space's turn before anything else, as submitting and
-                # approving there do: neither then waits on what the other holds.
-                approval.lock(conn, principal)
+            if meego_space is not None:
+                meego_submissions.lock_space(conn, meego_space)
             # Lock an existing confirmation before its admission lock, matching
             # the card worker's order. A lost HTTP rejection is read from the
             # same receipt store; no new operation ledger is needed.
@@ -2383,14 +2381,8 @@ class AuthStore:
                         expected_confirmation_basis_digest=expected_confirmation_basis_digest,
                         require_confirmation_basis=require_confirmation_basis,
                         check_meego_materials=check_meego_materials,
-                        approval=approval,
+                        meego_space=meego_space,
                     )
-            except ApprovalRequired as uncovered:
-                if approval is None:
-                    raise
-                # Everything about the submission was checked as for an acceptance; only the enterprise's approval is missing.
-                approval.wait(conn, principal, key, parsed_task, expected_revision, expected_confirmation_basis_digest, uncovered.object_ref, uncovered.target_count)
-                return self._recognition_public(conn, principal, parsed_task)
             except ValueError as error:
                 reasons = {
                     "task_revision_conflict": "任务资料已更新，本次未受理。请读取当前任务并核对送审范围。",
@@ -2933,7 +2925,7 @@ class AuthStore:
         )
         params: tuple = ()
         if api_list:
-            # A task replaced before it was accepted (#388) is kept, closed, and not listed.
+            # A task replaced before it was accepted is kept, closed, and not listed.
             selector = "SELECT * FROM visible WHERE task_completion_reason IS DISTINCT FROM 'replaced' AND (%s = '' OR state = %s) ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s"
             params = (state, state, limit, offset)
         elif target and projection == "item_head":
@@ -3984,7 +3976,7 @@ class AuthStore:
                 if claimed.tenant_id:
                     queue_package_report(self, conn, claimed.tenant_id, claimed.round_id)
                 # A round from a Feishu Project work item goes back to it as soon as it ends, without anyone opening
-                # the work item and without waiting for report files (#388/#389).
+                # the work item and without waiting for report files.
                 queue_meego_writeback(conn, str(claimed.round_id))
                 if task_id:
                     self._queue_finished_notification(conn, task_id, claimed.round_id)
@@ -4628,7 +4620,7 @@ class AuthStore:
         expected_confirmation_basis_digest: str | None = None,
         require_confirmation_basis: bool = False,
         check_meego_materials: Callable[[str, set[str]], None] | None = None,
-        approval=None,
+        meego_space: meego_submissions.Space | None = None,
     ) -> dict:
         # Serialize one tenant/key before reading existing acceptance, including
         # competing requests from different tasks. Hash collisions only serialize.
@@ -4723,7 +4715,7 @@ class AuthStore:
             # The reviewed inputs and this check use the same locked task revision.
             # Replays return above: a later vendor change cannot invalidate the receipt.
             if check_meego_materials is None:
-                # Only a submission from the work item checks its attachments (#389); nothing else accepts it.
+                # Only a submission from the work item checks its attachments; nothing else accepts it.
                 raise ValueError("meego_submit_in_work_item")
             source_refs = self.file_sources([item["file_version_id"] for item in prepared], "meego", snapshot=conn)
             # Every frozen file must itself be a Meego attachment. file_sources
@@ -4738,16 +4730,12 @@ class AuthStore:
             if duplicate_target_groups(selected):
                 raise ValueError("duplicate_target_name")
         target_count = sum(1 for item in prepared if item["role"] == "target")
-        payer: str | None = principal.user_id
         work_item = target["object_ref"] if target and target["provider"] == "meego" and target["object_kind"] == "work_item" else None
-        if work_item and in_flight(conn, principal.tenant_id, work_item):
+        if work_item and meego_submissions.in_flight(conn, principal.tenant_id, work_item):
             # One audit of a work item at a time: the next submission waits for this round to end.
             raise ValueError("work_item_audit_in_progress")
-        object_ref = target["object_ref"] if target and target["provider"] == "meego" else ""
-        if principal.provider == PROVIDER_MEEGO:
-            if approval is None or not object_ref or not basis_ready:
-                raise ApprovalRequired(object_ref, target_count)
-            payer = approval.cover(conn, principal, key, object_ref, target_count)
+        if principal.provider == PROVIDER_MEEGO and (meego_space is None or not work_item or not basis_ready):
+            raise ValueError("meego_submit_in_work_item")
         if live_materials is not None:
             live_materials()
         round_id = str(uuid.uuid4())
@@ -4764,13 +4752,7 @@ class AuthStore:
         if deep_mode:
             # Standard payloads stay byte-identical; only deep jobs name a mode.
             execution_payload["analysis_mode"] = "deep"
-        if principal.provider == PROVIDER_MEEGO:
-            if approval is not None and approval.direct_points and not self.settings.usage_charge_enabled:
-                raise ValueError("usage_quota_unavailable")
-            if payer is not None:
-                self._check_ppap_points(conn, principal.tenant_id, audit_usage_points(target_count))
-        else:
-            self._check_usage_policy(conn, principal, usage_policy, audit_usage_points(target_count))
+        remaining = self._check_usage_policy(conn, principal, usage_policy, audit_usage_points(target_count))
         # The task as confirmed, read before unmatched files left the audit.
         precheck = self._freeze_precheck(principal, task)
         job_id = str(uuid.uuid4())
@@ -4845,14 +4827,11 @@ class AuthStore:
             ),
         )
         conn.execute("UPDATE product.audit_drafts SET status = %s, updated_at = now() WHERE id = %s", (DRAFT_ACCEPTED, task_id))
-        # An annual contract counts accepted submissions directly, without trial or partner charges.
-        if payer is not None:
-            self._record_round_usage(conn, principal.tenant_id, payer, round_id, prepared, points_only=principal.provider == PROVIDER_MEEGO)
+        self._record_round_usage(conn, principal, round_id, prepared, remaining)
         if work_item:
-            # Whatever else was prepared on this work item is closed by the round now accepted.
-            close_other_drafts(conn, principal.tenant_id, work_item, task_id)
-        if principal.provider == PROVIDER_MEEGO:
-            approval.accepted(conn, principal, key, task_id, task_revision, str(basis), object_ref, target_count, round_id)
+            meego_submissions.close_other_drafts(conn, principal.tenant_id, work_item, task_id)
+            if meego_space is not None:
+                meego_submissions.accept(conn, meego_space, principal, key, task_id, task_revision, str(basis), work_item, target_count, round_id)
         self._queue_task_notification(conn, task_id, "started", round_id)
         return cast(dict, self._round_public(conn, round_id))
 
@@ -4874,16 +4853,22 @@ class AuthStore:
         snapshot = row[0] if row else None
         return snapshot if isinstance(snapshot, dict) and (snapshot.get("precheck") or {}).get("outline_version") == OUTLINE_VERSION else None
 
-    def _check_usage_policy(self, conn, principal, policy, charge_points: int = 0) -> None:
-        """``charge_points`` is what this action bills; what the trial does not cover must fit the person's quota."""
+    def _check_usage_policy(self, conn, principal, policy, charge_points: int = 0) -> int | None:
+        """Lock the enterprise account through acceptance and return its available PPAP points for allocation."""
+        meego_audit = principal.provider == PROVIDER_MEEGO and charge_points > 0
         if not self.settings.usage_charge_enabled:
-            return
+            if meego_audit:
+                raise ValueError("usage_quota_unavailable")
+            return None
         item_id = self.settings.feishu_ai_item_id.strip()
-        if not item_id or principal.provider != PROVIDER_FEISHU or policy is None:
+        if not item_id or (not meego_audit and (principal.provider != PROVIDER_FEISHU or policy is None)):
             raise ValueError("usage_quota_unavailable")
-        # Hold the same account lock through admission, free allocation and
-        # enqueue. Replays return before this external read or any new charge.
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("usage:" + principal.tenant_id + ":" + item_id,))
+        remaining = self._enterprise_points(conn, principal.tenant_id, item_id)["remaining"]
+        if meego_audit:
+            if remaining < charge_points:
+                raise ValueError("points_insufficient")
+            return remaining
         try:
             partner = policy(principal)
         except FeishuUsageError as error:
@@ -4892,53 +4877,47 @@ class AuthStore:
             raise ValueError("usage_quota_unavailable")
         if not partner.enabled:
             raise ValueError("usage_ai_disabled")
-        remaining = self._enterprise_points(conn, principal.tenant_id, item_id)["remaining"]
         if remaining <= 0 and partner.user_quota <= 0:
             raise ValueError("usage_balance_empty")
         if partner.user_quota < max(0, int(charge_points) - remaining):
             raise ValueError("usage_balance_empty")
-
-    def _check_ppap_points(self, conn, tenant_id: str, points: int) -> None:
-        """The enterprise's PPAP points cover ``points``: checked under the lock its usage is recorded under."""
-        if not self.settings.usage_charge_enabled:
-            return
-        item_id = self.settings.feishu_ai_item_id.strip()
-        if not item_id:
-            raise ValueError("usage_quota_unavailable")
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("usage:" + tenant_id + ":" + item_id,))
-        if self._enterprise_points(conn, tenant_id, item_id)["remaining"] < points:
-            raise ValueError("points_insufficient")
+        return remaining
 
     def _enterprise_points(self, conn, tenant_id: str, item_id: str) -> dict:
         """Both entry points read the same enterprise ledger, including the cutover baseline."""
         if not item_id:
-            return {"total": None, "used": None, "remaining": None}
-        total = self._trial_quota(conn, tenant_id)
-        used = self._trial_ledger_consumed(conn, tenant_id, item_id)
-        return {"total": total, "used": used, "remaining": remaining_trial_points(total, used)}
+            return {"total": None, "used": None, "remaining": None, "baseline": 0}
+        row = conn.execute(
+            """SELECT CASE WHEN t.provider = 'feishu' THEN t.external_key END, COALESCE(b.consumed_points, 0),
+                      (SELECT COALESCE(sum(u.consumed_points), 0) FROM product.usage_events u
+                       WHERE u.tenant_id = t.id AND u.ai_item_id = %(item)s AND u.is_free_trial)
+               FROM product.tenants t
+               LEFT JOIN product.trial_cutover_baselines b
+                 ON b.provider = t.provider AND b.tenant_key = t.external_key AND b.ai_item_id = %(item)s
+               WHERE t.id = %(tenant)s""",
+            {"tenant": tenant_id, "item": item_id},
+        ).fetchone()
+        tenant_key, baseline, current = row or ("", 0, 0)
+        total = self.settings.trial_quota_points(tenant_key or "")
+        used = int(current) + int(baseline)
+        return {"total": total, "used": used, "remaining": remaining_trial_points(total, used), "baseline": int(baseline)}
 
-    def ppap_points(self, tenant_id: str) -> dict:
+    def ppap_points(self, tenant_id: str, item_id: str | None = None) -> dict:
         with self._conn() as conn:
-            return self._enterprise_points(conn, tenant_id, self.settings.feishu_ai_item_id.strip())
+            balance = self._enterprise_points(conn, tenant_id, self.settings.feishu_ai_item_id.strip() if item_id is None else item_id)
+        return {key: balance[key] for key in ("total", "used", "remaining")}
 
-    def _record_round_usage(self, conn, tenant_id: str, user_id: str, round_id, prepared, *, points_only: bool = False) -> None:
-        """``user_id`` owns the usage: the person who confirmed, or the approver of a submission accepted under an approval.
-
-        ``points_only``: the round is paid from the enterprise's PPAP points alone, never reported to Feishu.
-        """
-        if not self.settings.usage_charge_enabled:
+    def _record_round_usage(self, conn, principal: Principal, round_id: str, prepared, remaining: int | None) -> None:
+        """Record the submitter's targets under the account lock taken by _check_usage_policy."""
+        if remaining is None:
             return
         item_id = self.settings.feishu_ai_item_id.strip()
-        if not item_id:
-            raise ValueError("usage_quota_unavailable")
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("usage:" + tenant_id + ":" + item_id,))
-        remaining = self._enterprise_points(conn, tenant_id, item_id)["remaining"]
         for row in prepared:
             if row["role"] != "target":
                 continue
             version = row["file_version_id"]
             for amount, trial in split_trial_and_partner(remaining, audit_usage_points(1)):
-                if points_only and not trial:
+                if principal.provider == PROVIDER_MEEGO and not trial:
                     raise ValueError("points_insufficient")
                 conn.execute(
                     """INSERT INTO product.usage_events
@@ -4947,8 +4926,8 @@ class AuthStore:
                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (
                         str(uuid.uuid4()),
-                        tenant_id,
-                        user_id,
+                        principal.tenant_id,
+                        principal.user_id,
                         item_id,
                         amount,
                         trial,
@@ -5264,40 +5243,6 @@ class AuthStore:
             body["read_view"] = view
         return body
 
-    def trial_consumed_points(self, tenant_id: str, ai_item_id: str) -> int:
-        with self._conn() as conn:
-            return self._trial_ledger_consumed(conn, tenant_id, ai_item_id)
-
-    def trial_quota(self, tenant_id: str) -> int:
-        with self._conn() as conn:
-            return self._trial_quota(conn, tenant_id)
-
-    def _trial_quota(self, conn, tenant_id: str) -> int:
-        """The tenant's free trial points: its own configured amount, else the shared one."""
-        row = conn.execute("SELECT external_key FROM product.tenants WHERE id = %s AND provider = 'feishu'", (tenant_id,)).fetchone()
-        return self.settings.trial_quota_points(str(row[0]) if row else "")
-
-    def _trial_baseline_consumed(self, conn, tenant_id: str, ai_item_id: str) -> int:
-        row = conn.execute(
-            """SELECT b.consumed_points
-               FROM product.tenants t
-               JOIN product.trial_cutover_baselines b
-                 ON b.provider = t.provider AND b.tenant_key = t.external_key AND b.ai_item_id = %s
-               WHERE t.id = %s""",
-            (ai_item_id, tenant_id),
-        ).fetchone()
-        return int(row[0]) if row else 0
-
-    def _trial_ledger_consumed(self, conn, tenant_id: str, ai_item_id: str) -> int:
-        current = int(
-            conn.execute(
-                """SELECT COALESCE(SUM(consumed_points), 0) FROM product.usage_events
-               WHERE tenant_id = %s AND ai_item_id = %s AND is_free_trial""",
-                (tenant_id, ai_item_id),
-            ).fetchone()[0]
-        )
-        return current + self._trial_baseline_consumed(conn, tenant_id, ai_item_id)
-
     def file_source(self, file_version_id: str) -> dict | None:
         vid = _as_uuid(file_version_id)
         if not vid:
@@ -5444,7 +5389,7 @@ class AuthStore:
             if tenant is None:
                 raise KeyError("missing")
             rows = self._usage_ledger(conn, principal.tenant_id, principal.provider, principal.app_id, principal.tenant_key)
-            free = self._usage_free(conn, principal.tenant_id)
+            free = self._usage_free(self._enterprise_points(conn, principal.tenant_id, self.settings.feishu_ai_item_id.strip()))
             archive = {(str(row[0]), str(row[1])): {"document_id": self._archive_document_id(principal, row), "sequence": row[5]} for row in self._archive_rows(conn, principal.tenant_id)}
             return usage_page(rows, query, {"id": principal.tenant_id, "name": tenant[0]}, free, archive, _now(), every_entry=every_entry)
 
@@ -5469,8 +5414,8 @@ class AuthStore:
             )
             return [{**row, **self.usage_event_public(row)} for row in cur.fetchall()]
 
-    def _usage_free(self, conn, tenant_id: str) -> dict:
-        points = self._enterprise_points(conn, tenant_id, self.settings.feishu_ai_item_id.strip())
+    @staticmethod
+    def _usage_free(points: dict) -> dict:
         reason = "暂时无法确认企业余额。" if points["remaining"] is None else None
         return {
             "free_total": {"value": points["total"], "reason": reason},

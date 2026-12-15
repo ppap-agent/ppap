@@ -49,11 +49,11 @@ DocumentServer 仅绑定本机 8082；生产需使用受信任的 DocumentServer
 
 ## 企业余额
 
-在 `/usage` 查看当前企业可用的 PPAP 点数、已用及总额。余额来自用量汇总，不受明细筛选或月份影响。与飞书项目登记为同一付点企业时，两端共用余额。核对方法见[插件验收](../meego-plugin/README.md#5-验收)。读取失败须标明未知或上次读取，不显示虚构的零余额。
+在 `/usage` 查看当前企业可用的 PPAP 点数、已用及总额。余额来自用量汇总，不受明细筛选或月份影响。与飞书项目登记为同一付点企业时，两端共用余额。空间管理员可在[插件配置](../meego-plugin/README.md#4-空间设置)核对可用点数。读取失败须标明未知或上次读取，不显示虚构的零余额。
 
 ## 运营后台
 
-平台运营人员在 `/ops` 查看所有企业的用量和扣费、进行中的审核和文件检查，并维护线上配置，包括为企业设置自带模型。用量口径见[审核细则](../../docs/audit.md#数据细则)「用量与计费」；配置项名单、热加载和切换门禁见[部署说明](../../deploy/tke/README.md#配置与模型来源)；设计见 [#390](https://github.com/ppap-agent/ppap/issues/390)，进行中列表见 [#420](https://github.com/ppap-agent/ppap/issues/420)，企业自带模型见 [#421](https://github.com/ppap-agent/ppap/issues/421)，按企业组织（入口、准入、飞书项目空间）见 [#430](https://github.com/ppap-agent/ppap/issues/430)。
+平台运营人员在 `/ops` 查看所有企业的用量和扣费、进行中的审核和文件检查，并维护线上配置，包括为企业设置自带模型。用量口径见[用量与计费](../../docs/audit.md#用量与计费)；配置项名单、热加载和切换门禁见[部署说明](../../deploy/tke/README.md#配置与模型来源)；设计见 [#390](https://github.com/ppap-agent/ppap/issues/390)，进行中列表见 [#420](https://github.com/ppap-agent/ppap/issues/420)，企业自带模型见 [#421](https://github.com/ppap-agent/ppap/issues/421)，按企业组织（入口、准入、飞书项目空间）见 [#430](https://github.com/ppap-agent/ppap/issues/430)。
 
 它是独立页面（`ops.html`，源码在 `src/ops/`），有自己的顶栏，不进 PPAP 审核的导航。它给桌面浏览器用：列表窄于 768px 才换成卡片（`<Table stack="phone">`），768–1280px 之间仍是表格，放不下时横向滚动。和云文档插件一样，脚本、样式和 `runtime-config.json` 都从 `/ops/` 下加载，入口代理不看版本 Cookie 就把 `/ops` 交给新版；接口与授权见 [API 合同](../api/README.md#授权与签字)。
 
@@ -270,14 +270,14 @@ Then：
 
 #### O10 运营人员在后台登记、停用飞书项目空间
 
-运营人员不进集群、不跑命令，就能在企业页「入口」停用这家企业已登记的飞书项目空间，或登记它的飞书项目里装了插件、还没生效登记的空间（已停用的也算）。登记时不填空间管理员和付费企业：后台从打开过插件的人里找一位在职的空间管理员来核对，付费企业就是飞书项目企业对应的这家企业。类型默认不限（由空间管理员在插件里选）。空间里有没处理完的提交或生效的批准时不能停用。每次登记和停用都留在修改记录里。
+运营人员不进集群、不跑命令，就能在企业页「入口」停用这家企业已登记的飞书项目空间，或登记它的飞书项目里装了插件、还没生效登记的空间（已停用的也算）。登记时不填空间管理员和付费企业：后台从打开过插件的人里找一位在职的空间管理员来核对，付费企业就是飞书项目企业对应的这家企业。类型默认不限（由空间管理员在插件里选）。空间里有未完成的提交或写回时不能停用。每次登记和停用都留在修改记录里。
 
 由合同测试和代码证明，不做现网运行（现网要停用再重新登记一个演示空间，插件的实际放行还要在飞书项目里看）：
 - 只给运营人员；登记和停用是签字动作，30 分钟内登录过。合同测试 `test_every_config_route_is_for_an_operators_own_web_sign_in`。
 - 「登记空间」只列这家企业的飞书项目里装了插件、还没生效登记的空间（已停用的也列），别的企业页不列；登记只选空间和类型（默认不限），不填管理员和付费企业：后台从打开过插件的人里找一位在职的空间管理员核对，找不到就拒绝；付费企业是飞书项目企业对应的这家企业；已关闭准入的企业不能登记。合同测试 `test_an_operator_registers_a_space_found_through_whoever_opened_the_plugin_and_disables_it`。
 - 登记和停用各留一条记录（动作、修改人、空间名，登记时还有类型），企业页和修改记录页都有；启用时间是这次登记的时间。合同测试同上，启用时间见 `product.meego_spaces.register`。
 - 插件只放行生效的登记，每次请求都读登记表；登记以启用时间为界，启用之前建立的插件会话和提交不属于这个空间。合同测试 `test_only_registered_spaces_admit_and_a_moved_registration_rebuilds_the_member_in_the_new_enterprise`、`test_a_carried_over_space_ends_when_uninstalled_and_a_late_removal_spares_its_new_registration`、`test_a_registration_serves_only_sessions_and_submissions_from_its_start`。
-- 空间里有未完成的提交或写回时，停用被拒。仍生效的批准会阻止停用和重新登记，页面列出阻止停用的各项数量。单次批准只在对应申请仍待批准时生效，申请结束后保留原签字和扣点记录。合同测试 `test_a_space_with_unfinished_work_or_an_approval_in_force_is_not_disabled_until_they_end`、`test_a_space_whose_submission_is_still_being_prepared_is_not_disabled`、`test_a_space_left_with_an_approval_in_force_is_not_registered_again_until_it_is_withdrawn`、`test_one_submission_approval_only_blocks_space_changes_while_waiting`。
+- 空间有准备中的提交、运行中的审核或待执行的写回时，停用被拒。页面列出各项数量。全部结束后可以停用及重新登记。已受理的账目保持不变。
 
 **不证明**：插件在真实飞书项目里实际放行或显示「这个空间还没开通」；飞书项目开放接口的真实返回（安装列表、空间管理员、人员状态）和取到的空间名、企业名对不对；现网页面在已部署构建上的实际显示。
 

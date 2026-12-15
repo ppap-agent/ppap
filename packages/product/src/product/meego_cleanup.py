@@ -19,14 +19,14 @@ from product.store.meego_submissions import part_id
 def _prepare(conn, tenant: UUID, request: UUID):
     row = conn.execute(
         """SELECT draft_id, object_ref, materials, submitted_by FROM product.meego_submissions
-           WHERE tenant_id=%s AND id=%s AND state IN ('blocked','replaced') AND closed_at IS NOT NULL
-             AND round_id IS NULL AND approval_id IS NULL AND annual_contract_id IS NULL FOR UPDATE""",
+           WHERE tenant_id=%s AND id=%s AND state='blocked' AND closed_at IS NOT NULL
+             AND round_id IS NULL FOR UPDATE""",
         (tenant, request),
     ).fetchone()
     if not row:
         raise ValueError("not_closed_unaccepted")
     draft, ref, materials, owner = row
-    # Replacement may race the import or the recording of the prepared draft.
+    # Preparation may stop before the imported draft is linked to the submission.
     task = draft or UUID(part_id(str(request), "task"))
     found = conn.execute(
         """SELECT tenant_id=%s AND created_by=%s AND status='open' AND task_completion_reason='replaced'
@@ -60,12 +60,11 @@ def _prepare(conn, tenant: UUID, request: UUID):
     ids = list(keys)
     if conn.execute(
         """SELECT 1 FROM product.draft_items WHERE draft_id=%s AND NOT (file_version_id=ANY(%s::uuid[]))
-           UNION ALL SELECT 1 FROM product.meego_sqe_answers WHERE submission_id=%s OR file_version_id=ANY(%s::uuid[])
            UNION ALL SELECT 1 FROM product.original_fact_answers WHERE file_version_id=ANY(%s::uuid[])
            UNION ALL SELECT 1 FROM product.usage_events WHERE file_version_id=ANY(%s::uuid[])
            UNION ALL SELECT 1 FROM product.audit_display_requests WHERE task_id=%s OR file_version_id=ANY(%s::uuid[])
            UNION ALL SELECT 1 FROM product.suite_objects WHERE object_key=ANY(%s::text[])""",
-        (draft, ids, request, ids, ids, ids, draft, ids, list(keys.values())),
+        (draft, ids, ids, ids, draft, ids, list(keys.values())),
     ).fetchone():
         raise ValueError("referenced_input")
     jobs = conn.execute(
@@ -88,7 +87,7 @@ def _remove(conn, request, draft, keys, files, jobs):
     conn.execute(
         """UPDATE product.meego_submissions SET draft_id=NULL, input_revision=NULL, confirmation_basis_digest=NULL,
              customer=NULL, contract=CASE WHEN state='blocked' THEN contract END,
-             intended_contract_id=NULL, target_count=CASE WHEN direct_points AND reason_code='points_insufficient' THEN target_count END,
+             target_count=CASE WHEN reason_code='points_insufficient' THEN target_count END,
              materials=CASE WHEN reason_code IS NOT NULL THEN
                  (SELECT jsonb_agg(jsonb_build_object('field_key',m->'field_key','uid',m->'uid')) FROM jsonb_array_elements(materials) m) END
            WHERE id=%s""",

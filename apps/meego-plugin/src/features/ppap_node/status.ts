@@ -1,10 +1,7 @@
 export type Submission = {
   request_id: string;
-  state: 'preparing' | 'waiting' | 'accepted' | 'blocked' | 'replaced';
-  reason_code: string | null;
+  state: 'preparing' | 'accepted' | 'blocked';
   reason: string | null;
-  submitted_at: string;
-  submitted_by: string | null;
 };
 
 export type Round = {
@@ -14,20 +11,16 @@ export type Round = {
   /** `incomplete`: the round did not finish; there is no audit conclusion. */
   outcome?: string | null;
   supplier_items: number | null;
-  /** The number of items to judge in this round, or null when its opinion was not kept. */
-  check_items?: number | null;
   /** The round's result is kept, or its writeback to the work item is over; false while either is under way. */
   settled?: boolean;
 };
 
 export type SavedFile = { field_name: string; name: string; reference: boolean };
 export type Summary = {
-  annual?: boolean;
-  direct_points?: boolean;
   report_available?: boolean;
   report_pending?: boolean;
-  /** Files to audit and files to compare. The change flags refer to the round and to the waiting submission. */
-  materials: { entries?: SavedFile[]; count: number; references?: number; changed?: boolean | null; submission_changed?: boolean } | null;
+  /** Files to audit and files to compare. */
+  materials: { entries?: SavedFile[]; count: number; references?: number; changed?: boolean | null } | null;
   submission: Submission | null;
   round: Round | null;
   audit_conclusion?: '符合' | '不符合' | '待审核' | null;
@@ -110,10 +103,7 @@ export type View = {
   showItems: boolean;
 };
 
-export type Reason = (code: string | null | undefined, message?: string | null) => string;
-
 const again: Action = { label: REFRESH, primary: false, reload: true };
-const UNREADABLE = new Set(['meego_unavailable', 'meego_unreadable', 'audit_fields_unavailable']);
 const conclusionColors = { 符合: 'green', 不符合: 'red', 待审核: 'orange' } as const;
 
 /** 「约 5 分钟」 for the files, from the slower end of the measured time; empty without an estimate. */
@@ -151,7 +141,7 @@ function describe(shown: View, ...phrases: Phrase[]): View {
 const syncing = () => line('正在同步审核结果，无需重新提交。', { tone: 'muted', spinning: true });
 const workItemEnded = ({ work_item, block }: Summary) => work_item?.ended || block?.code === 'work_item_ended';
 
-function auditStatus(summary: Summary, reason: Reason): View {
+function auditStatus(summary: Summary): View {
   const { submission, round, materials, block, audit_conclusion: conclusion, audited_count, reference_count, writeback } = summary;
   const code = block?.code ?? null;
   const count = materials?.count ?? 0;
@@ -159,27 +149,23 @@ function auditStatus(summary: Summary, reason: Reason): View {
   const start: Action | null = !ended && summary.can_submit && summary.submission_basis && count > 0 && code !== 'audit_current'
     ? { label: '发起审核', primary: true } : null;
   const preparing = submission?.state === 'preparing' || code === 'submission_preparing';
-  const waiting = submission?.state === 'waiting' && !materials?.submission_changed;
   const quiet = (text: string, extra: Partial<View> = {}) => line(text, { tone: 'muted', ...extra });
 
-  if (code && UNREADABLE.has(code)) return line(reason(code, block?.message) || '暂时读不到飞书项目，请稍后刷新。', { tone: 'warning', action: again });
+  if (code === 'audit_fields_unavailable') return line(block?.message || '暂时读不到飞书项目，请稍后刷新。', { tone: 'warning', action: again });
   if (ended && (filesChanged(summary) || submission?.state === 'blocked')) return quiet('工作项已结束。');
   if (submission?.state === 'blocked' && !code) {
-    return line(reason(submission.reason_code, submission.reason) || '这次审核未开始。', { tone: 'danger', action: start });
+    return line(submission.reason || '这次审核未开始。', { tone: 'danger', action: start });
   }
   if (summary.checking_materials && !summary.voided) return quiet('正在核对当前资料。', { spinning: true });
   if (summary.evidence_limited && !summary.voided) return quiet('当前账号无法核对本轮审核所依据的全部资料。', { action: start ?? again });
   if (preparing) return quiet('正在准备审核。', { spinning: true });
-  if (waiting && code === 'meego_contract_inactive' && block?.message) return quiet(block.message);
-  if (waiting && (summary.annual || summary.direct_points)) return line('费用依据已变化，请确认后重新发起。', { tone: 'warning', action: start });
-  if (waiting) return quiet('审核申请等待空间管理员批准。');
   if (running(summary)) {
     if (filesChanged(summary)) return quiet('资料已变更，上一轮结束后可重新审核。', { spinning: true });
     const about = duration(summary.estimate, count);
     return quiet(`正在审核${count ? ` ${count} 份文件` : ''}${about ? `，${about}` : ''}。`, { spinning: true });
   }
 
-  const changed = filesChanged(summary) || (submission?.state === 'waiting' && materials?.submission_changed);
+  const changed = filesChanged(summary);
   if (changed && !start && block?.message) return line(block.message, { tone: 'warning' });
   if (changed) return line(start ? '资料已变更，可以发起新审核。' : '资料已变更，之前的审核结果已失效。', { tone: 'warning', action: start });
   if (conclusion && round?.state === 'completed' && round.outcome === 'complete') {
@@ -210,41 +196,37 @@ function auditStatus(summary: Summary, reason: Reason): View {
   if (writeback === 'failed') return line('结果未写入飞书，请联系空间管理员。', { tone: 'warning' });
   if (code === 'audit_current') return quiet('当前资料已审核，暂时读不到审核结论。', { action: again });
   if (ended) return quiet('工作项已结束。');
-  if (!start && code && code !== 'materials_empty') return quiet(reason(code, block?.message) || '当前无法发起审核。');
+  if (!start && code && code !== 'materials_empty') return quiet(block?.message || '当前无法发起审核。');
   if (!count) return quiet('没有可审核的文件。请在表单的附件栏上传文件。');
-  return start ? line(submissionScope(materials), { action: start }) : quiet('当前资料还没有审核结果。');
+  return start ? line('', { action: start }) : quiet('当前资料还没有审核结果。');
 }
 
-export function view(summary: Summary, { unconfirmed = false, reason }: { unconfirmed?: boolean; reason: Reason }): View {
+export function view(summary: Summary, { unconfirmed = false } = {}): View {
   // The host may have replaced a file while a previous conclusion or receipt is still on screen.
   if (summary.block?.code === 'unsupported_attachment_format') {
-    return line(reason(summary.block.code, summary.block.message) || '附件格式不支持，请核对原件。');
+    return line(summary.block.message || '附件格式不支持，请核对原件。');
   }
   const shown = unconfirmed && !workItemEnded(summary)
-    ? line('暂未确认是否收到审核申请。重试会先核对记录，查不到时会重新发送同一申请。', {
-        tone: 'warning', action: { label: '重试审核申请', primary: true },
+    ? line('暂未确认提交结果。重试会先核对记录，查不到时才会再次提交。', {
+        tone: 'warning', action: { label: '重试提交', primary: true },
       })
-    : auditStatus(summary, reason);
+    : auditStatus(summary);
   if (shown.action && !shown.action.reload) {
-    const scope = submissionScope(summary.materials);
     const outside = !summary.evidence_limited && !summary.checking_materials
       ? summary.unaudited_fields?.reduce((total, field) => total + field.count, 0) : 0;
     const cost = summary.audit_points;
-    return describe(shown, { text: shown.text === scope ? '' : shown.text, emphasis: 'note' },
-      { text: scope, emphasis: 'scope' },
+    return describe(shown, { text: shown.text, emphasis: 'note' },
+      { text: submissionScope(summary.materials), emphasis: 'scope' },
       { text: outside ? `${outside} 份附件未纳入审核。` : '', emphasis: 'scope' },
-      { text: summary.annual ? '年度总包已覆盖，不扣点。' : cost == null ? '' : summary.direct_points
-        ? `受理时直接扣企业点数，最多 ${cost.toLocaleString('zh-CN')} 点。` : `受理时最多计 ${cost} 点。`, emphasis: 'cost' });
+      { text: cost == null ? '' : `受理时最多扣除企业余额 ${cost.toLocaleString('zh-CN')} 点。`, emphasis: 'cost' });
   }
   return shown;
 }
 
 /** Poll when work is still in progress. */
 export function moving(summary: Summary): boolean {
-  const { submission, round, writeback, checking_materials, evidence_limited, materials, voided } = summary;
-  const pending = submission?.state === 'preparing' ||
-    (submission?.state === 'waiting' && !materials?.submission_changed && !summary.annual && !summary.direct_points && summary.block?.code !== 'meego_contract_inactive');
-  if (pending || (checking_materials && !voided)) return true;
+  const { submission, round, writeback, checking_materials, evidence_limited, voided } = summary;
+  if (submission?.state === 'preparing' || (checking_materials && !voided)) return true;
   if (evidence_limited) return Boolean(voided && summary.block?.code === 'work_item_audit_in_progress');
   return running(summary) || round?.settled === false || writeback === 'pending' || summary.report_pending === true;
 }

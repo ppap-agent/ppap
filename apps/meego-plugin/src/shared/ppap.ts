@@ -87,42 +87,23 @@ export function lostAccess(error: unknown): boolean {
   return error instanceof PpapError && (error.status === 401 || error.code === 'meego_work_item_not_found' || error.code === 'meego_access_denied' || evidenceUnavailable(error) || error.code === 'meego_space_not_registered');
 }
 
-export function newId(): string {
-  return crypto.randomUUID();
-}
-
 const errorText: Record<string, string> = {
   // Members reach PPAP through their space admin; the configuration page tells admins that PPAP registers spaces.
   meego_space_not_registered: '这个空间还没开通 PPAP，请空间管理员联系 PPAP 开通。',
   meego_tenant_not_allowed: '你的企业还没有开通 PPAP，请联系空间管理员。',
-  tenant_not_allowed: '你的企业还没有开通 PPAP，请联系空间管理员。',
   meego_plugin_unknown: '这个空间的 PPAP 插件还没有开通，请联系空间管理员。',
-  meego_tenant_unknown: '无法确认这个空间所属的企业，请联系空间管理员。',
   meego_disabled: 'PPAP 暂未开放飞书项目接入，请联系空间管理员。',
   meego_auth_failed: '无法确认你的飞书项目身份，请刷新页面后重试。',
   meego_access_denied: '你的账号不能访问这个工作项，请联系空间管理员。',
-  meego_space_admin_required: '只有本空间管理员可以查看和批准。',
-  // Why a submission cannot be made comes with PPAP's own sentence; these are failures that come without one.
-  submission_not_waiting: '这条提交已经不在等待批准，请看最新列表。',
-  approval_not_found: '这条批准已经撤回或用完了，请看最新列表。',
-  invalid_approval: '上限请填 500 的整数倍，或清空表示不设上限。',
-  no_bound_fields: '这类工作项还没有设置哪种文件传到哪个栏，请联系空间管理员。',
-  // PPAP sends its own sentence with these; the wording here is only for a reply that comes without one.
   meego_unavailable: '暂时读不到飞书项目，请稍后再点。',
-  meego_unreadable: '暂时读不到飞书项目，请稍后再点。',
   work_item_context_changed: '当前工作项或账号已变更，请刷新后再发起审核。',
-  file_not_auditable: '要审的栏里有一份文件不能审核，这次没有开始审核，也没有计点，请换一份能打开的文件后重新提交。',
-  file_in_two_fields: '同一份文件放进了两个栏，这次没有开始审核，也没有计点，请只在对的那个栏里留一份后重新提交。',
   meego_work_item_not_found: '找不到这个工作项，可能已被删除，或者你看不到它。',
   report_unavailable: '尚未取得整包报告，请稍后重试。',
-  work_item_busy: '这个工作项正在处理另一次操作，请稍等几秒再点。',
   invalid_submission_request: '这次提交没有发出去，请刷新页面后再发起审核。',
 };
 
-/** What a person reads for a failure: PPAP's own sentence, else our wording for known codes. */
-export const say = (failure: unknown) =>
-  (failure instanceof PpapError && (failure.text || errorText[failure.code])) || '操作没有完成，请稍后重试。';
+// A missing receipt with no known error message needs a read-back, not a generic failure.
+export const explain = (failure: unknown) =>
+  failure instanceof PpapError ? failure.text || errorText[failure.code] || '' : '';
 
-/** A reason PPAP states for a submission or a block is shown as given; our wording only when it gives none. */
-export const explain = (code: string | null | undefined, message?: string | null) =>
-  message || (code && errorText[code]) || '';
+export const say = (failure: unknown) => explain(failure) || '操作没有完成，请稍后重试。';

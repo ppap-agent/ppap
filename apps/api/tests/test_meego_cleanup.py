@@ -5,25 +5,25 @@ from uuid import UUID, uuid4
 import pytest
 from product.meego_cleanup import cleanup
 
-from apps.api.tests.test_meego import ITEM, NativeSpace
+from apps.api.tests.test_meego import ITEM, FieldDefinitionHost, NativeSpace
 
 
 def test_closed_submission_can_be_reclaimed_and_replayed_after_interrupted_object_deletion(auth_store_factory, monkeypatch):
-    with NativeSpace(auth_store_factory, monkeypatch) as space, space.seed._conn() as conn:
+    with NativeSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 0}) as space, space.seed._conn() as conn:
         space.configure()
         supplier = space.enter(space.supplier_key)
         objects = space.seed.objects
         tenant = UUID(str(space.tenant_id))
         old, current = uuid4(), uuid4()
         space.submit(supplier, str(old)).raise_for_status()
-        space.prepare()
         with pytest.raises(ValueError, match="not_closed_unaccepted"):
             cleanup(conn, objects, tenant, old, apply=True)
+        space.prepare()
         space.submit(supplier, str(current)).raise_for_status()
         space.prepare()
         old_draft = space.submission(str(old))[2]
         receipt = space.client.get(ITEM + f"/submissions/{old}", headers=supplier).raise_for_status().json()["submission"]
-        assert receipt["state"] == "replaced"
+        assert receipt["state"] == "blocked" and receipt["required_points"] == 500
         with pytest.raises(ValueError, match="not_closed_unaccepted"):
             cleanup(conn, objects, uuid4(), old, apply=True)
         with pytest.raises(ValueError, match="number_still_current"):
@@ -56,7 +56,7 @@ def test_closed_submission_can_be_reclaimed_and_replayed_after_interrupted_objec
         assert not conn.execute("SELECT 1 FROM product.file_versions WHERE id=%s", (vid,)).fetchone()
         assert not conn.execute("SELECT 1 FROM product.audit_drafts WHERE id=%s", (old_draft,)).fetchone()
         assert space.submit(supplier, str(old)).raise_for_status().json()["submission"] == receipt
-        assert space.submission(str(current))[0] == "waiting"
+        assert space.submission(str(current))[0] == "blocked"
         assert space.charged() == (0, [])
 
 

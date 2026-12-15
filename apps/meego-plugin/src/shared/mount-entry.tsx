@@ -2,8 +2,9 @@ import React, { Suspense } from 'react';
 import ReactDOM from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { isMobileHost } from './host';
-import { ClientUI } from './client-ui';
 import './base.css';
+
+export const ClientUI = React.createContext<typeof import('@lark-project/ui-kit-plugin') | null>(null);
 
 /** Mobile resources bundle React; desktop may opt in to host-supplied modules and the host's Semi theme. */
 export async function mountEntry(view: React.ReactNode, clientUI = false) {

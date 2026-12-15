@@ -19,7 +19,7 @@ type Entries = components['schemas']['OpsTenantEntries']
 type Space = components['schemas']['OpsSpace']
 type Candidates = components['schemas']['OpsSpaceCandidates']
 type Candidate = components['schemas']['OpsSpaceCandidate']
-type Failure = {code?: string; status?: number; submissions?: number; writebacks?: number; approvals?: number}
+type Failure = {code?: string; status?: number; submissions?: number; writebacks?: number}
 
 const channelNames = {web: '网页', docs: '云文档插件', mcp: 'MCP'} as const
 const stateNames = {active: '生效', disabled: '已停用', uninstalled: '插件已卸载'} as const
@@ -48,11 +48,10 @@ const When = ({value}: {value: string | null | undefined}) => value ? <time date
 function spaceFailure(failure: Failure): ReactNode {
   switch (failure.code) {
     case 'reauthentication_required': return '登记和停用空间要在 30 分钟内登录过。请重新登录后再操作。'
-    case 'space_work_unfinished': return `这个空间还有没处理完的提交 ${failure.submissions ?? 0} 项、写回 ${failure.writebacks ?? 0} 项，生效的批准 ${failure.approvals ?? 0} 项，现在不能停用。`
+    case 'space_work_unfinished': return `这个空间还有没处理完的提交 ${failure.submissions ?? 0} 项、写回 ${failure.writebacks ?? 0} 项，现在不能停用。`
     case 'space_not_registered': return '这个空间现在没有生效的登记，可能刚被停用。已刷新，请再看一下。'
     case 'space_already_registered': return '这个空间已经登记过了。'
     case 'installation_conflict': return '这个空间或它所在的飞书项目企业已经登记在别的企业下，没有登记。'
-    case 'prior_approvals_present': return '这个空间留有以前登记时生效的批准，现在不能重新登记。'
     case 'enterprise_not_allowed': return '这家企业还没开通准入。先在「设置」里开通，再登记空间。'
     case 'space_not_found': return '飞书项目里找不到这个空间，或插件已不在这个空间里。'
     case 'space_admin_not_found': return '还没找到在职的空间管理员：请这个空间的管理员在空间里打开一次 PPAP 插件，再来登记。'
@@ -98,7 +97,7 @@ export function TenantEntries({tenantKey, admitted, onDenied}: {tenantKey: strin
           <h2 id="ops-entry-meego" className="text-base font-medium">飞书项目空间 <span className="text-sm font-normal text-muted-foreground">{data.spaces.filter(space => space.state === 'active').length} 个生效</span></h2>
           <Button size="sm" variant="outline" disabled={!admitted} onClick={() => setRegistering(true)}>登记空间</Button>
         </div>
-        <p className="text-xs text-muted-foreground">{admitted ? '这家企业付费的空间。插件只服务生效的空间；空间里有没处理完的提交或生效的批准时不能停用。' : '这家企业还没开通准入，开通后才能登记空间。'}</p>
+        <p className="text-xs text-muted-foreground">{admitted ? '这家企业付费的空间。插件只服务生效的空间；空间里有没处理完的提交或写回时不能停用。' : '这家企业还没开通准入，开通后才能登记空间。'}</p>
         {data.spaces.length ? <Bleed><Table stack="phone" bleed aria-label="飞书项目空间">
           <TableHeader variant="muted"><TableRow interactive={false}><TableHead>空间</TableHead><TableHead>插件 ID</TableHead><TableHead>工作项类型</TableHead><TableHead>状态</TableHead><TableHead>启用时间</TableHead><TableHead className="w-20 text-right">操作</TableHead></TableRow></TableHeader>
           <TableBody>{data.spaces.map(space => <TableRow key={`${space.plugin_id}/${space.project_key}`}>
@@ -154,7 +153,7 @@ function RegisterDialog({tenantKey, onDenied, onClose, onDone}: {tenantKey: stri
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState<Failure | null>(null)
   const id = (space: Candidate) => `${space.plugin_id}/${space.project_key}`
   const space = data?.spaces.find(candidate => id(candidate) === chosen)
-  const blocked = (candidate: Candidate) => !candidate.admin_found || candidate.prior_approvals
+  const blocked = (candidate: Candidate) => !candidate.admin_found
   async function register() {
     if (!space) return
     setBusy(true); setFailure(null)
@@ -177,7 +176,6 @@ function RegisterDialog({tenantKey, onDenied, onClose, onDone}: {tenantKey: stri
             <span className="font-medium"><Named name={candidate.project_name}/></span>
             <span className="text-xs text-muted-foreground">{candidate.meego_tenant_name || '飞书项目企业未取得名称'} · 插件 <span className="font-mono">{candidate.plugin_id}</span></span>
             {!candidate.admin_found && <span className="text-xs text-warning">还没找到在职的空间管理员：请空间管理员在这个空间打开一次 PPAP 插件后再登记。</span>}
-            {candidate.prior_approvals && <span className="text-xs text-warning">留有以前登记时生效的批准，现在不能重新登记。</span>}
             {!blocked(candidate) && <span className="text-xs text-success">可以登记</span>}
           </span>
         </label>)}

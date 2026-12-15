@@ -206,22 +206,11 @@ def test_closing_an_enterprise_ends_its_sessions_and_its_refused_sign_ins_wait_f
     assert client.get("/ops/usage").json()["access_requests"] == []
 
 
-def _submission(conn, principal, state: str, work_item: str) -> None:
-    """A Feishu Project submission of the enterprise, being prepared or waiting for approval with its task."""
-    draft = None
-    if state != "preparing":
-        draft = str(uuid.uuid4())
-        conn.execute("INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s, %s, 'audit_draft')", (draft, principal.tenant_id))
-        conn.execute(
-            """INSERT INTO product.audit_drafts (id, tenant_id, created_by, status, task_fingerprint, task_day, task_sequence, customer_preference)
-               VALUES (%s, %s, %s, 'accepted', %s, current_date, %s, 'UAES')""",
-            (draft, principal.tenant_id, principal.user_id, draft, 900 + int(work_item.rsplit("/", 1)[1])),
-        )
+def _submission(conn, principal, work_item: str) -> None:
     conn.execute(
-        """INSERT INTO product.meego_submissions (id, tenant_id, draft_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref,
-             input_revision, confirmation_basis_digest, target_count, state)
-           VALUES (%s, %s, %s, %s, %s, 't_b', 'member', %s, %s, %s, %s, %s)""",
-        (str(uuid.uuid4()), principal.tenant_id, draft, principal.user_id, PLUGIN, work_item, draft and 1, draft and "digest", draft and 1, state),
+        """INSERT INTO product.meego_submissions (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state)
+           VALUES (%s, %s, %s, %s, 't_b', 'member', %s, 'preparing')""",
+        (str(uuid.uuid4()), principal.tenant_id, principal.user_id, PLUGIN, work_item),
     )
 
 
@@ -231,7 +220,7 @@ def _job(conn, principal, kind: str, status: str) -> None:
 
 def test_before_closing_an_enterprise_its_page_counts_the_work_closing_would_end(ops):
     """O11: the enterprise page lists what closing would end, counted for that enterprise alone: its accepted work not
-    finished, its Feishu Project submissions being prepared or waiting for approval, writebacks and notices still to go."""
+    finished, its Feishu Project submissions being prepared, writebacks and notices still to go."""
     client, sign_in, _, store, settings, _ = ops
     alice, carol = store.principal_for_fixture("alice"), store.principal_for_fixture("carol")
     with connect(settings, "migrator") as conn:
@@ -242,15 +231,15 @@ def test_before_closing_an_enterprise_its_page_counts_the_work_closing_would_end
                VALUES (%s, %s, %s, %s, 'ops-unfinished', 'running')""",
             (running, carol.tenant_id, carol.user_id, running),
         )
-        _submission(conn, carol, "preparing", "A/story/1")
-        _submission(conn, carol, "waiting", "A/story/2")
+        _submission(conn, carol, "A/story/1")
+        _submission(conn, carol, "A/story/2")
         _job(conn, carol, "meego_writeback", "queued")
         _job(conn, carol, "feishu_notification", "queued")
         # What has ended is not counted.
         _job(conn, carol, "meego_writeback", "succeeded")
         _job(conn, carol, "feishu_notification", "succeeded")
         # Another enterprise's work is its own.
-        _submission(conn, alice, "waiting", "A/story/3")
+        _submission(conn, alice, "A/story/3")
         _job(conn, alice, "feishu_notification", "queued")
     sign_in("alice")
     found = {key: TypeAdapter(OpsTenantSettings).validate_python(client.get(f"/ops/tenants/{key}").json())["unfinished"] for key in ("isolated-dev-a", "isolated-dev-b")}
@@ -458,7 +447,6 @@ def test_an_operator_registers_a_space_found_through_whoever_opened_the_plugin_a
         "meego_tenant_name": "乙方项目",
         "admin_found": True,
         "types": [{"key": "story", "name": "需求"}, {"key": "issue", "name": "缺陷"}],
-        "prior_approvals": False,
     }
     assert by_key["B"]["admin_found"] is False and by_key["B"]["project_name"] == "乙方空间B"
     # Another enterprise's page never lists this tenant's spaces.
@@ -489,7 +477,7 @@ def test_an_operator_registers_a_space_found_through_whoever_opened_the_plugin_a
     assert spaces == [("disabled", "alice", "乙方空间A", None), ("registered", "alice", "乙方空间A", {"story": "需求"})]
     # A disabled space is offered for registration again.
     offered = {space["project_key"]: space for space in client.get("/ops/tenants/isolated-dev-b/meego-candidates").json()["spaces"]}
-    assert (offered["A"]["admin_found"], offered["A"]["prior_approvals"]) == (True, False)
+    assert offered["A"]["admin_found"]
 
     # A closed enterprise cannot be given a space.
     assert put({rc.ALLOWLIST: "isolated-dev-a"}).status_code == 200

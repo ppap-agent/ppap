@@ -382,7 +382,7 @@ def test_the_work_a_model_switch_waits_for_is_listed_across_enterprises_and_coun
 
 def _from_meego(conn, principal, round_id: str) -> None:
     """Accept the round as a Feishu Project submission of the space."""
-    draft_id, approval_id = str(uuid.uuid4()), str(uuid.uuid4())
+    draft_id = str(uuid.uuid4())
     conn.execute("INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s, %s, 'audit_draft')", (draft_id, principal.tenant_id))
     conn.execute(
         """INSERT INTO product.audit_drafts (id, tenant_id, created_by, status, task_fingerprint, task_day, task_sequence, customer_preference)
@@ -390,14 +390,10 @@ def _from_meego(conn, principal, round_id: str) -> None:
         (draft_id, principal.tenant_id, principal.user_id),
     )
     conn.execute(
-        "INSERT INTO product.meego_approvals (id, tenant_id, plugin_id, meego_tenant_key, project_key, scope, approved_by) VALUES (%s, %s, 'plugin', 'space-tenant', 'space', 'space', %s)",
-        (approval_id, principal.tenant_id, principal.user_id),
-    )
-    conn.execute(
         """INSERT INTO product.meego_submissions (id, tenant_id, draft_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref,
-            input_revision, confirmation_basis_digest, target_count, state, approval_id, round_id, closed_at)
-        VALUES (%s, %s, %s, %s, 'plugin', 'space-tenant', 'member', 'work-item', 1, 'digest', 1, 'accepted', %s, %s, now())""",
-        (str(uuid.uuid4()), principal.tenant_id, draft_id, principal.user_id, approval_id, round_id),
+            input_revision, confirmation_basis_digest, target_count, state, round_id, closed_at)
+        VALUES (%s, %s, %s, %s, 'plugin', 'space-tenant', 'member', 'work-item', 1, 'digest', 1, 'accepted', %s, now())""",
+        (str(uuid.uuid4()), principal.tenant_id, draft_id, principal.user_id, round_id),
     )
 
 

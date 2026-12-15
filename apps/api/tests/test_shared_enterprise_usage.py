@@ -56,7 +56,7 @@ def prepare_web_submission(space, web, principal):
 
 def check_balance(space, web, remaining):
     usage = web.get("/audit-usage").raise_for_status().json()
-    assert usage["summary"]["free_remaining"]["value"] == space.plan()["points"]["remaining"] == remaining
+    assert usage["summary"]["free_remaining"]["value"] == space.space_info()["points"]["remaining"] == remaining
     return usage["entries"]
 
 

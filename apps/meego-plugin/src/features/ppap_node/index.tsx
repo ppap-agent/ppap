@@ -21,7 +21,7 @@ export async function AuditReader() {
     const host = await window.JSSDK.Context.load();
     const { item, round } = await host.getCustomContext<Reading>();
     const target = { spaceId: item.project_key, workObjectId: item.work_item_type_key, workItemId: item.work_item_id };
-    return mountEntry(<Control context={async () => target} layout="reader" readerRound={round} />, true);
+    return mountEntry(<Control context={async () => target} layout="reader" readerRound={round} />);
   } catch {
     return mountEntry(<p role="alert">无法读取本轮结果，请关闭后从工作项重新打开。</p>);
   }

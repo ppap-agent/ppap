@@ -13,11 +13,6 @@ import './style.css';
 type Target = { work_item_type_key?: string; scope?: Scope };
 type Operation = 'read' | 'save' | 'disable';
 type Change = { operation: Operation; expected_revision?: number; settings?: Settings; confirm_delivery?: true };
-const allowanceText = {
-  none: '本空间未统一授权用点。',
-  available: '本空间已授权用点。',
-  exhausted: '本空间用点额度已用完。',
-};
 
 async function request(space: string, target: Target, change: Change): Promise<Plan> {
   const { code } = await window.JSSDK.utils.getAuthCode();
@@ -143,6 +138,7 @@ function Configuration() {
 
   useEffect(() => { void run({}); return () => { ++latest.current; }; }, []);
 
+  const remaining = plan?.space.points.remaining;
   const locked = busy !== null;
   const readOnly = !draft;
   const chooseScope = (scope: Scope) => void run({ work_item_type_key: type, scope });
@@ -155,9 +151,10 @@ function Configuration() {
       {draft ? <Tag color="blue">编辑中</Tag> : saved && <Tag color={issue ? 'orange' : 'green'}>{issue ? '需要修改' : '已启用'}</Tag>}
     </div>
     {plan && <>
-      <p>{plan.space.name}{plan.space.allowance && <> · {plan.space.allowance === 'direct'
-        ? '按实际送审份数直接扣企业点数，无需用点审批。'
-        : <>{allowanceText[plan.space.allowance]}年度总包内无需用点批准。按次额度与申请见「PPAP 用点授权」。</>}</>}</p>
+      <p className="ppap-row configuration-context">
+        <span>{plan.space.name}</span>
+        <span>企业余额 <strong>{remaining == null ? '待确认' : remaining.toLocaleString('zh-CN') + ' 点'}</strong></span>
+      </p>
       <section>
         <h2>范围与标准</h2>
         {!plan.work_item_types.length && <p>这个空间没有可用的工作项类型。</p>}

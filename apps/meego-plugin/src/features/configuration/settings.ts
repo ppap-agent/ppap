@@ -15,7 +15,7 @@ export type Settings = { customer: string; type_fields: Input[]; outputs: Output
 export type Scope = { kind: 'work_item' } | { kind: 'node'; template_id?: string; node_id?: string };
 export type SavedScope = { scope: Scope; customer: string; revision: number };
 export type Plan = {
-  space: { name: string; allowance?: 'none' | 'available' | 'exhausted' | 'direct' };
+  space: { name: string; points: { remaining: number | null } };
   work_item_types: Option[];
   work_item_type_key: string | null;
   customers: Customer[];

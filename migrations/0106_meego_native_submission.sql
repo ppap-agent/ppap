@@ -1,47 +1,34 @@
 BEGIN;
 
--- #389/#388: in a registered Feishu Project space a supplier only asks for a pre-audit; the server reads the work
--- item's attachments, prepares the task and confirms it through the space's approvals.
---
--- A submission now exists from the moment it is asked for: it is 'preparing' while the server prepares it, and it
--- ends 'blocked' (with the reason) when it cannot be accepted as asked. Until it waits or is accepted it has no task
--- revision of its own yet. Submissions closed as 'rejected' before this change read as 'blocked'.
-ALTER TABLE product.meego_submissions
-    ALTER COLUMN draft_id DROP NOT NULL,
-    ALTER COLUMN input_revision DROP NOT NULL,
-    ALTER COLUMN confirmation_basis_digest DROP NOT NULL,
-    ALTER COLUMN target_count DROP NOT NULL;
+CREATE TABLE IF NOT EXISTS product.meego_submissions (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL REFERENCES product.tenants (id),
+    draft_id uuid REFERENCES product.audit_drafts (id),
+    submitted_by uuid NOT NULL REFERENCES product.users (id),
+    plugin_id text NOT NULL,
+    meego_tenant_key text NOT NULL,
+    user_key text NOT NULL,
+    object_ref text NOT NULL,
+    input_revision bigint,
+    confirmation_basis_digest text,
+    target_count integer CHECK (target_count > 0),
+    state text NOT NULL,
+    reason text,
+    round_id uuid REFERENCES product.audit_rounds (id),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    closed_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS meego_submissions_draft ON product.meego_submissions (draft_id, created_at DESC);
+
+GRANT SELECT, INSERT, UPDATE ON product.meego_submissions TO ppap_api;
+GRANT SELECT ON product.meego_submissions TO ppap_worker;
+
 ALTER TABLE product.meego_submissions ADD COLUMN IF NOT EXISTS reason_code text;
 ALTER TABLE product.meego_submissions ADD COLUMN IF NOT EXISTS customer text;
 
-ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submissions_state_check;
-ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submissions_check1;
-ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submission_open;
-ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submission_prepared;
-ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submission_blocked_reason;
-
-UPDATE product.meego_submissions SET state = 'blocked', reason_code = COALESCE(reason_code, reason, 'rejected'), reason = NULL WHERE state = 'rejected';
-
-ALTER TABLE product.meego_submissions
-    ADD CONSTRAINT meego_submissions_state_check CHECK (state IN ('preparing', 'waiting', 'accepted', 'blocked', 'replaced'));
-ALTER TABLE product.meego_submissions
-    ADD CONSTRAINT meego_submission_open CHECK ((state IN ('preparing', 'waiting')) = (closed_at IS NULL));
-ALTER TABLE product.meego_submissions
-    ADD CONSTRAINT meego_submission_prepared CHECK (
-        state NOT IN ('waiting', 'accepted')
-        OR (draft_id IS NOT NULL AND input_revision IS NOT NULL AND confirmation_basis_digest IS NOT NULL AND target_count IS NOT NULL));
-ALTER TABLE product.meego_submissions
-    ADD CONSTRAINT meego_submission_blocked_reason CHECK (state <> 'blocked' OR reason_code IS NOT NULL);
-
--- A work item has one submission in hand at a time, preparing or waiting.
-DROP INDEX IF EXISTS product.meego_submissions_waiting;
-CREATE UNIQUE INDEX IF NOT EXISTS meego_submissions_open
-    ON product.meego_submissions (tenant_id, object_ref)
-    WHERE state IN ('preparing', 'waiting');
 CREATE INDEX IF NOT EXISTS meego_submissions_work_item ON product.meego_submissions (tenant_id, object_ref, created_at DESC);
 
--- What a space administrator chose for one work item type of the space: the customer (rule group) whose rules audit
--- it and the document types a supplier must hand in, a subset of that customer's type set.
 CREATE TABLE IF NOT EXISTS product.meego_space_settings (
     tenant_id uuid NOT NULL REFERENCES product.tenants (id),
     plugin_id text NOT NULL,
@@ -49,14 +36,12 @@ CREATE TABLE IF NOT EXISTS product.meego_space_settings (
     project_key text NOT NULL,
     work_item_type_key text NOT NULL,
     customer text NOT NULL,
-    required_types text[] NOT NULL DEFAULT '{}',
     updated_by uuid NOT NULL REFERENCES product.users (id),
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key)
 );
 
--- The space administrators Feishu Project confirmed when they used the approval plan (approved, withdrew or opened
--- it). The server writes a round's result back in one of their names; Feishu Project still decides each write.
+-- Feishu Project confirms the administrator at configuration time and checks each write.
 CREATE TABLE IF NOT EXISTS product.meego_space_admins (
     tenant_id uuid NOT NULL REFERENCES product.tenants (id),
     plugin_id text NOT NULL,
@@ -81,11 +66,32 @@ CREATE TABLE IF NOT EXISTS product.meego_events (
 CREATE INDEX IF NOT EXISTS meego_events_received ON product.meego_events (received_at);
 GRANT SELECT, INSERT, DELETE ON product.meego_events TO ppap_api;
 
--- Waiting submissions are no longer announced in Feishu: what was still to be sent is dropped.
-UPDATE engine.jobs SET status = 'cancelled', lease_owner = NULL, lease_until = NULL, updated_at = now(),
-       result = '{"state":"suppressed","reason":"retired"}'::jsonb
- WHERE kind = 'meego_approval_notification' AND status IN ('queued', 'leased');
-DROP INDEX IF EXISTS engine.meego_approval_notification_latest;
+-- What each attachment field of one work item type holds. A field is read either as the files of one document type
+-- of the space's customer (one field a type), or only to compare against ("reference": a drawing, a purchased-part
+-- quality plan, a deviation list - its type_code says which). Fields not listed are not read.
+CREATE TABLE IF NOT EXISTS product.meego_type_fields (
+    tenant_id uuid NOT NULL,
+    plugin_id text NOT NULL,
+    meego_tenant_key text NOT NULL,
+    project_key text NOT NULL,
+    work_item_type_key text NOT NULL,
+    field_key text NOT NULL,
+    type_code text NOT NULL,
+    reference boolean NOT NULL DEFAULT false,
+    updated_by uuid NOT NULL REFERENCES product.users (id),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, field_key),
+    FOREIGN KEY (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key)
+        REFERENCES product.meego_space_settings ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS meego_type_fields_type
+    ON product.meego_type_fields (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, type_code)
+    WHERE NOT reference;
+GRANT SELECT, INSERT, UPDATE, DELETE ON product.meego_type_fields TO ppap_api;
+
+ALTER TABLE product.meego_submissions
+    ADD COLUMN IF NOT EXISTS materials jsonb,
+    ADD COLUMN IF NOT EXISTS voided_at timestamptz;
 
 INSERT INTO product.schema_migrations (version) VALUES ('0106_meego_native_submission.sql') ON CONFLICT DO NOTHING;
 COMMIT;

@@ -99,8 +99,6 @@ LABELS = {
     ("POST", "/rounds/{round_id}/signoff"): "签发审核结论",
     ("POST", "/rounds/{round_id}/signoff/withdraw"): "撤回签发",
     # The enterprise's approval of what its Feishu Project space may spend on audits (#388).
-    ("POST", "/integrations/meego/spaces/{project_key}/approvals"): "批准审核",
-    ("DELETE", "/integrations/meego/spaces/{project_key}/approvals/{approval_id}"): "撤回审核批准",
 }
 REPORT_ROUTE = "/integrations/feishu/rounds/{round_id}/report"
 # Where the person did it (#356): only places a person signs. A proposal's tool is not named; an old `mcp` row, signed

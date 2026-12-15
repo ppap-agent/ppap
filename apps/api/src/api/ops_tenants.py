@@ -55,7 +55,6 @@ class SpaceDisabling(BaseModel):
 SPACE_STATUS = {
     "space_already_registered": 409,
     "installation_conflict": 409,
-    "prior_approvals_present": 409,
     "space_work_unfinished": 409,
     "space_not_registered": 404,
     "space_not_found": 404,
@@ -147,7 +146,7 @@ class OpsTenants:
             unfinished = self.unfinished(conn, key, str(tenant_id[0]) if tenant_id else None)
             item = self.settings.feishu_ai_item_id.strip()
             # Free points it used so far, the way its usage page counts them; unknown without the usage item.
-            free_used = (self.store._trial_ledger_consumed(conn, str(tenant_id[0]), item) if tenant_id else 0) if item else None
+            free_used = (self.store._enterprise_points(conn, str(tenant_id[0]), item)["used"] if tenant_id else 0) if item else None
             name = self.names([key]).get(key)
             space_names = [
                 row[0]
@@ -175,7 +174,7 @@ class OpsTenants:
         """What closing an enterprise would end: its accepted work, Feishu Project submissions and writebacks, notices."""
         if tenant_id is None:
             return {"work": 0, "submissions": 0, "writebacks": 0, "notifications": 0}
-        submissions = conn.execute("SELECT count(*) FROM product.meego_submissions WHERE tenant_id = %s AND state IN ('preparing', 'waiting')", (tenant_id,)).fetchone()[0]
+        submissions = conn.execute("SELECT count(*) FROM product.meego_submissions WHERE tenant_id = %s AND state='preparing'", (tenant_id,)).fetchone()[0]
         jobs = dict(
             conn.execute(
                 "SELECT kind, count(*) FROM engine.jobs WHERE tenant_id = %s AND kind IN ('meego_writeback', 'feishu_notification') AND status IN ('queued', 'leased') GROUP BY kind",
@@ -313,8 +312,6 @@ class OpsTenants:
                     continue
                 admin = person
                 break
-        with self.conn() as conn:
-            approvals = meego_spaces.active_approval_count(conn, plugin, project)
         return {
             "plugin_id": plugin,
             "project_key": project,
@@ -323,7 +320,6 @@ class OpsTenants:
             "meego_tenant_name": tenant_name,
             "admin_found": admin is not None,
             "types": types or [],
-            "prior_approvals": approvals > 0,
             "_admin": admin,
         }
 

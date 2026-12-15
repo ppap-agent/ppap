@@ -6,6 +6,8 @@ body:has(.ppap-configuration) { overflow: visible; }
 .ppap-configuration h2 { font-size: 15px; }
 .ppap-configuration p, .configuration-cell > span { color: var(--semi-color-text-1); }
 .ppap-configuration > p { margin-block: 6px 16px; }
+.configuration-context { justify-content: space-between; align-items: baseline; }
+.configuration-context strong { font-weight: 500; font-variant-numeric: tabular-nums; color: var(--semi-color-text-0); }
 .ppap-configuration section, .configuration-actions, .configuration-source {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

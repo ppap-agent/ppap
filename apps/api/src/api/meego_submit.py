@@ -1,5 +1,4 @@
-"""The server's side of 「提交」 in a Feishu Project space (ADR 0003): each submission is prepared as its submitter
-and confirmed through the space's approvals.
+"""Prepare each work item's submission as its submitter and charge the enterprise on acceptance.
 
 The API process holds the plugin's credentials, so it does this work: as the submitter it reads the attachment fields
 the space bound, imports and checks each file, prepares the work item's task with the space's customer (a later round
@@ -33,7 +32,6 @@ from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef
 from product.meego_writeback import material_selection
 from product.store import meego_submissions as submissions
-from product.store.meego_approvals import MeegoApprovals, Space, SubmissionGate, close_other_drafts
 from product.writeback_targets import MeegoFirstTaskExists
 
 # A Feishu Project failure that is not about the person's access is tried again this many times before the submission ends.
@@ -135,21 +133,16 @@ class SubmissionPreparer:
 
     def step(self, claimed: dict) -> None:
         row = submissions.load(self.store, claimed["submission_id"])
-        if row is None or row["state"] not in {"preparing", "waiting"}:
+        if row is None or row["state"] != "preparing":
             submissions.release(self.store, claimed, done=True)
             return
         sid = str(row["id"])
         try:
-            if row["state"] == "waiting":
-                # Taken up again after an approval: accepted if one covers it now, else it simply keeps waiting.
-                self.accept_waiting(row)
-                submissions.release(self.store, claimed, done=True)
-                return
             if submissions.overdue(row):
                 self._end(sid, "preparation_timeout")
             with self.store._conn() as conn:
                 who = submissions.submitter_of(conn, row)
-            if who is None or not self._registered(row, who):
+            if who is None:
                 self._end(sid, "meego_access_denied")
             payload = self._advance(row, who, claimed)
         except _Ended:
@@ -157,10 +150,10 @@ class SubmissionPreparer:
             return
         except MeegoError as exc:
             if exc.code in NO_ACCESS:
-                submissions.block(self.store, sid, "meego_access_denied", states=(row["state"],))
+                submissions.block(self.store, sid, "meego_access_denied")
                 submissions.release(self.store, claimed, done=True)
                 return
-            self._retry(claimed, sid, row["state"], exc.code)
+            self._retry(claimed, sid, exc.code)
             return
         except Exception as exc:  # noqa: BLE001 - one preparation never stops the others
             if isinstance(exc, ValueError) and str(exc) == "intake_paused":
@@ -169,7 +162,7 @@ class SubmissionPreparer:
                 emit("meego_submission_deferred", code="intake_paused")
                 return
             emit("meego_submission_step_failed", level=logging.WARNING, code=type(exc).__name__)
-            self._retry(claimed, sid, row["state"], "meego_unavailable")
+            self._retry(claimed, sid, "meego_unavailable")
             return
         if payload is None:
             submissions.release(self.store, claimed, done=True)
@@ -177,10 +170,10 @@ class SubmissionPreparer:
             # A step that went through clears the run of failures before it.
             submissions.release(self.store, claimed, delay=WAIT, payload={**payload, "failures": 0})
 
-    def _retry(self, claimed: dict, sid: str, state: str, code: str) -> None:
+    def _retry(self, claimed: dict, sid: str, code: str) -> None:
         failures = int(claimed.get("failures") or 0) + 1
         if failures > RETRIES:
-            submissions.block(self.store, sid, "meego_unavailable", states=(state,))
+            submissions.block(self.store, sid, "meego_unavailable")
             submissions.release(self.store, claimed, done=True)
             return
         submissions.release(self.store, claimed, delay=timedelta(seconds=min(300, 5 * 2**failures)), payload={"failures": failures})
@@ -190,33 +183,28 @@ class SubmissionPreparer:
         submissions.block(self.store, sid, code, reason, target_count=target_count)
         raise _Ended()
 
-    def _registered(self, row: dict, who) -> bool:
-        return self.client_of(row["plugin_id"]).registered_for(WorkItemRef.parse(row["object_ref"]), row["meego_tenant_key"], who.tenant_key, row["created_at"])
-
-    def _settings(self, row: dict) -> dict:
-        """The fields the submission's space binds now for its work item type."""
-        item = WorkItemRef.parse(row["object_ref"])
-        space = Space(str(row["tenant_id"]), row["plugin_id"], row["meego_tenant_key"], item.project_key)
-        contract = row["contract"]
-        if not contract:
-            raise ValueError("submission_changed")
-        chosen = submissions.space_settings(self.store, space, item.work_item_type_key, contract["scope"].get("template_id", ""))
-        if chosen != contract:
-            raise ValueError("submission_changed")
-        return contract
-
     def _advance(self, row: dict, who, claimed: dict) -> dict | None:
-        """Go as far as the submission can now. None when it ended (waiting, accepted or blocked); else what to keep for next time."""
+        """Go as far as the submission can now. Return what is needed on the next step, or None when done."""
         sid, object_ref, user_key = str(row["id"]), row["object_ref"], row["user_key"]
         item = WorkItemRef.parse(object_ref)
         client = self.client_of(row["plugin_id"])
+        if not client.registered_for(item, row["meego_tenant_key"], who.tenant_key, row["created_at"]):
+            self._end(sid, "meego_access_denied")
+        space = submissions.Space(who.tenant_id, row["plugin_id"], row["meego_tenant_key"], item.project_key)
+
+        def current_settings() -> dict:
+            contract = row["contract"]
+            if not contract or submissions.space_settings(self.store, space, item.work_item_type_key, contract["scope"].get("template_id", "")) != contract:
+                raise ValueError("submission_changed")
+            return contract
+
         customer = find(str(row["customer"] or ""))
         if customer is None:
             self._end(sid, "meego_space_not_configured")
         files = claimed.get("files")
         if files is None:
             try:
-                chosen = self._settings(row)
+                chosen = current_settings()
             except ValueError as exc:
                 self._end(sid, str(exc))
             listed = submissions.read_bound(client, user_key, item, chosen)
@@ -231,8 +219,6 @@ class SubmissionPreparer:
                 self._end(sid, "materials_empty")
             if problem := unsupported_attachments(customer.key, files):
                 self._end(sid, "file_not_auditable", problem)
-            # Every file read, audited or only compared against: the round's conclusion speaks for exactly these.
-            submissions.record(self.store, sid, work_item_name=str(listed.get("name") or "")[:500], materials=files)
         keep = {"files": files}
         # A file to compare against that could not be fetched stays out for good, so every attempt prepares the same task.
         left_out = set(claimed.get("left_out") or [])
@@ -332,18 +318,17 @@ class SubmissionPreparer:
             self._end(sid, "no_auditable_files")
 
         task_id = submissions.part_id(sid, "task")
-        with self.store._conn() as conn:
+        with self.store._conn() as conn, conn.transaction():
             previous = submissions.latest_round(conn, who.tenant_id, object_ref, finished=True)
+            submissions.close_other_drafts(conn, who.tenant_id, object_ref, task_id)
         body = {"request_id": task_id, "customer_preference": customer.key, "files": rows}
         if previous:
             # A later round of the work item re-audits the previous one.
             body["predecessor_id"] = str(previous["id"])
-        with self.store._conn() as conn, conn.transaction():
-            close_other_drafts(conn, who.tenant_id, object_ref, task_id)
         try:
             task = self.store.create_audit_task(who, body, meego_first_target=None if previous else object_ref, declared_types=declared)
         except MeegoFirstTaskExists:
-            # A task of a submission replaced meanwhile; it is closed and this one is prepared next time.
+            # The next attempt closes any other unfinished task for this work item.
             return keep
         except KeyError:
             self._end(sid, "meego_access_denied")
@@ -352,12 +337,11 @@ class SubmissionPreparer:
                 raise
             self._end(sid, str(exc) or "no_auditable_files")
         if not submissions.record(self.store, sid, draft_id=task_id, materials=files, versions=versions):
-            # Replaced while preparing: what it prepared is closed with it.
+            # This preparation already ended. Do not leave an open draft.
             with self.store._conn() as conn, conn.transaction():
                 submissions.close_draft(conn, who.tenant_id, task_id)
             return None
 
-        task = self.store.get_audit_task(who, task_id)
         if task["state"] == "matching":
             return keep
         scope = task.get("confirmation_scope") or {}
@@ -372,57 +356,26 @@ class SubmissionPreparer:
             self._end(sid, "precheck_blocked", precheck_reason(holds))
 
         try:
-            self._confirm(row, who, task_id, task["input_revision"], task["confirmation_basis_digest"], files)
+            self.store.confirm_audit_task(
+                who,
+                task_id,
+                sid,
+                task["input_revision"],
+                expected_confirmation_basis_digest=task["confirmation_basis_digest"],
+                require_confirmation_basis=True,
+                check_meego_materials=materials_unchanged(client, user_key, files, current_settings),
+                meego_space=space,
+            )
         except KeyError:
             self._end(sid, "meego_access_denied")
         except ValueError as exc:
             if str(exc) == "intake_paused":
                 raise
-            if str(exc) == "points_insufficient" and row["direct_points"]:
+            if str(exc) == "points_insufficient":
                 needed = audit_usage_points(len(targets))
                 self._end(sid, str(exc), f"本次需 {needed:,} 点，企业点数不足。未开始审核，未扣点。请联系管理员补足后重新提交。", target_count=len(targets))
-            if str(exc) != "submission_closed":
-                self._end(sid, str(exc))
+            self._end(sid, str(exc))
         return None
-
-    def _confirm(self, row: dict, who, task_id: str, revision: int, digest: str, materials: Sequence[Mapping]) -> None:
-        """Confirm the submission's task as its submitter, through the space's approvals: accepted, or left waiting.
-        ``materials``: the files preparing read in the bound fields (``materials_unchanged``)."""
-        self.store.confirm_audit_task(
-            who,
-            task_id,
-            str(row["id"]),
-            revision,
-            expected_confirmation_basis_digest=digest,
-            require_confirmation_basis=True,
-            check_meego_materials=materials_unchanged(self.client_of(row["plugin_id"]), row["user_key"], materials, lambda: self._settings(row)),
-            approval=SubmissionGate(row["plugin_id"], row["meego_tenant_key"], row["user_key"], row["object_ref"]),
-        )
-
-    def accept_waiting(self, row: dict) -> None:
-        """Accept a waiting submission as its submitter left it, if an approval covers it now; it keeps waiting otherwise.
-
-        The submitter is not present: their files are checked against the work item as that person, through the
-        plugin. One that can no longer be accepted as submitted, or that the PPAP points do not cover, ends blocked with
-        the reason; the person submits again. A fault on the way (the database, the network) is raised and the
-        submission keeps waiting, for its preparation job to take up again.
-        """
-        if not MeegoApprovals(self.store).covers(row):
-            return
-        sid = str(row["id"])
-        with self.store._conn() as conn:
-            who = submissions.submitter_of(conn, row)
-        try:
-            if who is None or not self._registered(row, who):
-                raise KeyError("missing")
-            self._confirm(row, who, str(row["draft_id"]), row["input_revision"], row["confirmation_basis_digest"], row["materials"])
-        except KeyError:
-            submissions.block(self.store, sid, "meego_access_denied", states=("waiting",))
-        except ValueError as exc:
-            if str(exc) == "intake_paused":
-                raise
-            if str(exc) != "submission_closed":
-                submissions.block(self.store, sid, str(exc), states=("waiting",))
 
     def _precheck_holds(self, who, task: dict, targets: set[str]) -> list[str]:
         """Check the file admission gates for the files to be audited."""

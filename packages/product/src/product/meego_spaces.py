@@ -18,7 +18,6 @@ from psycopg.types.json import Jsonb
 from product.meego import MeegoClient
 from product.meego_configuration import MeegoConfiguration
 from product.settings import MeegoConfigurationInstallation
-from product.store.meego_approvals import active_approval_count
 
 
 class Registration(MeegoConfigurationInstallation):
@@ -118,7 +117,7 @@ def _lock(conn, plugin: str) -> None:
 
 
 def register(store, plugin: str, space: MeegoConfigurationInstallation, author: Author, *, project_name: str | None, tenant_name: str | None, type_names: dict[str, str] | None = None) -> None:
-    """Register a space for its enterprise, from now on. Earlier approvals in the space are never revived."""
+    """Register a space for its enterprise, from now on."""
     with store._conn() as conn, conn.transaction():
         _lock(conn, plugin)
         rows = conn.execute(
@@ -132,15 +131,12 @@ def register(store, plugin: str, space: MeegoConfigurationInstallation, author: 
                 raise SpaceError("installation_conflict")
             if served and tenant == space.meego_tenant_key and payer != space.ppap_tenant_key:
                 raise SpaceError("installation_conflict")
-        if active_approval_count(conn, plugin, space.project_key):
-            raise SpaceError("prior_approvals_present")
         types = sorted(space.work_item_type_keys)
         conn.execute(
             f"""INSERT INTO product.meego_spaces ({COLUMNS})
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now(), NULL, NULL)
                 ON CONFLICT (plugin_id, project_key) DO UPDATE SET ppap_tenant_key = EXCLUDED.ppap_tenant_key,
                   work_item_type_keys = EXCLUDED.work_item_type_keys, work_item_type_names = EXCLUDED.work_item_type_names, enabled_at = EXCLUDED.enabled_at, disabled_at = NULL, disabled_by = NULL,
-                  direct_points = false, points_changed_by = NULL, points_changed_at = NULL,
                   project_name = COALESCE(EXCLUDED.project_name, product.meego_spaces.project_name),
                   meego_tenant_name = COALESCE(EXCLUDED.meego_tenant_name, product.meego_spaces.meego_tenant_name)""",
             (
@@ -158,11 +154,11 @@ def register(store, plugin: str, space: MeegoConfigurationInstallation, author: 
 
 
 def unfinished(conn, plugin: str, project: str) -> dict:
-    """What keeps a space from being disabled: submissions not yet finished there and approvals in force."""
+    """What keeps a space from being disabled: submissions and writebacks not yet finished."""
     submissions = conn.execute(
         """SELECT count(*) FROM product.meego_submissions s
            WHERE s.plugin_id = %s AND split_part(s.object_ref, '/', 1) = %s
-             AND (s.state IN ('preparing', 'waiting') OR (s.state = 'accepted' AND EXISTS (
+             AND (s.state = 'preparing' OR (s.state = 'accepted' AND EXISTS (
                    SELECT 1 FROM product.audit_rounds r WHERE r.id = s.round_id AND r.execution IN ('queued', 'running'))))""",
         (plugin, project),
     ).fetchone()[0]
@@ -173,11 +169,11 @@ def unfinished(conn, plugin: str, project: str) -> dict:
              AND s.plugin_id = %s AND split_part(j.payload->>'object_ref', '/', 1) = %s""",
         (plugin, project),
     ).fetchone()[0]
-    return {"submissions": int(submissions), "writebacks": int(writebacks), "approvals": active_approval_count(conn, plugin, project)}
+    return {"submissions": int(submissions), "writebacks": int(writebacks)}
 
 
 def disable(store, plugin: str, project: str, author: Author) -> str:
-    """Stop serving a space. Refused while work there is unfinished or an approval is in force."""
+    """Stop serving a space. Refused while work there is unfinished."""
     with store._conn() as conn, conn.transaction():
         _lock(conn, plugin)
         row = conn.execute(

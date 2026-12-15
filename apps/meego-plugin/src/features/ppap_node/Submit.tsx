@@ -2,7 +2,7 @@ import { Button } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
-import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
+import { call, evidenceUnavailable, explain, lostAccess, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
 import { ReadButton } from './Reader';
 import { AuditDetails } from './Items';
@@ -41,7 +41,7 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
     }
   }, [summary]);
 
-  const shown = view(summary, { unconfirmed: doubt, reason: explain });
+  const shown = view(summary, { unconfirmed: doubt });
   const where = itemPath(item);
 
   async function submit() {
@@ -49,7 +49,7 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
     const path = `${where}/submissions`;
     const again = unconfirmed.current;
     const command: SubmitCommand = again?.command ?? {
-      request_id: newId(),
+      request_id: crypto.randomUUID(),
       expected_basis: summary.submission_basis,
     };
     const id = command.request_id;
@@ -78,7 +78,7 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
           if (!receipt) {
             // PPAP answered in its own words and holds no submission under this id: nothing was done, and its
             // sentence (Feishu Project could not be read just now, say) is what the person needs.
-            const said = error instanceof PpapError ? explain(error.code, error.text) : '';
+            const said = explain(error);
             if (said) {
               if (open()) unconfirmed.current = null;
               setDoubt(false);
@@ -91,8 +91,8 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
       unconfirmed.current = null;
       setDoubt(false);
       const known = receipt.submission;
-      if (known.state === 'blocked') toast('error', explain(known.reason_code, known.reason) || '这次审核未开始。');
-      else toast('success', '已收到审核申请');
+      if (known.state === 'blocked') toast('error', known.reason || '这次审核未开始。');
+      else toast('success', '已收到本次提交');
       patch(previous => previous.submission_basis === command.expected_basis && (previous.submission?.request_id ?? null) === pending.before
         ? { ...previous, submission: known } : previous);
     } catch (error) {

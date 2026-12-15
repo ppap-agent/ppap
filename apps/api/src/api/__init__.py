@@ -55,7 +55,6 @@ from product.feishu_usage import (
     query_tenant_ai_item,
     quota_payload,
     quota_unavailable,
-    remaining_trial_points,
 )
 from product.feishu_writeback import (
     FeishuWritebackError,
@@ -1003,8 +1002,7 @@ def create_app(
         item_id = (ai_item_id or settings.feishu_ai_item_id or "").strip()
         if not item_id:
             return JSONResponse({"error": "feishu_ai_item_missing"}, status_code=409)
-        consumed = store.trial_consumed_points(session.principal.tenant_id, item_id)
-        remaining = remaining_trial_points(store.trial_quota(session.principal.tenant_id), consumed)
+        remaining = store.ppap_points(session.principal.tenant_id, item_id)["remaining"]
         partner = None
         try:
             partner = query_tenant_ai_item(http, session.access_token, item_id)
