@@ -3,7 +3,8 @@
 Reads are for platform operators on their own web sign-in. A write is a signing moment as for the configuration: the
 person's web session, signed in within the last 30 minutes; a new key is confirmed once more and never read back. A
 write names the setting it was made on and is refused when another came first, and while the enterprise has accepted
-work that froze its current model. The new setting is tried with one text, one structured and one vision call first.
+work that froze its current model. Saving calls no model: whether the saved setting works is its own action, the
+check, which calls each use once and keeps nothing.
 """
 
 from __future__ import annotations
@@ -14,8 +15,8 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+from product import model_check
 from product.logs import emit
-from product.model_check import failed_uses
 from product.settings import Settings
 from product.store.model_credentials import ModelCredentialError, TenantModelStore
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -30,6 +31,7 @@ STATUS = {
     "tenant_model_unchanged": 409,
     "secret_confirmation_required": 409,
     "tenant_not_found": 404,
+    "tenant_model_missing": 404,
     "model_credential_encryption_unavailable": 503,
 }
 
@@ -109,16 +111,26 @@ class OpsModels:
             return _refuse("tenant_model_unchanged")
         if body.api_key is not None and body.api_key.get_secret_value().strip() and not body.confirm_key:
             return _refuse("secret_confirmation_required")
-        failed = failed_uses(candidate.accesses)
-        if failed:
-            emit("tenant_model_check_failed", models=failed)
-            return _refuse("model_check_failed", models=failed)
         try:
             stored = self.models.save(tenant_id, candidate, base_revision=body.base_revision, author=self._author(session))
         except ModelCredentialError as error:
             return _refusal(error)
         emit("tenant_model_saved", action="changed" if current else "created")
         return JSONResponse({"model": {**stored, "tenant_key": tenant_key, "name": self.names([tenant_key]).get(tenant_key)}})
+
+    def check_model(self, tenant_key: str) -> JSONResponse:
+        """The enterprise's saved own model, each use called once; nothing is written or kept."""
+        started = datetime.now(timezone.utc)
+        tenant_id = self._tenant(tenant_key)
+        if tenant_id is None:
+            return _refuse("tenant_not_found")
+        saved = self.models.saved(tenant_id)
+        if saved is None:
+            return _refuse("tenant_model_missing")
+        setting, accesses = saved
+        items = model_check.check(accesses)
+        emit("model_checked", source="tenant", failed=[item["use"] for item in items if not item["ok"]])
+        return JSONResponse({"revision": setting["revision"], "updated_at": setting["updated_at"], "checked_at": started.isoformat(), "items": items})
 
     def delete(self, session, tenant_key: str, body: TenantModelRemoval) -> JSONResponse:
         tenant_id = self._tenant(tenant_key)
@@ -154,6 +166,12 @@ def register_ops_model_routes(app: FastAPI, store: Any, settings: Settings, sess
     async def ops_tenant_model_save(request: Request, tenant_key: str, body: TenantModelChange) -> JSONResponse:
         refused, session = await changer(request)
         return refused or await asyncio.to_thread(ops.save, session, tenant_key, body)
+
+    # Not a signing moment: it reads the saved setting and calls its models, changing nothing.
+    @app.post("/ops/tenant-models/{tenant_key}/check", response_model=wc.OpsModelCheck)
+    async def ops_tenant_model_check(request: Request, tenant_key: str) -> JSONResponse:
+        refused, _ = await operator(request)
+        return refused or await asyncio.to_thread(ops.check_model, tenant_key)
 
     @app.delete("/ops/tenant-models/{tenant_key}", response_model=wc.OpsTenantModelSaved, dependencies=[Depends(signing)])
     async def ops_tenant_model_delete(request: Request, tenant_key: str, body: TenantModelRemoval) -> JSONResponse:

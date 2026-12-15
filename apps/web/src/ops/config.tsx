@@ -23,6 +23,7 @@ import {ReadSkeleton} from '../components/read-skeleton'
 import {showToast} from '../components/toast'
 import {Bleed, Refresh, TenantName, deepEfforts, directEfforts, effortName, go, number, plainClick, signInAgain, tenantAddress, time, useOpsRead, useTab, write} from './usage'
 import {TenantModelsOverview} from './tenant-models'
+import {ModelCheck} from './model-check'
 import {SpaceName, SpaceState, SpaceTypes} from './spaces'
 
 type Config = components['schemas']['OpsConfig']
@@ -47,7 +48,7 @@ export const WHITELIST = 'PPAP_TENANT_MODEL_ALLOWED_BASE_URLS'
 
 /** A plugin credential a change replaces, as the change log reads it. */
 export type PluginPart = {plugin_id: string; part: 'default' | 'secret' | 'event_token'; before: string | boolean | null; after: string | boolean | null}
-export type Failure = {code?: string; status?: number; names?: string[]; plugins?: PluginPart[]; models?: string[]; paused?: boolean; unfinished?: number; behind?: number; revision?: number; reason?: string}
+export type Failure = {code?: string; status?: number; names?: string[]; plugins?: PluginPart[]; paused?: boolean; unfinished?: number; behind?: number; revision?: number; reason?: string}
 
 /** The admission list as stored: enterprise keys separated by commas. */
 export const listed = (value?: string | null) => (value || '').split(',').map(key => key.trim()).filter(Boolean)
@@ -75,7 +76,6 @@ export function failureText(failure: Failure, items?: Item[]): ReactNode {
     case 'admission_protected': return failure.reason === 'operators_enterprise' ? '运营人员所在的企业不能关闭：关掉后运营人员自己也进不来。这次没有保存。' : '已开通的企业名单不能清空：清空后谁都进不来。这次没有保存。'
     case 'not_found': return '没有这份修订。请刷新后重试。'
     case 'config_name_unknown': return `后台不管理这些配置：${names}。`
-    case 'model_check_failed': return `用新配置调用${(failure.models || []).map(model => ({text: '文本模型', vision: '识图模型', coding: '深度模式模型'} as Record<string, string>)[model] || model).join('、')}没有成功，没有保存。请核对端点、模型和密钥。`
     case 'execution_switch_not_ready': return <>改模型、端点或推理强度会改变已受理审核的执行环境，需要先暂停受理、等已受理的审核和文件检查处理完、各服务都加载了当前修订。现在：{failure.paused ? '已暂停受理' : '还在受理'}，未处理完的审核和文件检查 {failure.unfinished ?? 0} 项{failure.unfinished ? <>（<a href="/ops/running" className="text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go('/ops/running')}}}>查看</a>）</> : null}，未加载当前修订的服务 {failure.behind ?? 0} 个。</>
     case 'instances_not_current': return `还有 ${failure.behind ?? 0} 个服务没加载当前修订。各服务约 1 分钟内会加载，加载后再恢复受理。`
     case 'secret_confirmation_required': return '替换密钥需要再确认一次。'
@@ -193,14 +193,14 @@ function EditDialog({items, revision, title, names, onClose, onSaved}: {items: I
   const submit = () => void save('/ops/config', 'PUT', body())
   return <Dialog open onOpenChange={open => {if (!open && !busy) onClose()}}>
     <DialogContent className="sm:max-w-xl">
-      <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>保存后成为新的修订，各服务约 1 分钟内加载，不用重启。{model && ' 保存前会用新配置把改到的模型各调用一次，调用失败就不保存。'}</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>保存后成为新的修订，各服务约 1 分钟内加载，不用重启。{model && ' 保存时不调用模型；保存后可点「检查平台模型」看它能不能用。'}</DialogDescription></DialogHeader>
       {execution && <Alert><AlertDescription>改端点、模型或推理强度前，先点页面上方的「暂停受理」，等已受理的审核处理完；改完、各服务加载后再恢复受理。</AlertDescription></Alert>}
       <form id="ops-edit" className="grid gap-4" onSubmit={event => {event.preventDefault(); submit()}} onChange={reset}>
         {items.map(item => <Field key={item.name} item={item} name={names} value={values[item.name]} clear={Boolean(cleared[item.name])} onValue={value => {setValues(current => ({...current, [item.name]: value})); reset()}} onClear={value => {setCleared(current => ({...current, [item.name]: value})); reset()}}/>)}
       </form>
       {confirm && <SecretConfirm confirm={confirm} items={items} checked={checked} onChecked={setChecked}/>}
       {failure && <Refusal failure={failure} items={items}/>}
-      <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>取消</Button><Button type="submit" form="ops-edit" disabled={busy || Boolean(confirm && !checked)}>{busy ? (model ? '正在检查模型并保存…' : '正在保存…') : confirm ? '确认并保存' : '保存'}</Button></DialogFooter>
+      <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>取消</Button><Button type="submit" form="ops-edit" disabled={busy || Boolean(confirm && !checked)}>{busy ? '正在保存…' : confirm ? '确认并保存' : '保存'}</Button></DialogFooter>
     </DialogContent>
   </Dialog>
 }
@@ -458,7 +458,8 @@ export function OpsConfig({onDenied}: {onDenied: () => void}) {
         <TabsContent value="models" className="mt-1"><div className="space-y-6">
           <section aria-label="平台模型" className="space-y-2.5">
             <Models groups={parts.models} revision={revision} onEdit={edit}/>
-            <p className="text-xs text-muted-foreground">深度模式模型的端点、模型和密钥都未设置时用文本模型；要单独设置时，端点和模型须一起设置。改一个用途时，它的端点、模型、密钥和推理强度一起保存，保存前会试调。</p>
+            <p className="text-xs text-muted-foreground">深度模式模型的端点、模型和密钥都未设置时用文本模型；要单独设置时，端点和模型须一起设置。改一个用途时，它的端点、模型、密钥和推理强度一起保存；保存时不调用模型。</p>
+            {revision && <ModelCheck key={revision.id} path="/ops/config/model-check" subject="平台模型" saved={check => `修订 ${check.revision}（${time(check.updated_at)} 保存）`}/>}
           </section>
           {parts.whitelist && <Whitelist item={parts.whitelist} models={models.data} revision={revision} onEdit={edit}/>}
           <TenantModelsOverview key={round} data={models.data} loading={models.loading} error={models.error} onReload={models.reload}/>

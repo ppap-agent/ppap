@@ -126,8 +126,7 @@ def ops(auth_store_factory):
             runtime.poll()
             return saved
 
-        with patch("api.ops_config.OpsConfig._model_check", return_value=[]):
-            yield client, sign_in, put, store, settings, project
+        yield client, sign_in, put, store, settings, project
         http.close()
     MeegoClient._tokens.clear()
 

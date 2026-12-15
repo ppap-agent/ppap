@@ -55,25 +55,23 @@ class Item:
     api_only: bool = False
     # Part of the execution environment frozen when a round is accepted: changed only behind the switch gate.
     execution: bool = False
-    # The model use (text, vision) an item belongs to; a change to any of them checks that model before saving.
-    model: str = ""
 
 
 ITEMS: tuple[Item, ...] = (
     Item(INTAKE_PAUSED, "暂停受理", "受理", "bool"),
-    Item("PPAP_MODEL_TEXT_BASE_URL", "端点", "文本模型", "url", execution=True, model="text"),
-    Item("PPAP_MODEL_TEXT_MODEL", "模型", "文本模型", execution=True, model="text"),
-    Item("PPAP_MODEL_TEXT_API_KEY", "密钥", "文本模型", secret=True, model="text"),
-    Item("PPAP_MODEL_TEXT_REASONING_EFFORT", "推理强度", "文本模型", "effort", execution=True, model="text"),
-    Item("PPAP_MODEL_VISION_BASE_URL", "端点", "识图模型", "url", execution=True, model="vision"),
-    Item("PPAP_MODEL_VISION_MODEL", "模型", "识图模型", execution=True, model="vision"),
-    Item("PPAP_MODEL_VISION_API_KEY", "密钥", "识图模型", secret=True, model="vision"),
-    Item("PPAP_MODEL_VISION_REASONING_EFFORT", "推理强度", "识图模型", "effort", execution=True, model="vision"),
+    Item("PPAP_MODEL_TEXT_BASE_URL", "端点", "文本模型", "url", execution=True),
+    Item("PPAP_MODEL_TEXT_MODEL", "模型", "文本模型", execution=True),
+    Item("PPAP_MODEL_TEXT_API_KEY", "密钥", "文本模型", secret=True),
+    Item("PPAP_MODEL_TEXT_REASONING_EFFORT", "推理强度", "文本模型", "effort", execution=True),
+    Item("PPAP_MODEL_VISION_BASE_URL", "端点", "识图模型", "url", execution=True),
+    Item("PPAP_MODEL_VISION_MODEL", "模型", "识图模型", execution=True),
+    Item("PPAP_MODEL_VISION_API_KEY", "密钥", "识图模型", secret=True),
+    Item("PPAP_MODEL_VISION_REASONING_EFFORT", "推理强度", "识图模型", "effort", execution=True),
     # A separate Deep provider (deploy/deep/README.md); none of the three set, Deep uses the text model.
-    Item("PPAP_MODEL_CODING_BASE_URL", "端点", "深度模式模型", "url", execution=True, model="coding"),
-    Item("PPAP_MODEL_CODING_MODEL", "模型", "深度模式模型", execution=True, model="coding"),
-    Item("PPAP_MODEL_CODING_API_KEY", "密钥", "深度模式模型", secret=True, model="coding"),
-    Item("PPAP_MODEL_CODING_REASONING_EFFORT", "推理强度", "深度模式模型", "effort", execution=True, model="coding"),
+    Item("PPAP_MODEL_CODING_BASE_URL", "端点", "深度模式模型", "url", execution=True),
+    Item("PPAP_MODEL_CODING_MODEL", "模型", "深度模式模型", execution=True),
+    Item("PPAP_MODEL_CODING_API_KEY", "密钥", "深度模式模型", secret=True),
+    Item("PPAP_MODEL_CODING_REASONING_EFFORT", "推理强度", "深度模式模型", "effort", execution=True),
     Item("PPAP_TENANT_MODEL_ALLOWED_BASE_URLS", "模型端点白名单", "模型共用", "list"),
     Item("FEISHU_AI_ITEM_ID", "飞书用量项目", "计费与额度"),
     Item("PPAP_USAGE_CHARGE_ENABLED", "扣费", "计费与额度", "bool"),

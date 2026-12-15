@@ -154,7 +154,7 @@ def platform_selection() -> ModelSelection:
 
 @dataclass(frozen=True)
 class KeyCandidate:
-    """A validated, encrypted key that is not stored until its capabilities pass."""
+    """A validated setting with its key encrypted, ready to store."""
 
     base_url: str
     models: dict[ModelPurpose, str]
@@ -162,7 +162,6 @@ class KeyCandidate:
     revision: str
     fingerprint: str
     ciphertext: str = field(repr=False)
-    accesses: dict[ModelPurpose, ModelAccess] = field(repr=False)
 
     def snapshot(self) -> dict:
         return {"base_url": self.base_url, "models": dict(self.models), "efforts": dict(self.efforts), "fingerprint": self.fingerprint}
@@ -191,17 +190,26 @@ class TenantModelStore:
             row = self._row(connection, tenant_id)
         if row is None:
             return platform_selection()
+        accesses = self._accesses(tenant_id, row)
+        # Deep runs at the enterprise's effort: it is part of what accepted rounds froze (Settings.deep_execution_policy).
+        return ModelSelection(selection_identity("tenant", accesses) | {"coding_effort": row[9] or DEEP_DEFAULT_EFFORT}, accesses)
+
+    def saved(self, tenant_id: str) -> tuple[dict, dict[ModelPurpose, ModelAccess | ModelUnavailable]] | None:
+        """The enterprise's saved own model as the back office shows it, with the accesses its check calls; None without one."""
+        with self.product._conn() as conn:
+            row = self._row(conn, tenant_id)
+        if row is None:
+            return None
+        return _public(row), self._accesses(tenant_id, row)
+
+    def _accesses(self, tenant_id: str, row) -> dict[ModelPurpose, ModelAccess | ModelUnavailable]:
         models: dict[ModelPurpose, str] = {"text": row[1], "vision": row[2], "coding": row[3]}
         efforts: dict[ModelPurpose, str] = {"text": row[7], "vision": row[8], "coding": row[9]}
         try:
-            accesses: dict[ModelPurpose, ModelAccess | ModelUnavailable] = dict(
-                decrypt_credential(self.product.settings, tenant_id, row[5], base_url=row[0], models=models, revision=str(row[4]), efforts=efforts)
-            )
+            return dict(decrypt_credential(self.product.settings, tenant_id, row[5], base_url=row[0], models=models, revision=str(row[4]), efforts=efforts))
         except ModelUnavailable as exc:
             # A broken tenant key is reported, never silently replaced by the platform model.
-            accesses = dict.fromkeys(PURPOSES, exc)
-        # Deep runs at the enterprise's effort: it is part of what accepted rounds froze (Settings.deep_execution_policy).
-        return ModelSelection(selection_identity("tenant", accesses) | {"coding_effort": efforts["coding"] or DEEP_DEFAULT_EFFORT}, accesses)
+            return dict.fromkeys(PURPOSES, exc)
 
     # --- the back office ---------------------------------------------------------------------------------------------
 
@@ -272,8 +280,7 @@ class TenantModelStore:
             api_key = current["text"].api_key
         revision = str(uuid4())
         ciphertext = encrypt_credential(self.product.settings, tenant_id, api_key, base_url=endpoint, models=models, revision=revision)
-        accesses = decrypt_credential(self.product.settings, tenant_id, ciphertext, base_url=endpoint, models=models, revision=revision, efforts=chosen)
-        return KeyCandidate(endpoint, models, chosen, revision, key_fingerprint(api_key.get_secret_value().strip()), ciphertext, accesses)
+        return KeyCandidate(endpoint, models, chosen, revision, key_fingerprint(api_key.get_secret_value().strip()), ciphertext)
 
     def save(self, tenant_id: str, candidate: KeyCandidate, *, base_revision: str | None, author: tuple[str, str, str]) -> dict:
         """Store the setting and its change record in one transaction that holds new acceptances back."""

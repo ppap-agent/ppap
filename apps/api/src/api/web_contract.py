@@ -1860,6 +1860,26 @@ class OpsTenantModels(TypedDict):
     hints: dict[str, str]
 
 
+class OpsModelCheckItem(TypedDict):
+    # text, structured (structured output), vision, coding (Deep).
+    use: Literal["text", "structured", "vision", "coding"]
+    ok: bool
+    # Why it failed: timeout; provider_status (the model service refused, with its HTTP status only); invalid_output
+    # (an answer that is not what was asked); request_failed (no answer: not reachable); unconfigured (nothing usable set).
+    reason: Literal["timeout", "provider_status", "invalid_output", "request_failed", "unconfigured"] | None
+    status: int | None
+
+
+class OpsModelCheck(TypedDict):
+    """One check of saved model settings, answered to whoever asked and never stored."""
+
+    # What was checked: the configuration revision (platform) or the enterprise's setting version, and when it was saved.
+    revision: str
+    updated_at: str
+    checked_at: str
+    items: list[OpsModelCheckItem]
+
+
 class OpsTenantModelSaved(TypedDict):
     model: OpsTenantModel | None
 

@@ -164,7 +164,7 @@ def test_without_a_new_key_the_current_one_stays_for_the_same_endpoint_only():
         store.candidate(tenant, None, base_url=ENDPOINT, text_model="m")
     first = product.put(store, tenant, "tenant-key", text_model="tenant-text")
     kept = store.candidate(tenant, None, base_url=ENDPOINT, text_model="tenant-text-2")
-    assert kept.fingerprint == first.fingerprint and kept.accesses["text"].api_key.get_secret_value() == "tenant-key"
+    assert kept.fingerprint == first.fingerprint
     with pytest.raises(ModelCredentialError, match="tenant_model_key_required"):
         store.candidate(tenant, None, base_url="https://other.example.test/v1", text_model="tenant-text")
 
@@ -178,27 +178,6 @@ def test_operation_scope_uses_only_the_frozen_selection():
         current[0] = SimpleNamespace(identity={**frozen, "revision": "changed"}, access=lambda purpose: pytest.fail("must not use a changed selection"))
         with pytest.raises(ModelUnavailable, match="model_configuration_changed"):
             current_model_access("text")
-
-
-def test_a_key_is_stored_only_after_text_structured_and_vision_succeed(monkeypatch):
-    from documents.ai import AIError, AIResult
-    from documents.model_access import ModelAccess
-    from product import model_check
-
-    accesses = {purpose: ModelAccess(api_key=SecretStr("tenant-key"), model=model, base_url=ENDPOINT, source="tenant") for purpose, model in MODELS.items()}
-    seen = []
-
-    def run(task, *, purpose="text", schema=None, **kwargs):
-        selected = current_model_access(purpose)
-        seen.append((purpose, selected.model, bool(schema)))
-        if purpose == "vision":
-            raise AIError("provider_status")
-        return AIResult({"ok": True})
-
-    monkeypatch.setattr(model_check, "run_json", run)
-    assert model_check.check_capabilities(accesses) == ["vision"]
-    assert seen == [("text", "tenant-text", False), ("text", "tenant-text", True), ("vision", "tenant-vision", True)]
-    assert model_check.failed_uses(accesses) == ["vision"]
 
 
 def test_every_process_agrees_on_the_platform_identity_whatever_keys_it_holds(monkeypatch):

@@ -1,9 +1,11 @@
 """Runner of the /ops live acceptance O9 (apps/web/README.md「运营后台验收」): an operator sets the own enterprise's own
-model on its enterprise page's 「设置」, an audit runs on it, removal waits for that audit, then succeeds. Not part of CI.
-One paid step, approved per run: the operator re-audits one file of the own enterprise (500 free points).
+model on its enterprise page's 「设置」 and checks it there, an audit runs on it, removal waits for that audit, then
+succeeds. Not part of CI. One paid step, approved per run: the operator re-audits one file of the own enterprise (500
+free points); the check calls each model once and charges no points.
 
 The operator's sign-in stays in the browser. The key is typed by the owner in the page; this runner never sees it. The
-whitelist addition, the save, the deletes and the re-audit are clicks in the page. This runner only reads: the cluster
+whitelist addition, the save, the deletes and the re-audit are clicks in the page; the check is one click a snippet
+makes (model_check.py, O13's snippets and judgement). This runner only reads: the cluster
 (`get`, read-only `exec`), the live database through a running API container (read-only connection, its memory checked
 first; identifiers go on stdin) and what the browser snippets hand back. The reference queries the tables directly, by
 the Story's definitions.
@@ -12,13 +14,17 @@ the Story's definitions.
     tenant_model.py snippet --page go-settings|go-tenant-changes|go-overview|go-changes|go-usage
         # opens the page from inside the page: the own enterprise is the one the page's sign-in belongs to, so nobody
         # types an address with an enterprise key
-    tenant_model.py snippet --page settings|overview|changes|alert|usage
+    tenant_model.py snippet --page settings|overview|changes|alert|usage|model-check-result
         # settings: the own enterprise page's 「设置」; overview: 配置页「模型」; changes: the own enterprise page's
         # 「修改记录」 or the change log page; alert: 「设置」 with the refused delete's dialog still open; usage: the
-        # operator's own /usage page. Run it with the browser tool's javascript call; its answer is saved to a file
-    tenant_model.py take --run DIR --name N FILE        # N: given-settings | given-usage | refused-alert |
+        # operator's own /usage page; model-check-result: the check's outcome on 「设置」 (it waits at most 30 seconds:
+        # run it again while its answer is not ready). Run it with the browser tool's javascript call; its answer is
+        # saved to a file
+    tenant_model.py snippet --page model-check --run DIR # given once: clicks 「检查自带模型」 once on 「设置」
+    tenant_model.py take --run DIR --name N FILE        # N: given-settings | given-usage | refused-alert | set-check |
                                                          #    (set|deleted)-(settings|overview|tenant-changes|changes)
-    tenant_model.py ref --run DIR --name N              # N: given | accepted | wait | (set|refused|deleted)-(before|after)
+    tenant_model.py ref --run DIR --name N              # N: given | accepted | wait | set-saved |
+                                                         #    (set|refused|deleted)-(before|after)
     tenant_model.py check --run DIR --stage given|set|accepted|refused|deleted
     tenant_model.py cleanup --run DIR                   # 出错收尾: whether the own model is still there, and what to do
     tenant_model.py clean --run DIR
@@ -31,15 +37,18 @@ reads until then count with `wait`. Each check is given once.
 Order: init; (whitelist completed in 配置页「模型」 if it lacks the platform's endpoints); given-settings, given-usage,
 ref given, check given (it says whether to start);
 step 1: ref set-before (after a whitelist completion it is taken only once every instance runs that revision), the
-owner saves in 「设置」, set-settings, set-overview, set-tenant-changes, set-changes, ref set-after, check set (a save
-refused by the trial call before saving ends the run: 没证明, no later step);
+owner saves in 「设置」, ref set-saved (right after the save, before the check), on that same page `snippet --page
+model-check --run DIR` (it clicks 「检查自带模型」 once), `snippet --page model-check-result` until its answer is ready,
+set-check, then set-settings, set-overview, set-tenant-changes, set-changes, ref set-after (after the check), check set:
+it says whether steps 2 and 3 run. A check where 文本, 结构化输出 or 识图 did not pass is still a valid check, but steps 2
+and 3 are not done (no 500 points; O9 没证明): step 4 follows at once;
 step 2: the re-audit, ref accepted (not kept until the operator's re-audit is accepted), check accepted;
 step 3: ref refused-before; only when it answers "step3": "do", delete in 「设置」; if the page shows the refusal,
 refused-alert; then ref refused-after, which says whether the delete went through: if it did and nothing is unfinished
 (the audit ended between the reference and the delete), step 3 is 没证明 and there is no second delete: take
 deleted-settings, deleted-overview, deleted-tenant-changes, deleted-changes, then ref deleted-after; check refused either
 way (a skipped step 3 is 没证明);
-step 4 (after a refused or skipped step 3): `ref wait` until the audit ended; ref deleted-before (not taken while
+step 4 (after a refused or skipped step 3, or a check that skips steps 2 and 3): `ref wait` until the audit ended; ref deleted-before (not taken while
 anything of the own enterprise is unfinished), delete in 「设置」, deleted-settings, deleted-overview,
 deleted-tenant-changes, deleted-changes, ref deleted-after; check deleted (gives O9's verdict, with the run's one
 plaintext check in an API container; the references and pages are deleted then). A step-4 delete refused because
@@ -69,6 +78,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import config as o3
+import model_check as o13
 import release as o12
 import run as o1
 
@@ -89,16 +99,17 @@ CONTRACT_TESTS = (
     "tests/integration/product/test_checker_admission.py::test_acceptance_freezes_and_the_gateway_binds_an_enterprises_identity[platform]",
     "apps/api/tests/test_ops_config.py::test_a_stored_key_that_no_longer_reads_is_entered_again",
     "apps/api/tests/test_ops_config.py::test_a_change_needs_a_recent_sign_in_the_current_revision_and_a_confirmed_secret",
-    "packages/product/tests/test_tenant_models.py::test_a_key_is_stored_only_after_text_structured_and_vision_succeed",
     "packages/product/tests/test_tenant_models.py::test_endpoint_outside_the_operator_allowlist_is_rejected",
     "packages/product/tests/test_tenant_models.py::test_without_a_new_key_the_current_one_stays_for_the_same_endpoint_only",
+    # 保存不调用模型; the check (O13's 口径): the saved setting, each use once, nothing written.
+    "apps/api/tests/test_ops_config.py::test_saving_models_calls_no_model",
+    "apps/api/tests/test_ops_config.py::test_a_model_check_reports_each_use_and_changes_nothing",
+    "apps/api/tests/test_ops_config.py::test_a_model_check_reports_a_providers_refusal_by_its_status_only",
 )
 WHITELIST = "PPAP_TENANT_MODEL_ALLOWED_BASE_URLS"
 # Writes a run may make on the route besides the three the Story names: sign-ins that were too old, and one
-# confirmation of the new key before it is tried.
+# confirmation of the new key.
 REAUTH, CONFIRM = (401, "reauthentication_required"), (409, "secret_confirmation_required")
-# The save refused because the trial call before saving failed (the Story's 出错收尾: 没证明, no later step).
-TRIAL_FAILED = ("PUT", 422, "model_check_failed")
 SPENT_POINTS = 500
 # What the acceptance window may use of the own enterprise's free points besides the re-audit, estimated from above:
 # all its points over this many hours before the Given (a run takes a few hours at most; any acceptance in the window,
@@ -110,21 +121,25 @@ STAGES = ("given", "set", "accepted", "refused", "deleted")
 # The platform text model's items in the configuration.
 TEXT_ITEMS = {"PPAP_MODEL_TEXT_BASE_URL", "PPAP_MODEL_TEXT_MODEL", "PPAP_MODEL_TEXT_API_KEY"}
 # References taken once each; `wait` and `cleanup` add a read each.
-ONCE = ("given", "set-before", "set-after", "accepted", "refused-before", "refused-after", "deleted-before", "deleted-after")
+ONCE = ("given", "set-before", "set-saved", "set-after", "accepted", "refused-before", "refused-after", "deleted-before", "deleted-after")
 # References kept only once what they wait for holds.
 GATED = ("set-before", "accepted", "deleted-before")
 # What a check needs before it judges (pages missing are judged unread).
-NEEDS = {"given": ("given", "given-settings", "given-usage"), "set": ("set-before", "set-after"), "accepted": ("accepted",), "refused": ("refused-before",), "deleted": ("deleted-after",)}
+NEEDS = {"given": ("given", "given-settings", "given-usage"), "set": ("set-before", "set-saved", "set-after"), "accepted": ("accepted",), "refused": ("refused-before",), "deleted": ("deleted-after",)}
 PAGES = ("settings", "overview", "tenant-changes", "changes")
-NAMES = ("given-settings", "given-usage", "refused-alert", *(f"{stage}-{page}" for stage in ("set", "deleted") for page in PAGES))
-# Which snippet each page is taken with.
-SNIPPET_OF = {"settings": "settings", "alert": "alert", "overview": "overview", "tenant-changes": "changes", "changes": "changes", "usage": "usage"}
+NAMES = ("given-settings", "given-usage", "refused-alert", "set-check", *(f"{stage}-{page}" for stage in ("set", "deleted") for page in PAGES))
+# Which snippet each page is taken with (the check's outcome: the kind model_check.py's result snippet gives).
+SNIPPET_OF = {"settings": "settings", "alert": "alert", "overview": "overview", "tenant-changes": "changes", "changes": "changes", "usage": "usage", "check": "model-check"}
+# 「检查自带模型」 on the own enterprise's 「设置」; the check request's path as the snippets keep it.
+OWN_CHECK = {"scope": 'section[aria-labelledby="ops-tenant-own-model"]', "button": "检查自带模型", "result": 'section[aria-label="自带模型的检查结果"]', "check": r"^/ops/tenant-models/\{own\}/check$"}
+# The uses whose failure stops steps 2 and 3 (深度模式 does not).
+GATING_USES = ("text", "structured", "vision")
 USES = (("text", "文本"), ("vision", "识图"), ("coding", "深度模式"))
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 ACTIONS = {"created": "新设", "deleted": "删除"}
 BEIJING = timezone(timedelta(hours=8))
-# The own enterprise's model, its changes (own enterprise only) and the writes on the route since the run began (whether
-# each was the operator's, on the own enterprise), its unfinished work (as O8 counts it), the platform's text model and
+# The own enterprise's model, its changes (own enterprise only), the writes on the route and the check requests since
+# the run began (whether each was the operator's, on the own enterprise), its unfinished work (as O8 counts it), the platform's text model and
 # whitelist, configuration revisions since the run began (whether each was the operator's), the own enterprise's audits
 # since then (whether each was the operator's re-audit of a file as the Story asks, what it froze, was charged, and when
 # its jobs last moved), its work with a model identity since then (when each was created, and whether it is that
@@ -173,6 +188,9 @@ SELECT json_build_object(
   'writes', (SELECT COALESCE(json_agg(json_build_object('method', a.method, 'status', a.status_code, 'error', a.error, 'mine', COALESCE(a.user_id::text = %(operator)s, false),
                                                         'own_path', a.path = '/ops/tenant-models/' || %(own)s, 'at', extract(epoch FROM a.at)) ORDER BY a.at), '[]'::json)
              FROM product.actions a WHERE a.route = '/ops/tenant-models/{tenant_key}' AND a.at >= to_timestamp(%(since)s::double precision)),
+  'checks', (SELECT COALESCE(json_agg(json_build_object('status', a.status_code, 'error', a.error, 'mine', COALESCE(a.user_id::text = %(operator)s, false),
+                                                        'own_path', a.path = '/ops/tenant-models/' || %(own)s || '/check', 'at', extract(epoch FROM a.at)) ORDER BY a.at), '[]'::json)
+             FROM product.actions a WHERE a.route = '/ops/tenant-models/{tenant_key}/check' AND a.at >= to_timestamp(%(since)s::double precision)),
   'unfinished', (SELECT count(*) FROM work),
   'jobs', (SELECT COALESCE(json_agg(json_build_object('at', extract(epoch FROM j.created_at),
                                                       'this_audit', COALESCE(j.audit_round_id IN (
@@ -351,6 +369,7 @@ GO = r"""(async () => {
   return {opened: true}
 })()"""
 SNIPPETS = {
+    "model-check-result": o13.result_snippet(OWN_CHECK, ("/ops/tenant-models",)),
     "settings": SETTINGS,
     "overview": OVERVIEW,
     "changes": CHANGES,
@@ -427,9 +446,20 @@ def _whitelisted_this_run(found: dict) -> bool:
     return any(row["mine"] and WHITELIST in (row["names"] or []) for row in found["config_since"])
 
 
+def _steps_2_3_skipped(run: Path) -> bool | None:
+    """Whether step 1's check stops steps 2 and 3: 文本、结构化输出、识图 has one that did not pass (a valid check all the
+    same). None: the check gave no result to tell by."""
+    found = o13.outcomes(_read(run, "set-check"), OWN_CHECK["check"])
+    if found is None:
+        return None
+    return not all(found[use] for use in GATING_USES)
+
+
 def _step3(run: Path) -> str | None:
-    """How step 3 went: "skip" (nothing unfinished before it), "refused", "raced" (the delete went through: the audit
+    """How step 3 went: "skip" (nothing unfinished before it, or the check skipped steps 2 and 3), "refused", "raced" (the delete went through: the audit
     ended between the reference and the delete, or not, which is a failure), or None (not read yet)."""
+    if _steps_2_3_skipped(run):
+        return "skip"
     before, after = _read(run, "refused-before"), _read(run, "refused-after")
     if not _ok(before):
         return None
@@ -466,6 +496,19 @@ def ref(run: Path, name: str) -> None:
         sys.exit(f"the reference {name} is taken once")
     if name == "deleted-before" and _step3(run) == "raced":
         sys.exit("step 3's delete went through: no second delete; take the deleted-* pages, then `ref deleted-after`")
+    if name == "set-saved" and (not (run / "set-before.json").exists() or (run / "set-after.json").exists()):
+        sys.exit("set-saved is taken right after the save: after set-before, before the check and set-after")
+    if name == "set-after" and not (run / "set-saved.json").exists():
+        sys.exit("take set-saved right after the save, before the check")
+    if name in ("accepted", "refused-before"):
+        # Steps 2 and 3 only after a proven step 1 whose check does not stop them.
+        held = _read(run, "verdict-set")
+        if held is None:
+            sys.exit("`check --stage set` first: it says whether steps 2 and 3 run")
+        if _stage_verdict(held) != "PROVEN":
+            sys.exit("step 1 was not proven: no step 2 or 3; 出错收尾 (`cleanup`)")
+        if _steps_2_3_skipped(run):
+            sys.exit("the check skips steps 2 and 3 (O9 没证明): go to step 4, `ref deleted-before`")
     # `wait` and the gated references' unkept reads: at most 30, 2 minutes apart (a gated reference right after a
     # `wait` may follow at once).
     log = _read(run, "wait") or []
@@ -492,6 +535,14 @@ def ref(run: Path, name: str) -> None:
         return
     ended = [round_["execution"] not in ("queued", "running") for round_ in value["rounds"]]
     out = {"own_model": value["model"] is not None, "unfinished": value["unfinished"], "audits": len(ended), "audits_ended": sum(ended)}
+    if name == "set-saved":
+        # The check runs on what the save stored; without an own model there is nothing to check.
+        out["check"] = "do" if value["model"] is not None else "skip"
+        out["next"] = (
+            "on the same page: `snippet --page model-check --run DIR` once, then `snippet --page model-check-result` until ready, take set-check"
+            if value["model"] is not None
+            else "no own model stored: no check; take the set-* pages, then `ref set-after`, `check set`"
+        )
     if name == "refused-before":
         # Step 3 only while the own enterprise has unfinished work; otherwise it is skipped and 没证明.
         out["step3"] = "do" if value["unfinished"] >= 1 else "skip"
@@ -504,6 +555,25 @@ def ref(run: Path, name: str) -> None:
             else "deleted while work is unfinished (不算完成): `check refused`, then 出错收尾 (`cleanup`)"
         )
     print(json.dumps(out))
+
+
+def snippet(page: str, run: Path | None) -> None:
+    """A page's snippet; the check's click is given once per run, after set-saved found the saved own model and before
+    set-after (出错收尾: never a second click)."""
+    if page != "model-check":
+        print(SNIPPETS[page])
+        return
+    if run is None:
+        sys.exit("model-check takes --run DIR: it is given once")
+    if not (run / "set-saved.json").exists() or (run / "set-after.json").exists():
+        sys.exit("the check comes after `ref set-saved` and before `ref set-after`")
+    if not (_read(run, "set-saved") or {}).get("model"):
+        sys.exit("set-saved found no own model stored: nothing to check; take the set-* pages, then `ref set-after`, `check --stage set`")
+    given = run / "model-check.json"
+    if given.exists():
+        sys.exit("the check was given once already: it is never clicked twice")
+    _write(given, {"given_at": time.time()})
+    print(o13.click_snippet(OWN_CHECK, ()))
 
 
 def cleanup(run: Path) -> None:
@@ -556,7 +626,7 @@ def _at(data: dict, where: str, own: str | None) -> bool:
     """Whether a snapshot is of the page this name is taken on."""
     path, search = data.get("path") or "", data.get("search") or ""
     mine = bool(own) and path.startswith("/ops/") and urllib.parse.unquote(path[len("/ops/") :]) == own
-    if where in ("settings", "alert"):
+    if where in ("settings", "alert", "check"):
         return mine and search == "?tab=settings"
     if where == "tenant-changes":
         return mine and search == "?tab=changes"
@@ -577,7 +647,7 @@ def _kept(data: dict, where: str, own: str) -> dict:
     one (it can only be the own enterprise's), the overview's row links as whether a row is the own enterprise's."""
     params = urllib.parse.parse_qs((data.get("search") or "").removeprefix("?"))
     kept = {**data, "search": f"?tab={params['tab'][0]}" if params.get("tab") else ""}
-    if where in ("settings", "alert", "tenant-changes"):
+    if where in ("settings", "alert", "tenant-changes", "check"):
         kept["path"] = "/ops/{own}"
     if where == "changes":
         kept["filtered_to_own"] = "tenant" in params
@@ -622,7 +692,15 @@ def take(run: Path, name: str, answer: Path) -> None:
         me = json.loads(data["me"]["body"])
         identity = me.get("identity") or {}
         _write(run / "own.json", {"tenant_key": identity.get("tenant_key"), "subject": identity.get("subject"), "user_id": me.get("user_id"), "name": me.get("display_name")})
+    if name == "set-check" and (not (run / "set-saved.json").exists() or (run / "set-after.json").exists()):
+        sys.exit("set-check is taken after set-saved and before set-after")
     _write(run / f"{name}.json", _kept(data, where, own))
+    if name == "set-check":
+        found, skipped = o13.evidence_of(data, OWN_CHECK["check"]), _steps_2_3_skipped(run)
+        summary = {key: found[key] for key in ("state", "uses_shown", "passed", "seconds")}
+        steps = "skip" if skipped else "run" if skipped is False else "unknown"
+        print(json.dumps({"kept": name, **summary, "steps_2_3": steps, "next": "take set-settings, set-overview, set-tenant-changes, set-changes, then `ref set-after`, `check --stage set`"}))
+        return
     print(json.dumps({"kept": name}))
 
 
@@ -870,10 +948,6 @@ def _set(run: Path, own: dict) -> dict:
     if not (_ok(given) and _ok(before) and _ok(after)):
         return {"set_read": None}
     writes, clean, _ = _writes(after, before["db_at"])  # type: ignore[index]
-    if TRIAL_FAILED in writes and after["model"] is None:  # type: ignore[index]
-        # 出错收尾: the trial call before saving failed (the platform text model takes no image, say); nothing was
-        # saved or recorded, the run ends 没证明.
-        return {"trial_failed_nothing_saved": _judged(True, clean, _only(writes, *TRIAL_FAILED) and _new(before, after) == [] and before["model"] is None), "saved": None}  # type: ignore[index]
     refused = ("PUT", 200, None) not in writes and any(w[0] == "PUT" and w[1:] not in (REAUTH, CONFIRM) for w in writes)
     if refused and _whitelisted_this_run(after) and ((before.get("instances") or {}).get("instances_current") is not True):  # type: ignore[union-attr,arg-type]
         # A save refused while an instance may not have loaded the whitelist just completed: 没证明.
@@ -903,7 +977,59 @@ def _set(run: Path, own: dict) -> dict:
         # The operator's configuration revisions since the Given (anyone else's are only counted).
         "no_config_write_since_given": not _my_revisions(after, given["db_at"]),  # type: ignore[arg-type,index]
     }
-    return _unproven_when(items, clean is None)
+    checked, others_checked = _checked(run, own, before, _read(run, "set-saved"), after)  # type: ignore[arg-type]
+    return {**_unproven_when(items, clean is None), **_unproven_when(checked, others_checked or clean is None)}
+
+
+def _checked(run: Path, own: dict, before: dict, saved: dict | None, after: dict) -> tuple[dict, bool]:
+    """Step 1's check: O13's 口径 on the page (model_check.judge: four uses each passed or failed with a reason, within 3
+    minutes, as the one check request this click sent answered), of the setting this save stored, after the save and
+    before the reference after it, the own enterprise's model changes as many after it as before it, and one check
+    request by the operator on the own enterprise (the server's record of requests). Also whether someone else checked
+    the own enterprise's model meanwhile (then what differs is 没证明)."""
+    capture = _read(run, "set-check")
+    check = OWN_CHECK["check"]
+    items = {f"check_{name}": value for name, value in o13.judge(capture, check, "setting").items()}
+    clicked = capture is not None and capture.get("state") != "not_clicked"
+    read = clicked and _ok(saved)
+    answer = o13.answer_of(capture, check)
+    stored = (saved or {}).get("model")
+    try:
+        listed = json.loads(capture["read"]["body"]).get("models", []) if clicked and capture["read"]["status"] == 200 else []  # type: ignore[index]
+    except (KeyError, TypeError, ValueError):
+        listed = []
+    shown = next((row for row in listed if row.get("tenant_key") == own["tenant_key"]), None)
+    # 查的是这次保存的那份设置: the answer names the version this save stored, still stored after the check, as the page's
+    # own read of the own models gives it, with the same saved time.
+    items["check_of_the_saved_setting"] = _tri(
+        read,
+        answer is not None
+        and stored is not None
+        and after["model"] is not None
+        and str(answer.get("revision")) == stored["revision"] == after["model"]["revision"]
+        and shown is not None
+        and shown.get("revision") == stored["revision"]
+        and o13._when(answer.get("updated_at")) is not None
+        and o13._when(shown.get("updated_at")) == o13._when(answer.get("updated_at")),
+    )
+    # The check ran between the reference after the save and the reference after the check.
+    items["check_in_order"] = _tri(read, read and _ended(saved) < capture["clicked_at"] and capture["captured_at"] < _began(after))  # type: ignore[arg-type,index]
+    # 检查前后本企业的企业模型变动条数不变.
+    items["check_changed_nothing"] = _tri(read, read and _new(saved, after) == [] and stored == after["model"])
+    # From the click on, the page sent reads only besides the one check (the recorder starts at the click).
+    items["check_browser_only_read"] = o13.only_reads(capture, check)
+    rows = [row for row in after["checks"] if row["at"] > before["db_at"]]
+    mine = [row for row in rows if row["mine"] and row["own_path"]]
+    others = any(row["own_path"] and not row["mine"] for row in rows)
+    # The one check the budget allows: the operator's, on the own enterprise, answered, between set-saved and set-after.
+    items["one_check_by_operator"] = _tri(
+        clicked and _ok(saved),
+        len(mine) == 1
+        and mine[0]["status"] == 200
+        and saved["db_at"] < mine[0]["at"] < after["db_at"]  # type: ignore[index]
+        and not any(row["mine"] and not row["own_path"] for row in rows),
+    )
+    return items, others
 
 
 def _accepted(run: Path, own: dict) -> dict:
@@ -988,10 +1114,18 @@ def _deleted(run: Path, meta: dict, own: dict) -> dict:
     if state == "refused":
         all_pages.append(_read(run, "refused-alert"))
     completed = audit is not None and audit["execution"] == "completed"
+    skipped = _steps_2_3_skipped(run) is True
+    all_pages.append(_read(run, "set-check"))
+    checks = [row for row in after["checks"] if row["mine"]]  # type: ignore[index]
     items = {
         "in_order": order,
-        # Step 2's Then, once the audit ended: completed on the frozen own model (a failed audit is 没证明).
-        "audit_completed_on_own_model": _frozen_own(audit) if completed else None,
+        # Step 2's Then, once the audit ended: completed on the frozen own model (a failed audit is 没证明). When the
+        # check skipped step 2: the operator audited nothing of the own enterprise in this run.
+        **(
+            {"no_reaudit_when_skipped": not any(round_["mine"] for round_ in after["rounds"])}  # type: ignore[index]
+            if skipped
+            else {"audit_completed_on_own_model": _frozen_own(audit) if completed else None}
+        ),
         "deleted_once": _judged(read, clean, _only(writes, "DELETE", 200, None)),
         "gone": _tri(read, read and before["model"] is not None and after["model"] is None),  # type: ignore[index]
         "settings_shows_platform": _tri(read, read and _shows_platform(pages["settings"], stored)),  # type: ignore[arg-type]
@@ -1021,6 +1155,13 @@ def _deleted(run: Path, meta: dict, own: dict) -> dict:
             and sum(write[1:] == REAUTH for write in every) <= 2
             and _confirmations_allowed(every)
             and len(every) == 2 + (tries or 0) + sum(write[1:] == REAUTH or write == ("PUT", *CONFIRM) for write in every),
+        ),
+        # The whole run's checks: the one of step 1, the operator's, on the own enterprise (someone else checking the own
+        # enterprise's model is 没证明).
+        "checks_within_budget": _judged(
+            read,
+            None if any(row["own_path"] and not row["mine"] for row in after["checks"]) else True,  # type: ignore[index]
+            len(checks) == 1 and checks[0]["own_path"],
         ),
         "no_config_write_since_given": not _my_revisions(after, given["db_at"]),  # type: ignore[arg-type,index]
         "no_plaintext": _no_plaintext(run, all_pages) if read and covered else None,
@@ -1052,6 +1193,9 @@ def _evidence(run: Path) -> dict:
         "work_since_deleted_before": _came_since(last, _read(run, "deleted-before")["db_at"]) if _ok(_read(run, "deleted-before")) else None,
         "revisions_by_others_since_given": _their_revisions(last, given["db_at"]),
         **_writes(last, 0)[2],
+        # Step 1's check (O13's 证据): uses shown, passed, failed by reason, seconds; whether it skipped steps 2 and 3.
+        "check": {**o13.evidence_of(_read(run, "set-check"), OWN_CHECK["check"]), "steps_2_3_skipped": _steps_2_3_skipped(run)},
+        "checks_by_others_on_own": sum(row["own_path"] and not row["mine"] for row in last["checks"]),
     }
     before, after = _read(run, "refused-before"), _read(run, "refused-after")
     if _step3(run) == "raced":
@@ -1107,16 +1251,27 @@ def check(run: Path, stage: str) -> None:
             out["O9"] = "没证明：前提不成立，不跑" if verdict == "INCONSISTENT" else "没证明：前提没读到，不跑"
             ends = True
         out["next"] = "start" if verdict == "PROVEN" else "do not start: nothing was written"
-    if stage == "set" and "trial_failed_nothing_saved" in result:
-        out["O9"] = "没证明：保存前的试调失败" if result["trial_failed_nothing_saved"] else "没证明"
-        out["next"] = "no later step" if result["trial_failed_nothing_saved"] else "出错收尾 (`cleanup`)"
-        ends = result["trial_failed_nothing_saved"] is True
+    if stage == "set":
+        skipped = _steps_2_3_skipped(run)
+        if verdict != "PROVEN":
+            out["next"] = "出错收尾 (`cleanup`)"
+        elif skipped:
+            # A valid check where 文本, 结构化输出 or 识图 did not pass: no step 2 or 3 (no 500 points), O9 没证明.
+            out["next"] = "skip steps 2 and 3 (O9 没证明, no re-audit): step 4 now: `ref deleted-before`, delete in 「设置」, the deleted-* pages, `ref deleted-after`, `check --stage deleted`"
+        else:
+            out["next"] = "step 2: the re-audit"
     if stage == "deleted":
         verdicts = {name: _stage_verdict(_read(run, f"verdict-{name}")) for name in STAGES}
+        skipped = _steps_2_3_skipped(run) is True
+        if skipped:
+            # The check stopped steps 2 and 3: neither was done.
+            verdicts["accepted"] = verdicts["refused"] = "SKIPPED"
         out["stages"] = verdicts
         out["evidence"] = {**_evidence(run), **{key: value for key, value in (_read(run, "leak") or {}).items() if key != "no_plaintext"}}
         if all(value == "PROVEN" for value in verdicts.values()):
             out["O9"] = "证明"
+        elif skipped and "INCONSISTENT" not in verdicts.values():
+            out["O9"] = "没证明：检查里文本、结构化输出、识图有一项没通过，没做第 2、3 步"
         else:
             # Inconsistent: the page or the record differs from the reference; otherwise something was not read or
             # step 3 was not done (skipped, or its delete went through after the audit ended).
@@ -1144,14 +1299,16 @@ def main() -> None:
             command.add_argument("answer", type=Path)
         if name == "check":
             command.add_argument("--stage", required=True, choices=STAGES)
-    sub.add_parser("snippet").add_argument("--page", required=True, choices=tuple(SNIPPETS))
+    page = sub.add_parser("snippet")
+    page.add_argument("--page", required=True, choices=(*SNIPPETS, "model-check"))
+    page.add_argument("--run", type=Path)
     args = parser.parse_args()
     if args.command == "init":
         init(args.run, args.commit)
     elif args.command == "ref":
         ref(args.run, args.name)
     elif args.command == "snippet":
-        print(SNIPPETS[args.page])
+        snippet(args.page, args.run)
     elif args.command == "take":
         take(args.run, args.name, args.answer)
     elif args.command == "check":

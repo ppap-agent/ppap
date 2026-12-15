@@ -462,12 +462,6 @@ class OpsConfig:
             gate = self._gate(conn, before, values, switching)
         if gate is not None:
             return gate
-        models = sorted({rc.BY_NAME[name].model for name in touched if rc.BY_NAME[name].model})
-        if models:
-            failed = self._model_check(environ)
-            if failed:
-                emit("config_model_check_failed", models=failed)
-                return _refuse("model_check_failed", 422, models=failed)
         principal = session.principal
         try:
             with self.conn() as conn, conn.transaction():
@@ -486,7 +480,7 @@ class OpsConfig:
         return JSONResponse({"revision": stored.public()})
 
     def _environ(self, before: rc.Revision, values: dict, secrets: dict, plain: dict[str, str], key: str) -> dict[str, str]:
-        """This API's environment as the new revision would make it, for validation and the model check."""
+        """This API's environment as a revision makes it: to validate a change, and for the model check of the current one."""
         managed = {item.name for item in rc.ITEMS}
         environ = {name: value for name, value in os.environ.items() if name not in managed}
         environ.update({name: value for name, value in values.items() if name in managed})
@@ -586,19 +580,29 @@ class OpsConfig:
             return _refuse("instances_not_current", 409, behind=behind)
         return None
 
-    def _model_check(self, environ: dict[str, str]) -> list[str]:
-        """The model uses the new configuration cannot serve: one text, one structured and one vision call each."""
-        from documents.model_access import ModelUnavailable, platform_model_access
-        from product.model_check import failed_uses
+    def check_models(self) -> JSONResponse:
+        """The platform models of the current revision, each use called once; nothing is written or kept (#421)."""
+        from documents.model_access import PURPOSES, ModelUnavailable, platform_model_access
+        from product import model_check
 
+        started = datetime.now(timezone.utc)
+        with self.conn() as conn:
+            found = rc.current(conn)
+        if found is None:
+            return _refuse("config_revision_missing", 409)
+        try:
+            environ = self._environ(found, found.values, found.secrets, {}, rc.encryption_key(os.environ))
+        except rc.ConfigError as error:
+            return _refuse(error.code, 409, **error.detail)
         accesses: dict = {}
-        failed = []
-        for purpose in ("text", "vision", "coding"):
+        for purpose in PURPOSES:
             try:
-                accesses[purpose] = platform_model_access(purpose, environ)  # type: ignore[arg-type]
-            except ModelUnavailable:
-                failed.append(purpose)
-        return failed or failed_uses(accesses)
+                accesses[purpose] = platform_model_access(purpose, environ)
+            except ModelUnavailable as unavailable:
+                accesses[purpose] = unavailable
+        items = model_check.check(accesses)
+        emit("model_checked", source="platform", failed=[item["use"] for item in items if not item["ok"]])
+        return JSONResponse({"revision": str(found.id), "updated_at": found.created_at.isoformat(), "checked_at": started.isoformat(), "items": items})
 
 
 def register_ops_config_routes(app: FastAPI, store: Any, settings: Settings, session_of, names: TenantNames) -> None:
@@ -628,6 +632,12 @@ def register_ops_config_routes(app: FastAPI, store: Any, settings: Settings, ses
     async def ops_operator_candidates(request: Request, q: str = Query(min_length=1, max_length=50), list: Literal["operators", "reviewers"] = "operators") -> JSONResponse:  # noqa: A002 - the query's name
         refused, _ = await operator(request)
         return refused or JSONResponse(await asyncio.to_thread(ops.candidates, q.strip(), list))
+
+    # Not a signing moment: it reads what is saved and calls the models, changing nothing.
+    @app.post("/ops/config/model-check", response_model=wc.OpsModelCheck)
+    async def ops_config_model_check(request: Request) -> JSONResponse:
+        refused, _ = await operator(request)
+        return refused or await asyncio.to_thread(ops.check_models)
 
     @app.put("/ops/config", response_model=wc.OpsConfigSaved, dependencies=[Depends(signing)])
     async def ops_config_change(request: Request, body: ConfigChange) -> JSONResponse:

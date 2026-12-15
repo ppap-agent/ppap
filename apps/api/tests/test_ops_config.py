@@ -4,6 +4,7 @@ models (/ops/tenant-models, #421). Secrets never come back in a response or a lo
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -17,9 +18,9 @@ from unittest.mock import patch
 import httpx
 import pytest
 from api import create_app
-from api.ops_config import OpsConfig as ConfigRoutes
-from api.web_contract import OpsChanges, OpsConfig, OpsRunning, OpsTenantModels
+from api.web_contract import OpsChanges, OpsConfig, OpsModelCheck, OpsRunning, OpsTenantModels
 from fastapi.testclient import TestClient
+from product import model_check
 from product import runtime_config as rc
 from product.db import connect
 from product.feishu import UserTokens
@@ -50,7 +51,11 @@ DEPLOYED = {
 }
 TENANT_KEY = "sk-tenant-" + "t" * 24  # pragma: allowlist secret
 PLAINTEXT = (TEXT_KEY, VISION_KEY, PLUGIN_SECRET, TENANT_KEY)
-REAL_MODEL_CHECK = ConfigRoutes._model_check
+REAL_CHECK = model_check.check
+
+
+def _no_model_call(accesses):
+    raise AssertionError("saving called a model: checking is its own action")
 
 
 @pytest.fixture
@@ -94,7 +99,7 @@ def ops(auth_store_factory, caplog):
                 base = client.get("/ops/config").json()["revision"]["id"]
             return client.put("/ops/config", json={"base_revision": base, "values": values or {}, "secrets": secrets or {}, "confirm_secrets": list(confirm)})
 
-        with patch("api.ops_config.OpsConfig._model_check", return_value=[]):
+        with patch("product.model_check.check", _no_model_call):
             yield client, sign_in, put, store, settings, runtime
 
 
@@ -130,6 +135,8 @@ def test_every_config_route_is_for_an_operators_own_web_sign_in(ops):
         ("POST", "/ops/config/plugins", {"base_revision": 1, "plugin_id": "MII_X", "secret": "s"}),
         ("PUT", "/ops/tenant-models/isolated-dev-b", {"base_url": "https://models.example.com/v1", "text_model": "m"}),
         ("DELETE", "/ops/tenant-models/isolated-dev-b", {"base_revision": "r"}),
+        ("POST", "/ops/config/model-check", {}),
+        ("POST", "/ops/tenant-models/isolated-dev-b/check", {}),
         ("POST", "/ops/meego-spaces", {"tenant_key": "isolated-dev-b", "plugin_id": "MII_X", "project_key": "A"}),
         ("POST", "/ops/meego-spaces/disable", {"plugin_id": "MII_X", "project_key": "A"}),
     )
@@ -442,23 +449,152 @@ def test_paused_intake_refuses_new_work_at_acceptance_itself(ops):
     assert accepted.status_code == 202
 
 
-def test_a_failed_model_check_saves_nothing(ops, caplog):
+def test_saving_models_calls_no_model(ops, caplog):
     client, sign_in, put, _, _, _ = ops
     sign_in("alice")
-    new_key = "sk-broken-" + "w" * 24  # pragma: allowlist secret
     calls = []
 
-    def probe(accesses):
-        calls.append({purpose: (access.base_url, access.model) for purpose, access in accesses.items()})
-        return ["text", "structured", "vision"]
+    async def run(task, **kwargs):
+        calls.append(task)
+        raise AssertionError("a model was called")
 
-    with patch("api.ops_config.OpsConfig._model_check", REAL_MODEL_CHECK), patch("product.model_check.check_capabilities", probe):
-        refused = put(secrets={"PPAP_MODEL_VISION_API_KEY": new_key}, confirm=["PPAP_MODEL_VISION_API_KEY"])
-    assert (refused.status_code, refused.json()) == (422, {"error": "model_check_failed", "models": ["text", "vision"]})
-    # The check ran on the new configuration, and nothing was stored.
-    assert calls and calls[0]["vision"] == ("https://models.example.com/v1", "vision-model")
-    assert client.get("/ops/config").json()["revision"]["id"] == 1
-    assert new_key not in caplog.text and new_key not in refused.text
+    new_key = "sk-new-" + "w" * 24  # pragma: allowlist secret
+    with patch("product.model_check.run_json_async", run), patch("documents.ai.run_json_async", run):
+        paused = put({"PPAP_INTAKE_PAUSED": "true"})
+        assert paused.status_code == 200, paused.text
+        saved = put({"PPAP_MODEL_VISION_MODEL": "broken-model"}, secrets={"PPAP_MODEL_VISION_API_KEY": new_key}, confirm=["PPAP_MODEL_VISION_API_KEY"])
+        assert saved.status_code == 200, saved.text
+        own = _put_model(client, "isolated-dev-b", text_model="no-such-model", api_key=TENANT_KEY, confirm_key=True)
+        assert own.status_code == 200, own.text
+    assert calls == []
+    _no_plaintext(caplog.text, saved.text, own.text)
+
+
+def test_a_model_check_reports_each_use_and_changes_nothing(ops, caplog):
+    from documents.ai import AIError, AIResult
+    from documents.model_access import current_model_access
+
+    client, sign_in, put, _, _, _ = ops
+    # The platform check reads the saved revision, not this process's environment: a model and key saved since differ.
+    sign_in("alice")
+    new_key = "sk-saved-" + "s" * 24  # pragma: allowlist secret
+    assert put({"PPAP_INTAKE_PAUSED": "true"}).status_code == 200
+    switched = put({"PPAP_MODEL_TEXT_MODEL": "text-model-2"}, secrets={"PPAP_MODEL_TEXT_API_KEY": new_key}, confirm=["PPAP_MODEL_TEXT_API_KEY"])
+    assert switched.status_code == 200, switched.text
+    assert os.environ["PPAP_MODEL_TEXT_API_KEY"] == TEXT_KEY
+    # Not a signing moment: an operator's own web sign-in of any age may check.
+    sign_in("alice", minutes_ago=90)
+    seen, timeouts = [], []
+    # The four uses run side by side: each waits until all four have started.
+    together: list = []
+    echoed = TENANT_KEY[:14]  # a key fragment, as a model service's error text might carry one
+    answers = {
+        "platform": {"text": {"ok": True}, "structured": {"country": "中国"}, "vision": AIError("provider_status", 401), "coding": AIError("timeout")},
+        "tenant": {"text": RuntimeError(f"rejected {echoed}"), "structured": {"country": " "}, "vision": {"number": "P-204"}, "coding": {"ok": True}},
+    }
+
+    async def run(task, *, purpose="text", schema=None, images=(), **kwargs):
+        access = current_model_access(purpose)
+        use = "vision" if images else "structured" if schema else purpose
+        seen.append((use, access.base_url, access.model, access.reasoning_effort, access.source, access.api_key.get_secret_value()))
+        timeouts.append(kwargs.get("timeout"))
+        await asyncio.wait_for(together[-1].wait(), 5)
+        answer = answers[access.source][use]
+        if isinstance(answer, BaseException):
+            raise answer
+        return AIResult(answer)
+
+    def state() -> tuple:
+        return (client.get("/ops/config").json()["revision"]["id"], client.get("/ops/config").json()["intake"]["unfinished"], client.get("/ops/changes").text, client.get("/ops/tenant-models").text)
+
+    with patch("product.model_check.check", REAL_CHECK), patch("product.model_check.run_json_async", run):
+        before = state()
+        asked = datetime.now(timezone.utc)
+        together.append(asyncio.Barrier(4))
+        platform = client.post("/ops/config/model-check")
+        assert platform.status_code == 200, platform.text
+        body = TypeAdapter(OpsModelCheck).validate_python(platform.json())
+        # What was checked is the current revision, called each use once at its own effort; Deep falls back to the text model.
+        assert (body["revision"], datetime.fromisoformat(body["checked_at"]) >= asked - timedelta(seconds=1)) == (str(before[0]), True)
+        assert body["items"] == [
+            {"use": "text", "ok": True, "reason": None, "status": None},
+            {"use": "structured", "ok": True, "reason": None, "status": None},
+            {"use": "vision", "ok": False, "reason": "provider_status", "status": 401},
+            {"use": "coding", "ok": False, "reason": "timeout", "status": None},
+        ]
+        assert sorted(seen) == sorted(
+            [
+                ("text", "https://models.example.com/v1", "text-model-2", "", "platform", new_key),
+                ("structured", "https://models.example.com/v1", "text-model-2", "", "platform", new_key),
+                ("vision", "https://models.example.com/v1", "vision-model", "", "platform", VISION_KEY),
+                ("coding", "https://models.example.com/v1", "text-model-2", "medium", "platform", new_key),
+            ]
+        )
+        assert state() == before
+
+        # An enterprise is checked on its saved own model; without one, the check says so.
+        missing = client.post("/ops/tenant-models/isolated-dev-b/check")
+        assert (missing.status_code, missing.json()) == (404, {"error": "tenant_model_missing"})
+        assert client.post("/ops/tenant-models/nobody/check").status_code == 404
+        sign_in("alice")
+        saved = _put_model(client, "isolated-dev-b", vision_model="tenant-vision", efforts={"text": "low", "coding": "high"}, api_key=TENANT_KEY, confirm_key=True).json()["model"]
+        before, seen[:] = state(), []
+        together.append(asyncio.Barrier(4))
+        own = client.post("/ops/tenant-models/isolated-dev-b/check")
+        assert own.status_code == 200, own.text
+        body = TypeAdapter(OpsModelCheck).validate_python(own.json())
+        assert (body["revision"], body["updated_at"]) == (saved["revision"], saved["updated_at"])
+        assert body["items"] == [
+            {"use": "text", "ok": False, "reason": "request_failed", "status": None},
+            {"use": "structured", "ok": False, "reason": "invalid_output", "status": None},
+            {"use": "vision", "ok": True, "reason": None, "status": None},
+            {"use": "coding", "ok": True, "reason": None, "status": None},
+        ]
+        assert sorted(seen) == sorted(
+            [
+                ("text", OTHER, "tenant-text", "low", "tenant", TENANT_KEY),
+                ("structured", OTHER, "tenant-text", "low", "tenant", TENANT_KEY),
+                ("vision", OTHER, "tenant-vision", "", "tenant", TENANT_KEY),
+                ("coding", OTHER, "tenant-text", "high", "tenant", TENANT_KEY),
+            ]
+        )
+        assert state() == before
+    # Each use at most a minute, so the whole check answers well within the Story's three minutes.
+    assert len(timeouts) == 8 and all(0 < timeout <= 60 for timeout in timeouts)
+    for response in (platform, own):
+        assert echoed not in response.text
+    _no_plaintext(caplog.text, platform.text, own.text)
+    assert echoed not in caplog.text and new_key not in caplog.text + platform.text + own.text
+
+
+def test_a_model_check_reports_a_providers_refusal_by_its_status_only(ops, caplog):
+    """The real call path classifies what the model service answered; its text, which may echo a key, goes nowhere."""
+    from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError, UnexpectedModelBehavior
+
+    client, sign_in, _, _, _, _ = ops
+    sign_in("alice")
+    echoed = TEXT_KEY[:14]
+
+    async def answered(access, *, purpose, images, schema, **kwargs):
+        if images:
+            raise ModelHTTPError(401, access.model, body={"error": f"invalid key {echoed}"})
+        if schema:
+            raise ModelConnectionError(access.model, f"cannot reach with {echoed}", phase="connect")
+        if purpose == "coding":
+            raise TimeoutError(f"slow {echoed}")
+        raise UnexpectedModelBehavior(f"not json {echoed}", body=f"raw {echoed}")
+
+    with patch("product.model_check.check", REAL_CHECK), patch("documents.ai._run", answered):
+        checked = client.post("/ops/config/model-check")
+    assert checked.status_code == 200, checked.text
+    assert checked.json()["items"] == [
+        {"use": "text", "ok": False, "reason": "invalid_output", "status": None},
+        {"use": "structured", "ok": False, "reason": "request_failed", "status": None},
+        {"use": "vision", "ok": False, "reason": "provider_status", "status": 401},
+        {"use": "coding", "ok": False, "reason": "timeout", "status": None},
+    ]
+    assert echoed not in checked.text and echoed not in caplog.text
+    _no_plaintext(checked.text, caplog.text)
 
 
 def test_an_added_operator_gets_in_and_a_removed_one_is_refused(ops):
@@ -554,35 +690,40 @@ OTHER = "https://other.example.com/v1"
 
 
 @pytest.fixture
-def probe():
-    """The model check an enterprise's setting goes through, recording what it was given; it answers `failing`."""
-    seen: list[dict] = []
-    failing: list[str] = []
-    # Run while the check runs: after the setting was read, before it is written.
-    meanwhile: list = []
+def stored():
+    """Each enterprise setting as saving stored it, read back; `meanwhile` runs after the setting was read and built,
+    right before the write's own transaction."""
+    from product.store.model_credentials import TenantModelStore
 
-    def check(accesses):
-        seen.append({purpose: (access.base_url, access.model, access.reasoning_effort, access.source, access.api_key.get_secret_value()) for purpose, access in accesses.items()})
+    seen: list[dict] = []
+    meanwhile: list = []
+    save = TenantModelStore.save
+
+    def saving(self, tenant_id, *args, **kwargs):
         while meanwhile:
             meanwhile.pop(0)()
-        return list(failing)
+        result = save(self, tenant_id, *args, **kwargs)
+        _, accesses = self.saved(tenant_id)
+        seen.append({purpose: (access.base_url, access.model, access.reasoning_effort, access.source, access.api_key.get_secret_value()) for purpose, access in accesses.items()})
+        return result
 
-    with patch("product.model_check.check_capabilities", check):
-        yield seen, failing, meanwhile
+    with patch.object(TenantModelStore, "save", saving):
+        yield seen, meanwhile
 
 
 def _put_model(client, tenant_key: str, **body) -> httpx.Response:
     return client.put(f"/ops/tenant-models/{tenant_key}", json={"base_revision": None, "base_url": OTHER, "text_model": "tenant-text"} | body)
 
 
-def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_each(ops, probe, caplog):
+def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_each(ops, stored, caplog):
     client, sign_in, _, store, settings, _ = ops
-    seen, _, _ = probe
+    seen, _ = stored
     alice, carol = store.principal_for_fixture("alice"), store.principal_for_fixture("carol")
     sign_in("alice")
-    # A new key is confirmed once more; until then nothing is tried or stored.
+    # A new key is confirmed once more; until then nothing is stored.
     asked = _put_model(client, "isolated-dev-b", efforts={"coding": "high"}, api_key=TENANT_KEY)
-    assert (asked.status_code, asked.json()) == (409, {"error": "secret_confirmation_required"}) and not seen
+    assert (asked.status_code, asked.json()) == (409, {"error": "secret_confirmation_required"})
+    assert client.get("/ops/tenant-models").json()["models"] == []
     created = _put_model(client, "isolated-dev-b", efforts={"coding": "high"}, api_key=TENANT_KEY, confirm_key=True)
     assert created.status_code == 200, created.text
     model = created.json()["model"]
@@ -594,7 +735,7 @@ def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_ea
         rc.fingerprint(TENANT_KEY),
         "alice",
     )
-    # It was tried as entered, on the enterprise's own key.
+    # It is stored as entered, on the enterprise's own key.
     assert seen[-1]["coding"] == (OTHER, "tenant-text", "high", "tenant", TENANT_KEY) and seen[-1]["text"][2] == ""
     # That enterprise's work now freezes its own model and Deep runs at its effort; the other enterprise keeps the platform's.
     identity = store.model_identity(carol.tenant_id)
@@ -656,9 +797,9 @@ def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_ea
         assert (receipt["subject"], receipt["action"], receipt["outcome"]["state"]) == ("运营后台", action, state)
 
 
-def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, probe, caplog):
+def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, stored, caplog):
     client, sign_in, _, store, settings, _ = ops
-    seen, failing, meanwhile = probe
+    seen, meanwhile = stored
     alice, carol = store.principal_for_fixture("alice"), store.principal_for_fixture("carol")
     with connect(settings, "migrator") as conn:
         running = _audit(conn, carol, "running", ("控制计划.xlsx",), minutes_ago=3, job="leased")
@@ -666,13 +807,8 @@ def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, 
     sign_in("alice")
     refused = _put_model(client, "isolated-dev-b", api_key=TENANT_KEY, confirm_key=True)
     assert (refused.status_code, refused.json()) == (409, {"error": "tenant_work_unfinished", "unfinished": 2}) and not seen
-    # Another enterprise's work does not hold this one back; a failed check stores nothing.
-    failing.append("vision")
-    failed = _put_model(client, "isolated-dev-a", api_key=TENANT_KEY, confirm_key=True)
-    assert (failed.status_code, failed.json()) == (422, {"error": "model_check_failed", "models": ["vision"]})
-    failing.clear()
 
-    # Work accepted while the new setting is tried still holds the write back: the write checks again under the intake lock.
+    # Work accepted after the setting was read still holds the write back: the write checks again under the intake lock.
     def accepted():
         with connect(settings, "migrator") as conn:
             _model_job(conn, alice, "queued", "尺寸报告.pdf", minutes_ago=0)
@@ -727,7 +863,7 @@ def test_an_enterprise_model_waits_for_that_enterprises_accepted_work_only(ops, 
     _no_plaintext(caplog.text)
 
 
-def test_a_stored_key_that_no_longer_reads_is_entered_again(ops, probe):
+def test_a_stored_key_that_no_longer_reads_is_entered_again(ops, stored):
     client, sign_in, _, store, settings, _ = ops
     sign_in("alice")
     created = _put_model(client, "isolated-dev-b", api_key=TENANT_KEY, confirm_key=True)

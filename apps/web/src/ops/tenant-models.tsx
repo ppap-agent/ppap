@@ -16,6 +16,7 @@ import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../
 import {Table, TableBody, TableCell, TableHead, TableHeader, TableRow} from '../components/ui/table'
 import {ReadSkeleton} from '../components/read-skeleton'
 import {showToast} from '../components/toast'
+import {ModelCheck} from './model-check'
 import {TenantName, deepEfforts, directEfforts, effortName, go, plainClick, signInAgain, tenantAddress, time, useOpsRead} from './usage'
 
 type Overview = components['schemas']['OpsTenantModels']
@@ -23,7 +24,7 @@ type Model = components['schemas']['OpsTenantModel']
 type Setting = components['schemas']['OpsTenantModelSetting']
 type Change = components['schemas']['OpsTenantModelChange']
 type Use = 'text' | 'vision' | 'coding'
-type Failure = {code?: string; status?: number; fields?: string[]; models?: string[]; unfinished?: number}
+type Failure = {code?: string; status?: number; fields?: string[]; unfinished?: number}
 
 const uses: [Use, string][] = [['text', '文本'], ['vision', '识图'], ['coding', '深度模式']]
 const unsetChoice = (use: Use) => use === 'coding' ? `默认：${effortName('medium')}` : '由模型决定'
@@ -53,7 +54,6 @@ function failureText(failure: Failure): ReactNode {
     case 'invalid_model_model': return `这些模型名不能用：${fields}。`
     case 'invalid_reasoning_effort': return `这些推理强度不能用：${fields}。`
     case 'invalid_model_credential': return '密钥不能用：不能含空格或中文等字符。'
-    case 'model_check_failed': return `用这套配置调用${(failure.models || []).map(model => ({text: '文本模型', vision: '识图模型'} as Record<string, string>)[model] || model).join('、')}没有成功，没有保存。请核对端点、模型、推理强度和密钥。`
     case 'tenant_not_found': return '没有这家企业：企业要先有人用飞书登录过 PPAP。'
     case 'model_credential_encryption_unavailable': return '服务缺少加密主密钥，不能保存密钥。这要在部署里补上，请联系负责部署的同事。'
     case 'web_session_required': case 'platform_operator_required': return '只有平台运营人员在网页登录后可以修改。'
@@ -114,6 +114,7 @@ export function TenantOwnModel({tenantKey, label, endpoints, onDenied, onChanged
       <dt className="text-muted-foreground">密钥</dt><dd><Fingerprint value={model.fingerprint}/></dd>
       <dt className="text-muted-foreground">最近修改</dt><dd className="text-xs">{model.updated_by} · <time dateTime={model.updated_at}>{time(model.updated_at)}</time></dd>
     </dl> : <p className="rounded-md bg-muted px-3.5 py-3 text-sm"><Badge variant="secondary">平台模型</Badge><span className="ml-2 text-muted-foreground">没有设置自带模型。</span></p>)}
+    {model && <ModelCheck key={model.revision} path={`/ops/tenant-models/${encodeURIComponent(tenantKey)}/check`} subject="自带模型" saved={check => ` ${time(check.updated_at)} 保存的设置`}/>}
     {editing && data && <ModelDialog model={model} tenantKey={tenantKey} label={label} endpoints={endpoints} onClose={() => setEditing(false)} onStale={stale} onSaved={() => done(`已保存${label}的自带模型，它之后受理的工作用这套模型。`)}/>}
     {removing && model && <RemoveDialog model={model} label={label} onClose={() => setRemoving(false)} onStale={stale} onRemoved={() => done(`已删除${label}的自带模型，它之后受理的工作用平台模型。`)}/>}
   </section>
@@ -159,7 +160,7 @@ function ModelDialog({model, tenantKey, label, endpoints, onClose, onStale, onSa
   const ready = tenant && endpoint && names.text.trim() && (model || key)
   return <Dialog open onOpenChange={open => {if (!open && !busy) onClose()}}>
     <DialogContent className="sm:max-w-xl">
-      <DialogHeader><DialogTitle>{model ? `修改${label}的自带模型` : `为${label}设置自带模型`}</DialogTitle><DialogDescription>保存前会用这套配置各调用一次文本和识图模型，调用失败就不保存。这家企业还有没处理完的审核或文件检查时不能保存。</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>{model ? `修改${label}的自带模型` : `为${label}设置自带模型`}</DialogTitle><DialogDescription>保存时不调用模型；保存后可在「模型」里点「检查」看它能不能用。这家企业还有没处理完的审核或文件检查时不能保存。</DialogDescription></DialogHeader>
       {!choices.length && <Alert><AlertDescription>模型端点白名单是空的。先在配置页「模型」的模型端点白名单里加入这家企业模型的地址。</AlertDescription></Alert>}
       <form id="tenant-model" className="grid gap-4" onSubmit={event => {event.preventDefault(); if (ready) void submit()}}>
         <div className="grid gap-1.5"><Label htmlFor="tenant-model-endpoint">端点</Label>
@@ -182,7 +183,7 @@ function ModelDialog({model, tenantKey, label, endpoints, onClose, onStale, onSa
         <Label><Checkbox checked={checked} onCheckedChange={value => setChecked(value === true)}/>我确认为这家企业设置这把密钥</Label>
       </AlertDescription></Alert>}
       {failure && <Refusal failure={failure}/>}
-      <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>取消</Button><Button type="submit" form="tenant-model" disabled={busy || !ready || (confirm && !checked)}>{busy ? '正在检查模型并保存…' : confirm ? '确认并保存' : '保存'}</Button></DialogFooter>
+      <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>取消</Button><Button type="submit" form="tenant-model" disabled={busy || !ready || (confirm && !checked)}>{busy ? '正在保存…' : confirm ? '确认并保存' : '保存'}</Button></DialogFooter>
     </DialogContent>
   </Dialog>
 }

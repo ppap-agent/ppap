@@ -1498,6 +1498,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ops/config/model-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ops Config Model Check */
+        post: operations["ops_config_model_check_ops_config_model_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ops/config/plugins": {
         parameters: {
             query?: never;
@@ -1648,6 +1665,23 @@ export interface paths {
         post?: never;
         /** Ops Tenant Model Delete */
         delete: operations["ops_tenant_model_delete_ops_tenant_models__tenant_key__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/tenant-models/{tenant_key}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ops Tenant Model Check */
+        post: operations["ops_tenant_model_check_ops_tenant_models__tenant_key__check_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4910,6 +4944,34 @@ export interface components {
             plugin_id: string;
             /** Secret Fingerprint */
             secret_fingerprint: string | null;
+        };
+        /**
+         * OpsModelCheck
+         * @description One check of saved model settings, answered to whoever asked and never stored.
+         */
+        OpsModelCheck: {
+            /** Checked At */
+            checked_at: string;
+            /** Items */
+            items: components["schemas"]["OpsModelCheckItem"][];
+            /** Revision */
+            revision: string;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** OpsModelCheckItem */
+        OpsModelCheckItem: {
+            /** Ok */
+            ok: boolean;
+            /** Reason */
+            reason: ("timeout" | "provider_status" | "invalid_output" | "request_failed" | "unconfigured") | null;
+            /** Status */
+            status: number | null;
+            /**
+             * Use
+             * @enum {string}
+             */
+            use: "text" | "structured" | "vision" | "coding";
         };
         /** OpsModelUses */
         OpsModelUses: {
@@ -10416,6 +10478,26 @@ export interface operations {
             };
         };
     };
+    ops_config_model_check_ops_config_model_check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsModelCheck"];
+                };
+            };
+        };
+    };
     ops_config_plugin_ops_config_plugins_post: {
         parameters: {
             query?: never;
@@ -10717,6 +10799,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OpsTenantModelSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_tenant_model_check_ops_tenant_models__tenant_key__check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsModelCheck"];
                 };
             };
             /** @description Validation Error */

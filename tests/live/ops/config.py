@@ -68,7 +68,8 @@ CONTRACT_TESTS = (
     "apps/api/tests/test_ops_config.py::test_a_running_process_loads_the_new_revision_in_place_without_falling_back",
     # 展示密钥的路径没有明文、不含由值导出的内容; 校验失败的报错也没有.
     "apps/api/tests/test_ops_config.py::test_the_first_revision_is_the_deployment_by_container_names_and_shows_no_secret",
-    "apps/api/tests/test_ops_config.py::test_a_failed_model_check_saves_nothing",
+    "apps/api/tests/test_ops_config.py::test_a_model_check_reports_each_use_and_changes_nothing",
+    "apps/api/tests/test_ops_config.py::test_a_model_check_reports_a_providers_refusal_by_its_status_only",
     "apps/api/tests/test_ops_config.py::test_the_worker_role_never_reads_secrets_only_the_api_reads",
     "apps/api/tests/test_ops_tenants.py::test_clause_reviewers_are_people_kept_in_the_back_office_and_plugins_show_by_their_id",
 )
@@ -84,7 +85,7 @@ PAGES = {
 }
 TAB_NAMES = {"billing": "计费", "feishu": "飞书", "deploy": "部署"}
 # Paths only a change calls: the page never reads them.
-WRITE_ONLY = re.compile(r"/ops/config/(plugins|revert)|/ops/meego-spaces/disable|/ops/tenant-models/.+")
+WRITE_ONLY = re.compile(r"/ops/config/(plugins|revert)|/ops/meego-spaces/disable|/ops/tenant-models/.+|/ops/config/model-check")
 CONFIG_TABS = ("models", "billing", "feishu", "deploy")
 SHOWN_MS = 30_000
 SETTLED_SECONDS = 300
