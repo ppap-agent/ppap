@@ -18,6 +18,8 @@ def test_production_context_keeps_runtime_files_and_excludes_research():
             "packages/example/src/module.py",
             "packages/example/src/test_support.py",
             "packages/audit/src/audit/models.py",
+            "packages/audit/src/audit/checkers/customer/suite/checker.py",
+            "packages/audit/src/audit/preset_rules.json",
             "packages/agent/src/agent/deep_agent/AGENTS.md",
             "packages/agent/src/agent/deep_agent/skills/ppap-semantic-audit/references/review-reading.md",
             "apps/api/src/module.py",

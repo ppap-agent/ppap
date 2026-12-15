@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -36,6 +37,35 @@ def _page(path: str) -> tuple[int, str]:
 
 
 class DeployRuntimeTests(unittest.TestCase):
+    def test_release_images_deliver_the_checkout_checkers(self):
+        root = ROOT / "packages/audit/src/audit"
+        files = [root / "preset_rules.json", *(root / "checkers").rglob("*.py")]
+        expected = {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+        # Read through the installed package and the path used by the unprivileged Deep process.
+        probe = """
+import hashlib, json, sys
+from pathlib import Path
+import audit
+roots = [Path(audit.__file__).parent]
+if sys.argv[1] == "deep":
+    roots.append(Path("/opt/agent/semantic"))
+for root in roots:
+    files = [root / "preset_rules.json", *(root / "checkers").rglob("*.py")]
+    print(json.dumps({str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}))
+"""
+        sha = _sha()
+        for image in ("app", "deep"):
+            with self.subTest(image=image):
+                result = subprocess.check_output(
+                    ["docker", "run", "--rm", "--network", "none", "--user", "10001:10001", "--entrypoint", "python", f"ppap-{image}:{sha}", "-B", "-c", probe, image],
+                    text=True,
+                    timeout=60,
+                )
+                manifests = result.splitlines()
+                self.assertEqual(len(manifests), 2 if image == "deep" else 1)
+                for manifest in manifests:
+                    self.assertEqual(json.loads(manifest), expected)
+
     def test_deep_container_runtime_contracts(self):
         checks = Path(__file__).with_name("deep_container_cases.py")
         result = subprocess.run(
