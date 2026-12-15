@@ -1230,9 +1230,9 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         {task && task.state !== 'completed' && endStatus[task.id] === 'rejected' && <Alert><AlertTitle>本次未被接收</AlertTitle><AlertDescription><p>输入版本可能已更新。当前文件与选择已保留，请读取当前任务后再操作。</p><Button variant="outline" size="sm" onClick={() => void recover(task.id)}>读取当前任务</Button></AlertDescription></Alert>}
         {task && task.state !== 'completed' && endStatus[task.id] === 'unknown' && <Alert><AlertTitle>提交结果待确认</AlertTitle><AlertDescription><p>尚未确认任务已完成。请读取同一任务，不要重复开始审核。</p>{readError(task.id) && <p>{readError(task.id)}</p>}<Button variant="outline" size="sm" disabled={readStatus[task.id]?.busy} onClick={() => void readMatching(task)}>读取任务状态</Button></AlertDescription></Alert>}
   </>
-  return <TooltipProvider><SupportEntryContext.Provider value={openSupport}><div className="flex h-dvh overflow-hidden bg-canvas text-sm text-foreground">
+  return <TooltipProvider><SupportEntryContext.Provider value={openSupport}><div className="flex min-h-0 flex-1 overflow-hidden bg-canvas text-sm text-foreground">
     <a href="#audit-main" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:p-3 focus-visible:outline-ring focus-visible:ring-2 focus-visible:ring-ring">跳到主要内容</a>
-    {!inFeishu && <aside aria-label="产品侧栏" className="flex h-dvh w-16 shrink-0 flex-col items-center justify-between border-r border-sidebar-border bg-sidebar py-4 max-xl:hidden">
+    {!inFeishu && <aside aria-label="产品侧栏" className="flex w-16 shrink-0 flex-col items-center justify-between border-r border-sidebar-border bg-sidebar py-4 max-xl:hidden">
       <div className="grid justify-items-center gap-6"><span className="flex size-10 items-center justify-center rounded-lg bg-linear-135 from-brand-light to-primary text-primary-foreground"><Icon icon={iconWandMagicSparkles} aria-hidden="true" className="size-5"/><span className="sr-only">PPAP Audit</span></span>{navigation}</div>
       <Tooltip><TooltipTrigger asChild><button type="button" className={railItem} aria-label="联系支持" onClick={() => openSupport({scenario: supportScenario})}><Icon icon={iconCircleQuestion} aria-hidden="true" className="size-4.5"/></button></TooltipTrigger><TooltipContent side="right">联系支持</TooltipContent></Tooltip>
     </aside>}

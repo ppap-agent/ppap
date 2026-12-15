@@ -1354,7 +1354,7 @@ def test_a_suite_without_its_documents_is_defective_by_the_missing_document_not_
     from audit.checkers.uaes.U05.checker import clause_3
 
     study = source(tmp_path, "study", [("Kappa", [["Kappa"], ["零件号", "K-551"], ["量具名称", "塞规"], ["测量参数", "内圆"], ["结论", "可接受"]])])
-    assert supplies(clause_3(study)) == [("采购件质量计划（PGQP1）", None)]
+    assert supplies(clause_3(study)) == [("采购件质量计划（PGQP1）", "K-551")]
     assert supplies(clause_4(study)) == [("控制计划", None)]
     other = source(tmp_path, "other", [("无关", [["说明"]])])
     # A submitted purchasing plan without a PGQP1 table is no missing document: its table is what is absent.

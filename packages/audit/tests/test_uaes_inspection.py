@@ -84,6 +84,84 @@ def test_dimension_column_count_uses_only_columns_with_measured_values(tmp_path)
     assert isinstance(point, ScopeDefect) and point.rule_quote == "尺寸报告中“实测值”的列数必须为 3 或 3 的倍数"
 
 
+def customer_readings(sheet, label, values):
+    sheet["F2"] = label
+    sheet.merge_cells("F2:G2")
+    sheet["H2"], sheet["H3"] = "Evaluation", "OK"
+    sheet["F3"], sheet["G3"] = values
+
+
+@pytest.mark.parametrize(
+    ("label", "value", "status"),
+    [
+        ("Actual-Value Customer 客户实测值", 10.3, "NG"),
+        ("Actual-Value Customer/客户实测值", 10.2, "PASS"),
+        ("顾客实测值（μm）", 10201, "NG"),
+        ("Actual-Value Customer", 9.79, "NG"),
+        ("客户实测值 / μm", 9800, "PASS"),
+        ("客户实测值 / unknown", 10, "UNABLE"),
+        ("客户实测值 (kg)", 10, "UNABLE"),
+        ("客户实测值 (mm)", "10 cm", "UNABLE"),
+        ("客户实测值", "待确认", "UNABLE"),
+        ("客户实测值", "/", "PASS"),
+        ("客户实测值 备注", 999, "PASS"),
+        ("客户要求", 999, "PASS"),
+    ],
+)
+def test_customer_readings_have_their_own_band_and_do_not_change_supplier_sampling(tmp_path, label, value, status):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet["B3"] = "10±0.2 mm"
+    sheet["C2"] = "Actual-Value Supplier/供应商实测值 (mm)"
+    customer_readings(sheet, label, (None, value))
+    book.save(path)
+    book.close()
+    for clause in (clause_1, clause_2):
+        proof = sound(clause(path), path)
+        assert proof.status == status
+        assert not points(proof, "measurement-column-count")
+        if status == "NG":
+            (point,) = points(proof, "measurement-outside")
+            assert {s.locator.cell for s in point.sources} == {"B3", "G3", "F2"}
+            assert "客户实测值" in point.observation
+            assert any(isinstance(p, SupplyDefect) for p in proof.proof_points()) == (clause is clause_1)
+        elif status == "UNABLE":
+            (gap,) = points(proof, "measurement-unread")
+            assert gap.sources[0].locator.cell == "G3"
+
+
+def test_customer_readings_do_not_fill_an_empty_supplier_row(tmp_path):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book.active
+    customer_readings(sheet, "客户实测值", (10, 10))
+    sheet.insert_rows(4)
+    sheet["A4"], sheet["B4"], sheet["G4"], sheet["H4"] = 2, "10±0.2", 10, "OK"
+    book.save(path)
+    book.close()
+    for clause in (clause_1, clause_2):
+        proof = sound(clause(path), path)
+        assert proof.status == "UNABLE"
+        assert "供应商实测值" in points(proof, "measurement-unread")[0].reason
+
+
+@pytest.mark.parametrize(("next_index", "mark", "status"), [(1, None, "PASS"), (2, None, "UNABLE"), (1, "OK", "UNABLE")])
+def test_only_a_section_identifier_before_numbering_restarts_can_be_skipped(tmp_path, next_index, mark, status):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet.insert_rows(4, amount=2)
+    sheet.merge_cells("A4:B4")
+    sheet["A4"], sheet["F4"] = "AX-22-77", mark
+    for column, value in enumerate((next_index, "10±0.2", 10, 10, 10, "OK"), 1):
+        sheet.cell(5, column).value = value
+    book.save(path)
+    book.close()
+    for clause in (clause_1, clause_2):
+        assert sound(clause(path), path).status == status
+
+
 def test_release_quotes_the_native_text_of_the_bilingual_signature_field(tmp_path):
     report = original(tmp_path)
     path = tmp_path / "release.pdf"
@@ -295,7 +373,8 @@ def test_engineer_countersignature_is_bound_to_the_row_declaring_the_excess(tmp_
 
 
 @pytest.mark.parametrize("release_spec, status", [("20±0.2", "PASS"), (None, "UNABLE")])
-def test_shared_number_requires_item_specific_release_and_never_waives_report_results(tmp_path, monkeypatch, release_spec, status):
+@pytest.mark.parametrize("customer", [False, True])
+def test_shared_number_requires_item_specific_release_and_never_waives_report_results(tmp_path, monkeypatch, release_spec, status, customer):
     path = original(tmp_path)
     book = load_workbook(path)
     sheet = book.active
@@ -303,6 +382,9 @@ def test_shared_number_requires_item_specific_release_and_never_waives_report_re
     sheet.merge_cells("A3:A4")
     for column, value in enumerate(["20±0.2", 20, 21, 20, "OK"], 2):
         sheet.cell(4, column).value = value
+    if customer:
+        customer_readings(sheet, "客户实测值", (10, 10))
+        sheet["D4"], sheet["F4"], sheet["G4"], sheet["H4"] = 20, 20, 21, "OK"
     book.save(path)
     book.close()
     release = tmp_path / "顾客工程批准.xlsx"
@@ -401,6 +483,21 @@ def test_supplier_header_qualifies_all_samples_in_the_band(tmp_path, suffix):
     assert {p.sources[1].locator.cell for p in points(proof, "measurement-outside")} == {"C3", "D3", "E3"}
 
 
+@pytest.mark.parametrize(("caption", "expected"), [("Dimension check/尺寸检查", "NG"), ("Inspection report/检验报告", "UNABLE")])
+def test_dimension_section_requires_an_unambiguous_heading(tmp_path, caption, expected):
+    path = original(tmp_path, titles=("Table_1",), values=(10, 11, 10))
+    book = load_workbook(path)
+    sheet = book.active
+    sheet["A1"] = caption
+    sheet["C2"] = "Actual-Value\u00a0Supplier 供应商实测值"
+    book.save(path)
+    book.close()
+    result = clause_1(path)
+    proof = sound(result, path)
+    assert result.status == expected
+    assert bool(points(proof, "measurement-outside")) is (expected == "NG")
+
+
 @pytest.mark.parametrize(
     "requirement, value, expected",
     [
@@ -411,6 +508,11 @@ def test_supplier_header_qualifies_all_samples_in_the_band(tmp_path, suffix):
         ("Ra max 1.6 且 Rz max 1.2", 1.6, "UNABLE"),
         (10, 10, "PASS"),
         (10, "/", "UNABLE"),
+        ("10 （ 0.1/-0.2 ）", 9.8, "PASS"),
+        ("10 （ 0.1/-0.2 ）", 9.79, "NG"),
+        ("10 （ 0.1/0 ）mm", 10.11, "NG"),
+        ("10 （ -0.2/0.1 ）", 10, "UNABLE"),
+        ("10 （ 0.1/-0.2 ）另有公差", 10, "UNABLE"),
     ],
 )
 def test_dimension_result_needs_the_entire_standard_and_a_reading(tmp_path, requirement, value, expected):

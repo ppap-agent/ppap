@@ -14,7 +14,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Literal
 
-from documents.model_access import current_model_access
+from documents.model_access import ModelUnavailable, current_model_access
 from documents.ocr.observation import current_ocr_observation, ocr_observation_scope
 from pydantic import Field, ValidationError
 
@@ -588,6 +588,11 @@ def _observe_ocr_scope(
                 raw, answer = ask(prompt + _correction(fields))
         except ReadAbort as stop:
             if stop.status == "UNABLE":
+                return result
+            raise
+        except ModelUnavailable as exc:
+            if exc.code in ModelUnavailable.UNGRANTED:
+                # As with unavailable access before the request, there is no observation to freeze.
                 return result
             raise
         if answer is None:

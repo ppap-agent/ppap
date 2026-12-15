@@ -980,6 +980,31 @@ class MaterialList:
             records = [entry for sheet in self.lists(ctx) for entry in _list_entries(self, ctx, sheet, known)]
         return records, known
 
+    def signature_lines(self, sheet: Sheet, cells, roles: tuple[str, ...]) -> dict[str, list[EvidenceSource]]:
+        """Recover individual printed labels when a PDF table stores several signers in one box."""
+        lines: dict[str, list[EvidenceSource]] = {}
+        if self.doc.path.suffix.lower() != ".pdf":
+            return lines
+        labels = {compact(role): role for role in roles}
+        for cell in cells:
+            text = compact(cell.value())
+            if sum(label in text for label in labels) < 2:
+                continue
+            area, _ = self.tables.pdf_cell(sheet.ws, cell.row_index, cell.col_index)
+            if not area:
+                continue
+            number, bounds = area
+            with fitz.open(self.doc.path) as pdf:
+                page = pdf[number - 1]
+                for block in page.get_text("dict", clip=fitz.Rect(bounds), flags=0)["blocks"]:
+                    for line in block.get("lines", ()):
+                        printed = "".join(span["text"] for span in line["spans"]).strip()
+                        label = re.split(r"[:：]", printed, maxsplit=1)[0]
+                        if role := labels.get(compact(label)):
+                            site = self.tables.reads.record(native_pdf_locator(page, line["bbox"]), printed)
+                            lines.setdefault(role, []).append(site)
+        return lines
+
     def visual_observation(self, fields):
         reading, error = read_visual_fields(self.batch.by_audit_id[self.doc.file_version_id], fields, native=False)
         self.tables.reads.include(reading.sources)

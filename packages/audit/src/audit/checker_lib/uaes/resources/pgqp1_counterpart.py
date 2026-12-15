@@ -20,10 +20,28 @@ DOCUMENT = (
             row_max_blank_streak=WHOLE_SHEET_ROWS,
             row_stop_markers=("3.Special requirements", "特殊要求"),
         ),
+        # A separate SC mark and measuring method are not the tolerance or the equipment columns.
+        SectionModel(
+            canonical_name="U08特性标识区",
+            sheet_name="PGQP1",
+            header_anchors=("U08特性项目", "U08特性标识", "U08测量方法"),
+            header_hit=3,
+            header_compact_match=True,
+            header_search_max_row=WHOLE_SHEET_ROWS,
+            header_search_max_col=WHOLE_SHEET_COLS,
+            row_anchors=("U08特性标识", "U08特性项目"),
+            row_anchor_match="any",
+            row_stop_on_first_blank=False,
+            row_max_blank_streak=WHOLE_SHEET_ROWS,
+            row_stop_markers=("5. Product Audit", "产品审核"),
+        ),
     ),
     (
         ColumnModel(canonical_name="U08PGQP1工艺", section_name="U08关键工序区", aliases=("Process/工艺",)),
         ColumnModel(canonical_name="U08PGQP1工艺描述", section_name="U08关键工序区", aliases=("Description/描述",)),
+        ColumnModel(canonical_name="U08特性项目", section_name="U08特性标识区", aliases=("Items/项目",)),
+        ColumnModel(canonical_name="U08特性标识", section_name="U08特性标识区", aliases=("SC",)),
+        ColumnModel(canonical_name="U08测量方法", section_name="U08特性标识区", aliases=("Measuring Method\n测量方法",)),
     ),
 )
 

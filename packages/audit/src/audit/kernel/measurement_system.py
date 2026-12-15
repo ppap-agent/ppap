@@ -1115,7 +1115,13 @@ def plan_gauges(read: MsaFacts, selection: PlanStudy) -> ClauseProof:
     ctx = read.scope
     plans = read.batch_files(selection.source)
     if not plans:
-        read.need("采购件质量计划（PGQP1）")
+        try:
+            parts = {number for report in read.reports_of(ctx, read.target) for number in report.subject_codes}
+        except ReadAbort as stop:
+            if not stop.unread:
+                raise
+            parts = set()
+        read.need("采购件质量计划（PGQP1）", part=next(iter(parts)) if len(parts) == 1 else None)
         return table_supplied(read, [], ("同批次没有包含PGQP1表的《采购件质量计划》文件",))
     if len(plans) > 1:
         return table_unread(read, "pgqp1-ambiguous", "采购件质量计划", "同批次有多份采购件质量计划，尚不能确定按哪一份核对，需人工复核。")

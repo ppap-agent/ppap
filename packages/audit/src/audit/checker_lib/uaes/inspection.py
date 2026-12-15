@@ -114,6 +114,10 @@ def limits(requirement: Any, heading: str = "") -> NumericInterval | Nominal | N
     if match:
         nominal, tolerance = Decimal(match.group(1)), abs(Decimal(match.group(2)))
         return _closed(nominal - tolerance, nominal + tolerance, unit)
+    match = re.fullmatch(rf"({_NUMBER})\s*\(\s*({_NUMBER})\s*/\s*({_NUMBER})\s*\)", body)
+    if match:
+        nominal, upper, lower = map(Decimal, match.groups())
+        return _closed(nominal + lower, nominal + upper, unit)
     match = re.fullmatch(rf"(\d+(?:\.\d+)?)\s*({_NUMBER})\s*/\s*({_NUMBER})", body)
     if match:
         nominal, first, second = (Decimal(item) for item in match.groups())
@@ -163,6 +167,28 @@ class Report:
     evaluation_gap: str = ""
     requirement_unit: Read[str] | None = None
     sample_unit: Read[str] | None = None
+    customer_band: range = range(0)
+    customer_unit: Read[str] | None = None
+
+    def measurement_unit(self, column: int) -> Read[str] | None:
+        return self.customer_unit if column in self.customer_band else self.sample_unit
+
+    def group_heading(self, position: int) -> bool:
+        """A lone identifier spanning No. and Requirements before numbering restarts is a section heading."""
+        row = self.rows[position]
+        serial = row.columns.get(f"{self.title}序号")
+        if serial is None or not position or position + 1 == len(self.rows):
+            return False
+        merged = self.sheet.ctx.ops.get_detailed_merge_info(self.sheet.ws, row.row_index, serial.header_col)
+        if not merged or merged.min_row != merged.max_row or merged.min_col != serial.header_col or merged.max_col != row.columns[f"{self.title}要求"].header_col:
+            return False
+        following = self.rows[position + 1]
+        return (
+            self.item_number(following) == "1"
+            and bool(compact(following.value(f"{self.title}要求")))
+            and bool(re.fullmatch(r"(?=.*[a-z])(?=.*\d)[a-z0-9]+(?:-[a-z0-9]+)+", compact(self.item_number(row))))
+            and len(filled_cells(self.sheet, row_min=row.row_index, row_max=row.row_index)) == 1
+        )
 
     def standard(self, requirement: Any) -> NumericInterval | Nominal | None:
         return limits(requirement, self.requirement_unit.raw if self.requirement_unit else "")
@@ -270,7 +296,9 @@ class InspectionReports:
                 for cell in filled_cells(sheet, row_max=10):
                     value = compact(cell_text(cell))
                     for name, english in self.report_titles.items():
-                        if value in {compact(name), english, english + "report", name + english, english + name, name + english + "report", english + "report" + name}:
+                        if value in {compact(name), english, english + "report", name + english, english + name, name + english + "report", english + "report" + name} or (
+                            name == "尺寸报告" and value == "dimensioncheck/尺寸检查"
+                        ):
                             kinds.add(name)
                             self.tables.cite(sheet, cell.row_index, cell.col_index)
             if kinds and title not in kinds:
@@ -296,19 +324,41 @@ class InspectionReports:
             else:
                 ok_column = evaluation.header_col
 
-            rows = list(section.rows(f"{title}要求", f"{title}供应商实测值", optional=(f"{title}序号",)))
+            columns = section.columns(f"{title}要求", f"{title}供应商实测值", optional=(f"{title}序号", f"{title}客户实测值"))
+            rows = list(section.rows_from(columns))
             required = section.column(f"{title}要求")
             required_unit = self.heading_unit(sheet, header, required)
             sample_unit = self.heading_unit(sheet, header, supplier)
-            found.append(Report(title, sheet, rows, supplier.band, ok_column, nok_column, header, evaluation_gap, required_unit, sample_unit))
+            report = Report(title, sheet, rows, supplier.band, ok_column, nok_column, header, evaluation_gap, required_unit, sample_unit)
+            customer = columns.get(f"{title}客户实测值")
+            if customer and self.customer_heading(sheet, header, customer):
+                report.customer_band = customer.band
+                report.customer_unit = self.heading_unit(sheet, header, customer) or Read("", self.tables.cite(sheet, header, customer.header_col))
+            found.append(report)
         return found
+
+    @staticmethod
+    def customer_heading(sheet: Sheet, header: int, column: ResolvedColumn) -> bool:
+        """Only the actual-value heading and its own unit qualify, not remarks about a measurement."""
+        label = numeric_text(sheet.cell(header, column.header_col).value()).strip()
+        names = {compact(alias) for alias in sheet.ctx.resource.columns[column.column_name].aliases}
+        name, _ = split_unit_header(label)
+        if compact(name) in names:
+            return True
+        suffix = re.fullmatch(r"(.+?)([\s/:]+(?:单位\s*:\s*)?)([a-zA-Zμµ°%一-龥]+)", label)
+        if not suffix or compact(suffix[1]) not in names:
+            return False
+        return "单位" in suffix[2] or "/" in suffix[2] or comparable_unit(unit_key(suffix[3]), "", set())[1] is None
 
     def heading_unit(self, sheet: Sheet, header: int, column: ResolvedColumn) -> Read[str] | None:
         label = numeric_text(sheet.cell(header, column.header_col).value()).strip()
         _, suffix = split_unit_header(label)
         if not suffix:
             # Only the suffix after the bound heading can supply a unit.
-            for alias in sheet.ctx.resource.columns[column.column_name].aliases:
+            aliases = sheet.ctx.resource.columns[column.column_name].aliases
+            if any(compact(label) == compact(alias) for alias in aliases):
+                return None
+            for alias in aliases:
                 if match := re.search(re.escape(alias.split("/")[-1]) + r"[\s/:]+\s*(.+)$", label):
                     suffix = match[1]
                     break
@@ -361,7 +411,7 @@ class InspectionReports:
     @staticmethod
     def measurement_cells(report: Report, row: int) -> Iterator[tuple[int, Any, str]]:
         """Cells with a reading. A “/” only says nothing was filled in (IR:1)."""
-        for column in report.band:
+        for column in (*report.band, *report.customer_band):
             cell = report.sheet.cell(row, column)
             if cell.has_data() and not unfilled(cell.value()):
                 yield column, cell.value(), cell.number_format()

@@ -444,3 +444,15 @@ def test_a_file_names_only_the_report_its_round_made_and_marks_figures_its_repor
     assert "2过程流程图.pdf类型：过程流程图无正式报告：这一轮结束时没有为它生成单份报告。未取得完整结果未取得完整结果——" in files
     assert files.count("与单份报告的数字不同") == 2 and "已按确认的原件事实计数" not in files
     assert "没有标注的文件，结论、总评和各项计数与该文件单份报告的第一章一致；标「与单份报告的数字不同」的，本表按本轮的结果计数，单份报告是本轮结束时按当时的口径生成的；「不符合」" in files
+
+
+def test_chapter_four_preserves_quoted_comparisons_and_evidence_gaps_without_overflow():
+    source = package()
+    source["comparisons"] = [
+        {"title": "工件 <A&B> · 实测值与原判", "rows": [["IR:2 NG", "工作表「尺寸」 第 3 行", "B3 10±0.2 mm / D3 11 / F3 OK"]], "note": "未列出的超差量请查原件。"},
+        {"title": "能力 · 能力汇总与研究页", "rows": [], "note": "未取得计算依据。"},
+    ]
+    with pymupdf.open(stream=render_package_report_pdf(source), filetype="pdf") as document:
+        details = _chapter("".join(_pages(document)), CHAPTERS[-1])
+        assert _overflow(document) == [] and _crossing(document) == []
+    assert all(value in details for value in ("工件<A&B>", "IR:2NG", "工作表「尺寸」第3行", "B310±0.2mm", "D311", "F3OK", "未列出的超差量请查原件。", "未取得计算依据。"))

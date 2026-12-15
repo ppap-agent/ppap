@@ -455,16 +455,41 @@ def test_native_caption_outside_a_picture_is_not_a_scan_watermark(tmp_path, scal
         page = original.new_page(width=600, height=800)
         page.draw_rect((50, 50, 250, 250))
         picture = page.get_pixmap().tobytes("png")
-        for label, y in [("Figure 1 - Fixture", 710), ("COPY", 400), ("Page 3", 710)]:
+        for label, y in [("Figure 1 - Fixture", 710), ("COPY", 400), ("Page 3", 710), ("Native report with measurements, controls and detailed component descriptions.", 400)]:
             page = pdf.new_page(width=600, height=800)
             page.insert_image((300 * (1 - scale), 400 * (1 - scale), 300 * (1 + scale), 400 * (1 + scale)), stream=picture)
-            page.insert_text((200, y), label)
+            page.insert_text((120, y), label, fontsize=9)
         pdf.save(path)
     assert scanned_pages(path) == [2, 3]
 
 
+@pytest.mark.parametrize("caption", ["vertical", "narrow_column", "repeated_measurement"])
+def test_native_chinese_text_is_not_replaced_by_a_transcription(tmp_path, caption):
+    source = tmp_path / "measurement.pdf"
+    with fitz.open() as pdf, fitz.open() as image:
+        page = pdf.new_page(width=600, height=800)
+        drawing = image.new_page(width=600, height=800)
+        drawing.draw_rect((60, 80, 450, 700))
+        page.insert_image((90, 120, 510, 680), stream=drawing.get_pixmap().tobytes("png"))
+        if caption == "vertical":
+            page.insert_text((25, 480), "工序与规格", rotate=90, fontname="china-s")
+        elif caption == "narrow_column":
+            page.insert_text((25, 370), "试\n验\n后", fontname="china-s")
+        else:
+            for y in range(150, 600, 40):
+                page.insert_text((120, y), "实测直径 10.02 mm", fontname="china-s")
+        pdf.save(source)
+
+    def unexpected(*args):
+        pytest.fail("A native report with an illustration must keep its original text")
+
+    assert scanned_pages(source) == []
+    assert not st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=unexpected, workers=1).pages
+
+
 @pytest.mark.parametrize("reading", ["agreed", "unreadable", "page_number_only"])
-def test_numbered_control_plan_requires_the_scanned_body_on_the_original_page(tmp_path, reading, frozen_uaes_proofs):
+@pytest.mark.parametrize("watermark", [False, True])
+def test_numbered_control_plan_requires_the_scanned_body_on_the_original_page(tmp_path, reading, watermark, frozen_uaes_proofs):
     from audit.checkers.uaes.U08 import checker
     from audit.models import PdfPage
 
@@ -480,6 +505,10 @@ def test_numbered_control_plan_requires_the_scanned_body_on_the_original_page(tm
         target = pdf.new_page(width=600, height=400)
         target.insert_image((90, 60, 510, 340), stream=page.get_pixmap().tobytes("png"))
         target.insert_text((300, 388), "Page 1")
+        if watermark:
+            for y in range(80, 320, 40):
+                target.insert_text((200, y), "CONFIDENTIAL", fill_opacity=0.3)
+            target.insert_text((30, 240), "COPY", rotate=90)
         pdf.save(source)
     first = {"title": "控制计划", "header": [], "tables": [table]}
     second = copy.deepcopy(first)

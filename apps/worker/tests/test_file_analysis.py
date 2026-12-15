@@ -654,7 +654,15 @@ def _scan(title, *, watermark="", mixed=False, count=1, coverage=1.0):
             page = result.new_page(width=400, height=300)
             margin = (1 - coverage**0.5) / 2
             page.insert_image(fitz.Rect(400 * margin, 300 * margin, 400 * (1 - margin), 300 * (1 - margin)), stream=png)
-            if watermark:
+            if watermark in {"repeated", "opaque"}:
+                for y in range(65, 245, 30):
+                    if watermark == "opaque":
+                        page.insert_text((100, y), "CONFIDENTIAL")
+                    else:
+                        page.insert_text((100, y), "仅限本项目内部质量审核使用", fontname="china-s", fill_opacity=0.3)
+            elif watermark == "side":
+                page.insert_text((20, 180), "COPY", rotate=90)
+            elif watermark:
                 page.insert_text((160, 155 if watermark == "COPY" else 290), watermark)
         return result.tobytes()
 
@@ -705,8 +713,8 @@ def test_scan_classification_routes_each_registered_type_to_its_own_rule(custome
 
 
 @pytest.mark.parametrize("coverage", [0.49, 0.50, 1.0])
-@pytest.mark.parametrize("mark", ["Page 1", "COPY"])
-@pytest.mark.parametrize("filename", ["input.pdf", "保证书.pdf"])
+@pytest.mark.parametrize("mark", ["Page 1", "COPY", "repeated", "opaque", "side"])
+@pytest.mark.parametrize("filename", ["input.pdf", "PSW.pdf"])
 def test_scan_body_reaches_classification_despite_page_furniture(coverage, mark, filename):
     from worker.intake import validate_file
 
@@ -723,6 +731,22 @@ def test_scan_body_reaches_classification_despite_page_furniture(coverage, mark,
     result = analyze_file(filename, content, rules, ai=observe, customer_preference="UAES")
     assert len(previews) == 1
     assert (result["matching_status"], result["matched_rule_id"], result["document_type"]) == ("matched", "U08", "控制计划")
+
+    uncertain = analyze_file(filename, content, rules, ai=MetadataAI({}), customer_preference="UAES")
+    assert uncertain["matched_rule_id"] is None and "matching_document_type_required" in uncertain["notices"]
+
+
+def test_native_chinese_caption_and_repeated_values_stay_in_the_text_input():
+    import fitz
+    from worker.intake.file_analysis import _pdf_excerpt
+
+    with fitz.open(stream=_scan("示意图", count=2, coverage=0.49), filetype="pdf") as doc:
+        doc[0].insert_text((20, 190), "工序与规格", rotate=90, fontname="china-s")
+        for y in range(65, 245, 20):
+            doc[1].insert_text((100, y), "外径实测值合格记录", fontname="china-s")
+        text, previews = _pdf_excerpt(doc.tobytes())
+    assert "工序与规格" in text and text.count("外径实测值合格记录") == 9
+    assert previews == []
 
 
 def test_a_mixed_scan_uses_the_images_alongside_native_text_and_requires_confirmation_when_uncertain():

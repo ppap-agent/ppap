@@ -210,6 +210,27 @@ def recognition_command(page, commands):
     return commands[0]["files"]
 
 
+@pytest.mark.parametrize("reaudit_page", [True], indirect=True)
+@pytest.mark.parametrize("width,height", [(1420, 930), (375, 812)])
+def test_previous_receipt_and_replacement_can_be_used_without_dismissing_either(reaudit_page, width, height):
+    page, commands = reaudit_page
+    page.set_viewport_size({"width": width, "height": height})
+    # The receipt from starting the previous round stays open when the person starts a re-audit.
+    receipt = "de8f82c2-7cd6-4656-91d2-074a222da831"
+    page.route(f"**/api/receipts/{receipt}", lambda route: route.fulfill(json={"id": receipt, "number": "R-20261215-0001"}))
+    page.evaluate("id => dispatchEvent(new CustomEvent('ppap-receipt-issued', {detail: id}))", receipt)
+    expect(page.get_by_text("R-20261215-0001", exact=True)).to_be_visible()
+    choose_replacement(page, "替换：原文件A.xlsx")
+    link = page.get_by_role("link", name="查看回执", exact=True)
+    expect(link).to_be_in_viewport()
+    files = recognition_command(page, commands)
+    assert any(row.get("replacement_of_file_version_id") == "A" and row["selection"] == "selected" for row in files)
+    expect(page.get_by_role("heading", name="预检并匹配规则", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="开始审核", exact=True)).to_be_in_viewport()
+    page.get_by_role("button", name="关闭回执提示").click()
+    expect(link).to_have_count(0)
+
+
 def test_changing_and_clearing_a_replacement_restores_the_previously_selected_originals(reaudit_page):
     page, commands = reaudit_page
     choose_replacement(page, "替换：原文件A.xlsx")

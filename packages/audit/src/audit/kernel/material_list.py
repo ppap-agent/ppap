@@ -318,6 +318,12 @@ def required_columns(form: MaterialList, selection: RequiredColumns) -> ClausePr
     return met(form, f"表头字段齐全并已填写；已逐行核实{checked}条记录，除备注外字段齐全且均已填写。")
 
 
+def signature_question(role: str) -> str:
+    if role.startswith("UAES"):
+        return f"“{role}”栏有手写签名、电子签名或系统打印的签署人姓名。检查标签同格冒号后的内容及右侧签字区。空白、只有职能名称或“待会签”“待签”为false，其他栏的签字不算。"
+    return f"“{role}”标签右侧的签字横线上有实际签名（手写签名或电子签名图片）；横线空白、只有打印体姓名为false。"
+
+
 def required_signatures(form: MaterialList, selection: RequiredSignatures) -> ClauseProof:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
@@ -337,8 +343,16 @@ def required_signatures(form: MaterialList, selection: RequiredSignatures) -> Cl
         revisions = revision_cells(cells)
         extras = [(cell, name) for cell in cells if (cell.row_index, cell.col_index) not in revisions and (name := signer_label(cell_text(cell), selection.when_present + PURCHASING))]
         required = []
+        printed = form.signature_lines(sheet, cells, selection.mandatory)
         for index, role in enumerate(selection.mandatory):
             found = [cell for cell in cells if compact(cell.value()).startswith(compact(role))]
+            if role in printed:
+                if len(printed[role]) != 1 or any(sum(compact(name) in compact(cell.value()) for name in selection.mandatory) < 2 for cell in found):
+                    unlocated.append(f"原件中有多处“{role}”签字栏")
+                    continue
+                field_sites[f"must_{index}"] = printed[role][0]
+                fields[f"must_{index}"] = signature_question(role)
+                continue
             if not found:
                 found = [
                     cell
@@ -375,11 +389,7 @@ def required_signatures(form: MaterialList, selection: RequiredSignatures) -> Cl
                     )
                 )
             else:
-                fields[f"must_{index}"] = (
-                    f"“{role}”栏有手写签名、电子签名或系统打印的签署人姓名。检查标签同格冒号后的内容及右侧签字区。空白、只有职能名称或“待会签”“待签”为false，其他栏的签字不算。"
-                    if customer
-                    else f"“{role}”标签右侧的签字横线上有实际签名（手写签名或电子签名图片）；横线空白、只有打印体姓名为false。"
-                )
+                fields[f"must_{index}"] = signature_question(role)
                 field_sites[f"must_{index}"] = label
         for cell, name in extras:
             cell.value()
@@ -414,6 +424,9 @@ def required_signatures(form: MaterialList, selection: RequiredSignatures) -> Cl
     reminder = ("提醒：提交的清单上没有审核栏",) if sheets and "审核" not in supplier_extra and not unlocated else ()
     if outcomes:
         return proof(form, [*outcomes, *gaps], reminder)
+    if len(sheets) > 1 and fields:
+        # A document-level answer cannot say which copy of a repeated sign-off block was signed.
+        return undecided(form, "signature-sheets", "签署栏", "材料清单有多张表，须逐表核实签字和印章。", tuple(form.tables.reads.sources), reminder)
     if unlocated and not fields:
         return proof(form, gaps, reminder)
     observed = form.visual_observation(fields)

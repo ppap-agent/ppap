@@ -127,6 +127,10 @@ def _match_rank(
         return 0
     if any(text == alias for alias in aliases):
         return 3
+    # A line break can split a word inside a Chinese heading. Keep whole-heading
+    # equality here: a longer label with a different meaning is not an alias.
+    if " " in text and _has_cjk(text) and any(_compact_text(text) == _compact_text(alias) for alias in aliases):
+        return 3
     if compact_exact:
         text_compact = _compact_text(text)
         compact_aliases = [_compact_text(alias) for alias in aliases]

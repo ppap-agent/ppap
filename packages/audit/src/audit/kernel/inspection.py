@@ -106,7 +106,9 @@ def readings(inspection: InspectionReports, report: Report, row: int):
 def measured_rows(inspection: InspectionReports, report: Report, unknown: list[Place]) -> list[Row]:
     """A sample without a requirement cannot inherit a tolerance from its neighbour."""
     rows = []
-    for row in report.rows:
+    for position, row in enumerate(report.rows):
+        if report.group_heading(position):
+            continue
         if compact(row.value(f"{report.title}要求")):
             rows.append(row)
         elif samples := list(readings(inspection, report, row.row_index)):
@@ -121,17 +123,17 @@ def compare_measurements(
     where = f"“{report.sheet.title}”第{row.row_index}行"
     asked = row.columns[f"{report.title}要求"].header_col
     cell_site(inspection.tables, report.sheet, row.row_index, asked)
-    sample_unit = report.sample_unit.raw if report.sample_unit else ""
     if interval is None:
         unread = re.search(r"\d", numeric_text(requirement))
         return [], [Place.of(f"{where}要求“{requirement}”的范围或单位未能确定", report.sheet, row.row_index, asked)] if unread else []
 
     outside, unknown = [], []
     samples = list(readings(inspection, report, row.row_index))
-    if not samples:
+    if not any(column in report.band for column, _, _ in samples):
         unknown.append(Place.of(f"{where}要求“{requirement}”没有供应商实测值", report.sheet, row.row_index, report.band[0]))
     for column, original, number_format in samples:
-        measured = reading(original, number_format, interval.unit, sample_unit)
+        unit = report.measurement_unit(column)
+        measured = reading(original, number_format, interval.unit, unit.raw if unit else "")
         if isinstance(interval, Nominal):
             if measured is None or measured.lower != interval.value or measured.upper != interval.value:
                 unknown.append(Place.of(f"{where}要求“{requirement}”只写名义值、没有公差，实测值“{original}”是否超差未能判定", report.sheet, row.row_index, column))
@@ -147,9 +149,10 @@ def compare_measurements(
 
 def measured_violations(inspection, report, row, requirement, over, *, rule_quote, approval=False):
     expected = cell_site(inspection.tables, report.sheet, row.row_index, row.columns[f"{report.title}要求"].header_col)
-    headers = tuple(unit.source for unit in (report.requirement_unit, report.sample_unit) if unit)
     for value, column, interval in over:
         measured = cell_site(inspection.tables, report.sheet, row.row_index, column)
+        headers = tuple(unit.source for unit in (report.requirement_unit, report.measurement_unit(column)) if unit)
+        field = "客户实测值" if column in report.customer_band else "供应商实测值"
         pair = sites(expected, measured)
         # The range is imposed by this report's requirement cell, not by a numeric literal in the frozen clause.
         bounds = ""
@@ -161,7 +164,7 @@ def measured_violations(inspection, report, row, requirement, over, *, rule_quot
         yield observed_defect(
             point_id=occurrence("measurement-outside", pair),
             requirement=f"实测值在要求“{requirement}”范围内" + ("；超差时同批提交具体指向该超差项的顾客工程批准或偏差许可，或在已写明超差量的该行由顾客工程师在“顾客工程师”栏签名" if approval else ""),
-            observation=f"实测值“{value}”超出要求“{requirement}”{bounds}",
+            observation=f"{field}“{value}”超出要求“{requirement}”{bounds}",
             rule_quote=rule_quote,
             sources=(expected, measured, *headers),
         )
@@ -231,7 +234,7 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
                 location = f"“{report.sheet.title}”第{row.row_index}行"
                 values = "、".join(value for value, _, _ in over)
                 inline = inspection.inline_review(report, row.row_index)
-                if inline == "signed" and not inspection.states_exceedance(report, row.row_index, {asked, *report.band}):
+                if inline == "signed" and not inspection.states_exceedance(report, row.row_index, {asked, *report.band, *report.customer_band}):
                     inline = "unknown"
                 deviations.append(
                     Deviation(

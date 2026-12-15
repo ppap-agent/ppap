@@ -5,7 +5,7 @@ from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checkers.uaes.U04.checker import clause_1
 from audit.presets import customer_presets
 from audit.proofs import ConflictDefect, Met, NonEmptyExpect, NotApplicable, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 
 def rule_text(clause_id):
@@ -222,6 +222,29 @@ def test_trace_both_directions_with_an_unseen_material(tmp_path):
     assert point.sources[0].file_version_id == "counterpart"
 
 
+def test_one_answer_cannot_sign_repeated_material_list_tabs(tmp_path, monkeypatch):
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    book = Workbook()
+    for index, sheet in enumerate([book.active, book.create_sheet()], 1):
+        sheet.title = f"材料及分供方清单{index}"
+        for row in SIGNED_THREE:
+            sheet.append(row)
+    path = tmp_path / "list.xlsx"
+    book.save(path)
+    book.close()
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda *args, **kwargs: pytest.fail("one response cannot prove both tabs"))
+    assert clause_2(path).status == "UNABLE"
+    book = load_workbook(path)
+    book.worksheets[0]["B1"] = None
+    book.save(path)
+    book.close()
+    item = clause_2(path)
+    assert item.status == "NG"
+    (missing,) = [p for p in sound(item, path.name).proof_points() if isinstance(p, ScopeDefect)]
+    assert missing.sources[0].locator.sheet == "材料及分供方清单1"
+
+
 def test_confirmed_blank_signature_survives_unlocated_required_role(tmp_path):
     from audit.checkers.uaes.U04.checker import clause_2
 
@@ -266,6 +289,48 @@ def test_unlocated_required_role_stays_unknown_when_other_signatures_present(tmp
 
 
 SIGNED_THREE = [["供应商负责工程师签字", "王工程师"], ["UAES NE工程师签字", "李工程师"], ["UAES SQD/SQE工程师签字", "赵工程师"]]
+
+
+@pytest.mark.parametrize(("blank", "status"), [(None, "PASS"), (0, "NG"), (1, "NG"), (2, "NG"), ("unread", "UNABLE")])
+@pytest.mark.parametrize("inline", [False, True])
+def test_three_signature_labels_in_one_pdf_box_are_checked_separately(tmp_path, monkeypatch, blank, status, inline):
+    import fitz
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    path = tmp_path / "list.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for y in (40, 70, 100, 185):
+            page.draw_line((40, y), (520, y))
+        for x in (40, 180, 340, 520):
+            page.draw_line((x, 40), (x, 185 if x in (40, 520) else 100))
+        for i, label in enumerate(("序号", "零件可视图", "材料名称和材料牌号")):
+            page.insert_text((50 + 155 * i, 60), label, fontname="china-s")
+        page.insert_text((50, 90), "1")
+        for index, (role, signer) in enumerate(SIGNED_THREE):
+            if inline and index > 0 and blank != index:
+                page.insert_text((50, 120 + 24 * index), role + "：" + signer, fontname="china-s")
+                continue
+            page.insert_text((50, 120 + 24 * index), role + ":", fontname="china-s")
+            if blank != index:
+                page.draw_line((260, 120 + 24 * index), (285, 113 + 24 * index))
+        pdf.save(path)
+
+    def observe(audit, fields, witness, **kwargs):
+        assert set(fields) == {"must_0", "must_1", "must_2"}
+        values = {key: None if blank == "unread" else key != f"must_{blank}" for key in fields}
+        for key, value in values.items():
+            witness({"kind": "pdf_page", "page": 1, "fact": key, "coverage": "unreadable" if value is None else "complete", "observed_value": value}, "签署", visual=True)
+        return values
+
+    monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", observe)
+    result = clause_2(path)
+    assert result.status == status
+    proof = sound(result, path.name)
+    if isinstance(blank, int):
+        (point,) = proof.proof_points()
+        assert isinstance(point, ScopeDefect) and SIGNED_THREE[blank][0].removesuffix("签字") in point.requirement
+        assert point.sources[0].locator.page == 1
 
 
 @pytest.mark.parametrize("layout", ["adjacent", "inline", "merged", "merged-adjacent"])

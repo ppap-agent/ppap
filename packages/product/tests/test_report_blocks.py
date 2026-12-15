@@ -143,6 +143,15 @@ class ReportBlocksTests(unittest.TestCase):
             "details": [],
         }
 
+    def test_document_quotes_the_same_comparisons_and_gaps_as_the_frozen_package(self):
+        package = self.package()
+        package["comparisons"] = [{"title": "测量 · 量具覆盖与分析结果", "rows": [["MSA:6 待审核", "质量计划.xlsx · 工作表「PGQP1」 第 4 行", "A4 壁厚 / B4 千分尺"]], "note": "证据不足，请核对。"}]
+        text = "\n".join(text_of(block) for block in report_blocks(self.body(), package=package))
+        details = text.split("问题明细\n", 1)[1]
+        self.assertIn("测量 · 量具覆盖与分析结果", details)
+        self.assertIn("MSA:6 待审核 · 质量计划.xlsx · 工作表「PGQP1」 第 4 行 · A4 壁厚 / B4 千分尺", details)
+        self.assertIn("证据不足，请核对。", details)
+
     def test_with_the_package_report_the_body_is_its_four_chapters_and_the_review_records(self):
         """F1: the document says what the package report PDF says across all four chapters, keeps its top and the people's reviews."""
         blocks = report_blocks(self.body(), "https://example.test/tasks/t1?report=package", customer="UAES", package=self.package())

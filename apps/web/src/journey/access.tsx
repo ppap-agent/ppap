@@ -92,8 +92,16 @@ export function ProductAccess({children}: {children: ReactNode}) {
   }
   if (ready && principal) {
     return <AccessContext.Provider value={{principal, logout: () => void logout()}}>
-    {children}<IntentBanner/><ReceiptNotice/>{error && <div className="fixed right-4 bottom-4 z-40 max-w-md"><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></div>}
-  </AccessContext.Provider>
+      {/* Persistent feedback shares the viewport with the page, leaving its action bar operable. */}
+      <div className="flex h-dvh flex-col">
+        {children}
+        <div className="max-h-1/3 shrink-0 overflow-y-auto">
+          <IntentBanner/>
+          <ReceiptNotice/>
+          {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+        </div>
+      </div>
+    </AccessContext.Provider>
   }
   return <div className={"flex min-h-dvh flex-col bg-background text-foreground"}>
     <header className="flex items-center gap-2 p-6 text-base font-semibold"><span className="flex size-6.5 shrink-0 items-center justify-center rounded-md bg-linear-135 from-brand-light to-primary text-primary-foreground"><Icon icon={iconWandMagicSparkles} aria-hidden="true" className="size-3.5"/></span>PPAP Audit</header>

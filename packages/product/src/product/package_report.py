@@ -24,6 +24,7 @@ from documents.audit_pdf import file_summary
 from product.customers import RegisteredCustomer, by_key, customer_name, input_type, type_names
 from product.files import original_filename
 from product.opinion_sheet import SUPPLIER_ACTIONS, Check, Row, project_round
+from product.report_evidence import comparison
 from product.store.task_view import report_eligible, round_file_audits
 
 VERSION = 1
@@ -283,10 +284,13 @@ def build_package_input(
 
     findings: list[dict] = []
     details: list[dict] = []
+    comparisons: list[dict] = []
     for rank, fid in enumerate(targets):
         audit = audits.get(fid)
         if not audit or incomplete:
             continue
+        if customer == "UAES" and (table := comparison(type_codes.get(fid), audit, names)):
+            comparisons.append(table)
         found = [(index, str(check["rule_item"]["id"]), check) for index, check in enumerate(audit["checks"]) if check.get("outcome") == "NG"]
         if any(finding.get("status") == "NG" for finding in audit["unmapped_findings"]):
             found.append((len(audit["checks"]), "", None))
@@ -361,6 +365,7 @@ def build_package_input(
         "findings": findings,
         "checks": [{"number": check.number, "file": check.file, "location": check.location, "check": check.check} for check in sheet.checks],
         "details": details,
+        "comparisons": comparisons,
     }
 
 

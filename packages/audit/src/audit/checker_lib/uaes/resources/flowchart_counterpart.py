@@ -6,7 +6,7 @@ from . import PER_PAGE, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 
 # 流程图776/A40 ("PFD (2)"), 5、Flow chart磁性罩.pdf, 过程流程图.xls ("P0").
 DOCUMENT = (
-    (SheetModel(canonical_name="U08流程图", include_keywords=("pfd", "流程图", "flow", "p0", "table_", "page")),),
+    (SheetModel(canonical_name="U08流程图", include_keywords=("pfd", "流程图", "flow", "p0")),),
     (
         SectionModel(
             canonical_name="U08流程区",
@@ -23,9 +23,9 @@ DOCUMENT = (
     ),
     (
         # "OPERATION DESCRIPTION过程描述" (776/A40), "过程描述\nProcess description" (V040, .xls).
-        ColumnModel(canonical_name="U08过程描述", section_name="U08流程区", aliases=("OPERATION DESCRIPTION过程描述", "过程描述")),
-        ColumnModel(canonical_name="U08流程产品特性", section_name="U08流程区", aliases=("产品特性",)),
-        ColumnModel(canonical_name="U08流程过程特性", section_name="U08流程区", aliases=("PROCESS CHARACTERISTICS过程特性", "过程特性")),
+        ColumnModel(canonical_name="U08过程描述", section_name="U08流程区", aliases=("OPERATION DESCRIPTION过程描述", "过程描述", "操作描述")),
+        ColumnModel(canonical_name="U08流程产品特性", section_name="U08流程区", aliases=("产品特性", "关键产品特性")),
+        ColumnModel(canonical_name="U08流程过程特性", section_name="U08流程区", aliases=("PROCESS CHARACTERISTICS过程特性", "过程特性", "重要过程特性")),
         # "特殊特性 Special characteristics" (.xls); V040 heads its mark columns "符号\nSymbol".
         ColumnModel(canonical_name="U08流程特殊特性", section_name="U08流程区", aliases=("特殊特性", "符号")),
     ),

@@ -56,19 +56,38 @@ def page_scanned(page: fitz.Page, *, text: str | None = None) -> bool:
     coverage = sum(abs(rect) for rect in placements) / area
     if coverage >= 0.8:
         return True
-    if coverage < 0.25 or len("".join(text.split())) >= 64:
+    # Distinct text alone can establish a native page without inspecting its spans.
+    if coverage < 0.25 or sum(map(len, {"".join(line.split()) for line in text.splitlines()})) >= 64:
         return False
 
     # Scans fitted inside margins can occupy less than half the sheet. A separate
     # caption in the body is native content, unlike a watermark over the image
     # or a page number in the header/footer. Use text boxes, not rasterization.
     margin = bounds.height * 0.1
-    for block in page.get_text("blocks", flags=0):
-        box = fitz.Rect(block[:4])
-        if re.fullmatch(r"(?:page|第)?\d+(?:(?:/|of|页共)\d+)?页?", "".join(block[4].split()), re.I):
-            continue
-        if bounds.y0 + margin < (box.y0 + box.y1) / 2 < bounds.y1 - margin and not any(box.intersects(rect) for rect in placements):
-            return False
+    side = bounds.width * 0.1
+    marks = set()
+    characters = 0
+    for block in page.get_text("dict", flags=0)["blocks"]:
+        for line in block.get("lines", ()):
+            spans = line["spans"]
+            token = "".join("".join(span["text"] for span in spans).split())
+            box = fitz.Rect(line["bbox"])
+            # A narrow column or vertical caption can be part of the actual report.
+            stamp = re.fullmatch(r"copy|confidential|复印件|副本|机密|保密", token, re.I)
+            if stamp and box.height > box.width and (box.x1 <= bounds.x0 + side or box.x0 >= bounds.x1 - side):
+                continue
+            # Only collapse repeated stamps or translucent overlays. Count repeated measurements separately.
+            if stamp or all(span.get("alpha", 255) < 128 for span in spans):
+                if token in marks:
+                    continue
+                marks.add(token)
+            characters += len(token)
+            if characters >= 64:
+                return False
+            if re.fullmatch(r"(?:page|第)?\d+(?:(?:/|of|页共)\d+)?页?", token, re.I):
+                continue
+            if bounds.y0 + margin < (box.y0 + box.y1) / 2 < bounds.y1 - margin and not any(box.intersects(rect) for rect in placements):
+                return False
     return True
 
 

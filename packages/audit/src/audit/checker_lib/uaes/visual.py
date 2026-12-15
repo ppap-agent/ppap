@@ -121,18 +121,18 @@ def transcribe_field(
     image: bytes, prompt: str, schema: dict[str, Any] | type[_Reading], subject: str, *, location: Locator, version: str | None = None, output_correction: str | None = None
 ) -> dict[str, Any] | _Reading:
     """One image of an original transcribed into `schema` by the image model; the model transcribes, code decides."""
-    from documents.model_access import ModelUnavailable
-
-    from audit.tools.visual import VisualFactsUnavailable, transcribe
+    from audit.tools.visual import transcribe
 
     try:
         return transcribe([image], prompt, schema, frames=(visual_frame(location, version=version),), output_correction=output_correction)
-    except VisualFactsUnavailable:
-        raise unread_field(f"当前运行环境不提供原件图像转写，{subject}尚未核实，需人工复核。") from None
     except Exception as exc:
-        if isinstance(exc, ModelUnavailable) and exc.code in ModelUnavailable.UNGRANTED:
-            raise unread_field(f"当前没有可用的模型，{subject}尚未核实，需人工复核。") from None
-        raise read_failure(exc) from exc
+        failure = read_failure(exc)
+        if failure.unread:
+            # Verification sees frozen observations, not the original runtime's model grants.
+            raise unread_field(f"{subject}未取得可核实的图像转写，需人工复核。") from None
+        if failure is exc:
+            raise
+        raise failure from exc
 
 
 DIMENSION_PROMPT = (

@@ -527,3 +527,139 @@ def test_schema_v2_problem_table_summarizes_multi_item_clauses_by_typed_proof_ki
     fact_round["fact_results"] = {key: confirmed}
     fact_report = package(fact_round)
     assert fact_report["findings"][0]["problem"] == "必填项未填 2 处"
+
+
+def test_dimension_comparison_only_shows_the_cited_row_with_its_original_verdict(monkeypatch):
+    monkeypatch.setitem(CODES, PLAN, "E01")
+    monkeypatch.setitem(TYPES, PLAN, "初始样品检验报告")
+    cited = cell(PLAN, "D3", "11")
+    selected = [cell(PLAN, "B3", "10±0.2 mm"), cell(PLAN, "C3", "9.9"), cited, cell(PLAN, "E3", "10.1")]
+    other = [cell(PLAN, "F4", "下一行"), cell(DRAWING, "F3", "其他文件")]
+    round = frozen(
+        [target(PLAN, [("IR:1", "实测值"), ("IR:2", "判定")])],
+        [
+            result(PLAN, "IR:1", "NG", sources=[*selected, *other], points=[unread("签字", cited)]),
+            result(PLAN, "IR:2", "PASS", sources=[*selected, cell(PLAN, "F3", "OK")]),
+        ],
+    )
+    before = deepcopy(round)
+    report = package(round)
+    assert round == before
+    [table] = report["comparisons"]
+    [(_, place, excerpt)] = table["rows"]
+    assert "CP" in place and "第 3 行" in place
+    assert all(value in excerpt for value in ("B3", "10±0.2 mm", "C3", "9.9", "D3", "11", "E3", "10.1", "F3", "OK"))
+    assert excerpt.count("D3") == 1
+    assert "0.8" not in excerpt and "下一行" not in excerpt and "其他文件" not in excerpt
+    assert "超差量" in table["note"]
+    assert report["counts"]["findings"] == 1
+
+
+def test_capability_comparison_includes_both_the_failing_directory_and_the_passing_study(monkeypatch):
+    monkeypatch.setitem(CODES, PLAN, "T08")
+    monkeypatch.setitem(TYPES, PLAN, "过程能力研究")
+    directory = [cell(PLAN, "A4", "外径"), cell(PLAN, "B4", "0.4"), cell(PLAN, "C4", "0"), cell(PLAN, "D4")]
+    study = [cell(PLAN, "B5", "125"), cell(PLAN, "B6", "1.7"), cell(PLAN, "B7", "1.83")]
+    for source in study:
+        source["locator"]["sheet"] = "外径研究"
+    round = frozen(
+        [target(PLAN, [("PCE:1", "样本量"), ("PCE:2", "能力"), ("PCE:3", "措施")])],
+        [
+            result(PLAN, "PCE:1", "PASS", sources=study[:2]),
+            result(PLAN, "PCE:2", "PASS", sources=study[-1:]),
+            result(PLAN, "PCE:3", "NG", sources=directory, points=[blank(PLAN, "反应计划", directory[-1])]),
+        ],
+    )
+    for finding, label, site in zip(round["findings"], ("Cpk", "Ppk"), study[1:]):
+        finding["locator"]["semantic"]["clause_proof"] = {"target_checks": [{**site, "field": label}]}
+    [table] = package(round)["comparisons"]
+    directory, *studies = table["rows"]
+    assert "NG" in directory[0] and "第 4 行" in directory[1] and "0.4" in directory[2] and "反应计划" in directory[2]
+    assert all("PASS" in row[0] and "外径研究" in row[1] for row in studies)
+    assert all(any(value in row[2] for row in studies) for value in ("125", "Cpk", "1.7", "Ppk", "1.83"))
+    assert all(gap in table["note"] for gap in ("分组", "读数范围", "公差", "复算"))
+
+
+def test_gauge_comparison_keeps_distinct_features_and_does_not_promote_pending_to_a_finding():
+    requirement = [cell(PLAN, "A3", "外径"), cell(PLAN, "B3", "千分尺"), cell(PLAN, "A4", "壁厚"), cell(PLAN, "B4", "千分尺")]
+    study = [cell(MSA, "B4", "卡尺"), cell(MSA, "B6", "41"), cell(MSA, "B7", "7")]
+    round = frozen(
+        [target(MSA, [("MSA:6", "覆盖"), ("MSA:2", "量具")]), reference(PLAN)],
+        [
+            result(MSA, "MSA:6", "UNABLE", sources=requirement, points=[unread("壁厚", requirement[2])]),
+            result(MSA, "MSA:2", "NG", sources=study),
+        ],
+    )
+    report = package(round)
+    [table] = report["comparisons"]
+    first, second, *studies = table["rows"]
+    assert "外径" in first[2] and "壁厚" not in first[2] and "壁厚" in second[2] and "外径" not in second[2]
+    assert all("待审核" in row[0] and NAMES[PLAN] in row[1] and "千分尺" in row[2] for row in (first, second))
+    assert all("NG" in row[0] and "%GRR" not in row[2] for row in studies)
+    assert all(any(value in row[2] for row in studies) for value in ("卡尺", "41", "7"))
+    assert report["counts"]["findings"] == 1 and report["missing"]["pending"] == 1
+    assert "统计依据" in table["note"]
+
+
+def test_comparison_does_not_invent_locations_in_old_rounds_or_change_a_passing_report():
+    inputs = [target(MSA, [("MSA:6", "测量覆盖")])]
+    [table] = package(frozen(inputs, [result(MSA, "MSA:6", "NG")]))["comparisons"]
+    assert table["rows"] == [] and "没有可展示的定位摘录" in table["note"]
+    assert not package(frozen(inputs, [result(MSA, "MSA:6", "PASS")]))["comparisons"]
+
+
+def test_dimension_comparison_only_cites_exact_pdf_cells_on_the_affected_row(monkeypatch):
+    monkeypatch.setitem(CODES, PLAN, "E01")
+    monkeypatch.setitem(TYPES, PLAN, "初始样品检验报告")
+    monkeypatch.setitem(NAMES, PLAN, "尺寸.pdf")
+
+    def reading(row, column, value, *, page=2, fid=PLAN, kind="structure"):
+        return {"file_version_id": fid, "kind": kind, "locator": {"kind": "pdf_cell", "page": page, "row": row, "column": column}, "excerpt": value}
+
+    cited = reading(3, 2, "11.7")
+    irrelevant = [
+        reading(3, 2, "其他页", page=3),
+        reading(4, 2, "其他行"),
+        reading(3, 2, "其他原件", fid=DRAWING),
+        reading(3, 4, "模型转写", kind="visual"),
+        {**cited, "locator": {"kind": "pdf_page", "page": 2}, "excerpt": "整页说明"},
+        {**cited, "locator": {"kind": "pdf_page", "page": 9}, "excerpt": "无关页"},
+    ]
+    report = package(
+        frozen(
+            [target(PLAN, [("IR:1", "实测值"), ("IR:2", "判定")]), reference(DRAWING)],
+            [
+                result(PLAN, "IR:1", "NG", sources=[reading(3, 1, "10±0.2"), cited], points=[unread("签字", cited)]),
+                result(PLAN, "IR:2", "PASS", sources=[*irrelevant, reading(3, 3, "OK")]),
+            ],
+        )
+    )
+    [table] = report["comparisons"]
+    [(_, place, excerpt)] = table["rows"]
+    assert "第 2 页" in place and "第 3 行" in place
+    assert all(value in excerpt for value in ("第 1 列", "10±0.2", "第 2 列", "11.7", "第 3 列", "OK"))
+    assert not any(item["excerpt"] in str(table) for item in irrelevant)
+
+
+def test_gauge_comparison_keeps_plan_rows_separate_on_the_same_original():
+    first = [cell(MSA, "A3", "外径"), cell(MSA, "B3", "量具甲")]
+    second = [cell(MSA, "A4", "壁厚"), cell(MSA, "B4", "量具乙")]
+    inputs = [target(MSA, [("MSA:6", "覆盖")])]
+    [table] = package(frozen(inputs, [result(MSA, "MSA:6", "UNABLE", sources=[*first, *second])]))["comparisons"]
+    [(_, outer, a), (_, wall, b)] = table["rows"]
+    assert "第 3 行" in outer and "外径" in a and "量具甲" in a and "量具乙" not in a
+    assert "第 4 行" in wall and "壁厚" in b and "量具乙" in b and "量具甲" not in b
+
+
+def test_long_comparison_text_does_not_hide_later_readings_or_cut_a_number():
+    values = [cell(MSA, "A3", "9" * 480), cell(MSA, "B3", "41"), cell(MSA, "C3", "7")]
+    pending = {"kind": "unread_gap", "point_id": "unread", "scope_label": "复算", "reason": "读数缺失" * 160, "sources": []}
+    inputs = [target(MSA, [("MSA:2", "量具")])]
+    data = frozen(inputs, [result(MSA, "MSA:2", "UNABLE", sources=values, points=[])])
+    data["findings"][0]["locator"]["semantic"].update(diagnostic_schema_version="2", proof_points=[pending])
+    report = package(data)
+    [table] = report["comparisons"]
+    assert all(len(row[2]) <= 500 for row in table["rows"])
+    assert "B3" in table["rows"][0][2] and "41" in table["rows"][0][2] and "7" in table["rows"][0][2]
+    assert "999" not in str(table) and "部分摘录" in table["note"]
+    assert "读数缺失" * 160 in str(report["checks"])

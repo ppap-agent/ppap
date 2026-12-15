@@ -762,7 +762,13 @@ def cover_by_keys(read: Rows, selection: PlanFeatures) -> ClauseProof:
     if not plans:
         if unknown := read.untyped():
             raise incomplete(f"同批次没有已识别的采购件质量计划，另有{len(unknown)}份原件类型未识别，尚不能确认是否缺少PGQP1，需人工复核。")
-        read.need("采购件质量计划（PGQP1）")
+        try:
+            part, _ = read.part_number(ctx)
+        except ReadAbort as stop:
+            if not stop.unread:
+                raise
+            part = None
+        read.need("采购件质量计划（PGQP1）", part=part)
         return _supply_failure(read, "同批次没有提交采购件质量计划（PGQP1），整份未交。", _PLAN_PART)
     part, unread = read.part_number(ctx)
     others, rows, has_table, same_part, unresolved_parts = [], [], False, False, []

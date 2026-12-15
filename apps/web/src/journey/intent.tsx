@@ -78,8 +78,8 @@ export function IntentBanner() {
       <div className="flex justify-end gap-2"><Button size="sm" variant="ghost" onClick={() => setDeclining(false)}>取消</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => void act(() => request(`/intents/${encodeURIComponent(id)}/decline`, 'POST', reason.trim() ? {reason: reason.trim()} : {}))}>拒绝这个请求</Button></div></div>
     : <Button size="sm" variant="ghost" onClick={() => setDeclining(true)}>拒绝</Button>
   return <>
-    <aside role="region" aria-label="待你完成的请求" className="fixed inset-x-0 bottom-4 z-40 mx-auto w-full max-w-2xl px-4">
-      <div className="space-y-2 rounded-xl border bg-card p-4 text-sm shadow-lg">
+    <aside role="region" aria-label="待你完成的请求" className="border-t bg-card">
+      <div className="mx-auto max-w-2xl space-y-2 p-4 pb-safe-4 text-sm">
         {!intent ? <><p>{problem || '正在读取这个请求…'}</p>{problem && <div className="flex justify-end"><Button size="sm" variant="ghost" onClick={close}>关闭</Button></div>}</> : <>
           <p className="font-medium">请你{label}</p>
           {done ? <><p className="text-muted-foreground">{outcome?.state === 'succeeded' ? <>已完成{intent.receipt && <>，回执 <span className="tabular-nums text-foreground">{intent.receipt.number}</span></>}。</> : '你已拒绝这个请求。'}</p><div className="flex items-center justify-end gap-2">{outcome?.state === 'succeeded' && intent.receipt && <Button size="sm" variant="link" asChild><a href={receiptsAddress(intent.receipt.id)} onClick={openInPlace}>查看回执</a></Button>}<Button size="sm" variant="ghost" onClick={close}>关闭</Button></div></>

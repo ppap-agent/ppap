@@ -1,5 +1,9 @@
 """Inspection report tabs, row/column anchors, scope markers and comparable sources."""
 
+from dataclasses import replace
+
+from documents.pdf import CrossCellTextSplitSpec
+
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
 
@@ -38,7 +42,7 @@ def _report(title: str, english: str):
         require_unique_columns=True,
         header_search_max_row=WHOLE_SHEET_ROWS,
         header_search_max_col=WHOLE_SHEET_COLS,
-        row_anchors=(f"{title}要求", f"{title}序号", f"{title}供应商实测值"),
+        row_anchors=(f"{title}要求", f"{title}序号", f"{title}供应商实测值", f"{title}客户实测值"),
         row_anchor_match="any",
         row_stop_on_first_blank=False,
         row_max_blank_streak=WHOLE_SHEET_ROWS,
@@ -47,7 +51,23 @@ def _report(title: str, english: str):
     columns = (
         ColumnModel(canonical_name=f"{title}序号", section_name=section.canonical_name, aliases=("No.",)),
         ColumnModel(canonical_name=f"{title}要求", section_name=section.canonical_name, aliases=("Requirements/要求",)),
-        ColumnModel(canonical_name=f"{title}供应商实测值", section_name=section.canonical_name, aliases=("Actual-Value Supplier/供应商实测值",), merged_header_band=True),
+        ColumnModel(
+            canonical_name=f"{title}供应商实测值", section_name=section.canonical_name, aliases=("Actual-Value Supplier/供应商实测值", "Actual-Value Supplier 供应商实测值"), merged_header_band=True
+        ),
+        ColumnModel(
+            canonical_name=f"{title}客户实测值",
+            section_name=section.canonical_name,
+            aliases=(
+                "客户实测值",
+                "顾客实测值",
+                "Actual-Value Customer/客户实测值",
+                "Actual-Value Customer 客户实测值",
+                "Actual-Value Customer/顾客实测值",
+                "Actual-Value Customer 顾客实测值",
+                "Actual-Value Customer",
+            ),
+            merged_header_band=True,
+        ),
         ColumnModel(canonical_name=f"{title}评价", section_name=section.canonical_name, aliases=("Evaluation",)),
     )
     return sheet, section, columns
@@ -59,7 +79,8 @@ _PARTS = [_report(title, english) for title, english in REPORTS.items()]
 INSPECTION = (tuple(part[0] for part in _PARTS), tuple(part[1] for part in _PARTS), tuple(column for part in _PARTS for column in part[2]))
 
 
-PDF_SPECS = (STITCHED, PER_PAGE)
+# A single PDF span may contain the last reading and the adjacent result mark.
+PDF_SPECS = tuple(replace(spec, extraction=replace(spec.extraction, cross_cell_text_split=CrossCellTextSplitSpec(enabled=True))) for spec in (STITCHED, PER_PAGE))
 FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf"})
 
 # Printed result labels and mark characters (not approval outcomes).

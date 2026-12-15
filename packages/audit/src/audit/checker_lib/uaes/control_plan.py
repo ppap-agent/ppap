@@ -20,7 +20,7 @@ from documents.table.reader import EvidenceBudget, TableReader
 
 from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, sites
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, header_label, other_project, parts_in
+from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, header_label, labelled_number, other_project, parts_in
 from audit.checker_lib.uaes.materials import DRAWING_TITLE, drawing_identity, drawing_pages
 from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart
 from audit.checker_lib.uaes.resources import control_plan as resources
@@ -123,9 +123,13 @@ def _key(text: Any) -> str:
     return chinese or folded
 
 
-def _parts(values):
-    """Keep literal identifiers from explicit part fields. Never infer them from shape or prose."""
-    return {part.strip() for value in values for part in re.split(r"[,，、;；\n]", value) if _fold(part) not in _PLACEHOLDERS}
+def _parts(value: str) -> set[str]:
+    """Keep multiple numbers separate. Only a recognized layout can join spaced groups."""
+    parts: set[str] = set()
+    for token in re.split(r"[,，、;；\n]", value):
+        if _fold(token) not in _PLACEHOLDERS:
+            parts.update(labelled_number(token) or token.split())
+    return parts
 
 
 @dataclass
@@ -829,14 +833,23 @@ class PlanFacts(TableRead):
             texts += [compact(cell.value()) for cell in sheet.scan_non_empty(row_min=header - 3, row_max=header + 2, col_min=1, col_max=width)]
         return texts
 
+    def pdf_part_fields(self, item: AuditInput) -> list[tuple[str, Place]]:
+        """A cover can carry the only explicit part field outside the converted detail tables."""
+        from audit.checker_lib.uaes.special_characteristics import written_parts
+
+        if Path(item.file_url).suffix.lower() != ".pdf":
+            return []
+        return [(number, Place.at(f"第{where['page']}页", self.facts.reads.record(where, raw, version_of(item)))) for number, where, raw in written_parts(item.file_url)]
+
     def part_number(self, ctx: RuleContext) -> str:
         """The single value of the document's explicit part-number header, not a drawing/name field."""
         aliases = dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"]
         sheets = [(sheet, self.section(sheet, "控制计划区").resolved.header_row - 1) for sheet in self.plan_sheets(ctx)]
         fields = [(value, place) for sheet, stop in sheets for value, place in self._fields(sheet, aliases, stop=stop)]
-        parts = _parts(value for value, _ in fields)
+        fields.extend(self.pdf_part_fields(self.target))
+        parts = {number for value, _ in fields for number in _parts(value)}
         if parts:
-            self.part_places = [place for value, place in fields if _parts([value])]
+            self.part_places = [place for value, place in fields if _parts(value)]
         else:
             named = [(parts_in(value), place) for sheet, stop in sheets for value, place in self._fields(sheet, resources.NAME_FIELDS_WITH_PART, stop=stop)]
             parts = {part for numbers, _ in named for part in numbers}
@@ -875,7 +888,7 @@ class PlanFacts(TableRead):
         files = self.batch_files(kind)
         if not files:
             if required:
-                self.need(label)
+                self.need(label, part=mine)
             return None, f"同批次没有{label}"
         same, other, unknown = [], [], []
         mismatches = []
@@ -909,7 +922,7 @@ class PlanFacts(TableRead):
             sheets = [s for layout in document.DOCUMENT[0] for s in Table(ctx).find_sheets(layout.canonical_name)]
             # A purchase plan without the optional PGQP1 sheet can still identify itself on its cover.
             sheets = sheets or [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
-            parts = set()
+            parts: set[str] = set()
             anchors: list[tuple[str, EvidenceSource]] = []
             for sheet in sheets:
                 ends = []
@@ -922,9 +935,14 @@ class PlanFacts(TableRead):
                 # Without a readable detail table retain explicit header facts; never scan unlabelled IDs.
                 end = min(ends) - 1 if ends else None
                 for value, where in self._fields(sheet, aliases, stop=end):
-                    parsed = _parts((value,))
+                    if _label_cell(value):
+                        continue
+                    parsed = _parts(value)
                     parts.update(parsed)
                     anchors.extend((part, anchor) for anchor in self.anchor(where) for part in parsed)
+            for part, where in self.pdf_part_fields(item):
+                parts.add(part)
+                anchors.extend((part, anchor) for anchor in self.anchor(where))
             return parts, anchors
 
     @staticmethod
@@ -1005,11 +1023,74 @@ class PlanFacts(TableRead):
         separate = "公差规格" in row.columns
         return name, text("公差规格") if separate else sc, text("对应工序"), text("特性等级") or (sc if separate else "")
 
-    def important(self, ctx, plan):
+    def pg_sections(self, ctx, plan, *names):
+        """A stitched PDF can put the process list and the characteristic list on different sheets."""
+        sheets = Table(ctx).find_sheets("PGQP1")
+        found = False
+        for sheet in sheets:
+            sections = {}
+            for name in ("U08关键工序区", "重要特性区", "U08特性标识区"):
+                try:
+                    sections[name] = sheet.section(name)
+                except ReadAbort as stop:
+                    if not stop.missing:
+                        raise
+            matching = [sections[n] for n in names if n in sections]
+            if names[0] == "重要特性区" and "U08特性标识区" in sections and ("U08特性标识区" not in names or len(matching) != 1):
+                raise unable(f"PGQP1“{sheet.title}”的重要特性表头不能唯一对应，需人工复核。")
+            if not matching:
+                if Path(plan.file_url).suffix.lower() == ".pdf" and sections:
+                    markers = ("specialprocess", "关键工序") if names[0] == "U08关键工序区" else ("importantcharacterlist", "重要特性")
+                    height, width = sheet_extent(sheet)
+                    if not any(any(t in compact(c.value()) for t in markers) for c in sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)):
+                        continue
+                raise unable(f"工作表“{sheet.title}”中未能定位{names[0]}的表头，检查程序未能读取，需人工复核。")
+            found = True
+            yield sheet, matching[0]
+        if not found:
+            raise unable(f"PGQP1中未能定位{names[0]}的表头，检查程序未能读取，需人工复核。")
+
+    def important(self, ctx, plan, *, opened=None):
         items = []
         with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
-            for sheet in Table(ctx).find_sheets("PGQP1"):
-                for row in self.characteristic_rows(self.section(sheet, "重要特性区")):
+            for sheet, section in self.pg_sections(ctx, plan, "重要特性区", "U08特性标识区"):
+                if section.resolved.section_name == "U08特性标识区":
+                    header = section.resolved.header_row
+                    if not any(
+                        "importantcharacterlist" in compact(c.value()) or "重要特性清单" in compact(c.value())
+                        for c in sheet.scan_non_empty(row_min=max(1, header - 3), row_max=max(1, header - 1), col_min=1, col_max=sheet_extent(sheet)[1])
+                    ):
+                        raise unable("PGQP1未能确认独立标识列所属的重要特性清单，需人工复核。")
+                    marks = 0
+                    for row in section.rows("U08特性项目", "U08特性标识"):
+                        item_col, mark_col = (row.columns[k].header_col for k in ("U08特性项目", "U08特性标识"))
+                        # Do not reuse the text of a merged page heading or of the following section as a mark.
+                        span = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row.row_index, mark_col)
+                        if span and span.min_col <= item_col <= span.max_col:
+                            if re.match(r"^\s*\d+[.、]\s*[^\d]", str(sheet.ws.cell(span.min_row, span.min_col).value or "")):
+                                break
+                            continue
+                        name = str(row.value("U08特性项目") or "").strip()
+                        mark = str(sheet.ws.cell(row.row_index, mark_col).value or "").strip()
+                        if _fold(mark) in _PLACEHOLDERS and self.drawn(sheet, row.row_index, mark_col) is False:
+                            continue
+                        marks += 1
+                        location = self.page_region(sheet, row.row_index, mark_col)
+                        where = f"第{location[0]}页" if location else sheet.title
+                        place = Place.of(f"{where}第{row.row_index}行", sheet, row.row_index, item_col)
+                        symbol = Place.of("", sheet, row.row_index, mark_col)
+                        spec = _tolerance(name)
+                        if not _independent_name(name, spec) or _fold(mark) in _PLACEHOLDERS:
+                            reason = f"PGQP1{where}第{row.row_index}行未能同时读清特性名和标识"
+                            if opened is None:
+                                raise unable(reason + "，需人工复核。")
+                            opened.append(reason)
+                            continue
+                        items.append((name, spec, place, "", mark, (symbol,)))
+                    if not marks:
+                        raise unable("PGQP1重要特性清单未读到可定位的特性标识，需人工复核。")
+                    continue
+                for row in self.characteristic_rows(section):
                     name, spec, op, grade = self.characteristic(row)
                     if name:
                         place = Place.of(f"第{row.row_index}行", sheet, row.row_index, row.columns["特性项目"].header_col)
@@ -1026,11 +1107,13 @@ class PlanFacts(TableRead):
         self.peers.append(PlanTableSearch(key, quote, len(sheets), searched))
 
     def plan_only(self, ctx: RuleContext, *, table_quote: str) -> tuple[Any | None, str]:
-        files = self.batch_files(_PGQP1)
-        if not files:
+        try:
+            mine = self.part_number(ctx)
+        except ReadAbort as stop:
+            if not stop.unread or self.batch_files(_PGQP1):
+                raise
             self.need("采购件质量计划（PGQP1）")
             return None, "同批次没有采购件质量计划（PGQP1）独立文件"
-        mine = self.part_number(ctx)
         item, why = self.counterpart(ctx, _PGQP1, "采购件质量计划（PGQP1）", pgqp1, mine)
         if item is None:
             return None, why
@@ -1139,8 +1222,7 @@ class PlanFacts(TableRead):
         """(name, spec, place, sampling text) of each PGQP1 important characteristic: its process control cells."""
         items = []
         with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
-            for sheet in Table(ctx).find_sheets("PGQP1"):
-                section = self.section(sheet, "重要特性区")
+            for sheet, section in self.pg_sections(ctx, plan, "重要特性区"):
                 header = section.resolved.header_row
                 _height, width = sheet_extent(sheet)
                 every_col = other_col = None
@@ -1246,15 +1328,17 @@ class PlanFacts(TableRead):
                     absent.append(label)
                 else:
                     notes.append(f"同批次没有{label}，{tables[kind]}缺件只在包级计一次，本条不重复计")
-        for label in absent:
-            self.need(label)
         missing = [f"同批次没有{'、'.join(absent)}独立文件"] if absent else []
         try:
             mine = self.part_number(ctx)
         except ReadAbort as stop:
             if stop.unread and missing:
+                for label in absent:
+                    self.need(label)
                 return {}, missing, notes, []
             raise
+        for label in absent:
+            self.need(label, part=mine)
         found, unknown = {}, []
         for kind, (label, layout) in kinds.items():
             if not self.batch_files(kind):

@@ -1159,6 +1159,11 @@ def observe_independently(opened: list[str]):
         opened.append(stop.message.removesuffix("，需人工复核。").rstrip("。"))
 
 
+def _operation_name(text: str) -> str:
+    """A separate step number is not part of an operation's name. Keep machine and variant qualifiers."""
+    return re.sub(r"^\s*(?:\d+(?:[.-]\d+)*[.、]\s*|\d+(?:[.-]\d+)+\s+)(?=[一-鿿])", "", text)
+
+
 def _operation_matches(required: str, written: str) -> bool:
     """Compare complete operation names. A bilingual caption or equipment code may extend a bare name."""
     if required == written:
@@ -1213,10 +1218,10 @@ def operation_coverage(read: PlanFacts, selection: PlanCounterparts) -> ClausePr
         nonlocal operation_area
         # A short name of the same operation matches either way ("高压清洗" / "清洗"); two different words do not.
         # Compare the performed operation, not text in a negation or an unrelated sentence.
-        key = _fold(step)
+        key = _fold(_operation_name(step))
 
         def matches(value):
-            for phrase in re.split(r"[，,；;、]", _fold(value)):
+            for phrase in re.split(r"[，,；;、]", _fold(_operation_name(value))):
                 if key == phrase:
                     return True
                 if phrase.startswith(("不", "未", "非", "取消", "停止", "without", "not")):
@@ -1271,7 +1276,14 @@ def operation_coverage(read: PlanFacts, selection: PlanCounterparts) -> ClausePr
 
         if any(numbered(row) for row in rows):
             rows = [row for row in rows if numbered(row)]
-        return [(str(row.value(column) or "").strip(), Place.of(f"{sheet.title}:{row.row_index}", sheet, row.row_index, name_col)) for row in rows]
+        # A merged step spans multiple failure modes. Check its own source cell once.
+        steps_by_row = {}
+        for row in rows:
+            merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row.row_index, name_col)
+            anchor = merged.min_row if merged else row.row_index
+            if anchor not in steps_by_row:
+                steps_by_row[anchor] = (str(row.value(column) or "").strip(), Place.of(f"{sheet.title}:{anchor}", sheet, anchor, name_col))
+        return list(steps_by_row.values())
 
     # Both source layouts use the same located-column scan, with a different sheet/section/role.
     counterpart_roles = (
@@ -1287,8 +1299,8 @@ def operation_coverage(read: PlanFacts, selection: PlanCounterparts) -> ClausePr
                     check(label, step, place)
     if _PGQP1 in found:
         with observe_independently(opened), read.reading(found[_PGQP1], pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
-            for sheet in Table(scope).find_sheets("PGQP1"):
-                for row in read.section(sheet, "U08关键工序区").rows("U08PGQP1工艺", "U08PGQP1工艺描述"):
+            for sheet, section in read.pg_sections(scope, found[_PGQP1], "U08关键工序区"):
+                for row in section.rows("U08PGQP1工艺", "U08PGQP1工艺描述"):
                     name, description = "U08PGQP1工艺", "U08PGQP1工艺描述"
                     check(
                         "PGQP1工艺",
@@ -1504,12 +1516,22 @@ def feature_coverage(read: PlanFacts, selection: PlanCounterparts) -> ClauseProo
         with observe_independently(opened), read.reading(flow, flowchart_counterpart.PDF_SPECS, tuple(sheet.canonical_name for sheet in flowchart_counterpart.DOCUMENT[0])):
             for sheet in read.counterpart_sheets(scope, "U08流程图", "过程流程图"):
                 section = read.section(sheet, "U08流程区")
-                if scope.optional_column(section.resolved, "U08流程特殊特性") is None:
+                # Some charts put a separate symbol before each of the product and process columns.
+                # A symbol in one lane cannot classify the neighbouring lane.
+                marker = scope.optional_column(section.resolved, "U08流程特殊特性")
+                columns = {column: section.column(column).header_col for column in ("U08流程产品特性", "U08流程过程特性") if scope.optional_column(section.resolved, column) is not None}
+                markers = {name: col - 1 for name, col in columns.items() if col > 1 and compact(sheet.cell(section.resolved.header_row, col - 1).value()) == "特性符号"}
+                # The last line of a wrapped “特性 / 符号” heading can match the shared “符号” alias.
+                if marker and marker.header_col in markers.values():
+                    marker = None
+                if markers and (len(markers) != len(columns) or marker):
+                    opened.append("过程流程图的产品特性和过程特性未能唯一确定对应的标识列")
+                    continue
+                if not markers and marker is None:
                     symbols = read.symbol_marks(flow, sheet, section)
                     if not symbols:
                         opened.append(f"过程流程图“{sheet.title}”表头未定位到登记写法的特殊特性列，也未读到有图例说明的特性符号（特性标识可能是图形），检查程序未能确认其中被标识的特性")
                         continue
-                    columns = {column: section.column(column).header_col for column in ("U08流程产品特性", "U08流程过程特性") if scope.optional_column(section.resolved, column) is not None}
                     for row_index, meanings in sorted(symbols.items()):
                         for meaning in dict.fromkeys(meanings):
                             if meaning is None:
@@ -1544,19 +1566,23 @@ def feature_coverage(read: PlanFacts, selection: PlanCounterparts) -> ClauseProo
                                     # With several drawings in one cell, do not assign the same nearby caption to all.
                                     named = native if native and len(drawn) == 1 else picture_name if not native else None
                                     pair_dimension("过程流程图", f"第{row.row_index}行", dimension, key, frame, named)
-                    mark = str(row.value("U08流程特殊特性") or "").strip() if "U08流程特殊特性" in row.columns else ""
-                    if compact(mark) in _PLACEHOLDERS:
-                        continue
-                    # In a PDF, a symbol cell holds a short code; longer text there is a neighbouring cell's words.
-                    if flow_pdf and (len(mark) > 8 or re.search(r"[一-鿿]{3,}", mark)):
-                        continue
-                    if not any(_without_documents(str(row.value(name) or "").strip()) for name in names):
+                    shared = str(row.value("U08流程特殊特性") or "").strip() if marker else ""
+                    if compact(shared) not in _PLACEHOLDERS and not any(_without_documents(str(row.value(name) or "").strip()) for name in names):
                         opened.append(f"过程流程图第{row.row_index}行未读到被标识的特性名，无法配对")
                     for name in names:
+                        mark_col = marker.header_col if marker else markers[name]
+                        mark = shared if marker else str(sheet.cell(row.row_index, mark_col).value() or "").strip()
+                        if compact(mark) in _PLACEHOLDERS:
+                            continue
+                        if flow_pdf and (len(mark) > 8 or re.search(r"[一-鿿]{3,}", mark)):
+                            opened.append(f"过程流程图第{row.row_index}行标识栏混入其他文字，无法确认特性符号")
+                            continue
                         value = _without_documents(str(row.value(name) or "").strip())
+                        if not value and not marker:
+                            opened.append(f"过程流程图第{row.row_index}行标识栏对应的特性名未能读清")
                         if value:
                             read.cite(sheet, row.row_index, row.columns[name].header_col)
-                            used_cols = [row.columns[key].header_col for key in (name, "U08流程特殊特性", "U08过程描述") if key in row.columns]
+                            used_cols = [row.columns[name].header_col, mark_col, row.columns["U08过程描述"].header_col]
                             pair(
                                 "过程流程图",
                                 f"第{row.row_index}行",
@@ -1564,12 +1590,14 @@ def feature_coverage(read: PlanFacts, selection: PlanCounterparts) -> ClauseProo
                                 _tolerance(value),
                                 mark,
                                 row.value("U08过程描述"),
-                                witnesses=read.window(sheet, row.row_index, min(used_cols), row.row_index, max(used_cols)),
+                                witnesses=_cells(read, sheet, [(row.row_index, col) for col in used_cols])
+                                if flow_pdf
+                                else read.window(sheet, row.row_index, min(used_cols), row.row_index, max(used_cols)),
                             )
-    operations = [_key(name) for name in read.operations(scope) if len(name) >= 2]
+    operations = [_key(_operation_name(row.operation)) for row in rows if len(row.operation) >= 2]
 
     def is_operation(name):
-        key = _key(name)
+        key = _key(_operation_name(name))
         return bool(key) and any(key == operation or (len(key) >= 4 and (key in operation or operation in key)) for operation in operations)
 
     if _PFMEA in found:
@@ -1580,8 +1608,18 @@ def feature_coverage(read: PlanFacts, selection: PlanCounterparts) -> ClauseProo
                 section = read.section(sheet, "U08PFMEA区")
                 column = section.column("U08PFMEA工序")
                 _height, width = sheet_extent(sheet)
+                combined = compact(read.heading_at(section, "U08PFMEA工序")) == "过程功能要求"
+                if combined and column.header_col < width:
+                    combined = "失效模式" in compact(sheet.cell(section.resolved.header_row, column.header_col + 1).value())
                 classes = section.column("U08PFMEA分类").header_col
                 classified = [row for row in section.rows("U08PFMEA分类") if compact(str(row.value("U08PFMEA分类") or "").strip()) not in _PLACEHOLDERS]
+                if combined and classified:
+                    # Here the left column describes the operation. Neither it nor a failure mode
+                    # is evidence of the separate characteristic that this classification refers to.
+                    for row in classified:
+                        read.cite(sheet, row.row_index, classes)
+                    opened.append(f"PFMEA有{len(classified)}行标了级别，过程功能要求和失效模式未单列对应的特性名及公差，需按原件核实")
+                    continue
                 if fmea_pdf:
                     read.prefetch(fmea, [place for row in classified for place in read.pictured(fmea, sheet, row.row_index, range(column.header_col, classes), locate=True) or []])
                 for row in classified:
@@ -1610,11 +1648,13 @@ def feature_coverage(read: PlanFacts, selection: PlanCounterparts) -> ClauseProo
                         name,
                         spec,
                         mark,
-                        witnesses=read.window(sheet, row.row_index, min(column.header_col, classes), row.row_index, max(column.header_col + int(bool(right)), classes)),
+                        witnesses=_cells(read, sheet, [(row.row_index, col) for col in sorted({column.header_col, column.header_col + int(bool(right)), classes})])
+                        if fmea_pdf
+                        else read.window(sheet, row.row_index, min(column.header_col, classes), row.row_index, max(column.header_col + int(bool(right)), classes)),
                     )
     if _PGQP1 in found:
         with observe_independently(opened):
-            for name, spec, where, op, grade, keys in read.important(scope, found[_PGQP1]):
+            for name, spec, where, op, grade, keys in read.important(scope, found[_PGQP1], opened=opened):
                 pair("PGQP1", read.facts.named(where), name, spec, grade or None, op, witnesses=_anchors(read, (where, *keys)))
     opened.extend(gap for item in found.values() if (gap := read.facts.coverage_gap(item)))
     if read.facts.limitation and gaps:
@@ -1636,6 +1676,7 @@ def feature_coverage(read: PlanFacts, selection: PlanCounterparts) -> ClauseProo
             "；".join(parts) + note + "。",
             [*gap_points, *mismatch_points],
             complete=complete,
+            extra=(_gap("pairing-open", "被标识特性与控制计划的配对", "；".join(dict.fromkeys(opened)) + "，需人工复核。"),) if opened else (),
             key="pairing",
             requirement="控制计划按“特性名＋公差值”写明并分析过程流程图、PFMEA、PGQP1的被标识特性，且特殊特性标识与之一致",
         )

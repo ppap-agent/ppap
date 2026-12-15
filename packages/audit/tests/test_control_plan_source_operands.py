@@ -436,7 +436,7 @@ def _pdf_plan(path, pages):
     return path
 
 
-@pytest.mark.parametrize("heading", [OP, "工序名称 / 操作描述", "工序名称／操作描述", "工序名称\n/操作描述"])
+@pytest.mark.parametrize("heading", [OP, "工序名称 / 操作描述", "工序名称／操作描述", "工序名称\n/操作描述", "过程名称/操\n作描述"])
 @pytest.mark.parametrize("pdf", [False, True])
 def test_plan_header_layout_keeps_both_cross_document_searches(tmp_path, grinding, heading, pdf):
     header = (heading, MEASURE, "产品特性", "规格/描述", "特殊特性")
@@ -471,6 +471,114 @@ def test_each_coverage_check_is_independent(tmp_path, grinding, operation, featu
     assert (cp.clause_7(p, grinding).status, cp.clause_8(p, grinding).status) == statuses
 
 
+def test_native_pdf_cover_identifies_only_its_own_plan_and_does_not_require_detail_columns(tmp_path, grinding):
+    import fitz
+
+    p = _pdf_plan(tmp_path / "plan.pdf", [[(OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "Φ10±0.1", "B")]])
+    with fitz.open(p) as pdf:
+        page = pdf.new_page(pno=0, width=720, height=240)
+        for x in (20, 200, 400):
+            page.draw_line((x, 20), (x, 116))
+        for y in (20, 68, 116):
+            page.draw_line((20, y), (400, y))
+        page.insert_text((32, 45), "图号", fontname="china-s")
+        page.insert_text((212, 45), "DRAW-78")
+        page.insert_text((32, 92), "零件编号", fontname="china-s")
+        page.insert_text((212, 92), PART[1])
+        pdf.saveIncr()
+    for clause in (cp.clause_7, cp.clause_8):
+        result = clause(p, grinding)
+        assert result.status == "PASS", result.suggestions
+        assert any(getattr(s.locator, "page", None) == 1 and PART[1] in s.excerpt for s in result.proof.cited_sources())
+
+
+@pytest.mark.parametrize(
+    ("title", "name", "expected"),
+    [
+        ("重要特性清单", "外径10±0.1", "PASS"),
+        ("重要特性清单", "孔径10±0.1", "NG"),
+        ("重要特性清单", "10±0.1", "UNABLE"),
+        ("重要特性清单", "R10±0.1 mm", "UNABLE"),
+        ("重要特性清单", None, "UNABLE"),
+        ("其它清单", "外径10±0.1", "UNABLE"),
+    ],
+)
+def test_separate_characteristic_marks_need_a_named_item_under_the_right_heading(tmp_path, title, name, expected):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "10±0.1", "B"))
+    group = related(tmp_path, "粗磨", [])
+    purchase(tmp_path, PART, (title,), ("Items/项目", "SC", "Measuring Method\n测量方法"), (name, "B", "量规"))
+    item = cp.clause_8(p, group)
+    assert item.status == expected, item.suggestions
+    verified(item, p, group)
+
+
+def test_next_section_and_merged_page_heading_are_not_characteristic_marks(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "10±0.1", "B"))
+    group = related(tmp_path, "粗磨", [])
+    peer = purchase(
+        tmp_path,
+        PART,
+        ("重要特性清单",),
+        ("Items/项目", "SC", "Measuring Method\n测量方法"),
+        ("外径10±0.1", "B", "量规"),
+        ("跨页表头",),
+        ("5. 下一节",),
+        ("内径10±0.1", "X", "量规"),
+    )
+    wb = load_workbook(peer)
+    wb.active.merge_cells("A5:C5")
+    wb.active.merge_cells("A6:C6")
+    wb.save(peer)
+    wb.close()
+    check = cp.clause_8(p, group)
+    assert check.status == "PASS", check.suggestions
+
+
+def test_second_characteristic_layout_must_not_be_silently_skipped(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "10±0.1", "B"))
+    group = related(tmp_path, "粗磨", [])
+    purchase(tmp_path, PART, PG_HEADER, ("外径", "10±0.1", "量规"), ("重要特性清单",), ("Items/项目", "SC", "Measuring Method\n测量方法"), ("", "B", "量规"))
+    check = cp.clause_8(p, group)
+    assert check.status == "UNABLE" and not defects(check.proof), check.suggestions
+
+
+@pytest.mark.parametrize(("written", "required"), [("1 号机粗磨", "2 号机粗磨"), ("3 次清洗", "1 次清洗"), ("3 轴加工", "5 轴加工")])
+def test_equipment_count_or_variant_is_not_a_step_number(tmp_path, written, required):
+    target = plan(tmp_path, PART, (OP, MEASURE), (written, "量规"))
+    group = related(tmp_path, required, [])
+    item = cp.clause_7(target, group)
+    assert item.status == "NG", item.suggestions
+    assert any(required in point.requirement for point in defects(item.proof))
+
+
+@pytest.mark.parametrize(("name", "expected"), [("10.2 粗磨", "PASS"), ("10.2 粗磨后检查", "NG")])
+def test_a_numbered_operation_merged_over_failure_modes_is_checked_once(tmp_path, name, expected):
+    target = plan(tmp_path, PART, (OP, MEASURE), ("粗磨", "量规"))
+    group = related(tmp_path, "粗磨", [])
+    risk = book(tmp_path / "risk.xlsx", "PFMEA", [PART, ("过程功能要求", "级别", "失效模式"), (name, None, "一"), (None, None, "二")])
+    workbook = load_workbook(risk)
+    workbook.active.merge_cells("A3:A4")
+    workbook.save(risk)
+    workbook.close()
+    item = cp.clause_7(target, group)
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        (absence,) = defects(item.proof)
+        assert name in absence.requirement
+
+
+@pytest.mark.parametrize("heading", ["特性符号", "特性\n符号"])
+@pytest.mark.parametrize(("product_mark", "process_mark", "marked"), [("B", None, "孔径"), (None, "B", "温度")])
+def test_a_mark_in_a_flow_chart_only_applies_to_the_feature_in_its_lane(tmp_path, product_mark, process_mark, marked, heading):
+    target = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "Φ10±0.1", "B"))
+    group = related(tmp_path, "粗磨", [("外径", "B", "量规", "", "Φ10±0.1")], header=(*PG_HEADER, "规格/公差"))
+    book(tmp_path / "flow.xlsx", "流程图", [PART, ("操作描述", heading, "关键产品特性", heading, "重要过程特性"), ("粗磨", product_mark, "孔径", process_mark, "温度")])
+    item = cp.clause_8(target, group)
+    assert item.status == "NG", item.suggestions
+    (missing,) = defects(item.proof)
+    assert marked in missing.requirement
+
+
 def test_first_page_with_wrapped_heading_may_be_the_only_match(tmp_path, grinding):
     header = ("工序名称\n／操作描述", MEASURE, "产品特性", "规格/描述", "特殊特性")
     page1 = PART, header, ("粗磨", "量规", "外径", "Φ10±0.1", "B")
@@ -492,6 +600,22 @@ def test_a_pdf_picture_in_the_characteristic_column_prevents_proving_absence(tmp
         doc.saveIncr()
     result = cp.clause_8(p, grinding)
     assert result.status == "UNABLE" and not defects(result.proof), result.suggestions
+
+
+def test_a_failure_mode_and_a_numbered_operation_do_not_name_a_classified_feature(tmp_path):
+    target = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述"), ("粗磨", "量规", "外径", "Φ10±0.1"))
+    group = related(tmp_path, "粗磨", [])
+    book(tmp_path / "risk.xlsx", "PFMEA", [PART, ("过程功能要求", "潜在失效模式", "级别"), ("10.2 切削", "尺寸偏小", "B")])
+    item = cp.clause_8(target, group)
+    assert item.status == "UNABLE" and not defects(item.proof), item.suggestions
+
+
+def test_a_mixed_part_field_cannot_become_one_supplement_request(tmp_path):
+    target = plan(tmp_path, ("零件号", "F01R20V040 F01R20V041"), (OP, MEASURE), ("粗磨", "量规"))
+    result = cp.clause_7(target)
+    assert result.status == "NG"
+    needs = [p for p in result.proof.proof_points() if isinstance(p, SupplyDefect)]
+    assert len(needs) == 3 and all(not need.part_number for need in needs)
 
 
 def test_merged_operation_heading_is_one_candidate(tmp_path, grinding):
@@ -1046,7 +1170,7 @@ def _opened_after_selection(monkeypatch):
 
     monkeypatch.setattr(PlanFacts, "sources_by_identity", selected)
     monkeypatch.setattr(PlanFacts, "reading", lambda self, item, *a, **k: seen.append(Path(str(item.file_url)).stem) or reading(self, item, *a, **k))
-    monkeypatch.setattr(PlanFacts, "important", lambda self, ctx, item: seen.append(Path(str(item.file_url)).stem) or important(self, ctx, item))
+    monkeypatch.setattr(PlanFacts, "important", lambda self, ctx, item, **kwargs: seen.append(Path(str(item.file_url)).stem) or important(self, ctx, item, **kwargs))
     return seen
 
 
@@ -1099,14 +1223,15 @@ def test_a_counterpart_of_another_part_binds_both_numbers_without_choosing_autho
     assert [(s.file_version_id, s.locator.sheet, s.locator.cell) for s in (point.left_source, point.right_source)] == [(p.name, "供应商控制计划", "B1"), (pg.stem, "PGQP1", "B1")]
 
 
-def test_missing_purchase_plan_remains_one_package_need_in_all_three_required_clauses(tmp_path):
-    target = plan(tmp_path, PART, (OP, MEASURE), ("粗磨", "量规"))
+@pytest.mark.parametrize("number", ["Zb-27", "Zb-28", None])
+def test_missing_purchase_plan_remains_one_package_need_per_known_part(tmp_path, number):
+    target = plan(tmp_path, ("零件号", number), (OP, MEASURE), ("粗磨", "量规"))
     group = related(tmp_path, "粗磨", [])
     group.by_doc_type.pop("E12")
     for check in (cp.clause_7, cp.clause_8, cp.clause_9):
         proof = check(target, group).proof
         (need,) = [point for point in defects(proof) if isinstance(point, SupplyDefect) and point.document == "采购件质量计划（PGQP1）"]
-        assert (need.mode, need.merge_scope, need.point_id) == ("missing", "batch", "document:采购件质量计划（PGQP1）:")
+        assert (need.mode, need.merge_scope, need.part_number) == ("missing", "batch", number)
 
 
 def test_unlocated_control_plan_type_does_not_create_a_defect_from_other_cells(tmp_path, monkeypatch):

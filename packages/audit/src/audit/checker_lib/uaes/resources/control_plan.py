@@ -6,7 +6,7 @@ from . import PER_PAGE, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 
 # Control plan: 776/A40 (multi-row AIAG header), CPO-45, V040 (PDF).
 DOCUMENT = (
-    (SheetModel(canonical_name="控制计划", include_keywords=("cp", "控制计划", "control plan", "sheet1", "table_")),),
+    (SheetModel(canonical_name="控制计划", include_keywords=("cp", "控制计划", "control plan", "sheet1")),),
     (
         SectionModel(
             header_search_max_row=WHOLE_SHEET_ROWS,

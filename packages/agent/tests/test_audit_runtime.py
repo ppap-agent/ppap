@@ -430,17 +430,58 @@ def test_host_rejects_guest_fabrication_for_unavailable_sources(mutation):
         _validate_output(snapshot, result, reader=None, criteria={target.file_version_id: {} for target in snapshot.targets}, unavailable_sources=unavailable)
 
 
-def run_uaes_clause(group, suffix, data):
+def run_original(group, suffix, data):
     from audit.standard_suites import predefined_directory_suites
 
-    suite = next(suite for suite in predefined_directory_suites() if suite.source_path == f"uaes/{group}")
+    suite = next(suite for suite in predefined_directory_suites() if suite.source_entry == group)
     digest = checker_digest(suite.program_files)
-    source = FrozenInput("original", hashlib.sha256(data).hexdigest(), "target", "sample" + suffix, document_type=suite.document_type, customer="UAES")
+    source = FrozenInput("original", hashlib.sha256(data).hexdigest(), "target", "sample" + suffix, document_type=suite.document_type, customer=suite.customer)
     target = FrozenTarget("original", suite.revision_digest, suite.suite_key, suite.revision_digest, json.loads(suite.files["rules.json"]), RuleBinding(suite.suite_key, digest, suite.entrypoints))
     snapshot = ExecutionSnapshot("tenant", "initiator", (source,), (target,), "runtime", "library", {})
-    (finding,) = run_audit(snapshot, {"original": data}, {digest: suite.program_files})["findings"]
-    assert finding["classification"] == target.rules["rules"][0]["category"]
+    findings = run_audit(snapshot, {"original": data}, {digest: suite.program_files})["findings"]
+    assert findings[0]["classification"] == target.rules["rules"][0]["category"]
+    return findings
+
+
+def run_uaes_clause(group, suffix, data):
+    (finding,) = run_original(group, suffix, data)
     return finding
+
+
+@pytest.mark.parametrize(
+    ("group", "clauses"),
+    [
+        ("U17", [f"PSW:{n}" for n in range(1, 7)]),
+        ("U16", ["PFD:2", "PFD:3"]),
+        ("U18", ["TRACE:1"]),
+        ("L07", ["L07:3", "L07:5"]),
+        ("L01", ["L01:2"]),
+        ("L09", ["L09:1", "L09:3"]),
+    ],
+)
+@pytest.mark.parametrize(("code", "expected"), [("model_unavailable", "UNABLE"), ("model_configuration_changed", "ERR")])
+def test_missing_scan_observations_survive_host_verification(monkeypatch, group, clauses, code, expected):
+    import fitz
+    from documents.model_access import ModelAccess, ModelUnavailable, model_access_scope
+    from pydantic import SecretStr
+
+    with fitz.open() as pdf, fitz.open() as original:
+        page = original.new_page(width=400, height=300)
+        page.draw_rect((25, 30, 350, 260))
+        target = pdf.new_page(width=400, height=300)
+        target.insert_image(target.rect, stream=page.get_pixmap().tobytes("png"))
+        data = pdf.tobytes()
+
+    async def unavailable(*args, **kwargs):
+        raise ModelUnavailable(code)
+
+    # Access present at configuration time can disappear by the time the actual read starts.
+    monkeypatch.setattr("documents.ai.run_json_async", unavailable)
+    with model_access_scope(ModelAccess(SecretStr("offline"), "test", "https://example.invalid")):
+        rows = {row["clause_id"]: row for row in run_original(group, ".pdf", data)}
+    for clause in clauses:
+        assert rows[clause]["status"] == expected, (clause, rows[clause]["suggestions"])
+        assert rows[clause]["suggestions"]
 
 
 @pytest.mark.parametrize(("suffix", "format_name"), [(".jpg", "JPEG"), (".jpeg", "JPEG"), (".png", "PNG"), (".bmp", "BMP"), (".tif", "TIFF"), (".tiff", "TIFF")])

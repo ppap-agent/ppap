@@ -326,6 +326,10 @@ def _details(package: dict) -> list:
         return ["<p>本轮审核未完成，没有问题明细。</p>"]
     blocks: list = []
     said: dict[str, str] = {}
+    for table in package.get("comparisons", ()):
+        rows = [tuple(breakable(cell) for cell in row) for row in table["rows"]]
+        blocks.append(Table(table["title"], ("条款与判定", "原件位置", "本轮摘录与说明"), rows, empty="未取得定位摘录。"))
+        blocks.append(f"<p class='meta'>{text(table['note'])}</p>")
     for detail in package["details"]:
         blocks.append(f"<h3>{breakable(detail['file'])}" + (f"（{text(detail['type'])}）" if detail.get("type") else "") + "</h3>")
         for clause in detail["clauses"]:
@@ -333,7 +337,9 @@ def _details(package: dict) -> list:
             notes = [f"另需审核员核对：{'、'.join(clause['checks'])}（见表 3-2）。"] if clause["checks"] else []
             notes.append(f"复验依据：{clause['recheck']}。")
             blocks.append(f"<p class='meta'>{'<br/>'.join(text(note) for note in notes)}</p>")
-    return blocks or ["<p>本轮没有需要整改的条款。</p>"]
+    if not package["details"]:
+        blocks.append("<p>本轮没有需要整改的条款。</p>")
+    return blocks
 
 
 def render_package_report_pdf(source: dict) -> bytes:

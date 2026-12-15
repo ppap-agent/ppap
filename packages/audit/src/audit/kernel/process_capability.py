@@ -736,7 +736,7 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
         if read.unavailable(_PGQP1):
             points.append(_gap("pgqp1-unavailable", "采购件质量计划", "同批有未能读取的资料，尚不能确认是否已提交采购件质量计划。"))
             return table_proof(read, points)
-        read.need("采购件质量计划（PGQP1）")
+        read.need("采购件质量计划（PGQP1）", part=own[0] if own and own[0] else None)
         return table_supplied(read, points, ("同批次没有《采购件质量计划》独立文件（整份未交）",))
     if not own:
         return table_proof(read, points)

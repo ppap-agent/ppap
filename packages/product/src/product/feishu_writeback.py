@@ -634,6 +634,10 @@ def _package_blocks(round_body: dict, package: dict) -> list[dict]:
     blocks.extend(_bullet(f"{number} · {name} · {place}：{check}") for number, name, place, check in check_cells(package))
     details = package.get("details") or ()
     blocks.append(_heading2("问题明细"))
+    for table in package.get("comparisons", ()):
+        blocks.append(_heading3(table["title"]))
+        blocks.extend(_bullet(" · ".join(row)) for row in table["rows"])
+        blocks.append(_text(table["note"]))
     if not details:
         blocks.append(_text("本轮没有需要整改的条款。"))
     for detail in details:
