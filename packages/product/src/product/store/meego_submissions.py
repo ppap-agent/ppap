@@ -323,7 +323,7 @@ def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, 
     template = str(row["template_id"]) if workflow else ""
     chosen = space_settings(product, space, kind, template) if scopes else None
     if chosen is None:
-        return None, {"name": "", "files": [], "visible_sources": set(), "bound_field_keys": [], "others": [], "ended": False, "audit_fields_available": False}
+        return None, {"name": "", "files": [], "visible_sources": set(), "bound_field_keys": [], "watch_field_keys": [], "others": [], "ended": False, "audit_fields_available": False}
     return chosen, read_bound(client, user_key, item, chosen, row=row)
 
 

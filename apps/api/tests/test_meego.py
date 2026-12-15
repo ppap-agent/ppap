@@ -1123,6 +1123,7 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         # Until the space is configured nothing is taken.
         summary = client.get(ITEM + "/summary", headers=supplier).json()
         assert (summary["configured"], summary["can_submit"], summary["block"]["code"]) == (False, False, "meego_space_not_configured")
+        assert not summary["watch_field_keys"]
         # No field is bound yet: no file is read.
         assert summary["materials"] == {"entries": [], "count": 0, "references": 0, "changed": False, "submission_changed": False} and summary["submission"] is None and summary["round"] is None
         assert summary["voided"] is None
