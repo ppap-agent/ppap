@@ -40,6 +40,7 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 - `POST …/submissions` 接收 `request_id` 和 `expected_basis`，后者使用摘要返回的 `submission_basis`。依据变化返回 409。回执不明时用 `GET …/submissions/{request_id}` 读回原请求。 `audit_points` 是按所列被审附件数计算的上限，正式受理按冻结后去重的文件数计点。
 - `GET …/items?round_id=…` 从当前轮次的有效投影返回按原件分组的整改明细，保留编号、依据、定位和交叉引用。轮次以摘要的 `items_round` 为准。无法核实本人仍可读取原件和比对资料时，隐藏结论、计数及明细。核对项要求本人可读本轮已写入的原生栏，内容吻合时返回结构化分组，人工修改后只返回可见原文。
 - `GET …/report?round_id=…` 仅交付本工作项、当前依据及结果对应的冻结整包 PDF。报告包含核对项时重新验证本人能读取本轮写回内容。报告不含后续复核，不能作为原生流转许可。
+- 同一付点企业在 Web `/audit-usage` 的 `summary.free_remaining` 与飞书项目用点授权的 `points.remaining` 取自同一账本。按各入口原权限读取。飞书用量上报的适用范围和计量独立于余额展示，详见[用量与计费](../../docs/audit.md#数据细则)。
 - `/integrations/meego/spaces/{空间}/approvals` 读写批准计划。批准和撤回需要本人签字。计划显示企业可用点数、批准上限、已用量、待受理提交和待处理写回。批准响应的 `settled` 记录本次覆盖的等待请求的处理结果。
 
 ### 写回和作废

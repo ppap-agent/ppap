@@ -10,12 +10,10 @@ export type AuditUsageAdapter = {
   readUsage: (query: UsageQuery) => Promise<UsagePage>
   /** Every entry matching range, search and settlement as a UTF-8 CSV, not only the visible page. */
   exportUsage?: (query: UsageQuery) => Promise<Blob>
-  /** Feishu partner AI points balance; null when Feishu could not be read. */
-  readBalance?: () => Promise<number | null>
 }
 export const settlementStates = ['charged', 'pending', 'processing', 'unknown', 'trial'] as const
 /** How a charge stands, in the words the usage page, the result page and receipts all use. */
-export const settlementLabels = {charged: '已扣费', pending: '待扣费', processing: '扣费处理中', unknown: '待确认', trial: '免费额度已扣'} as const
+export const settlementLabels = {charged: '已扣费', pending: '待扣费', processing: '扣费处理中', unknown: '待确认', trial: '已扣企业点数'} as const
 /** The badge each settlement shows with, wherever a charge is listed. */
 export const settlementTones = {charged: 'success', pending: 'warning', processing: 'info', unknown: 'warning', trial: 'outline'} as const
 /** 2026-11-09 14:32 in the ledger's own time zone. */

@@ -154,21 +154,18 @@ test('native usage reads the enterprise projection with filters and never report
   assert.equal(url.searchParams.get('page'), '2')
 })
 
-test('native usage export asks for every matching entry and the balance never turns an unread quota into zero', async () => {
+test('native usage export asks for every matching entry and keeps the UTF-8 byte order mark', async () => {
   const calls: string[] = []
   globalThis.fetch = async (input, init) => {
     assert.equal(init?.credentials, 'include')
     calls.push(String(input))
-    return String(input).startsWith('/audit-usage/export') ? new Response('\ufeff时间', {headers: {'Content-Type': 'text/csv'}}) : json({unavailable: true, user_quota: 0})
+    return new Response('\ufeff时间', {headers: {'Content-Type': 'text/csv'}})
   }
   const blob = await nativeUsageAdapter.exportUsage!({range: 'all', search: '图纸', settlement: 'trial', page: 3, page_size: 10})
   // The byte-order mark stays in the saved bytes so Excel opens the Chinese text as UTF-8.
   assert.deepEqual([...new Uint8Array(await blob.arrayBuffer())].slice(0, 3), [0xef, 0xbb, 0xbf])
   const url = new URL(calls[0], 'https://example.test')
   assert.deepEqual([url.pathname, url.searchParams.get('range'), url.searchParams.get('search'), url.searchParams.get('settlement'), url.searchParams.has('page')], ['/audit-usage/export', 'all', '图纸', 'trial', false])
-  assert.equal(await nativeUsageAdapter.readBalance!(), null)
-  globalThis.fetch = async () => json({user_quota: 1200, enabled: true})
-  assert.equal(await nativeUsageAdapter.readBalance!(), 1200)
   globalThis.fetch = async () => json({error: 'denied'}, 403)
   await assert.rejects(nativeUsageAdapter.exportUsage!({range: '30d', search: '', settlement: '', page: 1, page_size: 10}), (error: Error & {status?: number}) => error.status === 403)
 })

@@ -30,7 +30,7 @@ type Writeback = { work_item: WorkItemLink; round_number: number; state: 'waitin
 type Plan = {
   direct_points?: boolean;
   waiting: Waiting[]; approvals: Approval[];
-  points: { total: number; used: number; remaining: number }; points_per_file?: number; suggested_max_points: number | null;
+  points: { remaining: number | null }; points_per_file?: number; suggested_max_points: number | null;
   writebacks?: Writeback[];
 };
 /** Where the submissions that waited and that this approval covers went in the approving request. */
@@ -86,12 +86,14 @@ function Attribution({ approval }: { approval: Approval }) {
   </div>;
 }
 
-function SpaceBalance({ approval, balance, step }: { approval: Approval; balance: number; step: number }) {
+const enterpriseBalance = (points: number | null) => points === null ? '企业余额待确认' : `企业余额 ${number(points)} 点`;
+
+function SpaceBalance({ approval, balance, step }: { approval: Approval; balance: number | null; step: number }) {
   const cap = approval.max_points;
   const left = cap === null ? null : Math.max(0, cap - approval.used_points);
-  const files = Math.floor(Math.max(0, Math.min(left ?? balance, balance)) / step);
+  const files = balance === null ? null : Math.floor(Math.max(0, Math.min(left ?? balance, balance)) / step);
   const used = cap ? approval.used_points / cap * 100 : 0;
-  const summary = files > 0 ? `约可审核 ${number(files)} 份文件`
+  const summary = balance === null || files === null ? '暂时无法估算可审核份数' : files > 0 ? `约可审核 ${number(files)} 份文件`
     : balance < step ? '企业点数不足，暂时无法审核' : '剩余额度不足一份文件';
   return <>
     <div className="plan-balance">
@@ -109,7 +111,7 @@ function SpaceBalance({ approval, balance, step }: { approval: Approval; balance
     </div>
     <div className="plan-line plan-meta">
       <div className="plan-rate">
-        <span>企业可用点数 <b>{number(balance)} 点</b></span>
+        <span>{enterpriseBalance(balance)}</span>
         <span>每份文件 {number(step)} 点</span>
       </div>
       <Attribution approval={approval} />
@@ -290,7 +292,7 @@ function ApprovalPlan() {
 
   return page(<>
     <Text type="secondary">{plan.direct_points
-      ? `本空间直接扣企业点数，无需批准。可用 ${number(plan.points.remaining)} 点，每份送审文件 ${number(step)} 点。`
+      ? `${enterpriseBalance(plan.points.remaining)}，每份送审文件 ${number(step)} 点。本空间无需用点审批。`
       : '本页仅管理按次用点。年度总包覆盖的审核不扣点，无需在此批准。'}</Text>
     {lost && <Banner type="warning" description={lost} onClose={() => setLost('')} />}
 
@@ -345,7 +347,7 @@ function ApprovalPlan() {
         <SpaceBalance approval={spaceApproval} balance={plan.points.remaining} step={step} />
         {capEditor(spaceApproval)}
       </> : <>
-        <Text type="secondary">企业可用点数 {number(plan.points.remaining)} 点，每份文件 {number(step)} 点。批准后，额度内的提交自动开始审核。</Text>
+        <Text type="secondary">{enterpriseBalance(plan.points.remaining)}，每份文件 {number(step)} 点。批准后，额度内的提交自动开始审核。</Text>
         <div className="ppap-row">
           <Text>上限</Text>
           <Cap value={spaceCap} step={step} onChange={setSpaceCap} />

@@ -15,7 +15,7 @@ def _time(value) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-SETTLEMENT_LABELS = {"charged": "已扣费", "pending": "待扣费", "processing": "扣费处理中", "unknown": "待确认", "trial": "免费额度已扣"}
+SETTLEMENT_LABELS = {"charged": "已扣费", "pending": "待扣费", "processing": "扣费处理中", "unknown": "待确认", "trial": "已扣企业点数"}
 
 
 def file_settlement(slices: list[dict], accepted_at: datetime, as_of: datetime) -> tuple[dict, list[dict], str | None]:
@@ -123,7 +123,7 @@ def usage_page(rows: list[dict], query: dict, organization: dict, free: dict, ar
                 "points": points,
                 "allocation": {"free_points": free_points, "paid_points": points - free_points, "reason": None},
                 "orders": orders,
-                "order_reason": None if debited_at else "全部使用免费额度，无飞书订单。" if not paid else "尚未取得可核对的飞书订单号。",
+                "order_reason": None if debited_at else "已从企业余额扣点，无飞书订单。" if not paid else "尚未取得可核对的飞书订单号。",
                 "settlement": settlement,
                 "reference": reference,
                 "document_id": history["document_id"] if history else None,

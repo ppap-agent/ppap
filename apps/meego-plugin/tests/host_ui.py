@@ -1463,7 +1463,7 @@ def test_a_space_admin_approves_the_space_with_a_point_limit_changes_it_and_with
         expect(waiting).to_have_count(0)
         expect(page.get_by_role("region", name="没写进工作项的结果")).to_have_count(0)
         expect(own).to_contain_text("已用 2,000 / 30,000 点")
-        expect(own).to_contain_text("企业可用点数")
+        expect(own).to_contain_text("企业余额")
         expect(own).to_contain_text("97,500 点")
         expect(own).to_contain_text("剩余额度")
         expect(own).to_contain_text("28,000 点")
@@ -2175,15 +2175,17 @@ def test_direct_points_show_the_quote_and_the_actual_refusal_without_seeking_app
         page.close()
 
 
-def test_direct_space_administrator_sees_points_without_a_grant_form(browser, dist):
+@pytest.mark.parametrize(("remaining", "shown"), [(97500, "97,500 点"), (0, "0 点"), (None, "待确认")])
+def test_direct_space_administrator_sees_points_without_a_grant_form(browser, dist, remaining, shown):
     page = host_page(browser, 960)
     try:
         case = Host(page, dist)
         plan = Plan(case)
-        plan.plan.update(direct_points=True, waiting=[], waiting_points=0)
+        plan.plan.update(direct_points=True, waiting=[], waiting_points=0, points={"remaining": remaining})
         case.handlers.append(plan)
         case.open("page")
-        expect(page.get_by_text("本空间直接扣企业点数，无需批准。可用 97,500 点，每份送审文件 500 点。")).to_be_visible()
+        expect(page.get_by_text(re.compile(r"企业余额\s*" + re.escape(shown)))).to_be_visible()
+        expect(page.get_by_text(re.compile("500 点"))).to_be_visible()
         expect(page.get_by_role("button", name=re.compile("批准"))).to_have_count(0)
         assert not plan.sent
         case.checked()

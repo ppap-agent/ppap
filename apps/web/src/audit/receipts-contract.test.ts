@@ -5,7 +5,7 @@ import {beijingTime, chargeText, pointsText, receiptOf} from './receipts-contrac
 test('a round charge says its points and how they stand; nothing charged is said so, never as zero points', () => {
   assert.equal(chargeText({points: 500, state: 'pending'}), '本轮扣点 500 点 · 待扣费')
   assert.equal(chargeText({points: 1500, state: 'unknown'}), '本轮扣点 1,500 点 · 待确认')
-  assert.equal(chargeText({points: 500, state: 'trial'}), '本轮扣点 500 点 · 免费额度已扣')
+  assert.equal(chargeText({points: 500, state: 'trial'}), '本轮扣点 500 点 · 已扣企业点数')
   assert.equal(chargeText({points: 0, state: 'none'}), '本轮未扣点')
   assert.equal(pointsText({points: 0, state: 'none'}), '未扣点')
   assert.equal(pointsText({points: 1000, state: 'charged'}), '1,000 点 · 已扣费')

@@ -48,11 +48,6 @@ export const nativeUsageAdapter: AuditUsageAdapter = {
     }
     return response.blob()
   },
-  // The partner AI balance as Feishu reports it now; null when Feishu could not be read, never a guessed 0.
-  async readBalance() {
-    const quota = await request<components['schemas']['QuotaEstimate']>('/integrations/feishu/usage/quota')
-    return quota.unavailable || typeof quota.user_quota !== 'number' ? null : quota.user_quota
-  },
 }
 
 async function readWithDeadline<T>(read: (signal: AbortSignal) => Promise<T>, message: string): Promise<T> {

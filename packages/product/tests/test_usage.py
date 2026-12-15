@@ -176,7 +176,7 @@ def test_settlement_filter_and_export_cover_every_matching_entry_not_one_page():
     assert len(lines) == 14
     # Times are Beijing time; a formula-looking name stays text.
     assert lines[1] == "2026-11-01 00:00,,'=HYPERLINK(1).xlsx,待扣费,张工,500"
-    assert lines[-1] == "2026-10-31 08:00,,文件00.xlsx,免费额度已扣,Alice,500"
+    assert lines[-1] == "2026-10-31 08:00,,文件00.xlsx,已扣企业点数,Alice,500"
 
 
 def test_previous_month_count_is_read_from_the_same_ledger():

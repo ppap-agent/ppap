@@ -4900,7 +4900,7 @@ class AuthStore:
             raise ValueError("usage_quota_unavailable")
         if not partner.enabled:
             raise ValueError("usage_ai_disabled")
-        remaining = remaining_trial_points(self._trial_quota(conn, principal.tenant_id), self._trial_ledger_consumed(conn, principal.tenant_id, item_id))
+        remaining = self._enterprise_points(conn, principal.tenant_id, item_id)["remaining"]
         if remaining <= 0 and partner.user_quota <= 0:
             raise ValueError("usage_balance_empty")
         if partner.user_quota < max(0, int(charge_points) - remaining):
@@ -4914,16 +4914,20 @@ class AuthStore:
         if not item_id:
             raise ValueError("usage_quota_unavailable")
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("usage:" + tenant_id + ":" + item_id,))
-        if remaining_trial_points(self._trial_quota(conn, tenant_id), self._trial_ledger_consumed(conn, tenant_id, item_id)) < points:
+        if self._enterprise_points(conn, tenant_id, item_id)["remaining"] < points:
             raise ValueError("points_insufficient")
 
-    def ppap_points(self, tenant_id: str) -> dict:
-        """The enterprise's PPAP points: what it has, what its audits used, what remains."""
-        item_id = self.settings.feishu_ai_item_id.strip()
-        with self._conn() as conn:
-            total = self._trial_quota(conn, tenant_id)
-            used = self._trial_ledger_consumed(conn, tenant_id, item_id) if item_id else 0
+    def _enterprise_points(self, conn, tenant_id: str, item_id: str) -> dict:
+        """Both entry points read the same enterprise ledger, including the cutover baseline."""
+        if not item_id:
+            return {"total": None, "used": None, "remaining": None}
+        total = self._trial_quota(conn, tenant_id)
+        used = self._trial_ledger_consumed(conn, tenant_id, item_id)
         return {"total": total, "used": used, "remaining": remaining_trial_points(total, used)}
+
+    def ppap_points(self, tenant_id: str) -> dict:
+        with self._conn() as conn:
+            return self._enterprise_points(conn, tenant_id, self.settings.feishu_ai_item_id.strip())
 
     def _record_round_usage(self, conn, tenant_id: str, user_id: str, round_id, prepared, *, points_only: bool = False) -> None:
         """``user_id`` owns the usage: the person who confirmed, or the approver of a submission accepted under an approval.
@@ -4936,8 +4940,7 @@ class AuthStore:
         if not item_id:
             raise ValueError("usage_quota_unavailable")
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("usage:" + tenant_id + ":" + item_id,))
-        consumed = self._trial_ledger_consumed(conn, tenant_id, item_id)
-        remaining = remaining_trial_points(self._trial_quota(conn, tenant_id), consumed)
+        remaining = self._enterprise_points(conn, tenant_id, item_id)["remaining"]
         for row in prepared:
             if row["role"] != "target":
                 continue
@@ -5475,14 +5478,11 @@ class AuthStore:
             return [{**row, **self.usage_event_public(row)} for row in cur.fetchall()]
 
     def _usage_free(self, conn, tenant_id: str) -> dict:
-        """The tenant's free trial points as the usage page states them; unknown without the usage item."""
-        item_id = self.settings.feishu_ai_item_id.strip()
-        if not item_id:
-            return {key: {"value": None, "reason": "尚未确认当前企业的用量项目与免费额度。"} for key in ("free_total", "free_remaining")}
-        total = self._trial_quota(conn, tenant_id)
+        points = self._enterprise_points(conn, tenant_id, self.settings.feishu_ai_item_id.strip())
+        reason = "暂时无法确认企业余额。" if points["remaining"] is None else None
         return {
-            "free_total": {"value": total, "reason": None},
-            "free_remaining": {"value": remaining_trial_points(total, self._trial_ledger_consumed(conn, tenant_id, item_id)), "reason": None},
+            "free_total": {"value": points["total"], "reason": reason},
+            "free_remaining": {"value": points["remaining"], "reason": reason},
         }
 
     def operator_running(self) -> dict:
