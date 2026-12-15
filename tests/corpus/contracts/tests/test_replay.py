@@ -203,6 +203,7 @@ def test_offline_second_observation_cannot_use_the_first_or_an_untagged_answer(t
 def test_live_corpus_uses_one_platform_model_per_use(monkeypatch):
     from corpus_contracts.replay import configured_model_access
 
+    monkeypatch.setenv("PPAP_CORPUS_MODEL", REPLAY)
     for name in (
         "PPAP_MODEL_TEXT_API_KEY",
         "PPAP_MODEL_TEXT_BASE_URL",
@@ -214,6 +215,7 @@ def test_live_corpus_uses_one_platform_model_per_use(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     assert configured_model_access() is None
+    monkeypatch.setenv("PPAP_CORPUS_MODEL", LIVE)
     for name, value in {
         "PPAP_MODEL_TEXT_API_KEY": "text-test-key",
         "PPAP_MODEL_TEXT_BASE_URL": "https://text.invalid/v1",
@@ -233,6 +235,21 @@ def test_live_corpus_uses_one_platform_model_per_use(monkeypatch):
     assert vision.reasoning_effort == "none"
     assert (coding.base_url, coding.model) == ("https://text.invalid/v1", "text-model")
     assert "ocr-test-key" not in repr(vision)
+
+
+@pytest.mark.parametrize("purpose", ["TEXT", "VISION"])
+@pytest.mark.parametrize("field", ["BASE_URL", "MODEL", "API_KEY"])
+def test_live_requires_complete_routes_even_if_first_sample_only_uses_one(monkeypatch, purpose, field):
+    from corpus_contracts.replay import configured_model_access
+
+    monkeypatch.setenv("PPAP_CORPUS_MODEL", LIVE)
+    for route in ("TEXT", "VISION"):
+        for key in ("BASE_URL", "MODEL", "API_KEY"):
+            monkeypatch.setenv(f"PPAP_MODEL_{route}_{key}", "test")
+    missing = f"PPAP_MODEL_{purpose}_{field}"
+    monkeypatch.setenv(missing, "  ")
+    with pytest.raises(ValueError, match=missing):
+        configured_model_access()
 
 
 def test_explicit_offline_flag_does_not_change_replay_or_live_mode(monkeypatch):

@@ -7,7 +7,8 @@
 #
 # The image is PPAP_APP_IMAGE, else the newest local ppap-app tag (build one with `docker buildx bake app` when there is none).
 # The platform models are the PPAP_MODEL_TEXT_* / PPAP_MODEL_VISION_* lines of the repository-root .env, passed through a
-# temporary env file that is removed afterwards and never printed; their reasoning effort is the deployed one, from deploy/tke/current.yaml. Output goes to this shell; nothing in the checkout is written.
+# temporary env file that is removed afterwards and never printed. Explicit effort settings override the local defaults.
+# Preserve the caller's corpus mode. Docker does not inherit these variables by default.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 image=${PPAP_APP_IMAGE:-$(docker images ppap-app --format '{{.Repository}}:{{.Tag}}' | head -1)}
@@ -17,6 +18,10 @@ trap 'rm -f "$envfile"' EXIT
 chmod 600 "$envfile"
 "$root/deploy/tke/configmap-env.sh" '^PPAP_MODEL_(TEXT|VISION)_REASONING_EFFORT$' > "$envfile"
 [ -f "$root/.env" ] && grep -E '^PPAP_MODEL_(TEXT|VISION)_' "$root/.env" >> "$envfile" || true
-docker run --rm --env-file "$envfile" -e PYTHONPATH=/app/tests/corpus/contracts/src \
+options=(--rm --env-file "$envfile" -e PPAP_CORPUS_MODEL -e PPAP_CORPUS_OFFLINE)
+for name in PPAP_MODEL_TEXT_REASONING_EFFORT PPAP_MODEL_VISION_REASONING_EFFORT; do
+  if printenv "$name" >/dev/null; then options+=(-e "$name"); fi
+done
+docker run "${options[@]}" -e PYTHONPATH=/app/tests/corpus/contracts/src \
   -v "$root/packages:/app/packages:ro" -v "$root/apps:/app/apps:ro" -v "$root/assets:/app/assets:ro" -v "$root/tests:/app/tests:ro" \
   --entrypoint /app/.venv/bin/python "$image" "$@"

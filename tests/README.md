@@ -111,7 +111,7 @@ uv run --no-sync pytest tests/integration/product
 uv run --no-sync pytest tests/corpus/test_samples.py
 ```
 
-本机直接跑样本、候选检查程序或回放读取时，先用 [`in-app-image.sh`](corpus/in-app-image.sh) 放进本地 `ppap-app` 镜像里跑：和线上 Worker 同一个 LibreOffice 与转换沙箱（Excel 原件渲染、EMF 和旧格式转换在 macOS 宿主上会失败），当前代码只读挂载，平台模型取根目录 `.env` 的 `PPAP_MODEL_TEXT_*`、`PPAP_MODEL_VISION_*`，推理强度取 `deploy/tke/current.yaml`（与线上一致）。镜像依赖要与当前 `uv.lock` 一致，不一致时先重建镜像。
+本机直接跑样本、候选检查程序或回放读取时，先用 [`in-app-image.sh`](corpus/in-app-image.sh) 放进本地 `ppap-app` 镜像里跑。镜像提供与 Worker 相同的 LibreOffice 和转换沙箱，当前代码只读挂载。核对镜像依赖与当前 `uv.lock` 一致。平台模型取根目录 `.env` 的 `PPAP_MODEL_TEXT_*`、`PPAP_MODEL_VISION_*`。推理强度依次取显式环境变量、`.env`、`deploy/tke/current.yaml`，清单默认值可能与当前运行配置不同。
 
 ```sh
 tests/corpus/in-app-image.sh -m corpus_contracts.candidate_run <候选叶子目录> --part F01R204778_水管内接头 --json
@@ -130,6 +130,15 @@ tests/corpus/in-app-image.sh -m corpus_contracts.candidate_run <候选叶子目�
 现有固定用例断言仍按已登记的回归标签运行，没有比例容错：`UNABLE`、相反结论、ERR 和缺失都阻断。
 
 程序与固定用例的已知差距不通过私改标签消除，写进“已知差距”，格式为 `<产品结果> <原因>`，例如 `UNABLE .xls 原件尚不能走视觉读取`。产品修好后这一列会让用例失败，提醒删除。
+
+### 真实模型验收
+
+1. 先固定待验入口、客户、原件摘要、文件角色、同批配套件、条款及预期证据，约定运行次数。核对目标环境实际使用的模型来源、端点和模型标识、两种推理强度、OCR 设置与运行镜像。只使用获准的模型和原件。配置不符时记录差别，不能据此签收目标环境。
+2. 语料 pytest 最终复验使用 `PPAP_CORPUS_MODEL=live`，取消 `PPAP_CORPUS_OFFLINE`。文本和视觉两套配置各须提供端点、模型名和密钥。镜像脚本转发这两个模式变量。候选工具直接使用平台配置。直接调用审核内核时须绑定实际模型访问权限，并保留默认的模型工具。仅设置环境变量不能证明程序调用了模型。
+3. 按产品实际路径执行。上传识别用真实分类，正式审核核对识别和选用的规则、原件位置、条款结论及整改。手选后通过须与自动识别分开报告。依赖本轮结果的报告还需核对最终展示。原生文字和确定性计算能完成的路径保留原行为，快速预检不替代正式审核。
+4. 按样本记录实际调用的类型、模型标识与强度、成功或失败、是否命中录制及最终条款证据。可使用 `documents.model_calls.model_call_recorder` 汇总脱敏信息，避免在日志写入客户原文、图片、凭据或签名链接。保留所有运行结果。未触发预期路径、调用失败、取证不足和缺真实样本分别标记。模型返回成功也要独立核对事实，不能用模型自己的答案作验收依据。
+
+代码回归可复用录制、禁用模型或注入受控结果，结论仅限对应逻辑。真实模型复验可以在隔离环境执行，无需创建生产收费轮次。涉及生产系统或新模型服务时仍按已有授权范围执行。
 
 ### 模型回答
 

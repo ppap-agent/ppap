@@ -39,11 +39,17 @@ def offline() -> bool:
 def configured_model_access() -> ModelResolver | None:
     """Live corpus calls use the platform models exactly as production does, one per use.
 
-    Text reads PPAP_MODEL_TEXT_*, vision PPAP_MODEL_VISION_*,
-    coding PPAP_MODEL_CODING_* or the text model. Without a text or vision key there is no
-    live model and recordings answer every call.
+    Live requires explicit text and vision routes. Replay can use partial
+    configuration on a miss, or just recordings when neither key is set.
     """
-    if not (os.environ.get("PPAP_MODEL_TEXT_API_KEY", "").strip() or os.environ.get("PPAP_MODEL_VISION_API_KEY", "").strip()):
+    if mode() == LIVE:
+        # A run can reach only one route. Check both before accepting any sample.
+        for purpose in ("TEXT", "VISION"):
+            for field in ("BASE_URL", "MODEL", "API_KEY"):
+                name = f"PPAP_MODEL_{purpose}_{field}"
+                if not os.environ.get(name, "").strip():
+                    raise ValueError(f"Live corpus evaluation requires {name}")
+    elif not (os.environ.get("PPAP_MODEL_TEXT_API_KEY", "").strip() or os.environ.get("PPAP_MODEL_VISION_API_KEY", "").strip()):
         return None
     return platform_model_access
 

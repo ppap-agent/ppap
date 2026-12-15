@@ -61,8 +61,6 @@ def model_replay(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
     if mode() == LIVE:
         if strict_offline:
             pytest.fail("Live corpus evaluation conflicts with PPAP_CORPUS_OFFLINE=1")
-        if access is None:
-            pytest.fail("Live corpus evaluation requires a complete explicit test model configuration")
         with model_access_scope(access):
             yield None
         return
