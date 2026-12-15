@@ -850,13 +850,33 @@ class ClauseProof(Artifact):
                 return False
             return all(sources_cover(existing_sources, inner) for inner in gap.sources)
 
-        gaps = (point.gap for point in info.data.get("outcomes", ()) if isinstance(point, Undetermined) and isinstance(point.gap, UnreadGap) and not covered(point.gap))
+        outcomes = tuple(info.data.get("outcomes", ()))
+        gaps = (point.gap for point in outcomes if isinstance(point, Undetermined) and isinstance(point.gap, UnreadGap) and not covered(point.gap))
         unread = tuple(dict.fromkeys((*existing, *gaps)))
-        return scope if unread == existing else scope.model_copy(update={"unread": unread})
+        added = len(unread) - len(existing)
+        if not added:
+            return scope
+        updates: dict[str, Any] = {"unread": unread}
+        if scope.checked > 0 and scope.total - scope.checked < len(unread):
+            if outcomes and all(isinstance(point, Undetermined) for point in outcomes):
+                updates["checked"] = 0
+            elif scope.total >= len(unread):
+                updates["checked"] = scope.total - len(unread)
+            else:
+                updates["checked"] = max(0, scope.checked - added)
+        return scope.model_copy(update=updates)
 
     def with_unread_points(self, outcomes: tuple[PointOutcome, ...]) -> Self:
         """A failed transcription can invalidate a previously observed point and its coverage."""
-        return self.model_validate({**dict(self), "outcomes": outcomes})
+        data = dict(self)
+        if self.scope is not None:
+            prior_unread = sum(isinstance(point, Undetermined) for point in self.outcomes)
+            next_unread = sum(isinstance(point, Undetermined) for point in outcomes)
+            if outcomes and all(isinstance(point, Undetermined) for point in outcomes):
+                data["scope"] = self.scope.model_copy(update={"checked": 0})
+            elif next_unread > prior_unread and self.scope.checked > 0:
+                data["scope"] = self.scope.model_copy(update={"checked": max(0, self.scope.checked - (next_unread - prior_unread))})
+        return self.model_validate({**data, "outcomes": outcomes})
 
     @property
     def status(self) -> Literal["PASS", "NG", "UNABLE", "NA", "ERR"]:

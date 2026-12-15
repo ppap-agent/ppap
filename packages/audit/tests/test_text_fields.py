@@ -141,3 +141,49 @@ def test_an_oversized_cell_does_not_hide_the_next_field(monkeypatch):
     monkeypatch.setattr(ai, "run_json", respond)
     with bind_runtime(SimpleNamespace(allow_model_tools=True)):
         assert _studies(["长" * 6001, "已审核通过"]) == {("conclusion", "已审核通过"): "accept"}
+
+
+def test_whitespace_equivalent_cells_deduplicate_and_partial_batch_timeout_isolates_unknowns(monkeypatch):
+    from audit.engine.rule_engine import Decision, ReadAbort
+
+    calls = []
+
+    def respond(task, *, prompt, **kwargs):
+        fields = json.loads(prompt)
+        calls.append(fields)
+        if any("第18项" in v for v in fields.values()):
+            raise ai.AIError("timeout", "timed out")
+        return SimpleNamespace(output={k: {"state": "accept"} for k in fields})
+
+    monkeypatch.setattr(ai, "run_json", respond)
+    # 2 whitespace variants of item 0 + 34 other distinct items -> 35 unique items across 3 batches of <=16; batch 2 times out!
+    raw_texts = ["客户有条件\n已批准通过", "客户有条件  已批准通过", *[f"第{i}项 研究结论" for i in range(1, 35)]]
+    initial = ClauseExecution("MSA:2", None)
+    token = active_clause.set(initial)
+    try:
+        with bind_runtime(SimpleNamespace(allow_model_tools=True)):
+            observed = _studies(raw_texts)
+        # Whitespace variants sent only once, both mapped in result.
+        sent_values = [v for batch in calls for v in batch.values()]
+        assert sent_values.count("客户有条件\n已批准通过") == 1 and "客户有条件  已批准通过" not in sent_values
+        assert observed[("conclusion", "客户有条件\n已批准通过")] == "accept"
+        assert observed[("conclusion", "客户有条件  已批准通过")] == "accept"
+        # Batch 1 and Batch 3 succeeded; Batch 2 (containing 第18项) timed out and stayed isolated as omitted/unknown!
+        assert ("conclusion", "第1项 研究结论") in observed
+        assert ("conclusion", "第34项 研究结论") in observed
+        assert ("conclusion", "第18项 研究结论") not in observed
+        # Deterministic host replay without model access produces the exact same partial map!
+        receipts = FrozenObservations(tuple(initial.text_readings), ())
+        active_clause.set(ClauseExecution("MSA:2", None, supplied=receipts))
+        assert _studies(raw_texts) == observed
+    finally:
+        active_clause.reset(token)
+
+    # By contrast, a non-timeout provider error when zero batches succeed still surfaces as ERR.
+    def broken(task, *, prompt, **kwargs):
+        raise ai.AIError("provider_status", "gateway 502")
+
+    monkeypatch.setattr(ai, "run_json", broken)
+    with bind_runtime(SimpleNamespace(allow_model_tools=True)), pytest.raises(ReadAbort) as exc_info:
+        _studies(["需要模型判读的复杂结论A", "需要模型判读的复杂结论B"])
+    assert exc_info.value.decision == Decision.ERR

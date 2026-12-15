@@ -964,3 +964,26 @@ def test_from_points_counts_only_determined_outcomes_as_checked():
     with_unread = ClauseProof.from_points((Undetermined(gap=unread), Met(witnesses=(source,))), (source,))
     assert with_unread.scope is not None and not with_unread.scope.is_complete and with_unread.scope.unread == (unread,)
     assert proof_result_fields(with_unread, source_format="xlsx", clause_id="SCL:1")["scope"] == {"total": 2, "checked": 1, "unknown": 1}
+
+
+def test_unread_outcomes_and_invalidated_transcriptions_project_into_scope_checked_counts():
+    from audit.contracts import proof_result_fields
+
+    s1 = cell("A", address="A1")
+    s2 = cell("B", address="A2")
+    unread = UnreadGap(point_id="u2", scope_label="第二格", reason="转写不一致", sources=(s2,))
+
+    # Direct construction with naive checked=total decrements checked for uncovered unread outcomes.
+    direct = ClauseProof(outcomes=(Met(witnesses=(s1,)), Undetermined(gap=unread)), scope=ReadScope(total=2, checked=2, searched_sources=(s1, s2)))
+    assert direct.scope is not None and (direct.scope.total, direct.scope.checked, direct.scope.unread) == (2, 1, (unread,))
+    assert proof_result_fields(direct, source_format="xlsx")["scope"] == {"total": 2, "checked": 1, "unknown": 1}
+
+    all_unread = ClauseProof(outcomes=(Undetermined(gap=unread),), scope=ReadScope(total=3, checked=3, searched_sources=(s1, s2)))
+    assert all_unread.scope is not None and (all_unread.scope.total, all_unread.scope.checked) == (3, 0)
+
+    # Downgrading a Met point via with_unread_points invalidates its checked coverage count too.
+    initial = ClauseProof.from_points((Met(witnesses=(s1,)), Met(witnesses=(s2,))), (s1, s2))
+    assert initial.scope is not None and initial.scope.is_complete
+    downgraded = initial.with_unread_points((Met(witnesses=(s1,)), Undetermined(gap=unread)))
+    assert downgraded.scope is not None and not downgraded.scope.is_complete
+    assert proof_result_fields(downgraded, source_format="xlsx")["scope"] == {"total": 2, "checked": 1, "unknown": 1}

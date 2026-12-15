@@ -218,11 +218,13 @@ def table_proof(
     observed = tuple(outcomes)
     chosen = distinct_points(pending_outcomes(observed)) or (table_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。"),)
     sources = read.searched_sources()
-    count = len(observed) or len(chosen)
+    items = observed or chosen
+    count = len(items)
+    checked = sum(not isinstance(item, Undetermined) for item in items)
     return ClauseProof(
         outcomes=chosen,
         notes=tuple(dict.fromkeys(note.strip() for note in notes if note and note.strip())),
-        scope=ReadScope(total=count, checked=count, searched_sources=sources),
+        scope=ReadScope(total=count, checked=checked, searched_sources=sources),
         fact_questions=tuple(question for question in questions if question is not None),
         relation_checks=relation_checks,
     )

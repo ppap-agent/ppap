@@ -79,6 +79,8 @@ def read_facts(task: str, *, sources: dict[str, str] | str, instructions: str, r
     except AIError as exc:
         if exc.code == "invalid_output":
             raise ReadAbort(Decision.UNABLE, "原文读取结果未满足约定，未核实证据。") from None
+        if exc.code in {"timeout", "request_timeout"}:
+            raise ReadAbort(Decision.ERR, "原文读取请求超时。") from None
         raise ReadAbort(Decision.ERR, "原文读取请求失败。") from None
 
 
@@ -118,6 +120,15 @@ class _IndependentCells(ModelObservation):
 _Cell = tuple[str, str]
 
 
+_CELL_BATCH_LIMIT = 16
+_CELL_BATCH_SECONDS = 45
+_CELL_MAX_WORKERS = 4
+
+
+def _canonical_cell_key(cell: _Cell) -> tuple[str, str]:
+    return cell[0], " ".join(cell[1].split())
+
+
 def _cell_batches(cells: Mapping[_Cell, type[CellState]]) -> Iterator[dict[str, _Cell]]:
     batch: dict[str, _Cell] = {}
     size = 1
@@ -126,7 +137,7 @@ def _cell_batches(cells: Mapping[_Cell, type[CellState]]) -> Iterator[dict[str, 
         key = f"{role}:{i}"
         # Count one JSON member with its separator, leaving field content intact.
         length = len(json.dumps({key: text}, ensure_ascii=False, separators=(",", ":"))) - 1
-        if batch and (len(batch) == 20 or size + length > _MAX_PROMPT):
+        if batch and (len(batch) == _CELL_BATCH_LIMIT or size + length > _MAX_PROMPT):
             yield batch
             batch, size = {}, 1
         batch[key] = cell
@@ -137,32 +148,70 @@ def _cell_batches(cells: Mapping[_Cell, type[CellState]]) -> Iterator[dict[str, 
 
 def read_cells(task: str, cells: Mapping[_Cell, type[CellState]], *, instructions: str) -> dict[_Cell, str]:
     """Classify independent cells only. Never split one cell or join a record across requests."""
+    representatives: dict[tuple[str, str], _Cell] = {}
+    unique_cells: dict[_Cell, type[CellState]] = {}
+    fanout: dict[_Cell, list[_Cell]] = {}
+    for cell, kind in cells.items():
+        canon = _canonical_cell_key(cell)
+        rep = representatives.get(canon)
+        if rep is None or unique_cells[rep] is not kind:
+            if rep is None:
+                representatives[canon] = cell
+            unique_cells[cell] = kind
+            fanout[cell] = [cell]
+        else:
+            fanout[rep].append(cell)
 
-    def read(batch: dict[str, _Cell]) -> dict[_Cell, str]:
+    run = active_clause.get()
+    is_replay = run is not None and run.supplied is not None
+
+    def read(batch: dict[str, _Cell]) -> tuple[dict[_Cell, str], ReadAbort | None]:
+        if not is_replay and (left := clause_seconds_left()) is not None and left < MIN_READ_SECONDS + AFTER_READ_SECONDS:
+            return {}, ReadAbort(Decision.ERR, "本条剩余时间不足以完成一次原文读取，未发起读取。")
         try:
-            fields: dict[str, Any] = {key: (cells[cell], ...) for key, cell in batch.items()}
+            fields: dict[str, Any] = {key: (unique_cells[cell], ...) for key, cell in batch.items()}
             facts = read_facts(
                 task,
                 sources={key: cell[1] for key, cell in batch.items()},
                 result=create_model("CellObservations", __base__=_IndependentCells, **fields),
                 instructions=instructions + "每个键代表一个独立字段。阅读全文，包括否定和限定。按原键仅返回该字段的状态，不复制原文。",
-                max_tokens=6000,
-                seconds=120,
+                max_tokens=4800,
+                seconds=_CELL_BATCH_SECONDS,
             )
         except ReadAbort as exc:
-            if exc.decision != Decision.UNABLE:
-                raise
-            return {}
-        return {cell: state for key, cell in batch.items() if (state := getattr(facts, key).state) != "unknown"}
+            if exc.decision == Decision.UNABLE:
+                return {}, None
+            return {}, exc
+        observed: dict[_Cell, str] = {}
+        for key, rep in batch.items():
+            if (state := getattr(facts, key).state) != "unknown":
+                for alias in fanout[rep]:
+                    observed[alias] = state
+        return observed, None
 
-    batches = list(_cell_batches(cells))
-    run = active_clause.get()
-    if len(batches) < 2 or run is None or run.supplied is not None or not getattr(get_runtime(), "allow_model_tools", False):
-        return {cell: value for batch in batches for cell, value in read(batch).items()}
+    batches = list(_cell_batches(unique_cells))
+    if not batches:
+        return {}
+    if len(batches) < 2 or run is None or is_replay or not getattr(get_runtime(), "allow_model_tools", False):
+        known: dict[_Cell, str] = {}
+        errors: list[ReadAbort] = []
+        succeeded = 0
+        for batch in batches:
+            part, err = read(batch)
+            if err is None:
+                succeeded += 1
+                known.update(part)
+            else:
+                errors.append(err)
+        if errors and succeeded == 0 and not all("超时" in e.message or "剩余时间不足" in e.message for e in errors):
+            raise errors[0]
+        return known
 
-    # Collect independent service calls in source order. The verifier consumes the same spans serially.
+    # Collect independent service calls in source order with bounded concurrency and per-batch timeout isolation.
     known = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    errors = []
+    succeeded = 0
+    with ThreadPoolExecutor(max_workers=_CELL_MAX_WORKERS) as pool:
         pending = []
         for batch in batches:
             context = copy_context()
@@ -170,6 +219,13 @@ def read_cells(task: str, cells: Mapping[_Cell, type[CellState]], *, instruction
             context.run(active_clause.set, child)
             pending.append((pool.submit(context.run, read, batch), child))
         for future, child in pending:
-            known.update(future.result())
-            run.text_readings.extend(child.text_readings)
+            part, err = future.result()
+            if err is None:
+                succeeded += 1
+                known.update(part)
+                run.text_readings.extend(child.text_readings)
+            else:
+                errors.append(err)
+    if errors and succeeded == 0 and not all("超时" in e.message or "剩余时间不足" in e.message for e in errors):
+        raise errors[0]
     return known
