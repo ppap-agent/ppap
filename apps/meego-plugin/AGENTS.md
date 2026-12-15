@@ -14,7 +14,7 @@
 
 ### 从任务到交付
 
-- 开工前用项目 [product-design-loop](../../.agents/skills/product-design-loop/SKILL.md)核对完整路径。用 `ui-component-selection` 选择仍需插件承接的交互。外部行为有变化时用 `live-story-review` 审查 [Story](README.md#5-验收)，到 `accepted` 后开始实现。现网验收脚本按[仓库说明](../../AGENTS.md)审核。
+- 页面和交互改动前，用 `ronhuafeng-engineering:product-design-loop` 核对完整路径。用 `ui-component-selection` 选择仍需插件承接的交互。外部行为有变化时用 `live-story-review` 审查 [Story](README.md#5-验收)，到 `accepted` 后开始实现。现网验收脚本按[仓库说明](../../AGENTS.md)审核。
 - 列出每个入口支持的具体动作和状态。其内容应帮助用户辨认对象、判断、操作或恢复。把附件、写回和用户输入保留在负责的原生区域。保留审核依据、费用、授权后果及未审范围。
 - 由独立评审者从真实入口重走完整路径，用 `ui-audit` 检查同一候选。比较实际操作数量、理解成本、长内容和故障恢复。显式记录权限、设备或样本缺口。
 
