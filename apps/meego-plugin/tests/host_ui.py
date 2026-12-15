@@ -922,7 +922,8 @@ def test_items_of_another_round_than_the_summary_names_are_not_drawn(browser, di
         page.close()
 
 
-def test_a_refreshed_control_drops_historical_evidence_and_reads_it_again_after_access_returns(browser, dist):
+@pytest.mark.parametrize("field", ["field_trace", "role_owners"])
+def test_a_refreshed_control_drops_historical_evidence_and_reads_it_again_after_access_returns(browser, dist, field):
     page = host_page(browser, 1280)
     try:
         page.clock.install()
@@ -933,7 +934,7 @@ def test_a_refreshed_control_drops_historical_evidence_and_reads_it_again_after_
         expect(items_box(card)).to_be_visible()
         page.clock.run_for(6000)
         case.summary.update(evidence_limited=True, round=None, items_round=None, audit_conclusion=None, can_submit=False)
-        change_field(page, "field_trace")
+        change_field(page, field)
         page.clock.run_for(1000)
         expect(audit_summary(card)).to_contain_text("无法核对")
         expect(card.get_by_text("2-1", exact=True)).to_have_count(0)

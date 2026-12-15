@@ -352,6 +352,7 @@ class MeegoClient:
             "name": str(row.get("name") or ""),
             "files": files,
             "bound_field_keys": present,
+            "watch_field_keys": list(definitions),
             "visible_sources": {(key, str(file["uid"])) for key, values in held.items() for file in values},
             "audit_fields_available": audit_fields_available,
             "others": others,

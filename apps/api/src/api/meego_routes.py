@@ -527,7 +527,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             result = {
                 "configured": seen.settings is not None,
                 "standard": standard.name if standard else None,
-                "watch_field_keys": listed["bound_field_keys"],
+                "watch_field_keys": listed["watch_field_keys"],
                 "report_available": False,
                 "work_item": {"ended": listed["ended"]},
                 "materials": {

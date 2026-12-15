@@ -181,6 +181,7 @@ def test_only_the_selected_node_supplies_files_counts_visibility_and_refresh_key
     assert {f["field_key"] for f in read["others"]} == {"extra"}
     assert read["visible_sources"] == {("field_cp", "inside"), ("extra", "extra-file")}
     assert set(read["bound_field_keys"]) == {"field_cp"}
+    assert set(read["watch_field_keys"]) == {"field_cp", "extra"}
     nodes[1]["fields"] = []
     empty = adapter.work_item_files(OWNER, ITEM, bound, scope=scope)
     assert empty["files"] == [] and not empty["audit_fields_available"]

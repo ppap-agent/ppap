@@ -179,6 +179,10 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
     if (!where || !watch) return;
     let live = true;
     const stops: Off[] = [];
+    // Discard cached evidence on access changes. The host decides what the next read can see.
+    void watch({ watchKeys: [{ key: 'role_owners', type: 'control' }] }, () => {
+      if (live) reopen();
+    }).then(stop => { if (live) stops.push(stop); else stop(); }).catch(() => undefined);
     void (async () => {
       const keys = (JSON.parse(watched) as string[]).map(key => ({ key, type: 'multi_file' }));
       // The host accepts at most ten fields per listener.
@@ -193,7 +197,7 @@ function AuditForm({ context, watch, layout: at = 'web', readerRound, reopen }: 
       live = false;
       stops.forEach(stop => stop());
     };
-  }, [where, watched, watch, soon]);
+  }, [where, watched, watch, soon, reopen]);
 
   const patch = useCallback((change: (summary: Summary) => Summary) => {
     setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: change(previous.summary) } : previous));
