@@ -2507,3 +2507,79 @@ def test_deep_rechecks_applicability_against_the_frozen_drawing(tmp_path, monkey
     assert decision == "corrected"
     assert after["status"] == "NG"
     assert {p.point_id for p in ClauseProof.model_validate(after["proof"]).proof_points()} == {"阀芯外径/名义值", "阀芯外径/上公差", "阀芯外径/下公差"}
+
+
+@pytest.mark.parametrize(("row5_value", "expected_point_ids"), [(None, ["row2", "row5"]), ("2026-05-01", ["row2"])])
+def test_deep_review_symmetrically_closes_unread_checkpoints_on_already_ng_clauses(stage_reads, tmp_path, monkeypatch, row5_value, expected_point_ids):
+    from documents.diagnostic_actions import project_diagnostic_actions
+    from openpyxl import Workbook
+
+    book = Workbook()
+    ws = book.active
+    ws.title = "CP"
+    ws["A1"], ws["B1"] = "工序", "编制日期"
+    ws["A2"], ws["B2"] = "OP10", None
+    ws["A5"], ws["B5"] = "OP20", row5_value
+    buf = io.BytesIO()
+    book.save(buf)
+    book.close()
+
+    rule = "每行编制日期必须填写"
+    from audit.models import EvidenceSource, ExcelCell
+    from audit.proofs import ClauseProof, NonEmptyExpect, ReadScope, TargetCheckpoint, TargetDefect, Undetermined, UnreadGap, Violated
+
+    def check_a(doc, batch, requirement):
+        if doc.file_version_id != "file-a":
+            return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
+        row2_src = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B2"), excerpt="")
+        row5_src = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B5"), excerpt="")
+        defect = TargetDefect(
+            point_id="row2",
+            field="编制日期",
+            source=row2_src,
+            actual="",
+            expect=NonEmptyExpect(),
+            rule_quote=requirement,
+        )
+        gap = UnreadGap(point_id="row5", scope_label="第5行编制日期", reason="第5行待复核", sources=(row5_src,))
+        chk2 = TargetCheckpoint.from_defect(defect)
+        chk5 = TargetCheckpoint(
+            point_id="row5",
+            field="编制日期",
+            file_version_id=doc.file_version_id,
+            source_kind="structure",
+            locator=ExcelCell(sheet="CP", cell="B5"),
+            expect=NonEmptyExpect(),
+            rule_quote=requirement,
+        )
+        return ClauseProof(
+            outcomes=(Violated(defect=defect), Undetermined(gap=gap)),
+            target_checks=(chk2, chk5),
+            scope=ReadScope(total=2, checked=1, unread=(gap,), searched_sources=(row2_src, row5_src)),
+        )
+
+    code = stage_reads(check_a)
+    snapshot, sources, spec, suite = build(target_bytes=buf.getvalue(), checker_code=code, rule_a=rule)
+
+    def review_unread_on_ng(target, rows, stage):
+        reviews = confirm(target, rows, stage)
+        if target == "file-a":
+            assert rows[0]["pending_unread_points"] == ["row5"]
+            prompt_text = (stage / "prompt.txt").read_text() if (stage / "prompt.txt").exists() else ""
+            _ = prompt_text
+            reviews[0].update(
+                decision="corrected",
+                reason="补读第5行编制日期检查点",
+                observations=[{"point_id": "row5", "excerpt": row5_value or ""}],
+            )
+        return reviews
+
+    controlled_pi(monkeypatch, review_unread_on_ng)
+    finding = by_clause(run(tmp_path, snapshot, dict(sources), spec, suite))[("file-a", "A")].model_dump()
+    semantic = finding["locator"]["semantic"]
+    assert finding["status"] == "NG"
+    assert semantic["deep_review"]["decision"] == "corrected"
+    assert semantic["scope"]["checked"] == 2 and semantic["scope"]["total"] == 2
+    assert semantic["scope"].get("unread", []) == []
+    actions = project_diagnostic_actions({"finding": finding, "evidence": semantic["sources"]}, visible_file_ids=set(sources), target_file_version_id="file-a")
+    assert {action["point_id"] for action in actions} == set(expected_point_ids)

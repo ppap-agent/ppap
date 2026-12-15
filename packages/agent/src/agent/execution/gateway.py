@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Protocol, cast
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import UUID, uuid4
 
 from audit.checker_core import MODEL_IDENTITY_KEYS, OPTIONAL_MODEL_IDENTITY_KEYS
@@ -47,6 +47,7 @@ MAX_RECORD = 24 * 1024 * 1024
 RECORD_PATH = "/v1/ppap/model-calls"
 PURPOSE_ORDER: tuple[ModelPurpose, ...] = ("coding", "text", "vision")
 _CALL_ID = re.compile(r"^[0-9a-f]{32}$")
+_TARGET_RESPONSES_PATH = re.compile(r"^/v1/targets/([^/]+)/responses$")
 _DATA_IMAGE = re.compile(r"^data:(image/[A-Za-z0-9.+-]+);base64,(.*)$", re.DOTALL)
 
 
@@ -424,31 +425,46 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
-    def _write_exchange(self, lease: Lease, purpose: ModelPurpose, body: Any, response: Any, usage: Any, code: str, status: int, seconds: float, hidden: tuple[str, ...]) -> None:
+    def _write_exchange(
+        self,
+        lease: Lease,
+        purpose: ModelPurpose,
+        body: Any,
+        response: Any,
+        usage: Any,
+        code: str,
+        status: int,
+        seconds: float,
+        hidden: tuple[str, ...],
+        *,
+        target: str | None = None,
+    ) -> None:
         """Record one request as sent and answered. A record that cannot be built is still counted."""
         log = lease.log
         if log is None:
             return
         images: dict[str, bytes] = {}
         try:
-            record = _redacted(
-                {
-                    "format": FORMAT,
-                    "kind": "responses",
-                    "purpose": purpose,
-                    "model": body.get("model") if isinstance(body, dict) else None,
-                    "identity": lease.answered_by.get(lease.models.get(purpose, "")) or {"model": lease.models.get(purpose, "")},
-                    "request": _without_images(body, images),
-                    "response": response,
-                    "usage": usage if isinstance(usage, dict) else None,
-                    "duration_ms": max(0, round(seconds * 1000)),
-                    "code": code,
-                    "provider_status": status,
-                },
-                hidden,
-            )
+            payload: dict[str, Any] = {
+                "format": FORMAT,
+                "kind": "responses",
+                "purpose": purpose,
+                "model": body.get("model") if isinstance(body, dict) else None,
+                "identity": lease.answered_by.get(lease.models.get(purpose, "")) or {"model": lease.models.get(purpose, "")},
+                "request": _without_images(body, images),
+                "response": response,
+                "usage": usage if isinstance(usage, dict) else None,
+                "duration_ms": max(0, round(seconds * 1000)),
+                "code": code,
+                "provider_status": status,
+            }
+            if target:
+                payload["scope"] = {"stage": "review", "target": target}
+            record = _redacted(payload, hidden)
         except (ValueError, TypeError):
             images, record = {}, {"format": FORMAT, "kind": "responses", "purpose": purpose, "code": code, "record": "unavailable"}
+            if target:
+                record["scope"] = {"stage": "review", "target": target}
         try:
             log.write(record, images, exchange=True)
         except Exception:  # noqa: BLE001 - the log counts its own failures
@@ -476,9 +492,19 @@ class Handler(BaseHTTPRequestHandler):
         provider_usage: Any = None
         provider_key = ""
         grant_token = ""
+        request_target: str | None = None
         succeeded = False
         try:
-            if self.path != "/v1/responses" or self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+            if self.path == "/v1/responses":
+                request_target = None
+            elif target_match := _TARGET_RESPONSES_PATH.fullmatch(self.path):
+                decoded_target = unquote(target_match.group(1))
+                if not decoded_target or len(decoded_target) > 128 or any(ord(ch) < 32 or ch == "/" for ch in decoded_target):
+                    raise ValueError("Unsupported request")
+                request_target = decoded_target
+            else:
+                raise ValueError("Unsupported request")
+            if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
                 raise ValueError("Unsupported request")
             length = int(self.headers["Content-Length"])
             if not 0 < length <= MAX_BODY:
@@ -715,6 +741,7 @@ class Handler(BaseHTTPRequestHandler):
                         provider_status,
                         time.monotonic() - started_at,
                         (grant_token, provider_key),
+                        target=request_target,
                     )
 
 

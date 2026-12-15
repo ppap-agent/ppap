@@ -19,6 +19,31 @@ PY
 - 合并单元格只在左上角有值；引用合并区域内的格子时，宿主按左上角取值。
 - 公式按缓存值比对；没有缓存值就是未知，不能当成空白或已知值。
 - 大表先看表头和行数，再按需要的列扫描全部正文行，不要只看前几行就下结论。
+- 工作簿内嵌图片、组合图形、内嵌 OLE 预览或图表 XML 优先从原件归档直接读取，**严禁对整本工作簿运行无范围的 `libreoffice --convert-to pdf`**：
+
+```sh
+python - <<'PY'
+import zipfile
+from pathlib import Path
+from documents.excel.pictures import xls_pictures, xlsx_pictures
+from documents.excel.visual import render_xlsx_pdf
+
+# 1. 直接提取工作表上的图片、GroupShape、OLE 预览或 VML 图像及 (top, left, bottom, right) 锚点
+for i, (anchor, raw) in enumerate(xlsx_pictures("files/00-示例.xlsx", "工作表名")):
+    print(i, anchor, len(raw or b""))
+    if raw:
+        Path(f"sheet-pic-{i}.bin").write_bytes(raw)
+
+# 2. 直接检查 .xlsx/.xlsm 内的原生图表或绘图 XML（零渲染开销）
+with zipfile.ZipFile("files/00-示例.xlsx") as zf:
+    for name in zf.namelist():
+        if name.startswith(("xl/charts/", "xl/drawings/")):
+            print(name, len(zf.read(name)))
+
+# 3. 确需查看局部单元格与浮动标记的叠放版面时，必须限定单张工作表与最小 cell_range
+pdf_bytes = render_xlsx_pdf(Path("files/00-示例.xlsx").read_bytes(), sheet_name="工作表名", cell_range="A1:H20")
+PY
+```
 
 
 ## PDF

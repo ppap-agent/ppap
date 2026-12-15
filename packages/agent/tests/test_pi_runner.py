@@ -149,3 +149,36 @@ def test_each_run_gets_the_shipped_agents_file_and_skills_read_only(tmp_path):
     assert sorted(path.relative_to(home / "skills") for path in (home / "skills").rglob("*.md")) == shipped
     assert {"ppap-semantic-audit/SKILL.md", "ppap-semantic-audit/references/cross-file.md"} <= {str(path) for path in shipped}
     assert all(not path.stat().st_mode & 0o222 for path in [home / "AGENTS.md", *(home / "skills").rglob("*.md")])
+
+
+def test_pi_timeout_and_missing_terminal_preserve_streamed_turn_and_compaction_usage(tmp_path, guest):
+    import time as time_mod
+
+    events = [
+        {"type": "message_end", "message": {"role": "assistant", "usage": {"input": 10, "output": 5, "cacheRead": 3, "cacheWrite": 0}}},
+        {"type": "tool_execution_start", "toolName": "read", "args": {"path": "rules.json"}},
+        {"type": "compaction_end", "usage": {"input": 4, "output": 1, "cacheRead": 0, "cacheWrite": 2}},
+    ]
+    runner = PiRunner(GRANT)
+    runner.target_id = "file-v1"
+
+    def hanging_start(command, **kwargs):
+        for event in events:
+            kwargs["stdout"].write((json.dumps(event) + "\n").encode())
+        kwargs["stdout"].flush()
+        state = {"alive": True}
+        return SimpleNamespace(
+            returncode=1,
+            poll=lambda: None if state["alive"] else 1,
+            terminate=lambda: state.__setitem__("alive", False),
+            kill=lambda: state.__setitem__("alive", False),
+            wait=lambda timeout=None: 1,
+        )
+
+    now = time_mod.monotonic()
+    with patch("agent.execution.guest_model.subprocess.Popen", side_effect=hanging_start):
+        with pytest.raises(TimeoutError):
+            runner._run(tmp_path, "review", now + 0.02, reasoning_effort="low")
+    config = json.loads((tmp_path / "pi-home/request.json").read_text())
+    assert config["base_url"] == "http://127.0.0.1:12345/v1/targets/file-v1"
+    assert (runner.input_tokens, runner.output_tokens, runner.tool_calls, runner.compactions, runner.usage_known) == (19, 6, 1, 1, False)

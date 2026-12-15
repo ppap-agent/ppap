@@ -170,3 +170,54 @@ test("Without the shipped AGENTS.md the stage fails before any model call", asyn
   assert.equal(run.calls, 0);
   assert.equal(run.code, 1);
 });
+
+test("SIGTERM during an in-flight second turn flushes accumulated usage from completed turns", async (t) => {
+  const work = await mkdtemp(join(tmpdir(), "ppap-pi-sigterm-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  let calls = 0;
+  let secondTurnReached;
+  const secondTurnPromise = new Promise((resolve) => { secondTurnReached = resolve; });
+  const openResponses = [];
+  const server = createServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // Drain body.
+    }
+    calls += 1;
+    if (calls === 1) {
+      respond(response, writeItem, calls);
+      return;
+    }
+    openResponses.push(response);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(`data: ${JSON.stringify({ type: "response.created", response: { id: "resp_2", model: "test-model", output: [], status: "in_progress" } })}\n\n`);
+    secondTurnReached();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const r of openResponses) r.destroy();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  await mkdir(join(work, "home", "skills", "ppap-test-skill"), { recursive: true });
+  await writeFile(join(work, "home", "AGENTS.md"), "PPAP-FIXED-RULES: unknown never becomes PASS.\n");
+  await writeFile(join(work, "home", "skills", "ppap-test-skill", "SKILL.md"), "---\nname: ppap-test-skill\ndescription: Guide.\n---\n\n# Guide\n");
+  await writeFile(join(work, "prompt.txt"), "Write checker.py, then return its completion receipt.");
+  await writeFile(join(work, "request.json"), JSON.stringify({
+    home: join(work, "home"), prompt: join(work, "prompt.txt"), token: "test-grant-secret",
+    base_url: `http://127.0.0.1:${server.address().port}/v1`, model: "test-model", reasoning_effort: "low",
+  }));
+  const child = spawn(runner, [join(work, "request.json")], {
+    cwd: work, env: { PATH: process.env.PATH, HOME: join(work, "home"), PI_OFFLINE: "1", PI_TELEMETRY: "0" },
+  });
+  let stdout = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  await secondTurnPromise;
+  child.kill("SIGTERM");
+  const code = await new Promise((resolve) => child.on("close", resolve));
+  assert.equal(code, 1);
+  const events = stdout.trim().split("\n").map((line) => JSON.parse(line));
+  const result = events.at(-1);
+  assert.equal(result.type, "result");
+  assert.equal(result.stop_reason, "aborted");
+  assert.equal(result.usage_known, false);
+  assert.deepEqual(result.usage, { input_tokens: 13, output_tokens: 5 });
+});

@@ -28,10 +28,12 @@ from audit.proofs import (
     BlockedGap,
     BoundObligation,
     ClauseProof,
+    ConflictDefect,
     ImageReading,
     RuleGap,
     TableHeader,
     TargetDefect,
+    UnreadGap,
 )
 from audit.tools.survey import InterruptedSurvey
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -412,19 +414,32 @@ def _patched_proof(baseline: ClauseProof, patches: Sequence[Mapping[str, Any]]) 
         raise ValueError(message or "point_evidence_not_supported") from exc
 
 
-def _protected_reason(finding: Mapping[str, Any]) -> str | None:
+def _unread_point_ids(proof: ClauseProof) -> set[str]:
+    return {p.point_id for p in proof.proof_points() if isinstance(p, UnreadGap)} | {g.point_id for g in (proof.scope.unread if proof.scope else ())}
+
+
+def _protected_reason(finding: Mapping[str, Any], observations: Sequence[ScalarObservation | PairObservation] = ()) -> str | None:
+    if any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")):
+        return "unresolved_obligations"
     if (raw_proof := finding.get("proof")) is not None:
         try:
             proof = ClauseProof.model_validate(raw_proof)
         except ValidationError:
             return "independent_points_require_scoped_review"
         points = proof.proof_points()
-        if len(points) >= 2:
-            return "independent_points_require_scoped_review"
         if any(isinstance(point, (RuleGap, BlockedGap)) for point in points):
             return "unresolved_obligations"
-    if any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")):
-        return "unresolved_obligations"
+        if len(points) >= 2:
+            registered = {c.point_id for c in proof.required_target_checks()} | {c.point_id for c in proof.relation_checks}
+            for point in points:
+                if isinstance(point, ConflictDefect):
+                    registered.add(point.point_id)
+            obs_ids = {obs.point_id for obs in observations}
+            if not obs_ids or not (obs_ids <= registered):
+                return "independent_points_require_scoped_review"
+            defect_ids = {p.point_id for p in points if not isinstance(p, (UnreadGap, RuleGap, BlockedGap))}
+            if (obs_ids & defect_ids) and not (defect_ids <= obs_ids):
+                return "independent_points_require_scoped_review"
     return None
 
 
@@ -587,12 +602,13 @@ def check_review(
                 raise ValueError("unexpected_point_edit")
             if not item.observations or finding.get("proof") is None:
                 raise ValueError("observations_missing")
-            if reason := _protected_reason(finding):
+            if reason := _protected_reason(finding, item.observations):
                 raise ValueError(reason)
             baseline = ClauseProof.model_validate(finding["proof"])
             proof = review_observations(baseline, item.observations, reader)
             proposed_status = proof.status
-            if proposed_status == finding["status"]:
+            closed_unread = bool(_unread_point_ids(baseline) - _unread_point_ids(proof)) or (baseline.scope is not None and proof.scope is not None and proof.scope.checked > baseline.scope.checked)
+            if proposed_status == finding["status"] and not closed_unread:
                 raise ValueError("point_edit_required")
             checked = ProofChecker.check_evidence(
                 proof,
@@ -655,7 +671,8 @@ def stage_review(
     (stage / "files.json").write_text(json.dumps(listed, ensure_ascii=False, indent=1), encoding="utf-8")
     (stage / "rules.json").write_text(json.dumps({"rules": rules["rules"].get("rules", []), "appendix": rules["appendix"]}, ensure_ascii=False, indent=1), encoding="utf-8")
     snapshot_digest = snapshot.input_digest
-    (stage / "program-results.json").write_text(json.dumps([_program_view(clause, finding, snapshot_digest) for clause, finding in program.items()], ensure_ascii=False, indent=1), encoding="utf-8")
+    views = [_program_view(clause, finding, snapshot_digest) for clause, finding in program.items()]
+    (stage / "program-results.json").write_text(json.dumps(views, ensure_ascii=False, indent=1), encoding="utf-8")
     target_entry = next(item for item in listed if item["file_version_id"] == target.file_version_id)
     lines = [
         "本次任务：深度复核。按 AGENTS.md 逐条复核程序结论，结果写入 execution.json。",
@@ -663,6 +680,12 @@ def stage_review(
         "输入：files.json（同批全部文件与路径）、rules.json（本次冻结条款与已确认附录）、program-results.json（程序对每条的结论、证据、诊断）。",
         f"program-results.json 共 {len(program)} 条，execution.json 的 reviews 必须恰好覆盖这些 clause_id，每条一项。",
     ]
+    ng_with_unread = [row["clause_id"] for row in views if row.get("status") == "NG" and row.get("pending_unread_points")]
+    if ng_with_unread:
+        lines.append(
+            f"注意：以下条款虽已判 NG，但仍含未读子义务（pending_unread_points）：{', '.join(ng_with_unread)}。"
+            "请一并核查其中已登记的未读检查点（observations）或遗漏的 Excel 明细表（discovery），在保留已证实缺陷的同时闭合剩余子项。"
+        )
     if feedback:
         lines.append("上一次提交没有通过宿主校验：" + feedback + "。请修正后重新写入完整的 execution.json。")
     return "\n".join(lines)
@@ -673,12 +696,18 @@ def _program_view(clause: str, finding: Mapping[str, Any], snapshot_digest: str)
     view = {"clause_id": clause, **{key: finding[key] for key in keep if finding.get(key) not in (None, "", [], {})}}
     if (raw_proof := finding.get("proof")) is not None:
         with_receipt = False
+        unread_ids: list[str] = []
         try:
-            with_receipt = bool(ClauseProof.model_validate(raw_proof).proof_points())
+            parsed_proof = ClauseProof.model_validate(raw_proof)
+            points = parsed_proof.proof_points()
+            with_receipt = bool(points)
+            unread_ids = list(dict.fromkeys([p.point_id for p in points if isinstance(p, UnreadGap)] + [g.point_id for g in (parsed_proof.scope.unread if parsed_proof.scope else ())]))
         except ValidationError:
             with_receipt = False
         if with_receipt:
             view["base_receipt"] = _receipt(finding, snapshot_digest)
+        if unread_ids and finding.get("status") == "NG":
+            view["pending_unread_points"] = unread_ids
     return view
 
 
@@ -774,9 +803,12 @@ def _inspect_originals(
             elif kind == "table":
                 proof = reader.inspect(target.file_version_id, plan, rule, baseline)
             else:
+                from documents.model_calls import model_call_scope
+
                 with (
                     runner.grant.access_scope(),
                     runner.grant.record_calls(),
+                    model_call_scope(stage="review", target=target.file_version_id, clause=clause),
                     closing(CheckerRuntime(allow_model_tools=True, vision_wait=reader.vision_wait)) as runtime,
                     bind_runtime(runtime),
                     bind_clause_deadline(deadline - time.monotonic()),
@@ -828,8 +860,10 @@ def _review_target(
     if not program:
         return {"state": "degraded", "reason": "deep_input_missing"}
     began = time.monotonic()
-    # Live steps name the file they belong to.
+    # Live steps and gateway requests name the file they belong to.
     runner = runner_for(target.file_version_id)
+    if hasattr(runner, "target_id") and not getattr(runner, "target_id", None):
+        runner.target_id = target.file_version_id
     deadline = began + review_seconds
     feedback: str | None = None
     state: dict[str, Any] = {"state": "degraded", "reason": "deep_review_failed"}
@@ -862,7 +896,12 @@ def _review_target(
         except Exception as exc:
             state = {"state": "degraded", "reason": "deep_review_failed", "detail": type(exc).__name__}
             break
-    state["usage"] = {"seconds": round(time.monotonic() - began, 1), "input_tokens": runner.input_tokens, "output_tokens": runner.output_tokens}
+    state["usage"] = {
+        "seconds": round(time.monotonic() - began, 1),
+        "input_tokens": runner.input_tokens,
+        "output_tokens": runner.output_tokens,
+        "usage_known": getattr(runner, "usage_known", True),
+    }
     return state
 
 

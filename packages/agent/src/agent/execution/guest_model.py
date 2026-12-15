@@ -12,7 +12,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from audit.models import Artifact
 from pydantic import BaseModel, Field
@@ -212,12 +212,33 @@ def pi_logs(work: Path) -> Path:
 class PiRunner(ModelRunner):
     # Where live steps go while Pi runs (deep review only); None sends none.
     activity: Path | None = None
-    # The file being reviewed, so each file shows its own steps.
+    # The file being reviewed, so each file shows its own steps and attributes gateway calls.
     activity_target: str | None = None
+    target_id: str | None = None
     # The round's documents as steps name them; steps name nothing else.
     activity_originals: frozenset[str] | None = None
 
     """Fixed Pi SDK process with the same artifact and execution-grant contract."""
+
+    def _accumulate_stream_usage(self, events: list[dict[str, Any]]) -> None:
+        """Recover observed token and tool counts from completed turns when a run is interrupted before a terminal receipt."""
+        self.usage_known = False
+        for event in events:
+            usage: Any = None
+            kind = event.get("type")
+            if kind == "tool_execution_start":
+                self.tool_calls += 1
+            elif kind == "compaction_end":
+                self.compactions += 1
+                usage = event.get("usage")
+            elif kind == "message_end" and isinstance(event.get("message"), dict):
+                usage = event["message"].get("usage")
+            if isinstance(usage, dict):
+                parts = [usage.get("input"), usage.get("output"), usage.get("cacheRead", 0), usage.get("cacheWrite", 0)]
+                if all(type(v) is int and v >= 0 for v in parts):
+                    inp, out, cr, cw = cast(list[int], parts)
+                    self.input_tokens += inp + cr + cw
+                    self.output_tokens += out
 
     def _run(self, work: Path, prompt: str, deadline: float, *, reasoning_effort: ReasoningEffort) -> dict[str, Any]:
         if time.monotonic() >= deadline:
@@ -227,10 +248,12 @@ class PiRunner(ModelRunner):
         home.mkdir(mode=0o700)
         install_deep_agent(home)
         (work / "prompt.txt").write_text(prompt, encoding="utf-8")
+        scoped_target = self.target_id or self.activity_target
+        scoped_base_url = f"{self.grant.base_url.rstrip('/')}/targets/{quote(scoped_target, safe='')}" if scoped_target else self.grant.base_url
         config = {
             "home": str(home),
             "prompt": str(work / "prompt.txt"),
-            "base_url": self.grant.base_url,
+            "base_url": scoped_base_url,
             "token": self.grant.token,
             "model": self.grant.model,
             "reasoning_effort": reasoning_effort,
@@ -253,6 +276,7 @@ class PiRunner(ModelRunner):
             env["PYTHONPATH"] = pythonpath
         logs = pi_logs(work)
         logs.mkdir(parents=True, mode=0o700)
+        poll_error: BaseException | None = None
         with (logs / "stdout.jsonl").open("xb") as stdout, (logs / "stderr.log").open("xb") as stderr:
             separate_session = os.environ.get("PPAP_GUEST_ISOLATION") != "container-only"
             process = subprocess.Popen(
@@ -268,15 +292,29 @@ class PiRunner(ModelRunner):
                 while True:
                     finished = process.poll() is not None
                     if not finished and time.monotonic() >= deadline:
-                        raise TimeoutError("Model stage deadline exceeded")
+                        poll_error = TimeoutError("Model stage deadline exceeded")
+                        break
                     if stdout.tell() > 16 * 1024 * 1024 or stderr.tell() > 1024 * 1024:
-                        raise ModelProtocolError("Model log limit exceeded", stop_reason="log_limit")
+                        poll_error = ModelProtocolError("Model log limit exceeded", stop_reason="log_limit")
+                        break
                     if relay is not None:
                         relay.pump()
                     if finished:
                         break
                     time.sleep(0.05)
             finally:
+                if process.poll() is None:
+                    if separate_session:
+                        try:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    elif hasattr(process, "terminate"):
+                        process.terminate()
+                    try:
+                        process.wait(timeout=0.5)
+                    except (subprocess.TimeoutExpired, TypeError):
+                        pass
                 if separate_session:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
@@ -286,6 +324,37 @@ class PiRunner(ModelRunner):
                     process.kill()
                 process.wait()
         terminal = None
+        stream_events: list[dict[str, Any]] = []
+        if poll_error is not None:
+            raw_path = logs / "stdout.jsonl"
+            with raw_path.open("rb") as handle:
+                output = handle.read(16 * 1024 * 1024)
+            for line in output.split(b"\n"):
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    if event.get("type") == "result" and terminal is None:
+                        terminal = event
+                    else:
+                        stream_events.append(event)
+            if terminal is not None:
+                usage = terminal.get("usage")
+                counts = [usage.get(name) if isinstance(usage, dict) else None for name in ("input_tokens", "output_tokens")]
+                if all(type(value) is int and value >= 0 for value in counts):
+                    self.input_tokens += cast(int, counts[0])
+                    self.output_tokens += cast(int, counts[1])
+                self.usage_known = False
+                for name in ("tool_calls", "completed_tool_calls", "compactions"):
+                    value = terminal.get(name)
+                    if type(value) is int and value >= 0:
+                        setattr(self, name, getattr(self, name) + value)
+            else:
+                self._accumulate_stream_usage(stream_events)
+            raise poll_error
         try:
             output = read_regular(logs, ("stdout.jsonl",), 16 * 1024 * 1024)
         except ValueError:
@@ -297,18 +366,24 @@ class PiRunner(ModelRunner):
                 event = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
             except ValueError:
                 raise ModelProtocolError("Invalid Pi event") from None
-            if isinstance(event, dict) and event.get("type") == "result":
-                if terminal is not None:
-                    raise ModelProtocolError("Duplicate terminal model result")
-                terminal = event
+            if isinstance(event, dict):
+                if event.get("type") == "result":
+                    if terminal is not None:
+                        raise ModelProtocolError("Duplicate terminal model result")
+                    terminal = event
+                else:
+                    stream_events.append(event)
         if terminal is None:
+            self._accumulate_stream_usage(stream_events)
             raise ModelProtocolError(f"Missing terminal model result (exit {process.returncode})", stop_reason="missing_terminal")
-        # Usage and tool counts are observations. Missing counts never reject a stage.
+        # Usage and tool counts are observations. Preserve valid partial counts even when usage_known is False.
         usage = terminal.get("usage")
         counts = [usage.get(name) if isinstance(usage, dict) else None for name in ("input_tokens", "output_tokens")]
-        if terminal.get("usage_known") is not False and all(type(value) is int and value >= 0 for value in counts):
+        if all(type(value) is int and value >= 0 for value in counts):
             self.input_tokens += cast(int, counts[0])
             self.output_tokens += cast(int, counts[1])
+            if terminal.get("usage_known") is False:
+                self.usage_known = False
         else:
             self.usage_known = False
         for name in ("tool_calls", "completed_tool_calls", "compactions"):

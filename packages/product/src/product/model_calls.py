@@ -101,7 +101,8 @@ class RoundCallLog:
                         raise ValueError("unknown_model_call")
                     self.received_calls.add(call_id)
                 self.sequence += 1
-                own = {"scope": dict(self.scope)} if exchange else {"provider_requests": self.seen_calls[call_id]}
+                record_scope = {str(k): str(v) for k, v in record["scope"].items() if v} if isinstance(record.get("scope"), Mapping) else {}
+                own = {"scope": {**self.scope, **record_scope}} if exchange else {"provider_requests": self.seen_calls[call_id]}
                 stored = {**record, **own, **self.identity, "sequence": self.sequence}
                 body = json.dumps(stored, ensure_ascii=False, sort_keys=True).encode()
                 size = len(body) + sum(len(image) for image in images.values())

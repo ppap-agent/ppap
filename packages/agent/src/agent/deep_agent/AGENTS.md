@@ -16,9 +16,9 @@
 2. 先从原件独立列出适用表、页、对象和可能的豁免，再与程序实际引用范围核对。对 PASS 查遗漏对象或反例，对 NG 查豁免和替代条件，对 NA 查触发条件或遗漏的同批文件。条文指定第一张表时不能扩到全部表。
 3. 对可疑的条款到原件核对。常见的程序错误：表头别名或位置不同、合并单元格、续页或另一张表、读错列、把未读到当成不存在、ERR/UNABLE 其实能读到、PASS 只检查了一部分行。读取方法见技能参考 `references/review-reading.md`。
 4. 跨文件条款：按零件号、版本在 `files.json` 中找同批关联文件，只读比对所需的表、列和程序引用的位置，不要把关联文件全文读入；比较的含义见 `references/cross-file.md`，表格结构见 `references/table-reading.md`。
-5. 图片、签章、手写签名等视觉事实：用读取工具直接查看图片文件；PDF 页需要看图时先渲染成 PNG。Excel 等原件里嵌入的 EMF/WMF 图（例如「受控」章、特性符号）不能直接查看；有 `libreoffice` 命令时，先转成 PNG 再看：`libreoffice --headless -env:UserInstallation=file://$PWD/lo --convert-to png --outdir 输出目录 图片.emf`。扫描 PDF（页没有文字层）保持 UNABLE，不要靠看图订正。
+5. 图片、签章、手写签名等视觉事实：用读取工具直接查看图片文件；PDF 页需要看图时先渲染成 PNG。对 `.xlsx`/`.xlsm`/`.xls` 工作簿，优先读取原生 OOXML 图表/绘图结构并用 `documents.excel.pictures.xlsx_pictures` / `xls_pictures` 提取内嵌图片、组合图形和 OLE 预览字节；严禁对整本工作簿直接运行无范围的 `libreoffice --convert-to pdf`（整本转换极慢且会导致整份复核超时作废），确需局部版面图时只能调用 `documents.excel.visual.render_xlsx_pdf` 限定单张工作表与单元格范围。单张嵌入的 EMF/WMF 矢量图不能直接查看时，将单张 `.emf`/`.wmf` 转成 PNG 再看：`libreoffice --headless -env:UserInstallation=file://$PWD/lo --convert-to png --outdir 输出目录 图片.emf`。扫描 PDF（页没有文字层）保持 UNABLE，不要靠看图订正。
 
-时间很紧：每份文件只有几分钟，到时还没写好 `execution.json`，这份的复核全部作废、保留程序结论。先处理可疑的条款（ERR、UNABLE、证据为空、诊断有警告、说明与原件不符），再快速核对其余条款；每条想清楚后简短下结论，不要反复推敲。
+时间很紧：每份文件只有几分钟，到时还没写好 `execution.json`，这份的复核全部作废、保留程序结论。先处理可疑与未闭合的条款（ERR、UNABLE、已判 NG 但仍含 `pending_unread_points` / `unread_gap` 未读子义务或遗漏明细表的条款、证据为空、诊断有警告、说明与原件不符），再快速核对其余条款；对已判 NG 且含未读检查点的条款，在保留既有已证实缺陷的同时，用 `observations`（针对未读检查点）或 `discovery`（针对遗漏 Excel 明细表）闭合剩余子项，使供应商一次拿齐全部问题。每条想清楚后简短下结论，不要反复推敲。
 
 ## 判定
 

@@ -55,6 +55,39 @@ let turns = 0, toolCalls = 0, completedToolCalls = 0, compactions = 0;
 let usageKnown = true;
 let lastMessage: AssistantMessage | undefined;
 let session: AgentSession | undefined;
+let emittedResult = false;
+const emitResult = (payload: Record<string, unknown>): void => {
+  if (emittedResult) return;
+  emittedResult = true;
+  emit({ type: "result", ...payload });
+};
+const handleTermination = (): void => {
+  try {
+    const abortable = session as unknown as { abort?: () => unknown } | undefined;
+    void abortable?.abort?.();
+  } catch {
+    // Best-effort abort before flushing observed usage.
+  }
+  emitResult({
+    subtype: "error",
+    is_error: true,
+    stop_reason: "aborted",
+    usage_known: false,
+    num_turns: turns,
+    usage,
+    tool_calls: toolCalls,
+    completed_tool_calls: completedToolCalls,
+    compactions,
+  });
+  try {
+    session?.dispose();
+  } catch {
+    // Ignore disposal errors during termination.
+  }
+  process.exit(1);
+};
+process.once("SIGTERM", handleTermination);
+process.once("SIGINT", handleTermination);
 const recordUsage = (value: TokenUsage | undefined): void => {
   // Pi separates cached input from uncached input. Provider input includes both.
   const counts = [value?.input, value?.output, value?.cacheRead, value?.cacheWrite];
@@ -148,6 +181,7 @@ try {
       compactions += 1;
       const result = event.result as { usage?: TokenUsage };
       recordUsage(result.usage);
+      emit({ type: "compaction_end", usage: withoutCost(result.usage) });
     }
   });
   await session.prompt(readFileSync(config.prompt, "utf8"));
@@ -156,17 +190,19 @@ try {
   const reason = final?.stopReason;
   const success = reason === "stop";
   const failure = reason === "length" || reason === "aborted" || reason === "error" ? reason : "missing_final";
-  emit({ type: "result", subtype: success ? "success" : "error", is_error: !success,
+  emitResult({ subtype: success ? "success" : "error", is_error: !success,
     stop_reason: success ? "end_turn" : failure, usage_known: usageKnown,
     result: success ? final?.content.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n") : undefined,
     num_turns: turns, usage, tool_calls: toolCalls, completed_tool_calls: completedToolCalls, compactions });
   process.exitCode = success ? 0 : 1;
 } catch {
   // Raw SDK errors can include headers, provider responses, or credentials.
-  emit({ type: "result", subtype: "error", is_error: true, stop_reason: "sdk_exception",
+  emitResult({ subtype: "error", is_error: true, stop_reason: "sdk_exception",
     usage_known: usageKnown, num_turns: turns, usage,
     tool_calls: toolCalls, completed_tool_calls: completedToolCalls, compactions });
   process.exitCode = 1;
 } finally {
+  process.off("SIGTERM", handleTermination);
+  process.off("SIGINT", handleTermination);
   session?.dispose();
 }
