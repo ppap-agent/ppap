@@ -163,7 +163,7 @@ def unfinished(conn, plugin: str, project: str) -> dict:
     submissions = conn.execute(
         """SELECT count(*) FROM product.meego_submissions s
            WHERE s.plugin_id = %s AND split_part(s.object_ref, '/', 1) = %s
-             AND (s.state = 'waiting' OR (s.state = 'accepted' AND EXISTS (
+             AND (s.state IN ('preparing', 'waiting') OR (s.state = 'accepted' AND EXISTS (
                    SELECT 1 FROM product.audit_rounds r WHERE r.id = s.round_id AND r.execution IN ('queued', 'running'))))""",
         (plugin, project),
     ).fetchone()[0]

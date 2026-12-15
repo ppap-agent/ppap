@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from product.feishu import UserTokens
 from product.identity import SESSION_COOKIE
 from product.meego import MeegoClient
-from product.meego_spaces import Author, SpaceError, register
+from product.meego_spaces import Author, Registration, SpaceError, record_removal, register, registrations
 from product.settings import MeegoConfigurationInstallation, Settings
 
 PLUGIN = "MII_TEST"
@@ -444,6 +444,36 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
         assert configured.status_code == 200, configured.text
         assert configured.json()["output_catalog"] == [] and host.scope_reads == [{"work_item_type_key": "story"}]
         assert project_reads == [["A"], ["A"]] and set(host.code_tokens) == {"c-token"}
+
+
+def test_closing_an_enterprise_refuses_its_plugin_and_open_sessions_until_it_is_opened_again(auth_store_factory):
+    """O11: the plugin follows the admission list the service has loaded. Closed, opening the plugin says the enterprise
+    is not admitted and a session already open is refused at its next request; opened again, the plugin works."""
+    host = FieldDefinitionHost()
+    host.plugin_token = "c-token"
+    settings = registered(host, CUSTOMER_PLUGIN, current_tenant_allowlist=host.enterprise)
+    store = auth_store_factory(settings)
+    put_space(store, host, CUSTOMER_PLUGIN)
+    session = "/integrations/meego/session"
+    auth = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN}
+    with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        entered = client.post(session, json=auth)
+        assert entered.status_code == 200, entered.text
+        open_session = {"Authorization": "Bearer " + entered.json()["token"]}
+        assert client.get(ITEM + "/summary", headers=open_session).status_code == 200
+
+        # Closed: the list now names another enterprise only.
+        settings.current_tenant_allowlist = "another-feishu-enterprise"
+        refused = client.post(session, json=auth)
+        assert (refused.status_code, refused.json()["error"]) == (403, "meego_tenant_not_allowed")
+        shown = client.get(ITEM + "/summary", headers=open_session)
+        assert shown.status_code in (401, 403) and "submission_basis" not in shown.json()
+
+        # Opened again: opening the plugin gives a session that reads the work item.
+        settings.current_tenant_allowlist = f"another-feishu-enterprise,{host.enterprise}"
+        again = client.post(session, json=auth)
+        assert again.status_code == 200, again.text
+        assert client.get(ITEM + "/summary", headers={"Authorization": "Bearer " + again.json()["token"]}).status_code == 200
 
 
 def form_fields(host: FieldDefinitionHost) -> None:
@@ -933,6 +963,154 @@ def test_only_registered_spaces_admit_and_a_moved_registration_rebuilds_the_memb
             (host.user_key,),
         ).fetchall()
     assert bindings == [(host.enterprise, False), (moved, True)]
+
+
+class RegisteredSpace(NativeSpace):
+    """A NativeSpace the back office registers and disables. Feishu Project also says which enterprise the tenant
+    belongs to and where the plugin is installed, as a registration made in the back office checks on each use."""
+
+    def route(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/open_api/commercial/tenant":
+            tenant = {"tenant_key": self.host.tenant, "tenant_key_lark": self.host.enterprise, "tenant_name": "供应商项目"}
+            return httpx.Response(200, json={"data": {"tenant": tenant}})
+        if request.url.path == "/open_api/tenant/projects/install/list":
+            return httpx.Response(200, json={"data": {"tenant_key": self.host.tenant, "project_key_list": ["A"]}})
+        return super().route(request)
+
+    def operator(self) -> str:
+        """A back-office operator signed in on the web just now: their session."""
+        principal, raw = feishu_login(self.api, self.host.enterprise, "operator")
+        self.api.settings.platform_operators = f"{principal.tenant_key}:{principal.subject}"
+        return raw
+
+    def disable(self, operator: str) -> httpx.Response:
+        self.client.cookies.set(SESSION_COOKIE, operator)
+        try:
+            return self.client.post("/ops/meego-spaces/disable", json={"plugin_id": CUSTOMER_PLUGIN, "project_key": "A"})
+        finally:
+            self.client.cookies.clear()
+
+    def uninstall(self) -> None:
+        """Feishu Project says the plugin is gone from the space."""
+        record_removal(self.api, CUSTOMER_PLUGIN, Registration(project_key="A", meego_tenant_key=self.host.tenant, ppap_tenant_key=self.host.enterprise))
+
+    def register_again(self) -> None:
+        space = MeegoConfigurationInstallation(meego_tenant_key=self.host.tenant, project_key="A", ppap_tenant_key=self.host.enterprise)
+        register(self.api, CUSTOMER_PLUGIN, space, Author("运营人员", self.host.enterprise, "ou_operator"), project_name=None, tenant_name=None)
+
+    def served(self) -> list[str]:
+        return [space.project_key for space in registrations(self.api, CUSTOMER_PLUGIN)]
+
+    def space_changes(self) -> list[str]:
+        with self.seed._conn() as conn:
+            return [row[0] for row in conn.execute("SELECT action FROM product.meego_space_changes WHERE plugin_id = %s ORDER BY id", (CUSTOMER_PLUGIN,)).fetchall()]
+
+    def finish_round(self) -> None:
+        audit = self.worker.claim_job("test-worker")
+        assert audit is not None and audit.kind == "audit"
+        assert self.worker.complete_job(audit, "test-worker", {"findings": [], "coverage": {}}, "succeeded")
+        while (report := self.worker.claim_job("test-worker")) is not None:
+            assert self.worker.complete_job(report, "test-worker", {"error": "report_pdf_failed"}, "failed")
+
+
+def test_a_space_with_unfinished_work_or_an_approval_in_force_is_not_disabled_until_they_end(auth_store_factory, monkeypatch):
+    """O10: disabling is refused while a submission waits or its round runs, a writeback is still to be written or an
+    approval is in force; the refusal counts each for the page, and the registration stays as it was. Once all have
+    ended the space is disabled, with one record."""
+    with RegisteredSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 2000}) as space:
+        client = space.client
+        operator = space.operator()
+
+        def refused() -> dict:
+            answer = space.disable(operator)
+            assert (answer.status_code, answer.json()["error"]) == (409, "space_work_unfinished"), answer.text
+            assert space.served() == ["A"] and space.space_changes() == []
+            return {kind: answer.json()[kind] for kind in ("submissions", "writebacks", "approvals")}
+
+        supplier = space.enter(space.supplier_key)
+        space.configure()
+        admin = space.enter(space.admin_key)
+        assert space.submit(supplier).status_code == 202
+        space.prepare()
+        left = refused()
+        assert (left["submissions"], left["approvals"]) == (1, 0)
+
+        space.acting(space.admin_key)
+        approved = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_points": 10000}, headers=admin)
+        assert approved.status_code == 201, approved.text
+        left = refused()
+        assert (left["submissions"], left["approvals"]) == (1, 1)
+
+        # The round ends and the approval is withdrawn; what the round writes to the work item is not written yet.
+        space.finish_round()
+        assert client.delete(APPROVALS + "/" + approved.json()["approval"]["id"], headers=admin).status_code == 204
+        left = refused()
+        assert (left["submissions"], left["approvals"]) == (0, 0) and left["writebacks"] >= 1
+
+        space.write_all()
+        assert space.disable(operator).json() == {"disabled": True}
+        assert space.served() == [] and space.space_changes() == ["disabled"]
+
+
+def test_a_space_whose_submission_is_still_being_prepared_is_not_disabled(auth_store_factory, monkeypatch):
+    """O10: a submission the server is still preparing is not finished either."""
+    with RegisteredSpace(auth_store_factory, monkeypatch) as space:
+        operator = space.operator()
+        supplier = space.enter(space.supplier_key)
+        space.configure()
+        assert space.submit(supplier).status_code == 202
+        answer = space.disable(operator)
+        assert (answer.status_code, answer.json().get("error"), answer.json().get("submissions")) == (409, "space_work_unfinished", 1), answer.text
+        assert space.served() == ["A"] and space.space_changes() == []
+
+
+def test_a_space_left_with_an_approval_in_force_is_not_registered_again_until_it_is_withdrawn(auth_store_factory, monkeypatch):
+    """O10: a registration starts afresh and never revives an earlier approval: while one is left in force, registering
+    the space again is refused and the space stays unregistered."""
+    with RegisteredSpace(auth_store_factory, monkeypatch) as space:
+        space.configure()
+        admin = space.enter(space.admin_key)
+        assert space.client.post(APPROVALS, json={"scope": "space"}, headers=admin).status_code == 201
+        space.uninstall()
+        with pytest.raises(SpaceError) as refused:
+            space.register_again()
+        assert refused.value.code == "prior_approvals_present"
+        assert space.served() == [] and space.space_changes() == ["uninstalled"]
+        with space.seed._conn() as conn:
+            conn.execute("UPDATE product.meego_approvals SET withdrawn_at = now(), withdrawn_by = approved_by WHERE withdrawn_at IS NULL")
+        space.register_again()
+        assert space.served() == ["A"] and space.space_changes() == ["uninstalled", "registered"]
+
+
+def test_a_registration_serves_only_sessions_and_submissions_from_its_start(auth_store_factory, monkeypatch):
+    """O10: a space registered again starts then. A plugin session opened before cannot use it, and the person opens the
+    plugin again however long ago they first did; a submission made before is never accepted under it, one made after is."""
+    with RegisteredSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 2000}) as space:
+        client = space.client
+        before = space.enter(space.supplier_key)
+        space.configure()
+        earlier = str(uuid.uuid4())
+        assert space.submit(before, earlier).status_code == 202
+        space.prepare()
+        assert space.submission(earlier)[0] == "waiting"
+
+        space.uninstall()
+        space.register_again()
+        space.acting(space.supplier_key)
+        refused = client.get(ITEM + "/summary", headers=before)
+        assert refused.status_code in (401, 403) and "submission_basis" not in refused.json()
+        after = space.enter(space.supplier_key)
+        assert client.get(ITEM + "/summary", headers=after).status_code == 200
+
+        admin = space.enter(space.admin_key)
+        approved = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_points": 10000}, headers=admin)
+        assert approved.status_code == 201, approved.text
+        assert space.submission(earlier)[0] != "accepted" and space.charged() == (0, [])
+
+        later = str(uuid.uuid4())
+        assert space.submit(after, later).status_code == 202
+        space.prepare()
+        assert space.submission(later)[0] == "accepted" and space.charged()[0] == 1
 
 
 def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_from_ppap_points(auth_store_factory, monkeypatch):

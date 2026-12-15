@@ -175,7 +175,7 @@ class OpsTenants:
         """What closing an enterprise would end: its accepted work, Feishu Project submissions and writebacks, notices."""
         if tenant_id is None:
             return {"work": 0, "submissions": 0, "writebacks": 0, "notifications": 0}
-        submissions = conn.execute("SELECT count(*) FROM product.meego_submissions WHERE tenant_id = %s AND state = 'waiting'", (tenant_id,)).fetchone()[0]
+        submissions = conn.execute("SELECT count(*) FROM product.meego_submissions WHERE tenant_id = %s AND state IN ('preparing', 'waiting')", (tenant_id,)).fetchone()[0]
         jobs = dict(
             conn.execute(
                 "SELECT kind, count(*) FROM engine.jobs WHERE tenant_id = %s AND kind IN ('meego_writeback', 'feishu_notification') AND status IN ('queued', 'leased') GROUP BY kind",

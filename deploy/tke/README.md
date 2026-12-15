@@ -75,7 +75,7 @@ is needed. Only preview caches are ephemeral; originals remain in PPAP storage.
 
 - **推送前**：在本机跑受影响范围的 CI 等效测试，通过再推：`python3 -m scripts.ci_shards integration`（需要 Docker），`distributions --shard <n>`，以及相关单元测试。本地 API 测试用的开发数据库要先起来。
 - **构建**：`deploy/tke/build-current.py <完整 SHA>` 在云效流水线构建，本机只是发起和等待（细节见下文「构建镜像」）。并发由云效自己排队；中断后用 `--run-id` 续读原运行，不盲目重发。构建期间不改 `deploy/tke/current.yaml`。改 `pyproject.toml` 或 `uv.lock` 会让依赖基础层失效、要求先重建基础层，非依赖改动不要碰这两个文件。
-- **部署**（ppap-test，整套一起）：执行环境摘要改变时，先满足[发布门禁](#执行环境切换的发布门禁)。有新迁移时先更新 ConfigMap `ppap-current-migrations` 并重跑 Job `ppap-current-init-db`，读回 `product.schema_migrations`；再按下文「更新镜像或应用清单」先写入并核对本次规则与检查程序，再切换 Deployment；提交 `current.yaml` 的镜像版本。部署只带引导项、发布信息和回滚兼容项：引导项里的个人标识和密钥只放根目录 `.env`，按 key 同步到 Secret `ppap-current`，容器只按 key 引用，不进 git；其余配置在 `/ops` 修改，不随部署变化。
+- **部署**（ppap-test，整套一起）：执行环境摘要改变时，先满足[发布门禁](#执行环境切换的发布门禁)，用命令暂停受理，部署完再用命令恢复。有新迁移时先更新 ConfigMap `ppap-current-migrations` 并重跑 Job `ppap-current-init-db`，读回 `product.schema_migrations`；再按下文「更新镜像或应用清单」先写入并核对本次规则与检查程序，再切换 Deployment；提交 `current.yaml` 的镜像版本。部署只带引导项、发布信息和回滚兼容项：引导项里的个人标识和密钥只放根目录 `.env`，按 key 同步到 Secret `ppap-current`，容器只按 key 引用，不进 git；其余配置在 `/ops` 修改，不随部署变化。
 - **线上验证**：用真实客户端走真实路径，读回页面上看得到的结果；授权页和签字类提议的网页在内置浏览器里点。会改动真实客户数据、且无法撤回的步骤（如关闭真实问卷、往里加卡片），改在单独的测试版本上验证，并告诉产品负责人留下了哪些测试数据。扣点数的操作先说明点数；能用预检、报价、结果读取验证的，不发起新审核。
 
 ### 执行环境切换的发布门禁
@@ -87,6 +87,21 @@ Worker 会核对轮次冻结的执行环境摘要；应用提交、检查运行�
 3. 历史执行环境或新发布件读回不一致，就不恢复受理。不要改写历史冻结记录。
 
 只改后台配置里的模型、端点或推理强度时，后台替你执行第 1 步：先在「配置」里暂停受理，未处理完的审核和文件检查归零（运营后台「进行中」逐项列出）、各实例加载了当前修订后才能保存改动，各实例加载了新修订后才能恢复受理。
+
+发布时第 1 步用 API 容器里的命令执行，不经运营后台和浏览器。它和后台的「暂停受理」「恢复受理」写的是同一项配置、过同一道门禁，修订的修改人记为「部署」；每次输出一行 JSON（修订号、是否暂停、未处理完的项数、报告中的实例数、还没加载当前修订的实例数），条件满足时退出码为 0：
+
+```sh
+# 暂停受理，至多等 60 分钟，直到已受理的工作归零、各实例都加载了暂停的修订
+kubectl -n ppap-test exec deploy/ppap-current-api -c api -- python -m product.intake pause --wait 60
+# 部署完成后恢复受理：各实例都加载了当前修订才写，至多等 10 分钟
+kubectl -n ppap-test exec deploy/ppap-current-api -c api -- python -m product.intake resume --wait 10
+# 只读当前状态
+kubectl -n ppap-test exec deploy/ppap-current-api -c api -- python -m product.intake status
+```
+
+`pause` 等满仍没归零时退出码为 1，受理保持暂停：看运营后台「进行中」或 `status`，决定继续等还是恢复，不要强行部署。`resume` 只解除发布自己设的暂停：受理是在后台暂停的（`paused_by_someone_else`，输出里有暂停的人），发布不动它，由暂停的人恢复；`resume` 被拒（`instances_not_current`）时不写；期间有人写了别的修订（`config_revision_conflict`）时先读 `status` 再决定。
+
+运行中的版本还没有这个命令时（例如回滚到更早的版本后再上线），先执行迁移，再在运行中的 API 容器里用 `product.runtime_config.write` 写一份只把 `PPAP_INTAKE_PAUSED` 改为 `true` 的修订，修改人 `("部署", None, None)`；部署后用新版本的 `resume` 恢复。
 
 ### 部署命令
 

@@ -403,6 +403,77 @@ def test_a_model_switch_waits_for_paused_intake_no_open_work_and_current_instanc
     assert put({"PPAP_INTAKE_PAUSED": "false"}).json()["revision"]["id"] == 4
 
 
+def test_a_release_pauses_and_resumes_intake_from_the_command_line_under_the_back_offices_gate(ops):
+    from product import intake
+
+    client, sign_in, put, store, settings, _ = ops
+    with connect(settings, "migrator") as conn:
+        rc.report(conn, "api-1", "api", 1, datetime.now(timezone.utc), None)
+        job = str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO engine.jobs (id, tenant_id, kind, payload, status) VALUES (%s, %s, 'analysis', %s, 'queued')",
+            (job, store.principal_for_fixture("alice").tenant_id, '{"model_identity": {}}'),
+        )
+    with connect(settings, "api") as conn:
+        # Paused at once; held only once drained: the accepted job and the instance still on revision 1 keep it waiting.
+        held, answer = intake.run(conn, "pause", 0)
+        assert (held, answer) == (False, {"written": True, "revision": 2, "paused": True, "unfinished": 1, "instances": 1, "behind": 1})
+        assert rc.intake_paused(conn)
+        assert intake.run(conn, "pause", 0)[1]["written"] is False
+    with connect(settings, "migrator") as conn:
+        conn.execute("UPDATE engine.jobs SET status = 'succeeded' WHERE id = %s", (job,))
+        rc.report(conn, "api-1", "api", 2, datetime.now(timezone.utc), None)
+    with connect(settings, "api") as conn:
+        assert intake.run(conn, "pause", 1, poll_seconds=0.01) == (True, {"written": False, "revision": 2, "paused": True, "unfinished": 0, "instances": 1, "behind": 0})
+    with connect(settings, "migrator") as conn:
+        rc.report(conn, "api-1", "api", 1, datetime.now(timezone.utc), None)
+    with connect(settings, "api") as conn:
+        # Resuming waits for every instance, as in the back office; refused, nothing is written.
+        held, answer = intake.run(conn, "resume", 0)
+        assert (held, answer["error"], answer["behind"], answer["revision"], answer["paused"]) == (False, "instances_not_current", 1, 2, True)
+    with connect(settings, "migrator") as conn:
+        rc.report(conn, "api-1", "api", 2, datetime.now(timezone.utc), None)
+    with connect(settings, "api") as conn:
+        # Open again; the instance loads the resuming revision at its next check.
+        assert intake.run(conn, "resume", 0) == (True, {"written": True, "revision": 3, "paused": False, "unfinished": 0, "instances": 1, "behind": 1})
+        assert not rc.intake_paused(conn)
+    # The change log names the release as the author, apart from the first imported revision.
+    sign_in("alice")
+    entries = {row["revision"]: row for row in client.get("/ops/changes").json()["entries"] if row["kind"] == "config"}
+    assert [(entries[n]["author"], entries[n]["imported"]) for n in (3, 2)] == [(rc.DEPLOYED_BY, False)] * 2
+    assert entries[1]["imported"] is True
+    # A pause an operator set in the back office is theirs to lift: a release leaves it, and its own pause writes nothing.
+    assert put({"PPAP_INTAKE_PAUSED": "true"}).json()["revision"]["id"] == 4
+    with connect(settings, "migrator") as conn:
+        rc.report(conn, "api-1", "api", 4, datetime.now(timezone.utc), None)
+    with connect(settings, "api") as conn:
+        assert intake.run(conn, "pause", 0)[1]["written"] is False
+        held, answer = intake.run(conn, "resume", 0)
+        assert (held, answer["error"], answer["paused_by"], answer["revision"], answer["paused"]) == (False, "paused_by_someone_else", "alice", 4, True)
+
+
+def test_a_release_stops_waiting_for_the_drain_once_someone_resumes_intake(ops):
+    from product import intake
+
+    _, sign_in, put, store, settings, _ = ops
+    with connect(settings, "migrator") as conn:
+        conn.execute(
+            "INSERT INTO engine.jobs (id, tenant_id, kind, payload, status) VALUES (%s, %s, 'analysis', %s, 'queued')",
+            (str(uuid.uuid4()), store.principal_for_fixture("alice").tenant_id, '{"model_identity": {}}'),
+        )
+    sign_in("alice")
+    waits = []
+
+    def resumed_meanwhile(_seconds):
+        # While the release waits for the queued job, an operator resumes intake in the back office.
+        waits.append(put({"PPAP_INTAKE_PAUSED": "false"}).json()["revision"]["id"])
+
+    with connect(settings, "api") as conn, patch("product.intake.time.sleep", resumed_meanwhile):
+        held, answer = intake.run(conn, "pause", 600)
+    # The release paused in revision 2; the answer is the state it found: the operator's revision 3, intake open.
+    assert (held, answer["written"], answer["revision"], answer["paused"], waits) == (False, True, 3, False, [3])
+
+
 def test_removing_a_whitelisted_endpoint_waits_for_the_switch_gate(ops):
     _, sign_in, put, _, _, _ = ops
     sign_in("alice")

@@ -1,6 +1,5 @@
 """Runner of the /ops live acceptance O13 (apps/web/README.md「运营后台验收」): the operator checks the saved platform
-models on 配置页「模型」 once. The enterprise's own model is checked inside O9 (tenant_model.py), with this file's
-snippets and judgement. Not part of CI; the owner approves the run. The check calls each model once and charges no
+models on 配置页「模型」 once. Not part of CI; the owner approves the run. The check calls each model once and charges no
 points; it writes nothing, so there is nothing to clean up after it (出错收尾).
 
 The operator's sign-in stays in the browser. This runner reads the cluster only to see which build runs (`get`) and
@@ -74,7 +73,7 @@ PLATFORM = {"scope": 'section[aria-label="平台模型"]', "button": "检查平�
 WRITE_ONLY = re.compile(r"/ops/config/(plugins|revert)|/ops/meego-spaces/disable|/ops/tenant-models/.+|/ops/config/model-check")
 NAMES = ("given", "result")
 
-# ---- the snippets, shared with O9 ------------------------------------------------------------------------------------
+# ---- the snippets ----------------------------------------------------------------------------------------------------
 
 # Reads with the page's own fetch as it was before any wrapping, and the back office's paths as kept: no query, an
 # enterprise key in the path written {own} (the signed-in person's enterprise) or {other}. `install` starts the
@@ -168,8 +167,7 @@ _GIVEN = (
 })())"""
 )
 
-# The click, once per page: the reads before it, the recorder (O13: the one `given` started in this page; O9: started
-# here), how many check requests the page made before (from the resource timing since it loaded; not known once the
+# The click, once per page: the reads before it, the recorder `given` started in this page, how many check requests the page made before (from the resource timing since it loaded; not known once the
 # buffer had filled), then one click of the button. A timer gives up 3 minutes after the click when nothing showed. It
 # answers at once; `result` waits for the outcome.
 _CLICK = (
@@ -177,7 +175,7 @@ _CLICK = (
     + _BASE
     + r"""
   if (window.__opsModelCheck?.clicked) return {clicked: false, why: 'clicked_already'}
-  if (__NEED_GIVEN__ && !window.__opsModelCheck) return {clicked: false, why: 'no_given_in_this_page'}
+  if (!window.__opsModelCheck) return {clicked: false, why: 'no_given_in_this_page'}
   const original = window.__opsModelCheck?.original || window.fetch.bind(window), api = await base(original), read = reader(original, api)
   const me = await read('/me'), state = install(original, api, keyed(api, ownOf(me)))
   state.before = await Promise.all(__BEFORE__.map(read))
@@ -226,29 +224,29 @@ _RESULT = (
 )
 
 
-def _fill(template: str, place: dict, need_given: bool = False, **lists: tuple[str, ...]) -> str:
+def _fill(template: str, place: dict, **lists: tuple[str, ...]) -> str:
     out = template
     for name, value in (("SCOPE", place["scope"]), ("RESULT", place["result"]), ("BUTTON", place["button"]), ("CHECK", place["check"])):
         out = out.replace(f"__{name}__", json.dumps(value, ensure_ascii=False))
     for name, value in lists.items():
         out = out.replace(f"__{name.upper()}__", json.dumps(list(value)))
-    return out.replace("__LIMIT__", str(LIMIT_MS)).replace("__NEED_GIVEN__", "true" if need_given else "false")
+    return out.replace("__LIMIT__", str(LIMIT_MS))
 
 
 def given_snippet(place: dict, reads: tuple[str, ...]) -> str:
     return _fill(_GIVEN, place, reads=reads)
 
 
-def click_snippet(place: dict, before: tuple[str, ...], need_given: bool = False) -> str:
-    """The click; with `need_given` only in the page where `given_snippet` started the recorder."""
-    return _fill(_CLICK, place, need_given, before=before)
+def click_snippet(place: dict, before: tuple[str, ...]) -> str:
+    """The click, only in the page where `given_snippet` started the recorder."""
+    return _fill(_CLICK, place, before=before)
 
 
 def result_snippet(place: dict, after: tuple[str, ...]) -> str:
     return _fill(_RESULT, place, after=after)
 
 
-# ---- judging a check, shared with O9 ---------------------------------------------------------------------------------
+# ---- judging a check ----------------------------------------------------------------------------------------------------
 
 
 def _minute(moment: datetime) -> str:
@@ -472,7 +470,7 @@ def _given(meta: dict, page: dict) -> dict:
         "contract_tests_pass": meta["contract_tests_pass"] is True,
         "started_on_tested_release": _deployed(meta["identity"]),
         # 运营人员本人已用网页登录: /me names a person of an enterprise (the own enterprise is the one the page's sign-in
-        # belongs to, as in tenant_model.py and entries.py), and the back office answers them (it refuses anyone else).
+        # belongs to, as in entries.py), and the back office answers them (it refuses anyone else).
         "operator_of_own_enterprise": _person(page) is not None and config is not None,
         "text_and_vision_set": None if config is None else bool(config.get("revision")) and all((items.get(name) or {}).get("set") is True for name in REQUIRED),
         "no_result_shown": page.get("result_shown") is False,
@@ -510,7 +508,7 @@ def snippet(run: Path, step: str) -> None:
     if (run / "click.json").exists():
         sys.exit("the click was given once already: a check is never clicked twice")
     _write(run / "click.json", {"given_at": time.time()})
-    print(click_snippet(PLATFORM, READS, need_given=True))
+    print(click_snippet(PLATFORM, READS))
 
 
 def _on_page(data: dict) -> bool:

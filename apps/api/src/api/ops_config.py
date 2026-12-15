@@ -569,16 +569,8 @@ class OpsConfig:
         return set()
 
     def _gate(self, conn, before: rc.Revision, values: dict, switching: bool) -> JSONResponse | None:
-        behind = sum(1 for row in rc.loads(conn) if row["reporting"] and row["revision"] != before.id)
-        unfinished = rc.unfinished_work(conn)
-        paused_before = before.values.get(rc.INTAKE_PAUSED) == "true"
-        paused_after = values.get(rc.INTAKE_PAUSED) == "true"
-        if switching:
-            if not (paused_before and paused_after) or unfinished or behind:
-                return _refuse("execution_switch_not_ready", 409, paused=paused_before, unfinished=unfinished, behind=behind)
-        elif paused_before and not paused_after and behind:
-            return _refuse("instances_not_current", 409, behind=behind)
-        return None
+        refused = rc.intake_gate(conn, before, values, switching)
+        return None if refused is None else _refuse(refused.pop("error"), 409, **refused)
 
     def check_models(self) -> JSONResponse:
         """The platform models of the current revision, each use called once; nothing is written or kept (#421)."""

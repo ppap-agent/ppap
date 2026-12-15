@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import os
+import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -120,9 +121,13 @@ def ops(auth_store_factory):
                 client.cookies.set(SESSION_COOKIE, raw)
             return raw
 
-        def put(values=None, secrets=None, confirm=()) -> httpx.Response:
+        def put(values=None, secrets=None, confirm=(), revert_to: int | None = None) -> httpx.Response:
+            """A change saved, or a revert to `revert_to`, then loaded by the running process as its next check does."""
             base = client.get("/ops/config").json()["revision"]["id"]
-            saved = client.put("/ops/config", json={"base_revision": base, "values": values or {}, "secrets": secrets or {}, "confirm_secrets": list(confirm)})
+            if revert_to is not None:
+                saved = client.post("/ops/config/revert", json={"base_revision": base, "target_revision": revert_to})
+            else:
+                saved = client.put("/ops/config", json={"base_revision": base, "values": values or {}, "secrets": secrets or {}, "confirm_secrets": list(confirm)})
             runtime.poll()
             return saved
 
@@ -198,6 +203,60 @@ def test_closing_an_enterprise_ends_its_sessions_and_its_refused_sign_ins_wait_f
     assert "isolated-dev-b" not in rows and rows["isolated-dev-a"] == {"admitted": True, "quota_points": 20000, "own_model": False, "spaces": 0}
     assert put({rc.ALLOWLIST: "isolated-dev-a,isolated-dev-b"}).status_code == 200
     assert client.get("/ops/usage").json()["access_requests"] == []
+
+
+def _submission(conn, principal, state: str, work_item: str) -> None:
+    """A Feishu Project submission of the enterprise, being prepared or waiting for approval with its task."""
+    draft = None
+    if state != "preparing":
+        draft = str(uuid.uuid4())
+        conn.execute("INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s, %s, 'audit_draft')", (draft, principal.tenant_id))
+        conn.execute(
+            """INSERT INTO product.audit_drafts (id, tenant_id, created_by, status, task_fingerprint, task_day, task_sequence, customer_preference)
+               VALUES (%s, %s, %s, 'accepted', %s, current_date, %s, 'UAES')""",
+            (draft, principal.tenant_id, principal.user_id, draft, 900 + int(work_item.rsplit("/", 1)[1])),
+        )
+    conn.execute(
+        """INSERT INTO product.meego_submissions (id, tenant_id, draft_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref,
+             input_revision, confirmation_basis_digest, target_count, state)
+           VALUES (%s, %s, %s, %s, %s, 't_b', 'member', %s, %s, %s, %s, %s)""",
+        (str(uuid.uuid4()), principal.tenant_id, draft, principal.user_id, PLUGIN, work_item, draft and 1, draft and "digest", draft and 1, state),
+    )
+
+
+def _job(conn, principal, kind: str, status: str) -> None:
+    conn.execute("INSERT INTO engine.jobs (id, tenant_id, kind, payload, status) VALUES (%s, %s, %s, '{}', %s)", (str(uuid.uuid4()), principal.tenant_id, kind, status))
+
+
+def test_before_closing_an_enterprise_its_page_counts_the_work_closing_would_end(ops):
+    """O11: the enterprise page lists what closing would end, counted for that enterprise alone: its accepted work not
+    finished, its Feishu Project submissions being prepared or waiting for approval, writebacks and notices still to go."""
+    client, sign_in, _, store, settings, _ = ops
+    alice, carol = store.principal_for_fixture("alice"), store.principal_for_fixture("carol")
+    with connect(settings, "migrator") as conn:
+        running = str(uuid.uuid4())
+        conn.execute("INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s, %s, 'audit_round')", (running, carol.tenant_id))
+        conn.execute(
+            """INSERT INTO product.audit_rounds (id, tenant_id, created_by, idempotency_key, request_fingerprint, execution)
+               VALUES (%s, %s, %s, %s, 'ops-unfinished', 'running')""",
+            (running, carol.tenant_id, carol.user_id, running),
+        )
+        _submission(conn, carol, "preparing", "A/story/1")
+        _submission(conn, carol, "waiting", "A/story/2")
+        _job(conn, carol, "meego_writeback", "queued")
+        _job(conn, carol, "feishu_notification", "queued")
+        # What has ended is not counted.
+        _job(conn, carol, "meego_writeback", "succeeded")
+        _job(conn, carol, "feishu_notification", "succeeded")
+        # Another enterprise's work is its own.
+        _submission(conn, alice, "waiting", "A/story/3")
+        _job(conn, alice, "feishu_notification", "queued")
+    sign_in("alice")
+    found = {key: TypeAdapter(OpsTenantSettings).validate_python(client.get(f"/ops/tenants/{key}").json())["unfinished"] for key in ("isolated-dev-a", "isolated-dev-b")}
+    assert found == {
+        "isolated-dev-b": {"work": 1, "submissions": 2, "writebacks": 1, "notifications": 1},
+        "isolated-dev-a": {"work": 0, "submissions": 1, "writebacks": 0, "notifications": 1},
+    }
 
 
 def test_a_revert_keeps_what_only_a_rollback_reads(ops):
@@ -475,10 +534,18 @@ def test_an_operator_registers_a_space_found_through_whoever_opened_the_plugin_a
     timeline = TypeAdapter(OpsChanges).validate_python(client.get("/ops/changes", params={"tenant": "isolated-dev-b"}).json())
     spaces = [(entry["action"], entry["author"], entry["project_name"], entry["work_item_type_names"]) for entry in timeline["entries"] if entry["kind"] == "space"]
     assert spaces == [("disabled", "alice", "乙方空间A", None), ("registered", "alice", "乙方空间A", {"story": "需求"})]
+    # A disabled space is offered for registration again.
+    offered = {space["project_key"]: space for space in client.get("/ops/tenants/isolated-dev-b/meego-candidates").json()["spaces"]}
+    assert (offered["A"]["admin_found"], offered["A"]["prior_approvals"]) == (True, False)
 
     # A closed enterprise cannot be given a space.
     assert put({rc.ALLOWLIST: "isolated-dev-a"}).status_code == 200
     assert client.post("/ops/meego-spaces", json=register).json() == {"error": "enterprise_not_allowed"}
+    # Opened again, the space is registered without choosing a type: any type, chosen in the plugin.
+    assert put({rc.ALLOWLIST: "isolated-dev-a,isolated-dev-b"}).status_code == 200
+    assert client.post("/ops/meego-spaces", json=register).json() == {"registered": True}
+    listed = TypeAdapter(OpsSpaces).validate_python(client.get("/ops/meego-spaces").json())["spaces"]
+    assert [(row["project_key"], row["state"], row["work_item_type_keys"]) for row in listed] == [("A", "active", [])]
 
 
 def test_a_carried_over_space_ends_when_uninstalled_and_a_late_removal_spares_its_new_registration(ops):
@@ -512,3 +579,91 @@ def test_the_timeline_of_one_enterprise_shows_only_what_changed_for_it(ops):
     everything = client.get("/ops/changes").json()["entries"]
     assert [item["type"] for entry in everything if entry["kind"] == "config" for item in entry["items"]][:2] == ["value", "quota"]
     assert client.get("/ops/changes", params={"tenant": "not a key"}).status_code == 404
+
+
+def test_closing_and_opening_admission_each_leave_a_record_of_that_enterprise(ops):
+    """O11: each change of admission is one record by its author naming the enterprise closed or opened, on that
+    enterprise's timeline and not on another's."""
+    client, sign_in, put, _, _, _ = ops
+    sign_in("carol")
+    sign_in("alice")
+    assert put({rc.ALLOWLIST: "isolated-dev-a"}).status_code == 200
+    assert put({rc.ALLOWLIST: "isolated-dev-a,isolated-dev-b"}).status_code == 200
+    mine = TypeAdapter(OpsChanges).validate_python(client.get("/ops/changes", params={"tenant": "isolated-dev-b"}).json())
+    assert [(entry["author"], entry["items"]) for entry in mine["entries"] if entry["kind"] == "config"] == [
+        ("alice", [{"type": "admission", "opened": ["isolated-dev-b"], "closed": []}]),
+        ("alice", [{"type": "admission", "opened": [], "closed": ["isolated-dev-b"]}]),
+    ]
+    # Named as the enterprise is told apart elsewhere: without a Feishu name in tests, by who signed in from it.
+    assert "isolated-dev-b" in mine["tenants"] and mine["hints"]["isolated-dev-b"] == "carol 登录过"
+    theirs = client.get("/ops/changes", params={"tenant": "isolated-dev-a"}).json()["entries"]
+    assert [item for entry in theirs if entry["kind"] == "config" for item in entry["items"] if item["type"] == "admission"] == []
+
+
+def test_an_enterprises_own_free_points_are_loaded_in_place_and_reverted_the_same_way(ops, seed_usage_event_factory):
+    """O4: an enterprise's own free points changed from T to T+1 are loaded by the running process in place: its usage
+    page and its settings read T+1, every other enterprise's stay, nothing else in the configuration changes and the
+    instance is the same one reporting the new revision. Reverting to the previous revision brings T back the same way.
+    Neither charges anything: what the enterprise used and its usage records stay as they were."""
+    client, sign_in, put, store, settings, _ = ops
+    seed_usage_event_factory(store, store.principal_for_fixture("alice"), "ai-item-1", 500, True, "none")
+
+    def free_totals() -> tuple[int, int]:
+        """Each enterprise's free points as its own usage page states them: isolated-dev-a's, then isolated-dev-b's."""
+        found = []
+        for subject in ("alice", "carol"):
+            sign_in(subject)
+            found.append(client.get("/audit-usage").json()["summary"]["free_total"]["value"])
+        sign_in("alice")
+        return found[0], found[1]
+
+    def spent() -> tuple:
+        """What isolated-dev-a used: its free points used as the back office reads them, and its usage records."""
+        with connect(settings, "migrator") as conn:
+            records = conn.execute(
+                "SELECT count(*), coalesce(sum(u.consumed_points), 0) FROM product.usage_events u JOIN product.tenants t ON t.id = u.tenant_id WHERE t.external_key = 'isolated-dev-a'"
+            ).fetchone()
+        return client.get("/ops/tenants/isolated-dev-a").json()["free_used"], tuple(records)
+
+    def own_points() -> dict:
+        """Each enterprise's own and shared free points as its page in the back office reads them."""
+        found = {key: client.get(f"/ops/tenants/{key}").json() for key in ("isolated-dev-a", "isolated-dev-b")}
+        return {key: (row["quota_points"], row["shared_quota_points"]) for key, row in found.items()}
+
+    def listed() -> dict:
+        """The free points of every enterprise the back office lists."""
+        return {row["tenant_key"]: row["settings"]["quota_points"] for row in client.get("/ops/usage").json()["tenants"]}
+
+    def instances() -> dict:
+        return {(row["pod"], row["container"], row["started_at"]): row["revision"] for row in client.get("/ops/config").json()["instances"]}
+
+    start = _revision(settings)
+    assert free_totals() == (20000, 10000)
+    assert own_points() == {"isolated-dev-a": (20000, 10000), "isolated-dev-b": (None, 10000)}
+    others = listed()
+    assert others.pop("isolated-dev-a") == 20000
+    used = spent()
+    assert used == (500, (1, 500))
+
+    assert put({rc.OVERRIDES: '{"isolated-dev-a": 20001}'}).status_code == 200
+    changed = _revision(settings)
+    assert {name: value for name, value in changed.values.items() if name != rc.OVERRIDES} == {name: value for name, value in start.values.items() if name != rc.OVERRIDES}
+    assert free_totals() == (20001, 10000)
+    assert own_points() == {"isolated-dev-a": (20001, 10000), "isolated-dev-b": (None, 10000)}
+    assert listed() == {**others, "isolated-dev-a": 20001}
+    assert spent() == used
+    running = instances()
+    assert running and set(running.values()) == {changed.id}
+    record = client.get("/ops/changes", params={"tenant": "isolated-dev-a"}).json()["entries"][0]
+    assert (record["author"], record["items"]) == ("alice", [{"type": "quota", "tenant_key": "isolated-dev-a", "before": 20000, "after": 20001}])
+
+    assert put(revert_to=start.id).status_code == 200
+    back = _revision(settings)
+    assert back.values == start.values and back.id > changed.id
+    assert free_totals() == (20000, 10000)
+    assert own_points() == {"isolated-dev-a": (20000, 10000), "isolated-dev-b": (None, 10000)}
+    assert listed() == {**others, "isolated-dev-a": 20000}
+    assert spent() == used
+    assert instances() == dict.fromkeys(running, back.id)
+    record = client.get("/ops/changes", params={"tenant": "isolated-dev-a"}).json()["entries"][0]
+    assert (record["author"], record["reverted_to"], record["items"]) == ("alice", start.id, [{"type": "quota", "tenant_key": "isolated-dev-a", "before": 20001, "after": 20000}])

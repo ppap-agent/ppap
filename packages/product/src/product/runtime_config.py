@@ -34,8 +34,10 @@ POLL_SECONDS = 60
 # An instance that has not reported for this long is shown as not reporting and is not counted.
 STALE_SECONDS = 3 * POLL_SECONDS
 IMPORTED_BY = "导入"
-# The one other system author: the release that took the admission list from the deployment into the revisions.
+# The other system authors: the release that took the admission list from the deployment into the revisions, and a
+# release pausing or resuming intake from the command line (`product.intake`).
 MIGRATED_BY = "上线迁移"
+DEPLOYED_BY = "部署"
 ALLOWLIST = "PPAP_CURRENT_TENANT_ALLOWLIST"
 CLAUSE_REVIEWERS = "PPAP_CLAUSE_REVIEWERS"
 OVERRIDES = "FEISHU_TRIAL_QUOTA_OVERRIDES"
@@ -214,7 +216,7 @@ class Revision:
             "id": self.id,
             "created_at": self.created_at.isoformat(),
             "author": self.author_name,
-            "imported": self.author_tenant_key is None and self.author_name != MIGRATED_BY,
+            "imported": self.author_tenant_key is None and self.author_name == IMPORTED_BY,
             "migrated": self.author_tenant_key is None and self.author_name == MIGRATED_BY,
             "reverted_to": self.reverted_to,
             "changes": self.changes,
@@ -300,8 +302,9 @@ def diff(before: Revision, values: Mapping[str, str], secrets: Mapping[str, Mapp
     return changes
 
 
-def write(conn, before: Revision, values: dict[str, str], secrets: dict[str, dict[str, str]], *, author: tuple[str, str, str], reverted_to: int | None = None) -> Revision:
-    """Store the next revision after `before`; another revision stored since `before` refuses it."""
+def write(conn, before: Revision, values: dict[str, str], secrets: dict[str, dict[str, str]], *, author: tuple[str, str | None, str | None], reverted_to: int | None = None) -> Revision:
+    """Store the next revision after `before`; another revision stored since `before` refuses it. An author without an
+    enterprise is a system author (`DEPLOYED_BY`)."""
     changes = diff(before, values, secrets)
     if not changes:
         raise ConfigError("config_unchanged")
@@ -335,6 +338,21 @@ def ensure_intake_open(conn) -> None:
     conn.execute("SELECT pg_advisory_xact_lock_shared(%s)", (INTAKE_LOCK,))
     if intake_paused(conn):
         raise ValueError("intake_paused")
+
+
+def intake_gate(conn, before: Revision, values: Mapping[str, str], switching: bool) -> dict | None:
+    """Why `values` may not follow `before` now, or None. A switch of the execution environment needs intake paused
+    before and after it, no unfinished work and every reporting instance on `before`; resuming intake needs every
+    reporting instance on `before`. The back office and `product.intake` both ask this."""
+    behind = sum(1 for row in loads(conn) if row["reporting"] and row["revision"] != before.id)
+    unfinished = unfinished_work(conn)
+    paused_before = before.values.get(INTAKE_PAUSED) == "true"
+    if switching:
+        if not (paused_before and values.get(INTAKE_PAUSED) == "true") or unfinished or behind:
+            return {"error": "execution_switch_not_ready", "paused": paused_before, "unfinished": unfinished, "behind": behind}
+    elif paused_before and values.get(INTAKE_PAUSED) != "true" and behind:
+        return {"error": "instances_not_current", "behind": behind}
+    return None
 
 
 def lock_intake(conn) -> None:
