@@ -34,7 +34,7 @@ lpm ai docs --site-domain https://project.feishu.cn --format json "x-auth-mode �
 
 1. 由有权限的企业成员在开发者平台创建企业插件，保管插件 ID 和 Secret。
 2. 按[入口](#入口)登记资源。将当前插件的资源 ID 和对应入口填入未入库的 `plugin.config.json`。网页端和移动端单独登记，未开通的资源省略。 [配置示例](plugin.config.example.json)
-3. 在权限管理申请读取人员、空间、工作项类型、流程模板、字段定义、工作项和附件的权限，以及更新工作项字段值的权限。无需创建字段或修改字段定义、选项的权限。动态登记还需读取租户信息及安装清单。在目标空间安装或更新后，用实际身份核对。
+3. 在权限管理申请读取人员、空间、工作项类型、流程模板、字段定义、工作项和附件的权限，以及更新工作项字段值的权限。无需创建字段或修改字段定义、选项的权限。登记空间还需读取租户信息及安装清单。在目标空间安装或更新后，用实际身份核对。
 4. 订阅工作项「修改字段」（1009）。回调地址用部署的 API 地址加 `/integrations/meego/events`，事件 token 同步到 API 配置。字段变更提示 PPAP 重读工作项，确认审核依据变化后作废旧结论。 [监听事件](https://project.feishu.cn/b/helpcenter/1p8d7djs/lvojfwht)
 
 ### 2. 构建与发布
@@ -60,17 +60,17 @@ CLI 使用固定版本。`lpm publish` 不传 `--project-key` 时沿用上一版
 
 ### 3. 登记空间
 
-现网在 `/ops` 的「飞书」组配置，本地开发用仓库根目录未入库的 `.env`。现网配置保存后由进程重新加载。 [配置与模型来源](../../deploy/tke/README.md#配置与模型来源)
+插件凭据在 `/ops` 配置页「部署」设置，本地开发用仓库根目录未入库的 `.env`。现网配置保存后由进程重新加载。 [配置与模型来源](../../deploy/tke/README.md#配置与模型来源)
 
-- `PPAP_MEEGO_PLUGIN_ID` 和 `PPAP_MEEGO_PLUGIN_SECRET` 是默认插件凭据。`PPAP_MEEGO_PLUGINS` 是其他插件的凭据，格式为插件 ID 到 Secret 的 JSON 对象。
+- `PPAP_MEEGO_PLUGIN_ID` 和 `PPAP_MEEGO_PLUGIN_SECRET` 是默认插件凭据。`PPAP_MEEGO_PLUGINS` 是其他插件的凭据，插件 ID 到 Secret。插件 ID 不是密钥。
 - `PPAP_MEEGO_EVENT_TOKENS` 按插件 ID 配置事件验签 token。插件启用时配置的宿主域加入 CORS。
-- `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` 是插件 ID 到空间登记列表的 JSON 对象。每条登记包含 `meego_tenant_key`、`project_key` 和付点的 `ppap_tenant_key`，可用 `work_item_type_keys` 限定类型。静态登记省略类型时，允许空间管理员配置该空间的可用类型。同一插件下每个空间只登记一次，每个飞书项目租户只对应一家 PPAP 企业。企业必须符合 `PPAP_CURRENT_TENANT_ALLOWLIST`。
 
-运营人员可用 `python -m product.meego_installations verify` 核对已有插件的新空间。命令仅读取本进程的环境配置。运行前按部署的受控方式提供有效的 API 数据库配置、插件凭据和企业许可。进入 API 容器不会取得服务进程从 `/ops` 加载的凭据。用标准输入提交 JSON，包含 `plugin_id`、`installation` 及在职空间管理员的 `admin`。动态登记的 `installation.work_item_type_keys` 必须明确列出允许的类型。核对同时检查管理员身份、类型、付点租户和实际安装。 [租户信息](https://project.feishu.cn/b/helpcenter/1p8d7djs/x86fpblb) · [安装清单](https://project.feishu.cn/b/helpcenter/1p8d7djs/32vaett2)
+空间只以登记表 `product.meego_spaces` 为准，运营人员在付费企业的 `/ops` 企业页「入口」登记和停用。 [租户信息](https://project.feishu.cn/b/helpcenter/1p8d7djs/x86fpblb) · [安装清单](https://project.feishu.cn/b/helpcenter/1p8d7djs/32vaett2) · [空间详情](https://project.feishu.cn/b/helpcenter/1p8d7djs/2cicquna)
 
-- `enable` 使用同一输入，核对后启用。空间管理员再配置类型、字段及用点授权。
-- 停用前完成在途审核并撤回有效批准。`disable` 使用 `plugin_id` 和 `installation`。停用优先于静态登记，重装后须重新核对并启用。新登记的会话和审核以启用时间为界。
-- 动态登记在实际访问和后台执行时重查安装。安装事件只触发核对。接口错误时等待恢复。卸载后重装须由运营人员核对登记状态。
+- **可登记的空间**：这家企业对应的飞书项目企业里装了插件、还没生效登记的空间（已停用的也算）。只能列出有人打开过插件的飞书项目企业：安装清单和企业名凭插件身份就能取到，空间名要借一位成员的身份取。
+- **登记**：只选空间和类型。类型可以不限，由空间管理员在插件里选；也可以限定。后台先取在「PPAP 用点授权」里核验过的空间管理员，再从打开过插件的人里找，选一位在职的，核对插件装在这个空间、所选类型可用；找不到时提示请空间管理员先在飞书项目里打开一次插件。付费企业就是飞书项目企业对应的飞书企业，企业必须已开通准入。同一插件下每个空间只登记一次，每个飞书项目企业只对应一家 PPAP 企业。登记时记下空间名和飞书项目企业名。启用之后打开插件建立的会话才能用这个空间，早于启用时间创建的提交不算这个空间的；迁入的登记没有启用时间，不受此限。空间管理员再配置类型、字段及用点授权。
+- **停用**：空间里有没处理完的提交或生效的批准时被拒，先处理完，并请空间管理员撤回批准。
+- **安装状态**：有启用时间的登记在实际访问和后台执行时重查安装，接口错误时等待恢复；没有启用时间的登记（迁入的）只在安装、卸载事件时核对。卸载事件触发核对，确认没装后把登记记为插件已卸载；安装事件只触发核对，不启用登记，重装后须重新登记。
 
 ### 4. 空间设置
 

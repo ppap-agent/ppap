@@ -15,7 +15,7 @@ type Running = components['schemas']['OpsRunning']
 type Item = components['schemas']['OpsRunningItem']
 
 const kinds: Record<Item['kind'], string> = {audit: '审核', file_validation: '文件检查', file_analysis: '资料识别', other: '其他模型任务'}
-const channels = {meego: '飞书项目', other: '其他'} as const
+const channels = {meego: '飞书项目', other: '飞书应用'} as const
 
 /** Whole minutes from acceptance to the moment the list was read, by the server's clock. */
 function elapsed(from: string, to: string) {
@@ -41,7 +41,7 @@ export function OpsRunning({onDenied}: {onDenied: () => void}) {
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div className="space-y-1">
         <h1 id="ops-running-title" className="sr-only">进行中</h1>
-        <p className="text-xs text-muted-foreground">各企业已受理、还在排队或执行的审核、文件检查和资料识别，最早受理的在前。改模型前要等这里清空。</p>
+        <p className="text-xs text-muted-foreground">各企业已受理、还在排队或执行的审核、文件检查和资料识别，最早受理的在前。改平台模型前要等这里清空；企业自带模型只等那家企业的。</p>
       </div>
       <div className="flex items-center gap-2">
         {data && <p className="text-xs text-muted-foreground">共 {data.items.length} 项 · 北京时间 · <time dateTime={data.as_of}>更新于 {usageTime(data.as_of, data.timezone)}</time></p>}

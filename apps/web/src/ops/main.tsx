@@ -12,21 +12,26 @@ import {ReadSkeleton} from '../components/read-skeleton'
 import {TooltipProvider} from '../components/ui/tooltip'
 import {DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger} from '../components/ui/dropdown-menu'
 import {Toaster} from '../components/toast'
-import {OpsUsage, go, plainClick} from './usage'
-import {OpsChanges, OpsConfig, OpsOperators} from './config'
+import {go, plainClick} from './usage'
+import {OpsConfig} from './config'
+import {OpsChanges} from './changes'
+import {OpsPeople} from './people'
+import {OpsEnterprises} from './tenant'
 import {OpsRunning} from './running'
 
-type Page = 'usage' | 'running' | 'config' | 'changes' | 'operators'
+type Page = 'enterprises' | 'running' | 'config' | 'changes' | 'people'
 const pages: {page: Page; href: string; label: string}[] = [
-  {page: 'usage', href: '/ops', label: '用量与扣费'},
+  {page: 'enterprises', href: '/ops', label: '企业'},
   {page: 'running', href: '/ops/running', label: '进行中'},
   {page: 'config', href: '/ops/config', label: '配置'},
   {page: 'changes', href: '/ops/changes', label: '修改记录'},
-  {page: 'operators', href: '/ops/operators', label: '运营人员'},
+  {page: 'people', href: '/ops/people', label: '人员'},
 ]
 function readPage(): Page {
   const path = location.pathname.replace(/\/+$/, '')
-  return path === '/ops/running' ? 'running' : path === '/ops/config' ? 'config' : path === '/ops/changes' ? 'changes' : path === '/ops/operators' ? 'operators' : 'usage'
+  // The operators page moved to 人员; an old link lands there.
+  if (path === '/ops/operators') history.replaceState(history.state, '', '/ops/people')
+  return path === '/ops/running' ? 'running' : path === '/ops/config' ? 'config' : path === '/ops/changes' ? 'changes' : path === '/ops/people' || path === '/ops/operators' ? 'people' : 'enterprises'
 }
 function usePage() {
   const [page, setPage] = useState(readPage)
@@ -53,7 +58,7 @@ function AccountMenu({principal, onLogout}: {principal: PrincipalPublic; onLogou
   </DropdownMenu>
 }
 
-function Frame({principal, onLogout, navigation = true, page = 'usage', children}: {principal?: PrincipalPublic; onLogout?: () => void; navigation?: boolean; page?: Page; children: ReactNode}) {
+function Frame({principal, onLogout, navigation = true, page = 'enterprises', children}: {principal?: PrincipalPublic; onLogout?: () => void; navigation?: boolean; page?: Page; children: ReactNode}) {
   return <TooltipProvider><div className="flex min-h-dvh flex-col bg-canvas text-sm text-foreground">
     <a href="#ops-main" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:p-3 focus-visible:ring-2 focus-visible:ring-ring">跳到主要内容</a>
     <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-7 border-b bg-card px-6 max-xl:gap-3 max-xl:px-4 max-md:h-auto max-md:flex-wrap max-md:gap-y-0 max-md:px-3 max-md:pt-2">
@@ -119,11 +124,11 @@ function OpsApp() {
   if (state === 'ready' && principal) {
     if (denied) return <Frame principal={principal} onLogout={() => void logout()} navigation={false}><Gate title="只有平台运营人员可以打开运营后台"><p className="text-sm text-muted-foreground">当前登录的飞书账号不在运营人员名单里。需要查看时，请退出后用运营人员的账号登录。</p><Button variant="outline" onClick={() => void logout()}>退出登录</Button></Gate></Frame>
     const onDenied = () => setDenied(true)
-    return <Frame principal={principal} onLogout={() => void logout()} page={page}>{page === 'running' ? <OpsRunning onDenied={onDenied}/> : page === 'config' ? <OpsConfig onDenied={onDenied}/> : page === 'changes' ? <OpsChanges onDenied={onDenied}/> : page === 'operators' ? <OpsOperators onDenied={onDenied}/> : <OpsUsage onDenied={onDenied}/>}</Frame>
+    return <Frame principal={principal} onLogout={() => void logout()} page={page}>{page === 'running' ? <OpsRunning onDenied={onDenied}/> : page === 'config' ? <OpsConfig onDenied={onDenied}/> : page === 'changes' ? <OpsChanges onDenied={onDenied}/> : page === 'people' ? <OpsPeople onDenied={onDenied}/> : <OpsEnterprises onDenied={onDenied}/>}</Frame>
   }
   return <Frame>{state === 'reading' ? <ReadSkeleton label="正在确认登录状态…" kind="inline" className="m-auto"/> : <Gate title="登录 PPAP 运营后台">
     {state === 'failed' ? <><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>{canSignIn && signIn}<Button variant={canSignIn ? 'outline' : 'default'} onClick={() => setRevision(value => value + 1)}>重试</Button></>
-      : canSignIn ? <>{signInFailure && <Alert variant="destructive"><AlertDescription>{signInFailure}</AlertDescription></Alert>}<p className="text-sm text-muted-foreground">查看各企业的用量与扣费，维护线上配置。只有平台运营人员可以使用，登录后回到当前页面。</p>{signIn}</>
+      : canSignIn ? <>{signInFailure && <Alert variant="destructive"><AlertDescription>{signInFailure}</AlertDescription></Alert>}<p className="text-sm text-muted-foreground">查看各企业的用量、入口和设置，维护线上配置。只有平台运营人员可以使用，登录后回到当前页面。</p>{signIn}</>
       : <><Alert><AlertDescription>当前无法使用飞书登录，请稍后重试。</AlertDescription></Alert><Button onClick={() => setRevision(value => value + 1)}>重试</Button></>}
   </Gate>}</Frame>
 }

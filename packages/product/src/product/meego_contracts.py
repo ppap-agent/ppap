@@ -14,7 +14,7 @@ from typing import Annotated
 from psycopg.rows import dict_row
 from pydantic import AwareDatetime, BaseModel, StringConstraints, ValidationError
 
-from product.meego_installations import registrations
+from product.meego_spaces import registrations
 from product.store.meego_approvals import CONTRACT_STATE, Space, lock_space
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
@@ -47,7 +47,7 @@ def _grant(store, conn, tenant_id: str, request: Grant) -> str:
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("meego-install:" + request.plugin_id,))
     if not store.settings.tenant_allowed(request.tenant_key) or not any(
         entry.ppap_tenant_key == request.tenant_key and entry.meego_tenant_key == space.meego_tenant_key and entry.project_key == space.project_key and entry.allows_type(request.work_item_type_key)
-        for entry in registrations(store, store.settings, request.plugin_id)
+        for entry in registrations(store, request.plugin_id)
     ):
         raise ValueError("unregistered_contract_scope")
     lock_space(conn, space)

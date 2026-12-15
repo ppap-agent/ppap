@@ -24,6 +24,7 @@ from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from product.db import connect
 from product.feishu_usage import OPEN_API, FeishuUsageError, tenant_access_token
 from product.logs import emit
 from product.settings import Settings
@@ -81,7 +82,8 @@ def _legacy_record(row: dict) -> dict:
 
 
 class TenantNames:
-    """Each enterprise's name as Feishu gives it, kept for a while; None when Feishu does not give one in time."""
+    """Each enterprise's name as Feishu gives it, kept for a while; failing that, the name of the Feishu Project tenant
+    whose spaces it pays for; None when neither is known."""
 
     def __init__(self, http: httpx.Client, settings: Settings, store: Any):
         self.http, self.settings, self.store = http, settings, store
@@ -100,7 +102,38 @@ class TenantNames:
             # A read that outlasts the wait still lands in the cache for the next page.
             wait([self.pool.submit(self._remember, key, ticket) for key in missing], timeout=NAME_WAIT_SECONDS)
         with self.lock:
-            return {key: self.known[key][0] if key in self.known else None for key in keys}
+            found = {key: self.known[key][0] if key in self.known else None for key in keys}
+        unnamed = [key for key in keys if not found[key]]
+        if unnamed:
+            with connect(self.settings, "api") as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT ON (ppap_tenant_key) ppap_tenant_key, meego_tenant_name FROM product.meego_spaces WHERE ppap_tenant_key = ANY(%s) AND meego_tenant_name IS NOT NULL",
+                    (unnamed,),
+                ).fetchall()
+            found.update({row[0]: row[1] for row in rows})
+        return found
+
+    def hints(self, names: dict[str, str | None]) -> dict[str, str]:
+        """Something to tell apart each enterprise without a name: a space it pays for, else someone who signed in."""
+        unnamed = [key for key, name in names.items() if not name]
+        if not unnamed:
+            return {}
+        with connect(self.settings, "api") as conn:
+            spaces = conn.execute(
+                """SELECT DISTINCT ON (ppap_tenant_key) ppap_tenant_key, project_name FROM product.meego_spaces
+                   WHERE ppap_tenant_key = ANY(%s) AND project_name IS NOT NULL
+                   ORDER BY ppap_tenant_key, disabled_at IS NULL DESC, enabled_at DESC NULLS LAST, project_name, plugin_id, project_key""",
+                (unnamed,),
+            ).fetchall()
+            people = conn.execute(
+                """SELECT DISTINCT ON (tenant_key) tenant_key, display_name FROM product.identities
+                   WHERE provider = 'feishu' AND app_id = %s AND tenant_key = ANY(%s) AND display_name <> ''
+                   ORDER BY tenant_key, created_at DESC, display_name""",
+                (self.settings.feishu_app_id, unnamed),
+            ).fetchall()
+        found = {key: f"{name} 登录过" for key, name in people}
+        found.update({key: f"空间「{name}」" for key, name in spaces})
+        return found
 
     def _remember(self, key: str, ticket: str) -> None:
         try:
@@ -132,10 +165,11 @@ def _legacy(records: list[dict] | None, tenant_key: str, trial_points: int) -> d
     }
 
 
-def _row(tenant: dict, names: dict, records: list[dict] | None) -> dict:
+def _row(tenant: dict, names: dict, hints: dict, records: list[dict] | None) -> dict:
     return {
         "tenant_key": tenant["tenant_key"],
         "name": names.get(tenant["tenant_key"]),
+        "hint": hints.get(tenant["tenant_key"]),
         "current": tenant["current"],
         "file_count": tenant["file_count"],
         "points": tenant["points"],
@@ -150,10 +184,16 @@ def _row(tenant: dict, names: dict, records: list[dict] | None) -> dict:
 def register_ops_routes(app: FastAPI, store: Any, settings: Settings, session_of, http: httpx.Client) -> None:
     from api.ops_config import register_ops_config_routes
     from api.ops_models import register_ops_model_routes
+    from api.ops_tenants import register_ops_tenant_routes
 
     names = TenantNames(http, settings, store)
     register_ops_config_routes(app, store, settings, session_of, names)
     register_ops_model_routes(app, store, settings, session_of, names)
+    tenants_ops = register_ops_tenant_routes(app, store, settings, session_of, names, http)
+
+    def enterprise_view() -> tuple[dict[str, dict], list[dict]]:
+        with tenants_ops.conn() as conn:
+            return tenants_ops.settings_by_tenant(conn), tenants_ops.access_requests(conn)
 
     @app.exception_handler(RequestValidationError)
     async def validation_refused(request: Request, error: RequestValidationError):
@@ -167,20 +207,25 @@ def register_ops_routes(app: FastAPI, store: Any, settings: Settings, session_of
         refused = await asyncio.to_thread(operator_refusal, request, session_of, settings)
         if refused:
             return refused
-        current, records = await asyncio.gather(asyncio.to_thread(store.operator_usage), asyncio.to_thread(legacy_paid, http, settings))
+        current, records, (configured, requests) = await asyncio.gather(asyncio.to_thread(store.operator_usage), asyncio.to_thread(legacy_paid, http, settings), asyncio.to_thread(enterprise_view))
         tenants = {row["tenant_key"]: row for row in current["tenants"]}
-        # An enterprise found only in legacy paid records may still have signed in here without using anything.
-        legacy_only = sorted({row["tenant_key"] for row in records or [] if row["tenant_key"]} - tenants.keys())
+        # An enterprise found only in legacy paid records, or only in its own settings, may still have signed in here
+        # without using anything.
+        legacy_only = sorted(({row["tenant_key"] for row in records or [] if row["tenant_key"]} | set(configured)) - tenants.keys())
         if legacy_only:
             for row in (await asyncio.to_thread(store.operator_usage, legacy_only))["tenants"]:
                 tenants[row["tenant_key"]] = row
         for key in legacy_only:
             tenants.setdefault(key, never_signed_in(settings, key, 0))
         found = await asyncio.to_thread(names, sorted(tenants))
-        rows = [_row(tenant, found, records) for tenant in tenants.values()]
+        hints = await asyncio.to_thread(names.hints, found)
+        none = {"admitted": False, "quota_points": None, "own_model": False, "spaces": 0}
+        rows = [{**_row(tenant, found, hints, records), "settings": configured.get(tenant["tenant_key"], none)} for tenant in tenants.values()]
         rows.sort(key=lambda row: (-row["points"], -(row["legacy"]["paid_points"] or 0), row["name"] or "￿", row["tenant_key"]))
         unassigned = None if records is None else sum(1 for row in records if not row["tenant_key"])
-        return JSONResponse({"as_of": current["as_of"], "timezone": "Asia/Shanghai", "legacy": {"available": records is not None, "unassigned_count": unassigned}, "tenants": rows})
+        return JSONResponse(
+            {"as_of": current["as_of"], "timezone": "Asia/Shanghai", "legacy": {"available": records is not None, "unassigned_count": unassigned}, "tenants": rows, "access_requests": requests}
+        )
 
     @app.get("/ops/running", response_model=wc.OpsRunning)
     async def ops_running(request: Request) -> JSONResponse:
@@ -209,12 +254,13 @@ def register_ops_routes(app: FastAPI, store: Any, settings: Settings, session_of
             # Unknown here; while legacy is unread nobody can say it is unknown there too.
             return JSONResponse({"error": "not_found" if records is not None else "legacy_unavailable"}, status_code=404)
         found = await asyncio.to_thread(names, [tenant_key])
+        hints = await asyncio.to_thread(names.hints, found)
         legacy_records = None if records is None else sorted(({"occurred_at": row["occurred_at"], "points": row["points"]} for row in records), key=lambda row: row["occurred_at"] or "", reverse=True)
         return JSONResponse(
             {
                 "as_of": current["as_of"],
                 "timezone": "Asia/Shanghai",
-                "tenant": _row(tenant, found, records),
+                "tenant": _row(tenant, found, hints, records),
                 "initiators": tenant["initiators"],
                 "files": tenant["files"],
                 "legacy_records": legacy_records,

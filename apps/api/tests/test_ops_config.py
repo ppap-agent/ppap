@@ -18,7 +18,7 @@ import httpx
 import pytest
 from api import create_app
 from api.ops_config import OpsConfig as ConfigRoutes
-from api.web_contract import OpsConfig, OpsConfigHistory, OpsRunning, OpsTenantModels
+from api.web_contract import OpsChanges, OpsConfig, OpsRunning, OpsTenantModels
 from fastapi.testclient import TestClient
 from product import runtime_config as rc
 from product.db import connect
@@ -112,12 +112,26 @@ def _recorded(settings) -> str:
 
 def test_every_config_route_is_for_an_operators_own_web_sign_in(ops):
     client, sign_in, _, _, _, _ = ops
-    reads = ("/ops/config", "/ops/config/revisions", "/ops/operators", "/ops/operators/candidates?q=a", "/ops/running", "/ops/tenant-models")
+    reads = (
+        "/ops/config",
+        "/ops/operators",
+        "/ops/operators/candidates?q=a",
+        "/ops/running",
+        "/ops/tenant-models",
+        "/ops/tenants/isolated-dev-b",
+        "/ops/tenants/isolated-dev-b/entries",
+        "/ops/tenants/isolated-dev-b/meego-candidates",
+        "/ops/meego-spaces",
+        "/ops/changes",
+    )
     writes = (
         ("PUT", "/ops/config", {"base_revision": 1}),
         ("POST", "/ops/config/revert", {"base_revision": 1, "target_revision": 1}),
+        ("POST", "/ops/config/plugins", {"base_revision": 1, "plugin_id": "MII_X", "secret": "s"}),
         ("PUT", "/ops/tenant-models/isolated-dev-b", {"base_url": "https://models.example.com/v1", "text_model": "m"}),
         ("DELETE", "/ops/tenant-models/isolated-dev-b", {"base_revision": "r"}),
+        ("POST", "/ops/meego-spaces", {"tenant_key": "isolated-dev-b", "plugin_id": "MII_X", "project_key": "A"}),
+        ("POST", "/ops/meego-spaces/disable", {"plugin_id": "MII_X", "project_key": "A"}),
     )
     for path in reads:
         assert client.get(path).json() == {"error": "unauthenticated"}
@@ -137,7 +151,7 @@ def test_every_config_route_is_for_an_operators_own_web_sign_in(ops):
     from api.signing import is_signing
 
     marked = {route.path for route in client.app.routes if getattr(route, "path", "").startswith("/ops") and is_signing(route)}  # type: ignore[attr-defined]
-    assert marked == {"/ops/config", "/ops/config/revert", "/ops/tenant-models/{tenant_key}"}
+    assert marked == {"/ops/config", "/ops/config/revert", "/ops/config/plugins", "/ops/tenant-models/{tenant_key}", "/ops/meego-spaces", "/ops/meego-spaces/disable"}
 
 
 def test_the_first_revision_is_the_deployment_by_container_names_and_shows_no_secret(ops, caplog):
@@ -150,12 +164,14 @@ def test_the_first_revision_is_the_deployment_by_container_names_and_shows_no_se
     assert items["PPAP_MODEL_TEXT_MODEL"]["value"] == "text-model" and items["FEISHU_TRIAL_QUOTA_OVERRIDES"]["value"] == '{"isolated-dev-a": 20000}'
     assert items["PPAP_MODEL_TEXT_API_KEY"] == {**items["PPAP_MODEL_TEXT_API_KEY"], "set": True, "value": None, "fingerprint": rc.fingerprint(TEXT_KEY)}
     assert items["PPAP_MEEGO_PLUGIN_ID"]["set"] is False and items["PPAP_MEEGO_PLUGIN_ID"]["fingerprint"] is None
-    assert items["PPAP_FEISHU_NOTIFICATIONS_ENABLED"]["set"] is False
+    assert items["PPAP_FEISHU_NOTIFICATIONS_ENABLED"]["set"] is False and items["PPAP_FEISHU_NOTIFICATIONS_ENABLED"]["default"] == "false"
+    # What an unset item means is said with it; a secret has none.
+    assert items["PPAP_MODEL_CODING_REASONING_EFFORT"]["default"] == "medium" and items["PPAP_MODEL_TEXT_API_KEY"]["default"] is None
     # Release names stay in the deployment; bootstrap names are listed with their place, never a value.
     assert "PPAP_MCP_ENABLED" not in items and "PPAP_DEEP_REVIEW_SECONDS" not in items
     assert {row["name"] for row in body["bootstrap"]} == {name for name, _ in rc.BOOTSTRAP} and all(set(row) == {"name", "location"} for row in body["bootstrap"])
     assert body["intake"] == {"paused": False, "unfinished": 0}
-    _no_plaintext(client.get("/ops/config").text, client.get("/ops/config/revisions").text, caplog.text)
+    _no_plaintext(client.get("/ops/config").text, client.get("/ops/changes").text, caplog.text)
     assert runtime.loaded == 1
 
 
@@ -180,7 +196,7 @@ def test_a_change_needs_a_recent_sign_in_the_current_revision_and_a_confirmed_se
     items = {item["name"]: item for item in client.get("/ops/config").json()["items"]}
     # Only what changed changed: the other secrets and values are kept as they were.
     assert items["PPAP_MODEL_VISION_API_KEY"]["fingerprint"] == rc.fingerprint(VISION_KEY) and items["FEISHU_FREE_TRIAL_QUOTA_POINTS"]["value"] == "12000"
-    assert new_key not in client.get("/ops/config").text + client.get("/ops/config/revisions").text + caplog.text
+    assert new_key not in client.get("/ops/config").text + client.get("/ops/changes").text + caplog.text
     _no_plaintext(caplog.text)
     # The action record says which key was sent, by its fingerprint only.
     recorded = _recorded(settings)
@@ -194,8 +210,8 @@ def test_revert_restores_an_earlier_revision_as_a_new_one(ops):
     reverted = client.post("/ops/config/revert", json={"base_revision": 2, "target_revision": 1}).json()["revision"]
     assert reverted["id"] == 3 and reverted["reverted_to"] == 1
     assert reverted["changes"] == [{"name": "FEISHU_TRIAL_QUOTA_OVERRIDES", "secret": False, "before": '{"isolated-dev-a": 20001}', "after": '{"isolated-dev-a": 20000}'}]
-    history = TypeAdapter(OpsConfigHistory).validate_python(client.get("/ops/config/revisions").json())
-    assert [row["id"] for row in history["revisions"]] == [3, 2, 1]
+    history = TypeAdapter(OpsChanges).validate_python(client.get("/ops/changes").json())
+    assert [row["revision"] for row in history["entries"] if row["kind"] == "config"] == [3, 2, 1]
     receipts = client.get("/receipts").json()["receipts"]
     assert [(r["action"], r["subject"]) for r in receipts] == [("恢复线上配置", "运营后台"), ("修改线上配置", "运营后台")]
     assert client.post("/ops/config/revert", json={"base_revision": 2, "target_revision": 1}).json()["error"] == "config_revision_conflict"
@@ -393,9 +409,11 @@ def test_removing_a_whitelisted_endpoint_waits_for_the_switch_gate(ops):
 
 def test_the_worker_role_never_reads_secrets_only_the_api_reads(ops):
     _, sign_in, put, store, settings, _ = ops
+    sign_in("bob")
     sign_in("alice")
     reviewers = "isolated-dev-a:ou_bob"
-    put(secrets={"PPAP_CLAUSE_REVIEWERS": reviewers}, confirm=["PPAP_CLAUSE_REVIEWERS"])
+    saved = put(secrets={"PPAP_CLAUSE_REVIEWERS": reviewers})
+    assert saved.status_code == 200, saved.text
     with connect(settings, "worker") as conn:
         with pytest.raises(Exception, match="permission denied"):
             conn.execute("SELECT api_secrets FROM product.config_revisions").fetchall()
@@ -474,6 +492,16 @@ def test_operators_are_kept_in_the_back_office_beside_the_fallback(ops):
     assert put({rc.OPERATORS: f"{carol.tenant_key}:{carol.subject},isolated-dev-b:ou_nobody"}).json() == {"error": "config_invalid", "names": [rc.OPERATORS]}
     operators = client.get("/ops/operators").json()["operators"]
     assert [(row["name"], row["fallback"]) for row in operators] == [("alice", True), ("carol", False)]
+    # Signed in, but no name kept: shown as such, not as someone who never signed in.
+    with connect(settings, "migrator") as conn:
+        conn.execute("UPDATE product.identities SET display_name = '' WHERE tenant_key = %s AND subject = %s", (carol.tenant_key, carol.subject))
+    assert [row["name"] for row in client.get("/ops/operators").json()["operators"]] == ["alice", "姓名未记录"]
+    with connect(settings, "migrator") as conn:
+        conn.execute("UPDATE product.identities SET display_name = 'carol' WHERE tenant_key = %s AND subject = %s", (carol.tenant_key, carol.subject))
+    # Someone listed is no longer a candidate, and nobody is listed twice.
+    assert client.get("/ops/operators/candidates", params={"q": "car"}).json()["people"] == []
+    twice = f"{carol.tenant_key}:{carol.subject},{carol.tenant_key}:{carol.subject}"
+    assert put({rc.OPERATORS: twice}).json() == {"error": "config_invalid", "names": [rc.OPERATORS]}
     # No fallback and nobody left would lock everyone out: refused.
     settings.platform_operators, settings.ops_operators = "", f"{carol.tenant_key}:{carol.subject}"
     sign_in("carol")
@@ -518,7 +546,7 @@ def test_every_injected_name_is_classified():
             for container in doc["spec"]["template"]["spec"]["containers"]:
                 names |= {entry["name"] for entry in container.get("env", [])}
                 names |= set(data) if any("configMapRef" in source for source in container.get("envFrom", [])) else set()
-    classified = {item.name for item in rc.ITEMS} | {name for name, _ in rc.BOOTSTRAP} | rc.RELEASE
+    classified = {item.name for item in rc.ITEMS} | {name for name, _ in rc.BOOTSTRAP} | rc.RELEASE | rc.ROLLBACK_COMPAT
     assert names - classified == set()
 
 

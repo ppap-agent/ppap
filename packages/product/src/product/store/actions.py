@@ -88,6 +88,8 @@ LABELS = {
     ("POST", "/ops/config/revert"): "恢复线上配置",
     ("PUT", "/ops/tenant-models/{tenant_key}"): "设置企业自带模型",
     ("DELETE", "/ops/tenant-models/{tenant_key}"): "删除企业自带模型",
+    ("POST", "/ops/meego-spaces"): "登记飞书项目空间",
+    ("POST", "/ops/meego-spaces/disable"): "停用飞书项目空间",
     ("POST", "/rulebooks/{customer_id}/revisions"): "确认规则修订",
     ("POST", "/rulebooks/{customer_id}/{version}/{revision}/clarified"): "标记规则已澄清",
     ("PUT", "/rulebooks/{customer_id}/{version}/{revision}/readings"): "发布条款解读",

@@ -1463,6 +1463,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ops/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Changes */
+        get: operations["ops_changes_ops_changes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ops/config": {
         parameters: {
             query?: never;
@@ -1475,6 +1492,23 @@ export interface paths {
         /** Ops Config Change */
         put: operations["ops_config_change_ops_config_put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/config/plugins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ops Config Plugin */
+        post: operations["ops_config_plugin_ops_config_plugins_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1498,17 +1532,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/ops/config/revisions": {
+    "/ops/meego-spaces": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Ops Config Revisions */
-        get: operations["ops_config_revisions_ops_config_revisions_get"];
+        /** Ops Spaces */
+        get: operations["ops_spaces_ops_meego_spaces_get"];
         put?: never;
-        post?: never;
+        /** Ops Space Register */
+        post: operations["ops_space_register_ops_meego_spaces_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/meego-spaces/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ops Space Disable */
+        post: operations["ops_space_disable_ops_meego_spaces_disable_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1596,6 +1648,57 @@ export interface paths {
         post?: never;
         /** Ops Tenant Model Delete */
         delete: operations["ops_tenant_model_delete_ops_tenant_models__tenant_key__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/tenants/{tenant_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Tenant */
+        get: operations["ops_tenant_ops_tenants__tenant_key__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/tenants/{tenant_key}/entries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Tenant Entries */
+        get: operations["ops_tenant_entries_ops_tenants__tenant_key__entries_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/tenants/{tenant_key}/meego-candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ops Space Candidates */
+        get: operations["ops_space_candidates_ops_tenants__tenant_key__meego_candidates_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4483,10 +4586,131 @@ export interface components {
             /** Intents */
             intents: components["schemas"]["OpenIntent"][];
         };
+        /**
+         * OpsAccessRequest
+         * @description An enterprise whose Feishu sign-in was refused and that is still not admitted; never who tried.
+         */
+        OpsAccessRequest: {
+            /** Attempts */
+            attempts: number;
+            /** Last At */
+            last_at: string;
+            /** Name */
+            name: string | null;
+            /** Tenant Key */
+            tenant_key: string;
+        };
         /** OpsCandidates */
         OpsCandidates: {
             /** People */
             people: components["schemas"]["OpsPerson"][];
+        };
+        /**
+         * OpsChange
+         * @description One entry of the timeline: a configuration revision, a space registration change, or an enterprise's own model.
+         */
+        OpsChange: {
+            /** Action */
+            action?: string;
+            /** After */
+            after?: unknown;
+            /** Author */
+            author?: string | null;
+            /** Before */
+            before?: unknown;
+            /** Created At */
+            created_at?: string;
+            /** Id */
+            id?: string;
+            /** Imported */
+            imported?: boolean;
+            /** Items */
+            items?: components["schemas"]["OpsChangeItem"][];
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind?: "config" | "space" | "model";
+            /** Meego Tenant Name */
+            meego_tenant_name?: string | null;
+            /** Migrated */
+            migrated?: boolean;
+            /** Project Name */
+            project_name?: string | null;
+            /** Reverted To */
+            reverted_to?: number | null;
+            /** Revision */
+            revision?: number;
+            /** Tenant Key */
+            tenant_key?: string;
+            /** Work Item Type Keys */
+            work_item_type_keys?: string[] | null;
+            /** Work Item Type Names */
+            work_item_type_names?: {
+                [key: string]: string;
+            } | null;
+        };
+        /**
+         * OpsChangeItem
+         * @description One thing a configuration revision changed, in business terms.
+         */
+        OpsChangeItem: {
+            /** Added */
+            added?: string[];
+            /** After */
+            after?: unknown;
+            /** Before */
+            before?: unknown;
+            /** Closed */
+            closed?: string[];
+            /** Group */
+            group?: string;
+            /** Kind */
+            kind?: string;
+            /** Label */
+            label?: string;
+            /**
+             * List
+             * @enum {string}
+             */
+            list?: "operators" | "reviewers";
+            /** Name */
+            name?: string;
+            /** Opened */
+            opened?: string[];
+            /**
+             * Part
+             * @enum {string}
+             */
+            part?: "default" | "secret" | "event_token";
+            /** Plugin Id */
+            plugin_id?: string;
+            /** Removed */
+            removed?: string[];
+            /** Tenant Key */
+            tenant_key?: string;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type?: "admission" | "quota" | "people" | "secret" | "value" | "plugin";
+        };
+        /** OpsChanges */
+        OpsChanges: {
+            /** Entries */
+            entries: components["schemas"]["OpsChange"][];
+            /** Hints */
+            hints: {
+                [key: string]: string;
+            };
+            /** People */
+            people: {
+                [key: string]: components["schemas"]["OpsPerson"];
+            };
+            /** Tenants */
+            tenants: {
+                [key: string]: string | null;
+            };
         };
         /** OpsConfig */
         OpsConfig: {
@@ -4499,6 +4723,8 @@ export interface components {
             items: components["schemas"]["OpsConfigItem"][];
             /** May Change Until */
             may_change_until: string | null;
+            /** Plugins */
+            plugins: components["schemas"]["OpsMeegoPlugin"][];
             revision: components["schemas"]["OpsConfigRevision"] | null;
         };
         /**
@@ -4522,15 +4748,6 @@ export interface components {
             /** Secret */
             secret: boolean;
         };
-        /** OpsConfigHistory */
-        OpsConfigHistory: {
-            /** People */
-            people: {
-                [key: string]: string;
-            };
-            /** Revisions */
-            revisions: components["schemas"]["OpsConfigRevision"][];
-        };
         /** OpsConfigInstance */
         OpsConfigInstance: {
             /** Container */
@@ -4553,6 +4770,8 @@ export interface components {
          * @description A configuration the back office holds. A secret shows only whether it is set and its fingerprint, never a value.
          */
         OpsConfigItem: {
+            /** Default */
+            default: string | null;
             /** Execution */
             execution: boolean;
             /** Fingerprint */
@@ -4563,7 +4782,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "text" | "bool" | "int" | "json" | "url" | "list" | "effort" | "operators";
+            kind: "text" | "bool" | "int" | "json" | "url" | "list" | "effort" | "operators" | "tenants" | "people";
             /** Label */
             label: string;
             /** Name */
@@ -4590,12 +4809,28 @@ export interface components {
             id: number;
             /** Imported */
             imported: boolean;
+            /** Migrated */
+            migrated: boolean;
             /** Reverted To */
             reverted_to: number | null;
         };
         /** OpsConfigSaved */
         OpsConfigSaved: {
             revision: components["schemas"]["OpsConfigRevision"];
+        };
+        /**
+         * OpsFeishuPerson
+         * @description Someone who signed in to PPAP with Feishu for this enterprise; channels among web, docs and mcp.
+         */
+        OpsFeishuPerson: {
+            /** Channels */
+            channels: ("web" | "docs" | "mcp")[];
+            /** First At */
+            first_at: string | null;
+            /** Last At */
+            last_at: string | null;
+            /** Name */
+            name: string | null;
         };
         /** OpsFreeQuota */
         OpsFreeQuota: {
@@ -4647,6 +4882,31 @@ export interface components {
             /** Trial Points */
             trial_points: number;
         };
+        /** OpsMeegoMember */
+        OpsMeegoMember: {
+            /** First At */
+            first_at: string | null;
+            /** Last At */
+            last_at: string | null;
+            /** Meego Tenant Name */
+            meego_tenant_name: string | null;
+            /** Name */
+            name: string | null;
+        };
+        /**
+         * OpsMeegoPlugin
+         * @description A Feishu Project plugin PPAP serves: its ID, and fingerprints of its secret and event token.
+         */
+        OpsMeegoPlugin: {
+            /** Default */
+            default: boolean;
+            /** Event Token Fingerprint */
+            event_token_fingerprint: string | null;
+            /** Plugin Id */
+            plugin_id: string;
+            /** Secret Fingerprint */
+            secret_fingerprint: string | null;
+        };
         /** OpsModelUses */
         OpsModelUses: {
             /** Coding */
@@ -4660,13 +4920,19 @@ export interface components {
         OpsOperators: {
             /** Operators */
             operators: components["schemas"]["OpsPerson"][];
+            /** Reviewers */
+            reviewers: components["schemas"]["OpsPerson"][];
             /** Revision */
             revision: number | null;
         };
         /** OpsPerson */
         OpsPerson: {
+            /** Admitted */
+            admitted: boolean;
             /** Enterprise */
             enterprise: string | null;
+            /** Enterprise Hint */
+            enterprise_hint: string | null;
             /** Fallback */
             fallback: boolean;
             /** Identity */
@@ -4715,12 +4981,126 @@ export interface components {
             /** Tenant Key */
             tenant_key: string;
         };
+        /** OpsSpace */
+        OpsSpace: {
+            /** Disabled At */
+            disabled_at: string | null;
+            /** Enabled At */
+            enabled_at: string | null;
+            /** Meego Tenant Key */
+            meego_tenant_key: string;
+            /** Meego Tenant Name */
+            meego_tenant_name: string | null;
+            /** Plugin Id */
+            plugin_id: string;
+            /** Project Key */
+            project_key: string;
+            /** Project Name */
+            project_name: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "active" | "disabled" | "uninstalled";
+            /** Work Item Type Keys */
+            work_item_type_keys: string[];
+            /** Work Item Type Names */
+            work_item_type_names: {
+                [key: string]: string;
+            };
+        };
+        /**
+         * OpsSpaceCandidate
+         * @description A space the plugin is installed in that PPAP does not serve yet.
+         */
+        OpsSpaceCandidate: {
+            /** Admin Found */
+            admin_found: boolean;
+            /** Meego Tenant Key */
+            meego_tenant_key: string;
+            /** Meego Tenant Name */
+            meego_tenant_name: string | null;
+            /** Plugin Id */
+            plugin_id: string;
+            /** Prior Approvals */
+            prior_approvals: boolean;
+            /** Project Key */
+            project_key: string;
+            /** Project Name */
+            project_name: string | null;
+            /** Types */
+            types: components["schemas"]["OpsWorkItemType"][];
+        };
+        /** OpsSpaceCandidates */
+        OpsSpaceCandidates: {
+            /** Spaces */
+            spaces: components["schemas"]["OpsSpaceCandidate"][];
+            /** Unreadable Tenants */
+            unreadable_tenants: number;
+        };
+        /** OpsSpaceOfTenant */
+        OpsSpaceOfTenant: {
+            /** Disabled At */
+            disabled_at: string | null;
+            /** Enabled At */
+            enabled_at: string | null;
+            /** Meego Tenant Key */
+            meego_tenant_key: string;
+            /** Meego Tenant Name */
+            meego_tenant_name: string | null;
+            /** Plugin Id */
+            plugin_id: string;
+            /** Project Key */
+            project_key: string;
+            /** Project Name */
+            project_name: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "active" | "disabled" | "uninstalled";
+            /** Tenant Key */
+            tenant_key: string;
+            /** Tenant Name */
+            tenant_name: string | null;
+            /** Work Item Type Keys */
+            work_item_type_keys: string[];
+            /** Work Item Type Names */
+            work_item_type_names: {
+                [key: string]: string;
+            };
+        };
+        /** OpsSpaces */
+        OpsSpaces: {
+            /** Hints */
+            hints: {
+                [key: string]: string;
+            };
+            /** Spaces */
+            spaces: components["schemas"]["OpsSpaceOfTenant"][];
+        };
+        /** OpsSpaceSaved */
+        OpsSpaceSaved: {
+            /** Disabled */
+            disabled?: boolean;
+            /** Registered */
+            registered?: boolean;
+        };
         /** OpsTenant */
         OpsTenant: {
             /** Name */
             name: string | null;
             /** Tenant Key */
             tenant_key: string;
+        };
+        /** OpsTenantEntries */
+        OpsTenantEntries: {
+            /** Feishu */
+            feishu: components["schemas"]["OpsFeishuPerson"][];
+            /** Members */
+            members: components["schemas"]["OpsMeegoMember"][];
+            /** Spaces */
+            spaces: components["schemas"]["OpsSpace"][];
         };
         /** OpsTenantModel */
         OpsTenantModel: {
@@ -4768,6 +5148,10 @@ export interface components {
         OpsTenantModels: {
             /** Changes */
             changes: components["schemas"]["OpsTenantModelChange"][];
+            /** Hints */
+            hints: {
+                [key: string]: string;
+            };
             /** Models */
             models: components["schemas"]["OpsTenantModel"][];
             /** Tenants */
@@ -4792,6 +5176,70 @@ export interface components {
             fingerprint: string;
             models: components["schemas"]["OpsModelUses"];
         };
+        /** OpsTenantRow */
+        OpsTenantRow: {
+            channels: components["schemas"]["OpsUsageChannels"];
+            /** Current */
+            current: boolean;
+            /** File Count */
+            file_count: number;
+            free: components["schemas"]["OpsFreeQuota"] | null;
+            /** Hint */
+            hint: string | null;
+            legacy: components["schemas"]["OpsLegacyUsage"];
+            /** Name */
+            name: string | null;
+            /** Points */
+            points: number;
+            settings: components["schemas"]["OpsTenantSettingsSummary"];
+            states: components["schemas"]["OpsUsageStates"];
+            /** Tenant Key */
+            tenant_key: string;
+            /** Unattributed Points */
+            unattributed_points: number;
+        };
+        /** OpsTenantSettings */
+        OpsTenantSettings: {
+            /** Admitted */
+            admitted: boolean;
+            /** Free Used */
+            free_used: number | null;
+            /** Hint */
+            hint: string | null;
+            /** Name */
+            name: string | null;
+            /** Operators Enterprise */
+            operators_enterprise: boolean;
+            /** Own Model */
+            own_model: boolean;
+            /** Quota Points */
+            quota_points: number | null;
+            /** Revision */
+            revision: number | null;
+            /** Shared Quota Points */
+            shared_quota_points: number;
+            /** Space Names */
+            space_names: string[];
+            /** Spaces */
+            spaces: number;
+            /** Tenant Key */
+            tenant_key: string;
+            unfinished: components["schemas"]["OpsUnfinished"];
+        };
+        /**
+         * OpsTenantSettingsSummary
+         * @description What is set for one enterprise: admitted or not, its own free points, its own model, how many spaces it serves.
+         */
+        OpsTenantSettingsSummary: {
+            /** Admitted */
+            admitted: boolean;
+            /** Own Model */
+            own_model: boolean;
+            /** Quota Points */
+            quota_points: number | null;
+            /** Spaces */
+            spaces: number;
+        };
         /**
          * OpsTenantUsage
          * @description One enterprise over all history, each figure as its own usage page states it (#390).
@@ -4803,6 +5251,8 @@ export interface components {
             /** File Count */
             file_count: number;
             free: components["schemas"]["OpsFreeQuota"] | null;
+            /** Hint */
+            hint: string | null;
             legacy: components["schemas"]["OpsLegacyUsage"];
             /** Name */
             name: string | null;
@@ -4827,6 +5277,20 @@ export interface components {
             tenant: components["schemas"]["OpsTenantUsage"];
             /** Timezone */
             timezone: string;
+        };
+        /**
+         * OpsUnfinished
+         * @description What closing an enterprise would end.
+         */
+        OpsUnfinished: {
+            /** Notifications */
+            notifications: number;
+            /** Submissions */
+            submissions: number;
+            /** Work */
+            work: number;
+            /** Writebacks */
+            writebacks: number;
         };
         /**
          * OpsUsageChannels
@@ -4871,11 +5335,13 @@ export interface components {
         };
         /** OpsUsageOverview */
         OpsUsageOverview: {
+            /** Access Requests */
+            access_requests: components["schemas"]["OpsAccessRequest"][];
             /** As Of */
             as_of: string;
             legacy: components["schemas"]["OpsLegacyAvailability"];
             /** Tenants */
-            tenants: components["schemas"]["OpsTenantUsage"][];
+            tenants: components["schemas"]["OpsTenantRow"][];
             /** Timezone */
             timezone: string;
         };
@@ -4893,6 +5359,13 @@ export interface components {
             processing: components["schemas"]["OpsUsageState"];
             trial: components["schemas"]["OpsUsageState"];
             unknown: components["schemas"]["OpsUsageState"];
+        };
+        /** OpsWorkItemType */
+        OpsWorkItemType: {
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
         };
         /** PdfBlockLocator */
         PdfBlockLocator: {
@@ -4931,6 +5404,32 @@ export interface components {
             page: number;
             /** Region */
             region?: (number | null)[];
+        };
+        /**
+         * PluginChange
+         * @description One Feishu Project plugin's secret or event token set, the plugin added, removed or made the default; the others stay.
+         */
+        PluginChange: {
+            /** Base Revision */
+            base_revision: number;
+            /** Confirm Secrets */
+            confirm_secrets?: string[];
+            /** Event Token */
+            event_token?: string | null;
+            /**
+             * Make Default
+             * @default false
+             */
+            make_default: boolean;
+            /** Plugin Id */
+            plugin_id: string;
+            /**
+             * Remove
+             * @default false
+             */
+            remove: boolean;
+            /** Secret */
+            secret?: string | null;
         };
         /** PrecheckCounts */
         PrecheckCounts: {
@@ -6172,6 +6671,24 @@ export interface components {
             item_key: string | null;
             /** Outcome */
             outcome: string;
+        };
+        /** SpaceDisabling */
+        SpaceDisabling: {
+            /** Plugin Id */
+            plugin_id: string;
+            /** Project Key */
+            project_key: string;
+        };
+        /** SpaceRegistration */
+        SpaceRegistration: {
+            /** Plugin Id */
+            plugin_id: string;
+            /** Project Key */
+            project_key: string;
+            /** Tenant Key */
+            tenant_key: string;
+            /** Work Item Type Keys */
+            work_item_type_keys?: string[];
         };
         /** StandardExecutionPolicy */
         StandardExecutionPolicy: {
@@ -9805,6 +10322,37 @@ export interface operations {
             };
         };
     };
+    ops_changes_ops_changes_get: {
+        parameters: {
+            query?: {
+                tenant?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsChanges"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     ops_config_ops_config_get: {
         parameters: {
             query?: never;
@@ -9835,6 +10383,39 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ConfigChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsConfigSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_config_plugin_ops_config_plugins_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PluginChange"];
             };
         };
         responses: {
@@ -9891,7 +10472,7 @@ export interface operations {
             };
         };
     };
-    ops_config_revisions_ops_config_revisions_get: {
+    ops_spaces_ops_meego_spaces_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -9906,7 +10487,73 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OpsConfigHistory"];
+                    "application/json": components["schemas"]["OpsSpaces"];
+                };
+            };
+        };
+    };
+    ops_space_register_ops_meego_spaces_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceRegistration"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsSpaceSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_space_disable_ops_meego_spaces_disable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceDisabling"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsSpaceSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -9934,6 +10581,7 @@ export interface operations {
     ops_operator_candidates_ops_operators_candidates_get: {
         parameters: {
             query: {
+                list?: "operators" | "reviewers";
                 q: string;
             };
             header?: never;
@@ -10059,6 +10707,99 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OpsTenantModelSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_tenant_ops_tenants__tenant_key__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsTenantSettings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_tenant_entries_ops_tenants__tenant_key__entries_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsTenantEntries"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ops_space_candidates_ops_tenants__tenant_key__meego_candidates_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpsSpaceCandidates"];
                 };
             };
             /** @description Validation Error */

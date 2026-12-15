@@ -34,6 +34,15 @@ class MeegoStore:
             with conn.transaction():
                 yield conn
 
+    def record_entry_attempt(self, plugin_id: str, meego_tenant_key: str, user_key: str) -> None:
+        """Someone opened the plugin in a Feishu Project tenant with no registered space."""
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO product.meego_entry_attempts (plugin_id, meego_tenant_key, user_key) VALUES (%s, %s, %s)
+                   ON CONFLICT (plugin_id, meego_tenant_key, user_key) DO UPDATE SET last_at = clock_timestamp()""",
+                (plugin_id[:128], meego_tenant_key[:128], user_key[:128]),
+            )
+
     # Bindings and host sessions -----------------------------------------
 
     def member_binding(self, principal: Principal, plugin_id: str, meego_tenant_key: str, user_key: str, meego_name: str) -> dict:

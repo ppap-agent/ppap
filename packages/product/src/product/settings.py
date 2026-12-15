@@ -25,6 +25,9 @@ def _held_production_secret(value: str) -> bool:
 
 
 class MeegoConfigurationInstallation(BaseModel, extra="forbid"):
+    """A Feishu Project space PPAP serves and the enterprise that pays for it (`product.meego_spaces`). Only a registered space
+    can use PPAP from Feishu Project; its members act with their Feishu Project identity (#388)."""
+
     work_item_type_keys: frozenset[Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[\p{L}\p{N}_-]+$")]] = frozenset()
     meego_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     project_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -116,9 +119,6 @@ class Settings(BaseSettings):
     meego_plugin_secret: str = Field(default="", alias="PPAP_MEEGO_PLUGIN_SECRET")
     # More plugins, one per customer enterprise that builds its own: plugin ID -> plugin secret (JSON).
     meego_plugins: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_PLUGINS")
-    # Registered installations: plugin ID -> the spaces it is registered in, each with the enterprise that pays for it.
-    # Only a registered space can use PPAP from Feishu Project; its members act with their Feishu Project identity (#388).
-    meego_configuration_installations: dict[str, list[MeegoConfigurationInstallation]] = Field(default_factory=dict, alias="PPAP_MEEGO_CONFIGURATION_INSTALLATIONS")
     # The callback token each plugin's event subscription (插件功能 → 监听事件) signs its events with: plugin ID -> token
     # (JSON). A plugin without one has its events refused; its work items still show when the materials changed.
     meego_event_tokens: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_EVENT_TOKENS")
@@ -134,20 +134,6 @@ class Settings(BaseSettings):
     # Names kept from the migrated engine.
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "text"
-
-    @model_validator(mode="after")
-    def one_enterprise_per_installed_tenant(self) -> Self:
-        for plugin, spaces in self.meego_configuration_installations.items():
-            enterprises: dict[str, str] = {}
-            seen: set[str] = set()
-            for space in spaces:
-                # A person signs in before any space is known: the plugin and the Feishu Project tenant name the enterprise.
-                if enterprises.setdefault(space.meego_tenant_key, space.ppap_tenant_key) != space.ppap_tenant_key:
-                    raise ValueError(f"Plugin {plugin} registers one Feishu Project tenant under two enterprises")
-                if space.project_key in seen:
-                    raise ValueError(f"Plugin {plugin} registers one space twice")
-                seen.add(space.project_key)
-        return self
 
     @model_validator(mode="after")
     def production_must_not_inherit_isolated_dev(self) -> Self:
@@ -280,8 +266,11 @@ class Settings(BaseSettings):
         return frozenset(part.strip() for part in self.current_tenant_allowlist.split(",") if part.strip())
 
     def tenant_allowed(self, tenant_key: str) -> bool:
+        """Admitted enterprises; with no list, nobody in production and everybody in development."""
         allowed = self.allowed_tenant_keys()
-        return not allowed or tenant_key.strip() in allowed
+        if not allowed:
+            return self.profile != "production"
+        return tenant_key.strip() in allowed
 
     @staticmethod
     def _identities(value: str, name: str) -> frozenset[tuple[str, str]]:
@@ -313,7 +302,7 @@ class Settings(BaseSettings):
             "profile": self.profile,
             "api_url": self.public_api_url.rstrip("/"),
             "feishu_app_id": self.feishu_app_id,
-            "current_access": "allowlist" if self.allowed_tenant_keys() else "open",
+            "current_access": "allowlist" if self.allowed_tenant_keys() else ("closed" if self.profile == "production" else "open"),
             "usage_charge_enabled": self.usage_charge_enabled,
         }
 

@@ -118,10 +118,14 @@ def run(config: dict) -> dict:
             return hmac.new(key, text.encode(), hashlib.sha256).hexdigest()[:16]
 
         stage = "settings"
+        from product import runtime_config as rc
         from product.composition import build_product_store
         from product.identity import Principal
         from product.settings import Settings
 
+        # The configuration in effect: the current revision over the deployment's environment. The free points it is
+        # compared on are read from the revision as stored (read-only), not through the product's configuration loading.
+        rc.Runtime(service=None, role="api").prime(wait_seconds=30)
         settings = Settings()
         store = build_product_store(settings, role="api")
         item = settings.feishu_ai_item_id.strip()
@@ -135,6 +139,12 @@ def run(config: dict) -> dict:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             if conn.execute("SHOW default_transaction_read_only").fetchone()[0] != "on":
                 return {"ok": False, "stage": stage, "error": "not_read_only"}
+            # The free points as the revision stores them, not as the product's configuration loading gives them.
+            found = conn.execute("SELECT config_values FROM product.config_revisions ORDER BY id DESC LIMIT 1").fetchone()
+            stored = (found[0] if found else None) or {}
+            shared = str(stored.get("FEISHU_FREE_TRIAL_QUOTA_POINTS") or "").strip()
+            settings.feishu_free_trial_quota_points = int(shared) if shared else Settings.model_fields["feishu_free_trial_quota_points"].default
+            settings.feishu_trial_quota_overrides = {str(k).strip(): int(v) for k, v in json.loads(stored.get("FEISHU_TRIAL_QUOTA_OVERRIDES") or "{}").items()}
             tenants = {str(row[1]): str(row[0]) for row in conn.execute("SELECT id, external_key FROM product.tenants WHERE provider = 'feishu'")}
             used = {str(row[0]) for row in conn.execute("SELECT DISTINCT tenant_id FROM product.usage_events")}
             baselines = (
@@ -155,6 +165,14 @@ def run(config: dict) -> dict:
             meego_rounds: dict[str, set[str]] = {}
             for tenant_id, round_id in conn.execute("SELECT tenant_id, round_id FROM product.meego_submissions WHERE state = 'accepted' AND round_id IS NOT NULL"):
                 meego_rounds.setdefault(str(tenant_id), set()).add(str(round_id))
+            # Enterprises with a setting: admitted or with own free points in the current revision, an own model, or a
+            # serving Feishu Project space. Read as stored, without the product's configuration loading.
+            found = conn.execute("SELECT config_values FROM product.config_revisions ORDER BY id DESC LIMIT 1").fetchone()
+            values = (found[0] if found else None) or {}
+            configured = {part.strip() for part in str(values.get("PPAP_CURRENT_TENANT_ALLOWLIST") or "").split(",") if part.strip()}
+            configured |= {str(key) for key in json.loads(values.get("FEISHU_TRIAL_QUOTA_OVERRIDES") or "{}")}
+            configured |= {str(row[0]) for row in conn.execute("SELECT t.external_key FROM product.tenant_model_credentials c JOIN product.tenants t ON t.id = c.tenant_id")}
+            configured |= {str(row[0]) for row in conn.execute("SELECT ppap_tenant_key FROM product.meego_spaces WHERE disabled_at IS NULL")}
             users: dict[tuple[str, str, str], set[str]] = {}
             for tenant_id, round_id, version_id, user_id in conn.execute(
                 "SELECT DISTINCT tenant_id, round_id, file_version_id, user_id FROM product.usage_events WHERE round_id IS NOT NULL AND file_version_id IS NOT NULL"
@@ -236,7 +254,7 @@ def run(config: dict) -> dict:
         if mode in ("A", "B"):
             if legacy is None or "error" in legacy:
                 return {"ok": False, "stage": "legacy", "error": (legacy or {}).get("error", "not_read")}
-            keys = {tenant_key for tenant_key, tenant_id in tenants.items() if tenant_id in used} | set(baselines) | set(legacy_by_key)
+            keys = {tenant_key for tenant_key, tenant_id in tenants.items() if tenant_id in used} | set(baselines) | set(legacy_by_key) | configured
             enterprises = {}
             pages = {}
             for tenant_key in sorted(keys):

@@ -23,8 +23,8 @@ from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
 from product.meego_configuration import MeegoConfiguration
 from product.meego_feedback import attachment_notes, attachment_notices, check_groups, checks_notices, opinion_notices
-from product.meego_installations import Registration, record_removal, registrations
 from product.meego_node import completion
+from product.meego_spaces import Registration, record_removal, registrations
 from product.meego_writeback import (
     Steps,
     basis_key,
@@ -94,7 +94,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     def registered_spaces(plugin_id: str) -> list[Registration]:
         """The spaces a plugin is registered in, each with the enterprise that pays for it."""
-        return registrations(store, settings, plugin_id)
+        return registrations(store, plugin_id)
 
     def check_tab_identity(binding: dict, enterprise: str) -> frozenset[str]:
         """The registered spaces this person may use: their Feishu Project tenant's spaces registered to this enterprise.
@@ -159,8 +159,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if not settings.meego_plugin_secret_for(plugin_id):
             return refuse("meego_plugin_unknown", 403)
         registered = registered_spaces(plugin_id)
-        if not registered:
-            return refuse("meego_space_not_registered", 403)
         try:
             user = client_of(plugin_id).exchange_code(code, allowed_statuses=TAB_STATUSES)
         except MeegoError as exc:
@@ -171,6 +169,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         # Settings allow one enterprise per plugin and Feishu Project tenant.
         installation = next((space for space in registered if space.meego_tenant_key == user.tenant_key), None)
         if installation is None:
+            # The back office lists this tenant's installed spaces for registration, checked as this person.
+            meego.record_entry_attempt(plugin_id, user.tenant_key, user.user_key)
             return refuse("meego_space_not_registered", 403)
         if not settings.tenant_allowed(installation.ppap_tenant_key):
             # Onboarding reads this line to add the enterprise to the allowlist; both are enterprise identifiers, not secrets.

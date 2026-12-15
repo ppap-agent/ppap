@@ -277,6 +277,31 @@ class HttpAuthTests(unittest.TestCase):
         self.assertEqual(host.json(), {"error": "tenant_not_allowed"})
         self.assertFalse(host.cookies.get("ppap_session"))
 
+    def test_production_without_an_admission_list_admits_nobody(self):
+        with _clean_env(
+            PPAP_PROFILE="production",
+            PPAP_PG_API_PASSWORD="prod-api",
+            PPAP_PG_WORKER_PASSWORD="prod-worker",
+            PPAP_PG_MIGRATOR_PASSWORD="prod-migrator",
+            PPAP_PG_BOOTSTRAP_PASSWORD="prod-boot",
+            PPAP_S3_ACCESS_KEY="prod-access",
+            PPAP_S3_SECRET_KEY="prod-secret",
+            PPAP_S3_ENDPOINT="https://objects.example.internal",
+            PPAP_MODEL_TEXT_BASE_URL="https://llm.example",
+            PPAP_MODEL_TEXT_MODEL="x",
+            PPAP_WEB_URL="https://app.example",
+            FEISHU_APP_ID="cli_test",
+            FEISHU_APP_SECRET="secret",
+            FEISHU_VERIFICATION_TOKEN="verify-test",
+            PPAP_BUILD_SHA="a" * 40,
+        ):
+            settings = Settings()
+        self.assertEqual(settings.current_tenant_allowlist, "")
+        client = self._oauth_client(_TokenHttp(), settings)
+        host = client.post("/login/feishu/host", json={"code": "host-code"})
+        self.assertEqual((host.status_code, host.json()), (403, {"error": "tenant_not_allowed"}))
+        self.assertFalse(host.cookies.get("ppap_session"))
+
     def test_enter_edition_requires_allowlisted_session(self):
         with _clean_env(
             FEISHU_APP_ID="cli_test",
@@ -407,16 +432,20 @@ class HttpAuthTests(unittest.TestCase):
         logged = client.post("/login/feishu/host", json={"code": "isolated-dev:alice"})
         self.assertEqual(logged.status_code, 200)
         cookie = logged.cookies.get("ppap_session")
+        # A session of an enterprise that is not admitted ends when it is used: the person is sent to sign in, which refuses them.
         hidden = client.get("/enter-current", cookies={"ppap_session": cookie}, follow_redirects=False)
-        self.assertEqual(hidden.status_code, 404)
+        self.assertEqual(hidden.status_code, 302)
+        self.assertTrue(hidden.headers["location"].startswith("http://127.0.0.1:8080/login/feishu?"))
         self.assertFalse(hidden.cookies.get("ppap_edition"))
         hidden_deep_link = client.get(
             "/enter-current", params={"return_to": "http://127.0.0.1:4173/audit?task=private-task&report=private-report"}, cookies={"ppap_session": cookie}, follow_redirects=False
         )
-        self.assertEqual(hidden_deep_link.status_code, 404)
+        self.assertEqual(hidden_deep_link.status_code, 302)
         self.assertFalse(hidden_deep_link.cookies.get("ppap_edition"))
         hidden_legacy = client.get("/enter-legacy", cookies={"ppap_session": cookie}, follow_redirects=False)
-        self.assertEqual(hidden_legacy.status_code, 404)
+        self.assertEqual(hidden_legacy.status_code, 302)
+        self.assertFalse(hidden_legacy.cookies.get("ppap_edition"))
+        self.assertIsNone(store.load_session(cookie, "web"))
 
     def test_allowlist_accepts_listed_tenant(self):
         with _clean_env(

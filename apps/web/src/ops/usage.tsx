@@ -1,9 +1,10 @@
-// 用量与扣费 (#390 step 1): every enterprise over all history, then one enterprise's initiators, files and legacy records.
-// Each figure and badge is what that enterprise's own usage page states; layout and words follow the chosen design (方案一).
+// 企业 (#390 step 1, #430): every enterprise over all history with what is set for it, then one enterprise's usage:
+// initiators, files and legacy records. Each figure and badge is what that enterprise's own usage page states. The
+// shared pieces of the back office (reads, writes, addresses, names, times) live here too.
 import {useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode} from 'react'
-import {request} from '../api'
+import {apiUrl, request} from '../api'
 import type {components} from '../generated/openapi'
-import {iconArrowDown, iconArrowUp, iconArrowsRotate, iconCircleInfo, iconXmark} from '../components/icons'
+import {iconArrowDown, iconArrowUp, iconArrowsRotate, iconCircleInfo, iconCopy, iconXmark} from '../components/icons'
 import {Icon} from '../components/ui/icon'
 import {Alert, AlertDescription, AlertTitle} from '../components/ui/alert'
 import {Badge} from '../components/ui/badge'
@@ -13,6 +14,7 @@ import {Progress} from '../components/ui/progress'
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../components/ui/select'
 import {Table, TableBody, TableCell, TableHead, TableHeader, TableRow} from '../components/ui/table'
 import {Tooltip, TooltipContent, TooltipTrigger} from '../components/ui/tooltip'
+import {Popover, PopoverContent, PopoverTrigger} from '../components/ui/popover'
 import {Tabs, TabsContent, TabsList, TabsTrigger} from '../components/ui/tabs'
 import {Pager} from '../components/pager'
 import {Disclosure} from '../components/disclosure'
@@ -23,12 +25,29 @@ import {settlementLabels, settlementStates, settlementTones, usageTime} from '..
 
 type Overview = components['schemas']['OpsUsageOverview']
 type Tenant = components['schemas']['OpsTenantUsage']
+type Row = components['schemas']['OpsTenantRow']
 type Detail = components['schemas']['OpsTenantUsageDetail']
 type State = (typeof settlementStates)[number]
 
-const number = (value: number) => value.toLocaleString('zh-CN')
+export const number = (value: number) => value.toLocaleString('zh-CN')
 const zoneLabel = (zone: string) => ({'Asia/Shanghai': '北京时间'} as Record<string, string>)[zone] || zone
-const channelLabels = {meego: '飞书项目', other: '其他'} as const
+// Feishu Project is one entrance; everything else (web, Docs add-on, MCP, cards) comes through the Feishu app.
+export const channelLabels = {meego: '飞书项目', other: '飞书应用'} as const
+/** The back office shows times in Beijing time, to the minute. */
+export const time = (value: string) => usageTime(value, 'Asia/Shanghai')
+export const signInAgain = () => `${apiUrl}/login/feishu?return_to=${encodeURIComponent(location.href)}`
+
+/** A write to the back office; its refusal keeps the server's detail so the dialog can say what to do. */
+export async function write<T = unknown>(path: string, method: 'PUT' | 'POST', body: unknown): Promise<T> {
+  const response = await fetch(apiUrl + path, {method, credentials: 'include', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+  const result = await response.json().catch(() => ({}))
+  if (!response.ok) throw Object.assign(new Error(result.error || 'write_failed'), {...result, code: result.error, status: response.status})
+  return result as T
+}
+
+/** A table that bleeds to the card's edges on wide screens. */
+export const Bleed = ({children}: {children: ReactNode}) => <div className="-mx-5 border-t max-xl:-mx-4 max-md:mx-0 max-md:border-t-0">{children}</div>
+
 export const plainClick = (event: MouseEvent) => event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
 
 export function go(url: string, replace = false) {
@@ -36,13 +55,14 @@ export function go(url: string, replace = false) {
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 // Back-office pages whose address would otherwise read as an enterprise.
-const reserved = new Set(['config', 'changes', 'operators', 'running'])
-export const tenantAddress = (key: string) => `/ops/${encodeURIComponent(key)}`
-function readTenant() {
+const reserved = new Set(['config', 'changes', 'operators', 'people', 'running'])
+/** An enterprise's page, on one of its tabs (usage when none is named). */
+export const tenantAddress = (key: string, tab?: 'entries' | 'settings' | 'changes') => `/ops/${encodeURIComponent(key)}${tab ? `?tab=${tab}` : ''}`
+export function readTenant() {
   const match = /^\/ops\/([^/]+)\/?$/.exec(location.pathname)
   return match && !reserved.has(match[1]) ? decodeURIComponent(match[1]) : null
 }
-function writeParams(update: Record<string, string>) {
+export function writeParams(update: Record<string, string>) {
   const url = new URL(location.href)
   for (const [key, value] of Object.entries(update)) {if (value) url.searchParams.set(key, value); else url.searchParams.delete(key)}
   go(url.pathname + url.search, true)
@@ -81,16 +101,6 @@ export function useOpsRead<T>(path: string, onDenied: () => void, failure = '用
   return {data, loading, error, missing, reload: useCallback(() => setRevision(value => value + 1), [])}
 }
 
-export function OpsUsage({onDenied}: {onDenied: () => void}) {
-  const [tenant, setTenant] = useState(readTenant), [address, setAddress] = useState(() => location.search)
-  useEffect(() => {
-    const changed = () => {setTenant(readTenant()); setAddress(location.search)}
-    window.addEventListener('popstate', changed); return () => window.removeEventListener('popstate', changed)
-  }, [])
-  useEffect(() => {document.title = 'PPAP 运营后台'}, [])
-  return tenant ? <TenantUsage key={tenant} tenantKey={tenant} address={address} onDenied={onDenied}/> : <UsageOverview address={address} onDenied={onDenied}/>
-}
-
 export function Refresh({loading, onClick, label}: {loading: boolean; onClick: () => void; label: string}) {
   // Busy, not disabled: a read in the background must not take the keyboard focus away from it.
   return <Button variant="outline" type="button" size="icon-sm" aria-label={label} aria-disabled={loading || undefined} onClick={() => {if (!loading) onClick()}}><Icon icon={iconArrowsRotate} className={cn(loading && 'animate-spin motion-reduce:animate-none')}/></Button>
@@ -100,19 +110,46 @@ function AsOf({value, timezone, children}: {value: string; timezone: string; chi
   return <p className="text-xs text-muted-foreground">全部历史 · {zoneLabel(timezone)} · <time dateTime={value}>更新于 {usageTime(value, timezone)}</time>{children}</p>
 }
 
-const tenantName = (tenant: Pick<Tenant, 'name'>) => tenant.name || '未取得名称'
+export const tenantName = (tenant: Pick<Tenant, 'name'>) => tenant.name || '未取得名称'
 
-/** The enterprise's Feishu key: supplementary, behind an info button next to its name. */
-function TenantKey({tenant}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>}) {
-  return <Tooltip><TooltipTrigger asChild><Button type="button" variant="ghost" size="icon-xs" aria-label={`${tenantName(tenant)}的飞书企业标识`}><Icon icon={iconCircleInfo} className="text-muted-foreground"/></Button></TooltipTrigger><TooltipContent>飞书企业标识：<span className="font-mono">{tenant.tenant_key}</span></TooltipContent></Tooltip>
+const effortWords: Record<string, string> = {none: '不推理', minimal: '最少', low: '低', medium: '中', high: '高', xhigh: '最高'}
+/** A reasoning effort in words, with the value the model service is sent. */
+/** Reasoning efforts a direct model call accepts; the deep mode takes only the last four and defaults to medium. */
+export const directEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
+export const deepEfforts = ['low', 'medium', 'high', 'xhigh']
+export const effortName = (effort: string) => effortWords[effort] ? `${effortWords[effort]}（${effort}）` : effort
+
+/** Identifiers to check a name against with a customer: behind a button next to the name, selectable and copyable. */
+export function Identifiers({label, rows}: {label: string; rows: {name: string; value: string}[]}) {
+  const [copied, setCopied] = useState('')
+  async function copy(value: string) {
+    try {await navigator.clipboard.writeText(value); setCopied(value)} catch {setCopied('')}
+  }
+  return <Popover onOpenChange={() => setCopied('')}>
+    <PopoverTrigger asChild><Button type="button" variant="ghost" size="icon-xs" aria-label={label}><Icon icon={iconCircleInfo} className="text-muted-foreground"/></Button></PopoverTrigger>
+    <PopoverContent><div className="grid gap-2.5">{rows.map(row => <div key={row.name} className="grid gap-0.5">
+      <span className="text-xs text-muted-foreground">{row.name}</span>
+      <span className="flex items-center gap-1"><span className="min-w-0 flex-1 font-mono text-xs break-all select-all">{row.value}</span><Button type="button" variant="ghost" size="icon-xs" aria-label={`复制${row.name}`} onClick={() => void copy(row.value)}><Icon icon={iconCopy}/></Button></span>
+      {copied === row.value && <span role="status" className="text-xs text-success">已复制</span>}
+    </div>)}</div></PopoverContent>
+  </Popover>
+}
+
+/** The enterprise's Feishu key: supplementary, behind a button next to its name. */
+export function TenantKey({tenant}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>}) {
+  return <Identifiers label={`${tenantName(tenant)}的飞书企业标识`} rows={[{name: '飞书企业标识', value: tenant.tenant_key}]}/>
 }
 
 /** The enterprise's Feishu name, or that none was found, linking to its usage. */
-export function TenantName({tenant, href}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>; href: string}) {
+/** What tells apart enterprises without a Feishu name: who signed in from it, else the end of its identifier. */
+export const unnamedHint = (key: string, hint?: string | null) => hint || `标识尾号 ${key.slice(-4)}`
+
+export function TenantName({tenant, href, hint}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>; href: string; hint?: string | null}) {
   const name = tenantName(tenant)
-  return <span className="inline-flex min-w-0 items-center gap-0.5">
-    <a href={href} title={name} className={cn('min-w-0 truncate text-primary hover:underline', !tenant.name && 'text-muted-foreground')} onClick={event => {if (plainClick(event)) {event.preventDefault(); go(href)}}}>{name}</a>
+  return <span className="inline-flex min-w-0 flex-wrap items-center gap-0.5">
+    <a href={href} title={name} className="min-w-0 truncate text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go(href)}}}>{name}</a>
     <TenantKey tenant={tenant}/>
+    {!tenant.name && <span className="text-xs text-muted-foreground">{unnamedHint(tenant.tenant_key, hint)}</span>}
   </span>
 }
 
@@ -153,8 +190,18 @@ const unsettled = (tenant: Tenant) => tenant.states.pending.count + tenant.state
 const exhausted = (tenant: Tenant) => Boolean(tenant.free && tenant.free.total > 0 && tenant.free.used >= tenant.free.total)
 const sortValue = (tenant: Tenant, key: SortKey) => key === 'free' ? tenant.free?.used ?? -1 : key === 'legacy' ? tenant.legacy.paid_points ?? -1 : tenant.states[key].points
 
-let overviewQuery = ''
-function UsageOverview({address, onDenied}: {address: string; onDenied: () => void}) {
+/** What is set for an enterprise, in a few words: admitted or not, then only what differs from the default. */
+function SettingsCell({settings}: {settings: Row['settings']}) {
+  return <span className="grid gap-1 text-xs max-md:flex max-md:flex-wrap max-md:gap-2">
+    <span>{settings.admitted ? <Badge variant="success">已开通</Badge> : <Badge variant="outline">未开通</Badge>}</span>
+    {settings.quota_points !== null && <span>单独额度 <span className="tabular-nums">{number(settings.quota_points)}</span> 点</span>}
+    {settings.own_model && <span>自带模型</span>}
+    {settings.spaces > 0 && <span>飞书项目空间 <span className="tabular-nums">{settings.spaces}</span> 个</span>}
+  </span>
+}
+
+export let overviewQuery = ''
+export function UsageOverview({address, onDenied, onAdmit}: {address: string; onDenied: () => void; onAdmit: (requests: Overview['access_requests']) => void}) {
   useEffect(() => {overviewQuery = address}, [address])
   const {data, loading, error, reload} = useOpsRead<Overview>('/ops/usage', onDenied)
   const params = new URLSearchParams(address)
@@ -165,7 +212,7 @@ function UsageOverview({address, onDenied}: {address: string; onDenied: () => vo
   const query = (params.get('q') || '').trim().toLocaleLowerCase()
   const rows = useMemo(() => {
     if (!data) return []
-    const matching = data.tenants.filter(tenant => (view === 'all' || view === 'unsettled' && unsettled(tenant) || view === 'exhausted' && exhausted(tenant)) && (!query || `${tenant.name || ''} ${tenant.tenant_key}`.toLocaleLowerCase().includes(query)))
+    const matching = data.tenants.filter(tenant => (view === 'all' || view === 'unsettled' && unsettled(tenant) || view === 'exhausted' && exhausted(tenant)) && (!query || `${tenant.name || ''} ${tenant.tenant_key} ${tenant.name ? '' : unnamedHint(tenant.tenant_key, tenant.hint)}`.toLocaleLowerCase().includes(query)))
     return matching.sort((a, b) => (ascending ? 1 : -1) * (sortValue(a, sort) - sortValue(b, sort)) || b.points - a.points || (b.legacy.paid_points ?? 0) - (a.legacy.paid_points ?? 0))
   }, [data, view, query, sort, ascending])
   const counts = data ? {all: data.tenants.length, unsettled: data.tenants.filter(unsettled).length, exhausted: data.tenants.filter(exhausted).length} : null
@@ -176,7 +223,8 @@ function UsageOverview({address, onDenied}: {address: string; onDenied: () => vo
     <Button type="button" variant="quiet" size="inline" onClick={() => filter({sort: key === 'charged' ? '' : key, order: sort === key && !ascending ? 'asc' : ''})}><span className={cn(sort === key && 'text-foreground')}>{label}</span>{sort === key && <Icon icon={ascending ? iconArrowUp : iconArrowDown} className="text-foreground"/>}</Button>
   </TableHead>
   return <section aria-labelledby="ops-usage-title" className="min-w-0 space-y-3.5 rounded-lg bg-card p-5 max-xl:p-4">
-    <h1 id="ops-usage-title" className="sr-only">用量与扣费</h1>
+    <h1 id="ops-usage-title" className="sr-only">企业</h1>
+    {data && data.access_requests.length > 0 && <Alert><AlertTitle>{data.access_requests.length} 家企业登录被拒：还没开通准入</AlertTitle><AlertDescription><p>这些企业的人用飞书登录 PPAP 时被拒。核对后可以为它们开通。</p><Button variant="outline" size="sm" onClick={() => onAdmit(data.access_requests)}>查看并开通</Button></AlertDescription></Alert>}
     {data && !data.legacy.available && <Alert><AlertTitle>旧版记录暂时读不到</AlertTitle><AlertDescription><p>旧版付费暂缺；只有旧版付费记录的企业暂未列出。新版的用量不受影响。</p><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取</Button></AlertDescription></Alert>}
     {error && <Alert variant="destructive"><AlertTitle>用量读取未完成</AlertTitle><AlertDescription><p>{error}{data && ' 下方是上次读取的结果。'}</p><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取用量</Button></AlertDescription></Alert>}
     {loading && !data && <ReadSkeleton label="正在读取各企业用量…" kind="table"/>}
@@ -184,21 +232,22 @@ function UsageOverview({address, onDenied}: {address: string; onDenied: () => vo
       <form role="search" aria-label="筛选企业" className="flex flex-wrap items-center gap-2.5" onSubmit={event => {event.preventDefault(); filter({q: search.trim()})}}>
         <TabsList aria-label="企业范围"><TabsTrigger value="all">全部企业 {counts.all}</TabsTrigger><TabsTrigger value="unsettled">有未结清 {counts.unsettled}</TabsTrigger><TabsTrigger value="exhausted">免费额度已用完 {counts.exhausted}</TabsTrigger></TabsList>
         <Input type="search" aria-label="搜索企业名称" placeholder="搜索企业名称" className="w-60 max-md:w-full" value={search} onChange={event => {setSearch(event.target.value); if (!event.target.value) filter({q: ''})}}/>
-        <div className="ml-auto flex items-center gap-2"><AsOf value={data.as_of} timezone={data.timezone}/><Refresh loading={loading} onClick={reload} label="刷新用量"/></div>
+        <div className="ml-auto flex items-center gap-2"><AsOf value={data.as_of} timezone={data.timezone}/><Button type="button" size="sm" variant="outline" onClick={() => onAdmit(data.access_requests)}>开通企业</Button><Refresh loading={loading} onClick={reload} label="刷新企业"/></div>
       </form>
       <TabsContent value={view} tabIndex={-1} className="mt-1.5"><div className="space-y-3.5">
       <div className="-mx-5 overflow-hidden border-t max-xl:-mx-4 max-md:mx-0 max-md:border-t-0">{rows.length ? <Table stack="phone" bleed aria-label="各企业用量" className="min-w-[64rem] max-md:min-w-0">
-      <TableHeader variant="muted"><TableRow interactive={false}><TableHead className="min-w-48">企业</TableHead>{head('charged', '已扣费')}{head('pending', '待扣费')}{head('processing', '扣费处理中')}{head('unknown', '待确认')}{head('free', '免费额度 已用 / 总额', false)}<TableHead>入口</TableHead>{head('legacy', '旧版付费')}</TableRow></TableHeader>
+      <TableHeader variant="muted"><TableRow interactive={false}><TableHead className="min-w-48">企业</TableHead>{head('charged', '已扣费')}{head('pending', '待扣费')}{head('processing', '扣费处理中')}{head('unknown', '待确认')}{head('free', '免费额度 已用 / 总额', false)}<TableHead>入口</TableHead>{head('legacy', '旧版付费')}<TableHead className="min-w-32">设置</TableHead></TableRow></TableHeader>
       <TableBody>{rows.slice((page - 1) * pageSize, page * pageSize).map(tenant => <TableRow key={tenant.tenant_key}>
-        <TableCell lead className="align-top max-w-64 whitespace-normal"><TenantName tenant={tenant} href={tenantAddress(tenant.tenant_key)}/>{!tenant.current && <p className="text-xs text-muted-foreground">没用过新版</p>}</TableCell>
+        <TableCell lead className="align-top max-w-64 whitespace-normal"><TenantName tenant={tenant} hint={tenant.hint} href={tenantAddress(tenant.tenant_key)}/>{!tenant.current && <p className="text-xs text-muted-foreground">{tenant.legacy.paid_count || tenant.legacy.trial_points ? '没用过新版' : '还没有用量'}</p>}</TableCell>
         {(['charged', 'pending', 'processing', 'unknown'] as const).map(state => <TableCell key={state} label={settlementLabels[state]} className="align-top text-right"><Amount points={tenant.states[state].points} count={tenant.states[state].count} tone={owed(state, tenant.states[state].points)}/>{state === 'unknown' && tenant.unattributed_points > 0 && <span className="block text-xs text-warning">另 {number(tenant.unattributed_points)} 点未对应到文件</span>}</TableCell>)}
         <TableCell className="align-top" label="免费额度 已用 / 总额"><FreeQuota free={tenant.free}/></TableCell>
         <TableCell className="align-top" label="入口"><Channels tenant={tenant}/></TableCell>
         <TableCell label="旧版付费" className="align-top text-right"><LegacyPaid legacy={tenant.legacy}/></TableCell>
+        <TableCell label="设置" className="align-top"><SettingsCell settings={tenant.settings}/></TableCell>
       </TableRow>)}</TableBody>
-    </Table> : <p className="py-12 text-center text-sm text-muted-foreground">{data.tenants.length ? '当前筛选下没有企业。' : '还没有企业用量记录。'}</p>}</div>
+    </Table> : <p className="py-12 text-center text-sm text-muted-foreground">{data.tenants.length ? '当前筛选下没有企业。' : '还没有企业。'}</p>}</div>
       {rows.length > 0 && <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-xs text-muted-foreground">点企业名称查看发起人、逐份文件和旧版记录{data.legacy.unassigned_count ? `。旧版另有 ${number(data.legacy.unassigned_count)} 条付费记录没有企业标识，未计入任何企业。` : ''}</p>
+        <p className="text-xs text-muted-foreground">点企业名称查看用量、入口、设置和修改记录。列出有用量或有设置的企业；关闭了准入、又没有用量的企业不在列表里，要重新开通就点「开通企业」：在登录被拒的企业里选，或填它的飞书企业标识{data.legacy.unassigned_count ? `。旧版另有 ${number(data.legacy.unassigned_count)} 条付费记录没有企业标识，未计入任何企业。` : ''}</p>
         {rows.length > pageSize && <Pager total={rows.length} page={page} onPage={value => writeParams({page: value === 1 ? '' : String(value)})}/>}
       </div>}
       </div></TabsContent>
@@ -226,22 +275,18 @@ function FreeMetric({tenant}: {tenant: Tenant}) {
   </Metric>
 }
 
-function TenantUsage({tenantKey, address, onDenied}: {tenantKey: string; address: string; onDenied: () => void}) {
+/** An enterprise's usage tab: its states and free points, its initiators and files, and its legacy records. */
+export function TenantUsage({tenantKey, address, onDenied}: {tenantKey: string; address: string; onDenied: () => void}) {
   const {data, loading, error, missing, reload} = useOpsRead<Detail>(`/ops/usage/${encodeURIComponent(tenantKey)}`, onDenied)
   const tenant = data?.tenant
-  const overview = `/ops${overviewQuery}`
-  const back = <a href={overview} className="text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go(overview)}}}>用量与扣费</a>
-  return <section aria-labelledby="ops-tenant-title" className="min-w-0 space-y-5 rounded-lg bg-card p-5 max-xl:p-4">
-    <header>
-      <nav aria-label="当前位置" className="min-w-0"><ol className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1"><li>{back}</li><li aria-hidden="true" className="text-muted-foreground">/</li><li aria-current="page" className="flex min-w-0 items-center gap-0.5"><h1 id="ops-tenant-title" className={cn('min-w-0 text-xl font-medium', tenant && !tenant.name && 'text-muted-foreground')}>{tenant ? tenantName(tenant) : missing === 'absent' ? '没有这家企业的用量记录' : missing === 'legacy' ? '暂时无法确认这家企业的用量' : '企业用量'}</h1>{tenant && <TenantKey tenant={tenant}/>}</li></ol></nav>
-    </header>
+  return <div className="space-y-5">
     {error && <Alert variant="destructive"><AlertTitle>用量读取未完成</AlertTitle><AlertDescription><p>{error}{data && ' 下方是上次读取的结果。'}</p><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取用量</Button></AlertDescription></Alert>}
-    {missing === 'absent' && <Alert><AlertDescription><p>新版和旧版都没有这个飞书企业的记录。</p><Button variant="outline" size="sm" onClick={() => go('/ops')}>返回用量与扣费</Button></AlertDescription></Alert>}
-    {missing === 'legacy' && <Alert><AlertDescription><p>新版没有这个飞书企业的记录，旧版记录暂时读不到。</p><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取</Button><Button variant="outline" size="sm" onClick={() => go('/ops')}>返回用量与扣费</Button></div></AlertDescription></Alert>}
+    {missing === 'absent' && <p className="rounded-md bg-muted px-3.5 py-3 text-sm text-muted-foreground">这家企业在新版和旧版都还没有用量记录。</p>}
+    {missing === 'legacy' && <Alert><AlertDescription><p>新版没有这家企业的用量记录，旧版记录暂时读不到。</p><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取</Button></AlertDescription></Alert>}
     {loading && !data && !missing && <ReadSkeleton label="正在读取企业用量…" kind="detail"/>}
     {tenant && data && <>
       <div className="space-y-2.5">
-        <AsOf value={data.as_of} timezone={data.timezone}>{tenant.current && <> · 入口：飞书项目 {number(tenant.channels.meego)} 点，其他 {number(tenant.channels.other)} 点</>}</AsOf>
+        <AsOf value={data.as_of} timezone={data.timezone}>{tenant.current && <> · 入口：飞书项目 {number(tenant.channels.meego)} 点，飞书应用 {number(tenant.channels.other)} 点</>}</AsOf>
         <div className="flex flex-wrap gap-2.5">
           {tenant.current ? <>
             {(['charged', 'pending', 'processing', 'unknown', 'trial'] as const).map(state => <Metric key={state} title={settlementLabels[state]}><Big points={tenant.states[state].points} count={tenant.states[state].count} tone={owed(state, tenant.states[state].points)}/></Metric>)}
@@ -253,7 +298,12 @@ function TenantUsage({tenantKey, address, onDenied}: {tenantKey: string; address
       {tenant.current && <Files detail={data} address={address}/>}
       <LegacyRecords detail={data} loading={loading} onReload={reload}/>
     </>}
-  </section>
+  </div>
+}
+
+/** A column's explanation, said once in its header instead of on every row. */
+function HeadNote({label, children}: {label: string; children: ReactNode}) {
+  return <span className="inline-flex items-center gap-0.5">{label}<Popover><PopoverTrigger asChild><Button type="button" variant="ghost" size="icon-xs" aria-label={`${label}的说明`}><Icon icon={iconCircleInfo} className="text-muted-foreground"/></Button></PopoverTrigger><PopoverContent className="w-80">{children}</PopoverContent></Popover></span>
 }
 
 function Files({detail, address}: {detail: Detail; address: string}) {
@@ -294,12 +344,12 @@ function Files({detail, address}: {detail: Detail; address: string}) {
       <form role="search" aria-label="筛选文件" className="flex flex-wrap items-center gap-2.5" onSubmit={event => {event.preventDefault(); filter({q: search.trim()})}}>
         {initiator && <Button type="button" variant="soft" size="xs" aria-label={`发起人：${initiator}，清除这个筛选`} onClick={() => filter({initiator: ''})}>发起人：{initiator}<Icon icon={iconXmark}/></Button>}
         <div className="w-36"><Select value={settlement || 'all'} onValueChange={value => filter({settlement: value === 'all' ? '' : value})}><SelectTrigger aria-label="扣费状态" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="all">全部扣费状态</SelectItem>{settlementStates.map(state => <SelectItem key={state} value={state}>{settlementLabels[state]}</SelectItem>)}</SelectContent></Select></div>
-        <div className="w-32"><Select value={channel || 'all'} onValueChange={value => filter({channel: value === 'all' ? '' : value})}><SelectTrigger aria-label="入口" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="all">全部入口</SelectItem><SelectItem value="meego">飞书项目</SelectItem><SelectItem value="other">其他</SelectItem></SelectContent></Select></div>
+        <div className="w-32"><Select value={channel || 'all'} onValueChange={value => filter({channel: value === 'all' ? '' : value})}><SelectTrigger aria-label="入口" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="all">全部入口</SelectItem><SelectItem value="meego">飞书项目</SelectItem><SelectItem value="other">飞书应用</SelectItem></SelectContent></Select></div>
         <Input type="search" aria-label="搜索文件名" placeholder="搜索文件名" className="w-50 max-md:w-full" value={search} onChange={event => {setSearch(event.target.value); if (!event.target.value) filter({q: ''})}}/>
       </form>
       </div>
       <div className="-mx-5 overflow-hidden border-t max-xl:-mx-4 max-md:mx-0 max-md:border-t-0">{files.length ? <Table stack="phone" bleed aria-label="逐份文件用量" className="min-w-[60rem] max-md:min-w-0">
-        <TableHeader variant="muted"><TableRow interactive={false}><TableHead className="w-40">时间</TableHead><TableHead>文件名称</TableHead>{!initiator && <TableHead>发起人</TableHead>}<TableHead>入口</TableHead><TableHead>扣费状态</TableHead><TableHead className="text-right">扣费点数</TableHead><TableHead>飞书订单号</TableHead></TableRow></TableHeader>
+        <TableHeader variant="muted"><TableRow interactive={false}><TableHead className="w-40">时间</TableHead><TableHead>文件名称</TableHead>{!initiator && <TableHead>发起人</TableHead>}<TableHead>入口</TableHead><TableHead><HeadNote label="扣费状态">待扣费：付费部分还没上报飞书。扣费处理中：在等飞书的用量回执。待确认：实际扣了多少还没核实（飞书已接收上报、PPAP 拿不到扣费凭据，或凭据不完整），PPAP 不能自动对账，以飞书那边的扣费记录为准核对。</HeadNote></TableHead><TableHead className="text-right">扣费点数</TableHead><TableHead><HeadNote label="飞书订单号">全部用免费额度的文件没有飞书订单；还没扣费或待确认的文件，取得可核对的订单号后才显示。</HeadNote></TableHead></TableRow></TableHeader>
         <TableBody>{files.slice((page - 1) * pageSize, page * pageSize).map(row => <TableRow key={row.usage_id}>
           <TableCell label="时间" className="align-top whitespace-nowrap"><span className="text-muted-foreground tabular-nums md:block"><time dateTime={row.occurred_at}>{usageTime(row.occurred_at, zone)}</time>{row.debited_at && <span className="mt-1 block text-xs">扣费 <time dateTime={row.debited_at}>{debitTime(row.occurred_at, row.debited_at, zone)}</time></span>}</span></TableCell>
           <TableCell lead className="align-top min-w-48 max-w-72 whitespace-normal"><FileName name={row.filename} colored/>{row.audit_sequence !== null && <p className="mt-1 text-xs text-muted-foreground">第 {row.audit_sequence} 次审核</p>}</TableCell>

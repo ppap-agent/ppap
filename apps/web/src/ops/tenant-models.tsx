@@ -1,6 +1,7 @@
-// 企业自带模型 (#421): which enterprises run on their own model, setting, changing and removing one, and the record of
-// each change. The key is written, never read back: only its fingerprint shows. A change is the person's own act, as
-// for the configuration, and is refused while the enterprise still has accepted work that froze its current model.
+// 企业自带模型 (#421): which enterprises run on their own model (the configuration page's overview), and one enterprise's
+// own model on its settings tab, where it is set, changed and removed. The key is written, never read back: only its
+// fingerprint shows. A change is the person's own act, as for the configuration, and is refused while the enterprise
+// still has accepted work that froze its current model.
 import {useState, type ReactNode} from 'react'
 import {apiUrl} from '../api'
 import type {components} from '../generated/openapi'
@@ -15,27 +16,19 @@ import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../
 import {Table, TableBody, TableCell, TableHead, TableHeader, TableRow} from '../components/ui/table'
 import {ReadSkeleton} from '../components/read-skeleton'
 import {showToast} from '../components/toast'
-import {usageTime} from '../audit/usage-contract'
-import {TenantName, go, plainClick, tenantAddress, useOpsRead} from './usage'
+import {TenantName, deepEfforts, directEfforts, effortName, go, plainClick, signInAgain, tenantAddress, time, useOpsRead} from './usage'
 
 type Overview = components['schemas']['OpsTenantModels']
 type Model = components['schemas']['OpsTenantModel']
 type Setting = components['schemas']['OpsTenantModelSetting']
 type Change = components['schemas']['OpsTenantModelChange']
-type Tenant = components['schemas']['OpsTenant']
 type Use = 'text' | 'vision' | 'coding'
 type Failure = {code?: string; status?: number; fields?: string[]; models?: string[]; unfinished?: number}
 
-const ZONE = 'Asia/Shanghai'
-const time = (value: string) => usageTime(value, ZONE)
-const signInAgain = () => `${apiUrl}/login/feishu?return_to=${encodeURIComponent(location.href)}`
 const uses: [Use, string][] = [['text', '文本'], ['vision', '识图'], ['coding', '深度模式']]
-const directEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
-const deepEfforts = ['low', 'medium', 'high', 'xhigh']
-const effortText = (use: Use, effort: string) => effort || (use === 'coding' ? '未设置（按 medium）' : '未设置')
-const unsetChoice = (use: Use) => use === 'coding' ? '未设置（按 medium）' : '未设置（由模型决定）'
-const tenantLabel = (tenant: Pick<Tenant, 'name' | 'tenant_key'>) => tenant.name || `未取得名称（${tenant.tenant_key}）`
-const actions = {created: '新设', changed: '修改', deleted: '删除'} as const
+const unsetChoice = (use: Use) => use === 'coding' ? `默认：${effortName('medium')}` : '由模型决定'
+const effortText = (use: Use, effort: string) => effort ? effortName(effort) : unsetChoice(use)
+export const actions = {created: '新设', changed: '修改', deleted: '删除'} as const
 const fieldNames: Record<string, string> = {base_url: '端点', text_model: '文本模型', vision_model: '识图模型', coding_model: '深度模式模型', api_key: '密钥', text_effort: '文本推理强度', vision_effort: '识图推理强度', coding_effort: '深度模式推理强度'}
 
 /** A write to the back office; its refusal keeps the server's detail so the dialog can say what to do. */
@@ -51,7 +44,7 @@ const Running = () => <a href="/ops/running" className="text-primary hover:under
 function failureText(failure: Failure): ReactNode {
   const fields = (failure.fields || []).map(name => fieldNames[name] || name).join('、')
   switch (failure.code) {
-    case 'reauthentication_required': return '修改企业模型要在 30 分钟内登录过。请重新登录后再保存，重新登录后需要重新填写。'
+    case 'reauthentication_required': return '修改企业模型要在 30 分钟内登录过。请重新登录后再保存；填过的内容，重新登录后要重新填写。'
     case 'tenant_work_unfinished': return <>这家企业还有已受理还没处理完的审核和文件检查 {failure.unfinished ?? 0} 项，现在改会让它们失败，这次没有保存。等它们处理完再改（<Running/>）。</>
     case 'tenant_model_unchanged': return '和当前设置相同，没有需要保存的改动。'
     case 'tenant_model_key_required': return '请填写密钥：新设或换端点时都要重新填写。'
@@ -62,7 +55,7 @@ function failureText(failure: Failure): ReactNode {
     case 'invalid_model_credential': return '密钥不能用：不能含空格或中文等字符。'
     case 'model_check_failed': return `用这套配置调用${(failure.models || []).map(model => ({text: '文本模型', vision: '识图模型'} as Record<string, string>)[model] || model).join('、')}没有成功，没有保存。请核对端点、模型、推理强度和密钥。`
     case 'tenant_not_found': return '没有这家企业：企业要先有人用飞书登录过 PPAP。'
-    case 'model_credential_encryption_unavailable': return '服务缺少加密主密钥，不能保存密钥。'
+    case 'model_credential_encryption_unavailable': return '服务缺少加密主密钥，不能保存密钥。这要在部署里补上，请联系负责部署的同事。'
     case 'web_session_required': case 'platform_operator_required': return '只有平台运营人员在网页登录后可以修改。'
     default: return failure.status && failure.status >= 500 ? '服务暂时不可用，没有保存。请稍后重试。' : '没有保存，请刷新后重试。'
   }
@@ -79,48 +72,66 @@ function Uses({setting}: {setting: Setting}) {
 
 const Fingerprint = ({value}: {value: string}) => value ? <span className="font-mono text-xs">指纹 {value}</span> : <span className="text-xs text-muted-foreground">指纹未记录</span>
 
-/** The enterprises on their own model, on the configuration page beside the platform's models. */
-export function TenantModels({endpoints, onWhitelist, onDenied}: {endpoints: string[]; onWhitelist: () => void; onDenied: () => void}) {
-  const {data, loading, error, reload} = useOpsRead<Overview>('/ops/tenant-models', onDenied, '企业自带模型读取未完成。')
-  const [editing, setEditing] = useState<{model?: Model} | null>(null), [removing, setRemoving] = useState<Model | null>(null)
-  const own = new Set((data?.models || []).map(row => row.tenant_key))
-  const free = (data?.tenants || []).filter(tenant => !own.has(tenant.tenant_key))
-  const done = (message: string) => {setEditing(null); setRemoving(null); showToast(message); reload()}
-  const stale = () => done('这家企业的自带模型刚被别人改过，这次没有保存。已载入最新的设置，请重新操作。')
-  return <section aria-label="企业自带模型" className="min-w-0 space-y-2.5">
-    {/* The tab names this section; its own heading would repeat it. */}
-    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2"><p className="max-w-3xl flex-1 basis-80 text-xs text-muted-foreground">设置后，这家企业的审核、文件检查和识别都用它自己的端点、密钥和模型，不再用平台模型，照常扣点；删除后回到平台模型。这家企业还有没处理完的工作时不能修改或删除。端点从<a href="/ops/config" className="text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); onWhitelist()}}}>「模型」</a>里的模型端点白名单选。</p>{data && <Button size="sm" variant="outline" disabled={!free.length} onClick={() => setEditing({})}>为企业设置自带模型</Button>}</div>
-    {error && <Alert variant="destructive"><AlertTitle>企业自带模型读取未完成</AlertTitle><AlertDescription><p>{error}{data && ' 下方是上次读取的结果。'}</p><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取</Button></AlertDescription></Alert>}
+/** The enterprises on their own model, on the configuration page beside the platform's models; set on each enterprise's page. */
+export function TenantModelsOverview({data, loading, error, onReload}: {data: Overview | null; loading: boolean; error: string; onReload: () => void}) {
+  return <section aria-labelledby="ops-own-models" className="min-w-0 space-y-2.5">
+    <h2 id="ops-own-models" className="text-base font-medium">企业自带模型 {data && <span className="text-sm font-normal text-muted-foreground">{data.models.length}</span>}</h2>
+    <p className="text-xs text-muted-foreground">这些企业的审核、文件检查和识别用它自己的端点、密钥和模型，照常扣点；其余企业用上方的平台模型。在企业页「设置」里设置、修改或删除。</p>
+    {error && <Alert variant="destructive"><AlertTitle>企业自带模型读取未完成</AlertTitle><AlertDescription><p>{error}{data && ' 下方是上次读取的结果。'}</p><Button variant="outline" size="sm" disabled={loading} onClick={onReload}>重新读取</Button></AlertDescription></Alert>}
     {loading && !data && <ReadSkeleton label="正在读取企业自带模型…" kind="table"/>}
     {data && (data.models.length ? <div className="-mx-5 border-t max-xl:-mx-4 max-md:mx-0 max-md:border-t-0"><Table stack="phone" bleed aria-label="企业自带模型">
-      <TableHeader variant="muted"><TableRow interactive={false}><TableHead>企业</TableHead><TableHead>端点</TableHead><TableHead>模型 · 推理强度</TableHead><TableHead>密钥</TableHead><TableHead>最近修改</TableHead><TableHead className="w-32 text-right">操作</TableHead></TableRow></TableHeader>
+      <TableHeader variant="muted"><TableRow interactive={false}><TableHead>企业</TableHead><TableHead>端点</TableHead><TableHead>模型 · 推理强度</TableHead><TableHead>密钥</TableHead><TableHead>最近修改</TableHead></TableRow></TableHeader>
       <TableBody>{data.models.map(model => <TableRow key={model.tenant_key}>
-        <TableCell lead className="align-top"><TenantName tenant={model} href={tenantAddress(model.tenant_key)}/></TableCell>
+        <TableCell lead className="align-top"><TenantName tenant={model} hint={data.hints[model.tenant_key]} href={tenantAddress(model.tenant_key, 'settings')}/></TableCell>
         <TableCell label="端点" className="align-top whitespace-normal"><span className="font-mono text-xs break-all">{model.base_url}</span></TableCell>
         <TableCell label="模型 · 推理强度" className="align-top whitespace-normal"><Uses setting={model}/></TableCell>
         <TableCell label="密钥" className="align-top"><Fingerprint value={model.fingerprint}/></TableCell>
         <TableCell label="最近修改" className="align-top"><span className="block text-xs">{model.updated_by}</span><time dateTime={model.updated_at} className="text-xs text-muted-foreground">{time(model.updated_at)}</time></TableCell>
-        <TableCell className="align-top text-right"><Button size="sm" variant="ghost" onClick={() => setEditing({model})}>修改</Button><Button size="sm" variant="ghost" onClick={() => setRemoving(model)}>删除</Button></TableCell>
       </TableRow>)}</TableBody>
     </Table></div> : <p className="rounded-md bg-muted px-3.5 py-3 text-sm text-muted-foreground">还没有企业设置自带模型，各企业都用平台模型。</p>)}
-    {editing && data && <ModelDialog model={editing.model} tenants={free} endpoints={endpoints} onClose={() => setEditing(null)} onStale={stale} onSaved={saved => done(`已保存${tenantLabel(saved)}的自带模型，它之后受理的工作用这套模型。`)}/>}
-    {removing && <RemoveDialog model={removing} onClose={() => setRemoving(null)} onStale={stale} onRemoved={() => done(`已删除${tenantLabel(removing)}的自带模型，它之后受理的工作用平台模型。`)}/>}
+  </section>
+}
+
+/** One enterprise's own model on its settings tab: what it runs on now, and setting, changing or removing its own. */
+export function TenantOwnModel({tenantKey, label, endpoints, onDenied, onChanged}: {tenantKey: string; label: string; endpoints: string[]; onDenied: () => void; onChanged: () => void}) {
+  const {data, loading, error, reload} = useOpsRead<Overview>('/ops/tenant-models', onDenied, '企业自带模型读取未完成。')
+  const [editing, setEditing] = useState(false), [removing, setRemoving] = useState(false)
+  const model = data?.models.find(row => row.tenant_key === tenantKey)
+  const done = (message: string) => {setEditing(false); setRemoving(false); showToast(message); reload(); onChanged()}
+  const stale = () => done('这家企业的自带模型刚被别人改过，这次没有保存。已载入最新的设置，请重新操作。')
+  return <section aria-labelledby="ops-tenant-own-model" className="space-y-2.5">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 id="ops-tenant-own-model" className="text-base font-medium">模型</h2>
+      {data && <div className="flex gap-2">{model ? <><Button size="sm" variant="outline" onClick={() => setEditing(true)}>修改自带模型</Button><Button size="sm" variant="outline" onClick={() => setRemoving(true)}>删除自带模型</Button></> : <Button size="sm" variant="outline" onClick={() => setEditing(true)}>设置自带模型</Button>}</div>}
+    </div>
+    <p className="text-xs text-muted-foreground">设置自带模型后，这家企业此后受理的审核、文件检查和识别都用它自己的端点、密钥和模型，照常扣点；删除后回到平台模型。还有没处理完的工作时不能修改或删除。端点只能选<a href="/ops/config?tab=models" className="text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go('/ops/config?tab=models')}}}>配置页「模型」</a>里模型端点白名单的地址。</p>
+    {error && <Alert variant="destructive"><AlertDescription><p>{error}</p><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取</Button></AlertDescription></Alert>}
+    {loading && !data && <ReadSkeleton label="正在读取这家企业的模型…" kind="inline"/>}
+    {data && (model ? <dl className="grid gap-x-6 gap-y-2 rounded-md bg-muted px-3.5 py-3 text-sm sm:grid-cols-[8rem_1fr]">
+      <dt className="text-muted-foreground">现在用</dt><dd><Badge variant="info">企业自带模型</Badge></dd>
+      <dt className="text-muted-foreground">端点</dt><dd className="font-mono text-xs break-all">{model.base_url}</dd>
+      <dt className="text-muted-foreground">模型 · 推理强度</dt><dd><Uses setting={model}/></dd>
+      <dt className="text-muted-foreground">密钥</dt><dd><Fingerprint value={model.fingerprint}/></dd>
+      <dt className="text-muted-foreground">最近修改</dt><dd className="text-xs">{model.updated_by} · <time dateTime={model.updated_at}>{time(model.updated_at)}</time></dd>
+    </dl> : <p className="rounded-md bg-muted px-3.5 py-3 text-sm"><Badge variant="secondary">平台模型</Badge><span className="ml-2 text-muted-foreground">没有设置自带模型。</span></p>)}
+    {editing && data && <ModelDialog model={model} tenantKey={tenantKey} label={label} endpoints={endpoints} onClose={() => setEditing(false)} onStale={stale} onSaved={() => done(`已保存${label}的自带模型，它之后受理的工作用这套模型。`)}/>}
+    {removing && model && <RemoveDialog model={model} label={label} onClose={() => setRemoving(false)} onStale={stale} onRemoved={() => done(`已删除${label}的自带模型，它之后受理的工作用平台模型。`)}/>}
   </section>
 }
 
 function EffortField({use, label, value, onValue}: {use: Use; label: string; value: string; onValue: (value: string) => void}) {
   const id = `tenant-model-${use}-effort`
-  return <div className="grid gap-1.5"><Label htmlFor={id}>{label}推理强度</Label>
+  return <div className="grid min-w-0 gap-1.5"><Label htmlFor={id}>{label}推理强度</Label>
     <Select value={value || 'default'} onValueChange={next => onValue(next === 'default' ? '' : next)}>
-      <SelectTrigger id={id} className="w-full"><SelectValue/></SelectTrigger>
-      <SelectContent><SelectItem value="default">{unsetChoice(use)}</SelectItem>{(use === 'coding' ? deepEfforts : directEfforts).map(effort => <SelectItem key={effort} value={effort}>{effort}</SelectItem>)}</SelectContent>
+      <SelectTrigger id={id} className="w-full min-w-0"><SelectValue/></SelectTrigger>
+      <SelectContent><SelectItem value="default">{unsetChoice(use)}</SelectItem>{(use === 'coding' ? deepEfforts : directEfforts).map(effort => <SelectItem key={effort} value={effort}>{effortName(effort)}</SelectItem>)}</SelectContent>
     </Select>
   </div>
 }
 
 /** Set an enterprise's own model, or change it: a new key is confirmed once more; without one the current key stays. */
-function ModelDialog({model, tenants, endpoints, onClose, onStale, onSaved}: {model?: Model; tenants: Tenant[]; endpoints: string[]; onClose: () => void; onStale: () => void; onSaved: (saved: Model) => void}) {
-  const [tenant, setTenant] = useState(model?.tenant_key || '')
+function ModelDialog({model, tenantKey, label, endpoints, onClose, onStale, onSaved}: {model?: Model; tenantKey: string; label: string; endpoints: string[]; onClose: () => void; onStale: () => void; onSaved: (saved: Model) => void}) {
+  const tenant = tenantKey
   const [endpoint, setEndpoint] = useState(model?.base_url || (endpoints.length === 1 ? endpoints[0] : ''))
   const [names, setNames] = useState({text: model?.models.text || '', vision: model && model.models.vision !== model.models.text ? model.models.vision : '', coding: model && model.models.coding !== model.models.text ? model.models.coding : ''})
   const [efforts, setEfforts] = useState({text: model?.efforts.text || '', vision: model?.efforts.vision || '', coding: model?.efforts.coding || ''})
@@ -128,6 +139,7 @@ function ModelDialog({model, tenants, endpoints, onClose, onStale, onSaved}: {mo
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState<Failure | null>(null)
   const choices = model && !endpoints.includes(model.base_url) ? [model.base_url, ...endpoints] : endpoints
   const changed = () => {setFailure(null); setConfirm(false); setChecked(false)}
+
   async function submit() {
     setBusy(true); setFailure(null)
     try {
@@ -147,15 +159,9 @@ function ModelDialog({model, tenants, endpoints, onClose, onStale, onSaved}: {mo
   const ready = tenant && endpoint && names.text.trim() && (model || key)
   return <Dialog open onOpenChange={open => {if (!open && !busy) onClose()}}>
     <DialogContent className="sm:max-w-xl">
-      <DialogHeader><DialogTitle>{model ? `修改${tenantLabel(model)}的自带模型` : '为企业设置自带模型'}</DialogTitle><DialogDescription>保存前会用这套配置各调用一次文本和识图模型，调用失败就不保存。这家企业还有没处理完的审核或文件检查时不能保存。</DialogDescription></DialogHeader>
-      {!choices.length && <Alert><AlertDescription>模型端点白名单是空的。先在「模型」里的模型端点白名单加入这家企业模型的地址。</AlertDescription></Alert>}
+      <DialogHeader><DialogTitle>{model ? `修改${label}的自带模型` : `为${label}设置自带模型`}</DialogTitle><DialogDescription>保存前会用这套配置各调用一次文本和识图模型，调用失败就不保存。这家企业还有没处理完的审核或文件检查时不能保存。</DialogDescription></DialogHeader>
+      {!choices.length && <Alert><AlertDescription>模型端点白名单是空的。先在配置页「模型」的模型端点白名单里加入这家企业模型的地址。</AlertDescription></Alert>}
       <form id="tenant-model" className="grid gap-4" onSubmit={event => {event.preventDefault(); if (ready) void submit()}}>
-        {!model && <div className="grid gap-1.5"><Label htmlFor="tenant-model-tenant">企业</Label>
-          <Select value={tenant} onValueChange={value => {setTenant(value); changed()}}>
-            <SelectTrigger id="tenant-model-tenant" className="w-full"><SelectValue placeholder="选择用飞书登录过 PPAP 的企业"/></SelectTrigger>
-            <SelectContent>{tenants.map(row => <SelectItem key={row.tenant_key} value={row.tenant_key}>{tenantLabel(row)}</SelectItem>)}</SelectContent>
-          </Select>
-        </div>}
         <div className="grid gap-1.5"><Label htmlFor="tenant-model-endpoint">端点</Label>
           <Select value={endpoint} onValueChange={value => {setEndpoint(value); changed()}}>
             <SelectTrigger id="tenant-model-endpoint" className="w-full"><SelectValue placeholder="模型端点白名单里的地址"/></SelectTrigger>
@@ -181,7 +187,7 @@ function ModelDialog({model, tenants, endpoints, onClose, onStale, onSaved}: {mo
   </Dialog>
 }
 
-function RemoveDialog({model, onClose, onStale, onRemoved}: {model: Model; onClose: () => void; onStale: () => void; onRemoved: () => void}) {
+function RemoveDialog({model, label, onClose, onStale, onRemoved}: {model: Model; label: string; onClose: () => void; onStale: () => void; onRemoved: () => void}) {
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState<Failure | null>(null)
   async function remove() {
     setBusy(true); setFailure(null)
@@ -191,7 +197,7 @@ function RemoveDialog({model, onClose, onStale, onRemoved}: {model: Model; onClo
   }
   return <Dialog open onOpenChange={open => {if (!open && !busy) onClose()}}>
     <DialogContent>
-      <DialogHeader><DialogTitle>删除{tenantLabel(model)}的自带模型</DialogTitle><DialogDescription>删除后这家企业的审核、文件检查和识别改用平台模型；密钥一并删除，之后要用需重新填写。这家企业还有没处理完的工作时不能删除。</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>删除{label}的自带模型</DialogTitle><DialogDescription>删除后这家企业的审核、文件检查和识别改用平台模型；密钥一并删除，之后要用需重新填写。这家企业还有没处理完的工作时不能删除。</DialogDescription></DialogHeader>
       {failure && <Refusal failure={failure}/>}
       <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>取消</Button><Button variant="destructive" disabled={busy} onClick={() => void remove()}>{busy ? '正在删除…' : '删除'}</Button></DialogFooter>
     </DialogContent>
@@ -199,7 +205,7 @@ function RemoveDialog({model, onClose, onStale, onRemoved}: {model: Model; onClo
 }
 
 /** What one change set: every value of a new or removed setting, the values that differ for a changed one. */
-function ChangeLines({change}: {change: Change}) {
+export function ChangeLines({change}: {change: Pick<Change, 'before' | 'after'>}) {
   const rows: [string, (setting: Setting) => string, (value: string) => ReactNode][] = [
     ['端点', setting => setting.base_url, value => <span className="font-mono text-xs break-all">{value}</span>],
     ...uses.map(([use, label]): [string, (setting: Setting) => string, (value: string) => ReactNode] => [`${label}模型`, setting => setting.models[use], value => <span className="font-mono text-xs">{value}</span>]),
@@ -214,19 +220,4 @@ function ChangeLines({change}: {change: Change}) {
       ? <><span>{show(read(before))}</span><span className="text-muted-foreground">改为 {show(read(after))}</span></>
       : after ? <span>{show(read(after))}</span> : before && <span className="text-muted-foreground">删除前 {show(read(before))}</span>}</span>
   </li>)}</ul>
-}
-
-/** The record of enterprises' own models on the change log; nothing here is reverted. */
-export function TenantModelChanges({onDenied}: {onDenied: () => void}) {
-  const {data, loading, error, reload} = useOpsRead<Overview>('/ops/tenant-models', onDenied, '企业自带模型的修改记录读取未完成。')
-  return <section aria-labelledby="ops-tenant-model-changes" className="space-y-3">
-    <h2 id="ops-tenant-model-changes" className="sr-only">企业自带模型</h2><p className="text-xs text-muted-foreground">企业模型的修改不能撤回；要回到旧的设置就重新填写一次。</p>
-    {error && <Alert variant="destructive"><AlertDescription><p>{error}</p><Button variant="outline" size="sm" disabled={loading} onClick={reload}>重新读取</Button></AlertDescription></Alert>}
-    {loading && !data && <ReadSkeleton label="正在读取企业自带模型的修改记录…" kind="table"/>}
-    {data && !data.changes.length && <p className="text-sm text-muted-foreground">还没有修改过企业自带模型。</p>}
-    {data && data.changes.length > 0 && <ol className="divide-y border-y">{data.changes.map(change => <li key={change.id} className="space-y-2 py-3.5">
-      <p className="flex flex-wrap items-center gap-x-1.5 text-sm"><TenantName tenant={change} href={tenantAddress(change.tenant_key)}/><Badge variant={change.action === 'deleted' ? 'outline' : 'secondary'}>{actions[change.action]}</Badge><span className="text-muted-foreground">· {change.author} · <time dateTime={change.created_at}>{time(change.created_at)}</time></span></p>
-      <ChangeLines change={change}/>
-    </li>)}</ol>}
-  </section>
 }

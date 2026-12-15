@@ -1,47 +1,102 @@
-"""Runner of the /ops live acceptance O4 (apps/web/README.md「运营后台验收」): change one configuration, see it take
-effect, revert it. Not part of CI. A live write: the owner approves each run.
+"""Runner of the /ops live acceptance O4 (apps/web/README.md「运营后台验收」): the operator changes the own enterprise's
+free points to T+1, sees it take effect without a restart, and reverts it. Not part of CI. A live write: the owner
+approves each run. Run it from the repository root with `uv run --no-sync python tests/live/ops/change.py`.
 
-The operator's own sign-in stays in the browser; the writes are the operator's clicks on the configuration page. This
-runner only reads: the cluster (`get`, read-only `exec`), the live database (read-only transactions) and what the
-browser snippets it prints hand back.
+The writes are the operator's own clicks in the back office, signed in in the built-in browser. This runner only reads:
+the cluster (`get`, read-only `exec`), the live database (read-only transactions) and the pages the snippets send to
+its local listener. Page answers go from the browser to the listener into DIR (0700, files 0600), never through the
+browser tool's answer, which carries only counts, points, revision numbers and booleans; the verdict deletes them.
 
-    change.py init --run DIR --commit TESTED      # DIR new; checks TESTED is deployed and the contract tests pass
-    change.py idle --run DIR                      # before every write: open audits (read-only query)
-    change.py instances --run DIR --name N        # start, step2, step3: pods, restarts, service processes
-    change.py snippet --step config|overview|usage
-                     # config: in a tab on /ops/config?tab=billing (the item's tab); overview: in an /ops tab (start, step2, step3 only: three reads);
-                     # usage: in a tab that opened /usage (at most 10 reads in a 5-minute window)
-    change.py take --run DIR --name N FILE        # keep a snippet's answer as N: <stage>-config|overview|usage
-    change.py written --run DIR --stage step1|step2|step3    # right after the save, the refused save or the revert
-    change.py check --run DIR --stage start|step1|step2|pre3|step3|end
-    change.py leak --run DIR --name N             # plaintext in N's change log, checked in the API and a worker
+    change.py init --run DIR --commit TESTED     # DIR new; TESTED deployed; tests/live/ops committed; contract tests
+    change.py serve --run DIR                    # in the background until the verdict: keeps what the snippets send
+    change.py snippet --name STAGE-KIND          # one capture's JavaScript, run with the browser tool's javascript call
+    change.py room --run DIR                     # once, before check start: the own points of the last 24 hours
+    change.py idle --run DIR                     # right before every write (read-only query); a write counts on the
+                                                 # last read at most 2 minutes before it; wait at most 60 min
+    change.py instances --run DIR --stage S      # start, step2, step3, once each: pods, restarts, service processes
+    change.py written --run DIR --stage S        # right after the click, once each: step1 (the refused save), step2
+                                                 # (the save), step3 (the revert), close (the closing revert); refused:
+                                                 # a later save or revert refused for signing in again (at most 2)
+    change.py check --run DIR --stage S          # once each: start, step1, step2, pre3, step3, end, close
+    change.py leak --run DIR                     # once, after the last step: plaintext in an API and a worker container
     change.py clean --run DIR
 
-Snapshots stay in DIR (0700, files 0600) until `clean`; printed evidence is revision numbers, counts, points, times
-and booleans only.
+Where each KIND is taken: config in any back-office tab (step 1: the 「设置」 tab showing the refusal); usage in a tab that
+opened /usage, reloaded once right before each capture; overview in a tab that opened /ops afresh; settings on
+/ops/<own>?tab=settings; tenant-changes on /ops/<own>?tab=changes; changes on /ops/changes; dialog on /ops/changes with
+the revert dialog open. One run, in order:
+
+    start   start-config, start-usage, start-overview; instances start; room; check start (not held: do not run,
+            没证明; it also holds the own free points left to at least the last 24 hours' own points and 500 more)
+    step 1  idle; in 「设置」 change the free points to T+1 (a preview must name only this enterprise, else cancel:
+            没证明) and save; written step1; step1-config, step1-usage; check step1 (saved after all: go to end)
+    step 2  sign in again as told; idle; save; written step2; step2-config at once (its answer says whether the newest
+            revision changed only this enterprise's free points; if not: check step2 at once, from that capture
+            alone, then no step 3: leak if a change log page was taken, end); repeat step2-config and step2-usage
+            until every instance is on the new revision and /usage shows T+1; then step2-overview (once),
+            step2-settings, step2-tenant-changes, step2-changes, all within 5 minutes of the save; instances step2
+            (it closes the step's pages); check step2
+    pre 3   pre3-config; check pre3 (no longer step 2's revision: someone else wrote; do not revert: leak, end)
+    step 3  idle; on /ops/changes click 「撤回到这一修订」 on the start revision; step3-dialog; click 「撤回」;
+            written step3; the captures of step 2 as step3-*, now at T; instances step3; check step3
+    leak    once a run, after the last step taken (also when closing early after step 2's save): every change log page
+            and dialog of steps 2 and 3, with the answers they read; no step and none of their pages comes after it
+    end     once the last step's pages are closed: end-config and end-usage until every instance is on the current
+            revision and /usage shows T (at most 5 minutes); check end: O4's verdict, or the closing it prints (a
+            revert to the start revision: idle first when only this entry differs; written close; close-config,
+            close-usage; check close)
+    clean
+
+A stage's captures open with the write or check before it and close with its check (steps 2 and 3 also with their
+instance read and 5 minutes after the write); the listener answers 409 outside that, 429 over the /usage budget (10
+reads in any 5 minutes) and keeps every capture: the latest of each kind is judged, all go into the plaintext check.
+No write, instance or own-use read, check or plaintext check is recorded twice, so a run cannot be re-done to
+piece a proof together. Each check item is true, false or null (unread). O4 is 证明了 only when every item of every
+stage held, the plaintext check found none in what it read, and the only revisions after the start one R are step 2's
+(R+1) and step 3's (R+2, reverted to R). The author is compared by display name: the change log names an author only by
+it; whether a revision since the start is this run's own (the closing reverts only then) goes by the revision numbers
+this run's checks recorded, never by a name.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.server
 import json
+import re
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
 import config as o3
 import run as o1
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[2]
-
+ROOT = o3.ROOT
 NAME = "FEISHU_TRIAL_QUOTA_OVERRIDES"
+SITE = o3.SITE
+# O3 listens on 58113, O12 on 58112, O1c on 58118.
+PORT = 58114
 # A round still queued or running this long after it was created is stuck, not in progress (no round runs this long).
 STALE_HOURS = 6
 WINDOW = 300
+USAGE_READS = 10
+# Saves or reverts refused for signing in again, the revision unchanged, besides step 1's (预算「另计，至多 2 次」).
+REFUSED_EXTRA = 2
+# The open-audit read a write relies on is at most this old (「每次写入前先确认」).
+IDLE_FRESH = 120
+# The own free points left must cover the own use over this many hours before the start (O9's estimate of what the
+# acceptance window may use) and 500 more.
+POSSIBLE_USE_HOURS, MARGIN = 24, 500
+# The plaintext check: once, in an API and a worker container, each with the Secret items its Deployment references.
+PLAINTEXT_IN = (("ppap-current-api", "api"), ("ppap-current-worker", "worker"))
+UNNAMED = "未取得名称"
+SCRIPTS = ("tests/live/ops/change.py", "tests/live/ops/config.py", "tests/live/ops/run.py")
 TEST_FILES = ("apps/api/tests/test_ops_config.py",)
 CONTRACT_TESTS = (
     "apps/api/tests/test_ops_config.py::test_every_config_route_is_for_an_operators_own_web_sign_in",
@@ -51,20 +106,48 @@ CONTRACT_TESTS = (
     "apps/api/tests/test_ops_config.py::test_a_running_process_loads_the_new_revision_in_place_without_falling_back",
     "apps/api/tests/test_ops_config.py::test_the_worker_role_never_reads_secrets_only_the_api_reads",
 )
-# The service process of a container: its oldest python process (a restart inside the container changes it).
+PAGES = ("config", "usage", "overview", "settings", "tenant-changes", "changes")
+# What each stage takes; the revert dialog is taken in step 3 before 「撤回」 is clicked.
+KINDS = {
+    "start": ("config", "usage", "overview"),
+    "step1": ("config", "usage"),
+    "step2": PAGES,
+    "pre3": ("config",),
+    "step3": (*PAGES, "dialog"),
+    "end": ("config", "usage"),
+    "close": ("config", "usage"),
+}
+CAPTURE_NAME = re.compile(r"(?P<stage>start|step1|step2|pre3|step3|end|close)-(?P<kind>config|usage|overview|settings|tenant-changes|changes|dialog)")
+# The write or check that opens a stage's captures and its check.
+OPENED_BY = {"start": None, "step1": "step1-written", "step2": "step2-written", "pre3": "check-step2", "step3": "step3-written", "end": "check-start", "close": "close-written"}
+# The check each write comes after.
+WRITES = {"step1": "check-start", "step2": "check-step1", "step3": "check-pre3", "close": "check-end"}
+INSTANCE_STAGES = ("start", "step2", "step3")
+CLOSE = "written close, close-config, close-usage, check close"
+# The service process of a container: its oldest python process (a restart inside the container changes it); read only
+# when the container has memory to spare.
 PROCESS = r"""
 import json, os
+def headroom():
+    for cur, lim in (("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"), ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+        try:
+            limit = open(lim).read().strip()
+            return (1 << 30) if limit == "max" else int(limit) - int(open(cur).read())
+        except OSError:
+            pass
+    return 1 << 30
 best = None
-for pid in os.listdir("/proc"):
-    if not pid.isdigit():
-        continue
-    try:
-        cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
-        start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
-    except OSError:
-        continue
-    if any(b"python" in part for part in cmd[:2]) and (best is None or start < best[1]):
-        best = (int(pid), start)
+if headroom() >= 64 << 20:
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+        except OSError:
+            continue
+        if any(b"python" in part for part in cmd[:2]) and (best is None or start < best[1]):
+            best = (int(pid), start)
 print(json.dumps({"ok": best is not None, "pid": best and best[0], "start": best and best[1]}))
 """
 IDLE = (
@@ -73,6 +156,16 @@ IDLE = (
     " (SELECT count(*) FROM product.audit_rounds WHERE execution IN ('queued', 'running') AND created_at <= now() - interval '%d hours'),"
     " (SELECT count(*) FROM engine.jobs WHERE status IN ('queued', 'leased') AND payload ? 'model_identity')"
 ) % (STALE_HOURS, STALE_HOURS)
+# The own enterprise's points over the hours before the start, and whether exactly one enterprise has its key; the key
+# arrives on stdin (psql variable), never on the command line.
+ROOM = (
+    "SELECT (SELECT count(*) FROM product.tenants WHERE provider = 'feishu' AND external_key = :'own'),"
+    " (SELECT COALESCE(sum(u.consumed_points), 0) FROM product.usage_events u WHERE u.tenant_id IN"
+    " (SELECT id FROM product.tenants WHERE provider = 'feishu' AND external_key = :'own')"
+    " AND u.created_at > clock_timestamp() - interval '%d hours');"
+) % POSSIBLE_USE_HOURS
+READ_ONLY_PSQL = "PGOPTIONS='-c default_transaction_read_only=on' psql -U ${POSTGRES_USER:-postgres} -d ppap -At -v ON_ERROR_STOP=1"
+_LOCK = threading.Lock()
 
 
 def _write(path: Path, value) -> None:
@@ -85,34 +178,83 @@ def _read(run: Path, name: str):
     return json.loads(path.read_text()) if path.exists() else None
 
 
+def _has(run: Path, name: str) -> bool:
+    return (run / f"{name}.json").exists()
+
+
+def _blobs() -> dict[str, str]:
+    return {name: o3._git("hash-object", name).strip() for name in SCRIPTS}
+
+
+def _start(run: Path) -> dict:
+    """The run's record; every step after `init` runs only with the scripts as `init` found them."""
+    config = _read(run, "run")
+    if not config:
+        sys.exit("no run: `init` first")
+    if config.get("blobs") != _blobs():
+        sys.exit("the scripts changed since `init`: this run cannot go on")
+    return config
+
+
 def init(run: Path, commit: str) -> None:
-    script = o3._git("rev-parse", "HEAD:tests/live/ops/change.py").strip()
     if subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--", "tests/live/ops"]).returncode != 0:
         sys.exit("commit tests/live/ops first: the run uses it as committed")
     run.mkdir(mode=0o700, parents=True, exist_ok=False)
     identity = o3._identity(commit)
     o1.TEST_FILES, o1.CONTRACT_TESTS = TEST_FILES, CONTRACT_TESTS
     contracts = o1._contract_tests(run, commit, commit)
-    _write(run / "run.json", {"commit": commit, "script": script, "identity": identity, "contract_tests_pass": contracts["contract_tests_pass"]})
+    _write(run / "run.json", {"commit": commit, "blobs": _blobs(), "identity": identity, "contract_tests_pass": contracts["contract_tests_pass"]})
     ok = identity["version_matches"] and identity["manifest_build_matches"] and identity["pods_match"] and contracts["contract_tests_pass"]
     print(json.dumps({**{k: identity[k] for k in ("version_matches", "manifest_build_matches", "pods_match")}, "contract_tests_pass": contracts["contract_tests_pass"]}))
     print("may start" if ok else "do not start")
 
 
 def idle(run: Path) -> None:
-    sql = f"PGOPTIONS='-c default_transaction_read_only=on' psql -U ${{POSTGRES_USER:-postgres}} -d ppap -Atc \"{IDLE}\""
-    done = o3._kubectl("exec", "deploy/ppap-current-postgres", "--", "sh", "-c", sql, timeout=60)
+    _start(run)
+    done = o3._kubectl("exec", "-i", "deploy/ppap-current-postgres", "--", "sh", "-c", READ_ONLY_PSQL, stdin=IDLE + ";", timeout=60)
     try:
         active, stale, jobs = (int(part) for part in done.stdout.strip().split("|"))
     except ValueError:
         sys.exit("the open-audit query gave no answer; do not write")
     record = {"at": time.time(), "active": active, "stale": stale, "jobs": jobs}
-    log = _read(run, "idle") or []
-    _write(run / "idle.json", [*log, record])
+    _write(run / "idle.json", [*(_read(run, "idle") or []), record])
     print(json.dumps(record | {"may_write": active == 0 and jobs == 0}))
 
 
-def instances(run: Path, name: str) -> None:
+def room(run: Path) -> None:
+    """Once, before check start: the own enterprise's points over the 24 hours before (read-only query)."""
+    _start(run)
+    path = run / "room.json"
+    if path.exists():
+        sys.exit("the own use is read once")
+    if _has(run, "check-start"):
+        sys.exit("not now: it is read before check start")
+    tenant = (_config(run, "start") or {}).get("tenant")
+    if not tenant or not re.fullmatch(r"[A-Za-z0-9_.:-]+", tenant):
+        sys.exit("take start-config first (it names the own enterprise)")
+    # Recorded before the database is read: whatever happens next, this read is spent.
+    _write(path, {"at": time.time(), "own": None, "points": None})
+    done = o3._kubectl("exec", "-i", "deploy/ppap-current-postgres", "--", "sh", "-c", READ_ONLY_PSQL, stdin=f"\\set own '{tenant}'\n{ROOM}\n", timeout=60)
+    try:
+        own, points = (int(part) for part in done.stdout.strip().splitlines()[-1].split("|"))
+    except (ValueError, IndexError):
+        own, points = None, None
+    _write(path, {"at": time.time(), "own": own, "points": points})
+    print(json.dumps({"own_enterprises": own, "points_in_24_hours": points}))
+
+
+def instances(run: Path, stage: str) -> None:
+    """The configuration-reading containers, read once a stage (budget: three reads); steps 2 and 3 read them after
+    their pages, and the read closes the step's pages."""
+    _start(run)
+    path = run / f"{stage}-instances.json"
+    opener = OPENED_BY[stage]
+    if path.exists():
+        sys.exit("the instances are read once a stage")
+    if opener and not _has(run, opener) or _has(run, f"check-{stage}") or _has(run, "check-end"):
+        sys.exit(f"not now: the {stage} instances are read after {opener or 'init'} and before check {stage}")
+    # Recorded before the cluster is read: whatever happens next, this read is spent.
+    _write(path, {"at": time.time(), "instances": {}, "failed": None})
     pods = json.loads(o3._kubectl("get", "pods", "-o", "json").stdout)["items"]
     found, failed = {}, 0
     for pod in pods:
@@ -121,320 +263,762 @@ def instances(run: Path, name: str) -> None:
             continue
         restarts = {status["name"]: status.get("restartCount", 0) for status in pod["status"].get("containerStatuses", [])}
         for container in o3.SERVICES[app]:
-            done = o3._kubectl("exec", pod["metadata"]["name"], "-c", container, "--", "python", "-c", PROCESS, timeout=60)
             try:
+                done = o3._kubectl("exec", pod["metadata"]["name"], "-c", container, "--", "python", "-c", PROCESS, timeout=60)
                 process = json.loads(done.stdout)
-            except ValueError:
+            except (subprocess.TimeoutExpired, ValueError):
                 process = {"ok": False}
             failed += not process.get("ok")
             found[f"{pod['metadata']['name']}/{container}"] = {"started": pod["status"].get("startTime"), "restarts": restarts.get(container), "pid": process.get("pid"), "start": process.get("start")}
-    _write(run / f"{name}-instances.json", {"at": time.time(), "instances": found, "failed": failed})
+    _write(path, {"at": time.time(), "instances": found, "failed": failed})
     print(json.dumps({"instances": len(found), "failed": failed}))
 
 
-SNIPPETS = {
-    # In an /ops tab: the configuration, its change log, the overview and who is signed in, read as the page reads them.
-    "config": r"""
-(async () => {
-  const config = await (await fetch('/ops/runtime-config.json', {cache: 'no-store'})).json();
-  const api = String(config.api_url || '').replace(/\/$/, '');
-  const read = async path => { const r = await fetch(api + path, {credentials: 'include', cache: 'no-store'}); return {status: r.status, body: await r.text()}; };
-  const [me, current, revisions] = await Promise.all(['/me', '/ops/config', '/ops/config/revisions'].map(read));
-  const page = location.pathname === '/ops/config' ? document.body.innerText : '';
-  return JSON.stringify({me, current, revisions, page, asked_to_sign_in: page.includes('请重新登录后再保存'), captured_at: Date.now() / 1000});
-})()
-""",
-    # In an /ops tab: the overview's free points of every enterprise.
-    "overview": r"""
-(async () => {
-  const config = await (await fetch('/ops/runtime-config.json', {cache: 'no-store'})).json();
-  const r = await fetch(String(config.api_url || '').replace(/\/$/, '') + '/ops/usage', {credentials: 'include', cache: 'no-store'});
-  return JSON.stringify({status: r.status, body: await r.text(), captured_at: Date.now() / 1000});
-})()
-""",
-    # In a tab that opened /usage: the free points as the enterprise's own page states them, 「U / T」.
-    "usage": r"""
-(async () => {
-  const end = Date.now() + 31000;
+# ---- the pages: the snippets send them to the listener -----------------------------------------------------------
+
+# Waits until the page has read its data, takes what the kind needs, posts it to the local listener and answers only
+# counts, points, revision numbers and booleans.
+CAPTURE = r"""(async () => {
+  const name = __NAME__, kind = __KIND__;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const flat = text => String(text || '').replace(/\s+/g, ' ').trim();
+  const busy = () => document.querySelector('main [role=status][aria-label^="正在读取"]');
+  const settle = async () => {
+    for (let turn = 0; turn < 60 && (!document.querySelector('main') || busy()); turn++) await sleep(500);
+    return Boolean(document.querySelector('main')) && !busy();
+  };
+  const api = async () => String((await fetch('/ops/runtime-config.json', {cache: 'no-store'}).then(r => r.json(), () => ({}))).api_url || '').replace(/\/$/, '');
+  const read = async (base, path) => {
+    const response = await fetch(base + path, {credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(10000)}).catch(() => null);
+    return {path, status: response ? response.status : 0, body: response ? await response.text().catch(() => '') : ''};
+  };
+  const parse = answer => { try { return answer.status === 200 ? JSON.parse(answer.body) : null; } catch { return null; } };
+  const page = {kind, path: location.pathname, search: location.search};
+  let shown = {};
+  __COLLECT__
+  const status = await fetch('http://127.0.0.1:__PORT__/take/' + name, {method: 'POST', body: JSON.stringify(page)}).then(r => r.status, () => 0);
+  return {name, stored: status === 204, status, ...shown};
+})()"""
+COLLECT = {
+    # The configuration, its change log and who is signed in, as the page reads them; whether the refusal is shown.
+    "config": r"""const base = await api();
+  const [me, current, changes] = await Promise.all(['/me', '/ops/config', '/ops/changes'].map(path => read(base, path)));
+  Object.assign(page, {me, current, changes, asked_to_sign_in: document.body.innerText.includes('请重新登录后再保存')});
+  const body = parse(current) || {}, log = parse(changes) || {}, who = parse(me) || {};
+  const revision = body.revision ? body.revision.id : null, tenant = (who.identity || {}).tenant_key;
+  const reporting = (body.instances || []).filter(row => row.reporting);
+  const newest = (log.entries || []).find(entry => entry.kind === 'config' && entry.revision === revision);
+  const items = (newest && newest.items) || [];
+  shown = {read: [me, current, changes].every(answer => answer.status === 200), revision, instances: reporting.length,
+    on_revision: reporting.filter(row => row.revision === revision && !row.failure).length, asked_to_sign_in: page.asked_to_sign_in,
+    revision_only_own_free_points: Boolean(tenant) && items.length === 1 && items[0].type === 'quota' && items[0].tenant_key === tenant};""",
+    # /usage: the free points as the enterprise's own page states them, 「U / T」.
+    "usage": r"""const end = Date.now() + 31000;
+  let summary = null, waiting = true;
   for (;;) {
-    const summary = document.querySelector('section[aria-label="自然月用量汇总"]');
-    const busy = [...document.querySelectorAll('[role=status]')].some(n => /正在读取企业用量|尚未确认当前状态/.test(n.textContent || ''));
-    if ((summary && !busy) || Date.now() > end) {
-      const value = (summary?.querySelector('[role=group][aria-label="免费额度"] p + p')?.textContent || '').trim();
-      const match = /^([\d,]+|—) \/ ([\d,]+|—)/.exec(value);
-      const side = s => s === '—' ? null : Number(s.replace(/,/g, ''));
-      return JSON.stringify({total: match ? side(match[2]) : null, used: match ? side(match[1]) : null, url: location.pathname, captured_at: Date.now() / 1000});
-    }
-    await new Promise(r => setTimeout(r, 200));
+    summary = document.querySelector('section[aria-label="自然月用量汇总"]');
+    waiting = [...document.querySelectorAll('[role=status]')].some(node => /正在读取企业用量|尚未确认当前状态/.test(node.textContent || ''));
+    if ((summary && !waiting) || Date.now() > end) break;
+    await sleep(200);
   }
-})()
-""",
+  const value = flat(summary?.querySelector('[role=group][aria-label="免费额度"] p + p')?.textContent);
+  const match = /^([\d,]+|—) \/ ([\d,]+|—)/.exec(value);
+  const points = text => text && text !== '—' ? Number(text.replace(/,/g, '')) : null;
+  Object.assign(page, {ready: Boolean(summary) && !waiting, value, used: match ? points(match[1]) : null, total: match ? points(match[2]) : null});
+  shown = {ready: page.ready, used: page.used, total: page.total};""",
+    # /ops: every enterprise's link and free points cell, page after page.
+    "overview": r"""page.ready = await settle();
+  const rows = [];
+  const take = () => {
+    const table = document.querySelector('main table[aria-label="各企业用量"]');
+    if (!table) return;
+    const heads = [...table.querySelectorAll('thead th')].map(head => flat(head.innerText));
+    const lead = heads.indexOf('企业'), free = heads.findIndex(head => head.startsWith('免费额度'));
+    for (const row of table.querySelectorAll('tbody tr')) {
+      const cells = [...row.children];
+      rows.push({href: cells[lead]?.querySelector('a[href]')?.getAttribute('href') || null, free: flat(cells[free]?.innerText)});
+    }
+  };
+  take();
+  for (let turn = 0; turn < 50; turn++) {
+    const next = document.querySelector('main nav[aria-label="分页"] button[aria-label="下一页"]');
+    if (!next || next.disabled) break;
+    next.click();
+    await sleep(800);
+    take();
+  }
+  const count = /共 (\d+) 条/.exec(document.querySelector('main nav[aria-label="分页"]')?.innerText || '');
+  Object.assign(page, {rows, count: count ? Number(count[1]) : null});
+  shown = {ready: page.ready, rows: rows.length, count: page.count};""",
+    # An enterprise page's 「设置」: its free points section.
+    "settings": r"""page.ready = await settle();
+  page.quota = flat(document.querySelector('main section[aria-labelledby="ops-tenant-quota"]')?.innerText);
+  shown = {ready: page.ready, quota_shown: Boolean(page.quota)};""",
+    # A change log: its text, each entry by its revision with its lines, and the answers it read.
+    "log": r"""page.ready = await settle();
+  const main = document.querySelector('main');
+  page.text = main?.innerText || '';
+  page.entries = [...(main?.querySelectorAll('ol > li') || [])].map(entry => {
+    const head = /修订 (\d+)(?: · 撤回到修订 (\d+))?/.exec(flat(entry.querySelector(':scope > div > p')?.innerText));
+    return head && {revision: Number(head[1]), reverted_to: head[2] ? Number(head[2]) : null,
+      lines: [...entry.querySelectorAll(':scope > ul > li')].map(line => ({label: flat(line.firstElementChild?.innerText),
+        names: [...line.querySelectorAll('a')].map(link => flat(link.innerText)),
+        hints: [...line.querySelectorAll('a ~ span')].map(hint => flat(hint.innerText)).filter(Boolean), text: flat(line.innerText)}))};
+  }).filter(Boolean);
+  const base = await api(), own = decodeURIComponent(location.pathname.split('/')[2] || ''), only = new URLSearchParams(location.search).get('tenant');
+  const paths = kind === 'tenant-changes' ? ['/ops/changes?tenant=' + encodeURIComponent(own), '/ops/config']
+    : ['/ops/changes', ...(only ? ['/ops/changes?tenant=' + encodeURIComponent(only)] : []), '/ops/config'];
+  page.answers = await Promise.all(paths.map(path => read(base, path)));
+  shown = {ready: page.ready, entries: page.entries.length, read: page.answers.every(answer => answer.status === 200)};""",
+    # The revert dialog before 「撤回」: open, done reading, and listing what the revert sets back without an error.
+    "dialog": r"""const dialog = () => document.querySelector('[role=dialog][data-slot=dialog-content]');
+  const loading = () => /正在读取要撤回的修改/.test(dialog()?.innerText || '');
+  for (let turn = 0; turn < 60 && (!dialog() || loading()); turn++) await sleep(500);
+  const node = dialog();
+  page.open = Boolean(node);
+  page.ready = page.open && !loading();
+  page.listed = page.ready && Boolean(node.querySelector('ol > li')) && !node.querySelector('.text-destructive');
+  page.text = node?.innerText || '';
+  const base = await api();
+  page.answers = await Promise.all(['/ops/changes', '/ops/config'].map(path => read(base, path)));
+  shown = {open: page.open, ready: page.ready, listed: page.listed};""",
 }
 
 
-def take(run: Path, name: str, answer: Path) -> None:
-    raw = answer.read_text()
+def snippet(name: str) -> str:
+    found = CAPTURE_NAME.fullmatch(name)
+    if not found or found["kind"] not in KINDS[found["stage"]]:
+        sys.exit("name a capture: " + ", ".join(f"{stage}-{kind}" for stage, kinds in KINDS.items() for kind in kinds))
+    kind = found["kind"]
+    collect = COLLECT["log" if kind in ("tenant-changes", "changes") else kind]
+    return CAPTURE.replace("__COLLECT__", collect).replace("__NAME__", json.dumps(name)).replace("__KIND__", json.dumps(kind)).replace("__PORT__", str(PORT))
+
+
+def _captures(run: Path, stage: str, kind: str) -> list[tuple[float, dict]]:
+    """Every capture of one kind in one stage, oldest first, as (received, page)."""
+    found = [json.loads(path.read_text()) for path in run.glob(f"page-{stage}-{kind}-*.json")]
+    return sorted(((row["received"], row["page"]) for row in found), key=lambda pair: pair[0])
+
+
+def _latest(run: Path, stage: str, kind: str) -> tuple[float, dict] | None:
+    found = _captures(run, stage, kind)
+    return found[-1] if found else None
+
+
+def _usage_times(run: Path) -> list[float]:
+    return [json.loads(path.read_text())["received"] for path in run.glob("page-*-usage-*.json")]
+
+
+def _admit(run: Path, stage: str, kind: str) -> int:
+    """204 when a capture may be kept now; 409 outside its stage or for a second enterprise list in it; 429 over the
+    /usage budget."""
+    if _has(run, "verdict") or stage != "close" and _has(run, "check-end"):
+        return 409
+    # The plaintext check has read every change log page and the dialog: none comes after it.
+    if _has(run, "leak") and (kind == "dialog" or stage in ("step2", "step3")):
+        return 409
+    if kind == "dialog":
+        return 204 if _has(run, "check-pre3") and not _has(run, "step3-written") else 409
+    opener = OPENED_BY[stage]
+    if opener and not _has(run, opener) or _has(run, f"check-{stage}"):
+        return 409
+    if stage in ("step2", "step3") and _closed(run, stage):
+        return 409
+    # The end's pages come after the last step taken: once its pages are closed.
+    last = _last_step(run)
+    if stage == "end" and last and not _closed(run, last):
+        return 409
+    if kind == "overview" and _captures(run, stage, kind):
+        return 409
+    if kind == "usage" and sum(at > time.time() - WINDOW for at in _usage_times(run)) >= USAGE_READS:
+        return 429
+    return 204
+
+
+def _last_step(run: Path) -> str | None:
+    return next((stage for stage in ("step3", "step2", "step1") if _has(run, f"{stage}-written")), None)
+
+
+def _closed(run: Path, stage: str) -> bool:
+    """A step's pages are closed: by its check, or (steps 2 and 3) by its instance read or 5 minutes after its write."""
+    if _has(run, f"check-{stage}"):
+        return True
+    written = _read(run, f"{stage}-written")
+    return stage in ("step2", "step3") and (_has(run, f"{stage}-instances") or written is not None and time.time() > written["at"] + WINDOW)
+
+
+class _Take(http.server.BaseHTTPRequestHandler):
+    run: Path
+
+    def _headers(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Access-Control-Allow-Origin", SITE)
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Access-Control-Allow-Methods", "POST")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._headers(204)
+
+    def do_POST(self) -> None:  # noqa: N802
+        name = self.path.removeprefix("/take/")
+        found = CAPTURE_NAME.fullmatch(name)
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.headers.get("Origin") != SITE or not found or found["kind"] not in KINDS[found["stage"]]:
+            self._headers(403)
+            return
+        try:
+            page = json.loads(body)
+        except ValueError:
+            self._headers(400)
+            return
+        with _LOCK:
+            status = _admit(self.run, found["stage"], found["kind"])
+            if status == 204:
+                count = len(list(self.run.glob(f"page-{name}-*.json")))
+                _write(self.run / f"page-{name}-{count + 1}.json", {"received": time.time(), "page": page})
+        self._headers(status)
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+def serve(run: Path) -> None:
+    _start(run)
+    _Take.run = run
+    with http.server.ThreadingHTTPServer(("127.0.0.1", PORT), _Take) as server:
+        server.timeout = 1
+        while run.exists() and not _has(run, "verdict"):
+            server.handle_request()
+
+
+# ---- reading the captures ---------------------------------------------------------------------------------------
+
+
+def _answer(data: dict, key: str):
+    answer = data.get(key) or {}
+    if answer.get("status") != 200:
+        return None
     try:
-        content = json.loads(raw)
-        text = content[0]["text"] if isinstance(content, list) else raw
-        value, _ = json.JSONDecoder().raw_decode(text.strip())
-        data = json.loads(value) if isinstance(value, str) else value
-    except (ValueError, KeyError, IndexError, TypeError):
-        sys.exit("the answer is not the snippet's JSON")
-    _write(run / f"{name}.json", data)
-    answer.unlink()
-    print("kept")
+        return json.loads(answer["body"])
+    except ValueError:
+        return None
 
 
-def _config(run: Path, name: str) -> dict:
-    """The parts of a config snapshot the checks use."""
-    data = _read(run, f"{name}-config")
-    if not data:
-        sys.exit(f"take {name}-config first")
-    body = json.loads(data["current"]["body"]) if data["current"]["status"] == 200 else {}
-    me = json.loads(data["me"]["body"]) if data["me"]["status"] == 200 else {}
-    revisions = json.loads(data["revisions"]["body"]).get("revisions", []) if data["revisions"]["status"] == 200 else []
-    items = {item["name"]: (item.get("value"), item.get("set"), item.get("fingerprint")) for item in body.get("items", [])}
+def _config(run: Path, stage: str) -> dict | None:
+    """The latest configuration capture of a stage: the parts the checks use."""
+    got = _latest(run, stage, "config")
+    if not got:
+        return None
+    at, data = got
+    current, me, changes = (_answer(data, key) for key in ("current", "me", "changes"))
     return {
-        "at": data["captured_at"],
-        "revision": (body.get("revision") or {}).get("id"),
-        "items": items,
-        "instances": {(row["pod"], row["container"]): row for row in body.get("instances", []) if row.get("reporting")},
-        "revisions": revisions,
-        "me": me,
-        "page": data.get("page", ""),
-        "may_change_until": body.get("may_change_until"),
-        "statuses": [data[key]["status"] for key in ("me", "current", "revisions")],
+        "at": at,
+        "read": None not in (current, me, changes),
+        "revision": ((current or {}).get("revision") or {}).get("id"),
+        "items": {item["name"]: [item.get("value"), item.get("set"), item.get("fingerprint")] for item in (current or {}).get("items", [])},
+        "instances": {(row["pod"], row["container"]): row for row in (current or {}).get("instances", []) if row.get("reporting")},
+        "revisions": {entry["revision"]: entry for entry in (changes or {}).get("entries", []) if entry.get("kind") == "config"},
+        "tenants": (changes or {}).get("tenants", {}),
+        "tenant": ((me or {}).get("identity") or {}).get("tenant_key"),
+        "author": (me or {}).get("display_name"),
+        "may_change_until": (current or {}).get("may_change_until"),
+        "asked_to_sign_in": data.get("asked_to_sign_in") is True,
     }
 
 
-def _quotas(run: Path, stage: str) -> dict | None:
-    """Every enterprise's free points total in the overview read at this stage."""
-    data = _read(run, f"{stage}-overview")
-    if not data or data.get("status") != 200:
+def _usage(run: Path, stage: str) -> tuple[float | None, int | None]:
+    got = _latest(run, stage, "usage")
+    return (got[0], got[1].get("total") if got[1].get("ready") else None) if got else (None, None)
+
+
+def _tenant(href: str | None) -> str | None:
+    if not href:
         return None
-    return {row["tenant_key"]: (row.get("free") or {}).get("total") for row in json.loads(data["body"]).get("tenants", [])}
+    parts = urllib.parse.urlsplit(href).path.split("/")
+    return urllib.parse.unquote(parts[2]) if len(parts) == 3 and parts[1] == "ops" and parts[2] else None
 
 
-def _own(items: dict, tenant: str) -> int | None:
-    value = items.get(NAME, (None,))[0]
+def _placed(got: tuple[float, dict] | None, tenant: str | None, where: str) -> dict | None:
+    """A page taken where it is meant and once it had read its data."""
+    if not got or not got[1].get("ready"):
+        return None
+    page = got[1]
+    own = tenant is not None and _tenant(page.get("path")) == tenant
+    meant = {
+        "settings": own and page.get("search") == "?tab=settings",
+        "tenant-changes": own and page.get("search") == "?tab=changes",
+        "changes": page.get("path") == "/ops/changes",
+        "overview": page.get("path") in ("/ops", "/ops/") and page.get("search") == "",
+    }
+    return page if meant[where] else None
+
+
+def _total(text: str) -> int | None:
+    match = re.match(r"([\d,]+) / ([\d,]+)", text or "")
+    if match:
+        return int(match.group(2).replace(",", ""))
+    return 0 if (text or "").startswith("无免费额度") else None
+
+
+def _quotas(run: Path, stage: str) -> dict | None:
+    """Every listed enterprise's free points total as the enterprise list shows it; None unless the list was read whole."""
+    page = _placed(_latest(run, stage, "overview"), None, "overview")
+    if not page:
+        return None
+    out = {}
+    for row in page.get("rows", []):
+        key = _tenant(row.get("href"))
+        if key is None:
+            return None
+        out[key] = _total(row.get("free"))
+    return out if page.get("count") in (None, len(out)) and len(out) == len(page.get("rows", [])) else None
+
+
+def _own(items: dict, tenant: str | None) -> int | None:
+    value = items.get(NAME, [None])[0]
     try:
         return json.loads(value).get(tenant) if value else None
-    except ValueError:
+    except (ValueError, AttributeError):
         return None
 
 
-def _others(items: dict, tenant: str) -> dict:
-    value = items.get(NAME, (None,))[0]
+def _others(items: dict, tenant: str | None) -> dict:
+    value = items.get(NAME, [None])[0]
     try:
         return {key: amount for key, amount in json.loads(value).items() if key != tenant} if value else {}
-    except ValueError:
+    except (ValueError, AttributeError):
         return {}
 
 
-def _same_instances(run: Path, name: str) -> bool:
-    before, after = _read(run, "start-instances"), _read(run, f"{name}-instances")
-    return bool(before and after) and not before["failed"] and not after["failed"] and before["instances"] == after["instances"]
+def _rest(items: dict) -> dict:
+    return {name: value for name, value in items.items() if name != NAME}
 
 
-def _all_loaded(run: Path, stage: str, config: dict, revision: int | None) -> bool:
+def _epoch(value: str | None) -> float | None:
+    try:
+        return datetime.fromisoformat(value).timestamp() if value else None
+    except ValueError:
+        return None
+
+
+def _instance_read(run: Path) -> str:
+    return next((stage for stage in reversed(INSTANCE_STAGES) if _has(run, f"{stage}-instances")), "start")
+
+
+def _same_instances(run: Path, stage: str) -> bool | None:
+    before, after = _read(run, "start-instances"), _read(run, f"{stage}-instances")
+    if not before or not after or before.get("failed") != 0 or after.get("failed") != 0 or not before["instances"]:
+        return None
+    return before["instances"] == after["instances"]
+
+
+def _all_loaded(run: Path, stage: str, config: dict, revision: int | None) -> bool | None:
     """Every container the stage's instance read found running reports the revision as loaded, without a failure."""
     read = _read(run, f"{stage}-instances") or {}
     running = {tuple(key.split("/", 1)) for key in read.get("instances", {})}
-    return bool(running) and running <= set(config["instances"]) and all(config["instances"][key].get("revision") == revision and not config["instances"][key].get("failure") for key in running)
+    if read.get("failed") != 0 or not running:
+        return None
+    return running <= set(config["instances"]) and all(config["instances"][key].get("revision") == revision and not config["instances"][key].get("failure") for key in running)
 
 
-def _idle_before(run: Path, stage: str) -> bool:
-    """The last open-audit read before the write found none, at most 10 minutes before it."""
-    at = (_read(run, f"{stage}-written") or {}).get("at")
+def _idle_before(run: Path, at: float | None) -> bool:
+    """The last open-audit read before the write found none, at most 2 minutes before it."""
     reads = [row for row in (_read(run, "idle") or []) if at and row["at"] <= at]
-    return bool(reads) and reads[-1]["active"] == 0 and reads[-1]["jobs"] == 0 and at - reads[-1]["at"] <= 600
+    return bool(reads) and reads[-1]["active"] == 0 and reads[-1]["jobs"] == 0 and at - reads[-1]["at"] <= IDLE_FRESH
 
 
-def _shown(config: dict) -> bool:
-    """The configuration page shows the item's current value as stored."""
-    value = config["items"].get(NAME, (None,))[0]
-    return value is not None and " ".join(value.split()) in " ".join(config["page"].split())
+def _named(line: dict, tenant: str, name: str | None) -> bool:
+    """The enterprise by its name; one without a name as 「未取得名称」 with something to tell it apart that is not its key."""
+    if name:
+        return name in line["names"]
+    return UNNAMED in line["names"] and any(hint and tenant not in hint for hint in line["hints"])
 
 
-def _entry(config: dict, revision: int | None) -> dict | None:
-    return next((row for row in config["revisions"] if row["id"] == revision), None)
+def _logged(page: dict | None, revision: int, tenant: str, name: str | None, before: int | None, after: int | None, reverted_to: int | None) -> bool:
+    """The change log's entry of this revision has the free points line of the enterprise, 「before → after 点」, and
+    none of its lines shows stored JSON or the enterprise's key."""
+    if not page or before is None or after is None:
+        return False
+    entry = next((row for row in page.get("entries", []) if row["revision"] == revision), None)
+    if not entry or entry["reverted_to"] != reverted_to:
+        return False
+    want = f"{before:,} → {after:,} 点"
+    line = any(row["label"] == "免费额度" and want in row["text"] and _named(row, tenant, name) for row in entry["lines"])
+    return line and not any(tenant in row["text"] or re.search(r'[\[{]\s*"', row["text"]) for row in entry["lines"])
+
+
+def _held(items: dict) -> bool:
+    return bool(items) and all(value is True for value in items.values())
+
+
+# ---- the checks ---------------------------------------------------------------------------------------------------
+
+
+def _left(run: Path, stage: str) -> int | None:
+    """The own free points left as /usage shows them: the total less the used."""
+    got = _latest(run, stage, "usage")
+    page = got[1] if got else {}
+    return page["total"] - page["used"] if page.get("ready") and page.get("total") is not None and page.get("used") is not None else None
+
+
+def _start_items(run: Path, start: dict) -> tuple[dict, dict]:
+    T = _usage(run, "start")[1]
+    quotas = _quotas(run, "start")
+    until = _epoch(start["may_change_until"])
+    use, left = _read(run, "room") or {}, _left(run, "start")
+    items = {
+        # 「本企业剩余免费额度不少于验收窗口里可能的用量再加 500 点」, the possible use as O9 estimates it.
+        "free_points_room": None if left is None or use.get("own") != 1 or use.get("points") is None else left >= use["points"] + MARGIN,
+        "read": start["read"],
+        "sign_in_over_30_minutes": until is None or until < start["at"],
+        "own_quota_set": _own(start["items"], start["tenant"]) is not None,
+        "own_quota_is_usage_total": T is not None and _own(start["items"], start["tenant"]) == T,
+        "list_read": quotas is not None,
+        "list_has_own_total": None if quotas is None else quotas.get(start["tenant"]) == T,
+        "all_loaded_current": _all_loaded(run, "start", start, start["revision"]),
+    }
+    return items, {"revision": start["revision"], "usage_total": T, "enterprises_listed": len(quotas or {}), "points_left": left, "points_in_24_hours": use.get("points")}
+
+
+def _step_items(run: Path, stage: str, start: dict) -> tuple[dict, dict]:
+    """Steps 2 and 3: the revision right after the one before, its entry, the effect everywhere within 5 minutes."""
+    R, tenant, T = start["revision"], start["tenant"], _usage(run, "start")[1]
+    now = _config(run, stage)
+    want, before = (None, None) if T is None else ((T + 1, T) if stage == "step2" else (T, T + 1))
+    expected = R + (1 if stage == "step2" else 2)
+    entry = now["revisions"].get(expected) or {}
+    changes = entry.get("items") or []
+    change = changes[0] if len(changes) == 1 else {}
+    since = min(_read(run, f"{stage}-written")["at"], _epoch(entry.get("created_at")) or float("inf"))
+    usage_at, total = _usage(run, stage)
+    quotas, quotas0 = _quotas(run, stage), _quotas(run, "start")
+    settings = _placed(_latest(run, stage, "settings"), tenant, "settings")
+    name = now["tenants"].get(tenant)
+    reverted = None if stage == "step2" else R
+    logs = {where: _placed(_latest(run, stage, where), tenant, where) for where in ("tenant-changes", "changes")}
+    taken = [now["at"], usage_at, *((_latest(run, stage, kind) or (None,))[0] for kind in ("overview", "settings", "tenant-changes", "changes"))]
+    items = {
+        "read": now["read"],
+        "revision_follows": now["revision"] == expected and bool(entry),
+        "author_is_me": bool(entry) and entry.get("author") == start["author"] and not entry.get("imported"),
+        "only_this_item": len(changes) == 1 and change.get("type") == "quota" and change.get("tenant_key") == tenant,
+        "before_after": before is not None and change.get("before") == before and change.get("after") == want,
+        "tenant_change_log": _logged(logs["tenant-changes"], expected, tenant, name, before, want, reverted),
+        "change_log_page": _logged(logs["changes"], expected, tenant, name, before, want, reverted),
+        "idle_before_write": _idle_before(run, since),
+        "config_value": want is not None and _own(now["items"], tenant) == want and _others(now["items"], tenant) == _others(start["items"], tenant),
+        "rest_of_config_unchanged": _rest(now["items"]) == _rest(start["items"]),
+        "settings_page_total": bool(settings) and want is not None and f"单独额度 {want:,} 点" in settings.get("quota", ""),
+        "usage_total": total is not None and total == want,
+        "list_own_total": None if quotas is None else quotas.get(tenant) == want,
+        "other_enterprises_unchanged": None if quotas is None or quotas0 is None else all(quotas.get(key) == amount for key, amount in quotas0.items() if key != tenant),
+        "all_loaded_new": _all_loaded(run, stage, now, expected),
+        "instances_unchanged": _same_instances(run, stage),
+        "within_5_minutes": all(at is not None and at - since <= WINDOW for at in taken),
+    }
+    if stage == "step3":
+        pre3 = _read(run, "check-pre3") or {}
+        items["reverted_to_start"] = entry.get("reverted_to") == R
+        items["revision_read_before_revert"] = _held(pre3.get("items") or {}) and (pre3.get("taken") or float("inf")) < since
+        items["whole_config_as_at_start"] = now["items"] == start["items"] and quotas is not None and quotas0 is not None and all(quotas.get(key) == amount for key, amount in quotas0.items())
+    evidence = {"revision": now["revision"], "usage_total": total, "seconds_to_effect": round(max(at for at in taken if at is not None) - since) if any(taken) else None}
+    return items, evidence
+
+
+def _close_items(run: Path, stage: str, start: dict) -> tuple[dict, dict, str]:
+    """end and close: the whole configuration against the start; at the end also what the closing does."""
+    R, T = start["revision"], _usage(run, "start")[1]
+    now = _config(run, stage)
+    since = [entry for number, entry in sorted(now["revisions"].items()) if number > R]
+    ours = _ours(run, R)
+    end = ((_read(run, "check-end") or {}).get("evidence") or {}).get("revision")
+    if stage == "close" and end is not None and _has(run, "close-written") and now["revision"] == end + 1:
+        ours.add(end + 1)
+    # 「开始以后的修订全是本次产生的」: only the revision numbers this run recorded as its own count, never a name.
+    mine = (now["revision"] == R or now["revision"] in ours) and all(entry["revision"] in ours and not entry.get("imported") for entry in since)
+    as_at_start = now["items"] == start["items"]
+    items = {
+        "read": now["read"],
+        "whole_config_as_at_start": as_at_start,
+        "all_loaded_current": _all_loaded(run, _instance_read(run), now, now["revision"]),
+        "usage_total": _usage(run, stage)[1] == T and T is not None,
+        "since_start_all_mine": mine,
+    }
+    if stage == "end":
+        items["only_steps_2_and_3_since_start"] = [entry["revision"] for entry in since] == [R + 1, R + 2] and now["revision"] == R + 2
+        items["tested_commit_still_deployed"] = all(o3._identity(_read(run, "run")["commit"])[key] for key in ("version_matches", "manifest_build_matches", "pods_match"))
+    else:
+        items["reverted_to_start"] = bool(since) and since[-1]["revision"] == now["revision"] and since[-1].get("reverted_to") == R
+    if as_at_start:
+        action = "end" if items["all_loaded_current"] and items["usage_total"] else "stop and report to the owner: not every instance on the current revision or /usage not at T"
+    elif stage == "close" or not mine:
+        action = "stop and report to the owner" + (
+            "" if stage == "close" else ": not every revision since the start is proven to be this run's (only the revision numbers this run's checks recorded count); do not write"
+        )
+    elif _rest(now["items"]) != _rest(start["items"]) or _others(now["items"], start["tenant"]) != _others(start["items"], start["tenant"]):
+        action = f"revert to revision {R} now (one write), not waiting for audits; then {CLOSE}"
+    else:
+        action = f"when idle (at most 60 minutes) revert to revision {R} (one write); then {CLOSE}; still busy after 60 minutes: do not write, stop at T+1 and report to the owner"
+    return items, {"revision": now["revision"], "revisions_since_start": len(since)}, action
+
+
+def _ours(run: Path, R: int) -> set[int]:
+    """The revisions this run made, as its checks recorded them: step 2's save is R+1 when the current revision read
+    after it was R+1 (a save noted as gone through made a revision at least R+1), step 3's revert is R+2 likewise."""
+    out = set()
+    for stage, number in (("step2", R + 1), ("step3", R + 2)):
+        recorded = ((_read(run, f"check-{stage}") or {}).get("evidence") or {}).get("revision")
+        if _has(run, f"{stage}-written") and recorded == number and (stage == "step2" or R + 1 in out):
+            out.add(number)
+    return out
+
+
+def _budget(run: Path) -> dict:
+    usage = sorted(_usage_times(run))
+    return {
+        "writes": sum(_has(run, f"{stage}-written") for stage in ("step1", "step2", "step3", "close")),
+        "refused_for_sign_in_after_step1": len(_read(run, "refused") or []),
+        "list_reads": len(list(run.glob("page-*-overview-*.json"))),
+        "instance_reads": sum(_has(run, f"{stage}-instances") for stage in INSTANCE_STAGES),
+        "usage_reads": len(usage),
+        "usage_reads_in_5_minutes": max((sum(at <= other < at + WINDOW for other in usage) for at in usage), default=0),
+        "plaintext_checks_in_containers": len((_read(run, "leak") or {}).get("containers") or {}),
+        "database_reads": len(_read(run, "idle") or []) + _has(run, "room"),
+    }
+
+
+def _waits(run: Path) -> dict:
+    """For each write: whether the last open-audit read before it found open audits, and how long the reads waited."""
+    reads, out, after = _read(run, "idle") or [], {}, 0.0
+    for stage in ("step1", "step2", "step3", "close"):
+        written = (_read(run, f"{stage}-written") or {}).get("at")
+        if written is None:
+            continue
+        before = [row for row in reads if after < row["at"] <= written]
+        out[stage] = {
+            "open": (before[-1]["active"] + before[-1]["jobs"]) if before else None,
+            "stale": before[-1]["stale"] if before else None,
+            "waited": round(before[-1]["at"] - before[0]["at"]) if before else None,
+        }
+        after = written
+    return out
+
+
+def _verdict(run: Path, end: dict) -> dict:
+    stages = {stage: _read(run, f"check-{stage}") for stage in ("start", "step1", "step2", "pre3", "step3")}
+    leaks = (_read(run, "leak") or {}).get("no_plaintext")
+    held = all(row and _held(row["items"]) for row in stages.values()) and _held(end["items"])
+    proven = held and leaks is True
+    return {
+        "O4": "证明了" if proven else "没证明",
+        "stages_held": {stage: bool(row) and _held(row["items"]) for stage, row in stages.items()} | {"end": _held(end["items"])},
+        "no_plaintext": leaks,
+        "revisions": {stage: (row or {}).get("evidence", {}).get("revision") for stage, row in stages.items()} | {"end": end["evidence"]["revision"]},
+        "usage_totals": {stage: (row or {}).get("evidence", {}).get("usage_total") for stage, row in stages.items() if stage != "pre3"},
+        "seconds_to_effect": {stage: (stages[stage] or {}).get("evidence", {}).get("seconds_to_effect") for stage in ("step2", "step3")},
+        "budget": _budget(run),
+        "writes_waited_for_audits": _waits(run),
+        "tested": _read(run, "run")["commit"],
+    }
+
+
+def _finish(run: Path, verdict: dict) -> None:
+    """The verdict is final: the page originals go."""
+    _write(run / "verdict.json", verdict | {"at": time.time()})
+    for path in run.glob("page-*.json"):
+        path.unlink()
+
+
+def _strayed(run: Path) -> bool:
+    """Step 2's save, R+1, changed more than the own enterprise's free points (the Story: 没证明, no step 3, straight to
+    the closing): step 2 is then checked from its configuration capture alone, at once."""
+    start, now = _config(run, "start"), _config(run, "step2")
+    entry = (now or {}).get("revisions", {}).get((start or {}).get("revision", -2) + 1)
+    changes = (entry or {}).get("items") or []
+    return bool(entry) and not (len(changes) == 1 and changes[0].get("type") == "quota" and changes[0].get("tenant_key") == start["tenant"])
+
+
+NEEDS = {"start": ("config", "usage", "overview"), "step1": ("config", "usage"), "step2": PAGES, "pre3": ("config",), "step3": PAGES, "end": ("config", "usage"), "close": ("config", "usage")}
 
 
 def check(run: Path, stage: str) -> None:
+    _start(run)
+    opener = OPENED_BY[stage]
+    if _has(run, f"check-{stage}"):
+        sys.exit(f"{stage} is checked once")
+    if _has(run, "verdict") or stage != "close" and _has(run, "check-end"):
+        sys.exit("the run has ended")
+    if opener and not _has(run, opener):
+        sys.exit(f"not now: {opener} first")
+    strayed = stage == "step2" and _strayed(run)
+    missing = [f"{stage}-{kind}" for kind in (("config",) if strayed else NEEDS[stage]) if not _captures(run, stage, kind)]
+    missing += [f"instances --stage {stage}"] if stage in INSTANCE_STAGES and not strayed and not _has(run, f"{stage}-instances") else []
+    missing += ["start-config"] if stage != "start" and not _config(run, "start") else []
+    missing += ["room"] if stage == "start" and not _has(run, "room") else []
+    if missing:
+        sys.exit("take first: " + ", ".join(missing))
     start = _config(run, "start")
-    tenant = (start["me"].get("identity") or {}).get("tenant_key")
-    usage = _read(run, "start-usage") or {}
-    T = usage.get("total")
-    quotas0 = _quotas(run, "start") or {}
-    verdict: dict = {"stage": stage, "statuses_ok": all(status == 200 for status in start["statuses"])}
+    action = None
     if stage == "start":
-        until = start["may_change_until"]
-        verdict |= {
-            "revision": start["revision"],
-            "sign_in_over_30_minutes": until is None or datetime.fromisoformat(until).timestamp() < start["at"],
-            "own_entry_equals_usage_total": T is not None and _own(start["items"], tenant) == T,
-            "usage_total": T,
-            "overview_has_own": quotas0.get(tenant) == T,
-            "all_loaded_current": _all_loaded(run, "start", start, start["revision"]),
-            "instances_read": bool(_read(run, "start-instances")) and not _read(run, "start-instances")["failed"],
-            "idle_now": bool(_read(run, "idle")) and _read(run, "idle")[-1]["active"] == 0 and _read(run, "idle")[-1]["jobs"] == 0,
-        }
+        items, evidence = _start_items(run, start)
     elif stage == "step1":
-        now, page = _config(run, "step1"), _read(run, "step1-usage") or {}
-        shown = _read(run, "step1-config") or {}
-        verdict |= {
-            "idle_before_write": _idle_before(run, "step1"),
-            "asked_to_sign_in": shown.get("asked_to_sign_in") is True,
+        now = _config(run, "step1")
+        items = {
+            "read": now["read"],
+            "idle_before_write": _idle_before(run, _read(run, "step1-written")["at"]),
+            "asked_to_sign_in": now["asked_to_sign_in"],
             "revision_unchanged": now["revision"] == start["revision"],
-            "usage_total_unchanged": page.get("total") == T,
+            "usage_total_unchanged": _usage(run, "step1")[1] == _usage(run, "start")[1],
         }
+        evidence = {"revision": now["revision"], "usage_total": _usage(run, "step1")[1]}
     elif stage == "pre3":
-        now, step2 = _config(run, "pre3"), _config(run, "step2")
-        verdict |= {"still_step2_revision": now["revision"] == step2["revision"]}
+        now = _config(run, "pre3")
+        items = {"read": now["read"], "still_step_2_revision": now["revision"] == start["revision"] + 1}
+        evidence = {"revision": now["revision"]}
     elif stage in ("step2", "step3"):
-        now, page = _config(run, stage), _read(run, f"{stage}-usage") or {}
-        want = T + 1 if stage == "step2" else T
-        before = T if stage == "step2" else (T + 1 if T is not None else None)
-        entry = _entry(now, now["revision"]) or {}
-        changes = entry.get("changes", [])
-        change = changes[0] if len(changes) == 1 else {}
-
-        def own(value):
-            try:
-                return json.loads(value).get(tenant) if value else None
-            except ValueError:
-                return None
-
-        quotas = _quotas(run, stage) or {}
-        others_same = bool(quotas) and all(quotas.get(key) == amount for key, amount in quotas0.items() if key != tenant)
-        rest = {name: value for name, value in now["items"].items() if name != NAME} == {name: value for name, value in start["items"].items() if name != NAME}
-        written = _read(run, f"{stage}-written") or {}
-        verdict |= {
-            "revision": now["revision"],
-            "new_revision": now["revision"] is not None and now["revision"] > (start["revision"] or 0),
-            "author_is_me": entry.get("author") == start["me"].get("display_name") and not entry.get("imported"),
-            "only_this_item": len(changes) == 1 and change.get("name") == NAME,
-            "before_after": own(change.get("before")) == before and own(change.get("after")) == want,
-            "reverted_to_start": (entry.get("reverted_to") is None) if stage == "step2" else entry.get("reverted_to") == start["revision"],
-            "idle_before_write": _idle_before(run, stage),
-            "config_page_value": _own(now["items"], tenant) == want and _others(now["items"], tenant) == _others(start["items"], tenant) and _shown(now),
-            "usage_total": page.get("total") == want,
-            "overview_own": quotas.get(tenant) == want,
-            "other_enterprises_unchanged": others_same,
-            "rest_of_config_unchanged": rest,
-            "all_loaded_new": _all_loaded(run, stage, now, now["revision"]),
-            "instances_unchanged": _same_instances(run, stage),
-            "within_5_minutes": bool(written) and max(now["at"], page.get("captured_at", 0)) - written.get("at", 0) <= WINDOW,
-            "seconds_to_effect": round(max(now["at"], page.get("captured_at", 0)) - written.get("at", 0)) if written else None,
-        }
-        if stage == "step3":
-            verdict["whole_config_as_at_start"] = now["items"] == start["items"] and quotas == quotas0
-    elif stage == "end":
-        now = _config(run, "end")
-        page = _read(run, "end-usage") or {}
-        verdict |= {
-            "whole_config_as_at_start": now["items"] == start["items"],
-            "quotas_as_at_start": _quotas(run, "step3") == quotas0,
-            "usage_total": page.get("total") == T,
-            "all_loaded_current": _all_loaded(run, "step3", now, now["revision"]),
-            "tested_commit_still_deployed": all(o3._identity(json.loads((run / "run.json").read_text())["commit"])[key] for key in ("version_matches", "manifest_build_matches", "pods_match")),
-            "revisions_since_start": [row["id"] for row in now["revisions"] if row["id"] > (start["revision"] or 0)].__len__(),
-            "all_since_start_mine": all(row.get("author") == start["me"].get("display_name") for row in now["revisions"] if row["id"] > (start["revision"] or 0)),
-        }
+        items, evidence = _step_items(run, stage, start)
+    else:
+        items, evidence, action = _close_items(run, stage, start)
+    record = {"stage": stage, "items": items, "evidence": evidence, "taken": _latest(run, stage, "config")[0] if stage != "start" else None, "at": time.time()}
+    if action:
+        record["action"] = action
+    _write(run / f"check-{stage}.json", record)
+    print(json.dumps({"stage": stage, "held": _held(items), "items": items, "evidence": evidence}, ensure_ascii=False, sort_keys=True))
     if stage == "end":
-        # O4 is proven only when every stage's check held and neither change log showed plaintext.
-        stages = [verdict] + [_read(run, f"check-{name}") for name in ("start", "step1", "step2", "pre3", "step3")]
-        leaks = [_read(run, f"leak-{name}") for name in ("step2", "step3")]
-        held = all(row and all(value is not False and value is not None for value in row.values()) for row in stages)
-        verdict["O4"] = "证明了" if held and all(row and row["checked"] == 2 and row["hits"] == 0 for row in leaks) else "没证明"
-    _write(run / f"check-{stage}.json", verdict)
-    print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+        verdict = _verdict(run, record)
+        print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+        print(f"O4: {verdict['O4']}; closing: {action}")
+        if action == "end" or action.startswith("stop"):
+            _finish(run, verdict)
+        else:
+            _write(run / "end-verdict.json", verdict)
+    elif stage == "close":
+        verdict = (_read(run, "end-verdict") or {}) | {"closed": _held(items), "closing": record}
+        print(f"O4: {verdict.get('O4')}; closing: {'closed' if _held(items) else 'stop and report to the owner'}")
+        _finish(run, verdict)
+    elif _held(items):
+        print({"start": "may write", "step1": "go on to step 2", "step2": "go on to pre3", "pre3": "may revert", "step3": "go on to leak, then end"}[stage])
+    elif stage == "step2" and items["only_this_item"]:
+        print("没证明: step 3 still reverts it (pre3 first), then leak, then end")
+    else:
+        print(
+            {
+                "start": "do not run (没证明)",
+                "step1": "没证明: no step 2; go to end",
+                "step2": "没证明: no step 3; leak, then end",
+                "pre3": "do not revert: someone else's revision in the window; leak, then end",
+                "step3": "没证明: go on to leak, then end",
+            }[stage]
+        )
 
 
 def written(run: Path, stage: str) -> None:
-    """Note when the operator's refused save (step1), save (step2) or revert (step3) went through."""
+    """Note right after the click that the refused save (step1), the save (step2), the revert (step3) or the closing
+    revert (close) went through; or that a later save or revert was refused for signing in again (refused)."""
+    _start(run)
+    if _has(run, "verdict"):
+        sys.exit("the run has ended")
+    if stage == "refused":
+        log = _read(run, "refused") or []
+        if not _has(run, "step1-written") or _has(run, "check-end"):
+            sys.exit("not now: refused writes are noted between step 1 and the end")
+        if len(log) >= REFUSED_EXTRA:
+            sys.exit(f"over the budget: at most {REFUSED_EXTRA} writes refused for signing in again besides step 1; go to end")
+        _write(run / "refused.json", [*log, time.time()])
+        print(json.dumps({"refused_for_sign_in_after_step1": len(log) + 1}))
+        return
+    if _has(run, f"{stage}-written"):
+        sys.exit(f"{stage} is noted once: a run is never re-done")
+    if stage != "close" and (_has(run, "leak") or list(run.glob("page-end-*.json"))):
+        sys.exit("the run is closing (the plaintext check or the end's pages are taken): no further step; go to end")
+    if not _has(run, WRITES[stage]) or stage != "close" and _has(run, "check-end"):
+        sys.exit(f"out of order: {stage} comes after {WRITES[stage]}; this run cannot prove O4, go to end")
     _write(run / f"{stage}-written.json", {"at": time.time()})
     print("noted")
 
 
-def leak(run: Path, name: str) -> None:
-    data = _read(run, f"{name}-config")
-    if not data:
-        sys.exit(f"take {name}-config first")
-    text = data["revisions"]["body"] + "\n" + data["current"]["body"]
-    deployments, configmaps, _ = o3._live()
-    names, from_secret = o3._injected(deployments, configmaps)
-    # The check reads secret values from the containers' injected environment: every secret set in the configuration
-    # must be injected there, or the check would pass without looking for it (as once the deployment stops injecting them).
-    current = json.loads(data["current"]["body"]) if data["current"]["status"] == 200 else {}
-    unseen = {item["name"] for item in current.get("items", []) if item.get("secret") and item.get("set")} - from_secret
-    if not current or unseen:
-        _write(run / f"leak-{name}.json", {"checked": 0, "hits": 0, "unseen_secrets": len(unseen)})
-        print(json.dumps({"plaintext_checked_in": 0, "unseen_secrets": len(unseen)}))
-        return
-    hits = checked = 0
-    for target in ("api", "worker"):
-        pod = next((p for p, c in sorted(o3._running()) if c == target), None)
-        if pod is None:
-            continue
-        payload = {"secrets": sorted(from_secret), "values": sorted(n for n in names.get(target, set()) if n not in from_secret), "allowed": [], "text": text}
-        done = o3._kubectl("exec", "-i", pod, "-c", target, "--", "python", "-c", o3.LEAK, stdin=json.dumps(payload), timeout=60)
-        try:
-            answer = json.loads(done.stdout)
-        except ValueError:
-            answer = {}
-        checked += bool(answer.get("ok"))
-        hits += answer.get("hits", 0)
-    _write(run / f"leak-{name}.json", {"checked": checked, "hits": hits})
-    print(json.dumps({"plaintext_checked_in": checked, "plaintext_hits": hits}))
+def leak(run: Path) -> None:
+    """The plaintext check (公共约定「明文」), once a run after its last step: every change log page and revert dialog
+    the run took, with the answers they read, in an API and a worker container, each with the Secret items its own
+    Deployment references. True none found, false found, null not read (a container gave no answer or checked no
+    secret, the deployment's references unknown, or a step's pages or the dialog not fully shown)."""
+    _start(run)
+    path = run / "leak.json"
+    if path.exists():
+        sys.exit("the plaintext check runs once a run (budget: two container runs)")
+    if _has(run, "verdict") or _has(run, "check-end"):
+        sys.exit("the run has ended: the plaintext check comes before check end")
+    if not _has(run, "step2-written"):
+        sys.exit("nothing was saved: no change log to check")
+    last = _last_step(run)
+    if not _closed(run, last):
+        sys.exit(f"close {last}'s pages first: instances --stage {last} (or check {last})")
+    kinds = {"step2": ("tenant-changes", "changes"), "step3": ("tenant-changes", "changes", "dialog")}
+    pages = [page for stage, of in kinds.items() for kind in of for _, page in _captures(run, stage, kind)]
+    if not pages:
+        sys.exit("no change log page was taken: nothing to check")
+    tenant = (_config(run, "start") or {}).get("tenant")
+    latest = {(stage, kind): _latest(run, stage, kind) for stage, of in kinds.items() for kind in of}
+    placed = {key: got and (got[1] if key[1] == "dialog" else _placed(got, tenant, key[1])) for key, got in latest.items()}
+    dialog = placed[("step3", "dialog")] or {}
+    shown = (
+        all(placed.values())
+        and all(answer.get("status") == 200 for page in placed.values() for answer in page.get("answers", []))
+        and all(dialog.get(key) is True for key in ("open", "ready", "listed"))
+    )
+    text = "\n".join(part for page in pages for part in (page.get("text", ""), *(answer.get("body", "") for answer in page.get("answers", []))))
+    # Recorded before any container is entered: whatever happens next, this check is spent.
+    _write(path, {"at": time.time(), "containers": {container: None for _, container in PLAINTEXT_IN}, "no_plaintext": None})
+    key, found = secrets.token_hex(32), {}
+    for deployment, container in PLAINTEXT_IN:
+        names = o3._secret_names(deployment, container)
+        answer = o3._exec(o3.PLAINTEXT, {"key": key, "role": container, "bootstrap": names, "text": text}, container=container) if names is not None else {"ok": False, "error": "deployment_unread"}
+        ok = answer.get("ok") is True
+        found[container] = {
+            "read": ok,
+            "error": None if ok else answer.get("error"),
+            "secrets_checked": answer.get("secrets_checked", 0) if ok else 0,
+            "hits": answer.get("hits", 0) if ok else 0,
+            "derived_hits": answer.get("derived_hits", 0) if ok else 0,
+            # Of the Secret items the container references, how many are set in it.
+            "bootstrap_set": [answer.get("bootstrap", 0) if ok else 0, len(names or [])],
+        }
+    hit = any(row["hits"] or row["derived_hits"] for row in found.values())
+    read = all(row["read"] and row["secrets_checked"] > 0 for row in found.values())
+    record = {"at": time.time(), "containers": found, "pages": len(pages), "pages_shown": shown, "no_plaintext": False if hit else (True if read and shown else None)}
+    _write(path, record)
+    print(json.dumps({key: value for key, value in record.items() if key != "at"}, sort_keys=True))
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     one = sub.add_parser("init")
     one.add_argument("--run", type=Path, required=True)
     one.add_argument("--commit", required=True)
-    sub.add_parser("idle").add_argument("--run", type=Path, required=True)
-    one = sub.add_parser("instances")
-    one.add_argument("--run", type=Path, required=True)
-    one.add_argument("--name", required=True)
-    sub.add_parser("snippet").add_argument("--step", choices=sorted(SNIPPETS), required=True)
-    one = sub.add_parser("take")
-    one.add_argument("--run", type=Path, required=True)
-    one.add_argument("--name", required=True)
-    one.add_argument("answer", type=Path)
-    one = sub.add_parser("written")
-    one.add_argument("--run", type=Path, required=True)
-    one.add_argument("--stage", choices=("step1", "step2", "step3"), required=True)
-    one = sub.add_parser("check")
-    one.add_argument("--run", type=Path, required=True)
-    one.add_argument("--stage", choices=("start", "step1", "step2", "pre3", "step3", "end"), required=True)
-    one = sub.add_parser("leak")
-    one.add_argument("--run", type=Path, required=True)
-    one.add_argument("--name", required=True)
-    sub.add_parser("clean").add_argument("--run", type=Path, required=True)
+    for name in ("serve", "idle", "room", "leak", "clean"):
+        sub.add_parser(name).add_argument("--run", type=Path, required=True)
+    sub.add_parser("snippet").add_argument("--name", required=True)
+    for name, stages in (("instances", INSTANCE_STAGES), ("written", (*WRITES, "refused")), ("check", tuple(OPENED_BY))):
+        one = sub.add_parser(name)
+        one.add_argument("--run", type=Path, required=True)
+        one.add_argument("--stage", choices=stages, required=True)
     args = parser.parse_args()
     if args.command == "init":
+        if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+            sys.exit("give the full 40-character commit")
         init(args.run, args.commit)
-    elif args.command == "idle":
-        idle(args.run)
-    elif args.command == "instances":
-        instances(args.run, args.name)
     elif args.command == "snippet":
-        print(SNIPPETS[args.step].strip())
-    elif args.command == "take":
-        take(args.run, args.name, args.answer)
-    elif args.command == "written":
-        written(args.run, args.stage)
-    elif args.command == "check":
-        check(args.run, args.stage)
-    elif args.command == "leak":
-        leak(args.run, args.name)
-    else:
+        print(snippet(args.name))
+    elif args.command == "clean":
         shutil.rmtree(args.run)
         print("cleaned")
+    elif args.command in ("serve", "idle", "room", "leak"):
+        {"serve": serve, "idle": idle, "room": room, "leak": leak}[args.command](args.run)
+    else:
+        {"instances": instances, "written": written, "check": check}[args.command](args.run, args.stage)
 
 
 if __name__ == "__main__":

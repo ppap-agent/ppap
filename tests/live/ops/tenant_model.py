@@ -1,48 +1,82 @@
 """Runner of the /ops live acceptance O9 (apps/web/README.md「运营后台验收」): an operator sets the own enterprise's own
-model in the back office, an audit runs on it, removal waits for that audit, then succeeds. Not part of CI. One paid
-step, approved per run: the operator re-audits one file of the own enterprise (500 free points).
+model on its enterprise page's 「设置」, an audit runs on it, removal waits for that audit, then succeeds. Not part of CI.
+One paid step, approved per run: the operator re-audits one file of the own enterprise (500 free points).
 
-The operator's sign-in stays in the browser. The key is typed by the owner in the page; this runner never sees it and
-checks its absence only by fingerprint. The whitelist addition, the saves, the deletes and the re-audit are clicks in
-the page. This runner only reads: the cluster (`get`, read-only `exec`), the live database (read-only transactions)
-and what the browser snippets hand back. The reference queries the tables directly, by the Story's definitions.
+The operator's sign-in stays in the browser. The key is typed by the owner in the page; this runner never sees it. The
+whitelist addition, the save, the deletes and the re-audit are clicks in the page. This runner only reads: the cluster
+(`get`, read-only `exec`), the live database through a running API container (read-only connection, its memory checked
+first; identifiers go on stdin) and what the browser snippets hand back. The reference queries the tables directly, by
+the Story's definitions.
 
-    tenant_model.py init --run DIR --commit TESTED     # DIR new; TESTED deployed; contract tests pass
-    tenant_model.py snippet --page config|changes|alert   # on /ops/config?tab=tenant-models, /ops/changes?tab=tenant-models
-    tenant_model.py take --run DIR --name N FILE       # N: <stage>-page|<stage>-changes|refused-alert
-    tenant_model.py ref --run DIR --name N             # N: given|accepted|<stage>-before|<stage>-after|wait
+    tenant_model.py init --run DIR --commit TESTED      # DIR new; TESTED deployed; contract tests pass
+    tenant_model.py snippet --page go-settings|go-tenant-changes|go-overview|go-changes|go-usage
+        # opens the page from inside the page: the own enterprise is the one the page's sign-in belongs to, so nobody
+        # types an address with an enterprise key
+    tenant_model.py snippet --page settings|overview|changes|alert|usage
+        # settings: the own enterprise page's 「设置」; overview: 配置页「模型」; changes: the own enterprise page's
+        # 「修改记录」 or the change log page; alert: 「设置」 with the refused delete's dialog still open; usage: the
+        # operator's own /usage page. Run it with the browser tool's javascript call; its answer is saved to a file
+    tenant_model.py take --run DIR --name N FILE        # N: given-settings | given-usage | refused-alert |
+                                                         #    (set|deleted)-(settings|overview|tenant-changes|changes)
+    tenant_model.py ref --run DIR --name N              # N: given | accepted | wait | (set|refused|deleted)-(before|after)
     tenant_model.py check --run DIR --stage given|set|accepted|refused|deleted
+    tenant_model.py cleanup --run DIR                   # 出错收尾: whether the own model is still there, and what to do
     tenant_model.py clean --run DIR
 
-Order: init; (whitelist completed in the page's 模型 tab if it lacks the platform's endpoints, then back to the tab
-企业自带模型); given-page, ref given, check given;
-ref set-before, the owner saves, set-page, set-changes, ref set-after, check set; the re-audit, ref accepted, check
-accepted; ref refused-before, delete, refused-alert, ref refused-after, check refused; `ref wait` until the audit ended;
-ref deleted-before, delete, deleted-page, deleted-changes, ref deleted-after, check deleted (gives O9's verdict). After
-any failure the own model is deleted in the page (waiting at most 60 minutes for unfinished work) and the run is not
-repeated. Snapshots stay in DIR (0700, files 0600) until `clean`; printed evidence is counts and booleans only.
-Run it with `uv run --no-sync python` (endpoints are compared with the product's own normalization). `ref wait` is
-run at most every 2 minutes and at most 30 times.
+Every reference and every page is taken once (`wait` and `cleanup` add a read each, at most 30, 2 minutes apart); a
+page that had not finished reading, or that shows something other than what it read itself, is not kept: run the
+snippet again (a read only). set-before, accepted and deleted-before are kept only once what they wait for holds; their
+reads until then count with `wait`. Each check is given once.
+
+Order: init; (whitelist completed in 配置页「模型」 if it lacks the platform's endpoints); given-settings, given-usage,
+ref given, check given (it says whether to start);
+step 1: ref set-before (after a whitelist completion it is taken only once every instance runs that revision), the
+owner saves in 「设置」, set-settings, set-overview, set-tenant-changes, set-changes, ref set-after, check set (a save
+refused by the trial call before saving ends the run: 没证明, no later step);
+step 2: the re-audit, ref accepted (not kept until the operator's re-audit is accepted), check accepted;
+step 3: ref refused-before; only when it answers "step3": "do", delete in 「设置」; if the page shows the refusal,
+refused-alert; then ref refused-after, which says whether the delete went through: if it did and nothing is unfinished
+(the audit ended between the reference and the delete), step 3 is 没证明 and there is no second delete: take
+deleted-settings, deleted-overview, deleted-tenant-changes, deleted-changes, then ref deleted-after; check refused either
+way (a skipped step 3 is 没证明);
+step 4 (after a refused or skipped step 3): `ref wait` until the audit ended; ref deleted-before (not taken while
+anything of the own enterprise is unfinished), delete in 「设置」, deleted-settings, deleted-overview,
+deleted-tenant-changes, deleted-changes, ref deleted-after; check deleted (gives O9's verdict, with the run's one
+plaintext check in an API container; the references and pages are deleted then). A step-4 delete refused because
+other work came in after deleted-before (someone else's audit, or a file check or reading not this audit's) leaves
+step 4 没证明: 出错收尾.
+After any failure or unclear result (a check item false or null): `cleanup`, and do what it answers (delete in 「设置」,
+or wait and run it again, at most 60 minutes, or stop and report to the owner; it asks for one delete at most: tried
+and the model still there, it says stop); once it answers "nothing", the run ends and its references and pages are
+deleted; a failed re-audit is 没证明 and is not repeated. Each check item is true (consistent), false (inconsistent) or
+null (unread, or 没证明: someone else's activity, a failure outside PPAP, a Given no longer holding; each counted in the
+evidence). Snapshots stay in DIR (0700, files 0600) until judged, without an address that carries an enterprise key or
+a search word; printed evidence is counts, points and booleans only.
+Run it with `uv run --no-sync python` (endpoints are compared with the product's own normalization).
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
+import secrets
 import shutil
-import subprocess
 import sys
 import time
+import urllib.parse
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import config as o3
+import release as o12
 import run as o1
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[2]
-TEST_FILES = ("apps/api/tests/test_ops_config.py", "packages/product/tests/test_tenant_models.py")
+TEST_FILES = (
+    "apps/api/tests/test_ops_config.py",
+    "packages/product/tests/test_tenant_models.py",
+    "tests/integration/product/test_checker_admission.py",
+)
 CONTRACT_TESTS = (
     "apps/api/tests/test_ops_config.py::test_every_config_route_is_for_an_operators_own_web_sign_in",
     "apps/api/tests/test_ops_config.py::test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_each",
@@ -51,22 +85,55 @@ CONTRACT_TESTS = (
     "packages/product/tests/test_tenant_models.py::test_a_tenant_key_replaces_every_use_and_a_broken_one_is_never_swapped_for_the_platform",
     "packages/product/tests/test_tenant_models.py::test_each_use_runs_at_the_enterprises_effort_and_deep_freezes_it",
     "packages/product/tests/test_tenant_models.py::test_operation_scope_uses_only_the_frozen_selection",
-    "packages/product/tests/test_tenant_models.py::test_acceptance_freezes_and_the_gateway_binds_an_enterprises_identity",
+    "tests/integration/product/test_checker_admission.py::test_acceptance_freezes_and_the_gateway_binds_an_enterprises_identity[tenant]",
+    "tests/integration/product/test_checker_admission.py::test_acceptance_freezes_and_the_gateway_binds_an_enterprises_identity[platform]",
     "apps/api/tests/test_ops_config.py::test_a_stored_key_that_no_longer_reads_is_entered_again",
     "apps/api/tests/test_ops_config.py::test_a_change_needs_a_recent_sign_in_the_current_revision_and_a_confirmed_secret",
     "packages/product/tests/test_tenant_models.py::test_a_key_is_stored_only_after_text_structured_and_vision_succeed",
+    "packages/product/tests/test_tenant_models.py::test_endpoint_outside_the_operator_allowlist_is_rejected",
+    "packages/product/tests/test_tenant_models.py::test_without_a_new_key_the_current_one_stays_for_the_same_endpoint_only",
 )
 WHITELIST = "PPAP_TENANT_MODEL_ALLOWED_BASE_URLS"
-ROUTE = "/ops/tenant-models/{tenant_key}"
 # Writes a run may make on the route besides the three the Story names: sign-ins that were too old, and one
 # confirmation of the new key before it is tried.
 REAUTH, CONFIRM = (401, "reauthentication_required"), (409, "secret_confirmation_required")
+# The save refused because the trial call before saving failed (the Story's 出错收尾: 没证明, no later step).
+TRIAL_FAILED = ("PUT", 422, "model_check_failed")
 SPENT_POINTS = 500
-# The own enterprise's model, its changes and writes since the run began, its unfinished work (as O8 counts it), the
-# platform's text model and whitelist, configuration revisions since the run began, the own audits since then, whether
-# any record kept since then holds the platform text key (by its fingerprint), and the database's own clock.
-REFERENCE = r"""
-WITH own AS (SELECT id FROM product.tenants WHERE provider = 'feishu' AND external_key = :'own'),
+# What the acceptance window may use of the own enterprise's free points besides the re-audit, estimated from above:
+# all its points over this many hours before the Given (a run takes a few hours at most; any acceptance in the window,
+# whoever starts it, draws free points first, so paid points count too).
+POSSIBLE_USE_HOURS = 24
+# `ref wait` and `cleanup` read again at most this often and this many times (cleanup: 60 minutes of waiting).
+WAIT_EVERY, WAIT_TIMES = 120, 30
+STAGES = ("given", "set", "accepted", "refused", "deleted")
+# The platform text model's items in the configuration.
+TEXT_ITEMS = {"PPAP_MODEL_TEXT_BASE_URL", "PPAP_MODEL_TEXT_MODEL", "PPAP_MODEL_TEXT_API_KEY"}
+# References taken once each; `wait` and `cleanup` add a read each.
+ONCE = ("given", "set-before", "set-after", "accepted", "refused-before", "refused-after", "deleted-before", "deleted-after")
+# References kept only once what they wait for holds.
+GATED = ("set-before", "accepted", "deleted-before")
+# What a check needs before it judges (pages missing are judged unread).
+NEEDS = {"given": ("given", "given-settings", "given-usage"), "set": ("set-before", "set-after"), "accepted": ("accepted",), "refused": ("refused-before",), "deleted": ("deleted-after",)}
+PAGES = ("settings", "overview", "tenant-changes", "changes")
+NAMES = ("given-settings", "given-usage", "refused-alert", *(f"{stage}-{page}" for stage in ("set", "deleted") for page in PAGES))
+# Which snippet each page is taken with.
+SNIPPET_OF = {"settings": "settings", "alert": "alert", "overview": "overview", "tenant-changes": "changes", "changes": "changes", "usage": "usage"}
+USES = (("text", "文本"), ("vision", "识图"), ("coding", "深度模式"))
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+ACTIONS = {"created": "新设", "deleted": "删除"}
+BEIJING = timezone(timedelta(hours=8))
+# The own enterprise's model, its changes (own enterprise only) and the writes on the route since the run began (whether
+# each was the operator's, on the own enterprise), its unfinished work (as O8 counts it), the platform's text model and
+# whitelist, configuration revisions since the run began (whether each was the operator's), the own enterprise's audits
+# since then (whether each was the operator's re-audit of a file as the Story asks, what it froze, was charged, and when
+# its jobs last moved), its work with a model identity since then (when each was created, and whether it is that
+# re-audit's), the files the operator audited before alone and outside Feishu Project, the own points over the
+# hours before, whether any record kept since then holds the platform text key (by its fingerprint), the database's own
+# clock, the current revision and what each instance loaded. Identifiers arrive on stdin and are only compared, never
+# handed back. Run in an API container (release._exec: read-only connection, memory checked first).
+_SQL = """
+WITH own AS (SELECT id FROM product.tenants WHERE provider = 'feishu' AND external_key = %(own)s),
 active AS (SELECT id FROM product.audit_rounds WHERE execution IN ('queued', 'running') AND tenant_id IN (SELECT id FROM own)),
 work AS (
   SELECT id FROM active
@@ -75,7 +142,16 @@ work AS (
   WHERE j.tenant_id IN (SELECT id FROM own) AND j.status IN ('queued', 'leased') AND j.payload ? 'model_identity'
     AND (j.audit_round_id IS NULL OR j.audit_round_id NOT IN (SELECT id FROM active))
 ),
-cfg AS (SELECT * FROM product.config_revisions ORDER BY id DESC LIMIT 1)
+cfg AS (SELECT * FROM product.config_revisions ORDER BY id DESC LIMIT 1),
+fits AS (
+  SELECT r.id FROM product.audit_rounds r
+  WHERE r.tenant_id IN (SELECT id FROM own) AND r.created_by::text = %(operator)s AND r.execution = 'completed'
+    AND (SELECT count(*) FROM product.round_inputs i WHERE i.round_id = r.id AND i.role = 'target') = 1
+    AND NOT EXISTS (SELECT 1 FROM product.round_writeback_targets w WHERE w.round_id = r.id AND w.provider = 'meego')
+    AND NOT EXISTS (SELECT 1 FROM product.meego_submissions s WHERE s.round_id = r.id)
+    AND NOT EXISTS (SELECT 1 FROM product.round_inputs i JOIN product.file_version_sources f ON f.file_version_id = i.file_version_id
+                    WHERE i.round_id = r.id AND f.provider = 'meego')
+)
 SELECT json_build_object(
   'db_at', extract(epoch FROM clock_timestamp()),
   'own', (SELECT count(*) FROM own),
@@ -86,30 +162,44 @@ SELECT json_build_object(
   'platform', (SELECT json_build_object('revision', id, 'base_url', config_values->>'PPAP_MODEL_TEXT_BASE_URL', 'model', config_values->>'PPAP_MODEL_TEXT_MODEL',
                                         'fingerprint', config_secrets->'PPAP_MODEL_TEXT_API_KEY'->>'fingerprint', 'allowed', config_values->>'PPAP_TENANT_MODEL_ALLOWED_BASE_URLS')
                FROM cfg),
-  'config_since', (SELECT COALESCE(json_agg(json_build_object('id', r.id, 'author_tenant_key', r.author_tenant_key, 'author_subject', r.author_subject,
+  'config_since', (SELECT COALESCE(json_agg(json_build_object('id', r.id, 'mine', COALESCE(r.author_tenant_key = %(own)s AND r.author_subject = %(subject)s, false),
                                                               'names', (SELECT json_agg(x->>'name') FROM jsonb_array_elements(r.changes) x),
                                                               'at', extract(epoch FROM r.created_at)) ORDER BY r.id), '[]'::json)
-                   FROM product.config_revisions r WHERE r.created_at >= to_timestamp(:'since'::double precision)),
+                   FROM product.config_revisions r WHERE r.created_at >= to_timestamp(%(since)s::double precision)),
   'changes', (SELECT COALESCE(json_agg(json_build_object('action', m.action, 'before', m.before, 'after', m.after, 'author', m.author_name,
-                                                         'author_tenant_key', m.author_tenant_key, 'author_subject', m.author_subject,
+                                                         'mine', COALESCE(m.author_tenant_key = %(own)s AND m.author_subject = %(subject)s, false),
                                                          'at', extract(epoch FROM m.created_at)) ORDER BY m.created_at, m.id), '[]'::json)
-              FROM product.tenant_model_changes m WHERE m.tenant_id IN (SELECT id FROM own) AND m.created_at >= to_timestamp(:'since'::double precision)),
-  'writes', (SELECT COALESCE(json_agg(json_build_object('method', a.method, 'status', a.status_code, 'error', a.error, 'user_id', a.user_id::text,
-                                                        'own_path', a.path = '/ops/tenant-models/' || :'own', 'at', extract(epoch FROM a.at)) ORDER BY a.at), '[]'::json)
-             FROM product.actions a WHERE a.route = '/ops/tenant-models/{tenant_key}' AND a.at >= to_timestamp(:'since'::double precision)),
+              FROM product.tenant_model_changes m WHERE m.tenant_id IN (SELECT id FROM own) AND m.created_at >= to_timestamp(%(since)s::double precision)),
+  'writes', (SELECT COALESCE(json_agg(json_build_object('method', a.method, 'status', a.status_code, 'error', a.error, 'mine', COALESCE(a.user_id::text = %(operator)s, false),
+                                                        'own_path', a.path = '/ops/tenant-models/' || %(own)s, 'at', extract(epoch FROM a.at)) ORDER BY a.at), '[]'::json)
+             FROM product.actions a WHERE a.route = '/ops/tenant-models/{tenant_key}' AND a.at >= to_timestamp(%(since)s::double precision)),
   'unfinished', (SELECT count(*) FROM work),
-  'rounds', (SELECT COALESCE(json_agg(json_build_object('execution', r.execution, 'created_by', r.created_by::text, 'deep_mode', r.deep_mode,
+  'jobs', (SELECT COALESCE(json_agg(json_build_object('at', extract(epoch FROM j.created_at),
+                                                      'this_audit', COALESCE(j.audit_round_id IN (
+                                                        SELECT r.id FROM product.audit_rounds r WHERE r.tenant_id IN (SELECT id FROM own)
+                                                          AND r.created_by::text = %(operator)s AND r.predecessor_id IN (SELECT id FROM fits)), false))
+                                    ORDER BY j.created_at), '[]'::json)
+           FROM engine.jobs j WHERE j.tenant_id IN (SELECT id FROM own) AND j.payload ? 'model_identity'
+             AND j.created_at >= to_timestamp(%(since)s::double precision)),
+  'reaudit_candidates', (SELECT count(*) FROM fits),
+  'points_before', (SELECT COALESCE(sum(u.consumed_points), 0) FROM product.usage_events u
+                    WHERE u.tenant_id IN (SELECT id FROM own) AND u.created_at > clock_timestamp() - make_interval(hours => %(hours)s::int)),
+  'rounds', (SELECT COALESCE(json_agg(json_build_object('execution', r.execution, 'mine', COALESCE(r.created_by::text = %(operator)s, false), 'deep_mode', r.deep_mode,
+                                                        'reaudit_of_a_fit', r.predecessor_id IS NOT NULL AND r.predecessor_id IN (SELECT id FROM fits),
+                                                        'at', extract(epoch FROM r.created_at),
+                                                        'jobs_last_at', (SELECT extract(epoch FROM max(j.updated_at)) FROM engine.jobs j WHERE j.audit_round_id = r.id),
+                                                        'usage', (SELECT json_build_object('points', COALESCE(sum(u.consumed_points), 0), 'events', count(*),
+                                                                                           'free', COALESCE(bool_and(u.is_free_trial), false))
+                                                                  FROM product.usage_events u WHERE u.round_id = r.id),
                                                         'sources', (SELECT COALESCE(json_agg(DISTINCT j.payload->'model_identity'->>'source'), '[]'::json)
                                                                     FROM engine.jobs j WHERE j.audit_round_id = r.id AND j.payload ? 'model_identity'))
                                      ORDER BY r.created_at), '[]'::json)
-             FROM product.audit_rounds r WHERE r.tenant_id IN (SELECT id FROM own) AND r.created_at >= to_timestamp(:'since'::double precision)),
-  'points_since', (SELECT COALESCE(sum(u.consumed_points), 0) FROM product.usage_events u
-                   WHERE u.tenant_id IN (SELECT id FROM own) AND u.created_at >= to_timestamp(:'since'::double precision)),
+             FROM product.audit_rounds r WHERE r.tenant_id IN (SELECT id FROM own) AND r.created_at >= to_timestamp(%(since)s::double precision)),
   'key_in_records', (WITH RECURSIVE leaf(v) AS (
                        SELECT seed.v FROM (
-                         SELECT a.params FROM product.actions a WHERE a.route LIKE '/ops/%' AND a.at >= to_timestamp(:'since'::double precision)
-                         UNION ALL SELECT m.before FROM product.tenant_model_changes m WHERE m.before IS NOT NULL AND m.created_at >= to_timestamp(:'since'::double precision)
-                         UNION ALL SELECT m.after FROM product.tenant_model_changes m WHERE m.after IS NOT NULL AND m.created_at >= to_timestamp(:'since'::double precision)
+                         SELECT a.params FROM product.actions a WHERE a.route LIKE '/ops/%%' AND a.at >= to_timestamp(%(since)s::double precision)
+                         UNION ALL SELECT m.before FROM product.tenant_model_changes m WHERE m.before IS NOT NULL AND m.created_at >= to_timestamp(%(since)s::double precision)
+                         UNION ALL SELECT m.after FROM product.tenant_model_changes m WHERE m.after IS NOT NULL AND m.created_at >= to_timestamp(%(since)s::double precision)
                        ) seed(v)
                        UNION ALL
                        SELECT x.v FROM leaf, LATERAL (
@@ -120,59 +210,154 @@ SELECT json_build_object(
                      SELECT COALESCE(bool_or(left(encode(sha256(convert_to(v #>> '{}', 'UTF8')), 'hex'), 12)
                                              = (SELECT config_secrets->'PPAP_MODEL_TEXT_API_KEY'->>'fingerprint' FROM cfg)), false)
                      FROM leaf WHERE jsonb_typeof(v) = 'string')
-);
+)
 """
-# Each page snippet waits until the section shows what the back office's own read gives (so a render from before a
-# reload is not taken), and hands back that read with what the page shows.
-_READ = r"""
+REFERENCE = (
+    o12.COMMON
+    + "SQL = "
+    + repr(_SQL)
+    + r"""
+with conn.transaction():
+    found = conn.execute(SQL, {name: data[name] for name in ("own", "operator", "subject", "since", "hours")}).fetchone()[0]
+    rev = latest()
+    found["loads"] = loads()
+found["revision"], found["revision_at"] = rev["id"], rev["at"].isoformat()
+print(json.dumps({"ok": True, **found}))
+"""
+)
+# The database's clock, when the run begins.
+CLOCK = (
+    o12.COMMON
+    + r"""
+with conn.transaction():
+    now = conn.execute("SELECT extract(epoch FROM clock_timestamp())").fetchone()[0]
+print(json.dumps({"ok": True, "now": float(now)}))
+"""
+)
+# Each back-office snippet waits (at most 31 seconds) until the page has read its data and shows what the back office's
+# own read gives, then hands back where it is, what it shows, that read, whether it is ready (not reading, and showing
+# what it read: a render from before a reload is not ready) and the page's other reads (GET only, for the plaintext
+# check, kept without their addresses). Its answer is padded so the browser tool keeps it in a file.
+_START = r"""(await (async () => {
   const config = await (await fetch('/ops/runtime-config.json', {cache: 'no-store'})).json()
   const api = String(config.api_url || '').replace(/\/$/, '')
   const read = async path => {const response = await fetch(api + path, {credentials: 'include', cache: 'no-store'}); return {status: response.status, body: await response.text()}}
-  const end = Date.now() + 31000
-  let shown = null, me = null, models = null
-  for (;;) {
-    [me, models] = await Promise.all([read('/me'), read('/ops/tenant-models')])
-    const body = models.status === 200 ? JSON.parse(models.body) : null
-    if (body && settled(body)) {shown = performance.now(); break}
-    if (Date.now() > end) break
-    await new Promise(resolve => setTimeout(resolve, 1000))
+  const also = paths => Promise.all(paths.map(read))
+  const busy = () => document.querySelector('main [role=status][aria-label^="正在读取"]')
+  const tenant = () => decodeURIComponent(location.pathname.split('/')[2] || '')
+  const parsed = answer => answer && answer.status === 200 ? JSON.parse(answer.body) : null
+  let ready = false
+  const wait = async (paths, shown) => {
+    const end = Date.now() + 31000
+    for (;;) {
+      const answers = await Promise.all(paths.map(read))
+      ready = !busy() && shown(answers)
+      if (ready || Date.now() > end) return answers
+      await new Promise(resolve => setTimeout(resolve, 1000))
+    }
   }
+  const done = (kind, answers, more) => JSON.stringify({kind, path: location.pathname, search: location.search, ready, me: answers[0], read: answers[1],
+    text: document.querySelector('main')?.innerText || '', ...more, captured_at: Date.now() / 1000})
+  const section = () => document.querySelector('section[aria-labelledby="ops-tenant-own-model"]')
+  const pairs = () => [...(section()?.querySelectorAll('dl > dt') || [])].map(term => [term.innerText.trim(), (term.nextElementSibling?.innerText || '').trim(),
+    [...(term.nextElementSibling?.querySelectorAll(':scope > span > span') || [])].map(line => line.innerText.replace(/\s+/g, ' ').trim())])
+  const own = answers => (parsed(answers[1])?.models || []).find(row => row.tenant_key === tenant())
+  const setting = () => ({section: section()?.innerText || null, pairs: pairs()})
+  const tenantReads = () => also(['/ops/tenants/' + encodeURIComponent(tenant()), '/ops/config'])
 """
-CONFIG = (
-    r"""(await (async () => {
-  const section = () => document.querySelector('section[aria-label="企业自带模型"]')
-  const rows = () => [...(section()?.querySelectorAll('table tbody tr') || [])].map(row => row.innerText)
-  const settled = body => !!section() && (body.models.length ? rows().length === body.models.length : section().innerText.includes('还没有企业设置自带模型'))"""
-    + _READ
-    + r"""  const text = document.querySelector('main')?.innerText || ''
-  const tab = new URLSearchParams(location.search).get('tab')
-  return JSON.stringify({url: location.pathname, tab, shown_ms: shown, me, models, rows: rows(), section: section()?.innerText || '', text, captured_at: Date.now() / 1000})
+_END = r"""
 })()) + ' '.repeat(120000)"""
+SETTINGS = (
+    _START
+    + r"""  const shows = answers => {
+    if (!section() || !parsed(answers[1])) return false
+    const model = own(answers)
+    return model ? section().innerText.includes(model.base_url) && pairs().some(([, value]) => value.includes(model.fingerprint || '指纹未记录')) : !section().querySelector('dl')
+  }
+  const answers = await wait(['/me', '/ops/tenant-models'], shows)
+  return done('settings', answers, {...setting(), reads: await tenantReads()})"""
+    + _END
+)
+OVERVIEW = (
+    _START
+    + r"""  const overview = () => document.querySelector('section[aria-labelledby="ops-own-models"]')
+  const rows = () => [...(overview()?.querySelectorAll('table tbody tr') || [])].map(row => ({text: row.innerText, links: [...row.querySelectorAll('a[href]')].map(link => link.getAttribute('href'))}))
+  const shows = answers => {
+    const body = parsed(answers[1])
+    return !!overview() && !!body && (body.models.length ? rows().length === body.models.length : overview().innerText.includes('还没有企业设置自带模型'))
+  }
+  const answers = await wait(['/me', '/ops/tenant-models'], shows)
+  return done('overview', answers, {section: overview()?.innerText || null, rows: rows(), reads: await also(['/ops/config', '/ops/usage'])})"""
+    + _END
 )
 CHANGES = (
-    r"""(await (async () => {
-  const section = () => document.querySelector('section[aria-labelledby="ops-tenant-model-changes"]')
-  const entries = () => [...(section()?.querySelectorAll('ol > li') || [])].map(entry => entry.innerText)
-  const settled = body => !!section() && (body.changes.length ? entries().length === body.changes.length : section().innerText.includes('还没有修改过企业自带模型'))"""
-    + _READ
-    + r"""  const text = document.querySelector('main')?.innerText || ''
-  const tab = new URLSearchParams(location.search).get('tab')
-  return JSON.stringify({url: location.pathname, tab, shown_ms: shown, me, models, entries: entries().slice(0, 5), text, captured_at: Date.now() / 1000})
-})()) + ' '.repeat(120000)"""
-)
-ALERT = r"""(await (async () => {
-  const end = Date.now() + 31000
-  let text = ''
-  for (;;) {
-    text = document.querySelector('[role="dialog"]')?.innerText || ''
-    if (/(\d+) 项/.test(text) || Date.now() > end) break
-    await new Promise(resolve => setTimeout(resolve, 100))
+    _START
+    + r"""  const log = location.pathname === '/ops/changes'
+  const key = log ? new URLSearchParams(location.search).get('tenant') : tenant()
+  const entries = () => [...(document.querySelector('main ol.divide-y')?.children || [])].map(entry => entry.innerText)
+  const shows = answers => {
+    const body = parsed(answers[1])
+    return !!body && (body.entries.length ? entries().length === body.entries.length : /还没有/.test(document.querySelector('main')?.innerText || ''))
   }
-  const match = /(\d+) 项/.exec(text)
-  const rows = [...document.querySelectorAll('section[aria-label="企业自带模型"] table tbody tr')].map(row => row.innerText)
-  return JSON.stringify({url: location.pathname, tab: new URLSearchParams(location.search).get('tab'), dialog: text, unfinished: match ? Number(match[1]) : null, rows, captured_at: Date.now() / 1000})
+  const answers = await wait(['/me', '/ops/changes' + (key ? '?tenant=' + encodeURIComponent(key) : '')], shows)
+  return done('changes', answers, {entries: entries(), reads: await (log ? also(['/ops/config', ...(key ? ['/ops/changes'] : [])]) : tenantReads())})"""
+    + _END
+)
+ALERT = (
+    _START
+    + r"""  const dialog = () => document.querySelector('[role="dialog"]')?.innerText || ''
+  const answers = await wait(['/me', '/ops/tenant-models'], () => /还没处理完的审核和文件检查 (\d+) 项/.test(dialog()))
+  const match = /还没处理完的审核和文件检查 (\d+) 项/.exec(dialog())
+  return done('alert', answers, {dialog: dialog(), unfinished: match ? Number(match[1]) : null, ...setting(), reads: await tenantReads()})"""
+    + _END
+)
+# The operator's own /usage page (PPAP itself): its free points 「U / T」, who is signed in, the summary's text only, and
+# the page's own read of its summary (for the plaintext check; never kept past the verdict). Ready once the summary
+# shows the used and total points that read gives.
+USAGE = r"""(await (async () => {
+  const config = await (await fetch('/runtime-config.json', {cache: 'no-store'})).json()
+  const api = String(config.api_url || '').replace(/\/$/, '')
+  const read = async path => {const response = await fetch(api + path, {credentials: 'include', cache: 'no-store'}); return {status: response.status, body: await response.text()}}
+  const query = new URLSearchParams(location.search), range = ['7d', '90d', 'all'].includes(query.get('usageRange')) ? query.get('usageRange') : '30d'
+  const own = () => read('/audit-usage?' + new URLSearchParams({range, search: '', settlement: '', page: '1', page_size: '10'}))
+  const side = text => text === '—' ? null : Number(text.replace(/,/g, ''))
+  const end = Date.now() + 31000
+  let summary = null, busy = true, answer = null, match = null, ready = false
+  for (;;) {
+    summary = document.querySelector('section[aria-label="自然月用量汇总"]')
+    busy = [...document.querySelectorAll('[role=status]')].some(node => /正在读取企业用量|尚未确认当前状态/.test(node.textContent || ''))
+    match = /^([\d,]+|—) \/ ([\d,]+|—)/.exec((summary?.querySelector('[role=group][aria-label="免费额度"] p + p')?.textContent || '').trim())
+    answer = await own()
+    const body = answer.status === 200 ? JSON.parse(answer.body).summary : null
+    const total = body?.free_total?.value ?? null, left = body?.free_remaining?.value ?? null
+    ready = !!summary && !busy && !!match && total !== null && left !== null && side(match[1]) === total - left && side(match[2]) === total
+    if (ready || Date.now() > end) break
+    await new Promise(resolve => setTimeout(resolve, 1000))
+  }
+  return JSON.stringify({kind: 'usage', path: location.pathname, search: '', ready, me: await read('/me'), read: answer,
+    text: summary?.innerText || '', used: match ? side(match[1]) : null, total: match ? side(match[2]) : null, captured_at: Date.now() / 1000})
 })()) + ' '.repeat(120000)"""
-SNIPPETS = {"config": CONFIG, "changes": CHANGES, "alert": ALERT}
+# Opens a page from inside the page (公共约定「证据」: nobody types an address with an enterprise key): the own enterprise
+# is the one the page's own sign-in belongs to.
+GO = r"""(async () => {
+  const config = await fetch('/ops/runtime-config.json', {cache: 'no-store'}).then(r => r.json(), () => ({}))
+  const api = String(config.api_url || '').replace(/\/$/, '')
+  const me = await fetch(api + '/me', {credentials: 'include', cache: 'no-store'}).then(r => r.ok ? r.json() : null, () => null)
+  const own = me?.identity?.tenant_key
+  const to = {settings: own && '/ops/' + encodeURIComponent(own) + '?tab=settings', 'tenant-changes': own && '/ops/' + encodeURIComponent(own) + '?tab=changes',
+    overview: '/ops/config?tab=models', changes: '/ops/changes', usage: '/usage'}[%s]
+  if (!to) return {opened: false, signed_in: !!own}
+  setTimeout(() => location.assign(to), 50)
+  return {opened: true}
+})()"""
+SNIPPETS = {
+    "settings": SETTINGS,
+    "overview": OVERVIEW,
+    "changes": CHANGES,
+    "alert": ALERT,
+    "usage": USAGE,
+    **{f"go-{page}": GO % json.dumps(page) for page in ("settings", "tenant-changes", "overview", "changes", "usage")},
+}
 
 
 def _write(path: Path, value) -> None:
@@ -185,55 +370,232 @@ def _read(run: Path, name: str):
     return json.loads(path.read_text()) if path.exists() else None
 
 
-def _url(value: str) -> str:
+def _url(value: str | None) -> str:
     """An endpoint as the product stores it."""
     from product.model_endpoint import ModelEndpointError, normalize_base_url
 
+    value = (value or "").strip()
     try:
-        return normalize_base_url(value.strip())
+        return normalize_base_url(value)
     except ModelEndpointError:
-        return value.strip().rstrip("/")
+        return value.rstrip("/")
+
+
+def _scripts_changed() -> bool:
+    """Anything in tests/live/ops not as committed, untracked files included."""
+    return bool(o3._git("status", "--porcelain", "--", "tests/live/ops").strip())
 
 
 def init(run: Path, commit: str) -> None:
-    if subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--", "tests/live/ops"]).returncode != 0:
-        sys.exit("commit tests/live/ops first: the run uses it as committed")
+    if _scripts_changed():
+        sys.exit("commit tests/live/ops first (untracked files too): the run uses it as committed")
     script = o3._git("rev-parse", "HEAD:tests/live/ops").strip()
     run.mkdir(mode=0o700, parents=True, exist_ok=False)
     identity = o3._identity(commit)
     o1.TEST_FILES, o1.CONTRACT_TESTS = TEST_FILES, CONTRACT_TESTS
     contracts = o1._contract_tests(run, commit, commit)
     # Records are compared on the database's clock.
-    started = float(_psql("SELECT extract(epoch FROM clock_timestamp());"))
-    _write(run / "run.json", {"commit": commit, "script": script, "started": started, "identity": identity, "contract_tests_pass": contracts["contract_tests_pass"]})
+    clock = o12._exec(CLOCK, {"key": secrets.token_hex(32)})
+    if not clock.get("ok"):
+        shutil.rmtree(run)
+        sys.exit("the database's clock was not read: nothing was kept; init again")
+    _write(run / "run.json", {"commit": commit, "script": script, "started": clock["now"], "identity": identity, "contract_tests_pass": contracts["contract_tests_pass"]})
     ok = identity["version_matches"] and identity["manifest_build_matches"] and identity["pods_match"] and contracts["contract_tests_pass"]
     print(json.dumps({**{key: identity[key] for key in ("version_matches", "manifest_build_matches", "pods_match")}, "contract_tests_pass": contracts["contract_tests_pass"]}))
     print("may start" if ok else "do not start")
 
 
-def _psql(sql: str, **variables: str) -> str:
-    """One read-only query on the live database."""
-    command = "PGOPTIONS='-c default_transaction_read_only=on' psql -U ${POSTGRES_USER:-postgres} -d ppap -At -v ON_ERROR_STOP=1"
-    command += "".join(f" -v {name}='{value}'" for name, value in variables.items())
-    return o3._kubectl("exec", "-i", "deploy/ppap-current-postgres", "--", "sh", "-c", command, stdin=sql, timeout=60).stdout.strip()
+def _reference(run: Path, instances: bool = False) -> dict:
+    """One read of the reference in an API container; unread (`ok` false) when it gives no answer. With `instances`,
+    the running configuration readers are counted against the loads it read, at the same time."""
+    meta, own = _read(run, "run"), _read(run, "own")
+    began = time.time()
+    payload = {"key": secrets.token_hex(32), "own": own["tenant_key"], "operator": str(own["user_id"]), "subject": own["subject"], "since": meta["started"], "hours": POSSIBLE_USE_HOURS}
+    value = o12._exec(REFERENCE, payload)
+    if value.get("ok") and instances:
+        value["instances"] = o12._instances(value)
+    value.pop("loads", None)
+    return {**value, "at": began, "done_at": time.time()}
+
+
+def _ok(found: dict | None) -> bool:
+    return bool(found and found.get("ok"))
+
+
+def _whitelisted_this_run(found: dict) -> bool:
+    """The operator completed the whitelist in this run (the one configuration write the Given allows)."""
+    return any(row["mine"] and WHITELIST in (row["names"] or []) for row in found["config_since"])
+
+
+def _step3(run: Path) -> str | None:
+    """How step 3 went: "skip" (nothing unfinished before it), "refused", "raced" (the delete went through: the audit
+    ended between the reference and the delete, or not, which is a failure), or None (not read yet)."""
+    before, after = _read(run, "refused-before"), _read(run, "refused-after")
+    if not _ok(before):
+        return None
+    if before["unfinished"] < 1:
+        return "skip"
+    if not _ok(after):
+        return None
+    return "raced" if after["model"] is None else "refused"
+
+
+def _not_yet(name: str, value: dict) -> dict | None:
+    """Why a gated reference is not kept yet (None: keep it). deleted-before: 这份审核结束后再删除, so nothing of the own
+    enterprise unfinished; set-before after the whitelist was completed in this run: every instance runs that revision;
+    accepted: the operator's re-audit is there and accepted (it froze a model source)."""
+    if not _ok(value):
+        return None
+    if name == "deleted-before" and value["unfinished"] > 0:
+        return {"unfinished": value["unfinished"]}
+    if name == "set-before" and _whitelisted_this_run(value) and value["instances"]["instances_current"] is not True:
+        return {"instances_current": value["instances"]["instances_current"]}
+    if name == "accepted":
+        audit, count = _this_audit(value)
+        if count == 0 or (audit is not None and not audit["sources"]):
+            return {"reaudits_by_operator": count, "accepted": False}
+    return None
 
 
 def ref(run: Path, name: str) -> None:
-    meta, own = _read(run, "run"), _read(run, "own")
-    if not own:
-        sys.exit("take given-page first: the own enterprise comes from the page's sign-in")
-    began = time.time()
-    try:
-        value = json.loads(_psql(REFERENCE, own=own["tenant_key"], since=str(meta["started"])))
-    except ValueError:
-        sys.exit("the reference query gave no answer")
-    _write(run / f"{name}.json", {**value, "at": began, "done_at": time.time()})
+    if name not in (*ONCE, "wait"):
+        sys.exit(f"unknown name: one of {', '.join((*ONCE, 'wait'))}")
+    if not _read(run, "own"):
+        sys.exit("take given-settings first: the own enterprise comes from the page's sign-in")
+    if name in ONCE and (run / f"{name}.json").exists():
+        sys.exit(f"the reference {name} is taken once")
+    if name == "deleted-before" and _step3(run) == "raced":
+        sys.exit("step 3's delete went through: no second delete; take the deleted-* pages, then `ref deleted-after`")
+    # `wait` and the gated references' unkept reads: at most 30, 2 minutes apart (a gated reference right after a
+    # `wait` may follow at once).
+    log = _read(run, "wait") or []
+    if name == "wait" or name in GATED:
+        if len(log) >= WAIT_TIMES:
+            sys.exit(f"read {WAIT_TIMES} times without it: stop; 出错收尾 (`cleanup`), 没证明")
+        if log and not (name in GATED and log[-1].get("name") == "wait") and time.time() - log[-1]["at"] < WAIT_EVERY:
+            sys.exit(f"read again in {int(WAIT_EVERY - (time.time() - log[-1]['at'])) + 1} seconds at the earliest")
+    value = _reference(run, instances=name == "set-before")
+    held = _not_yet(name, value) if name in GATED else None
+    if name == "wait" or held is not None:
+        _write(run / "wait.json", [*log, {**value, "name": name}])
+    if held is not None:
+        if held.get("instances_current") is False:
+            then = "an instance lags behind the whitelist revision: stop; 出错收尾 (`cleanup`), 没证明"
+        else:
+            then = f"not kept: run `ref {name}` again in {WAIT_EVERY // 60} minutes ({WAIT_TIMES - len(log) - 1} reads left)"
+        print(json.dumps({**held, "kept": False, "next": then}, ensure_ascii=False))
+        return
+    if name != "wait":
+        _write(run / f"{name}.json", value)
+    if not _ok(value):
+        print(json.dumps({"read": False, "next": "unread: what depends on it is 没证明; 出错收尾 (`cleanup`) if a write may have happened"}))
+        return
     ended = [round_["execution"] not in ("queued", "running") for round_ in value["rounds"]]
-    print(json.dumps({"own_model": value["model"] is not None, "unfinished": value["unfinished"], "audits": len(ended), "audits_ended": sum(ended)}))
+    out = {"own_model": value["model"] is not None, "unfinished": value["unfinished"], "audits": len(ended), "audits_ended": sum(ended)}
+    if name == "refused-before":
+        # Step 3 only while the own enterprise has unfinished work; otherwise it is skipped and 没证明.
+        out["step3"] = "do" if value["unfinished"] >= 1 else "skip"
+    if name == "refused-after" and _step3(run) == "raced":
+        out["deleted"] = True
+        out["next"] = (
+            "the audit ended between the reference and the delete: step 3 is 没证明, no second delete; take deleted-settings, deleted-overview, "
+            "deleted-tenant-changes, deleted-changes, then `ref deleted-after`, `check refused`, `check deleted`"
+            if value["unfinished"] == 0
+            else "deleted while work is unfinished (不算完成): `check refused`, then 出错收尾 (`cleanup`)"
+        )
+    print(json.dumps(out))
+
+
+def cleanup(run: Path) -> None:
+    """出错收尾: delete only an own model that is still there, once the own enterprise has no unfinished work, waiting at
+    most 60 minutes (unread or waiting, 30 reads, 2 minutes apart); never a write when there is none. At most one
+    delete of its own (the Story's budget): once one was tried (refused other than for a too-old sign-in, or unclear)
+    and the model is still there, stop and report to the owner."""
+    if not _read(run, "own"):
+        print(json.dumps({"own_model": None, "do": "nothing"}))
+        return
+    log = _read(run, "cleanup") or []
+    tries = sum(entry.get("do") in ("wait", "unread") for entry in log)
+    if tries >= WAIT_TIMES:
+        sys.exit(f"read {WAIT_TIMES} times without an end: stop and report to the owner")
+    if log and log[-1].get("do") in ("wait", "unread") and time.time() - log[-1]["at"] < WAIT_EVERY:
+        sys.exit(f"read again in {int(WAIT_EVERY - (time.time() - log[-1]['at'])) + 1} seconds at the earliest")
+    value = _reference(run)
+    last = tries + 1 >= WAIT_TIMES
+    if not _ok(value):
+        _write(run / "cleanup.json", [*log, {**value, "do": "unread"}])
+        sys.exit("the reference gave no answer: " + ("stop and report to the owner" if last else f"run cleanup again in {WAIT_EVERY // 60} minutes"))
+    asked = next((entry for entry in log if entry.get("do") == "delete"), None)
+    tried = asked is not None and any(
+        row["mine"] and row["own_path"] and row["method"] == "DELETE" and row["at"] > asked["db_at"] and (row["status"], row["error"]) != REAUTH for row in value["writes"]
+    )
+    if value["model"] is None:
+        do = "nothing"
+    elif tried:
+        do = "stop and report to the owner"
+    elif value["unfinished"] == 0:
+        do = "delete"
+    else:
+        do = "stop and report to the owner" if last else "wait"
+    _write(run / "cleanup.json", [*log, {**value, "do": do}])
+    if do == "nothing":
+        # The run is closed: its references, pages and this log go (判完即删).
+        _discard(run, closed=True)
+    print(json.dumps({"own_model": value["model"] is not None, "unfinished": value["unfinished"], "reads_waiting": tries + (do == "wait"), "do": do}))
+
+
+def _own_from(data: dict) -> str | None:
+    """The signed-in person's enterprise, from the page's own read of /me."""
+    try:
+        return (json.loads(data["me"]["body"]).get("identity") or {}).get("tenant_key") if data["me"]["status"] == 200 else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _at(data: dict, where: str, own: str | None) -> bool:
+    """Whether a snapshot is of the page this name is taken on."""
+    path, search = data.get("path") or "", data.get("search") or ""
+    mine = bool(own) and path.startswith("/ops/") and urllib.parse.unquote(path[len("/ops/") :]) == own
+    if where in ("settings", "alert"):
+        return mine and search == "?tab=settings"
+    if where == "tenant-changes":
+        return mine and search == "?tab=changes"
+    if where == "overview":
+        return path == "/ops/config" and search == "?tab=models"
+    if where == "usage":
+        return path == "/usage" and _own_from(data) == own
+    return path == "/ops/changes" and urllib.parse.parse_qs(search.removeprefix("?")) in ({}, {"tenant": [own]})
+
+
+def _links_to(hrefs: list[str], own: str) -> bool:
+    return any(urllib.parse.unquote(urllib.parse.urlsplit(href).path.removeprefix("/ops/")) == own for href in hrefs)
+
+
+def _kept(data: dict, where: str, own: str) -> dict:
+    """A snapshot as kept: no address that carries an enterprise key or a search word (公共约定「证据」). The own
+    enterprise's page is kept as `/ops/{own}`, of the query only the tab, the change log's filter as whether there was
+    one (it can only be the own enterprise's), the overview's row links as whether a row is the own enterprise's."""
+    params = urllib.parse.parse_qs((data.get("search") or "").removeprefix("?"))
+    kept = {**data, "search": f"?tab={params['tab'][0]}" if params.get("tab") else ""}
+    if where in ("settings", "alert", "tenant-changes"):
+        kept["path"] = "/ops/{own}"
+    if where == "changes":
+        kept["filtered_to_own"] = "tenant" in params
+    if where == "overview":
+        kept["rows"] = [{"text": row["text"], "own": _links_to(row["links"][:1], own)} for row in data["rows"]]
+    return kept
 
 
 def take(run: Path, name: str, answer: Path) -> None:
-    raw = answer.read_text()
+    """Keep a snippet's page once; the browser tool's answer file goes whether it is kept or not."""
+    try:
+        raw = answer.read_text()
+    finally:
+        answer.unlink(missing_ok=True)
+    if name not in NAMES:
+        sys.exit(f"unknown name: one of {', '.join(NAMES)}")
+    if (run / f"{name}.json").exists():
+        sys.exit(f"the page {name} is taken once")
     try:
         content = json.loads(raw)
         text = content[0]["text"] if isinstance(content, list) else raw
@@ -241,18 +603,27 @@ def take(run: Path, name: str, answer: Path) -> None:
         data = json.loads(value) if isinstance(value, str) else value
     except (ValueError, KeyError, IndexError, TypeError):
         sys.exit("the answer is not the snippet's JSON")
-    # Each snapshot is of the pages' own-model tab; one of another tab is thrown away and taken again (a read only).
-    if not isinstance(data, dict) or data.get("tab") != "tenant-models":
-        answer.unlink()
-        again = "in the browser tab whose dialog is still open, without deleting again" if name == "refused-alert" else "on ?tab=tenant-models"
-        sys.exit(f"the snapshot is not of the tab ?tab=tenant-models: run the snippet again {again}")
-    _write(run / f"{name}.json", data)
-    if name == "given-page" and data.get("me", {}).get("status") == 200:
+    where = name.split("-", 1)[1]
+    own = _own_from(data) if name == "given-settings" and isinstance(data, dict) else (_read(run, "own") or {}).get("tenant_key")
+    if not own:
+        sys.exit(
+            "the page's read of /me gave no enterprise: sign in and run the snippet again"
+            if name == "given-settings"
+            else "take given-settings first: the own enterprise comes from the page's sign-in"
+        )
+    # A snapshot of another page, by another snippet, or (/usage) of someone outside the own enterprise is thrown away
+    # and taken again (a read only); so is one that had not finished reading or did not show what it read.
+    if not isinstance(data, dict) or data.get("kind") != SNIPPET_OF[where] or not _at(data, where, own):
+        again = "in the tab whose dialog is still open, without deleting again" if name == "refused-alert" else f"on the page meant, with `snippet --page {SNIPPET_OF[where]}`"
+        sys.exit(f"the snapshot is not of the page {name} is taken on: run the snippet again {again}")
+    if data.get("ready") is not True:
+        sys.exit("the page had not finished reading or did not show what it read: run the snippet again (a read only)")
+    if name == "given-settings":
         me = json.loads(data["me"]["body"])
         identity = me.get("identity") or {}
         _write(run / "own.json", {"tenant_key": identity.get("tenant_key"), "subject": identity.get("subject"), "user_id": me.get("user_id"), "name": me.get("display_name")})
-    answer.unlink()
-    print("kept")
+    _write(run / f"{name}.json", _kept(data, where, own))
+    print(json.dumps({"kept": name}))
 
 
 def _setting(model: dict) -> dict:
@@ -270,28 +641,52 @@ def _expected(platform: dict) -> dict:
     }
 
 
-def _mine(row: dict, own: dict) -> bool:
-    return (row["author_tenant_key"], row["author_subject"]) == (own["tenant_key"], own["subject"])
+def _texts(*pages: dict | None) -> list[str]:
+    """What the pages showed and every answer they read (GET only; a write's answer is not a page's)."""
+    out = []
+    for page in pages:
+        if page:
+            out += [page["text"], page.get("dialog") or "", page["me"]["body"], (page.get("read") or {}).get("body") or "", *(answer["body"] for answer in page.get("reads") or [])]
+    return out
 
 
-def _plaintext(fingerprint: str, *texts: str) -> bool:
-    """Whether any text holds a key with this fingerprint: every 16–512 character stretch of key characters is hashed."""
-    if not re.fullmatch(r"[0-9a-f]{12}", fingerprint or ""):
-        return True
-    for text in texts:
-        for run in re.findall(r"[!-~]{16,}", text or ""):
-            raw = run.encode()
-            for start in range(len(raw) - 15):
-                for end in range(start + 16, min(len(raw), start + 512) + 1):
-                    if hashlib.sha256(raw[start:end]).hexdigest()[:12] == fingerprint:
-                        return True
-    return False
+def _no_plaintext(run: Path, pages: list[dict | None]) -> bool | None:
+    """The run's one plaintext check (公共约定「明文」), in an API container, over every page taken and what each read.
+    Only once every page of the run is there (a check over part of it is no check); its answer is kept and never asked
+    again. The own model's key is no longer stored by then: the check covers it only because step 1 stored the platform
+    text key (same fingerprint), which it takes from the configuration revisions (otherwise the item is not judged)."""
+    kept = _read(run, "leak")
+    if kept is None:
+        if not all(_ready(page) for page in pages):
+            return None
+        found, leak = o12._no_plaintext(secrets.token_hex(32), "\n".join(_texts(*pages)))
+        kept = {"no_plaintext": found, "secrets_checked": leak.get("secrets_checked", 0), "revisions": leak.get("revisions", 0), "pages": len(pages)}
+        _write(run / "leak.json", kept)
+    return kept["no_plaintext"]
 
 
-def _writes(after: dict, since: float, own: dict) -> tuple[list[tuple], bool]:
-    """The writes on the route after `since`, as (method, status, error); and whether each was the operator's own, on the own enterprise."""
+def _writes(after: dict, since: float) -> tuple[list[tuple], bool | None, dict]:
+    """The operator's writes on the own enterprise's model after `since`, as (method, status, error); whether the route
+    was otherwise left alone: False when the operator wrote another enterprise's model, None (没证明) when someone else
+    wrote the own enterprise's; and how many writes were someone else's (another operator on another enterprise is no
+    concern of the run)."""
     rows = [row for row in after["writes"] if row["at"] > since]
-    return [(row["method"], row["status"], row["error"]) for row in rows], all(row["own_path"] and row["user_id"] == own["user_id"] for row in rows)
+    mine = [(row["method"], row["status"], row["error"]) for row in rows if row["own_path"] and row["mine"]]
+    on_own = sum(row["own_path"] and not row["mine"] for row in rows)
+    clean = False if any(row["mine"] and not row["own_path"] for row in rows) else None if on_own else True
+    return mine, clean, {"writes_by_others_on_own": on_own, "writes_by_others_elsewhere": sum(not row["own_path"] and not row["mine"] for row in rows)}
+
+
+def _judged(read: bool, clean: bool | None, value) -> bool | None:
+    """An item on the operator's writes: null unread or when someone else wrote the own enterprise's model meanwhile."""
+    if not read or clean is None:
+        return None
+    return bool(value) and clean
+
+
+def _unproven_when(items: dict, condition: bool) -> dict:
+    """Someone else's activity on what a step reads: what then differs is 没证明, not an inconsistency."""
+    return {name: None if condition and value is False else value for name, value in items.items()}
 
 
 def _confirmations_allowed(writes: list[tuple]) -> bool:
@@ -315,189 +710,430 @@ def _ended(part: dict) -> float:
     return part.get("done_at", part["at"]) if "at" in part else part["captured_at"]
 
 
-def _bracket(before: dict | None, middle: list[dict | None], after: dict | None) -> bool:
-    """Each middle read ended after `before` ended and before `after` began."""
-    if not (before and after and all(middle)):
-        return False
-    return all(_ended(before) < _began(part) and _ended(part) < _began(after) for part in middle)  # type: ignore[arg-type]
-
-
-def _shown(page: dict | None) -> bool:
-    """The page showed the back office's own read of the enterprises' models."""
-    return bool(page) and page["models"]["status"] == 200 and page["shown_ms"] is not None  # type: ignore[index]
-
-
-def _name(models: dict, own: dict) -> str | None:
-    """The own enterprise as the back office names it."""
-    if models.get("status") != 200:
+def _in_order(before: dict | None, middle: list[dict | None], after: dict | None) -> bool | None:
+    """Each page was taken after `before` ended and before `after` began; null when one of them was not taken or not
+    read in full (a page that never finished reading)."""
+    if not (before and after and all(page and page.get("ready") for page in middle)):
         return None
-    body = json.loads(models["body"])
-    rows = [*body.get("models", []), *body.get("tenants", []), *body.get("changes", [])]
-    row = next((row for row in rows if row["tenant_key"] == own["tenant_key"]), None)
-    return (row["name"] or "未取得名称") if row else None
+    return all(_ended(before) < _began(page) and _ended(page) < _began(after) for page in middle) and _ended(before) < _began(after) or None  # type: ignore[arg-type]
 
 
-def _entry(changes: dict, own: dict, action: str, *parts: str | None) -> bool:
-    """Whether the own enterprise's newest change, the one this stage made, shows on the change log with every part.
-
-    The log lists changes newest first, as the back office's read gives them; the database proves the stage made
-    exactly one change, so the own enterprise's first row in that read is it."""
-    if changes["models"].get("status") != 200:
-        return False
-    rows = json.loads(changes["models"]["body"])["changes"]
-    index = next((i for i, row in enumerate(rows) if row["tenant_key"] == own["tenant_key"]), None)
-    if index is None or index >= len(changes["entries"]) or rows[index]["action"] != action:
-        return False
-    return all(parts) and all(part in changes["entries"][index] for part in parts)  # type: ignore[operator]
+def _minute(epoch: float) -> str:
+    """A time as the back office shows it: Beijing time, to the minute."""
+    return datetime.fromtimestamp(epoch, BEIJING).strftime("%Y-%m-%d %H:%M")
 
 
-def _listed(models: dict, own: dict) -> dict | None:
-    body = json.loads(models["body"]) if models.get("status") == 200 else {}
-    return next((row for row in body.get("models", []) if row["tenant_key"] == own["tenant_key"]), None)
+def _pairs(page: dict) -> dict[str, tuple[str, list[str]]]:
+    return {term: (value, lines) for term, value, lines in page.get("pairs") or []}
 
 
-def _row_shows(rows: list[str], model: dict, name: str | None) -> bool:
-    for text in rows:
-        named = bool(name) and name in text  # type: ignore[operator]
-        uses = text.count(model["models"]["text"]) >= 3 and text.count("未设置") >= 3 and "按 medium" in text
-        if named and model["base_url"] in text and uses and model["fingerprint"] in text:
-            return True
-    return False
+# 推理强度显示未设置: as the Story words it, per use.
+UNSET_EFFORT = {"text": "由模型决定", "vision": "由模型决定", "coding": "默认：中（medium）"}
+
+
+def _shows_model(page: dict, model: dict) -> bool:
+    """「设置」 shows this own model: the endpoint, each use's model with no effort set (文本、识图「由模型决定」, 深度模式
+    「默认：中（medium）」) and only the key's fingerprint."""
+    pairs = _pairs(page)
+    lines = pairs.get("模型 · 推理强度", ("", []))[1]
+    uses = len(lines) == len(USES)
+    for (use, label), line in zip(USES, lines, strict=False):
+        shown, _, effort = line.partition(" · ")
+        uses = uses and shown == f"{label} {model['models'][use]}" and effort == UNSET_EFFORT[use]
+    return "企业自带模型" in pairs.get("现在用", ("",))[0] and pairs.get("端点", ("",))[0] == model["base_url"] and uses and pairs.get("密钥", ("",))[0] == f"指纹 {model['fingerprint']}"
+
+
+def _shows_platform(page: dict, fingerprint: str | None) -> bool:
+    """「设置」 shows the platform model and nothing of an own one."""
+    section = page.get("section") or ""
+    return not page.get("pairs") and "平台模型" in section and not (fingerprint and fingerprint in section)
+
+
+def _listed(page: dict) -> bool:
+    """The overview lists the own enterprise: a row links to its page."""
+    return any(row["own"] for row in page["rows"])
+
+
+def _logged(page: dict, words: list[str]) -> bool:
+    """A change log entry shows every word."""
+    return any(all(word in entry for word in words) for entry in page["entries"])
+
+
+def _record_words(page: dict, record: dict, own: str) -> list[str]:
+    """What a page's entry of this record shows: its time, author, kind, action and enterprise (as that page's read
+    names it: the name, or without one 「未取得名称」 and something that tells it apart), and for a new setting its
+    endpoint, model and fingerprint."""
+    body = json.loads(page["read"]["body"]) if page["read"]["status"] == 200 else {}
+    name = (body.get("tenants") or {}).get(own)
+    words = [_minute(record["at"]), record["author"], "企业自带模型", ACTIONS[record["action"]]]
+    words += [name] if name else ["未取得名称", (body.get("hints") or {}).get(own) or f"标识尾号 {own[-4:]}"]
+    if record["after"]:
+        words += [record["after"]["base_url"], record["after"]["models"]["text"], record["after"]["fingerprint"]]
+    return words
+
+
+def _new(before: dict | None, after: dict | None) -> list[dict] | None:
+    """The own enterprise's model changes recorded between two references (the reference counts the own enterprise's only)."""
+    if not (before and after) or after["changes"][: len(before["changes"])] != before["changes"]:
+        return None
+    return after["changes"][len(before["changes"]) :]
+
+
+def _tri(read: bool, value) -> bool | None:
+    """An item: null when what it is judged on was not read."""
+    return bool(value) if read else None
+
+
+def _ready(page: dict | None) -> bool:
+    return bool(page) and page.get("ready") is True  # type: ignore[union-attr]
+
+
+def _verdict_of(items: dict) -> str:
+    if all(value is True for value in items.values()):
+        return "PROVEN"
+    return "INCONSISTENT" if any(value is False for value in items.values()) else "UNREAD"
+
+
+def _this_audit(found: dict) -> tuple[dict | None, int]:
+    """这份审核: the operator's re-audit of a file they audited before, alone and outside Feishu Project; exactly one, and
+    how many there are. Anyone else's audits are only counted."""
+    mine = [round_ for round_ in found["rounds"] if round_["mine"] and round_["reaudit_of_a_fit"]]
+    return (mine[0] if len(mine) == 1 else None), len(mine)
+
+
+def _frozen_own(audit: dict | None) -> bool | None:
+    """它受理时冻结的模型来源是企业自带: null before any of its jobs recorded one."""
+    if not audit or not audit["sources"]:
+        return None
+    return audit["sources"] == ["tenant"]
+
+
+def _came_since(found: dict, since: float) -> int:
+    """Work of the own enterprise come in after `since` that is not the operator's re-audit: someone else's audits, and
+    work with a model identity (as the unfinished count counts it) not that re-audit's."""
+    rounds = sum(not round_["mine"] and round_["at"] > since for round_ in found["rounds"])
+    return rounds + sum(not job["this_audit"] and job["at"] > since for job in found["jobs"])
+
+
+def _my_revisions(found: dict, since: float) -> list[dict]:
+    return [row for row in found["config_since"] if row["mine"] and row["at"] > since]
+
+
+def _their_revisions(found: dict, since: float) -> int:
+    return sum(not row["mine"] and row["at"] > since for row in found["config_since"])
+
+
+def _platform_moved(given: dict, after: dict) -> bool:
+    """The platform text model's endpoint, model or key changed since the Given, by a revision not the operator's: what
+    step 1 is compared with no longer holds (没证明). The operator's own such revision fails
+    `no_config_write_since_given` instead."""
+    keys = ("base_url", "model", "fingerprint")
+    changed = any(given["platform"][key] != after["platform"][key] for key in keys)
+    mine = any(row["mine"] and TEXT_ITEMS & set(row["names"] or []) for row in after["config_since"] if row["at"] > given["db_at"])
+    return changed and not mine
+
+
+def _free(run: Path) -> tuple[int | None, int | None]:
+    """The own free points left as /usage shows them (total less used), and what the run may need of them: the possible
+    use in the window (the own points over the hours before the Given) and the re-audit."""
+    usage, now = _read(run, "given-usage"), _read(run, "given")
+    left = usage["total"] - usage["used"] if _ready(usage) and usage.get("used") is not None and usage.get("total") is not None else None  # type: ignore[index]
+    return left, (now["points_before"] + SPENT_POINTS if _ok(now) else None)
+
+
+def _given(run: Path, meta: dict, own: dict) -> dict:
+    page, now = _read(run, "given-settings"), _read(run, "given")
+    known = _ok(now)
+    read = known and _ready(page)
+    platform = (now or {}).get("platform") or {}
+    allowed = {_url(value) for value in (platform.get("allowed") or "").split(",") if value.strip()}
+    left, needed = _free(run)
+    mine = [row for row in (now or {}).get("config_since", []) if row["mine"]]
+    return {
+        # The run began on the tested release, with the contract tests passing on its code.
+        "contract_tests_pass": meta["contract_tests_pass"] is True,
+        "started_on_tested_release": all(meta["identity"][key] is True for key in ("version_matches", "manifest_build_matches", "pods_match")),
+        "own_known": _tri(known, known and now["own"] == 1 and own.get("subject") and own.get("user_id")),
+        "no_own_model": _tri(read, read and now["model"] is None and _shows_platform(page, None)),  # type: ignore[arg-type,index]
+        "no_unfinished": _tri(known, known and now["unfinished"] == 0),
+        "free_points_enough": _tri(left is not None and needed is not None, left is not None and needed is not None and left >= needed),
+        "reaudit_file_available": _tri(known, known and now["reaudit_candidates"] >= 1),
+        "platform_endpoint_allowed": _tri(known, _url(platform.get("base_url") or "") in allowed),
+        "platform_fingerprint_known": _tri(known, re.fullmatch(r"[0-9a-f]{12}", platform.get("fingerprint") or "")),
+        # The operator's configuration writes: at most the one whitelist completion (anyone else's are only counted).
+        "config_writes_whitelist_only": _tri(known, len(mine) <= 1 and all(row["names"] == [WHITELIST] for row in mine)),
+    }
+
+
+def _set(run: Path, own: dict) -> dict:
+    given, before, after = _read(run, "given"), _read(run, "set-before"), _read(run, "set-after")
+    if not (_ok(given) and _ok(before) and _ok(after)):
+        return {"set_read": None}
+    writes, clean, _ = _writes(after, before["db_at"])  # type: ignore[index]
+    if TRIAL_FAILED in writes and after["model"] is None:  # type: ignore[index]
+        # 出错收尾: the trial call before saving failed (the platform text model takes no image, say); nothing was
+        # saved or recorded, the run ends 没证明.
+        return {"trial_failed_nothing_saved": _judged(True, clean, _only(writes, *TRIAL_FAILED) and _new(before, after) == [] and before["model"] is None), "saved": None}  # type: ignore[index]
+    refused = ("PUT", 200, None) not in writes and any(w[0] == "PUT" and w[1:] not in (REAUTH, CONFIRM) for w in writes)
+    if refused and _whitelisted_this_run(after) and ((before.get("instances") or {}).get("instances_current") is not True):  # type: ignore[union-attr,arg-type]
+        # A save refused while an instance may not have loaded the whitelist just completed: 没证明.
+        return {"saved": None}
+    pages = {page: _read(run, f"set-{page}") for page in PAGES}
+    order = _in_order(before, list(pages.values()), after)
+    read = order is True
+    expected = _expected(given["platform"])  # type: ignore[index]
+    moved = _platform_moved(given, after)  # type: ignore[arg-type]
+    new = _new(before, after) if read else None
+    created = new[0] if new is not None and len(new) == 1 else None
+    stored = after["model"]  # type: ignore[index]
+    items = {
+        "in_order": order,
+        "saved_as_entered": None if moved else _tri(read, read and before["model"] is None and stored and _setting(stored) == expected),  # type: ignore[index]
+        "fingerprint_is_platform_text": None if moved else _tri(read, read and stored and stored["fingerprint"] == given["platform"]["fingerprint"]),  # type: ignore[index]
+        "one_save_tried_once": _judged(read, clean, _only(writes, "PUT", 200, None)),
+        # Exactly one more of the own enterprise's model changes, a new setting by the operator.
+        "recorded_created_by_operator": None
+        if moved
+        else _tri(read, created and created["action"] == "created" and created["before"] is None and created["after"] == expected and created["mine"] and created["author"] == own["name"]),
+        "settings_shows_it": _tri(read, read and stored and _shows_model(pages["settings"], stored)),  # type: ignore[arg-type]
+        "overview_lists_it": _tri(read, read and _listed(pages["overview"])),  # type: ignore[arg-type]
+        "tenant_change_log_shows_it": _tri(read, read and created and _logged(pages["tenant-changes"], _record_words(pages["tenant-changes"], created, own["tenant_key"]))),  # type: ignore[arg-type]
+        "change_log_shows_it": _tri(read, read and created and _logged(pages["changes"], _record_words(pages["changes"], created, own["tenant_key"]))),  # type: ignore[arg-type]
+        "no_key_in_records": _tri(read, read and after["key_in_records"] is False),  # type: ignore[index]
+        # The operator's configuration revisions since the Given (anyone else's are only counted).
+        "no_config_write_since_given": not _my_revisions(after, given["db_at"]),  # type: ignore[arg-type,index]
+    }
+    return _unproven_when(items, clean is None)
+
+
+def _accepted(run: Path, own: dict) -> dict:
+    now, given = _read(run, "accepted"), _read(run, "given")
+    if not (_ok(now) and _ok(given)):
+        return {"accepted_read": None}
+    audit, count = _this_audit(now)  # type: ignore[arg-type]
+    return {
+        # 这份审核: one re-audit by the operator of a file as the Story asks (none yet: not read; more: beyond the budget).
+        "one_reaudit_by_operator": True if count == 1 else None if count == 0 else False,
+        # The operator started no other audit (anyone else's are only counted).
+        "no_other_audit_by_operator": not any(round_["mine"] and not round_["reaudit_of_a_fit"] for round_ in now["rounds"]),  # type: ignore[index]
+        "standard_mode": _tri(audit is not None, audit and not audit["deep_mode"]),
+        "froze_own_model": _frozen_own(audit),
+        "no_config_write_since_given": not _my_revisions(now, given["db_at"]),  # type: ignore[arg-type,index]
+    }
+
+
+def _refused(run: Path, own: dict) -> dict:
+    before, alert, after = (_read(run, name) for name in ("refused-before", "refused-alert", "refused-after"))
+    state = _step3(run)
+    if state == "skip":
+        return {"skipped": True}
+    if state is None:
+        return {"refused_read": None}
+    writes, clean, _ = _writes(after, before["db_at"])  # type: ignore[arg-type,index]
+    if state == "raced":
+        # The delete went through: only when the reference after it finds nothing unfinished (the audit ended between
+        # the reference before and the delete) is it no failure; step 3 itself is 没证明 then.
+        return {
+            "in_order": _in_order(before, [], after),
+            "deleted_only_once_nothing_was_unfinished": _judged(True, clean, after["unfinished"] == 0 and _only(writes, "DELETE", 200, None)),  # type: ignore[index]
+            "refusal_seen": None,
+        }
+    order = _in_order(before, [alert], after)
+    read = order is True
+    counts = {before["unfinished"], after["unfinished"]} if read else set()  # type: ignore[index]
+    items = {
+        "in_order": order,
+        "refused_once": _judged(read, clean, _only(writes, "DELETE", 409, "tenant_work_unfinished")),
+        "says_unfinished_work": _tri(read, read and "没处理完" in alert["dialog"]),  # type: ignore[index]
+        "count_matches": _tri(read, read and alert["unfinished"] is not None and alert["unfinished"] >= 1 and alert["unfinished"] in counts),  # type: ignore[index]
+        "settings_still_shows_it": _tri(read, read and after["model"] and _shows_model(alert, after["model"])),  # type: ignore[arg-type,index]
+        # The own enterprise's model changes: as many after as before.
+        "nothing_changed": _tri(read, read and before["model"] is not None and before["model"] == after["model"] and _new(before, after) == []),  # type: ignore[index]
+    }
+    return _unproven_when(items, clean is None)
+
+
+def _deleted(run: Path, meta: dict, own: dict) -> dict:
+    state = _step3(run)
+    raced = state == "raced"
+    # After a raced step 3 its delete is the one step 4's Then is judged on: from the reference before it, the pages
+    # taken after the reference that found it done.
+    given, after = _read(run, "given"), _read(run, "deleted-after")
+    before = _read(run, "refused-before" if raced else "deleted-before")
+    floor = _read(run, "refused-after") if raced else before
+    if not (_ok(given) and _ok(before) and _ok(after) and _ok(floor)):
+        return {"deleted_read": None}
+    pages = {page: _read(run, f"deleted-{page}") for page in PAGES}
+    order = _in_order(floor, list(pages.values()), after)
+    read = order is True
+    record = after["changes"]  # type: ignore[index]
+    new = _new(before, after) if read else None
+    deleted = new[0] if new is not None and len(new) == 1 else None
+    audit, _ = _this_audit(after)  # type: ignore[arg-type]
+    stored = before["model"]["fingerprint"] if before["model"] else None  # type: ignore[index]
+    writes, clean, _ = _writes(after, before["db_at"])  # type: ignore[arg-type,index]
+    every, every_clean, _ = _writes(after, 0)  # type: ignore[arg-type]
+    # The refused delete is a write of the run only when step 3 was refused (unknown while step 3 was not read).
+    tries = {"refused": 1, "skip": 0, "raced": 0}.get(state)  # type: ignore[arg-type]
+    # A delete refused because other work came in after the reference before it (which found nothing unfinished):
+    # someone else's audit, or any work with a model identity not this audit's (a file check, a reading). The whole of
+    # step 4 is then 没证明, and the run goes to 出错收尾.
+    if not raced and ("DELETE", 409, "tenant_work_unfinished") in writes and _came_since(after, before["db_at"]):  # type: ignore[arg-type,index]
+        return {"step4_refused_for_others_work": None}
+    identity = o3._identity(meta["commit"])
+    # The plaintext check covers the own key only when step 1 stored the platform text key (checked by fingerprint).
+    step1 = _read(run, "set-after")
+    covered = _ok(step1) and bool(step1["model"]) and step1["model"]["fingerprint"] == given["platform"]["fingerprint"]  # type: ignore[index]
+    all_pages = [_read(run, name) for name in ("given-settings", "given-usage", *(f"set-{page}" for page in PAGES), *(f"deleted-{page}" for page in PAGES))]
+    if state == "refused":
+        all_pages.append(_read(run, "refused-alert"))
+    completed = audit is not None and audit["execution"] == "completed"
+    items = {
+        "in_order": order,
+        # Step 2's Then, once the audit ended: completed on the frozen own model (a failed audit is 没证明).
+        "audit_completed_on_own_model": _frozen_own(audit) if completed else None,
+        "deleted_once": _judged(read, clean, _only(writes, "DELETE", 200, None)),
+        "gone": _tri(read, read and before["model"] is not None and after["model"] is None),  # type: ignore[index]
+        "settings_shows_platform": _tri(read, read and _shows_platform(pages["settings"], stored)),  # type: ignore[arg-type]
+        "overview_not_listed": _tri(read, read and not _listed(pages["overview"])),  # type: ignore[arg-type]
+        # Exactly one more of the own enterprise's model changes: its removal by the operator; the run's are the new
+        # setting and this removal.
+        "recorded_deleted_by_operator": _tri(
+            read,
+            deleted
+            and [row["action"] for row in record] == ["created", "deleted"]
+            and deleted["action"] == "deleted"
+            and deleted["before"] == record[0]["after"]
+            and deleted["after"] is None
+            and deleted["mine"]
+            and deleted["author"] == own["name"],
+        ),
+        "tenant_change_log_shows_it": _tri(read, read and deleted and _logged(pages["tenant-changes"], _record_words(pages["tenant-changes"], deleted, own["tenant_key"]))),  # type: ignore[arg-type]
+        "change_log_shows_it": _tri(read, read and deleted and _logged(pages["changes"], _record_words(pages["changes"], deleted, own["tenant_key"]))),  # type: ignore[arg-type]
+        # The whole run: one save, the refused delete if step 3 was refused, one delete, besides too-old sign-ins (at
+        # most 2) and key confirmations.
+        "writes_within_budget": _judged(
+            read and tries is not None,
+            every_clean,
+            sum(write == ("PUT", 200, None) for write in every) == 1
+            and sum(write == ("DELETE", 409, "tenant_work_unfinished") for write in every) == tries
+            and sum(write == ("DELETE", 200, None) for write in every) == 1
+            and sum(write[1:] == REAUTH for write in every) <= 2
+            and _confirmations_allowed(every)
+            and len(every) == 2 + (tries or 0) + sum(write[1:] == REAUTH or write == ("PUT", *CONFIRM) for write in every),
+        ),
+        "no_config_write_since_given": not _my_revisions(after, given["db_at"]),  # type: ignore[arg-type,index]
+        "no_plaintext": _no_plaintext(run, all_pages) if read and covered else None,
+        "no_key_in_records": _tri(read, read and after["key_in_records"] is False),  # type: ignore[index]
+        # 版本: the tested commit still deployed at the end (changed: 没证明), and this runner as `init` found it.
+        "same_release": True if identity["version_matches"] and identity["manifest_build_matches"] and identity["pods_match"] else None,
+        "same_script": True if o3._git("rev-parse", "HEAD:tests/live/ops").strip() == meta["script"] and not _scripts_changed() else None,
+    }
+    return _unproven_when(items, clean is None or every_clean is None)
+
+
+def _evidence(run: Path) -> dict:
+    """Counts only: this audit's own usage record (证据「500 点、按免费额度结算」, which decides nothing), anyone else's
+    audits, configuration revisions and writes meanwhile, and for a step 3 whose delete went through, whether this
+    audit's jobs last moved before its deletion record (the audit had just ended) or after (PPAP let the delete
+    through): a diagnosis only."""
+    last = next((found for found in (_read(run, name) for name in ("deleted-after", "refused-after", "accepted")) if _ok(found)), None)
+    given = _read(run, "given")
+    if not last or not _ok(given):
+        return {"read": False}
+    audit, count = _this_audit(last)
+    usage = (audit or {}).get("usage") or {}
+    out = {
+        "reaudits_by_operator": count,
+        "audit_points": usage.get("points"),
+        "audit_charged_to_free_points": usage.get("free") if usage.get("events") else None,
+        "audits_by_others": sum(not round_["mine"] for round_ in last["rounds"]),
+        # Work not this audit's come in after deleted-before (audits by others, and jobs with a model identity).
+        "work_since_deleted_before": _came_since(last, _read(run, "deleted-before")["db_at"]) if _ok(_read(run, "deleted-before")) else None,
+        "revisions_by_others_since_given": _their_revisions(last, given["db_at"]),
+        **_writes(last, 0)[2],
+    }
+    before, after = _read(run, "refused-before"), _read(run, "refused-after")
+    if _step3(run) == "raced":
+        removal = next((row for row in (_new(before, after) or []) if row["action"] == "deleted"), None)
+        moved = (audit or {}).get("jobs_last_at")
+        out["raced_audit_ended_before_delete"] = None if not (removal and moved) else moved < removal["at"]
+    return out
+
+
+def _stage_verdict(found: dict | None) -> str:
+    if not found:
+        return "UNREAD"
+    return "SKIPPED" if found.get("skipped") else _verdict_of(found)
+
+
+def _discard(run: Path, closed: bool = False) -> None:
+    """判完即删: the references and pages go once the run is judged (the verdicts and the run's record stay). The cleanup
+    log stays until cleanup itself finds nothing left (`closed`): it holds the one cleanup delete already asked for."""
+    for name in (*ONCE, "wait", *NAMES, *(("cleanup",) if closed else ())):
+        (run / f"{name}.json").unlink(missing_ok=True)
 
 
 def check(run: Path, stage: str) -> None:
     meta, own = _read(run, "run"), _read(run, "own") or {}
-    result: dict = {}
+    stored = _read(run, f"check-{stage}")
+    if stored is not None:
+        # Each check is given once; asking again shows it.
+        print(json.dumps(stored, ensure_ascii=False))
+        return
+    missing = [name for name in NEEDS[stage] if not (run / f"{name}.json").exists()]
+    if stage == "refused" and _step3(run) is None and not missing:
+        missing = ["refused-after"]
+    if missing:
+        sys.exit(f"take {', '.join(missing)} first")
     if stage == "given":
-        page, now = _read(run, "given-page"), _read(run, "given")
-        read = bool(page) and bool(now) and page["url"] == "/ops/config" and page["me"]["status"] == 200 and _shown(page) and page["captured_at"] < now["at"]
-        result["page_read"] = read
-        # The run began on the tested release, with the contract tests passing on its code.
-        result["contract_tests_pass"] = meta["contract_tests_pass"] is True
-        result["started_on_tested_release"] = all(meta["identity"][key] is True for key in ("version_matches", "manifest_build_matches", "pods_match"))
-        if read:
-            platform = now["platform"]
-            allowed = {_url(value) for value in (platform["allowed"] or "").split(",") if value.strip()}
-            result |= {
-                "own_known": now["own"] == 1 and bool(own.get("subject")) and bool(own.get("user_id")),
-                "no_own_model": now["model"] is None and _listed(page["models"], own) is None and len(page["rows"]) == len(json.loads(page["models"]["body"])["models"]),
-                "no_unfinished": now["unfinished"] == 0,
-                "platform_endpoint_allowed": _url(platform["base_url"] or "") in allowed,
-                "platform_fingerprint_known": bool(re.fullmatch(r"[0-9a-f]{12}", platform["fingerprint"] or "")),
-                # At most the one whitelist completion, by the operator.
-                "config_writes_whitelist_only": len(now["config_since"]) <= 1 and all(row["names"] == [WHITELIST] and _mine(row, own) for row in now["config_since"]),
-            }
+        result = _given(run, meta, own)
     elif stage == "set":
-        before, page, changes, after = (_read(run, name) for name in ("set-before", "set-page", "set-changes", "set-after"))
-        given = _read(run, "given")
-        result["bracket"] = (
-            bool(given and before)
-            and _ended(given) < _began(before)  # type: ignore[arg-type]
-            and _bracket(before, [page, changes], after)
-            and page["url"] == "/ops/config"
-            and changes["url"] == "/ops/changes"
-            and _shown(page)
-            and _shown(changes)
-        )
-        if result["bracket"]:
-            expected = _expected(given["platform"])
-            name = _name(page["models"], own)
-            writes, mine = _writes(after, before["db_at"], own)
-            listed = _listed(page["models"], own)
-            record = after["changes"]
-            result |= {
-                "saved_as_entered": before["model"] is None and after["model"] is not None and _setting(after["model"]) == expected,
-                "fingerprint_is_platform_text": bool(after["model"]) and after["model"]["fingerprint"] == given["platform"]["fingerprint"],
-                "one_save_tried_once": _only(writes, "PUT", 200, None) and mine,
-                "recorded_created_by_operator": len(record) == 1
-                and record[0]["action"] == "created"
-                and record[0]["before"] is None
-                and record[0]["after"] == expected
-                and _mine(record[0], own)
-                and record[0]["author"] == own["name"],
-                "listed_as_stored": listed is not None and _setting(listed) == expected and listed["revision"] == after["model"]["revision"] and listed["updated_by"] == own["name"],
-                "page_shows_it": _row_shows(page["rows"], expected, name),
-                "change_log_shows_it": _entry(changes, own, "created", _name(changes["models"], own), "新设", own["name"], expected["base_url"], expected["models"]["text"], expected["fingerprint"]),
-                "no_key_plaintext": not _plaintext(expected["fingerprint"], page["text"], page["models"]["body"], changes["text"], changes["models"]["body"]),
-                "no_key_in_records": after["key_in_records"] is False,
-                "no_config_write_since_given": after["platform"]["revision"] == given["platform"]["revision"],
-            }
+        result = _set(run, own)
     elif stage == "accepted":
-        now, given = _read(run, "accepted"), _read(run, "given")
-        rounds = (now or {}).get("rounds", [])
-        result |= {
-            "one_own_audit": len(rounds) == 1 and rounds[0]["created_by"] == own["user_id"] and not rounds[0]["deep_mode"],
-            "still_open": len(rounds) == 1 and rounds[0]["execution"] in ("queued", "running") and now["unfinished"] >= 1,
-            "froze_own_model": len(rounds) == 1 and rounds[0]["sources"] == ["tenant"],
-            "no_config_write_since_given": bool(now) and now["platform"]["revision"] == given["platform"]["revision"],
-        }
+        result = _accepted(run, own)
     elif stage == "refused":
-        before, alert, after = (_read(run, name) for name in ("refused-before", "refused-alert", "refused-after"))
-        result["bracket"] = _bracket(before, [alert], after) and alert["url"] == "/ops/config"
-        if result["bracket"]:
-            writes, mine = _writes(after, before["db_at"], own)
-            set_page = _read(run, "set-page") or {"models": {}}
-            shown_name = _name(set_page["models"], own)
-            result |= {
-                "refused_once": _only(writes, "DELETE", 409, "tenant_work_unfinished") and mine,
-                "nothing_changed": before["model"] is not None and before["model"] == after["model"] and len(before["changes"]) == len(after["changes"]),
-                "count_steady": before["unfinished"] == after["unfinished"],
-                "count_matches": alert["unfinished"] is not None and alert["unfinished"] == before["unfinished"] == after["unfinished"] >= 1,
-                "says_where_to_look": "没处理完" in alert["dialog"] and "查看进行中" in alert["dialog"],
-                "still_listed": bool(after["model"])
-                and any(bool(shown_name) and shown_name in row and after["model"]["base_url"] in row and after["model"]["fingerprint"] in row for row in alert["rows"]),
-            }
+        result = _refused(run, own)
     else:
-        before, page, changes, after = (_read(run, name) for name in ("deleted-before", "deleted-page", "deleted-changes", "deleted-after"))
-        given = _read(run, "given")
-        result["bracket"] = _bracket(before, [page, changes], after) and page["url"] == "/ops/config" and changes["url"] == "/ops/changes" and _shown(page) and _shown(changes)
-        if result["bracket"]:
-            writes, mine = _writes(after, before["db_at"], own)
-            every, every_mine = _writes(after, 0, own)
-            record = after["changes"]
-            rounds = after["rounds"]
-            stored = (before["model"] or {}).get("fingerprint", "")
-            identity = o3._identity(meta["commit"])
-            result |= {
-                "audit_ended_on_own_model": len(rounds) == 1 and rounds[0]["execution"] == "completed" and rounds[0]["sources"] == ["tenant"],
-                "deleted_once": _only(writes, "DELETE", 200, None) and mine,
-                "gone": before["model"] is not None and after["model"] is None and _listed(page["models"], own) is None and not (stored and stored in page["section"]),
-                "recorded_deleted_by_operator": [row["action"] for row in record] == ["created", "deleted"]
-                and record[1]["before"] == record[0]["after"]
-                and record[1]["after"] is None
-                and _mine(record[1], own)
-                and record[1]["author"] == own["name"],
-                "change_log_shows_it": _entry(changes, own, "deleted", _name(changes["models"], own), "删除", own["name"]),
-                "points": after["points_since"] == SPENT_POINTS,
-                # The whole run: one save, one refused delete, one delete, besides too-old sign-ins and key confirmations.
-                "writes_within_budget": every_mine
-                and sum(write == ("PUT", 200, None) for write in every) == 1
-                and sum(write == ("DELETE", 409, "tenant_work_unfinished") for write in every) == 1
-                and sum(write == ("DELETE", 200, None) for write in every) == 1
-                and sum(write[1:] == REAUTH for write in every) <= 2
-                and _confirmations_allowed(every)
-                and len(every) == 3 + sum(write[1:] == REAUTH or write == ("PUT", *CONFIRM) for write in every),
-                "no_config_write_since_given": after["platform"]["revision"] == given["platform"]["revision"],
-                "no_key_plaintext": not _plaintext(given["platform"]["fingerprint"], page["text"], page["models"]["body"], changes["text"], changes["models"]["body"]),
-                "no_key_in_records": after["key_in_records"] is False,
-                "same_release": identity["version_matches"] and identity["manifest_build_matches"] and identity["pods_match"],
-                "same_script": o3._git("rev-parse", "HEAD:tests/live/ops").strip() == meta["script"]
-                and subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--", "tests/live/ops"]).returncode == 0,
-            }
+        result = _deleted(run, meta, own)
     _write(run / f"verdict-{stage}.json", result)
-    passed = bool(result) and all(value is True for value in result.values())
-    out = {"stage": stage, **result, "pass": passed}
+    verdict = _stage_verdict(result)
+    out = {"stage": stage, **result, "verdict": verdict}
+    ends = False
+    if stage == "given":
+        left, needed = _free(run)
+        out["free_points_left"], out["free_points_needed"] = left, needed
+        if verdict != "PROVEN":
+            out["O9"] = "没证明：前提不成立，不跑" if verdict == "INCONSISTENT" else "没证明：前提没读到，不跑"
+            ends = True
+        out["next"] = "start" if verdict == "PROVEN" else "do not start: nothing was written"
+    if stage == "set" and "trial_failed_nothing_saved" in result:
+        out["O9"] = "没证明：保存前的试调失败" if result["trial_failed_nothing_saved"] else "没证明"
+        out["next"] = "no later step" if result["trial_failed_nothing_saved"] else "出错收尾 (`cleanup`)"
+        ends = result["trial_failed_nothing_saved"] is True
     if stage == "deleted":
-        stages = ("given", "set", "accepted", "refused", "deleted")
-        verdicts = [_read(run, f"verdict-{name}") or {} for name in stages]
-        out["O9"] = "证明" if all(verdict and all(value is True for value in verdict.values()) for verdict in verdicts) else "没证明"
-    print(json.dumps(out))
+        verdicts = {name: _stage_verdict(_read(run, f"verdict-{name}")) for name in STAGES}
+        out["stages"] = verdicts
+        out["evidence"] = {**_evidence(run), **{key: value for key, value in (_read(run, "leak") or {}).items() if key != "no_plaintext"}}
+        if all(value == "PROVEN" for value in verdicts.values()):
+            out["O9"] = "证明"
+        else:
+            # Inconsistent: the page or the record differs from the reference; otherwise something was not read or
+            # step 3 was not done (skipped, or its delete went through after the audit ended).
+            out["O9"] = "没证明：不一致" if "INCONSISTENT" in verdicts.values() else "没证明：没读到或没做"
+        if verdicts["deleted"] != "PROVEN":
+            out["next"] = "出错收尾 (`cleanup`): the own model may still be there"
+        ends = True
+    _write(run / f"check-{stage}.json", out)
+    if ends:
+        _discard(run)
+    print(json.dumps(out, ensure_ascii=False))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("init", "ref", "take", "check", "clean"):
+    for name in ("init", "ref", "take", "check", "cleanup", "clean"):
         command = sub.add_parser(name)
         command.add_argument("--run", type=Path, required=True)
         if name == "init":
@@ -507,7 +1143,7 @@ def main() -> None:
         if name == "take":
             command.add_argument("answer", type=Path)
         if name == "check":
-            command.add_argument("--stage", required=True, choices=("given", "set", "accepted", "refused", "deleted"))
+            command.add_argument("--stage", required=True, choices=STAGES)
     sub.add_parser("snippet").add_argument("--page", required=True, choices=tuple(SNIPPETS))
     args = parser.parse_args()
     if args.command == "init":
@@ -520,6 +1156,8 @@ def main() -> None:
         take(args.run, args.name, args.answer)
     elif args.command == "check":
         check(args.run, args.stage)
+    elif args.command == "cleanup":
+        cleanup(args.run)
     else:
         shutil.rmtree(args.run)
         print("cleaned")

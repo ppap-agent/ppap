@@ -133,7 +133,8 @@ class NativeEntryDatabaseTests(AuditDatabaseCase):
         resume = parse_qs(urlsplit(response.headers["location"]).query)["return_to"][0]
         self.assertEqual(urlsplit(resume).path, "/enter-current")
         self.assertEqual(parse_qs(urlsplit(resume).query)["return_to"], [target])
-        client.cookies.set(SESSION_COOKIE, self.store.create_session(self.alice))
+        raw = self.store.create_session(self.alice)
+        client.cookies.set(SESSION_COOKIE, raw)
         response = client.get("/enter-current", params={"return_to": target}, follow_redirects=False)
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.headers["location"], target)
@@ -142,8 +143,12 @@ class NativeEntryDatabaseTests(AuditDatabaseCase):
         self.assertEqual(foreign.headers["location"], "http://127.0.0.1:4173/tasks/new")
         loop = client.get("/enter-current", params={"return_to": "http://127.0.0.1:4173/enter-current"}, follow_redirects=False)
         self.assertEqual(loop.headers["location"], "http://127.0.0.1:4173/tasks/new")
+        # Once its enterprise is closed, the web session ends: the member is sent to sign in again, not into the task.
         self.settings.current_tenant_allowlist = "unrelated-tenant"
-        self.assertEqual(client.get("/enter-current", params={"return_to": target}, follow_redirects=False).status_code, 404)
+        closed = client.get("/enter-current", params={"return_to": target}, follow_redirects=False)
+        self.assertEqual(closed.status_code, 302)
+        self.assertEqual(urlsplit(closed.headers["location"]).path, "/login/feishu")
+        self.assertIsNone(self.store.load_session(raw))
 
 
 class AuditBindingDatabaseTests(AuditDatabaseCase):
@@ -617,6 +622,21 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         self.assertIsNone(api_store.start_task_notification(claimed, "notifier", recipient))
         self.assertIsNone(api_store.claim_task_notification("notifier-again"))
         self.assertEqual(api_store.get_task_notification(self.alice, task["id"])["delivery"]["state"], "not_due")
+
+    def test_a_notice_for_a_closed_enterprise_is_suppressed_under_its_own_reason(self):
+        from product import build_product_store
+        from product.db import connect
+        from product.fixtures import APP_ID
+
+        self.settings.feishu_app_id = APP_ID
+        self.prepared_display_task(confirm=False)
+        api_store = build_product_store(self.settings, objects=self.store.objects, role="api")
+        claimed, recipient = api_store.claim_task_notification("notifier")
+        api_store.settings.current_tenant_allowlist = "unrelated-tenant"
+        self.assertIsNone(api_store.start_task_notification(claimed, "notifier", recipient))
+        with connect(self.settings, "migrator") as conn:
+            result = conn.execute("SELECT result FROM engine.jobs WHERE id = %s", (claimed.id,)).fetchone()[0]
+        self.assertEqual((result["state"], result["reason"]), ("suppressed", "notification_tenant_not_admitted"))
 
     def test_api_notifier_uses_the_creator_and_never_replays_a_lost_provider_reply(self):
         import json

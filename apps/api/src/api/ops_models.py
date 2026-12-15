@@ -77,6 +77,7 @@ class OpsModels:
             "tenants": [{"tenant_key": key, "name": names.get(key)} for key in found["tenants"]],
             "models": [{**row, "name": names.get(row["tenant_key"])} for row in found["models"]],
             "changes": [{**row, "name": names.get(row["tenant_key"])} for row in found["changes"]],
+            "hints": self.names.hints(names) if names else {},
         }
 
     def _tenant(self, tenant_key: str) -> str | None:

@@ -34,6 +34,11 @@ POLL_SECONDS = 60
 # An instance that has not reported for this long is shown as not reporting and is not counted.
 STALE_SECONDS = 3 * POLL_SECONDS
 IMPORTED_BY = "导入"
+# The one other system author: the release that took the admission list from the deployment into the revisions.
+MIGRATED_BY = "上线迁移"
+ALLOWLIST = "PPAP_CURRENT_TENANT_ALLOWLIST"
+CLAUSE_REVIEWERS = "PPAP_CLAUSE_REVIEWERS"
+OVERRIDES = "FEISHU_TRIAL_QUOTA_OVERRIDES"
 OPERATORS = "PPAP_OPS_OPERATORS"
 INTAKE_PAUSED = "PPAP_INTAKE_PAUSED"
 SERVICES = ("api", "worker", "deep")
@@ -44,7 +49,7 @@ class Item:
     name: str
     label: str
     group: str
-    kind: Literal["text", "bool", "int", "json", "url", "list", "effort", "operators"] = "text"
+    kind: Literal["text", "bool", "int", "json", "url", "list", "effort", "operators", "tenants", "people"] = "text"
     secret: bool = False
     # Only the API reads it; Worker containers do not receive it.
     api_only: bool = False
@@ -73,15 +78,18 @@ ITEMS: tuple[Item, ...] = (
     Item("FEISHU_AI_ITEM_ID", "飞书用量项目", "计费与额度"),
     Item("PPAP_USAGE_CHARGE_ENABLED", "扣费", "计费与额度", "bool"),
     Item("FEISHU_FREE_TRIAL_QUOTA_POINTS", "共享免费额度（点）", "计费与额度", "int"),
-    Item("FEISHU_TRIAL_QUOTA_OVERRIDES", "企业单独的免费额度", "计费与额度", "json"),
+    Item(OVERRIDES, "企业单独的免费额度", "计费与额度", "json"),
     Item("PPAP_LEGACY_USAGE_SEARCH_URL", "旧版用量查询地址", "计费与额度"),
+    # Shown and changed per enterprise; in production no list admits nobody.
+    Item(ALLOWLIST, "已开通的企业", "企业", "tenants"),
     Item("PPAP_FEISHU_NOTIFICATIONS_ENABLED", "飞书任务通知", "飞书", "bool"),
-    Item("PPAP_MEEGO_CONFIGURATION_INSTALLATIONS", "飞书项目登记的空间", "飞书", "json"),
+    # Stored sealed with the plugin credentials, as versions before #430 read it; the back office shows it as it is.
     Item("PPAP_MEEGO_PLUGIN_ID", "飞书项目插件 ID", "飞书", secret=True, api_only=True),
     Item("PPAP_MEEGO_PLUGIN_SECRET", "飞书项目插件密钥", "飞书", secret=True, api_only=True),
     Item("PPAP_MEEGO_PLUGINS", "其他飞书项目插件", "飞书", secret=True, api_only=True),
     Item("PPAP_MEEGO_EVENT_TOKENS", "飞书项目事件验签", "飞书", secret=True, api_only=True),
-    Item("PPAP_CLAUSE_REVIEWERS", "条文审阅人", "人员", secret=True, api_only=True),
+    # A list of people, stored sealed as versions before #430 read it.
+    Item(CLAUSE_REVIEWERS, "条文审阅人", "人员", "people", secret=True, api_only=True),
     Item(OPERATORS, "运营人员", "人员", "operators"),
 )
 BY_NAME = {item.name: item for item in ITEMS}
@@ -101,7 +109,6 @@ BOOTSTRAP: tuple[tuple[str, str], ...] = tuple(
         "PPAP_S3_REGION",
         "PPAP_S3_BUCKET",
         "FEISHU_APP_ID",
-        "PPAP_CURRENT_TENANT_ALLOWLIST",
     )
 ) + tuple(
     (name, "部署 Secret")
@@ -140,6 +147,10 @@ RELEASE = frozenset(
         "LOG_LEVEL",
     }
 )
+# Kept only for versions before #430 that a rollback would run (deploy/tke/README.md, 回滚兼容项): the admission list
+# stays in the deployment, where the migration reads it; the static space registration stays in each revision, never
+# shown or used here and carried over unchanged by every change and revert.
+ROLLBACK_COMPAT = frozenset({ALLOWLIST, "PPAP_MEEGO_CONFIGURATION_INSTALLATIONS"})
 WHITELIST = "PPAP_TENANT_MODEL_ALLOWED_BASE_URLS"
 EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 # Taken shared by every acceptance that freezes an execution environment, and alone by a revision that switches it, so
@@ -205,7 +216,8 @@ class Revision:
             "id": self.id,
             "created_at": self.created_at.isoformat(),
             "author": self.author_name,
-            "imported": self.author_tenant_key is None,
+            "imported": self.author_tenant_key is None and self.author_name != MIGRATED_BY,
+            "migrated": self.author_tenant_key is None and self.author_name == MIGRATED_BY,
             "reverted_to": self.reverted_to,
             "changes": self.changes,
         }

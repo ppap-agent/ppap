@@ -149,7 +149,7 @@ class MeegoClient:
         on_removed: Callable[[MeegoConfigurationInstallation], None] | None = None,
     ):
         self.on_removed = on_removed
-        self.installations = installations or (lambda: settings.meego_configuration_installations.get(self.plugin_id, ()))
+        self.installations = installations or (lambda: ())
         self.http = http
         self.settings = settings
         self.base = settings.meego_base_url.rstrip("/")
@@ -276,10 +276,7 @@ class MeegoClient:
         return {"name": name, "email": str(row.get("email") or ""), "out_id": str(row.get("out_id") or ""), "status": status}
 
     def administered_space(self, user_key: str, project_key: str) -> dict:
-        data = self._post("/open_api/projects/detail", {"project_keys": [project_key], "user_key": user_key}, user_key, "project").get("data")
-        project = data.get(project_key) if isinstance(data, dict) else None
-        if not isinstance(project, dict) or project.get("project_key") != project_key:
-            raise MeegoError("meego_access_denied")
+        project = self.project(user_key, project_key)
         administrators = project.get("administrators")
         if not isinstance(administrators, list) or user_key not in administrators:
             raise MeegoError("meego_access_denied")
@@ -364,27 +361,47 @@ class MeegoClient:
             "ended": _ended(row.get("work_item_status")),
         }
 
-    def installed(self, space: MeegoConfigurationInstallation) -> bool:
-        """Read both sides from the provider. A failed lookup is not an uninstall."""
-        params = {"tenant_key": space.meego_tenant_key}
-        headers = {"X-Plugin-Token": self.plugin_token()}
+    def tenant(self, meego_tenant_key: str) -> dict:
+        """The Feishu Project tenant as the plugin sees it: its name and the Feishu enterprise it belongs to."""
         try:
-            response = self.http.get(self.base + "/open_api/commercial/tenant", params=params, headers=headers, timeout=TIMEOUT)
+            response = self.http.get(self.base + "/open_api/commercial/tenant", params={"tenant_key": meego_tenant_key}, headers={"X-Plugin-Token": self.plugin_token()}, timeout=TIMEOUT)
             payload = self._json(response, "installation")
-            value = payload.get("data", payload)
-            tenant = value.get("tenant") if isinstance(value, dict) else None
-            if not isinstance(tenant, dict) or tenant.get("tenant_key") != space.meego_tenant_key or tenant.get("tenant_key_lark") != space.ppap_tenant_key:
-                return False
-            response = self.http.post(self.base + "/open_api/tenant/projects/install/list", params=params, headers=headers, timeout=TIMEOUT)
+        except httpx.HTTPError:
+            raise MeegoError("meego_unavailable") from None
+        value = payload.get("data", payload)
+        tenant = value.get("tenant") if isinstance(value, dict) else None
+        if not isinstance(tenant, dict) or tenant.get("tenant_key") != meego_tenant_key:
+            return {}
+        name = tenant.get("tenant_name") or tenant.get("name")
+        return {"name": name.strip() if isinstance(name, str) and name.strip() else None, "feishu_tenant_key": tenant.get("tenant_key_lark")}
+
+    def installed_projects(self, meego_tenant_key: str) -> list[str]:
+        """The spaces of a Feishu Project tenant the plugin is installed in."""
+        try:
+            response = self.http.post(self.base + "/open_api/tenant/projects/install/list", params={"tenant_key": meego_tenant_key}, headers={"X-Plugin-Token": self.plugin_token()}, timeout=TIMEOUT)
             data = self._json(response, "installation").get("data")
         except httpx.HTTPError:
             raise MeegoError("meego_unavailable") from None
-        if not isinstance(data, dict) or data.get("tenant_key") != space.meego_tenant_key or not isinstance(data.get("project_key_list"), list):
+        if not isinstance(data, dict) or data.get("tenant_key") != meego_tenant_key or not isinstance(data.get("project_key_list"), list):
             raise MeegoError("meego_installation_failed")
         projects = data["project_key_list"]
         if any(not isinstance(key, str) or not key for key in projects):
             raise MeegoError("meego_installation_failed")
-        if space.project_key in projects:
+        return projects
+
+    def project(self, user_key: str, project_key: str) -> dict:
+        """A space as this person sees it: its name and administrators."""
+        data = self._post("/open_api/projects/detail", {"project_keys": [project_key], "user_key": user_key}, user_key, "project").get("data")
+        project = data.get(project_key) if isinstance(data, dict) else None
+        if not isinstance(project, dict) or project.get("project_key") != project_key:
+            raise MeegoError("meego_access_denied")
+        return project
+
+    def installed(self, space: MeegoConfigurationInstallation) -> bool:
+        """Read both sides from the provider. A failed lookup is not an uninstall."""
+        if self.tenant(space.meego_tenant_key).get("feishu_tenant_key") != space.ppap_tenant_key:
+            return False
+        if space.project_key in self.installed_projects(space.meego_tenant_key):
             return True
         if self.on_removed:
             self.on_removed(space)

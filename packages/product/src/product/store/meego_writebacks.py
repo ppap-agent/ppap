@@ -343,7 +343,7 @@ def kept_materials(conn, round_id: str, *, tenant_id: str | None = None, space=N
                WHERE s.round_id = %s AND s.state = 'accepted' AND s.contract IS NOT NULL
                  AND (%s::uuid IS NULL OR s.tenant_id = %s)
                  AND (%s::text IS NULL OR (s.plugin_id=%s AND s.meego_tenant_key=%s))
-                 AND NOT EXISTS (SELECT 1 FROM product.meego_installations i
+                 AND NOT EXISTS (SELECT 1 FROM product.meego_spaces i
                                   WHERE i.plugin_id = s.plugin_id AND i.project_key = split_part(s.object_ref, '/', 1)
                                     AND (i.disabled_at IS NOT NULL OR i.enabled_at > s.created_at))
                LIMIT 1""",

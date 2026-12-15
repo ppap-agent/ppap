@@ -97,7 +97,7 @@
         const key = decodeURIComponent(link.getAttribute('href').slice(5)), name = text(link)
         const cell = label => row.querySelector(`td[data-label="${label}"]`)
         const unknownCell = cell(LABELS.unknown), freeText = text(cell('免费额度 已用 / 总额')), channelText = text(cell('入口')), legacyText = text(cell('旧版付费'))
-        const free = /([\d,]+) \/ ([\d,]+)/.exec(freeText), meego = /飞书项目 ([\d,]+) 点/.exec(channelText), other = /其他 ([\d,]+) 点/.exec(channelText)
+        const free = /([\d,]+) \/ ([\d,]+)/.exec(freeText), meego = /飞书项目 ([\d,]+) 点/.exec(channelText), other = /飞书应用 ([\d,]+) 点/.exec(channelText)
         const unattributed = /另 ([\d,]+) 点未对应到文件/.exec(text(unknownCell))
         const states = {}
         for (const state of ['charged', 'pending', 'processing', 'unknown']) {
@@ -145,6 +145,19 @@
     const result = {enterprise, requested, terminalAt, hidden: hiddenAtStart || document.hidden || live.hidden > hiddenBefore}
     if (!root) return {...result, terminal: false}
     const title = text(root.querySelector('#ops-tenant-title'))
+    // No record in the new version (the API answers 404): the page says so, with or without the legacy records readable.
+    const paragraphs = [...root.querySelectorAll('p')].map(text)
+    const absent = paragraphs.includes('这家企业在新版和旧版都还没有用量记录。')
+    const newMissing = paragraphs.some(line => line.startsWith('新版没有这家企业的用量记录，旧版记录暂时读不到'))
+    if (absent || newMissing) {
+      result.terminal = !alertTitled(root, '用量读取未完成')
+      result.absent = absent
+      result.newMissing = newMissing
+      result.name = await mac(title)
+      result.unnamed = title === '未取得名称'
+      result.keyShown = title.includes(key)
+      return result
+    }
     const legacySection = root.querySelector('section[aria-labelledby=ops-legacy]')
     const legacyUnreadable = legacySection ? alertTitled(legacySection, '旧版记录暂时读不到') : null
     result.terminal = !alertTitled(root, '用量读取未完成') && !['没有这家企业的用量记录', '暂时无法确认这家企业的用量', '企业用量'].includes(title) && Boolean(legacySection) && (legacyUnreadable || Boolean(legacySection.querySelector('dl')))
@@ -152,7 +165,7 @@
     result.name = await mac(title)
     result.unnamed = title === '未取得名称'
     result.keyShown = title.includes(key)
-    const asOf = /入口：飞书项目 ([\d,]+) 点，其他 ([\d,]+) 点/.exec(text([...root.querySelectorAll('p')].find(node => text(node).startsWith('全部历史'))))
+    const asOf = /入口：飞书项目 ([\d,]+) 点，飞书应用 ([\d,]+) 点/.exec(text([...root.querySelectorAll('p')].find(node => text(node).startsWith('全部历史'))))
     result.channels = asOf ? {meego: num(asOf[1]), other: num(asOf[2])} : null
     result.current = Boolean(root.querySelector(`[role=group][aria-label="${LABELS.charged}"]`))
     result.states = {}
@@ -234,8 +247,8 @@
         listed.points += points
         if (state) listed.states[state] += 1
         if (channel === '飞书项目') listed.channels.meego += 1
-        else if (channel === '其他') listed.channels.other += 1
-        if (time && text(lead) && (channel === '飞书项目' || channel === '其他') && state && Number.isFinite(points)) listed.complete += 1
+        else if (channel === '飞书应用') listed.channels.other += 1
+        if (time && text(lead) && (channel === '飞书项目' || channel === '飞书应用') && state && Number.isFinite(points)) listed.complete += 1
       }
       if (!await nextPage(section.querySelector('nav[aria-label="分页"]'))) break
     }

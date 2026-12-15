@@ -22,7 +22,8 @@ from fastapi.testclient import TestClient
 from product.feishu import UserTokens
 from product.identity import SESSION_COOKIE
 from product.meego import MeegoClient
-from product.settings import Settings
+from product.meego_spaces import Author, SpaceError, register
+from product.settings import MeegoConfigurationInstallation, Settings
 
 PLUGIN = "MII_TEST"
 CUSTOMER_PLUGIN = "MII_CUSTOMER"
@@ -369,14 +370,21 @@ class FieldDefinitionHost(FakeMeego):
         return super().__call__(request)
 
 
-def registered(host: FakeMeego, plugin: str = PLUGIN, project: str = "A", **extra) -> Settings:
-    """Settings with ``plugin`` registered in the host's space ``project``, paid for by the host's enterprise."""
+def registered(host: FakeMeego, plugin: str = PLUGIN, **extra) -> Settings:
+    """Settings that serve ``plugin``; `put_space` registers the host's space in it."""
     secrets = {"meego_plugins": {CUSTOMER_PLUGIN: "customer-secret"}} if plugin == CUSTOMER_PLUGIN else {}
-    return settings_for(
-        meego_configuration_installations={plugin: [{"meego_tenant_key": host.tenant, "project_key": project, "ppap_tenant_key": host.enterprise}]},
-        **secrets,
-        **extra,
-    )
+    return settings_for(**secrets, **extra)
+
+
+def put_space(store, host: FakeMeego, plugin: str = PLUGIN, project: str = "A") -> None:
+    """``plugin`` registered in the host's space ``project``, paid for by the host's enterprise, as one carried over."""
+    with store._conn() as conn:
+        conn.execute(
+            """INSERT INTO product.meego_spaces (plugin_id, project_key, meego_tenant_key, ppap_tenant_key) VALUES (%s, %s, %s, %s)
+               ON CONFLICT (plugin_id, project_key) DO UPDATE SET meego_tenant_key = EXCLUDED.meego_tenant_key, ppap_tenant_key = EXCLUDED.ppap_tenant_key,
+                 work_item_type_keys = '[]', enabled_at = NULL, disabled_at = NULL, disabled_by = NULL""",
+            (plugin, project, host.tenant, host.enterprise),
+        )
 
 
 def test_enterprise_plugin_configuration_uses_only_its_registered_installation(auth_store_factory):
@@ -387,12 +395,15 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
     installation = host.tenant
     other_installation = "saas_" + uuid.uuid4().hex
     settings = registered(host, CUSTOMER_PLUGIN, current_tenant_allowlist=enterprise)
-    registration = {"meego_tenant_key": installation, "project_key": "A", "ppap_tenant_key": enterprise}
-    for conflict in ({**registration, "project_key": "C", "ppap_tenant_key": "another-feishu-enterprise"}, registration):
-        # A person signs in before a space is known, so one plugin and tenant name one enterprise; a space is listed once.
-        with pytest.raises(ValueError):
-            settings_for(meego_configuration_installations={CUSTOMER_PLUGIN: [registration, conflict]})
     store = auth_store_factory(settings, reset=False, role="api")
+    put_space(store, host, CUSTOMER_PLUGIN)
+    author = Author("运营人员", "isolated-dev-a", "ou_alice")
+    registration = MeegoConfigurationInstallation(meego_tenant_key=installation, project_key="A", ppap_tenant_key=enterprise)
+    for conflict, code in ((registration.model_copy(update={"project_key": "C", "ppap_tenant_key": "another-feishu-enterprise"}), "installation_conflict"), (registration, "space_already_registered")):
+        # A person signs in before a space is known, so one plugin and tenant name one enterprise; a space is listed once.
+        with pytest.raises(SpaceError) as refused:
+            register(store, CUSTOMER_PLUGIN, conflict, author, project_name=None, tenant_name=None)
+        assert refused.value.code == code
     project_reads = []
 
     def route(request: httpx.Request) -> httpx.Response:
@@ -452,6 +463,7 @@ def test_meego_request_log_counts_only_its_own_platform_calls(auth_store_factory
 
     host = FieldDefinitionHost()
     store = auth_store_factory(registered(host), reset=False, role="api")
+    put_space(store, host)
     together = Barrier(2)
     arrived = []
     reported = {}
@@ -485,6 +497,7 @@ def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type(auth_stor
     host = FieldDefinitionHost()
     form_fields(host)
     store = auth_store_factory(registered(host), reset=False, role="api")
+    put_space(store, host)
     path = "/integrations/meego/configuration"
     auth = {"operation": "read", "code": "good-code", "project_key": "A"}
     story = {**auth, "work_item_type_key": "story"}
@@ -512,6 +525,7 @@ def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(au
     form_fields(host)
     ppap_fields(host)
     store = auth_store_factory(registered(host), reset=False, role="api")
+    put_space(store, host)
     path = "/integrations/meego/configuration"
     story = {"operation": "read", "code": "good-code", "project_key": "A", "work_item_type_key": "story", "scope": {"kind": "work_item"}}
     plan = {"field_key": "f_plan", "type_code": CONTROL_PLAN, "reference": False}
@@ -570,6 +584,7 @@ def test_node_forms_share_a_type_but_never_an_input_scope(auth_store_factory):
     form_fields(host)
     ppap_fields(host)
     store = auth_store_factory(registered(host), reset=False, role="api")
+    put_space(store, host)
 
     def route(request):
         if request.url.path == "/open_api/A/template_list/story":
@@ -722,6 +737,7 @@ class NativeSpace:
         self.downloaded: list[str] = []
         settings = registered(host, CUSTOMER_PLUGIN, usage_charge_enabled=True, feishu_ai_item_id="test-item", git_sha="a" * 40, current_tenant_allowlist=host.enterprise, **extra)
         self.seed = auth_store_factory(settings)
+        put_space(self.seed, host, CUSTOMER_PLUGIN)
         self.api = build_product_store(self.seed.settings, objects=self.seed.objects, role="api")
         self.worker = build_product_store(self.seed.settings, objects=self.seed.objects, role="worker")
         owner, _ = feishu_login(self.api, host.enterprise)
@@ -868,16 +884,24 @@ def test_only_registered_spaces_admit_and_a_moved_registration_rebuilds_the_memb
     host.plugin_token = "c-token"
     settings = registered(host, CUSTOMER_PLUGIN)
     store = auth_store_factory(settings)
+    put_space(store, host, CUSTOMER_PLUGIN)
     session = "/integrations/meego/session"
     auth = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN}
     with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         # A Feishu Project tenant the plugin is not registered in, and a plugin with no registration at all.
-        tenant, host.tenant = host.tenant, "saas_" + uuid.uuid4().hex
+        unregistered = "saas_" + uuid.uuid4().hex
+        tenant, host.tenant = host.tenant, unregistered
         refused = client.post(session, json=auth)
         assert (refused.status_code, refused.json()["error"]) == (403, "meego_space_not_registered")
         host.tenant = tenant
+        host.plugin_token = "p-token"
         refused = client.post(session, json={**auth, "plugin_id": PLUGIN})
         assert (refused.status_code, refused.json()["error"]) == (403, "meego_space_not_registered")
+        host.plugin_token = "c-token"
+        # Who opened a plugin with no registered space is kept, so the back office can read that tenant's spaces as them.
+        with store._conn() as conn:
+            attempts = conn.execute("SELECT plugin_id, meego_tenant_key, user_key FROM product.meego_entry_attempts ORDER BY plugin_id").fetchall()
+        assert sorted(attempts) == sorted([(CUSTOMER_PLUGIN, unregistered, host.user_key), (PLUGIN, tenant, host.user_key)])
         host.user_status = "frozen"
         refused = client.post(session, json=auth)
         assert (refused.status_code, refused.json()["error"]) == (403, "meego_access_denied")
@@ -895,7 +919,8 @@ def test_only_registered_spaces_admit_and_a_moved_registration_rebuilds_the_memb
         # The registration moves to another enterprise: the old session ends and the person continues in the new one,
         # which is created on first entry.
         moved = "feishu-moved-" + uuid.uuid4().hex
-        settings.meego_configuration_installations[CUSTOMER_PLUGIN][0].ppap_tenant_key = moved
+        with store._conn() as conn:
+            conn.execute("UPDATE product.meego_spaces SET ppap_tenant_key = %s WHERE plugin_id = %s AND project_key = 'A'", (moved, CUSTOMER_PLUGIN))
         assert client.get(ITEM + "/summary", headers=first).status_code == 401
         again = client.post(session, json=auth)
         assert again.status_code == 200, again.text

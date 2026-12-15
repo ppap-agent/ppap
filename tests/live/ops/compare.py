@@ -206,6 +206,14 @@ def compare(run: Path) -> dict:
         if not A or key not in A["enterprises"]:
             return None, None
         reference = A["enterprises"][key]
+        if page.get("absent") or page.get("newMissing"):
+            # The page says the new version has no record of it (only settings, no usage): the reference must agree.
+            current = o1.check(f"{what}没有新版用量记录", not reference["current"] and not page.get("keyShown")) if key not in excluded else None
+            if key in excluded_old:
+                return current, None
+            if page.get("newMissing"):
+                return current, o1b.check(f"{what}旧版可读", False, OUTSIDE)
+            return current, o1b.check(f"{what}没有旧版付费记录", reference["legacy"]["count"] == 0)
         current = figures(page, reference, what) if key not in excluded else None
         old = legacy(page, reference, what) if key not in excluded_old else None
         return current, old

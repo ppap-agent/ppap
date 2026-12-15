@@ -1698,6 +1698,8 @@ class OpsTenantUsage(TypedDict):
 
     tenant_key: str
     name: str | None
+    # For an enterprise without a name: a space it pays for, or someone who signed in, to tell it apart.
+    hint: str | None
     current: bool
     file_count: int
     points: int
@@ -1706,6 +1708,28 @@ class OpsTenantUsage(TypedDict):
     channels: OpsUsageChannels
     free: OpsFreeQuota | None
     legacy: OpsLegacyUsage
+
+
+class OpsTenantRow(OpsTenantUsage):
+    settings: OpsTenantSettingsSummary
+
+
+class OpsTenantSettingsSummary(TypedDict):
+    """What is set for one enterprise: admitted or not, its own free points, its own model, how many spaces it serves."""
+
+    admitted: bool
+    quota_points: int | None
+    own_model: bool
+    spaces: int
+
+
+class OpsAccessRequest(TypedDict):
+    """An enterprise whose Feishu sign-in was refused and that is still not admitted; never who tried."""
+
+    tenant_key: str
+    name: str | None
+    attempts: int
+    last_at: str
 
 
 class OpsLegacyAvailability(TypedDict):
@@ -1717,7 +1741,8 @@ class OpsUsageOverview(TypedDict):
     as_of: str
     timezone: str
     legacy: OpsLegacyAvailability
-    tenants: list[OpsTenantUsage]
+    tenants: list[OpsTenantRow]
+    access_requests: list[OpsAccessRequest]
 
 
 class OpsInitiatorUsage(TypedDict):
@@ -1826,6 +1851,8 @@ class OpsTenantModels(TypedDict):
     tenants: list[OpsTenant]
     models: list[OpsTenantModel]
     changes: list[OpsTenantModelChange]
+    # What tells apart each enterprise without a name, by key.
+    hints: dict[str, str]
 
 
 class OpsTenantModelSaved(TypedDict):
@@ -1846,6 +1873,8 @@ class OpsConfigRevision(TypedDict):
     created_at: str
     author: str
     imported: bool
+    # Written by the release that moved the admission list into the back office.
+    migrated: bool
     reverted_to: int | None
     changes: list[OpsConfigChange]
 
@@ -1856,12 +1885,14 @@ class OpsConfigItem(TypedDict):
     name: str
     label: str
     group: str
-    kind: Literal["text", "bool", "int", "json", "url", "list", "effort", "operators"]
+    kind: Literal["text", "bool", "int", "json", "url", "list", "effort", "operators", "tenants", "people"]
     secret: bool
     execution: bool
     set: bool
     value: str | None
     fingerprint: str | None
+    # What the services use while it is unset; none for a secret or an item without one.
+    default: str | None
 
 
 class OpsConfigBootstrap(TypedDict):
@@ -1886,9 +1917,19 @@ class OpsIntake(TypedDict):
     unfinished: int
 
 
+class OpsMeegoPlugin(TypedDict):
+    """A Feishu Project plugin PPAP serves: its ID, and fingerprints of its secret and event token."""
+
+    plugin_id: str
+    default: bool
+    secret_fingerprint: str | None
+    event_token_fingerprint: str | None
+
+
 class OpsConfig(TypedDict):
     revision: OpsConfigRevision | None
     items: list[OpsConfigItem]
+    plugins: list[OpsMeegoPlugin]
     bootstrap: list[OpsConfigBootstrap]
     instances: list[OpsConfigInstance]
     intake: OpsIntake
@@ -1896,21 +1937,21 @@ class OpsConfig(TypedDict):
     may_change_until: str | None
 
 
-class OpsConfigHistory(TypedDict):
-    revisions: list[OpsConfigRevision]
-    people: dict[str, str]
-
-
 class OpsPerson(TypedDict):
     identity: str
     name: str
     enterprise: str | None
+    # Without an enterprise name: who signed in from it or a space it pays for, to tell it apart.
+    enterprise_hint: str | None
     fallback: bool
+    # Whether the person's enterprise is open now: an operator's must be; anyone else's only so they can get in.
+    admitted: bool
 
 
 class OpsOperators(TypedDict):
     revision: int | None
     operators: list[OpsPerson]
+    reviewers: list[OpsPerson]
 
 
 class OpsCandidates(TypedDict):
@@ -1919,6 +1960,162 @@ class OpsCandidates(TypedDict):
 
 class OpsConfigSaved(TypedDict):
     revision: OpsConfigRevision
+
+
+class OpsUnfinished(TypedDict):
+    """What closing an enterprise would end."""
+
+    work: int
+    submissions: int
+    writebacks: int
+    notifications: int
+
+
+class OpsTenantSettings(OpsTenantSettingsSummary):
+    tenant_key: str
+    name: str | None
+    # Without a name: who signed in from it or a space it pays for, to tell it apart.
+    hint: str | None
+    # Names of the Feishu Project spaces it pays for now, for telling it apart when it has no name.
+    space_names: list[str]
+    revision: int | None
+    shared_quota_points: int
+    # Free points used so far; null when the usage item is not set.
+    free_used: int | None
+    # An operator signs in through this enterprise: it cannot be closed.
+    operators_enterprise: bool
+    unfinished: OpsUnfinished
+
+
+class OpsFeishuPerson(TypedDict):
+    """Someone who signed in to PPAP with Feishu for this enterprise; channels among web, docs and mcp."""
+
+    name: str | None
+    first_at: str | None
+    last_at: str | None
+    channels: list[Literal["web", "docs", "mcp"]]
+
+
+class OpsSpace(TypedDict):
+    plugin_id: str
+    project_key: str
+    project_name: str | None
+    meego_tenant_key: str
+    meego_tenant_name: str | None
+    # Empty: any type, chosen in the plugin by the space's administrators.
+    work_item_type_keys: list[str]
+    # The limited types' names as Feishu Project gave them at registration, by key.
+    work_item_type_names: dict[str, str]
+    state: Literal["active", "disabled", "uninstalled"]
+    enabled_at: str | None
+    disabled_at: str | None
+
+
+class OpsMeegoMember(TypedDict):
+    name: str | None
+    first_at: str | None
+    last_at: str | None
+    meego_tenant_name: str | None
+
+
+class OpsTenantEntries(TypedDict):
+    feishu: list[OpsFeishuPerson]
+    spaces: list[OpsSpace]
+    members: list[OpsMeegoMember]
+
+
+class OpsSpaceOfTenant(OpsSpace):
+    tenant_key: str
+    tenant_name: str | None
+
+
+class OpsSpaces(TypedDict):
+    spaces: list[OpsSpaceOfTenant]
+    # What tells apart each enterprise without a name, by key.
+    hints: dict[str, str]
+
+
+class OpsWorkItemType(TypedDict):
+    key: str
+    name: str
+
+
+class OpsSpaceCandidate(TypedDict):
+    """A space the plugin is installed in that PPAP does not serve yet."""
+
+    plugin_id: str
+    project_key: str
+    project_name: str | None
+    meego_tenant_key: str
+    meego_tenant_name: str | None
+    # An administrator of the space Feishu Project confirms; without one the space cannot be registered yet.
+    admin_found: bool
+    types: list[OpsWorkItemType]
+    # Approvals left from an earlier registration; registering again is refused.
+    prior_approvals: bool
+
+
+class OpsSpaceCandidates(TypedDict):
+    spaces: list[OpsSpaceCandidate]
+    # Feishu Project tenants whose installation could not be read now.
+    unreadable_tenants: int
+
+
+class OpsSpaceSaved(TypedDict, total=False):
+    registered: bool
+    disabled: bool
+
+
+class OpsChangeItem(TypedDict, total=False):
+    """One thing a configuration revision changed, in business terms."""
+
+    type: Literal["admission", "quota", "people", "secret", "value", "plugin"]
+    # A plugin's change: its secret's or event token's fingerprint, or whether it is the default plugin.
+    plugin_id: str
+    part: Literal["default", "secret", "event_token"]
+    opened: list[str]
+    closed: list[str]
+    tenant_key: str
+    list: Literal["operators", "reviewers"]
+    added: list[str]
+    removed: list[str]
+    name: str
+    label: str
+    group: str
+    kind: str
+    before: Any
+    after: Any
+
+
+class OpsChange(TypedDict, total=False):
+    """One entry of the timeline: a configuration revision, a space registration change, or an enterprise's own model."""
+
+    kind: Literal["config", "space", "model"]
+    id: str
+    created_at: str
+    author: str | None
+    revision: int
+    imported: bool
+    migrated: bool
+    reverted_to: int | None
+    items: list[OpsChangeItem]
+    action: str
+    tenant_key: str
+    project_name: str | None
+    meego_tenant_name: str | None
+    # Registrations only: the types registered, empty for any type, and their names by key.
+    work_item_type_keys: list[str] | None
+    work_item_type_names: dict[str, str] | None
+    before: Any
+    after: Any
+
+
+class OpsChanges(TypedDict):
+    entries: list[OpsChange]
+    tenants: dict[str, str | None]
+    # For an enterprise without a name, something to tell it apart by.
+    hints: dict[str, str]
+    people: dict[str, OpsPerson]
 
 
 class AuditUsagePage(TypedDict):

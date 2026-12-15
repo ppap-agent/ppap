@@ -239,6 +239,10 @@ def _report_public(row) -> dict:
     return report
 
 
+class _TenantClosed(Exception):
+    """A notice for an enterprise that is not admitted: suppressed under a reason of its own."""
+
+
 class AuthStore:
     def __init__(
         self,
@@ -495,6 +499,18 @@ class AuthStore:
             conn.execute(
                 "UPDATE product.sessions SET revoked_at = now() WHERE token_hash = %s AND revoked_at IS NULL",
                 (token_hash(raw),),
+            )
+
+    def record_access_denial(self, tenant_key: str) -> None:
+        """A Feishu sign-in refused because the enterprise is not admitted: counted by enterprise, never who."""
+        key = tenant_key.strip()[:128]
+        if not key:
+            return
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO product.tenant_access_denials (tenant_key) VALUES (%s)
+                   ON CONFLICT (tenant_key) DO UPDATE SET attempts = product.tenant_access_denials.attempts + 1, last_at = clock_timestamp()""",
+                (key,),
             )
 
     def resource(self, resource_id: str) -> Resource | None:
@@ -1986,8 +2002,11 @@ class AuthStore:
                     AND i.subject = %s AND m.tenant_id = %s""",
                     (principal.user_id, self.settings.feishu_app_id, principal.tenant_key, principal.subject, principal.tenant_id),
                 ).fetchone()
-                if not identity or not self.settings.tenant_allowed(principal.tenant_key):
+                if not identity:
                     raise KeyError("recipient_unavailable")
+                # Kept apart from other suppressions: an enterprise closed in the back office gets no notices.
+                if not self.settings.tenant_allowed(principal.tenant_key):
+                    raise _TenantClosed
                 draft = self._task_draft(conn, principal, task_id, lock=True, modify=True)
                 task = self._recognition_public(conn, principal, task_id)
                 if stage == "confirmation" and task["state"] == "matching":
@@ -2014,6 +2033,8 @@ class AuthStore:
                         reason = "zip_not_ready"
             except KeyError:
                 reason = "notification_access_revoked"
+            except _TenantClosed:
+                reason = "notification_tenant_not_admitted"
             if reason:
                 self._finish_task_notification(conn, claimed, worker_ident, {"state": "suppressed", "reason": reason, "message_id": None}, before_dispatch=True)
                 return None

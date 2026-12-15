@@ -139,6 +139,8 @@ def _cookie_kwargs(settings: Settings) -> dict:
 
 def _start_feishu_session(store, settings: Settings, info: dict, tokens, *, channel: str = "web", ttl_seconds: int = 43200):
     if not settings.tenant_allowed(str(info.get("tenant_key") or "")):
+        # The back office lists enterprises refused here so operators can admit them.
+        store.record_access_denial(str(info.get("tenant_key") or ""))
         return None
     principal = store.upsert_feishu_identity(info["tenant_key"], info["subject"], info["display_name"])
     return principal, store.create_session(principal, tokens, ttl_seconds, channel)
@@ -302,6 +304,10 @@ def create_app(
                 return None
             session = store.load_session(raw, channel)
             if not session:
+                return None
+            if not settings.tenant_allowed(session.principal.tenant_key):
+                # An enterprise no longer admitted: its web and Docs add-on sessions end at once.
+                store.revoke_session(raw)
                 return None
         refresh_possible = session.needs_refresh(datetime.now(timezone.utc))
         # A card click carries no Feishu user token of its own, and a Feishu Project host session acts with the

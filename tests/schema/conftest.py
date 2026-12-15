@@ -129,6 +129,9 @@ class SchemaTools:
             f"PPAP_PG_DATABASE={database}",
             "-e",
             f"MIGRATIONS_DIR={migrations_dir}",
+            # Passed on as the deployment passes it to the init Job, when set (0114 reads it).
+            "-e",
+            "PPAP_CURRENT_TENANT_ALLOWLIST",
             "postgres",
             "sh",
             "/migrations/apply.sh",
