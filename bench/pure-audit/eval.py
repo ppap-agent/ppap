@@ -293,6 +293,7 @@ def run(args: argparse.Namespace) -> None:
             if earlier.get("clauses") and earlier["clauses"] != given["clauses"]:
                 sys.exit(f"{out} 开跑后条文改过（{earlier['clauses']} → {given['clauses']}），接着跑就是两套条文审出来的；换一个 --name")
         out.mkdir(parents=True, exist_ok=True)
+        challenge_mode = "off" if getattr(args, "no_challenge", False) else ("all" if args.challenge else getattr(args, "challenge_mode", "auto"))
         meta = {
             "name": name,
             "revision": args.revision,
@@ -311,7 +312,7 @@ def run(args: argparse.Namespace) -> None:
             "seconds": args.seconds,
             "concurrency": args.concurrency,
             "read": not args.no_read,
-            "challenge": args.challenge,
+            "challenge": True if challenge_mode == "all" else (False if challenge_mode == "off" else "auto"),
             # Everything `resume` needs to start the same run again.
             "options": {
                 key: value
@@ -352,8 +353,20 @@ def run(args: argparse.Namespace) -> None:
         if args.source:
             command += ["-v", f"{ROOT / 'packages' / 'auditor' / 'src'}:/opt/auditor:ro"]
         options = ["--seconds", str(args.seconds), "--concurrency", str(args.concurrency)]
-        options += ["--read-seconds", str(args.read_seconds)]
-        options += [flag for flag, on in (("--no-read", args.no_read), ("--challenge", args.challenge), ("--no-focus", args.no_focus), ("--no-transcribe", args.no_transcribe)) if on]
+        options += ["--read-seconds", str(args.read_seconds), "--challenge-mode", challenge_mode]
+        if getattr(args, "batch_concurrency", 0):
+            options += ["--batch-concurrency", str(args.batch_concurrency)]
+        options += [
+            flag
+            for flag, on in (
+                ("--no-read", args.no_read),
+                ("--challenge", args.challenge),
+                ("--no-challenge", getattr(args, "no_challenge", False)),
+                ("--no-focus", args.no_focus),
+                ("--no-transcribe", args.no_transcribe),
+            )
+            if on
+        ]
         try:
             subprocess.run([*command, image, *(f"/work/run/batch-{number:0{width}d}" for number in numbers), *options], env={**os.environ, **env}, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as error:
@@ -606,7 +619,8 @@ def _what(meta: dict[str, Any], every: int | None) -> str:
             (f"推理 {meta.get('thinking')}", meta.get("thinking")),
             (f"模型 {meta.get('model', '').rsplit('/', 1)[-1]}", meta.get("model")),
             ("不阅卷", not meta.get("read", True)),
-            ("质证", meta.get("challenge")),
+            ("质证", meta.get("challenge") is True),
+            ("定向质证", meta.get("challenge") == "auto"),
             ("不聚焦", options.get("no_focus")),
             ("不转写", options.get("no_transcribe")),
         )
@@ -840,20 +854,29 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
     }
     vision = _vision_usage(run_dir, prices)
     summary["vision_usage"] = vision
+    reused_vision = None
+    if meta.get("reading_from") and (run_dir.parent / str(meta["reading_from"])).is_dir():
+        reused_vision = _vision_usage(run_dir.parent / str(meta["reading_from"]), prices)
+    if reused_vision is not None:
+        summary["reused_vision_usage"] = {"from": meta["reading_from"], **reused_vision}
     vision_label = "未取得视觉转写的独立用量记录。"
     if vision:
         vision_label = f"视觉转写共 {vision['requests']} 次，其中 {vision['unpriced']} 次用量或单价未知。"
         if vision["priced_usd"] is not None:
             vision_label += f"可计价部分按价格表另计约 {vision['priced_usd']} 美元。"
+    if reused_vision:
+        reused_cost = f"（约 {reused_vision['priced_usd']} 美元）" if reused_vision["priced_usd"] is not None else ""
+        vision_label += f"另复用自 {meta['reading_from']} 的前期视觉转写 {reused_vision['requests']} 次{reused_cost}。"
     hard = meta.get("hard_thinking", meta["thinking"])
     extra = f"（专审与裁决 {hard}）" if hard != meta["thinking"] else ""
     cost_label = f"按公开价约 {summary['cost_usd']} 美元" if price else "模型未定价，费用未知"
+    challenge_label = "开" if meta["challenge"] is True else ("定向" if meta["challenge"] == "auto" else "关")
     lines = [
         f"# {meta['name']}",
         "",
         f"{given['label']}，模型 {meta['model']}，推理强度 {meta['thinking']}{extra}，每条条款审核时限 {meta['seconds']} 秒，"
         f"同时 {meta.get('concurrency', '?')} 个审核代理。"
-        f"阅卷{'开' if meta.get('read') else '关'}，质证{'开' if meta['challenge'] else '关'}。",
+        f"阅卷{'开' if meta.get('read') else '关'}，质证{challenge_label}。",
         "对照的是人工判定。" if given["human"] else "参考判定是模型判定，不是人工真值：下面只是差异，不是准确率。",
         "",
         *(
@@ -968,13 +991,16 @@ def main() -> None:
     sub.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限（默认：质量优先于时间）")
     sub.add_argument("--read-seconds", type=int, default=0, help="阅卷一份文件的时限，0 为不限")
     sub.add_argument("--concurrency", type=int, default=12, help="同时工作的审核代理数，所有批次合计")
+    sub.add_argument("--batch-concurrency", type=int, default=0, help="同时排上调度台的最大批次数（0 为自动内聚预热）")
     sub.add_argument("--all", action="store_true", help="基准的全部批次")
     sub.add_argument("--resume", action="store_true", help="接着跑同名运行：已有结论的条款不再审")
     sub.add_argument("--repeat", type=int, default=1)
     sub.add_argument("--no-read", action="store_true")
     sub.add_argument("--no-transcribe", action="store_true")
     sub.add_argument("--no-focus", action="store_true")
-    sub.add_argument("--challenge", action="store_true", help="打开质证和裁决")
+    sub.add_argument("--challenge", action="store_true", help="强制全量打开质证和裁决")
+    sub.add_argument("--no-challenge", action="store_true", help="关闭一切质证（含高风险触发式定向质证）")
+    sub.add_argument("--challenge-mode", choices=("off", "auto", "all"), default="auto", help="质证策略：auto 按高风险信号定向触发（默认），all 全量质证，off 关闭")
     sub.add_argument("--image-tag", default="dev")
     sub.add_argument("--build", action="store_true", help="先重建镜像")
     sub.add_argument("--source", action="store_true", help="把工作区的 packages/auditor/src 挂进容器，免重建")

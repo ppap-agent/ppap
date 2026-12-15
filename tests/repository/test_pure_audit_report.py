@@ -189,3 +189,26 @@ def test_changed_transcription_model_invalidates_cached_observations(blind_run, 
         blind_run("resume", "first")
     with pytest.raises(SystemExit, match="视觉模型"):
         blind_run(*options, "second", "--reading-from", "first")
+
+
+def test_reused_reading_surfaces_prior_vision_usage_in_summary(tmp_path, monkeypatch):
+    summary = runpy.run_path(str(BENCH))["_summary"]
+    monkeypatch.setitem(summary.__globals__, "compared", lambda meta: {"reference": {}, "targets": {}, "label": "example", "human": False})
+    prices = tmp_path / "prices.json"
+    monkeypatch.setitem(summary.__globals__, "PRICES", prices)
+    prices.write_text(json.dumps({"models": {"vision": {"input": 2, "cached_input": 1, "output": 10}}}))
+
+    first = tmp_path / "first"
+    (first / "control").mkdir(parents=True)
+    (first / "control" / "vision-usage.jsonl").write_text(json.dumps({"model": "vision", "input_tokens": 100, "cached_tokens": 20, "output_tokens": 10, "phase": "prepare"}) + "\n")
+
+    second = tmp_path / "second"
+    second.mkdir()
+    meta = {"name": "second", "reading_from": "first", "batches": ["batch"], "model": "unpriced", "thinking": "high", "seconds": 0, "challenge": "auto"}
+    (second / "meta.json").write_text(json.dumps(meta))
+    (second / "results.jsonl").write_text("")
+
+    result, lines, _ = summary(second)
+    assert result["reused_vision_usage"] == {"from": "first", "requests": 1, "unpriced": 0, "priced_usd": 0.00028}
+    assert any("复用自 first 的前期视觉转写 1 次" in line for line in lines)
+    assert any("质证定向" in line for line in lines)

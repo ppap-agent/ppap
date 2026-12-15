@@ -322,7 +322,7 @@ def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[s
         return {"held": True, "file": item["name"]}
     _archive_attempt(work, kept)
     prompt = desk + "\n\n" + _prompt("read", file=item["name"], seconds=_told(options.read_seconds))
-    step = pi(batch, work, "read", prompt, options=options, seconds=options.read_seconds)
+    step = pi(batch, work, "read", prompt, options=options, seconds=options.read_seconds, on_answer=on_answer)
     kept.write_text(json.dumps({**step, "file": item["name"]}, ensure_ascii=False), encoding="utf-8")
     return {"held": True, "file": item["name"]} if _failed_before_reading(step) else {**step, "file": item["name"]}
 
@@ -343,24 +343,77 @@ def _freeze(batch: Path) -> None:
     (batch / SNAPSHOT).write_text("".join(read), encoding="utf-8")
 
 
-def _desk(batch: Path, files: list[dict[str, Any]], dossier: bool) -> str:
-    """What every prompt of the batch begins with: its files, their outlines and, once the reading is done, the dossier."""
+_IDENTITY_TOPIC_RE = re.compile(r"标题|表名|文件|身份|零件|图号|版本|修订|工程更改|客户|供应商|表头|结构")
+_CONFLICT_ID_TOPIC_RE = re.compile(r"零件号|图号|版本|修订|工程更改")
+_TEXT_CHARS_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
+_VISUAL_DESC_RE = re.compile(
+    r"红色|蓝色|绿色|黑色|紫色|手写|打印|电子|左上角|右上角|左下角|右下角|中部|底部|顶部|印章|图章|公章|专用章|签章|章|签名|签字|勾选|方框|圆圈|圆形|三角形|菱形|符号|图标|字样|清晰|可见"
+)
+
+
+def _format_note(note: dict[str, Any]) -> str:
+    sec = f"〔{note['section']}〕" if note.get("section") else ""
+    return f"- [{note['file']} {note['where']}]{sec} {note['topic']}：{note['fact']}"
+
+
+def _compact_outline(text: str, max_lines: int = 4) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith(("用 look ", "表格的图形", "look page "))]
+    body = lines[1:] if len(lines) > 1 else lines
+    if len(body) <= max_lines:
+        return "；".join(body)
+    return "；".join(body[:max_lines]) + f"（其余 {len(body) - max_lines} 项见 look outline）"
+
+
+def _desk_context(batch: Path, files: list[dict[str, Any]]) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]]]:
     task = Task(_workdir(batch, "desk", [{"name": item["name"], "path": item["path"], "role": "other"} for item in files]))
     task.cache, task.snapshot = batch / "cache", batch / SNAPSHOT
+    outlines = {item["name"]: _outline(task, item["name"]) for item in files}
+    notes_by_file: dict[str, list[dict[str, Any]]] = {item["name"]: [] for item in files}
+    for note in task.notes():
+        notes_by_file.setdefault(note["file"], []).append(note)
+    return outlines, notes_by_file
+
+
+def _desk(batch: Path, files: list[dict[str, Any]], dossier: bool) -> str:
+    """What every reader prompt of the batch begins with: its files and their outlines."""
+    outlines, notes_by_file = _desk_context(batch, files)
     listed = "\n".join(f"  - `{item['name']}`" for item in files)
-    outlines = "\n\n".join(f"#### `{item['name']}`\n\n```text\n{_outline(task, item['name'])}\n```" for item in files)
-    parts = [f"本批文件（跨文件条款才用得到别的文件）：\n{listed}", f"各文件的概况（就是 `look outline 文件名` 的结果，不必再跑）：\n\n{outlines}"]
+    shown_outlines = "\n\n".join(f"#### `{item['name']}`\n\n```text\n{outlines[item['name']]}\n```" for item in files)
+    parts = [f"本批文件（跨文件条款才用得到别的文件）：\n{listed}", f"各文件的概况（就是 `look outline 文件名` 的结果，不必再跑）：\n\n{shown_outlines}"]
     if dossier:
-        parts.append(_dossier(task))
+        all_notes = [note for item in files for note in notes_by_file.get(item["name"], ())]
+        parts.append("案卷是空的。" if not all_notes else "案卷（阅卷时记下的事实，出处都重新核对过；用到关键事实时仍要自己到出处看一眼）：\n" + "\n".join(_format_note(n) for n in all_notes))
     return "\n\n".join(parts)
 
 
-def _dossier(task: Task) -> str:
-    notes = task.notes()
-    if not notes:
-        return "案卷是空的。"
-    lines = [f"- [{note['file']} {note['where']}] {note['topic']}：{note['fact']}" for note in notes]
-    return "案卷（阅卷时记下的事实，出处都重新核对过；用到关键事实时仍要自己到出处看一眼）：\n" + "\n".join(lines)
+def _target_opening(files: list[dict[str, Any]], outlines: dict[str, str], notes_by_file: dict[str, list[dict[str, Any]]], target_name: str) -> str:
+    """Target-layered opening shared by every clause of ``target_name``: full target outline & dossier, compact peer index."""
+    listed = "\n".join(f"  - `{item['name']}`{'（本次要审的文件）' if item['name'] == target_name else ''}" for item in files)
+    parts = [
+        f"本批文件（跨文件条款才用得到别的文件）：\n{listed}",
+        f"本次受审文件 `{target_name}` 的完整概况（`look outline {target_name}` 的结果，不必再跑）：\n\n```text\n{outlines.get(target_name, '')}\n```",
+    ]
+    target_notes = notes_by_file.get(target_name, [])
+    if target_notes:
+        parts.append(f"本次受审文件 `{target_name}` 的案卷事实（关键事实仍要回到出处核对）：\n" + "\n".join(_format_note(n) for n in target_notes))
+    else:
+        parts.append(f"本次受审文件 `{target_name}` 在案卷中没有预先记录。")
+    peers = [item["name"] for item in files if item["name"] != target_name]
+    if peers:
+        peer_blocks = []
+        for peer in peers:
+            p_notes = notes_by_file.get(peer, [])
+            key_notes = [n for n in p_notes if _IDENTITY_TOPIC_RE.search(n["topic"]) or n.get("section") in ("表头区", "图框区", "封面")][:6]
+            if not key_notes:
+                key_notes = p_notes[:4]
+            rest_count = len(p_notes) - len(key_notes)
+            lines = [f"- `{peer}`：{_compact_outline(outlines.get(peer, ''))}"]
+            lines.extend(f"  {_format_note(n)}" for n in key_notes)
+            if rest_count > 0:
+                lines.append(f"  - （另有 {rest_count} 条细目，跨文件核对需要时用 `look notes {peer}` 查看）")
+            peer_blocks.append("\n".join(lines))
+        parts.append("同批其他文件的概况摘要与身份索引（跨文件条款按此定位关联文件；需要某份关联文件的完整概况用 `look outline 文件名`，完整案卷用 `look notes 文件名`）：\n" + "\n".join(peer_blocks))
+    return "\n\n".join(parts) + f"\n\n---\n\n要审的文件：`{target_name}`。\n\n"
 
 
 def _outline(task: Task, name: str) -> str:
@@ -377,19 +430,30 @@ def _outline(task: Task, name: str) -> str:
     return shown.getvalue().strip()
 
 
-def _confirm_seen(task: Task, verdict: dict[str, Any], limit: int = 12) -> None:
+def _bigram_overlap(needle: str, haystack: str) -> float:
+    if not needle:
+        return 1.0
+    pairs = {needle[index : index + 2] for index in range(len(needle) - 1)} or {needle}
+    return sum(1 for pair in pairs if pair in haystack) / len(pairs)
+
+
+def _confirm_seen(task: Task, verdict: dict[str, Any], limit: int = 40) -> list[str]:
     """Have the vision model transcribe what a 'seen' citation points at, and note whether it reads the same.
 
-    A second reading of the same place by another model. It marks agreement; it refuses nothing, since
-    a stamp or a signature may have no text to transcribe.
+    Returns human-readable conflict descriptions whenever both the auditor's quote and the independent
+    transcription contain substantive text that disagrees, so selective challenge can re-verify the image.
     """
     done: dict[tuple[str, str, str], str] = {}
+    conflicts: list[str] = []
+    seen_conflicts: set[tuple[str, str, str, str]] = set()
     for point in verdict["points"]:
         for item in point["evidence"]:
-            if item.get("verified") != "seen" or len(done) >= limit:
+            if item.get("verified") != "seen":
                 continue
             key = (item["file"], item["where"], item.get("clip", ""))
             if key not in done:
+                if len(done) >= limit:
+                    continue
                 try:
                     original = task.original(item["file"])
                     if item["where"].startswith("page:"):
@@ -399,42 +463,142 @@ def _confirm_seen(task: Task, verdict: dict[str, Any], limit: int = 12) -> None:
                 except (Unreadable, ValueError):
                     continue
             quote = squeeze(item["quote"])
-            pairs = {quote[index : index + 2] for index in range(len(quote) - 1)} or {quote}
-            item["transcription_agrees"] = sum(1 for pair in pairs if pair in done[key]) / len(pairs) >= 0.6
+            agrees = _bigram_overlap(quote, done[key]) >= 0.6
+            item["transcription_agrees"] = agrees
+            if not agrees:
+                q_text = "".join(_TEXT_CHARS_RE.findall(quote)).casefold()
+                t_text = "".join(_TEXT_CHARS_RE.findall(done[key].replace("□", ""))).casefold()
+                if len(q_text) >= 2 and len(t_text) >= 2:
+                    codes = [code.casefold() for code in re.findall(r"[0-9A-Za-z]{2,}", quote)]
+                    q_core = _VISUAL_DESC_RE.sub("", q_text)
+                    code_conflict = bool(codes) and any(code not in t_text for code in codes)
+                    cjk_conflict = len(q_core) >= 2 and _bigram_overlap(q_core, t_text) < 0.6 and _bigram_overlap(t_text, q_core) < 0.8
+                    if code_conflict or cjk_conflict:
+                        item["transcription_conflict"] = True
+                        ckey = (*key, q_text)
+                        if ckey not in seen_conflicts:
+                            seen_conflicts.add(ckey)
+                            clip_label = f" ({item['clip']})" if item.get("clip") else ""
+                            conflicts.append(f"{item['file']} {item['where']}{clip_label} 所见引文 {item['quote']!r} 与独立视觉转写不一致")
+    return conflicts
 
 
-def audit_clause(
-    batch: Path, number: int, target: dict[str, Any], rule: dict[str, Any], files: list[dict[str, Any]], opening: str, options: argparse.Namespace, on_answer: Callable[[], None] | None = None
+def _challenge_mode(options: argparse.Namespace) -> str:
+    if getattr(options, "no_challenge", False):
+        return "off"
+    if getattr(options, "challenge", False) is True:
+        return "all"
+    mode = getattr(options, "challenge_mode", None)
+    return mode if mode in ("off", "auto", "all") else "off"
+
+
+def _clause_intrinsic_risks(verdict: dict[str, Any] | None, target_notes: list[dict[str, Any]], visual_conflicts: list[str]) -> list[str]:
+    if not verdict:
+        return []
+    risks: list[str] = []
+    if visual_conflicts:
+        risks.append("视觉所见引文与独立转写存在文字差异：" + "；".join(visual_conflicts[:3]))
+    for point in verdict.get("points", ()):
+        if point.get("result") == "unmet" and point.get("basis") == "absence":
+            searched_files = {s["file"] for s in point.get("searched", ())}
+            if point.get("scope") == "batch" or len(searched_files) > 1:
+                risks.append(f"要点「{point['need'][:24]}」基于跨文件或全批缺失（absence）判不通过，需独立复核候选原件身份与覆盖")
+                break
+    if verdict["status"] in ("PASS", "NA") and target_notes:
+        by_topic: dict[str, set[str]] = {}
+        for note in target_notes:
+            if _CONFLICT_ID_TOPIC_RE.search(note["topic"]):
+                key = squeeze(note["topic"]).casefold()
+                val = squeeze(note.get("quote") or note.get("fact") or "").casefold()
+                if val:
+                    by_topic.setdefault(key, set()).add(val)
+        multi = [topic for topic, vals in by_topic.items() if len(vals) >= 2]
+        if multi:
+            risks.append(f"案卷记录本文件存在多组不同标识值（{'、'.join(multi[:3])}），需核实 {verdict['status']} 所依据的对象与范围是否无偏")
+    return risks
+
+
+def _detect_target_risks(target_notes: list[dict[str, Any]], states: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+    risks: dict[str, list[str]] = {}
+    for clause, state in states.items():
+        first = state.get("first")
+        if first:
+            found = _clause_intrinsic_risks(first, target_notes, state.get("visual_conflicts", []))
+            if found:
+                risks[clause] = found
+
+    # Reconcile premises and concrete cell/location observations across sibling clauses of the same target.
+    premise_by_topic: dict[str, dict[str, set[str]]] = {}
+    coord_outcomes: dict[tuple[str, str], dict[str, set[str]]] = {}
+    identity_unknown_clauses: list[str] = []
+    for clause, state in states.items():
+        first = state.get("first")
+        if not first:
+            continue
+        for prem in first.get("premises", ()):
+            t_key = squeeze(prem["topic"]).casefold()
+            v_key = squeeze(prem["value"]).casefold()
+            premise_by_topic.setdefault(t_key, {}).setdefault(v_key, set()).add(clause)
+        for point in first.get("points", ()):
+            res = point.get("result", "")
+            if res == "unknown" and _CONFLICT_ID_TOPIC_RE.search(f"{point.get('need', '')} {point.get('why', '')}"):
+                identity_unknown_clauses.append(clause)
+            for item in point.get("evidence", ()):
+                where = item.get("where", "")
+                if ("!" in where and ":" not in where) or where.startswith(("paragraph:", "table:", "image:")):
+                    coord_outcomes.setdefault((item["file"], where), {}).setdefault(res, set()).add(clause)
+
+    for topic, values in premise_by_topic.items():
+        if len(values) >= 2:
+            involved = sorted({c for cs in values.values() for c in cs})
+            for clause in involved:
+                risks.setdefault(clause, []).append(f"同文件兄弟条款（{'、'.join(involved[:4])}）在前提「{topic}」上取值不一致")
+
+    for (fname, where), by_res in coord_outcomes.items():
+        if "met" in by_res and ("unmet" in by_res or "unknown" in by_res):
+            involved = sorted({c for cs in by_res.values() for c in cs})
+            for clause in involved:
+                risks.setdefault(clause, []).append(f"同文件兄弟条款在原件同一位置 {fname} {where} 上给出了相反核对结果")
+
+    if identity_unknown_clauses:
+        flagged_by = "、".join(identity_unknown_clauses[:3])
+        for clause, state in states.items():
+            first = state.get("first")
+            if first and first["status"] in ("PASS", "NA") and clause not in identity_unknown_clauses:
+                risks.setdefault(clause, []).append(f"同文件兄弟条款（{flagged_by}）报告文件标识/版本前提无法唯一确定，需复核本条 {first['status']} 的身份前提")
+
+    return risks
+
+
+def _first_pass_clause(
+    batch: Path,
+    number: int,
+    target: dict[str, Any],
+    rule: dict[str, Any],
+    files: list[dict[str, Any]],
+    opening: str,
+    options: argparse.Namespace,
+    on_answer: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """One clause of one target through the workflow. Never raises: a failed step leaves the clause without a verdict.
-
-    ``opening`` is what every prompt about this target begins with; ``on_answer`` is told when the
-    first sitting's first answer is back, that is, when the model has computed that beginning."""
     started = time.monotonic()
     clause = rule["id"]
     listed = [{"name": item["name"], "path": item["path"], "role": "target" if item["name"] == target["name"] else "other"} for item in files]
     work = _workdir(batch, f"audits/{number:02d}/{re.sub(r'[^0-9A-Za-z]+', '-', clause)}", listed, clause)
     kept = work / "result.json"
-    # Each result includes earlier attempts' usage. If an attempt was interrupted, the
-    # latest completed attempt still holds the running totals.
     latest = kept if kept.is_file() else max(work.glob("attempt-*/result.json"), default=None)
     previous = dict(json.loads(latest.read_text(encoding="utf-8"))) if latest else {}
     if previous and not previous["row"].get("unaudited"):
-        return previous
+        return {"settled": previous}
     if held(batch):
-        # Not started, so nothing is kept: the next sitting of this run takes it up.
         return {"held": True}
     _archive_attempt(work, kept)
     task = Task(work)
     task.cache = batch / "cache"
-    # Clauses refer to one another: the document's whole set is at hand, so nobody goes looking for it elsewhere.
     (work / "clauses.json").write_text(json.dumps(target["rules"], ensure_ascii=False, indent=1), encoding="utf-8")
     brief = {"clause": clause, "category": rule.get("category") or "", "rule": rule["rule_to_check"]}
     steps: list[dict[str, Any]] = []
 
     def sit(phase: str, prompt: str, *, carry_on: bool = False) -> None:
-        """One sitting. Out of time without a verdict, the same auditor closes on what it read:
-        most of a sitting is reading, and a fresh auditor would read it all again."""
         nonlocal on_answer
         session = "audit" if carry_on else phase
         answers = ("audit", phase) if carry_on else (phase,)
@@ -443,46 +607,28 @@ def audit_clause(
         if steps[-1]["timed_out"] and clause not in task.recorded():
             steps.append(pi(batch, work, phase, _prompt("close", clause=clause), options=options, seconds=CLOSE, closing=True, session=session, answers_for=answers))
 
+    failed = False
+    first = None
+    visual_conflicts: list[str] = []
     try:
         sit("audit", opening + _prompt("audit", **brief, seconds=_told(options.seconds)))
-        # Still no verdict: the same auditor carries on, with all it has read before it.
         if clause not in task.recorded() and not options.no_focus:
             seconds = _told(options.seconds)
             early = seconds // 2 if seconds else None
             if any((work / "logs" / "session-audit").glob("*.jsonl")):
                 sit("focus", _prompt("focus", clause=clause, seconds=seconds, early=early), carry_on=True)
             else:
-                # The first sitting left no session to carry on (it never started): this one starts from the beginning.
                 sit("focus", opening + _prompt("audit", **brief, seconds=seconds) + "\n\n" + _prompt("focus", clause=clause, seconds=seconds, early=early))
         first = task.recorded().get(clause)
-        disputed = False
-        if first and options.challenge:
-            budget = max(180, options.seconds * 2 // 3) if options.seconds else 0
-            verdict = json.dumps(first, ensure_ascii=False, indent=1)
-            steps.append(pi(batch, work, "challenge", opening + _prompt("challenge", **brief, verdict=verdict, seconds=_told(budget)), options=options, seconds=budget))
-            second = task.recorded().get(clause)
-            # A changed status is a dispute between two auditors: a third settles it on the originals.
-            if second and second.get("phase") == "challenge" and second["status"] != first["status"]:
-                disputed = True
-                steps.append(
-                    pi(
-                        batch,
-                        work,
-                        "arbitrate",
-                        opening + _prompt("arbitrate", **brief, first=verdict, second=json.dumps(second, ensure_ascii=False, indent=1), seconds=_told(options.seconds)),
-                        options=options,
-                        seconds=options.seconds,
-                    )
-                )
-        final = task.recorded().get(clause)
-        if final:
+        if first:
             try:
-                _confirm_seen(task, final)
+                visual_conflicts = _confirm_seen(task, first)
             except Exception:
-                # A confirmation is an extra reading; the verdict stands without it.
-                pass
+                visual_conflicts = []
+    except KeyboardInterrupt:
+        raise
     except Exception as error:
-        first, final, disputed = None, None, False
+        failed = True
         steps.append(
             {
                 "phase": "failed",
@@ -496,26 +642,113 @@ def audit_clause(
                 "output_tokens": 0,
             }
         )
+    return {
+        "batch": batch,
+        "clause": clause,
+        "work": work,
+        "kept": kept,
+        "previous": previous,
+        "task": task,
+        "brief": brief,
+        "steps": steps,
+        "first": first,
+        "visual_conflicts": visual_conflicts,
+        "failed": failed,
+        "disputed": False,
+        "started": started,
+    }
+
+
+def _run_challenge_clause(
+    state: dict[str, Any],
+    opening: str,
+    options: argparse.Namespace,
+    triggers: list[str],
+    on_answer: Callable[[], None] | None = None,
+) -> None:
+    if state.get("failed") or not state.get("first") or held(state["batch"]):
+        return
+    batch, work, task, brief, clause, first = state["batch"], state["work"], state["task"], state["brief"], state["clause"], state["first"]
+    steps: list[dict[str, Any]] = state["steps"]
+    try:
+        budget = max(180, options.seconds * 2 // 3) if options.seconds else 0
+        verdict = json.dumps(first, ensure_ascii=False, indent=1)
+        risk_note = ("\n<触发质证的风险信号>\n" + "\n".join(f"- {item}" for item in triggers) + "\n</触发质证的风险信号>\n") if triggers else ""
+        steps.append(
+            pi(batch, work, "challenge", opening + _prompt("challenge", **brief, verdict=verdict, risk_note=risk_note, seconds=_told(budget)), options=options, seconds=budget, on_answer=on_answer)
+        )
+        second = task.recorded().get(clause)
+        if second and second.get("phase") == "challenge" and second["status"] != first["status"]:
+            state["disputed"] = True
+            steps.append(
+                pi(
+                    batch,
+                    work,
+                    "arbitrate",
+                    opening + _prompt("arbitrate", **brief, first=verdict, second=json.dumps(second, ensure_ascii=False, indent=1), seconds=_told(options.seconds)),
+                    options=options,
+                    seconds=options.seconds,
+                )
+            )
+    except KeyboardInterrupt:
+        raise
+    except Exception as error:
+        state["failed"] = True
+        steps.append(
+            {
+                "phase": "failed",
+                "error": f"{type(error).__name__}: {error}"[:300],
+                "seconds": 0,
+                "timed_out": False,
+                "requests": 0,
+                "tool_calls": 0,
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "output_tokens": 0,
+            }
+        )
+
+
+def _finalize_clause(state: dict[str, Any], *, should_challenge: bool, triggers: list[str]) -> dict[str, Any]:
+    if "settled" in state:
+        return state["settled"]
+    if state.get("held"):
+        return {"held": True}
+    clause, work, kept, previous, task = state["clause"], state["work"], state["kept"], state["previous"], state["task"]
+    first = None if state["failed"] else state["first"]
+    final = None if state["failed"] else task.recorded().get(clause)
+    disputed = False if state["failed"] else state["disputed"]
+    if final and final is not first:
+        try:
+            _confirm_seen(task, final)
+        except Exception:
+            pass
+    elif final and first and final["status"] == first["status"] and final.get("phase") == first.get("phase"):
+        # Preserve transcription_agrees already computed on first.
+        final = first
     upheld = task.upheld()
     row: dict[str, Any] = {"clause": clause}
     if final is None:
         row.update(status="UNABLE", reason="审核代理没有提交有效结论。", points=[], unaudited=True)
     else:
         row.update(status=final["status"], reason=final["reason"], points=[task.exchange_point(point) for point in final["points"]], settled_by=final.get("phase"))
+        if final.get("premises"):
+            row["premises"] = final["premises"]
     if first:
         row["first_status"] = first["status"]
-        if options.challenge:
-            # Whether the second auditor reached a decision before its time ran out.
+        if should_challenge:
             row["challenged"] = clause in upheld or final is not None and final.get("phase") in ("challenge", "arbitrate")
+            if triggers:
+                row["challenge_triggers"] = triggers
     if clause in upheld:
         row["upheld"] = upheld[clause]
     if disputed:
         row["disputed"] = True
-    row["seconds"] = previous.get("row", {}).get("seconds", 0) + round(time.monotonic() - started)
+    row["seconds"] = previous.get("row", {}).get("seconds", 0) + round(time.monotonic() - state["started"])
     seen = work / ".audit" / "seen.jsonl"
     result = {
         "row": row,
-        "steps": [*previous.get("steps", []), *({**step, "clause": clause} for step in steps)],
+        "steps": [*previous.get("steps", []), *({**step, "clause": clause} for step in state["steps"])],
         "refused": previous.get("refused", 0) + task.refused(),
         "looks": previous.get("looks", 0) + len(_jsonl(seen)),
     }
@@ -523,6 +756,21 @@ def audit_clause(
     part.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     part.replace(kept)
     return result
+
+
+def audit_clause(
+    batch: Path, number: int, target: dict[str, Any], rule: dict[str, Any], files: list[dict[str, Any]], opening: str, options: argparse.Namespace, on_answer: Callable[[], None] | None = None
+) -> dict[str, Any]:
+    """One clause of one target through the workflow. Never raises: a failed step leaves the clause without a verdict."""
+    state = _first_pass_clause(batch, number, target, rule, files, opening, options, on_answer)
+    if "settled" in state or state.get("held"):
+        return state.get("settled", state)
+    mode = _challenge_mode(options)
+    triggers = _clause_intrinsic_risks(state.get("first"), [], state.get("visual_conflicts", [])) if mode == "auto" else []
+    should_challenge = bool(state.get("first")) and (mode == "all" or (mode == "auto" and bool(triggers)))
+    if should_challenge:
+        _run_challenge_clause(state, opening, options, triggers)
+    return _finalize_clause(state, should_challenge=should_challenge, triggers=triggers)
 
 
 class Desk:
@@ -654,31 +902,50 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk, conversion
     readers: list[dict[str, Any]] = []
     if not options.no_read:
         before = _desk(batch, files, dossier=False)
-        reads: list[Future[Any]] = []
+        ordered_reads: dict[int, Future[Any] | dict[str, Any]] = {}
+        pending_numbers: list[int] = []
+        pending_calls: list[Callable[[Callable[[], None]], Any]] = []
         for number, item in enumerate(files, 1):
             kept = batch / f"read/{number:02d}/step.json"
             step = json.loads(kept.read_text(encoding="utf-8")) if kept.is_file() else None
             if step and not _failed_before_reading(step):
                 # Read already (an earlier sitting, or taken over from another run): nothing to wait a turn for.
-                reads.append(Future())
-                reads[-1].set_result(step)
+                ordered_reads[number] = step
             else:
-                reads += desk.submit([partial(read_file, batch, number, item, files, before, options)])
-        readers = [future.result() for future in reads]
+                pending_numbers.append(number)
+                pending_calls.append(partial(read_file, batch, number, item, files, before, options))
+        if pending_calls:
+            for number, future in zip(pending_numbers, desk.submit(pending_calls), strict=True):
+                ordered_reads[number] = future
+        readers = [entry.result() if isinstance(entry, Future) else entry for number in range(1, len(files) + 1) for entry in (ordered_reads[number],)]
     reading = round(time.monotonic() - reading_started)
     auditing_started = time.monotonic()
     done: dict[tuple[int, str], dict[str, Any]] = {}
     if not any(part.get("held") for part in readers):
         _freeze(batch)
-        shared = _desk(batch, files, dossier=True)
-        futures: dict[tuple[int, str], Future[Any]] = {}
+        outlines, notes_by_file = _desk_context(batch, files)
+        mode = _challenge_mode(options)
+        target_batches: list[tuple[int, dict[str, Any], str, list[dict[str, Any]], dict[str, Future[Any]]]] = []
         for number, target in enumerate(targets, 1):
-            opening = f"{shared}\n\n---\n\n要审的文件：`{target['name']}`。\n\n"
+            opening = _target_opening(files, outlines, notes_by_file, target["name"])
             # The hardest-looking clause leads, so the long ones are not all left for the end.
             rules = sorted(target["rules"]["rules"], key=lambda rule: -len(rule["rule_to_check"]))
-            calls = [partial(audit_clause, batch, number, target, rule, files, opening, options) for rule in rules]
-            futures.update({(number, rule["id"]): future for rule, future in zip(rules, desk.submit(calls), strict=True)})
-        done = {key: future.result() for key, future in futures.items()}
+            calls = [partial(_first_pass_clause, batch, number, target, rule, files, opening, options) for rule in rules]
+            first_futures = {rule["id"]: future for rule, future in zip(rules, desk.submit(calls), strict=True)}
+            target_batches.append((number, target, opening, rules, first_futures))
+        for number, target, opening, rules, first_futures in target_batches:
+            states = {clause: future.result() for clause, future in first_futures.items()}
+            active_states = {clause: st for clause, st in states.items() if "settled" not in st and not st.get("held")}
+            risks = _detect_target_risks(notes_by_file.get(target["name"], []), active_states) if mode == "auto" else {}
+            to_challenge = [clause for clause, st in active_states.items() if st.get("first") and (mode == "all" or (mode == "auto" and bool(risks.get(clause))))]
+            if to_challenge:
+                challenge_calls = [partial(_run_challenge_clause, active_states[clause], opening, options, risks.get(clause, [])) for clause in to_challenge]
+                for future in desk.submit(challenge_calls):
+                    future.result()
+            challenged_set = set(to_challenge)
+            for rule in rules:
+                cid = rule["id"]
+                done[(number, cid)] = _finalize_clause(states[cid], should_challenge=cid in challenged_set, triggers=risks.get(cid, []))
     auditing = round(time.monotonic() - auditing_started)
     waiting = sum(1 for part in [*readers, *done.values()] if part.get("held"))
     if waiting or len(done) < sum(len(target["rules"]["rules"]) for target in targets):
@@ -716,17 +983,23 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk, conversion
 
 def audit_batches(batches: list[Path], options: argparse.Namespace) -> list[dict[str, Any]]:
     """Every batch draws on the same desk, so the number of auditors at work is one limit for the whole run."""
-    options.instructions = standing_instructions()
+    created_instructions = not getattr(options, "instructions", None)
+    if created_instructions:
+        options.instructions = standing_instructions()
     desk = Desk(options.concurrency, record=batches[0].parent / CONCURRENCY if batches else None)
     # Each sitting tells the desk when the model service strains (see ``pi``).
     options.desk = desk
+    default_active = 1 if options.concurrency <= 4 else 2
+    batch_workers = min(max(1, len(batches)), max(1, int(getattr(options, "batch_concurrency", None) or default_active)))
     try:
-        # Limits apply to the whole run, independent of how many batches and files it contains.
-        with ThreadPoolExecutor(4) as conversions, ThreadPoolExecutor(8) as vision, ThreadPoolExecutor(len(batches)) as batchwise:
+        # Keep active concurrent batches bounded so one batch's shared prompt prefix warms and stays hot on the desk.
+        with ThreadPoolExecutor(4) as conversions, ThreadPoolExecutor(8) as vision, ThreadPoolExecutor(batch_workers) as batchwise:
             run_batch = partial(audit_batch, options=options, desk=desk, conversions=conversions, vision=None if options.no_transcribe else vision)
             return list(batchwise.map(run_batch, batches))
     finally:
         desk.close()
+        if created_instructions and getattr(options, "instructions", None):
+            Path(options.instructions).unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -736,17 +1009,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限；专审、裁决同此，质证为三分之二（至少 180）")
     parser.add_argument("--read-seconds", type=int, default=0, help="阅卷一份文件的时限，0 为不限")
     parser.add_argument("--concurrency", type=int, default=12, help="同时工作的审核代理数，所有批次合计")
+    parser.add_argument("--batch-concurrency", type=int, default=0, help="同时排上调度台的最大批次数（0 为自动按 1–2 个批次内聚预热缓存）")
     parser.add_argument("--no-read", action="store_true")
     parser.add_argument("--no-focus", action="store_true")
-    parser.add_argument("--challenge", action="store_true", help="每条结论再由第二个审核代理质证，改判的交第三个裁决")
+    parser.add_argument("--challenge", action="store_true", help="强制每条结论再由第二个审核代理质证，改判的交第三个裁决")
+    parser.add_argument("--no-challenge", action="store_true", help="关闭一切质证（含高风险触发式定向质证）")
+    parser.add_argument("--challenge-mode", choices=("off", "auto", "all"), default="auto", help="质证策略：auto 按高风险信号定向触发（默认），all 全量质证，off 关闭")
     parser.add_argument("--no-transcribe", action="store_true", help="准备阶段不预先转写扫描页和图片")
     options = parser.parse_args(argv)
     options.model, options.thinking = coding_settings(os.environ)
+    resolved = [batch.resolve() for batch in options.batch]
+    if resolved and not os.environ.get("AUDIT_VISION_USAGE"):
+        os.environ["AUDIT_VISION_USAGE"] = str((resolved[0] if len(resolved) == 1 else resolved[0].parent) / "vision-usage.jsonl")
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="pi-agent-") as home:
         prepare_pi(Path(home))
         options.pi_home = home
-        outcomes = audit_batches([batch.resolve() for batch in options.batch], options)
+        outcomes = audit_batches(resolved, options)
     counts: dict[str, int] = {}
     for outcome in outcomes:
         for target in outcome["targets"]:

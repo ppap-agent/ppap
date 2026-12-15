@@ -28,6 +28,7 @@ import zipfile
 from collections.abc import Iterator
 from concurrent.futures import Executor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from functools import cached_property, lru_cache
@@ -136,6 +137,10 @@ class Sheet:
     hidden: bool = False
     comments: dict[tuple[int, int], str] = field(default_factory=dict)
     rich_cells: frozenset[tuple[int, int]] = frozenset()
+    row_outline: dict[int, int] = field(default_factory=dict)
+    indents: dict[tuple[int, int], int] = field(default_factory=dict)
+    freeze_panes: str | None = None
+    print_titles: str | None = None
 
     def occupied(self, anchor: tuple[int, int]) -> bool:
         return anchor in self.values or anchor in self.formulas or anchor in self.rich_cells
@@ -203,15 +208,42 @@ def _xlsx_sheets(path: Path) -> list[Sheet]:
     sheets = []
     for sheet in cached.worksheets:
         # _cells holds only the cells the file stores, so a sheet formatted to a million rows stays cheap.
-        values, comments = {}, {}
+        raw_sheet = raw[sheet.title]
+        values, comments, indents = {}, {}, {}
         for key, cell in sheet._cells.items():
-            if cell.value not in (None, ""):
+            has_value = cell.value not in (None, "")
+            if has_value:
                 values[key] = cell.value
             if cell.comment and cell.comment.text:
                 comments[key] = cell.comment.text
-        formulas = {key: str(getattr(cell.value, "text", cell.value)) for key, cell in raw[sheet.title]._cells.items() if cell.data_type == "f" and key not in values}
+            raw_cell = raw_sheet._cells.get(key)
+            if (has_value or (raw_cell is not None and raw_cell.data_type == "f")) and cell.alignment:
+                indent = int(getattr(cell.alignment, "indent", 0) or 0)
+                if indent > 0:
+                    indents[key] = indent
+        formulas = {key: str(getattr(cell.value, "text", cell.value)) for key, cell in raw_sheet._cells.items() if cell.data_type == "f" and key not in values}
         merged = [(area.min_row, area.min_col, area.max_row, area.max_col) for area in sheet.merged_cells.ranges]
-        sheets.append(Sheet(sheet.title, values, merged, formulas, sheet.sheet_state != "visible", comments))
+        row_outline = {
+            int(row_idx): level
+            for row_idx, dim in sheet.row_dimensions.items()
+            if isinstance(row_idx, int) and (level := int(getattr(dim, "outline_level", 0) or getattr(dim, "outlineLevel", 0) or 0)) > 0
+        }
+        freeze_panes = str(sheet.freeze_panes) if sheet.freeze_panes else None
+        print_titles = ",".join(part for part in (sheet.print_title_rows, sheet.print_title_cols) if part) or None
+        sheets.append(
+            Sheet(
+                sheet.title,
+                values,
+                merged,
+                formulas,
+                sheet.sheet_state != "visible",
+                comments,
+                row_outline=row_outline,
+                indents=indents,
+                freeze_panes=freeze_panes,
+                print_titles=print_titles,
+            )
+        )
     _separate_rich_values(path, sheets)
     return sheets
 
@@ -224,9 +256,12 @@ def _xls_sheets(path: Path) -> list[Sheet]:
     except Exception:
         # Some files only open without formatting; merged areas are then unknown.
         book = xlrd.open_workbook(str(path))
+    has_formats = bool(getattr(book, "formatting_info", False))
+    xf_list = getattr(book, "xf_list", [])
     sheets = []
     for sheet in book.sheets():
         values: dict[tuple[int, int], Any] = {}
+        indents: dict[tuple[int, int], int] = {}
         for row in range(sheet.nrows):
             for column in range(sheet.ncols):
                 cell = sheet.cell(row, column)
@@ -243,9 +278,31 @@ def _xls_sheets(path: Path) -> list[Sheet]:
                 elif cell.ctype == 5:
                     value = f"#错误({value})"
                 values[(row + 1, column + 1)] = value
+                if has_formats and cell.xf_index is not None and 0 <= cell.xf_index < len(xf_list):
+                    indent = int(getattr(getattr(xf_list[cell.xf_index], "alignment", None), "indent_level", 0) or 0)
+                    if indent > 0:
+                        indents[(row + 1, column + 1)] = indent
         merged = [(r1 + 1, c1 + 1, r2, c2) for r1, r2, c1, c2 in getattr(sheet, "merged_cells", [])]
         comments = {(r + 1, c + 1): note.text for (r, c), note in sheet.cell_note_map.items() if note.text}
-        sheets.append(Sheet(sheet.name, values, merged, hidden=bool(getattr(sheet, "visibility", 0)), comments=comments))
+        row_outline = {int(row_idx) + 1: level for row_idx, info in getattr(sheet, "rowinfo_map", {}).items() if (level := int(getattr(info, "outline_level", 0) or 0)) > 0}
+        freeze_panes = None
+        if getattr(sheet, "panes_are_frozen", 0):
+            r_split = int(getattr(sheet, "horz_split_pos", 0) or 0)
+            c_split = int(getattr(sheet, "vert_split_pos", 0) or 0)
+            if r_split or c_split:
+                freeze_panes = cell_name(r_split + 1, c_split + 1)
+        sheets.append(
+            Sheet(
+                sheet.name,
+                values,
+                merged,
+                hidden=bool(getattr(sheet, "visibility", 0)),
+                comments=comments,
+                row_outline=row_outline,
+                indents=indents,
+                freeze_panes=freeze_panes,
+            )
+        )
     return sheets
 
 
@@ -348,8 +405,28 @@ def _relationships(archive: zipfile.ZipFile, part: str) -> dict[str, tuple[str, 
     return found
 
 
+def _anchor_cells(anchor: ET.Element) -> tuple[str | None, str | None]:
+    start = anchor.find(f"{_XDR}from")
+    if start is None:
+        return None, None
+    r1 = int(start.findtext(f"{_XDR}row", "0") or 0) + 1
+    c1 = int(start.findtext(f"{_XDR}col", "0") or 0) + 1
+    at = cell_name(r1, c1)
+    end = anchor.find(f"{_XDR}to")
+    if end is None:
+        return at, at
+    r2 = int(end.findtext(f"{_XDR}row", "0") or 0) + 1
+    if r2 > r1 and int(end.findtext(f"{_XDR}rowOff", "0") or 0) == 0:
+        r2 -= 1
+    c2 = int(end.findtext(f"{_XDR}col", "0") or 0) + 1
+    if c2 > c1 and int(end.findtext(f"{_XDR}colOff", "0") or 0) == 0:
+        c2 -= 1
+    r2, c2 = max(r1, r2), max(c1, c2)
+    return at, (f"{at}:{cell_name(r2, c2)}" if (r2, c2) != (r1, c1) else at)
+
+
 def _workbook_drawings(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Pictures and drawn shapes of a workbook, with the sheet and cell each is anchored to."""
+    """Pictures and drawn shapes of a workbook, with the sheet, anchor cell and covered cell range."""
     pictures: list[dict[str, Any]] = []
     shapes: list[dict[str, Any]] = []
     with zipfile.ZipFile(path) as archive:
@@ -363,25 +440,47 @@ def _workbook_drawings(path: Path) -> tuple[list[dict[str, Any]], list[dict[str,
             if part not in names:
                 continue
             for kind, drawing in _relationships(archive, part).values():
-                if kind != "drawing" or drawing not in names:
+                if drawing not in names:
                     continue
-                media = _relationships(archive, drawing)
-                for anchor in ET.fromstring(archive.read(drawing)):
-                    start = anchor.find(f"{_XDR}from")
-                    at = cell_name(int(start.findtext(f"{_XDR}row", "0")) + 1, int(start.findtext(f"{_XDR}col", "0")) + 1) if start is not None else None
-                    for blip in anchor.iter(f"{_A}blip"):
-                        _type, target = media.get(blip.get(f"{_R}embed", ""), ("", ""))
-                        if target:
-                            seen.add(target)
-                            pictures.append({"name": target, "sheet": sheet.get("name"), "cell": at})
-                    text = "".join(node.text or "" for node in anchor.iter(f"{_A}t")).strip()
-                    if anchor.find(f"{_XDR}cxnSp") is not None:
-                        shapes.append({"sheet": sheet.get("name"), "cell": at, "kind": "连线"})
-                    elif anchor.find(f"{_XDR}sp") is not None or anchor.find(f"{_XDR}grpSp") is not None:
-                        preset = next((geometry.get("prst") for geometry in anchor.iter(f"{_A}prstGeom")), None)
-                        shapes.append({"sheet": sheet.get("name"), "cell": at, "kind": "图形", "shape": preset, "text": text})
+                if kind == "drawing":
+                    media = _relationships(archive, drawing)
+                    for anchor in ET.fromstring(archive.read(drawing)):
+                        at, span = _anchor_cells(anchor)
+                        for blip in anchor.iter(f"{_A}blip"):
+                            _type, target = media.get(blip.get(f"{_R}embed", ""), ("", ""))
+                            if target:
+                                seen.add(target)
+                                pictures.append({"name": target, "sheet": sheet.get("name"), "cell": at, "range": span})
+                        text = "".join(node.text or "" for node in anchor.iter(f"{_A}t")).strip()
+                        if anchor.find(f"{_XDR}cxnSp") is not None:
+                            shapes.append({"sheet": sheet.get("name"), "cell": at, "range": span, "kind": "连线"})
+                        elif anchor.find(f"{_XDR}sp") is not None or anchor.find(f"{_XDR}grpSp") is not None:
+                            preset = next((geometry.get("prst") for geometry in anchor.iter(f"{_A}prstGeom")), None)
+                            shapes.append({"sheet": sheet.get("name"), "cell": at, "range": span, "kind": "图形", "shape": preset, "text": text})
+                elif kind == "vmlDrawing":
+                    media = _relationships(archive, drawing)
+                    vml = archive.read(drawing).decode("utf-8", errors="ignore")
+                    for _attrs, body in _VML_SHAPE.findall(vml):
+                        rel = re.search(r'(?:o:relid|r:id)\s*=\s*"([^"]+)"', body)
+                        if not rel:
+                            continue
+                        _type, target = media.get(rel.group(1), ("", ""))
+                        if not target:
+                            continue
+                        seen.add(target)
+                        at = span = None
+                        if anchored := re.search(r"<x:Anchor>\s*([0-9,\s]+)\s*</x:Anchor>", body):
+                            nums = [int(x) for x in anchored.group(1).split(",") if x.strip().isdigit()]
+                            if len(nums) == 8:
+                                c1, _dx1, r1, _dy1, c2, dx2, r2, dy2 = nums
+                                r1_1, c1_1 = r1 + 1, c1 + 1
+                                r2_1 = max(r1_1, r2 + 1 - (1 if r2 > r1 and dy2 == 0 else 0))
+                                c2_1 = max(c1_1, c2 + 1 - (1 if c2 > c1 and dx2 == 0 else 0))
+                                at = cell_name(r1_1, c1_1)
+                                span = f"{at}:{cell_name(r2_1, c2_1)}" if (r2_1, c2_1) != (r1_1, c1_1) else at
+                        pictures.append({"name": target, "sheet": sheet.get("name"), "cell": at, "range": span})
         # Pictures no drawing anchors (headers, cell pictures, objects): present, place unknown.
-        pictures += [{"name": name, "sheet": None, "cell": None} for name in names if "/media/" in name and not name.endswith("/") and name not in seen]
+        pictures += [{"name": name, "sheet": None, "cell": None, "range": None} for name in names if "/media/" in name and not name.endswith("/") and name not in seen]
     return pictures, shapes
 
 
@@ -458,6 +557,8 @@ def _workbook_controls(path: Path) -> list[dict[str, Any]]:
 
 # MuPDF shares native state within a process. Keep opening, reading and closing in the same critical section.
 _pdf_lock = threading.Lock()
+_VISION_USAGE_LOCK = threading.Lock()
+_VISION_PHASE: ContextVar[str] = ContextVar("vision_phase", default="")
 
 
 @contextmanager
@@ -466,6 +567,154 @@ def _pdf(path: Path) -> Iterator[Any]:
 
     with _pdf_lock, fitz.open(path) as document:
         yield document
+
+
+def _recover_open_pdf_tables(leaf: Any, existing_bboxes: list[tuple[float, float, float, float]]) -> list[dict[str, Any]]:
+    """Recover ruled PDF tables with open outer borders or horizontal-rule-only bands that default find_tables skips."""
+    import fitz
+
+    def inside_existing(x0: float, y0: float, x1: float, y1: float) -> bool:
+        return any(x0 >= bx0 - 4 and x1 <= bx1 + 4 and y0 >= by0 - 4 and y1 <= by1 + 4 for bx0, by0, bx1, by1 in existing_bboxes)
+
+    def overlaps_existing(bbox: tuple[float, float, float, float]) -> bool:
+        x0, y0, x1, y1 = bbox
+        area = max(1.0, (x1 - x0) * (y1 - y0))
+        for bx0, by0, bx1, by1 in existing_bboxes:
+            ix = max(0.0, min(x1, bx1) - max(x0, bx0))
+            iy = max(0.0, min(y1, by1) - max(y0, by0))
+            if ix * iy >= 0.3 * area:
+                return True
+        return False
+
+    horiz_raw: list[tuple[float, float, float]] = []
+    vert_raw: list[tuple[float, float, float]] = []
+    for drawing in leaf.get_drawings():
+        for item in drawing.get("items", ()):
+            op = item[0]
+            if op == "l":
+                p1, p2 = item[1], item[2]
+                if abs(p1.y - p2.y) <= 1.5 and abs(p2.x - p1.x) >= 24:
+                    y, x0, x1 = (p1.y + p2.y) / 2, min(p1.x, p2.x), max(p1.x, p2.x)
+                    if not inside_existing(x0, y, x1, y):
+                        horiz_raw.append((y, x0, x1))
+                elif abs(p1.x - p2.x) <= 1.5 and abs(p2.y - p1.y) >= 16:
+                    x, y0, y1 = (p1.x + p2.x) / 2, min(p1.y, p2.y), max(p1.y, p2.y)
+                    if not inside_existing(x, y0, x, y1):
+                        vert_raw.append((x, y0, y1))
+            elif op == "re":
+                rect = item[1]
+                if rect.width >= 24 and rect.height <= 2.5:
+                    y = (rect.y0 + rect.y1) / 2
+                    if not inside_existing(rect.x0, y, rect.x1, y):
+                        horiz_raw.append((y, rect.x0, rect.x1))
+                elif rect.height >= 16 and rect.width <= 2.5:
+                    x = (rect.x0 + rect.x1) / 2
+                    if not inside_existing(x, rect.y0, x, rect.y1):
+                        vert_raw.append((x, rect.y0, rect.y1))
+                elif rect.width >= 40 and 10 <= rect.height <= 90:
+                    for y in (rect.y0, rect.y1):
+                        if not inside_existing(rect.x0, y, rect.x1, y):
+                            horiz_raw.append((y, rect.x0, rect.x1))
+    if not horiz_raw:
+        return []
+    horiz_raw.sort(key=lambda seg: (seg[0], seg[1]))
+    horiz: list[tuple[float, float, float]] = []
+    for y, x0, x1 in horiz_raw:
+        if horiz and abs(y - horiz[-1][0]) <= 3.0 and x0 <= horiz[-1][2] + 12 and x1 >= horiz[-1][1] - 12:
+            py, px0, px1 = horiz[-1]
+            horiz[-1] = ((py + y) / 2, min(px0, x0), max(px1, x1))
+        else:
+            horiz.append((y, x0, x1))
+    bands: list[list[tuple[float, float, float]]] = []
+    for seg in horiz:
+        if not bands:
+            bands.append([seg])
+            continue
+        py, px0, px1 = bands[-1][-1]
+        y, x0, x1 = seg
+        overlap = max(0.0, min(px1, x1) - max(px0, x0)) / max(1.0, min(px1 - px0, x1 - x0))
+        bridged = any(min(px0, x0) - 6 <= vx <= max(px1, x1) + 6 and vy0 <= py + 4 and vy1 >= y - 4 for vx, vy0, vy1 in vert_raw)
+        if bridged or (overlap >= 0.4 and y - py <= 120):
+            bands[-1].append(seg)
+        else:
+            bands.append([seg])
+
+    recovered: list[dict[str, Any]] = []
+    words_cache: list[Any] | None = None
+    for band in bands:
+        bx0 = min(seg[1] for seg in band)
+        bx1 = max(seg[2] for seg in band)
+        by0 = min(seg[0] for seg in band)
+        by1 = max(seg[0] for seg in band)
+        bvert = [v for v in vert_raw if bx0 - 6 <= v[0] <= bx1 + 6 and v[2] >= by0 - 40 and v[1] <= by1 + 40]
+        if len(band) < 2 and len(bvert) < 2:
+            continue
+        x0 = min([bx0, *(v[0] for v in bvert)])
+        x1 = max([bx1, *(v[0] for v in bvert)])
+        y0 = min([by0, *(v[1] for v in bvert)])
+        y1 = max([by1, *(v[2] for v in bvert)])
+        if x1 - x0 < 40 or y1 - y0 < 16:
+            continue
+        add: list[tuple[tuple[float, float], tuple[float, float]]] = [
+            ((x0, y0), (x1, y0)),
+            ((x0, y1), (x1, y1)),
+            ((x0, y0), (x0, y1)),
+            ((x1, y0), (x1, y1)),
+        ]
+        for y, hx0, hx1 in band:
+            if (hx1 - hx0) >= 0.75 * (x1 - x0):
+                add.append(((x0, y), (x1, y)))
+            else:
+                add.append(((hx0, y), (hx1, y)))
+        for vx, vy0, vy1 in bvert:
+            add.append(((vx, max(y0, vy0)), (vx, min(y1, vy1))))
+        if not bvert and len(band) >= 3 and not leaf.rotation:
+            ys = sorted({round(y0, 1), *(round(seg[0], 1) for seg in band), round(y1, 1)})
+            row_ys: list[float] = []
+            for y in ys:
+                if not row_ys or y - row_ys[-1] > 3.0:
+                    row_ys.append(y)
+            if len(row_ys) >= 3:
+                if words_cache is None:
+                    words_cache = list(leaf.get_text("words", sort=True))
+                bwords = [w for w in words_cache if x0 - 4 <= w[0] and w[2] <= x1 + 4 and row_ys[0] - 2 <= (w[1] + w[3]) / 2 <= row_ys[-1] + 2]
+                spans_by_row: list[list[tuple[float, float]]] = []
+                for idx in range(len(row_ys) - 1):
+                    ry0, ry1 = row_ys[idx], row_ys[idx + 1]
+                    rwords = sorted((w for w in bwords if ry0 <= (w[1] + w[3]) / 2 < ry1), key=lambda w: w[0])
+                    spans: list[tuple[float, float]] = []
+                    for w in rwords:
+                        if spans and w[0] - spans[-1][1] <= 10:
+                            spans[-1] = (spans[-1][0], max(spans[-1][1], w[2]))
+                        else:
+                            spans.append((w[0], w[2]))
+                    if spans:
+                        spans_by_row.append(spans)
+                if len(spans_by_row) >= 2:
+                    cols: list[tuple[float, float]] = []
+                    for sx0, sx1 in sorted(s for row_s in spans_by_row for s in row_s):
+                        if cols and sx0 <= cols[-1][1] + 6:
+                            cols[-1] = (cols[-1][0], max(cols[-1][1], sx1))
+                        else:
+                            cols.append((sx0, sx1))
+                    if len(cols) >= 2:
+                        for left_col, right_col in zip(cols, cols[1:]):
+                            vx = (left_col[1] + right_col[0]) / 2
+                            add.append(((vx, row_ys[0]), (vx, row_ys[-1])))
+        for table in leaf.find_tables(clip=fitz.Rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2), add_lines=add).tables:
+            b = table.bbox
+            bbox = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+            if overlaps_existing(bbox):
+                continue
+            rows = [[(cell or "").strip() for cell in row] for row in table.extract()]
+            if len(rows) < 2 or len(rows[0]) < 2:
+                continue
+            filled_rows = sum(1 for row in rows if any(row))
+            filled_cols = sum(1 for col in range(len(rows[0])) if any(col < len(row) and row[col] for row in rows))
+            if filled_rows >= 2 and filled_cols >= 2:
+                recovered.append({"bbox": bbox, "rows": rows, "cells": [list(row.cells) for row in table.rows]})
+                existing_bboxes.append(bbox)
+    return recovered
 
 
 class Original:
@@ -532,7 +781,7 @@ class Original:
         try:
             with kept.open("rb") as stream:
                 sheets = list(pickle.load(stream))
-                if all(hasattr(sheet, "comments") for sheet in sheets):
+                if all("row_outline" in vars(sheet) for sheet in sheets):
                     if self.suffix != ".xls" and any("rich_cells" not in vars(sheet) for sheet in sheets):
                         _separate_rich_values(self.path, sheets)
                     return sheets
@@ -612,11 +861,21 @@ class Original:
         if self.suffix != ".pdf":
             return []
         if page not in self._tables:
-            found = []
+            found: list[dict[str, Any]] = []
             try:
                 with _pdf(self._pdf_path) as document:
-                    for table in document[page - 1].find_tables().tables:
-                        found.append({"bbox": tuple(table.bbox), "rows": [[(cell or "").strip() for cell in row] for row in table.extract()], "cells": [list(row.cells) for row in table.rows]})
+                    leaf = document[page - 1]
+                    for table in leaf.find_tables().tables:
+                        b = table.bbox
+                        found.append(
+                            {
+                                "bbox": (float(b[0]), float(b[1]), float(b[2]), float(b[3])),
+                                "rows": [[(cell or "").strip() for cell in row] for row in table.extract()],
+                                "cells": [list(row.cells) for row in table.rows],
+                            }
+                        )
+                    found.extend(_recover_open_pdf_tables(leaf, [item["bbox"] for item in found]))
+                    found.sort(key=lambda item: (item["bbox"][1], item["bbox"][0]))
             except Exception:
                 # Table finding is a reading aid: a page it cannot analyse is still read as text.
                 found = []
@@ -889,10 +1148,13 @@ class Original:
         if vision is not None and wanted:
 
             def one(picture: Path) -> int:
+                token = _VISION_PHASE.set("prepare")
                 try:
                     return 1 if transcribe(picture) else 0
                 except Unreadable:
                     return 0
+                finally:
+                    _VISION_PHASE.reset(token)
 
             # Several drawing anchors can point at the same embedded picture. Keep the anchors, read the picture once.
             made["transcriptions"] = sum(vision.map(one, dict.fromkeys(wanted)))
@@ -1015,14 +1277,19 @@ def _transcribe(image: bytes, prompt: str, base: str, model: str, effort: str) -
     finally:
         # One receipt per network attempt, including incomplete answers. Cache hits never enter this function.
         if path := os.environ.get("AUDIT_VISION_USAGE"):
-            counts = {
+            counts: dict[str, Any] = {
                 "model": model,
                 "input_tokens": usage.get("input_tokens"),
                 "cached_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens", 0),
                 "output_tokens": usage.get("output_tokens"),
             }
-            with Path(path).open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(counts) + "\n")
+            if phase := (_VISION_PHASE.get() or os.environ.get("AUDIT_PHASE")):
+                counts["phase"] = phase
+            target = Path(path)
+            with _VISION_USAGE_LOCK:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(counts) + "\n")
     text = "".join(part.get("text", "") for item in output if item.get("type") == "message" for part in item.get("content") or [] if part.get("type") == "output_text").strip()
     if not text:
         raise Unreadable("视觉模型未返回转写正文，请直接查看图片")

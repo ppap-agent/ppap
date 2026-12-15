@@ -24,6 +24,26 @@ RESULTS = ("met", "unmet", "na", "unknown")
 STATE = Path(".audit")
 
 
+def _rects_cover(rects: list[tuple[float, float, float, float]], target: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)) -> bool:
+    """Whether the union of ``rects`` covers ``target`` in normalized page coordinates."""
+    if not rects:
+        return False
+    tx0, ty0, tx1, ty1 = target
+    xs = sorted({tx0, tx1, *(min(tx1, max(tx0, float(x))) for r in rects for x in (r[0], r[2]))})
+    ys = sorted({ty0, ty1, *(min(ty1, max(ty0, float(y))) for r in rects for y in (r[1], r[3]))})
+    for xa, xb in zip(xs, xs[1:]):
+        if xb - xa <= 1e-6:
+            continue
+        mx = (xa + xb) / 2
+        for ya, yb in zip(ys, ys[1:]):
+            if yb - ya <= 1e-6:
+                continue
+            my = (ya + yb) / 2
+            if not any(r[0] - 1e-6 <= mx <= r[2] + 1e-6 and r[1] - 1e-6 <= my <= r[3] + 1e-6 for r in rects):
+                return False
+    return True
+
+
 def _lines(path: Path) -> list[Any]:
     if not path.is_file():
         return []
@@ -111,6 +131,15 @@ class Task:
             if not 1 <= first <= last <= original.pages:
                 return f"没有这些页：{where}（共 {original.pages} 页）"
             read = {entry["page"] for entry in seen if entry.get("kind") == "render" and not entry.get("clip")}
+            clips_by_page: dict[int, list[tuple[float, float, float, float]]] = {}
+            for entry in seen:
+                if entry.get("kind") == "render" and entry.get("clip"):
+                    ec = entry["clip"]
+                    if isinstance(ec, (list, tuple)) and len(ec) == 4:
+                        clips_by_page.setdefault(entry["page"], []).append((float(ec[0]), float(ec[1]), float(ec[2]), float(ec[3])))
+            for page_num, rects in clips_by_page.items():
+                if _rects_cover(rects):
+                    read.add(page_num)
             if not visual:
                 read.update(entry["page"] for entry in seen if entry.get("kind") == "page")
                 slices = [entry for entry in seen if entry.get("kind") == "text_slice"]
@@ -185,13 +214,28 @@ class Task:
             if not dossier_lead:
                 if where.startswith("page:"):
                     page = int(where[5:])
-                    displayed = any(
-                        entry.get("kind") == "render" and entry["page"] == page and (entry["clip"] is None or region is not None and list(region) == entry["clip"]) for entry in self._seen(name)
-                    )
+                    renders = [entry for entry in self._seen(name) if entry.get("kind") == "render" and entry.get("page") == page]
+                    if region is None:
+                        clips = [(float(ec[0]), float(ec[1]), float(ec[2]), float(ec[3])) for entry in renders if isinstance((ec := entry.get("clip")), (list, tuple)) and len(ec) == 4]
+                        displayed = any(entry.get("clip") is None for entry in renders) or _rects_cover(clips)
+                    else:
+                        displayed = any(
+                            (entry.get("clip") is None and int(entry.get("dpi") or 110) >= 200)
+                            or (
+                                isinstance((ec := entry.get("clip")), (list, tuple))
+                                and len(ec) == 4
+                                and float(ec[0]) <= region[0] + 1e-6
+                                and float(ec[1]) <= region[1] + 1e-6
+                                and float(ec[2]) >= region[2] - 1e-6
+                                and float(ec[3]) >= region[3] - 1e-6
+                            )
+                            for entry in renders
+                        )
                 else:
                     displayed = any(entry.get("kind") == "image" and entry.get("name") == where[6:] for entry in self._seen(name))
                 if not displayed:
-                    return f"没有取出 {where} 对应的原图或裁片；文字层、OCR 转写和图片清单不能作所见证据"
+                    hint = "（局部 clip 引用须实际渲染覆盖该区域的放大裁片，或 >=200 dpi 的高清整页）" if region is not None else ""
+                    return f"没有取出 {where} 对应的原图或裁片{hint}；文字层、OCR 转写、低清整页缩略图和图片清单不能作局部所见证据"
             recorded: dict[str, Any] = {"file": name, "where": where, "quote": quote, "verified": "seen"}
             if isinstance(item.get("clip"), str):
                 recorded["clip"] = item["clip"]
@@ -254,12 +298,21 @@ class Task:
         if result == "met" and not cited:
             problems.append("met 至少要一项能在原件定位的证据")
         basis = point.get("basis", "absence" if searched or not cited else "observed")
+        scope = point.get("scope")
+        if scope is not None and scope not in ("file", "batch"):
+            problems.append("scope 只能是 file 或 batch")
         if result == "unmet":
             if basis == "absence":
-                if not any(not x["where"].startswith("find:") and x["where"] != "pictures" for x in looked):
+                real_files = {x["file"] for x in looked if not x["where"].startswith("find:") and x["where"] != "pictures"}
+                touched_files = {x["file"] for x in looked}
+                if not real_files:
                     problems.append(
                         "断言缺项要查完条款要求的原件范围；关键词未命中或图片目录不能证明缺失。跨文件缺件应逐份核实相关原件的文件身份，在 searched 中列出实际读过的表头或页面范围。查不全记 unknown。"
                     )
+                elif only_keywords := sorted(touched_files - real_files):
+                    problems.append(f"在 {'、'.join(only_keywords)} 上只做过关键词检索或图片清单，不能据此排除或断言缺失；请读取各候选原件的表头/页面以核实身份，或记为 unknown。")
+                if scope == "batch" and (unchecked := sorted(set(self.files) - real_files)):
+                    problems.append(f"跨文件断言本批缺件（scope: batch）须逐份读取本批全部候选原件的表头或页面核实身份，尚未实际读取：{'、'.join(unchecked)}；查不全记 unknown。")
             elif basis != "observed" or not cited:
                 problems.append("直接违反要有可定位证据；缺项应写 basis: absence 并列出完整查过的范围")
         if result in ("unknown", "na") and not str(point.get("why") or "").strip():
@@ -275,6 +328,8 @@ class Task:
         recorded = {"need": point["need"].strip(), "result": result, "why": str(point.get("why") or "").strip(), "evidence": cited, "searched": looked}
         if result == "unmet":
             recorded.update(basis=basis, fix=fix)
+            if scope:
+                recorded["scope"] = scope
         elif result == "unknown":
             recorded["verify"] = verify
         return recorded, []
@@ -313,9 +368,25 @@ class Task:
                 problems.append("UNABLE 至少要有一个 unknown 的要点，并在 why 里写明缺什么")
             if status == "UNABLE" and "unmet" in results:
                 problems.append("已经有 unmet 的要点（证据证明不符合）时，结论是 NG，其余确定不了的要点照样写 unknown")
+        premises: list[dict[str, str]] = []
+        if (raw_premises := verdict.get("premises")) is not None:
+            if not isinstance(raw_premises, list) or len(raw_premises) > 20:
+                problems.append("premises 最多 20 项，每项包含 topic 和 value")
+            else:
+                for item in raw_premises:
+                    if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("topic", "value")):
+                        problems.append("premises 的每一项要有非空字符串 topic 和 value")
+                        break
+                    entry = {"topic": item["topic"].strip(), "value": item["value"].strip()}
+                    if isinstance(item.get("where"), str) and item["where"].strip():
+                        entry["where"] = item["where"].strip()
+                    premises.append(entry)
         if problems:
             return None, problems
-        return {"clause": clause, "status": status, "reason": str(reason).strip(), "points": points}, []
+        checked_verdict: dict[str, Any] = {"clause": clause, "status": status, "reason": str(reason).strip(), "points": points}
+        if premises:
+            checked_verdict["premises"] = premises
+        return checked_verdict, []
 
     # Records
 
@@ -357,15 +428,18 @@ class Task:
 
     # The dossier: facts about the batch, each with a citation, shared by every audit of the batch
 
-    def note(self, topic: str, fact: str, citation: Any) -> str | None:
+    def note(self, topic: str, fact: str, citation: Any, *, section: str | None = None) -> str | None:
         outcome = self.citation(citation)
         if isinstance(outcome, str):
             return outcome
         if not topic.strip() or not fact.strip():
             return "topic 和 fact 不能为空"
+        record: dict[str, Any] = {"topic": topic.strip(), "fact": fact.strip(), **outcome, "by": f"{self.work.name}/{self.phase}"}
+        if section and section.strip():
+            record["section"] = section.strip()
         self.dossier.parent.mkdir(parents=True, exist_ok=True)
         with self.dossier.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"topic": topic.strip(), "fact": fact.strip(), **outcome, "by": f"{self.work.name}/{self.phase}"}, ensure_ascii=False) + "\n")
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
         return None
 
     def notes(self) -> list[dict[str, Any]]:

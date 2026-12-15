@@ -514,3 +514,159 @@ def test_identical_image_reads_share_only_the_transcription(work: Path, monkeypa
     assert transcribe(b, "抄编号") == "观察4"
     monkeypatch.setenv("PPAP_MODEL_VISION_MODEL", "other")
     assert transcribe(a, "抄编号") == "观察5"
+
+
+def test_workbook_outline_indent_and_spanning_drawing_appear_in_readings(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from openpyxl import load_workbook
+    from openpyxl.drawing.image import Image as Placed
+    from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
+    from openpyxl.styles import Alignment
+    from PIL import Image
+
+    path = work / "files" / "01.xlsx"
+    Image.new("RGB", (160, 80), "white").save(work / "stamp.png")
+    book = load_workbook(path)
+    sheet = book["流程"]
+    sheet.freeze_panes = "B2"
+    sheet.print_title_rows = "1:1"
+    sheet.row_dimensions[3].outline_level = 2
+    sheet["B3"].alignment = Alignment(indent=3)
+    sheet["N36"] = ""
+    placed = Placed(work / "stamp.png")
+    placed.anchor = TwoCellAnchor(_from=AnchorMarker(col=11, colOff=0, row=33, rowOff=0), to=AnchorMarker(col=15, colOff=0, row=38, rowOff=0))
+    sheet.add_image(placed)
+    book.save(path)
+    book.close()
+
+    assert tools.main(["outline", "01.xlsx"]) == 0
+    outlined = capsys.readouterr().out
+    assert "冻结窗格 B2" in outlined and "打印标题 $1:$1" in outlined
+    assert "行大纲层级 1 行（最高 L2）" in outlined and "缩进单元格 1 格" in outlined
+
+    assert tools.main(["pictures", "01.xlsx"]) == 0
+    assert "流程 L34:O38" in capsys.readouterr().out
+
+    assert tools.main(["cells", "01.xlsx", "--sheet", "流程", "--range", "A3:B3"]) == 0
+    row_out = capsys.readouterr().out
+    assert "〔大纲L2〕" in row_out and "B3=〔缩进3〕检验" in row_out
+    assert Task(work).citation(cite("流程!B3", "检验")) == {"file": "01.xlsx", "where": "流程!B3", "quote": "检验", "verified": "text"}
+
+    # Querying N36:O38 (which does not include top-left L34) still surfaces the overlapping stamp.
+    assert tools.main(["cells", "01.xlsx", "--sheet", "流程", "--range", "N36:O38"]) == 0
+    overlap_out = capsys.readouterr().out
+    assert "锚于 L34，覆盖 L34:O38" in overlap_out and "为空" not in overlap_out
+
+
+def test_open_outer_border_and_three_line_pdf_tables_are_recovered(work: Path) -> None:
+    import fitz
+
+    pdf = work / "files" / "open-table.pdf"
+    with fitz.open() as document:
+        # Page 1: three-line horizontal-rule table without vertical dividers, plus outside prose.
+        p1 = document.new_page(width=400, height=320)
+        p1.insert_text((20, 24), "Calibration summary note")
+        for y in (40, 75, 110, 145):
+            p1.draw_line((20, y), (360, y))
+        for y, row in [(62, ("Item", "UnitPrice", "Subtotal")), (97, ("FixtureA", "12", "24")), (132, ("FixtureB", "15", "30"))]:
+            for x, txt in zip((30, 150, 270), row):
+                p1.insert_text((x, y), txt)
+        # Page 2: interior grid lines with missing top and bottom outer horizontal borders.
+        p2 = document.new_page(width=400, height=300)
+        for y in (80, 120):
+            p2.draw_line((20, y), (360, y))
+        for x in (130, 245):
+            p2.draw_line((x, 40), (x, 160))
+        for y, row in [(62, ("Step", "Severity", "Occurrence")), (102, ("OP10", "7", "4")), (142, ("OP20", "5", "3"))]:
+            for x, txt in zip((30, 145, 260), row):
+                p2.insert_text((x, y), txt)
+        document.save(pdf)
+
+    original = Original(pdf, work / "cache")
+    t1 = original.page_tables(1)
+    assert len(t1) == 1 and t1[0]["rows"] == [["Item", "UnitPrice", "Subtotal"], ["FixtureA", "12", "24"], ["FixtureB", "15", "30"]]
+    assert "Calibration summary note" in original.page_outside(1) and "FixtureA" not in original.page_outside(1)
+    t2 = original.page_tables(2)
+    assert len(t2) == 1 and t2[0]["rows"] == [["Step", "Severity", "Occurrence"], ["OP10", "7", "4"], ["OP20", "5", "3"]]
+
+
+def test_look_scan_checks_arithmetic_separates_uncached_formulas_and_bounds_receipts(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = work / "files" / "01.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "PFMEA"
+    sheet.append(["工序", "严重度", "频度", "探测度", "RPN"])
+    sheet.append(["OP10", 7, 4, 2, 56])
+    sheet.append(["OP20", 6, 5, 3, 80])  # wrong RPN: 6*5*3 = 90 != 80
+    sheet.append(["OP30", 5, "", 2, ""])  # blank C4 and E4
+    sheet["A5"] = "OP40"
+    sheet["B5"] = 8
+    sheet["C5"] = "=SUM(Z1:Z2)"  # formula without cached value
+    sheet["D5"] = 2
+    sheet["E5"] = "=B5*C5*D5"
+    book.save(path)
+
+    assert tools.main(["scan", "01.xlsx", "--sheet", "PFMEA", "--rows", "2:5", "--empty", "C", "--check", "B * C * D = E"]) == 0
+    out = capsys.readouterr().out
+    assert "判空 C：空 1 行，非空 2 行（其中仅图/控件 0 行），未知 1 行" in out
+    assert "空：PFMEA!C4" in out and "未知（不能当空白）：PFMEA!C5=〔公式无缓存值" in out
+    assert "算术核验 B * C * D = E：相符 1 行，不符 1 行，非纯数值/未知 2 行" in out
+    assert "不符：PFMEA!B3=6，PFMEA!C3=5，PFMEA!D3=3，PFMEA!E3=80（算得 90 vs 80）" in out
+
+    task = Task(work)
+    # Scanned columns B..E on rows 2..5 count as read, while unscanned column A does not.
+    assert task.looked("01.xlsx", "PFMEA!B2:E5") is None
+    assert task.looked("01.xlsx", "PFMEA!A2:E5") is not None
+
+
+def test_cross_file_absence_and_visual_clip_gates_reject_incomplete_coverage(work: Path) -> None:
+    import fitz
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Header")
+    doc.save(work / "files" / "02.pdf")
+    (work / "files.json").write_text(
+        json.dumps([{"name": "01.xlsx", "path": "files/01.xlsx", "role": "target"}, {"name": "02.pdf", "path": "files/02.pdf", "role": "other"}]),
+        encoding="utf-8",
+    )
+    assert tools.main(["cells", "01.xlsx", "--sheet", "流程"]) == 0
+    assert tools.main(["find", "02.pdf", "控制计划"]) == 0
+
+    # Batch-scoped absence cannot exclude 02.pdf using only keyword search.
+    batch_absent = verdict(
+        "NG",
+        {
+            "need": "同批提交控制计划",
+            "result": "unmet",
+            "basis": "absence",
+            "scope": "batch",
+            "why": "同批未见控制计划",
+            "fix": "补交同零件号控制计划",
+            "searched": [{"file": "01.xlsx", "where": "流程!*"}, {"file": "02.pdf", "where": "find:控制计划"}],
+        },
+    )
+    refused, problems = Task(work).check(batch_absent)
+    assert refused is None and any("02.pdf" in p for p in problems)
+
+    # Reading 02.pdf's actual page content satisfies candidate identity verification.
+    assert tools.main(["page", "02.pdf", "1"]) == 0
+    batch_absent["points"][0]["searched"].append({"file": "02.pdf", "where": "page:1"})
+    assert Task(work).check(batch_absent)[0] is not None
+
+    # A 110 dpi full-page render cannot back a localized clip visual claim, whereas a covering clip can;
+    # and four quadrant clips together cover the full page visually.
+    assert tools.main(["render", "02.pdf", "--page", "1", "--dpi", "110"]) == 0
+    clipped_claim = verdict("PASS", {"need": "右下角签章清晰", "result": "met", "evidence": [{"file": "02.pdf", "where": "page:1", "clip": "H8:J10", "quote": "合格章", "seen": True}]})
+    assert Task(work).check(clipped_claim)[0] is None
+    assert tools.main(["render", "02.pdf", "--page", "1", "--clip", "F6:J10"]) == 0
+    assert Task(work).check(clipped_claim)[0] is not None
+
+    # Test tiled visual page coverage on a fresh page without a full-page render.
+    with fitz.open(work / "files" / "02.pdf") as append_doc:
+        append_doc.new_page().insert_text((72, 72), "Page 2")
+        append_doc.saveIncr()
+    for quad in ("A1:E5", "F1:J5", "A6:E10"):
+        assert tools.main(["render", "02.pdf", "--page", "2", "--clip", quad]) == 0
+    assert Task(work).looked("02.pdf", "page:2", visual=True) is not None
+    assert tools.main(["render", "02.pdf", "--page", "2", "--clip", "F6:J10"]) == 0
+    assert Task(work).looked("02.pdf", "page:2", visual=True) is None
