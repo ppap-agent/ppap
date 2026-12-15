@@ -2,17 +2,22 @@
 
 import asyncio
 import json
+import re
 from types import SimpleNamespace
 from uuid import uuid4
 
+from api import create_app
 from api.mcp_clarification import ClarificationRuntime
 from api.mcp_gateway import Reply
 from api.mcp_runtime import TaskRuntime
 from api.mcp_tools import register_tools
+from api.signing import is_signing
+from fastapi.routing import APIRoute
 from fastmcp import Client, FastMCP
 from product.mcp import SCOPES, McpError, fingerprint
 from product.settings import Settings
 from product.workflow import task_id_for
+from starlette.routing import Match
 
 TOOLS = {
     "find_submissions",
@@ -179,6 +184,9 @@ class Workflows:
         row.update(revision=revision + 1, state=state)
         return True
 
+    def open_shared(self, principal, task_id, state):
+        return self.create(principal, task_id, {}, state)
+
     def by_source(self, principal, source_ref, limit=5):
         return [{"task_id": key} for key, row in self.rows.items() if row["state"]["source"]["token"] == source_ref]
 
@@ -195,7 +203,7 @@ class World:
             if scope not in self.scopes:
                 raise McpError("insufficient_scope", 403, missing_scope=scope)
 
-        actor = SimpleNamespace(session=SimpleNamespace(principal=SimpleNamespace(user_id="u", tenant_id="t")), scopes=self.scopes, require=require)
+        actor = SimpleNamespace(session=SimpleNamespace(principal=SimpleNamespace(user_id="u", tenant_id="t", tenant_key="t", subject="u")), scopes=self.scopes, require=require)
 
         async def authority():
             return actor
@@ -588,3 +596,181 @@ def test_a_file_the_user_gives_joins_the_same_task_and_the_old_quote_no_longer_s
     # The quote the user agreed to before no longer starts anything: read the task and ask again.
     stale = world.call("confirm_audit", task_id=task, quote_id=old["quote_id"], request_id=str(uuid4()))["next"]
     assert (stale["kind"], stale["tool"], stale["reason"]) == ("call_tool", "get_task", "quote_changed")
+
+
+# Routes MCP does not reach, and why. A key ending in "/" covers every route under it; any other key is one route.
+LEFT_TO_WEB = {
+    "/integrations/feishu/partner_ai/ai_item_uses/search": "飞书用量查询回调",
+    "/integrations/meego/": "飞书项目插件自己的入口",
+    "/login/": "网页登录",
+    "/logout": "网页登录",
+    "/oauth/": "MCP 授权本身",
+    "/.well-known/oauth-authorization-server/": "MCP 客户端发现授权服务器",
+    "/mcp/": "MCP 授权与连接管理本身",
+    "/intents": "外部客户端提议的签字动作，本人在网页找到待处理的",
+    "/intents/": "外部客户端提议的签字动作，由本人在网页完成或拒绝",
+    "/receipts": "回执在网页查看与下载；MCP 读回签字提议的结果时附回执编号与链接",
+    "/receipts/": "回执在网页查看与下载；MCP 读回签字提议的结果时附回执编号与链接",
+    "/isolated-dev/": "开发环境",
+    "/health": "运维探活",
+    "/ready": "运维探活",
+    "/version": "运维版本",
+    "/capabilities": "部署能力自检",
+    "/public-config": "网页启动配置",
+    "/enter-current": "网页版本切换",
+    "/enter-legacy": "网页版本切换",
+    "/support": "网页客服二维码",
+    "/support/qr": "网页客服二维码",
+    "/office/content": "网页内嵌 Office 预览",
+    "/integrations/feishu/events": "飞书事件回调",
+    "/integrations/feishu/jsapi-config": "飞书客户端网页 JSAPI",
+    "/integrations/feishu/docs/": "飞书云文档插件",
+    "/integrations/feishu/tasks/{}/document": "飞书云文档插件",
+    "/integrations/feishu/rounds/{}/writeback": "飞书云文档插件把结论写回它所在的文档",
+    "/integrations/feishu/rounds/{}/report/retry": "交付人在网页结果页补设只读、补附报告 PDF；MCP 读回的交付记录写明哪一步没有完成",
+    "/integrations/feishu/root-folder": "网页上传另存到飞书个人空间",
+    "/files": "字节上传只在网页；MCP 的文件只来自飞书",
+    "/files/": "字节上传、下载与预览只在网页；MCP 的文件只来自飞书",
+    "/file-uploads/": "字节上传只在网页；MCP 的文件只来自飞书",
+    "/drafts": "网页的上传准备草稿；MCP 由 prepare_audit 在服务端准备",
+    "/drafts/": "网页的上传准备草稿；MCP 由 prepare_audit 在服务端准备",
+    "/rounds/{}/files/": "原件下载与预览只在网页",
+    "/rounds/{}/reaudit-inputs": "网页重审沿用上一轮文件；MCP 的复审来自新的飞书资料",
+    "/rounds/{}/review-document-pairs": "网页复核时人工配对两份文件",
+    "/rounds/{}/signoff/withdraw": "撤回签发由签发人本人在网页写明原因完成；MCP 只提议签发（sign_round）",
+    "/audit-task-events": "网页实时推送；MCP 用 get_task",
+    "/audit-tasks/{}/events": "网页实时推送；MCP 用 get_task",
+    "/audit-tasks/{}/recognitions/{}": "识别回执已含在 get_task 的任务里",
+    "/audit-tasks/{}/display-info": "网页编辑结果展示名",
+    "/audit-tasks/{}/display-info/{}": "网页编辑结果展示名",
+    "/audit-tasks/{}/precheck/report": "预检报告 PDF 下载只在网页；MCP 把预检问题列为 get_task 的 issues",
+    "/audit-tasks/{}/reports/{}/pdf": "报告 PDF 下载只在网页；MCP 用 publish_report 交付到飞书",
+    "/audit-tasks/{}/reports/{}/regenerations/{}": "重新生成的进度已含在 get_task 的报告状态里",
+    "/audit-tasks/{}/package-report": "较早一轮的整包审核报告在网页打开报告页时补生成；MCP 在 get_results 的报告状态里读到它",
+    "/audit-tasks/{}/charge": "结果页的本轮扣点；MCP 在报价里给出点数，签字回执附本轮扣点",
+    "/audit-rounds/{}/fact-answers/": "答复回执与确认报告下载；MCP 按请求 ID 读回",
+    "/audit-archive": "网页按文档归档检索；MCP 用 find_audits",
+    "/audit-archive/": "网页按文档归档检索；MCP 用 find_audits",
+    "/audit-report-packages": "报告打包下载只在网页",
+    "/audit-report-packages/": "报告打包下载只在网页",
+    "/audit-report-shares": "按人分享报告在网页；MCP 交付的是飞书报告文档",
+    "/audit-report-shares/": "按人分享报告在网页；MCP 交付的是飞书报告文档",
+    "/audit-share-targets": "按人分享报告在网页；MCP 交付的是飞书报告文档",
+    "/review-hints/responses": "网页复核提示统计",
+    "/audit-customers/default": "网页记住的默认客户",
+    "/audit-usage": "网页费用明细",
+    "/audit-usage/export": "网页导出 CSV",
+    "/ops/": "运营后台只接受运营人员本人的网页登录",
+    "/template-library": "模板下载只在网页",
+    "/template-library/": "模板下载只在网页",
+    "/template-submissions": "网页提交模板需求",
+    "/rules": "网页规则页只读列出规则",
+    "/rules/": "网页规则页只读查看一条规则版本",
+    "/rule-questionnaires/cards": "单步发卡留给线下与网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
+    "/rulebooks/{}/revisions": "单步写修订留给线下导入与网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
+    "/rulebooks/{}/{}/{}/clarified": "单步标已澄清留给网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
+    "/rule-questionnaires/{}/answers/": "网页按操作编号读回一次作答；MCP 用同一 request_id 读回",
+    "/rule-questionnaires/{}/answer-alerts": "「这个版本不再提醒」是本人在网页规则页的设置",
+}
+
+
+def _normal(path: str) -> str:
+    return re.sub(r"\{[^}]*\}", "{}", path)
+
+
+def _exercise_tools():
+    """Only requests crossing the gateway count. A proposal is not an authorized write."""
+    world = World("a.xlsx")
+    product = world.product
+    calls = set()
+    request = product.request
+    question = {"file_version_id": "ver-a.xlsx", "field": "id", "prompt": "编号", "fingerprint": "v1"}
+    questionnaire = str(uuid4())
+    revision = {"version": "v1.0", "revision": 0, "documents": [], "clarified": False}
+    replies = {
+        "/me": {},
+        "/audit-customers": {"customers": []},
+        "/audit-tasks": {"tasks": [], "total": 0},
+        "/rulebooks/uaes": {"revisions": [revision]},
+        "/rulebooks/uaes/v1.0/0": revision,
+        "/rule-questionnaires": {"questionnaires": []},
+        f"/rule-questionnaires/{questionnaire}": {"questions": [{"key": "q", "answers": []}]},
+        "/integrations/feishu/rounds/round-1/report": {"report": None},
+        "/audit-rounds/round-1/fact-answers": {"questions": [question], "revision": 1},
+    }
+
+    async def record(actor, method, path, **kwargs):
+        calls.add((method, path, False))
+        if method == "GET" and path in replies:
+            return response(200, replies[path])
+        if method == "PUT" and path.endswith("/notification"):
+            return response(200, {})
+        if method == "POST" and path.endswith("/end"):
+            return response(200, {})
+        if method == "PUT" and path.endswith("/deep-mode"):
+            product.audit["deep_mode"] = kwargs["body"]["deep_mode"]
+            return response(200, {})
+        reply = await request(actor, method, path, **kwargs)
+        if method == "POST" and path == "/audit-tasks":
+            product.audit["deep_mode_option"] = {"available": True}
+        return reply
+
+    product.request = record
+    world.call("get_account")
+    world.call("find_audits")
+    world.call("answer_rule_question", questionnaire_id=questionnaire, question_key="q", request_id=str(uuid4()), text="确认")
+    prepared = world.call("prepare_audit", request_id=str(uuid4()), source="fld1", customer="UAES", deep_mode=True)
+    task = prepared["task_id"]
+    world.call("confirm_audit", task_id=task, request_id=str(uuid4()), quote_id=prepared["result"]["quote"]["quote_id"], notify_when_done=False)
+
+    def decide(task, action, value=None):
+        task_view = world.call("get_task", task_id=task)
+        issue = next(i for i in task_view["issues"] if any(a["id"] == action for a in i["allowed_actions"]))
+        world.call("resolve_issue", task_id=task, issue_id=issue["id"], action_id=action, expected_revision=task_view["task_revision"], request_id=str(uuid4()), value=value)
+
+    product.audit.update(state="completed", round_id="round-1", conclusion="NG")
+    product.audit["files"][0]["audit"] = {"report": {"state": "failed", "regenerate_allowed": True, "report_id": "r"}}
+    product.round["findings"][0]["review_hint"] = "hint"
+    world.call("get_finding", task_id=task, item_key="k1")
+    world.call("record_review", task_id=task, request_id=str(uuid4()), item_key="k1", judgment="confirm", rationale="已核对原件", next_step="")
+    for tool in ("sign_round", "publish_report"):
+        world.call(tool, task_id=task, request_id=str(uuid4()))
+    decide(task, "answer", {"value": "A"})
+    decide(task, "accept")
+    decide(task, "regenerate")
+
+    task = world.call("prepare_audit", request_id=str(uuid4()), source="fld1", customer="UAES")["task_id"]
+    product.audit["files"][0]["match"] = {"state": "unmatched"}
+    decide(task, "close")
+
+    product.settings.platform_operators = "t:u"
+    task = world.call("prepare_rule_clarification", customer="UAES", version=revision["version"])["task_id"]
+    decide(task, "confirm_plan")
+
+    for operation in product.operations.values():
+        args = operation["arguments"]
+        calls.add((args["method"], args["path"], operation["state"] == "proposed"))
+    return calls
+
+
+def test_every_route_is_reached_by_mcp_or_has_a_reason():
+    app = create_app(Settings(mcp_enabled=True, public_api_url="https://ppap.example/ppap"))
+    routes = [route for route in app.routes if isinstance(route, APIRoute)]
+    registered = {(method, _normal(route.path)) for route in routes for method in route.methods}
+    reached = set()
+    for method, path, proposed in _exercise_tools():
+        scope = {"type": "http", "method": method, "path": path}
+        route = next((route for route in routes if route.matches(scope)[0] == Match.FULL), None)
+        assert route is not None, (method, path)
+        assert is_signing(route) == proposed, (method, path, proposed)
+        reached.add((method, _normal(route.path)))
+    # The task includes notification preferences. MCP only updates them through the dedicated endpoint.
+    excluded = {("GET", "/audit-tasks/{}/notification")}
+    for key, reason in LEFT_TO_WEB.items():
+        matches = {op for op in registered if (op[1].startswith(key) if key.endswith("/") else op[1] == key)}
+        assert matches and reason, key
+        excluded.update(matches)
+    assert reached.isdisjoint(excluded), reached & excluded
+    undecided = registered - reached - excluded
+    assert not undecided, sorted(undecided)
+    assert excluded <= registered, excluded - registered
