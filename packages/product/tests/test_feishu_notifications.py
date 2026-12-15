@@ -21,9 +21,13 @@ def test_confirmation_card_shows_the_frozen_choices_and_links_to_the_task() -> N
             {
                 "selection": "selected",
                 "file": {"id": "version-0", "original_filename": "控制计划.xlsx"},
-                "match": {"state": "matched", "rule": {"title": "海岸线控制计划要求"}, "gaps": ["metadata_uses_excerpt", "缺少过程流程图"]},
+                "match": {"state": "matched", "rule": {"title": "海岸线控制计划要求"}, "gaps": ["metadata_uses_excerpt", "metadata_part_list_unconfirmed", "缺少过程流程图"]},
             },
-            {"selection": "selected", "file": {"id": "version-1", "original_filename": "未匹配.pdf"}, "match": {"state": "unmatched", "rule": None, "gaps": []}},
+            {
+                "selection": "selected",
+                "file": {"id": "version-1", "original_filename": "未匹配.pdf"},
+                "match": {"state": "unmatched", "rule": None, "metadata": {"part_number": "P-1"}, "gaps": ["scanned_document", "scan_title_unconfirmed"]},
+            },
         ],
     }
     card = task_notification_card(task, "confirmation", "https://ppap.example.test")
@@ -31,6 +35,8 @@ def test_confirmation_card_shows_the_frozen_choices_and_links_to_the_task() -> N
     assert card["schema"] == "2.0" and "elements" not in card
     assert all(value in text for value in ("控制计划.xlsx", "海岸线控制计划要求", "缺少过程流程图", "未匹配.pdf", "不纳入审核", "预计点数：500"))
     assert "metadata_uses_excerpt" not in text
+    assert "零件号或名称" in text and "扫描件标题" in text and "未识别出零件名称" in text
+    assert "metadata_part_list_unconfirmed" not in text and "scan_title_unconfirmed" not in text
     # Starting is signed in the Web (#355): the card's only action opens the task.
     (opened,) = card["body"]["elements"][1:]
     assert opened["behaviors"][0]["type"] == "open_url" and opened["type"] == "primary_filled"

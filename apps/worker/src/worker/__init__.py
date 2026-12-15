@@ -6,7 +6,7 @@ import signal
 import socket
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 
 from product import build_product_store
@@ -138,16 +138,22 @@ def _process_claimed(store: AuthStore, claimed, ident: str, *, rule_ai=None) -> 
             accepted = store.complete_job(claimed, ident, result, "failed")
             emit("job_completed" if accepted else "job_result_discarded", outcome="failed", note=error)
             return result
-        work = store.round_work(claimed.round_id)
-        if work is None:
-            result = {"note": "missing_round", "findings": [], "coverage": {}}
-            store.complete_job(claimed, ident, result, "failed")
-            emit("job_completed", outcome="failed", note="missing_round")
-            return result
-        if work.tenant_id:
-            tokens.extend(bind(tenant_id=work.tenant_id))
-        result, outcome = run_core_round(store, claimed, work, ident)
-        accepted = store.complete_job(claimed, ident, result, outcome)
+        with audit_lease(store, claimed, ident) as cancelled:
+            work = store.round_work(claimed.round_id)
+            if work is None:
+                result, outcome = {"note": "missing_round", "findings": [], "coverage": {}}, "failed"
+            else:
+                if work.tenant_id:
+                    tokens.extend(bind(tenant_id=work.tenant_id))
+                result, outcome = run_core_round(store, claimed, work, ident, cancellation=cancelled)
+                # The response may have been lost during a controller restart. Let
+                # the queue's lease pass to a new attempt on this same job. Reuse
+                # the persisted attempt counter, including after worker restarts.
+                retryable = {"deep_runtime_unavailable", "deep_timeout", "deep_staging_unavailable", "deep_receipt_unknown"}
+                if outcome == "failed" and result.get("note") in retryable and claimed.attempt < MAX_AUDIT_ATTEMPTS:
+                    cancelled.set()
+            # A stopped or displaced worker leaves the attempt for recovery, never a false terminal failure.
+            accepted = not cancelled.is_set() and store.complete_job(claimed, ident, result, outcome)
         emit("job_completed" if accepted else "job_result_discarded", outcome=outcome, note=result.get("note") or "checker_core_audit")
         return result
     finally:
@@ -183,6 +189,10 @@ def process_report_job(store, claimed, ident) -> dict:
     return result
 
 
+# First execution plus two controller handoffs, including retries after process death.
+MAX_AUDIT_ATTEMPTS = 3
+
+
 @contextmanager
 def audit_lease(store, claimed, ident):
     """Keep ownership throughout model work; uncertainty stops paid work."""
@@ -215,7 +225,7 @@ def audit_lease(store, claimed, ident):
         renewal.join(timeout=1)
 
 
-def run_core_round(store: AuthStore, claimed, work, ident: str = "") -> tuple[dict, str]:
+def run_core_round(store: AuthStore, claimed, work, ident: str = "", *, cancellation: threading.Event | None = None) -> tuple[dict, str]:
     """All admitted audits share the frozen Core and existing leased UDS boundary."""
     from agent.client import DeepClient, DeepError
     from agent.failures import failure_result
@@ -240,23 +250,35 @@ def run_core_round(store: AuthStore, claimed, work, ident: str = "") -> tuple[di
     socket_path = settings.deep_controller_socket.strip()
     if not socket_path:
         return failure_result("deep_runtime_unavailable"), "failed"
+    if claimed.attempt > MAX_AUDIT_ATTEMPTS:
+        return failure_result("deep_recovery_exhausted"), "failed"
     try:
         spec = spec_from_work(work, executor, revision, DEEP_PROTOCOL_REVISION, checker_snapshot_digest=payload["checker_snapshot_digest"])
         spec = spec.model_copy(update={"job_id": claimed.id, "attempt": claimed.attempt, "model_identity": payload.get("model_identity", {})})
-        with audit_lease(store, claimed, ident) as cancelled:
-            # Files whose task in the current stage is over: the one before the file under way.
+        with nullcontext(cancellation) if cancellation is not None else audit_lease(store, claimed, ident) as cancelled:
+            if cancelled.is_set():
+                raise DeepError("deep_lease_lost")
             finished: list[str] = []
-            under_way: dict[str, str] = {}
+            active: list[str] = []
+            current_stage = None
 
             def progress(state):
+                nonlocal current_stage
                 safe = DeepProgress.model_validate(state).model_dump(exclude_none=True)
                 stage, target = safe.get("stage"), safe.get("target")
                 if stage and target:
-                    if under_way.get("stage") != stage:
+                    if current_stage != stage:
                         finished.clear()
-                    elif under_way.get("target") not in {None, target, *finished}:
-                        finished.append(under_way["target"])
-                    under_way.update(stage=stage, target=target)
+                        active.clear()
+                        current_stage = stage
+                    if safe.get("ended"):
+                        if target in active:
+                            active.remove(target)
+                        if target not in finished:
+                            finished.append(target)
+                    elif target not in active and target not in finished:
+                        active.append(target)
+                    safe["active"] = list(active)
                     safe["finished"] = list(finished)
                 if not store.audit_progress(claimed, ident, safe):
                     cancelled.set()

@@ -26,11 +26,16 @@ ALTER TABLE product.meego_submissions
     ADD COLUMN IF NOT EXISTS annual_contract_id uuid REFERENCES product.meego_annual_contracts(id);
 
 ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submissions_check;
-ALTER TABLE product.meego_submissions DROP CONSTRAINT IF EXISTS meego_submission_coverage;
-ALTER TABLE product.meego_submissions ADD CONSTRAINT meego_submission_coverage CHECK (
-    (state = 'accepted') = (round_id IS NOT NULL)
-    AND num_nonnulls(approval_id, annual_contract_id) = CASE WHEN state = 'accepted' THEN 1 ELSE 0 END
-    AND (state <> 'accepted' OR intended_contract_id IS NOT DISTINCT FROM annual_contract_id));
+-- Replaying the migration must preserve subsequent extensions to the coverage constraint.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='product.meego_submissions'::regclass AND conname='meego_submission_coverage') THEN
+        ALTER TABLE product.meego_submissions ADD CONSTRAINT meego_submission_coverage CHECK (
+            (state = 'accepted') = (round_id IS NOT NULL)
+            AND num_nonnulls(approval_id, annual_contract_id) = CASE WHEN state = 'accepted' THEN 1 ELSE 0 END
+            AND (state <> 'accepted' OR intended_contract_id IS NOT DISTINCT FROM annual_contract_id));
+    END IF;
+END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS meego_annual_submission_round ON product.meego_submissions (round_id)
     WHERE annual_contract_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS meego_annual_usage ON product.meego_submissions (annual_contract_id)

@@ -63,6 +63,7 @@ class ModelGrant(Artifact):
     revision: str = Field(default="", max_length=64)
     deployment: str = Field(default="", pattern=r"^$|^[a-f0-9]{64}$")
     wall_seconds: int = Field(ge=1, le=3600, strict=True)
+    checkpoints: bool = False
 
     @staticmethod
     def fields_for(identity: Mapping[str, str]) -> dict[str, str]:
@@ -126,6 +127,8 @@ class GatewayCallLog:
             response.read()
         finally:
             connection.close()
+        if response.status == 202:
+            return
         if response.status != 204:
             raise ModelProtocolError(f"Model call record refused ({response.status})")
         self.sent.update(images)

@@ -30,6 +30,8 @@ from audit.models import Locator, PdfBlock, PdfCell, PdfPage
 from audit.proofs import BoundObligation
 
 from agent.execution.checker_runtime import CheckerRuntime, verification_runtime
+from agent.execution.checkpoints import Steps
+from agent.execution.secure_files import OriginalFiles
 
 MAX_RESULT_BYTES = 16 * 1024 * 1024
 
@@ -135,6 +137,9 @@ def run_audit(
     unavailable_sources: frozenset[str] = frozenset(),
     target_seconds: float | None = None,
     on_task: Callable[[int], None] = lambda _index: None,
+    on_finished: Callable[[int], None] = lambda _index: None,
+    on_clause: Callable[[int, int], None] = lambda _index, _count: None,
+    steps: Steps | None = None,
 ) -> dict[str, Any]:
     """Execute in the caller's guest; never spawn per target or per clause.
 
@@ -159,6 +164,9 @@ def run_audit(
         paths: dict[str, Path] = {}
         for index, source in enumerate(snapshot.inputs):
             if source.file_version_id in unavailable_sources:
+                continue
+            if isinstance(sources, OriginalFiles) and sources.names[source.file_version_id].suffix == Path(source.filename).suffix.lower():
+                paths[source.file_version_id] = sources.names[source.file_version_id]
                 continue
             # Display names never become writable paths or lookup authority.
             path = root / f"source-{index}{Path(source.filename).suffix.lower()}"
@@ -187,12 +195,14 @@ def run_audit(
                         validated = validate_results(results, target=target, inputs=snapshot.inputs, clause_field_criteria={})
                         findings.extend(validated["findings"])
                         coverage.extend(validated["coverage"])
+                        on_finished(index)
                         continue
                     if not target.binding.entrypoints:
                         # An unverified starter may contain arbitrary code but
                         # authorizes no execution, including import side effects.
                         validated = validate_results([], target=target, inputs=snapshot.inputs, clause_field_criteria={})
                         coverage.extend(validated["coverage"])
+                        on_finished(index)
                         continue
                     entrypoints = installed[target.file_version_id]
                     results = []
@@ -202,6 +212,13 @@ def run_audit(
                         clause = rule_row["id"]
                         check = entrypoints.get(clause)
                         if check is None:
+                            continue
+                        slot = f"check:{index}:{len(results)}"
+                        if steps and (saved := steps.load(slot)) is not None:
+                            if saved.get("clause_id") != clause:
+                                raise AuditRunError("audit_checkpoint_clause_mismatch")
+                            results.append(saved)
+                            on_clause(index, len(results))
                             continue
                         remaining = target_deadline + runtime.paused_seconds - paused - time.monotonic()
                         if remaining <= 0:
@@ -225,12 +242,16 @@ def run_audit(
                             # Drop the misattributed result, not the other clauses.
                             data = _evidence_references(_error(clause, "checker_result_clause_mismatch"), target.file_version_id)
                         # Unknown clauses/references still reject the whole contract.
+                        if steps:
+                            steps.save(slot, data)
                         results.append(data)
+                        on_clause(index, len(results))
                     field_criteria = {check.identifier: check.criteria_at(audit_at, original.path.suffix) for check in entrypoints.values()}
                     validated = validate_results(results, target=target, inputs=snapshot.inputs, text_reader=text_reader, clause_field_criteria=field_criteria)
                     findings.extend(validated["findings"])
                     coverage.extend(validated["coverage"])
-            snapshot.validate_sources({identity: path.read_bytes() for identity, path in paths.items()}, unavailable=unavailable_sources)
+                    on_finished(index)
+            snapshot.validate_sources(OriginalFiles(paths), unavailable=unavailable_sources)
             usage = tracker.end_request_tracking(request_id).to_dict()
             return {
                 "input_digest": snapshot.input_digest,

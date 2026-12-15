@@ -481,7 +481,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         scope = (seen.settings or {}).get("scope")
         basis = basis_key(customer, files, scope)
         standard = find(customer) if customer else None
-        contract = approvals.contract_status(seen.space, seen.item.work_item_type_key) if seen.settings else None
+        direct, contract = approvals.payment(seen.space, seen.item.work_item_type_key) if seen.settings else (False, None)
         annual = bool(contract and contract["status"] == "active")
         format_problem = unsupported_attachments(standard.key, files) if standard else ""
         with store._conn() as conn, conn.transaction():
@@ -524,7 +524,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             message = format_problem if code == "unsupported_attachment_format" else submissions.reason_for(code) if code else None
             changed = submissions.in_hand_changed(conn, tenant, ref, files, customer=customer, scope=scope)
             request_basis = [ref, seen.user_key, basis, (contract or {}).get("id"), annual, (seen.settings or {}).get("revision"), (latest or {}).get("id"), (submission or {}).get("request_id")]
+            if direct:
+                request_basis.append("direct_points")
             result = {
+                "direct_points": direct,
                 "configured": seen.settings is not None,
                 "standard": standard.name if standard else None,
                 "watch_field_keys": listed["watch_field_keys"],
@@ -617,6 +620,18 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return seen
         emit("meego_item_read", read="summary", work_item=seen.item.object_ref())
         result, _, _ = audit_state(seen)
+        blocked = result.get("submission") or {}
+        needed = blocked.get("required_points")
+        if needed and result["direct_points"] and store.settings.usage_charge_enabled and store.settings.feishu_ai_item_id.strip():
+            # Only a current administrator can infer the enterprise balance from a precise shortfall.
+            try:
+                seen.client.administered_space(seen.user_key, project_key)
+            except MeegoError:
+                pass
+            else:
+                short = needed - store.ppap_points(seen.principal.tenant_id)["remaining"]
+                next_step = f"按上次范围还差 {short:,} 点，请补足后重新提交。" if short > 0 else "按上次范围点数已足够，请核对后重新提交。"
+                blocked["reason"] = f"上次需 {needed:,} 点，企业点数不足。未开始审核，未扣点。{next_step}"
         return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
     @app.get(item_base + "/items", include_in_schema=False)
@@ -763,6 +778,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 expected_round_id,
                 seen.listed["visible_sources"],
                 intended_contract_id=contract_id,
+                direct=found["direct_points"],
             )
         except ValueError as exc:
             code = str(exc)

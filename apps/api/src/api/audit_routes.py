@@ -83,6 +83,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 "notification_revision_conflict",
                 "notification_already_dispatched",
                 "deep_mode_unavailable",
+                "audit_input_count_exceeded",
             }
             else 400
         )
@@ -437,7 +438,10 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 # A check under a declared type is the Feishu Project submission's alone (it asks the store itself):
                 # here a file is checked as it always was, or as a sample photo.
                 raise ValueError("invalid_validation_scope")
-            result = store.accept_file_validation(principal, body.get("request_id"), body.get("source_file_id"), body.get("source_file_version_id"), scope=scope)
+            attempt = body.get("resume_attempt")
+            if "resume_attempt" in body and (type(attempt) is not int or attempt < 1):
+                raise ValueError("invalid_rule_request")
+            result = store.accept_file_validation(principal, body.get("request_id"), body.get("source_file_id"), body.get("source_file_version_id"), scope=scope, resume_attempt=attempt)
         except (KeyError, ValueError) as exc:
             return fail(exc)
         return JSONResponse(result, status_code=202)

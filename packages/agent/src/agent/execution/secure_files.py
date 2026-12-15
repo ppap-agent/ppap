@@ -5,9 +5,33 @@ from __future__ import annotations
 import json
 import os
 import stat
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
+
+from agent.execution.budget import MAX_ORIGINAL_BYTES
+
+
+class OriginalFiles(Mapping[str, bytes]):
+    """Keep the original group addressable without retaining its aggregate bytes in RAM."""
+
+    def __init__(self, names: Mapping[str, Path], *, staging: Path | None = None) -> None:
+        self.names = names
+        self.staging = staging
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.names
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.names)
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+    def __getitem__(self, key: str) -> bytes:
+        path = self.names[key]
+        return read_regular(path.parent, (path.name,), MAX_ORIGINAL_BYTES)
 
 
 def read_regular(root: Path, parts: tuple[str, ...], limit: int) -> bytes:
@@ -24,17 +48,16 @@ def read_regular(root: Path, parts: tuple[str, ...], limit: int) -> bytes:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_size > limit or before.st_nlink != 1:
             raise ValueError("Artifact must be a bounded regular file with no external hard links")
-        chunks: list[bytes] = []
-        size = 0
-        while chunk := os.read(fd, min(1024 * 1024, limit - size + 1)):
-            size += len(chunk)
-            if size > limit:
-                raise ValueError("Artifact exceeds byte limit")
-            chunks.append(chunk)
+        # A regular file has a verified size. Read directly into one allocation
+        # instead of retaining both the chunks and their joined copy.
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(before.st_size)
+            if len(data) != before.st_size or stream.read(1):
+                raise ValueError("Artifact changed during read")
         after = os.fstat(fd)
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise ValueError("Artifact changed during read")
-        return b"".join(chunks)
+        return data
     raise RuntimeError("Artifact read did not complete")
 
 

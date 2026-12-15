@@ -141,3 +141,19 @@ def test_missing_usage_is_unknown_not_zero(wire):
         result = run_json("probe", prompt="x")
     assert result.output == {"ok": True} and result.usage() is None
     assert seen == [("probe", result)]
+
+
+def test_ocr_peers_use_separate_recovery_keys_and_same_model_input(wire):
+    from documents.ocr.observation import ocr_observation_scope
+
+    sent, answers = wire
+    selected = access("vision-model", source="grant")
+    answers.extend(httpx.Response(200, json=reply('{"number":"P-204"}')) for _ in range(3))
+    with model_access_scope(lambda _: selected):
+        for number in (1, 2, 1):
+            with ocr_observation_scope(number):
+                run_json("read-part", purpose="vision", prompt="Read.", images=[b"same-image"])
+    first, peer, retry = sent
+    assert first.content == peer.content == retry.content
+    assert first.headers["X-PPAP-Scope"] == retry.headers["X-PPAP-Scope"]
+    assert first.headers["X-PPAP-Scope"] != peer.headers["X-PPAP-Scope"]

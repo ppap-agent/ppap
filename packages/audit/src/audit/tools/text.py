@@ -1,8 +1,10 @@
 """Read a bounded set of labelled source texts under the frozen runtime's text-model permission."""
 
 import json
+import threading
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from typing import Any, Self, TypeVar
@@ -11,7 +13,7 @@ from pydantic import ModelWrapValidatorHandler, ValidationError, ValidationInfo,
 
 from audit.clause_execution import active_clause
 from audit.engine.rule_engine import Decision, ReadAbort
-from audit.engine.runtime import clause_seconds_left, get_runtime
+from audit.engine.runtime import clause_seconds_left, get_runtime, paused_clause_clock
 from audit.models import ModelObservation
 from audit.proofs import TextReading
 
@@ -121,7 +123,6 @@ _Cell = tuple[str, str]
 
 
 _CELL_BATCH_LIMIT = 16
-_CELL_BATCH_SECONDS = 45
 _CELL_MAX_WORKERS = 4
 
 
@@ -176,7 +177,6 @@ def read_cells(task: str, cells: Mapping[_Cell, type[CellState]], *, instruction
                 result=create_model("CellObservations", __base__=_IndependentCells, **fields),
                 instructions=instructions + "每个键代表一个独立字段。阅读全文，包括否定和限定。按原键仅返回该字段的状态，不复制原文。",
                 max_tokens=4800,
-                seconds=_CELL_BATCH_SECONDS,
             )
         except ReadAbort as exc:
             if exc.decision == Decision.UNABLE:
@@ -192,7 +192,7 @@ def read_cells(task: str, cells: Mapping[_Cell, type[CellState]], *, instruction
     batches = list(_cell_batches(unique_cells))
     if not batches:
         return {}
-    if len(batches) < 2 or run is None or is_replay or not getattr(get_runtime(), "allow_model_tools", False):
+    if run is None or is_replay or not getattr(get_runtime(), "allow_model_tools", False):
         known: dict[_Cell, str] = {}
         errors: list[ReadAbort] = []
         succeeded = 0
@@ -211,7 +211,14 @@ def read_cells(task: str, cells: Mapping[_Cell, type[CellState]], *, instruction
     known = {}
     errors = []
     succeeded = 0
-    with ThreadPoolExecutor(max_workers=_CELL_MAX_WORKERS) as pool:
+    # Each batch has its own bounded model timeout. A large table needs several waves;
+    # the clause timer protects the surrounding local work. Only the guest's main
+    # thread owns that timer (a deep review thread has its own deadline).
+    pause = threading.current_thread() is threading.main_thread() and clause_seconds_left() is not None
+    slots = getattr(get_runtime(), "inference_slots", None) or _CELL_MAX_WORKERS
+    # Do not start a batch's service timer while it is waiting for its own
+    # execution's previous wave to release the gateway.
+    with paused_clause_clock() if pause else nullcontext(), ThreadPoolExecutor(max_workers=min(slots, _CELL_MAX_WORKERS)) as pool:
         pending = []
         for batch in batches:
             context = copy_context()

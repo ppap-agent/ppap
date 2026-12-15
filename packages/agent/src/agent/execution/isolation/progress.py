@@ -22,6 +22,8 @@ class Progress(BaseModel):
     # The task under way: checking a file's programs, or reviewing it in deep mode, and which file.
     stage: Literal["check", "review"] | None = None
     target: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    ended: bool | None = Field(default=None, strict=True)
+    completed_clauses: int | None = Field(default=None, ge=1, le=16384, strict=True)
 
     @model_validator(mode="after")
     def verified_only_after_validation(self) -> Progress:

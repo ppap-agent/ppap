@@ -2,6 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {analysisNotice} from './helpers.ts'
 
+test('scan notices identify unread fields without claiming the original lacks them', () => {
+  assert.match(analysisNotice('scanned_document', {})!, /未识别出零件号、零件名称/)
+  assert.match(analysisNotice('scanned_document', {part_number: 'P-1'})!, /未识别出零件名称/)
+  assert.match(analysisNotice('scanned_document', {part_number: 'P-1', part: '外壳'})!, /可能不全/)
+})
+
 test('recognition notices hide internal excerpt details without hiding actionable failures', () => {
   assert.equal(analysisNotice('metadata_uses_excerpt'), null)
   const fallback = analysisNotice('future_notice_code')

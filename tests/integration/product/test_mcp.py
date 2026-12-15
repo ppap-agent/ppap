@@ -641,6 +641,44 @@ def test_a_report_on_a_round_with_review_hints_is_published(mcp_app, core_system
         assert saved.status_code == 200 and "review_hint" in saved.json()["findings"][0]
 
 
+def test_an_interrupted_document_is_checked_before_continuing_the_signed_delivery(mcp_app, core_system):
+    class LostReply(Drive):
+        def handler(self, request):
+            path = request.url.path
+            if request.method == "GET" and path.endswith("/approved-report"):
+                return httpx.Response(200, json={"code": 0, "data": {"document": {"document_id": "approved-report", "revision_id": 2}}})
+            if request.method == "GET" and path.endswith("/children"):
+                return httpx.Response(200, json={"code": 0, "data": {"items": self.written[1][1]["children"], "has_more": False}})
+            first = len(self.written) == 1
+            reply = super().handler(request)
+            if first and len(self.written) == 2:
+                raise httpx.ReadTimeout("lost after append")
+            return reply
+
+    _, store = mcp_app
+    drive = LostReply()
+    with folder_client(store, drive) as (_, client, token, _):
+        task, _ = audited_folder(client, store, token, core_system)
+        round_id = client.get(f"/audit-tasks/{task}").json()["round_id"]
+        path = f"/integrations/feishu/rounds/{round_id}/report"
+        initial = client.post(path, json=web_body(client, {"path": path})).json()["report"]
+        assert initial["status"] == "unknown" and not drive.blocks
+        ident = initial["id"]
+        # Simulate process loss instead of the ordinary timeout handler. An active writer cannot be displaced.
+        with store._conn() as conn:
+            conn.execute("UPDATE product.report_exports SET status='writing', lease=id, lease_until=now()+interval '1 minute' WHERE id=%s", (ident,))
+        retry = {"report_id": ident, "step": "body"}
+        assert client.post(path + "/retry", json=retry).status_code == 409
+        with store._conn() as conn:
+            conn.execute("UPDATE product.report_exports SET lease_until=now()-interval '1 second' WHERE id=%s", (ident,))
+        pending = client.get(path).json()["report"]
+        assert pending["status"] == "unknown" and "body" in pending["retry"]
+        done = client.post(path + "/retry", json=retry).json()["report"]
+        assert done["id"] == ident and done["status"] == "ready" and all(item["state"] == "attached" for item in done["attachments"])
+        assert client.post(path + "/retry", json=retry).status_code == 409
+        assert len(drive.written) == 2 and len(drive.blocks) == len(drive.bound) == 2
+
+
 def test_a_delivered_report_is_read_only_for_others_and_attaches_its_frozen_pdfs(mcp_app, core_system):
     """#359/#385: the document is set read-only for others and attaches the round's frozen package report PDF, then each
     file's, each named at the top with the fingerprint its PPAP report page shows. A step that failed leaves the

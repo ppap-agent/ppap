@@ -204,6 +204,7 @@ class FileValidationScope(TypedDict):
 
 class FileValidationRequest(FileAnalysisRequest):
     scope: NotRequired[FileValidationScope | None]
+    resume_attempt: NotRequired[int]
 
 
 class AuditCheckerVerification(TypedDict):
@@ -753,7 +754,7 @@ class ReportExport(TypedDict):
     read_only: NotRequired[ReportReadOnly]
     attachments: NotRequired[list[ReportAttachment]]
     # The steps its deliverer can retry now (POST .../report/retry).
-    retry: NotRequired[list[Literal["read_only", "attachments"]]]
+    retry: NotRequired[list[Literal["read_only", "attachments", "body"]]]
     # A step failed because the person never granted it: signing in again for the report asks for it.
     reauthorize: NotRequired[bool]
 
@@ -766,7 +767,7 @@ class ReportRequest(TypedDict, total=False):
 class ReportRetryRequest(TypedDict):
     # The person's own delivered document (`report.id`) and the step to retry.
     report_id: str
-    step: Literal["read_only", "attachments"]
+    step: Literal["read_only", "attachments", "body"]
 
 
 class ReportEnvelope(TypedDict):
@@ -842,6 +843,7 @@ class AuditFileValidation(TypedDict):
 
 class FileValidationJob(TypedDict):
     scope: NotRequired[FileValidationScope]
+    resume_attempt: NotRequired[int]
     id: str
     source_file_id: str
     source_file_version_id: str
@@ -1429,6 +1431,7 @@ class AuditTaskConfirmationExclusion(TypedDict):
 
 
 class AuditTaskConfirmationScope(TypedDict):
+    capacity_error: NotRequired[str]
     target_file_version_ids: list[str]
     reference_file_version_ids: list[str]
     excluded_files: list[AuditTaskConfirmationExclusion]

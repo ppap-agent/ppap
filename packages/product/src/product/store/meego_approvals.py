@@ -1,6 +1,6 @@
 """Approvals in a Feishu Project space.
 
-An annual contract covers an exact registered type without spending points. Outside contracted scopes a space
+An annual contract covers an exact registered type without spending points. A direct-pay space uses its own enterprise balance. Otherwise a space
 administrator can approve one submission, one work item or the whole space, optionally up to a number of PPAP points.
 What an approval used is what its accepted submissions cost (500 points a file, ``feishu_usage.AUDIT_COST_PER_FILE``),
 counted whether or not the enterprise's usage is billed; a submission is covered only when its own cost still fits.
@@ -53,6 +53,19 @@ class Space:
 def lock_space(conn, space: Space) -> None:
     """Submitting, approving, withdrawing and accepting in one space take turns: a limit is never overrun."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("meego-approval:" + ":".join(space.key),))
+
+
+def direct_points(conn, space: Space) -> bool:
+    """Only the currently registered payer, never a choice of customer standard, can enable direct charges."""
+    return bool(
+        conn.execute(
+            """SELECT 1 FROM product.meego_spaces s JOIN product.tenants t
+             ON t.provider='feishu' AND t.external_key=s.ppap_tenant_key
+           WHERE t.id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND s.project_key=%s
+             AND s.disabled_at IS NULL AND s.direct_points""",
+            space.key,
+        ).fetchone()
+    )
 
 
 CONTRACT_STATE = """CASE WHEN c.withdrawn_at IS NOT NULL THEN 'withdrawn'
@@ -145,6 +158,7 @@ class SubmissionGate:
         self.plugin_id, self.meego_tenant_key, self.user_key, self.object_ref = plugin_id, meego_tenant_key, user_key, object_ref
         # Set when this confirmation left the submission waiting for approval.
         self.waiting = False
+        self.direct_points = False
         self._approval_id: str | None = None
         self._annual_contract_id: str | None = None
 
@@ -160,13 +174,18 @@ class SubmissionGate:
         space = self._space(principal, object_ref)
         lock_space(conn, space)
         row = conn.execute(
-            """SELECT intended_contract_id::text FROM product.meego_submissions
+            """SELECT intended_contract_id::text, direct_points FROM product.meego_submissions
                WHERE id=%s AND tenant_id=%s AND plugin_id=%s AND meego_tenant_key=%s AND object_ref=%s
                  AND submitted_by=%s AND state IN ('preparing', 'waiting') FOR UPDATE""",
             (key, principal.tenant_id, self.plugin_id, self.meego_tenant_key, object_ref, principal.user_id),
         ).fetchone()
         if row is None:
             raise ValueError("submission_closed")
+        if row[1] != direct_points(conn, space):
+            raise ValueError("meego_contract_changed")
+        if row[1]:
+            self.direct_points = True
+            return principal.user_id
         term = _contract_status(conn, space, WorkItemRef.parse(object_ref).work_item_type_key)
         if row[0] != (term["id"] if term else None):
             raise ValueError("meego_contract_changed")
@@ -202,7 +221,7 @@ class SubmissionGate:
 
     def accepted(self, conn, principal: Principal, key: str, task_id: str, revision: int, digest: str, object_ref: str, target_count: int, round_id: str) -> None:
         """Freeze the acceptance basis and actual file count atomically with the round."""
-        if self._approval_id is None and self._annual_contract_id is None:
+        if not self.direct_points and self._approval_id is None and self._annual_contract_id is None:
             raise ValueError("approval_required")
         saved = conn.execute(
             """UPDATE product.meego_submissions SET state = 'accepted', approval_id = %s, annual_contract_id = %s, round_id = %s,
@@ -254,9 +273,11 @@ class MeegoApprovals:
     def __init__(self, product):
         self.product = product
 
-    def contract_status(self, space: Space, work_item_type_key: str) -> dict | None:
+    def payment(self, space: Space, work_item_type_key: str) -> tuple[bool, dict | None]:
         with self.product._conn() as conn:
-            return _contract_status(conn, space, work_item_type_key)
+            if direct_points(conn, space):
+                return True, None
+            return False, _contract_status(conn, space, work_item_type_key)
 
     def _public(self, conn, row: dict) -> dict:
         about = row["work_item"]
@@ -314,6 +335,8 @@ class MeegoApprovals:
             raise ValueError("invalid_approval")
         with self.product._conn() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
             lock_space(conn, space)
+            if direct_points(conn, space):
+                raise ValueError("direct_points")
             if scope == "space":
                 target = ""
             elif scope == "work_item":
@@ -375,6 +398,8 @@ class MeegoApprovals:
         """Can the current whole-space approval cover at least one file? A particular submission is priced at acceptance."""
         self._admits(principal, space)
         with self.product._conn() as conn:
+            if direct_points(conn, space):
+                return "direct"
             row = conn.execute(
                 f"""SELECT a.max_points IS NULL OR {_USED} + %s <= a.max_points
                     FROM product.meego_approvals a WHERE {self._SPACE} AND a.scope = 'space' AND a.withdrawn_at IS NULL""",
@@ -393,6 +418,7 @@ class MeegoApprovals:
             spent = "a.scope = 'submission' AND NOT EXISTS (SELECT 1 FROM product.meego_submissions s WHERE s.id::text = a.target AND s.state = 'waiting')"
             cur.execute(self._APPROVAL + f" WHERE {self._SPACE} AND a.withdrawn_at IS NULL AND NOT ({spent}) ORDER BY a.approved_at DESC, a.id", space.key)
             approvals = [self._public(conn, row) for row in cur.fetchall()]
+            direct = direct_points(conn, space)
             waiting = []
             for row in self._waiting(cur, space):
                 need = audit_usage_points(row["target_count"])
@@ -412,7 +438,7 @@ class MeegoApprovals:
                         "reason": short_of(conn, space, key, object_ref, need),
                     }
                 )
-        return {"waiting": waiting, "waiting_points": sum(row["points"] for row in waiting), "approvals": approvals}
+        return {"direct_points": direct, "waiting": waiting, "waiting_points": sum(row["points"] for row in waiting), "approvals": approvals}
 
     @staticmethod
     def _waiting(cur, space: Space) -> list[dict]:

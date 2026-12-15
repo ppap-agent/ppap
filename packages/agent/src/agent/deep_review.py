@@ -38,7 +38,9 @@ from audit.proofs import (
 from audit.tools.survey import InterruptedSurvey
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from agent.execution.checkpoints import Steps
 from agent.execution.guest_model import InvalidModelArtifact, ModelProtocolError
+from agent.execution.secure_files import OriginalFiles
 
 if TYPE_CHECKING:
     from audit.contracts import GroupContextInput
@@ -134,6 +136,9 @@ class OriginalReader:
 
     def _stage(self, version: str) -> None:
         if version not in self._paths and version in self._sources:
+            if isinstance(self._sources, OriginalFiles) and self._sources.names[version].suffix == Path(self.inputs[version].filename).suffix.lower():
+                self._paths[version] = self._sources.names[version]
+                return
             path = self._directory / f"{len(self._paths)}-original.{_suffix(self.inputs[version].filename) or 'bin'}"
             path.write_bytes(self._sources[version])
             self._paths[version] = path
@@ -663,8 +668,13 @@ def stage_review(
             entry["unavailable"] = "原件本次不可用"
         else:
             path = files / _safe_name(index, item.filename)
-            path.write_bytes(sources[item.file_version_id])
-            path.chmod(0o400)
+            if isinstance(sources, OriginalFiles) and sources.staging:
+                # Every review sees the entire read-only group without copying the
+                # group into every concurrent task's private scratch directory.
+                path.symlink_to(sources.names[item.file_version_id].absolute())
+            else:
+                path.write_bytes(sources[item.file_version_id])
+                path.chmod(0o400)
             entry["path"] = str(path.relative_to(stage))
         listed.append(entry)
     rules = target.to_dict()
@@ -724,6 +734,8 @@ def review_targets(
     review_seconds: int,
     concurrency: int = 1,
     on_task: Callable[[int], None] = lambda _index: None,
+    on_finished: Callable[[int], None] = lambda _index: None,
+    steps: Steps | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Review every target, ``concurrency`` at a time in order, each one a task of ``review_seconds`` from its own start;
     one target's failure never stops the others.
@@ -742,19 +754,31 @@ def review_targets(
 
     with tempfile.TemporaryDirectory(prefix="ppap-deep-originals-") as scratch:
         reader = OriginalReader(snapshot, sources, Path(scratch), audit_at=audit_at)
-        review = lambda index: _review_target(  # noqa: E731
-            index,
-            snapshot,
-            sources,
-            criteria[snapshot.targets[index].file_version_id],
-            findings,
-            runner_for=runner_for,
-            reader=reader,
-            work=work,
-            unavailable=unavailable,
-            review_seconds=review_seconds,
-            started=started,
-        )
+
+        def review(index: int) -> dict[str, Any]:
+            slot = f"review:{index}"
+            if steps and (saved := steps.load(slot)) is not None:
+                started(index)
+                on_finished(index)
+                return saved
+            outcome = _review_target(
+                index,
+                snapshot,
+                sources,
+                criteria[snapshot.targets[index].file_version_id],
+                findings,
+                runner_for=runner_for,
+                reader=reader,
+                work=work,
+                unavailable=unavailable,
+                review_seconds=review_seconds,
+                started=started,
+            )
+            if steps:
+                steps.save(slot, outcome)
+            on_finished(index)
+            return outcome
+
         with ThreadPoolExecutor(max_workers=max(1, concurrency), thread_name_prefix="deep-review") as pool:
             states = list(pool.map(review, range(len(snapshot.targets))))
     return {target.file_version_id: state for target, state in zip(snapshot.targets, states, strict=True)}

@@ -30,7 +30,8 @@ from pydantic import Field
 
 from agent.core_program import AuditJobSpec
 from agent.execution.activity import ACTIVITY_FILE, Activity, parse_steps
-from agent.execution.budget import MAX_INPUT_FILES, MAX_INPUT_TOTAL, TASK_SECONDS
+from agent.execution.budget import MAX_ORIGINAL_BYTES, MAX_STAGED_FILES, TASK_SECONDS
+from agent.execution.checkpoints import Checkpoints
 from agent.execution.gateway import grant_request
 from agent.execution.guest_model import ModelGrant
 from agent.execution.secure_files import read_appended, read_json, read_regular
@@ -125,7 +126,7 @@ class ContainerRuntime:
     usage_source = "provider"
     adapts_checkers = True
 
-    def __init__(self, config: RuntimeConfig, *, model_grant_binding=None) -> None:
+    def __init__(self, config: RuntimeConfig, *, model_grant_binding=None, checkpoints: Checkpoints | None = None) -> None:
         if not _running_in_container():
             raise ValueError("ContainerRuntime requires root inside a Linux container")
         for path in (config.state, config.gateway_socket, config.python_executable, config.pythonpath, config.agent_executable, config.setpriv_executable, config.prlimit_executable):
@@ -144,6 +145,7 @@ class ContainerRuntime:
             raise ValueError(f"Verified Pi {PI_VERSION} is required")
         self.config = config
         self.model_grant_binding = model_grant_binding
+        self.checkpoints = checkpoints
         self.config.state.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.config.state.chmod(0o711)
         self.journal = self.config.state / "journal"
@@ -163,23 +165,29 @@ class ContainerRuntime:
         return self.config.gateway_socket.is_socket()
 
     def _stage_inputs(self, source: Path, destination: Path) -> None:
-        if not source.is_absolute() or not source.is_dir():
+        if not source.is_absolute() or not source.is_dir() or source.is_symlink():
             raise ControllerFault("INPUT_INTEGRITY_ERROR")
-        destination.mkdir(mode=0o700)
-        total = 0
+        if source != destination:
+            destination.mkdir(mode=0o700)
         count = 0
         for path in source.iterdir():
             count += 1
-            if count > MAX_INPUT_FILES or not path.is_file() or path.is_symlink() or path.name in (".", ".."):
+            if count > MAX_STAGED_FILES or not path.is_file() or path.is_symlink() or path.name in (".", ".."):
                 raise ControllerFault("INPUT_INTEGRITY_ERROR")
-            try:
-                raw = read_regular(source, (path.name,), MAX_INPUT_TOTAL - total)
-            except (OSError, ValueError):
-                raise ControllerFault("INPUT_INTEGRITY_ERROR") from None
-            total += len(raw)
             target = destination / path.name
-            with target.open("xb") as stream:
-                stream.write(raw)
+            if source == destination:
+                # The controller just wrote these into its private directory.
+                info = path.stat()
+                if info.st_uid != 0 or info.st_nlink != 1 or info.st_size > MAX_ORIGINAL_BYTES:
+                    raise ControllerFault("INPUT_INTEGRITY_ERROR")
+            else:
+                try:
+                    raw = read_regular(source, (path.name,), MAX_ORIGINAL_BYTES)
+                except (OSError, ValueError):
+                    raise ControllerFault("INPUT_INTEGRITY_ERROR") from None
+                with target.open("xb") as stream:
+                    stream.write(raw)
+                del raw
             os.chown(target, 0, GUEST_UID)
             target.chmod(0o440)
         os.chown(destination, 0, GUEST_UID)
@@ -191,7 +199,14 @@ class ContainerRuntime:
             raise ControllerFault("ISOLATION_UNAVAILABLE")
         run.mkdir(mode=0o711)
         try:
-            self._stage_inputs(inputs, run / "inputs")
+            # Keep one disk copy even when the accepted originals total many GiB.
+            # Other mounts and independently supplied inputs use the bounded copy.
+            staged = run / "inputs"
+            if getattr(self, "checkpoints", None) is not None and inputs.stat().st_dev == run.stat().st_dev:
+                inputs.rename(staged)
+                self._stage_inputs(staged, staged)
+            else:
+                self._stage_inputs(inputs, staged)
             work = run / "work"
             work.mkdir(mode=0o700)
             os.chown(work, GUEST_UID, GUEST_UID)
@@ -235,9 +250,10 @@ class ContainerRuntime:
         on_activity: Callable[[Activity], None] | None = None,
         *,
         tasks: int = 1,
+        clauses: dict[str, int] | None = None,
         renew: Callable[[], None] | None = None,
     ) -> float:
-        """Run the guest until it exits. Returns the deadline, renewed once for each task the guest started."""
+        """Only new work advances the idle deadline. Heartbeats and repeated progress cannot extend it."""
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": str(run / "work"),
@@ -285,6 +301,9 @@ class ContainerRuntime:
         self.active[execution_id] = process
         last_progress: Progress | None = None
         last_task = -1
+        completed: dict[str, int] = {}
+        calls = 0
+        next_poll = time.monotonic() + TASK_SECONDS / 2
         progress_offset = 0
 
         def read_new_progress() -> list[Progress]:
@@ -327,16 +346,38 @@ class ContainerRuntime:
                 for progress in read_new_progress():
                     if progress == last_progress:
                         continue
-                    started = progress.completed_count
-                    if started is not None and last_task < started <= tasks:
-                        # A new task of the round: it gets its own time, and so does the model grant.
-                        last_task = started
+                    count = progress.completed_count
+                    target = progress.target or ""
+                    fresh_task = count is not None and last_task < count <= tasks
+                    finished = progress.completed_clauses or 0
+                    fresh_clause = progress.stage == "check" and completed.get(target, 0) < finished <= (clauses or {}).get(target, 0)
+                    if fresh_task or fresh_clause:
+                        if fresh_task and count is not None:
+                            last_task = count
+                        if fresh_clause:
+                            completed[target] = finished
                         deadline = time.monotonic() + TASK_SECONDS
+                        next_poll = time.monotonic() + TASK_SECONDS / 2
                         if renew is not None:
                             renew()
                     if on_progress is not None:
                         on_progress(progress)
                     last_progress = progress
+                if renew is not None and time.monotonic() >= next_poll:
+                    # Several waves of independent table reads or OCR can outlast the
+                    # idle window without completing a whole clause. A stream heartbeat
+                    # or a still-pending inference never counts as a completed request.
+                    try:
+                        usage = grant_request(str(self.config.gateway_socket), "usage", execution_id)
+                    except (OSError, ValueError):
+                        raise ControllerFault("ISOLATION_UNAVAILABLE") from None
+                    if usage.get("completed_requests", 0) > calls:
+                        calls = usage["completed_requests"]
+                        renew()
+                        deadline = time.monotonic() + TASK_SECONDS
+                        if on_progress is not None:
+                            on_progress(last_progress or Progress(phase="reading"))
+                    next_poll = time.monotonic() + TASK_SECONDS / 4
                 forward_activity()
                 time.sleep(0.1)
             forward_activity()
@@ -364,10 +405,11 @@ class ContainerRuntime:
                 raise ControllerFault("MODEL_PROTOCOL_ERROR")
             raise ControllerFault("ISOLATION_UNAVAILABLE")
         if on_progress is not None:
-            for progress in read_new_progress():
-                if progress != last_progress:
-                    on_progress(progress)
-                    last_progress = progress
+            while remaining_progress := read_new_progress():
+                for progress in remaining_progress:
+                    if progress != last_progress:
+                        on_progress(progress)
+                        last_progress = progress
         return deadline
 
     def _renew_grant(self, execution_id: UUID) -> None:
@@ -428,7 +470,11 @@ class ContainerRuntime:
                     decoded["input_tokens"] = usage["input_tokens"]
                     decoded["output_tokens"] = usage["output_tokens"]
                     decoded["model_requests"] = usage["completed_requests"]
-                write_json(self.journal / (execution_id.hex + ".json"), decoded)
+                checkpoints = getattr(self, "checkpoints", None)
+                if checkpoints is not None:
+                    checkpoints.save("final", decoded)
+                else:
+                    write_json(self.journal / (execution_id.hex + ".json"), decoded)
             write_json(work / "result" / "bundle.json", decoded)
         except ControllerFault:
             raise
@@ -458,25 +504,34 @@ class ContainerRuntime:
             if cancelled.is_set() or time.monotonic() >= deadline:
                 raise ControllerFault("CANCELLED" if cancelled.is_set() else "MODEL_TIMEOUT")
             model_operation = spec.allow_model_calls
+            checkpoints = getattr(self, "checkpoints", None)
+            if checkpoints is not None:
+                complete = checkpoints.load("final")
+                if complete is not None:
+                    write_json(work / "result" / "bundle.json", complete)
+                    return
             saved = self.journal / (runtime_id.hex + ".json")
-            if model_operation and saved.exists():
+            if model_operation and checkpoints is None and saved.exists():
                 write_json(work / "result" / "bundle.json", read_json(self.journal, (saved.name,), MAX_OUTPUT))
                 return
             attempt = self.attempts / (runtime_id.hex + ".json")
-            if model_operation and attempt.exists():
+            if model_operation and checkpoints is None and attempt.exists():
                 raise ControllerFault("MODEL_PROTOCOL_ERROR")
             run = self._new_run_dir(runtime_id, inputs)
             final_usage = None
             try:
                 if model_operation:
-                    write_json(attempt, {})
+                    if checkpoints is None:
+                        write_json(attempt, {})
                     self._write_grant(runtime_id, run)
                 renew = (lambda: self._renew_grant(runtime_id)) if model_operation else None
-                deadline = self._execute(run, deadline, cancelled, on_progress, runtime_id, on_activity, tasks=spec.tasks, renew=renew)
+                deadline = self._execute(run, deadline, cancelled, on_progress, runtime_id, on_activity, tasks=spec.tasks, clauses=spec.clauses, renew=renew)
                 if cancelled.is_set() or time.monotonic() >= deadline:
                     raise ControllerFault("CANCELLED" if cancelled.is_set() else "MODEL_TIMEOUT")
                 if model_operation:
                     final_usage = self._seal_usage(runtime_id, deadline, cancelled)
+                    if checkpoints is not None:
+                        final_usage = checkpoints.usage()
                 self._export(run, work, model_operation, runtime_id, deadline, cancelled, settled_usage=final_usage)
             except ControllerFault as fault:
                 try:
@@ -497,6 +552,11 @@ class ContainerRuntime:
                             final_usage = self._seal_usage(runtime_id, deadline, cancelled, drain=False)
                         except ControllerFault:
                             pass
+                if checkpoints is not None and not inputs.exists():
+                    # The trusted host independently checks evidence against the
+                    # same originals after the guest is gone.
+                    (run / "inputs").rename(inputs)
+                    inputs.chmod(0o700)
                 shutil.rmtree(run)
         finally:
             self.slot.release()

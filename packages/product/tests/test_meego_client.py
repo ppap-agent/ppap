@@ -65,7 +65,7 @@ def attachment(key: str, name: str, **more) -> dict:
     return {"field_key": key, "field_name": name, "field_type_key": "multi_file", "field_alias": "", **more}
 
 
-@pytest.mark.parametrize("invalid", [[file("u1", "CP.xlsx"), {"name": "第二份.xlsx"}], [{"uid": "u2"}], {"uid": "u1"}])
+@pytest.mark.parametrize("invalid", [[file("u1", "CP.xlsx"), {"name": "第二份.xlsx"}], [{"uid": "u2"}], [{"name": "  ", "uid": "A"}], [{"name": "ok.xlsx", "uid": 42}], {"uid": "u1"}])
 def test_an_incomplete_bound_attachment_response_cannot_stand_for_a_smaller_submission(invalid):
     adapter, _ = client(work_item_answers({"field_cp": invalid}, [attachment("field_cp", "控制计划")]))
     with pytest.raises(MeegoError) as raised:
@@ -221,3 +221,149 @@ def test_attachment_and_opinion_values_are_read_back_as_feishu_project_holds_the
     read = adapter.field_values(OWNER, ITEM, ["field_files", "field_opinion", "field_missing"])
     assert json.loads(sent[-1].content) == {"work_item_ids": [42], "fields": ["field_files", "field_opinion", "field_missing"]}
     assert read == {"field_files": [file("u1", "控制计划.xlsx")], "field_opinion": {"doc_text": "第 2 轮意见"}, "field_missing": None}
+
+
+def test_nested_refusal_preserves_ids_and_diagnostics_without_file_contents(monkeypatch):
+    logs = []
+    monkeypatch.setattr("product.meego.emit", lambda event, **fields: logs.append((event, fields)))
+    adapter, sent = client(
+        lambda request: httpx.Response(
+            200,
+            headers={"X-Tt-Logid": "request-42"},
+            json={
+                "err_code": 0,
+                "err": {"code": 50006, "msg": "No right: private-file-name", "log_id": "fallback"},
+            },
+        )
+    )
+    with pytest.raises(MeegoError) as raised:
+        adapter.set_field(OWNER, ITEM, "field_result", None, "write-receipt")
+    error = raised.value
+    assert (error.platform, error.inner_code, error.status, error.request_id, error.refusal) == (50006, 50006, 200, "request-42", "permission")
+    assert len(sent) == 1 and sent[0].headers["X-IDEM-UUID"] == "write-receipt"
+    assert logs[0][1]["meego_request_id"] == "request-42"
+    assert all(value not in str(logs) for value in (OWNER, "p-token", "private-file-name", "write-receipt"))
+
+
+@pytest.mark.parametrize(
+    "reply, status, code, unknown",
+    [
+        (b"{", 200, "meego_field_update_failed", True),
+        (b"{}", 200, "meego_field_update_failed", True),
+        (b'{"err_code":false}', 200, "meego_field_update_failed", True),
+        (b'{"err_code":0,"err":{"code":"unknown"}}', 200, "meego_field_update_failed", True),
+        (b'{"err_code":0}', 503, "meego_field_update_failed", True),
+        (b"cannot process", 429, "meego_unavailable", False),
+    ],
+    ids=["invalid-json", "missing-receipt", "boolean-code", "malformed-nested-code", "service-down", "rate-limited"],
+)
+def test_an_unconfirmed_update_is_not_acknowledged_or_resent(reply, status, code, unknown):
+    adapter, sent = client(lambda request: httpx.Response(status, content=reply, headers={"X-Request-Id": "request-21"}))
+    with pytest.raises(MeegoError) as raised:
+        adapter.set_field(OWNER, ITEM, "field_result", None, "write-receipt")
+    error = raised.value
+    assert (error.code, error.unknown, error.status, error.request_id) == (code, unknown, status, "request-21")
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"code": 50006, "message": "No permission"},
+        {"err_code": 50006, "err": {"code": 10001, "msg": "No right", "log_id": "inner-01"}},
+    ],
+)
+def test_file_api_error_is_not_treated_as_an_attachment(payload):
+    adapter, sent = client(lambda request: httpx.Response(403, json=payload))
+    with pytest.raises(MeegoError) as raised:
+        adapter.download(OWNER, ITEM, "file-1")
+    assert raised.value.refusal == "permission" and raised.value.platform == 50006
+    assert raised.value.request_id == payload.get("err", {}).get("log_id")
+    assert json.loads(sent[0].content) == {"uuid": "file-1"} and sent[0].headers["x-auth-mode"] == "1"
+
+
+def test_attachment_download_stops_while_streaming_at_the_byte_limit(monkeypatch):
+    monkeypatch.setattr("product.meego.MAX_DOWNLOAD_BYTES", 4)
+
+    def chunks():
+        yield b"1234"
+        yield b"5"
+        pytest.fail("download continued past the limit")
+
+    adapter, _sent = client(lambda request: httpx.Response(200, content=chunks()))
+    with pytest.raises(MeegoError, match="file_too_large"):
+        adapter.download(OWNER, ITEM, "file-1")
+
+
+@pytest.mark.parametrize("fields", [None, [{}], [None], [{"field_key": []}], [{"field_key": "cp"}, {"field_key": "cp"}]])
+def test_broken_item_or_node_fields_do_not_prove_a_previous_attachment_has_gone(fields):
+    adapter, _sent = client(lambda request: httpx.Response(200, json={"data": [{"id": 42, "fields": fields}]}))
+    with pytest.raises(MeegoError, match="meego_work_item_failed") as exc:
+        adapter.work_item_row(OWNER, ITEM, workflow=True)
+    assert exc.value.refusal is None
+    row = {"template_id": "1", "fields": [], "workflow_infos": {"workflow_nodes": [{"id": "submit", "fields": fields}]}}
+    with pytest.raises(MeegoError, match="meego_work_item_failed"):
+        adapter.work_item_files(OWNER, ITEM, {}, row=row, scope={"kind": "node", "template_id": "1", "node_id": "submit"})
+
+
+def test_refresh_is_shared_by_one_installation_and_an_old_rejection_cannot_clear_a_new_token():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+
+    main, other = "MII_" + uuid4().hex, "MII_" + uuid4().hex
+    settings = Settings(meego_plugin_id=main, meego_plugin_secret="first", meego_plugins={other: "second"})
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def respond(request):
+        if request.url.path.endswith("/plugin_token"):
+            key = json.loads(request.content)["plugin_id"]
+            calls.append(key)
+            if key == main and calls.count(main) == 1:
+                started.set()
+                assert release.wait(5)
+            return httpx.Response(200, json={"data": {"token": f"{key}-{calls.count(key)}", "expire_time": 7200}})
+        return refused(401, 10211, "Expired", "")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http, ThreadPoolExecutor(5) as pool:
+        adapter = MeegoClient(http, settings)
+        readers = [pool.submit(MeegoClient(http, settings).plugin_token) for _ in range(4)]
+        try:
+            assert started.wait(5)
+            assert pool.submit(MeegoClient(http, settings, plugin_id=other).plugin_token).result(5) == other + "-1"
+        finally:
+            release.set()
+        assert [reader.result() for reader in readers] == [main + "-1"] * 4
+        stale = http.post("https://example.test/late", headers=adapter.person_headers(OWNER))
+        with pytest.raises(MeegoError, match="meego_work_item_failed"):
+            adapter.work_item_row(OWNER, ITEM, workflow=False)
+        assert adapter.plugin_token() == main + "-2"
+        with pytest.raises(MeegoError):
+            adapter._json(stale, "work_item")
+        assert adapter.plugin_token() == main + "-2" and calls == [main, other, main]
+
+
+def test_a_partial_installation_list_cannot_mean_the_plugin_was_removed():
+    from product.settings import MeegoConfigurationInstallation
+
+    def reply(request):
+        if request.url.path.endswith("/tenant"):
+            return httpx.Response(200, json={"data": {"tenant": {"tenant_key": "host", "tenant_key_lark": "enterprise"}}})
+        assert request.url.path.endswith("/tenant/projects/install/list")
+        return httpx.Response(200, json={"data": {"tenant_key": "host", "project_key_list": [], "has_more": True}})
+
+    client_of, sent = client(reply)
+    removed = []
+    client_of.on_removed = removed.append
+    installation = MeegoConfigurationInstallation(meego_tenant_key="host", ppap_tenant_key="enterprise", project_key="workspace")
+    with pytest.raises(MeegoError, match="meego_installation_failed"):
+        client_of.installed(installation)
+    assert not removed and len(sent) == 2
+
+
+def test_a_personal_read_never_falls_back_to_plugin_only():
+    adapter, sent = client(lambda request: pytest.fail("No caller"))
+    with pytest.raises(MeegoError, match="meego_auth_failed"):
+        adapter.work_item_row("", ITEM, workflow=False)
+    assert not sent

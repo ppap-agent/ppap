@@ -14,6 +14,7 @@ test('the upload page states only whether a file is in place, never its recognit
   assert.equal(uploadFileStatus(file('a', {match: match('unmatched')})), null)
   assert.equal(uploadFileStatus(file('a', {validation: {state: 'checking', reasons: []}}))?.label, '检查中')
   assert.equal(uploadFileStatus(file('a', {validation: {state: 'invalid', reasons: ['空文件']}}))?.label, '无法审核')
+  assert.equal(uploadFileStatus(file('a', {validation: {state: 'error', reasons: ['检查中断']}}))?.label, '待核对')
   assert.equal(uploadFileStatus(file('a', {reference_only: true}))?.label, '比对资料')
   assert.equal(uploadFileStatus(file('a', {selection: 'unselected', reference_only: true})), null)
 })

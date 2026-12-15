@@ -654,11 +654,19 @@ def test_one_guest_shares_the_round_and_gives_every_file_its_own_time(tmp_path, 
     assert guest.modes == ["deep"]
     # Each review has the whole of its own time, not a share of the round's.
     assert deadlines == [DEEP_TOTAL_SECONDS, DEEP_TOTAL_SECONDS]
-    # Two files checked and two reviewed: four tasks, each reported as it starts, then the summary.
-    # Reviews start side by side, so their order is open; the count of tasks begun only grows.
-    rows = [(row.get("stage"), row.get("target"), row["completed_count"]) for row in reported]
-    assert rows[:2] == [("check", "file-a", 0), ("check", "file-b", 1)] and rows[4] == (None, None, 4)
-    assert [row[2] for row in rows[2:4]] == [2, 3] and sorted(row[:2] for row in rows[2:4]) == [("review", "file-a"), ("review", "file-b")]
+    # Starting the next file or finishing one clause never completes another task.
+    finished, started = set(), set()
+    for row in reported[:-1]:
+        task = row["stage"], row["target"]
+        if row.get("ended"):
+            assert task in started and task not in finished
+            finished.add(task)
+        else:
+            assert task not in finished
+            started.add(task)
+        assert row["completed_count"] == len(finished)
+    assert finished == {(stage, target) for stage in ("check", "review") for target in ("file-a", "file-b")}
+    assert reported[-1] == {"phase": "validating", "completed_count": 4, "total_count": 4}
 
 
 def test_files_are_reviewed_side_by_side(tmp_path, monkeypatch):

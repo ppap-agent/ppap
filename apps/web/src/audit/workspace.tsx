@@ -135,7 +135,8 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
   const previousFile = selectedPair?.diff ? selectedPair.previous : null
   const previousOnlyId = useId()
   const runFile = task.run?.file_version_id ? targets.find(row => row.file.id === task.run?.file_version_id) : undefined
-  // The round's end, once: a short check while the results are summarized, or when this page saw the run finish.
+  // A stage can have several files in flight. Count only those with a confirmed stage result.
+  const completedInStage = targets.filter(row => row.run_state === (task.run?.stage === 'prepare' ? 'prepared' : 'done')).length
   const [justFinished, setJustFinished] = useState(false)
   const wasRunning = useRef(running)
   useEffect(() => {
@@ -146,10 +147,11 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
     const timer = window.setTimeout(() => setJustFinished(false), 1200)
     return () => window.clearTimeout(timer)
   }, [running, task.state, executionFailed])
-  const finishing = running && task.run?.stage === 'summary' || justFinished
   const overview = <section aria-label="全部文件概览" className="min-w-0 space-y-4 p-4">
-    {finishing ? <RunFinished/> : running && (runFile && task.run?.file_version_id && task.run.index && task.run.total
-      ? <RunStatus run={{...task.run, file_version_id: task.run.file_version_id, index: task.run.index, total: task.run.total}} deep={task.deep_mode} name={runFile.file.original_filename} steps={live ? steps : undefined}/>
+    {justFinished ? <RunFinished/> : running && (task.run?.stage === 'summary'
+      ? <section aria-label="审核进度" className="rounded-lg bg-card p-4"><p role="status">正在汇总审核结果…</p></section>
+      : runFile && task.run?.file_version_id && task.run.total
+      ? <RunStatus run={{...task.run, file_version_id: task.run.file_version_id, total: task.run.total}} completed={completedInStage} deep={task.deep_mode} name={runFile.file.original_filename} steps={live ? steps : undefined}/>
       : <section aria-label="审核进度" className="rounded-lg bg-card p-4"><LiveProgress label={task.deep_mode ? '正在深度审核' : '正在审核'} since={task.round_started_at} live={live}/></section>)}
     {!running && reconciliation?.pairs.length ? <section aria-label="与上次审核对比" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-card px-4 py-3 text-sm">
       <h2 className="font-medium">与上次审核对比</h2>

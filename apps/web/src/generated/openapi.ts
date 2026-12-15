@@ -1193,7 +1193,7 @@ export interface paths {
         put?: never;
         /**
          * Retry Report
-         * @description Retry setting a delivered document read-only, or attaching its report PDFs (#359). Only its deliverer does.
+         * @description Finish the signed delivery. Never create a second document or send changed content.
          */
         post: operations["retry_report_integrations_feishu_rounds__round_id__report_retry_post"];
         delete?: never;
@@ -3560,6 +3560,8 @@ export interface components {
         };
         /** AuditTaskConfirmationScope */
         AuditTaskConfirmationScope: {
+            /** Capacity Error */
+            capacity_error?: string;
             /** Excluded Files */
             excluded_files: components["schemas"]["AuditTaskConfirmationExclusion"][];
             /** Reference File Version Ids */
@@ -4346,6 +4348,8 @@ export interface components {
             id: string;
             /** Result */
             result: components["schemas"]["AuditFileValidation"] | components["schemas"]["JobError"] | null;
+            /** Resume Attempt */
+            resume_attempt?: number;
             scope?: components["schemas"]["FileValidationScope"];
             /** Source File Id */
             source_file_id: string;
@@ -5803,7 +5807,7 @@ export interface components {
             /** Reauthorize */
             reauthorize?: boolean;
             /** Retry */
-            retry?: ("read_only" | "attachments")[];
+            retry?: ("read_only" | "attachments" | "body")[];
             /** Status */
             status: string;
         };
@@ -9156,6 +9160,8 @@ export interface operations {
                 "application/json": {
                     /** Request Id */
                     request_id: string;
+                    /** Resume Attempt */
+                    resume_attempt?: number;
                     scope?: {
                         /**
                          * Customer Preference
@@ -9896,7 +9902,7 @@ export interface operations {
                      * Step
                      * @enum {string}
                      */
-                    step: "read_only" | "attachments";
+                    step: "read_only" | "attachments" | "body";
                 };
             };
         };

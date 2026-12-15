@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -11,7 +12,25 @@ from documents.model_access import ModelUnavailable
 
 from agent.client import DeepError, ModelNotStarted
 from agent.core_program import CoreRuntime
+from agent.execution.budget import TASK_SECONDS
 from agent.execution.isolation import ContainerRuntime, RuntimeConfig, local_gateway
+
+
+@contextmanager
+def _queued(slot, context):
+    deadline = time.monotonic() + TASK_SECONDS
+    while True:
+        context.raise_if_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DeepError("deep_timeout")
+        if slot.acquire(timeout=min(remaining, 0.1)):
+            break
+    try:
+        context.raise_if_cancelled()
+        yield
+    finally:
+        slot.release()
 
 
 @contextmanager
@@ -24,6 +43,7 @@ def runtime_from_env(
     snapshot_for_request=None,
     suite_for_revision=None,
     model_call_log_for_request=None,
+    checkpoints_for_request=None,
 ):
     """``model_call_log_for_request(spec)`` keeps the execution's model call records (#360); without it none are kept."""
     if os.environ.get("PPAP_DEEP_RUNTIME", "") != "container-only":
@@ -74,13 +94,13 @@ def runtime_from_env(
 
                     context.on_progress = on_progress
                 try:
-                    return self._invoke(spec, lambda semantic, runtime: semantic.execute(spec, files, context=context), log)
+                    return self._invoke(spec, context, lambda semantic, runtime: semantic.execute(spec, files, context=context), log)
                 finally:
                     if log is not None:
                         log.close()
 
-            def _invoke(self, spec, operation, log=None):
-                with slot:
+            def _invoke(self, spec, context, operation, log=None):
+                with _queued(slot, context):
                     if bootstrap.degraded:
                         raise DeepError("deep_runtime_unavailable")
                     expected = dict(spec.model_identity) if spec is not None else None
@@ -106,11 +126,13 @@ def runtime_from_env(
                                 # guest or provider request has started here.
                                 raise ModelNotStarted() from None
                         selected = settings.deep_execution_policy(expected)
+                        checkpoints = checkpoints_for_request(spec) if spec is not None and checkpoints_for_request else None
                         runtime = ContainerRuntime(
                             RuntimeConfig(state=state, gateway_socket=gateway.socket_path, gateway_host="127.0.0.1", **selected.model_dump()),
-                            model_grant_binding=lambda execution_id: gateway.http.grants.bind(execution_id, expected or {}, resolve_access, log),
+                            model_grant_binding=lambda execution_id: gateway.http.grants.bind(execution_id, expected or {}, resolve_access, log, checkpoints),
+                            checkpoints=checkpoints,
                         )
-                        semantic = CoreRuntime(runtime, snapshot_for_request, suite_for_revision, objects=objects)
+                        semantic = CoreRuntime(runtime, snapshot_for_request, suite_for_revision, objects=objects, checkpoints=checkpoints)
                         return operation(semantic, runtime)
                     except ModelUnavailable:
                         raise DeepError("model_unavailable") from None

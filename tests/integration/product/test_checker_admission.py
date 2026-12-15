@@ -277,3 +277,60 @@ def test_related_releases_are_frozen_with_the_target(auth_store_factory, audit_r
         request_id = str(conn.execute("SELECT idempotency_key FROM product.audit_rounds WHERE id=%s", (accepted["id"],)).fetchone()[0])
     assert api.confirm_audit_task(principal, accepted["source_draft_id"], request_id, 0)["round_id"] == accepted["id"]
     assert suites.read_snapshot(accepted["id"], principal.tenant_id).to_dict() == frozen.to_dict()
+
+
+def test_audit_resume_between_replicas_fences_steps_and_late_receipts(admission):
+    from agent.client import DeepError
+    from agent.core_program import AuditJobSpec
+    from agent.mapping import spec_from_work
+    from audit.audits import DEEP_PROTOCOL_REVISION
+    from worker.audit_checkpoints import AuditCheckpoints
+
+    store = admission.store
+    audit = admission.accept()
+    work = store.round_work(audit["id"])
+    execution_id = AuditJobSpec.from_snapshot(admission.snapshot(audit["id"])).execution_id
+
+    def replica(worker):
+        job = store.claim_job(worker)
+        payload = job.payload
+        spec = spec_from_work(work, payload["executor"], payload["executor_revision"], DEEP_PROTOCOL_REVISION, checker_snapshot_digest=payload["checker_snapshot_digest"])
+        spec = spec.model_copy(update={"attempt": job.attempt, "job_id": job.id, "model_identity": payload["model_identity"]})
+        return job, AuditCheckpoints(store.settings, spec)
+
+    first, old = replica("replica-one")
+    audit_at = old.begin(execution_id)
+    with pytest.raises(ValueError):
+        old.begin(execution_id)
+    saved = {"clause_id": "R1", "outcome": "fixture"}
+    old.save("check:0:0", saved)
+    request = str(uuid.uuid4())
+    assert old.reserve("pending", request) is None
+    with store._conn() as conn:
+        conn.execute("UPDATE engine.jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=%s", (first.id,))
+    second, current = replica("replica-two")
+    assert second.id == first.id and second.attempt == first.attempt + 1
+    with pytest.raises(DeepError, match="deep_receipt_unknown"):
+        current.begin(execution_id)
+    receipt = {"status": 200, "usage": {"input_tokens": 15, "output_tokens": 12}}
+    old.settle(request, receipt)
+    old.settle(request, {"status": 500})
+    with pytest.raises(ValueError):
+        current.begin(uuid.uuid4())
+    assert current.begin(execution_id) == audit_at
+    assert current.load("check:0:0") == saved and current.load("review:0") is None
+    with pytest.raises(ValueError):
+        old.save("review:0", saved)
+    with pytest.raises(ValueError):
+        old.reserve("late-dispatch", str(uuid.uuid4()))
+    assert current.reserve("pending", str(uuid.uuid4())) == receipt
+    assert current.usage() == {"usage_known": True, "completed_requests": 1, "input_tokens": 15, "output_tokens": 12}
+    current.save("final", {"round": audit["id"]})
+    with store._conn() as conn:
+        conn.execute("UPDATE engine.jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=%s", (second.id,))
+    third, commit = replica("replica-three")
+    assert commit.begin(execution_id) == audit_at
+    assert commit.load("final") == {"round": audit["id"]}
+    assert store.complete_job(third, "replica-three", {"findings": [], "coverage": {}}, "failed")
+    with store._conn() as conn:
+        assert not conn.execute("SELECT 1 FROM engine.audit_checkpoints WHERE job_id = %s AND payload IS NOT NULL", (first.id,)).fetchone()

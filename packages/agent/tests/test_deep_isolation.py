@@ -832,3 +832,51 @@ def test_progress_is_an_appended_stream_read_by_complete_lines():
     )
     with pytest.raises(ValidationError):
         parse_progress(b'{"phase":"checking","total_count":2}\n')
+
+
+def test_long_running_guest_renews_only_for_distinct_work(tmp_path, monkeypatch):
+    from agent.execution.isolation import container
+    from agent.execution.isolation.progress import PROGRESS_FILE
+
+    clock = SimpleNamespace(now=0)
+    runtime = object.__new__(ContainerRuntime)
+    runtime.config = RuntimeConfig(
+        state=tmp_path, gateway_socket=tmp_path / "gateway.sock", gateway_host="gateway.internal", model="test-model", model_revision="0" * 64, app_revision="0" * 40, sandbox_profile="off"
+    )
+    runtime.active = {}
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def advance(_):
+        clock.now += 20
+
+    monkeypatch.setattr(container, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=advance))
+    monkeypatch.setattr(container, "TASK_SECONDS", 120)
+    monkeypatch.setattr(container, "_kill_tree", lambda proc: None)
+    for reason in ("clauses", "models", "repeated"):
+        clock.now = 0
+        events = []
+        (work / PROGRESS_FILE).write_bytes(b"")
+
+        def poll():
+            if clock.now >= 440:
+                return 0
+            clauses = 1 + clock.now // 80 if reason == "clauses" else 1
+            event = Progress(phase="checking", stage="check", target="file", completed_count=0, total_count=1, completed_clauses=clauses)
+            with (work / PROGRESS_FILE).open("a") as stream:
+                stream.write(event.model_dump_json() + "\n")
+            return None
+
+        def usage(*args):
+            return {"completed_requests": clock.now // 40 if reason == "models" else 0}
+
+        monkeypatch.setattr(container, "grant_request", usage)
+        proc = SimpleNamespace(stderr=tempfile.TemporaryFile(), returncode=0, poll=poll)
+        monkeypatch.setattr(container.subprocess, "Popen", lambda *args, **kwargs: proc)
+        try:
+            end = runtime._execute(tmp_path, 120, threading.Event(), events.append, uuid4(), tasks=1, clauses={"file": 6}, renew=lambda: None)
+        except ControllerFault as error:
+            assert reason == "repeated" and error.code == "MODEL_TIMEOUT" and clock.now == 120
+        else:
+            assert reason != "repeated" and end > clock.now >= 440
+            assert len(events) > 1

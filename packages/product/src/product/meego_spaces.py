@@ -142,6 +142,7 @@ def register(store, plugin: str, space: MeegoConfigurationInstallation, author: 
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now(), NULL, NULL)
                 ON CONFLICT (plugin_id, project_key) DO UPDATE SET ppap_tenant_key = EXCLUDED.ppap_tenant_key,
                   work_item_type_keys = EXCLUDED.work_item_type_keys, work_item_type_names = EXCLUDED.work_item_type_names, enabled_at = EXCLUDED.enabled_at, disabled_at = NULL, disabled_by = NULL,
+                  direct_points = false, points_changed_by = NULL, points_changed_at = NULL,
                   project_name = COALESCE(EXCLUDED.project_name, product.meego_spaces.project_name),
                   meego_tenant_name = COALESCE(EXCLUDED.meego_tenant_name, product.meego_spaces.meego_tenant_name)""",
             (

@@ -30,6 +30,7 @@ from audit.audits import (
     require_targets,
 )
 from audit.checker_core import freeze_published_finding
+from audit.policy import MAX_INPUT_FILES
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -142,8 +143,12 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _file_job_view(job_id: str, payload: dict, status: str, result, expired: bool) -> dict:
-    return {"id": job_id, **payload, "status": "unknown" if status == "leased" and expired else status, "result": result}
+def _file_job_view(job_id: str, payload: dict, status: str, result, expired: bool, *, resume_attempt: int | None = None) -> dict:
+    unknown = status == "leased" and expired
+    job = {"id": job_id, **payload, "status": "unknown" if unknown else status, "result": result}
+    if unknown and resume_attempt and _declared_scope(payload.get("scope")) is None:
+        job["resume_attempt"] = resume_attempt
+    return job
 
 
 def _declared_scope(scope: object) -> str | None:
@@ -216,7 +221,7 @@ def report_fingerprint(sha256: object) -> str | None:
 
 # A Feishu report document's delivery (#359): who is finishing it holds it this long, renewed at every step.
 REPORT_LEASE = "interval '2 minutes'"
-REPORT_COLUMNS = "id, status, document_id, error_code, read_only, read_only_error, attachments, lease_until IS NOT NULL AND lease_until > now()"
+REPORT_COLUMNS = "id, status, document_id, error_code, read_only, read_only_error, attachments, lease_until IS NOT NULL AND lease_until > now(), confirmed_blocks"
 # The person never granted what the step needs (Feishu 99991679): signing in again for the report asks for it.
 REAUTHORIZE_CODES = ("99991679",)
 
@@ -224,7 +229,10 @@ REAUTHORIZE_CODES = ("99991679",)
 def _report_public(row) -> dict:
     """A report document's delivery as its deliverer sees it: the document, whether it was set read-only for others and
     which report PDFs it attaches with their fingerprints, and which of those steps they can retry now."""
-    ident, status, document_id, error_code, read_only, read_only_error, attachments, busy = row
+    ident, status, document_id, error_code, read_only, read_only_error, attachments, busy, confirmed = row
+    if not busy and status in ("creating", "writing"):
+        # A dead process may already have written to Feishu. Preserve the claim for reconciliation.
+        status = "unknown"
     report: dict = {"id": str(ident), "status": status, "document_id": document_id, "error_code": error_code}
     if attachments is None:
         # Delivered before #359: no read-only step and nothing attached.
@@ -237,11 +245,21 @@ def _report_public(row) -> dict:
             return "working"
         return {"pending": "failed", "writing": "unknown"}.get(item["state"], item["state"])
 
-    report["attachments"] = [{"filename": item["filename"], "fingerprint": item["fingerprint"], "state": shown(item), "error_code": item.get("error_code")} for item in attachments]
+    report["attachments"] = [
+        {
+            "filename": item["filename"],
+            "fingerprint": item["fingerprint"],
+            "state": shown(item),
+            "error_code": "feishu_report_upload_unknown" if item.get("upload_pending") and not busy else item.get("error_code"),
+        }
+        for item in attachments
+    ]
     retry = []
+    if document_id and status == "unknown" and not busy and confirmed is not None:
+        retry.append("body")
     if document_id and status in ("ready", "unknown") and not busy and read_only != "set":
         retry.append("read_only")
-    if status == "ready" and not busy and any(item["state"] != "attached" for item in attachments):
+    if status == "ready" and not busy and any(item["state"] != "attached" for item in attachments) and not any(item.get("upload_pending") for item in attachments):
         retry.append("attachments")
     report["retry"] = retry
     codes = [error_code, read_only_error, *(item.get("error_code") for item in attachments)]
@@ -1127,7 +1145,7 @@ class AuthStore:
                 continue
         return len(rows)
 
-    def accept_file_validation(self, principal, request_id, source_file_id, source_file_version_id, scope=None) -> dict:
+    def accept_file_validation(self, principal, request_id, source_file_id, source_file_version_id, scope=None, *, resume_attempt: int | None = None) -> dict:
         kind = "file_validation"
         try:
             job_id, file_id, version_id = (str(uuid.UUID(str(value))) for value in (request_id, source_file_id, source_file_version_id))
@@ -1144,29 +1162,43 @@ class AuthStore:
                 prepared = self._prepared_items(conn, principal, [{"file_version_id": payload["source_file_version_id"], "role": "reference"}])
                 if prepared[0]["file_id"] != payload["source_file_id"]:
                     raise KeyError("missing")
-                # A retry of a check already accepted reads it back even while intake is paused.
-                if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s", (job_id,)).fetchone() is None:
+                # Only a new request can enqueue a check with a new identity. A resume must find the original.
+                if resume_attempt is None and conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s", (job_id,)).fetchone() is None:
                     ensure_intake_open(conn)
-                payload["model_identity"] = self.model_identity(principal.tenant_id, conn=conn)
-                conn.execute(
-                    """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status)
-                    VALUES (%s, %s, %s, %s, 'queued') ON CONFLICT (id) DO NOTHING""",
-                    (job_id, principal.tenant_id, kind, Jsonb(payload)),
-                )
-                row = cast(
-                    tuple[Any, ...],
+                    initial = {**payload, "model_identity": self.model_identity(principal.tenant_id, conn=conn)}
                     conn.execute(
-                        "SELECT tenant_id, kind, payload, status, result, lease_until < now() FROM engine.jobs WHERE id = %s",
-                        (job_id,),
-                    ).fetchone(),
-                )
-                if str(row[0]) != principal.tenant_id or row[1] != kind:
+                        """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status)
+                        VALUES (%s, %s, %s, %s, 'queued') ON CONFLICT (id) DO NOTHING""",
+                        (job_id, principal.tenant_id, kind, Jsonb(initial)),
+                    )
+                row = conn.execute(
+                    """SELECT payload, status, result, lease_until < now(), attempt FROM engine.jobs
+                    WHERE id = %s AND tenant_id = %s AND kind = %s FOR UPDATE""",
+                    (job_id, principal.tenant_id, kind),
+                ).fetchone()
+                if row is None:
                     raise KeyError("missing")
                 # An idempotent retry keeps the original accepted provider,
                 # even if personal settings changed while the job was queued.
-                if {key: value for key, value in row[2].items() if key != "model_identity"} != {key: value for key, value in payload.items() if key != "model_identity"}:
+                original, status, result, expired, attempt = row
+                if {key: value for key, value in original.items() if key != "model_identity"} != payload:
                     raise ValueError("idempotency_conflict")
-                return _file_job_view(job_id, row[2], row[3], row[4], bool(row[5]))
+                if status == "leased" and expired and resume_attempt == attempt and _declared_scope(scope) is None:
+                    # The locked check has no model or external effects. Fence the lost attempt before
+                    # releasing it. A late completion and a second resume can only observe the winner.
+                    ensure_intake_open(conn)
+                    conn.execute(
+                        """UPDATE engine.attempts SET finished_at = now(), outcome = 'cancelled'
+                        WHERE job_id = %s AND attempt = %s AND finished_at IS NULL""",
+                        (job_id, attempt),
+                    )
+                    conn.execute(
+                        """UPDATE engine.jobs SET status = 'queued', lease_owner = NULL, lease_until = NULL, updated_at = now()
+                        WHERE id = %s""",
+                        (job_id,),
+                    )
+                    status = "queued"
+                return _file_job_view(job_id, original, status, result, bool(expired), resume_attempt=attempt)
 
     def get_file_validation(self, principal, job_id: str) -> dict:
         return self._get_file_job(principal, job_id, "file_validation")
@@ -1202,7 +1234,7 @@ class AuthStore:
         if not job_ids:
             return {}
         rows = conn.execute(
-            """SELECT id, payload, status, result, lease_until < now() FROM engine.jobs
+            """SELECT id, payload, status, result, lease_until < now(), attempt FROM engine.jobs
             WHERE id = ANY(%s::uuid[]) AND tenant_id = %s AND kind = %s""",
             (job_ids, principal.tenant_id, kind),
         ).fetchall()
@@ -1212,7 +1244,17 @@ class AuthStore:
             self._task_draft(conn, principal, task_id, modify=False)
         sources = {row[1]["source_file_version_id"] for row in rows}
         self._prepared_items(conn, principal, [{"file_version_id": version_id, "role": "reference"} for version_id in sources])
-        return {str(row[0]): _file_job_view(str(row[0]), row[1], row[2], row[3], bool(row[4])) for row in rows}
+        return {
+            str(row[0]): _file_job_view(
+                str(row[0]),
+                row[1],
+                row[2],
+                row[3],
+                bool(row[4]),
+                resume_attempt=row[5] if kind == "file_validation" and row[1].get("initiating_user_id") == principal.user_id else None,
+            )
+            for row in rows
+        }
 
     def _reaudit_source(self, conn, principal: Principal, predecessor_id: str) -> dict:
         resource = self._resource(conn, predecessor_id)
@@ -2833,7 +2875,11 @@ class AuthStore:
                 "reference_file_version_ids": sorted(row["file"]["id"] for row in selected if row["match"]["state"] == "reference"),
                 "excluded_files": sorted(exclusions, key=lambda row: row["file_version_id"]),
             }
-            task["estimated_points"] = audit_usage_points(len(task["confirmation_scope"]["target_file_version_ids"]))
+            scope = task["confirmation_scope"]
+            count = len(scope["target_file_version_ids"]) + len(scope["reference_file_version_ids"])
+            if targets and count > MAX_INPUT_FILES:
+                scope["capacity_error"] = f"本次送审件和比对件合计 {count} 份，每轮最多 {MAX_INPUT_FILES} 份。请核对送审范围，保留必要的比对件。本次未受理，不扣点。"
+            task["estimated_points"] = audit_usage_points(len(scope["target_file_version_ids"]))
         if targets and ready:
             # current_selection holds the publication locks through admission's
             # transaction. Bind source identity, clauses, code, related Suites
@@ -3352,11 +3398,11 @@ class AuthStore:
         ident = str(uuid.uuid4())
         with self._conn() as conn:
             row = conn.execute(
-                f"""INSERT INTO product.report_exports (id,round_id,tenant_id,created_by,fingerprint,status,action_id,attachments,lease,lease_until)
-                   VALUES (%s,%s,%s,%s,%s,'creating',%s,%s,%s,now() + {REPORT_LEASE})
+                f"""INSERT INTO product.report_exports (id,round_id,tenant_id,created_by,fingerprint,status,action_id,attachments,lease,lease_until,confirmed_blocks)
+                   VALUES (%s,%s,%s,%s,%s,'creating',%s,%s,%s,now() + {REPORT_LEASE},0)
                    ON CONFLICT (round_id, created_by, fingerprint) DO UPDATE
                    SET id=EXCLUDED.id, status='creating', error_code=NULL, action_id=EXCLUDED.action_id, attachments=EXCLUDED.attachments,
-                       read_only=NULL, read_only_error=NULL, lease=EXCLUDED.lease, lease_until=EXCLUDED.lease_until
+                       read_only=NULL, read_only_error=NULL, lease=EXCLUDED.lease, lease_until=EXCLUDED.lease_until, confirmed_blocks=0
                    WHERE report_exports.status='failed' AND report_exports.document_id IS NULL
                    RETURNING id""",
                 (ident, round_id, principal.tenant_id, principal.user_id, fingerprint, action_id, Jsonb(attachments or []), ident),
@@ -3373,16 +3419,21 @@ class AuthStore:
             row = conn.execute(
                 f"""UPDATE product.report_exports SET lease=%s, lease_until=now() + {REPORT_LEASE}
                    WHERE id=%s AND round_id=%s AND tenant_id=%s AND created_by=%s AND document_id IS NOT NULL AND attachments IS NOT NULL
-                     AND status IN ('ready','unknown') AND (lease IS NULL OR lease_until < now())
-                   RETURNING status, document_id, read_only, attachments""",
+                     AND status IN ('ready','unknown','writing') AND (lease IS NULL OR lease_until <= now())
+                   RETURNING status, document_id, read_only, attachments, fingerprint, confirmed_blocks""",
                 (lease, ident, round_id, principal.tenant_id, principal.user_id),
             ).fetchone()
-        return {"lease": lease, "status": row[0], "document_id": row[1], "read_only": row[2], "attachments": row[3]} if row else None
+        return {"lease": lease, "status": row[0], "document_id": row[1], "read_only": row[2], "attachments": row[3], "fingerprint": row[4], "confirmed_blocks": row[5]} if row else None
 
-    def save_report_step(self, principal: Principal, ident: str, lease: str, *, read_only: tuple[str, str | None] | None = None, attachments: list[dict] | None = None) -> bool:
+    def save_report_step(
+        self, principal: Principal, ident: str, lease: str, *, read_only: tuple[str, str | None] | None = None, attachments: list[dict] | None = None, confirmed_blocks: int | None = None
+    ) -> bool:
         """Record a step's result while holding the delivery, renewing the hold; False when another request holds it now."""
         sets: list[str] = [f"lease_until = now() + {REPORT_LEASE}"]
         values: list[object] = []
+        if confirmed_blocks is not None:
+            sets.append("confirmed_blocks=GREATEST(confirmed_blocks, %s)")
+            values.append(confirmed_blocks)
         if read_only is not None:
             sets.append("read_only=%s, read_only_error=%s")
             values.extend(read_only)
@@ -3458,15 +3509,16 @@ class AuthStore:
             raise ValueError("report_artifact_conflict")
         return body
 
-    def settle_report(self, principal: Principal, ident: str, status: str, document_id: str | None = None, error_code: str | None = None) -> None:
+    def settle_report(self, principal: Principal, ident: str, status: str, document_id: str | None = None, error_code: str | None = None, *, lease: str | None = None) -> bool:
         with self._conn() as conn:
             # The claim still holds it (#359): renewed here, so no retry can start while it goes on to the next step.
-            conn.execute(
+            row = conn.execute(
                 f"""UPDATE product.report_exports SET status=%s, document_id=COALESCE(%s,document_id), error_code=%s,
-                       lease_until = CASE WHEN lease = id THEN now() + {REPORT_LEASE} ELSE lease_until END
-                   WHERE id=%s AND tenant_id=%s AND created_by=%s AND status IN ('creating','writing')""",
-                (status, document_id, error_code, ident, principal.tenant_id, principal.user_id),
-            )
+                       lease_until = now() + {REPORT_LEASE}
+                   WHERE id=%s AND tenant_id=%s AND created_by=%s AND lease=%s AND status IN ('creating','writing','unknown') RETURNING 1""",
+                (status, document_id, error_code, ident, principal.tenant_id, principal.user_id, lease or ident),
+            ).fetchone()
+        return row is not None
 
     def get_round(self, round_id: str, *, read_view: bool = False, principal: Principal | None = None) -> dict | None:
         parsed = _as_uuid(round_id)
@@ -4646,6 +4698,8 @@ class AuthStore:
             if (row["match"] or {}).get("state") == "reference" or (row["match"] or {}).get("state") == "matched" and row["match"]["rule"]
         ]
         if not existing:
+            if len(items) > MAX_INPUT_FILES:
+                raise ValueError("audit_input_count_exceeded")
             current_rules = {rule["id"] for rule in self._repository_audit_rules(conn, principal.tenant_id, owned["customer_preference"])}
             if any(item["role"] == "target" and item["rule_version_id"] not in current_rules for item in items):
                 raise ValueError("rule_candidate_expired")
@@ -4719,6 +4773,8 @@ class AuthStore:
             # Standard payloads stay byte-identical; only deep jobs name a mode.
             execution_payload["analysis_mode"] = "deep"
         if principal.provider == PROVIDER_MEEGO:
+            if approval is not None and approval.direct_points and not self.settings.usage_charge_enabled:
+                raise ValueError("usage_quota_unavailable")
             if payer is not None:
                 self._check_ppap_points(conn, principal.tenant_id, audit_usage_points(target_count))
         else:

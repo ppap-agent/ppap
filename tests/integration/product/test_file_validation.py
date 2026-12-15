@@ -125,6 +125,44 @@ def test_unknown_check_is_not_automatically_restarted_and_only_owner_can_complet
     assert client.get(path).json() == confirmed
 
 
+def test_explicit_recovery_fences_the_lost_check_without_replacing_the_request(validation_system):
+    client, worker = validation_system
+    version, _ = upload(client, "report.xlsx", b"damaged workbook")
+    body = validation_request(version)
+    assert client.post("/file-validations", json=body).status_code == 202
+    original = worker.claim_job("original")
+    path = f"/file-validations/{original.id}"
+    assert "resume_attempt" not in client.get(path).json()
+    with worker._conn() as conn:
+        conn.execute("UPDATE engine.jobs SET lease_until = now() - interval '1 second' WHERE id = %s", (original.id,))
+    unknown = client.get(path).json()
+    resume = {**body, "resume_attempt": unknown["resume_attempt"]}
+    assert client.post("/file-validations", json={**resume, "scope": {"customer_preference": "UAES", "preset_key": "U13"}}).status_code == 409
+    missing = client.post("/file-validations", json={**resume, "request_id": str(uuid.uuid4())})
+    assert (missing.status_code, missing.json()["error"]) == (403, "access_denied")
+    assert worker.claim_job("unexpected") is None
+    client.cookies.clear()
+    client.post("/isolated-dev/sessions", json={"subject": "bob"})
+    assert "resume_attempt" not in client.get(path).json()
+    assert client.post("/file-validations", json=resume).status_code == 409
+    client.cookies.clear()
+    client.post("/isolated-dev/sessions", json={"subject": "alice"})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        recovered = list(pool.map(lambda _: client.post("/file-validations", json=resume).json(), range(2)))
+    assert all(r["id"] == original.id and r["status"] == "queued" for r in recovered)
+    replacement = worker.claim_job("replacement")
+    assert replacement.id == original.id and worker.claim_job("unneeded") is None
+    assert not worker.complete_job(original, "original", {"state": "valid", "reasons": []})
+    with worker._conn() as conn:
+        conn.execute("UPDATE engine.jobs SET lease_until = now() - interval '1 second' WHERE id = %s", (original.id,))
+    # A stale click cannot cancel the next attempt, even if its heartbeat is also delayed.
+    stale = client.post("/file-validations", json=resume).json()
+    assert stale["status"] == "unknown" and stale["resume_attempt"] != resume["resume_attempt"]
+    process_claimed(worker, replacement, "replacement")
+    assert client.post("/file-validations", json={**resume, "resume_attempt": stale["resume_attempt"]}).json()["result"]["state"] == "invalid"
+    assert worker.claim_job("unneeded") is None
+
+
 def test_file_validation_requires_ready_source_and_enterprise_file_access(validation_system):
     client, _ = validation_system
     version = client.post("/files", json={"original_filename": "report.xlsx", "byte_size": 1}).json()

@@ -528,3 +528,19 @@ test('a task ZIP may hold the package report of the same round and attempt, neve
   assert.notEqual(taskPackageScopeError({...task, report_package: {...job, reports: [{...unscoped, file_version_id: 'file-v1'}, file]}}), '')
   assert.notEqual(taskPackageScopeError({...task, report_package: {...job, reports: [whole, whole]}}), '')
 })
+
+test('only an ended file counts during the run, and its execution marker cannot replace the final result', () => {
+  const task = projection()
+  const row = task.files[0]
+  task.state = 'reviewing'
+  row.audit!.execution = 'running'
+  task.progress = {completed: 1, total: 1}
+  for (const stage of ['processing', 'prepared', 'pending'] as const) {
+    row.run_state = stage
+    assert.ok(taskProgressError(task))
+  }
+  row.run_state = 'done'
+  assert.equal(taskProgressError(task), '')
+  task.state = 'completed'
+  assert.ok(taskProgressError(task))
+})

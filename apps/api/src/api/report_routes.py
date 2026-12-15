@@ -32,7 +32,7 @@ from api import web_contract as wc
 from api.access import object_denied
 from api.signing import signing
 
-RETRY_STEPS = ("read_only", "attachments")
+RETRY_STEPS = ("read_only", "attachments", "body")
 
 
 def register_report_routes(app, store, session_of, http, settings):
@@ -85,6 +85,29 @@ def register_report_routes(app, store, session_of, http, settings):
             lambda current: store.save_report_step(principal, ident, lease, attachments=current),
         )
 
+    def write_body(principal, token, document_id, ident, lease, blocks, items, confirmed=None, reconcile_permission=False):
+        def acknowledge(count):
+            nonlocal reconcile_permission
+            if not store.save_report_step(principal, ident, lease, confirmed_blocks=count):
+                return False
+            if reconcile_permission:
+                # Only after verifying the original document, before exposing another batch.
+                reconcile_permission = False
+                return store.save_report_step(principal, ident, lease, read_only=make_read_only(http, token, document_id, reconcile=True))
+            return True
+
+        append_report_blocks(
+            http,
+            token,
+            document_id,
+            blocks,
+            ident,
+            checkpoint=acknowledge,
+            resume_from=confirmed,
+        )
+        if store.settle_report(principal, ident, "ready", lease=lease):
+            attach(principal, token, document_id, ident, lease, items)
+
     @app.get("/integrations/feishu/rounds/{round_id}/report", response_model=wc.ReportEnvelope)
     def get_report(round_id: str, request: Request):
         session, _blocks, _pdfs, fingerprint, denied = prepare(round_id, request)
@@ -115,28 +138,24 @@ def register_report_routes(app, store, session_of, http, settings):
             return {"report": store.get_report(principal, round_id, fingerprint)}
         try:
             document_id = create_report_document(http, token, report_title(store.round_task(principal, round_id)))
-            store.settle_report(principal, ident, "writing", document_id)
+            if not store.settle_report(principal, ident, "writing", document_id):
+                return {"report": store.get_report(principal, round_id, fingerprint)}
             # Read-only for others before anything is in it; failing that, the document is still delivered and says so.
             store.save_report_step(principal, ident, ident, read_only=make_read_only(http, token, document_id))
-            append_report_blocks(http, token, document_id, blocks, ident)
-            store.settle_report(principal, ident, "ready")
+            write_body(principal, token, document_id, ident, ident, blocks, items)
         except FeishuWritebackError as exc:
             # Only a definite creation rejection can be explicitly retried.
             # A failed append may have left a real document, so it stays unknown.
             code = str(exc)
             state = "failed" if code.startswith("feishu_report_create_rejected:") else "unknown"
             store.settle_report(principal, ident, state, error_code=code)
-            store.release_report(principal, ident, ident)
-            return {"report": store.get_report(principal, round_id, fingerprint)}
-        try:
-            attach(principal, token, document_id, ident, ident, items)
         finally:
             store.release_report(principal, ident, ident)
         return {"report": store.get_report(principal, round_id, fingerprint)}
 
     @app.post("/integrations/feishu/rounds/{round_id}/report/retry", response_model=wc.ReportEnvelope, openapi_extra=wc.openapi_body(wc.ReportRetryRequest))
     def retry_report(round_id: str, request: Request, body: Any = Body(None)):
-        """Retry setting a delivered document read-only, or attaching its report PDFs (#359). Only its deliverer does."""
+        """Finish the signed delivery. Never create a second document or send changed content."""
         session = session_of(request)
         if not session:
             return JSONResponse({"error": "unauthenticated"}, status_code=401)
@@ -156,8 +175,20 @@ def register_report_routes(app, store, session_of, http, settings):
             return JSONResponse({"error": "report_retry_unavailable"}, status_code=409)
         lease, document_id = held["lease"], held["document_id"]
         try:
-            if step == "read_only" and held["read_only"] != "set":
-                store.save_report_step(principal, ident, lease, read_only=make_read_only(http, session.access_token, document_id))
+            if step == "body":
+                if held["status"] not in {"writing", "unknown"} or held["confirmed_blocks"] is None:
+                    return JSONResponse({"error": "report_retry_unavailable"}, status_code=409)
+                _, blocks, _, fingerprint, denied = prepare(round_id, request)
+                if denied is not None:
+                    return denied
+                if fingerprint != held["fingerprint"]:
+                    return JSONResponse({"error": "content_changed"}, status_code=409)
+                try:
+                    write_body(principal, session.access_token, document_id, ident, lease, blocks, held["attachments"], held["confirmed_blocks"], held["read_only"] in (None, "unknown"))
+                except FeishuWritebackError as exc:
+                    store.settle_report(principal, ident, "unknown", error_code=str(exc), lease=lease)
+            elif step == "read_only" and held["read_only"] != "set":
+                store.save_report_step(principal, ident, lease, read_only=make_read_only(http, session.access_token, document_id, reconcile=held["read_only"] in (None, "unknown")))
             elif step == "attachments" and held["status"] == "ready":
                 attach(principal, session.access_token, document_id, ident, lease, held["attachments"])
         finally:

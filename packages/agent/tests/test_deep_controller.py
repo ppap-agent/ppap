@@ -128,7 +128,8 @@ def test_cancellation_during_input_read_stops_further_reads_and_execution(cancel
 
     assert failure.value.code == "deep_cancelled"
     assert reads == (["target-version"] if cancel_during == "target-version" else ["target-version", "reference-version"])
-    assert progress == [{"phase": "reading"}]
+    assert progress[0] == {"phase": "reading"}
+    assert [row["completed_count"] for row in progress[1:]] == list(range(1, len(reads)))
     assert spec.model_dump_json() == original
 
 
@@ -269,3 +270,16 @@ def test_close_cancels_a_connection_accepted_before_context_registration() -> No
                     closer.join(timeout=2)
                 server.close()
     assert not errors, errors
+
+
+def test_each_original_has_the_full_pdf_allowance_independent_of_other_files():
+    spec, blobs = controller_request()
+    limits = []
+
+    def source(version, limit):
+        limits.append(limit)
+        return blobs[version]
+
+    controller = Controller(UnconfiguredRuntime(), source, executor_revision="a" * 64)
+    assert controller.handle_raw({"op": "execute", "spec": spec.model_dump()})["code"] == "deep_runtime_unavailable"
+    assert limits == [200 * 1024 * 1024, 200 * 1024 * 1024]

@@ -269,6 +269,52 @@ def test_unknown_upload_and_other_success_survive_a_fresh_page(lose_prepare_repl
         browser.close()
 
 
+def test_interrupted_check_resumes_from_the_original_request_after_reopen():
+    class Interrupted(PreparationHTTP):
+        resumed = None
+
+        def validation(self, key, version):
+            receipt = super().validation(key, version)
+            if version["original_filename"] == "检查中断.pdf" and not self.resumed:
+                receipt.update(status="unknown", result=None, resume_attempt=2)
+            return receipt
+
+        def respond(self, route):
+            if urlsplit(route.request.url).path.endswith("/file-validations") and route.request.method == "POST":
+                assert not self.resumed
+                self.resumed = route.request.post_data_json
+                version = self.versions[self.resumed["source_file_version_id"]]
+                assert version["original_filename"] == "检查中断.pdf"
+                assert self.resumed == {"source_file_id": version["file_id"], "source_file_version_id": version["id"], "request_id": self.validation_ids[version["id"]], "resume_attempt": 2}
+                route.abort("failed")  # The worker succeeded but the browser never received the reply.
+            else:
+                super().respond(route)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        http = Interrupted()
+        http.install(page)
+        page.goto(WEB + "/tasks/new")
+        pick_audit_files(page, [{"name": name, "mimeType": "application/pdf", "buffer": name.encode()} for name in ("正常.pdf", "检查中断.pdf")])
+        healthy = page.get_by_role("checkbox", name="选择 正常.pdf", exact=True)
+        resume = page.get_by_role("button", name="恢复检查 检查中断.pdf", exact=True)
+        expect(healthy).to_be_checked()
+        expect(resume).to_be_enabled()
+        page.reload()
+        expect(healthy).to_be_checked()
+        expect(resume).to_be_enabled()
+        expect(page.get_by_text("文件检查中断，结果尚未确认。", exact=False)).to_be_visible()
+        assert not http.resumed
+        resume.click()
+        page.get_by_role("button", name="重新读取 检查中断.pdf 检查结果", exact=True).click()
+        expect(page.get_by_role("checkbox", name="选择 检查中断.pdf", exact=True)).to_be_checked()
+        expect(healthy).to_be_checked()
+        expect(page.get_by_role("button", name="核对送审范围", exact=True)).to_be_enabled()
+        assert len(http.creates) == len(http.blobs) == 2 and not http.task_commands
+        browser.close()
+
+
 @pytest.mark.parametrize("lose_task_reply", [False, True])
 def test_begin_recognition_promotes_and_reopens_the_same_draft_without_resubmission(lose_task_reply):
     with sync_playwright() as playwright:
@@ -488,9 +534,22 @@ def test_prepared_ordinary_task_resolves_an_explicit_candidate_in_the_same_task(
             confirmation_basis_digest="a" * 64,
             confirmation_scope={"target_file_version_ids": [http.task["files"][0]["file"]["id"]], "reference_file_version_ids": [], "excluded_files": []},
         )
-        http.task["files"][0]["match"] = {"state": "matched", "metadata": metadata, "document_type": "控制计划", "rule": rules[1], "gaps": []}
+        numbers = [f"PART-2026-1234567-{n}" for n in range(30)]
+        names = [f"零件名称-{n}" for n in range(41)]
+        metadata["part_number"] = "\n".join(numbers)
+        metadata["part"] = "\n".join(names)
+        http.task["files"][0]["match"] = {"state": "matched", "metadata": metadata, "document_type": "控制计划", "rule": rules[1], "gaps": ["metadata_part_list_unconfirmed"]}
         page.reload()
         expect(page.get_by_text("规则 B", exact=True)).to_be_visible()
+        expect(page.get_by_text("部分零件号或名称未能确认", exact=False)).to_be_visible()
+        for label, values in (("零件号", numbers), ("零件名称", names)):
+            toggle = page.get_by_role("button", name=label, exact=True)
+            expect(toggle).to_have_accessible_description(f"{len(values)} 项")
+            toggle.press("Enter")
+            items = page.get_by_role("list", name=label + "清单")
+            expect(items.get_by_role("listitem")).to_have_text(values)
+            toggle.click()
+            expect(items).to_be_hidden()
         page.get_by_role("button", name="开始审核", exact=True).click()
         expect(page.get_by_role("button", name="开始审核", exact=True)).to_have_count(0)
         assert http.task["id"] == original_id and len(confirms) == 1

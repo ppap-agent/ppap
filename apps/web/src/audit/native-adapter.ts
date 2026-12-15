@@ -1,7 +1,7 @@
 import {apiUrl, readLocalUpload, request, uploadLocalVersion, withResponseTrace, type FeishuFileImportRequest} from '../api.ts'
 import {nativeTaskEvents} from './task-events.ts'
 import type {components, operations} from '../generated/openapi.ts'
-import type {AuditIntakeAdapter, AuditTask} from './intake.tsx'
+import type {AuditIntakeAdapter, AuditTask, AuditTaskFile} from './intake.tsx'
 import type {AuditReviewAdapter} from './review-editor'
 import type {AuditDisplayAdapter} from './display-info-editor'
 import type {AuditReportAdapter, AuditReportReference} from './report-contract'
@@ -255,6 +255,7 @@ const encoded = encodeURIComponent
 const taskPath = (id: string) => `/audit-tasks/${encoded(id)}`
 const removals = (task: AuditTask) => task.files.filter(row => row.selection === 'removed').map(row => ({file_version_id: row.file.id, removal_reason: row.removal_reason || ''}))
 const confirmationRefusals: Record<string, string> = {
+  audit_input_count_exceeded: '送审件和比对件的总数超过单轮上限，审核没有开始。请核对送审范围。',
   duplicate_target_name: '同一零件有多份同名文件，审核没有开始。请只保留一份有效文件，移除其余同名文件后重新确认。',
   ...usageRefusals,
   audit_task_charging_unavailable: '当前环境尚未开放本次审核计费，审核没有开始。',
@@ -288,14 +289,20 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
   type Scope = components['schemas']['FileValidationScope']
   const sameScope = (left?: Scope | null, right?: Scope | null) => (!left && !right) || Boolean(left && right && left.customer_preference === right.customer_preference && left.preset_key === right.preset_key)
   const validationKey = (version: string, scope?: Scope | null) => `${version}:${scope ? `${photoScope.customer_preference}:${photoScope.preset_key}` : 'ordinary'}`
-  function validation(job: ValidationJob, file: AuditTask['files'][number], requestId?: string, scope?: Scope | null, restore = false) {
+  function validation(job: ValidationJob, file: AuditTaskFile, requestId?: string, scope?: Scope | null, restore = false) {
     if (requestId && job.id !== requestId || !job.id || job.source_file_id !== file.file.file_id || job.source_file_version_id !== file.file.id || !restore && !sameScope(job.scope, scope)) throw new Error('文件检查结果不属于这份文件版本、用途或原请求。')
     if (job.scope && (job.scope.customer_preference !== photoScope.customer_preference || job.scope.preset_key !== photoScope.preset_key)) throw new Error('文件检查结果的用途无法核实。')
     validations.set(validationKey(file.file.id, job.scope), job.id)
     const result = job.result
     const purpose = job.scope ? {validation_scope: job.scope} : {}
     if (result && 'state' in result) return {validation_id: job.id, validation: result, ...purpose}
-    return {validation_id: job.id, validation: {state: job.status === 'failed' ? 'error' as const : 'checking' as const, reasons: [job.status === 'failed' ? '文件文件检查失败，请核对原文件。' : '正在检查文件内容…']}, ...purpose}
+    if (job.status === 'unknown') {
+      const message = job.resume_attempt
+        ? '文件检查中断，结果尚未确认。恢复时会先核对原请求，无需重新上传。'
+        : '文件检查结果尚未确认，请稍后重新读取或联系发起人。'
+      return {validation_id: job.id, validation: {state: 'error' as const, reasons: [message], resume_attempt: job.resume_attempt}, ...purpose}
+    }
+    return {validation_id: job.id, validation: {state: job.status === 'failed' ? 'error' as const : 'checking' as const, reasons: [job.status === 'failed' ? '文件检查失败，请核对原文件。' : '正在检查文件内容…']}, ...purpose}
   }
   return {
     events: nativeTaskEvents,
@@ -341,14 +348,23 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
       const key = validationKey(file.file.id, scope)
       const restore = requestedScope === undefined && Boolean(file.validation_id) && !file.validation_scope
       const known = (!file.validation_scope || sameScope(file.validation_scope, scope) ? file.validation_id : undefined) || validations.get(key)
-      if (known) return validation(await request<ValidationJob>(`/file-validations/${encoded(known)}`), file, known, scope, restore)
-      const latest = await request<components['schemas']['LatestFileValidation']>(`/files/${encoded(file.file.file_id)}/versions/${encoded(file.file.id)}/validation`)
+      // Only bound the receipt read. The check continues under its original request.
+      const readReceipt = <T>(read: (signal: AbortSignal) => Promise<T>) => readWithDeadline(read, '读取文件检查结果超时，请重新读取。')
+      const submit = (id: string, attempt?: number) => readReceipt(signal => request<ValidationJob>('/file-validations', 'POST', {
+        request_id: id, source_file_id: file.file.file_id, source_file_version_id: file.file.id, ...(scope ? {scope} : {}), ...(attempt ? {resume_attempt: attempt} : {}),
+      }, signal))
+      if (known) {
+        const resume = file.validation.state === 'error' && file.validation_id === known && sameScope(file.validation_scope, scope) && file.validation.resume_attempt
+        const job = await (resume ? submit(known, resume) : readReceipt(signal => request<ValidationJob>(`/file-validations/${encoded(known)}`, 'GET', undefined, signal)))
+        return validation(job, file, known, scope, restore && !resume)
+      }
+      const latest = await readReceipt(signal => request<components['schemas']['LatestFileValidation']>(`/files/${encoded(file.file.file_id)}/versions/${encoded(file.file.id)}/validation`, 'GET', undefined, signal))
       if (latest.validation && sameScope(latest.validation.scope, scope)) return validation(latest.validation, file, undefined, scope)
       const id = crypto.randomUUID()
       // Keep identity before submission, separately for each original and purpose.
       // A missing reply grants readback of that request, never a replacement POST.
       validations.set(key, id)
-      try {return validation(await request<ValidationJob>('/file-validations', 'POST', {request_id: id, source_file_id: file.file.file_id, source_file_version_id: file.file.id, ...(scope ? {scope} : {})}), file, id, scope)}
+      try {return validation(await submit(id), file, id, scope)}
       catch (failure) {
         // Preserve readback identity in the prepared file even if this adapter
         // is replaced after a customer-directory refresh or a page reload.

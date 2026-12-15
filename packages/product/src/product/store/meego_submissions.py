@@ -16,12 +16,13 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from product.customers import CUSTOMERS, find, input_type
+from product.feishu_usage import audit_usage_points
 from product.files import FileVersion
 from product.identity import PROVIDER_MEEGO, Principal
 from product.meego import MeegoClient, MeegoError, WorkItemRef, sources_visible
 from product.meego_feedback import attachment_names, identify_originals
 from product.meego_writeback import basis_key
-from product.store.meego_approvals import Space, close_other_drafts, in_flight, lock_space
+from product.store.meego_approvals import Space, close_other_drafts, direct_points, in_flight, lock_space
 from product.store.meego_writebacks import (
     RESULT,
     bound_of,
@@ -57,6 +58,7 @@ REASONS = {
     "work_item_audit_in_progress": "这个工作项正在审核，请等结果出来后再提交。",
     "submission_preparing": "上一次提交正在准备，请稍等片刻。",
     "meego_unreadable": "暂时读不到飞书项目，请稍后再点。",
+    "usage_quota_unavailable": "暂时无法核实企业可用点数。本次未受理，未计点。请稍后重新提交。",
     "points_insufficient": "企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。",
     "attachment_unreadable": "有附件读不到，这次没有开始审核，请检查附件后重新提交。",
     "audit_current": "这组资料已审核。更新文件后可重新审核。",
@@ -76,7 +78,7 @@ REASONS = {
 FALLBACK_REASON = "提交没有完成，请重新提交。"
 # Reasons whose own sentence, kept with the submission, names the file (and the field) it is about: the person reads
 # that sentence, not the general one above.
-NAMED_REASONS = frozenset({"precheck_blocked", "attachment_unreadable", "file_not_auditable", "file_in_two_fields"})
+NAMED_REASONS = frozenset({"precheck_blocked", "attachment_unreadable", "file_not_auditable", "file_in_two_fields", "points_insufficient"})
 
 
 def reason_for(code: str) -> str:
@@ -347,7 +349,8 @@ def public(conn, product, row: dict, visible: set[tuple[str, str]]) -> dict:
         "request_id": str(row["id"]),
         "state": row["state"],
         "reason_code": reason,
-        # Only a precheck keeps its own words (which files, what); any other reason reads as it is worded now.
+        **({"required_points": audit_usage_points(row["target_count"])} if reason == "points_insufficient" and row["direct_points"] and row["target_count"] else {}),
+        # Keep the submitted files and actual cost in their own context. Other reasons use the current wording.
         "reason": (row["reason"] if reason in NAMED_REASONS else None) or (reason_for(reason) if reason else None),
         "submitted_at": row["created_at"].isoformat(),
         "submitted_by": product._display_name(conn, str(row["tenant_id"]), str(row["submitted_by"])) or None,
@@ -373,6 +376,7 @@ def submit(
     expected_round_id: str | None,
     visible: set[tuple[str, str]],
     intended_contract_id: str | None = None,
+    direct: bool = False,
 ) -> tuple[dict, bool]:
     """Take one submission of a work item, or return the one this request already made."""
     with product._conn() as conn, conn.transaction():
@@ -382,6 +386,8 @@ def submit(
             if (str(known["tenant_id"]), known["plugin_id"], known["meego_tenant_key"], known["object_ref"], str(known["submitted_by"])) != (*space.key[:3], object_ref, submitter.user_id):
                 raise ValueError("idempotency_conflict")
             return public(conn, product, known, visible), False
+        if direct != direct_points(conn, space):
+            raise ValueError("meego_contract_changed")
         kind = WorkItemRef.parse(object_ref).work_item_type_key
         if _space_settings(conn, space, kind, settings["scope"].get("template_id", "")) != settings:
             raise ValueError("submission_changed")
@@ -402,8 +408,8 @@ def submit(
         close_other_drafts(conn, submitter.tenant_id, object_ref, None)
         conn.execute(
             """INSERT INTO product.meego_submissions
-               (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, work_item_name, customer, materials, contract,intended_contract_id)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, 'preparing', %s, %s, %s, %s, %s)""",
+               (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, work_item_name, customer, materials, contract, intended_contract_id, direct_points)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 'preparing', %s, %s, %s, %s, %s, %s)""",
             (
                 request_id,
                 submitter.tenant_id,
@@ -417,6 +423,7 @@ def submit(
                 Jsonb([{key: file[key] for key in MATERIAL_KEYS} for file in files]),
                 Jsonb(settings),
                 intended_contract_id,
+                direct,
             ),
         )
         conn.execute(
@@ -487,13 +494,13 @@ def record(product, submission_id: str, *, versions: Mapping[str, FileVersion] |
         )
 
 
-def block(product, submission_id: str, code: str, reason: str | None = None, *, states: tuple[str, ...] = ("preparing",)) -> bool:
+def block(product, submission_id: str, code: str, reason: str | None = None, *, states: tuple[str, ...] = ("preparing",), target_count: int | None = None) -> bool:
     """End a submission without accepting it. Its task, if one was prepared, is closed with it."""
     with product._conn() as conn, conn.transaction():
         row = conn.execute(
-            """UPDATE product.meego_submissions SET state = 'blocked', reason_code = %s, reason = %s, closed_at = now()
+            """UPDATE product.meego_submissions SET state = 'blocked', reason_code = %s, reason = %s, target_count = COALESCE(%s, target_count), closed_at = now()
                WHERE id = %s AND state = ANY(%s) RETURNING tenant_id, draft_id""",
-            (code, reason[:1000] if reason else None, submission_id, list(states)),
+            (code, reason[:1000] if reason else None, target_count, submission_id, list(states)),
         ).fetchone()
         if row and row[1]:
             close_draft(conn, str(row[0]), str(row[1]))

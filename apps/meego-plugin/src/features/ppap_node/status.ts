@@ -23,6 +23,7 @@ export type Round = {
 export type SavedFile = { field_name: string; name: string; reference: boolean };
 export type Summary = {
   annual?: boolean;
+  direct_points?: boolean;
   report_available?: boolean;
   report_pending?: boolean;
   /** Files to audit and files to compare. The change flags refer to the round and to the waiting submission. */
@@ -170,7 +171,7 @@ function auditStatus(summary: Summary, reason: Reason): View {
   if (summary.evidence_limited && !summary.voided) return quiet('当前账号无法核对本轮审核所依据的全部资料。', { action: start ?? again });
   if (preparing) return quiet('正在准备审核。', { spinning: true });
   if (waiting && code === 'meego_contract_inactive' && block?.message) return quiet(block.message);
-  if (waiting && summary.annual) return line('费用依据已变化，请确认后重新发起。', { tone: 'warning', action: start });
+  if (waiting && (summary.annual || summary.direct_points)) return line('费用依据已变化，请确认后重新发起。', { tone: 'warning', action: start });
   if (waiting) return quiet('审核申请等待空间管理员批准。');
   if (running(summary)) {
     if (filesChanged(summary)) return quiet('资料已变更，上一轮结束后可重新审核。', { spinning: true });
@@ -232,7 +233,8 @@ export function view(summary: Summary, { unconfirmed = false, reason }: { unconf
     return describe(shown, { text: shown.text === scope ? '' : shown.text, emphasis: 'note' },
       { text: scope, emphasis: 'scope' },
       { text: outside ? `${outside} 份附件未纳入审核。` : '', emphasis: 'scope' },
-      { text: summary.annual ? '年度总包已覆盖，不扣点。' : cost == null ? '' : `受理时最多计 ${cost} 点。`, emphasis: 'cost' });
+      { text: summary.annual ? '年度总包已覆盖，不扣点。' : cost == null ? '' : summary.direct_points
+        ? `受理时直接扣企业点数，最多 ${cost.toLocaleString('zh-CN')} 点。` : `受理时最多计 ${cost} 点。`, emphasis: 'cost' });
   }
   return shown;
 }
@@ -241,7 +243,7 @@ export function view(summary: Summary, { unconfirmed = false, reason }: { unconf
 export function moving(summary: Summary): boolean {
   const { submission, round, writeback, checking_materials, evidence_limited, materials, voided } = summary;
   const pending = submission?.state === 'preparing' ||
-    (submission?.state === 'waiting' && !materials?.submission_changed && !summary.annual && summary.block?.code !== 'meego_contract_inactive');
+    (submission?.state === 'waiting' && !materials?.submission_changed && !summary.annual && !summary.direct_points && summary.block?.code !== 'meego_contract_inactive');
   if (pending || (checking_materials && !voided)) return true;
   if (evidence_limited) return Boolean(voided && summary.block?.code === 'work_item_audit_in_progress');
   return running(summary) || round?.settled === false || writeback === 'pending' || summary.report_pending === true;

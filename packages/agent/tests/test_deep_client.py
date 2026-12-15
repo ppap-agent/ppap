@@ -145,7 +145,9 @@ def test_undelivered_request_can_explicitly_recover_without_changing_frozen_iden
             assert authorized == [original]
             assert reads == ["target-version", "reference-version"]
             assert executions == [(original, blobs)]
-            assert progress == [{"phase": "reading"}]
+            assert progress[0] == {"phase": "reading"}
+            assert all(row["phase"] == "reading" for row in progress)
+            assert [(row["completed_count"], row["total_count"]) for row in progress[1:]] == [(1, 2), (2, 2)]
         finally:
             server.close()
         assert not path.exists()

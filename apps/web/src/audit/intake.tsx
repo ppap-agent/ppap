@@ -1,3 +1,4 @@
+import {Disclosure} from '../components/disclosure'
 import {ReadSkeleton} from '../components/read-skeleton'
 // Stitch: projects/13261964020862199279/screens/5bc532c5a9a142a8a378434ddfe73fd5
 import {useContext, useEffect, useRef, useState, type ReactNode} from 'react'
@@ -68,7 +69,7 @@ import {AuditDurationEstimate} from './duration-estimate'
 import {listedTypes, matchStatus, recognitionHold, sourceMismatches, uploadFileStatus, type UploadFileStatus} from './upload-board'
 
 export type AuditTask = components['schemas']['AuditTask']
-export type AuditTaskFile = components['schemas']['AuditTaskFile']
+export type AuditTaskFile = components['schemas']['AuditTaskFile'] & {validation: {resume_attempt?: number}}
 export type AuditIntakeAdapter = AuditAcceptanceAdapter & AuditRecognitionAdapter & UploadAdapter & {
   preparation?: PreparationAdapter
   /** Live task change notices; without them the page reads on a timer. */
@@ -115,6 +116,14 @@ const pageFrames: Record<PageKind, {taskList: 'open' | 'folded' | 'none'; flow: 
   library: {taskList: 'none', flow: false, heading: 'frame'},
 }
 type IntakeDraft = {files: AuditTaskFile[]; uploads: UploadRow[]; customer: string; step: 'upload' | 'match'; predecessorId?: string; meegoReaudit?: boolean}
+function MatchedValue({label, value}: {label: string; value?: string | null}) {
+  const values = value?.split('\n') ?? []
+  if (values.length < 4) return <span className="whitespace-pre-line [overflow-wrap:anywhere]">{label}：{value || '—'}</span>
+  return <Disclosure summary={label} count={values.length} className="inline-block max-w-full align-middle text-foreground">
+    <ol aria-label={label + '清单'} className="list-decimal space-y-0.5 pl-6 [overflow-wrap:anywhere]">{values.map((item, index) => <li key={index}>{item}</li>)}</ol>
+  </Disclosure>
+}
+
 const replacementRemovalReason = '本次使用补件替换；原件此前已选中'
 function reconcileReplacements(files: AuditTaskFile[]): AuditTaskFile[] {
   const replaced = new Set(files.filter(file => file.selection === 'selected' && file.replacement_of_file_version_id).map(file => file.replacement_of_file_version_id))
@@ -412,7 +421,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const confirmationLocked = Boolean(confirmation && confirmation.phase !== 'rejected' || task?.acceptance?.state === 'pending' && confirmation?.phase !== 'rejected')
   const scope = task ? confirmationScope(task) : null
   const basisNeedsRefresh = Boolean(task && acceptance.needsBasisRefresh(task))
-  const canConfirm = Boolean(task?.customer_preference) && Boolean(scope?.target_file_version_ids.length) && !basisNeedsRefresh && Boolean(task?.confirmation_basis_digest) && task?.state === 'pending_confirm' && matched.length > 0 && matchingFiles.every(row => row.match?.state === 'unmatched' || row.match?.state === 'reference' || row.match?.state === 'matched' && row.match.rule) && !confirmationLocked && !recognitionLocked && !recognitionDirty && recognitionState?.phase !== 'conflict'
+  const canConfirm = !scope?.capacity_error && Boolean(task?.customer_preference) && Boolean(scope?.target_file_version_ids.length) && !basisNeedsRefresh && Boolean(task?.confirmation_basis_digest) && task?.state === 'pending_confirm' && matched.length > 0 && matchingFiles.every(row => row.match?.state === 'unmatched' || row.match?.state === 'reference' || row.match?.state === 'matched' && row.match.rule) && !confirmationLocked && !recognitionLocked && !recognitionDirty && recognitionState?.phase !== 'conflict'
   const submitted = canEnd ? 0 : task ? submittedCount(task, recognitionDirty) : null
   // The precheck is read on the confirm page, and again when a task with nothing to submit has completed there (its report stays available).
   const precheck = usePrecheck(adapter.precheck, task, (step === 'match' && !recognitionDirty && task?.state === 'pending_confirm') || (task?.state === 'completed' && !task.round_id))
@@ -1092,13 +1101,13 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const matchRow = (row: typeof matchingFiles[number], grouped = false, tone: keyof typeof cardTone = 'ok', selectable = false) => {
     const [badgeVariant, badgeLabel] = matchBadge(row)
     const position = files.findIndex(file => file.file.id === row.file.id) + 1
-    const notices = row.match?.gaps.filter(gap => !isMatchingReason(gap)).map(gap => analysisNotice(gap)).filter((notice): notice is string => Boolean(notice)) ?? []
+    const notices = row.match?.gaps.filter(gap => !isMatchingReason(gap)).map(gap => analysisNotice(gap, row.match?.metadata)).filter((notice): notice is string => Boolean(notice)) ?? []
     return <section key={row.file.id} className={`flex gap-3 rounded-lg p-3.5 ${cardTone[tone]}`}>
             {selectable && <Checkbox className="mt-0.5" aria-label={`送审 ${row.file.original_filename}`} checked={row.selection === 'selected'} disabled={confirmationLocked} onCheckedChange={value => toggle(row.file.id, value === true)}/>}
             <div className="min-w-0 flex-1 space-y-2.5">
             <div className="flex flex-wrap items-start justify-between gap-3"><div className="flex min-w-0 flex-1 items-start gap-3"><span aria-hidden="true" className="flex size-9 shrink-0 items-center justify-center rounded-md border bg-card"><FileIcon name={row.file.original_filename}/></span><div className="min-w-0 flex-1 space-y-0.5"><div className="flex flex-wrap items-center gap-2"><h3 className="min-w-0 text-sm font-semibold [overflow-wrap:anywhere]">{row.file.original_filename}</h3><Badge variant="outline">{row.file.origin?.available && row.file.origin.provider === 'feishu' ? '飞书云盘' : '本地上传'}</Badge></div>
             {/* Recognized facts appear once recognition has produced them, never as placeholders. */}
-            {!matchPending(row) && <p className="text-xs leading-relaxed text-muted-foreground">{matchFields(row).map(([label, value], index) => <span key={label}>{index > 0 && <span aria-hidden="true" className="mx-1.5 text-muted-foreground/60">·</span>}{label}：{value || '—'}</span>)}</p>}</div></div>{/* A group heading already names matched, unmatched, reference and waiting files. */}{!(grouped && ['已匹配', '未匹配', '比对资料', '等待识别'].includes(badgeLabel)) && <Badge variant={badgeVariant}>{badgeLabel}</Badge>}</div>
+            {!matchPending(row) && <div className="flex flex-wrap gap-y-1 text-xs leading-relaxed text-muted-foreground">{matchFields(row).map(([label, value], index) => <div className="min-w-0" key={label}>{index > 0 && <span aria-hidden="true" className="mx-1.5 text-muted-foreground/60">·</span>}<MatchedValue label={label} value={value}/></div>)}</div>}</div></div>{/* A group heading already names matched, unmatched, reference and waiting files. */}{!(grouped && ['已匹配', '未匹配', '比对资料', '等待识别'].includes(badgeLabel)) && <Badge variant={badgeVariant}>{badgeLabel}</Badge>}</div>
             {duplicateTargets.has(row.file.id) && <div className="flex flex-wrap items-center gap-2 text-xs">
               <span>文件清单第 {position} 份 · {row.file.byte_size.toLocaleString()} 字节{row.file.sha256 && ` · 摘要 ${row.file.sha256.slice(0, 8)}`}</span>
               {host.browserDownload && <a className="text-primary underline" href={originalUrl({file_id: row.file.file_id, file_version_id: row.file.id})} download aria-label={`下载第 ${position} 份原件`}>下载原件</a>}
@@ -1203,7 +1212,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         <Button variant="ghost" size="icon-sm" aria-label={`移除 ${name}`} onClick={() => remove(row.file.id)}><Icon icon={iconXmark}/></Button>
       </div>
       {(row.validation.state === 'invalid' || row.validation.state === 'error') && <p className="text-xs text-destructive">{row.validation.reasons.join('；') || '暂未完成检查'}</p>}
-      {row.validation.state === 'error' && <Button variant="outline" size="sm" disabled={checking.includes(row.file.id)} aria-label={`重新读取 ${name} 检查结果`} onClick={() => void readValidation(row)}>{checking.includes(row.file.id) ? '读取中…' : '重新读取'}</Button>}
+      {row.validation.state === 'error' && <Button variant="outline" size="sm" disabled={checking.includes(row.file.id)} aria-label={row.validation.resume_attempt ? `恢复检查 ${name}` : `重新读取 ${name} 检查结果`} onClick={() => void readValidation(row)}>{checking.includes(row.file.id) ? '核对中…' : row.validation.resume_attempt ? '恢复检查' : '重新读取'}</Button>}
       {formats.photos.includes(suffixOf(name)) && <div className="flex flex-wrap items-center gap-2">
         {row.validation_scope ? <>
           <p className="text-xs text-muted-foreground">本轮用途：生产件样品照片；内容仍需人工确认</p>
@@ -1327,6 +1336,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
                     <>{noMatches && <p className="text-muted-foreground">本批无送审文件。{zeroTargetNote(files)}点击【开始审核】后任务直接完成，不扣费、不生成审核报告。</p>}
             {waitingForPrecheck && !precheck.error && <p role="status" className="text-muted-foreground">正在核对送审文件…</p>}
             {precheck.error && <div role="alert" className="flex flex-wrap items-center gap-2"><span>{precheck.error}</span><Button size="sm" variant="outline" onClick={precheck.retry}>重新读取预检</Button></div>}
+            {scope?.capacity_error && !recognitionDirty && <p role="status" className="text-destructive">{scope.capacity_error}</p>}
             {precheckHolds.length > 0 && !recognitionDirty && <p role="status" className="text-destructive">预检发现 {precheckHolds.length} 项阻断（{[...new Set(precheckHolds.map(item => item.title))].join('、')}），请先处理：{precheckHolds[0].action}</p>}
             {task.state === 'pending_confirm' && scope && !recognitionDirty && !noMatches && !scope.target_file_version_ids.length && !matchingFiles.some(row => row.match?.state === 'failed') && <p role="status" className="text-muted-foreground">没有可接收的待审文件。请先处理排除原因，再核对审核依据。</p>}
             {(noMatches ? endInputsDirty : recognitionDirty) && <div className="flex flex-wrap items-center gap-3"><p role="status" className="text-muted-foreground">文件或规则选择已有变更，请重新识别后再开始审核。</p><Button variant="outline" size="sm" disabled={recognitionLocked || Boolean(blocked)} onClick={() => void startMatching()}>重新识别</Button></div>}
@@ -1350,7 +1360,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
                   : (section.key === 'block' && !duplicateTargets.size || section.key === 'handle' && section.rows.length > 1) && <Button variant="outline" size="sm" disabled={confirmationLocked} onClick={() => section.rows.forEach(row => remove(row.file.id))}>全部移除</Button>}</div>
               {(section.key === 'handle' || section.key === 'unmatched' ? sameReasonBatches(section.rows) : section.rows.map(row => [row])).map(batch => batch.length > 1 ? <section key={batch[0].file.id} className="space-y-2">
             <MatchingFeedback gaps={batch[0].match!.gaps} onCheck={() => setStep('upload')} onRules={rules ? () => showSurface('requirements') : undefined} onTemplates={openTemplates}/>
-            <ul aria-label="同一原因的文件" className="divide-y rounded-lg bg-card">{batch.map(row => <li key={row.file.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-2"><h3 className="min-w-0 flex-1 basis-64 font-medium"><FileName name={row.file.original_filename}/></h3><dl className="flex flex-wrap gap-x-4 gap-y-1 text-xs">{matchFields(row).filter(([, value]) => value).map(([label, value]) => <div className="flex min-w-0 gap-1.5" key={label}><dt className="text-muted-foreground">{label}</dt><dd className="break-words">{value}</dd></div>)}</dl>{ruleChoiceButton(row)}<Button variant="ghost" size="sm" onClick={() => remove(row.file.id)}>移除</Button>{ruleChoiceOpen(row) && <div className="basis-full pt-2">{ruleChoice(row)}</div>}</li>)}</ul>
+            <ul aria-label="同一原因的文件" className="divide-y rounded-lg bg-card">{batch.map(row => <li key={row.file.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-2"><h3 className="min-w-0 flex-1 basis-64 font-medium"><FileName name={row.file.original_filename}/></h3><dl className="flex flex-wrap gap-x-4 gap-y-1 text-xs">{matchFields(row).filter(([, value]) => value).map(([label, value]) => <div className="flex min-w-0 gap-1.5" key={label}><dt className="text-muted-foreground">{label}</dt><dd className="min-w-0"><MatchedValue label={label} value={value}/></dd></div>)}</dl>{ruleChoiceButton(row)}<Button variant="ghost" size="sm" onClick={() => remove(row.file.id)}>移除</Button>{ruleChoiceOpen(row) && <div className="basis-full pt-2">{ruleChoice(row)}</div>}</li>)}</ul>
           </section> : matchRow(batch[0], true, section.card, Boolean(section.selectable)))}
             </section>)}
           </div>}

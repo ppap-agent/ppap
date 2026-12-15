@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 import zlib
+from collections.abc import Callable
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -60,30 +61,119 @@ def create_report_document(http, access_token: str, title: str) -> str:
     payload = _response_json(response)
     if not _ok(response) or payload.get("code") != 0:
         raise _report_error(response, "create")
-    document_id = ((payload.get("data") or {}).get("document") or {}).get("document_id")
+    data = payload.get("data")
+    document = data.get("document") if isinstance(data, dict) else None
+    document_id = document.get("document_id") if isinstance(document, dict) else None
     if not isinstance(document_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", document_id):
         raise FeishuWritebackError("feishu_report_create_unknown")
     return document_id
 
 
-def append_report_blocks(http, access_token: str, document_id: str, blocks: list[dict], operation_id: str) -> None:
-    """Write in ordered batches; never auto-retry an ambiguous append."""
+_BATCH = 50
+
+
+def _report_runs(block: dict) -> list[tuple[str, str]]:
+    """Compare the visible text and link targets. Feishu supplies additional layout defaults."""
+    key = {2: "text", 4: "heading2", 5: "heading3", 12: "bullet"}.get(block["block_type"])
+    if not key or block.get("children"):
+        raise FeishuWritebackError("feishu_report_body_conflict")
+    runs: list[tuple[str, str]] = []
+    for element in block[key]["elements"]:
+        text = element["text_run"]
+        content = text["content"]
+        link = text.get("text_element_style", {}).get("link", {}).get("url", "")
+        if not isinstance(content, str) or not isinstance(link, str):
+            raise FeishuWritebackError("feishu_report_body_conflict")
+        if runs and runs[-1][1] == link:
+            content = runs.pop()[0] + content
+        runs.append((content, link))
+    return runs
+
+
+def _report_prefix(http, token: str, doc: str, blocks: list[dict], confirmed: int) -> tuple[int, int]:
+    """A lost response can account for at most one unacknowledged batch. Never repair a user's edits."""
+    headers = {"Authorization": "Bearer " + token}
+
+    def read(url: str, params: dict) -> dict:
+        try:
+            response = http.get(url, params=params, headers=headers, timeout=20)
+        except Exception as exc:
+            raise FeishuWritebackError("feishu_report_read_unknown") from exc
+        payload = _response_json(response)
+        if not _ok(response) or payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
+            raise _report_error(response, "read")
+        return payload["data"]
+
+    try:
+        document = read(OPEN_API + "/docx/v1/documents/" + doc, {})["document"]
+        revision = document["revision_id"]
+        if document["document_id"] != doc or type(revision) is not int or revision < 1:
+            raise FeishuWritebackError("feishu_report_read_unknown")
+        page = ""
+        seen: set[str] = set()
+        offset = 0
+        while True:
+            params = {"document_revision_id": revision, "page_size": 200, **({"page_token": page} if page else {})}
+            data = read(docx_children_url(doc), params)
+            if not isinstance(data["items"], list) or type(data["has_more"]) is not bool:
+                raise FeishuWritebackError("feishu_report_read_unknown")
+            for block in data["items"]:
+                if offset >= len(blocks) or block["block_type"] != blocks[offset]["block_type"] or _report_runs(block) != _report_runs(blocks[offset]):
+                    raise FeishuWritebackError("feishu_report_body_conflict")
+                offset += 1
+            if not data["has_more"]:
+                break
+            page = data["page_token"]
+            if not data["items"] or not isinstance(page, str) or not page or page in seen:
+                raise FeishuWritebackError("feishu_report_read_unknown")
+            seen.add(page)
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise FeishuWritebackError("feishu_report_read_unknown") from exc
+    if offset not in (confirmed, min(confirmed + _BATCH, len(blocks))) or confirmed > len(blocks):
+        raise FeishuWritebackError("feishu_report_body_conflict")
+    return offset, revision
+
+
+def append_report_blocks(
+    http,
+    access_token: str,
+    document_id: str,
+    blocks: list[dict],
+    operation_id: str,
+    *,
+    checkpoint: Callable[[int], bool] | None = None,
+    resume_from: int | None = None,
+) -> None:
+    """Append only beyond a verified prefix, under the original delivery and batch identities."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", document_id):
         raise FeishuWritebackError("invalid_file_token")
-    for offset in range(0, len(blocks), 50):
+    start, revision = (0, None) if resume_from is None else _report_prefix(http, access_token, document_id, blocks, resume_from)
+    if checkpoint and not checkpoint(start):
+        raise FeishuWritebackError("feishu_report_lease_lost")
+    for offset in range(start, len(blocks), _BATCH):
         client_token = str(uuid.uuid5(uuid.NAMESPACE_URL, operation_id + ":" + str(offset)))
+        batch = blocks[offset : offset + _BATCH]
         try:
             response = http.post(
                 docx_children_url(document_id),
-                params={"client_token": client_token},
+                params={"client_token": client_token, **({"document_revision_id": revision} if revision is not None else {})},
                 headers={"Authorization": "Bearer " + access_token},
-                json={"index": -1, "children": blocks[offset : offset + 50]},
+                json={"index": -1, "children": batch},
                 timeout=20,
             )
         except Exception as exc:
             raise FeishuWritebackError("feishu_report_write_unknown") from exc
         if not _ok(response) or _response_json(response).get("code") != 0:
             raise _report_error(response, "write")
+        end = offset + len(batch)
+        if checkpoint and not checkpoint(end):
+            raise FeishuWritebackError("feishu_report_lease_lost")
+        if revision is not None and end < len(blocks):
+            data = _response_json(response).get("data")
+            next_revision = data.get("document_revision_id") if isinstance(data, dict) else None
+            if type(next_revision) is not int or next_revision <= revision:
+                raise FeishuWritebackError("feishu_report_write_unknown")
+            revision = next_revision
 
 
 # Others in the enterprise read the document through its link; no one but its owner edits it; it is not shared outside
@@ -102,12 +192,29 @@ def _permission_url(document_id: str) -> str:
     return OPEN_API + "/drive/v2/permissions/" + document_id + "/public"
 
 
-def make_read_only(http, access_token: str, document_id: str) -> tuple[str, str | None]:
+def make_read_only(http, access_token: str, document_id: str, *, reconcile: bool = False) -> tuple[str, str | None]:
     """Set the report document read-only for others (#359): ("set", None), ("failed", code) or ("unknown", code).
     Setting it again is harmless, so an unknown outcome is read back at once instead of being left unknown."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", document_id):
         return "failed", "invalid_file_token"
     headers = {"Authorization": "Bearer " + access_token}
+
+    def read(code: str) -> tuple[str, str | None]:
+        try:
+            response = http.get(_permission_url(document_id), params={"type": "docx"}, headers=headers, timeout=20)
+        except Exception:
+            return "unknown", code
+        payload = _response_json(response)
+        data = payload.get("data")
+        public = data.get("permission_public") if isinstance(data, dict) else None
+        if not _ok(response) or payload.get("code") != 0 or not isinstance(public, dict) or not READ_ONLY.keys() <= public.keys():
+            return "unknown", code
+        return ("set", None) if all(public.get(key) == value for key, value in READ_ONLY.items()) else ("failed", code)
+
+    if reconcile:
+        current = read("feishu_report_permission_unknown")
+        if current[0] != "failed":
+            return current
     try:
         response = http.patch(_permission_url(document_id), params={"type": "docx"}, headers=headers, json=READ_ONLY, timeout=20)
     except Exception:
@@ -118,34 +225,31 @@ def make_read_only(http, access_token: str, document_id: str) -> tuple[str, str 
         code = str(_report_error(response, "permission"))
         if not _unknown(code):
             return "failed", code
-    try:
-        response = http.get(_permission_url(document_id), params={"type": "docx"}, headers=headers, timeout=20)
-    except Exception:
-        return "unknown", code
-    public = ((_response_json(response).get("data") or {}).get("permission_public") or {}) if _ok(response) else None
-    if not isinstance(public, dict) or _response_json(response).get("code") != 0:
-        return "unknown", code
-    return ("set", None) if all(public.get(key) == value for key, value in READ_ONLY.items()) else ("failed", code)
+    return read(code)
 
 
 def _file_block_id(payload: dict) -> str | None:
     """The file block a creation made: Feishu answers with the view block (33) that holds it."""
-    for child in (payload.get("data") or {}).get("children") or []:
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("children"), list):
+        return None
+    for child in data["children"]:
         if not isinstance(child, dict):
             continue
         if child.get("block_type") == 23 and isinstance(child.get("block_id"), str):
             return child["block_id"]
         inner = child.get("children") or []
-        if child.get("block_type") == 33 and len(inner) == 1 and isinstance(inner[0], str):
+        if child.get("block_type") == 33 and isinstance(inner, list) and len(inner) == 1 and isinstance(inner[0], str):
             return inner[0]
     return None
 
 
-def create_file_block(http, access_token: str, document_id: str) -> str:
+def create_file_block(http, access_token: str, document_id: str, report_id: str) -> str:
     """An empty file block at the end of the document. One external attempt: the caller persists the boundary first."""
     try:
         response = http.post(
             docx_children_url(document_id),
+            params={"client_token": str(uuid.uuid5(uuid.NAMESPACE_URL, document_id + ":pdf:" + report_id))},
             headers={"Authorization": "Bearer " + access_token},
             json={"index": -1, "children": [{"block_type": 23, "file": {"token": ""}}]},
             timeout=20,
@@ -162,8 +266,7 @@ def create_file_block(http, access_token: str, document_id: str) -> str:
 
 
 def upload_report_pdf(http, access_token: str, document_id: str, block_id: str, filename: str, body: bytes) -> str:
-    """The PDF uploaded into its file block ("上传素材", parent_type docx_file); not shown until the block is bound to it,
-    so uploading again only leaves an unused copy behind."""
+    """The PDF is hidden until bound. Preserve the upload receipt separately from the block binding."""
     if len(body) > UPLOAD_LIMIT:
         raise FeishuWritebackError("feishu_report_attach_rejected:too_large")
     name = filename if len(filename) <= 250 else filename[:246] + ".pdf"
@@ -186,7 +289,8 @@ def upload_report_pdf(http, access_token: str, document_id: str, block_id: str, 
     except Exception as exc:
         raise FeishuWritebackError("feishu_report_attach_unknown") from exc
     payload = _response_json(response)
-    token = (payload.get("data") or {}).get("file_token")
+    data = payload.get("data")
+    token = data.get("file_token") if isinstance(data, dict) else None
     if not _ok(response) or payload.get("code") != 0:
         raise _report_error(response, "attach")
     if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
@@ -213,7 +317,8 @@ def _file_blocks(http, access_token: str, document_id: str) -> list[dict]:
     """Every file block in the document as it reads now: its id and the file shown in it ("" when empty)."""
     found: list[dict] = []
     page = ""
-    for _ in range(100):
+    seen: set[str] = set()
+    while True:
         params = {"page_size": 500, **({"page_token": page} if page else {})}
         try:
             response = http.get(OPEN_API + "/docx/v1/documents/" + document_id + "/blocks", params=params, headers={"Authorization": "Bearer " + access_token}, timeout=20)
@@ -223,14 +328,24 @@ def _file_blocks(http, access_token: str, document_id: str) -> list[dict]:
         if not _ok(response) or payload.get("code") != 0:
             # Not knowing what is there is not knowing whether a block was made.
             raise FeishuWritebackError("feishu_report_attach_unknown:" + str(_report_error(response, "attach")).rsplit(":", 1)[-1])
-        data = payload.get("data") or {}
-        for item in data.get("items") or []:
-            if isinstance(item, dict) and item.get("block_type") == 23 and isinstance(item.get("block_id"), str):
-                found.append({"block_id": item["block_id"], "token": str((item.get("file") or {}).get("token") or "")})
-        page = str(data.get("page_token") or "")
-        if not data.get("has_more") or not page:
+        data = payload.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list) or type(data.get("has_more")) is not bool:
+            raise FeishuWritebackError("feishu_report_attach_unknown")
+        for item in data["items"]:
+            if not isinstance(item, dict) or type(item.get("block_type")) is not int:
+                raise FeishuWritebackError("feishu_report_attach_unknown")
+            if item["block_type"] == 23:
+                file = item.get("file")
+                if not isinstance(file, dict) or not isinstance(file.get("token"), str) or not isinstance(item.get("block_id"), str) or not item["block_id"]:
+                    raise FeishuWritebackError("feishu_report_attach_unknown")
+                found.append({"block_id": item["block_id"], "token": file["token"]})
+        if not data["has_more"]:
             return found
-    raise FeishuWritebackError("feishu_report_attach_unknown")
+        next_page = data.get("page_token")
+        if not data["items"] or not isinstance(next_page, str) or not next_page or next_page in seen or len(seen) >= 99:
+            raise FeishuWritebackError("feishu_report_attach_unknown")
+        page = next_page
+        seen.add(page)
 
 
 def _made_block(http, access_token: str, document_id: str, recorded: set[str]) -> str | None:
@@ -253,14 +368,17 @@ def pending_attachments(originals: list[dict]) -> list[dict]:
 def attach_report_pdfs(http, access_token: str, document_id: str, items: list[dict], read_pdf, persist, pause=time.sleep) -> list[dict]:
     """Each frozen report PDF as a file attachment at the end of the document (#359): an empty file block, the PDF
     uploaded into it, then bound to it. Only creating a block can duplicate an attachment, so that boundary is persisted
-    before it is crossed, and a creation whose outcome is unknown is read back before another is made; uploading and
-    binding again are harmless. Stops at the first PDF not attached; `persist(items)` False means another request holds
+    before it is crossed, and a creation whose outcome is unknown is read back before another is made. Stops at the
+    first PDF not attached; `persist(items)` False means another request holds
     the delivery now, so this one stops."""
     items = [dict(item) for item in items]
     for item in items:
         if item["state"] == "attached":
             continue
         try:
+            if item.get("upload_pending"):
+                # The upload API has no lookup by local request. An empty block cannot prove that no upload landed.
+                raise FeishuWritebackError("feishu_report_upload_unknown")
             try:
                 body = read_pdf(item["report_id"])
             except Exception as exc:
@@ -274,13 +392,26 @@ def attach_report_pdfs(http, access_token: str, document_id: str, items: list[di
                     if not persist(items):
                         return items
                     pause(EDIT_INTERVAL)
-                    item["block_id"] = create_file_block(http, access_token, document_id)
+                    item["block_id"] = create_file_block(http, access_token, document_id, item["report_id"])
                 if not persist(items):
                     return items
             if not item.get("file_token"):
-                item["file_token"] = upload_report_pdf(http, access_token, document_id, item["block_id"], item["filename"], body)
+                item.update(state="writing", upload_pending=True)
                 if not persist(items):
                     return items
+                item["file_token"] = upload_report_pdf(http, access_token, document_id, item["block_id"], item["filename"], body)
+                item.pop("upload_pending")
+            else:
+                matches = [b["token"] for b in _file_blocks(http, access_token, document_id) if b["block_id"] == item["block_id"]]
+                if matches == [item["file_token"]]:
+                    item.update(state="attached", error_code=None)
+                    if not persist(items):
+                        return items
+                    continue
+                if matches != [""]:
+                    raise FeishuWritebackError("feishu_report_attach_unknown:ambiguous")
+            if not persist(items):
+                return items
             pause(EDIT_INTERVAL)
             bind_file_block(http, access_token, document_id, item["block_id"], item["file_token"])
             item.update(state="attached", error_code=None)
@@ -288,6 +419,8 @@ def attach_report_pdfs(http, access_token: str, document_id: str, items: list[di
                 return items
         except FeishuWritebackError as exc:
             code = str(exc)
+            if not _unknown(code):
+                item.pop("upload_pending", None)
             item.update(state="unknown" if _unknown(code) else "failed", error_code=code)
             persist(items)
             break

@@ -19,6 +19,8 @@ from product.storage import S3Objects
 from product.store.store import AuthStore
 from product.store.suites import SuiteStore
 
+from worker.audit_checkpoints import AuditCheckpoints
+
 STOP = threading.Event()
 
 
@@ -77,6 +79,7 @@ def main() -> int:
         snapshot_for_request=lambda spec: suites.read_snapshot(spec.round_id, spec.tenant_id),
         suite_for_revision=suites.resolve_suite,
         model_call_log_for_request=lambda spec: model_call_log(settings, objects, spec),
+        checkpoints_for_request=lambda spec: AuditCheckpoints(settings, spec),
     ) as runtime:
         server = UnixControllerServer(
             socket_path,

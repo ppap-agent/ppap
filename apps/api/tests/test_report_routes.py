@@ -133,6 +133,15 @@ class ReportRouteTests(Routes):
 class ReportRetryTests(Routes):
     path = "/integrations/feishu/rounds/round1/report/retry"
 
+    def test_only_the_signed_content_can_be_continued(self):
+        self.store.lease_report.return_value.update(status="writing", fingerprint="older-content", confirmed_blocks=0)
+        response = self.client.post(self.path, json={"report_id": "claim", "step": "body"})
+        self.assertEqual((response.status_code, response.json()), (409, {"error": "content_changed"}))
+        self.store.release_report.assert_called_once()
+        self.append_report_blocks.assert_not_called()
+        self.make_read_only.assert_not_called()
+        self.attach_report_pdfs.assert_not_called()
+
     def test_retrying_read_only_sets_it_under_a_lease_and_releases_it(self):
         response = self.client.post(self.path, json={"report_id": "claim", "step": "read_only"})
         self.assertEqual((response.status_code, response.json()), (200, {"report": {"id": "claim", "status": "ready", "document_id": "doc123"}}))

@@ -1,11 +1,10 @@
-"""Trusted resource limits. A round runs in one guest that shares its context; each file in it is a task with its own time."""
+"""Trusted resource limits. Work advances the idle window, heartbeats do not."""
 
 import os
 
-from audit.policy import DEEP_REVIEW_CONCURRENCY, DEEP_REVIEW_CONCURRENCY_RANGE, DEEP_REVIEW_SECONDS, DEEP_REVIEW_SECONDS_RANGE
+from audit.policy import DEEP_REVIEW_CONCURRENCY, DEEP_REVIEW_CONCURRENCY_RANGE, DEEP_REVIEW_SECONDS, DEEP_REVIEW_SECONDS_RANGE, MAX_INPUT_FILES, MAX_ORIGINAL_BYTES
 
-# Checking one file: its Suite programs, in standard and deep rounds alike. Clauses it cannot start in time are technical errors.
-# A scanned form can require several independent visual checks, each still bounded by the clause deadline.
+# Idle protection for standard processing including native preparation.
 CHECK_SECONDS = 6 * 60
 
 
@@ -21,8 +20,7 @@ def _deep_review_seconds() -> int:
 
 
 DEEP_TOTAL_SECONDS = _deep_review_seconds()
-# The most a guest may run without starting its next task: the longest task plus guest start and result handling.
-# The host gives the guest, and the guest's model grant, this much again at every task it reports; a round has no time of its own.
+# Leave time to start, validate and save, beyond the slowest individual task.
 TASK_SECONDS = max(CHECK_SECONDS, DEEP_TOTAL_SECONDS) + 60
 
 
@@ -38,5 +36,7 @@ def _review_concurrency() -> int:
 
 
 REVIEW_CONCURRENCY = _review_concurrency()
-MAX_INPUT_TOTAL = 128 * 1024 * 1024
-MAX_INPUT_FILES = 256
+# Stage original files one at a time. Programs and the manifest are separate
+# artifacts, not part of the user's per-original allowance.
+MAX_INPUT_TOTAL = MAX_ORIGINAL_BYTES * MAX_INPUT_FILES
+MAX_STAGED_FILES = MAX_INPUT_FILES * 2 + 1

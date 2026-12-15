@@ -188,3 +188,108 @@ def test_files_reviewed_side_by_side_share_a_grant_and_revocation_interrupts_eve
     finally:
         provider.shutdown()
         provider.server_close()
+
+
+@pytest.mark.parametrize("reason", ["expired", "disconnected", "revoked"])
+def test_requests_that_stop_while_queued_never_reach_provider(reason):
+    import time
+
+    waiting = threading.Event()
+    available = threading.BoundedSemaphore(1)
+    available.acquire()
+
+    class Occupied:
+        def acquire(self, timeout):
+            waiting.set()
+            return available.acquire(timeout=timeout)
+
+        def release(self):
+            available.release()
+
+    with tempfile.TemporaryDirectory(prefix="pd-c-", dir="/tmp") as directory, patch("agent.execution.gateway.http.client.HTTPSConnection") as provider:
+        with local_gateway(Path(directory) / "g.sock", upstream="https://provider.example/v1", model="test-model", provider_key="test-only") as gateway:
+            gateway.http.inference_slots = Occupied()
+            execution_id = uuid4()
+            token = grant_request(str(gateway.socket_path), "issue", execution_id)["token"]
+            conn = http.client.HTTPConnection("127.0.0.1", gateway.http.server_address[1], timeout=3)
+            deadline = time.monotonic() + (0.25 if reason == "expired" else 5)
+            conn.request("POST", "/v1/responses", json.dumps({"model": "test-model", "input": "queued"}), {"Authorization": "Bearer " + token, "X-PPAP-Deadline": str(deadline)})
+            assert waiting.wait(1)
+            if reason == "disconnected":
+                conn.close()
+            elif reason == "revoked":
+                grant_request(str(gateway.socket_path), "revoke", execution_id)
+            else:
+                assert conn.getresponse().status == 408
+            available.release()
+            if reason == "revoked":
+                assert conn.getresponse().status >= 400
+            conn.close()
+        provider.assert_not_called()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_completed_response_and_uncertain_send_are_never_dispatched_twice(disconnect):
+    from agent.execution.checkpoints import GuestSteps
+
+    class Journal:
+        def __init__(self):
+            self.keys = {}
+            self.answers = {}
+            self.saved = {}
+
+        def check_active(self):
+            pass
+
+        def reserve(self, key, request_id):
+            if key in self.keys:
+                return self.answers[self.keys[key]]
+            self.keys[key] = request_id
+            return None
+
+        def settle(self, request_id, receipt):
+            self.answers[request_id] = receipt
+
+        def save(self, slot, data):
+            self.saved[slot] = data
+
+        def load(self, slot):
+            return self.saved.get(slot)
+
+    journal = Journal()
+    complete = {"status": "completed", "usage": {"input_tokens": 15, "output_tokens": 16}}
+
+    def invoke(base_url, token, prompt):
+        conn = http.client.HTTPConnection(base_url.split("/")[2], timeout=3)
+        try:
+            conn.request("POST", "/v1/responses", json.dumps({"model": "test-model", "input": prompt}), {"Authorization": "Bearer " + token})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    with tempfile.TemporaryDirectory(prefix="pd-c-", dir="/tmp") as directory, patch("agent.execution.gateway.http.client.HTTPSConnection") as provider:
+        upstream = provider.return_value
+        response = upstream.getresponse.return_value
+        response.status, response.length = 200, 0
+        response.read1.side_effect = [json.dumps(complete).encode(), b""]
+        execution_id = uuid4()
+        for attempt in range(2):
+            with local_gateway(Path(directory) / "g.sock", upstream="https://provider.example/v1", model="test-model", provider_key="test-only") as gateway:
+                grant = grant_request(str(gateway.socket_path), "issue", execution_id)
+                token, base = grant["token"], grant["base_url"]
+                gateway.http.grants.current(token).checkpoints = journal
+                steps = GuestSteps(base, token)
+                if not attempt:
+                    steps.save("check:0:1", {"clause_id": "R1"})
+                assert steps.load("check:0:1") == {"clause_id": "R1"}
+                with pytest.raises(ValueError):
+                    steps.load("final")
+                if disconnect and not attempt:
+                    with patch("agent.execution.gateway.Handler.end_headers", side_effect=BrokenPipeError), pytest.raises(http.client.RemoteDisconnected):
+                        invoke(base, token, "ok")
+                status, raw = invoke(base, token, "ok")
+                assert status == 200 and json.loads(raw) == complete
+                upstream.getresponse.side_effect = ConnectionResetError
+                assert invoke(base, token, "unknown")[0] in {409, 502}
+        assert upstream.request.call_count == 2

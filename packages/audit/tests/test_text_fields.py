@@ -187,3 +187,35 @@ def test_whitespace_equivalent_cells_deduplicate_and_partial_batch_timeout_isola
     with bind_runtime(SimpleNamespace(allow_model_tools=True)), pytest.raises(ReadAbort) as exc_info:
         _studies(["需要模型判读的复杂结论A", "需要模型判读的复杂结论B"])
     assert exc_info.value.decision == Decision.ERR
+
+
+@pytest.mark.parametrize(("batches", "seconds"), [(1, 65), (4, 40), (5, 40), (20, 40), (21, 40)])
+def test_slow_independent_reads_complete_all_waves(monkeypatch, batches, seconds):
+    """Advance a deterministic clock by one provider latency per four concurrent reads."""
+    import threading
+
+    from audit.engine import runtime
+
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    calls = []
+    lock = threading.Lock()
+
+    def respond(task, *, prompt, timeout, **kwargs):
+        with lock:
+            calls.append(timeout)
+            clock.now = ((len(calls) + 3) // 4) * seconds
+        if seconds > timeout:
+            raise ai.AIError("timeout", "timed out")
+        return SimpleNamespace(output={key: {"state": "accept"} for key in json.loads(prompt)})
+
+    monkeypatch.setattr(ai, "run_json", respond)
+    texts = [f"第{i}项 研究结论" for i in range(16 * batches)]
+    token = active_clause.set(ClauseExecution("MSA:2", None))
+    try:
+        with bind_runtime(SimpleNamespace(allow_model_tools=True)), runtime.bind_clause_deadline(120):
+            assert _studies(texts) == {("conclusion", text): "accept" for text in texts}
+            assert runtime.clause_seconds_left() > 0
+        assert len(calls) == batches
+    finally:
+        active_clause.reset(token)

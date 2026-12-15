@@ -32,8 +32,9 @@ class CheckerRuntime:
     callers explicitly enable tools inside the initiating user's model scope.
     """
 
-    def __init__(self, *, allow_model_tools: bool = False, vision_wait: Callable[[], AbstractContextManager[None]] = nullcontext) -> None:
+    def __init__(self, *, allow_model_tools: bool = False, vision_wait: Callable[[], AbstractContextManager[None]] = nullcontext, inference_slots: int | None = None) -> None:
         self.allow_model_tools = allow_model_tools
+        self.inference_slots = inference_slots
         self._vision_wait = vision_wait
         self._cache: dict[Any, Any] = {}
         self._failed: dict[Any, BaseException] = {}

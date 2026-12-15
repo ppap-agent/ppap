@@ -6,10 +6,13 @@ import hashlib
 import json
 from typing import Literal
 
+from documents.read_limits import MAX_ORIGINAL_BYTES as MAX_ORIGINAL_BYTES
 from pydantic import BaseModel, ConfigDict, Field
 
 from audit.audits import DEEP_PROTOCOL_REVISION
 
+# A round contains original targets and references. Programs and manifests are internal artifacts.
+MAX_INPUT_FILES = 256
 GUEST_UID = 10001
 # The deep review time of one file, in seconds (PPAP_DEEP_REVIEW_SECONDS). The host reads it and hands it to the guest.
 DEEP_REVIEW_SECONDS = 600

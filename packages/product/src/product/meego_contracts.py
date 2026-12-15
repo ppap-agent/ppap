@@ -1,4 +1,4 @@
-"""Manage annual coverage from the controlled API environment. Read one JSON object from stdin.
+"""Manage direct enterprise points and annual coverage from the controlled API environment. Read one JSON object from stdin.
 
 List by tenant_key. Grant an explicit registered plugin, Meego tenant, project and work item type for
 [starts_at, ends_at). Withdraw by ID. Each change names the responsible operator (tenant_key:open_id).
@@ -12,16 +12,25 @@ import uuid
 from typing import Annotated
 
 from psycopg.rows import dict_row
-from pydantic import AwareDatetime, BaseModel, StringConstraints, ValidationError
+from pydantic import AwareDatetime, BaseModel, StrictBool, StringConstraints, ValidationError
 
 from product.meego_spaces import registrations
-from product.store.meego_approvals import CONTRACT_STATE, Space, lock_space
+from product.store.meego_approvals import CONTRACT_STATE, Space, direct_points, lock_space
+from product.store.meego_submissions import close_draft
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 
 
 class Listing(BaseModel, extra="forbid"):
     tenant_key: Name
+
+
+class DirectPoints(Listing):
+    plugin_id: Name
+    meego_tenant_key: Name
+    project_key: Name
+    enabled: StrictBool
+    operator: Name
 
 
 class Grant(Listing):
@@ -40,6 +49,45 @@ class Withdraw(Listing):
     operator: Name
 
 
+def _direct(conn, tenant_id: str, request: DirectPoints) -> dict:
+    space = Space(tenant_id, request.plugin_id, request.meego_tenant_key, request.project_key)
+    lock_space(conn, space)
+    record = (request.plugin_id, request.meego_tenant_key, request.project_key, request.tenant_key)
+    current = conn.execute(
+        """SELECT direct_points FROM product.meego_spaces WHERE plugin_id=%s AND meego_tenant_key=%s
+           AND project_key=%s AND ppap_tenant_key=%s AND disabled_at IS NULL FOR UPDATE""",
+        record,
+    ).fetchone()
+    if current is None:
+        raise ValueError("unregistered_space")
+    if current[0] == request.enabled:
+        return {"direct_points": current[0]}
+    if (
+        request.enabled
+        and conn.execute(
+            """SELECT 1 FROM product.meego_annual_contracts WHERE tenant_id=%s AND plugin_id=%s
+           AND meego_tenant_key=%s AND project_key=%s AND withdrawn_at IS NULL AND ends_at > statement_timestamp()""",
+            space.key,
+        ).fetchone()
+    ):
+        raise ValueError("contract_overlap")
+    conn.execute(
+        """UPDATE product.meego_spaces SET direct_points=%s, points_changed_by=%s, points_changed_at=now()
+           WHERE plugin_id=%s AND meego_tenant_key=%s AND project_key=%s AND ppap_tenant_key=%s""",
+        (request.enabled, request.operator, *record),
+    )
+    # Requests awaiting approval were made on different terms. No subsequent approval may charge them.
+    rows = conn.execute(
+        """UPDATE product.meego_submissions SET state='blocked', reason_code='meego_contract_changed', closed_at=now()
+           WHERE tenant_id=%s AND plugin_id=%s AND meego_tenant_key=%s AND split_part(object_ref,'/',1)=%s
+             AND state='waiting' RETURNING draft_id""",
+        space.key,
+    ).fetchall()
+    for (draft_id,) in rows:
+        close_draft(conn, tenant_id, str(draft_id))
+    return {"direct_points": request.enabled}
+
+
 def _grant(store, conn, tenant_id: str, request: Grant) -> str:
     if request.starts_at >= request.ends_at:
         raise ValueError("invalid_contract_period")
@@ -51,6 +99,8 @@ def _grant(store, conn, tenant_id: str, request: Grant) -> str:
     ):
         raise ValueError("unregistered_contract_scope")
     lock_space(conn, space)
+    if direct_points(conn, space):
+        raise ValueError("direct_points")
     scope = (*space.key, request.work_item_type_key)
     if not conn.execute(
         """SELECT 1 FROM product.meego_space_settings
@@ -94,7 +144,7 @@ def _withdraw(conn, tenant_id: str, request: Withdraw) -> None:
 
 
 def manage(store, request: Listing) -> dict:
-    if isinstance(request, (Grant, Withdraw)):
+    if isinstance(request, (Grant, Withdraw, DirectPoints)):
         tenant, _, subject = request.operator.partition(":")
         if not store.settings.platform_operator(tenant, subject):
             raise ValueError("unknown_operator")
@@ -103,6 +153,10 @@ def manage(store, request: Listing) -> dict:
         if not row:
             raise ValueError("unknown_enterprise")
         tenant_id = row[0]
+        if isinstance(request, DirectPoints):
+            if request.enabled and not store.settings.tenant_allowed(request.tenant_key):
+                raise ValueError("unregistered_space")
+            return _direct(conn, tenant_id, request)
         if isinstance(request, Grant):
             return {"id": _grant(store, conn, tenant_id, request)}
         if isinstance(request, Withdraw):
@@ -117,7 +171,14 @@ def manage(store, request: Listing) -> dict:
                      WHERE c.tenant_id=%s GROUP BY c.id ORDER BY c.recorded_at DESC""",
                 (tenant_id,),
             )
-            return {"tenant_key": request.tenant_key, "contracts": cur.fetchall()}
+            contracts = cur.fetchall()
+            cur.execute(
+                """SELECT plugin_id, meego_tenant_key, project_key, points_changed_at, points_changed_by
+                   FROM product.meego_spaces WHERE ppap_tenant_key=%s AND direct_points AND disabled_at IS NULL
+                   ORDER BY plugin_id, project_key""",
+                (request.tenant_key,),
+            )
+            return {"tenant_key": request.tenant_key, "contracts": contracts, "direct_spaces": cur.fetchall()}
 
 
 def main() -> int:
@@ -125,7 +186,7 @@ def main() -> int:
     from product.runtime_config import service_runtime
     from product.settings import load_settings
 
-    commands: dict[str, type[Listing]] = {"list": Listing, "grant": Grant, "withdraw": Withdraw}
+    commands: dict[str, type[Listing]] = {"list": Listing, "grant": Grant, "withdraw": Withdraw, "direct": DirectPoints}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=commands)
     args = parser.parse_args()

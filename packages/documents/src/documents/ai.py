@@ -8,6 +8,7 @@ a correct one, and unknown or missing evidence never becomes PASS here.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import threading
@@ -95,8 +96,19 @@ def _model(access: ModelAccess, timeout: float) -> OpenAIResponsesModel:
     return OpenAIResponsesModel(access.model, provider=OpenAIProvider(openai_client=client))
 
 
-def _settings(access: ModelAccess, max_tokens: int, timeout: float, reasoning_effort: str | None, call_id: str | None) -> OpenAIResponsesModelSettings:
+def _settings(
+    access: ModelAccess, max_tokens: int, timeout: float, reasoning_effort: str | None, call_id: str | None, deadline: float, task: str, purpose: ModelPurpose
+) -> OpenAIResponsesModelSettings:
     headers = {"User-Agent": MODEL_USER_AGENT}
+    if access.source == "grant":
+        # Local guest and gateway share the host monotonic clock. Never forward these headers upstream.
+        from documents.ocr.observation import current_ocr_observation
+
+        # Peer OCR observations must make independent requests even when their
+        # images and prompts match. Only a retry of the same peer may resume.
+        identity = (purpose, task, current_scope(), current_ocr_observation())
+        headers["X-PPAP-Deadline"] = str(deadline)
+        headers["X-PPAP-Scope"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     if call_id:
         headers[CALL_HEADER] = call_id
     settings = OpenAIResponsesModelSettings(openai_store=False, max_tokens=max_tokens, timeout=timeout, extra_headers=headers)
@@ -119,6 +131,8 @@ async def _run(
     timeout: float,
     reasoning_effort: str | None = None,
     call_id: str | None = None,
+    deadline: float,
+    task: str,
 ) -> AIResult:
     output_type = StructuredDict(schema or _OBJECT, name=(schema or {}).get("title") or "answer")
     # Vision keeps the provider's native JSON Schema contract; text asks for JSON in the
@@ -127,7 +141,7 @@ async def _run(
     model = _model(access, timeout)
     agent: Agent[None, dict[str, Any]] = Agent(model, output_type=output, instructions=instructions or None, retries=OUTPUT_RETRIES)
     content: list[Any] = [prompt, *(BinaryContent(image, media_type="image/png") for image in images)]
-    settings = _settings(access, max_tokens, timeout, reasoning_effort, call_id)
+    settings = _settings(access, max_tokens, timeout, reasoning_effort, call_id, deadline, task, purpose)
     try:
         if _streams(access):
             async with agent.run_stream(content, model_settings=settings) as run:
@@ -220,6 +234,8 @@ async def run_json_async(
                     timeout=timeout,
                     reasoning_effort=reasoning_effort,
                     call_id=call_id,
+                    deadline=started + timeout,
+                    task=task,
                 )
     except BaseException as exc:
         seconds = time.monotonic() - started

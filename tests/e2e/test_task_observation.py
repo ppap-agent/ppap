@@ -26,6 +26,14 @@ def observed_task():
                 return
             if server["state"] == "running":
                 task.update(state="reviewing", completion_reason=None, progress={"completed": 0, "total": 1})
+                if stage := server.get("stage"):
+                    row = task["files"][0]
+                    row["run_state"] = "processing" if stage == "audit" else "done"
+                    if stage == "summary":
+                        task["progress"]["completed"] = 1
+                        task["run"] = {"stage": stage}
+                    else:
+                        task["run"] = {"stage": stage, "index": 1, "total": 1, "file_version_id": row["file"]["id"]}
                 audit = task["files"][0]["audit"]
                 audit.update(execution="running", conclusion=None, summary=None, result_attempt=None, progress={"completed": 0, "total": 1})
                 audit["counts"]["ng_count"] = 0
@@ -102,3 +110,16 @@ def test_late_progress_cannot_reopen_a_task_after_leaving_it(observed_task):
     expect(page.get_by_role("button", name="PPAP-新审核")).to_be_visible()
     expect(page.get_by_role("banner").get_by_text("审核完成", exact=True)).to_be_visible()
     assert len(reads) == previous + 1
+
+
+def test_starting_the_last_file_and_summarizing_are_not_completion(observed_task):
+    page, server, _ = observed_task
+    server["stage"] = "audit"
+    page.evaluate("stream.dispatchEvent(new MessageEvent('change', {data:'{}'}))")
+    expect(page.get_by_role("progressbar", name="审核进度")).to_have_attribute("aria-valuenow", "0")
+    server["stage"] = "summary"
+    page.evaluate("stream.dispatchEvent(new MessageEvent('change', {data:'{}'}))")
+    expect(page.get_by_text("正在汇总审核结果…", exact=True)).to_be_visible()
+    expect(page.get_by_text("文件已结束 1/1", exact=True)).to_be_visible()
+    expect(page.get_by_text("任务进度与文件状态不一致", exact=False)).to_have_count(0)
+    expect(page.get_by_text("审核完成", exact=True)).to_have_count(0)

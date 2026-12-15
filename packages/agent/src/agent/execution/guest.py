@@ -10,13 +10,9 @@ from documents.read_limits import ParserLimitError
 from documents.table.reader import EvidenceLimitError
 
 from agent.execution.guest_model import ModelProtocolError
-from agent.execution.secure_files import read_json
 
 
 def run_entrypoint(inputs: Path, work: Path, credentials: Path) -> None:
-    manifest = read_json(inputs, ("manifest.json",), 1024 * 1024)
-    if manifest.get("operation") != "execute-audit":
-        raise ValueError("Unsupported guest operation")
     from agent.core_program import run_audit_manifest
 
     run_audit_manifest(inputs, work, credentials)

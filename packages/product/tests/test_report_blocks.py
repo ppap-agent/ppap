@@ -10,6 +10,38 @@ def text_of(block: dict) -> str:
 
 
 class ReportBlocksTests(unittest.TestCase):
+    def test_resume_verifies_each_page_and_sends_only_the_unwritten_suffix(self):
+        blocks = [{"block_type": 2, "text": {"elements": [{"text_run": {"content": str(i)}}]}} for i in range(101)]
+        http = Mock()
+
+        def ok(**data):
+            return httpx.Response(200, json={"code": 0, "data": data})
+
+        revision = ok(document={"document_id": "doc123", "revision_id": 7})
+        http.get.side_effect = [revision, ok(items=blocks[:47], has_more=True, page_token="next"), ok(items=blocks[47:100], has_more=False)]
+        http.post.return_value = ok(document_revision_id=8)
+        # The first batch was recorded, the second landed but the reply was lost.
+        append_report_blocks(http, "test-token", "doc123", blocks, "claim", resume_from=50)
+        http.post.assert_called_once()
+        self.assertEqual(http.post.call_args.kwargs["json"]["children"], blocks[100:])
+        self.assertEqual(http.post.call_args.kwargs["params"]["document_revision_id"], 7)
+        self.assertEqual(http.get.call_args.kwargs["params"]["page_token"], "next")
+
+        # A modified prefix, deleted batch, partial result or ambiguous pagination is never a safe append.
+        for other in [ok(items=blocks[1:51], has_more=False), ok(items=[], has_more=False), ok(items=blocks[:51], has_more=False), ok(items=blocks[:50], has_more=True), ok(has_more=False)]:
+            http.reset_mock()
+            http.get.side_effect = [revision, other]
+            with self.assertRaises(FeishuWritebackError):
+                append_report_blocks(http, "test-token", "doc123", blocks, "claim", resume_from=50)
+            http.post.assert_not_called()
+
+    def test_loss_of_ownership_stops_further_batches(self):
+        http = Mock()
+        http.post.return_value = httpx.Response(200, json={"code": 0})
+        with self.assertRaisesRegex(FeishuWritebackError, "lease_lost"):
+            append_report_blocks(http, "token", "doc123", [{"block_type": 2}] * 51, "claim", checkpoint=lambda count: count == 0)
+        self.assertEqual(http.post.call_count, 1)
+
     def test_missing_user_consent_is_a_definite_rejection_even_with_http_400(self):
         http = Mock()
         http.post.return_value = httpx.Response(400, json={"code": 99991679})

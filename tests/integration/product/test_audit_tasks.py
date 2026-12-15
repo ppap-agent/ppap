@@ -1420,6 +1420,21 @@ def test_confirmation_excludes_unmatched_and_unselected_files_from_the_frozen_ro
     assert [(row["file_version_id"], row["rule_version_id"], row["role"]) for row in round["inputs"]] == [(selected["file_version_id"], rule["id"], "target")]
 
 
+def test_changed_capacity_is_visible_and_checked_before_acceptance(matched_task, monkeypatch):
+    client, worker, path, _, _ = matched_task
+    command = confirmation_command(client, path, 0)
+    # The server must also reject a stale confirmation, before queuing work or billing.
+    monkeypatch.setattr("product.store.store.MAX_INPUT_FILES", 0)
+    current = client.get(path).json()
+    assert "合计 1 份，每轮最多 0 份" in current["confirmation_scope"]["capacity_error"]
+    stale = client.post(path + "/confirm", json=command)
+    assert stale.status_code == 409 and stale.json()["error"] == "task_confirmation_changed"
+    refused = client.post(path + "/confirm", json=confirmation_command(client, path, 0))
+    assert refused.status_code == 409 and refused.json()["error"] == "audit_input_count_exceeded"
+    assert rounds_of(worker, client) == [] and usage_of(worker, client) == []
+    assert worker.claim_job("no-oversized-work") is None
+
+
 def test_queue_insert_failure_rolls_back_the_task_round_and_frozen_inputs(matched_task, auth_store_factory):
     client, worker, path, _body, _rule = matched_task
     migrator = auth_store_factory(worker.settings, objects=worker.objects, reset=False)

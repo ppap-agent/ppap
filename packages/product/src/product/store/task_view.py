@@ -421,17 +421,20 @@ def run_view(round: dict) -> tuple[dict | None, dict[str, str]]:
         return None, {}
     deep = bool(round.get("deep_mode"))
     shown = "prepare" if deep and stage == "check" else "audit"
-    finished = [item for item in progress.get("finished") or [] if item in targets and item != target]
+    finished = {item for item in progress.get("finished") or [] if item in targets}
+    active = [item for item in progress.get("active", [target]) if item in targets and item not in finished]
     states = {}
     for item in targets:
-        if item == target:
+        if item in active:
             states[item] = "processing"
         elif item in finished:
             states[item] = "prepared" if shown == "prepare" else "done"
         else:
             # Every file was prepared before the first one was audited.
             states[item] = "prepared" if deep and stage == "review" else "pending"
-    return {"stage": shown, "file_version_id": target, "index": len(finished) + 1, "total": len(targets)}, states
+    if not active:
+        return None, states
+    return {"stage": shown, "file_version_id": active[-1], "index": len(finished) + 1, "total": len(targets)}, states
 
 
 def _being_made(report: dict | None) -> bool:
@@ -463,7 +466,12 @@ def task_round_view(task: dict, round: dict, reports: dict[str, dict] | None = N
         files.append({**row, "match": match, "audit": audit, **deep, **place})
     references = {item["file_version_id"] for item in round["inputs"] if item["role"] == "reference"}
     selected = [row for row in files if row["selection"] == "selected" and row["file"]["id"] not in references]
-    ended = sum(bool(row.get("audit") and row["audit"]["execution"] in {"completed", "review_failed"}) for row in selected)
+    if finished:
+        ended = sum(bool(row.get("audit") and row["audit"]["execution"] in {"completed", "review_failed"}) for row in selected)
+    else:
+        # A file's review can end before the whole round has publishable results.
+        # Completing only its preparation is not the end of its deep review.
+        ended = sum(row.get("run_state") == "done" for row in selected)
     task_finished = finished and ended == len(selected) and not any(_being_made(row["audit"]["report"]) for row in selected) and not _being_made(package)
     audits = [row["audit"] for row in selected if row.get("audit")]
     failed = (

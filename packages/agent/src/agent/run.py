@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import select
 import socket
+import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -19,7 +21,8 @@ from pydantic import ValidationError
 
 from agent.client import DeepError, read_frame, write_frame
 from agent.execution.activity import Activity
-from agent.execution.budget import MAX_INPUT_FILES, MAX_INPUT_TOTAL
+from agent.execution.budget import MAX_INPUT_FILES, MAX_INPUT_TOTAL, MAX_ORIGINAL_BYTES
+from agent.execution.secure_files import OriginalFiles
 from agent.protocol import (
     ActivityEnvelope,
     DeepProgress,
@@ -55,7 +58,7 @@ class ExecutionContext:
 
 
 class Runtime(Protocol):
-    def execute(self, spec: ExecuteRequest, files: dict[str, bytes], *, context: ExecutionContext) -> ExecuteResponse: ...
+    def execute(self, spec: ExecuteRequest, files: Mapping[str, bytes], *, context: ExecutionContext) -> ExecuteResponse: ...
 
 
 class Controller:
@@ -95,17 +98,17 @@ class Controller:
         if len(spec.files) > MAX_INPUT_FILES:
             raise DeepError("deep_budget_exhausted")
         context.progress({"phase": "reading"})
-        blobs: dict[str, bytes] = {}
+        names: dict[str, Path] = {}
         unavailable: set[str] = set()
         context.unavailable_sources = frozenset()
         remaining = MAX_INPUT_TOTAL
-        try:
-            for item in spec.files:
+        with tempfile.TemporaryDirectory(prefix="ppap-originals-") as root:
+            for index, item in enumerate(spec.files):
                 context.raise_if_cancelled()
                 if not item.sha256:
                     raise DeepError("deep_integrity_mismatch")
                 try:
-                    data = self.file_source(item.file_version_id, remaining)
+                    data = self.file_source(item.file_version_id, min(remaining, MAX_ORIGINAL_BYTES))
                 except DeepError as exc:
                     if exc.code == "deep_input_missing":
                         unavailable.add(item.file_version_id)
@@ -117,21 +120,31 @@ class Controller:
                 except Exception as exc:
                     raise DeepError("deep_input_missing") from exc
                 context.raise_if_cancelled()
-                if len(data) > remaining:
+                if len(data) > min(remaining, MAX_ORIGINAL_BYTES):
                     raise DeepError("deep_budget_exhausted")
                 remaining -= len(data)
                 digest = hashlib.sha256(data).hexdigest()
                 if digest != item.sha256:
                     raise DeepError("deep_integrity_mismatch")
-                blobs[item.file_version_id] = data
+                suffix = Path(item.filename).suffix.lower()
+                name = f"source-{index}" + (suffix if re.fullmatch(r"\.[a-z0-9]{1,16}", suffix) else ".bin")
+                path = Path(root) / name
+                try:
+                    path.write_bytes(data)
+                except OSError as exc:
+                    raise DeepError("deep_staging_unavailable") from exc
+                names[item.file_version_id] = path
+                del data
+                if len(spec.files) > 1:
+                    context.progress({"phase": "reading", "completed_count": index + 1, "total_count": len(spec.files)})
             context.raise_if_cancelled()
             context.unavailable_sources = frozenset(unavailable)
-            result = self.runtime.execute(spec, blobs, context=context)
-            context.raise_if_cancelled()
-            return self._validate(spec, ExecuteResponse.model_validate(result.model_dump()))
-        finally:
-            blobs.clear()
-            context.unavailable_sources = frozenset()
+            try:
+                result = self.runtime.execute(spec, OriginalFiles(names, staging=Path(root)), context=context)
+                context.raise_if_cancelled()
+                return self._validate(spec, ExecuteResponse.model_validate(result.model_dump()))
+            finally:
+                context.unavailable_sources = frozenset()
 
     def _validate(self, spec: ExecuteRequest, result: ExecuteResponse) -> ExecuteResponse:
         if result.round_id != spec.round_id:

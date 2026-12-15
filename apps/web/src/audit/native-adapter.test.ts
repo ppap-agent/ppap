@@ -586,6 +586,30 @@ test('native file validation refuses a result for another validation request', a
   await assert.rejects(adapter.readValidation({...file, validation_id: 'original-request'}), /文件检查结果不属于这份文件版本、用途或原请求/)
 })
 
+test('an expired validation stops polling and explicit recovery checks the same attempt, version and purpose', async () => {
+  const adapter = createNativeAuditAdapter({customers: []})
+  const photo = {customer_preference: 'UAES', preset_key: 'U13'} as const
+  const held = {...file, validation_id: 'photo-request', validation_scope: photo}
+  const identity = {id: 'photo-request', source_file_id: 'file-a', source_file_version_id: 'version-a', scope: photo}
+  const calls: string[] = []
+  globalThis.fetch = async (input, init) => {
+    calls.push(String(input))
+    if (init?.method === 'POST') {
+      assert.deepEqual(JSON.parse(String(init.body)), {request_id: identity.id, source_file_id: 'file-a', source_file_version_id: 'version-a', scope: photo, resume_attempt: 2})
+      return json({...identity, status: 'succeeded', result: {state: 'valid', reasons: []}})
+    }
+    return json({...identity, status: 'unknown', result: null, resume_attempt: 2})
+  }
+  const unknown = await adapter.readValidation(held)
+  assert.equal(unknown.validation.state, 'error')
+  assert.match(unknown.validation.reasons[0], /尚未确认/)
+  assert.deepEqual(calls, ['/file-validations/photo-request'])
+  const resumed = await adapter.readValidation({...held, ...unknown})
+  assert.equal(resumed.validation.state, 'valid')
+  assert.equal(resumed.validation_id, identity.id)
+  assert.deepEqual(calls, ['/file-validations/photo-request', '/file-validations'])
+})
+
 test('native matching sends all provenance and its exact input revision without a manual rule override', async () => {
   const removed = {...file, file: {...file.file, id: 'version-b'}, validation_id: 'validation-b', selection: 'removed' as const, removal_reason: '文件加密'}
   const rows = [{...file, validation_id: 'validation-a'}, removed]

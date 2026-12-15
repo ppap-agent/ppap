@@ -4,12 +4,14 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
+MAX_ORIGINAL_BYTES = 200 * 1024 * 1024
+
 
 @dataclass(frozen=True)
 class ReadLimits:
     """Parser work budgets, not a replacement for guest resource isolation."""
 
-    source_bytes: int = 64 * 1024 * 1024
+    source_bytes: int = MAX_ORIGINAL_BYTES
     archive_entries: int = 4096
     expanded_bytes: int = 128 * 1024 * 1024
     tables: int = 256

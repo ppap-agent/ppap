@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
+from audit.policy import MAX_ORIGINAL_BYTES
 from audit.storage_errors import ObjectExists, ObjectMissing, ObjectTooLarge  # noqa: F401
 
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+MAX_UPLOAD_BYTES = MAX_ORIGINAL_BYTES
 READY = "ready"
 STAGING = "staging"
 FAILED = "failed"

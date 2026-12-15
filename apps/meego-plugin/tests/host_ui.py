@@ -2144,3 +2144,48 @@ def test_report_unavailable_after_generation_stops_refreshing(browser, dist, acc
         case.checked()
     finally:
         page.close()
+
+
+@pytest.mark.parametrize("width", [320, 960])
+def test_direct_points_show_the_quote_and_the_actual_refusal_without_seeking_approval(browser, dist, width):
+    page = host_page(browser, width)
+    try:
+        case = Host(page, dist)
+        case.fresh_audit(direct_points=True, audit_points=1000, materials={"count": 2})
+        reason = "本次需 1,000 点，企业点数不足。未开始审核，未扣点。请联系管理员补足后重新提交。"
+
+        def refused(request_id):
+            receipt = submission(request_id, "blocked", reason_code="points_insufficient", reason=reason)
+            case.summary["submission"] = receipt
+            return 202, {"submission": receipt}
+
+        case.submit = refused
+        case.open()
+        card = control(page)
+        expect(audit_summary(card)).to_contain_text("受理时直接扣企业点数，最多 1,000 点。")
+        case.fits()
+        submit_button(card).click()
+        expect(audit_summary(card)).to_contain_text(reason)
+        expect(audit_summary(card)).not_to_contain_text("等待")
+        expect(submit_button(card)).to_be_enabled()
+        assert len(case.posts) == 1
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_direct_space_administrator_sees_points_without_a_grant_form(browser, dist):
+    page = host_page(browser, 960)
+    try:
+        case = Host(page, dist)
+        plan = Plan(case)
+        plan.plan.update(direct_points=True, waiting=[], waiting_points=0)
+        case.handlers.append(plan)
+        case.open("page")
+        expect(page.get_by_text("本空间直接扣企业点数，无需批准。可用 97,500 点，每份送审文件 500 点。")).to_be_visible()
+        expect(page.get_by_role("button", name=re.compile("批准"))).to_have_count(0)
+        assert not plan.sent
+        case.checked()
+    finally:
+        page.close()

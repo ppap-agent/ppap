@@ -27,6 +27,7 @@ from typing import NoReturn
 
 from documents.input_formats import DOCUMENT_SUFFIXES, PHOTO_SUFFIXES, archive_filename, supports_filename
 from product.customers import declared_validation_scope, find
+from product.feishu_usage import audit_usage_points
 from product.files import READY
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef
@@ -189,8 +190,8 @@ class SubmissionPreparer:
         submissions.release(self.store, claimed, delay=timedelta(seconds=min(300, 5 * 2**failures)), payload={"failures": failures})
         emit("meego_submission_retry", level=logging.WARNING, code=code, failures=failures)
 
-    def _end(self, sid: str, code: str, reason: str | None = None) -> NoReturn:
-        submissions.block(self.store, sid, code, reason)
+    def _end(self, sid: str, code: str, reason: str | None = None, *, target_count: int | None = None) -> NoReturn:
+        submissions.block(self.store, sid, code, reason, target_count=target_count)
         raise _Ended()
 
     def _registered(self, row: dict, who) -> bool:
@@ -359,7 +360,10 @@ class SubmissionPreparer:
         task = self.store.get_audit_task(who, task_id)
         if task["state"] == "matching":
             return keep
-        targets = set(((task.get("confirmation_scope") or {}).get("target_file_version_ids")) or [])
+        scope = task.get("confirmation_scope") or {}
+        if scope.get("capacity_error"):
+            self._end(sid, "audit_input_count_exceeded", scope["capacity_error"])
+        targets = set(scope.get("target_file_version_ids") or [])
         # Selection already contains an audit target. A failed read must not look like a missing attachment.
         failed = any(f["selection"] == "selected" and (f.get("match") or {}).get("state") == "failed" for f in task["files"])
         if failed or task["state"] != "pending_confirm" or not targets or not task.get("confirmation_basis_digest"):
@@ -374,6 +378,9 @@ class SubmissionPreparer:
         except ValueError as exc:
             if str(exc) == "intake_paused":
                 raise
+            if str(exc) == "points_insufficient" and row["direct_points"]:
+                needed = audit_usage_points(len(targets))
+                self._end(sid, str(exc), f"本次需 {needed:,} 点，企业点数不足。未开始审核，未扣点。请联系管理员补足后重新提交。", target_count=len(targets))
             if str(exc) != "submission_closed":
                 self._end(sid, str(exc))
         return None

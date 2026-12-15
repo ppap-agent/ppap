@@ -821,6 +821,11 @@ def test_a_running_round_names_the_task_under_way_and_each_files_place():
     # ... then audits each one; every file is prepared by then.
     auditing = {**deep, "progress": {"phase": "checking", "stage": "review", "target": "a", "finished": []}}
     assert run_view(auditing) == ({"stage": "audit", "file_version_id": "a", "index": 1, "total": 3}, {"a": "processing", "b": "prepared", "c": "prepared"})
+    # Two reviews overlap. The second finishes first; the first stays in progress even on a fresh page read.
+    parallel = {**deep, "progress": {"phase": "checking", "stage": "review", "target": "b", "active": ["a", "b"], "finished": []}}
+    assert run_view(parallel)[1] == {"a": "processing", "b": "processing", "c": "prepared"}
+    late = {**deep, "progress": {"phase": "checking", "stage": "review", "target": "b", "active": ["a"], "finished": ["b"]}}
+    assert run_view(late) == ({"stage": "audit", "file_version_id": "a", "index": 2, "total": 3}, {"a": "processing", "b": "done", "c": "prepared"})
     # A standard round audits each file once.
     standard = {"execution": "running", "deep_mode": False, "inputs": inputs, "progress": {"phase": "checking", "stage": "check", "target": "c", "finished": ["a", "b"]}}
     assert run_view(standard) == ({"stage": "audit", "file_version_id": "c", "index": 3, "total": 3}, {"a": "done", "b": "done", "c": "processing"})
@@ -838,6 +843,19 @@ def test_a_finished_audit_whose_reports_are_still_being_made_is_summarizing():
     # Once the reports are made the task is over; a failed round never shows the summary.
     assert "run" not in task_round_view(task_input(), checked_round(), {"version-a": {"state": "ready"}})
     assert "run" not in task_round_view(task_input(), frozen_round("failed"), reports)
+
+
+@pytest.mark.parametrize(("deep", "stage", "ended"), [(True, "check", 0), (True, "review", 1), (False, "check", 1)])
+def test_running_progress_counts_only_reviews_that_have_ended(deep, stage, ended):
+    task, audit = task_input(), frozen_round("running")
+    task["files"].append({"file": {"id": "version-b"}, "selection": "selected"})
+    audit["inputs"].append({**audit["inputs"][0], "file_version_id": "version-b"})
+    audit["deep_mode"] = deep
+    audit["progress"] = {"phase": "checking", "stage": stage, "target": "version-b", "active": ["version-a"], "finished": ["version-b"]}
+    view = task_round_view(task, audit)
+    assert view["state"] == "reviewing" and view["conclusion"] is None
+    assert view["progress"] == {"completed": ended, "total": 2}
+    assert [row["run_state"] for row in view["files"]] == ["processing", "prepared" if not ended else "done"]
 
 
 def test_public_finding_strips_schema_v2_proof_operands_and_redacts_hidden_cross_file_values():

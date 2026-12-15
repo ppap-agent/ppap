@@ -611,3 +611,43 @@ def test_pre_fingerprint_round_opens_first_file_report_and_running_round_never_c
         expect(page.get_by_text("无正式报告")).to_have_count(0)
         assert all(method == "GET" for method, _path in calls)
         browser.close()
+
+
+def test_lost_delivery_response_recovers_the_same_report_without_a_second_creation():
+    path = f"/integrations/feishu/rounds/{ROUND}/report"
+    report = {}
+    writes = []
+
+    def deliver(route, endpoint):
+        if endpoint == path and route.request.method == "GET":
+            route.fulfill(json={"content_fingerprint": "signed", "report": report or None})
+        elif endpoint == path and route.request.method == "POST":
+            writes.append(route.request.post_data_json)
+            report.update(id="original", document_id="original-doc", status="unknown", retry=["body"])
+            route.abort()
+        elif endpoint == path + "/retry" and route.request.method == "POST":
+            writes.append(route.request.post_data_json)
+            report.update(status="ready", retry=[], read_only={"state": "set"})
+            route.fulfill(json={"report": report})
+        else:
+            return False
+        return True
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": 375, "height": 812})
+        page.set_default_timeout(5000)
+        round_report_routes(page, other=deliver)
+        page.goto(WEB + f"/tasks/{TASK}?report=package")
+        page.get_by_role("button", name="在飞书里生成报告文档").click()
+        dialog = page.get_by_role("dialog")
+        create = dialog.get_by_role("button", name="生成", exact=True)
+        create.click()
+        resume = dialog.get_by_role("button", name="核对并续写原文档")
+        expect(resume).to_be_visible()
+        expect(create).to_have_count(0)
+        resume.click()
+        expect(dialog.get_by_text("已设为只读", exact=False)).to_be_visible()
+        expect(dialog.get_by_role("link", name="在飞书里打开")).to_have_attribute("href", "https://feishu.cn/docx/original-doc")
+        assert writes == [{"if_match": "signed"}, {"report_id": "original", "step": "body"}]
+        browser.close()

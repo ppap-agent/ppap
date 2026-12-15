@@ -28,6 +28,7 @@ type Approval = {
 /** A round's result PPAP could not write into its work item: waiting for someone who may write it, or stopped. */
 type Writeback = { work_item: WorkItemLink; round_number: number; state: 'waiting' | 'failed'; reason: string | null };
 type Plan = {
+  direct_points?: boolean;
   waiting: Waiting[]; approvals: Approval[];
   points: { total: number; used: number; remaining: number }; points_per_file?: number; suggested_max_points: number | null;
   writebacks?: Writeback[];
@@ -280,7 +281,7 @@ function ApprovalPlan() {
   const startEditing = (approval: Approval) => { setEditing({ id: approval.id, cap: approval.max_points }); };
 
   const actions = (approval: Approval) => editing?.id !== approval.id && <div className="plan-controls">
-    {approval.scope !== 'submission' &&
+    {!plan.direct_points && approval.scope !== 'submission' &&
       <Button size="small" theme={exhausted(approval) ? 'solid' : 'light'} disabled={busy} onClick={() => startEditing(approval)}>
         {exhausted(approval) ? '提高上限' : '修改上限'}
       </Button>}
@@ -288,10 +289,12 @@ function ApprovalPlan() {
   </div>;
 
   return page(<>
-    <Text type="secondary">本页仅管理按次用点。年度总包覆盖的审核不扣点，无需在此批准。</Text>
+    <Text type="secondary">{plan.direct_points
+      ? `本空间直接扣企业点数，无需批准。可用 ${number(plan.points.remaining)} 点，每份送审文件 ${number(step)} 点。`
+      : '本页仅管理按次用点。年度总包覆盖的审核不扣点，无需在此批准。'}</Text>
     {lost && <Banner type="warning" description={lost} onClose={() => setLost('')} />}
 
-    {plan.waiting.length > 0 && <section className="plan-section" aria-label="等待批准">
+    {!plan.direct_points && plan.waiting.length > 0 && <section className="plan-section" aria-label="等待批准">
       <div className="plan-line">
         {pending.length > 0 && <h2>等待批准 · {pending.length} 条提交，共 {number(pending.reduce((sum, row) => sum + row.points, 0))} 点</h2>}
         {automatic > 0 && <Text type="secondary">{automatic} 条提交即将自动开始审核</Text>}
@@ -333,7 +336,7 @@ function ApprovalPlan() {
       </ul>
     </section>}
 
-    <section className="plan-section plan-space" aria-label="本空间批准">
+    {!plan.direct_points && <section className="plan-section plan-space" aria-label="本空间批准">
       <div className="plan-line">
         <h2>{spaceApproval ? '本空间剩余额度' : '本空间审核额度'}</h2>
         {spaceApproval && actions(spaceApproval)}
@@ -350,11 +353,17 @@ function ApprovalPlan() {
         </div>
         {!validCap(spaceCap) ? <Text type="danger" size="small" role="alert">{capRule}</Text> : <Text type="secondary" size="small">{capRule}</Text>}
       </>}
-    </section>
+    </section>}
+
+    {plan.direct_points && spaceApproval && <section className="plan-section">
+      <h2>原空间批准</h2>
+      <Text>直接扣点期间不使用原批准额度。</Text>
+      {actions(spaceApproval)}
+    </section>}
 
     {others.length > 0 && <section className="plan-section plan-grants" aria-label="其他批准">
       <h2>{single && perItem ? '单次与工作项批准' : single ? '单次批准' : '工作项批准'}</h2>
-      {scopeNote.length > 1 && <Text type="secondary" size="small">
+      {!plan.direct_points && scopeNote.length > 1 && <Text type="secondary" size="small">
         {scopeNote.length === 2 && !single ? '优先使用工作项额度。额度不足时，改用空间额度支付整次审核。'
           : `按${scopeNote.join('、')}的顺序，使用能覆盖本次全部点数的第一项批准。`}
       </Text>}

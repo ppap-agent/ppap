@@ -155,7 +155,9 @@ function Configuration() {
       {draft ? <Tag color="blue">编辑中</Tag> : saved && <Tag color={issue ? 'orange' : 'green'}>{issue ? '需要修改' : '已启用'}</Tag>}
     </div>
     {plan && <>
-      <p>{plan.space.name} · {plan.space.allowance && allowanceText[plan.space.allowance]}年度总包内无需用点批准。按次额度与申请见「PPAP 用点授权」。</p>
+      <p>{plan.space.name}{plan.space.allowance && <> · {plan.space.allowance === 'direct'
+        ? '按实际送审份数直接扣企业点数，无需用点审批。'
+        : <>{allowanceText[plan.space.allowance]}年度总包内无需用点批准。按次额度与申请见「PPAP 用点授权」。</>}</>}</p>
       <section>
         <h2>范围与标准</h2>
         {!plan.work_item_types.length && <p>这个空间没有可用的工作项类型。</p>}

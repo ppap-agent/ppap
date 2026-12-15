@@ -9,14 +9,19 @@ https://project.feishu.cn/b/helpcenter/1p8d7djs/x7bjo7aw
 
 from __future__ import annotations
 
+import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime
+from typing import NotRequired, TypedDict, cast
 
 import httpx
 
+from product.logs import emit
 from product.settings import MeegoConfigurationInstallation, Settings
 
 TIMEOUT = httpx.Timeout(20.0)
@@ -40,7 +45,9 @@ _UNSEEN = "permission"
 class MeegoError(Exception):
     """A Meego call failed. ``code`` is safe to return to the plugin."""
 
-    def __init__(self, code: str, *, unknown: bool = False, refusal: str | None = None, platform: int | None = None):
+    def __init__(
+        self, code: str, *, unknown: bool = False, refusal: str | None = None, platform: int | None = None, status: int | None = None, inner_code: int | None = None, request_id: str | None = None
+    ):
         super().__init__(code)
         self.code = code
         # True when the request may have reached Meego and its effect is not known.
@@ -48,6 +55,9 @@ class MeegoError(Exception):
         self.refusal = refusal or ("permission" if code in {"meego_access_denied", "meego_user_inactive"} else None)
         # Feishu Project's own error code, for telling people why in plain words; never shown as such.
         self.platform = platform
+        self.status = status
+        self.inner_code = inner_code
+        self.request_id = request_id
 
 
 @dataclass(frozen=True)
@@ -77,15 +87,52 @@ class WorkItemRef:
         return cls(*parts)
 
 
+class NativeField(TypedDict):
+    field_key: str
+    field_value: NotRequired[object]
+
+
+class Attachment(TypedDict):
+    uid: str
+    name: str
+    size: NotRequired[int | str]
+    type: NotRequired[str]
+
+
+def _fields(raw: object) -> list[NativeField]:
+    if not isinstance(raw, list):
+        raise MeegoError("meego_work_item_failed")
+    seen = set()
+    for entry in raw:
+        key = entry.get("field_key") if isinstance(entry, dict) else None
+        if not isinstance(key, str) or not key.strip() or key in seen:
+            raise MeegoError("meego_work_item_failed")
+        seen.add(key)
+    return cast(list[NativeField], raw)
+
+
+def _attachments(raw: object) -> list[Attachment]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise MeegoError("meego_work_item_failed")
+    for value in raw:
+        if not isinstance(value, dict) or any(not isinstance(value.get(key), str) or not value[key].strip() for key in ("uid", "name")):
+            raise MeegoError("meego_work_item_failed")
+    return cast(list[Attachment], raw)
+
+
 def _item_row(payload: dict, item: WorkItemRef) -> dict:
     """Never use another item's field values as evidence of delivery or permission."""
     rows = payload.get("data")
-    matches = [r for r in rows if isinstance(r, dict) and str(r.get("id")) == item.work_item_id] if isinstance(rows, list) else []
-    if not matches:
-        raise MeegoError("meego_work_item_not_found", refusal=_UNSEEN)
-    if len(matches) != 1 or not isinstance(matches[0].get("fields"), list):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not str(row.get("id")).isdigit() for row in rows):
         raise MeegoError("meego_work_item_failed")
-    return matches[0]
+    if not any(str(row["id"]) == item.work_item_id for row in rows):
+        raise MeegoError("meego_work_item_not_found", refusal=_UNSEEN)
+    if len(rows) != 1:
+        raise MeegoError("meego_work_item_failed")
+    _fields(rows[0].get("fields"))
+    return rows[0]
 
 
 # 终止 is the work item state "closed" (/b/helpcenter/1p8d7djs/z2ox1bjb: it excludes every other state when queried).
@@ -119,25 +166,15 @@ def work_item(project_key: str, work_item_type_key: str, work_item_id: str) -> W
     return WorkItemRef.parse(f"{project_key}/{work_item_type_key}/{work_item_id}")
 
 
-def _error_code(payload: dict) -> int | None:
-    for key in ("err_code", "code"):
-        if isinstance(payload.get(key), int):
-            return payload[key]
-    error = payload.get("error")
-    if isinstance(error, dict) and isinstance(error.get("code"), int):
-        return error["code"]
-    return None
-
-
-def _message(payload: dict) -> str:
-    """Feishu Project's own words about an error, outer and inner, as one string."""
-    error = next((value for value in (payload.get("error"), payload.get("err")) if isinstance(value, dict)), {})
-    return " ".join(str(text) for text in (payload.get("err_msg"), payload.get("msg"), error.get("msg")) if text)
+def _request_id(response: httpx.Response, errors: list[dict]) -> str | None:
+    candidates = [response.headers.get("X-Tt-Logid"), response.headers.get("X-Request-Id"), *(e.get("log_id") for e in errors)]
+    return next((value for value in candidates if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", value)), None)
 
 
 class MeegoClient:
     _lock = threading.Lock()
     _tokens: dict[tuple[str, str], tuple[str, float]] = {}
+    _refreshing: dict[tuple[str, str], Future[str]] = {}
 
     def __init__(
         self,
@@ -164,34 +201,56 @@ class MeegoClient:
     def plugin_secret(self) -> str:
         return self.settings.meego_plugin_secret_for(self._plugin_id)
 
-    def _json(self, response: httpx.Response, stage: str) -> dict:
-        """The answer's body, or the failure it tells."""
+    def _json(self, response: httpx.Response, stage: str, *, write: bool = False) -> dict:
+        """Decode ordinary, nested and file replies. Only a confirmed write may skip readback."""
+        status = response.status_code
         try:
-            payload = response.json()
+            body = response.json()
         except ValueError:
-            raise MeegoError(f"meego_{stage}_failed", unknown=response.status_code >= 500) from None
-        if not isinstance(payload, dict):
-            raise MeegoError(f"meego_{stage}_failed", unknown=response.status_code >= 500)
-        code = _error_code(payload)
-        if response.status_code >= 500:
-            raise MeegoError(f"meego_{stage}_failed", unknown=True)
-        if response.status_code == 429:
-            # Too many requests: nothing was done, and Feishu Project will take it later.
-            raise MeegoError("meego_unavailable")
-        if code == TOKEN_INVALID:
+            body = None
+        payload = body if isinstance(body, dict) else {}
+        nested = [payload[key] for key in ("err", "error") if payload.get(key) is not None]
+        errors = [value for value in nested if isinstance(value, dict)]
+        codes = [payload[key] for key in ("err_code", "code") if key in payload]
+        inner = [error["code"] for error in errors if "code" in error]
+        malformed = len(nested) != len(errors) or any(type(value) is not int for value in (*codes, *inner))
+        inner_code = next((value for value in inner if type(value) is int and value), None)
+        code = next((value for value in codes if type(value) is int and value), inner_code)
+        failure = f"meego_{stage}_failed"
+
+        def fail(reason: str = failure, *, unknown: bool = False, refusal: str | None = None) -> MeegoError:
+            request_id = _request_id(response, errors)
+            emit("meego_response_failed", level=logging.WARNING, stage=stage, status=status, platform=code, inner_code=inner_code, meego_request_id=request_id, unknown=unknown, refusal=refusal)
+            return MeegoError(reason, unknown=unknown, refusal=refusal, platform=code, status=status, inner_code=inner_code, request_id=request_id)
+
+        if status >= 500:
+            raise fail(unknown=True)
+        if status == 429:
+            raise fail("meego_unavailable")
+        if malformed:
+            raise fail(unknown=write and response.is_success)
+        if TOKEN_INVALID in (code, inner_code):
+            # A late rejection of an old request must not evict a newer token.
+            key = self.base, self.plugin_id
             with self._lock:
-                self._tokens.pop((self.base, self.plugin_id), None)
-            raise MeegoError(f"meego_{stage}_failed", platform=code)
-        if response.status_code >= 400 and code in (None, 0):
-            # Refused without Feishu Project's own code (a gateway, say): nothing says the request itself is wrong.
-            raise MeegoError(f"meego_{stage}_failed")
-        if response.status_code >= 400 or (code not in (None, 0)):
-            message = _message(payload)
-            refusal = "permission" if code in NO_PERMISSION or (code == 50006 and any(word in message.lower() for word in _NO_RIGHT)) else "request"
-            # Another space, a wrong space key or no rights all read as no access, never as a service fault.
-            if code in (10001, 30005, 1000052062, 1000052063, 1000050255):
-                raise MeegoError("meego_access_denied", refusal=refusal, platform=code)
-            raise MeegoError(f"meego_{stage}_failed", refusal=refusal, platform=code)
+                cached = self._tokens.get(key)
+                if cached and cached[0] == response.request.headers.get("X-Plugin-Token"):
+                    del self._tokens[key]
+            raise fail()
+        if code is not None:
+            reported = {code, inner_code}
+            message = " ".join(str(entry.get(key) or "") for entry in (payload, *errors) for key in ("err_msg", "msg", "message")).lower()
+            permission = bool(NO_PERMISSION & reported) or (50006 in reported and any(word in message for word in _NO_RIGHT))
+            if stage != "plugin_token" and reported.intersection((10001, 30005, 1000052062, 1000052063, 1000050255)):
+                failure = "meego_access_denied"
+            raise fail(failure, refusal=None if stage == "plugin_token" else "permission" if permission else "request")
+        # Every current read asks for one object or a complete list. A partial page cannot prove absence.
+        data = payload.get("data")
+        if not write and (payload.get("has_more") or (isinstance(data, dict) and data.get("has_more"))):
+            raise fail()
+        read_result = "data" in payload or (stage == "installation" and "tenant" in payload)
+        if not response.is_success or (write and not (codes or inner)) or (not write and not read_result):
+            raise fail(unknown=write and response.is_success)
         return payload
 
     def plugin_token(self) -> str:
@@ -200,6 +259,26 @@ class MeegoClient:
             cached = self._tokens.get(key)
             if cached and cached[1] > time.monotonic() + 60:
                 return cached[0]
+            pending = self._refreshing.get(key)
+            if pending is None:
+                refresh: Future[str] = Future()
+                self._refreshing[key] = refresh
+        if pending is not None:
+            return pending.result()
+        try:
+            token, expire = self._fetch_token()
+            with self._lock:
+                self._tokens[key] = (token, time.monotonic() + expire)
+            refresh.set_result(token)
+            return token
+        except BaseException as exc:
+            refresh.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                del self._refreshing[key]
+
+    def _fetch_token(self) -> tuple[str, int]:
         try:
             response = self.http.post(
                 self.base + "/open_api/authen/plugin_token",
@@ -208,33 +287,24 @@ class MeegoClient:
             )
         except httpx.HTTPError:
             raise MeegoError("meego_unavailable") from None
-        try:
-            data = self._json(response, "plugin_token").get("data") or {}
-        except MeegoError as exc:
-            # The plugin's own credentials were not taken (a secret changed, say): not this request's fault nor anyone's
-            # rights, so what needed the token is tried again later, once they are put right.
-            raise MeegoError("meego_plugin_token_failed", platform=exc.platform) from None
-        token = str(data.get("token") or "")
-        if not token:
+        data = self._json(response, "plugin_token").get("data")
+        if not isinstance(data, dict):
             raise MeegoError("meego_plugin_token_failed")
-        expire = float(data.get("expire_time") or 7200)
-        with self._lock:
-            self._tokens[key] = (token, time.monotonic() + expire)
-        return token
+        token, expire = data.get("token"), data.get("expire_time", 7200)
+        if not isinstance(token, str) or not token.strip() or type(expire) is not int or expire <= 0:
+            raise MeegoError("meego_plugin_token_failed")
+        return token, expire
 
     def person_headers(self, user_key: str) -> dict[str, str]:
         """Plugin token used as this person, with reads strictly limited to what they may see."""
+        if not user_key.strip():
+            raise MeegoError("meego_auth_failed")
         return {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key, "x-auth-mode": "1"}
 
-    def _post(self, path: str, body: dict, user_key: str, stage: str, *, timeout=TIMEOUT, idempotency: str | None = None) -> dict:
-        headers = self.person_headers(user_key) if user_key else {"X-Plugin-Token": self.plugin_token()}
-        headers["Content-Type"] = "application/json"
-        if idempotency:
-            # Feishu Project dedupes a write per plugin token and interface; a token lasts two hours, so a write
-            # whose outcome is unknown is still read back before anything is sent again.
-            headers["X-IDEM-UUID"] = idempotency
+    def _post(self, path: str, body: dict, user_key: str, stage: str) -> dict:
+        headers = self.person_headers(user_key)
         try:
-            response = self.http.post(self.base + path, json=body, headers=headers, timeout=timeout)
+            response = self.http.post(self.base + path, json=body, headers=headers, timeout=TIMEOUT)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             # Never sent: Feishu Project could not be reached, which says nothing about this person's rights.
             raise MeegoError("meego_unavailable") from None
@@ -254,10 +324,12 @@ class MeegoClient:
         except httpx.HTTPError:
             raise MeegoError("meego_unavailable") from None
         data = self._json(response, "auth").get("data") or {}
-        user_key = str(data.get("user_key") or "").strip()
-        tenant_key = str(data.get("saas_tenant_key") or "").strip()
-        if not user_key or not tenant_key:
+        if not isinstance(data, dict):
             raise MeegoError("meego_auth_failed")
+        user_key, tenant_key = data.get("user_key"), data.get("saas_tenant_key")
+        if not isinstance(user_key, str) or not user_key.strip() or not isinstance(tenant_key, str) or not tenant_key.strip():
+            raise MeegoError("meego_auth_failed")
+        user_key, tenant_key = user_key.strip(), tenant_key.strip()
         person = self.user(user_key, allowed_statuses=allowed_statuses)
         return MeegoUser(user_key, tenant_key, person["name"], person["email"], person["out_id"], person["status"])
 
@@ -266,7 +338,7 @@ class MeegoClient:
         rows = payload.get("data") or []
         row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
         status = str(row.get("status") or "")
-        if allowed_statuses is not None and row.get("user_key") != user_key:
+        if row.get("user_key") != user_key or len(rows) != 1:
             raise MeegoError("meego_auth_failed")
         if status not in (allowed_statuses if allowed_statuses is not None else ("", "activated")):
             raise MeegoError("meego_user_inactive")
@@ -284,7 +356,9 @@ class MeegoClient:
 
     def field_catalog(self, user_key: str, project_key: str, type_key: str) -> list[dict]:
         data = self._post(f"/open_api/{project_key}/field/all", {"work_item_type_key": type_key}, user_key, "field").get("data")
-        if not isinstance(data, list) or any(not isinstance(f, dict) or not isinstance(f.get("field_key"), str) or not f["field_key"] or not f.get("field_type_key") for f in data):
+        if not isinstance(data, list) or any(not isinstance(f, dict) or any(not isinstance(f.get(key), str) or not f[key].strip() for key in ("field_key", "field_type_key")) for f in data):
+            raise MeegoError("meego_field_failed")
+        if len({f["field_key"] for f in data}) != len(data):
             raise MeegoError("meego_field_failed")
         return data
 
@@ -300,7 +374,7 @@ class MeegoClient:
         node_scope = scope["kind"] == "node"
         if row is None:
             row = self.work_item_row(user_key, item, workflow=node_scope)
-        fields = row["fields"]
+        fields = _fields(row.get("fields"))
         if node_scope:
             workflow = row.get("workflow_infos")
             nodes = workflow.get("workflow_nodes") if isinstance(workflow, dict) else None
@@ -309,27 +383,14 @@ class MeegoClient:
             matches = [node for node in nodes if isinstance(node, dict) and str(node.get("id")) == scope["node_id"]]
             if len(matches) != 1 or not isinstance(matches[0].get("fields"), list):
                 raise MeegoError("meego_work_item_failed")
-            fields = matches[0]["fields"]
-        included = {f.get("field_key") for f in fields if isinstance(f, dict)}
+            fields = _fields(matches[0]["fields"])
+        included = {f["field_key"] for f in fields}
         definitions = {
             f["field_key"]: f
             for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key)
             if f["field_key"] in included and not f.get("is_obsoleted") and f["field_type_key"] == "multi_file"
         }
-        held: dict[str, list[dict]] = {}
-        for field in fields:
-            if not isinstance(field, dict) or field.get("field_key") not in definitions:
-                continue
-            key, values = field["field_key"], field.get("field_value")
-            if values is None:
-                continue
-            if not isinstance(values, list) or key in held:
-                raise MeegoError("meego_work_item_failed")
-            files = [value for value in values if isinstance(value, dict) and value.get("uid") and value.get("name")]
-            if len(files) != len(values):
-                # A partial response cannot establish the submission scope or invalidate an earlier round.
-                raise MeegoError("meego_work_item_failed")
-            held[key] = files
+        held = {field["field_key"]: _attachments(field.get("field_value")) for field in fields if field["field_key"] in definitions}
         present = [key for key in bound if key in definitions]
         files = [
             {
@@ -420,7 +481,7 @@ class MeegoClient:
         url = f"{self.base}/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/file/download"
         try:
             with self.http.stream("POST", url, json={"uuid": uid}, headers=headers, timeout=DOWNLOAD_TIMEOUT) as response:
-                if response.status_code >= 400 or "application/json" in response.headers.get("content-type", ""):
+                if not response.is_success or "json" in response.headers.get("content-type", "").lower():
                     response.read()
                     self._json(response, "download")
                     raise MeegoError("meego_download_failed")
@@ -434,15 +495,15 @@ class MeegoClient:
             raise MeegoError("meego_download_failed") from None
         return b"".join(chunks)
 
-    def _put(self, path: str, body: dict, user_key: str, stage: str, *, idempotency: str | None = None) -> dict:
-        headers = {**self.person_headers(user_key), "Content-Type": "application/json", **({"X-IDEM-UUID": idempotency} if idempotency else {})}
+    def _put(self, path: str, body: dict, user_key: str, stage: str, *, idempotency: str) -> dict:
+        headers = {**self.person_headers(user_key), "X-IDEM-UUID": idempotency}
         try:
             response = self.http.put(self.base + path, json=body, headers=headers, timeout=TIMEOUT)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             raise MeegoError("meego_unavailable") from None
         except httpx.HTTPError:
             raise MeegoError(f"meego_{stage}_failed", unknown=True) from None
-        return self._json(response, stage)
+        return self._json(response, stage, write=True)
 
     def _field_value(self, user_key: str, item: WorkItemRef, field_key: str, *, markdown: bool = False) -> dict | None:
         """One field of this work item as Feishu Project returns it now, or None when the work item has no value there."""

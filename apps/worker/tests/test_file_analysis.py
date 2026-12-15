@@ -20,6 +20,8 @@ class MetadataAI:
         if operation == "document_metadata_extraction":
             return AIResult(json.loads(json.dumps(self.metadata)))
         if operation == "document_classification":
+            if "title" in kwargs["schema"]["properties"]:
+                return AIResult({"title": self.classification, "document_type": self.classification})
             return AIResult({"document_type": self.classification})
         raise AssertionError("unexpected_external_request")
 
@@ -55,6 +57,34 @@ def test_recognized_part_number_is_separate_from_part_name() -> None:
     )
 
     assert result["metadata"] == {"customer": "甲客户", "model": "M1", "project": "项目A", "part": "外壳", "part_number": "P-204"}
+
+
+def test_native_part_register_keeps_multi_value_cells_wraps_duplicates_and_tail_rows() -> None:
+    import fitz
+
+    tail = [(f"P-{n}", f"Part assembly {n}") for n in range(40)]
+    rows = [("Part Number", "Part Name"), ("P-200\nP-201", "Cap"), ("P-200", "Cap"), ("P-300/P-30\n1", "Front hous\ning"), ("P-400", ""), *tail]
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=400, height=(len(rows) + 2) * 32)
+        for i in range(len(rows) + 1):
+            page.draw_line((10, 32 * (i + 1)), (390, 32 * (i + 1)))
+        for x in (10, 190, 390):
+            page.draw_line((x, 32), (x, 32 * (len(rows) + 1)))
+        for i, row in enumerate(rows):
+            for x, text in zip((14, 194), row, strict=True):
+                page.insert_text((x, 32 * (i + 1) + 12), text, fontsize=9)
+        content = pdf.tobytes()
+    result = analyze_file("模具验收报告.pdf", content, [], ai=MetadataAI({"project": "A"}), customer_preference="理想")
+    assert result["metadata"]["project"] == "A"
+    assert result["metadata"]["part_number"].splitlines() == ["P-200", "P-201", "P-300/P-301", "P-400", *(row[0] for row in tail)]
+    assert result["metadata"]["part"].splitlines() == ["Cap", "Front housing", *(row[1] for row in tail)]
+    assert "metadata_part_list_unconfirmed" in result["notices"]
+
+
+def test_model_read_multi_value_fields_have_no_silent_length_cutoff() -> None:
+    numbers = [f"EXAMPLE-2026-00123456-{n}" for n in range(30)]
+    result = analyze_file("控制计划.xlsx", workbook_bytes(("Part Number",), *((n,) for n in numbers)), [], ai=MetadataAI({"part_number": numbers}), customer_preference="理想")
+    assert result["metadata"]["part_number"].splitlines() == numbers
 
 
 def test_metadata_reads_every_sheet_head_keeps_every_value_and_reports_written_blanks() -> None:
@@ -686,6 +716,36 @@ def _supported_rules():
         body = preset_rule_body(preset.customer, preset.entry_id)
         if in_type_set(body):
             yield preset.customer, preset.source_type, {**body, "id": preset.entry_id}
+
+
+@pytest.mark.parametrize(
+    "heading,kind,expected",
+    [
+        ("模具验收报告", "模具验收报告", "L10"),
+        ("项目检具清单", "检具验收报告", "L09"),
+        ("模具验收报告", "检具验收报告", None),
+        ("检具验收报告", "模具验收报告", None),
+        ("验收报告", "模具验收报告", None),
+        ("检具与模具验收清单", "检具验收报告", None),
+        ("", "检具验收报告", None),
+    ],
+)
+def test_scanned_tool_reports_require_a_consistent_specific_title_or_a_human_choice(heading, kind, expected):
+    rules = [item for key, _, item in _supported_rules() if key == "理想"]
+    content = _scan(heading)
+    filename = "检具验收报告.pdf" if expected == "L10" else "模具验收报告.pdf"
+
+    def observe(operation, **request):
+        assert request["purpose"] == "vision" and request["images"]
+        return AIResult({"title": heading, "document_type": kind} if operation == "document_classification" else {})
+
+    result = analyze_file(filename, content, rules, ai=observe, customer_preference="理想")
+    assert result["matched_rule_id"] == expected
+    if expected is None:
+        assert result["matching_status"] == "failed"
+        assert {"scan_title_unconfirmed", "matching_document_type_required"}.issubset(result["notices"])
+    corrected = analyze_file(filename, content, rules, ai=observe, customer_preference="理想", preferred_rule_version_id="L09")
+    assert corrected["matched_rule_id"] == "L09" and corrected["document_type"] == "检具验收报告"
 
 
 @pytest.mark.parametrize(("customer", "code", "expected"), list(_supported_rules()), ids=lambda value: value["id"] if isinstance(value, dict) else value)

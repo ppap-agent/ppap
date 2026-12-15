@@ -10,6 +10,8 @@ const analysisNotices: Record<string, string | null> = {
   metadata_blank_part_number: null,
   checker_suite_unavailable: null,
   metadata_extraction_failed: '业务信息识别失败，请人工核对。',
+  metadata_part_list_unconfirmed: '部分零件号或名称未能确认，请对照原表核实。',
+  scan_title_unconfirmed: '扫描件标题证据不足或与类型冲突，请对照原件选择文件类型。',
   document_classification_failed: '无法确定文件类型，请核对原件后重新识别。',
   rule_candidate_expired: '规则在本次识别后已更新，请按当前发布重新识别。',
   rule_matching_failed: '自动匹配失败，请返回检查文件后重新识别。',
@@ -24,7 +26,12 @@ const analysisNotices: Record<string, string | null> = {
   matching_result_unknown: '尚未取得完整匹配结果，请读取识别结果。',
 }
 
-export function analysisNotice(notice: string): string | null {
+export function analysisNotice(notice: string, metadata?: {part?: string | null; part_number?: string | null}): string | null {
+  if (notice === 'scanned_document' && metadata) {
+    const missing = [!metadata.part_number && '零件号', !metadata.part && '零件名称'].filter(Boolean)
+    const scope = missing.length ? `未识别出${missing.join('、')}` : '识别的零件号和名称可能不全'
+    return `含扫描页，${scope}。请对照原件核实，再确认文件类型。`
+  }
   if (Object.hasOwn(analysisNotices, notice)) return analysisNotices[notice]
   return /\p{Script=Han}/u.test(notice) ? notice : '识别信息需要核对，请读取识别结果；若仍有异常，请联系支持。'
 }

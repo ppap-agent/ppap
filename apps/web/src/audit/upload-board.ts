@@ -7,7 +7,8 @@ export type UploadFileStatus = {label: string; tone: 'success' | 'warning' | 'de
 
 /** One file's state on the upload page: only whether it is in place and readable. Recognition results belong to the confirm-rules page. */
 export function uploadFileStatus(row: File): UploadFileStatus | null {
-  if (row.validation.state === 'invalid' || row.validation.state === 'error') return {label: '无法审核', tone: 'destructive'}
+  if (row.validation.state === 'invalid') return {label: '无法审核', tone: 'destructive'}
+  if (row.validation.state === 'error') return {label: '待核对', tone: 'warning'}
   if (row.validation.state === 'pending' || row.validation.state === 'checking') return {label: '检查中', tone: 'outline'}
   if (row.selection === 'selected' && row.reference_only) return {label: '比对资料', tone: 'outline'}
   return null

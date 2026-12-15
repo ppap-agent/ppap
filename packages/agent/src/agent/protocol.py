@@ -89,6 +89,7 @@ class DeepProgress(BaseModel):
     # The task under way in the round: a file's check, or its deep review, and which file.
     stage: Literal["check", "review"] | None = None
     target: str | None = Field(default=None, min_length=1, max_length=128)
+    ended: bool | None = None
 
 
 class ActivityEnvelope(BaseModel):

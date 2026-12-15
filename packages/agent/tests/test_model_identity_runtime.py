@@ -176,6 +176,7 @@ def test_revoked_late_grant_cannot_use_a_new_users_access():
 
 def test_runtime_rejects_queued_change_but_native_work_needs_no_key(monkeypatch):
     from agent.execution import harness
+    from agent.run import ExecutionContext
     from audit.policy import DeepExecutionPolicy
 
     monkeypatch.setenv("PPAP_DEEP_RUNTIME", "container-only")
@@ -224,18 +225,22 @@ def test_runtime_rejects_queued_change_but_native_work_needs_no_key(monkeypatch)
     monkeypatch.setattr(harness, "CoreRuntime", Semantic)
     spec = SimpleNamespace(model_identity=identity(chosen))
     with harness.runtime_from_env(settings, object(), model_access_for_request=no_key, model_identity_for_request=lambda _: current[0]) as runtime:
-        assert runtime.execute(spec, {}, context=None) == "native-completed"
+        cancelled = ExecutionContext()
+        cancelled.cancelled.set()
+        with pytest.raises(DeepError, match="deep_cancelled"):
+            runtime.execute(spec, {}, context=cancelled)
+        assert runtime.execute(spec, {}, context=ExecutionContext()) == "native-completed"
 
         def late_unavailable(*args, **kwargs):
             raise ModelUnavailable()
 
         monkeypatch.setattr(Semantic, "execute", late_unavailable)
         with pytest.raises(DeepError, match="model_unavailable") as late:
-            runtime.execute(spec, {}, context=None)
+            runtime.execute(spec, {}, context=ExecutionContext())
         assert not isinstance(late.value, ModelNotStarted)
         current[0] = identity(replace(chosen, revision=str(uuid4())))
         with pytest.raises(ModelNotStarted, match="model_unavailable"):
-            runtime.execute(spec, {}, context=None)
+            runtime.execute(spec, {}, context=ExecutionContext())
     assert calls == [spec]
     assert len(instances) == 3
 

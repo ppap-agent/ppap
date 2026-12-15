@@ -140,6 +140,13 @@ class ReadOnlyTests(unittest.TestCase):
             self.assertEqual(make_read_only(http, "test-token", "doc123"), ("failed", "feishu_report_permission_rejected:99991679"))
         self.assertEqual(len(feishu.requests), 1)
 
+    def test_recovery_reads_the_permission_before_sending_any_change(self):
+        feishu = Feishu()
+        feishu.answers = {("GET", "/public"): [ok({"permission_public": READ_ONLY})]}
+        with feishu.client() as http:
+            self.assertEqual(make_read_only(http, "test-token", "doc123", reconcile=True), ("set", None))
+        self.assertEqual([request.method for request in feishu.requests], ["GET"])
+
     def test_an_unknown_outcome_is_read_back(self):
         for public, expected in ((READ_ONLY, ("set", None)), ({**READ_ONLY, "link_share_entity": "tenant_editable"}, ("failed", "feishu_report_permission_unknown"))):
             feishu = Feishu()
@@ -155,7 +162,7 @@ class ReadOnlyTests(unittest.TestCase):
     def test_a_failure_is_shown_with_a_retry_and_the_document_still_delivered(self):
         items = pending_attachments([{"report_id": "r1", "filename": "a-审核报告.pdf", "fingerprint": SHA[:12]}])
         attached = [{**items[0], "state": "attached", "block_id": "fileA", "file_token": "boxA"}]
-        row = ("id1", "ready", "doc123", None, "failed", "feishu_report_permission_rejected:99991679", attached, False)
+        row = ("id1", "ready", "doc123", None, "failed", "feishu_report_permission_rejected:99991679", attached, False, 12)
         report = _report_public(row)
         self.assertEqual((report["status"], report["document_id"]), ("ready", "doc123"))
         self.assertEqual(report["read_only"], {"state": "failed", "error_code": "feishu_report_permission_rejected:99991679"})
@@ -164,13 +171,13 @@ class ReadOnlyTests(unittest.TestCase):
         self.assertTrue(report["reauthorize"])
         self.assertEqual(report["attachments"], [{"filename": "a-审核报告.pdf", "fingerprint": SHA[:12], "state": "attached", "error_code": None}])
         # Nothing to retry while another request is finishing it, and nothing internal shown.
-        busy = _report_public(("id1", "ready", "doc123", None, None, None, items, True))
+        busy = _report_public(("id1", "ready", "doc123", None, None, None, items, True, 12))
         self.assertEqual((busy["read_only"]["state"], busy["attachments"][0]["state"], busy["retry"]), ("working", "working", []))
         self.assertNotIn("block_id", json.dumps(busy))
-        stopped = _report_public(("id1", "ready", "doc123", None, "set", None, items, False))
+        stopped = _report_public(("id1", "ready", "doc123", None, "set", None, items, False, 12))
         self.assertEqual((stopped["attachments"][0]["state"], stopped["retry"], stopped["reauthorize"]), ("failed", ["attachments"], False))
         # Delivered before #359: as it was.
-        self.assertEqual(_report_public(("id1", "ready", "doc123", None, None, None, None, False)), {"id": "id1", "status": "ready", "document_id": "doc123", "error_code": None})
+        self.assertEqual(_report_public(("id1", "ready", "doc123", None, None, None, None, False, None)), {"id": "id1", "status": "ready", "document_id": "doc123", "error_code": None})
 
 
 class AttachmentTests(unittest.TestCase):
@@ -257,6 +264,24 @@ class AttachmentTests(unittest.TestCase):
         result = self.attach(ambiguous, items)
         self.assertEqual((result[0]["state"], result[0]["block_id"]), ("unknown", None))
         self.assertEqual([request.method for request in ambiguous.requests], ["GET"])
+
+    def test_lost_binding_is_reconciled_without_replacing_another_file(self):
+        item = pending_attachments([{"report_id": "r1", "filename": "report.pdf", "fingerprint": SHA[:12]}])[0]
+        item.update(state="unknown", block_id="fileA", file_token="boxA")
+        for token, state in [("boxA", "attached"), ("different", "unknown")]:
+            drive = Feishu()
+            drive.answers = {("GET", "/blocks"): [ok({"items": [{"block_id": "fileA", "block_type": 23, "file": {"token": token}}], "has_more": False})]}
+            self.assertEqual(self.attach(drive, [item])[0]["state"], state)
+            self.assertEqual([request.method for request in drive.requests], ["GET"])
+
+    def test_upload_may_have_arrived_but_its_token_was_lost(self):
+        drive = Feishu()
+        drive.answers = {("POST", "/children"): [CREATED], ("POST", "/medias/upload_all"): [httpx.ReadTimeout("lost")]}
+        items = self.attach(drive, pending_attachments([{"report_id": "r1", "filename": "report.pdf", "fingerprint": SHA[:12]}]))
+        self.assertEqual(items[0]["state"], "unknown")
+        again = Feishu()
+        self.assertEqual(self.attach(again, items)[0]["state"], "unknown")
+        self.assertFalse(again.requests)
 
     def test_a_rejected_upload_keeps_its_block_for_the_retry(self):
         feishu = Feishu()

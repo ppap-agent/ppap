@@ -162,7 +162,11 @@ export function resultConsistencyError(task: Task, row: TaskFile): string {
 export function taskProgressError(task: Task): string {
   if (!task.round_id) return ''
   const selected = task.files.filter(row => row.selection === 'selected' && row.match?.state !== 'reference')
-  const ended = selected.filter(row => row.audit?.execution === 'review_failed' || row.audit?.execution === 'completed' && row.audit.checks.every(item => ['completed', 'failed'].includes(item.execution))).length
+  // A file can finish execution before the round publishes its findings. Only a
+  // published result counts once the task itself says it has completed.
+  const ended = selected.filter(row => task.state === 'reviewing' && row.run_state === 'done'
+    || row.audit?.execution === 'review_failed'
+    || row.audit?.execution === 'completed' && row.audit.checks.every(item => ['completed', 'failed'].includes(item.execution))).length
   if (task.state === 'completed' && ended !== selected.length) return '任务显示已结束，但还有文件没审完，请刷新。'
   if (task.state === 'completed' && selected.some(row => {
     const report = row.audit?.report, request = report?.generation_request

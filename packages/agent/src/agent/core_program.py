@@ -7,10 +7,11 @@ The controller resolves the immutable Suite and stages a bounded flat directory.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import json
 import tempfile
+import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -22,8 +23,9 @@ from audit.protocol import ControllerFault
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent.client import DeepError
-from agent.execution.budget import CHECK_SECONDS, DEEP_TOTAL_SECONDS, MAX_INPUT_FILES, MAX_INPUT_TOTAL, REVIEW_CONCURRENCY, TASK_SECONDS
-from agent.execution.secure_files import read_json, read_regular
+from agent.execution.budget import DEEP_TOTAL_SECONDS, MAX_INPUT_FILES, MAX_ORIGINAL_BYTES, MAX_STAGED_FILES, REVIEW_CONCURRENCY, TASK_SECONDS
+from agent.execution.checkpoints import Checkpoints, GuestSteps
+from agent.execution.secure_files import OriginalFiles, read_json, read_regular
 from agent.run import ExecutionContext
 
 MAX_MANIFEST = 4 * 1024 * 1024
@@ -54,6 +56,7 @@ class AuditJobSpec(BaseModel):
     unavailable_sources: tuple[str, ...] = ()
     # Tasks in the round: each file checked, and in deep mode each file reviewed. The host renews time for at most these.
     tasks: int = Field(default=1, ge=1, le=1024)
+    clauses: dict[str, int] = Field(default_factory=dict)
     # One file's deep review time, from the host's configuration; the guest has no configuration of its own.
     review_seconds: int = Field(default=DEEP_TOTAL_SECONDS, ge=DEEP_REVIEW_SECONDS_RANGE[0], le=DEEP_REVIEW_SECONDS_RANGE[1])
     # How many files it reviews side by side, from the host's configuration as well.
@@ -81,6 +84,7 @@ class AuditJobSpec(BaseModel):
             allow_model_calls=allow_model_calls,
             unavailable_sources=unavailable,
             tasks=len(snapshot.targets) * (2 if analysis_mode == "deep" else 1),
+            clauses={target.file_version_id: len(target.binding.entrypoints) for target in snapshot.targets},
             review_seconds=review_seconds,
             review_concurrency=review_concurrency,
         )
@@ -89,7 +93,7 @@ class AuditJobSpec(BaseModel):
 def write_audit_manifest(
     inputs: Path,
     snapshot: ExecutionSnapshot,
-    sources: dict[str, bytes],
+    sources: Mapping[str, bytes],
     programs: dict[str, dict[str, bytes]],
     *,
     audit_at: datetime | None = None,
@@ -101,32 +105,34 @@ def write_audit_manifest(
     expected = {target.binding.checker_digest for target in snapshot.targets}
     if set(programs) != expected or any(checker_digest(files) != digest for digest, files in programs.items()):
         raise ValueError("checker_program_digest_mismatch")
-    if 1 + len(sources) + sum(len(files) for files in programs.values()) > MAX_INPUT_FILES:
+    if len(sources) > MAX_INPUT_FILES or 1 + len(sources) + sum(len(files) for files in programs.values()) > MAX_STAGED_FILES:
         raise ValueError("audit_input_limit")
-    inputs.mkdir()
+    staged = sources.names if isinstance(sources, OriginalFiles) and sources.staging == inputs else None
+    if staged is None:
+        inputs.mkdir()
     source_paths: dict[str, str] = {}
     program_paths: dict[str, dict[str, str]] = {}
-    total = 0
 
     def stage(name: str, body: bytes) -> None:
-        nonlocal total
-        total += len(body)
-        if total > MAX_INPUT_TOTAL:
+        if len(body) > MAX_ORIGINAL_BYTES:
             raise ValueError("audit_input_limit")
         (inputs / name).write_bytes(body)
 
-    for index, (identity, body) in enumerate(sorted(sources.items())):
+    for index, identity in enumerate(sorted(sources)):
+        if staged is not None:
+            source_paths[identity] = staged[identity].name
+            continue
         name = f"source-{index}.bin"
-        stage(name, body)
+        stage(name, sources[identity])
         source_paths[identity] = name
     for index, (digest, files) in enumerate(sorted(programs.items())):
         if set(files) != {"checker.py"}:
             raise ValueError("invalid_checker_program_files")
         program_paths[digest] = {}
         for name, body in sorted(files.items()):
-            staged = f"program-{index}-{name}"
-            stage(staged, body)
-            program_paths[digest][name] = staged
+            program_name = f"program-{index}-{name}"
+            stage(program_name, body)
+            program_paths[digest][name] = program_name
     from agent.execution import budget
 
     job = AuditJobSpec.from_snapshot(snapshot, allow_model_calls, unavailable_sources, analysis_mode, review_concurrency=budget.REVIEW_CONCURRENCY)
@@ -169,16 +175,15 @@ def run_audit_manifest(inputs: Path, work: Path, credentials: Path) -> None:
     unavailable = frozenset(job.unavailable_sources)
     if job != AuditJobSpec.from_snapshot(snapshot, job.allow_model_calls, unavailable, job.analysis_mode, job.review_seconds, job.review_concurrency):
         raise ValueError("audit_manifest_identity_mismatch")
-    total = 0
-
-    def read(name: str) -> bytes:
-        nonlocal total
-        raw = _read_staged(inputs, name, MAX_INPUT_TOTAL - total)
-        total += len(raw)
-        return raw
-
-    sources = {key: read(name) for key, name in manifest["source_paths"].items()}
-    programs = {key: {name: read(path) for name, path in paths.items()} for key, paths in manifest["program_paths"].items()}
+    if len(manifest["source_paths"]) > MAX_INPUT_FILES:
+        raise ValueError("audit_input_limit")
+    names = {}
+    for key, name in manifest["source_paths"].items():
+        if not isinstance(name, str) or Path(name).name != name or name in {"", ".", ".."}:
+            raise ValueError("audit_manifest_path_invalid")
+        names[key] = inputs / name
+    sources = OriginalFiles(names, staging=inputs)
+    programs = {key: {name: _read_staged(inputs, path, MAX_ORIGINAL_BYTES) for name, path in paths.items()} for key, paths in manifest["program_paths"].items()}
     grant = None
     if job.allow_model_calls:
         grant = ModelGrant.model_validate(read_json(credentials, ("model.json",), 16384))
@@ -192,14 +197,18 @@ def run_audit_manifest(inputs: Path, work: Path, credentials: Path) -> None:
     # Each file is a task, checked and then (in deep mode) reviewed; the round's context is shared by all of them.
     from agent.execution.isolation.progress import Progress
 
-    files, tasks = len(snapshot.targets), job.tasks
-    reviews_started = itertools.count()
+    tasks = job.tasks
+    done = 0
+    progress_lock = threading.Lock()
+    steps = GuestSteps(grant.base_url, grant.token) if grant is not None and grant.checkpoints else None
 
-    def started(stage: Literal["check", "review"], index: int) -> None:
-        target = snapshot.targets[index].file_version_id
-        # Reviews start side by side, not in file order; the count of tasks begun before this one only grows.
-        task = index if stage == "check" else files + next(reviews_started)
-        _write_progress(work, Progress(phase="checking", completed_count=task, total_count=tasks, stage=stage, target=target))
+    def report(stage: Literal["check", "review"], index: int, *, ended: bool = False, clauses: int | None = None) -> None:
+        nonlocal done
+        with progress_lock:
+            if ended:
+                done += 1
+            target = snapshot.targets[index].file_version_id
+            _write_progress(work, Progress(phase="checking", completed_count=done, total_count=tasks, stage=stage, target=target, ended=ended, completed_clauses=clauses))
 
     with grant.access_scope() if grant is not None else model_access_scope(None), grant.record_calls() if grant is not None else contextlib.nullcontext():
         # The validated Suite programs always run first; deep review only reads their results.
@@ -208,10 +217,12 @@ def run_audit_manifest(inputs: Path, work: Path, credentials: Path) -> None:
             sources,
             programs,
             audit_at=datetime.fromisoformat(manifest["audit_at"]),
-            runtime=CheckerRuntime(allow_model_tools=job.allow_model_calls),
+            runtime=CheckerRuntime(allow_model_tools=job.allow_model_calls, inference_slots=job.review_concurrency),
             unavailable_sources=unavailable,
-            target_seconds=CHECK_SECONDS,
-            on_task=lambda index: started("check", index),
+            on_task=lambda index: report("check", index),
+            on_finished=lambda index: report("check", index, ended=True),
+            on_clause=lambda index, count: report("check", index, clauses=count),
+            steps=steps,
         )
     deep = None
     if job.analysis_mode == "deep" and grant is None:
@@ -242,7 +253,9 @@ def run_audit_manifest(inputs: Path, work: Path, credentials: Path) -> None:
             unavailable=unavailable,
             review_seconds=job.review_seconds,
             concurrency=job.review_concurrency,
-            on_task=lambda index: started("review", index),
+            on_task=lambda index: report("review", index),
+            on_finished=lambda index: report("review", index, ended=True),
+            steps=steps,
         )
     _write_progress(work, Progress(phase="validating", completed_count=tasks, total_count=tasks))
     payload = {
@@ -273,9 +286,10 @@ def _write_progress(work: Path, progress: Any) -> None:
 class CoreRuntime:
     """Trusted host adapter: resolve immutable content, then run one audit guest for the round."""
 
-    def __init__(self, runtime: Any, snapshot_for_request, suite_for_revision, *, objects=None) -> None:
+    def __init__(self, runtime: Any, snapshot_for_request, suite_for_revision, *, objects=None, checkpoints: Checkpoints | None = None) -> None:
         self.runtime, self.snapshot_for_request, self.suite_for_revision = runtime, snapshot_for_request, suite_for_revision
         self.objects = objects
+        self.checkpoints = checkpoints
 
     def ready(self, operation: str = "audit") -> bool:
         return self.runtime.ready(operation)
@@ -283,7 +297,7 @@ class CoreRuntime:
     def execute_snapshot(
         self,
         snapshot: ExecutionSnapshot,
-        sources: dict[str, bytes],
+        sources: Mapping[str, bytes],
         programs: dict[str, dict[str, bytes]],
         context: ExecutionContext,
         *,
@@ -299,14 +313,19 @@ class CoreRuntime:
         with tempfile.TemporaryDirectory(prefix="ppap-core-host-") as root_name, verification_runtime():
             root = Path(root_name)
             work, inputs = root / "work", root / "inputs"
+            if isinstance(sources, OriginalFiles) and sources.staging:
+                inputs = sources.staging
             work.mkdir()
-            audit_at = datetime.now()
+            identity = AuditJobSpec.from_snapshot(snapshot, allow_model_calls, context.unavailable_sources, analysis_mode)
+            audit_at = self.checkpoints.begin(identity.execution_id) if self.checkpoints else datetime.now()
             criteria = _host_criteria(snapshot, programs, audit_at)
             job = write_audit_manifest(
                 inputs, snapshot, sources, programs, audit_at=audit_at, analysis_mode=analysis_mode, allow_model_calls=allow_model_calls, unavailable_sources=context.unavailable_sources
             )
             # Each task the guest reports is forwarded, so the Worker sees the round moving.
-            live: dict[str, Any] = {"on_progress": lambda progress: context.progress(progress.model_dump(include={"phase", "completed_count", "total_count", "stage", "target"}, exclude_none=True))}
+            live: dict[str, Any] = {
+                "on_progress": lambda progress: context.progress(progress.model_dump(include={"phase", "completed_count", "total_count", "stage", "target", "ended"}, exclude_none=True))
+            }
             if analysis_mode == "deep":
                 # Only a deep review has live steps to show.
                 live["on_activity"] = context.activity
@@ -336,7 +355,7 @@ class CoreRuntime:
             except ValueError as exc:
                 raise DeepError("deep_output_invalid") from exc
 
-    def execute(self, spec, files: dict[str, bytes], *, context: ExecutionContext):
+    def execute(self, spec, files: Mapping[str, bytes], *, context: ExecutionContext):
         from agent.core_result import core_response
 
         snapshot = self.snapshot_for_request(spec)

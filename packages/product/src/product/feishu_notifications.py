@@ -11,10 +11,26 @@ from product.feishu_drive import OPEN_API
 from product.workflow import PACKAGE_STATES
 
 _MARKDOWN_ESCAPES = {ord(char): f"&#{ord(char)};" for char in "&<>*_~[]()\\#!`+-|{}:'\""}
+_NOTICE_TEXT = {
+    "metadata_part_list_unconfirmed": "部分零件号或名称未能确认，请对照原表核实。",
+    "scan_title_unconfirmed": "扫描件标题证据不足或与类型冲突，请对照原件选择文件类型。",
+    "scanned_document": "含扫描页，请确认文件类型。",
+    "matching_document_type_required": "尚未确定文件类型，请核对后选择。",
+    "document_classification_failed": "文件类型识别未完成，请重新识别。",
+    "metadata_extraction_failed": "业务信息识别失败，请人工核对。",
+}
 
 
 def _markdown(text: str) -> str:
     return text.replace("\r", " ").replace("\n", " ").translate(_MARKDOWN_ESCAPES)
+
+
+def _notice(gap: str, metadata: dict | None) -> str:
+    if gap == "scanned_document" and metadata is not None:
+        missing = [label for key, label in (("part_number", "零件号"), ("part", "零件名称")) if not metadata.get(key)]
+        scope = "未识别出" + "、".join(missing) if missing else "识别的零件号和名称可能不全"
+        return f"含扫描页，{scope}。请对照原件核实，再确认文件类型。"
+    return _NOTICE_TEXT.get(gap, gap)
 
 
 def _counts_text(counts: dict) -> str:
@@ -60,7 +76,7 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
             detail = "规则：" + rule["title"] if included else "不纳入审核；" + excluded_reason
             if row["selection"] == "selected" and not included and match.get("state") != "unmatched" and row["file"]["id"] not in excluded:
                 detail = "匹配尚未确认，请打开页面核对"
-            notices = [gap for gap in match.get("gaps") or [] if gap != "metadata_uses_excerpt" and not gap.startswith("metadata_blank_")]
+            notices = [_notice(gap, match.get("metadata")) for gap in match.get("gaps") or [] if gap != "metadata_uses_excerpt" and not gap.startswith("metadata_blank_")]
             blocks.append("**" + _markdown(row["file"]["original_filename"]) + "**<br>" + "<br>".join(_markdown(value) for value in [detail, *notices]))
         blocks.append(f"**预计点数：{task.get('estimated_points') if task.get('estimated_points') is not None else '待核对'}**")
     elif stage == "started":

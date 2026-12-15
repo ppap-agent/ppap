@@ -46,7 +46,7 @@ export function RunFinished() {
  * The task under way while a round runs: one line naming the stage, the file and its place in the round,
  * and in a deep audit the latest steps of that file.
  */
-export function RunStatus({run, deep, name, steps}: {run: Run & {file_version_id: string; index: number; total: number}; deep: boolean; name: string; steps?: LiveSteps}) {
+export function RunStatus({run, completed, deep, name, steps}: {completed: number; run: Run & {file_version_id: string; total: number}; deep: boolean; name: string; steps?: LiveSteps}) {
   const preparing = run.stage === 'prepare'
   const [before, after] = preparing ? ['正在初始化', '审核环境'] : [deep ? '正在深度审核' : '正在审核', '']
   const rows = deep && !preparing ? (steps?.items ?? []).filter(row => row.target === run.file_version_id).slice(-SHOWN_STEPS) : []
@@ -59,9 +59,9 @@ export function RunStatus({run, deep, name, steps}: {run: Run & {file_version_id
         {/* One sentence that truncates as a whole; the full sentence, file name included, is its hover text. */}
         <p role="status" className="min-w-0 truncate text-sm" title={`${before}《${name}》${after}`}>{before}《<span className="font-medium">{name}</span>》{after}</p>
       </div>
-      <p className="shrink-0 text-sm tabular-nums text-muted-foreground">进度 <span className="font-semibold text-foreground">{run.index}</span>/{run.total}</p>
+      <p className="shrink-0 text-sm tabular-nums text-muted-foreground">{preparing ? '已准备' : '已处理'} <span className="font-semibold text-foreground">{completed}</span>/{run.total}</p>
     </div>
-    <div className="px-4 pb-3"><Progress aria-label="审核进度" value={Math.min(100, run.index / run.total * 100)}/></div>
+    <div className="px-4 pb-3"><Progress aria-label="审核进度" value={Math.min(100, completed / run.total * 100)}/></div>
     {rows.length > 0 && <ol role="log" aria-label="深度审核步骤" className="flex flex-col border-t bg-muted/40 px-4 py-2">
       {rows.map((row, index) => <StepLine key={row.id} row={row} current={row.id === last} age={rows.length - 1 - index}/>)}
     </ol>}

@@ -145,7 +145,7 @@ export function AuditReports({task, initialReport, onChoose, onRead, busy, readE
     : <p className="px-1 text-xs text-muted-foreground">{host.browserDownload ? '勾选报告后可批量下载或分享。' : '勾选报告后可分享。'}</p>
   const files = <div className="space-y-3">{batch}{!packageRequest && packages}{list}</div>
   // The Feishu report document carries the package report and every file's report, so it waits for all of them.
-  const controls = <div className="flex items-center gap-2">{task.round_id && rows.length > 0 && wholeReady && rows.every(row => reportReady(task, row)) && <FeishuReportDocument roundId={task.round_id}/>}<Button variant="ghost" size="icon-sm" aria-label="读取报告状态" title="刷新报告状态" disabled={busy} onClick={onRead}><Icon icon={iconArrowsRotate} className={busy ? 'animate-spin motion-reduce:animate-none' : ''}/></Button></div>
+  const controls = <div className="flex items-center gap-2">{task.round_id && rows.length > 0 && wholeReady && rows.every(row => reportReady(task, row)) && <FeishuReportDocument key={task.round_id} roundId={task.round_id}/>}<Button variant="ghost" size="icon-sm" aria-label="读取报告状态" title="刷新报告状态" disabled={busy} onClick={onRead}><Icon icon={iconArrowsRotate} className={busy ? 'animate-spin motion-reduce:animate-none' : ''}/></Button></div>
   return <section className="space-y-4" aria-label="逐文件审核报告">{headerActions ? createPortal(controls, headerActions) : controls}
     {packageRequest && packages}
     {readError && <Alert variant="destructive"><AlertTitle>报告状态暂时无法读取</AlertTitle><AlertDescription><p>{readError}</p><Button variant="outline" size="sm" onClick={onReadSupport}>联系支持</Button></AlertDescription></Alert>}
