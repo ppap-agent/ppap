@@ -13,7 +13,10 @@ approves the run. Run it from the repository root with `uv run --no-sync python 
     P=next, which opens the next lined-up enterprise's 「设置」 (its answer is short, nothing to take), and P=settings
     there, taken as `take --name settings`, until P=next answers {"left": -1}. A tab snippet that answers
     {"error": "already_open"} found its tab open, or switched to before in this opening, so it cannot time it: that tab
-    is read again only by opening /ops/config afresh (the tabs then come from two openings: 没证明)
+    is read again only by opening /ops/config afresh (the tabs then come from two openings: 没证明). Every snippet
+    counts, in the tab, the openings of its address since the first reference; the list, 人员 or an enterprise's
+    「设置」 opened other than once (again after a lost answer, reloaded, back and forward) leaves the 30 seconds
+    unproven (没证明)
     config.py reference --run DIR              # the second reference, after the last page, with the cluster's pods
     config.py verdict --run DIR                # once: O3's verdict and the evidence to record; deletes the pages
     config.py clean --run DIR
@@ -492,8 +495,15 @@ def take(run: Path, name: str, answer: Path) -> None:
         "shown_ms": data.get("shown_ms") if isinstance(data.get("shown_ms"), (int, float)) else None,
         "table_rows": [len(table.get("rows") or []) for table in data.get("tables") or []],
         "answers_read": [answer.get("ok") is True for answer in data.get("answers") or []],
+        "openings": _openings(data, _read(run / "reference-before.json")["at_local"]),
     }
     print(json.dumps(shown))
+
+
+def _openings(page: dict, since: float) -> int:
+    """How many times the page's address was opened in its tab since the moment given: each opening a snippet ran in,
+    by when it first did."""
+    return sum(isinstance(at, (int, float)) and at > since for at in page.get("openings") or [])
 
 
 # Waits until the page has read its data, then takes its text, tables and sections, when it had each of its own
@@ -502,6 +512,11 @@ def take(run: Path, name: str, answer: Path) -> None:
 # the switch.
 CAPTURE = """(async () => {
   const name = __NAME__, tab = __TAB__;
+  // This opening of the address, in the tab: kept by its document's time origin, with when a snippet first ran in it.
+  const seen = JSON.parse(sessionStorage.getItem('o3-openings') || '{}');
+  const here = seen[location.pathname] = seen[location.pathname] || {};
+  if (!(String(performance.timeOrigin) in here)) here[String(performance.timeOrigin)] = Date.now() / 1000;
+  sessionStorage.setItem('o3-openings', JSON.stringify(seen));
   const busy = () => document.querySelector('main [role=status][aria-label^="正在读取"]');
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let since = 0;
@@ -550,6 +565,7 @@ CAPTURE = """(async () => {
     revision_time: main?.querySelector('header time')?.getAttribute('datetime') || null};
   // The page's heading, and the note beside it that tells apart an enterprise without a name.
   const heading = main?.querySelector('h1');
+  page.openings = Object.values(here);
   page.heading = heading ? [heading.innerText.trim(), heading.nextElementSibling?.matches('span.text-xs') ? heading.nextElementSibling.innerText.trim() : ''] : null;
   __MORE__
   const runtime = await fetch('/ops/runtime-config.json', {cache: 'no-store'}).then(r => r.json(), () => ({}));
@@ -750,7 +766,11 @@ def verdict(run: Path) -> None:  # noqa: C901 - one Story's items, each in its o
     read["config_opened_once"] = len(opened) == 1 and None not in opened and all((pages.get(name) or {}).get("tab") == TAB_NAMES.get(name) for name in CONFIG_TABS)
     items["pages_read"] = True if all(read.values()) else None
     shown_ms = [page.get("shown_ms") for page in [*(pages.get(name) for name in PAGES), *settings_pages.values()] if page]
-    items["each_shown_within_30s"] = None if not items["pages_read"] or any(ms is None for ms in shown_ms) else all(ms <= SHOWN_MS for ms in shown_ms)
+    # A page other than the configuration page opened more than once since the first reference: its time may be a later
+    # opening's (the configuration page's openings are judged by config_opened_once).
+    reopened = sum(_openings(page, before["at_local"]) != 1 for name, page in pages.items() if name not in CONFIG_TABS)
+    timed = items["pages_read"] and not reopened and all(ms is not None for ms in shown_ms)
+    items["each_shown_within_30s"] = all(ms <= SHOWN_MS for ms in shown_ms) if timed else None
 
     deploy, models_page, billing, feishu, listing, people = (pages.get(name) for name in ("deploy", "models", "billing", "feishu", "list", "people"))
     body = _answer(deploy, "/ops/config")
@@ -1015,6 +1035,7 @@ def verdict(run: Path) -> None:  # noqa: C901 - one Story's items, each in its o
         "operators": len(ref.get("operators") or []),
         "reviewers": len(ref.get("reviewers") or []),
         "slowest_page_ms": max((ms for ms in shown_ms if ms is not None), default=None),
+        "pages_opened_other_than_once": reopened,
         "plaintext_checked_in": sum(bool(found.get("ok")) for found in leaks),
         "plaintext_secrets_checked": [found.get("secrets_checked", 0) for found in leaks],
         # Of the deployment Secret's items each container references, how many are set in it.

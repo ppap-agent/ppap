@@ -3,8 +3,9 @@ sees who signed in through the Feishu app (and by which channels, when), the Fei
 used them. Not part of CI; changes nothing (the Story's budget: the two enterprise pages opened once each).
 
     entries.py init --run DIR --commit TESTED   # DIR new; TESTED deployed; this folder committed; contract tests on TESTED
-    (browser, the operator signed in, width 1280 or more) on any /ops page: what `entries.py snippet --page me` prints,
-    with the browser tool's javascript call; the tool keeps its answer in a file FILE
+    (browser, the operator signed in, width 1280 or more) on any /ops page but an enterprise's 「入口」 (`next` could
+    then open the address already open, counted as a reload): what `entries.py snippet --page me` prints, with the
+    browser tool's javascript call; the tool keeps its answer in a file FILE
     entries.py take --run DIR --name me FILE    # the page's sign-in: the own enterprise and the operator
     entries.py ref --run DIR                    # three times: before the first opening, between the two, after the second;
                                                 # the first also chooses the foreign enterprise, by the reference only
@@ -21,9 +22,10 @@ enterprise keys, the operator and the salt arrive on stdin; only counts and salt
 this run) leave it, and the foreign enterprise's key, which stays in DIR: no enterprise key is in a snippet or an
 argument. A page comes back as the browser tool's answer, padded so the tool keeps it in a file; `take` moves it into
 DIR (0700, files 0600) and deletes that file. When a run stops early, delete by hand any answer file not taken. An
-enterprise page opened other than once by `next` in its tab, or not by that opening (a plain navigation at most 30
-seconds after `next` assigned it), leaves that enterprise's items null. Printed evidence is counts and booleans only. Each item is true (consistent), false (inconsistent) or null (unread). Run it
-from the repository root with `uv run --no-sync python tests/live/ops/entries.py`.
+enterprise page opened other than once by `next` in its tab, or not by that opening (a plain navigation at most 5
+seconds after `next` assigned it), leaves that enterprise's items null. Printed evidence is counts and booleans only.
+Each item is true (consistent), false (inconsistent) or null (unread). Run it from the repository root with
+`uv run --no-sync python tests/live/ops/entries.py`.
 """
 
 from __future__ import annotations
@@ -48,7 +50,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SHOWN_MS = 30_000
 # `next` assigns an address and the page opens there within this many seconds, or the opening is not its own.
-OPENED_WITHIN = 30
+OPENED_WITHIN = 5
 TEST_FILES = ("apps/api/tests/test_ops_config.py", "apps/api/tests/test_ops_tenants.py", "apps/api/tests/test_meego.py")
 # The Story's 前提, each by the tests that prove it.
 CONTRACT_TESTS = (
@@ -420,7 +422,7 @@ def _compare(key: str, page: dict | None, before: dict | None, after: dict | Non
 
 
 def _opened_once(page: dict) -> bool:
-    """The page is `next`'s one opening of its enterprise in the tab: once, a plain navigation, at most 30 seconds after
+    """The page is `next`'s one opening of its enterprise in the tab: once, a plain navigation, at most 5 seconds after
     `next` assigned the address (both by the browser's wall clock)."""
     opened, assigned = page.get("opened"), page.get("assigned_at")
     timed = isinstance(opened, (int, float)) and isinstance(assigned, (int, float))
