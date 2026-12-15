@@ -10,7 +10,7 @@ from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.kernel.inspection import READ
 from audit.presets import customer_presets
-from audit.proofs import ConflictDefect, InSetExpect, Met, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, ValueComparison
+from audit.proofs import ClauseProof, ConflictDefect, InSetExpect, Met, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, ValueComparison
 from documents.original import Original
 from openpyxl import Workbook, load_workbook
 
@@ -157,7 +157,7 @@ def test_a_missing_report_and_a_measured_defect_are_both_reported(tmp_path):
     assert {point.point_id.split(":")[0] for point in proof.proof_points()} == {"missing-report", "measurement-outside", "evaluation-not-ok"}
     # Each of the three reports present carries its own deviation and its own rejected result.
     outside = points(proof, "measurement-outside")
-    assert len(outside) == 3 and {point.observation for point in outside} == {"实测值“12”超出要求“10±0.2”"}
+    assert len(outside) == 3 and all("12" in point.observation and "10±0.2" in point.observation for point in outside)
     assert {source.locator.sheet for point in outside for source in point.sources} == set(TITLES[:-1])
     # A rejected result is the cell's own value against the allowed set, not a sentence about it.
     rejected = points(proof, "evaluation-not-ok")
@@ -189,18 +189,19 @@ def test_unreadable_file_identifies_the_actual_clause(clause, tmp_path):
     assert result.status == "ERR" and result.suggestions.startswith(clause.identifier)
 
 
+@pytest.mark.parametrize("number, address", [(2, "C4"), (None, "D4")])
 @pytest.mark.parametrize("clause", [clause_1, clause_2])
-def test_numbered_sample_without_a_requirement_is_not_a_copy_of_the_previous_row(tmp_path, clause):
+def test_sample_without_a_requirement_is_not_a_copy_of_the_previous_row(tmp_path, clause, number, address):
     path = original(tmp_path)
     book = load_workbook(path)
     sheet = book["尺寸报告"]
     sheet.insert_rows(4)
-    sheet["A4"], sheet["C4"], sheet["F4"] = 2, 11, "OK"
+    sheet["A4"], sheet[address], sheet["F4"] = number, 11, "OK"
     book.save(path)
     proof = sound(clause(path), path)
     assert proof.status == "UNABLE"
     (gap,) = proof.proof_points()
-    assert isinstance(gap, UnreadGap) and gap.sources[0].locator.cell == "C4"
+    assert isinstance(gap, UnreadGap) and gap.sources[0].locator.cell == address
     sheet["B4"] = "11±0.1"
     book.save(path)
     book.close()
@@ -215,6 +216,154 @@ def test_wrong_column_count_does_not_discharge_an_independent_deviation(tmp_path
     assert {source.locator.cell for source in outside.sources} == {"B3", "C3"}
     repaired = sound(clause_1(original(tmp_path, values=(10, None, 10))), path)
     assert points(repaired, "measurement-column-count") and not points(repaired, "measurement-outside")
+
+
+@pytest.mark.parametrize("layout", ["numbered", "blank", "merged", "unnumbered"])
+def test_every_dimension_requirement_is_checked_independently_of_numbering(tmp_path, layout):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet.insert_rows(4, 2)
+    for row, nominal in [(4, 20), (5, 30)]:
+        for col, value in enumerate([row - 2, f"{nominal}±0.2", nominal, nominal, nominal, "OK"], 1):
+            sheet.cell(row, col).value = value
+    if layout == "merged":
+        sheet.merge_cells("A3:A4")
+    elif layout == "blank":
+        sheet["A4"] = None
+    elif layout == "unnumbered":
+        for address in ("A3", "A4", "A5"):
+            sheet[address] = None
+    sheet.append([None, "页脚 1", 0, 0, 0])
+    sheet["D4"] = 21
+    book.save(path)
+    for clause in (clause_1, clause_2):
+        result = clause(path)
+        proof = sound(result, path)
+        assert proof.status == "NG"
+        (outside,) = points(proof, "measurement-outside")
+        assert [(s.locator.cell, s.excerpt) for s in outside.sources] == [("B4", "20±0.2"), ("D4", "21")]
+        assert "20.2" in outside.observation
+        read = {s.locator.cell for s in result.evidence.sources if getattr(s.locator, "sheet", "") == sheet.title}
+        assert {"C3", "E3", "C4", "E4", "C5", "E5"} <= read
+        if layout == "blank":
+            # Genuine readings on both sides of the gap do not prove the entire report.
+            partial = tuple(s for s in result.evidence.sources if s.locator.sheet == sheet.title and s.locator.cell in {"B3", "C3", "D3", "E3", "B5", "C5", "D5", "E5"})
+            incomplete = ClauseProof.from_points([Met(witnesses=partial)], partial)
+            frozen = verification(path, clause, GroupContextInput())
+            assert incomplete.status == "PASS"
+            assert not ProofChecker.verify_clause_proof(incomplete, **frozen).ok
+    if layout == "unnumbered":
+        sheet["D4"] = 20
+        book.save(path)
+        for clause in (clause_1, clause_2):
+            assert sound(clause(path), path).status == "PASS"
+    book.close()
+
+
+@pytest.mark.parametrize("note, shared, expected", [("超差0.8", False, "PASS"), ("未超差", False, "UNABLE"), ("超差0.8", True, "UNABLE")])
+def test_engineer_countersignature_is_bound_to_the_row_declaring_the_excess(tmp_path, monkeypatch, note, shared, expected):
+    from io import BytesIO
+
+    from openpyxl.drawing.image import Image as ExcelImage
+    from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
+    from PIL import Image, ImageDraw
+
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet.insert_rows(4)
+    sheet["G2"], sheet["H2"] = "顾客工程师", "备注"
+    for col, value in enumerate(["20±0.2", 20, 21, 20, "OK", None, note], 2):
+        sheet.cell(4, col).value = value
+    buf = BytesIO()
+    picture = Image.new("RGB", (24, 10), "white")
+    ImageDraw.Draw(picture).line([(1, 1), (5, 8), (17, 2)], fill="black")
+    picture.save(buf, format="PNG")
+    image = ExcelImage(buf)
+    image.anchor = TwoCellAnchor(_from=AnchorMarker(col=6, row=2 if shared else 3), to=AnchorMarker(col=6, row=3, colOff=120000, rowOff=80000))
+    sheet.add_image(image)
+    book.save(path)
+    book.close()
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: dict(handwritten_signature=True, ink_seal=None, issuer=None, seal_type=None))
+    result = clause_1(path)
+    proof = sound(result, path)
+    assert proof.status == expected
+    if expected == "PASS":
+        assert "第4行" in result.suggestions
+    assert sound(clause_2(path), path).status == "NG"
+
+
+@pytest.mark.parametrize("release_spec, status", [("20±0.2", "PASS"), (None, "UNABLE")])
+def test_shared_number_requires_item_specific_release_and_never_waives_report_results(tmp_path, monkeypatch, release_spec, status):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet.insert_rows(4)
+    sheet.merge_cells("A3:A4")
+    for column, value in enumerate(["20±0.2", 20, 21, 20, "OK"], 2):
+        sheet.cell(4, column).value = value
+    book.save(path)
+    book.close()
+    release = tmp_path / "顾客工程批准.xlsx"
+    book = Workbook()
+    book.active.append(["UAES", "A1", "1", release_spec, "同意本次超差放行"])
+    book.save(release)
+    book.close()
+    item = AuditInput(audit_id="release", file_url=str(release))
+    group = GroupContextInput(by_doc_type={"顾客工程批准": [item]}, by_audit_id={"release": item})
+
+    def observe(task, *, sources, result, **kwargs):
+        def field(value):
+            return {"source": next(key for key, text in sources.items() if text == value), "value": value}
+
+        record = dict(
+            issuer=field("UAES"), part=field("A1"), supplier=None, item=field("1"), specification=field(release_spec) if release_spec else None, statement=field("同意本次超差放行"), action="accepted"
+        )
+        return result.model_validate({"coverage": "complete", "decisions": [record]})
+
+    monkeypatch.setattr("audit.checker_lib.uaes.inspection_release.read_facts", observe)
+    assert sound(clause_1(path, group), path, group).status == status
+    assert sound(clause_2(path, group), path, group).status == "NG"
+
+
+@pytest.mark.parametrize(
+    "spec, values, requirement_unit, actual_unit, status",
+    [
+        ("10±0.2mm", (10, 11, 10), "", "", "NG"),
+        ("10±0.2 mm", ("9.8 mm", "11 mm", "10.2 mm"), "", "", "NG"),
+        ("10±0.2", (9.8, 11, 10.2), "mm", "mm", "NG"),
+        ("10±0.2", (9800, 11000, 10200), "mm", "μm", "NG"),
+        ("10±0.2 mm", ("0.98 cm", "10000 μm", 10.2), "", "", "PASS"),
+        ("10±0.2", (9.8, 10, 10.2), "mm", "毫米", "PASS"),
+        ("10±0.2 mm", (10, "11 kg", 10), "", "", "UNABLE"),
+        ("10±0.2 mm", (10, "11 cm", 10), "", "mm", "UNABLE"),
+        ("10±0.2 mm", (10, 11, 10), "cm", "", "UNABLE"),
+        ("10±0.2", (10, 11, 10), "", "unknown", "UNABLE"),
+        ("40°", (40, 40, 40), "mm", "", "UNABLE"),
+    ],
+)
+def test_dimensions_use_the_units_of_the_requirement_and_sample_fields(tmp_path, spec, values, requirement_unit, actual_unit, status):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet["B3"] = spec
+    sheet["C3"], sheet["D3"], sheet["E3"] = values
+    if requirement_unit:
+        sheet["B2"] = f"Requirements/要求（{requirement_unit}）"
+    if actual_unit:
+        sheet["C2"] = f"Actual-Value Supplier/供应商实测值 ({actual_unit})"
+    book.save(path)
+    book.close()
+    for clause in (clause_1, clause_2):
+        proof = sound(clause(path), path)
+        assert proof.status == status
+        if status == "NG":
+            (outside,) = points(proof, "measurement-outside")
+            assert {s.locator.cell for s in outside.sources} == ({"B3", "D3", "B2", "C2"} if requirement_unit else {"B3", "D3"})
+            assert "9.8" in outside.observation and "10.2" in outside.observation and "mm" in outside.observation
+        elif status == "UNABLE":
+            assert all(isinstance(point, UnreadGap) and "单位" in point.reason for point in proof.proof_points())
 
 
 def measurement_proof(tmp_path, title, requirement, values, *, percent=False):
@@ -238,6 +387,18 @@ def test_yield_strength_requires_every_reading_to_exceed_the_printed_limit_despi
     assert proof.status == "NG", "Rp0.2 是强度标识，限值是 130 MPa。其余两次合格不能抵消 105。"
     (outside,) = proof.proof_points()
     assert {(s.locator.sheet, s.locator.cell, s.excerpt) for s in outside.sources} == {("功能报告", "B3", requirement), ("功能报告", "C3", "105")}
+
+
+@pytest.mark.parametrize("suffix", [" / μm", " μm"])
+def test_supplier_header_qualifies_all_samples_in_the_band(tmp_path, suffix):
+    path = original(tmp_path, titles=("尺寸报告",))
+    book = load_workbook(path)
+    book.active["B3"] = "10±0.2 mm"
+    book.active["C2"] = "Actual-Value Supplier/供应商实测值" + suffix
+    book.save(path)
+    book.close()
+    proof = sound(clause_1(path), path)
+    assert {p.sources[1].locator.cell for p in points(proof, "measurement-outside")} == {"C3", "D3", "E3"}
 
 
 @pytest.mark.parametrize(
@@ -274,6 +435,7 @@ def test_material_percentage_uses_excel_scale_and_the_printed_open_bound(tmp_pat
         ("0.8±0.1", (0.7, 0.8, 0.9), "PASS"),
         ("0.8±0.1", (0.7, 0.8, 0.9001), "NG"),
         ("压力〉130MPa", ("151 MPa", 153, 151), "PASS"),
+        ("压力〉130MPa", ("151 mPa", 153, 151), "NG"),
         ("压力〉130MPa", ("151 mm", 153, 151), "UNABLE"),
         ("压力〉130MPa，温度〈60℃", (151, 153, 151), "UNABLE"),
         ("≥8且<10或≤2", (8, 9, 1), "UNABLE"),

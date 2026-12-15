@@ -124,6 +124,7 @@ class SectionModel(BaseModel):
     header_search_max_col: int = Field(default=80, ge=1)
     header_compact_match: bool = False
     column_band: int = Field(default=2, ge=0)
+    require_unique_columns: bool = False
     row_expand_merged_anchors: bool = False
     # "any": a row exists when any row anchor is filled, and each physical row is visited.
     row_anchor_match: Literal["first", "any"] = "first"
@@ -228,6 +229,7 @@ class ColumnModel(BaseModel):
     canonical_name: str
     section_name: str
     aliases: tuple[str, ...]
+    merged_header_band: bool = False
     missing_tokens: tuple[str, ...] = ()
     filled_tokens: tuple[str, ...] = ()
 

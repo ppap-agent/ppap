@@ -74,15 +74,17 @@ def upload(system, name, *rows, reference=False):
     return checked(system, name, stream.getvalue(), reference=reference)
 
 
-def scan(shade):
-    """A PDF whose one page is a picture: no text layer. ``shade`` makes each scan its own content."""
+def scan(shade, *, numbered=False):
+    """A scan with optional native page numbering. Each shade gives the document distinct content."""
     picture = io.BytesIO()
     image = Image.new("RGB", (40, 30), (255, 255, shade))
     image.paste("black", (0, 0, 12, 12))
     image.save(picture, format="PNG")
     with fitz.open() as document:
         page = document.new_page()
-        page.insert_image(page.rect, stream=picture.getvalue())
+        if numbered:
+            page.insert_text((72, 810), "Page 1")
+        page.insert_image(fitz.Rect(90, 126, 507, 715) if numbered else page.rect, stream=picture.getvalue(), keep_proportion=not numbered)
         return document.tobytes()
 
 
@@ -281,15 +283,17 @@ def test_a_check_made_for_a_declared_type_stands_for_that_declaration_only(syste
         store.confirm_audit_task(principal, task["id"], str(uuid.uuid4()), 0, expected_confirmation_basis_digest=task["confirmation_basis_digest"], require_confirmation_basis=True)
 
 
-def test_an_ordinary_scan_can_be_corrected_without_changing_the_upload_or_validation(system):
+@pytest.mark.parametrize("numbered", [False, True])
+def test_an_ordinary_scan_can_be_corrected_without_changing_the_upload_or_validation(system, numbered):
     store, principal, run, model = system
-    file = checked(system, "保证书.PDF", scan(0))
+    file = checked(system, "保证书.PDF", scan(0, numbered=numbered))
     vid = file["file_version_id"]
     task, matches = recognize(system, [file])
     assert "document_classification" in model.operations
     assert matches[vid]["document_type"] == "过程流程图"
     assert "scanned_document" in matches[vid]["gaps"]
-    chosen = next(rule for rule in store.audit_rule_choices(principal.tenant_id) if rule["customers"] == ["UAES"] and rule["type"] == "零件提交保证书")
+    doc_type = "控制计划" if numbered else "零件提交保证书"
+    chosen = next(rule for rule in store.audit_rule_choices(principal.tenant_id) if rule["customers"] == ["UAES"] and rule["type"] == doc_type)
     request = str(uuid.uuid4())
     store.create_audit_task(
         principal,
@@ -306,4 +310,4 @@ def test_an_ordinary_scan_can_be_corrected_without_changing_the_upload_or_valida
     assert corrected["files"][0]["match"]["rule"]["id"] == chosen["id"]
     assert model.operations.count("document_classification") == 1
     inputs, targets = confirm(system, corrected)
-    assert inputs == {vid: ("target", "零件提交保证书")} and targets == [vid]
+    assert inputs == {vid: ("target", doc_type)} and targets == [vid]

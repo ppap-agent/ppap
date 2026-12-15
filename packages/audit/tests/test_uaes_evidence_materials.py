@@ -268,6 +268,84 @@ def test_unlocated_required_role_stays_unknown_when_other_signatures_present(tmp
 SIGNED_THREE = [["供应商负责工程师签字", "王工程师"], ["UAES NE工程师签字", "李工程师"], ["UAES SQD/SQE工程师签字", "赵工程师"]]
 
 
+@pytest.mark.parametrize("layout", ["adjacent", "inline", "merged", "merged-adjacent"])
+@pytest.mark.parametrize(
+    ("names", "missing"),
+    [
+        (("林青", "沈宁"), (1,)),
+        (("", ""), (1, 2, 3)),
+        (("NE工程师", "待签"), (1, 2, 3)),
+        (("待会签", "沈宁"), (1, 2)),
+    ],
+)
+def test_material_signature_findings_follow_each_signer(tmp_path, frozen_uaes_proofs, layout, names, missing):
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    path = tmp_path / "list.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "材料及分供方清单"
+    for index, ((label, _), name) in enumerate(zip(SIGNED_THREE, ("", *names), strict=True), 1):
+        if layout.startswith("merged"):
+            sheet.merge_cells(f"A{index}:B{index}")
+        if layout.endswith("adjacent"):
+            sheet[f"A{index}"] = label
+            sheet.cell(index, 3 if layout == "merged-adjacent" else 2, name)
+        else:
+            sheet[f"A{index}"] = label + ("：" if index == 2 else ": ") + name
+    book.save(path)
+    book.close()
+
+    item = clause_2(path)
+    assert item.status == "NG"
+    points = item.proof.proof_points()
+    assert len(points) == len(missing)
+    for row in missing:
+        (point,) = (p for p in points if isinstance(p, ScopeDefect) and SIGNED_THREE[row - 1][0] in p.requirement)
+        assert point.sources[0].locator.start == f"A{row}"
+        assert point.sources[0].locator.end == {"inline": "A", "adjacent": "B", "merged": "B", "merged-adjacent": "C"}[layout] + str(row)
+
+
+def test_printed_name_after_a_role_in_the_signature_table(tmp_path, frozen_uaes_proofs):
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    rows = [["签署栏", "手写签名"], ["供应商负责工程师"], ["UAES NE工程师：林青"], ["UAES SQD/SQE工程师", "UAES SQD/SQE工程师"]]
+    item = clause_2(workbook(tmp_path / "list.xlsx", "材料及分供方清单", rows))
+    assert item.status == "NG"
+    assert sorted(p.sources[0].locator.start for p in item.proof.proof_points()) == ["A2", "A4"]
+
+
+def test_waiting_for_signatures_is_not_a_signer_in_any_role(tmp_path, frozen_uaes_proofs):
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    rows = [[label, "待签"] for label, _ in SIGNED_THREE] + [["项目采购会签", "待会签"]]
+    item = clause_2(workbook(tmp_path / "list.xlsx", "材料及分供方清单", rows))
+    assert item.status == "NG"
+    assert {p.sources[0].locator.start for p in item.proof.proof_points() if isinstance(p, ScopeDefect)} == {"A1", "A2", "A3", "A4"}
+
+
+def test_printed_names_are_allowed_only_in_the_two_customer_engineer_fields(tmp_path, frozen_uaes_proofs):
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    rows = [
+        ["供应商负责工程师签字：何明", "UAES NE工程师签字：林青", "UAES SQD/SQE工程师签字：沈宁"],
+        ["编制：吴平", "审核：叶凡", "项目采购会签：卢宁"],
+    ]
+    item = clause_2(workbook(tmp_path / "list.xlsx", "材料及分供方清单", rows))
+    assert item.status == "NG"
+    points = item.proof.proof_points()
+    missing = {"A1": "供应商负责工程师", "A2": "编制", "B2": "审核", "C2": "项目采购会签"}
+    assert {p.sources[0].locator.start for p in points} == missing.keys()
+    assert len(points) == len(missing)
+    for point in points:
+        assert isinstance(point, ScopeDefect)
+        site = point.sources[0].locator
+        assert site.start == site.end
+        assert missing[site.start] in point.requirement
+        assert "手写" in point.requirement
+        assert ("印章" in point.requirement) == (site.start in {"A2", "B2"})
+
+
 def test_english_preparer_label_sets_the_supplier_preparer_column(tmp_path):
     from audit.checkers.uaes.U04.checker import clause_2
 

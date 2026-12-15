@@ -322,11 +322,9 @@ def required_signatures(form: MaterialList, selection: RequiredSignatures) -> Cl
     ctx = form.tables.scope
     sheets = form.lists(ctx)
     outcomes: list[Violated | Undetermined] = []
-    blank: list[str] = []
     unlocated: list[str] = []
     fields: dict[str, str] = {}
     field_sites: dict[str, EvidenceSource | None] = {}
-    extra_blank: list[str] = []
     extra_names: dict[str, str] = {}
     supplier_extra: list[str] = []
     for sheet in sheets:
@@ -335,86 +333,92 @@ def required_signatures(form: MaterialList, selection: RequiredSignatures) -> Cl
         cells = sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)
         signature_columns = [(c.row_index, c.col_index) for c in cells if compact(c.value()) in {"签名", "签字", "手写签名", "手写签字"}]
         role_columns = [(c.row_index, c.col_index) for c in cells if compact(c.value()) in {"签署栏", "签署职能", "签署角色", "签署人"}]
+        # A revision record's 编制/作成/Made by column names a reviser, not a signature field.
+        revisions = revision_cells(cells)
+        extras = [(cell, name) for cell in cells if (cell.row_index, cell.col_index) not in revisions and (name := signer_label(cell_text(cell), selection.when_present + PURCHASING))]
+        required = []
         for index, role in enumerate(selection.mandatory):
             found = [cell for cell in cells if compact(cell.value()).startswith(compact(role))]
             if not found:
                 found = [
                     cell
                     for cell in cells
-                    if compact(cell.value()) == compact(role.removesuffix("签字"))
-                    and any(col == cell.col_index and row < cell.row_index and (row, col + 1) in signature_columns for row, col in role_columns)
+                    if any(col == cell.col_index and row < cell.row_index and (row, col + 1) in signature_columns for row, col in role_columns)
+                    and bind_label(cell.value(), (role.removesuffix("签字"),))
                 ]
             if len(found) != 1:
                 unlocated.append(f"“{sheet.title}”中{'未能定位' if not found else '有多处'}“{role}”签字栏")
                 continue
-            drawn, _rows = form.sign_line(ctx, sheet, found[0], pictures)
-            label = cell_site(form.tables, sheet, found[0].row_index, found[0].col_index)
-            if not drawn:
-                area = examined(form, sheet, _rows[0], found[0].col_index, _rows[1], width, label)
+            required.append((found[0], role, index))
+
+        labels = [cell for cell, _, _ in required] + [cell for cell, _ in extras]
+
+        def field_end(label):
+            return min((c.col_index - 1 for c in labels if c.row_index == label.row_index and c.col_index > label.col_index), default=width)
+
+        for cell, role, index in required:
+            right = field_end(cell)
+            customer = role.startswith("UAES")
+            candidate, rows = form.sign_line(sheet, cell, pictures, right, printed_role=role if customer else None)
+            label = cell_site(form.tables, sheet, cell.row_index, cell.col_index)
+            if not candidate:
+                area = examined(form, sheet, rows[0], cell.col_index, rows[1], right, label)
                 signer = role.removesuffix("签字")
-                ways = "手写签名、电子签名或系统打印的签署人姓名" if role.startswith("UAES") else "手写签名或电子签名"
+                ways = "手写签名、电子签名或系统打印的签署人姓名" if customer else "手写签名或电子签名"
                 outcomes.append(
                     observed_defect(
                         point_id=occurrence(role, area),
                         requirement=f"“{signer}签字”栏有{ways}",
-                        observation=f"必签三方中{signer}未签字（签字栏右侧没有文字、图片或手写图形）",
+                        observation=f"必签三方中{signer}未签字（该栏未见{ways}）",
                         rule_quote=MUST_SIGN,
                         sources=area,
                     )
                 )
-                blank.append(role.replace("签字", ""))
             else:
                 fields[f"must_{index}"] = (
-                    f"“{role}”标签右侧的签字横线上有签字：手写签名、电子签名或系统打印的签署人姓名均为true；横线空白、只写“待会签”“待签”等尚未签署的说明为false。"
-                    if role.startswith("UAES")
+                    f"“{role}”栏有手写签名、电子签名或系统打印的签署人姓名。检查标签同格冒号后的内容及右侧签字区。空白、只有职能名称或“待会签”“待签”为false，其他栏的签字不算。"
+                    if customer
                     else f"“{role}”标签右侧的签字横线上有实际签名（手写签名或电子签名图片）；横线空白、只有打印体姓名为false。"
                 )
                 field_sites[f"must_{index}"] = label
-        # Layer two: only the columns the template sets. A revision record's 编制/作成/Made by column names a reviser.
-        revisions = revision_cells(cells)
-        for cell in cells:
-            text = cell_text(cell)
-            name = signer_label(text, selection.when_present + PURCHASING)
-            if name is None or (cell.row_index, cell.col_index) in revisions:
-                continue
+        for cell, name in extras:
             cell.value()
-            drawn, _rows = form.sign_line(ctx, sheet, cell, pictures)
+            right = field_end(cell)
+            candidate, rows = form.sign_line(sheet, cell, pictures, right)
             key = f"extra_{len(extra_names)}"
             extra_names[key] = name
             label = cell_site(form.tables, sheet, cell.row_index, cell.col_index)
             if name in selection.when_present:
                 supplier_extra.append(name)
-            if not drawn:
-                area = examined(form, sheet, _rows[0], cell.col_index, _rows[1], width, label)
+            if not candidate:
+                area = examined(form, sheet, rows[0], cell.col_index, rows[1], right, label)
                 stamped = "，供应商签署区盖有带供应商公司名称的印章" if name in selection.when_present else ""
+                state = "未见手写签字" if cell_text(cell).partition(":")[2] else "空白"
                 outcomes.append(
                     observed_defect(
                         point_id=occurrence(name, area),
                         requirement=f"“{name}”栏有手写签字{stamped}",
-                        observation=f"附加签署栏{name}空白，签署不闭环（“{name}”栏空着，没有签字）",
+                        observation=f"附加签署栏{name}{state}，签署不闭环",
                         rule_quote=EXTRA_SIGN,
                         sources=area,
                     )
                 )
-                extra_blank.append(name)
             else:
                 fields[key] = f"“{name}”签署栏有手写签字（打印体姓名不算）；栏位空白为false。"
                 field_sites[key] = label
-    if supplier_extra and not blank and not extra_blank and not unlocated:
+    if supplier_extra and not outcomes and not unlocated:
         fields["supplier_seal"] = "供应商签署区（编制、审核、批准栏或共用盖章处）至少有一处带供应商公司名称的印章；只有一枚“受控文件”章、没有供应商公司名称章的为false。"
         field_sites["supplier_seal"] = None
     gaps = [gap(f"signature-label:{index}", "签字栏", f"{text}，检查程序未能读取，需人工复核。") for index, text in enumerate(unlocated, 1)]
     # The submitted list's own layout decides which columns are set; only a missing 审核 column is reminded.
     reminder = ("提醒：提交的清单上没有审核栏",) if sheets and "审核" not in supplier_extra and not unlocated else ()
-    if blank or extra_blank:
+    if outcomes:
         return proof(form, [*outcomes, *gaps], reminder)
     if unlocated and not fields:
         return proof(form, gaps, reminder)
     observed = form.visual_observation(fields)
     values = {name: is_present(observed.state(name), unreadable=None) for name in fields}
-    must = [selection.mandatory[int(name.split("_")[1])].replace("签字", "") for name, value in values.items() if name.startswith("must_") and value is False]
-    extra = [extra_names[name] for name, value in values.items() if name in extra_names and value is False]
-    if must or extra or values.get("supplier_seal") is False:
+    if False in values.values():
         for key, value in values.items():
             if value is not False:
                 continue

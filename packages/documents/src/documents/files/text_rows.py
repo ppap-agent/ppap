@@ -52,11 +52,24 @@ def page_scanned(page: fitz.Page, *, text: str | None = None) -> bool:
     area = abs(bounds)
     if not area:
         return False
-    # A native report can contain little more than an illustration and its caption.
-    # Count each placement once. Even on a sparse page, the scan must cover most of it.
     placements = {fitz.Rect(image["bbox"]) & bounds for image in page.get_image_info()}
-    threshold = 0.5 if len("".join(text.split())) < 64 else 0.8
-    return sum(abs(rect) for rect in placements) >= threshold * area
+    coverage = sum(abs(rect) for rect in placements) / area
+    if coverage >= 0.8:
+        return True
+    if coverage < 0.25 or len("".join(text.split())) >= 64:
+        return False
+
+    # Scans fitted inside margins can occupy less than half the sheet. A separate
+    # caption in the body is native content, unlike a watermark over the image
+    # or a page number in the header/footer. Use text boxes, not rasterization.
+    margin = bounds.height * 0.1
+    for block in page.get_text("blocks", flags=0):
+        box = fitz.Rect(block[:4])
+        if re.fullmatch(r"(?:page|第)?\d+(?:(?:/|of|页共)\d+)?页?", "".join(block[4].split()), re.I):
+            continue
+        if bounds.y0 + margin < (box.y0 + box.y1) / 2 < bounds.y1 - margin and not any(box.intersects(rect) for rect in placements):
+            return False
+    return True
 
 
 def scanned_pages(path: str | Path) -> list[int]:

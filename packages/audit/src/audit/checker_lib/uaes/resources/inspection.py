@@ -35,9 +35,11 @@ def _report(title: str, english: str):
         sheet_name=title,
         header_anchors=(f"{title}序号", f"{title}要求", f"{title}评价"),
         header_hit=2,
+        require_unique_columns=True,
         header_search_max_row=WHOLE_SHEET_ROWS,
         header_search_max_col=WHOLE_SHEET_COLS,
-        row_anchors=(f"{title}序号",),
+        row_anchors=(f"{title}要求", f"{title}序号", f"{title}供应商实测值"),
+        row_anchor_match="any",
         row_stop_on_first_blank=False,
         row_max_blank_streak=WHOLE_SHEET_ROWS,
         row_stop_markers=SIGNATURE_MARKERS,
@@ -45,7 +47,7 @@ def _report(title: str, english: str):
     columns = (
         ColumnModel(canonical_name=f"{title}序号", section_name=section.canonical_name, aliases=("No.",)),
         ColumnModel(canonical_name=f"{title}要求", section_name=section.canonical_name, aliases=("Requirements/要求",)),
-        ColumnModel(canonical_name=f"{title}供应商实测值", section_name=section.canonical_name, aliases=("Actual-Value Supplier/供应商实测值",)),
+        ColumnModel(canonical_name=f"{title}供应商实测值", section_name=section.canonical_name, aliases=("Actual-Value Supplier/供应商实测值",), merged_header_band=True),
         ColumnModel(canonical_name=f"{title}评价", section_name=section.canonical_name, aliases=("Evaluation",)),
     )
     return sheet, section, columns

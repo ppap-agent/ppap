@@ -174,15 +174,21 @@ _UNITS = {
     "pa": ("pressure", "1"),
     "kpa": ("pressure", "1000"),
     "mpa": ("pressure", "1000000"),
+    "mPa": ("pressure", "0.001"),
 }
 _UNIT_SUFFIX = re.compile(r"(?<=[0-9)])\s*([a-zA-ZμµΩ℃°%\u4e00-\u9fff]+)\s*$")
+
+
+def unit_key(unit: str) -> str:
+    """Preserve distinct SI scales before folding spelling variants."""
+    return unit if unit in _UNITS else unit.lower().replace("µ", "μ")
 
 
 def quantity_unit(value: str, *, threshold: bool = False) -> tuple[str, str]:
     match = _UNIT_SUFFIX.search(value)
     if match is None or (threshold and match.group(1).lower() in {"min", "max"}):
         return value, ""
-    return value[: match.start()].strip(), match.group(1).lower().replace("µ", "μ")
+    return value[: match.start()].strip(), unit_key(match.group(1))
 
 
 _NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")

@@ -29,8 +29,13 @@ def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= char <= "\u9fff" for char in text)
 
 
-def _normalize_aliases(aliases: tuple[str, ...]) -> list[str]:
-    return [_normalize_text(alias) for alias in aliases if str(alias).strip()]
+def _header_text(text: str) -> str:
+    """Fold slash layout only in whitespace-normalized headings, never in their data."""
+    return text.replace("／", "/").replace(" /", "/").replace("/ ", "/")
+
+
+def _header_aliases(aliases: tuple[str, ...]) -> list[str]:
+    return [_header_text(_normalize_text(alias)) for alias in aliases if str(alias).strip()]
 
 
 def _normalize_compact_aliases(aliases: tuple[str, ...]) -> list[str]:
@@ -160,21 +165,6 @@ def _is_better_row(
     return current is None or candidate > current
 
 
-def _is_better_column_hit(
-    current: tuple[int, int, int, int] | None,
-    *,
-    rank: int,
-    header_row: int,
-    row: int,
-    col: int,
-) -> bool:
-    if current is None:
-        return True
-    prev_rank, prev_dist, prev_row, prev_col = current
-    cur_dist = abs(row - header_row)
-    return rank > prev_rank or (rank == prev_rank and (cur_dist < prev_dist or (cur_dist == prev_dist and (row < prev_row or (row == prev_row and col < prev_col)))))
-
-
 def _best_anchor_rank_in_row(
     ops: ExcelOps,
     ws: Worksheet,
@@ -189,7 +179,7 @@ def _best_anchor_rank_in_row(
         text = _read_cell_text(ops, ws, row, col)
         if not text:
             continue
-        rank = _match_rank(text, aliases, compact_exact=compact_exact)
+        rank = _match_rank(_header_text(text), aliases, compact_exact=compact_exact)
         if rank > best_rank:
             best_rank = rank
             if best_rank == 3:
@@ -209,7 +199,7 @@ def find_header_row(
 ) -> int | None:
     row_end = min(ws.max_row, max(1, int(max_row)))
     col_end = min(ws.max_column, max(1, int(max_col)))
-    normalized_keyword_map = {name: _normalize_aliases(aliases) for name, aliases in keyword_map.items()}
+    normalized_keyword_map = {name: _header_aliases(aliases) for name, aliases in keyword_map.items()}
     hit_threshold = min(header_hit, len(normalized_keyword_map))
 
     best_row: int | None = None
@@ -246,17 +236,22 @@ def find_columns_near_header(
     band: int,
     max_col: int,
     compact_match: bool = False,
+    require_unique: bool = False,
 ) -> tuple[dict[str, tuple[int, int]], set[str]]:
+    """Return resolved positions and missing roles. A tie under a uniqueness constraint is neither."""
     row_start = max(1, header_row - max(0, band))
     row_end = min(ws.max_row, header_row + max(0, band))
     col_end = min(ws.max_column, max(1, int(max_col)))
-    normalized_aliases = {name: _normalize_aliases(aliases) for name, aliases in keyword_map.items()}
+    normalized_aliases = {name: _header_aliases(aliases) for name, aliases in keyword_map.items()}
 
-    best_hits: dict[str, tuple[int, int, int, int]] = {}
+    scores: dict[str, tuple[int, int]] = {}
+    mapping: dict[str, tuple[int, int]] = {}
     for row in range(row_start, row_end + 1):
         for col in range(1, col_end + 1):
-            text = _read_cell_text(ops, ws, row, col)
+            text = _header_text(_read_cell_text(ops, ws, row, col))
             if not text:
+                continue
+            if require_unique and (merged := ops.get_detailed_merge_info(ws, row, col)) and col != merged.min_col:
                 continue
             for name, aliases in normalized_aliases.items():
                 if not aliases:
@@ -264,25 +259,13 @@ def find_columns_near_header(
                 rank = _match_rank(text, aliases, compact_exact=compact_match)
                 if rank == 0:
                     continue
-                previous = best_hits.get(name)
-                if _is_better_column_hit(
-                    previous,
-                    rank=rank,
-                    header_row=header_row,
-                    row=row,
-                    col=col,
-                ):
-                    best_hits[name] = (rank, abs(row - header_row), row, col)
-
-    mapping: dict[str, tuple[int, int]] = {}
-    missing: set[str] = set()
-    for name in keyword_map:
-        hit = best_hits.get(name)
-        if hit is None:
-            missing.add(name)
-            continue
-        mapping[name] = (hit[2], hit[3])
-    return mapping, missing
+                score = (rank, -abs(row - header_row))
+                if name not in scores or score > scores[name]:
+                    scores[name] = score
+                    mapping[name] = (row, col)
+                elif require_unique and score == scores[name] and name in mapping and mapping[name][1] != col:
+                    del mapping[name]
+    return mapping, keyword_map.keys() - scores.keys()
 
 
 def find_field_label(

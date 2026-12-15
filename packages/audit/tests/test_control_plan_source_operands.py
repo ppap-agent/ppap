@@ -16,7 +16,7 @@ from audit.contracts import AuditInput, GroupContextInput
 from audit.kernel import control_plan as plan_proofs
 from audit.presets import preset_rule
 from audit.proofs import ClauseProof, ConflictDefect, RuleGap, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 PART = ("零件号", "Zb-27")
 OP = "工序名称/操作描述"
@@ -405,11 +405,121 @@ def test_unrecognised_history_records_are_not_reported_as_complete(tmp_path):
     assert not complete(proof)
 
 
-def related(tmp, operation, items):
+def related(tmp, operation, items, *, header=PG_HEADER):
     flow = book(tmp / "flow.xlsx", "流程图", [PART, ("过程描述", "产品特性", "特殊特性"), (operation, "孔径", "")])
     fmea = book(tmp / "risk.xlsx", "PFMEA", [PART, ("工序/功能/要求", "级别"), (operation, None)])
-    pg = purchase(tmp, PART, ("Process/工艺", "Description/描述"), (operation, "记录"), ("3.Special requirements",), PG_HEADER, *items)
+    pg = purchase(tmp, PART, ("Process/工艺", "Description/描述"), (operation, "记录"), ("3.Special requirements",), header, *items)
     return batch(**{"过程流程图": flow, "潜在过程失效模式及后果分析": fmea, "E12": pg})
+
+
+@pytest.fixture
+def grinding(tmp_path):
+    return related(tmp_path, "粗磨", [("外径", "B", "量规", "", "Φ10±0.1")], header=(*PG_HEADER, "规格/公差"))
+
+
+def _pdf_plan(path, pages):
+    import fitz
+
+    with fitz.open() as doc:
+        for rows in pages:
+            page = doc.new_page(width=720, height=240)
+            for i in range(6):
+                x = 20 + 136 * i
+                page.draw_line((x, 20), (x, 20 + 48 * len(rows)))
+            for i in range(len(rows) + 1):
+                y = 20 + 48 * i
+                page.draw_line((20, y), (700, y))
+            for i, row in enumerate(rows):
+                for j, value in enumerate(row):
+                    page.insert_text((26 + 136 * j, 37 + 48 * i), value, fontname="helv" if value.isascii() else "china-s")
+        doc.save(path)
+    return path
+
+
+@pytest.mark.parametrize("heading", [OP, "工序名称 / 操作描述", "工序名称／操作描述", "工序名称\n/操作描述"])
+@pytest.mark.parametrize("pdf", [False, True])
+def test_plan_header_layout_keeps_both_cross_document_searches(tmp_path, grinding, heading, pdf):
+    header = (heading, MEASURE, "产品特性", "规格/描述", "特殊特性")
+    row = ("精磨", "量规", "孔径", "12±0.2", "B")
+    if pdf:
+        p = _pdf_plan(tmp_path / "delta.pdf", [(PART, header, row), (PART, (OP, *header[1:]), ("精磨", "量规", "内径", "13±0.2", "B"))])
+    else:
+        p = plan(tmp_path, PART, header, row)
+    operations = cp.clause_7(p, grinding)
+    features = cp.clause_8(p, grinding)
+    assert operations.status == "NG", operations.suggestions
+    assert features.status == "NG", features.suggestions
+    steps = defects(operations.proof)
+    (feature,) = defects(features.proof)
+    assert len(steps) == 3 and all("粗磨" in step.requirement for step in steps)
+    assert "外径" in feature.requirement and "10±0.1" in feature.requirement
+    assert {(s.file_version_id, s.locator.cell) for point in steps for s in point.sources if s.file_version_id != p.name} == {("flow", "A3"), ("risk", "A3"), ("notes", "A3")}
+    assert {s.locator.cell for s in feature.sources if s.file_version_id == "notes"} >= {"A6", "B6", "E6"}
+    for point in [*steps, feature]:
+        locations = [s.locator for s in point.sources if s.file_version_id == p.name]
+        if pdf:
+            cols = (1, 3, 4) if point is feature else (1,)
+            assert {(loc.page, loc.row, loc.column) for loc in locations} >= {(page, 3, col) for page in (1, 2) for col in cols}
+        else:
+            assert {loc.sheet for loc in locations} == {"供应商控制计划"}
+            assert {getattr(loc, "cell", None) or loc.start for loc in locations} >= ({"A3", "C3", "D3"} if point is feature else {"A3"})
+
+
+@pytest.mark.parametrize(("operation", "feature", "statuses"), [("粗磨", "孔径", ("PASS", "NG")), ("精磨", "外径", ("NG", "PASS")), ("粗磨", "外径", ("PASS", "PASS"))])
+def test_each_coverage_check_is_independent(tmp_path, grinding, operation, feature, statuses):
+    p = plan(tmp_path, PART, ("工序名称 ／ 操作描述", "评价 / 测量技术", "产品特性", "规格 ／ 描述", "特殊特性"), (operation, "量规", feature, "Φ10±0.1", "B"))
+    assert (cp.clause_7(p, grinding).status, cp.clause_8(p, grinding).status) == statuses
+
+
+def test_first_page_with_wrapped_heading_may_be_the_only_match(tmp_path, grinding):
+    header = ("工序名称\n／操作描述", MEASURE, "产品特性", "规格/描述", "特殊特性")
+    page1 = PART, header, ("粗磨", "量规", "外径", "Φ10±0.1", "B")
+    page2 = PART, (OP, *header[1:]), ("精磨", "量规", "内径", "13±0.2", "B")
+    p = _pdf_plan(tmp_path / "delta.pdf", [page1, page2])
+    for clause in (cp.clause_7, cp.clause_8):
+        result = clause(p, grinding)
+        assert result.status == "PASS", result.suggestions
+
+
+def test_a_pdf_picture_in_the_characteristic_column_prevents_proving_absence(tmp_path, grinding):
+    import fitz
+
+    header = ("工序名称 / 操作描述", MEASURE, "产品特性", "规格/描述", "特殊特性")
+    rows = PART, header, ("粗磨", "量规", "", "Φ10±0.1", "B")
+    p = _pdf_plan(tmp_path / "delta.pdf", [rows])
+    with fitz.open(p) as doc:
+        doc[0].draw_circle((340, 140), 10)
+        doc.saveIncr()
+    result = cp.clause_8(p, grinding)
+    assert result.status == "UNABLE" and not defects(result.proof), result.suggestions
+
+
+def test_merged_operation_heading_is_one_candidate(tmp_path, grinding):
+    p = plan(tmp_path, PART, ("工序名称 ／ 操作描述", None, MEASURE), ("粗磨", None, "量规"))
+    book = load_workbook(p)
+    book.active.merge_cells("A2:B2")
+    book.save(p)
+    book.close()
+    result = cp.clause_7(p, grinding)
+    assert result.status == "PASS", result.suggestions
+
+
+@pytest.mark.parametrize(("heading", "extra"), [("历史工序名称 / 操作描述", "工序备注"), ("工序名称 / 操作描述示例", "工序备注"), ("工序名称 ／ 操作描述", OP)])
+def test_unrelated_or_ambiguous_operation_columns_do_not_establish_coverage(tmp_path, grinding, heading, extra):
+    p = plan(tmp_path, PART, (heading, MEASURE, extra), ("粗磨", "量规", "精磨"))
+    for clause in (cp.clause_7, cp.clause_8):
+        result = clause(p, grinding)
+        assert result.status == "UNABLE" and not defects(result.proof), result.suggestions
+
+
+def test_plan_header_layout_does_not_relax_part_identity(tmp_path, grinding):
+    p = plan(tmp_path, ("零件号", "Zb-28"), ("工序名称 ／ 操作描述", MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "Φ10±0.1", "B"))
+    for clause in (cp.clause_7, cp.clause_8):
+        result = clause(p, grinding)
+        assert result.status == "NG", result.suggestions
+        conflicts = defects(result.proof)
+        assert len(conflicts) == 3
+        assert all(isinstance(point, ConflictDefect) and (point.left_value, point.right_value) == ("Zb-28", "Zb-27") for point in conflicts)
 
 
 @pytest.mark.parametrize(("op", "expected"), [("粗磨", "PASS"), ("非粗磨，仅精磨", "NG")])

@@ -30,6 +30,7 @@ from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import ModelObservation, NormalizedBox, PdfPage
 from audit.tools.batch import original_name, unidentified_files, version_of
 from audit.tools.compare import compact
+from audit.tools.label_binding import bind_label
 from audit.tools.read import evidence_source
 from audit.tools.scan_transcription import TRANSCRIBED
 from audit.tools.visual import read_visual_fields
@@ -193,11 +194,20 @@ def sign_key(text: str, prefix: str = "") -> str:
 
 def signer_label(text: str, names: tuple[str, ...]) -> str | None:
     """A sign-off label cell: the name alone, optionally with 人/者 and English, never a sentence that mentions it."""
-    bare = sign_key(text)
+    bare = sign_key(text.partition(":")[0])
     for name in names:
         if bare in {compact(name), compact(name) + "人", compact(name) + "者"}:
             return name
     return None
+
+
+def _signer_candidate(value: object) -> bool:
+    """Only exclude clear non-signers here. A candidate still needs confirmation on the original."""
+    text = compact(value)
+    if not text or placeholder(text) or text in {"姓名", "签名", "签字"} or re.fullmatch(r"(?:待|未)会?签[字名]?", text):
+        return False
+    role = text.removeprefix("uaes").removesuffix("签字").removesuffix("工程师")
+    return role not in {"", "ne", "sqd", "sqe", "sqd/sqe", "供应商负责"}
 
 
 def revision_head(texts: Iterable[str]) -> bool:
@@ -1045,16 +1055,17 @@ class MaterialList:
             return []
         return sheet.scan_non_empty(row_min=first, row_max=last, col_min=1, col_max=columns)
 
-    def sign_line(self, ctx: RuleContext, sheet: Sheet, label: Any, pictures: Any) -> tuple[bool, tuple[int, int]]:
-        """Whether anything is written or drawn right of a sign-off label, and the rows of its line."""
-        _height, width = sheet_extent(sheet)
-        merged = ctx.ops.get_detailed_merge_info(sheet.ws, label.row_index, label.col_index)
+    def sign_line(self, sheet: Sheet, label: Any, pictures: Any, right: int, *, printed_role: str | None = None) -> tuple[bool, tuple[int, int]]:
+        """Locate possible signing marks without claiming that any of them is a signature."""
+        merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, label.row_index, label.col_index)
         rows = (merged.min_row, merged.max_row) if merged else (label.row_index, label.row_index)
         start = (merged.max_col if merged else label.col_index) + 1
-        written = any(sheet.cell(row, column).has_data() for row in range(rows[0], rows[1] + 1) for column in range(start, width + 1))
-        if written or pictures is None:
+        if pictures is None or covers(pictures, rows, (label.col_index, right)):
             return True, rows
-        return covers(pictures, rows, (start, width)), rows
+        if printed_role and (binding := bind_label(label.value(), (printed_role, printed_role.removesuffix("签字")))) and _signer_candidate(binding.inline):
+            return True, rows
+        cells = (sheet.cell(row, column) for row in range(rows[0], rows[1] + 1) for column in range(start, right + 1))
+        return any(_signer_candidate(cell.value()) for cell in cells), rows
 
     def identity_fields(self, ctx: RuleContext, item: Any) -> list[dict]:
         """A PDF drawing's identity from its own title block; a workbook's from its cells.

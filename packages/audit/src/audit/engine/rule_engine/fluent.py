@@ -403,11 +403,12 @@ class Section:
             )
 
         def _anchor_filled(row_index: int, anchor: ResolvedColumn) -> bool:
-            cell = _remember_cell(self.ctx, self.resolved.ws, _anchored_cell(self.ctx, self.resolved.ws, row_index, anchor.header_col), allow_unresolved=allow_unresolved_anchors)
-            if getattr(cell, "data_type", None) == "e":
-                return True  # Unread is not blank: the caller can inspect the row via Row.observation.
             spec = self.ctx.resource.columns[anchor.column_name]
-            return _value_is_non_empty(cell.value, spec, self.ctx.resource.tokens)
+            for col in anchor.band:
+                cell = _remember_cell(self.ctx, self.resolved.ws, _anchored_cell(self.ctx, self.resolved.ws, row_index, col), allow_unresolved=allow_unresolved_anchors)
+                if getattr(cell, "data_type", None) == "e" or _value_is_non_empty(cell.value, spec, self.ctx.resource.tokens):
+                    return True  # Unread is not blank.
+            return False
 
         section_spec = self.ctx.resource.sections[self.resolved.section_name]
         anchor_col = next((columns[name] for name in section_spec.row_anchors if name in columns), None)

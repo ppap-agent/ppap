@@ -10,7 +10,16 @@ from typing import Any, Literal
 
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.engine.checkers.dimension_measurement_policy import classify_quality_standard, comparable_unit, contains_strict_ok_token, in_unit, is_strict_ok_text, measurement_quantities, quantity_unit
+from audit.engine.checkers.dimension_measurement_policy import (
+    classify_quality_standard,
+    comparable_unit,
+    contains_strict_ok_token,
+    in_unit,
+    is_strict_ok_text,
+    measurement_quantities,
+    quantity_unit,
+    unit_key,
+)
 from audit.kernel.measurement_proofs import SampleRow
 from audit.models import EvidenceSource, PdfPage
 from audit.proofs import ClauseProof, ExplicitMethod, InSetExpect, InspectionRows, PointOutcome, QualitativeTools, ReadScope, TargetCheckpoint, Undetermined, Violated
@@ -155,7 +164,7 @@ class _Row:
         unit = self.read("单位", fields["单位"]) if "单位" in fields else None
         if "单位" in fields and unit is None:
             return False
-        row_unit = str(unit.raw if unit.raw is not None else "").strip().lower().replace("µ", "μ") if unit else ""
+        row_unit = unit_key(str(unit.raw if unit.raw is not None else "").strip()) if unit else ""
         before = len(self.outcomes)
         sources = (standard_read.source, *((unit.source,) if unit else ()))
         data_sources = tuple(cell.source for cell, _ in groups)

@@ -73,6 +73,11 @@ class ResolvedColumn:
     header_col: int
     data_start_row: int
     headers: tuple[tuple[int, str | None], ...] = ()
+    width: int = 1
+
+    @property
+    def band(self) -> range:
+        return range(self.header_col, self.header_col + self.width)
 
     def heading_for(self, row: int, first: int) -> tuple[int, str | None]:
         """The actual header governing this row (including on repeated form pages)."""
@@ -489,9 +494,11 @@ class RuleContext:
             )
             return None
 
-        if canonical_name in missing or canonical_name not in mapping:
+        if canonical_name in missing:
             self._raise_or_ignore(on_missing, f"缺少列[{canonical_name}]")
             return None
+        if canonical_name not in mapping:
+            self._fail(Decision.UNABLE, f"工作表“{section.ws.title}”的“{canonical_name}”表头对应多列，需核实所用列。")
 
         header_row, header_col = mapping[canonical_name]
         direction = self._resource.sections[section.section_name].direction
@@ -502,10 +509,12 @@ class RuleContext:
             header_col,
             direction=direction,
         )
+        merged = self._ops.get_detailed_merge_info(section.ws, header_row, header_col) if column_spec.merged_header_band else None
         return ResolvedColumn(
             column_name=canonical_name,
             header_col=header_col,
             data_start_row=data_start,
+            width=merged.max_col - header_col + 1 if merged else 1,
         )
 
     def _require_readable_field_search(self, block: ResolvedFieldBlock, canonical_name: str) -> None:
@@ -692,7 +701,7 @@ class RuleContext:
 
         section_spec = self._resource.sections[section.section_name]
         columns_in_section = {name: spec.aliases for name, spec in self._resource.columns.items() if spec.section_name == section.section_name}
-        mapping, missing = resolver.find_columns_near_header(
+        resolved = resolver.find_columns_near_header(
             self._ops,
             section.ws,
             header_row=section.header_row,
@@ -700,9 +709,10 @@ class RuleContext:
             band=section_spec.column_band,
             max_col=section_spec.header_search_max_col,
             compact_match=section_spec.header_compact_match,
+            require_unique=section_spec.require_unique_columns,
         )
-        self._column_cache[cache_key] = (mapping, missing)
-        return mapping, missing
+        self._column_cache[cache_key] = resolved
+        return resolved
 
     def _resolve_sheet_candidates(
         self,
@@ -805,7 +815,7 @@ class RuleContext:
             if header_row is not None:
                 if section_spec.sheet_identity_anchors:
                     identity_map = {anchor: self._resource.columns[anchor].aliases for anchor in section_spec.sheet_identity_anchors}
-                    _mapping, missing = resolver.find_columns_near_header(
+                    mapping, _ = resolver.find_columns_near_header(
                         self._ops,
                         ws,
                         header_row=header_row,
@@ -813,8 +823,9 @@ class RuleContext:
                         band=section_spec.column_band,
                         max_col=section_spec.header_search_max_col,
                         compact_match=section_spec.header_compact_match,
+                        require_unique=section_spec.require_unique_columns,
                     )
-                    if missing:
+                    if identity_map.keys() - mapping.keys():
                         continue
                 return True
         return False

@@ -637,20 +637,25 @@ def test_native_pdf_blank_pages_count_toward_the_metadata_excerpt(monkeypatch, b
     assert ("metadata_uses_excerpt" in result["notices"]) == (len(native) > budget)
 
 
-def _scan(title, *, watermark="", mixed=False, count=1):
+def _scan(title, *, watermark="", mixed=False, count=1, coverage=1.0):
     import fitz
 
     with fitz.open() as content, fitz.open() as result:
         original = content.new_page(width=400, height=300)
         original.insert_text((20, 42), title, fontname="china-s")
+        for y in range(60, 260, 30):
+            original.draw_line((20, y), (380, y))
+        for x in range(20, 381, 90):
+            original.draw_line((x, 60), (x, 240))
         png = original.get_pixmap().tobytes("png")
         if mixed:
             result.new_page().insert_text((20, 42), "Native cover")
         for _ in range(count):
             page = result.new_page(width=400, height=300)
-            page.insert_image(page.rect, stream=png)
+            margin = (1 - coverage**0.5) / 2
+            page.insert_image(fitz.Rect(400 * margin, 300 * margin, 400 * (1 - margin), 300 * (1 - margin)), stream=png)
             if watermark:
-                page.insert_text((40, 260), watermark)
+                page.insert_text((160, 155 if watermark == "COPY" else 290), watermark)
         return result.tobytes()
 
 
@@ -699,8 +704,29 @@ def test_scan_classification_routes_each_registered_type_to_its_own_rule(custome
         assert ("document_classification", "vision", 1) in calls
 
 
+@pytest.mark.parametrize("coverage", [0.49, 0.50, 1.0])
+@pytest.mark.parametrize("mark", ["Page 1", "COPY"])
+@pytest.mark.parametrize("filename", ["input.pdf", "保证书.pdf"])
+def test_scan_body_reaches_classification_despite_page_furniture(coverage, mark, filename):
+    from worker.intake import validate_file
+
+    content = _scan("控制计划", watermark=mark, coverage=coverage)
+    rules = [item for key, _kind, item in _supported_rules() if key == "UAES" and item["id"] in {"U08", "U17"}]
+    assert validate_file(filename, content)["state"] == "valid"
+    previews = []
+
+    def observe(operation, **request):
+        if operation == "document_classification":
+            previews.extend(request["images"])
+        return MetadataAI({}, "控制计划")(operation, **request)
+
+    result = analyze_file(filename, content, rules, ai=observe, customer_preference="UAES")
+    assert len(previews) == 1
+    assert (result["matching_status"], result["matched_rule_id"], result["document_type"]) == ("matched", "U08", "控制计划")
+
+
 def test_a_mixed_scan_uses_the_images_alongside_native_text_and_requires_confirmation_when_uncertain():
-    content = _scan("控制计划", watermark="Page 5", mixed=True, count=9)
+    content = _scan("控制计划", watermark="Page 5", mixed=True, count=9, coverage=0.49)
     rules = [rule("plan", ["UAES"], "控制计划", rule_profile="v4")]
     calls = []
 

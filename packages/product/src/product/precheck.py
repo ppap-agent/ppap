@@ -14,6 +14,7 @@ from typing import Any, Callable, Mapping
 import pymupdf
 from audit.fast_precheck import IMAGE_SUFFIXES, PrecheckInput, TargetFastPrecheck, precheck_type_code, resolve_precheck_entry, run_zero_model_precheck
 from documents.excel import ExcelLoader
+from documents.files.text_rows import page_scanned
 
 OUTLINE_VERSION = "clause-precheck v1"
 
@@ -22,7 +23,7 @@ CODES = {
     "B02": "多版本并存且无唯一有效件",
     "B03": "对象身份不可归属",
     "READ": "原件文字读取提示",
-    "SCAN": "局部或全文无文字层",
+    "SCAN": "扫描页正文待核实",
 }
 RECOGNITION_FAILED = "有文件识别失败，请核对后重新识别"
 IDENTITY_GAPS = {
@@ -160,7 +161,7 @@ def _scanned_pages(row: dict, read: Callable[[dict], bytes] | None) -> tuple[lis
         with pymupdf.open(stream=read(row), filetype="pdf") as pdf:
             if pdf.needs_pass or not pdf.page_count:
                 return [], False
-            scanned = [index for index, page in enumerate(pdf, 1) if not page.get_text().strip()]
+            scanned = [index for index, page in enumerate(pdf, 1) if page_scanned(page)]
             return scanned, len(scanned) == pdf.page_count
     except Exception:  # noqa: BLE001 - an unreadable file cannot establish that pages are scans
         return [], False
@@ -273,8 +274,8 @@ def precheck_task(task: dict[str, Any], content: Mapping[str, TargetFastPrecheck
             continue
         if scanned:
             pages = _page_ranges(scanned)
-            problem = f"第 {pages} 页没有文字层，预检未读取这些页的内容。"
-            findings.append(_finding("SCAN", "warn", row, problem, f"第 {pages} 页无文字层", "请提供带文字层的 PDF 或可编辑的原件。", "提交方", f"第 {pages} 页"))
+            problem = f"第 {pages} 页的正文未能从文字层完整读取，需在正式审核时核实。"
+            findings.append(_finding("SCAN", "warn", row, problem, f"第 {pages} 页正文待核实", "可提供带完整文字层的 PDF 或可编辑的原件。", "提交方", f"第 {pages} 页"))
         elif read_gap := next((READ_GAPS[gap] for gap in gaps if gap in READ_GAPS), None):
             problem = read_gap + "，正式审核需进一步核实。"
             action = "如为扫描件，请提供可编辑的原始文件（Excel / Word）或文字版 PDF。"

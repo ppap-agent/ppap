@@ -205,14 +205,16 @@ def test_scanned_pages_are_file_warnings_and_full_scans_are_also_image_files():
         document = pymupdf.open()
         for text in texts:
             page = document.new_page()
-            if text:
+            if text and not text.startswith("Page "):
                 page.insert_text((72, 72), text)
             else:
                 pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), False)
-                page.insert_image(page.rect, pixmap=pixmap)
+                page.insert_image(pymupdf.Rect(90, 126, 507, 715), pixmap=pixmap, keep_proportion=False)
+                if text:
+                    page.insert_text((72, 820), text)
         return document.tobytes()
 
-    originals = {"msa": pdf("", "", "Part 527", "R&R"), "scan": pdf("", "")}
+    originals = {"msa": pdf("", "Page 2", "Part 527", "R&R"), "scan": pdf("", "")}
     rows = [file("msa", "574-527-MSA.pdf", doc_type="测量系统分析评价"), file("scan", "扫描.pdf", doc_type="测量系统分析评价", part_number="P2")]
     result = precheck_task({"customer_preference": "UAES", "files": rows}, read=lambda row: originals[row["file"]["id"]])
     scanned = [item for item in result["warnings"] if item["code"] == "SCAN"]

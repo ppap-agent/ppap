@@ -448,6 +448,56 @@ def test_native_illustration_and_numbered_scan_strips_are_distinct(tmp_path):
     assert scanned_pages(tmp_path / "mixed.pdf") == [2]
 
 
+@pytest.mark.parametrize("scale", [0.7, 0.5**0.5])
+def test_native_caption_outside_a_picture_is_not_a_scan_watermark(tmp_path, scale):
+    path = tmp_path / "illustration.pdf"
+    with fitz.open() as pdf, fitz.open() as original:
+        page = original.new_page(width=600, height=800)
+        page.draw_rect((50, 50, 250, 250))
+        picture = page.get_pixmap().tobytes("png")
+        for label, y in [("Figure 1 - Fixture", 710), ("COPY", 400), ("Page 3", 710)]:
+            page = pdf.new_page(width=600, height=800)
+            page.insert_image((300 * (1 - scale), 400 * (1 - scale), 300 * (1 + scale), 400 * (1 + scale)), stream=picture)
+            page.insert_text((200, y), label)
+        pdf.save(path)
+    assert scanned_pages(path) == [2, 3]
+
+
+@pytest.mark.parametrize("reading", ["agreed", "unreadable", "page_number_only"])
+def test_numbered_control_plan_requires_the_scanned_body_on_the_original_page(tmp_path, reading, frozen_uaes_proofs):
+    from audit.checkers.uaes.U08 import checker
+    from audit.models import PdfPage
+
+    source, output = tmp_path / "plan.pdf", tmp_path / "copy.pdf"
+    table = {"title": None, "columns": ["工序名称/操作描述", "评价/测量技术", "设备/工装"], "rows": [["自动清洗", "目检", "清洗机"]]}
+    with fitz.open() as pdf, fitz.open() as original:
+        page = original.new_page(width=600, height=400)
+        page.insert_text((60, 40), "控制计划", fontname="china-s")
+        for y, row in enumerate([table["columns"], *table["rows"]]):
+            for x, value in enumerate(row):
+                page.draw_rect((x * 190 + 10, y * 50 + 100, x * 190 + 200, y * 50 + 150))
+                page.insert_text((x * 190 + 15, y * 50 + 127), value, fontname="china-s")
+        target = pdf.new_page(width=600, height=400)
+        target.insert_image((90, 60, 510, 340), stream=page.get_pixmap().tobytes("png"))
+        target.insert_text((300, 388), "Page 1")
+        pdf.save(source)
+    first = {"title": "控制计划", "header": [], "tables": [table]}
+    second = copy.deepcopy(first)
+    if reading == "unreadable":
+        second["tables"][0]["rows"][0][2] = None
+    elif reading == "page_number_only":
+        first = second = {"title": "Page 1", "header": [], "tables": []}
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={150: first, 200: second}))
+    runtime = SimpleNamespace(readable_pdf=lambda _: (str(output if manifest.pages else source), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto)
+    with bind_runtime(runtime):
+        proof = checker.clause_1(source).proof
+    if reading == "agreed":
+        assert proof.status == "PASS"
+        assert any(site.kind == "visual" and site.locator == PdfPage(page=1) and "清洗机" in site.excerpt for site in proof.cited_sources())
+    else:
+        assert proof.status == "UNABLE" and "第1页" in proof.derive_reason()
+
+
 def test_watermark_over_rotated_scan_still_requires_transcription(tmp_path):
     path = scanned_pdf(tmp_path / "source.pdf")
     with fitz.open(path) as source:

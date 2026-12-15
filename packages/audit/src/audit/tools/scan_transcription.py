@@ -1,6 +1,6 @@
 """A readable copy of a PDF whose scanned table pages the platform vision model has transcribed.
 
-A page without a text layer is turned upright, read twice at two resolutions, and the two readings are compared cell
+A scanned page is turned upright, read twice at two resolutions, and the two readings are compared cell
 by cell. The copy replaces each transcribed page, at its own page number, with a vector page that draws the tables
 and writes their text, so table conversion and text readers read it like a native page. A cell the two readings
 disagree on (or either could not make out) is written ``〔看不清〕``. A page that cannot be transcribed stays the
@@ -485,7 +485,7 @@ def _draw(original: fitz.Rect, page: _Page, landscape: bool) -> fitz.Document:
 def transcribe_scanned_pages(source: Path, output: Path, *, pages: Sequence[int] | None = None, read: Read | None = None, workers: int = WORKERS) -> Manifest:
     """Write `output`, the readable copy of `source`, when at least one scanned page could be transcribed.
 
-    `pages` defaults to the pages without a text layer. Each model reading runs on the bounded pool; PyMuPDF stays
+    `pages` defaults to the same scans selected for classification. Each reading runs on the bounded pool; PyMuPDF stays
     on this thread. A page whose reading fails, disagrees on its orientation or its table shape keeps its scan.
     """
     from documents.files.text_rows import page_scanned
@@ -514,6 +514,14 @@ def _draw_scans(document: fitz.Document, output: Path, readings: dict[int, ScanP
     for number, pair in sorted(readings.items()):
         page, unreadable = compare(*pair.readings)
         try:
+            # Repeating the native page number or watermark tells us nothing about
+            # the image. Keep the original scan in both execution and host replay.
+            if not page.tables:
+                native = compact(document[number - 1].get_text())
+                fields = (page.title, *(value for field in page.header for value in field))
+                if native and all(value == UNREADABLE or compact(value) in native for value in fields):
+                    failed[number] = "no_scan_text"
+                    continue
             drawn = _draw(document[number - 1].rect, page, pair.rotation in (90, 270))
         except Exception:
             failed[number] = "draw_failed"

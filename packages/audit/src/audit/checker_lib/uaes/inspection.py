@@ -22,15 +22,17 @@ from audit.checker_lib.uaes.resources.inspection import CUSTOMER_MARKERS, OK_VAL
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell_text, filled_cells, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import picture_png
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.engine.checkers.dimension_measurement_policy import comparable_unit, comparison_range, in_unit, normalize_comparisons, quantity_unit
+from audit.engine.checkers.dimension_measurement_policy import comparable_unit, comparison_range, in_unit, normalize_comparisons, quantity_unit, unit_key
 from audit.engine.rule_engine import Sheet, Table
-from audit.engine.rule_engine.context import unable
+from audit.engine.rule_engine.context import ResolvedColumn, unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import ExcelRange, ModelObservation
 from audit.proofs import NumericInterval
+from audit.tools.audit_ir import Read
 from audit.tools.batch import version_of
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source
+from audit.tools.row_fields import split_unit_header
 from audit.tools.visual import transcribe, visual_frame
 
 _NUMBER = r"[-+]?\d+(?:\.\d+)?"
@@ -43,6 +45,7 @@ def unfilled(value: Any) -> bool:
 
 _DATUM = r"[丨|]?\s*[A-Z](?:[\s\-丨|]*[A-Z])*"
 _ZONE = re.compile(rf"(?P<symbol>//|[◎⊥○⌖∥⌒⌓↗⏥⌯▱])?\s*[ΦφØø]?\s*(?P<limit>{_NUMBER})\s*(?P<datum>{_DATUM})?")
+_ROUGHNESS = re.compile(rf"(?i:R[az]\s*max)\s*({_NUMBER})\s*(?:{_DATUM})?")
 
 
 def numeric_text(value: Any) -> str:
@@ -50,7 +53,7 @@ def numeric_text(value: Any) -> str:
     return normalize_comparisons(text)
 
 
-def _closed(lower: Decimal, upper: Decimal, unit: str = "原值") -> NumericInterval | None:
+def _closed(lower: Decimal, upper: Decimal, unit: str) -> NumericInterval | None:
     return NumericInterval(unit=unit, lower=lower, upper=upper) if lower <= upper else None
 
 
@@ -58,59 +61,71 @@ def _closed(lower: Decimal, upper: Decimal, unit: str = "原值") -> NumericInte
 _PROPERTY = re.compile(r"^(?:[A-Z][a-z]?|[一-龥]+(?:[力度率]|\s*\([A-Za-z]+\d*(?:\.\d+)?\)))\s*(?=[<≤>≥])")
 
 
-def limits(requirement: Any) -> NumericInterval | None:
+def _field_unit(written: str, heading: str) -> str | None:
+    """A heading and an inline unit on the same field must agree in scale."""
+    unit, error = comparable_unit(written, heading, set())
+    if error or (heading and in_unit(Decimal(1), heading, unit) != 1):
+        return None
+    return unit
+
+
+@dataclass(frozen=True)
+class Nominal:
+    """A value without stated tolerance cannot establish an out-of-range measurement."""
+
+    value: Decimal
+    unit: str
+
+
+def limits(requirement: Any, heading: str = "") -> NumericInterval | Nominal | None:
     """Read the whole requirement in its written unit, without borrowing an adjacent standard."""
-    if not isinstance(requirement, str):
+    if type(requirement) not in (int, float, str):
         return None
     text = numeric_text(requirement).strip()
-    if re.search("[<≤>≥]", text):
-        expr, unit = quantity_unit(text)
-        if comparable_unit(unit, "", set())[1]:
-            return None
-        expr = re.sub(r"^(?:要求|requirement)\s*:?\s*", "", expr, flags=re.I)
+    # A trailing chamfer angle is not the unit of the length tolerance.
+    text = re.sub(r"\s*\*\s*\d+(?:\.\d+)?\s*°\s*$", "", text).strip()
+    body, written = quantity_unit(text)
+    # A single capital letter after a geometric tolerance may identify a datum.
+    if written and written not in {"mm", "μm", "um", "毫米", "微米"} and (_ZONE.fullmatch(text) or _ROUGHNESS.fullmatch(text)):
+        body, written = text, ""
+    unit = _field_unit(written, heading)
+    if unit is None:
+        return None
+    if re.search("[<≤>≥]", body):
+        expr = re.sub(r"^(?:要求|requirement)\s*:?\s*", "", body, flags=re.I)
         if unit:
             expr = _PROPERTY.sub("", expr)
         return comparison_range(expr, unit or "原值")
-    body, unit = quantity_unit(text)
     match = re.fullmatch(rf"(?:[A-Z][a-z]?|其他)?\s*\(\s*({_NUMBER})\s*[-~～]\s*({_NUMBER})\s*\)", body)
-    if match and not comparable_unit(unit, "", set())[1]:
+    if match:
         low, high = map(Decimal, match.groups())
-        return NumericInterval(unit=unit or "原值", lower=low, upper=high) if low <= high else None
-    # A zone needs a geometric symbol or datum letters. A single capital M can be a datum.
-    if unit not in {"mm", "μm", "um", "毫米", "微米"}:
-        body, unit = text, ""
+        return _closed(low, high, unit or "原值")
+    unit = unit or "原值"
     match = _ZONE.fullmatch(body)
     if match and (match["symbol"] or match["datum"]):
-        return _closed(Decimal(0), Decimal(match["limit"]), unit or "原值")
-    match = re.fullmatch(rf"(?i:R[az]\s*max)\s*({_NUMBER})\s*(?:{_DATUM})?", body)
+        return _closed(Decimal(0), Decimal(match["limit"]), unit)
+    match = _ROUGHNESS.fullmatch(body)
     if match:
-        return _closed(Decimal(0), Decimal(match.group(1)), unit or "原值")
-    body = re.sub(r"^\*?\s*(?:\d+\s*[*xX×]\s*)?[ΦφØøR]?\s*", "", text)
-    body = re.sub(r"\s*\*\s*\d+(?:\.\d+)?\s*°\s*$", "", body).strip()
+        return _closed(Decimal(0), Decimal(match.group(1)), unit)
+    if nominal_value := re.fullmatch(rf"[ΦφØøR]?\s*({_NUMBER})", body):
+        return Nominal(Decimal(nominal_value[1]), unit)
+    body = re.sub(r"^\*?\s*(?:\d+\s*[*xX×]\s*)?[ΦφØøR]?\s*", "", body)
     match = re.fullmatch(rf"({_NUMBER})\s*±\s*({_NUMBER})", body)
     if match:
         nominal, tolerance = Decimal(match.group(1)), abs(Decimal(match.group(2)))
-        return _closed(nominal - tolerance, nominal + tolerance)
+        return _closed(nominal - tolerance, nominal + tolerance, unit)
     match = re.fullmatch(rf"(\d+(?:\.\d+)?)\s*({_NUMBER})\s*/\s*({_NUMBER})", body)
     if match:
         nominal, first, second = (Decimal(item) for item in match.groups())
-        return _closed(nominal + min(first, second), nominal + max(first, second))
+        return _closed(nominal + min(first, second), nominal + max(first, second), unit)
     match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*\+\s*(\d+(?:\.\d+)?)", body)
     if match:
         nominal, tolerance = Decimal(match.group(1)), Decimal(match.group(2))
-        return _closed(nominal, nominal + tolerance)
+        return _closed(nominal, nominal + tolerance, unit)
     return None
 
 
-def bare_nominal(requirement: Any) -> Decimal | None:
-    """A nominal written without any tolerance ("49.2", "40°", "6"): the report states no interval for it."""
-    if type(requirement) in (int, float):
-        return Decimal(str(requirement))
-    match = re.fullmatch(rf"[ΦφØøR]?\s*({_NUMBER})\s*°?", numeric_text(requirement).strip())
-    return Decimal(match[1]) if match else None
-
-
-def reading(value: Any, number_format: str, unit: str) -> NumericInterval | None:
+def reading(value: Any, number_format: str, unit: str, heading: str = "") -> NumericInterval | None:
     """An unqualified number uses the column's unit. Preserve the open end of a reported limit."""
     if isinstance(value, bool) or value is None:
         return None
@@ -125,9 +140,10 @@ def reading(value: Any, number_format: str, unit: str) -> NumericInterval | None
         if not match:
             return None
         sign, number = match[1] or "", Decimal(match[2])
-    if actual_unit and (not target or comparable_unit(target, "", {actual_unit})[1]):
+    source_unit = _field_unit(actual_unit, heading)
+    if source_unit is None or source_unit and (not target or comparable_unit(target, "", {source_unit})[1]):
         return None
-    number = in_unit(number, actual_unit, target)
+    number = in_unit(number, source_unit, target)
     if sign in ("≤", "<=", "<"):
         return NumericInterval(unit=unit, upper=number, upper_inclusive=sign != "<")
     if sign:
@@ -140,11 +156,21 @@ class Report:
     title: str
     sheet: Sheet
     rows: list
-    band: list[int]
+    band: range
     ok_column: int | None
     nok_column: int | None
     header: int
     evaluation_gap: str = ""
+    requirement_unit: Read[str] | None = None
+    sample_unit: Read[str] | None = None
+
+    def standard(self, requirement: Any) -> NumericInterval | Nominal | None:
+        return limits(requirement, self.requirement_unit.raw if self.requirement_unit else "")
+
+    def item_number(self, row) -> str:
+        column = f"{self.title}序号"
+        value = row.value(column) if column in row.columns else None
+        return "" if value is None else str(value).strip()
 
 
 class SignaturePicture(ModelObservation):
@@ -230,7 +256,7 @@ class InspectionReports:
     def readable(self, *, pictures: bool = False) -> None:
         """Stop at scanned pages. Tables read from the copy the vision model transcribed; `pictures` (signatures, seals) only from the original."""
         if unread := scanned_pages(str(self.doc.path) if pictures else self.tables.readable_path(self.doc)):
-            raise unable(f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。")
+            raise unable(f"原件第{'、'.join(map(str, unread))}页的扫描内容未能核实，需人工复核。")
 
     def reports(self, title: str) -> list[Report]:
         ctx = self.tables.scope
@@ -254,8 +280,6 @@ class InspectionReports:
             section = required_section(sheet, f"{title}区")
             header = section.resolved.header_row
             supplier = section.column(f"{title}供应商实测值")
-            merged = ctx.ops.get_detailed_merge_info(sheet.ws, header, supplier.header_col)
-            band = list(range(supplier.header_col, (merged.max_col if merged else supplier.header_col) + 1))
             evaluation = section.column(f"{title}评价")
             merged = ctx.ops.get_detailed_merge_info(sheet.ws, header, evaluation.header_col)
             ok_column = nok_column = None
@@ -271,9 +295,27 @@ class InspectionReports:
                     evaluation_gap = f"“{sheet.title}”Evaluation下未能定位OK与NOT OK两栏"
             else:
                 ok_column = evaluation.header_col
-            rows = list(section.rows(f"{title}序号", f"{title}要求"))
-            found.append(Report(title, sheet, rows, band, ok_column, nok_column, header, evaluation_gap))
+
+            rows = list(section.rows(f"{title}要求", f"{title}供应商实测值", optional=(f"{title}序号",)))
+            required = section.column(f"{title}要求")
+            required_unit = self.heading_unit(sheet, header, required)
+            sample_unit = self.heading_unit(sheet, header, supplier)
+            found.append(Report(title, sheet, rows, supplier.band, ok_column, nok_column, header, evaluation_gap, required_unit, sample_unit))
         return found
+
+    def heading_unit(self, sheet: Sheet, header: int, column: ResolvedColumn) -> Read[str] | None:
+        label = numeric_text(sheet.cell(header, column.header_col).value()).strip()
+        _, suffix = split_unit_header(label)
+        if not suffix:
+            # Only the suffix after the bound heading can supply a unit.
+            for alias in sheet.ctx.resource.columns[column.column_name].aliases:
+                if match := re.search(re.escape(alias.split("/")[-1]) + r"[\s/:]+\s*(.+)$", label):
+                    suffix = match[1]
+                    break
+        if not suffix:
+            return None
+        unit = unit_key(re.sub(r"^单位\s*:\s*", "", suffix.strip()).strip())
+        return Read(unit, self.tables.cite(sheet, header, column.header_col))
 
     def by_titles(self, titles: tuple[str, ...]) -> tuple[list[Report], list[str]]:
         ctx = self.tables.scope
@@ -476,6 +518,9 @@ class InspectionReports:
             for (top, left, bottom, right), data in pictures:
                 if not (top <= row <= bottom and left <= col <= right):
                     continue
+                if any(top <= other.row_index <= bottom and other.row_index != row for other in report.rows):
+                    state = "unknown"
+                    continue
                 if self.picture(data, report.sheet.title, (top, left, bottom, right)).handwritten_signature is True:
                     self.tables.reads.record({"kind": "xlsx_range", "sheet": report.sheet.title, "start": ref(top, left), "end": ref(bottom, right)}, "顾客工程师栏的签名", visual=True)
                     return "signed"
@@ -487,7 +532,7 @@ class InspectionReports:
         for cell in filled_cells(report.sheet, row_min=row, row_max=row):
             if cell.col_index in columns:
                 continue
-            if re.search(r"超差|超出公差|超公差|out\s+of\s+tolerance", cell_text(cell), re.I):
+            if re.search(rf"(?:^|[\s,，;；])(?:超差|超出公差|超公差|out\s+of\s+tolerance)(?:量|值)?\s*[:：]?\s*{_NUMBER}", cell_text(cell), re.I):
                 self.tables.cite(report.sheet, row, cell.col_index)
                 return True
         return False

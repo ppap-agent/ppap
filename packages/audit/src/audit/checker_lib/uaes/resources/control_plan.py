@@ -15,6 +15,7 @@ DOCUMENT = (
             sheet_name="控制计划",
             header_anchors=("工序名称", "评价测量技术"),
             header_hit=2,
+            require_unique_columns=True,
             row_anchors=("评价测量技术", "CP特殊特性", "CP规格公差", "CP产品特性", "CP过程特性"),
             row_anchor_match="any",
             # One evaluation cell merged over several characteristic rows (CPO-45 270-273) anchors each of them.

@@ -702,23 +702,34 @@ class PlanFacts(TableRead):
                 continue
             # Intervening unrelated cells are not part of a negative search.
             for col in sorted(set(cols)):
-                groups.setdefault((row.sheet, col, col), []).append(row.row)
+                groups.setdefault((row.sheet, col), []).append(row.row)
 
-        def window(sheet, start, left, end, right):
+        if self.doc.path.suffix.lower() == ".pdf":
+            # A converted column can cross pages. Only known cells in the original grid prove a text search.
+            cells = []
+            for (sheet, col), indexes in groups.items():
+                for r in indexes:
+                    source = cell_site(self, sheet, r, col)
+                    if source is None or (require_readable and not isinstance(source.locator, PdfCell)):
+                        return ()
+                    cells.append(source)
+            return tuple(dict.fromkeys(cells))
+
+        def window(sheet, start, end, col):
             if require_readable:
-                return sites(checked_text_range(self, sheet, start, left, end, right))
-            return self.window(sheet, start, left, end, right)
+                return sites(checked_text_range(self, sheet, start, col, end, col))
+            return self.window(sheet, start, col, end, col)
 
         areas = []
-        for (sheet, left, right), indexes in groups.items():
+        for (sheet, col), indexes in groups.items():
             ordered = sorted(set(indexes))
             start = previous = ordered[0]
             for index in ordered[1:]:
                 if index != previous + 1:
-                    areas.append(window(sheet, start, left, previous, right))
+                    areas.append(window(sheet, start, previous, col))
                     start = index
                 previous = index
-            areas.append(window(sheet, start, left, previous, right))
+            areas.append(window(sheet, start, previous, col))
         return tuple(src for area in areas for src in area) if all(areas) else ()
 
     def anchor(self, where: str) -> tuple[EvidenceSource, ...]:
@@ -736,7 +747,7 @@ class PlanFacts(TableRead):
         sheets = Table(ctx).find_sheets("控制计划") if ctx.workbook is not None else []
         if not sheets:
             if unread := self.unread_pages():
-                raise unable(f"原件第{'、'.join(map(str, unread))}页没有文字层，检查程序未能读取控制计划表格，需人工复核。")
+                raise unable(f"原件第{'、'.join(map(str, unread))}页的扫描内容未能读清，检查程序未能读取控制计划表格，需人工复核。")
             if self.doc.path.suffix.lower() == ".pdf" and self.scope.workbook is None:
                 raise unable("PDF原件未能转换出控制计划表格，检查程序未能读取，需人工复核。")
             raise unable("未能在原件中找到控制计划工作表（工序名称/操作描述与评价/测量技术表头），检查程序未能读取，需人工复核。")
