@@ -178,20 +178,8 @@ def test_a_record_needs_the_grant_and_a_forwarded_call():
 
 
 def test_target_scoped_gateway_paths_preserve_per_file_attribution_under_concurrency():
-    from product.model_calls import RoundCallLog
-
-    class MemoryStore:
-        def __init__(self):
-            self.items = {}
-
-        def put_exclusive(self, key, body, content_type):
-            self.items[key] = json.loads(body.decode()) if content_type == "application/json" else body
-
-    store = MemoryStore()
-    round_log = RoundCallLog(store, tenant_id=str(uuid4()), round_id=str(uuid4()), attempt=1)
-    # Simulate file-b progress arriving while file-a is still sending agent requests.
-    round_log.progress({"stage": "review", "target": "file-b"})
-    with gateway(round_log) as (base_url, token, _upstream):
+    log = Log()
+    with gateway(log) as (base_url, token, _upstream):
         port = int(base_url.split(":")[2].split("/")[0])
         for target_id in ("file-a", "file-b"):
             client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -203,9 +191,7 @@ def test_target_scoped_gateway_paths_preserve_per_file_attribution_under_concurr
                 resp.read()
             finally:
                 client.close()
-    round_log.close()
-    stored_records = [v for k, v in sorted(store.items.items()) if k.endswith(".json")]
-    assert [r["scope"] for r in stored_records] == [
+    assert [record["scope"] for record, _images, exchange in log.records if exchange] == [
         {"stage": "review", "target": "file-a"},
         {"stage": "review", "target": "file-b"},
     ]

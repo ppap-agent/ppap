@@ -185,3 +185,20 @@ def test_the_operator_command_lists_and_compares_rounds(monkeypatch, capsys):
     compared = json.loads(capsys.readouterr().out)
     assert compared["left"] == {"round_id": ROUND, "attempt": 1, "complete": True}
     assert [item["finding"] for item in compared["items"]] == ["两轮给模型的输入相同，模型的回答不同"]
+
+
+def test_exchange_record_scope_overrides_shared_progress_scope_under_concurrency():
+    objects = Objects()
+    calls = log(objects)
+    # Side-by-side target file-b reports progress while file-a's gateway request finishes.
+    calls.progress({"stage": "review", "target": "file-b"})
+    calls.begin()
+    calls.write({"kind": "responses", "purpose": "coding", "scope": {"stage": "review", "target": "file-a"}, "request": {"input": "a"}, "response": {"output": []}, "code": "ok"}, {}, exchange=True)
+    calls.begin()
+    calls.write({"kind": "responses", "purpose": "coding", "request": {"input": "b"}, "response": {"output": []}, "code": "ok"}, {}, exchange=True)
+    assert calls.close() == {"recorded": 2, "failed": 0, "missing": 0, "errors": []}
+    records, _ = read_records(objects, TENANT, ROUND)
+    assert [r["scope"] for r in records] == [
+        {"stage": "review", "target": "file-a"},
+        {"stage": "review", "target": "file-b"},
+    ]
