@@ -83,12 +83,12 @@ ITEMS: tuple[Item, ...] = (
     # Shown and changed per enterprise; in production no list admits nobody.
     Item(ALLOWLIST, "已开通的企业", "企业", "tenants"),
     Item("PPAP_FEISHU_NOTIFICATIONS_ENABLED", "飞书任务通知", "飞书", "bool"),
-    # Stored sealed with the plugin credentials, as versions before #430 read it; the back office shows it as it is.
+    # Stored sealed with the plugin credentials; the back office shows it as it is.
     Item("PPAP_MEEGO_PLUGIN_ID", "飞书项目插件 ID", "飞书", secret=True, api_only=True),
     Item("PPAP_MEEGO_PLUGIN_SECRET", "飞书项目插件密钥", "飞书", secret=True, api_only=True),
     Item("PPAP_MEEGO_PLUGINS", "其他飞书项目插件", "飞书", secret=True, api_only=True),
     Item("PPAP_MEEGO_EVENT_TOKENS", "飞书项目事件验签", "飞书", secret=True, api_only=True),
-    # A list of people, stored sealed as versions before #430 read it.
+    # A list of people, stored sealed.
     Item(CLAUSE_REVIEWERS, "条文审阅人", "人员", "people", secret=True, api_only=True),
     Item(OPERATORS, "运营人员", "人员", "operators"),
 )
@@ -147,10 +147,6 @@ RELEASE = frozenset(
         "LOG_LEVEL",
     }
 )
-# Kept only for versions before #430 that a rollback would run (deploy/tke/README.md, 回滚兼容项): the admission list
-# stays in the deployment, where the migration reads it; the static space registration stays in each revision, never
-# shown or used here and carried over unchanged by every change and revert.
-ROLLBACK_COMPAT = frozenset({ALLOWLIST, "PPAP_MEEGO_CONFIGURATION_INSTALLATIONS"})
 WHITELIST = "PPAP_TENANT_MODEL_ALLOWED_BASE_URLS"
 EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 # Taken shared by every acceptance that freezes an execution environment, and alone by a revision that switches it, so
@@ -304,7 +300,10 @@ def diff(before: Revision, values: Mapping[str, str], secrets: Mapping[str, Mapp
 
 def write(conn, before: Revision, values: dict[str, str], secrets: dict[str, dict[str, str]], *, author: tuple[str, str | None, str | None], reverted_to: int | None = None) -> Revision:
     """Store the next revision after `before`; another revision stored since `before` refuses it. An author without an
-    enterprise is a system author (`DEPLOYED_BY`)."""
+    enterprise is a system author (`DEPLOYED_BY`). A revision holds the configuration items only: a name outside them
+    that an earlier revision still carries is left out."""
+    values = {name: value for name, value in values.items() if name in BY_NAME}
+    secrets = {name: sealed for name, sealed in secrets.items() if name in BY_NAME}
     changes = diff(before, values, secrets)
     if not changes:
         raise ConfigError("config_unchanged")

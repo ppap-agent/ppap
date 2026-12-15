@@ -50,7 +50,21 @@ DEPLOYED = {
     "PPAP_DEEP_REVIEW_SECONDS": "700",
 }
 TENANT_KEY = "sk-tenant-" + "t" * 24  # pragma: allowlist secret
-PLAINTEXT = (TEXT_KEY, VISION_KEY, PLUGIN_SECRET, TENANT_KEY)
+OTHER_PLUGIN_SECRET = "other-plugin-secret-" + "o" * 16  # pragma: allowlist secret
+EVENT_TOKEN = "event-token-" + "e" * 20  # pragma: allowlist secret
+# Bootstrap values from the deployment's Secret.
+APP_SECRET = "feishu-app-secret-" + "f" * 16  # pragma: allowlist secret
+ENCRYPTION_KEY = base64.urlsafe_b64encode(hashlib.sha256(b"ops-tests").digest()).decode("ascii")
+# The rest of the deployment Secret's bootstrap values, but the database passwords the tests connect with; no word
+# in them that a page shows anyway.
+BOOTSTRAP_SECRETS = {
+    "PPAP_S3_ACCESS_KEY": "s3a-" + "a" * 24,  # pragma: allowlist secret
+    "PPAP_S3_SECRET_KEY": "s3s-" + "b" * 24,  # pragma: allowlist secret
+    "FEISHU_VERIFICATION_TOKEN": "fvt-" + "v" * 24,  # pragma: allowlist secret
+    "PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY": "usk-" + "u" * 24,  # pragma: allowlist secret
+    "PPAP_ONLYOFFICE_SECRET": "oos-" + "w" * 24,  # pragma: allowlist secret
+}
+PLAINTEXT = (TEXT_KEY, VISION_KEY, PLUGIN_SECRET, TENANT_KEY, OTHER_PLUGIN_SECRET, EVENT_TOKEN, APP_SECRET, ENCRYPTION_KEY, *BOOTSTRAP_SECRETS.values())
 REAL_CHECK = model_check.check
 
 
@@ -64,9 +78,10 @@ def ops(auth_store_factory, caplog):
     env.update(
         DEPLOYED,
         FEISHU_APP_ID=APP_ID,
-        FEISHU_APP_SECRET="secret",
+        FEISHU_APP_SECRET=APP_SECRET,
         PPAP_PLATFORM_OPERATORS="isolated-dev-a:ou_alice",
-        PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY=base64.urlsafe_b64encode(hashlib.sha256(b"ops-tests").digest()).decode("ascii"),
+        PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY=ENCRYPTION_KEY,
+        **BOOTSTRAP_SECRETS,
     )
     with patch.dict(os.environ, env, clear=True):
         settings = Settings()
@@ -103,16 +118,64 @@ def ops(auth_store_factory, caplog):
             yield client, sign_in, put, store, settings, runtime
 
 
-def _no_plaintext(*texts: str) -> None:
+def _derived(value: str) -> set[str]:
+    """What is derived from a secret's value: its digests and Base64 forms. The fingerprint (12 hex characters of the
+    SHA-256) is meant to show; any 16 characters in a row of these forms is not."""
+    raw = value.encode()
+    forms = [hashlib.sha256(raw).hexdigest(), hashlib.sha1(raw).hexdigest(), hashlib.md5(raw).hexdigest()]  # noqa: S324
+    forms += [base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode()]
+    return {form[i : i + 16] for form in forms for i in range(len(form) - 15)}
+
+
+def _no_plaintext(*texts: str, ciphertexts: tuple[str, ...] = ()) -> None:
+    """No secret value, no fragment of it (8 characters in a row that are no part of a value meant to show), and nothing
+    derived from it (`_derived`, and any 16 characters of its stored ciphertexts) in the texts."""
+    # Values meant to show: the deployment's other values and the enterprise model names these tests save.
+    shown = " ".join([value for value in DEPLOYED.values() if value not in PLAINTEXT] + ["tenant-text", "tenant-vision"])
+    fragments = {secret[i : i + 8] for secret in PLAINTEXT for i in range(len(secret) - 7)}
+    fragments = {fragment for fragment in fragments if fragment not in shown}
+    derived = set().union(*(_derived(secret) for secret in PLAINTEXT))
+    derived |= {sealed[i : i + 16] for sealed in ciphertexts for i in range(len(sealed) - 15)}
     for text in texts:
-        for secret in PLAINTEXT:
-            assert secret not in text
+        assert not [fragment for fragment in fragments if fragment in text]
+        assert not [form for form in derived if form in text]
+
+
+def _ciphertexts(settings) -> tuple[str, ...]:
+    """Every sealed secret the store keeps: configuration revisions and enterprises' own model keys."""
+    with connect(settings, "migrator") as conn:
+        sealed = [
+            value["ciphertext"]
+            for row in conn.execute("SELECT config_secrets, api_secrets FROM product.config_revisions").fetchall()
+            for column in row
+            for value in column.values()
+            if value.get("ciphertext")
+        ]
+        sealed += [row[0] for row in conn.execute("SELECT key_ciphertext FROM product.tenant_model_credentials").fetchall()]
+    return tuple(sealed)
 
 
 def _recorded(settings) -> str:
     """What the people's action records kept of the back office's writes."""
     with connect(settings, "migrator") as conn:
         return json.dumps([row[0] for row in conn.execute("SELECT params FROM product.actions WHERE route LIKE '/ops/%'").fetchall()])
+
+
+def test_no_back_office_read_shows_a_secret(ops, caplog):
+    """Every read of the back office, with every kind of secret set (model keys, the default and another plugin's
+    secrets and event token, an enterprise's own key, the deployment's bootstrap secrets), shows none of them, no
+    fragment and nothing derived from them (`_no_plaintext`)."""
+    client, sign_in, _, _, settings, _ = ops
+    sign_in("alice")
+    body = {"base_revision": client.get("/ops/config").json()["revision"]["id"], "plugin_id": "MII_OTHER", "secret": OTHER_PLUGIN_SECRET, "event_token": EVENT_TOKEN}
+    assert client.post("/ops/config/plugins", json={**body, "confirm_secrets": ["PPAP_MEEGO_PLUGINS", "PPAP_MEEGO_EVENT_TOKENS"]}).status_code == 200
+    assert _put_model(client, "isolated-dev-b", api_key=TENANT_KEY, confirm_key=True).status_code == 200
+    reads = ["/ops/config", "/ops/operators", "/ops/operators/candidates?q=a", "/ops/running", "/ops/tenant-models", "/ops/meego-spaces", "/ops/changes", "/ops/usage"]
+    for tenant in ("isolated-dev-a", "isolated-dev-b"):
+        reads += [f"/ops/tenants/{tenant}", f"/ops/tenants/{tenant}/entries", f"/ops/tenants/{tenant}/meego-candidates", f"/ops/usage/{tenant}"]
+    answers = [client.get(path) for path in reads]
+    assert [answer.status_code for answer in answers] == [200] * len(reads)
+    _no_plaintext(*(answer.text for answer in answers), caplog.text, _recorded(settings), ciphertexts=_ciphertexts(settings))
 
 
 def test_every_config_route_is_for_an_operators_own_web_sign_in(ops):
@@ -162,7 +225,7 @@ def test_every_config_route_is_for_an_operators_own_web_sign_in(ops):
 
 
 def test_the_first_revision_is_the_deployment_by_container_names_and_shows_no_secret(ops, caplog):
-    client, sign_in, _, _, _, runtime = ops
+    client, sign_in, _, _, settings, runtime = ops
     sign_in("alice")
     body = TypeAdapter(OpsConfig).validate_python(client.get("/ops/config").json())
     assert body["revision"] and body["revision"]["id"] == 1 and body["revision"]["imported"] and body["revision"]["author"] == "导入"
@@ -178,7 +241,7 @@ def test_the_first_revision_is_the_deployment_by_container_names_and_shows_no_se
     assert "PPAP_MCP_ENABLED" not in items and "PPAP_DEEP_REVIEW_SECONDS" not in items
     assert {row["name"] for row in body["bootstrap"]} == {name for name, _ in rc.BOOTSTRAP} and all(set(row) == {"name", "location"} for row in body["bootstrap"])
     assert body["intake"] == {"paused": False, "unfinished": 0}
-    _no_plaintext(client.get("/ops/config").text, client.get("/ops/changes").text, caplog.text)
+    _no_plaintext(client.get("/ops/config").text, client.get("/ops/changes").text, caplog.text, ciphertexts=_ciphertexts(settings))
     assert runtime.loaded == 1
 
 
@@ -753,7 +816,7 @@ def test_every_injected_name_is_classified():
             for container in doc["spec"]["template"]["spec"]["containers"]:
                 names |= {entry["name"] for entry in container.get("env", [])}
                 names |= set(data) if any("configMapRef" in source for source in container.get("envFrom", [])) else set()
-    classified = {item.name for item in rc.ITEMS} | {name for name, _ in rc.BOOTSTRAP} | rc.RELEASE | rc.ROLLBACK_COMPAT
+    classified = {item.name for item in rc.ITEMS} | {name for name, _ in rc.BOOTSTRAP} | rc.RELEASE
     assert names - classified == set()
 
 
@@ -852,7 +915,7 @@ def test_an_enterprise_model_is_set_used_changed_and_removed_with_a_record_of_ea
     recorded = {"base_url": OTHER, "models": after["models"], "efforts": after["efforts"], "fingerprint": rc.fingerprint(TENANT_KEY)}
     assert (history["changes"][0]["before"], history["changes"][0]["after"]) == (recorded, None)
     assert history["changes"][2]["before"] is None and history["changes"][1]["after"] == recorded
-    _no_plaintext(caplog.text, created.text, changed.text, deleted.text, client.get("/ops/tenant-models").text, _recorded(settings))
+    _no_plaintext(caplog.text, created.text, changed.text, deleted.text, client.get("/ops/tenant-models").text, _recorded(settings), ciphertexts=_ciphertexts(settings))
     assert rc.fingerprint(TENANT_KEY) in _recorded(settings)
     response = client.get("/receipts")
     _no_plaintext(response.text)

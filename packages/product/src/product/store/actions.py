@@ -16,7 +16,7 @@ from product.store.usage import task_charges
 
 MAX_PARAMS = 64 * 1024
 # Request fields that carry secrets (the back office's model keys and configuration secrets): kept as fingerprints.
-SECRET_FIELDS = frozenset({"api_key"})
+SECRET_FIELDS = frozenset({"api_key", "secret", "event_token"})
 SECRET_MAPS = frozenset({"secrets"})
 # The person's no to a proposal (#348): an action like any other, with the reason as its parameter.
 DECLINE_ROUTE = "/intents/{intent_id}/decline"

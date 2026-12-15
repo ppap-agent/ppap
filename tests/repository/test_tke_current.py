@@ -73,11 +73,10 @@ class TkeCurrentDeployTests(unittest.TestCase):
         self.assertEqual(list(_find(docs, "nodeSelector")), [])
         config = next(doc for doc in docs if doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == "ppap-current")
         self.assertEqual(config["metadata"]["namespace"], "ppap-test")
-        # Back-office items live in the configuration store (#390); the deployment never injects them, except what a
-        # rollback to a version before #430 reads (deploy/tke/README.md, 回滚兼容项).
-        from product.runtime_config import ITEMS, ROLLBACK_COMPAT
+        # Back-office items live in the configuration store (#390); the deployment never injects them.
+        from product.runtime_config import ITEMS
 
-        managed = {item.name for item in ITEMS} - ROLLBACK_COMPAT
+        managed = {item.name for item in ITEMS}
         self.assertEqual(set(config["data"]) & managed, set())
         injected = {entry["name"] for doc in docs for container in _containers(doc) for entry in container.get("env", [])}
         self.assertEqual(injected & managed, set())

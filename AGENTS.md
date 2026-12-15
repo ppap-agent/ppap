@@ -36,7 +36,6 @@ PPAP 审核供应商的质量文件，给出可核验的结论和可执行的整
 | 飞书项目插件的界面、点位或发布 | [插件开发说明](apps/meego-plugin/AGENTS.md)，机制见[插件说明](apps/meego-plugin/README.md) |
 | Web、视觉、接口生成 | [Web 开发说明](apps/web/README.md)；页面和交互改动按 `ronhuafeng-engineering:product-design-loop` 用真实构建产物验收 |
 | 改动会改变外部入口（飞书项目、飞书交付、MCP、部署后的网页）上用户看到的结果 | 开工前用 [live-story-review](https://github.com/ronhuafeng/skills-release/tree/main/catalog/engineering/live-story-review) 审该产品说明里的 Story，未到 `accepted` 不写代码；Story 写在各产品自己的说明里，现网验收的做法见[测试入口](tests/README.md#现网验收) |
-| 写或改现网验收脚本、校验器 | 写之前和去现网跑之前各用 [live-gate-review](https://github.com/ronhuafeng/skills-release/tree/main/catalog/engineering/live-gate-review) 审一次 |
 | 测试、配置、部署或迁移 | [测试入口](tests/README.md)、[本地环境](deploy/isolated-dev/README.md)、[发布 SOP](deploy/tke/README.md#发布-sop)、[数据库迁移](migrations/README.md) |
 
 ## 开发

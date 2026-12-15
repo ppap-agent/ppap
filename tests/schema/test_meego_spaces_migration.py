@@ -1,5 +1,5 @@
 """0117 carries the static Feishu Project space registration and the deployment's admission list into the database
-once, keeps what versions before it read, and changes nothing on later runs (#430, deploy/tke/README.md 回滚兼容项)."""
+once and changes nothing on later runs (#430); 0119 drops the old registration table."""
 
 from __future__ import annotations
 
@@ -62,7 +62,8 @@ def test_the_static_registration_and_admission_list_are_carried_over_once(schema
                 "SELECT row_to_json(r) FROM (SELECT id, config_values, config_secrets, api_secrets, changes, author_name, author_tenant_key FROM product.config_revisions WHERE id = 2) r",
             )
         )
-        # The list arrives in one migration revision; what versions before #430 read is kept as it was.
+        # The list arrives in one migration revision; the rest of the revision is as it was, and the old table is gone.
+        assert _sql(schema, database, "SELECT to_regclass('product.meego_installations') IS NULL") == "t"
         assert migrated["author_name"] == "上线迁移" and migrated["author_tenant_key"] is None
         assert migrated["config_values"] == {**values, "PPAP_CURRENT_TENANT_ALLOWLIST": "ent-1,ent-2"}
         assert (migrated["config_secrets"], migrated["api_secrets"]) == ({}, sealed)

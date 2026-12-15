@@ -24,8 +24,9 @@ from product.feishu import UserTokens
 from product.fixtures import APP_ID
 from product.identity import SESSION_COOKIE
 from product.meego import MeegoClient
-from product.settings import MeegoConfigurationInstallation, Settings
+from product.settings import Settings
 from product.store.meego import MeegoStore
+from psycopg.types.json import Jsonb
 from pydantic import TypeAdapter
 
 PLUGIN = "MII_TEST"
@@ -259,92 +260,44 @@ def test_before_closing_an_enterprise_its_page_counts_the_work_closing_would_end
     }
 
 
-def test_a_revert_keeps_what_only_a_rollback_reads(ops):
-    client, sign_in, put, _, settings, _ = ops
-    static = json.dumps({PLUGIN: [{"meego_tenant_key": MEEGO_TENANT, "project_key": "A", "ppap_tenant_key": "isolated-dev-b"}]})
-    with connect(settings, "migrator") as conn:
-        found = rc.current(conn)
-        assert found is not None
-        rc.write(
-            conn, found, {**found.values, "FEISHU_FREE_TRIAL_QUOTA_POINTS": "11000", "PPAP_MEEGO_CONFIGURATION_INSTALLATIONS": static}, found.secrets, author=("alice", "isolated-dev-a", "ou_alice")
-        )
-    sign_in("alice")
-    assert put({"FEISHU_FREE_TRIAL_QUOTA_POINTS": "12000"}).status_code == 200
-    assert _revision(settings).values["PPAP_MEEGO_CONFIGURATION_INSTALLATIONS"] == static
-    reverted = client.post("/ops/config/revert", json={"base_revision": _revision(settings).id, "target_revision": 1}).json()["revision"]
-    # Revision 1 has no static registration; the one kept for a rollback stays, and the change does not list it.
-    assert [change["name"] for change in reverted["changes"]] == ["FEISHU_FREE_TRIAL_QUOTA_POINTS"]
-    assert _revision(settings).values["PPAP_MEEGO_CONFIGURATION_INSTALLATIONS"] == static
-    assert "PPAP_MEEGO_CONFIGURATION_INSTALLATIONS" not in {item["name"] for item in client.get("/ops/config").json()["items"]}
-
-
-def _as_the_previous_version_reads(settings) -> dict:
-    """The current revision read the way the version before #430 reads it: each value, and each sealed secret as one whole
-    value from either column, with the static registration and the plugin maps parsed as that version parses them."""
-    found = _revision(settings)
-    key = rc.encryption_key(os.environ)
-    env = {**found.values, **{name: rc.unseal(key, name, sealed) for name, sealed in found.secrets.items()}}
-    static = {
-        plugin: sorted((space.project_key, space.meego_tenant_key, space.ppap_tenant_key, sorted(space.work_item_type_keys)) for space in spaces)
-        for plugin, spaces in TypeAdapter(dict[str, list[MeegoConfigurationInstallation]]).validate_json(env.get("PPAP_MEEGO_CONFIGURATION_INSTALLATIONS") or "{}").items()
-    }
-    return {
-        "static": static,
-        "plugin_id": env.get("PPAP_MEEGO_PLUGIN_ID"),
-        "plugin_secret": env.get("PPAP_MEEGO_PLUGIN_SECRET"),
-        "plugins": json.loads(env.get("PPAP_MEEGO_PLUGINS") or "{}"),
-        "event_tokens": json.loads(env.get("PPAP_MEEGO_EVENT_TOKENS") or "{}"),
-        "reviewers": env.get(rc.CLAUSE_REVIEWERS),
-    }
-
-
-def test_writes_keep_what_the_previous_version_reads(ops):
-    """O12: after this version changes plugin secrets (each plugin's, the default one's among them), event tokens, adds and
-    removes clause reviewers, changes a value and reverts, the version before #430 reads the static registration as
-    migrated and the plugin credentials and reviewers as now current."""
+def test_a_revision_holds_only_the_configuration_items(ops):
+    """A name outside the configuration list that an earlier revision carries (the static space registration, served
+    from the registration table since #430) is left out by the next change and by a revert to that revision."""
     client, sign_in, put, store, settings, _ = ops
     static = json.dumps({PLUGIN: [{"meego_tenant_key": MEEGO_TENANT, "project_key": "A", "ppap_tenant_key": "isolated-dev-b"}]})
     with connect(settings, "migrator") as conn:
         found = rc.current(conn)
         assert found is not None
-        rc.write(
-            conn, found, {**found.values, "FEISHU_FREE_TRIAL_QUOTA_POINTS": "11000", "PPAP_MEEGO_CONFIGURATION_INSTALLATIONS": static}, found.secrets, author=("alice", "isolated-dev-a", "ou_alice")
+        conn.execute(
+            "INSERT INTO product.config_revisions (id, config_values, config_secrets, api_secrets, changes, author_name, author_tenant_key, author_subject) "
+            "SELECT id + 1, config_values || %s, config_secrets, api_secrets, '[]', 'alice', 'isolated-dev-a', 'ou_alice' FROM product.config_revisions WHERE id = %s",
+            (Jsonb({"PPAP_MEEGO_CONFIGURATION_INSTALLATIONS": static}), found.id),
         )
-    migrated = _as_the_previous_version_reads(settings)["static"]
+    carrying = _revision(settings).id
     sign_in("alice")
-    # The static registration stays in the revision for a rollback; this version serves only the new table's spaces.
-    assert meego_spaces.registrations(store, PLUGIN) == [] and client.get("/ops/meego-spaces").json()["spaces"] == []
-    bob = store.principal_for_fixture("bob")
-    other_secret, other_token = "plugin-secret-" + "q" * 16, "event-token-" + "r" * 16  # pragma: allowlist secret
-    body = {"base_revision": _revision(settings).id, "plugin_id": "MII_OTHER", "secret": other_secret, "event_token": other_token}
-    assert client.post("/ops/config/plugins", json={**body, "confirm_secrets": ["PPAP_MEEGO_PLUGINS", "PPAP_MEEGO_EVENT_TOKENS"]}).status_code == 200
-    carol = store.principal_for_fixture("carol")
-    assert put(secrets={rc.CLAUSE_REVIEWERS: f"{bob.tenant_key}:{bob.subject},{carol.tenant_key}:{carol.subject}"}).status_code == 200
+    # It is never shown nor served.
+    assert "PPAP_MEEGO_CONFIGURATION_INSTALLATIONS" not in {item["name"] for item in client.get("/ops/config").json()["items"]}
+    assert meego_spaces.registrations(store, PLUGIN) == []
     assert put({"FEISHU_FREE_TRIAL_QUOTA_POINTS": "12000"}).status_code == 200
-    base = _revision(settings).id
-    assert client.post("/ops/config/revert", json={"base_revision": base, "target_revision": base - 1}).status_code == 200
-    # One plugin at a time, as the back office changes them: the default plugin's own secret.
-    new_default = "plugin-secret-new-" + "n" * 12  # pragma: allowlist secret
-    body = {"base_revision": _revision(settings).id, "plugin_id": PLUGIN, "secret": new_default}
-    asked = client.post("/ops/config/plugins", json=body).json()
-    assert asked["error"] == "secret_confirmation_required"
-    # Confirmed per plugin, the way the change log reads it.
-    assert [(part["plugin_id"], part["part"], part["after"]) for part in asked["plugins"]] == [(PLUGIN, "secret", rc.fingerprint(new_default))]
-    assert client.post("/ops/config/plugins", json={**body, "confirm_secrets": asked["names"]}).status_code == 200
-    assert put(secrets={rc.CLAUSE_REVIEWERS: f"{carol.tenant_key}:{carol.subject}"}).status_code == 200
-    read = _as_the_previous_version_reads(settings)
-    assert read == {
-        "static": migrated,
-        "plugin_id": PLUGIN,
-        "plugin_secret": new_default,
-        "plugins": {"MII_OTHER": other_secret},
-        "event_tokens": {PLUGIN: EVENT_TOKEN, "MII_OTHER": other_token},
-        "reviewers": f"{carol.tenant_key}:{carol.subject}",
+    changed = _revision(settings)
+    assert "PPAP_MEEGO_CONFIGURATION_INSTALLATIONS" not in changed.values
+    assert [change["name"] for change in changed.changes] == ["FEISHU_FREE_TRIAL_QUOTA_POINTS"]
+    reverted = client.post("/ops/config/revert", json={"base_revision": changed.id, "target_revision": carrying}).json()["revision"]
+    assert [change["name"] for change in reverted["changes"]] == ["FEISHU_FREE_TRIAL_QUOTA_POINTS"]
+    assert "PPAP_MEEGO_CONFIGURATION_INSTALLATIONS" not in _revision(settings).values
+
+
+def _stored_credentials(settings) -> dict:
+    """The plugin credentials as the current revision stores them, unsealed."""
+    found = _revision(settings)
+    key = rc.encryption_key(os.environ)
+    env = {name: rc.unseal(key, name, sealed) for name, sealed in found.secrets.items()}
+    return {
+        "plugin_id": env.get("PPAP_MEEGO_PLUGIN_ID"),
+        "plugin_secret": env.get("PPAP_MEEGO_PLUGIN_SECRET"),
+        "plugins": json.loads(env.get("PPAP_MEEGO_PLUGINS") or "{}"),
+        "event_tokens": json.loads(env.get("PPAP_MEEGO_EVENT_TOKENS") or "{}"),
     }
-    # The two sealed columns keep each item where the previous version looks for it.
-    with connect(settings, "migrator") as conn:
-        shared, api_only = conn.execute("SELECT config_secrets, api_secrets FROM product.config_revisions ORDER BY id DESC LIMIT 1").fetchone()
-    assert {"PPAP_MEEGO_PLUGINS", "PPAP_MEEGO_EVENT_TOKENS", rc.CLAUSE_REVIEWERS} <= set(api_only) and not {"PPAP_MEEGO_PLUGINS", rc.CLAUSE_REVIEWERS} & set(shared)
 
 
 def test_clause_reviewers_are_people_kept_in_the_back_office_and_plugins_show_by_their_id(ops):
@@ -362,7 +315,7 @@ def test_clause_reviewers_are_people_kept_in_the_back_office_and_plugins_show_by
     listed = TypeAdapter(OpsOperators).validate_python(client.get("/ops/operators").json())
     assert [(row["name"], row["fallback"]) for row in listed["reviewers"]] == [("bob", False)]
     assert client.get("/ops/operators/candidates", params={"q": "bo", "list": "reviewers"}).json()["people"] == []
-    # Stored as versions before #430 read it: sealed, and only where the API reads.
+    # Stored sealed, and only where the API reads.
     with connect(settings, "migrator") as conn:
         shared, api_only = conn.execute("SELECT config_secrets, api_secrets FROM product.config_revisions ORDER BY id DESC LIMIT 1").fetchone()
     assert rc.CLAUSE_REVIEWERS not in shared and rc.CLAUSE_REVIEWERS in api_only
@@ -400,7 +353,7 @@ def test_each_plugin_is_changed_alone_and_one_serving_spaces_is_kept(ops):
     assert not [item for item in changed if item.get("name") in ("PPAP_MEEGO_PLUGINS", "PPAP_MEEGO_EVENT_TOKENS")]
     new_default = "plugin-secret-new-" + "n" * 12  # pragma: allowlist secret
     assert change(plugin_id=PLUGIN, secret=new_default).status_code == 200
-    assert _as_the_previous_version_reads(settings)["plugin_secret"] == new_default
+    assert _stored_credentials(settings)["plugin_secret"] == new_default
     assert change(plugin_id=PLUGIN, remove=True).json() == {"error": "plugin_default_kept"}
     # Another plugin made the default: each keeps its own secret and event token (so no secret to confirm), and the
     # plugin items change only here.
@@ -409,7 +362,7 @@ def test_each_plugin_is_changed_alone_and_one_serving_spaces_is_kept(ops):
     plugins = {row["plugin_id"]: row for row in client.get("/ops/config").json()["plugins"]}
     assert plugins[other] == {"plugin_id": other, "default": True, "secret_fingerprint": rc.fingerprint(other_secret), "event_token_fingerprint": rc.fingerprint(other_token)}
     assert plugins[PLUGIN] == {"plugin_id": PLUGIN, "default": False, "secret_fingerprint": rc.fingerprint(new_default), "event_token_fingerprint": rc.fingerprint(EVENT_TOKEN)}
-    moved = _as_the_previous_version_reads(settings)
+    moved = _stored_credentials(settings)
     assert (moved["plugin_id"], moved["plugin_secret"], moved["plugins"]) == (other, other_secret, {PLUGIN: new_default})
     # Reverting past both: the plugin whose secret changes back is confirmed, the default moving back is no secret.
     base = client.get("/ops/config").json()["revision"]["id"]
@@ -428,7 +381,7 @@ def test_each_plugin_is_changed_alone_and_one_serving_spaces_is_kept(ops):
     with connect(settings, "migrator") as conn:
         conn.execute("UPDATE product.meego_spaces SET disabled_at = now(), disabled_by = 'operator' WHERE plugin_id = %s", (other,))
     assert change(plugin_id=other, remove=True).status_code == 200
-    previous = _as_the_previous_version_reads(settings)
+    previous = _stored_credentials(settings)
     assert previous["plugins"] == {} and previous["event_tokens"] == {PLUGIN: EVENT_TOKEN}
     assert other_secret not in client.get("/ops/changes").text
 
@@ -549,7 +502,7 @@ def test_an_operator_registers_a_space_found_through_whoever_opened_the_plugin_a
 
 
 def test_a_carried_over_space_ends_when_uninstalled_and_a_late_removal_spares_its_new_registration(ops):
-    """O12: the release carries a registration over without a start. Feishu Project's removal ends it as any other; once
+    """O10: the release carries a registration over without a start. Feishu Project's removal ends it as any other; once
     registered again in the back office it starts then, and the removal of the carried-over one, seen late, spares it."""
     client, sign_in, _, store, settings, _ = ops
     with connect(settings, "migrator") as conn:

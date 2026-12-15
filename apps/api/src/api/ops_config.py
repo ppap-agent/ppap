@@ -426,10 +426,7 @@ class OpsConfig:
             return _refuse("not_found", 404)
         if body.base_revision != before.id:
             return _refuse("config_revision_conflict", 409, revision=before.id)
-        # Names outside this version's list (kept for a rollback, deploy/tke/README.md 回滚兼容项) stay as they are now.
-        values = {name: value for name, value in before.values.items() if name not in rc.BY_NAME} | {name: value for name, value in target.values.items() if name in rc.BY_NAME}
-        secrets = {name: sealed for name, sealed in before.secrets.items() if name not in rc.BY_NAME} | {name: sealed for name, sealed in target.secrets.items() if name in rc.BY_NAME}
-        return self._store(session, before, values, secrets, {}, body.confirm_secrets, reverted_to=target.id)
+        return self._store(session, before, dict(target.values), dict(target.secrets), {}, body.confirm_secrets, reverted_to=target.id)
 
     def _store(self, session, before: rc.Revision, values: dict, secrets: dict, plain: dict[str, str], confirmed: list[str], *, reverted_to: int | None) -> JSONResponse:
         changes = rc.diff(before, values, secrets)
