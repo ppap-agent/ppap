@@ -85,6 +85,7 @@ LABELS = {
     ("POST", "/integrations/feishu/rounds/{round_id}/writeback"): "写回飞书原文件",
     ("POST", "/audit-report-shares"): "分享报告",
     ("PUT", "/ops/config"): "修改线上配置",
+    ("POST", "/ops/config/plugins"): "修改飞书项目插件配置",
     ("POST", "/ops/config/revert"): "恢复线上配置",
     ("PUT", "/ops/tenant-models/{tenant_key}"): "设置企业自带模型",
     ("DELETE", "/ops/tenant-models/{tenant_key}"): "删除企业自带模型",
