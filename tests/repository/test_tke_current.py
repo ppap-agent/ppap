@@ -12,6 +12,8 @@ import json
 import re
 import runpy
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -122,11 +124,27 @@ class TkeCurrentDeployTests(unittest.TestCase):
         self.assertEqual(proxy_volume["configMap"]["name"], proxy_conf["metadata"]["name"])
         service = next(doc for doc in docs if doc.get("kind") == "Service" and doc["metadata"]["name"] == "edition-proxy")
         self.assertEqual(service["spec"]["type"], "NodePort")
+        self.check_meego_ui(proxy_deployment["spec"]["template"]["spec"])
+
+    def check_meego_ui(self, proxy: dict) -> None:
+        """Both compressed and plain clients get the hosted UI regardless of the Web edition."""
+        html = "<html><body>测试界面</body></html>"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "index.html"
+            source.write_text(html)
+            manifest = json.loads(subprocess.check_output([sys.executable, str(TKE / "meego-ui.py"), str(source)]))
+        volume = next(v for v in proxy["volumes"] if v["configMap"]["name"] == manifest["metadata"]["name"])
+        mount = next(m for m in proxy["containers"][0]["volumeMounts"] if m["name"] == volume["name"])
+        item = volume["configMap"]["items"][0]
+        # Emulate the projected file appearing after nginx starts. Keep the probe on container loopback.
         nginx = _run(
             [
                 "docker",
                 "run",
                 "--rm",
+                "-i",
+                "--network",
+                "none",
                 "--add-host",
                 "ppap-current-api:127.0.0.1",
                 "--add-host",
@@ -138,8 +156,28 @@ class TkeCurrentDeployTests(unittest.TestCase):
                 "-v",
                 f"{TKE / 'edition-proxy.conf'}:/etc/nginx/conf.d/default.conf:ro",
                 "nginx:1.27-alpine",
-                "nginx",
-                "-t",
-            ]
+                "sh",
+                "-ec",
+                """
+                nginx -t
+                nginx
+                url=http://127.0.0.1/meego-ui/
+                if wget -S -O /dev/null "$url" 2>/tmp/status; then exit 1; fi
+                grep -q '404 Not Found' /tmp/status
+                mkdir -p "$(dirname "$1")"
+                base64 -d > "$1"
+                wget -S -O /tmp/plain --header 'Accept-Encoding: identity' "$url"
+                wget -S -O /tmp/gz --header 'Accept-Encoding: gzip' --header 'Cookie: ppap_edition=current' "$url"
+                gunzip -c /tmp/gz > /tmp/decoded
+                cmp /tmp/plain /tmp/decoded
+                cat /tmp/plain
+                """,
+                "sh",
+                str(Path(mount["mountPath"]) / item["path"]),
+            ],
+            input=manifest["binaryData"][item["key"]] + "\n",
         )
         self.assertEqual(nginx.returncode, 0, nginx.stderr)
+        self.assertIn(html, nginx.stdout)
+        self.assertIn("Cache-Control: no-store", nginx.stderr)
+        self.assertIn("Content-Encoding: gzip", nginx.stderr)

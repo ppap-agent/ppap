@@ -2,6 +2,9 @@
   "name": "ppap-meego-plugin",
   "private": true,
   "license": "UNLICENSED",
+  "scripts": {
+    "build:hosted": "node build-hosted.mjs"
+  },
   "browserslist": {
     "production": [
       ">0.2%",
@@ -21,8 +24,8 @@
     "react-dom": "^18.2.0"
   },
   "devDependencies": {
-    "@lark-project/ui-kit-plugin": "1.0.4",
     "@types/react": "^18.2.0",
-    "@types/react-dom": "^18.2.0"
+    "@types/react-dom": "^18.2.0",
+    "esbuild": "0.28.2"
   }
 }

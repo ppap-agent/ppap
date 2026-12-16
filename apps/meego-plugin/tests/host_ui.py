@@ -1,4 +1,4 @@
-"""Offline Chromium journeys on built plugin entries. Only the host SDK and PPAP's replies (the plugin API) are simulated."""
+"""Offline Chromium journeys with the real shell and hosted UI on separate origins. Simulate only Feishu and the PPAP API."""
 
 import mimetypes
 import re
@@ -12,12 +12,14 @@ import pytest
 from playwright.sync_api import expect, sync_playwright
 
 PLUGIN = Path(__file__).resolve().parents[1]
-HOST = "https://fixture.invalid"
+HOST = "https://projectplg.feishupkg.com"
+PACKAGE = "/b/plugin/pkg/MII_DEMO/1/"
+HOSTED = "https://ppap.icoastline.com/meego-ui/"
 ITEM = "/integrations/meego/work-items/space/story/17"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 CORS = {"Access-Control-Allow-Origin": HOST, "Access-Control-Allow-Headers": "Authorization,Content-Type", "Access-Control-Allow-Methods": "GET,POST,OPTIONS"}
 
-# The host SDK as each entry meets it. Desktop-only shared modules and theme setup are deliberately absent.
+# Install the SDK in the plugin shell only. The hosted page has no direct access to Feishu.
 SDK = """
   window.codes = 0; window.watchers = []; window.toasts = [];
   window.hostContext = window.hostContext || { spaceId: 'space', workObjectId: 'story', workItemId: 17 };
@@ -32,10 +34,22 @@ SDK = """
   window.JSSDK = {
     utils: { getAuthCode: async () => ({ code: 'code-' + (++window.codes) }) },
     control: { getContext: async () => { await later(window.contextDelay); return window.hostContext; }, onWorkItemFormValueChanged: watch },
+    tab: { getContext: async () => window.hostContext, onWorkItemFormValueChanged: watch },
+    modal: { open: async ({entry, context, afterClose}) => {
+      const modal = document.createElement('iframe');
+      const url = new URL(location.href);
+      url.searchParams.set('modal', entry);
+      modal.src = url.href;
+      modal.title = entry;
+      modal.reading = structuredClone(context);
+      document.body.appendChild(modal);
+      return { close() { modal.remove(); afterClose(); } };
+    } },
     toast: { success: toast('success'), error: toast('error'), warning: toast('warning') },
     configuration: { getContext: async () => ({ spaceId: 'space' }) },
     Context: { load: async () => ({
       colorScheme: 'light', loginUser: { id: window.viewer || 'supplier' },
+      getCustomContext: async () => window.frameElement?.reading,
       watch: callback => {
         window.contextListeners ??= new Set();
         window.contextListeners.add(callback);
@@ -43,15 +57,19 @@ SDK = """
       },
     }) },
   };
+  if (new URLSearchParams(location.search).get('entry') === 'tab') delete window.JSSDK.control;
+  else delete window.JSSDK.tab;
 """
 
 
 @pytest.fixture(scope="module")
 def dist(tmp_path_factory):
-    output = tmp_path_factory.mktemp("meego-ui")
+    build = tmp_path_factory.mktemp("meego-plugin")
+    output, hosted = build / "shell", build / "ui"
     vite = PLUGIN.parent / "web/node_modules/.bin/vite"
+    subprocess.run(["node", "build-hosted.mjs", str(hosted)], cwd=PLUGIN, check=True)
     subprocess.run([str(vite), "build", "tests/host", "--base", "./", "--target", "esnext", "--minify", "false", "--outDir", str(output)], cwd=PLUGIN, check=True)
-    return output
+    return output, (hosted / "index.html").read_bytes()
 
 
 @pytest.fixture(scope="module")
@@ -97,7 +115,8 @@ class Host:
     """One plugin page with the PPAP API it talks to. Handlers answer (status, body); 'abort' loses the receipt."""
 
     def __init__(self, page, dist, context=None):
-        self.page, self.dist = page, dist
+        self.page = page
+        self.dist, self.hosted = dist
         self.calls, self.queries, self.sessions, self.posts, self.unexpected, self.errors = [], [], [], [], [], []
         self.summary = {
             "materials": {"count": 3},
@@ -121,9 +140,7 @@ class Host:
         self.handlers = []
         page.on("pageerror", lambda error: self.errors.append(str(error)))
         page.route("**/*", self.response)
-        if context is not None:
-            page.add_init_script(f"window.hostContext = {context};")
-        page.add_init_script(SDK)
+        page.add_init_script(f"if (location.origin === '{HOST}') {{ window.hostContext = {context or 'undefined'}; {SDK} }}")
 
     def default(self, method, path, body):
         if method == "GET" and path == ITEM + "/summary":
@@ -150,12 +167,14 @@ class Host:
     def response(self, route):
         req = route.request
         url = urlsplit(req.url)
-        if url.hostname == "fixture.invalid":
-            relative = url.path.removeprefix("/pkg/MII_DEMO/").lstrip("/")
+        if req.url == HOSTED and req.method == "GET" and req.resource_type == "document":
+            return route.fulfill(body=self.hosted, content_type="text/html; charset=utf-8")
+        if req.url.startswith(HOST + PACKAGE):
+            relative = url.path.removeprefix(PACKAGE)
             file = self.dist / (relative or "index.html")
             if file.is_file() and self.dist in file.resolve().parents:
                 return route.fulfill(body=file.read_bytes(), content_type=mimetypes.guess_type(str(file))[0] or "application/octet-stream")
-        if url.hostname == "ppap.icoastline.com" and url.path.startswith("/ppap/"):
+        if req.url.startswith("https://ppap.icoastline.com/ppap/") and req.frame.url.startswith(HOST + PACKAGE):
             if req.method == "OPTIONS":
                 return route.fulfill(status=204, headers=CORS)
             path = url.path.removeprefix("/ppap")
@@ -178,14 +197,14 @@ class Host:
                 if isinstance(data, bytes):
                     return route.fulfill(status=status, body=data, content_type="application/pdf", headers=CORS)
                 return route.fulfill(status=status, json=data, headers=CORS)
-        self.unexpected.append((req.method, req.url))
+        self.unexpected.append((req.method, url.hostname, url.path))
         return route.abort()
 
     def open(self, entry=None):
         """The audit control loads the resource the host would: the mobile one on a phone, the web one otherwise."""
         if entry is None:
             entry = "mobile" if self.page.viewport_size["width"] < 600 else "control"
-        self.page.goto(f"{HOST}/pkg/MII_DEMO/?entry={entry}")
+        self.page.goto(f"{HOST}{PACKAGE}?entry={entry}")
 
     def count(self, method, path):
         return self.calls.count((method, path))
@@ -199,6 +218,7 @@ class Host:
 
     def fits(self):
         assert self.page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        assert ui(self.page).locator("html").evaluate("root => root.scrollWidth <= window.innerWidth")
 
     def checked(self):
         assert not self.unexpected, self.unexpected
@@ -274,8 +294,12 @@ CHANGED = "资料已变更，可以发起新审核。"
 EMPTY = "没有可审核的文件。请在表单的附件栏上传文件。"
 
 
+def ui(page):
+    return page.frame_locator(f'iframe[src="{HOSTED}"]')
+
+
 def control(page):
-    return page.get_by_role("region", name="PPAP 审核")
+    return ui(page).get_by_role("region", name="PPAP 审核")
 
 
 def submit_button(card):
@@ -296,7 +320,7 @@ def test_the_host_can_clip_the_control_without_resizing_its_iframe(browser, dist
     try:
         case = Host(page, dist)
         case.summary["pending"] = 1
-        page.set_content(f'<iframe style="width:900px;height:690px;border:0" src="{HOST}/pkg/MII_DEMO/?entry=control"></iframe>')
+        page.set_content(f'<iframe style="width:900px;height:690px;border:0" src="{HOST}{PACKAGE}?entry=control"></iframe>')
         card = control(page.frame_locator("iframe"))
         action = card.get_by_text("不符合", exact=True)
         expect(action).to_be_in_viewport(ratio=1)
@@ -305,7 +329,7 @@ def test_the_host_can_clip_the_control_without_resizing_its_iframe(browser, dist
         expect(action).to_be_in_viewport(ratio=1)
         expect(card.get_by_text("PFD-A100.pdf", exact=False).first).to_be_in_viewport(ratio=1)
         page.set_viewport_size({"width": 980, "height": 780})
-        frame = page.frames[-1]
+        frame = page.frame(url=HOSTED)
         frame.wait_for_function(
             """() => {
             const panel = document.querySelector('[aria-label="PPAP 审核"]');
@@ -338,7 +362,7 @@ def test_first_paint_reads_the_current_work_item_result_without_writing(browser,
         expect(card.get_by_role("button", name="查看详情")).to_have_count(0)
         assert Counter(case.calls) == Counter([("POST", "/integrations/meego/session"), ("GET", ITEM + "/summary"), ("GET", ITEM + "/items")])
         # Nothing leads away to PPAP's own pages.
-        expect(page.locator("a[href]")).to_have_count(0)
+        expect(ui(page).locator("a[href]")).to_have_count(0)
         case.fits()
         case.checked()
     finally:
@@ -348,6 +372,96 @@ def test_first_paint_reads_the_current_work_item_result_without_writing(browser,
 def change_field(page, field):
     page.wait_for_function("key => window.watchers.some(w => w.keys.includes(key))", arg=field)
     page.evaluate("key => window.watchers.find(w => w.keys.includes(key)).callback({ [key]: [] })", field)
+
+
+def test_standalone_hosted_ui_has_no_work_item_or_session(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        page.goto(HOSTED)
+        expect(page.locator("body")).to_contain_text("飞书项目")
+        expect(page.get_by_role("button")).to_have_count(0)
+        assert not case.calls
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_hosted_ui_reloads_in_the_same_tab_without_resubmitting(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        case.fresh_audit(audit_points=1500)
+        case.open("tab")
+        card = control(page)
+        submit_button(card).click()
+        expect(audit_summary(card)).to_have_text(PREPARING)
+        [command] = case.posts
+        started = page.evaluate("performance.timeOrigin")
+        child = page.frame(url=HOSTED)
+        assert child.evaluate("typeof window.JSSDK === 'undefined'")
+        case.summary.update(
+            submission=submission(command["request_id"], "accepted"),
+            round=completed_round(),
+            audit_conclusion="不符合",
+            items_round="round-2",
+            writeback="done",
+        )
+        child.goto(HOSTED)
+        expect(items_box(card)).to_contain_text("PFD-A100.pdf")
+        assert page.evaluate("performance.timeOrigin") == started
+        case.summary.update(materials={"count": 4, "changed": True}, can_submit=True, submission_basis="next-selection")
+        change_field(page, "field_trace")
+        expect(audit_summary(card)).to_contain_text(CHANGED)
+        assert case.posts == [command]
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("entry,round_changed", [("control", False), ("tab", True)])
+def test_full_screen_rereads_only_the_selected_round(browser, dist, entry, round_changed):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        case.open(entry)
+        expect(items_box(control(page))).to_be_visible()
+        if round_changed:
+            case.summary.update(round=completed_round(id="round-3", number=3), items_round="round-3")
+            case.items = items_of("round-3", 3)
+        control(page).get_by_role("button", name="全屏阅读").click()
+        reader = page.frame_locator('iframe[title="AuditReader"]')
+        if round_changed:
+            expect(ui(reader).get_by_role("alert")).to_be_visible()
+            assert case.count("GET", ITEM + "/items") == 1
+        else:
+            expect(items_box(control(reader))).to_contain_text("PFD-A100.pdf")
+            expect(submit_button(control(reader))).to_have_count(0)
+            assert case.count("GET", ITEM + "/items") == 2
+        assert len(case.sessions) == 2
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_offline_hosted_ui_can_retry_without_submitting(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        page.clock.install()
+        case = Host(page, dist)
+        page.route(HOSTED, lambda route: route.abort(), times=1)
+        with page.expect_event("requestfailed", lambda request: request.url == HOSTED, timeout=5000):
+            case.open()
+        page.clock.run_for(16000)
+        expect(page.get_by_role("alert")).to_be_visible()
+        assert not case.calls
+        page.get_by_role("button", name="重新加载").click()
+        expect(items_box(control(page))).to_be_visible()
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
 
 
 @pytest.mark.parametrize("in_flight", [False, True])
@@ -394,8 +508,8 @@ def test_a_form_of_a_work_item_not_yet_created_asks_to_create_it_first(browser, 
     try:
         case = Host(page, dist, context="{ spaceId: 'space', workObjectId: 'story' }")
         case.open()
-        expect(page.get_by_text("工作项创建后才能发起审核。")).to_be_visible()
-        assert case.calls == [("POST", "/integrations/meego/session")]
+        expect(ui(page).get_by_text("工作项创建后才能发起审核。")).to_be_visible()
+        assert not any("/work-items/" in path for _, path in case.calls)
         case.checked()
     finally:
         page.close()
@@ -597,8 +711,8 @@ def test_a_control_in_a_space_not_registered_sends_members_to_their_space_admin(
         case.handlers.append(lambda method, path, body: (403, {"error": "meego_space_not_registered"}) if path == ITEM + "/summary" else None)
         case.open()
         # Registering a space is PPAP's to do, but a member reaches PPAP through the space admin.
-        expect(page.get_by_role("alert")).to_have_text("这个空间还没开通 PPAP，请空间管理员联系 PPAP 开通。")
-        expect(page.get_by_role("button")).to_have_count(0)
+        expect(ui(page).get_by_role("alert")).to_have_text("这个空间还没开通 PPAP，请空间管理员联系 PPAP 开通。")
+        expect(ui(page).get_by_role("button")).to_have_count(0)
         case.checked()
     finally:
         page.close()
@@ -945,8 +1059,8 @@ def test_refresh_after_access_ends_removes_previous_round_and_actions(browser, d
         page.clock.run_for(6000)
         change_field(page, "field_trace")
         page.clock.run_for(1000)
-        expect(page.get_by_role("alert")).to_be_visible()
-        expect(page.get_by_role("button")).to_have_count(0)
+        expect(ui(page).get_by_role("alert")).to_be_visible()
+        expect(ui(page).get_by_role("button")).to_have_count(0)
         expect(items_box(control(page))).to_have_count(0)
         case.checked()
     finally:
@@ -972,9 +1086,9 @@ def test_reused_control_drops_previous_items_and_reenters_as_current_viewer(brow
         }""",
             change,
         )
-        expect(page.get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
+        expect(ui(page).get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
         expect(items_box(control(page))).to_have_count(0)
-        expect(page.get_by_role("button")).to_have_count(0)
+        expect(ui(page).get_by_role("button")).to_have_count(0)
         assert len(case.sessions) == 2
         case.check_summary_query(target, since=before_switch)
         case.checked()
@@ -1002,7 +1116,7 @@ def test_session_renewal_does_not_resend_a_submission_after_viewer_changes(brows
 
         case.handlers.append(expired)
         submit_button(control(page)).click()
-        expect(page.get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
+        expect(ui(page).get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
         assert case.count("POST", ITEM + "/submissions") == 1
         expect(items_box(control(page))).to_have_count(0)
         case.checked()
@@ -1017,15 +1131,15 @@ def test_items_refused_end_the_control_like_a_refused_summary(browser, dist):
         case = Host(page, dist)
         case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == ITEM + "/items" else None)
         case.open()
-        expect(page.get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
-        expect(page.get_by_role("button")).to_have_count(0)
+        expect(ui(page).get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
+        expect(ui(page).get_by_role("button")).to_have_count(0)
         # Returning preserves the denial.
         page.clock.run_for(6000)
         page.evaluate("window.dispatchEvent(new Event('focus'))")
         page.clock.run_for(1000)
         assert case.count("GET", ITEM + "/summary") == 1
         page.clock.run_for(1000)
-        expect(page.get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
+        expect(ui(page).get_by_role("alert")).to_have_text("你的账号不能访问这个工作项，请联系空间管理员。")
         assert case.count("GET", ITEM + "/items") == 1
         case.checked()
     finally:
@@ -1211,8 +1325,8 @@ def test_a_refusal_is_said_in_ppaps_sentence_and_in_the_controls_own_words_only_
         button = submit_button(card)
         button.click()
         if code == "meego_work_item_not_found":
-            expect(page.get_by_role("alert")).to_have_text(own)
-            expect(page.get_by_role("button")).to_have_count(0)
+            expect(ui(page).get_by_role("alert")).to_have_text(own)
+            expect(ui(page).get_by_role("button")).to_have_count(0)
             case.checked()
             return
         eventually(page, lambda: case.toasts() == [("error", own)])
@@ -1351,14 +1465,14 @@ class Configuration:
 
 
 def chosen(page, combobox):
-    return page.get_by_role("combobox", name=combobox, exact=True)
+    return ui(page).get_by_role("combobox", name=combobox, exact=True)
 
 
 def pick(page, combobox, option):
-    expect(page.get_by_role("option")).to_have_count(0)
+    expect(ui(page).get_by_role("option")).to_have_count(0)
     chosen(page, combobox).click()
-    page.get_by_role("option", name=option).click()
-    expect(page.get_by_role("option")).to_have_count(0)
+    ui(page).get_by_role("option", name=option).click()
+    expect(ui(page).get_by_role("option")).to_have_count(0)
 
 
 def choose_source(page, *, node=False):
@@ -1372,7 +1486,7 @@ def bind_source(page, *, node):
         pick(page, "流程模板", "机械件")
         pick(page, "资料节点", "资料递交")
     pick(page, "审核标准", "联合汽车电子")
-    page.get_by_role("button", name="添加资料").click()
+    ui(page).get_by_role("button", name="添加资料").click()
     pick(page, "原生附件栏", "项目控制文件")
     pick(page, "资料用途", "控制计划")
 
@@ -1389,7 +1503,7 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
         assert len(api.requests) == 1 and "work_item_type_key" not in api.requests[0]
         choose_source(page, node=node)
         pick(page, "附件旁反馈（可选）", "就地整改")
-        save = page.get_by_role("button", name="保存并启用")
+        save = ui(page).get_by_role("button", name="保存并启用")
         expect(save).to_be_disabled()
         pick(page, "审核结论", "预审结论")
         pick(page, "「符合」写为", re.compile("(?<!不)符合"))
@@ -1399,10 +1513,10 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
         pick(page, "核对项", "评审依据")
         expect(save).to_be_enabled()
         assert not api.saved
-        expect(page.get_by_role("checkbox", name=re.compile("补写"))).to_have_count(0)
+        expect(ui(page).get_by_role("checkbox", name=re.compile("补写"))).to_have_count(0)
         save.click()
         # The receipt was lost. Only the configuration read back from PPAP may appear as active.
-        expect(page.get_by_role("button", name="修改配置")).to_be_visible()
+        expect(ui(page).get_by_role("button", name="修改配置")).to_be_visible()
         assert [request["operation"] for request in api.requests if request["operation"] != "read"] == ["save"]
         assert api.requests[-1]["operation"] == "read"
         assert api.requests[-2]["expected_revision"] == 0 and "confirm_delivery" not in api.requests[-2]
@@ -1414,10 +1528,10 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
             "outputs": OUTPUTS | {"feedback": {"selected": "feedback"}},
         }
         for label in ("项目控制文件", "送审 · 控制计划", "预审结论", "评审依据", "供应商意见", "就地整改"):
-            expect(page.get_by_text(label, exact=True)).to_be_visible()
-        page.get_by_role("button", name="停用", exact=True).click()
-        page.get_by_role("button", name="确认停用").click()
-        expect(page.get_by_role("button", name="停用", exact=True)).to_have_count(0)
+            expect(ui(page).get_by_text(label, exact=True)).to_be_visible()
+        ui(page).get_by_role("button", name="停用", exact=True).click()
+        ui(page).get_by_role("button", name="确认停用").click()
+        expect(ui(page).get_by_role("button", name="停用", exact=True)).to_have_count(0)
         assert [r["expected_revision"] for r in api.requests if r["operation"] == "disable"] == [1] and api.saved is None
         bind_source(page, node=node)
         expect(chosen(page, "原生附件栏")).to_contain_text("项目控制文件")
@@ -1444,27 +1558,27 @@ def test_delivery_to_new_fields_needs_consent_for_the_exact_bindings(browser, di
         case.open("configuration")
         pick(page, "工作项类型", "零件送审")
         pick(page, "资料范围", "工作项")
-        edit = page.get_by_role("button", name="修改配置")
+        edit = ui(page).get_by_role("button", name="修改配置")
         edit.click()
-        consent = page.get_by_role("checkbox", name=re.compile("补写"))
+        consent = ui(page).get_by_role("checkbox", name=re.compile("补写"))
         expect(consent).not_to_be_checked()
-        page.get_by_text("补写到所选字段", exact=False).click()
+        ui(page).get_by_text("补写到所选字段", exact=False).click()
         expect(consent).to_be_checked()
         pick(page, "审核意见", "就地整改")
         expect(consent).not_to_be_checked()
-        save = page.get_by_role("button", name="保存并启用")
+        save = ui(page).get_by_role("button", name="保存并启用")
         save.click()
         edit.click()
         assert "confirm_delivery" not in api.requests[-1]
         expect(save).to_be_disabled()
-        page.get_by_text("补写到所选字段", exact=False).click()
+        ui(page).get_by_text("补写到所选字段", exact=False).click()
         expect(consent).to_be_checked()
         save.click()
         expect(edit).to_be_visible()
         assert api.requests[-1]["confirm_delivery"] is True and api.requests[-1]["expected_revision"] == 3
         edit.click()
         expect(consent).not_to_be_checked()
-        page.get_by_text("补写到所选字段", exact=False).click()
+        ui(page).get_by_text("补写到所选字段", exact=False).click()
         expect(consent).to_be_checked()
         pick(page, "审核标准", "蔚来")
         expect(consent).to_have_count(0)
@@ -1486,9 +1600,9 @@ def test_changing_standards_does_not_reuse_matching_input_names_or_writeback_fie
         pick(page, "审核结论", "预审结论")
         for customer in ("蔚来", "理想"):
             pick(page, "审核标准", customer)
-            expect(page.get_by_role("button", name="保存并启用")).to_be_disabled()
-            expect(page.get_by_text("项目控制文件", exact=True)).to_be_hidden()
-            expect(page.get_by_text("预审结论", exact=True)).to_be_hidden()
+            expect(ui(page).get_by_role("button", name="保存并启用")).to_be_disabled()
+            expect(ui(page).get_by_text("项目控制文件", exact=True)).to_be_hidden()
+            expect(ui(page).get_by_text("预审结论", exact=True)).to_be_hidden()
         assert all(r["operation"] == "read" for r in api.requests)
         case.checked()
     finally:
@@ -1517,8 +1631,8 @@ def test_configuration_is_for_space_admins_of_registered_spaces_only(browser, di
         case = Host(page, dist)
         case.handlers.append(denied)
         case.open("configuration")
-        expect(page.get_by_role("alert")).to_have_text(text)
-        expect(page.get_by_role("button")).to_have_count(0)
+        expect(ui(page).get_by_role("alert")).to_have_text(text)
+        expect(ui(page).get_by_role("button")).to_have_count(0)
         assert len(requests) == 1 and requests[0]["operation"] == "read" and not case.sessions
         case.checked()
     finally:
@@ -1537,13 +1651,13 @@ def test_resize_inside_the_same_web_host_keeps_record_access(browser, dist, view
             choose_source(page)
             target = chosen(page, "原生附件栏")
         else:
-            target = page.get_by_text("2-1", exact=True)
+            target = ui(page).get_by_text("2-1", exact=True)
         expect(target).to_be_visible()
         for width in (1440, 760, 375, 320, 900, 1440):
             page.set_viewport_size({"width": width, "height": 800})
             case.fits()
             # Check all visible records for clipping, including their scroll containers.
-            records = page.get_by_role("listitem").or_(target)
+            records = ui(page).get_by_role("listitem").or_(target)
             overflow = records.evaluate_all("""elements => {
                 const seen = new Set();
                 for (const element of elements) {
@@ -1734,7 +1848,7 @@ def test_admin_can_read_the_company_balance_before_choosing_an_item_type(browser
         config = Configuration(remaining=remaining)
         case.handlers.append(config)
         case.open("configuration")
-        expect(page.get_by_text(re.compile(r"企业余额\s*" + re.escape(shown)))).to_be_visible()
+        expect(ui(page).get_by_text(re.compile(r"企业余额\s*" + re.escape(shown)))).to_be_visible()
         assert [request["operation"] for request in config.requests] == ["read"]
         case.fits()
         case.checked()

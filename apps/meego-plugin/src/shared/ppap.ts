@@ -1,7 +1,3 @@
-// PPAP API client for the plugin. Everyone acts with their own Feishu Project identity: a fresh auth code is
-// exchanged for a session token, kept in memory only, and exchanged again once when the token expires.
-import { pluginId, PPAP_API_URL } from './config';
-
 export class PpapError extends Error {
   constructor(public code: string, public status: number, public text = '') {
     super(code);
@@ -13,63 +9,6 @@ export async function replyError(response: Response, fallback: string): Promise<
   const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   const code = [body.code, body.error].find(value => typeof value === 'string' && value) as string | undefined;
   return new PpapError(code ?? fallback, response.status, typeof body.message === 'string' ? body.message : '');
-}
-
-let token = '';
-let sessionVersion = 0;
-
-export function startSession(): Promise<void> {
-  token = '';
-  return exchange(++sessionVersion);
-}
-
-async function exchange(version: number): Promise<void> {
-  const { code } = await window.JSSDK.utils.getAuthCode();
-  const plugin = pluginId();
-  const response = await fetch(`${PPAP_API_URL}/integrations/meego/session`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'omit',
-    body: JSON.stringify({ code, ...(plugin ? { plugin_id: plugin } : {}) }),
-  });
-  if (!response.ok) throw await replyError(response, 'session_failed');
-  const body = await response.json().catch(() => ({}));
-  if (typeof body.token !== 'string' || !body.token) throw new PpapError('session_failed', response.status);
-  if (version !== sessionVersion) throw new PpapError('session_changed', 401);
-  token = body.token;
-}
-
-type RequestOptions = { method?: string; body?: unknown; beforeWrite?: () => Promise<void> };
-
-async function send(path: string, init: RequestOptions, renewed = false): Promise<Response> {
-  if (init.beforeWrite) await init.beforeWrite();
-  const version = sessionVersion;
-  const response = await fetch(`${PPAP_API_URL}${path}`, {
-    method: init.method || 'GET',
-    credentials: 'omit',
-    headers: { Authorization: `Bearer ${token}`, ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  });
-  // An expired session was not acted on: renew it from a fresh auth code and send the same request once more.
-  if (response.status === 401 && !renewed) {
-    if (version !== sessionVersion) throw new PpapError('session_changed', 401);
-    await exchange(version);
-    return send(path, init, true);
-  }
-  if (!response.ok) throw await replyError(response, 'request_failed');
-  return response;
-}
-
-export async function call<T>(path: string, init: RequestOptions = {}): Promise<T> {
-  const response = await send(path, init);
-  return (await response.json().catch(() => ({}))) as T;
-}
-
-export async function reportPdf(path: string): Promise<Blob> {
-  const response = await send(path, {});
-  const pdf = await response.blob();
-  if (!pdf.size || !pdf.type.startsWith('application/pdf')) throw new PpapError('report_unavailable', 0);
-  return pdf;
 }
 
 /** PPAP answered and refused: nothing was done, so the person may act again. Anything else may have been done. */

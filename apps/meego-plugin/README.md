@@ -9,9 +9,14 @@
 | 入口 | 谁用 | 做什么 | 本地入口 |
 | --- | --- | --- | --- |
 | [插件配置（Configuration）](https://project.feishu.cn/b/helpcenter/1p8d7djs/2vwtbynb) | 空间管理员 | 查看企业余额，设置资料范围、审核标准、输入用途和结果去向 | `src/features/configuration/index.tsx` |
-| [表单控件](https://project.feishu.cn/b/helpcenter/1p8d7djs/kui20z6a) | 有权使用该工作项的人 | 核对范围和费用，送审、整改、下载本轮报告。按权限查看待核实项 | 网页 `src/features/ppap_node/index.tsx`，移动端 `src/features/ppap_node/mobile.tsx` |
+| [表单控件](https://project.feishu.cn/b/helpcenter/1p8d7djs/kui20z6a) | 有权使用该工作项的人 | 在基本信息或节点表单核对资料和点数，送审，查看意见与核对项，下载本轮报告 | 网页 `src/features/ppap_node/index.tsx`，移动端 `src/features/ppap_node/mobile.tsx` |
+| 工作项详情页签（Dashboard） | 有权使用该工作项的人 | 从独立页签办理同一工作项的审核，取件范围仍由空间绑定决定 | 网页 `src/features/ppap_node/tab.tsx` |
 
-PPAP 后端地址在 `src/shared/config.ts`。飞书项目托管插件资源。工作项控件使用 `JSSDK.utils.getAuthCode()` 换取只在内存保留的插件会话，配置页每次用新的授权码。服务端按本人权限读取工作项及附件。配置、受理、用点和写回见 [API 合同](../api/README.md#飞书项目)。
+网页控件和页签可通过宿主弹窗全屏阅读本轮明细。两者各自导出 `AuditReader`，无需额外登记资源。全屏页只读，轮次变化后须返回工作项查看当前结果。
+
+飞书项目托管[固定外壳](src/shell/mount.ts)，它用 JSSDK 取得当前身份、空间和工作项，调用 [PPAP API](src/shell/api.ts)，监听资料变化，打开弹窗并下载报告。工作项会话只保存在内存，配置页每次使用新授权码。服务端按本人权限读取工作项及附件。配置、受理、用点和写回见 [API 合同](../api/README.md#飞书项目)。
+
+各入口在独立的 iframe 加载[同一份界面](src/hosted/main.tsx)。外壳和页面核对来源、窗口及[协议](src/shared/channel.ts)后，通过 `MessageChannel` 交换约定的请求和结果。页面不接收授权码、会话令牌或 JSSDK，也不能指定任意请求地址或工作项。
 
 ## 平台规则与查证方法
 
@@ -21,7 +26,7 @@ PPAP 后端地址在 `src/shared/config.ts`。飞书项目托管插件资源。�
 
 - 工作项权限须同时满足插件权限、空间安装和本人权限。服务端使用插件凭证及 `X-User-Key`，并加 `x-auth-mode: 1` 严格校验读权限。 [权限管理](https://project.feishu.cn/b/helpcenter/1p8d7djs/5bkub0oc) · [鉴权模式](https://project.feishu.cn/b/helpcenter/1p8d7djs/x7bjo7aw)
 - 按实际加载的资源区分网页端与移动端。移动端须同时登记网页端资源。用实际账号核对控件、原附件栏和结果字段的可见性。 [表单控件](https://project.feishu.cn/b/helpcenter/1p8d7djs/kui20z6a) · [容器尺寸](https://project.feishu.cn/b/helpcenter/1p8d7djs/l1uyfrwa)
-- 宿主渲染的提示、确认和导航按实际客户端核对。插件主题和反馈的实现见 [mount-entry](src/shared/mount-entry.tsx) 和 [feedback](src/shared/feedback.ts)。
+- 宿主渲染的提示、确认和导航按实际客户端核对。主题和反馈见[页面通信](src/hosted/client.ts)和[宿主提示](src/shared/feedback.ts)。
 
 用官方 CLI 检索时，先登录。结果可能截断，打开原文确认适用条件。
 
@@ -31,35 +36,50 @@ lpm ai docs --site-domain https://project.feishu.cn --format json "x-auth-mode �
 
 ## 部署
 
-默认插件及客户自建插件使用同一份源码。页面从资源地址的 `/pkg/<插件 ID>/` 取插件 ID，PPAP 用对应凭证调用飞书项目。
+默认插件及客户自建插件使用同一份源码。外壳从资源地址的 `/pkg/<插件 ID>/` 取插件 ID，PPAP 用对应凭证调用飞书项目。
 
 ### 1. 建插件（每个企业一次）
 
 1. 由有权限的企业成员在开发者平台创建企业插件，保管插件 ID 和 Secret。
-2. 按[入口](#入口)登记资源。将当前插件的资源 ID 和对应入口填入未入库的 `plugin.config.json`。网页端和移动端单独登记，未开通的资源省略。 [配置示例](plugin.config.example.json)
+2. 按[入口](#入口)登记资源。将当前插件的资源 ID 和对应入口填入未入库的 `plugin.config.json`。控件的网页端和移动端单独登记，基本信息和节点表单使用同一端的控件。详情页签按需开通。指定自定义工作项时，在 `custom_work_item_type` 填「工作项管理 → 基本信息」中显示的系统标识，填入地址栏中的内部 ID 会导致页签不可见。未开通的资源省略。[配置示例](plugin.config.example.json)
 3. 在权限管理申请读取人员、空间、工作项类型、流程模板、字段定义、工作项和附件的权限，以及更新工作项字段值的权限。无需创建字段或修改字段定义、选项的权限。登记空间还需读取租户信息及安装清单。在目标空间安装或更新后，用实际身份核对。
 4. 订阅工作项「修改字段」（1009）。回调地址用部署的 API 地址加 `/integrations/meego/events`，事件 token 同步到 API 配置。字段变更提示 PPAP 重读工作项，确认审核依据变化后作废旧结论。 [监听事件](https://project.feishu.cn/b/helpcenter/1p8d7djs/lvojfwht)
 
 ### 2. 构建与发布
 
+**界面更新与回退**
+
+固定插件 ID、点位及其资源 ID、适用端、权限和外壳通信协议后，布局、文案和现有接口支持的交互只需发布自托管页面。所有使用 `https://ppap.icoastline.com/meego-ui/` 的外壳共享该页面。发布前核对影响范围，确认新旧页面都能与已安装的外壳和当前 API 通信。
+
+在 `apps/meego-plugin` 下按仓库 Node 版本安装依赖并构建。保留上一版单文件产物，避免覆盖唯一可回退版本。
+
 ```sh
-cp plugin.config.example.json plugin.config.json   # 填入这一份插件的 ID、Secret 和已配置构成各自的 resourceId；该文件不入库
-npx -p @lark-project/cli@2.9.1 lpm start          # 本地调试，需要信任 CLI 生成的本地根证书，并允许浏览器访问本地网络
-npx -p @lark-project/cli@2.9.1 lpm login --site-domain https://project.feishu.cn   # 首次发布前登录一次（浏览器授权），凭据存在 ~/.lpm
-npx -p @lark-project/cli@2.9.1 lpm release --source-type remote   # 构建并上传产物，输出产物版本
-npx -p @lark-project/cli@2.9.1 lpm publish --artifact-version <产物版本> --release-notes "<中文说明>"   # 创建并上架新版本
+yarn install --frozen-lockfile
+yarn build:hosted
 ```
 
-CLI 使用固定版本。`lpm publish` 不传 `--project-key` 时沿用上一版的使用范围（指定空间）和插件商店设置（不上架），版本号自动加一；它只支持手动升级，发布后由空间管理员在插件管理里点“更新插件”。配置里的 `app_type` 须为 `normal`。在开发者后台手工建版本时，发布为“企业插件”，插件商店“不发布”，已安装版本选“自动更新”；建好后在版本详情核对**产物版本**，选错会把插件退回旧构建。新版本通常几分钟后生效，可看插件 iframe 地址里 `/pkg/<插件 ID>/<编号>/` 的编号确认。
+按[自托管界面发布步骤](../../deploy/tke/README.md#飞书项目自托管界面)发布 `hosted-dist/index.html`。回退时用上一版文件执行相同步骤。待公网文件的 SHA-256 与目标产物一致，重新打开入口，核对页面 `meta[name=ppap-ui]` 与构建输出的版本。已打开的页面可继续使用加载时的版本。回退页面不会撤销提交、配置或用点。
 
-同一个工程目录给每一份插件各发一次：`plugin.config.json` 指向当前要发的那一份，另一份的配置放在同目录的 `.plugin.config.json.keep`（同样不入库），发之前打开核对 `pluginId`，拿错会把点位或版本推到另一份插件上。`plugin.config.json` 里只留[入口](#入口)表里的资源，开发者后台已删除的资源也从这里删掉。CLI 有四处会动本地文件，发布前后要收拾：
+**首次安装与外壳变更**
 
-- `lpm update --source-type=local` 推送点位后，会把 `plugin.config.json` 里新资源的入口改成它生成的模板路径，并生成 `src/features/<resourceId>/` 模板目录：把入口改回[入口](#入口)表里的本地入口，删掉模板目录。
-- `lpm update` 拉取点位时先把代码模板下载到 `.template/`，正常结束时自己删掉，中途失败会留下：不入库（已在 `.gitignore`），直接删掉。
-- 推送点位留下的 `point.config.local.json` 不入库；`lpm check diff` 要读它，发布完再删。
-- `lpm publish` 成功后会清空 `.lpm-cache/`，要留的东西不要放在里面。
+点位、适用端、资源入口、宿主 SDK 调用、外壳支持的操作或固定地址变化时，重新发布受影响的插件。首次安装前先确认页面可用。协议有变时，所有仍在使用的外壳都须能加载目标页面和回退页面。
 
-联合发布先核实后端版本和会话、配置、摘要、明细、提交及报告接口，再发布对应插件并更新目标空间。只变更客户端时核实与已部署接口兼容。按[移动端控件说明](https://project.feishu.cn/b/helpcenter/1p8d7djs/kui20z6a)核对移动资源未配置概览尺寸和高度，避免内容无法滚动。按加载资源区分客户端，不按 UA 推断。按[空间设置](#4-空间设置)和[验收](#5-验收)读回版本、权限和结果。客户和 UAT 空间由各自管理员配置。
+1. 只在缺少本地配置时从[示例](plugin.config.example.json)复制 `plugin.config.json`，填入目标插件的 ID、Secret 和平台实际分配的资源 ID。确认 `app_type` 为 `normal`，入口与[资源表](#入口)一致。凭据和本地配置不入库。
+2. 修改点位时，先核对差异。使用 `lpm update --source-type=local` 后，检查新资源的入口是否被替换为自动生成的模板路径。改回实际入口，清理未使用的模板。移动端控件不设置概览尺寸和高度，按宿主实际加载的资源核对滚动。
+3. 用已获授权的账号登录并上传外壳。调试可用 `lpm start`，正式验收须关闭本地调试。
+
+```sh
+npx -p @lark-project/cli@2.9.2 lpm login --site-domain https://project.feishu.cn
+npx -p @lark-project/cli@2.9.2 lpm release --source-type remote
+```
+
+4. 核对插件 ID、上传返回的产物版本和可见范围。已有企业插件沿用上一版的可见范围时，设置 `ARTIFACT_VERSION` 和 `RELEASE_NOTES` 后执行下列命令。首次发布须用 `--project-key` 指定获准的空间。
+
+```sh
+npx -p @lark-project/cli@2.9.2 lpm publish --artifact-version "${ARTIFACT_VERSION:?}" --release-notes "${RELEASE_NOTES:?}" --upgrade manual --store no
+```
+
+5. 上传、发布和空间升级分别核对。需要审批时等审批通过，由空间管理员在目标空间安装或更新插件。核对版本详情中的产物版本和宿主实际加载的资源，再按[验收](#5-验收)验证。
 
 ### 3. 登记空间
 
@@ -113,6 +133,14 @@ CLI 使用固定版本。`lpm publish` 不传 `--project-key` 时沿用上一版
 原生字段优先承载全文。超出容量时保留索引或总数和查看入口。审核控件按权限展示同一轮完整明细。读者权限及变更处理见[业务约束](../../docs/adr/0003-meego-agent-driven-ppap-flow.md)。
 
 ### 5. 验收
+
+#### 固定外壳，独立更新与回退界面
+
+在授权样板间安装正式发布的外壳，记录插件版本、产物版本、资源 ID、适用端和初始页面版本。准备两个能从实际界面区分的页面产物。使用下节的合成件、计点上限和对账方法，复用同一轮的结果。
+
+1. 记录初始界面，仅更新自托管页面，再回退到初始产物，最后恢复目标产物。每次重新打开配置页、基本信息控件、资料节点控件、详情页签和全屏阅读，核对实际加载的资源及页面版本。移动端控件单独核对。
+2. 管理员读回余额、审核范围和字段绑定。提交人在原附件栏保存资料，核对费用并主动送审。离页后从另一入口读回本轮结果，逐项对照完整明细、原生字段和 PDF。换件后从另一入口重提，确认全屏页不继续展示失效轮次。
+3. 单独模拟页面加载失败，恢复后用「重新加载」回到当前工作项。更新、回退、刷新或重试均不得自行配置、重复受理或计点。整个过程保持外壳版本和点位不变。分别记录正式入口和模拟环境验证的范围。
 
 #### 按一组资料发起审核并就地整改
 

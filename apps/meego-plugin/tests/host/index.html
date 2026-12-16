@@ -6,12 +6,14 @@
   <title>飞书项目插件 · 隔离验收</title>
   <body>
     <script type="module">
-      import '@douyinfe/semi-ui/dist/css/semi.min.css';
-      const entry = new URLSearchParams(location.search).get('entry');
+      const query = new URLSearchParams(location.search);
+      const entry = query.get('entry');
       const module = entry === 'configuration' ? await import('../../src/features/configuration/index.tsx')
         : entry === 'mobile' ? await import('../../src/features/ppap_node/mobile.tsx')
+        : entry === 'tab' ? await import('../../src/features/ppap_node/tab.tsx')
         : await import('../../src/features/ppap_node/index.tsx');
-      await module.default();
+      if (query.get('modal') === 'AuditReader') await module.AuditReader();
+      else await module.default();
     </script>
   </body>
 </html>

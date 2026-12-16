@@ -1,6 +1,5 @@
 import { Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import type { ReactNode } from 'react';
-import type { Item } from '../../shared/host';
 import type { Summary, Tone, View } from './status';
 
 const { Text } = Typography;
@@ -10,12 +9,11 @@ export type Layout = 'web' | 'full' | 'reader';
 /** What the entry hands each face: where it is, the server's latest summary, and how to read it again. */
 export type Face = {
   at: Layout;
-  item: Item;
+  fullScreen: boolean;
   summary: Summary;
   /** The summary could not be read again: what is shown may be out of date. */
   behind: boolean;
   reload: () => Promise<void>;
-  beforeWrite: () => Promise<void>;
   /** Access to the work item's result was refused. Clear the control before offering a refresh. */
   onRefused: (text: string, retry?: boolean) => void;
 };

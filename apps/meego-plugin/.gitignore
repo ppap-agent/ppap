@@ -3,6 +3,7 @@ node_modules
 yarn-debug.log*
 yarn-error.log*
 dist
+hosted-dist/
 .lpm
 .log
 .lpm-cache

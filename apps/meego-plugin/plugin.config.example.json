@@ -15,6 +15,10 @@
     {
       "id": "REPLACE_WITH_MOBILE_AUDIT_CONTROL_RESOURCE_ID",
       "entry": "./src/features/ppap_node/mobile.tsx"
+    },
+    {
+      "id": "REPLACE_WITH_AUDIT_DASHBOARD_RESOURCE_ID",
+      "entry": "./src/features/ppap_node/tab.tsx"
     }
   ]
 }

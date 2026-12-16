@@ -1,7 +1,7 @@
 import { Button, Collapse, Spin, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useState } from 'react';
-import { itemPath, type Item } from '../../shared/host';
-import { call, evidenceUnavailable, lostAccess, PpapError, say } from '../../shared/ppap';
+import { request } from '../../hosted/client';
+import { evidenceUnavailable, lostAccess, PpapError, say } from '../../shared/ppap';
 import { shownRows, type ItemGroup, type RoundItems, type ShownRow, type Summary } from './status';
 
 const { Text } = Typography;
@@ -69,8 +69,8 @@ function ItemList({ groups, round }: { groups: ItemGroup[]; round: number }) {
 type Refuse = (text: string, retry?: boolean) => void;
 type Read = 'reading' | 'failed' | 'stale' | RoundItems;
 
-function RoundDetails({ where, round, summary, reload, onRefused }: {
-  where: string; round: string; summary: Summary; reload: () => Promise<void>; onRefused: Refuse;
+function RoundDetails({ round, summary, reload, onRefused }: {
+  round: string; summary: Summary; reload: () => Promise<void>; onRefused: Refuse;
 }) {
   const [read, setRead] = useState<Read>('reading');
   const [retries, setRetries] = useState(0);
@@ -79,7 +79,7 @@ function RoundDetails({ where, round, summary, reload, onRefused }: {
   useEffect(() => {
     let live = true;
     setRead('reading');
-    call<RoundItems>(where + '/items?round_id=' + encodeURIComponent(round)).then(items => {
+    request('items', round).then(items => {
       if (!live) return;
       if (items.state === 'unavailable') {
         onRefused('当前账号无法核对历史意见所依据的全部资料。', true);
@@ -93,7 +93,7 @@ function RoundDetails({ where, round, summary, reload, onRefused }: {
       else setRead(error instanceof PpapError && error.status === 409 ? 'stale' : 'failed');
     });
     return () => { live = false; };
-  }, [round, retries, where, onRefused, hasFixes]);
+  }, [round, retries, onRefused, hasFixes]);
 
   if (read === 'reading') return <div role="status" aria-label="读取审核明细"><Spin size="small" /></div>;
   if (typeof read === 'string') return <div className="ppap-items-failed" role="alert">
@@ -123,8 +123,8 @@ function RoundDetails({ where, round, summary, reload, onRefused }: {
   </>;
 }
 
-export function AuditDetails({ item, summary, showItems, reload, onRefused }: {
-  item: Item; summary: Summary; showItems: boolean; reload: () => Promise<void>; onRefused: Refuse;
+export function AuditDetails({ summary, showItems, reload, onRefused }: {
+  summary: Summary; showItems: boolean; reload: () => Promise<void>; onRefused: Refuse;
 }) {
   if (summary.evidence_limited || summary.checking_materials) return null;
   const outside = summary.unaudited_fields;
@@ -139,7 +139,7 @@ export function AuditDetails({ item, summary, showItems, reload, onRefused }: {
         {outside.map(({ name, count }, index) => <li key={index}><span>{name}</span><span className="ppap-count">{count} 份</span></li>)}
       </ul>
     </section>}
-    {round && <RoundDetails key={round + '/' + waiting} where={itemPath(item)} round={round} summary={summary}
+    {round && <RoundDetails key={round + '/' + waiting} round={round} summary={summary}
       reload={reload} onRefused={onRefused} />}
   </div>;
 }

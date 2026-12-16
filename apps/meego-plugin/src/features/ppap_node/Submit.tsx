@@ -1,8 +1,8 @@
 import { Button } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from '../../shared/feedback';
-import { itemPath } from '../../shared/host';
-import { call, evidenceUnavailable, explain, lostAccess, PpapError, refused, say } from '../../shared/ppap';
+import { request } from '../../hosted/client';
+import { evidenceUnavailable, explain, lostAccess, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
 import { ReadButton } from './Reader';
 import { AuditDetails } from './Items';
@@ -16,9 +16,9 @@ type Props = Face & {
 type Receipt = { submission: Submission };
 type SubmitCommand = { request_id: string; expected_basis: string };
 
-async function readBack(path: string): Promise<Receipt | null> {
+async function readBack(id: string): Promise<Receipt | null> {
   try {
-    const known = await call<Receipt>(path);
+    const known = await request('receipt', id);
     return known.submission ? known : null;
   } catch (error) {
     if (error instanceof PpapError && error.status === 404 && error.code === 'submission_not_found') return null;
@@ -26,7 +26,7 @@ async function readBack(path: string): Promise<Receipt | null> {
   }
 }
 
-export default function Submit({ at, item, summary, behind, reload, beforeWrite, patch, onRefused }: Props) {
+export default function Submit({ at, fullScreen, summary, behind, reload, patch, onRefused }: Props) {
   const [busy, setBusy] = useState(false);
   const [doubt, setDoubt] = useState(false);
   // Check a missing receipt by its original request id. A newer submission or changed selection supersedes it.
@@ -42,11 +42,9 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
   }, [summary]);
 
   const shown = view(summary, { unconfirmed: doubt });
-  const where = itemPath(item);
 
   async function submit() {
     if (busy || (unconfirmed.current && !doubt)) return;
-    const path = `${where}/submissions`;
     const again = unconfirmed.current;
     const command: SubmitCommand = again?.command ?? {
       request_id: crypto.randomUUID(),
@@ -59,7 +57,7 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
     const open = () => unconfirmed.current?.command.request_id === id;
     setBusy(true);
     try {
-      let receipt = again ? await readBack(`${path}/${encodeURIComponent(id)}`) : null;
+      let receipt = again ? await readBack(id) : null;
       if (!receipt) {
         if (!summary.can_submit || !command.expected_basis || command.expected_basis !== summary.submission_basis || !open()) {
           unconfirmed.current = null;
@@ -67,14 +65,14 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
           return;
         }
         try {
-          receipt = await call<Receipt>(path, { method: 'POST', body: command, beforeWrite });
+          receipt = await request('submit', command);
           if (!receipt.submission) throw new Error('Missing audit submission receipt');
         } catch (error) {
           if (refused(error)) {
             unconfirmed.current = null;
             throw error;
           }
-          receipt = await readBack(`${path}/${encodeURIComponent(id)}`);
+          receipt = await readBack(id);
           if (!receipt) {
             // PPAP answered in its own words and holds no submission under this id: nothing was done, and its
             // sentence (Feishu Project could not be read just now, say) is what the person needs.
@@ -116,16 +114,16 @@ export default function Submit({ at, item, summary, behind, reload, beforeWrite,
     : refresh ? <Button type="tertiary" block={at === 'full'} onClick={() => void reload()}>{REFRESH}</Button> : null;
   const read = at === 'web' && !behind && shown.tag && summary.round && !summary.evidence_limited
     && !summary.checking_materials && shown.showItems && ((summary.pending ?? 0) > 0 || summary.round.supplier_items !== 0)
-    && typeof window.JSSDK.modal?.open === 'function';
+    && fullScreen;
   return <Frame at={at} action={at === 'full' ? button : null}>
     <Head shown={shown} standard={summary.standard} behind={behind}>
-      {read && summary.round ? <ReadButton key={'read/' + summary.round.id} item={item} round={summary.round.id} /> : null}
+      {read && summary.round ? <ReadButton key={'read/' + summary.round.id} round={summary.round.id} /> : null}
       {!behind && shown.tag && summary.report_available && summary.round && !summary.evidence_limited && !summary.checking_materials &&
-        <Report key={summary.round.id} item={item} round={summary.round}
-          beforeWrite={beforeWrite} onRefused={onRefused} reload={reload} />}
+        <Report key={summary.round.id} round={summary.round}
+          onRefused={onRefused} reload={reload} />}
       {at !== 'full' && button}
     </Head>
     {!behind && !!summary.materials?.entries?.length && <SavedFiles entries={summary.materials.entries} />}
-    <AuditDetails item={item} summary={summary} showItems={shown.showItems} reload={reload} onRefused={onRefused} />
+    <AuditDetails summary={summary} showItems={shown.showItems} reload={reload} onRefused={onRefused} />
   </Frame>;
 }

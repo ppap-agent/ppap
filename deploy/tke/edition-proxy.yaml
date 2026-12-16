@@ -20,9 +20,17 @@ spec:
           image: docker.m.daocloud.io/library/nginx:1.27-alpine
           ports:
             - containerPort: 80
+          readinessProbe:
+            tcpSocket:
+              port: 80
+            periodSeconds: 2
           volumeMounts:
             - name: conf
               mountPath: /etc/nginx/conf.d
+            # Mount the directory so kubelet projects replacements without a proxy restart.
+            - name: meego-ui
+              mountPath: /srv/meego-ui
+              readOnly: true
           resources:
             requests:
               cpu: 10m
@@ -34,6 +42,13 @@ spec:
         - name: conf
           configMap:
             name: edition-proxy
+        - name: meego-ui
+          configMap:
+            name: ppap-meego-ui
+            optional: true
+            items:
+              - key: index.html.gz
+                path: index.html.gz
 ---
 apiVersion: v1
 kind: Service

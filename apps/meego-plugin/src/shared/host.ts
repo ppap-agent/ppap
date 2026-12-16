@@ -2,11 +2,6 @@
 
 export type Item = { project_key: string; work_item_type_key: string; work_item_id: string };
 
-export function isMobileHost() {
-  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
-    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-}
-
 /** The work item of a control's context; a form of a work item not yet created has none. */
 export function workItem(value: unknown): Item {
   if (!value || typeof value !== 'object') throw new Error('work_item_context_missing');

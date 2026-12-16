@@ -5,6 +5,7 @@ qcloud Ingress cannot cookie-split. `edition-proxy` sits behind `ppap.icoastline
 - cookie `ppap_edition=current` → in-cluster `ppap-current-web`
 - otherwise → existing `web-base`
 - `/ppap/` and `/addon` always current
+- `/meego-ui/` serves the Feishu Project UI directly
 - `/enter-current` / `/enter-legacy` go to current API (gated there)
 
 Do not change the load balancer ID, TLS secret, or `ppap.api.xixifusi.online`.
@@ -32,6 +33,29 @@ ppap-web 仍是未选择版本时的默认界面，不能把 edition proxy 的 `
 尚未执行；计划与回滚步骤见 [#368](https://github.com/ppap-agent/ppap/issues/368)。现网回调仍指向旧版。
 
 `edition-proxy.conf` is the only nginx configuration authority. `kustomization.yaml` generates the ConfigMap with `configMapGenerator`; the generated name hash updates the Deployment volume reference and rolls the proxy when the config changes.
+
+## 飞书项目自托管界面
+
+固定入口为 `https://ppap.icoastline.com/meego-ui/`。所有使用该入口的插件共享此版本。按[插件说明](../../apps/meego-plugin/README.md)构建单文件页面，确认目标空间和壳协议，保留上一版构建产物供回退。页面公开可读，只放界面代码和静态资源，不能写入凭据、会话或业务数据。
+
+在仓库根目录按发布 SOP 设置 `KUBECONFIG`。发布或回退时，将 `html` 指向目标版本的文件。脚本生成独立的 `ppap-meego-ui` ConfigMap，压缩后上限 1 MiB。使用服务端应用，避免将整份页面写入注解。
+
+```sh
+set -o pipefail
+html=apps/meego-plugin/hosted-dist/index.html
+python3 deploy/tke/meego-ui.py "$html" | kubectl -n ppap-test apply --server-side --field-manager=ppap-meego-ui -f -
+```
+
+仅在首次接入或代理配置变化时更新代理。保持原有 Service 和 Ingress。
+
+```sh
+kubectl kustomize deploy/tke \
+  | yq 'select((.kind == "ConfigMap" and (.metadata.name | test("^edition-proxy-"))) or (.kind == "Deployment" and .metadata.name == "edition-proxy"))' \
+  | kubectl -n ppap-test apply -f -
+kubectl -n ppap-test rollout status deployment/edition-proxy --timeout=180s
+```
+
+挂载目录由 kubelet 自动更新，有传播延迟。用 `curl -fsS --compressed https://ppap.icoastline.com/meego-ui/ | shasum -a 256` 与 `shasum -a 256 "$html"` 核对。摘要相同后在宿主重新打开对应入口复验。更新或回退页面无需重启代理或其他服务。页面缺失时仅此入口返回 404。
 
 ## Apply current stack
 
