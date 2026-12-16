@@ -368,7 +368,7 @@ def test_engineer_countersignature_is_bound_to_the_row_declaring_the_excess(tmp_
     proof = sound(result, path)
     assert proof.status == expected
     if expected == "PASS":
-        assert "第4行" in result.suggestions
+        assert "第4行" in result.suggestions and "D4=21" in result.suggestions and "矛盾" in result.suggestions
     assert sound(clause_2(path), path).status == "NG"
 
 
@@ -405,7 +405,9 @@ def test_shared_number_requires_item_specific_release_and_never_waives_report_re
         return result.model_validate({"coverage": "complete", "decisions": [record]})
 
     monkeypatch.setattr("audit.checker_lib.uaes.inspection_release.read_facts", observe)
-    assert sound(clause_1(path, group), path, group).status == status
+    result = clause_1(path, group)
+    assert sound(result, path, group).status == status
+    assert ("G4=21" if customer else "D4=21") in result.suggestions and "矛盾" in result.suggestions
     assert sound(clause_2(path, group), path, group).status == "NG"
 
 
@@ -520,6 +522,163 @@ def test_dimension_result_needs_the_entire_standard_and_a_reading(tmp_path, requ
     assert proof.status == expected, "不能截取第一项标准放行，也不能把空读数解释为等于名义值。"
 
 
+@pytest.mark.parametrize(
+    "requirement, value, status",
+    [
+        ("≥2000", 2000, "PASS"),
+        (">2000", 2000, "NG"),
+        ("上限 0.2 mm", "200 μm", "PASS"),
+        ("下限: 0.2 mm", "199 μm", "NG"),
+        ("小于等于 2", 2, "PASS"),
+        ("大于 2", 2, "NG"),
+        ("<2", 2, "NG"),
+        ("2000 MIN", 1902, "NG"),
+        ("max 2", -1, "PASS"),
+        ("下限 ≤2", 3, "UNABLE"),
+        ("上限 2 且另有公差", 3, "UNABLE"),
+    ],
+)
+def test_one_sided_dimension_preserves_its_written_boundary(tmp_path, requirement, value, status):
+    proof = measurement_proof(tmp_path, "尺寸报告", requirement, (value,) * 3)
+    assert proof.status == status
+    assert len(points(proof, "measurement-outside")) == (3 if status == "NG" else 0)
+    assert len(points(proof, "measurement-ok-conflict")) == (1 if status == "NG" else 0)
+
+
+@pytest.mark.parametrize("low, high, value, delta", [(2000, None, 2402, None), (2000, None, 1902, "低于下限 98"), (None, 2500, 2501, "高于上限 1"), (2000, 2500, 2500, None)])
+def test_explicit_limits_and_checked_result_use_their_own_cells(tmp_path, low, high, value, delta):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    book.remove(book.active)
+    sheet = book.create_sheet("尺寸检验表", 0)
+    for area in ("A6:A7", "C6:C7", "D6:D7", "E6:E7", "F6:O6", "Q6:R6"):
+        sheet.merge_cells(area)
+    sheet["A6"], sheet["C6"], sheet["D6"], sheet["E6"] = "序号", "名义值", "下限(N)", "上限(N)"
+    sheet["F6"], sheet["Q6"], sheet["Q7"], sheet["R7"] = "供应商实测值(N)", "判定", "合格", "不合格"
+    sheet["A8"], sheet["C8"], sheet["D8"], sheet["E8"] = 1, 2200, low, high
+    sheet["F8"], sheet["G8"], sheet["H8"], sheet["Q8"] = value, 2100, 2200, "√"
+    book.save(path)
+    book.close()
+    for clause in (clause_1, clause_2):
+        proof = sound(clause(path), path)
+        assert proof.status == ("NG" if delta else "PASS")
+        if delta:
+            (outside,) = points(proof, "measurement-outside")
+            assert delta in outside.observation
+            (conflict,) = points(proof, "measurement-ok-conflict")
+            assert "矛盾" in conflict.observation
+            assert {"F8", "Q8", "D6" if low else "E6", "D8" if low else "E8"} <= {source.locator.cell for source in conflict.sources}
+
+
+def test_checked_dimension_without_readings_needs_an_actual_measurement(tmp_path):
+    path = original(tmp_path, values=(None, "/", None))
+    proof = sound(clause_2(path), path)
+    assert proof.status == "NG"
+    (point,) = points(proof, "measurement-missing")
+    assert {"B3", "F3"} <= {getattr(s.locator, "cell", None) for s in point.sources}
+    assert any(getattr(s.locator, "start", None) == "C3" and s.locator.end == "E3" for s in point.sources)
+    assert not points(proof, "measurement-outside")
+
+
+def cavity_report(tmp_path):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    book.remove(book.active)
+    sheet = book.create_sheet("尺寸报告(2穴)", 0)
+    for area in ("A4:A6", "B4:B6", "C4:E5", "F4:J5", "K4:O5", "P4:P5"):
+        sheet.merge_cells(area)
+    sheet["A4"], sheet["B4"], sheet["C4"] = "序号\nID", "样件号", "额定值\nRating Value"
+    sheet["C6"], sheet["D6"], sheet["E6"] = "名义值\nDim.", "上差\nUSL", "下差\nLSL"
+    sheet["F4"], sheet["K4"], sheet["P4"] = "实测值(供应商)\nPractice value(supplier)", "实测值(UAES)\nPractice value(UAES)", "结果\nResult"
+    for index in range(5):
+        sheet.cell(6, 6 + index, index + 1)
+        sheet.cell(6, 11 + index, index + 1)
+    sheet.append([8, "A31", 10, 0.2, -0.1, 9.9, 9.8, 10.2, 10, 10, 10, 10, 10, 10, 10.3, "OK"])
+    book.save(path)
+    book.close()
+    return path
+
+
+def test_numbered_cavity_report_uses_signed_offsets_and_both_parties(tmp_path):
+    path = cavity_report(tmp_path)
+    for clause in (clause_1, clause_2):
+        proof = sound(clause(path), path)
+        outside = points(proof, "measurement-outside")
+        assert len(outside) == 2
+        for item in outside:
+            sources = {s.locator.cell for s in item.sources}
+            assert {"C7", "D7", "E7", "B7"} <= sources
+            assert "穴号2" in item.observation and "样件号A31" in item.observation
+            assert ("供应商实测值" in item.observation and "G7" in sources) or ("客户实测值" in item.observation and "O7" in sources)
+
+
+@pytest.mark.parametrize("instruction", [True, False])
+def test_shared_measurement_grid_requires_the_actual_assignment_note(tmp_path, instruction):
+    from openpyxl.comments import Comment
+
+    path = original(tmp_path)
+    book = load_workbook(path)
+    book.remove(book.active)
+    sheet = book.create_sheet("尺寸报告", 0)
+    for area in ("A5:A6", "B5:E6", "F5:O5", "P5:Q5"):
+        sheet.merge_cells(area)
+    sheet["A5"], sheet["B5"] = "No.", "Requirements/要求"
+    sheet["F5"], sheet["P5"] = "Actual-Value Supplier/供应商实测值/Actual-Value Customer 客户实测值", "Evaluation"
+    if instruction:
+        sheet["F5"].comment = Comment("供应商每项测量25件，第三行的最后五个数据由客户复测。", "template")
+    for index in range(10):
+        sheet.cell(6, 6 + index, index + 1)
+    sheet["P6"], sheet["Q6"] = "OK", "NOT OK"
+    sheet["A7"], sheet["B7"] = 1, "10±0.2"
+    for row in (7, 8, 9):
+        sheet.cell(row, 16, "√")
+        for col in range(6, 16):
+            sheet.cell(row, col, 11 if row == 9 and col in (10, 11) else 10)
+    book.save(path)
+    book.close()
+    for clause in (clause_1, clause_2):
+        proof = sound(clause(path), path)
+        outside = points(proof, "measurement-outside")
+        if instruction:
+            assert len(outside) == 2
+            for item in outside:
+                cells = {s.locator.cell for s in item.sources}
+                assert "B7" in cells and "F5" in cells
+                assert ("供应商实测值" in item.observation and "J9" in cells) or ("客户实测值" in item.observation and "K9" in cells)
+                assert "穴号" not in item.observation
+        else:
+            assert sum("共用实测区" in gap.reason for gap in points(proof, "measurement-unread")) == 1
+            assert not outside
+
+
+def test_native_pdf_preserves_both_measurement_bands_and_original_regions(tmp_path):
+    path = tmp_path / "dimensions.pdf"
+    with fitz.open() as document:
+        page = document.new_page(width=700, height=200)
+        xs = [20, 68, 180, 240, 300, 360, 420, 480, 540, 660]
+        for y in (20, 50, 80, 110):
+            page.draw_line((20, y), (660, y))
+        for col, x in enumerate(xs):
+            start = 20 if col in (0, 9) else 50 if col in (1, 2, 5, 8) else 80
+            page.draw_line((x, start), (x, 110))
+        page.insert_text((24, 40), "Dimension Report")
+        for col, label in enumerate(("No.", "要求", "供应商实测值", "", "", "客户实测值", "", "", "Evaluation")):
+            if label:
+                page.insert_text((xs[col] + 3, 70), label, fontsize=8, fontname="china-s" if col in (1, 2, 5) else "helv")
+        for col, value in enumerate(("1", "10±0.2", "10", "9.8", "9.75", "10.25", "10.2", "10", "OK")):
+            page.insert_text((xs[col] + 3, 100), value, fontsize=9)
+        document.save(path)
+    for clause in (clause_1, clause_2):
+        proof = sound(clause(path), path)
+        outside = points(proof, "measurement-outside")
+        assert len(outside) == 2
+        for point in outside:
+            assert all(s.locator.kind in {"pdf_cell", "pdf_region"} and s.locator.page == 1 for s in point.sources)
+            value = "9.75" if "供应商实测值" in point.observation else "10.25"
+            assert value in point.observation and value in {s.excerpt for s in point.sources}
+        assert len(points(proof, "measurement-ok-conflict")) == 1
+
+
 @pytest.mark.parametrize("last, expected", [("〈0.05%", "PASS"), ("≤0.05%", "UNABLE"), ("0.05%", "NG"), (0.0005, "NG")])
 def test_material_percentage_uses_excel_scale_and_the_printed_open_bound(tmp_path, last, expected):
     proof = measurement_proof(tmp_path, "材料报告", "Mg〈0.05%", (0.0001, "〈0.01%", last), percent=True)
@@ -615,7 +774,7 @@ def test_unrecognized_rejection_mark_points_to_nok_not_ok(tmp_path):
     assert [(source.locator.cell, source.excerpt) for source in gap.sources] == [("G4", "不知道是否签核")]
 
 
-def drawing_comparison(tmp_path, monkeypatch, inscription, report, *additional):
+def drawing_comparison(tmp_path, monkeypatch, inscription, report, *additional, revision=...):
     pdf_path = tmp_path / "气泡图.pdf"
     with fitz.open() as pdf:
         pdf.new_page().insert_text((50, 100), "Drawing no. 1 nominal tolerance.")
@@ -624,6 +783,7 @@ def drawing_comparison(tmp_path, monkeypatch, inscription, report, *additional):
         "audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts",
         lambda *_a, **_kw: {
             "part": "A1",
+            **({"drawing_revision": revision} if revision is not ... else {}),
             "drawing_number": None,
             "name": "壳体",
             "subject_bbox": [650, 750, 950, 950],
@@ -687,6 +847,82 @@ def test_drawing_comparison_cannot_drop_the_tolerances_from_the_original_operand
         forged, target_version=report.name, allowed_versions=paths, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(paths), field_criteria=clause_4.field_criteria
     )
     assert checked.errors == (("relation_comparison_mismatch",) if substitute_comparison else ("relation_operand_mismatch",))
+
+
+@pytest.mark.parametrize(("second", "status"), [("10.00±0.20", "PASS"), ("10±0.5", "NG")])
+def test_drawing_checks_every_identified_cavity_for_a_shared_bubble(tmp_path, monkeypatch, second, status):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    first = book["尺寸报告"]
+    first.title = "尺寸报告(1穴)"
+    other = book.copy_worksheet(first)
+    other.title = "尺寸报告(2穴)"
+    other["B3"] = second
+    book.save(report)
+    book.close()
+
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, "10±0.2", report)
+    assert result.status == status, result.suggestions
+    checked = sound(result, report, drawing_group(drawing))
+    assert [comparison.evaluate() for comparison in checked.relation_checks] == [True, status == "PASS"]
+    if status == "NG":
+        (conflict,) = checked.proof_points()
+        assert isinstance(conflict, ConflictDefect)
+        assert (conflict.right_source.locator.sheet, conflict.right_source.locator.cell) == ("尺寸报告(2穴)", "B3")
+        assert "穴号 2" in conflict.field
+
+
+@pytest.mark.parametrize(("inscription", "status"), [("10+0.2/-0.1", "PASS"), ("10+0.1/-0.2", "NG")])
+def test_drawing_compares_each_signed_deviation_against_the_split_columns(tmp_path, monkeypatch, inscription, status):
+    report = cavity_report(tmp_path)
+    book = load_workbook(report)
+    sheet = book.active
+    sheet["A1"], sheet["B1"], sheet["A7"] = "Part Number/零件号：A1", "Part Name/零件名称：壳体", 1
+    book.save(report)
+    book.close()
+
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, inscription, report)
+    assert result.status == status, result.suggestions
+    checked = sound(result, report, drawing_group(drawing))
+    if status == "NG":
+        (conflict,) = checked.proof_points()
+        assert {"C7", "D6", "D7", "E6", "E7"} <= {getattr(source.locator, "cell", None) for source in conflict.sources}
+        assert any(source.file_version_id == "drawing" for source in conflict.sources)
+
+
+def test_repeated_bubble_without_cavity_mapping_preserves_the_independent_conflict(tmp_path, monkeypatch):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    other = book.copy_worksheet(book["尺寸报告"])
+    other.title = "尺寸报告(续)"
+    other["B3"] = "10±0.5"
+    book.save(report)
+    book.close()
+
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, "10±0.2", report)
+    assert result.status == "NG", result.suggestions
+    checked = sound(result, report, drawing_group(drawing))
+    assert len(points(checked, "specification")) == 1
+    assert isinstance(points(checked, "cavity")[0], UnreadGap)
+
+
+@pytest.mark.parametrize(("revision", "expected"), [("B", "NG"), ("A", "UNABLE"), (None, "UNABLE")])
+def test_inspection_never_reports_a_dimension_conflict_against_a_different_drawing_revision(tmp_path, monkeypatch, revision, expected):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    book.active["C1"] = "图纸版本：B"
+    book.active["D1"] = "表单版本：A"
+    book.save(report)
+    book.close()
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, "10±0.5", report, revision=revision)
+    assert result.status == expected, result.suggestions
+    (point,) = sound(result, report, drawing_group(drawing)).proof_points()
+    if expected == "UNABLE":
+        assert isinstance(point, UnreadGap)
+        assert {source.file_version_id for source in point.sources} == {report.name, "drawing"}
+        assert "版次" in point.reason
+    else:
+        assert isinstance(point, ConflictDefect)
 
 
 def test_a_title_block_for_another_part_is_a_conflict_between_the_two_originals(tmp_path, monkeypatch):

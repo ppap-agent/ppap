@@ -178,8 +178,8 @@ def test_a_resolved_reference_of_another_number_proves_a_mixed_list_mismatch_des
 
 
 @pytest.mark.usefixtures("frozen_uaes_proofs")
-@pytest.mark.parametrize("baseline", ["图纸", "PGQP1"])
-def test_the_paired_feature_class_uses_the_declared_baseline(tmp_path, monkeypatch, baseline):
+@pytest.mark.parametrize(("baseline", "mark"), [("图纸", "SC"), ("PGQP1", "SC"), ("PGQP1", "SC/1"), ("PGQP1", "1")])
+def test_the_paired_feature_class_uses_the_declared_baseline(tmp_path, monkeypatch, baseline, mark):
     source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "CC"]])
     if baseline == "PGQP1":
         path = tmp_path / "baseline.xlsx"
@@ -187,7 +187,7 @@ def test_the_paired_feature_class_uses_the_declared_baseline(tmp_path, monkeypat
         book.active.title = "PGQP1"
         book.active.append(["Part No/零件号:", "Valve-81"])
         book.active.append(["Items/项目", "SC/特殊特性", "规格/公差", "Measuring Equipment\n测量设备"])
-        book.active.append(["孔径", "SC", "10±1", "卡尺"])
+        book.active.append(["孔径", mark, "10±1", "卡尺"])
         book.save(path)
         book.close()
     else:
@@ -204,6 +204,9 @@ def test_the_paired_feature_class_uses_the_declared_baseline(tmp_path, monkeypat
     peer = AuditInput(audit_id="baseline", file_url=str(path))
     group = GroupContextInput(by_doc_type={"E12" if baseline == "PGQP1" else baseline: [peer]}, by_audit_id={peer.audit_id: peer})
     result = reciprocal_coverage(source, group)
+    if mark in {"SC/1", "1"}:
+        assert result.status == "PASS", result.suggestions
+        return
     assert result.status == "NG", result.suggestions
     (point,) = [point for point in result.proof.proof_points() if isinstance(point, ConflictDefect)]
     (relation,) = result.proof.relation_checks

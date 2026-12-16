@@ -23,7 +23,7 @@ from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell
 from audit.checker_lib.uaes.visual import picture_png
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.checkers.dimension_measurement_policy import comparable_unit, comparison_range, in_unit, normalize_comparisons, quantity_unit, unit_key
-from audit.engine.rule_engine import Sheet, Table
+from audit.engine.rule_engine import Row, Sheet, Table
 from audit.engine.rule_engine.context import ResolvedColumn, unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import ExcelRange, ModelObservation
@@ -36,6 +36,8 @@ from audit.tools.row_fields import split_unit_header
 from audit.tools.visual import transcribe, visual_frame
 
 _NUMBER = r"[-+]?\d+(?:\.\d+)?"
+_LOWER = r"(?:下限(?:值)?|最小(?:值)?|不小于|不低于|大于等于|至少|min(?:imum)?\.?|LSL)"
+_UPPER = r"(?:上限(?:值)?|最大(?:值)?|不大于|不高于|小于等于|至多|max(?:imum)?\.?|USL)"
 
 
 def unfilled(value: Any) -> bool:
@@ -77,14 +79,27 @@ class Nominal:
     unit: str
 
 
-def limits(requirement: Any, heading: str = "") -> NumericInterval | Nominal | None:
+def _named_limit(text: str) -> str:
+    """Only complete, explicit bound labels supply an otherwise missing comparison sign."""
+    for name, sign in ((_LOWER, "≥"), (_UPPER, "≤")):
+        if label := re.fullmatch(rf"{name}\s*[:=]?\s*(.*)", text, re.I):
+            rest = label[1]
+            if rest.startswith((">", "≥", "<", "≤")):
+                return rest if (rest[0] in ">≥") == (sign == "≥") else text
+            return sign + rest
+        if label := re.fullmatch(rf"({_NUMBER}(?:\s*[a-zA-Zμµ°%]+)?)\s*{name}", text, re.I):
+            return sign + label[1]
+    return re.sub(r"^(大于|小于)\s*(?=[-+\d])", lambda match: ">" if match[1] == "大于" else "<", text)
+
+
+def limits(requirement: Any, heading: str = "", *, dimension: bool = True) -> NumericInterval | Nominal | None:
     """Read the whole requirement in its written unit, without borrowing an adjacent standard."""
     if type(requirement) not in (int, float, str):
         return None
     text = numeric_text(requirement).strip()
     # A trailing chamfer angle is not the unit of the length tolerance.
     text = re.sub(r"\s*\*\s*\d+(?:\.\d+)?\s*°\s*$", "", text).strip()
-    body, written = quantity_unit(text)
+    body, written = quantity_unit(_named_limit(text) if dimension else text)
     # A single capital letter after a geometric tolerance may identify a datum.
     if written and written not in {"mm", "μm", "um", "毫米", "微米"} and (_ZONE.fullmatch(text) or _ROUGHNESS.fullmatch(text)):
         body, written = text, ""
@@ -159,7 +174,7 @@ def reading(value: Any, number_format: str, unit: str, heading: str = "") -> Num
 class Report:
     title: str
     sheet: Sheet
-    rows: list
+    rows: list[Row]
     band: range
     ok_column: int | None
     nok_column: int | None
@@ -169,6 +184,72 @@ class Report:
     sample_unit: Read[str] | None = None
     customer_band: range = range(0)
     customer_unit: Read[str] | None = None
+    bounds: dict[str, tuple[int, int, str]] = field(default_factory=dict)
+    offsets: bool = False
+    shared: bool = False
+    groups: dict[int, Row] = field(default_factory=dict)
+    cavity_mark: str = ""
+    cavity_source: EvidenceSource | None = None
+    conflicting_cavity: bool = False
+    sample_labels: dict[int, tuple[int, str]] = field(default_factory=dict)
+    result_labels: int | None = None
+
+    def cavity(self, row: Row) -> str:
+        if self.conflicting_cavity:
+            return ""
+        if "尺寸报告穴号" in row.columns and compact(value := row.value("尺寸报告穴号")):
+            cavity = _identifier(value)
+            if self.cavity_mark and self.cavity_mark != cavity:
+                return ""
+            return cavity
+        return self.cavity_mark
+
+    def customer(self, row: int, column: int) -> bool:
+        if self.shared:
+            return row in self.groups and row == self.groups[row].row_index + 2 and column in self.band[-5:]
+        return column in self.customer_band
+
+    def requirement_cells(self, row: Row) -> tuple[tuple[int, int], ...]:
+        """Bind a split specification to the actual label and value of each applicable bound."""
+        anchor = self.groups.get(row.row_index, row)
+        cells: list[tuple[int, int]] = []
+        for name, (header, col, _) in self.bounds.items():
+            if compact(anchor.value(name)) not in {"", "/"}:
+                cells.extend(((anchor.row_index, col), (header, col)))
+        if not cells or self.offsets:
+            cells.insert(0, (anchor.row_index, anchor.columns[f"{self.title}要求"].header_col))
+        return tuple(dict.fromkeys(cells))
+
+    def requirement(self, row: Row) -> str:
+        anchor = self.groups.get(row.row_index, row)
+        value = anchor.value(f"{self.title}要求")
+        nominal = "" if value is None else str(value).strip()
+        parts = {}
+        units = set()
+        for name, (_, _, heading) in self.bounds.items():
+            raw = anchor.value(name)
+            if compact(raw) in {"", "/"}:
+                continue
+            body, written = quantity_unit(numeric_text(raw).strip())
+            unit = _field_unit(written, heading)
+            if unit is None:
+                return f"{name} {raw}（单位不明）"
+            if unit:
+                units.add(unit)
+            if self.offsets and re.fullmatch(_NUMBER, body) and not body.startswith(("+", "-")):
+                body = "+" + body
+            parts[name[-2:]] = body
+        if not parts:
+            return nominal
+        labels = "、".join(f"{name}{text}" for name, text in parts.items())
+        if len(units) > 1:
+            return f"{labels}（限值单位不同）"
+        unit = next(iter(units), "")
+        if self.offsets:
+            if not nominal or len(parts) != 2:
+                return f"{nominal} {labels}（名义值或偏差不全）"
+            return f"{nominal}({parts['上限']}/{parts['下限']}){unit}"
+        return " 且 ".join(_named_limit(name + body) for name, body in parts.items()) + unit
 
     def measurement_unit(self, column: int) -> Read[str] | None:
         return self.customer_unit if column in self.customer_band else self.sample_unit
@@ -185,18 +266,25 @@ class Report:
         following = self.rows[position + 1]
         return (
             self.item_number(following) == "1"
-            and bool(compact(following.value(f"{self.title}要求")))
+            and bool(compact(self.requirement(following)))
             and bool(re.fullmatch(r"(?=.*[a-z])(?=.*\d)[a-z0-9]+(?:-[a-z0-9]+)+", compact(self.item_number(row))))
             and len(filled_cells(self.sheet, row_min=row.row_index, row_max=row.row_index)) == 1
         )
 
     def standard(self, requirement: Any) -> NumericInterval | Nominal | None:
-        return limits(requirement, self.requirement_unit.raw if self.requirement_unit else "")
+        return limits(requirement, self.requirement_unit.raw if self.requirement_unit else "", dimension=self.title == "尺寸报告")
 
     def item_number(self, row) -> str:
+        row = self.groups.get(row.row_index, row)
         column = f"{self.title}序号"
         value = row.value(column) if column in row.columns else None
-        return "" if value is None else str(value).strip()
+        return _identifier(value)
+
+
+def _identifier(value: Any) -> str:
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return "" if value is None else str(value).strip()
 
 
 class SignaturePicture(ModelObservation):
@@ -292,12 +380,14 @@ class InspectionReports:
         for sheet in Table(ctx).find_sheets(title):
             # The four forms share the same columns. Their headers alone cannot identify a report.
             kinds = {name for name, english in self.report_titles.items() if compact(name) in compact(sheet.title) or english in compact(sheet.title)}
+            if any(term in compact(sheet.title) for term in ("尺寸检验报告", "尺寸检验表")):
+                kinds.add("尺寸报告")
             if not kinds:
                 for cell in filled_cells(sheet, row_max=10):
                     value = compact(cell_text(cell))
                     for name, english in self.report_titles.items():
                         if value in {compact(name), english, english + "report", name + english, english + name, name + english + "report", english + "report" + name} or (
-                            name == "尺寸报告" and value == "dimensioncheck/尺寸检查"
+                            name == "尺寸报告" and value in {"dimensioncheck/尺寸检查", "尺寸检验报告", "尺寸检验表"}
                         ):
                             kinds.add(name)
                             self.tables.cite(sheet, cell.row_index, cell.col_index)
@@ -306,36 +396,117 @@ class InspectionReports:
             if kinds != {title}:
                 raise unable(f"工作表“{sheet.title}”有检验报告通用表头，尚不能确认所属分部。")
             section = required_section(sheet, f"{title}区")
-            header = section.resolved.header_row
             supplier = section.column(f"{title}供应商实测值")
-            evaluation = section.column(f"{title}评价")
-            merged = ctx.ops.get_detailed_merge_info(sheet.ws, header, evaluation.header_col)
+            header = supplier.data_start_row - 1
+            if top := ctx.ops.get_detailed_merge_info(sheet.ws, header, supplier.header_col):
+                header = top.min_row
+            extra = ("尺寸报告下限", "尺寸报告上限", "尺寸报告穴号", "尺寸报告样件号") if title == "尺寸报告" else ()
+            columns = section.columns(f"{title}供应商实测值", optional=(f"{title}序号", f"{title}客户实测值", f"{title}要求", *extra))
+            evaluation = ctx.optional_column(section.resolved, f"{title}评价")
+            merged = ctx.ops.get_detailed_merge_info(sheet.ws, header, evaluation.header_col) if evaluation else None
             ok_column = nok_column = None
             evaluation_gap = ""
             if merged and merged.max_col > merged.min_col:
                 for column in range(merged.min_col, merged.max_col + 1):
                     label = compact(sheet.cell(merged.max_row + 1, column).value()).rstrip(".")
-                    if label in OK_VALUES:
+                    if label in OK_VALUES | {"合格"}:
                         ok_column = column
-                    elif label in REJECT_VALUES:
+                    elif label in REJECT_VALUES | {"不合格"}:
                         nok_column = column
                 if ok_column is None or nok_column is None:
                     evaluation_gap = f"“{sheet.title}”Evaluation下未能定位OK与NOT OK两栏"
-            else:
+            elif evaluation:
                 ok_column = evaluation.header_col
+            else:
+                evaluation_gap = f"“{sheet.title}”未能定位结果栏"
 
-            columns = section.columns(f"{title}要求", f"{title}供应商实测值", optional=(f"{title}序号", f"{title}客户实测值"))
+            bounds = {}
+            offsets = set()
+            for name in ("尺寸报告下限", "尺寸报告上限"):
+                if bound := columns.get(name):
+                    line = bound.data_start_row - 1
+                    raw = numeric_text(sheet.cell(line, bound.header_col).value()).strip()
+                    label, unit = split_unit_header(raw)
+                    if compact(label) in {"上差usl", "下差lsl"}:
+                        offsets.add(name)
+                    elif compact(label) not in {compact(alias) for alias in ctx.resource.columns[name].aliases}:
+                        columns.pop(name)
+                        continue
+                    bounds[name] = (line, bound.header_col, unit_key(unit or ""))
+            required = columns.get(f"{title}要求")
+            required_unit = self.heading_unit(sheet, header, required) if required else None
+            if required is None:
+                if not bounds or offsets:
+                    raise unable(f"“{sheet.title}”未能定位要求或限值")
+                columns[f"{title}要求"] = columns[next(iter(bounds))]
+            if offsets and len(offsets) != len(bounds):
+                raise unable(f"“{sheet.title}”未能区分公差偏差和绝对限值")
             rows = list(section.rows_from(columns))
-            required = section.column(f"{title}要求")
-            required_unit = self.heading_unit(sheet, header, required)
-            sample_unit = self.heading_unit(sheet, header, supplier)
-            report = Report(title, sheet, rows, supplier.band, ok_column, nok_column, header, evaluation_gap, required_unit, sample_unit)
+            report = Report(title, sheet, rows, supplier.band, ok_column, nok_column, header, evaluation_gap, required_unit, bounds=bounds, offsets=bool(offsets))
+            if nok_column is not None and merged:
+                report.result_labels = merged.max_row + 1
             customer = columns.get(f"{title}客户实测值")
-            if customer and self.customer_heading(sheet, header, customer):
+            if customer and customer.header_col == supplier.header_col:
+                report.shared = True
+            else:
+                report.sample_unit = self.heading_unit(sheet, header, supplier)
+            if customer and not report.shared and self.customer_heading(sheet, header, customer):
                 report.customer_band = customer.band
                 report.customer_unit = self.heading_unit(sheet, header, customer) or Read("", self.tables.cite(sheet, header, customer.header_col))
+            if title == "尺寸报告":
+                self.dimension_layout(report)
             found.append(report)
         return found
+
+    def dimension_layout(self, report: Report) -> None:
+        sheet = report.sheet
+        markings = set()
+        for marker in re.finditer(r"第(\d+)穴|\((\d+)穴\)", numeric_text(sheet.title)):
+            markings.add(marker[1] or marker[2])
+        for cell in filled_cells(sheet, row_max=report.header):
+            if match := re.fullmatch(r"(?:第(\d+)穴|(?:模?穴号|Cavity No\.?)\s*[:：]\s*([a-zA-Z0-9-]+))", cell_text(cell), re.I):
+                markings.add(match[1] or match[2])
+                report.cavity_source = self.tables.cite(sheet, cell.row_index, cell.col_index)
+        if len(markings) == 1:
+            report.cavity_mark = markings.pop()
+        elif markings:
+            report.conflicting_cavity = True
+        for col in (*report.band, *report.customer_band):
+            top = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, report.header, col)
+            if not top or top.max_col == top.min_col:
+                continue
+            line = top.max_row + 1
+            label = _identifier(sheet.cell(line, col).value())
+            if (not report.rows or line < report.rows[0].row_index) and re.fullmatch(r"(?:(?:样件|样品|sample|#)\s*)?[a-z]*\d+", label, re.I):
+                report.sample_labels[col] = (line, label)
+        if not report.shared or len(report.band) != 10 or [label for _, label in report.sample_labels.values()] != [str(i) for i in range(1, 11)]:
+            return
+        if not self.shared_instructions(report):
+            return
+        # A 25+5 assignment needs three contiguous lines of the same item. Never carry
+        # a requirement to a new number, cavity or conflicting specification.
+        for position, first in enumerate(report.rows):
+            group = report.rows[position : position + 3]
+            if first.row_index in report.groups or len(group) < 3 or not report.requirement(first) or group[-1].row_index != first.row_index + 2:
+                continue
+            if all(report.item_number(r) in ("", report.item_number(first)) and report.requirement(r) in ("", report.requirement(first)) and report.cavity(r) == report.cavity(first) for r in group):
+                report.groups.update((row.row_index, first) for row in group)
+
+    def shared_instructions(self, report: Report) -> bool:
+        """Check the original heading's instruction. A ten-column grid does not identify the parties."""
+        sheet = report.sheet
+        row, col = report.header, report.band.start
+        self.tables.cite(sheet, row, col)
+        note = getattr(sheet.ws.cell(row, col), "comment", None)
+        if self.doc.path.suffix.lower() == ".xls":
+            import xlrd
+
+            original = xlrd.open_workbook(file_contents=self.doc.content, formatting_info=True).sheet_by_name(sheet.title)
+            note = original.cell_note_map.get((row - 1, col - 1))
+        if not note:
+            return False
+        text = compact(note.text)
+        return not re.search("无需|不需|不用|不得|取消", text) and bool(re.search(r"供应商[^。]*?(?<!\d)25件[^。]*第三行[^。]*最后(?:五|5)个[^。]*客户[^。]*复测", text))
 
     @staticmethod
     def customer_heading(sheet: Sheet, header: int, column: ResolvedColumn) -> bool:
@@ -343,7 +514,7 @@ class InspectionReports:
         label = numeric_text(sheet.cell(header, column.header_col).value()).strip()
         names = {compact(alias) for alias in sheet.ctx.resource.columns[column.column_name].aliases}
         name, _ = split_unit_header(label)
-        if compact(name) in names:
+        if compact(label) in names or compact(name) in names:
             return True
         suffix = re.fullmatch(r"(.+?)([\s/:]+(?:单位\s*:\s*)?)([a-zA-Zμµ°%一-龥]+)", label)
         if not suffix or compact(suffix[1]) not in names:
@@ -352,12 +523,12 @@ class InspectionReports:
 
     def heading_unit(self, sheet: Sheet, header: int, column: ResolvedColumn) -> Read[str] | None:
         label = numeric_text(sheet.cell(header, column.header_col).value()).strip()
+        aliases = sheet.ctx.resource.columns[column.column_name].aliases
+        if any(compact(label) == compact(alias) for alias in aliases):
+            return None
         _, suffix = split_unit_header(label)
         if not suffix:
             # Only the suffix after the bound heading can supply a unit.
-            aliases = sheet.ctx.resource.columns[column.column_name].aliases
-            if any(compact(label) == compact(alias) for alias in aliases):
-                return None
             for alias in aliases:
                 if match := re.search(re.escape(alias.split("/")[-1]) + r"[\s/:]+\s*(.+)$", label):
                     suffix = match[1]
@@ -385,7 +556,7 @@ class InspectionReports:
 
     @staticmethod
     def requirement_rows(report: Report) -> list:
-        return [row for row in report.rows if compact(row.value(f"{report.title}要求"))]
+        return [row for row in report.rows if compact(report.requirement(row))]
 
     def header_mark(self, report: Report, spellings: tuple[str, ...]) -> str | None:
         """IR:2's whole-table mark of a function or reliability report: its text, written in the header or first row."""
@@ -479,6 +650,10 @@ class InspectionReports:
                         site = self.tables.cite(sheet, cell.row_index, cell.col_index)
                         if witnesses is not None:
                             witnesses.setdefault("name", {}).setdefault(match.group(2).strip(), site)
+                    if match and witnesses is not None and compact(match.group(1)) in {"图纸版本", "图纸版次", "drawingrevision", "drawingrevision/图纸版本", "图纸版本/drawingrevision"}:
+                        # A form's own version or the report revision is not a drawing revision.
+                        site = self.tables.cite(sheet, cell.row_index, cell.col_index)
+                        witnesses.setdefault("drawing_revision", {}).setdefault(match.group(2).strip(), site)
         return "、".join(sorted(parts)) or "未写", "、".join(sorted(names)) or "未写"
 
     def release(self, item: Any, report_part: str) -> tuple[str, str, str, bool] | None:

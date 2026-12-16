@@ -32,6 +32,10 @@ class _Page(ModelObservation):
     entries: list[_Entry]
 
 
+class _RevisionPage(_Page):
+    drawing_revision: str | None
+
+
 @dataclass(frozen=True)
 class Drawing:
     part: str
@@ -39,6 +43,7 @@ class Drawing:
     entries: dict[str, Read[str] | Unread]
     subjects: tuple[EvidenceSource, ...]
     pages: tuple[EvidenceSource, ...]
+    revisions: tuple[str, ...]
 
 
 _PROMPT = (
@@ -54,7 +59,7 @@ def _box(value):
     return value is not None and len(value) == 4 and 0 <= value[0] < value[2] <= 1000 and 0 <= value[1] < value[3] <= 1000
 
 
-def numbered_drawing(original: Original, sheet: str | None, record) -> Drawing | None:
+def numbered_drawing(original: Original, sheet: str | None, record, *, read_revision: bool) -> Drawing | None:
     """Read each rendered page of one frozen drawing, including image-only PDF pages."""
     path, version = original.path, original.file_version_id
     if not sheet and path.suffix.lower() != ".pdf":
@@ -69,12 +74,21 @@ def numbered_drawing(original: Original, sheet: str | None, record) -> Drawing |
             return None
     with fitz.open(stream=content, filetype="pdf") as pages:
         parts, names = set(), set()
-        subjects, pages_read = [], []
+        subjects, pages_read, revisions = [], [], []
+        prompt = _PROMPT
+        if read_revision:
+            prompt += "drawing_revision只抄图纸标题栏中当前的图纸版次，并将其纳入subject_bbox。不能用表单版本、日期或历史更改记录代替，没有或读不清填null。"
         entries: dict[str, Read[str] | Unread] = {}
         for page in pages:
             dpi = min(180, max(36, int(2400 * 72 / max(page.rect.width, page.rect.height))))
             image = page.get_pixmap(dpi=dpi).tobytes("png")
-            facts = transcribe([image], _PROMPT, _Page, name="numbered_drawing", frames=(visual_frame(ExcelSheet(sheet=sheet) if sheet else PdfPage(page=page.number + 1), version=version),))
+            facts = transcribe(
+                [image],
+                prompt,
+                _RevisionPage if read_revision else _Page,
+                name="numbered_drawing",
+                frames=(visual_frame(ExcelSheet(sheet=sheet) if sheet else PdfPage(page=page.number + 1), version=version),),
+            )
             loc = {"kind": "workbook_render_region" if sheet else "pdf_region", "page": page.number + 1, "engine": "ocr_llm"}
             if sheet:
                 loc["sheet"] = sheet
@@ -95,6 +109,9 @@ def numbered_drawing(original: Original, sheet: str | None, record) -> Drawing |
             # block's 图号 states the part number (identity.drawing_parts); a printed part field is never replaced.
             own = drawing_parts([facts.part], [facts.drawing_number], part_field=facts.part is not None)
             written = f"零件号：{facts.part}" if facts.part is not None else f"图号：{facts.drawing_number}（标题栏没有零件号栏）"
+            if isinstance(facts, _RevisionPage):
+                revisions.append((facts.drawing_revision or "").strip())
+                written += f"；图纸版次：{revisions[-1] or '未读出'}"
             if len(own) != 1 or not facts.name or not _box(facts.subject_bbox) or not (subject := witness(facts.subject_bbox, f"{written}；零件名称：{facts.name}")):
                 return None
             subjects.append(subject)
@@ -110,4 +127,4 @@ def numbered_drawing(original: Original, sheet: str | None, record) -> Drawing |
             pages_read.append(page_read)
         if len(parts) != 1 or len(names) != 1 or not entries:
             return None
-        return Drawing(parts.pop(), names.pop(), entries, tuple(subjects), tuple(pages_read))
+        return Drawing(parts.pop(), names.pop(), entries, tuple(subjects), tuple(pages_read), tuple(revisions))

@@ -360,7 +360,7 @@ def _derive(plan: BoundObligation, doc: Original, batch: GroupContextInput, rule
 
     if isinstance(plan, BoundForm):
         if not plan.criterion.matches_rule(rule):
-            raise ClauseReadError("签署角色与冻结条文不一致。", None)
+            raise ClauseReadError("测量对标或签署义务与冻结条文不一致。", None)
         return prove_form_signatures(doc, item, plan.criterion, plan.layout)
     if isinstance(plan, OrderSignatures):
         from audit.checker_lib.uaes.order_spec import read_signatures

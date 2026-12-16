@@ -55,12 +55,16 @@ DIMENSION_REPORT = "文件中必须存在尺寸报告"
 COLUMN_COUNT = "尺寸报告中“实测值”的列数必须为 3 或 3 的倍数"
 OUTSIDE_1 = "定量尺寸的任一实测值超出“名义值与上下公差”构成的区间"
 OUTSIDE_2 = "对于定量要求，每个要求项对应的所有实测值须在要求范围内"
+SINGLE_LIMIT = "明确只有下限或只有上限时，按该限值及其比较符逐个核对"
+RESULT_CONFLICT = "实测超差且同行勾选合格或填写 OK 时，同时指出结论与实测矛盾"
+MISSING_VALUE = "应填写实测值的定量尺寸项只有合格结论、没有实测值的，按缺测判不通过"
 REQUIREMENT_COLUMN = "每份报告的“要求”列必须有内容"
 RESULT_OK = "同行“结果”为“OK”"
 SIGNATURE = "该报告下方的“供应商负责人”区域必须有对应签字"
 SEAL = "上述签署区还须加盖供应商有效印章"
 BUBBLE_IDENTITY = "必须存在与当前物料编号、物料名称均一致的气泡图"
 BUBBLE_MISSING_INDEX = "ISIR 中每一个有编号的尺寸项，气泡图上须有同号气泡"
+BUBBLE_SPEC = "每个气泡号对应项的名义尺寸、上公差、下公差、几何公差（形位公差）与基准，须与图纸对应气泡处完全一致"
 REPORT_MISSING_INDEX = "气泡图上每一个气泡号，ISIR 中须有对应尺寸项"
 APPROVAL = "顾客工程批准或偏差许可"
 
@@ -106,10 +110,15 @@ def readings(inspection: InspectionReports, report: Report, row: int):
 def measured_rows(inspection: InspectionReports, report: Report, unknown: list[Place]) -> list[Row]:
     """A sample without a requirement cannot inherit a tolerance from its neighbour."""
     rows = []
+    if report.shared:
+        unassigned = sum(row.row_index not in report.groups and any(inspection.measurement_cells(report, row.row_index)) for row in report.rows)
+        if unassigned:
+            reason = f"“{report.sheet.title}”共用实测区有{unassigned}行缺少明确的分行或填写说明，无法区分供应商与客户读数。不能凭列数推断件数或穴号"
+            unknown.append(Place.of(reason, report.sheet, report.header, report.band.start))
     for position, row in enumerate(report.rows):
         if report.group_heading(position):
             continue
-        if compact(row.value(f"{report.title}要求")):
+        if compact(report.requirement(row)):
             rows.append(row)
         elif samples := list(readings(inspection, report, row.row_index)):
             cell_site(inspection.tables, report.sheet, row.row_index, row.columns[f"{report.title}要求"].header_col)
@@ -117,19 +126,34 @@ def measured_rows(inspection: InspectionReports, report: Report, unknown: list[P
     return rows
 
 
-def compare_measurements(
-    inspection: InspectionReports, report: Report, row: Row, requirement, interval: NumericInterval | Nominal | None
-) -> tuple[list[tuple[str, int, NumericInterval]], list[Place]]:
+@dataclass(frozen=True)
+class Exceedance:
+    value: str
+    column: int
+    interval: NumericInterval
+    difference: str
+
+
+def compare_measurements(inspection: InspectionReports, report: Report, row: Row, requirement, interval: NumericInterval | Nominal | None) -> tuple[list[Exceedance], list[Place]]:
     where = f"“{report.sheet.title}”第{row.row_index}行"
-    asked = row.columns[f"{report.title}要求"].header_col
-    cell_site(inspection.tables, report.sheet, row.row_index, asked)
+    cells = report.requirement_cells(row)
+    for line, col in cells:
+        cell_site(inspection.tables, report.sheet, line, col)
     if interval is None:
         unread = re.search(r"\d", numeric_text(requirement))
-        return [], [Place.of(f"{where}要求“{requirement}”的范围或单位未能确定", report.sheet, row.row_index, asked)] if unread else []
+        return [], [Place.of(f"{where}要求“{requirement}”的范围或单位未能确定", report.sheet, *cells[0])] if unread else []
 
     outside, unknown = [], []
     samples = list(readings(inspection, report, row.row_index))
-    if not any(column in report.band for column, _, _ in samples):
+    cavity = row.columns.get("尺寸报告穴号")
+    if report.conflicting_cavity or (cavity and not report.cavity(row)):
+        source = report.cavity_source if not cavity else cell_site(inspection.tables, report.sheet, row.row_index, cavity.header_col)
+        reason = f"{where}穴号不明确，无法将读数归到具体模穴"
+        unknown.append(Place.at(reason, source) if source else Place(reason))
+    if row.row_index in report.groups and len(samples) != len(report.band):
+        missing = [c for c in report.band if not any(column == c for column, _, _ in samples)]
+        unknown.append(Place.of(f"{where}共用实测区有{len(missing)}个位置未填读数，请核实缺测或免测依据", report.sheet, row.row_index, missing[0]))
+    elif not any(column in report.band for column, _, _ in samples):
         unknown.append(Place.of(f"{where}要求“{requirement}”没有供应商实测值", report.sheet, row.row_index, report.band[0]))
     for column, original, number_format in samples:
         unit = report.measurement_unit(column)
@@ -140,20 +164,65 @@ def compare_measurements(
             continue
         held = interval.holds(measured) if measured is not None else None
         if held is False:
-            outside.append((str(original), column, interval))
+            difference = ""
+            if measured is not None and measured.lower is not None and measured.lower == measured.upper:
+                unit_name = "" if interval.unit == "原值" else " " + interval.unit
+                if interval.lower is not None and measured.lower < interval.lower:
+                    difference = f"，低于下限 {interval.lower - measured.lower}{unit_name}"
+                elif interval.upper is not None and measured.lower > interval.upper:
+                    difference = f"，高于上限 {measured.lower - interval.upper}{unit_name}"
+                else:
+                    difference = "，等于不包含的边界值"
+            outside.append(Exceedance(str(original), column, interval, difference))
         elif held is None:
             reason = "读数或单位未能与要求对应" if measured is None else "读数范围跨越要求边界"
             unknown.append(Place.of(f"{where}实测值“{original}”与要求“{requirement}”无法比较，{reason}", report.sheet, row.row_index, column))
     return outside, unknown
 
 
+def accepted_result(inspection: InspectionReports, report: Report, row: Row) -> EvidenceSource | None:
+    if report.title != "尺寸报告" or report.evaluation_gap or not report.ok_column:
+        return None
+    selected, rejected = inspection.evaluation_marks(report, row.row_index)
+    if not rejected and (selected in {"ok", "合格"} or rejected is not None and selected in CHECKMARKS):
+        return cell_site(inspection.tables, report.sheet, row.row_index, report.ok_column)
+    return None
+
+
+def result_sites(inspection: InspectionReports, report: Report, mark: EvidenceSource) -> tuple[EvidenceSource | None, ...]:
+    if report.result_labels:
+        return (cell_site(inspection.tables, report.sheet, report.result_labels, report.ok_column), mark)
+    return (mark,)
+
+
 def measured_violations(inspection, report, row, requirement, over, *, rule_quote, approval=False):
-    expected = cell_site(inspection.tables, report.sheet, row.row_index, row.columns[f"{report.title}要求"].header_col)
-    for value, column, interval in over:
+    expected = tuple(cell_site(inspection.tables, report.sheet, *cell) for cell in report.requirement_cells(row))
+    conflict = accepted_result(inspection, report, row)
+    conflict_sources = []
+    for item in over:
+        value, column, interval = item.value, item.column, item.interval
         measured = cell_site(inspection.tables, report.sheet, row.row_index, column)
-        headers = tuple(unit.source for unit in (report.requirement_unit, report.measurement_unit(column)) if unit)
-        field = "客户实测值" if column in report.customer_band else "供应商实测值"
-        pair = sites(expected, measured)
+        headers = [unit.source for unit in (report.requirement_unit, report.measurement_unit(column)) if unit]
+        field = "客户实测值" if report.customer(row.row_index, column) else "供应商实测值"
+        labels = []
+        if report.shared:
+            headers.append(cell_site(inspection.tables, report.sheet, report.header, column))
+            if row.row_index not in report.groups:
+                field = "共用区实测值"
+        if cavity := report.cavity(row):
+            labels.append(f"穴号{cavity}")
+            if report.cavity_source:
+                headers.append(report.cavity_source)
+        for name in ("尺寸报告穴号", "尺寸报告样件号"):
+            if name in row.columns and compact(key := row.value(name)):
+                headers.append(cell_site(inspection.tables, report.sheet, row.row_index, row.columns[name].header_col))
+                if name == "尺寸报告样件号":
+                    labels.append(f"样件号{key}")
+        if column in report.sample_labels:
+            line, sample = report.sample_labels[column]
+            headers.append(cell_site(inspection.tables, report.sheet, line, column))
+            labels.append(f"读数栏{sample}")
+        pair = sites(*expected, measured)
         # The range is imposed by this report's requirement cell, not by a numeric literal in the frozen clause.
         bounds = ""
         if interval.lower is not None and interval.upper is not None:
@@ -161,12 +230,26 @@ def measured_violations(inspection, report, row, requirement, over, *, rule_quot
             right = "]" if interval.upper_inclusive else ")"
             unit = "" if interval.unit == "原值" else " " + interval.unit
             bounds = f"（{left}{interval.lower}, {interval.upper}{right}{unit}）"
+        elif report.title == "尺寸报告":
+            rule_quote = SINGLE_LIMIT
+        operands = (*expected, measured, *headers)
+        if all(operands):
+            conflict_sources.extend(operands)
+        prefix = "、".join(labels) + "，" if labels else ""
         yield observed_defect(
             point_id=occurrence("measurement-outside", pair),
             requirement=f"实测值在要求“{requirement}”范围内" + ("；超差时同批提交具体指向该超差项的顾客工程批准或偏差许可，或在已写明超差量的该行由顾客工程师在“顾客工程师”栏签名" if approval else ""),
-            observation=f"{field}“{value}”超出要求“{requirement}”{bounds}",
+            observation=f"{prefix}{field}“{value}”超出要求“{requirement}”{bounds}{item.difference}",
             rule_quote=rule_quote,
-            sources=(expected, measured, *headers),
+            sources=operands,
+        )
+    if conflict and conflict_sources:
+        yield observed_defect(
+            point_id=occurrence("measurement-ok-conflict", (conflict,)),
+            requirement="按实际读数核对结果，并核实超差项的处理依据",
+            observation=f"要求“{requirement}”的实测值超差，同行却标为合格（{conflict.excerpt}），结论与实测矛盾",
+            rule_quote=RESULT_CONFLICT,
+            sources=(*conflict_sources, *result_sites(inspection, report, conflict)),
         )
 
 
@@ -176,7 +259,6 @@ class Deviation:
 
     index: str
     specification: str
-    location: str
     description: Place
     points: tuple[Violated | Undetermined, ...]
     inline: Literal["signed", "unknown"] | None
@@ -223,25 +305,26 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
             notes.append(f"{where}实测值有读数的列数为{len(filled)}")
         for row in measured_rows(inspection, report, unknown):
             index = report.item_number(row)
-            requirement = row.value(f"{report.title}要求")
-            items.append((index, compact(requirement)))
+            requirement = report.requirement(row)
+            if report.groups.get(row.row_index, row) is row:
+                items.append((index, compact(requirement)))
             standard = report.standard(requirement)
             over, open_ = compare_measurements(inspection, report, row, requirement, standard)
             if isinstance(standard, Nominal):
                 skipped += 1
             if over:
-                asked = row.columns[f"{report.title}要求"].header_col
                 location = f"“{report.sheet.title}”第{row.row_index}行"
-                values = "、".join(value for value, _, _ in over)
+                values = "、".join(f"{ref(row.row_index, item.column)}={item.value}{item.difference}" for item in over)
+                marked = "，同行标为合格，与实测矛盾" if accepted_result(inspection, report, row) else ""
                 inline = inspection.inline_review(report, row.row_index)
-                if inline == "signed" and not inspection.states_exceedance(report, row.row_index, {asked, *report.band, *report.customer_band}):
+                requirement_columns = {column for _, column in report.requirement_cells(row)}
+                if inline == "signed" and not inspection.states_exceedance(report, row.row_index, {*requirement_columns, *report.band, *report.customer_band}):
                     inline = "unknown"
                 deviations.append(
                     Deviation(
                         index=index,
                         specification=compact(requirement),
-                        location=location,
-                        description=Place.of(f"{location}要求“{requirement}”实测值{values}超差", report.sheet, row.row_index, over[0][1]),
+                        description=Place.of(f"{location}要求“{requirement}”实测值{values}超差{marked}", report.sheet, row.row_index, over[0].column),
                         points=tuple(measured_violations(inspection, report, row, requirement, over, rule_quote=OUTSIDE_1, approval=True)),
                         inline=inline,
                     )
@@ -249,7 +332,7 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
             unknown += open_
     outcomes = [*count_defects, *unread_gaps(inspection, unknown)]
     if deviations:
-        listed = "；".join(inspection.tables.named(d.description) for d in deviations[:8]) + ("等" if len(deviations) > 8 else "")
+        listed = "；".join(inspection.tables.named(d.description) for d in deviations)
         approvals = list(
             {
                 item.audit_id: item
@@ -308,9 +391,10 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
         uncovered_points: list[Violated | Undetermined] = []
         unresolved: list[Violated | Undetermined] = []
         countersigned: list[str] = []
+        accepted: list[str] = []
         for deviation in deviations:
             if deviation.inline == "signed":
-                countersigned.append(deviation.location)
+                countersigned.append(str(deviation.description))
                 continue
             index, specification = deviation.index, deviation.specification
             unique_item = bool(index) and items.count((index, specification)) == 1
@@ -337,7 +421,7 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
             if unresolved_subject or unverified_release or unread_permit or "unknown" in dispositions or {"covered", "refused"} <= dispositions:
                 unresolved.extend(deviation.points)
             elif "covered" in dispositions:
-                continue
+                accepted.append(str(deviation.description))
             elif deviation.inline or dispositions == {"other"}:
                 unresolved.extend(deviation.points)
             else:
@@ -356,8 +440,10 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
             outcomes.append(gap("approval-coverage-unknown", APPROVAL, reason, sources))
         if not uncovered_points and not unresolved:
             notes.append("本批超差项均有明确对应本件和超差项的顾客批准")
+        if accepted:
+            notes.append(f"顾客批准覆盖的实测偏差：{'；'.join(accepted)}")
         if countersigned:
-            notes.append(f"提醒：{'、'.join(countersigned)}有超差，顾客工程师已在相应行的“顾客工程师”栏签名，按顾客工程批准算覆盖")
+            notes.append(f"提醒：{'；'.join(countersigned)}。顾客工程师已在相应行的“顾客工程师”栏签名，按顾客工程批准算覆盖")
     if outcomes:
         return proof(inspection, outcomes, tuple(notes))
     note = f"（{skipped}项要求只写名义值、报告上没有公差，实测值均等于名义值）" if skipped else ""
@@ -378,7 +464,7 @@ def report_results(inspection: InspectionReports, selection: ReportResults) -> C
             evaluation_gaps.append(report.evaluation_gap)
         rows = measured_rows(inspection, report, unknown)
         exempt_text = {compact(mark) for mark in selection.exemptions}
-        only_markers = bool(rows) and all(compact(row.value(f"{report.title}要求")) in exempt_text for row in rows)
+        only_markers = bool(rows) and all(compact(report.requirement(row)) in exempt_text for row in rows)
         if not rows or only_markers:
             mark = inspection.header_mark(report, selection.exemptions) if report.title in selection.exemptible else None
             if mark is not None:
@@ -410,8 +496,29 @@ def report_results(inspection: InspectionReports, selection: ReportResults) -> C
                     evaluation_column = report.nok_column  # The nonstandard rejection mark blocks confirmation.
                 else:
                     verdict = True if chosen in selection.accepted or chosen in CHECKMARKS else None
-            requirement = row.value(f"{report.title}要求")
-            over, open_ = compare_measurements(inspection, report, row, requirement, report.standard(requirement))
+            requirement = report.requirement(row)
+            standard = report.standard(requirement)
+            if (
+                report.title == "尺寸报告"
+                and isinstance(standard, NumericInterval)
+                and not report.shared
+                and (result := accepted_result(inspection, report, row))
+                and not any(inspection.measurement_cells(report, row.row_index))
+            ):
+                expected = tuple(cell_site(inspection.tables, report.sheet, *cell) for cell in report.requirement_cells(row))
+                areas = tuple(examined_range(inspection.tables, report.sheet, row.row_index, band.start, row.row_index, band.stop - 1) for band in (report.band, report.customer_band) if band)
+                if all(areas):
+                    outcomes.append(
+                        observed_defect(
+                            point_id=occurrence("measurement-missing", sites(*expected, result)),
+                            requirement="填写定量尺寸项的实测值，免测时提供对应依据",
+                            observation=f"要求“{requirement}”只有合格结论，实测区没有读数",
+                            rule_quote=MISSING_VALUE,
+                            sources=(*expected, *areas, *result_sites(inspection, report, result)),
+                        )
+                    )
+                    continue
+            over, open_ = compare_measurements(inspection, report, row, requirement, standard)
             if over:
                 outcomes.extend(measured_violations(inspection, report, row, requirement, over, rule_quote=OUTSIDE_2))
             if verdict is False:
@@ -561,6 +668,18 @@ def stated(value: str, source: EvidenceSource | None) -> bool:
     return source is not None and "".join(value.split()) in "".join(source.excerpt.split())
 
 
+@dataclass(frozen=True)
+class ReportDimension:
+    cavity: str
+    index: EvidenceSource
+    requirement: str
+    cells: tuple[EvidenceSource, ...]
+
+    def inscription(self) -> str:
+        # The split-column reader groups both signed offsets in parentheses.
+        return re.sub(r"\(([+-][\d.]+/[+-][\d.]+)\)", r" \1", self.requirement)
+
+
 def indexed_drawing(inspection: InspectionReports, selection: IndexedDrawing) -> ClauseProof:
     identities: dict[str, dict[str, EvidenceSource]] = {}
     part, name = inspection.identity(identities)
@@ -576,12 +695,21 @@ def indexed_drawing(inspection: InspectionReports, selection: IndexedDrawing) ->
         return proof(inspection, [Violated(defect=lacking)], (f"同批次没有物料编号“{part}”、物料名称“{name}”的气泡图，ISIR内也没有气泡图页，缺少气泡图",))
     drawings: list[tuple[Original, str | None]] = [(inspection.doc, title) for title in embedded]
     drawings.extend((Original(version_of(item), Path(item.file_url)), None) for item in found)
-    if len(drawings) == 1 and part not in {"", "未写"} and name not in {"", "未写"}:
-        original, sheet = drawings[0]
-        drawing = numbered_drawing(original, sheet, inspection.tables.reads.record)
+    if part not in {"", "未写"} and name not in {"", "未写"}:
+        revisions = identities.get("drawing_revision", {})
+        candidates = [numbered_drawing(original, sheet, inspection.tables.reads.record, read_revision=bool(revisions)) for original, sheet in drawings]
+        expected_identity = ("".join(part.split()), name)
+        if len(candidates) == 1:
+            drawing = candidates[0]
+        else:
+            same_part = [d for d in candidates if d and (d.part, d.name) == expected_identity]
+            matches = [d for d in same_part if not revisions or set(d.revisions) == revisions.keys()]
+            if None in candidates or len(matches) != 1 or any("" in d.revisions or len(set(d.revisions)) > 1 for d in same_part):
+                return undecided(inspection, "bubble-ambiguous", "同件气泡图", "同批有多份气泡图，未能按物料编号、名称及明示图纸版次唯一对应，需核实适用图纸。", tuple(inspection.tables.reads.sources))
+            drawing = matches[0]
         if drawing:
             # The drawing's part number is compared as written, only layout spaces removed.
-            if (drawing.part, drawing.name) != ("".join(part.split()), name):
+            if (drawing.part, drawing.name) != expected_identity:
                 if has_unavailable_counterpart(inspection.batch, selection.aliases, customer="UAES"):
                     return undecided(inspection, "bubble-unread", "气泡图", "已读图纸不是本件；另有未读资料，尚不能确认本件气泡图是否已提供。")
                 outcomes: list = []
@@ -606,31 +734,37 @@ def indexed_drawing(inspection: InspectionReports, selection: IndexedDrawing) ->
                             )
                         outcomes.append(defect)
                 return proof(inspection, outcomes, (f"气泡图标题栏写“{drawing.part}／{drawing.name}”，与本报告“{part}／{name}”不一致",))
-            items: dict[str, tuple[EvidenceSource, Read[str]]] = {}
-            complete = True
+            if revisions and (len(revisions) != 1 or set(drawing.revisions) != revisions.keys()):
+                return undecided(
+                    inspection,
+                    "bubble-revision",
+                    "气泡图适用版本",
+                    f"报告所列图纸版次为“{'、'.join(revisions)}”，气泡图标题栏为“{'、'.join(dict.fromkeys(v or '未读出' for v in drawing.revisions))}”，未能对应同版，需核实适用图纸。",
+                    sites(*revisions.values(), *drawing.subjects),
+                )
+            # The drawing lists a number once. The inspection report can repeat it for each cavity.
+            items: dict[str, list[ReportDimension]] = {}
+            geometry = []
             for report in inspection.reports(selection.report):
-                for row in report.rows:
+                for position, row in enumerate(report.rows):
+                    if report.group_heading(position) or report.groups.get(row.row_index, row) is not row:
+                        continue
                     index = report.item_number(row)
                     if not index:
                         continue
-                    if index in items:
-                        complete = False
-                        continue
                     index_site = inspection.tables.cite(report.sheet, row.row_index, row.columns["尺寸报告序号"].header_col)
-                    spec_site = inspection.tables.cite(report.sheet, row.row_index, row.columns["尺寸报告要求"].header_col)
-                    value = row.value("尺寸报告要求")
-                    items[index] = index_site, Read(str(value).strip() if value is not None else "", spec_site)
-                if any(
-                    any(term in str(cell.value()) for term in ("形位", "几何公差", "基准", "datum", "GD&T"))
-                    for cell in report.sheet.scan_non_empty(row_min=report.header, row_max=report.header, col_min=1, col_max=report.sheet.ws.max_column)
-                ):
-                    # Other declared specification fields must not disappear in the combined inscription.
-                    complete = False
-            if complete and items and not inspection.tables.limitation:
+                    cells = sites(*(inspection.tables.cite(report.sheet, *cell) for cell in report.requirement_cells(row)))
+                    items.setdefault(index, []).append(ReportDimension(report.cavity(row), index_site, report.requirement(row), cells))
+                for cell in report.sheet.scan_non_empty(row_min=report.header, row_max=report.header, col_min=1, col_max=report.sheet.ws.max_column):
+                    if any(term in str(cell.value()).lower() for term in ("形位", "几何公差", "基准", "datum", "gd&t")):
+                        geometry.append(inspection.tables.cite(report.sheet, cell.row_index, cell.col_index))
+            if items and not inspection.tables.limitation:
                 absent = sorted(items.keys() - drawing.entries.keys())
                 extra = sorted(drawing.entries.keys() - items.keys())
                 outcomes = []
                 notes = []
+                if geometry:
+                    outcomes.append(gap("geometry", "形位公差与基准", "报告另列形位公差或基准，尚未与图纸核对。", sites(*geometry)))
                 for key in absent:
                     outcomes.append(
                         observed_defect(
@@ -638,7 +772,7 @@ def indexed_drawing(inspection: InspectionReports, selection: IndexedDrawing) ->
                             requirement=f"气泡图上有与报告{key}号尺寸对应的{key}号气泡",
                             observation=f"报告有{key}号尺寸，气泡图上没有{key}号气泡",
                             rule_quote=BUBBLE_MISSING_INDEX,
-                            sources=(items[key][0], *drawing.pages),
+                            sources=(*(entry.index for entry in items[key]), *drawing.pages),
                         )
                     )
                 for key in extra:
@@ -648,30 +782,49 @@ def indexed_drawing(inspection: InspectionReports, selection: IndexedDrawing) ->
                             requirement=f"报告中有与{key}号气泡对应的{key}号尺寸项",
                             observation=f"气泡图有{key}号气泡，报告中没有{key}号尺寸项",
                             rule_quote=REPORT_MISSING_INDEX,
-                            sources=(drawing.entries[key].source, *(source for source, _ in items.values())),
+                            sources=(drawing.entries[key].source, *(entry.index for entries in items.values() for entry in entries)),
                         )
                     )
                 if absent or extra:
                     notes.append(f"气泡图与 ISIR 未闭环（共{len(absent) + len(extra)}个缺号）：图上缺{'、'.join(absent) or '无'}；报告缺{'、'.join(extra) or '无'}")
                 relations = []
                 mismatches = []
-                for key, (_, reported) in items.items():
+                for key, entries in items.items():
                     if key not in drawing.entries:
                         continue
                     inscription = drawing.entries[key]
-                    field = f"{key}号尺寸要求"
-                    pair = sites(inscription.source, reported.source)
-                    if isinstance(inscription, Unread) or not reported.raw or not stated(inscription.raw, inscription.source) or not stated(reported.raw, reported.source):
-                        outcomes.append(gap(f"specification-unread:{key}", field, f"{field}在报告或气泡图上未能定位到两端原值，无法比对", pair))
-                        continue
-                    relation = selection.comparison.checkpoint(f"specification:{key}", field, left=inscription, right=reported)
-                    relations.append(relation)
-                    same = relation.evaluate()
-                    if same is None:
-                        outcomes.append(gap(relation.point_id, field, f"{field}在报告或气泡图上未能完整读出，无法比对", pair))
-                    elif not same:
-                        mismatches.append(f"{key}：报告“{reported.raw}”，图纸“{inscription.raw}”")
-                        outcomes.append(Violated(defect=relation.violation()))
+                    cavities = {entry.cavity for entry in entries}
+                    if len(entries) > 1 and ("" in cavities or len(cavities) < len(entries)):
+                        outcomes.append(gap(f"cavity:{key}", f"{key}号尺寸的模穴对应关系", f"报告中{key}号尺寸出现多次，未能按穴号唯一对应。", sites(*(entry.index for entry in entries))))
+                    for entry in entries:
+                        field = (f"穴号 {entry.cavity} 的" if entry.cavity else "") + f"{key}号尺寸要求"
+                        point_id = f"specification-unread:{key}" if isinstance(inscription, Unread) else f"specification:{key}"
+                        if len(entries) > 1:
+                            point_id = occurrence(point_id, (entry.index,))
+                        pair = sites(inscription.source, *(entry.cells or (entry.index,)))
+                        if isinstance(inscription, Unread) or not entry.requirement or not stated(inscription.raw, inscription.source) or not entry.cells:
+                            outcomes.append(gap(point_id, field, f"{field}在报告或气泡图上未能定位到两端原值，无法比对", pair))
+                            continue
+                        if len(entry.cells) == 1:
+                            if not stated(entry.requirement, entry.cells[0]):
+                                outcomes.append(gap(point_id, field, f"{field}在报告上未能定位到原值，无法比对", pair))
+                                continue
+                            reported = Read(entry.requirement, entry.cells[0])
+                            relation = selection.comparison.checkpoint(point_id, field, left=inscription, right=reported)
+                            relations.append(relation)
+                            same = relation.evaluate()
+                        else:
+                            # Split nominal and deviations cannot be attributed to a single cell.
+                            same = selection.comparison.comparison.matches(inscription.raw, entry.inscription())
+                        if same is None:
+                            outcomes.append(gap(point_id, field, f"{field}在报告或气泡图上未能完整读出，无法比对", pair))
+                        elif not same:
+                            observation = f"{field}：报告“{entry.requirement}”，图纸“{inscription.raw}”"
+                            mismatches.append(observation)
+                            if len(entry.cells) == 1:
+                                outcomes.append(Violated(defect=relation.violation()))
+                            else:
+                                outcomes.append(observed_defect(point_id, f"{field}与图纸一致", observation, BUBBLE_SPEC, pair))
                 if outcomes:
                     if mismatches:
                         notes.append("同号尺寸的名义值或单边公差不同：" + "；".join(mismatches))

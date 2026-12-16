@@ -585,11 +585,189 @@ def test_measurement_comparison_signatures_and_seal_on_originals(monkeypatch, su
     assert item["checks_performed"] == (2 if suffix == ".pdf" else 6)
 
 
+def _comparison_marks(monkeypatch, *, seal=True, pdf=False):
+    def observe(_file, fields, witness, **kwargs):
+        values = {key: seal if key == "supplier_seal" else True for key in fields}
+        where = {"kind": "pdf_page", "page": 1} if pdf else {"kind": "xlsx_cell", "sheet": "Measurement Comparison", "cell": "D85"}
+        for key, value in values.items():
+            witness({**where, "fact": key, "coverage": "complete", "observed_value": value}, "签署区", visual=True)
+        return values
+
+    target = "audit.engine.checkers.visual_facts.read_original_pdf_visual_facts" if pdf else "audit.checker_lib.visual_facts.read_original_visual_facts"
+    monkeypatch.setattr(target, observe)
+
+
+def _comparison_report(changes, rows=1, *, merges=()):
+    from io import BytesIO
+    from pathlib import Path
+
+    from documents.excel import load_excel_workbook
+
+    templates = Path(__file__).resolve().parents[3] / "assets/uaes/templates"
+    book = load_excel_workbook(str(next(templates.glob("F-PU-166*V02*.xls"))))
+    sheet = book["Measurement Comparison"]
+    for row in range(17, 17 + rows):
+        sheet[f"D{row}"] = "直径"
+        sheet[f"F{row}"], sheet[f"G{row}"], sheet[f"H{row}"] = 0.07, -0.07, 0.14
+        for col in "JKLMNPQRST":
+            sheet[f"{col}{row}"] = 10
+        for col in "UVWXY":
+            sheet[f"{col}{row}"] = 0  # The form's displayed difference is not a measurement.
+    sheet["I84"] = "☑ 可以接受"
+    for address, value in changes.items():
+        sheet[address] = value
+    for region in merges:
+        sheet.merge_cells(region)
+    stream = BytesIO()
+    book.save(stream)
+    book.close()
+    return stream.getvalue()
+
+
+def _measurement_fixture():
+    changes = {f"{col}{row}": None for row in range(17, 42) for col in "NT"}
+    changes.update({f"J{row}": 10.028 for row in range(17, 22)})
+    changes.update({"K17": 9.99, "L20": 10.03, "S20": 9.97, "Q21": 10.03})
+    return _comparison_report(changes, rows=25)
+
+
+def test_measurement_comparison_retains_all_differences_and_separate_signoff_defects(monkeypatch):
+    from audit.proofs import ClauseProof
+    from documents.diagnostic_actions import project_diagnostic_actions
+
+    _comparison_marks(monkeypatch, seal=False)
+    finding = run_uaes_clause("U02", ".xlsx", _measurement_fixture())
+    message = finding["suggestions"]
+    assert finding["status"] == "NG", message
+    assert "供应商有效印章" in message and "有效 100 对" in message and "25 对缺测" in message
+    assert message.count("超限") == 3 and message.count("偏差率 20%") == 5
+    assert all(f"第{piece}件" in message for piece in range(1, 6))
+    assert all(cell in message for cell in ("L20", "R20", "M20", "S20", "K21", "Q21", "N41", "T41"))
+    assert "K17=9.99" in message and "绝对差 0.01" in message and "偏差率 7.14%" in message
+    assert "序号4 第3件" in message and "L20=10.03" in message and "R20=10" in message and "绝对差 0.03" in message and "偏差率 21.43%" in message
+    assert "共同查因" in message and "第5件缺测" in message
+    assert {"L20", "R20", "N41", "T41"} <= {entry["locator"].get("cell") for entry in finding["evidence"]["sources"]}
+    points = [point.model_dump(mode="json") for point in ClauseProof.model_validate(finding["proof"]).proof_points()]
+    semantic = {"diagnostic_schema_version": "2", "proof_points": points, "clause_id": finding["clause_id"]}
+    check = {"finding": {"status": finding["status"], "locator": {"semantic": semantic}}, "evidence": finding["evidence"]["sources"]}
+    actions = project_diagnostic_actions(check, visible_file_ids={"original"}, target_file_version_id="original")
+    assert len(actions) == 26 and sum("印章" in action["problem"] for action in actions) == 1
+    assert all(any(f"N{row}=空白" in action["problem"] and f"T{row}=空白" in action["problem"] for action in actions) for row in range(17, 42))
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected", "phrases"),
+    [
+        ({"J17": 10.028001, "K17": 10.028, "L17": 10.027999}, "PASS", ("共同查因", "1 对恰为 20%")),
+        ({"J17": 10.028, "P15": 2, "Q15": 1, "Q17": 10.028}, "PASS", ("有效 5 对", "0 对大于")),
+        ({"J17": 10.03, "H17": 0, "F17": 0, "G17": 0}, "UNABLE", ("公差带宽度", "J17=10.03", "绝对差 0.03")),
+        ({"J17": 10.03, "H17": None, "F17": None, "G17": None}, "UNABLE", ("公差带宽度", "J17=10.03", "绝对差 0.03")),
+        ({"J17": 10.03, "P15": 2}, "UNABLE", ("无法配对", "J17=10.03")),
+        ({"N14": None, "T14": None}, "UNABLE", ("无法配对", "N17=10", "T17=10")),
+        ({"P17": "=1+2"}, "UNABLE", ("实测值无法确认", "P17")),
+        ({"P17": None}, "NG", ("缺测", "P17=空白")),
+        ({"P17": None, "J17": None, "Q17": None, "L17": None}, "NG", ("3 对缺测", "P17=空白", "Q17=空白", "L17=空白")),
+        ({"N14": None, "T14": None, "N15": None, "T15": None, "T17": None, "N17": None}, "NG", ("至少测量 5 件", "4 件")),
+        ({"F3": "测量比较报告 F-PU-166 V02", "J17": 10.03, "U14": "双方测量差异"}, "PASS", ("共同查因",)),
+    ],
+)
+def test_measurement_comparison_never_uses_rounded_rates_or_inferred_pairs(monkeypatch, changes, expected, phrases):
+    _comparison_marks(monkeypatch)
+    result = run_uaes_clause("U02", ".xlsx", _comparison_report(changes))
+    assert result["status"] == expected, result["suggestions"]
+    assert all(phrase in result["suggestions"] for phrase in phrases), result["suggestions"]
+    assert result["suggestions"].count("超限") == int("共同查因" in phrases)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        {"F3": "测量比较报告 F-PU-166 V01"},
+        {"F3": "测量比较报告 F-PU-999 V02"},
+        {"F3": "测量比较报告 F-PU-166 V02", "U14": "双方测量差异，要求最大30%"},
+        {"U14": "双方测量差异"},
+        {"U14": None},
+        {"F14": None, "G14": None, "H14": None},
+    ],
+)
+def test_measurement_comparison_requires_the_applicable_form_before_using_sample_and_percentage_limits(monkeypatch, header):
+    _comparison_marks(monkeypatch)
+    data = _comparison_report({**header, "J17": 10.03, "P17": None, "Q17": 10.03})
+    finding = run_uaes_clause("U02", ".xlsx", data)
+    message = finding["suggestions"]
+    assert finding["status"] == "UNABLE" and "F-PU-166 V02" in message
+    assert "超限" not in message and "共同查因" not in message and "缺测" not in message
+
+
+@pytest.mark.parametrize("merge_measurement", [False, True])
+def test_measurement_comparison_uses_merged_role_headers_but_never_reuses_one_reading_for_two_pieces(monkeypatch, merge_measurement):
+    _comparison_marks(monkeypatch)
+    merges = ["J14:N14", "P14:T14"]
+    if merge_measurement:
+        merges.append("J17:K17")
+    data = _comparison_report({"J17": 10.03, "L17": 10.01}, merges=merges)
+    finding = run_uaes_clause("U02", ".xlsx", data)
+    message = finding["suggestions"]
+    assert "L17=10.01" in message and "R17=10" in message
+    if merge_measurement:
+        assert finding["status"] == "UNABLE" and "未读清" in message and "超限" not in message, message
+    else:
+        assert finding["status"] == "PASS" and "J17=10.03" in message and message.count("超限") == 1, message
+
+
+def _measurement_pdf():
+    import fitz
+
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=1000, height=830)
+        page.insert_text((10, 20), "测量比较报告", fontname="china-s")
+        rows = [
+            ["序号", "公差上限", "公差下限", "公差带", *(["UAES"] * 5), *(["supplier"] * 5), "双方测量差异"],
+            ["", "", "", "", *range(1, 6), *range(1, 6), ""],
+        ]
+        for serial in range(1, 26):
+            readings = [10, 10, 10, 10, "", 10, 10, 10, 10, ""]
+            if serial <= 5:
+                readings[0] = 10.028
+            if serial == 4:
+                readings[2], readings[8] = 10.03, 9.97
+            if serial == 5:
+                readings[6] = 10.03
+            rows.append([serial, 0.07, -0.07, 0.14, *readings, "0%"])
+        for n in range(16):
+            page.draw_line((10 + 65 * n, 40), (10 + 65 * n, 40 + 25 * len(rows)))
+        for n in range(len(rows) + 1):
+            page.draw_line((10, 40 + 25 * n), (985, 40 + 25 * n))
+        for i, row in enumerate(rows):
+            for c, value in enumerate(row):
+                if value != "":
+                    page.insert_text((15 + 65 * c, 51 + 25 * i), str(value), fontname="helv" if str(value).isascii() else "china-s", fontsize=8)
+        for c, value in enumerate(("Pos. ID", "Upper tolerance", "Lower tolerance", "Tolerance range")):
+            page.insert_text((15 + 65 * c, 61), value, fontname="helv", fontsize=7)
+        page.insert_text((925, 61), "最大20%", fontname="china-s", fontsize=7)
+        for n, text in enumerate(("供应商", "UAES技术中心", "UAES测量部门", "UAES供应商质量开发工程师")):
+            page.insert_text((10 + 195 * n, 760), text, fontname="china-s", fontsize=9)
+        return pdf.tobytes()
+
+
+def test_measurement_comparison_pdf_uses_original_page_cells(monkeypatch):
+    _comparison_marks(monkeypatch, pdf=True)
+    finding = run_uaes_clause("U02", ".pdf", _measurement_pdf())
+    message = finding["suggestions"]
+    assert finding["status"] == "NG", message
+    assert "有效 100 对" in message and "25 对缺测" in message and message.count("共同查因") == 3
+    assert message.count("偏差率 21.43%") == 3 and message.count("偏差率 20%") == 5
+    sources = finding["evidence"]["sources"]
+    assert all(row["locator"]["kind"].startswith("pdf_") for row in sources)
+    assert {"kind": "pdf_cell", "page": 1, "row": 6, "column": 7} in [row["locator"] for row in sources if row["excerpt"] == "10.03"]
+    assert {"kind": "pdf_cell", "page": 1, "row": 27, "column": 14} in [row["locator"] for row in sources if row["excerpt"] == ""]
+
+
 @pytest.mark.parametrize(("suffix", "carrier"), [(".xls", "Excel"), (".xlsm", "Excel"), (".xlsx", "Excel"), (".pdf", "PDF")])
 @pytest.mark.parametrize("content", [b"", b"damaged original"], ids=["empty", "damaged"])
 def test_unreadable_measurement_report_keeps_failure_and_names_its_actual_clause(suffix, carrier, content):
     finding = run_uaes_clause("U02", suffix, content)
-    assert (finding["clause_id"], finding["item"]) == ("MCMP:1", "测量比较报告四方签字与供应商印章")
+    assert (finding["clause_id"], finding["item"]) == ("MCMP:1", "测量对标与四方签署")
     assert finding["suggestions"] == f"MCMP:1 无法读取{carrier}原件，未取得审核结论。"
     assert (finding["status"], finding["priority"], finding["checks_performed"]) == ("ERR", "P0", None)
     evidence = finding["evidence"]

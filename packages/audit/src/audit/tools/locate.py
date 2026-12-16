@@ -101,6 +101,13 @@ class FormLabels:
     searched: tuple[EvidenceSource, ...] = ()
 
 
+def _form_role(value: object, label: str) -> bool:
+    # A bilingual field may put the translation on a second line. A longer
+    # heading such as the supplier's measurement method is not a signing role.
+    text, role = compact(str(value).partition("\n")[0]), compact(label)
+    return text == role or text.startswith((role + ":", role + "/", role + "签字", role + "签名"))
+
+
 def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: PdfSpec, rows: int, columns: int) -> FormLabels:
     """Read Word labels in document order and locate a sign-off row in a table or a PDF text layer."""
     suffix = doc.path.suffix.lower()
@@ -114,7 +121,7 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
         sources: list[EvidenceSource] = []
         missing_fields = []
         for label in (title, *labels):
-            hit = next(((value, at) for value, at in facts if (compact(label) in compact(value) if label == title else compact(value).startswith(compact(label)))), None)
+            hit = next(((value, at) for value, at in facts if (compact(label) in compact(value) if label == title else _form_role(value, label))), None)
             if hit is None:
                 missing_fields.append(label)
                 if label == title:
@@ -159,7 +166,7 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
                         else:
                             block = {}
                     active_row, hits = row, {}
-                matching = [label for label in labels if text == compact(label) or text.startswith(compact(label) + ":") or text.startswith(compact(label) + "/")]
+                matching = [label for label in labels if _form_role(cell.value, label)]
                 is_title = compact(title) in text
                 if matching or is_title:
                     excerpt = str(cell.value).replace("\n", " ").replace("\r", " ").strip()
@@ -183,7 +190,7 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
     for page, text in enumerate(pages, 1):
         searched.append(evidence_source(doc.file_version_id, {"kind": "pdf_page", "page": page}, "已检查原页文字标签"))
         lines = [compact(line) for line in text.splitlines()]
-        page_labels = {label for label in labels if any(line.startswith(compact(label)) for line in lines)}
+        page_labels = {label for label in labels if any(_form_role(line, label) for line in lines)}
         if compact(title) in compact(text):
             page_labels.add(title)
         if {title, *labels} <= page_labels:

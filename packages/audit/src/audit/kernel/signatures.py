@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from documents.original import Original
 
+from audit.checker_lib.uaes.measurement_comparison import comparison_tables
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import ReadAbort
+from audit.kernel.measurement_comparison import prove_comparison
 from audit.models import PdfPage
 from audit.proofs import ClauseProof, Met, OrderSignatures, PointOutcome, ReadScope, SignedForm, Undetermined, UnreadGap, Violated, observed_defect, proof_all
 from audit.tools.audit_diagnostics import visual_field_defect
@@ -141,6 +143,7 @@ def prove_form_signatures(doc: Original, item: AuditInput, selection: SignedForm
     elif not labels.inline_labels and labels.sources:
         evidence = evidence.model_copy(update={"required": "structure", "diagnostics": ()})
     priority = "P0" if labels.inline_labels else "P1"
+    comparison = prove_comparison(comparison_tables(doc), selection)
 
     def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...]) -> Undetermined:
         return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
@@ -149,6 +152,8 @@ def prove_form_signatures(doc: Original, item: AuditInput, selection: SignedForm
         read = tuple(dict.fromkeys((*labels.sources, *visual, *labels.searched)))
         scope = ReadScope(total=len(read), checked=len(read), searched_sources=read)
         parts = tuple(item if isinstance(item, ClauseProof) else ClauseProof(outcomes=(item,)) for item in outcomes)
+        if comparison is not None:
+            parts = (*parts, comparison)
         return PreparedProof(proof_all(*parts, scope=scope), evidence=evidence, priority=priority)
 
     if labels.missing:

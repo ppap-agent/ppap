@@ -15,7 +15,7 @@ from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.kernel import control_plan as plan_proofs
 from audit.presets import preset_rule
-from audit.proofs import ClauseProof, ConflictDefect, RuleGap, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
 from openpyxl import Workbook, load_workbook
 
 PART = ("零件号", "Zb-27")
@@ -102,10 +102,10 @@ def test_every_quote_is_a_verbatim_part_of_its_frozen_clause():
         "CP:7": (*plan_proofs.CP7_QUOTES.values(),),
         "CP:8": (plan_proofs.CP8_UNPAIRED_QUOTE, plan_proofs.CP8_MARK_QUOTE),
         "CP:9": (plan_proofs.CP9_QUOTE,),
-        "CP:10": (plan_proofs.CP10_QUOTE,),
+        "CP:10": (plan_proofs.CP10_QUOTE, plan_proofs.CP10_PERIOD_QUOTE),
         "CP:11": (plan_proofs.CP11_QUOTE, plan_proofs.CP11_FREQUENCY_QUOTE),
         "CP:12": (plan_proofs.CP12_QUOTE,),
-        "CP:13": (plan_proofs.CP13_QUOTE, plan_proofs.CP13_UNPAIRED_QUOTE),
+        "CP:13": (plan_proofs.CP13_QUOTE, plan_proofs.CP13_UNPAIRED_QUOTE, plan_proofs.CP13_PERIOD_QUOTE, plan_proofs.CP13_MONITORING_QUOTE),
     }.items():
         assert all(quote in rule_text(clause_id) for quote in quotes), clause_id
 
@@ -241,6 +241,33 @@ def test_capability_requires_asserted_not_merely_mentioned(tmp_path, control, ex
     p = plan(tmp_path, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法"), ("车削", "量规", "外径", "20±0.2", "CC", control))
     item = cp.clause_5(p)
     assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("legend", "expected"), [("图例：※内部注记；★跑道尺寸", "NA"), ("图例：※非跑道尺寸", "NA"), ("图例：※代表跑道尺寸", "NG")])
+def test_reference_mark_needs_a_definition_for_the_same_symbol(tmp_path, legend, expected):
+    p = plan(tmp_path, PART, (legend,), (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法"), ("车削", "量规", "外径", "20±0.2", "※", "首件"))
+    item = cp.clause_5(p)
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        assert {"A2", "C4", "D4", "E4"} <= {source.locator.cell for source in defects(item.proof)[0].sources}
+    else:
+        assert "有定量尺寸特性" in item.suggestions and "※" in item.suggestions
+
+
+@pytest.mark.parametrize(("flag", "spec", "expected"), [("√", "20±0.2", "NG"), ("否", "20±0.2", "NA"), ("√", "21±0.2", "NA")])
+def test_reference_mark_preserves_a_matching_pgqp1_capability_study(tmp_path, flag, spec, expected):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法"), ("车削", "量规", "外径", "20±0.2", "※", "首件"))
+    pg = purchase(tmp_path, PART, (*PG_HEADER, "过程 / 设备能力\n研究", "检具能力"), ("外径", spec, "量规", "", flag, "√"))
+    item = cp.clause_5(p, batch(E12=pg))
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        assert {s.locator.cell for s in defects(item.proof)[0].sources if s.file_version_id == pg.stem} == {"A3", "B3", "E3"}
+
+
+def test_reference_mark_does_not_exempt_a_drawing_cpk_requirement(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "频率"), ("车削", "量规", "外径", "20±0.2", "※", "每批"))
+    drawing = book(tmp_path / "drawing.xlsx", "图纸全部特殊特性", [PART, ("特性名称", "图纸规格", "CPK要求"), ("外径", "20±0.2", "是")])
+    assert cp.clause_11(p, batch(图纸=drawing)).status == "NG"
 
 
 def test_each_capability_pass_names_the_control_in_its_own_original_row(tmp_path):
@@ -748,8 +775,11 @@ def cells_of(item):
         ("每年\nEvery two years", "UNABLE", True),
         ("0次/年", "UNABLE", True),
         ("每批", "UNABLE", False),
-        ("1次/12个月", "PASS", True),
-        ("每十年", "UNABLE", True),
+        ("1次/12个月", "PASS", False),
+        ("每十年", "NG", False),
+        ("每季度", "PASS", False),
+        ("每2年", "NG", False),
+        ("", "NG", False),
     ],
 )
 def test_annual_modifier_and_method_are_one_row_not_one_string(tmp_path, row_reader, period, expected, read):
@@ -769,7 +799,11 @@ def test_annual_modifier_and_method_are_one_row_not_one_string(tmp_path, row_rea
     assert bool(seen) == read and item.status == expected, item.suggestions
     if expected == "UNABLE":
         (gap,) = item.proof.proof_points()
-        assert isinstance(gap, RuleGap) and any(period in source.excerpt for source in gap.sources)
+        assert isinstance(gap, UnreadGap) and any(period in source.excerpt for source in gap.sources)
+    elif expected == "NG":
+        (point,) = defects(item.proof)
+        assert point.rule_quote == plan_proofs.CP10_PERIOD_QUOTE
+        assert {"A4", "D3"} <= {s.locator.cell for s in point.sources}
 
 
 @pytest.mark.parametrize(("role", "cell"), [("评价测量技术", "B3"), ("CP频率", "D3"), ("CP控制方法", "E3")])
@@ -800,7 +834,7 @@ def test_annual_period_uses_the_same_test_in_its_own_analysis_field(tmp_path, ro
         sources = proof.outcomes[0].witnesses
     else:
         (gap,) = proof.proof_points()
-        assert isinstance(gap, RuleGap)
+        assert isinstance(gap, UnreadGap)
         sources = gap.sources
     assert any(s.file_version_id == p.name and getattr(s.locator, "cell", None) == cell and s.excerpt == statement for s in sources)
 
@@ -820,28 +854,27 @@ def test_yearly_period_in_the_description_is_not_covered_by_a_per_batch_row(tmp_
         assert {"B4", "C4", "D4", "E4", "F4"} <= cells_of(item)
     else:
         (gap,) = item.proof.proof_points()
-        assert item.status == "UNABLE" and isinstance(gap, RuleGap)
+        assert item.status == "UNABLE" and isinstance(gap, UnreadGap)
         assert any("每个批次" in source.excerpt for source in gap.sources)
 
 
 @pytest.mark.parametrize("covered", [True, False])
 @pytest.mark.parametrize("kind", ["other", "other_annual", "unknown", "type_test"])
 def test_an_open_kind_decides_nothing_once_the_plan_covers_the_item(tmp_path, row_reader, kind, covered):
-    # 776 shape: the reader's kind for a yearly full-dimension row varies run to run. Covered, every reading gives the
-    # same verdict; uncovered, an open kind is not proof of absence.
+    # Covered, every reading gives the same verdict; uncovered, an open kind is not proof of absence.
     sent = []
 
     def reader(task, fields):
         assert task == "cp_product_audit_item"
         sent.append(fields["项目"])
-        return AuditItem(kind=kind, name="Full dimension", quote=fields["内容"], source="内容", translation="全尺寸")
+        return AuditItem(kind=kind, name="Roughness", quote=fields["内容"], source="内容", translation="粗糙度")
 
     row_reader(reader)
-    pg = purchase(tmp_path, *PG_AUDIT, ("Full dimension 全尺寸", "全尺寸测量/年"), ("材料", "材料三方检验/年"))
-    named = ("1.Full dimension 全尺寸 2.材料", "1.全尺寸测量/年 2.材料三方检验") if covered else ("材料", "材料三方检验")
+    pg = purchase(tmp_path, *PG_AUDIT, ("Roughness 粗糙度", "粗糙度测量/年"), ("材料", "材料三方检验/年"))
+    named = ("1.Roughness 粗糙度 2.材料", "1.粗糙度测量/年 2.材料三方检验") if covered else ("材料", "材料三方检验")
     p = plan(tmp_path, PART, PLAN_TEST, ("年度IS样件认可", "CMM、第三方实验室", *named, "1次/每年", "全尺寸报告、第三方实验报告"))
     item = cp.clause_10(p, batch(E12=pg))
-    assert sent == ["Full dimension 全尺寸"]
+    assert sent == ["Roughness 粗糙度"]
     expected = "PASS" if covered or kind == "other" else "NG" if kind == "type_test" else "UNABLE"
     assert item.status == expected, item.suggestions
     if covered and kind in ("other_annual", "unknown"):
@@ -932,6 +965,122 @@ def test_sampling_negation_does_not_exempt_capacity(tmp_path, frequency, expecte
     pg = purchase(tmp_path, PART, PG_HEADER, ("壁厚", "12±0.2", "量规", "3件 每2小时"))
     item = cp.clause_13(p, batch(E12=pg))
     assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("frequency", "expected"), [("每季度", "PASS"), ("每半年", "PASS"), ("每年", "NG"), ("", "NG"), ("每批", "UNABLE")])
+def test_type_test_has_its_own_period_not_its_duration(tmp_path, frequency, expected):
+    p = plan(tmp_path, PART, PLAN_TEST, ("审核", "试验箱", "盐雾", "96小时", frequency, "试验报告"))
+    pg = purchase(tmp_path, PART, ("5.产品审核要求",), ("项目", "内容描述", "检验周期"), ("盐雾", "型式试验96小时", "每6个月"))
+    item = cp.clause_10(p, batch(E12=pg))
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        assert "C4" in {s.locator.cell for s in defects(item.proof)[0].sources}
+
+
+@pytest.mark.parametrize(
+    ("name", "frequency", "expected"),
+    [("全尺寸", "每年", "PASS"), ("全尺寸检验", "每半年", "PASS"), ("全尺寸", "每2年", "NG"), ("全尺寸", "", "NG"), ("全尺寸", "每批", "UNABLE"), ("外观", "每年", "NG")],
+)
+def test_full_dimension_period_is_independent_of_type_tests(tmp_path, row_reader, name, frequency, expected):
+    row_reader(lambda task, fields: pytest.fail(f"unexpected model read {task}"))
+    pg = purchase(tmp_path, *PG_AUDIT, ("Full dimension 全尺寸", "全尺寸测量/年"))
+    p = plan(tmp_path, PART, PLAN_TEST, ("审核", "三坐标", name, "", frequency, "记录"), ("理化检验", "光谱仪", "材质", "", "每年", "试验报告"))
+    group = batch(E12=pg)
+    assert cp.clause_10(p, group).status == "PASS"
+    item = cp.clause_13(p, group)
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        (point,) = defects(item.proof)
+        assert point.rule_quote == plan_proofs.CP13_PERIOD_QUOTE
+        assert {s.locator.cell for s in point.sources if s.file_version_id == pg.stem} == {"A4", "B4"}
+
+
+def test_unqualified_full_dimension_is_not_an_annual_commitment(tmp_path):
+    pg = purchase(tmp_path, *PG_AUDIT, ("Full dimension 全尺寸",))
+    p = plan(tmp_path, PART, PLAN_TEST, ("审核", "三坐标", "外观", "", "", "记录"))
+    assert cp.clause_13(p, batch(E12=pg)).status == "NA"
+
+
+@pytest.mark.parametrize(("annual", "expected"), [("每年", "PASS"), ("每两年", "NG"), (None, "UNABLE")])
+def test_change_triggered_full_dimension_does_not_replace_the_scheduled_product_audit(tmp_path, annual, expected):
+    pg = purchase(tmp_path, *PG_AUDIT, ("全尺寸", "全尺寸测量，每年一次"))
+    rows = [("首件认可", "三坐标", "全尺寸", "按图", "模具变更时", "记录")]
+    if annual:
+        rows.append(("年度认可", "三坐标", "全尺寸", "按图", annual, "记录"))
+    p = plan(tmp_path, PART, PLAN_TEST, *rows)
+    item = cp.clause_13(p, batch(E12=pg))
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("required", "actual", "expected"), [("", "每年", "NA"), ("每月", "每年", "NG"), ("每2个月", "每月", "PASS"), ("见F-NE-035 AA列", "每年", "UNABLE")])
+def test_pgqp1_process_frequency_excludes_data_submission_and_unrelated_other_columns(tmp_path, required, actual, expected):
+    headers = (*PG_HEADER, "Process Control\n过程控制", None, None, "Presentation Q-data Frequency\n数据递交频率")
+    subheads = (None, None, None, None, "SPC", "100%\n检验", "其他", "其他")
+    pg = purchase(tmp_path, PART, headers, subheads, ("外径", "12±0.2", "量规", "每年", "", "", required, "每年"))
+    wb = load_workbook(pg)
+    wb.active.merge_cells("E2:G2")
+    wb.save(pg)
+    wb.close()
+    p = plan(tmp_path, PART, PLAN_TEST, ("车削", "量规", "外径", "12±0.2", actual, "记录"))
+    item = cp.clause_13(p, batch(E12=pg))
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        cited = {s.locator.cell for s in defects(item.proof)[0].sources if s.file_version_id == pg.stem}
+        assert "G4" in cited and not {"D4", "H4"}.intersection(cited)
+
+
+@pytest.mark.parametrize(("mark", "expected"), [("SC/1", "PASS"), ("1", "NG"), ("CC", "NG"), ("※", "NG")])
+def test_cp8_requires_the_literal_mark_even_if_a_different_clause_accepts_equivalent_classes(tmp_path, mark, expected):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "12±0.2", mark))
+    group = related(tmp_path, "粗磨", [("外径", "SC/1", "量规", "", "12±0.2")], header=(*PG_HEADER, "规格/公差"))
+    item = cp.clause_8(p, group)
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        assert [point.rule_quote for point in defects(item.proof)] == [plan_proofs.CP8_MARK_QUOTE]
+
+
+def test_sc_column_is_a_mark_when_pgqp1_names_the_tolerance_inline(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "频率"), ("粗磨", "量规", "外径", "12±0.2", "※", "每月"))
+    group = related(tmp_path, "粗磨", [("外径（12±0.2）", "SC/1", "量规", "每月", "√")], header=(*PG_HEADER, "过程能力研究"))
+    assert cp.clause_5(p, group).status == "NG"
+    assert cp.clause_13(p, group).status == "PASS"
+    item = cp.clause_8(p, group)
+    assert [point.rule_quote for point in defects(item.proof)] == [plan_proofs.CP8_MARK_QUOTE]
+
+
+@pytest.mark.parametrize(("part", "column", "actual", "expected"), [("Zb-27", 27, "每年", "NG"), ("Zb-27", 27, "每月", "PASS"), ("Zb-28", 27, "每年", "UNABLE"), ("Zb-27", 26, "每年", "UNABLE")])
+def test_a_referenced_supplier_monitoring_rate_needs_the_original_part_and_aa_heading(tmp_path, part, column, actual, expected):
+    p = plan(tmp_path, PART, PLAN_TEST, ("车削", "量规", "外径", "12±0.2", actual, "记录"))
+    pg = purchase(tmp_path, PART, PG_HEADER, ("外径", "12±0.2", "量规", "按F-NE-035 AA列"))
+    empty = (None,) * (column - 3)
+    data = [("F-NE-035",), ("零件号", part), ("特殊特性名称", "特性值", *empty, "供应商监控要求"), ("外径", "12±0.2", *empty, "每季度")]
+    source = book(tmp_path / "monitor.xlsx", "特殊特性清单", data)
+    item = cp.clause_13(p, batch(E12=pg, T12=source))
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        (point,) = defects(item.proof)
+        assert point.rule_quote == plan_proofs.CP13_MONITORING_QUOTE
+        assert {"AA3", "AA4"} <= {s.locator.cell for s in point.sources if s.file_version_id == source.stem}
+
+
+def test_two_versions_of_the_same_plan_do_not_select_the_more_lenient_period(tmp_path):
+    p = plan(tmp_path, PART, PLAN_TEST, ("车削", "量规", "外径", "12±0.2", "每年", "记录"))
+    pg = purchase(tmp_path, PART, ("版本", "A"), PG_HEADER, ("外径", "12±0.2", "量规", "每年"))
+    other = book(tmp_path / "other.xlsx", "PGQP1", [PART, ("版本", "B"), PG_HEADER, ("外径", "12±0.2", "量规", "每月")])
+    group = batch(E12=pg)
+    peer = AuditInput(audit_id=other.stem, file_url=str(other))
+    group.by_doc_type["E12"].append(peer)
+    group.by_audit_id[peer.audit_id] = peer
+    assert cp.clause_13(p, group).status == "UNABLE"
+
+
+@pytest.mark.parametrize(("required", "actual"), [("每批5件", "每2批次"), ("每两小时抽一次", "每批"), ("每年两次", "每年一次")])
+def test_a_confirmed_sampling_failure_does_not_hide_the_separate_full_dimension_period(tmp_path, required, actual):
+    pg = purchase(tmp_path, PART, PG_HEADER, ("外径", "12±0.2", "量规", required), *PG_AUDIT[1:], ("全尺寸", "每年"))
+    p = plan(tmp_path, PART, (*PLAN_TEST, "样本容量"), ("车削", "量规", "外径", "12±0.2", actual, "记录", 5), ("审核", "三坐标", "全尺寸", "", "每两年", "记录", 1))
+    item = cp.clause_13(p, batch(E12=pg))
+    assert item.status == "NG", item.suggestions
+    assert {point.rule_quote for point in defects(item.proof)} == {plan_proofs.CP13_QUOTE, plan_proofs.CP13_PERIOD_QUOTE}
 
 
 @pytest.mark.parametrize(("grade", "expected"), [("B", "PASS"), ("A", "NG"), (None, "UNABLE")])
@@ -1201,7 +1350,7 @@ def test_an_unpaired_characteristic_does_not_hide_later_counterparts(tmp_path, m
 def test_a_test_item_proved_absent_sends_no_frequency_to_the_reader(tmp_path, row_reader):
     row_reader(lambda task, fields: pytest.fail(f"unexpected model read {task}"))
     pg = purchase(tmp_path, *PG_AUDIT, ("盐雾", "型式试验 96h"), ("材料", "材料三方检验/年"))
-    p = plan(tmp_path, PART, PLAN_TEST, ("年度试验", "第三方实验室", "材料", "材料三方检验", "每季度", "试验报告"))
+    p = plan(tmp_path, PART, PLAN_TEST, ("年度试验", "第三方实验室", "材料", "材料三方检验", "按订单约定", "试验报告"))
     item = cp.clause_10(p, batch(E12=pg))
     proof = item.proof
     assert item.status == "NG" and not complete(proof), item.suggestions

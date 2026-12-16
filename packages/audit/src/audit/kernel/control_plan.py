@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -47,6 +48,8 @@ from audit.checker_lib.uaes.control_plan import (
     _text,
     _tolerance,
     _without_documents,
+    batch_interval,
+    calendar_period,
 )
 from audit.checker_lib.uaes.control_plan_rules import CHARACTERISTIC_FIELDS, NAMES, SPECIFICATION
 from audit.checker_lib.uaes.diagnostic_sites import checked_text_range, occurrence
@@ -74,7 +77,6 @@ from audit.proofs import (
     ReadScope,
     RelationCheckpoint,
     RevisionHistory,
-    RuleGap,
     SamplingPlan,
     ScopeDefect,
     SearchCriterion,
@@ -123,11 +125,14 @@ CP8_UNPAIRED_QUOTE = "配对不上的按缺项判不通过"
 CP8_MARK_QUOTE = "配对成功而标识不一致判不通过"
 CP9_QUOTE = "PGQP1 表中所有尺寸类特性，均须在控制计划“出货检验”工序行的“产品”“过程”或“产品/过程规格/公差”列中出现并分析"
 CP10_QUOTE = "则其中所有型式试验都须在控制计划“产品”“过程”或“产品/过程规格/公差”列中出现并分析"
+CP10_PERIOD_QUOTE = "PGQP1 明确规定型式试验或年度材质检测的执行周期时，控制计划应在对应项目写明相同或更严的周期"
 CP11_QUOTE = "图纸中被标为特殊特性且有 CPK 检验要求的每一项尺寸，均须在控制计划中有对应行"
 CP11_FREQUENCY_QUOTE = "且对应行的“频率/频次”内容须体现 SPC 管控（X-R 图／SPC／控制图）"
 CP12_QUOTE = "图纸中所有被标记为特殊特性的尺寸与要求，均须在控制计划的“产品”“过程”或“产品/过程规格/公差”列中出现并分析"
 CP13_QUOTE = "控制计划中针对 PGQP1 特性的样本容量与抽样频率，须等于或严于 PGQP1 的规定。"
 CP13_UNPAIRED_QUOTE = "配对不上的按缺项判不通过"
+CP13_PERIOD_QUOTE = "PGQP1 产品审核要求明确规定的全尺寸检验周期，控制计划应在对应项目写明相同或更严的周期"
+CP13_MONITORING_QUOTE = "PGQP1 明确引用 F-NE-035 特殊特性表的供应商监控要求时，过程检验频次须与该要求一致或加严"
 INCOMPLETE = "已列出的整改项不是全部：另有项未能读取、未能定位原件位置或未能比较，需人工复核"
 
 
@@ -719,9 +724,28 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
     def capability(row: PlanRow) -> bool | None:
         return any_of(asserted(row, role) for role in control_roles)
 
+    notes = [row for row in rows if _fold(read.spanned(row, "CP特殊特性")) == "※"]
+    legends = {sheet: read.racetrack_legend(sheet) for sheet in {row.sheet for row in notes if row.sheet is not None}}
+    explicit = {id(row): legends.get(row.sheet, ()) for row in notes}
+    pending = [row for row in notes if not explicit[id(row)] and dimension(row)]
+    opened: list[str] = []
+    if pending and read.batch_files(_PGQP1):
+        with observe_independently(opened):
+            pg, _ = read.counterpart(scope, _PGQP1, "采购件质量计划（PGQP1）", pgqp1, read.part_number(scope), required=False)
+            if pg is not None:
+                for name, spec, places in list(read.pgqp1_capability(scope, pg)):
+                    for row in pending:
+                        if feature_match(row, name, spec) is True:
+                            explicit[id(row)] = _anchors(read, places)
+                            if not explicit[id(row)]:
+                                opened.append(f"{row.where}的PGQP1能力要求无法定位到原件。")
+
+    def written_mark(row: PlanRow) -> bool:
+        return bool(explicit[id(row)]) if id(row) in explicit else filled(row, "CP特殊特性")
+
     def marked(row: PlanRow) -> bool:
         if filled(row, "CP特殊特性"):
-            return True
+            return written_mark(row)
         return bool(row.sheet is not None and "CP特殊特性" in row.columns and read.drawn(row.sheet, row.row, row.columns["CP特殊特性"]) is not False)
 
     # 修订 6: a temperature row marked special, with a quantitative specification but no capability control, is a reminder.
@@ -745,7 +769,7 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
         return all_of(
             (
                 filled(row, "CP产品特性", "CP过程特性"),
-                filled(row, "CP特殊特性"),
+                written_mark(row),
                 filled(row, "CP规格公差"),
                 dimension(row),
                 any_of(_manufacturing(name) for name in row.owners()),
@@ -763,6 +787,8 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
     states = [(row, identified(row)) for row in rows]
     racetracks = [row for row, state in states if state is True]
     if not racetracks:
+        if opened:
+            return with_reminder(_undecided(read, "；".join(opened), key="capability-scope", label="PGQP1的明示能力要求"))
         undecided = [row for row, state in states if state is None]
         if undecided:
             reason = f"{read.at(undecided[0], '工序名称')}等{len(undecided)}个标有特殊特性的尺寸行未能确定所属工序，检查程序不能判断是否为跑道尺寸行。"
@@ -776,7 +802,7 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
             if not read.spanned(row, *selection.names).strip()
             and _spec_like(read.spanned(row, "CP规格公差"))
             and not temperature(row)
-            and compact(read.spanned(row, "CP特殊特性")) not in _PLACEHOLDERS
+            and written_mark(row)
             and any(_manufacturing(op) for op in row.owners())
         ]
         hint = "提示：请供应商在控制计划或提交说明中书面确认加工或制造工序是否确无应管控的定量尺寸特性。"
@@ -786,7 +812,11 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
                 f"提示：{len(incomplete)}个加工/制造行标有特殊特性、规格有数值，但“产品/过程特性”栏未读到文字（如{examples}），"
                 "请供应商在控制计划或提交说明中书面核实这些行是否涉及应管控的定量尺寸特性。"
             )
-        return with_reminder(_na(read, "逐行核查读到的控制计划行，未发现加工/制造工序中“产品/过程特性”“特殊特性”“规格/公差”三列均有内容的定量尺寸行，本条不适用", (hint,)))
+        has_dimensions = any(dimension(row) and filled(row, *selection.names) and filled(row, "CP规格公差") for row in rows)
+        basis = "逐行核查读到的控制计划行，" + ("有定量尺寸特性，但未发现加工/制造工序中符合跑道尺寸识别条件的行" if has_dimensions else "未发现名称和规格均已写明的定量尺寸特性")
+        if pending:
+            basis += "，未单凭未定义的“※”认定跑道尺寸"
+        return with_reminder(_na(read, basis + "，本条不适用", (hint,)))
     # The terms are conjunctive with applicability, but any accepted method suffices on a row.
     methods = [(row, capability(row)) for row in racetracks]
     lacking = [row for row, state in methods if state is False]
@@ -796,10 +826,12 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
         return with_reminder(_undecided(read, reason, key="capability-mention", label="跑道尺寸行的过程能力管控"))
     if not lacking:
         confirmed: list[PointOutcome] = []
+        if opened:
+            confirmed.append(_gap("capability-scope", "PGQP1的明示能力要求", "；".join(opened)))
         for row in racetracks:
             sources = tuple(source for role in control_roles if asserted(row, role) is True for source in read.window(row.sheet, row.row, row.columns[role], row.row, row.columns[role]))
             if sources:
-                confirmed.append(Met(witnesses=sources, summary=f"{row.where}跑道尺寸行写明了过程能力管控。"))
+                confirmed.append(Met(witnesses=(*explicit.get(id(row), ()), *sources), summary=f"{row.where}跑道尺寸行写明了过程能力管控。"))
             else:
                 confirmed.append(_gap(f"capability:{row.where}", "该跑道尺寸行的过程能力管控", f"未能将{row.where}的现行管控方法定位回原件。"))
         return with_reminder(_proof(read, confirmed))
@@ -810,7 +842,8 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
         return with_reminder(_undecided(read, reason, key="operation-owner", label="尺寸行所属工序"))
     verified: list[str] = []
     points: list[PointOutcome] = []
-    opened: list[str] = []
+    if opened:
+        points.append(_gap("capability-scope", "PGQP1的明示能力要求", "；".join(opened)))
     for row in certain:
         try:
             obstruction = next(((where, role) for role in control_roles if (where := read.graphic_in_blank([row], role))), None)
@@ -836,6 +869,7 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
             "该跑道尺寸行的“评价测量技术”“频率”“控制方法”中至少一列写明 SPC／控制图／X-R／Cpk／Ppk 等过程能力管控要求",
             f"“{_said(read.spanned(row, *selection.names))}”的评价测量技术、频率、控制方法中没有写 SPC、控制图、X-R、Cpk、Ppk 等",
             *(read.windows([row], role) for role in identity),
+            *((explicit[id(row)],) if id(row) in explicit else ()),
             tuple(source for group in controls for source in group) if all(controls) else (),
         )
         if point is None:
@@ -1768,7 +1802,6 @@ def outgoing_inspections(read: PlanFacts, selection: OutgoingInspection) -> Clau
 
 
 # CP:10 reads a period, a material object and per-batch control from the original's own words.
-ANNUAL = ("/年", "每年", "年度", "yearly")
 TYPE_TEST = ("型式试验", "typetest")
 MATERIAL = ("材料", "材质", "material")
 TRIAL = ("试验", "test")
@@ -1779,17 +1812,33 @@ QUALIFIED_EN = re.compile(r"\b(?:no|not|non|except|exclud\w*|if|e\.g)\b")
 ANALYSIS_LABELS = ("评价测量技术", "频率", "控制方法")
 
 
-def _annual(text: str) -> bool:
-    folded = _fold(text)
-    return any(mark in folded for mark in ANNUAL)
+FULL_DIMENSION = re.compile(r"全尺寸|fulldimension(?:al)?")
 
 
-def _yearly_period(text: str) -> bool:
-    """A bilingual frequency is decisive only when every printed line states an annual period."""
-    lines = [_fold(line) for line in text.splitlines() if line.strip()]
-    count = r"(?:[一二两三四]|[1-9][0-9]*)"
-    pattern = rf"(?:每年|年度|yearly)(?:{count}次)?|{count}次?/每?年|(?:once/)?(?:everyyear|eachyear)|once/(?:yr|year)"
-    return bool(lines) and all(re.fullmatch(pattern, line) for line in lines)
+def _full_dimension(fields: dict[str, str]) -> bool:
+    """Independent of the type-test obligation. A mixed list cannot lend a period to one of its items."""
+    text = re.sub(r"(?:不含|不属于|非)型式试验", "", _fold(" ".join(fields.values())))
+    return bool(FULL_DIMENSION.search(_fold(fields.get("项目")))) and not (
+        any(word in text for word in (*TRIAL, *MATERIAL, "校准", "数据递交", "提交报告")) or re.search(r"不要求|无需|免检|取消|不再|例如|示例", text)
+    )
+
+
+def _execution_period(analysis: dict[str, tuple[str, int, int]], expected: Decimal) -> bool | None:
+    """Bare periods in the same analysis row are comparable. Prose, conflicting or unrelated intervals are not."""
+    if not expected:
+        return None
+    observed = set()
+    for role, (text, _, _) in analysis.items():
+        period = calendar_period(text, bare=True)
+        if period is not None:
+            observed.add(period)
+        elif calendar_period(text) is not None or role == "CP频率" and _fold(text) not in _PLACEHOLDERS:
+            return None
+    if not observed:
+        return False
+    if len(observed) != 1 or not all(observed):
+        return None
+    return observed.pop() <= expected
 
 
 def _audit_item(fields: dict[str, str]) -> AuditItem | None:
@@ -1802,20 +1851,23 @@ def _audit_item(fields: dict[str, str]) -> AuditItem | None:
         return None
     text = "\n".join(fields.values())
     folded = _fold(text)
-    if QUALIFIED.search(folded) or QUALIFIED_EN.search(text.casefold()):
-        return None
     source = "内容" if "内容" in fields else "项目"
     trial = any(word in folded for word in TRIAL)
-    kind: Literal["type_test", "annual_material", "other"]
-    if any(word in folded for word in TYPE_TEST):
+    period = calendar_period(text)
+    kind: Literal["type_test", "annual_material", "other", "dimension_only_excluded"]
+    if _full_dimension(fields):
+        kind = "dimension_only_excluded" if period == 12 else "other"
+    elif QUALIFIED.search(folded) or QUALIFIED_EN.search(text.casefold()):
+        return None
+    elif any(word in folded for word in TYPE_TEST):
         # A bare heading word over a description may name the specific tests there; the reader names them.
         if _fold(name) in TYPE_TEST and "内容" in fields:
             return None
         kind = "type_test"
         source = next(key for key in ("内容", "项目") if key in fields and any(word in _fold(fields[key]) for word in TYPE_TEST))
-    elif _annual(text) and any(word in folded for word in MATERIAL) and not trial:
+    elif period == 12 and any(word in folded for word in MATERIAL) and not trial:
         kind = "annual_material"
-    elif PER_BATCH.search(folded) and not trial and not _annual(text):
+    elif PER_BATCH.search(folded) and not trial and period is None:
         kind = "other"
     else:
         return None
@@ -1829,8 +1881,7 @@ class AuditTest(NamedTuple):
     keys: frozenset[str]
     pg: dict[str, str]
     note: str
-    # PGQP1 states a yearly period: the row's own frequency must state it too.
-    annual: bool
+    period: Decimal | None
     operands: tuple[Place, ...]
     # False when the reader left the kind open; the item is checked all the same, so its kind decides nothing once covered.
     defined: bool
@@ -1869,9 +1920,9 @@ def audit_tests(read: PlanFacts, selection: AuditTests) -> ClauseProof:
             if fact.kind in ("type_test", "annual_material", "other_annual", "unknown"):
                 names = {n for n in (fact.name, fact.translation) if n is not None}
                 # The period may be written beside the name; a row read as several items lends its period to none of them.
-                annual = _annual(" ".join((fact.name, fact.quote, *(fields.values() if len(facts) == 1 else ()))))
-                keys = {_fold(n) for n in names} | ({_fold(n).removeprefix("年度") for n in names} if annual else set())
-                tests.append(AuditTest(fact.name, frozenset(keys - {""}), fields, note, annual, field_places, fact.kind in ("type_test", "annual_material")))
+                period = calendar_period("\n".join(fields.values()) if len(facts) == 1 else fact.name)
+                keys = {_fold(n) for n in names} | ({_fold(n).removeprefix("年度") for n in names} if period else set())
+                tests.append(AuditTest(fact.name, frozenset(keys - {""}), fields, note, period, field_places, fact.kind in ("type_test", "annual_material")))
             else:
                 if fact.kind == "dimension_only_excluded":
                     dimension_only.append(note)
@@ -1881,13 +1932,12 @@ def audit_tests(read: PlanFacts, selection: AuditTests) -> ClauseProof:
     near: dict[int, str] = {}
     # What the nearest row shows, for the supplier: the same fact as `near` without the converted row position.
     shown: dict[int, str] = {}
-    # Items some row names and analyses, failed only by a frequency that is not annual. The clause asks for
-    # the item and its analysis, not an annual frequency, so no repair is stated for them (owner ruling pending).
     frequency_only: dict[int, list[EvidenceSource]] = {}
+    undecided: set[int] = set()
 
     def close(i: int, row: PlanRow, named: dict[str, tuple[str, int, int]], what: str, *, frequency: bool = False) -> None:
         if frequency:
-            frequency_only.setdefault(i, []).extend(s for role in dict.fromkeys((*named, "CP频率")) for s in read.windows([row], role))
+            frequency_only.setdefault(i, []).extend(read.windows([row], *named, *selection.controls))
         near.setdefault(i, f"控制计划{row.where}列出了该项，但{what}")
         # Quote the plan's own cell: the item was found by a part of its name or translation, not by the PGQP1 wording.
         shown.setdefault(i, f"控制计划一行写有“{_said(next(iter(named.values()))[0])}”，但{what}")
@@ -1904,18 +1954,19 @@ def audit_tests(read: PlanFacts, selection: AuditTests) -> ClauseProof:
             if not analysis:
                 close(i, row, named, f"同一行{'、'.join(ANALYSIS_LABELS)}空着")
                 continue
-            if test.annual:
-                # A bare period applies to the named test. In prose it may instead describe
-                # equipment calibration, another test or a negation. Read that field in context.
-                period_cells = {role: cell for role, cell in analysis.items() if role == "CP频率" or _annual(cell[0]) or "12个月" in _fold(cell[0])}
-                if not any(_yearly_period(cell[0]) for cell in period_cells.values()):
-                    frequency = analysis["CP频率"][0] if "CP频率" in analysis else ""
-                    if any(role != "CP频率" for role in period_cells):
+            if test.period is not None:
+                enough = _execution_period(analysis, test.period)
+                if enough is not True:
+                    period_texts = [value for role, (value, _, _) in analysis.items() if role == "CP频率" or calendar_period(value) is not None]
+                    if enough is None and test.period == 12 and any(not PER_BATCH.search(_fold(period)) for period in period_texts):
                         open_rows.append((i, row, {**named, **analysis}))
-                    elif frequency and (_annual(frequency) or not PER_BATCH.search(_fold(frequency))):
-                        open_rows.append((i, row, {**named, **period_cells}))
+                        continue
+                    if enough is None:
+                        undecided.add(i)
+                        what = "同行周期无法与PGQP1比较"
                     else:
-                        close(i, row, named, f"同一行未写明该项目每年执行（频率：{frequency.strip() or '空白'}）", frequency=True)
+                        what = "执行间隔长于PGQP1规定" if any(calendar_period(v) for v in period_texts) else "同行未写明执行周期"
+                    close(i, row, named, what + (f"（{'、'.join(period_texts)}）" if period_texts else ""), frequency=True)
                     continue
             cells = {**named, **analysis}
             for _, r, c in cells.values():
@@ -1926,7 +1977,6 @@ def audit_tests(read: PlanFacts, selection: AuditTests) -> ClauseProof:
     for i, row, cells in open_rows:
         written = "、".join(value for role, (value, _, _) in cells.items() if role in selection.controls)
         unchecked.setdefault(i, f"控制计划{row.where}列出了该项，同行写有“{written}”，未确认是否规定该项目每年执行")
-    undecided: set[int] = set()
     incomplete = len(covered) < len(tests) and (
         not rows
         or not any(read.plan_column(scope, k) for k in selection.features)
@@ -1935,7 +1985,7 @@ def audit_tests(read: PlanFacts, selection: AuditTests) -> ClauseProof:
         or read.facts.limitation
     )
     open_ids = {i for i, _, _ in open_rows}
-    if not incomplete and any(test.defined and i not in covered and i not in open_ids for i, test in enumerate(tests)):
+    if not incomplete and any(test.defined and i not in covered and i not in open_ids and i not in undecided for i, test in enumerate(tests)):
         # A defined item is already proved absent: the other items' frequencies are not read; they stay undecided.
         undecided |= open_ids
         open_rows = []
@@ -1943,14 +1993,13 @@ def audit_tests(read: PlanFacts, selection: AuditTests) -> ClauseProof:
     for (i, row, cells), facts in zip(open_rows, _read_rows("cp_test_application", sources, _APPLICATION_PROMPT, ApplicationReading), strict=True):
         if i in covered:
             continue
-        period = [] if facts is None else [f for f in facts if f.source in selection.controls and f.source in cells and f.name == tests[i].name]
-        if any(f.kind == "test_period_annual" for f in period):
+        applications = [] if facts is None else [f for f in facts if f.source in selection.controls and f.source in cells and f.name == tests[i].name]
+        if any(f.kind == "test_period_annual" for f in applications):
             for _, r, c in cells.values():
                 read.cite(row.sheet, r, c)
             covered[i] = f"控制计划{row.where}：" + "；".join(dict.fromkeys(v[0].strip() for v in cells.values()))
-        elif facts is None or any(f.kind == "unknown" for f in period):
-            undecided.add(i)
         else:
+            undecided.add(i)
             close(i, row, cells, "同行未确认该项目每年执行", frequency=True)
     absent: list[str] = []
     periods = []
@@ -1964,27 +2013,19 @@ def audit_tests(read: PlanFacts, selection: AuditTests) -> ClauseProof:
         if not test.defined:
             unknown.append(f"{test.note}（类别未明确）；{found}")
         else:
-            unresolved = incomplete or i in undecided
             detail = f"{test.note}；{found}"
-            if unresolved:
+            if incomplete or (i in undecided and i not in frequency_only):
                 unknown.append(detail)
                 continue
             if i in frequency_only:
-                field = f"PGQP1「{test.name}」的年度频率"
                 original = _anchors(read, test.operands)
-                if original and frequency_only[i]:
-                    periods.append(
-                        Undetermined(
-                            gap=RuleGap(
-                                point_id=f"annual-frequency:{i}",
-                                rule_quote=CP10_QUOTE,
-                                question=f"{field}已在采购计划写明。控制计划同一行已列出并分析该项，同行未明确该项目每年执行，是否符合本条？",
-                                sources=tuple(dict.fromkeys((*original, *frequency_only[i]))),
-                            )
-                        )
-                    )
+                field = f"PGQP1「{test.name}」的执行周期"
+                if i in undecided:
+                    periods.append(_gap(f"test-frequency:{i}", field, detail, (*original, *frequency_only[i])))
                 else:
-                    periods.append(_gap(f"annual-frequency:{i}", field, "项目或频率未能定位到原件，无法核对。"))
+                    absent.append(detail)
+                    wanted = f"控制计划在“{test.name}”对应行写明执行周期，不稀于PGQP1要求（{_said(' '.join(test.pg.values()), None)}）"
+                    points.append(_observed(CP10_PERIOD_QUOTE, f"test-frequency:{i}", wanted, shown[i], original, tuple(frequency_only[i])))
                 continue
             absent.append(detail)
             if area is None:
@@ -2150,7 +2191,8 @@ def sampling_plan(read: PlanFacts, selection: SamplingPlan) -> ClauseProof:
     scope = read.scope
     if not read.batch_files(selection.plan):
         return _na(read, "同批次未提交采购件质量计划（PGQP1），本条无比对对象")
-    item, why = read.counterpart(scope, selection.plan, "采购件质量计划（PGQP1）", pgqp1, read.part_number(scope), required=False)
+    part = read.part_number(scope)
+    item, why = read.counterpart(scope, selection.plan, "采购件质量计划（PGQP1）", pgqp1, part, required=False)
     if item is None:
         return _na(read, f"{why}，同批次没有本零件的PGQP1，本条无比对对象")
     with read.reading(item, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
@@ -2158,25 +2200,101 @@ def sampling_plan(read: PlanFacts, selection: SamplingPlan) -> ClauseProof:
             if gap := read.facts.coverage_gap(item):
                 return _undecided(read, gap, key="coverage", label="PGQP1原件页面")
             return _na(read, "同批次采购件质量计划中没有PGQP1表，本条无比对对象")
-    requirements = read.pgqp1_sampling(scope, item)
-    specified = [record for record in requirements if compact(record[-1]) not in selection.blanks | {"未规定", "不要求", "无需", "notrequired"}]
+    open_: list[str] = []
+    audit, requirements = [], []
+    with observe_independently(open_):
+        audit = read._audit_rows(scope, item, required=False)
+    with observe_independently(open_):
+        requirements = read.pgqp1_sampling(scope, item, optional=bool(audit))
+    dimensions = []
+    for where, fields, places in audit:
+        if not _full_dimension(fields):
+            continue
+        text = " ".join(fields.values())
+        period = calendar_period(text)
+        if period:
+            dimensions.append((where, text, places, period))
+        elif period is not None or _fold(fields.get("周期")) not in _PLACEHOLDERS | {"未规定", "不要求", "无需"}:
+            open_.append(f"{where}全尺寸执行周期“{_said(text)}”未能确认")
+    specified, supplier = [], []
+    if any("f-ne-035" in _fold(r[-1]) for r in requirements):
+        with observe_independently(open_):
+            supplier = read.supplier_monitoring(scope, part)
+    for name, spec, where, spec_place, operands, text in requirements:
+        if compact(text) in selection.blanks | {"未规定", "不要求", "无需", "notrequired"}:
+            continue
+        if "f-ne-035" in _fold(text):
+            key = _independent_name(name, spec)
+            supplier_matches = [
+                (freq, places)
+                for feature, tolerance, freq, places in supplier
+                if key and _independent_name(feature, tolerance) == key and spec and (spec == tolerance or same_spec_text(spec, tolerance) is True)
+            ]
+            if len(supplier_matches) == 1 and _fold(supplier_matches[0][0]) not in selection.blanks:
+                freq, places = supplier_matches[0]
+                specified.append((name, spec, where, spec_place, (*operands, *places), freq, CP13_MONITORING_QUOTE))
+            else:
+                open_.append(f"“{name} {spec}”所引F-NE-035的同件号、同特性和同规格的供应商监控要求未能唯一核实")
+            # A reference alone states no rate. Keep any independent numeric requirement in the process cell.
+            every, quantity, _, hours, unit = _sampling(text)
+            if not any((every, quantity, hours, unit, calendar_period(text))):
+                continue
+        specified.append((name, spec, where, spec_place, operands, text, CP13_QUOTE))
+    count = len(specified) + len(dimensions)
     pg_gap = read.facts.coverage_gap(item)
-    if pg_gap and not specified:
-        return _undecided(read, pg_gap, key="coverage", label="PGQP1原件页面")
-    if not specified:
-        return _na(read, "PGQP1重要特性清单没有对任何特性规定样本容量或频率，本条无判定对象")
+    if not count:
+        if open_ or pg_gap:
+            return _undecided(read, "；".join([*open_, *([pg_gap] if pg_gap else [])]), key="coverage", label="PGQP1原件页面与检验要求")
+        return _na(read, "PGQP1未对重要特性规定样本容量或频率，也未规定全尺寸检验周期，本条无判定对象")
     rows = read.plan(scope)
     columns = {id(row.sheet): read.sample_column(row.sheet) for row in rows if row.sheet is not None}
     unpaired: list[str] = []
     failed: list[str] = []
-    open_: list[str] = []
     points: list[Violated | None] = []
     unpaired_points: list[Violated | None] = []
     unresolved_points: list[Undetermined] = []
     partial = False
     area = None
-    for name, spec, where, spec_place, operands, text in specified:
-        label = f"{read.facts.named(where)}“{' '.join((name + ' ' + spec).split())}”（PGQP1：{' '.join(text.split())}）"
+    for where, text, places, period in dimensions:
+        label = f"{read.facts.named(where)}“{_said(text)}”"
+        matched = [row for row in rows if FULL_DIMENSION.search(_fold(read.spanned(row, *CHARACTERISTIC_FIELDS)))]
+        expected = _anchors(read, places)
+        controls = ("评价测量技术", "CP频率", "CP控制方法")
+        if not matched:
+            actual = read.windows(rows, *CHARACTERISTIC_FIELDS, require_readable=True)
+            if not actual or read.facts.limitation or any(read.graphic_in_blank(rows, role) for role in CHARACTERISTIC_FIELDS):
+                open_.append(label + "：控制计划全尺寸检验项目未能完整核实")
+                continue
+            observation = "控制计划产品、过程和规格栏中没有全尺寸检验项目"
+        else:
+            for row in matched:
+                read.at(row, *CHARACTERISTIC_FIELDS, *controls)
+            # A change-triggered inspection is independent of the scheduled product audit.
+            scheduled = [row for row in matched if not re.search(r"变更|换模|首件|换线|开机", read.spanned(row, "CP频率")) or calendar_period(read.spanned(row, "CP频率")) is not None]
+            states = {_execution_period(_row_fields(row, controls), period) for row in scheduled}
+            if states == {True}:
+                continue
+            if states != {False} or any(read.graphic_in_blank(matched, role) for role in controls):
+                open_.append(label + "：控制计划全尺寸检验对应行或周期无法确定")
+                continue
+            actual = read.windows(scheduled, *CHARACTERISTIC_FIELDS, *controls, require_readable=True)
+            written = "；".join(_said(read.spanned(row, *controls)) or "空白" for row in scheduled)
+            observation = f"控制计划全尺寸检验对应行的测量技术、频率和控制方法写“{written}”，未写明周期或执行间隔更长"
+        failed.append(label + "：" + observation)
+        dimension_requirement = f"控制计划列明全尺寸检验项目，同行写明不稀于PGQP1要求（{_said(text, None)}）的执行周期"
+        points.append(_observed(CP13_PERIOD_QUOTE, occurrence("full-dimension", expected), dimension_requirement, observation, expected, actual))
+    for name, spec, where, spec_place, operands, text, quote in specified:
+        origin = "PGQP1重要特性清单该行的过程控制要求" if quote == CP13_QUOTE else "PGQP1引用的F-NE-035供应商监控要求"
+        label = f"{read.facts.named(where)}“{' '.join((name + ' ' + spec).split())}”（{origin}：{' '.join(text.split())}）"
+        full_required, minimum, _cavity, maximum_hours, required_unit = _sampling(text)
+        required_months = calendar_period(text)
+        if not any((full_required is True, minimum is not None, maximum_hours is not None, required_unit is not None, required_months)):
+            open_.append(label + "：原件写有过程控制内容，但未能确认规定的容量或频率")
+            expected = _anchors(read, operands)
+            # Rows sharing one merged sampling cell are still separate characteristics.
+            ident = _anchors(read, (where, spec_place))
+            unresolved_points.append(_gap(occurrence("sampling-terms", (*ident, *expected)), "PGQP1过程控制要求", open_[-1], expected))
+            continue
         compared = [(row, feature_match(row, name, spec)) for row in rows]
         matched = [row for row, state in compared if state is True]
         if not matched:
@@ -2194,8 +2312,8 @@ def sampling_plan(read: PlanFacts, selection: SamplingPlan) -> ClauseProof:
                 unpaired_points.append(
                     _observed(
                         CP13_UNPAIRED_QUOTE,
-                        occurrence("sample-pair", identity_sites),
-                        f"控制计划设“{written}”的对应行（{basis}），样本容量和频率等于或严于PGQP1重要特性清单该行的过程控制要求（{_said(text, None)}）",
+                        occurrence("sample-pair", (*identity_sites, *_anchors(read, operands))),
+                        f"控制计划设“{written}”的对应行（{basis}），样本容量和频率等于或严于{origin}（{_said(text, None)}）",
                         _unseen("控制计划中", name, spec) if numeric else f"控制计划中没有特性名和文字验收要求都与“{written}”相同的行",
                         identity_sites,
                         area,
@@ -2203,14 +2321,6 @@ def sampling_plan(read: PlanFacts, selection: SamplingPlan) -> ClauseProof:
                         _anchors(read, operands),
                     )
                 )
-            continue
-        full_required, minimum, _cavity, maximum_hours, required_unit = _sampling(text)
-        if not any((full_required is True, minimum is not None, maximum_hours is not None, required_unit is not None)):
-            open_.append(label + "：原件写有过程控制内容，但未能确认规定的容量或频率")
-            expected = _anchors(read, operands)
-            # Rows sharing one merged sampling cell are still separate characteristics.
-            ident = _anchors(read, (where, spec_place))
-            unresolved_points.append(_gap(occurrence("sampling-terms", (*ident, *expected)), "PGQP1过程控制要求", open_[-1], expected))
             continue
         verdicts: list[tuple[bool | None, list[str], str]] = []
         # These observations are candidates only until consensus across every matching CP row is known.
@@ -2249,21 +2359,30 @@ def sampling_plan(read: PlanFacts, selection: SamplingPlan) -> ClauseProof:
                     shown[len(constraints)] = f"样本容量写“{_said(size_text, 12)}”"
                     constraints.append((quantity >= minimum, f"样本容量写“{_said(size_text, 12)}”（读作{quantity}件），少于按PGQP1原文读出的{minimum}件"))
             size_constraints = len(constraints)
-            if maximum_hours is not None or required_unit is not None:
+            if maximum_hours is not None or required_unit is not None or required_months is not None:
                 _, _, _, hours, unit = _sampling(freq_text)
-                if compact(freq_text) in selection.blanks:
+                months = calendar_period(freq_text)
+                if required_months == 0:
+                    constraints.append((None, "PGQP1检验周期写法不明确"))
+                elif compact(freq_text) in selection.blanks:
                     shown[len(constraints)] = f"频率写“{_said(freq_text, 12)}”" if freq_text.strip() else "频率空着"
                     constraints.append((False, "频率缺失"))
+                elif required_months is not None and months:
+                    shown[len(constraints)] = f"频率写“{_said(freq_text, 12)}”"
+                    constraints.append((months <= required_months, f"频率写“{_said(freq_text, 12)}”，间隔长于PGQP1规定"))
                 elif maximum_hours is not None and hours is not None:
                     shown[len(constraints)] = f"频率写“{_said(freq_text, 12)}”"
                     constraints.append((hours <= maximum_hours, f"频率写“{_said(freq_text, 12)}”（折合每{hours:g}小时一次），稀于按PGQP1原文折合的每{maximum_hours:g}小时一次"))
+                elif unit == required_unit == "批":
+                    shown[len(constraints)] = f"频率写“{_said(freq_text, 12)}”"
+                    constraints.append((batch_interval(freq_text) <= batch_interval(text), f"频率写“{_said(freq_text, 12)}”，覆盖的批次少于PGQP1要求"))
                 elif maximum_hours is None and unit is not None and unit == required_unit:
                     constraints.append((True, ""))
                 elif maximum_hours is not None and hours is None and unit == "批":
                     # 修订 6: a plan sampling per batch cannot prove an interval of at most the PGQP1 hours.
                     written = " ".join(freq_text.split())
                     shown[len(constraints)] = f"频率写“{_said(written)}”，未读出以小时计的抽样间隔"
-                    constraints.append((False, f"控制计划频率“{written}”不能和PGQP1重要特性清单该行的过程控制要求（{_said(text)}）对等，无法证明抽样间隔不超过按PGQP1原文折合的{maximum_hours:g}小时"))
+                    constraints.append((False, f"控制计划频率“{written}”不能和{origin}（{_said(text)}）对等，无法证明抽样间隔不超过按PGQP1原文折合的{maximum_hours:g}小时"))
                 else:
                     constraints.append((None, f"频率“{' '.join(freq_text.split())}”与PGQP1的写法单位不同，检查程序不能比较疏密"))
             for j, (state, explanation) in enumerate(constraints):
@@ -2296,7 +2415,7 @@ def sampling_plan(read: PlanFacts, selection: SamplingPlan) -> ClauseProof:
             # A constraint left unchecked beside the failed one: the repairs listed are not the whole of it.
             partial |= bool(unknowns)
             written = _feature(name, spec)
-            required = f"PGQP1重要特性清单该行的过程控制要求（{_said(text, None)}）"
+            required = f"{origin}（{_said(text, None)}）"
             wanted = {
                 "whole-inspection": f"“{written}”的对应行按PGQP1要求全检，写明“全检”“100%”或“每件”",
                 "sample-size": f"“{written}”的对应行填写样本容量，不小于{required}",
@@ -2304,11 +2423,11 @@ def sampling_plan(read: PlanFacts, selection: SamplingPlan) -> ClauseProof:
             }
             if len(matched) == 1:
                 for role, _reason, actual, observation in rejected:
-                    points.append(_observed(CP13_QUOTE, occurrence(f"sampling:{role}", (*ident, *expected)), wanted[role], observation, ident, expected, actual))
+                    points.append(_observed(quote, occurrence(f"sampling:{role}", (*ident, *expected)), wanted[role], observation, ident, expected, actual))
             else:
                 points.append(
                     _observed(
-                        CP13_QUOTE,
+                        quote,
                         occurrence("sampling", (*ident, *expected)),
                         f"“{written}”的对应行样本容量和频率等于或严于{required}",
                         f"控制计划{len(matched)}行“{written}”的抽样都不及PGQP1：" + "；".join(dict.fromkeys(observation for *_, observation in rejected)),
@@ -2336,7 +2455,7 @@ def sampling_plan(read: PlanFacts, selection: SamplingPlan) -> ClauseProof:
             parts.append(f"另{len(open_)}项检查程序不能比较，需人工复核：{'、'.join(open_[:3])}")
         return _failed(
             read,
-            f"PGQP1规定样本容量或频率的特性共{len(specified)}项，" + "；".join(parts) + "。",
+            f"PGQP1规定样本容量或频率的项目共{count}项，" + "；".join(parts) + "。",
             [*points, *unpaired_points],
             complete=not open_ and not partial and not read.facts.limitation,
             key="sampling",
@@ -2344,6 +2463,6 @@ def sampling_plan(read: PlanFacts, selection: SamplingPlan) -> ClauseProof:
             extra=unresolved_points,
         )
     if open_:
-        reason = f"PGQP1规定样本容量或频率的特性共{len(specified)}项，其中{len(open_)}项检查程序不能比较：{'、'.join(open_[:5])}，需人工复核。"
+        reason = f"PGQP1有{count}项明确的抽样或检验周期要求，另有{len(open_)}处检查程序不能比较：{'、'.join(open_[:5])}，需人工复核。"
         return _proof(read, [*unresolved_points, _gap("sampling-open", "控制计划抽样口径", reason)])
-    return _met(read, f"PGQP1规定样本容量或频率的{len(specified)}项特性，控制计划对应行的样本容量与频率都等于或严于PGQP1。")
+    return _met(read, f"PGQP1规定样本容量或频率的{count}个项目，控制计划对应行的样本容量与频率都等于或严于PGQP1。")

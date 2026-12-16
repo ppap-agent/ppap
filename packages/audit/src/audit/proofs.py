@@ -1602,6 +1602,11 @@ class SignedForm:
     signoff_quote: str
     imprint_quote: str
     seal_role: str
+    sample_quote: str
+    comparison_quote: str
+    formula_quote: str
+    minimum: int
+    maximum_percent: int
 
     def __post_init__(self) -> None:
         if not self.roles or len(set(self.roles)) != len(self.roles) or self.seal_role not in self.roles:
@@ -1609,7 +1614,14 @@ class SignedForm:
 
     def matches_rule(self, rule: str) -> bool:
         named = tuple(compact(label) for label in re.findall(r"“([^”]+)”", self.signoff_quote))
-        return self.signoff_quote in rule and self.imprint_quote in rule and tuple(map(compact, self.roles)) == named and self.title in self.signoff_quote and self.seal_role in self.imprint_quote
+        return (
+            all(quote and quote in rule for quote in (self.signoff_quote, self.imprint_quote, self.sample_quote, self.comparison_quote, self.formula_quote))
+            and tuple(map(compact, self.roles)) == named
+            and self.title in self.signoff_quote
+            and self.seal_role in self.imprint_quote
+            and f"至少测量 {self.minimum} 件" in self.sample_quote
+            and f"大于 {self.maximum_percent}%" in self.comparison_quote
+        )
 
 
 @dataclass(frozen=True)

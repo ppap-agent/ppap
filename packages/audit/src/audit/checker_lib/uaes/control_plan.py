@@ -22,7 +22,7 @@ from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_rang
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, header_label, labelled_number, other_project, parts_in
 from audit.checker_lib.uaes.materials import DRAWING_TITLE, drawing_identity, drawing_pages
-from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart
+from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart, special_list
 from audit.checker_lib.uaes.resources import control_plan as resources
 from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
@@ -327,15 +327,57 @@ _STAGES = (
 _EVERY = ("全检", "100%", "每件", "每个零件", "逐件")
 
 
+_COUNTS: dict[str, int | str] = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "十": 10, "十二": 12, "半": "0.5", "once": 1, "twice": 2, "two": 2}
+_NUMBER = r"(?:[0-9]+(?:\.[0-9]+)?|十二|[一二两三四五六十半]|once|twice|two)"
+_CALENDAR = r"(?:年(?!度)|季度?|个月|月|months?|years?|yr)"
+_MONTHS = re.compile(
+    rf"(?P<count>{_NUMBER})次?(?:/每?|per)(?P<months>{_NUMBER})?(?P<unit>{_CALENDAR})"
+    rf"|(?P<prefix>每隔?|every|each|/)(?P<length>{_NUMBER})?(?P<cycle>{_CALENDAR})(?:(?P<times>{_NUMBER})次)?"
+    rf"|(?P<span>{_NUMBER})(?P<duration>{_CALENDAR})(?:/次|(?P<repeat>{_NUMBER})次)"
+    rf"|(?P<fixed>年度|yearly|annually|quarterly|monthly)"
+)
+
+
+def _count(value: str | None) -> Decimal:
+    return Decimal(_COUNTS.get(value, value) if value else 1)
+
+
+def calendar_period(text: str, *, bare=False) -> Decimal | None:
+    """Months per execution. Zero means the wording is contradictory or qualified; no period is None."""
+    periods = set()
+    for line in text.splitlines():
+        value = _fold(line).replace("once/every", "every").replace("once/each", "each")
+        if not value:
+            continue
+        matches = list(_MONTHS.finditer(value))
+        if bare and (len(matches) != 1 or matches[0][0] != value):
+            return None
+        if matches and re.search(r"不再|无需|免检|不要求|取消|停用|若|例如|示例|暂定|notrequired", value):
+            return Decimal(0)
+        for m in matches:
+            unit = m["unit"] or m["cycle"] or m["duration"] or m["fixed"]
+            size = 12 if unit.startswith(("年", "year", "yr", "annual")) else 3 if unit.startswith(("季", "quarter")) else 1
+            count = _count(m["count"] or m["times"] or m["repeat"])
+            length = _count(m["months"] or m["length"] or m["span"])
+            periods.add(size * length / count if count else Decimal(0))
+    return next(iter(periods)) if len(periods) == 1 else Decimal(0) if periods else None
+
+
 _UNITS = (
-    ("批", ("每批", "每个批次", "批次", "perbatch", "eachlot", "perlot", "eachbatch")),
     ("班", ("每班", "eachshift", "pershift")),
     ("天", ("每天", "每日", "/天", "天/次", "perday", "eachday", "daily")),
     ("周", ("每周", "/周", "perweek", "weekly")),
-    ("月", ("每月", "/月", "permonth", "monthly")),
-    ("年", ("每年", "/年", "peryear", "eachyear", "yearly")),
     ("箱", ("每箱", "eachbox", "perbox")),
 )
+
+
+def batch_interval(text):
+    folded = _fold(text)
+    if match := re.search(rf"(?:每隔?|/|每个)({_NUMBER})?个?批", folded):
+        return _count(match[1])
+    if re.search(r"perbatch|eachlot|perlot|eachbatch|everybatch|^批次$", folded):
+        return 1
+    return None
 
 
 def _asserted_term(value, terms):
@@ -360,28 +402,33 @@ def _sampling(text):
     """(every piece, sample size, per cavity, hours between samples, other frequency unit) written in `text`."""
     folded = _fold(text)
     every = _asserted_term(text, _EVERY)
-    size = re.search(r"(\d+)(件|个|pcs|pc|只|块)", folded)
+    size = re.search(r"(\d+)(件|个(?!月|批|班|小时)|pcs|pc|只|块)", folded) or re.fullmatch(r"(\d+)", folded)
     per_cavity = bool(size) and any(word in folded[size.end() : size.end() + 6] for word in ("/腔", "/cav", "每腔"))
     hours = None
-    found = re.search(r"(\d+(?:\.\d+)?)次/(\d+(?:\.\d+)?)?(?:h|小时|hr)", folded)
+    found = re.search(rf"({_NUMBER})次/({_NUMBER})?(?:h|小时)", folded)
     if found:
-        count = float(found.group(1))
-        hours = float(found.group(2) or 1) / count if count else None
-    elif found := re.search(r"每(\d+(?:\.\d+)?)?(?:h|小时)", folded):
-        hours = float(found.group(1) or 1)
-    elif found := re.search(r"(\d+(?:\.\d+)?)(?:h|小时)(?:/次|一次)", folded):
-        hours = float(found.group(1))
-    elif found := re.search(r"/(\d+(?:\.\d+)?)(?:h|小时)", folded):
-        hours = float(found.group(1))
-    unit = next((name for name, words in _UNITS if any(word in folded for word in words)), None)
-    return every, (int(size.group(1)) if size else None), per_cavity, hours, unit
+        count = _count(found[1])
+        hours = float(_count(found[2]) / count) if count else None
+    elif found := re.search(rf"(?:每隔?|/)({_NUMBER})?(?:h|小时)(?:抽?({_NUMBER})次)?", folded):
+        count = _count(found[2])
+        hours = float(_count(found[1]) / count) if count else None
+    elif found := re.search(rf"({_NUMBER})(?:h|小时)(?:/次|一次)", folded):
+        hours = float(_count(found[1]))
+    unit = "批" if batch_interval(text) else next((name for name, words in _UNITS if any(word in folded for word in words)), None)
+    return every, (int(size.group(1)) if size else None), per_cavity, hours or None, unit
 
 
 def _resource() -> Any:
     document = resources.DOCUMENT
     columns = tuple(column.model_copy(update={"aliases": (*column.aliases, "特性类型")}) if column.canonical_name == "CP特殊特性" else column for column in document[2])
     return combine(
-        (document[0], document[1], columns), ((), (), resources.PG_CHARACTERISTIC_COLUMNS), pgqp1.DOCUMENT, pgqp1_counterpart.DOCUMENT, flowchart_counterpart.DOCUMENT, pfmea_counterpart.DOCUMENT
+        (document[0], document[1], columns),
+        ((), (), resources.PG_CHARACTERISTIC_COLUMNS),
+        pgqp1.DOCUMENT,
+        pgqp1_counterpart.DOCUMENT,
+        flowchart_counterpart.DOCUMENT,
+        pfmea_counterpart.DOCUMENT,
+        special_list.DOCUMENT,
     )
 
 
@@ -1021,9 +1068,11 @@ class PlanFacts(TableRead):
         name, sc = text("特性项目"), text("特殊特性")
         # When the form provides a separate tolerance, the SC cell is its class, never its tolerance.
         separate = "公差规格" in row.columns
+        if not separate and (not sc or re.fullmatch(r"sc(?:/[12])?|cc|[1235sd★※]", _fold(sc))) and (inline := _tolerance(name)):
+            return name, inline, text("对应工序"), text("特性等级") or sc
         return name, text("公差规格") if separate else sc, text("对应工序"), text("特性等级") or (sc if separate else "")
 
-    def pg_sections(self, ctx, plan, *names):
+    def pg_sections(self, ctx, plan, *names, optional=False):
         """A stitched PDF can put the process list and the characteristic list on different sheets."""
         sheets = Table(ctx).find_sheets("PGQP1")
         found = False
@@ -1039,6 +1088,13 @@ class PlanFacts(TableRead):
             if names[0] == "重要特性区" and "U08特性标识区" in sections and ("U08特性标识区" not in names or len(matching) != 1):
                 raise unable(f"PGQP1“{sheet.title}”的重要特性表头不能唯一对应，需人工复核。")
             if not matching:
+                if optional:
+                    height, width = sheet_extent(sheet)
+                    if not any(
+                        any(t in compact(c.value()) for t in ("importantcharacterlist", "重要特性", "sc/特殊特性", "measuringequipment测量设备"))
+                        for c in sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)
+                    ):
+                        continue
                 if Path(plan.file_url).suffix.lower() == ".pdf" and sections:
                     markers = ("specialprocess", "关键工序") if names[0] == "U08关键工序区" else ("importantcharacterlist", "重要特性")
                     height, width = sheet_extent(sheet)
@@ -1047,7 +1103,7 @@ class PlanFacts(TableRead):
                 raise unable(f"工作表“{sheet.title}”中未能定位{names[0]}的表头，检查程序未能读取，需人工复核。")
             found = True
             yield sheet, matching[0]
-        if not found:
+        if not found and not optional:
             raise unable(f"PGQP1中未能定位{names[0]}的表头，检查程序未能读取，需人工复核。")
 
     def important(self, ctx, plan, *, opened=None):
@@ -1218,24 +1274,114 @@ class PlanFacts(TableRead):
                 return column
         return None
 
-    def pgqp1_sampling(self, ctx, plan):
+    def racetrack_legend(self, sheet):
+        """Read an explicit definition, never a symbol in one record beside a method in another."""
+        height, width = sheet_extent(sheet)
+        for c in sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width):
+            text = _fold(c.value())
+            if "※" not in text:
+                continue
+            r, col = c.row_index, c.col_index
+            end = col
+            if re.fullmatch(r"(?:图例|符号说明|说明)[:：]?※[:：]?", text) and col < width:
+                end = col + 1
+                text += _fold(sheet.cell(r, end).value())
+            if re.search(r"(?:^|图例|符号说明|说明|[，,;；。]):?※(?:代表|表示|为|指|=|:)(?:跑道尺寸|跑道特性|需进行过程能力研究|需spc管控)(?:$|[，,;；。])", text):
+                return self.window(sheet, r, col, r, end)
+        return ()
+
+    def pgqp1_capability(self, ctx, plan):
+        """Only the process/machine study or SPC column can assert this obligation, not the SC or gauge column."""
+        with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
+            for sheet, section in self.pg_sections(ctx, plan, "重要特性区", optional=True):
+                rows = list(self.characteristic_rows(section))
+                if not rows:
+                    continue
+                header = section.resolved.header_row
+                cols = [
+                    c.col_index
+                    for c in sheet.scan_non_empty(row_min=header, row_max=min(header + 2, rows[0].row_index - 1), col_min=1, col_max=sheet_extent(sheet)[1])
+                    if any(label in _fold(c.value()) for label in ("process/machinecapabilitystudy", "过程/设备能力研究", "过程能力研究")) or _fold(c.value()) == "spc"
+                ]
+                for row in rows:
+                    name, spec, _, _ = self.characteristic(row)
+                    for col in cols:
+                        if _fold(sheet.cell(row.row_index, col).value()) not in {"是", "yes", "true", "√", "✓", "☑", "■", "x", "1", "要求", "spc"}:
+                            continue
+                        key = "公差规格" if "公差规格" in row.columns else "特殊特性"
+                        yield name, spec, tuple(Place.of("", sheet, row.row_index, c) for c in (row.columns["特性项目"].header_col, row.columns[key].header_col, col))
+
+    def supplier_monitoring(self, ctx, part):
+        """The referenced F-NE-035 field needs both its original AA address and its monitoring heading."""
+        controls = []
+        selected = set()
+        for item in self.batch_files("过程特殊特性清单", "特殊特性清单", "T12"):
+            with self.reading(item, special_list.PDF_SPECS, ("特殊特性清单",)):
+                for sheet in Table(ctx).find_sheets("特殊特性清单"):
+                    section = sheet.section("特殊特性区")
+                    header = section.resolved.header_row
+                    identities = [(value, place) for value, place in self._fields(sheet, special_list.PART_NUMBER, stop=header - 1)]
+                    parts = {p for value, _ in identities for p in _parts(value)}
+                    if parts and part not in parts:
+                        continue
+                    rows = list(section.rows("特性名称", "特性值", optional=("零件",)))
+                    if not rows:
+                        continue
+                    end = rows[0].row_index - 1
+                    cells = sheet.scan_non_empty(row_min=1, row_max=end, col_min=1, col_max=sheet_extent(sheet)[1])
+                    forms = [c for c in cells if "f-ne-035" in _fold(c.value())]
+                    if not forms and "f-ne-035" not in _fold(sheet.title):
+                        continue
+                    heads = [c for c in cells if "供应商监控要求" in _fold(c.value())]
+                    if len(heads) != 1 or heads[0].col_index != 27 or Path(item.file_url).suffix.lower() == ".pdf":
+                        raise unable("F-NE-035供应商监控要求不能唯一定位到原表AA列。")
+                    for row in rows:
+                        if "零件" in row.columns:
+                            if _parts(str(row.value("零件") or "")) != {part}:
+                                continue
+                            identity = (Place.of("", sheet, row.row_index, row.columns["零件"].header_col),)
+                        elif parts == {part}:
+                            identity = tuple(place for _, place in identities)
+                        else:
+                            raise unable("F-NE-035未能确定对应零件号。")
+                        selected.add(item.audit_id)
+                        places = (*identity, *(Place.of("", sheet, c.row_index, c.col_index) for c in (*forms, *heads)))
+                        cols = (row.columns["特性名称"].header_col, row.columns["特性值"].header_col, 27)
+                        original = (*places, *(Place.of("", sheet, row.row_index, col) for col in cols))
+                        controls.append((str(row.value("特性名称") or ""), str(row.value("特性值") or ""), str(sheet.cell(row.row_index, 27).value() or ""), original))
+        if len(selected) > 1:
+            raise unable("同件号有多份F-NE-035，无法确定本轮适用版本。")
+        return controls
+
+    def pgqp1_sampling(self, ctx, plan, *, optional=False):
         """(name, spec, place, sampling text) of each PGQP1 important characteristic: its process control cells."""
         items = []
         with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
-            for sheet, section in self.pg_sections(ctx, plan, "重要特性区"):
+            for sheet, section in self.pg_sections(ctx, plan, "重要特性区", optional=optional):
                 header = section.resolved.header_row
                 _height, width = sheet_extent(sheet)
-                every_col = other_col = None
                 rows = list(self.characteristic_rows(section))
                 end = min(header + 2, rows[0].row_index - 1) if rows else header + 2
-                for cell in sheet.scan_non_empty(row_min=header, row_max=end, col_min=1, col_max=width):
-                    text = compact(cell.value())
-                    if "100%" in text and every_col is None:
-                        every_col = cell.col_index
-                    elif text in {"其他", "other", "others", "其它"} and other_col is None:
-                        other_col = cell.col_index
-                if every_col is None and other_col is None:
+                headers = [(c, _fold(c.value())) for c in sheet.scan_non_empty(row_min=max(1, header - 1), row_max=end, col_min=1, col_max=width)]
+                # PGQP1 separates process inspection from presentation of quality data. Bind subheadings to the parent band.
+                process = [c for c, t in headers if t in {"过程控制", "processcontrol", "processcontrol过程控制"}]
+                delivery = {c.col_index for c, t in headers if "数据递交" in t or "presentationq-data" in t}
+                spans = [sheet.ctx.ops.get_detailed_merge_info(sheet.ws, c.row_index, c.col_index) for c in process]
+                bands = [(s.min_col, s.max_col) for s in spans if s and s.max_col > s.min_col]
+                every, other = set(), set()
+                for cell, text in headers:
+                    col = cell.col_index
+                    if col in delivery or bands and not any(left <= col <= right for left, right in bands):
+                        continue
+                    if "100%" in text:
+                        every.add(col)
+                    elif text in {"其他", "other", "others", "其它", "检验频率", "检验频次", "抽样频率", "过程检验频率", "过程检验频次", "inspectionfrequency"}:
+                        other.add(col)
+                if len(every) > 1 or len(other) > 1:
+                    raise unable(f"PGQP1“{sheet.title}”有多个过程检验频率候选列，不能确定对应关系。")
+                if not every and not other:
                     raise unable(f"PGQP1“{sheet.title}”重要特性清单中未能定位过程控制（100%检验／其他）列，检查程序未能读取样本容量与频率，需人工复核。")
+                every_col, other_col = next(iter(every), None), next(iter(other), None)
                 for row in rows:
                     name, spec, _, _ = self.characteristic(row)
                     if not name:
@@ -1255,7 +1401,7 @@ class PlanFacts(TableRead):
                     items.append((name, spec, place, spec_place, operands, full + other))
         return items
 
-    def _audit_rows(self, ctx, plan):
+    def _audit_rows(self, ctx, plan, *, required=True):
         """Bind project + description under the same product audit heading, not subsequent numbered sections."""
         rows = []
         found_table = False
@@ -1278,6 +1424,12 @@ class PlanFacts(TableRead):
                     desc = next((c for c in cells if head and c.row_index == head.row_index and compact(c.value()) in content_labels), None)
                     if head is None or desc is None:
                         raise unable("PGQP1产品审核要求的项目、内容描述两列表头未能完整定位。")
+                    columns = {"项目": head.col_index, "内容": desc.col_index}
+                    for c in cells:
+                        if c.row_index == head.row_index and _fold(c.value()) in {"频率", "频次", "周期", "检验频率", "检验周期", "执行周期", "frequency", "frequency/频率"}:
+                            if "周期" in columns:
+                                raise unable("PGQP1产品审核要求有多列周期，无法确定执行周期。")
+                            columns["周期"] = c.col_index
                     found_table = True
                     for r in range(head.row_index + 1, end):
                         title_cell = sheet.ws.cell(r, title.col_index)
@@ -1286,7 +1438,7 @@ class PlanFacts(TableRead):
                             if span and all(span.min_col <= c.col_index <= span.max_col for c in (head, desc)):
                                 break  # a new numbered heading spans both columns, not a numbered item
                         fields = {}
-                        for key, c in (("项目", head.col_index), ("内容", desc.col_index)):
+                        for key, c in columns.items():
                             merge = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, r, c)
                             cell = sheet.ws.cell(merge.min_row, merge.min_col) if merge else sheet.ws.cell(r, c)
                             if merge and merge.min_col <= min(head.col_index, desc.col_index) and merge.max_col >= max(head.col_index, desc.col_index):
@@ -1296,9 +1448,9 @@ class PlanFacts(TableRead):
                                 self.cite(sheet, r, c)
                         if fields:
                             row_place = Place.of(f"PGQP1「{sheet.title}」第{r}行", sheet, r, head.col_index if "项目" in fields else desc.col_index)
-                            field_places = tuple(Place.of("", sheet, r, c) for key, c in (("项目", head.col_index), ("内容", desc.col_index)) if key in fields)
+                            field_places = tuple(Place.of("", sheet, r, c) for key, c in columns.items() if key in fields)
                             rows.append((row_place, fields, field_places))
-        if not found_table or not rows:
+        if required and (not found_table or not rows):
             raise unable("未取得PGQP1产品审核要求表的可读项目行，不能据此断言没有定义试验。")
         return rows
 
