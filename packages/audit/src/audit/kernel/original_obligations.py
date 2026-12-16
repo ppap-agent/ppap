@@ -156,7 +156,8 @@ def _evaluate(plan: ir.OriginalObligation, doc: Original, batch: GroupContextInp
 
     if doc.path.suffix.lower() == ".docx":
         return PreparedProof(_read_gap("检查程序不能按本条款读取DOCX格式的原件，需人工复核。", "docx-unsupported"), priority="P1")
-    with read_plan(doc, batch) as control:
+    rows_only = isinstance(plan, (ir.StageTrace, ir.CapabilityControl)) or (isinstance(plan, ir.RequiredSearch) and plan.domain == "resources")
+    with read_plan(doc, batch, rows_only=rows_only) as control:
         match plan:
             case ir.RequiredSearch("resources", criterion):
                 proof = criterion.prove(cp.process_resources(criterion, control))

@@ -45,6 +45,7 @@ from agent.execution.secure_files import reject_constant, unique_object
 
 MAX_BODY = 8 * 1024 * 1024
 MAX_RESPONSE = 64 * 1024 * 1024
+RECEIPT_GRACE_SECONDS = 30.0
 # A direct call's record carries its images, base64-encoded.
 MAX_RECORD = 24 * 1024 * 1024
 RECORD_PATH = "/v1/ppap/model-calls"
@@ -52,6 +53,14 @@ PURPOSE_ORDER: tuple[ModelPurpose, ...] = ("coding", "text", "vision")
 _CALL_ID = re.compile(r"^[0-9a-f]{32}$")
 _TARGET_RESPONSES_PATH = re.compile(r"^/v1/targets/([^/]+)/responses$")
 _DATA_IMAGE = re.compile(r"^data:(image/[A-Za-z0-9.+-]+);base64,(.*)$", re.DOTALL)
+
+
+def _interrupt(transport: socket.socket | None) -> None:
+    if transport is not None:
+        try:
+            transport.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 class CallLog(Protocol):
@@ -86,7 +95,7 @@ class Lease:
     upstreams: dict[int, tuple[http.client.HTTPConnection, socket.socket | None]] = field(default_factory=dict, repr=False)
     log: CallLog | None = field(default=None, repr=False)
     checkpoints: Checkpoints | None = field(default=None, repr=False)
-    forwarded_calls: set[str] = field(default_factory=set, repr=False)
+    forwarded_calls: dict[str, list[dict[str, int]]] = field(default_factory=dict, repr=False)
     # Who answered each model name, as last resolved (one name has one endpoint): what a record names, never the key.
     answered_by: dict[str, dict[str, str]] = field(default_factory=dict)
 
@@ -216,6 +225,11 @@ class Grants:
         with self.lock:
             lease.in_flight -= 1
             lease.completed_requests += 1
+            # A completed request may arrive between the host's last poll and
+            # expiry. Keep a live grant available until the host sees the work.
+            now = time.monotonic()
+            if lease.expires > now:
+                lease.expires = now + self.ttl
             if all(type(value) is int and value >= 0 for value in counts):
                 lease.input_tokens += cast(int, counts[0])
                 lease.output_tokens += cast(int, counts[1])
@@ -230,12 +244,13 @@ class Grants:
             lease.usage_known = False
             lease.transport_failure = failure
 
-    def finish_not_sent(self, lease: Lease) -> None:
-        """A local credential rejection never reached the provider."""
+    def finish_not_sent(self, lease: Lease, *, phase: str = "provider_request", timings: dict[str, int] | None = None) -> None:
+        """A local rejection or connection failure never reached the provider."""
         with self.lock:
             lease.in_flight -= 1
             lease.transport_failure = {
-                "phase": "provider_request",
+                "phase": phase,
+                **(timings or {}),
                 "error_type": "ModelUnavailable",
                 "provider_status": 0,
                 "response_bytes": 0,
@@ -288,12 +303,7 @@ class Grants:
         # A provider need not send another byte after cancellation. Interrupt the
         # local socket outside the grants lock so the handler can release its slot.
         for upstream, transport in connections:
-            transport = transport or getattr(upstream, "sock", None)
-            if transport is not None:
-                try:
-                    transport.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+            _interrupt(transport or getattr(upstream, "sock", None))
             upstream.close()
         return usage
 
@@ -414,9 +424,11 @@ class Handler(BaseHTTPRequestHandler):
         if receipt.get("status") != 200 or not receipt.get("body"):
             self.send_error(409, "Previous provider request cannot be repeated")
             return
-        raw = base64.b64decode(receipt["body"], validate=True)
+        self._reply(base64.b64decode(receipt["body"], validate=True), receipt["stream"])
+
+    def _reply(self, raw: bytes | bytearray, stream: bool = False) -> None:
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream" if receipt["stream"] else "application/json")
+        self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -474,6 +486,7 @@ class Handler(BaseHTTPRequestHandler):
             identity = record["identity"] if isinstance(record.get("identity"), dict) else {}
             answered = {key: value for key, value in lease.answered_by.get(str(record.get("model")), {}).items() if key != "reasoning_effort"}
             record["identity"] = {**identity, **answered}
+            record["gateway_ms"] = lease.forwarded_calls.get(record["call_id"], [])
             record = _redacted(record, (token,))
         except (ValueError, TypeError, KeyError):
             self.send_error(400, "Invalid model call record")
@@ -504,6 +517,7 @@ class Handler(BaseHTTPRequestHandler):
         seconds: float,
         hidden: tuple[str, ...],
         *,
+        timings: dict[str, int],
         target: str | None = None,
     ) -> None:
         """Record one request as sent and answered. A record that cannot be built is still counted."""
@@ -522,6 +536,7 @@ class Handler(BaseHTTPRequestHandler):
                 "response": response,
                 "usage": usage if isinstance(usage, dict) else None,
                 "duration_ms": max(0, round(seconds * 1000)),
+                "gateway_ms": [timings],
                 "code": code,
                 "provider_status": status,
             }
@@ -539,6 +554,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _forward_request(self) -> None:
         started_at = time.monotonic()
+        timings: dict[str, int] = {}
+        phase_start = started_at
+
+        def finish_phase(name: str) -> None:
+            nonlocal phase_start
+            now = time.monotonic()
+            timings[name] = round((now - phase_start) * 1000)
+            phase_start = now
+
         headers_at: float | None = None
         first_chunk_at: float | None = None
         last_chunk_at: float | None = None
@@ -547,6 +571,7 @@ class Handler(BaseHTTPRequestHandler):
         client_write_failed = False
         client_request_id: str | None = None
         upstream: http.client.HTTPSConnection | None = None
+        watchdog: threading.Timer | None = None
         lease: Lease | None = None
         settled = False
         started = False
@@ -593,16 +618,23 @@ class Handler(BaseHTTPRequestHandler):
             deadline = float(self.headers.get("X-PPAP-Deadline", queued.expires))
             if not math.isfinite(deadline):
                 raise ValueError("Invalid request deadline")
+            deadline = min(deadline, started_at + self.server.grants.ttl)
             phase = "queue"
-            queue_end = min(deadline, started_at + 300)
+            # Return a definite no-send before the guest's own timeout expires.
+            phase_start = time.monotonic()
+            queue_end = min(deadline - min(0.5, max(0, deadline - phase_start) / 10), started_at + 300)
             while self._waiting(queue_end) and self.server.grants.active(queued):
                 if self.server.inference_slots.acquire(timeout=min(0.1, max(0, queue_end - time.monotonic()))):
                     acquired = True
                     break
+            finish_phase("queue_ms")
             if not acquired or not self._waiting(queue_end):
+                with self.server.grants.lock:
+                    queued.transport_failure = {"phase": "queue", "error_type": "QueueTimeout" if time.monotonic() >= queue_end else "Cancelled", **timings}
                 self.send_error(408, "Model request queue timeout")
                 return
             lease, purpose = self.server.grants.authorize(grant_token, body, len(raw))
+            phase = "prepare"
             if lease.access_resolver is not None:
                 # The host callback returns a key only while the tenant's selection
                 # still equals the identity frozen when the operation was accepted.
@@ -652,6 +684,7 @@ class Handler(BaseHTTPRequestHandler):
             if collapse:
                 body["stream"] = True
             completed_response: Any = None
+            finish_phase("prepare_ms")
             phase = "provider_connect"
             for attempt in range(attempts):
                 if not self._waiting(deadline):
@@ -668,6 +701,7 @@ class Handler(BaseHTTPRequestHandler):
                     upstream.close()
             assert upstream is not None
             self.server.grants.bind_upstream(lease, upstream)
+            finish_phase("connect_ms")
             phase = "provider_request"
             if journal is not None:
                 try:
@@ -679,14 +713,24 @@ class Handler(BaseHTTPRequestHandler):
             if lease.log is not None:
                 call_id = self.headers.get(CALL_HEADER, "")
                 if _CALL_ID.fullmatch(call_id):
-                    lease.forwarded_calls.add(call_id)
+                    lease.forwarded_calls.setdefault(call_id, []).append(timings)
                     lease.log.seen(call_id)
                 else:
                     lease.log.begin()
                     exchange = purpose, body
+            # The socket timeout resets on each read. Limit the whole exchange,
+            # even while waiting for headers or EOF on a detached socket.
+            receipt_deadline = deadline + RECEIPT_GRACE_SECONDS
+            transport = getattr(upstream, "sock", None)
+            if transport is not None:
+                receipt_timeout = receipt_deadline - time.monotonic()
+                transport.settimeout(min(300, max(1, receipt_timeout)))
+                watchdog = threading.Timer(receipt_timeout, _interrupt, (transport,))
+                watchdog.start()
             # This local identifier correlates one authorized send attempt;
             # it is not evidence that the provider received it.
             client_request_id = request_id
+            finish_phase("dispatch_ms")
             upstream.request(
                 "POST",
                 url.path.rstrip("/") + "/responses",
@@ -695,40 +739,56 @@ class Handler(BaseHTTPRequestHandler):
             )
             self.server.grants.bind_upstream(lease, upstream)
             phase = "provider_headers"
+            finish_phase("write_ms")
             response = upstream.getresponse()
             headers_at = time.monotonic()
+            finish_phase("wait_headers_ms")
+            if headers_at >= receipt_deadline:
+                raise TimeoutError("Provider receipt deadline")
             provider_status = response.status
             if response.status != 200:
                 error_type = "ProviderStatus"
                 if journal is not None:
                     journal.settle(request_id, {"status": provider_status})
+                    finish_phase("save_ms")
                 # Preserve permanent client errors and rate limits without forwarding the provider body.
                 status = provider_status if 400 <= provider_status < 500 and provider_status != 408 else 502
                 self.send_error(status, "Provider request failed")
                 return
-            phase = "client_headers"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream" if body.get("stream") and not collapse else "application/json")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.send_header("Connection", "close")
-            started = True
+            # Only a caller that requested a stream can consume partial output.
+            # A JSON caller needs a single status after the provider receipt is known.
+            stream_client = bool(body.get("stream") and not collapse)
             client_connected = True
-            try:
-                self.end_headers()
-            except OSError:
-                # This client stopped waiting after dispatch. Drain a response
-                # already in progress under its grant to settle the original id.
-                client_connected = False
-                client_write_failed = True
+            if stream_client:
+                phase = "client_headers"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                started = True
+                try:
+                    self.end_headers()
+                except OSError:
+                    # Drain the response under its grant to settle the original id.
+                    client_connected = False
+                    client_write_failed = True
             pending = bytearray()
             replay = bytearray()
             phase = "provider_read"
-            while chunk := response.read1(65536):
+            while True:
+                chunk = response.read1(65536)
                 chunk_at = time.monotonic()
+                # Shutdown may return an empty read, not a transport error.
+                if chunk_at >= receipt_deadline:
+                    raise TimeoutError("Provider receipt deadline")
+                if not chunk:
+                    break
                 if first_chunk_at is None:
                     first_chunk_at = chunk_at
+                    finish_phase("wait_body_ms")
                 if last_chunk_at is not None:
                     max_chunk_gap = max(max_chunk_gap or 0, chunk_at - last_chunk_at)
+                    timings["max_chunk_gap_ms"] = round(max_chunk_gap * 1000)
                 last_chunk_at = chunk_at
                 chunk_count += 1
                 total += len(chunk)
@@ -736,7 +796,7 @@ class Handler(BaseHTTPRequestHandler):
                 if total > MAX_RESPONSE or not self.server.grants.active(lease):
                     raise ValueError("Response limit or grant expired")
                 pending.extend(chunk)
-                if journal is not None and not collapse and total <= MAX_STEP:
+                if journal is not None and stream_client and total <= MAX_STEP:
                     replay.extend(chunk)
                 if len(pending) > 16 * 1024 * 1024:
                     raise ValueError("Provider event limit")
@@ -757,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
                         if kind in {"response.completed", "response.incomplete", "response.failed"}:
                             completed_response = event.get("response")
                             provider_usage = (completed_response or {}).get("usage")
-                if client_connected and not collapse:
+                if client_connected and stream_client:
                     try:
                         self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
                         self.wfile.flush()
@@ -768,42 +828,56 @@ class Handler(BaseHTTPRequestHandler):
                         client_connected = False
                         client_write_failed = True
                 phase = "provider_read"
+            finish_phase("read_ms")
             # HTTPResponse.read1 returns EOF even when Content-Length promised more bytes.
             if remaining := getattr(response, "length", None):
                 raise http.client.IncompleteRead(b"", remaining)
+            answered = completed_response if body.get("stream") else json.loads(pending)
+            if not isinstance(answered, dict):
+                raise ValueError("Missing provider response")
             if not body.get("stream"):
-                try:
-                    answered = json.loads(pending)
-                    provider_usage = answered.get("usage")
-                except (ValueError, AttributeError):
-                    provider_usage = None
-            else:
-                answered = completed_response
+                # Some compatible endpoints return output without a status field.
+                terminal = answered["status"] in ("completed", "incomplete", "failed", "cancelled") if "status" in answered else "output" in answered
+                if not terminal:
+                    raise ValueError("Missing terminal response")
+                provider_usage = answered.get("usage")
             if collapse:
-                if not isinstance(completed_response, dict) or completed_response.get("status") != "completed":
-                    raise ValueError("Incomplete provider stream")
-                answer = json.dumps(completed_response).encode()
-                if journal is not None:
-                    replay = bytearray(answer)
-            if journal is not None and isinstance(answered, dict):
+                if answered.get("status") != "completed":
+                    if answered.get("status") not in {"failed", "incomplete", "cancelled"}:
+                        raise ValueError("Incomplete provider stream")
+                    if journal is not None:
+                        journal.settle(request_id, {"status": 502, "usage": provider_usage})
+                        finish_phase("save_ms")
+                    self.server.grants.record_usage(lease, provider_usage)
+                    settled = True
+                    error_type = "ProviderStatus"
+                    self.send_error(502, "Model output unavailable")
+                    return
+                pending = bytearray(json.dumps(answered).encode())
+            if journal is not None:
                 # Keep only complete, bounded responses. A nonreplayable receipt
                 # still blocks a duplicate provider POST.
-                receipt = {"status": provider_status, "stream": bool(body.get("stream") and not collapse), "usage": provider_usage}
+                if not stream_client:
+                    replay = pending
+                receipt = {"status": provider_status, "stream": stream_client, "usage": provider_usage}
                 if (collapse or len(replay) == total) and len(replay) <= MAX_STEP and all(secret.encode() not in replay for secret in (grant_token, provider_key)):
                     receipt["body"] = base64.b64encode(replay).decode()
+                finish_phase("validate_ms")
                 journal.settle(request_id, receipt)
+                finish_phase("save_ms")
             self.server.grants.record_usage(lease, provider_usage)
             settled = succeeded = True
-            if client_connected:
-                if collapse:
-                    self.wfile.write(f"{len(answer):x}\r\n".encode() + answer + b"\r\n")
+            if not stream_client:
+                started = True
+                self._reply(pending)
+            elif client_connected:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except ModelUnavailable:
             error_type = "ModelUnavailable"
             if lease is not None:
                 # The resolver runs before upstream.request; nothing was sent.
-                self.server.grants.finish_not_sent(lease)
+                self.server.grants.finish_not_sent(lease, phase=phase, timings=timings)
                 settled = True
             self.send_error(503, "Model unavailable")
         except (ValueError, TypeError, AttributeError, OSError, http.client.HTTPException) as error:
@@ -812,16 +886,29 @@ class Handler(BaseHTTPRequestHandler):
             error_type = type(error).__name__
             if not started:
                 # Revoking a grant also interrupts upstream I/O. Only a live grant can retry.
-                if (
-                    phase in {"provider_connect", "provider_request", "provider_headers"}
-                    and isinstance(error, (OSError, http.client.HTTPException))
-                    and lease is not None
-                    and self.server.grants.active(lease)
-                ):
-                    self.send_error(502, "Provider request failed")
+                if phase in {"provider_connect", "provider_request", "provider_headers", "provider_read", "response_limits"} and lease is not None and self.server.grants.active(lease):
+                    self.send_response(502, "Provider request failed")
+                    if client_request_id is not None:
+                        self.send_header("X-PPAP-Receipt", "unknown")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                 else:
                     self.send_error(403, "Execution request rejected")
         finally:
+            if not settled:
+                interrupted = {
+                    "provider_connect": "connect_ms",
+                    "provider_request": "write_ms",
+                    "provider_headers": "wait_headers_ms",
+                    "provider_read": "read_ms" if first_chunk_at else "wait_body_ms",
+                }
+                if phase in interrupted and interrupted[phase] not in timings:
+                    finish_phase(interrupted[phase])
+            if watchdog is not None:
+                watchdog.cancel()
+            if lease is not None and client_request_id is None and not settled:
+                self.server.grants.finish_not_sent(lease, phase=phase, timings=timings)
+                settled = True
             if lease is not None and lease.checkpoints is not None and client_request_id is None and phase in {"provider_connect", "provider_request"}:
                 try:
                     lease.checkpoints.settle(request_id, {"not_sent": True})
@@ -837,6 +924,7 @@ class Handler(BaseHTTPRequestHandler):
                         "response_bytes": total,
                         "last_event": last_event,
                         "provider_status": provider_status,
+                        **timings,
                         **({"client_request_id": client_request_id} if client_request_id is not None else {}),
                         # Offsets use handler entry, including local queue time.
                         # Gaps observe read1 returns, not provider token timing.
@@ -871,6 +959,7 @@ class Handler(BaseHTTPRequestHandler):
                         provider_status,
                         time.monotonic() - started_at,
                         (grant_token, provider_key),
+                        timings=timings,
                         target=request_target,
                     )
 

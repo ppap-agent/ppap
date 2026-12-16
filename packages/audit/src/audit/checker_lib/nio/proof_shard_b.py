@@ -429,19 +429,6 @@ def select_dpvr_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...],
 
 DPVR_SPEC = TableSpec(PpapDocumentType.DPVR, "试验报告", select_dpvr_sheets, DPVR_COLUMNS, _DPVR_STOP, "试验")
 
-FIXTURE_REPORT_FIELDS: dict[str, tuple[str, ...]] = {
-    "零件号": ("零件号",),
-    "零件名": ("零件名",),
-    "G.D&T图号": ("G.D&T图号",),
-    "产品图纸更改级别": ("产品图纸更改级别",),
-    "总成号": ("总成号",),
-    "年型": ("年型",),
-    "设计方": ("设计方",),
-    "制造方": ("制造方",),
-    "检具号": ("检具号",),
-    "三坐标检测机构": ("三坐标检测机构",),
-}
-
 FIXTURE_RESPONSIBLE_LABELS = ("检具认可负责人", "检具认可负责人：Verified by TPM", "Verified by TPM")
 
 FIXTURE_DATE_LABELS = ("日期 Date:", "日期Date", "日期")

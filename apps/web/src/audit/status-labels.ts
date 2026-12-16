@@ -14,21 +14,24 @@ export function resultTone(status: ResultStatus | 'uncovered' | 'UNKNOWN' | 'INC
   return 'outline'
 }
 type Evaluation = components['schemas']['AuditClauseEvaluation']
+/** One count per machine finding. An interrupted read cannot erase an already proven violation. */
+export function machineOutcome(check: Pick<Evaluation, 'execution' | 'coverage' | 'finding'>): NonNullable<Evaluation['outcome']> {
+  if (check.execution === 'queued' || check.execution === 'running') return 'running'
+  if (check.coverage === 'executed' && check.finding?.status === 'NG') return 'NG'
+  if (check.execution === 'failed' || check.finding?.status === 'ERR') return 'ERR'
+  return check.coverage === 'executed' ? check.finding?.status ?? 'UNABLE' : 'uncovered'
+}
 /** A clause's standing as the server reads it: the machine result, or the conclusion settled by confirmed original facts. */
 export function effectiveOutcome(check: Pick<Evaluation, 'outcome' | 'confirmation' | 'execution' | 'coverage' | 'finding'>): NonNullable<Evaluation['outcome']> {
-  if (check.outcome) return check.outcome
-  if (check.execution === 'queued' || check.execution === 'running') return 'running'
-  if (check.execution === 'failed') return 'ERR'
-  if (check.coverage !== 'executed') return 'uncovered'
-  return check.confirmation?.status ?? check.finding?.status ?? 'UNABLE'
+  const machine = machineOutcome(check)
+  return check.execution === 'completed' && check.coverage === 'executed' ? check.outcome ?? check.confirmation?.status ?? machine : machine
 }
 /** One clause's state in words; a clause without a result is 待审核, never a guess. */
 export function checkStatusLabel(check: Pick<Evaluation, 'execution' | 'coverage' | 'finding'> & Partial<Pick<Evaluation, 'outcome' | 'confirmation'>>): string {
   if (check.execution === 'queued') return executionLabel.queued
   if (check.execution === 'running') return executionLabel.running
-  if (check.execution === 'failed') return resultLabel.ERR
-  if (check.coverage !== 'executed') return uncoveredLabel
   const outcome = effectiveOutcome(check)
+  if (outcome === 'uncovered') return uncoveredLabel
   return outcome in resultLabel ? resultLabel[outcome as ResultStatus] : resultLabel.UNABLE
 }
 export const reportLabel = {not_eligible: '无正式报告', pending: '报告待生成', generating: '报告生成中', ready: '报告已就绪', failed: '报告生成失败'}

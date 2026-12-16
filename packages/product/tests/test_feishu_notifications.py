@@ -331,6 +331,10 @@ def test_completion_card_identifies_the_file_that_kept_its_standard_conclusion()
     before, after = body.split("控制计划.xlsx")
     assert warning not in before and warning in after and "不符合" in after and "deep_timeout" not in body
     assert warning not in _text(task_notification_card(task, "started", "https://ppap.example.test"))
+    affected["audit"]["checks"] = [{"rule_item": {"id": "CP:7"}, "finding": {"locator": {"semantic": {"deep_review": {"interruption": "inspection_timeout"}}}}}]
+    partial = _text(task_notification_card(task, "completed", "https://ppap.example.test"))
+    assert "补查未完成（CP:7）" in partial and warning not in partial
+    del affected["audit"]["checks"]
 
     task["files"] = [target("长文件名" * 25 + f"{i}.xlsx", "completed") for i in range(120)] + [affected]
     bounded = task_notification_card(task, "completed", "https://ppap.example.test")

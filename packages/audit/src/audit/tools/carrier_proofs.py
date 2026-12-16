@@ -131,7 +131,7 @@ from audit.tools.layout_extractors import (
 )
 from audit.tools.measurement_formula import ScoreOperands
 from audit.tools.row_calculation import Ratio, RoundedProduct, number
-from audit.tools.scan_transcription import UNREADABLE, Manifest, page_span, readable_pdf, unread_scan_pages
+from audit.tools.scan_transcription import UNREADABLE, Manifest, TranscribedPage, page_span, readable_pdf, unread_scan_pages
 from audit.tools.unread_regions import aggregate_unread_gaps
 from audit.tools.visual import VisualReading, boolean_visual_proof
 
@@ -2358,6 +2358,20 @@ class CarrierWorkbook:
     def file_version_id(self) -> str:
         return self.doc.file_version_id
 
+    def scan_table(self, sheet: Worksheet) -> TranscribedPage | None:
+        """Only a one-to-one page and worksheet can share physical row and column numbers."""
+        if not self.scans.transcribed:
+            return None
+        pages = self._pdf_scope(ExcelSheet(sheet=sheet.title))
+        if len(pages) != 1 or not isinstance(pages[0].locator, PdfPage):
+            return None
+        page = self.scans.page(pages[0].locator.page)
+        if page and len(page.pair.grids) == 1:
+            grid = page.pair.grids[0]
+            if (len(grid.ys) - 1, len(grid.xs) - 1) == (sheet.max_row, sheet.max_column):
+                return page
+        return None
+
     def close(self) -> None:
         if self._formula_book is not None:
             try:
@@ -2657,6 +2671,17 @@ class CarrierWorkbook:
         searched = self.located_sources(scope.searched_sources)
         if scope.searched_sources and not searched:
             unread += (IncompleteTable(point_id="original-scope", scope_label="原件范围", reason="未能确认已检查区域在原件中的位置。"),)
+        # Converting a search range to a page number must not turn a disputed cell into a proven absence.
+        if self.scans.transcribed and not unread and self.workbook is not None:
+            for source in scope.searched_sources:
+                loc = source.locator
+                if source.file_version_id != self.file_version_id or not isinstance(loc, (ExcelSheet, ExcelRange)) or loc.sheet not in self.workbook.sheetnames:
+                    continue
+                sheet = self.workbook[loc.sheet]
+                cells = sheet[loc.start : loc.end] if isinstance(loc, ExcelRange) else sheet.rows
+                if any(UNREADABLE in str(cell.value) for row in cells for cell in row):
+                    unread = (IncompleteTable(point_id="scan-scope", scope_label="扫描表格", reason="搜索范围内有未读清的扫描格，不能确认缺项。", sources=self._pdf_scope(loc)),)
+                    break
         return scope.model_copy(update={"unread": unread, "searched_sources": searched})
 
     def translate_fact(self, fact: RawFact[_T]) -> RawFact[_T]:

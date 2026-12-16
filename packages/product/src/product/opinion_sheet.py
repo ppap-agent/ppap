@@ -3,8 +3,7 @@
 No model call, no checker run and no document read (INV-11, INV-14): the same frozen inputs give the same text. It also
 decides the round's one conclusion for 「PPAP 审核结论」:
 
-- a round that did not run to its end (its execution failed) is INCOMPLETE: no conclusion is written for it, and the
-  supplier submits again;
+- a failed round or a blocking read interruption leaves the conclusion blank. A partial result keeps verified items;
 - anything the supplier must fix (an NG clause) is 不符合 (NG). PPAP keeps no list of documents that must be handed in
   (ADR 0003): a document type nobody handed in is no item, and only a checker whose clause needs another document says
   that one is missing;
@@ -113,8 +112,8 @@ class Sheet:
 @dataclass(frozen=True)
 class Projection:
     """One round's items whether or not it ran to its end, for the opinion and the package report. ``conclusion`` is
-    NG / UNKNOWN / PASS, or INCOMPLETE for a round whose execution failed: it has no items, as its opinion has none,
-    and ``unfinished`` names its files that have no result. ``files`` is every audited file as (file version, name,
+    NG / UNKNOWN / PASS, or INCOMPLETE for a failed or interrupted audit. Only a failed round has no usable items.
+    ``unfinished`` names the affected files. ``files`` is every audited file as (file version, name,
     document type) in the order the sheet groups them. What the records never show: ``findings``, every (file
     version, clause id) an item (by number) stands for, an NG result that names no clause with the clause ""; and
     ``locations``, where an item is read from each file it fixes, (number, file version) -> location, as
@@ -446,6 +445,11 @@ def _asked_reread(action: dict, questions: list[dict]) -> bool:
     return all((s.get("file_version_id"), s.get("locator")) in sites for s in sources)
 
 
+def _interrupted(check: dict) -> bool:
+    """Some original facts survived, but an obligatory read did not finish."""
+    return check.get("execution") == "failed" and (check.get("finding") or {}).get("status") in {"UNABLE", "NG"}
+
+
 def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _Item]) -> tuple[list[_Item], list[_Item]]:
     """What an SQE checks at approval: what the audit could not decide or does not cover (with what to check), and the
     checks PPAP did not finish."""
@@ -459,6 +463,9 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             clause = str(check["rule_item"]["id"])
             basis = round.basis(fid, check["rule_item"])
             found = [(fid, clause)]
+            if _interrupted(check):
+                technical.append(round.item(fid, actions=[f"{clause} {check['scope_notice']}"], bases=[basis], findings=found))
+                continue
             if outcome in {"ERR", "running"}:
                 failed.append(round.item(fid, actions=[basis.check()], bases=[basis], findings=found))
                 continue
@@ -529,7 +536,7 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             if finding.get("status") not in {"NG", "ERR"}:
                 customer.append(round.item(fid, actions=[_clean(finding.get("suggestions")) or _clean(finding.get("item")) or SQE_CHECKS]))
         errors = failed + [round.item(fid, actions=[SQE_CHECKS]) for finding in unmapped if finding.get("status") == "ERR"]
-        if audit["checks"] and len(failed) == len(audit["checks"]) or not errors and audit.get("execution") == "review_failed":
+        if audit["checks"] and len(failed) == len(audit["checks"]) or not errors and audit.get("execution") == "review_failed" and not any(map(_interrupted, audit["checks"])):
             errors = [round.item(fid, actions=[SQE_CHECKS])]
         technical.extend(errors)
     if not round.audits:
@@ -944,8 +951,7 @@ def project_round(
 ) -> Projection:
     """Round ``number``'s items, numbered once, for every record and report of it; arguments as ``build_opinion``.
 
-    A round whose execution failed is INCOMPLETE: no conclusion and no items (the supplier submits again), only the
-    files that have no result."""
+    A failed round has no usable results. An interrupted read leaves proven findings available in an incomplete round."""
     round = _Round(audits, files, round_inputs, customer)
     supplier, owners = _supplier(round)
     customer_items, technical = _customer_and_technical(round, owners)
@@ -960,6 +966,9 @@ def project_round(
         unfinished = list(dict.fromkeys(fid for item in technical for fid in item.fids)) or round.targets
         return Projection("INCOMPLETE", Sheet((), ()), counts, tuple(round.name(fid) for fid in unfinished), audited)
     sheet, findings, locations = _sheet(round, number, supplier, [*customer_items, *technical])
+    interrupted = tuple(round.name(fid) for fid, audit in round.audits if audit.get("execution") == "review_failed")
+    if interrupted:
+        return Projection("INCOMPLETE", sheet, counts, interrupted, audited, findings, locations)
     conclusion = "NG" if supplier else "UNKNOWN" if customer_items or technical else "PASS"
     return Projection(conclusion, sheet, counts, (), audited, findings, locations)
 
@@ -981,6 +990,10 @@ def build_opinion(
     """
     projection = project_round(number=number, audits=audits, files=files, round_inputs=round_inputs, customer=customer, execution=execution)
     if projection.conclusion == "INCOMPLETE":
+        if execution != "failed":
+            title = f"PPAP 第 {number} 轮意见 · 取证未完成，暂不给出整包结论"
+            sheet = projection.sheet
+            return Opinion("INCOMPLETE", title, render(sheet, title), render_checks(number, sheet), projection.counts, sheet)
         markdown = incomplete_markdown(number, projection.unfinished)
         return Opinion("INCOMPLETE", incomplete_title(number), markdown, incomplete_markdown(number), projection.counts, None)
     sheet = projection.sheet

@@ -30,6 +30,15 @@ _V1_PROBLEMS = {
 _END = "。；;. "
 
 
+def interrupted_review(finding: dict | None) -> bool:
+    record = (((finding or {}).get("locator") or {}).get("semantic") or {}).get("deep_review") or {}
+    return (record.get("interruption") or record.get("rejection")) in {"inspection_timeout", "inspection_failed"}
+
+
+def unfinished_reviews(audit: dict) -> list[str]:
+    return [str(check["rule_item"]["id"]) for check in audit.get("checks", ()) if interrupted_review(check.get("finding"))]
+
+
 def _text(value: object) -> str:
     """One line: every whitespace run one space."""
     return re.sub(r"\s+", " ", str(value if value is not None else "")).strip()

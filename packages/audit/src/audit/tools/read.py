@@ -29,7 +29,7 @@ from audit.engine.runtime import get_runtime
 from audit.evidence import cell_locator
 from audit.models import Locator, PdfPage, coerce_locator
 from audit.tools.compare import compact
-from audit.tools.scan_transcription import page_span, readable_pdf, unread_scan_pages
+from audit.tools.scan_transcription import TranscribedPage, page_span, readable_pdf, same_text, unread_scan_pages
 
 
 class FormInputError(OSError):
@@ -53,8 +53,22 @@ def native_workbook(path: str) -> Iterator[Workbook]:
             book.close()
 
 
+def _flowchart_only(page: TranscribedPage) -> bool:
+    """Two page reads can exclude table rows, never confirm the arrows or the surrounding text."""
+    first, second = page.pair.readings
+    if first.tables or second.tables or not same_text(first.title, second.title):
+        return False
+    title = first.title or ""
+    if "流程图" not in compact(title) and not re.search(r"\bflow(?:\s+[a-z]+){0,2}\s*(?:chart|diagram)\b", title, re.I):
+        return False
+    return all(
+        read.header and not any(re.search(r"工序名称|机器/装置|评价/测量技术|processname|machineformfg|measurementtechnique", compact(field.label) + compact(field.value)) for field in read.header)
+        for read in page.pair.readings
+    )
+
+
 @contextmanager
-def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvidence | None, str]]:
+def table_view(doc: Original, layout: PdfSpec, rows_only: bool = False) -> Iterator[tuple[Any, AuditEvidence | None, str]]:
     """Open the native workbook or prepared PDF tables. Release only workbooks owned by this call.
 
     A PDF is read from its readable copy: scanned table pages the vision model transcribed are read like native
@@ -73,7 +87,11 @@ def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvide
         with closing(artifact):
             conversion = _page_only(evidence_from_conversion(artifact, file_version_id=doc.file_version_id), set(manifest.pages), doc.file_version_id)
             _, gap = conversion_limitation(artifact, doc.file_version_id)
-            if unread := unread_scan_pages(readable, manifest):
+            unread = unread_scan_pages(readable, manifest)
+            if rows_only and unread:
+                diagrams = {p.page for p in manifest.transcribed if _flowchart_only(p)}
+                unread = [number for number in unread if number not in diagrams]
+            if unread:
                 gap = f"第{page_span(unread)}页扫描内容未读清，请核实原页。" + gap
             if artifact.success and artifact.xlsx_path:
                 book = load_excel_workbook(artifact.xlsx_path)

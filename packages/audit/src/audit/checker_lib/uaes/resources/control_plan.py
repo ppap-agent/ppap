@@ -25,12 +25,12 @@ DOCUMENT = (
         ),
     ),
     (
-        ColumnModel(canonical_name="工序名称", section_name="控制计划区", aliases=("工序名称/操作描述", "过程名称操作描述", "过程名称/操作描述")),
+        ColumnModel(canonical_name="工序名称", section_name="控制计划区", aliases=("工序名称/操作描述", "过程名称操作描述", "过程名称/操作描述", "Process Name")),
         # 工序号 is a bare number in 776/A40 but names the operation in CPO-45 ("1.物料检验" over 金属化膜检验 ...).
-        ColumnModel(canonical_name="CP工序号", section_name="控制计划区", aliases=("工序号", "产品/过程编号")),
+        ColumnModel(canonical_name="CP工序号", section_name="控制计划区", aliases=("工序号", "产品/过程编号", "零件/过程编号")),
         # 776/A40 head it "EVALUATION/ MEASUREMENT TECHNIQUE" over three rows with 量具/编号 below.
-        ColumnModel(canonical_name="评价测量技术", section_name="控制计划区", aliases=("评价/测量技术", "量具/编号", "评价测量技术")),
-        ColumnModel(canonical_name="CP设备工装", section_name="控制计划区", aliases=("设备工装", "机器装置夹具工装")),
+        ColumnModel(canonical_name="评价测量技术", section_name="控制计划区", aliases=("评价/测量技术", "量具/编号", "评价测量技术", "Evaluation Measurement Technique")),
+        ColumnModel(canonical_name="CP设备工装", section_name="控制计划区", aliases=("设备工装", "机器装置夹具工装", "Machine For Mfg.")),
         ColumnModel(canonical_name="CP生产资源信息", section_name="控制计划区", aliases=("生产资源", "生产资源信息", "生产设备", "工装设备")),
         # 776/A40 number every characteristic of an operation (序号); CPO-45 and V040 head it 编号.
         ColumnModel(canonical_name="CP特性编号", section_name="控制计划区", aliases=("序号", "编号")),
@@ -40,12 +40,15 @@ DOCUMENT = (
         # "特殊/特性/分类 (Special Char.\nClass)" (通用表单模板).
         ColumnModel(canonical_name="CP特殊特性", section_name="控制计划区", aliases=("特殊特性", "特殊特性分类", "特殊/特性/", "特殊/特性/分类")),
         # "TOLERANCE 规格/描述" (776/A40), 产品/过程规格/公差 (CPO-45), 产品/过程规范/公差 (V040).
-        ColumnModel(canonical_name="CP规格公差", section_name="控制计划区", aliases=("规格/描述", "产品/过程规格/公差", "产品/过程规范/公差")),
-        ColumnModel(canonical_name="CP频率", section_name="控制计划区", aliases=("频率",)),
+        ColumnModel(canonical_name="CP规格公差", section_name="控制计划区", aliases=("规格/描述", "产品/过程规格/公差", "产品/过程规范/公差", "Product / Process Specification/Tolerance")),
+        ColumnModel(canonical_name="CP频率", section_name="控制计划区", aliases=("频率", "Freq.")),
         # CPO-45 writes "控制\n方法".
         ColumnModel(canonical_name="CP控制方法", section_name="控制计划区", aliases=("控制方法", "控制\n方法")),
     ),
 )
+
+# Whole labels only. "Process Name" and "Product / Process Specification" are different business roles.
+CHARACTERISTIC_HEADINGS = {"product": "CP产品特性", "process": "CP过程特性"}
 
 # A control plan is one table continued over its pages (V040 is four pages).
 PDF_SPECS = (STITCHED, PER_PAGE)

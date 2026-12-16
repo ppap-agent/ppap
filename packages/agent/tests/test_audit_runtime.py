@@ -285,7 +285,7 @@ def test_transcribing_scanned_pages_is_charged_to_neither_the_clause_nor_the_fil
         assert 0.1 < clause_seconds_left() <= 0.2
 
     before_read(monkeypatch, read)
-    result = run_audit(*request(), clause_timeout=0.2, target_seconds=0.25)
+    result = run_audit(*request(), clause_timeout=0.2)
     assert [row["status"] for row in result["findings"]] == ["PASS", "PASS"]
     assert inside == [None]
     assert clause_seconds_left() is None

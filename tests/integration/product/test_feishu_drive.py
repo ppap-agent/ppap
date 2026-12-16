@@ -7,6 +7,7 @@ import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -15,6 +16,7 @@ from fastapi.testclient import TestClient
 from product.feishu import UserTokens
 from product.feishu_drive import (
     Attempt,
+    FeishuExportError,
     FeishuGrantMissing,
     FetchMode,
     FetchPlan,
@@ -48,6 +50,52 @@ class FetchPlanTests(unittest.TestCase):
 
 
 class DriveDownloadTests(unittest.TestCase):
+    def test_import_drive_material_retries_transient_download(self):
+        drive = _DriveMock(b"original", b"")
+        drive.fail_drive_times = 2
+        with httpx.Client(transport=httpx.MockTransport(drive.handler)) as http:
+            material = import_drive_material(http, "user-access", "xlsx-token", "file", sleeper=lambda _ms: None)
+        self.assertEqual(material.data, b"original")
+        self.assertEqual(drive.drive_attempts, 3)
+
+    def test_pending_export_and_transient_reads_reuse_the_ticket_and_exported_file(self):
+        drive = _DriveMock(b"", b"exported")
+        polls, downloads = [], []
+
+        def provider(request):
+            if request.method == "GET" and "/export_tasks/" in request.url.path:
+                if request.url.path.endswith("/download"):
+                    downloads.append(request.url.path)
+                    if len(downloads) == 1:
+                        raise httpx.ReadTimeout("download interrupted")
+                else:
+                    polls.append((request.url.path, request.url.params.get("token")))
+                    if len(polls) == 2:
+                        return httpx.Response(503)
+                    if len(polls) <= 3:
+                        return httpx.Response(200, json={"code": 0, "data": {"job_status": 1}})
+            return drive.handler(request)
+
+        with httpx.Client(transport=httpx.MockTransport(provider)) as http:
+            material = import_drive_material(http, "user-access", "sheet-token", "sheet", sleeper=lambda _ms: None)
+        self.assertEqual(material.data, b"exported")
+        self.assertEqual(sum(method == "POST" and url.endswith("/export_tasks") for method, url in drive.calls), 1)
+        self.assertEqual(polls, [("/open-apis/drive/v1/export_tasks/tik-sheet-token", "sheet-token")] * 4)
+        self.assertEqual(downloads, ["/open-apis/drive/v1/export_tasks/file/exp-sheet-token/download"] * 2)
+
+    def test_lost_export_creation_receipt_does_not_resubmit(self):
+        drive = _DriveMock(b"", b"exported")
+
+        def provider(request):
+            response = drive.handler(request)
+            if request.url.path.endswith("/export_tasks"):
+                raise httpx.ReadTimeout("ticket response lost")
+            return response
+
+        with httpx.Client(transport=httpx.MockTransport(provider)) as http, self.assertRaises(FeishuExportError):
+            import_drive_material(http, "user-access", "sheet-token", "sheet", sleeper=lambda _ms: None)
+        self.assertEqual(sum(method == "POST" and url.endswith("/export_tasks") for method, url in drive.calls), 1)
+
     def test_transient_http_then_success_completes_in_one_retry_loop(self):
         calls = {"n": 0}
 
@@ -222,12 +270,15 @@ class FeishuImportTests(unittest.TestCase):
         self.released_rule = self.core_system.release_presence(self.store)
         self.feishu = _DriveMock(self.core_system.workbook("target"), self.core_system.workbook("reference"))
         self.http = httpx.Client(transport=httpx.MockTransport(self.feishu.handler))
-        self.client = TestClient(
+        self.client = self._client(self.store)
+
+    def _client(self, store):
+        return TestClient(
             create_app(
                 self.settings,
                 lambda _s: {"state": "ok"},
                 lambda _s: {"state": "ok"},
-                self.store,
+                store,
                 self.http,
             )
         )
@@ -272,8 +323,6 @@ class FeishuImportTests(unittest.TestCase):
         self.assertEqual(response.json()["error"], "unsupported_doc_type")
 
     def test_empty_drive_response_is_a_known_failure_and_can_be_retrieved_again(self):
-        from uuid import uuid4
-
         self._login_feishu_user("alice")
         request_id = str(uuid4())
         body = {"file_token": "xlsx-token", "doc_type": "file", "request_id": request_id}
@@ -337,18 +386,48 @@ class FeishuImportTests(unittest.TestCase):
         downloaded = self.client.get(f"/files/{version['file_id']}/versions/{version['id']}/download")
         self.assertEqual(downloaded.content, self.feishu.export_bytes["sheet-token"])
 
-    def test_import_drive_material_retries_transient_download(self):
-        self.feishu.fail_drive_times = 2
-        material = import_drive_material(
-            self.http,
-            "user-access",
-            "xlsx-token",
-            "file",
-            sleeper=lambda _ms: None,
-            sleep_ms=0,
-        )
-        self.assertEqual(material.data, self.feishu.drive_bytes["xlsx-token"])
-        self.assertEqual(self.feishu.drive_attempts, 3)
+    def test_export_resumes_from_saved_ticket_after_interruption(self):
+        self._login_feishu_user()
+        request_id = str(uuid4())
+        body = {"file_token": "sheet-token", "request_id": request_id}
+        path = "/integrations/feishu/files/import"
+        with patch("product.feishu_drive.poll_export_task", side_effect=FeishuExportError("interrupted")):
+            self.assertEqual(self.client.post(path, json=body).status_code, 502)
+        self.client = self._client(self.auth_store(self.settings, reset=False))
+        self._login_feishu_user()
+        receipt = self.client.get("/file-uploads/" + request_id)
+        self.assertTrue(receipt.json()["resume_allowed"])
+        self.assertNotIn("tik-sheet-token", receipt.text)
+        self.assertEqual(self.client.post(path, json={**body, "file_token": "xlsx-token"}).status_code, 409)
+        imported = self.client.post(path, json=body)
+        self.assertEqual(imported.status_code, 201)
+        self.assertEqual(imported.json()["id"], request_id)
+        self.assertEqual(imported.json()["byte_size"], len(self.feishu.export_bytes["sheet-token"]))
+        self.assertEqual(sum(method == "POST" and url.endswith("/export_tasks") for method, url in self.feishu.calls), 1)
+        self.assertTrue(any(method == "GET" and url.endswith("/export_tasks/tik-sheet-token?token=sheet-token") for method, url in self.feishu.calls))
+
+    def test_unknown_export_creation_is_not_reposted_for_same_upload(self):
+        self._login_feishu_user()
+        request_id = str(uuid4())
+        body = {"file_token": "sheet-token", "doc_type": "sheet", "request_id": request_id}
+        path = "/integrations/feishu/files/import"
+        post = self.http.post
+
+        def lose_ticket(url, **kwargs):
+            response = post(url, **kwargs)
+            if url.endswith("/export_tasks"):
+                raise httpx.ReadTimeout("ticket response lost")
+            return response
+
+        with patch.object(self.http, "post", side_effect=lose_ticket):
+            self.assertEqual(self.client.post(path, json=body).status_code, 502)
+        self.client = self._client(self.auth_store(self.settings, reset=False))
+        self._login_feishu_user()
+        receipt = self.client.get("/file-uploads/" + request_id).json()
+        self.assertEqual(receipt["state"], "unknown")
+        self.assertFalse(receipt["resume_allowed"] or receipt["retry_allowed"])
+        self.assertEqual(self.client.post(path, json=body).status_code, 502)
+        self.assertEqual(sum(method == "POST" and url.endswith("/export_tasks") for method, url in self.feishu.calls), 1)
 
     def test_imported_targets_and_references_are_audited_from_their_imported_bytes(self):
         self._login_feishu_user("alice")

@@ -56,8 +56,7 @@ def _clause_deadline(seconds: float):
     signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
-        # The same limit, readable by the clause: a model read sized to what is left, or not started.
-        with bind_clause_deadline(seconds):
+        with bind_clause_deadline(seconds, local_work=True):
             yield
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -135,7 +134,6 @@ def run_audit(
     audit_at: datetime | None = None,
     clause_timeout: float = 120,
     unavailable_sources: frozenset[str] = frozenset(),
-    target_seconds: float | None = None,
     on_task: Callable[[int], None] = lambda _index: None,
     on_finished: Callable[[int], None] = lambda _index: None,
     on_clause: Callable[[int, int], None] = lambda _index, _count: None,
@@ -143,9 +141,8 @@ def run_audit(
 ) -> dict[str, Any]:
     """Execute in the caller's guest; never spawn per target or per clause.
 
-    Every target shares the round's context (parsed originals, model observations). ``target_seconds``
-    bounds each target on its own: a clause it cannot start in time is a technical error, never a verdict.
-    ``on_task(index)`` reports each target as it starts.
+    Every target shares the round's context. Each clause owns its local work budget.
+    The controller bounds inactivity across completed reads, clauses and targets.
     """
     if not math.isfinite(clause_timeout) or clause_timeout <= 0:
         raise ValueError("invalid_clause_timeout")
@@ -187,9 +184,6 @@ def run_audit(
             with model_scope, bind_runtime(runtime), track_model_usage():
                 for index, target in enumerate(snapshot.targets):
                     on_task(index)
-                    target_deadline = time.monotonic() + target_seconds if target_seconds is not None else math.inf
-                    # Readable copies of scanned pages are prepared once per round, outside any file's time.
-                    paused = runtime.paused_seconds
                     if target.file_version_id in unavailable_sources:
                         results = [_evidence_references(_error(clause, "checker_input_unavailable"), target.file_version_id) for clause in target.binding.entrypoints]
                         validated = validate_results(results, target=target, inputs=snapshot.inputs, clause_field_criteria={})
@@ -220,13 +214,9 @@ def run_audit(
                             results.append(saved)
                             on_clause(index, len(results))
                             continue
-                        remaining = target_deadline + runtime.paused_seconds - paused - time.monotonic()
-                        if remaining <= 0:
-                            results.append(_evidence_references(_error(clause, "checker_target_timeout_external_usage_unknown"), target.file_version_id))
-                            continue
                         try:
                             # A model call made here is recorded as serving this file's clause (#360).
-                            with _clause_deadline(min(clause_timeout, remaining)), model_call_scope(target=target.file_version_id, clause=clause):
+                            with _clause_deadline(clause_timeout), model_call_scope(target=target.file_version_id, clause=clause):
                                 item = check(original, group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
                             if item is None:
                                 item = _error(clause, "checker_missing_result")

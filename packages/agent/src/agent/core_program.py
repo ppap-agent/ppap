@@ -217,7 +217,11 @@ def run_audit_manifest(inputs: Path, work: Path, credentials: Path) -> None:
             sources,
             programs,
             audit_at=datetime.fromisoformat(manifest["audit_at"]),
-            runtime=CheckerRuntime(allow_model_tools=job.allow_model_calls, inference_slots=job.review_concurrency),
+            runtime=CheckerRuntime(
+                allow_model_tools=job.allow_model_calls,
+                inference_slots=job.review_concurrency,
+                on_read_estimate=lambda seconds: _write_progress(work, Progress(phase="checking", read_seconds_left=seconds)),
+            ),
             unavailable_sources=unavailable,
             on_task=lambda index: report("check", index),
             on_finished=lambda index: report("check", index, ended=True),

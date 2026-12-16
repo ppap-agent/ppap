@@ -325,12 +325,18 @@ def test_audit_resume_between_replicas_fences_steps_and_late_receipts(admission)
         old.reserve("late-dispatch", str(uuid.uuid4()))
     assert current.reserve("pending", str(uuid.uuid4())) == receipt
     assert current.usage() == {"usage_known": True, "completed_requests": 1, "input_tokens": 15, "output_tokens": 12}
+    # A failed optional review can leave usage unknown after the final result
+    # has been saved. A replacement worker may commit it without another POST.
+    assert current.reserve("pending-final", str(uuid.uuid4())) is None
     current.save("final", {"round": audit["id"]})
     with store._conn() as conn:
         conn.execute("UPDATE engine.jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=%s", (second.id,))
     third, commit = replica("replica-three")
     assert commit.begin(execution_id) == audit_at
     assert commit.load("final") == {"round": audit["id"]}
+    assert not commit.usage()["usage_known"]
+    with pytest.raises(ValueError, match="audit_execution_already_completed"):
+        commit.reserve("new-call", str(uuid.uuid4()))
     assert store.complete_job(third, "replica-three", {"findings": [], "coverage": {}}, "failed")
     with store._conn() as conn:
         assert not conn.execute("SELECT 1 FROM engine.audit_checkpoints WHERE job_id = %s AND payload IS NOT NULL", (first.id,)).fetchone()

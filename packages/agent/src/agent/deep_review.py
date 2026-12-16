@@ -988,6 +988,11 @@ def _evidence_format(filename: str) -> str | None:
     return kind if kind in {"xlsx", "xls", "xlsm", "pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "txt", "md"} else None
 
 
+def _survey_interruption(item: Mapping[str, Any]) -> str | None:
+    code = item.get("interruption")
+    return code if item.get("decision") == "corrected" and "survey" in item and code in ("inspection_failed", "inspection_timeout") else None
+
+
 def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, reader: OriginalReader, unavailable: frozenset[str], plan: BoundObligation | None = None) -> dict[str, Any]:
     """Re-check the guest record and its proof against the frozen rules and inputs."""
     if not isinstance(raw, dict) or raw.get("program_status") != finding["status"] or not isinstance(raw.get("reason"), str) or not raw["reason"].strip():
@@ -1000,8 +1005,8 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
         base["proposal_rejection"] = str(raw["proposal_rejection"])[:100]
     if decision == "rejected" and set(raw) == {*base, "decision", "proposed_status", "rejection"}:
         return {**base, "decision": "rejected", "proposed_status": raw["proposed_status"], "rejection": str(raw["rejection"])[:100]}
-    if "survey" in raw and raw.get("interruption") in ("inspection_failed", "inspection_timeout"):
-        base["interruption"] = raw["interruption"]
+    if interruption := _survey_interruption(raw):
+        base["interruption"] = interruption
     if decision == "corrected" and plan is not None and set(raw) == {*base, "decision", "survey"}:
         baseline = ClauseProof.model_validate(finding["proof"])
         readings = tuple(TableHeader.model_validate(entry) if "key" in entry else ImageReading.model_validate(entry) for entry in raw["survey"])
@@ -1078,6 +1083,7 @@ def merge_reviews(
             if not isinstance(state, dict) or state.get("state") != "completed" or not isinstance(state.get("reviews"), list):
                 raise ValueError("state")
             by_clause = {str(item["clause_id"]): item for item in program}
+            interruptions = set()
             reviews = state["reviews"]
             if any(not isinstance(item, dict) for item in reviews) or sorted(item["clause_id"] for item in reviews) != sorted(by_clause):
                 raise ValueError("clauses")
@@ -1121,10 +1127,14 @@ def merge_reviews(
                         "reason": "订正未通过核验",
                         "rejection": "invalid_proof",
                     }
+                # Rejecting the returned evidence does not complete the rest of the survey.
+                if record["decision"] == "rejected" and (interruption := _survey_interruption(item)) and record.get("rejection") != interruption:
+                    record["interruption"] = interruption
                 by_clause[record["clause_id"]] = finding
+                interruptions.update({record.get("interruption"), record.get("rejection")} & {"inspection_failed", "inspection_timeout"})
                 records[(version, record["clause_id"])] = {key: value for key, value in record.items() if key != "proof"}
             findings.extend(by_clause.values())
-            states[version] = {"state": "completed"}
+            states[version] = {"state": "degraded", "reason": "deep_timeout" if "inspection_timeout" in interruptions else "deep_review_failed"} if interruptions else {"state": "completed"}
         except (ValueError, KeyError, TypeError) as exc:
             logger.warning("deep_review_invalid %s: %s", version, str(exc)[:200])
             for clause in [key for key in records if key[0] == version]:

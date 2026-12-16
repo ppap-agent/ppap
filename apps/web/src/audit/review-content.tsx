@@ -15,6 +15,7 @@ import {Tabs, TabsContent, TabsList, TabsTrigger} from '../components/ui/tabs'
 import {HighlightText} from '../components/highlight-text'
 import {FileName} from '../journey/file-name'
 import {clauseLabel, clauseObservation, frozenResultError, pendingNote, programNotice, sameSnapshot, type ReviewFile} from './result-projection'
+import {interruptedReview} from './deep-mode'
 import {displayFields, fileDisplayValues, validDisplayInfo} from './display-info-contract'
 import {RecordedReview, frozenOriginal} from './recorded-review'
 import {HistoricalFindings} from './historical-findings'
@@ -37,12 +38,17 @@ type SelectedSource = {kind: 'machine'; reference: AuditEvidence} | {kind: 'revi
 export type AuditEvidence = components['schemas']['AuditEvidenceReference']
 export type OriginalRenderer = (file: components['schemas']['FileVersion'], evidence: AuditEvidence | null, roundId?: string) => ReactNode
 function checkTone(check: Evaluation): ResultTone {
-  if (check.execution === 'queued' || check.execution === 'running') return 'outline'
-  if (check.execution === 'failed') return resultTone('ERR')
-  if (check.coverage !== 'executed') return resultTone('uncovered')
-  if (!check.finding && !check.outcome && !check.confirmation) return 'warning'
   const outcome = effectiveOutcome(check)
   return outcome === 'running' ? 'outline' : resultTone(outcome)
+}
+function scopeNote(check: Evaluation, expanded: boolean) {
+  const notice = programNotice(check)
+  if (notice && (check.execution === 'failed' || interruptedReview(check))) return <p className="whitespace-pre-wrap break-words text-xs text-warning">{notice}</p>
+  const scope = !confirmedBy(check) && check.scope
+  return <>
+    {scope && (scope.unknown > 0 || scope.checked < scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {scope.checked}/{scope.total}，未知 {scope.unknown}。</p>}
+    {expanded && notice && <Disclosure summary="程序执行说明"><p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">{notice}</p></Disclosure>}
+  </>
 }
 /** A clause settled by confirmed original facts: its standing is the confirmation's, the machine result stays on record. */
 const confirmedBy = (check: Evaluation) => check.confirmation && check.confirmation.status !== 'UNABLE' ? check.confirmation : null
@@ -156,7 +162,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
     return () => {window.removeEventListener('popstate', restore); window.removeEventListener(auditAddressChanged, follow)}
   }, [taskId, file.file.id])
   // A link to one clause (from the overview or a review suggestion) brings its row into view once.
-  useEffect(() => {linkedRow.current?.scrollIntoView({block: 'center'})}, [])
+  useEffect(() => {linkedRow.current?.scrollIntoView({block: 'start'})}, [])
   /** Opens the frozen original at one evidence location, or the file itself when there is none. */
   function openOriginal(row: Evaluation | null, evidence: AuditEvidence | null) {
     if (!originalOpen) trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -208,10 +214,10 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
     const machine = clauseObservation(row), confirmation = confirmedBy(row)
     const observation = confirmation?.suggestions || machine
     return <div className="space-y-1.5">
+      {scopeNote(row, false)}
       <p className="whitespace-pre-wrap break-words"><HighlightText text={observation} query={query}/></p>
       {confirmation && <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">原机器结果：{row.finding ? resultLabel[row.finding.status] : resultLabel.UNABLE}{machine !== observation && ` · ${machine}`}</p>}
       {nextSteps(row)}
-      {!confirmation && row.scope && (row.scope.unknown > 0 || row.scope.checked < row.scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {row.scope.checked}/{row.scope.total}，未知 {row.scope.unknown}。</p>}
       {/* Places the checker program read from the original are its own reading; only other evidence asks to be checked. */}
       {row.finding && row.evidence.length > 0 && row.verification_scope !== 'checker_execution' && <p className="text-xs text-warning">证据未经核实，请对照原件确认。</p>}
       {row.evidence.length > 0 && <ul aria-label="证据位置" className="space-y-1 text-xs">{row.evidence.map((item, index) => {
@@ -232,7 +238,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   }
   const basis = check && <article key={check.rule_item.id} aria-label="条款判定依据" className="flex flex-col gap-6 animate-in fade-in-0 duration-200 motion-reduce:animate-none">
     {/* The verdict and its reason lead; everything else supports them. */}
-    <section className={`space-y-2 rounded-lg border-l-4 bg-muted/40 p-4 ${verdictAccent[checkTone(check)] ?? 'border-l-border'}`}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-xs font-medium text-muted-foreground">判定理由</h3><div className="flex flex-wrap items-center gap-1.5">{confirmedBy(check) && <Badge shape="square" variant="outline">人工确认</Badge>}<Badge shape="square" variant={checkTone(check)}>{checkStatusLabel(check)}</Badge></div></div><p className="whitespace-pre-wrap text-base leading-relaxed">{confirmedBy(check)?.suggestions || clauseObservation(check)}</p>{confirmedBy(check) && <p className="whitespace-pre-wrap text-xs text-muted-foreground">原机器结果：{check.finding ? resultLabel[check.finding.status] : resultLabel.UNABLE}，{clauseObservation(check)}</p>}{!confirmedBy(check) && check.scope && (check.scope.unknown > 0 || check.scope.checked < check.scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {check.scope.checked}/{check.scope.total}，未知 {check.scope.unknown}。</p>}</section>
+    <section className={`space-y-2 rounded-lg border-l-4 bg-muted/40 p-4 ${verdictAccent[checkTone(check)] ?? 'border-l-border'}`}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-xs font-medium text-muted-foreground">判定理由</h3><div className="flex flex-wrap items-center gap-1.5">{confirmedBy(check) && <Badge shape="square" variant="outline">人工确认</Badge>}<Badge shape="square" variant={checkTone(check)}>{checkStatusLabel(check)}</Badge></div></div>{scopeNote(check, true)}<p className="whitespace-pre-wrap text-base leading-relaxed">{confirmedBy(check)?.suggestions || clauseObservation(check)}</p>{confirmedBy(check) && <p className="whitespace-pre-wrap text-xs text-muted-foreground">原机器结果：{check.finding ? resultLabel[check.finding.status] : resultLabel.UNABLE}，{clauseObservation(check)}</p>}</section>
     {nextSteps(check)}
     {check.finding?.review_hint && <ReviewHintDetails key={`${roundId}:${check.finding.item_key}`} roundId={roundId} hint={check.finding.review_hint} onHandled={() => setHandledHints(hints => [...hints, check.finding!.review_hint!])}/>}
     {/* A rule that only repeats the title says nothing new. */}
@@ -246,7 +252,6 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
         <Button variant="outline" size="sm" disabled={!target} aria-label={'核对 ' + (target?.file?.original_filename || '不在本轮的原件')} onClick={() => setSource({kind: 'machine', reference: evidence})}><Icon icon={iconEye}/>{target ? '打开原件' : '原件不在本次审核中'}</Button>
       </div>
     }) : <div className="space-y-3"><p className="text-sm text-muted-foreground">未提供来源证据，请核对原件。</p><Button variant="outline" size="sm" onClick={() => setSource(null)}>打开原件</Button></div>}</section>
-    {programNotice(check) && <Disclosure summary="程序执行说明"><p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">{programNotice(check)}</p></Disclosure>}
     {review && <RecordedReview review={review} originalFor={authorizedOriginal} onCitation={cite => setSource({kind: 'review', reference: cite})} loadHistory={check.review_item_key ? () => readReviewHistory(roundId, check.review_item_key!) : undefined}/>}
     {/* One action row: recording a review is the step for a result that looks wrong. */}
     {reviewEditor && !issue && check.review_item_key && ['completed', 'failed'].includes(check.execution) && <div className="sticky bottom-0 mt-auto flex flex-wrap items-center gap-2 border-t bg-background py-3">{reviewLock ? <><Button size="sm" disabled aria-describedby={lockId}>{review ? '更正复核' : '记录人工复核'}</Button><span id={lockId} className="text-xs text-muted-foreground">{reviewLock}</span></> : <Button size="sm" onClick={() => reviewEditor.open({roundId, itemKey: check.review_item_key!, title: clauseLabel(clauses, check.rule_item.id), attempt: audit!.result_attempt, files: originals.filter(row => frozenFileVersionIds.includes(row.file_version_id)).map(row => ({id: row.file_version_id, name: row.file?.original_filename || '本轮原件'}))}, {container: editorHost.current || undefined, onContinue: next ? () => navigateClause(next.rule_item.id, true) : undefined})}>{review ? '更正复核' : '记录人工复核'}</Button>}</div>}

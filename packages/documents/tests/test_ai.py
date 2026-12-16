@@ -133,6 +133,17 @@ def test_one_bounded_correction_of_an_unparsable_answer(wire):
     assert len(sent) == 2
 
 
+def test_invalid_scan_text_cannot_join_digits_or_abort_the_result_transaction(wire):
+    sent, answers = wire
+    kept = Mock()
+    answers.append(httpx.Response(200, json=reply(json.dumps({"cells": [{"index": 1, "text": "1\x005"}]}))))
+    with model_access_scope(access()), model_call_recorder(kept), pytest.raises(AIError, match="invalid_output"):
+        run_json("read-part", purpose="vision", prompt="Read.", images=[b"scan"])
+    assert len(sent) == 1
+    record = kept.write.call_args.args[0]
+    assert record["code"] == "invalid_output" and record["usage"]["output_tokens"] == 7
+
+
 def test_missing_usage_is_unknown_not_zero(wire):
     _, answers = wire
     answers.append(httpx.Response(200, json=reply('{"ok":true}', usage=False)))
@@ -157,3 +168,21 @@ def test_ocr_peers_use_separate_recovery_keys_and_same_model_input(wire):
     assert first.content == peer.content == retry.content
     assert first.headers["X-PPAP-Scope"] == retry.headers["X-PPAP-Scope"]
     assert first.headers["X-PPAP-Scope"] != peer.headers["X-PPAP-Scope"]
+
+
+def test_shared_transcription_resumes_after_the_first_consumer_was_saved(wire):
+    from documents.model_calls import model_call_scope
+
+    sent, answers = wire
+    kept = Mock()
+    selected = access("vision-model", source="grant")
+    cases = [("a", "1", "first"), ("a", "1", "next"), ("b", "1", "next"), ("a", "2", "next")]
+    answers.extend(httpx.Response(200, json=reply('{"ok":true}')) for _ in cases)
+    with model_access_scope(lambda _: selected), model_call_recorder(kept):
+        for source, page, clause in cases:
+            with model_call_scope(target="doc", clause=clause, scan_source=source, scan_page=page, scan_stage="transcription"):
+                run_json("read-part", purpose="vision", prompt="Read.", images=[b"same-image"])
+    first, resumed, other, next_page = [r.headers["X-PPAP-Scope"] for r in sent]
+    assert first == resumed
+    assert len({first, other, next_page}) == 3
+    assert [call.args[0]["scope"]["clause"] for call in kept.write.call_args_list] == [case[2] for case in cases]

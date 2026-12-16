@@ -341,9 +341,14 @@ class ContainerRuntime:
             os.set_blocking(process.stderr.fileno(), False)
             while process.poll() is None:
                 _drain_stderr(process.stderr, stderr_tail)
-                if cancelled.is_set() or time.monotonic() >= deadline:
-                    raise ControllerFault("CANCELLED" if cancelled.is_set() else "MODEL_TIMEOUT")
+                if cancelled.is_set():
+                    raise ControllerFault("CANCELLED")
+                advanced = False
                 for progress in read_new_progress():
+                    if progress.read_seconds_left is not None:
+                        # An estimate may bring a receipt check forward. Only a receipt can renew the grant.
+                        next_poll = min(next_poll, time.monotonic() + max(1, progress.read_seconds_left))
+                        continue
                     if progress == last_progress:
                         continue
                     count = progress.completed_count
@@ -356,28 +361,31 @@ class ContainerRuntime:
                             last_task = count
                         if fresh_clause:
                             completed[target] = finished
-                        deadline = time.monotonic() + TASK_SECONDS
-                        next_poll = time.monotonic() + TASK_SECONDS / 2
-                        if renew is not None:
-                            renew()
+                        advanced = True
                     if on_progress is not None:
                         on_progress(progress)
                     last_progress = progress
-                if renew is not None and time.monotonic() >= next_poll:
-                    # Several waves of independent table reads or OCR can outlast the
-                    # idle window without completing a whole clause. A stream heartbeat
-                    # or a still-pending inference never counts as a completed request.
+                now = time.monotonic()
+                if renew is not None and (advanced or now >= min(next_poll, deadline)):
+                    # Snapshot calls at clause/task boundaries and before expiring.
+                    # A pending stream never advances the completed request count.
                     try:
                         usage = grant_request(str(self.config.gateway_socket), "usage", execution_id)
                     except (OSError, ValueError):
                         raise ControllerFault("ISOLATION_UNAVAILABLE") from None
                     if usage.get("completed_requests", 0) > calls:
                         calls = usage["completed_requests"]
-                        renew()
-                        deadline = time.monotonic() + TASK_SECONDS
-                        if on_progress is not None:
+                        if not advanced and on_progress is not None:
                             on_progress(last_progress or Progress(phase="reading"))
-                    next_poll = time.monotonic() + TASK_SECONDS / 4
+                        advanced = True
+                    next_poll = now + TASK_SECONDS / 4
+                if advanced:
+                    deadline = now + TASK_SECONDS
+                    next_poll = now + TASK_SECONDS / 2
+                    if renew is not None:
+                        renew()
+                elif now >= deadline:
+                    raise ControllerFault("MODEL_TIMEOUT")
                 forward_activity()
                 time.sleep(0.1)
             forward_activity()
@@ -407,7 +415,7 @@ class ContainerRuntime:
         if on_progress is not None:
             while remaining_progress := read_new_progress():
                 for progress in remaining_progress:
-                    if progress != last_progress:
+                    if progress.read_seconds_left is None and progress != last_progress:
                         on_progress(progress)
                         last_progress = progress
         return deadline
@@ -621,7 +629,8 @@ class ContainerRuntime:
             failure = usage.get("transport_failure")
             if isinstance(failure, dict):
                 payload["transport_failure"] = {key: failure[key] for key in ("phase", "error_type", "response_bytes", "last_event", "provider_status") if type(failure.get(key)) in (int, str)}
-                timing_keys = ("elapsed_ms", "headers_ms", "first_chunk_ms", "last_chunk_ms", "last_chunk_gap_ms", "max_chunk_gap_ms", "chunk_count")
+                timing_keys: tuple[str, ...] = ("elapsed_ms", "headers_ms", "first_chunk_ms", "last_chunk_ms", "last_chunk_gap_ms", "max_chunk_gap_ms", "chunk_count")
+                timing_keys += ("queue_ms", "prepare_ms", "connect_ms", "dispatch_ms", "write_ms", "wait_headers_ms", "wait_body_ms", "read_ms", "validate_ms", "save_ms")
                 payload["transport_failure"].update({key: failure[key] for key in timing_keys if key in failure and (type(failure[key]) is int or failure[key] is None)})
                 if type(failure.get("client_write_failed")) is bool:
                     payload["transport_failure"]["client_write_failed"] = failure["client_write_failed"]

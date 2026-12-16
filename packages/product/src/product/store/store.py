@@ -39,6 +39,7 @@ from product.checker_verification import frozen_checker_verification
 from product.customers import by_key, type_code
 from product.db import connect
 from product.feishu import UserTokens
+from product.feishu_drive import ExportCheckpoint
 from product.feishu_notifications import task_notification_card
 from product.feishu_personal_upload import PersonalDriveClient, UploadRejected, UploadUnknown
 from product.feishu_usage import (
@@ -756,8 +757,18 @@ class AuthStore:
             return FileVersion(version_id, fid, principal.tenant_id, name, ctype, declared, key, STAGING)
 
     def receive_drive_upload(self, principal, request_id, file_token, doc_type, load) -> FileVersion:
-        def captured():
-            imported = load()
+        def captured(guard, inputs):
+            def save_export(kind: str | None, ticket: str | None) -> None:
+                export = {"doc_type": kind, "ticket": ticket} if kind else None
+                updated = guard.execute(
+                    "UPDATE product.file_versions SET upload_request = upload_request || %s WHERE id = %s AND status = %s",
+                    (Jsonb({"drive_export": export}), request_id, STAGING),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("upload_request_conflict")
+
+            export = inputs.get("drive_export") or {}
+            imported = load(ExportCheckpoint(export.get("doc_type"), export.get("ticket"), save_export))
             if imported.file_token != file_token or doc_type and imported.doc_type != doc_type:
                 raise ValueError("upload_request_conflict")
             origin = {"provider": "feishu", "object_kind": imported.doc_type, "object_ref": file_token}
@@ -768,7 +779,7 @@ class AuthStore:
     def receive_meego_upload(self, principal, request_id, object_ref: str, uid: str, name: str, load) -> FileVersion:
         """Import one Meego work-item attachment; the source is bound before any bytes are read."""
 
-        def captured():
+        def captured(_guard, _inputs):
             data, content_type = load()
             return ImportedFile(data, name, content_type, {"provider": "meego", "object_kind": "work_item_file", "object_ref": f"{object_ref}/{uid}"})
 
@@ -800,7 +811,7 @@ class AuthStore:
                             raise
                 started = time.monotonic()
                 try:
-                    imported = load()
+                    imported = load(guard, inputs or {})
                 except Exception as error:
                     emit("upload_import", upload_id=version_id, stage="download", elapsed_ms=int((time.monotonic() - started) * 1000), error_type=type(error).__name__, received_bytes=None)
                     raise
@@ -955,6 +966,10 @@ class AuthStore:
         state = {STAGING: "uploading", READY: "ready", FAILED: "failed"}[version.status]
         reason = None if version.status == READY else "上传尚未完成，可沿用原请求继续传输。" if version.status == STAGING else "原上传已失败，不能继续写入该版本。"
         receipt.update(state=state, file=version.public(), resume_allowed=version.status == STAGING, reason=reason)
+        export = row[9].get("drive_export")
+        if version.status == STAGING and export and not export.get("ticket"):
+            receipt.update(state="unknown", file=None, resume_allowed=False, reason="尚未确认飞书导出任务的创建结果，请核对原请求，不要重新导出。")
+            return receipt
         if row[9].get("failure") == "empty_response" or version.status == READY and not version.byte_size:
             receipt.update(state="failed", file=None, reason="收到 0 字节，无法确认原件内容。请重新获取或排除。", retry_allowed=True, resume_allowed=False)
             return receipt

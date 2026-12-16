@@ -1040,11 +1040,97 @@ def test_fixture_list_title_starts_with_a_model_code(tmp_path, title, expected):
     assert item.status == expected, item.suggestions
 
 
+def test_fixture_pdf_uses_printed_headers_when_conversion_repeats_a_sheet_name(tmp_path):
+    from audit.checker_lib.li.proof_shard_b import fixture_list_sheets
+    from audit.tools.carrier_proofs import CarrierWorkbook
+
+    book = fixture_report()
+    listing = book["检具清单"]
+    book["检具认可报告"].title = "检具清单_2"
+    guide = book.copy_worksheet(listing)
+    guide["A1"] = "项目检具清单填写指南"
+    carrier = CarrierWorkbook(Original("target", tmp_path / "forms.pdf"), book, "pdf")
+    assert fixture_list_sheets(carrier) == [listing]
+    duplicate = book.copy_worksheet(listing)
+    assert fixture_list_sheets(carrier) == [listing, duplicate]
+
+
 def test_the_title_can_continue_in_the_cell_to_its_right(tmp_path):
     workbook = fixture_report(title="项目检具清单")
     workbook["检具清单"]["A1"], workbook["检具清单"]["C1"] = "W04", "项目检具清单"
 
     assert check(tmp_path, workbook, "L09", 2).status == "NG"
+
+
+def scanned_fixture(tmp_path, readings, rotation=0):
+    from types import SimpleNamespace
+
+    from audit.tools import scan_transcription as scans
+    from documents.conversion import convert_pdf_to_excel_auto
+
+    path, copy = tmp_path / "list.pdf", tmp_path / "copy.pdf"
+    with fitz.open() as pdf, fitz.open() as scan:
+        page = pdf.new_page(width=595, height=400)
+        for x in range(10, 571, 80):
+            page.draw_line((x, 20), (x, 370))
+        for y in range(20, 371, 50):
+            page.draw_line((10, y), (570, y))
+        target = scan.new_page(width=595, height=400)
+        target.insert_image(target.rect, stream=page.get_pixmap(dpi=150).tobytes("png"))
+        target.set_rotation(rotation)
+        scan.save(path)
+
+    with fitz.open(path) as pdf:
+        upright = (-rotation) % 360
+        grids = scans.ruled_grids(pdf[0], upright, scans._render(pdf, 0, 150, upright))
+        pair = scans.ScanPair(rotation=upright, dpis=(150, 200), readings=readings, grids=grids)
+        manifest = scans._draw_scans(pdf, copy, {1: pair}, {}, {})
+    return path, SimpleNamespace(readable_pdf=lambda _: (str(copy), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto)
+
+
+@pytest.mark.parametrize("second,expected", [("", "NG"), (None, "UNABLE"), ("F1", "UNABLE")])
+def test_fixture_form_blank_is_bound_to_its_value_cell_even_when_the_page_says_complete(tmp_path, monkeypatch, second, expected):
+    from audit.engine.runtime import bind_runtime
+
+    def read(value):
+        blank = [""] * 7
+        row = ["检具号：Fixture #", value, "制造方", "某厂", "", "", ""]
+        return {"title": None, "header": [], "tables": [{"title": None, "columns": blank, "rows": [row, *[blank] * 7]}]}
+
+    def page_flags(item, fields, witness, **options):
+        flags = {name: name != "fixture_conclusion_is_na" for name in fields}
+        for name, value in flags.items():
+            witness({"kind": "pdf_page", "page": 1, "fact": name, "coverage": "complete", "observed_value": value}, name, visual=True)
+        return flags
+
+    monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", page_flags)
+    path, runtime = scanned_fixture(tmp_path, (read(""), read(second)), rotation=90)
+    with bind_runtime(runtime):
+        item = run(clause_of("L09", 1), path)
+    assert item.status == expected
+    if expected == "NG":
+        (issue,) = [p for p in item.proof.proof_points() if p.kind == "scope_defect"]
+        assert "检具号" in issue.observation
+        assert issue.sources[0].locator.region == pytest.approx((90, 20, 170, 70), abs=1.5)
+
+
+@pytest.mark.parametrize(
+    "first,second,expected",
+    [("", "", "NG"), ("W04", "W04", "PASS"), ("W04", "", "UNABLE"), ("W04", "X05", "UNABLE")],
+)
+def test_scanned_fixture_title_keeps_its_own_code_when_the_form_reference_moves(tmp_path, first, second, expected):
+    from audit.engine.runtime import bind_runtime
+
+    def read(title):
+        blank = [""] * 7
+        headings = ["序号", "零件号", "零件名称", "检具号", "检具名称", "检具数量", "备注"]
+        rows = [["Z09", "", title, "", "", "", ""], headings, ["1", "P1", "轴", "F1", "卡具", "1", ""], *[blank] * 5]
+        return {"title": None, "header": [], "tables": [{"title": None, "columns": blank, "rows": rows}]}
+
+    path, runtime = scanned_fixture(tmp_path, (read("表号 A1/1\n" + first + "项目检具清单"), read(second + "项目检具清单 表号 A1/1")))
+    with bind_runtime(runtime):
+        item = run(clause_of("L09", 2), path)
+    assert item.status == expected
 
 
 @pytest.mark.parametrize(
@@ -1132,6 +1218,51 @@ def test_fixture_pdf_requires_the_witness_for_the_decisive_field(tmp_path, conve
         assert all(action["action_kind"] == "reread" for action in actions)
         if located:
             assert locations[decisive] in {s.locator.region for s in item.proof.cited_sources()}
+
+
+@pytest.mark.parametrize("company,leaf", [("li", "L09"), ("nio", "N11")])
+@pytest.mark.parametrize(
+    "number,conclusion,attachment_page,expected",
+    [(1, False, 2, "NG"), (3, False, 2, "NG"), (3, None, 2, "UNABLE"), (3, True, 2, "PASS"), (3, False, 3, "UNABLE")],
+)
+def test_fixture_report_joins_only_its_own_pages_facts(tmp_path, converted, monkeypatch, company, leaf, number, conclusion, attachment_page, expected):
+    path = tmp_path / "report.pdf"
+    with fitz.open() as pdf:
+        for title in ("检具清单", "检具认可报告", "检查表"):
+            pdf.new_page().insert_text((20, 30), title + (" 所附文件" if len(pdf) == attachment_page else ""), fontname="china-s")
+        pdf.save(path)
+    converted["error"] = "native_table_unconfirmed"
+
+    def read(item, fields, witness, **options):
+        for page in (1, 2, 3):
+            flags = {
+                "fixture_list_present": page == 1,
+                "fixture_numbered_cells_filled": page == 1,
+                "fixture_numbered_row_present": page == 1,
+                "fixture_report_present": page == 2 or (page == 3 and attachment_page == 2),
+                "fixture_attachments_present": page == attachment_page,
+                "fixture_conclusion_present": conclusion if page == 2 else not conclusion,
+                "fixture_conclusion_is_na": False if conclusion else None,
+            }
+            for index, name in enumerate(fields):
+                value = flags.get(name, page == 2)
+                if value is None:
+                    continue
+                location = {"kind": "pdf_page", "page": page, "region": (0, 10 * index, 50, 10 * index + 10)}
+                witness({**location, "fact": name, "coverage": "complete", "observed_value": value}, name, visual=True)
+        # A single document-wide value cannot represent these different pages.
+        return dict.fromkeys(fields)
+
+    monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", read)
+    clause = getattr(importlib.import_module(f"audit.checkers.{company}.{leaf}.checker"), f"clause_{number}")
+    item = run(clause, path, rule_text=preset_clause_text("理想" if company == "li" else "蔚来", clause.identifier))
+    assert item.status == expected
+    if expected == "NG":
+        (defect,) = [point for point in item.proof.proof_points() if point.kind == "scope_defect"]
+        assert {s.locator.page for s in defect.sources} == {2}
+        assert not any(getattr(point, "point_id", None) == "fixture_conclusion_is_na" for point in item.proof.proof_points())
+        if number == 3:
+            assert {s.excerpt for s in defect.sources} == {"fixture_negative_attachment_selected", "fixture_conclusion_present"}
 
 
 def test_a_visual_technical_failure_is_an_execution_error(tmp_path, converted, monkeypatch):

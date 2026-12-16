@@ -9,7 +9,7 @@ from documents.audit_pdf import file_summary, render_audit_pdf
 from documents.package_pdf import file_cells, files_note, problem_cells, render_package_report_pdf
 from product.opinion_sheet import Row, SeeAlso, build_opinion
 from product.package_report import build_package_input, package_summary
-from product.store.task_view import report_eligible, round_file_audits
+from product.store.task_view import has_execution_error, report_eligible, round_file_audits
 from product.store.upload_preparation import transfer_exclusions
 
 PLAN, CHART, MSA, DRAWING = "1f0c6a2e-0000-4000-8000-00000000a001", "1f0c6a2e-0000-4000-8000-00000000a002", "1f0c6a2e-0000-4000-8000-00000000a003", "1f0c6a2e-0000-4000-8000-00000000a004"
@@ -117,6 +117,32 @@ def package(round, *, previous=None, excluded=(), number=1, recognition=None, la
     )
 
 
+@pytest.mark.parametrize("status", ["NG", "UNABLE"])
+def test_unfinished_read_blocks_conclusion_without_turning_a_technical_gap_into_a_supplier_defect(status):
+    source = cell(PLAN, "B2")
+    points = [blank(PLAN, "件号", source)] if status == "NG" else []
+    round = frozen(
+        [target(PLAN, [("CP:1", "每行须有件号"), ("CP:2", "须签字")])],
+        [result(PLAN, "CP:1", status, sources=[source], points=points), result(PLAN, "CP:2", "PASS")],
+    )
+    round["coverage"]["rule_items"][0]["execution_gap"] = "后续行读取超时"
+    assert has_execution_error("completed", round["coverage"], round["findings"])
+    audits = round_file_audits(round, {PLAN}, for_report=True)
+    assert audits[PLAN]["execution"] == "review_failed"
+    assert [c["outcome"] for c in audits[PLAN]["checks"]] == ["NG" if status == "NG" else "ERR", "PASS"]
+    opinion = build_opinion(number=1, audits=audits, files=rows(round), round_inputs=round["inputs"], customer="UAES")
+    report = package(round, meego=True)
+    assert report["conclusion"] == opinion.conclusion == "INCOMPLETE"
+    assert "后续行读取超时" in opinion.checks_markdown
+    assert report["counts"]["findings"] == opinion.counts["supplier"] == int(status == "NG")
+    assert opinion.counts["technical"] == 1 and not opinion.counts["customer"]
+    with pymupdf.open(stream=render_package_report_pdf({**report, "generated_at": "2026-12-15T10:00:00+08:00"}), filetype="pdf") as doc:
+        content = "".join("".join(page.get_text() for page in doc).split())
+    assert "后续行读取超时" in content and "不给整包结论" in content
+    if status == "NG":
+        assert "B2" in content and "件号" in content
+
+
 def test_only_the_file_that_fell_back_to_standard_carries_the_notice_in_both_pdfs():
     round = frozen(
         [target(PLAN, [("CP:7", "采购件质量")]), target(CHART, [("PFD:1", "工序号")]), reference(DRAWING)],
@@ -147,6 +173,9 @@ def test_only_the_file_that_fell_back_to_standard_carries_the_notice_in_both_pdf
     assert text.count(notice) == 1
     assert text.index(NAMES[PLAN]) < text.index(notice) < text.index(NAMES[CHART])
     assert "deep_timeout" not in text
+    round["findings"][0]["locator"]["semantic"]["deep_review"] = {"decision": "rejected", "rejection": "inspection_timeout"}
+    partial = package(round)
+    assert "补查未完成（CP:7）" in read(render_package_report_pdf({**partial, "generated_at": stamp}))
 
 
 def test_one_missing_document_two_clauses_need_is_one_document_to_hand_in_and_two_findings():
@@ -481,7 +510,7 @@ def test_a_file_whose_audit_failed_in_a_finished_round_has_no_figures_unless_it_
     )
     round["findings"].append({"item_key": f"{CHART}:execution", "item": "", "status": "ERR", "suggestions": "", "review": None, "locator": {"file_version_id": CHART}})
     report = package(round)
-    assert report["execution"] == "completed" and report["conclusion"] == "NG"
+    assert report["execution"] == "completed" and report["conclusion"] == "INCOMPLETE"
     assert [file_cells(entry)[2:6] for entry in report["files"]] == [
         ("PASS", "通过", "0", "1"),
         ("未取得完整结果", "未取得完整结果", "—", "—"),

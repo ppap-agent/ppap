@@ -106,7 +106,13 @@ def _settings(
 
         # Peer OCR observations must make independent requests even when their
         # images and prompts match. Only a retry of the same peer may resume.
-        identity = (purpose, task, current_scope(), current_ocr_observation())
+        scope = current_scope()
+        if "scan_source" in scope:
+            # A resumed run can skip the first consuming clause. Attribute the
+            # call to its consumer in the log, but restore by the scanned original.
+            scope.pop("target", None)
+            scope.pop("clause", None)
+        identity = (purpose, task, scope, current_ocr_observation())
         headers["X-PPAP-Deadline"] = str(deadline)
         headers["X-PPAP-Scope"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     if call_id:
@@ -158,11 +164,16 @@ async def _run(
     return AIResult(answer, usage.input_tokens if known else None, usage.output_tokens if known else None, access.model)
 
 
-def _error_code(exc: BaseException) -> str:
+def _error_code(exc: BaseException, *, gateway: bool = False) -> str:
     if isinstance(exc, ModelUnavailable):
         raise exc
     if isinstance(exc, AIError):
         return exc.code
+    if gateway and isinstance(exc, ModelHTTPError):
+        if exc.status_code == 408:
+            return "queue_timeout"
+        if (exc.headers or {}).get("x-ppap-receipt") == "unknown":
+            return "receipt_unknown"
     if isinstance(exc, (TimeoutError, httpx2.TimeoutException)) or "timeout" in type(exc).__name__.lower():
         return "timeout"
     if isinstance(exc, UnexpectedModelBehavior):
@@ -243,21 +254,35 @@ async def run_json_async(
             observer(task, None, seconds)
         interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError))
         # Provider bodies may echo a credential or the document; keep only a code.
-        code = "cancelled" if interrupted else _error_code(exc)
+        code = "cancelled" if interrupted else _error_code(exc, gateway=access.source == "grant")
         status = exc.status_code if isinstance(exc, ModelHTTPError) else None
+        phase = exc.phase if isinstance(exc, ModelConnectionError) else None
         if recorder is not None and call_id is not None:
             reason = _output_reason(exc, messages) if code == "invalid_output" else None
-            _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, None, seconds, code, reason, status)
+            _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, None, seconds, code, reason, status, phase)
         if interrupted:
             raise
-        phase = exc.phase if isinstance(exc, ModelConnectionError) else None
         raise AIError(code, status, phase=phase) from None
     seconds = time.monotonic() - started
     if observer is not None:
         observer(task, result, seconds)
+    # JSON permits U+0000, but a finding stored in PostgreSQL cannot contain it.
+    # Reject the observation before proof construction. Stripping it could join
+    # unrelated digits or alter the original text. The call still consumed usage.
+    invalid = _contains_nul(result.output)
     if recorder is not None and call_id is not None:
-        _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, result, seconds, "ok")
+        _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, result, seconds, "invalid_output" if invalid else "ok")
+    if invalid:
+        raise AIError("invalid_output")
     return result
+
+
+def _contains_nul(value: object) -> bool:
+    if isinstance(value, dict):
+        return any("\x00" in key or _contains_nul(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(map(_contains_nul, value))
+    return isinstance(value, str) and "\x00" in value
 
 
 def _record(
@@ -279,6 +304,7 @@ def _record(
     code: str,
     output_reason: str | None = None,
     http_status: int | None = None,
+    phase: TransportPhase | None = None,
 ) -> None:
     """Hand one call's record to the recorder. Nothing here changes the call's result."""
     record: dict[str, Any] = {"format": FORMAT, "call_id": call_id, "task": task, "purpose": purpose, "code": code}
@@ -286,6 +312,8 @@ def _record(
         record["output_reason"] = output_reason
     if type(http_status) is int and 100 <= http_status <= 599:
         record["http_status"] = http_status
+    if phase in ("pool", "connect", "write", "read"):
+        record["transport_phase"] = phase
     try:
         kind, request = replay() if replay is not None else (purpose, text_request(task, instructions=instructions, prompt=prompt, schema=schema, max_tokens=max_tokens))
         answer = json.dumps(result.output, ensure_ascii=False) if result is not None else None

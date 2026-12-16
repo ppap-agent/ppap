@@ -21,6 +21,7 @@ class AuditCheckpoints:
         self.settings = settings
         self.spec = spec
         self.execution_id: UUID | None = None
+        self._final_only = False
 
     @contextmanager
     def _active(self):
@@ -46,11 +47,15 @@ class AuditCheckpoints:
         # Fence duplicate RPCs as well as late workers. An attempt can dispatch
         # only once, and another attempt can only resume the same input set.
         with self._active() as conn:
-            if conn.execute(
-                """SELECT 1 FROM engine.audit_checkpoints
-                   WHERE job_id = %s AND state = 'unknown' AND attempt < %s LIMIT 1""",
-                (self.spec.job_id, self.spec.attempt),
-            ).fetchone():
+            unknown, final = conn.execute(
+                """SELECT EXISTS (SELECT 1 FROM engine.audit_checkpoints
+                                  WHERE job_id = %s AND state = 'unknown' AND attempt < %s),
+                          EXISTS (SELECT 1 FROM engine.audit_checkpoints
+                                  WHERE job_id = %s AND execution_id = %s
+                                    AND slot = 'final' AND state = 'saved' AND payload IS NOT NULL)""",
+                (self.spec.job_id, self.spec.attempt, self.spec.job_id, execution_id),
+            ).fetchone()
+            if unknown and not final:
                 # Until the previous provider replies, even a changed prompt on
                 # replay could otherwise redispatch the same logical operation.
                 raise DeepError("deep_receipt_unknown")
@@ -65,6 +70,7 @@ class AuditCheckpoints:
             if not row:
                 raise ValueError("audit_execution_already_started")
             self.execution_id = execution_id
+            self._final_only = final
             return datetime.fromisoformat(json.loads(row[0])["audit_at"])
 
     def check_active(self) -> None:
@@ -91,6 +97,8 @@ class AuditCheckpoints:
             )
 
     def reserve(self, key: str, request_id: str) -> dict | None:
+        if self._final_only:
+            raise ValueError("audit_execution_already_completed")
         # Persist an intent *before* POST. On transport loss a missing response
         # means unknown, even when the previous replica disappeared immediately.
         with self._active() as conn:

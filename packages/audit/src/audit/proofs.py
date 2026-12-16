@@ -779,12 +779,58 @@ class OpticalField(Artifact):
     source: EvidenceSource
 
 
+class ReadFailure(Enum):
+    """A technical gap in one planned read. The model cannot supply these states."""
+
+    NOT_STARTED = "not_started"
+    QUEUE_TIMEOUT = "queue_timeout"
+    RECEIPT_UNKNOWN = "receipt_unknown"
+    TIMEOUT = "timeout"
+    FAILED = "failed"
+    INVALID_OUTPUT = "invalid_output"
+    OVERSIZE = "oversize"
+
+    @classmethod
+    def from_code(cls, code: str) -> ReadFailure:
+        if code in {"request_timeout", "TimeoutError"}:
+            return cls.TIMEOUT
+        if code in {"incomplete_cells", "token_limit"}:
+            return cls.INVALID_OUTPUT
+        try:
+            return cls(code)
+        except ValueError:
+            return cls.FAILED
+
+    @property
+    def reason(self) -> str:
+        return {
+            self.NOT_STARTED: "本条剩余时间不足，未发起读取",
+            self.QUEUE_TIMEOUT: "读取排队超时，未向模型发送请求",
+            self.RECEIPT_UNKNOWN: "已发起读取，模型回执尚未确认",
+            self.TIMEOUT: "原文读取请求超时，结果尚未确认",
+            self.FAILED: "原文读取请求失败",
+            self.INVALID_OUTPUT: "原文读取结果未满足约定，未核实证据",
+            self.OVERSIZE: "原文超出单次完整读取范围，未发起读取",
+        }[self]
+
+
 class TextReading(Artifact):
     """The selector fixes the operation and ordered input spans. Only the typed observations come from the model."""
 
     operation: _Text
     spans: dict[str, StrictStr] | StrictStr
     facts: dict[str, JsonValue]
+    failure: ReadFailure | None = Field(default=None, exclude_if=lambda value: value is None)
+    invalid_fields: tuple[str, ...] = Field(default=(), exclude_if=lambda items: not items)
+
+    @model_validator(mode="after")
+    def failed_fields_have_no_value(self) -> Self:
+        if self.invalid_fields:
+            if self.failure is not ReadFailure.INVALID_OUTPUT or any(self.facts.get(key) != {"state": "unknown"} for key in self.invalid_fields):
+                raise ValueError("invalid_text_reading_fields")
+        elif self.failure is not None and self.facts:
+            raise ValueError("failed_text_reading_has_facts")
+        return self
 
 
 class ImageReading(Artifact):
@@ -793,6 +839,7 @@ class ImageReading(Artifact):
     operation: _Text
     frames: tuple[EvidenceSource, ...] = Field(min_length=1)
     facts: dict[str, JsonValue]
+    failure: ReadFailure | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TableHeader(Artifact):
@@ -878,6 +925,8 @@ class ClauseProof(Artifact):
 
     def with_unread_points(self, outcomes: tuple[PointOutcome, ...]) -> Self:
         """A failed transcription can invalidate a previously observed point and its coverage."""
+        if outcomes == self.outcomes:
+            return self
         data = dict(self)
         if self.scope is not None:
             prior_unread = sum(isinstance(point, Undetermined) for point in self.outcomes)
@@ -889,12 +938,19 @@ class ClauseProof(Artifact):
         return self.model_validate({**data, "outcomes": outcomes})
 
     @property
+    def execution_gap(self) -> str | None:
+        """A missing technical receipt is independent of proven violations."""
+        readings: tuple[TextReading | ImageReading, ...] = (*self.text_readings, *self.image_readings)
+        reasons = dict.fromkeys(reading.failure.reason for reading in readings if reading.failure is not None)
+        return "；".join(reasons) or None
+
+    @property
     def status(self) -> Literal["PASS", "NG", "UNABLE", "NA", "ERR"]:
         if not self.outcomes:
             return "ERR"
         if any(isinstance(outcome, Violated) for outcome in self.outcomes):
             return "NG"
-        if self.fact_questions or self.fact_evaluation is not None or any(isinstance(outcome, Undetermined) for outcome in self.outcomes):
+        if self.execution_gap or self.fact_questions or self.fact_evaluation is not None or any(isinstance(outcome, Undetermined) for outcome in self.outcomes):
             return "UNABLE"
         if self.scope is not None and not self.scope.is_complete:
             return "UNABLE"

@@ -138,13 +138,13 @@ class SubmissionPreparer:
             return
         sid = str(row["id"])
         try:
-            if submissions.overdue(row):
+            if submissions.overdue(claimed):
                 self._end(sid, "preparation_timeout")
             with self.store._conn() as conn:
                 who = submissions.submitter_of(conn, row)
             if who is None:
                 self._end(sid, "meego_access_denied")
-            payload = self._advance(row, who, claimed)
+            done = self._advance(row, who, claimed)
         except _Ended:
             submissions.release(self.store, claimed, done=True)
             return
@@ -164,11 +164,8 @@ class SubmissionPreparer:
             emit("meego_submission_step_failed", level=logging.WARNING, code=type(exc).__name__)
             self._retry(claimed, sid, "meego_unavailable")
             return
-        if payload is None:
-            submissions.release(self.store, claimed, done=True)
-        else:
-            # A step that went through clears the run of failures before it.
-            submissions.release(self.store, claimed, delay=WAIT, payload={**payload, "failures": 0})
+        # A step that went through clears the run of failures before it.
+        submissions.release(self.store, claimed, done=done, delay=WAIT, payload={"failures": 0})
 
     def _retry(self, claimed: dict, sid: str, code: str) -> None:
         failures = int(claimed.get("failures") or 0) + 1
@@ -183,8 +180,8 @@ class SubmissionPreparer:
         submissions.block(self.store, sid, code, reason, target_count=target_count)
         raise _Ended()
 
-    def _advance(self, row: dict, who, claimed: dict) -> dict | None:
-        """Go as far as the submission can now. Return what is needed on the next step, or None when done."""
+    def _advance(self, row: dict, who, claimed: dict) -> bool:
+        """Return False while another process is importing, checking or reading the submitted files."""
         sid, object_ref, user_key = str(row["id"]), row["object_ref"], row["user_key"]
         item = WorkItemRef.parse(object_ref)
         client = self.client_of(row["plugin_id"])
@@ -201,25 +198,28 @@ class SubmissionPreparer:
         customer = find(str(row["customer"] or ""))
         if customer is None:
             self._end(sid, "meego_space_not_configured")
-        files = claimed.get("files")
-        if files is None:
-            try:
-                chosen = current_settings()
-            except ValueError as exc:
-                self._end(sid, str(exc))
-            listed = submissions.read_bound(client, user_key, item, chosen)
-            if not listed["audit_fields_available"]:
-                self._end(sid, "audit_fields_unavailable")
-            if not listed["bound_field_keys"]:
-                self._end(sid, "no_bound_fields")
-            files = [{key: file[key] for key in (*submissions.MATERIAL_KEYS, "content_type")} for file in listed["files"]]
-            if row["materials"] is None or material_selection(row["materials"]) != material_selection(files):
-                self._end(sid, "meego_material_changed")
-            if all(file["reference"] for file in files):
-                self._end(sid, "materials_empty")
-            if problem := unsupported_attachments(customer.key, files):
-                self._end(sid, "file_not_auditable", problem)
-        keep = {"files": files}
+        # A queued step may outlive the submitter's rights, scope or attachments.
+        # Reuse the import and validation receipts, never an old permission check.
+        try:
+            chosen = current_settings()
+        except ValueError as exc:
+            self._end(sid, str(exc))
+        listed = submissions.read_bound(client, user_key, item, chosen)
+        if listed["ended"]:
+            self._end(sid, "work_item_ended")
+        if not listed["audit_fields_available"]:
+            self._end(sid, "audit_fields_unavailable")
+        if not listed["bound_field_keys"]:
+            self._end(sid, "no_bound_fields")
+        if row["materials"] is None or material_selection(row["materials"]) != material_selection(listed["files"]):
+            self._end(sid, "meego_material_changed")
+        # Keep the input order stable if the provider now lists the same attachments in a different order.
+        current = {(file["field_key"], file["uid"]): file for file in listed["files"]}
+        files = [current[file["field_key"], file["uid"]] for file in row["materials"]]
+        if all(file["reference"] for file in files):
+            self._end(sid, "materials_empty")
+        if problem := unsupported_attachments(customer.key, files):
+            self._end(sid, "file_not_auditable", problem)
         # A file to compare against that could not be fetched stays out for good, so every attempt prepares the same task.
         left_out = set(claimed.get("left_out") or [])
         # Keep every source in the submission for permission and change checks. Import each attachment just once.
@@ -236,6 +236,8 @@ class SubmissionPreparer:
 
         versions = {}
         for file in entries:
+            if submissions.overdue(claimed):
+                self._end(sid, "preparation_timeout")
             try:
                 version = self.store.receive_meego_upload(
                     who,
@@ -261,7 +263,7 @@ class SubmissionPreparer:
                     continue
                 self._end(sid, "attachment_unreadable", f"{in_field(file)}暂时读不到，这次没有开始审核，请检查附件后重新提交。")
             if version.status != READY:
-                return keep  # another process is importing it
+                return False  # another process is importing it
             versions[file["uid"]] = version
         entries = [file for file in entries if file["uid"] in versions]
 
@@ -278,7 +280,7 @@ class SubmissionPreparer:
             for file in entries
         }
         if any(check["status"] in {"queued", "leased", "unknown"} for check in checks.values()):
-            return keep
+            return False
         rows: list[dict] = []
         declared: dict[str, str] = {}
         seen: dict[str, dict] = {}
@@ -329,7 +331,7 @@ class SubmissionPreparer:
             task = self.store.create_audit_task(who, body, meego_first_target=None if previous else object_ref, declared_types=declared)
         except MeegoFirstTaskExists:
             # The next attempt closes any other unfinished task for this work item.
-            return keep
+            return False
         except KeyError:
             self._end(sid, "meego_access_denied")
         except ValueError as exc:
@@ -340,10 +342,10 @@ class SubmissionPreparer:
             # This preparation already ended. Do not leave an open draft.
             with self.store._conn() as conn, conn.transaction():
                 submissions.close_draft(conn, who.tenant_id, task_id)
-            return None
+            return True
 
         if task["state"] == "matching":
-            return keep
+            return False
         scope = task.get("confirmation_scope") or {}
         if scope.get("capacity_error"):
             self._end(sid, "audit_input_count_exceeded", scope["capacity_error"])
@@ -354,6 +356,8 @@ class SubmissionPreparer:
             self._end(sid, "recognition_failed")
         if holds := self._precheck_holds(task, targets):
             self._end(sid, "precheck_blocked", precheck_reason(holds))
+        if submissions.overdue(claimed):
+            self._end(sid, "preparation_timeout")
 
         try:
             self.store.confirm_audit_task(
@@ -375,7 +379,7 @@ class SubmissionPreparer:
                 needed = audit_usage_points(len(targets))
                 self._end(sid, str(exc), f"本次需 {needed:,} 点，企业点数不足。未开始审核，未扣点。请联系管理员补足后重新提交。", target_count=len(targets))
             self._end(sid, str(exc))
-        return None
+        return True
 
     @staticmethod
     def _precheck_holds(task: dict, targets: set[str]) -> list[str]:

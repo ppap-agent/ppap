@@ -3,6 +3,9 @@ import test from 'node:test'
 import type {components} from '../generated/openapi'
 import {clauseObservation, resultConsistencyError, taskProgressError, taskResultCounts, sameFrozenInputs, progressRegressed, sameSnapshot, reportReady, reportReference, shareContentFor, packageOutcomeError, taskPackageScopeError, frozenResultError, reconcileTaskNotification, pendingCount, pendingNote, packageReportListed, packageReportReference, packageReportReady, packageReportAttempt, taskReportItems} from './result-projection.ts'
 import {readReportPdf, readReportZip, readTaskReportPackage} from './report-contract.ts'
+import {filterChecks} from './review-navigation.ts'
+import {checkStatusLabel} from './status-labels.ts'
+import {deepReviewNotice} from './deep-mode.ts'
 
 type Task = components['schemas']['AuditTask']
 function projection(): Task {
@@ -90,6 +93,41 @@ test('snapshot equality ignores property order, not values or array order', () =
   assert.equal(sameSnapshot({a: undefined}, {}), false)
 })
 test('a complete frozen result can show its report', () => assert.equal(error(projection()), ''))
+test('a later read failure leaves a proven violation visible without authorizing a report', () => {
+  const task = projection(), audit = task.files[0].audit!, check = audit.checks[0]
+  check.execution = 'failed'; check.finding!.status = 'NG'; check.outcome = 'NG'; check.attention = true
+  check.verification_scope = 'checker_execution'; check.scope_notice = '后续读取超时，已检查 1/2。'
+  audit.execution = 'review_failed'; audit.conclusion = 'NG'
+  audit.counts = {...audit.counts, pass_count: 0, ng_count: 1}
+  assert.match(error(task), /暂不生成正式报告/)
+  audit.report = {state: 'not_eligible', report_id: null, reason: null}
+  assert.equal(error(task), '')
+  assert.equal(taskResultCounts(task)?.ng_count, 1)
+  assert.equal(checkStatusLabel(check), '不符合')
+  assert.deepEqual(filterChecks(audit.checks, '1/2', 'ng'), [check])
+  assert.deepEqual(filterChecks(audit.checks, '超时', 'error'), [check])
+  check.finding!.status = 'UNABLE'; check.outcome = 'ERR'
+  audit.counts = {...audit.counts, ng_count: 0, error_count: 1}
+  assert.match(error(task), /找不到不符合/)
+  assert.equal(checkStatusLabel(check), '技术错误')
+  assert.deepEqual(filterChecks(audit.checks, '', 'ng'), [])
+})
+test('only interrupted clauses are named when other Deep checks and partial corrections stand', () => {
+  const check = projection().files[0].audit!.checks[0]
+  const reviewed = (review: components['schemas']['DeepClauseReview']) => {
+    const row = structuredClone(check)
+    row.finding!.locator = {semantic: {clause_id: 'a', rule_text: '', rule_version_id: 'r', sources: [], deep_review: review}}
+    return row
+  }
+  const checks = [
+    reviewed({decision: 'rejected', program_status: 'PASS', reason: '证据不足', rejection: 'invalid_proof'}),
+    reviewed({decision: 'corrected', program_status: 'UNABLE', reason: '补查了一处', interruption: 'inspection_timeout'}),
+    reviewed({decision: 'rejected', program_status: 'PASS', reason: '读取中断', rejection: 'inspection_failed'}),
+  ]
+  const notice = deepReviewNotice({state: 'degraded'}, checks)!
+  assert.match(notice, /第 2、3 条/)
+  assert.match(notice, /未核实部分保留标准审核结果/)
+})
 test('a frozen reference remains available without adding an unfinished audit or report', () => {
   const task = projection(), reference = structuredClone(task.files[0])
   reference.file.id = 'reference-v1'; reference.file.original_filename = '特殊特性清单.xlsx'

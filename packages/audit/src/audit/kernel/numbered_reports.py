@@ -18,7 +18,6 @@ from audit.checker_lib.nio.proof_shard_b import (
     FIXTURE_LIST_ROLES,
     FIXTURE_LIST_SPEC,
     FIXTURE_NAME_PLACEHOLDERS,
-    FIXTURE_REPORT_FIELDS,
     FIXTURE_RESPONSIBLE_LABELS,
     FIXTURE_RESPONSIBLE_NAME,
     QUOTES,
@@ -50,7 +49,7 @@ from audit.checker_lib.nio.proof_shard_b import select_dpvr_sheets as select_dpv
 from audit.checker_lib.nio.proof_shard_b import tooling_header_fields as tooling_header_fields
 from audit.checker_lib.nio.proof_shard_b import tooling_photos as tooling_photos
 from audit.checker_lib.nio.proof_shard_b import tooling_signatures as tooling_signatures
-from audit.checker_lib.report_headers import NUMBER_LABELS
+from audit.checker_lib.report_headers import FIXTURE_REPORT_FIELDS, NUMBER_LABELS
 from audit.clauses import PreparedProof, SearchInput
 from audit.contracts import EvidenceSource
 from audit.kernel.tooling import confirmation_rows
@@ -450,7 +449,7 @@ def _unique_sheet(found: Findings, sheets: tuple[Worksheet, ...], scope: ReadSco
 
 
 def _check_report_fields(found: Findings, view: SheetView) -> None:
-    for role, aliases in FIXTURE_REPORT_FIELDS.items():
+    for role, aliases in FIXTURE_REPORT_FIELDS:
         _check_field(found, view, role, aliases)
     labels = find_labels(view, FIXTURE_RESPONSIBLE_LABELS, max_rows=80, max_cols=12)
     if labels:

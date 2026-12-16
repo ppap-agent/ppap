@@ -123,16 +123,22 @@ def test_execution_id_derivation_is_unchanged_for_existing_executions():
 def test_model_job_reads_visual_facts_through_its_grant(stage_reads, tmp_path, monkeypatch):
     from dataclasses import replace
 
+    from audit.engine import runtime
+
     calls = []
+    now = 0
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now))
 
     def ocr(**kwargs):
-        calls.append("ocr")
+        nonlocal now
+        now += 65
+        calls.append(kwargs["prompt"])
         return {}
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", ocr)
     from audit.clauses import PreparedProof
     from audit.contracts import AuditEvidence, EvidenceSource
-    from audit.engine.runtime import get_runtime
+    from audit.engine.runtime import clause_seconds_left, get_runtime
     from audit.models import FileSpan
     from audit.proofs import ClauseProof, Met
 
@@ -145,7 +151,10 @@ def test_model_job_reads_visual_facts_through_its_grant(stage_reads, tmp_path, m
         )
 
     def check(doc, batch, requirement):
-        get_runtime().read_ocr_visual_facts(images=[b"original"], prompt="Read", response_schema={})
+        # Six observations over two clauses take 390 seconds per document.
+        for region in range(3):
+            get_runtime().read_ocr_visual_facts(images=[b"original"], prompt=f"{doc.file_version_id}/{requirement}/{region}", response_schema={})
+            assert clause_seconds_left() > 0
         return proof(doc, "Controlled visual observation", kind="visual")
 
     code = stage_reads(check)
@@ -157,7 +166,7 @@ def test_model_job_reads_visual_facts_through_its_grant(stage_reads, tmp_path, m
     result = json.loads((tmp_path / "work" / "result" / "bundle.json").read_text())
     assert len(result["findings"]) == 4
     assert {row["status"] for row in result["findings"]} == {"PASS"}
-    assert calls and set(calls) == {"ocr"}
+    assert len(set(calls)) == 12
 
 
 def test_standard_missing_target_never_imports_its_program_and_keeps_other_results(tmp_path):
@@ -299,7 +308,7 @@ def test_unavailable_sources_are_explicit_disjoint_and_change_attempt_identity(t
         snapshot.validate_sources({**reduced, "file-b": b"changed"}, unavailable=missing)
 
 
-def test_files_share_the_round_context_and_each_has_its_own_check_time(
+def test_stalled_clause_does_not_skip_other_clauses_or_files_in_the_shared_round(
     stage_reads,
 ):
     from dataclasses import replace
@@ -338,12 +347,10 @@ def test_files_share_the_round_context_and_each_has_its_own_check_time(
     digest = checker_digest({"checker.py": code})
     snapshot = replace(snapshot, targets=tuple(replace(target, binding=replace(target.binding, checker_digest=digest)) for target in snapshot.targets))
     started = []
-    result = run_audit(snapshot, sources, {digest: {"checker.py": code}}, target_seconds=0.5, on_task=started.append)
+    result = run_audit(snapshot, sources, {digest: {"checker.py": code}}, clause_timeout=0.5, on_task=started.append)
     found = {(row["file_version_id"], row["clause_id"]): row for row in result["findings"]}
     assert started == [0, 1]
-    # file-a ran out of its own time: technical errors, never a verdict.
-    assert {found[("file-a", clause)]["status"] for clause in "AB"} == {"ERR"}
-    assert found[("file-a", "B")]["suggestions"] == "checker_target_timeout_external_usage_unknown"
+    assert [found[("file-a", clause)]["status"] for clause in "AB"] == ["ERR", "PASS"]
     # file-b still had all of its own time, and saw what file-a left in the round's context.
     assert [found[("file-b", clause)]["status"] for clause in "AB"] == ["PASS", "PASS"]
     assert found[("file-b", "A")]["suggestions"].rstrip("。") == "file-a,file-b"

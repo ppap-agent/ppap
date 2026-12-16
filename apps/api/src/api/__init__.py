@@ -906,7 +906,9 @@ def create_app(
             return JSONResponse({"error": "invalid_file_token"}, status_code=400)
         try:
             if "request_id" in body:
-                ready = store.receive_drive_upload(session.principal, body["request_id"], file_token, doc_type, lambda: import_drive_material(http, session.access_token, file_token, doc_type))
+                ready = store.receive_drive_upload(
+                    session.principal, body["request_id"], file_token, doc_type, lambda checkpoint: import_drive_material(http, session.access_token, file_token, doc_type, checkpoint=checkpoint)
+                )
             else:
                 imported = import_drive_material(http, session.access_token, file_token, doc_type)
                 ready = persist_imported(session.principal, imported)

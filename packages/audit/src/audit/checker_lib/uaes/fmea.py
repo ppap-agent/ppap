@@ -19,11 +19,11 @@ from documents.table.reader import visual_region
 from audit.checker_lib.uaes.diagnostic_sites import drawing_rows, examined_range, native_pdf_locator, readable_text
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.flowchart import placed_drawings
-from audit.checker_lib.uaes.identity import other_project, pair_identity, parts_in
+from audit.checker_lib.uaes.identity import labelled_number, other_project, pair_identity, parts_in
 from audit.checker_lib.uaes.resources import combine, flowchart, pgqp1, special_list
 from audit.checker_lib.uaes.resources import pfmea as resources
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
-from audit.checker_lib.uaes.tables import PLACEHOLDER_WORDS, required_section, sheet_extent
+from audit.checker_lib.uaes.tables import PLACEHOLDER_WORDS, ScanSheet, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import DrawnDimension, dimension_text, read_dimension, shown_number
 from audit.checker_lib.uaes.workbook_drawings import native_text_table
 from audit.contracts import AuditInput, EvidenceSource, UnavailableSourceError
@@ -34,9 +34,10 @@ from audit.models import ModelObservation, NormalizedBox
 from audit.proofs import SearchHit
 from audit.tools import survey
 from audit.tools.batch import has_unavailable_counterpart, original_name, unidentified_files, version_of
-from audit.tools.compare import compact
+from audit.tools.compare import compact, normalized_text_key
 from audit.tools.read import FormInputError, evidence_source, labelled_values
-from audit.tools.row_fields import header_roles, header_rows
+from audit.tools.row_fields import agreed_header_roles, header_roles, header_rows
+from audit.tools.scan_transcription import UNREADABLE
 
 
 class ClippedHeading(ModelObservation):
@@ -109,6 +110,90 @@ _TEMPLATE_WORDS = ("例如", "示例", "请填写", "填写指南")
 _SCORES = {"严重度": "S", "频度": "O", "探测度": "D"}
 
 
+@dataclass(frozen=True)
+class ScoreLayout:
+    header: int
+    current: dict[str, int]
+    actions: dict[str, int]
+
+
+def _scan_score_layout(sheet: ScanSheet) -> ScoreLayout | None:
+    """Read the two role inventories independently. No other panel supplies a missing heading."""
+
+    def normalized(label: str) -> str:
+        text = normalized_text_key(label)
+        if "control" in text and "detection" in text:
+            return "controlsdetection"
+        return {"s": "sev", "o": "occ", "d": "det", "ap": "actionpriority"}.get(text, text)
+
+    def heading(label: str, other: str) -> str:
+        # A lone abbreviation amid illegible glyphs or an ambiguous translation
+        # needs a full role in the independent reading of this very cell.
+        text = normalized_text_key(label)
+        peer = normalized_text_key(other)
+        for role, letter in _SCORES.items():
+            if not any(alias in peer for alias in resources.SCAN_HEADERS[role]):
+                continue
+            if text.strip("■") == letter.lower() or (role == "严重度" and text.startswith(("影響度", "重要度"))):
+                return label + role
+        return label
+
+    headings = {key: (heading(a, b), heading(b, a)) for key, (a, b) in sheet.alternatives.items()}
+    candidates: dict[int, dict[str, list[int]]] = {}
+    for row, column, roles in agreed_header_roles(headings, resources.SCAN_HEADERS, normalize=normalized, exclude={"探测度": ("control", "控制", "方法", "手段")}):
+        if len(roles) > 1 and set(roles) != {"责任人", "目标日期"}:
+            continue
+        merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
+        if merged and merged.min_col != merged.max_col and roles != ("措施结果",):
+            continue  # A group caption cannot assign a field to its leftmost child.
+        for role in roles:
+            candidates.setdefault(row, {}).setdefault(role, []).append(column)
+    headers = [(row, fields) for row, fields in candidates.items() if fields.keys() & {"失效模式", "失效起因", "失效后果"} and (len(fields) >= 4 or len(fields) >= 3 and fields.keys() & {"RPN", "AP"})]
+    if len(headers) != 1:
+        return None
+    header, positions = headers[0]
+    # A shared main heading ends where its vertically merged labels end.
+    anchors = {col for name in ("失效模式", "失效起因", "失效后果") for col in positions.get(name, ())}
+    bottom = min((m.max_row for m in sheet.ws.merged_cells.ranges if m.min_row == header and m.min_col in anchors), default=header)
+    for row in range(header + 1, bottom + 1):
+        for role, more in candidates.get(row, {}).items():
+            for col in more:
+                # "Detection" underneath "Process Controls" names the control,
+                # not the score. Do not bind a subheading without its parent.
+                assigned = role
+                if role in _SCORES:
+                    parent = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, header, col)
+                    key = (header, parent.min_col if parent else col)
+                    group = sheet.alternatives.get(key)
+                    if not group:
+                        continue
+                    if role == "探测度" and all("control" in compact(label) or "控制" in label for label in group):
+                        assigned = "探测控制"
+                    elif not all(any(word in normalized(label) for word in (*resources.SCAN_HEADERS["措施结果"], "评分", "ratings")) for label in group):
+                        continue
+                positions.setdefault(assigned, []).append(col)
+    # An unread initial score must never be backfilled by the only legible
+    # occurrence of that heading in the action results.
+    separators = [col for role in ("建议措施", "责任人", "目标日期", "采取的措施", "措施结果") for col in positions.get(role, ())]
+    if len(positions.get("RPN", ())) > 1:
+        separators.append(min(positions["RPN"]) + 1)
+    stop = min(separators, default=0)
+    current: dict[str, int] = {}
+    actions: dict[str, int] = {}
+    for role, columns in positions.items():
+        before = [col for col in columns if col < stop or (not stop and role in ("失效模式", "失效起因", "失效后果", "预防控制", "探测控制"))]
+        if len(before) == 1:
+            (actions if role in ("RPN", "AP") else current)[role] = before[0]
+        if role in ("建议措施", "责任人", "目标日期", "采取的措施") and len(columns) == 1:
+            actions[role] = columns[0]
+    if taken := actions.get("采取的措施"):
+        for role, label in _SCORES.items():
+            after = [col for col in positions.get(role, ()) if col > taken]
+            if len(after) == 1:
+                actions[label + "'"] = after[0]
+    return ScoreLayout(bottom, current, actions) if current else None
+
+
 def meaningful(value: Any) -> str:
     """Comparable text; a cell holding only punctuation (", ," on a repeated page header) reads blank."""
     text = compact(value)
@@ -131,12 +216,32 @@ class Item:
     columns: dict[str, int] = field(default_factory=dict)
     unresolved: frozenset[str] = frozenset()
     score_sites: dict[str, EvidenceSource] = field(default_factory=dict)
+    scan_layout: ScoreLayout | None = None
 
     def where(self) -> str:
         return f"PFMEA“{self.sheet.title}”第{self.row}行"
 
     def scored(self) -> bool:
         return any(self.values.get(name) for name in _SCORES)
+
+
+@dataclass(frozen=True)
+class Characteristic:
+    """A counterpart row keeps its original role, ownership and matching keys together."""
+
+    label: str
+    row: int
+    name: Place
+    spec: str
+    mark: str | None
+    role: Literal["product", "process", "plan"]
+    operation: str = ""
+    owner: EvidenceSource | None = None
+    uncertain_scope: bool = False
+
+    @property
+    def where(self) -> str:
+        return f"{self.label}第{self.row}行"
 
 
 @dataclass
@@ -158,8 +263,8 @@ def _norm(value: Any) -> str:
 PLACEHOLDERS = {_norm(word) for word in (*PLACEHOLDER_WORDS, "□", "☐", "■", "█")}
 
 
-# Step-6 cells PFMEA:2 counts as not substantive for a high-risk item: blank, "无", "N/A" (and the placeholders).
-NOT_SUBSTANTIVE = PLACEHOLDERS | {_norm(word) for word in ("无", "None", "none|无", "None\n无", "没有")}
+# Bilingual forms can repeat the same absence in either language order.
+_ABSENCE = re.compile(r"(?:无|没有|なし|none)(?:[:|/、]?(?:无|没有|なし|none))?")
 
 
 _DATE = re.compile(r"\d{2,4}\s*[./\-年]\s*\d{1,2}(?:\s*[./\-月]\s*\d{1,2})?|\d{1,2}\s*[./月]\s*\d{1,2}\s*日?|\bW\d{1,2}\b|第\d+周", re.I)
@@ -171,7 +276,7 @@ def placeholder(value: Any) -> bool:
 
 def substantive(value: Any) -> bool:
     text = _norm(value)
-    return bool(text) and text not in NOT_SUBSTANTIVE and bool(re.search(r"[0-9a-z一-鿿]", text))
+    return text not in PLACEHOLDERS and not _ABSENCE.fullmatch(text) and bool(re.search(r"[0-9a-z一-鿿]", text))
 
 
 _SAFETY = {"cc", "sc/1", "1", "s", "★", "安全", "关键"}
@@ -401,6 +506,50 @@ class Rows(TableRead):
             if len(matches) != 1 or not band.contains(fitz.Rect(matches[0][:4])):
                 return None
             return self.facts.reads.record(native_pdf_locator(page, band), matches[0][4])
+
+    def score_items(self) -> tuple[list[Item], list[str]]:
+        """Keep every gridded panel independent, including those with only some roles bound."""
+        panels = self.facts.scan_sheets()
+        if not panels:
+            return self.items(self.scope, allow_unresolved=("失效后果", "预防控制", "探测控制")), []
+        items: list[Item] = []
+        gaps = [f"第{number}页的失效分析表未能读取。" for number in self.unread_pages()]
+        for sheet in panels:
+            layout = _scan_score_layout(sheet)
+            if layout is None:
+                gaps.append(f"{sheet.title}的失效分析表头或措施前后分界未读清。")
+                continue
+            columns = layout.current
+            missing = [role for role in ("失效模式", "失效起因", "失效后果", "预防控制", "探测控制", *_SCORES) if role not in columns]
+            if missing:
+                gaps.append(f"{sheet.title}初始{'、'.join(missing)}列未能定位。")
+            count = len(items)
+            # A damaged divider may join one heading to a body cell. The
+            # neighbouring columns can still have independent, readable rows.
+            overhang = {m.min_col: m.max_row for m in sheet.ws.merged_cells.ranges if m.min_row <= layout.header < m.max_row}
+            for row in range(layout.header + 1, sheet.ws.max_row + 1):
+                # Read only actual anchors. An unresolved row cannot count as empty.
+                if not any((row, col) in sheet.sites and sheet.ws.cell(row, col).value for col in columns.values()):
+                    if any(sheet.ws.cell(row, col).value == UNREADABLE for col in columns.values()):
+                        gaps.append(f"{sheet.title}第{row}行的明细格未能定位。")
+                    continue
+                bound = layout
+                blocked = {col for col, end in overhang.items() if row <= end}
+                if blocked:
+                    bound = ScoreLayout(
+                        layout.header,
+                        {role: col for role, col in columns.items() if col not in blocked},
+                        {role: col for role, col in layout.actions.items() if col not in blocked},
+                    )
+                    hidden = [name for name, col in (columns | layout.actions).items() if col in blocked]
+                    if hidden:
+                        gaps.append(f"{sheet.title}第{row}行的{'、'.join(hidden)}与表头分界未读清。")
+                values = {role: str(self.raw(sheet, row, col) or "").strip() for role, col in bound.current.items()}
+                unresolved = frozenset(role for role in ("失效后果", "预防控制", "探测控制") if values.get(role) == UNREADABLE)
+                items.append(Item(sheet, row, values, bound.current, unresolved, scan_layout=bound))
+            if len(items) == count:
+                gaps.append(f"{sheet.title}未能定位失效明细行。")
+        return items, gaps
 
     def items(self, ctx: RuleContext, *, allow_unresolved: tuple[str, ...] = (), by_step: bool = False) -> list[Item]:
         """Every failure item of every PFMEA table, the trailing legend/revision rows removed."""
@@ -730,8 +879,34 @@ class Rows(TableRead):
     @staticmethod
     def raw(sheet: Sheet, row: int, column: int) -> Any:
         merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column) if sheet.ctx.ops is not None else None
+        if isinstance(sheet, ScanSheet) and merged and merged.min_col != merged.max_col:
+            return UNREADABLE  # One image spanning independent fields cannot establish either one.
         anchor = (merged.min_row, merged.min_col) if merged else (row, column)
         return sheet.ws.cell(*anchor).value
+
+    def agreed_absence(self, sheet: Sheet, row: int, column: int) -> tuple[EvidenceSource, ...]:
+        """Both reads can establish absence without establishing an exact transcription."""
+        if not isinstance(sheet, ScanSheet):
+            return ()
+        span = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
+        if span and span.min_col != span.max_col:
+            return ()
+        anchor = (span.min_row if span else row, column)
+        pair = sheet.alternatives.get(anchor)
+        location = sheet.sites.get(anchor)
+        if not location or not pair or not all(_ABSENCE.fullmatch(_norm(text)) for text in pair):
+            return ()
+        return tuple(self.facts.reads.record(location, text, visual=True) for text in pair)
+
+    @staticmethod
+    def score_slot(sheet: Sheet, row: int, column: int) -> bool:
+        """A missing divider leaves the role unresolved even if both reads also lacked text."""
+        if not isinstance(sheet, ScanSheet):
+            return True
+        merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
+        if merged:
+            return merged.min_col == merged.max_col
+        return (row, column) in sheet.sites
 
     @staticmethod
     def anchored_here(sheet: Sheet, row: int, column: int) -> bool:
@@ -751,7 +926,7 @@ class Rows(TableRead):
                     labels.setdefault(column, "")
                     labels[column] += " " + _norm(value)
         found: dict[str, int] = {}
-        taken = next((column for column, text in sorted(labels.items()) if "采取的措施" in text or "actionstaken" in text), None)
+        taken = next((column for column, text in sorted(labels.items()) if "采取的措施" in text or re.search(r"actionstaken|actiontaken", text)), None)
         for column, text in sorted(labels.items()):
             after = taken is not None and column > taken
             if "rpn" in text.replace("\n", "") or "风险优先数" in text or re.search(r"r\s*p\s*n", text):
@@ -960,7 +1135,7 @@ class Rows(TableRead):
                         out.setdefault(id(item), []).append(self.drawn_dimension(document[page_number - 1], shape, version))
         return out
 
-    def with_drawn_rows(self, characteristics: list[tuple[str, int, str, str, str, dict]]) -> tuple[list, list]:
+    def with_drawn_rows(self, characteristics: list[Characteristic]) -> tuple[list[Characteristic], list]:
         """(text rows, pictured rows): a PDF list whose marked rows came back without name and value is read again from its page."""
         drawn: list[tuple[str, str, str, str, Any]] = []
         kept = list(characteristics)
@@ -968,13 +1143,13 @@ class Rows(TableRead):
             if not str(item.file_url).lower().endswith(".pdf"):
                 continue
             label = f"特殊特性清单“{original_name(item)}”"
-            if not any(row[0] == label and not row[2] and not row[3] for row in kept):
+            blank = [row for row in kept if row.label == label and not row.name and not row.spec]
+            if not blank:
                 continue
             pictured = self.drawn_list_rows(item)
             if pictured:
                 # Conversion can collapse multiple original rows. Keep unaccounted-for rows open rather than deleting them.
-                blank = [row for row in kept if row[0] == label and not row[2] and not row[3]]
-                if [row[4] for row in blank] == [row[3] for row in pictured]:
+                if [row.mark for row in blank] == [row[3] for row in pictured]:
                     kept = [row for row in kept if row not in blank]
                 drawn.extend(pictured)
         return kept, drawn
@@ -1234,11 +1409,8 @@ class Rows(TableRead):
         return sites if len(found) == 1 else []
 
     def part_number(self, ctx):
-        found = set().union(*(self.header_parts(sheet, self.section(sheet, "PFMEA失效区").resolved.header_row - 1) for sheet in self.sheets(ctx)))
-        if not found:
-            found = set().union(*(self._positional_parts(sheet, self.section(sheet, "PFMEA失效区").resolved.header_row - 1) for sheet in self.sheets(ctx)))
-        if len(found) == 1:
-            return next(iter(found)), ""
+        if sites := self.part_sites(ctx):
+            return sites[0][0], ""
         return None, "PFMEA表头未取得唯一、明确标为零件号或物料编号的原值，也没有唯一一个处在零件号位置、标签留空的编号"
 
     def scoped_rows(self, ctx, part, project):
@@ -1256,7 +1428,8 @@ class Rows(TableRead):
                     section = self.section(sheet, "特殊特性区")
                     columns = section.columns(optional=("零件", "特性名称", "过程特性名称", "特性值", "特性类别", *(field.canonical_name for field in _LIST_FIELDS)))
                     header = section.resolved.header_row
-                    if "零件" in columns and _field_key(self.raw(sheet, header, columns["零件"].header_col)) not in _PART_ROWS:
+                    part_heading = _field_key(self.raw(sheet, header, columns["零件"].header_col)) if "零件" in columns else ""
+                    if part_heading not in _PART_ROWS:
                         columns = {k: v for k, v in columns.items() if k != "零件"}
                     stated = self.header_parts(sheet, header - 1)
                     if "零件" not in columns and len(stated) != 1:
@@ -1269,20 +1442,18 @@ class Rows(TableRead):
                     for row in section.rows_from(columns):
                         # Only a row-bearing identity, or one genuinely single-material sheet
                         # whose identity is stated in its header, can own a characteristic.
+                        owner_site = None
                         if "零件" in columns:
                             owner = self.raw(sheet, row.row_index, columns["零件"].header_col)
-                            if not pair_identity(owner):
+                            ids = labelled_number(owner)
+                            if not ids and part_heading not in _PART_FIELDS:
+                                ids = parts_in(owner)
+                            if not pair_identity(owner) or len(ids) != 1:
                                 unresolved.append(f"{label}第{row.row_index}行未能确认所属物料")
                                 continue
-                            text = str(owner).strip()
-                            same = text == part
-                            # Only a combined name/code column licenses separating an ID from the part name.
-                            if not same and _field_key(self.raw(sheet, header, columns["零件"].header_col)) not in _PART_FIELDS:
-                                ids = {token for token in re.findall(r"[A-Za-z0-9_.\-/]+", text) if any(char.isdigit() for char in token)}
-                                if len(ids) != 1:
-                                    unresolved.append(f"{label}第{row.row_index}行的名称/编号栏未能分出唯一的完整编号")
-                                    continue
-                                same = ids == {part}
+                            same = ids == {part}
+                            if same:
+                                owner_site = self.facts.cite(sheet, row.row_index, columns["零件"].header_col)
                         else:
                             same = stated == {part}
                         if not same:
@@ -1310,8 +1481,7 @@ class Rows(TableRead):
                                 spec = Place.of(spec, sheet, row.row_index, columns[spec_key].header_col)
                             if mark_key in columns:
                                 mark = Place.of(mark, sheet, row.row_index, columns[mark_key].header_col)
-                            # The 7th element marks a process characteristic; the 8th is the row's operation for either kind.
-                            rows.append((label, row.row_index, name, spec, mark, cell, operation if name_key == "过程特性名称" else "", operation))
+                            rows.append(Characteristic(label, row.row_index, name, spec, mark, "process" if name_key == "过程特性名称" else "product", operation, owner_site))
                     if not matched:
                         continue
                     # Same batch means same project; only two projects both written and different part them.

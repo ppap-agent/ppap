@@ -121,7 +121,7 @@ export function AuditReports({task, initialReport, onChoose, onRead, busy, readE
   const list = <div className="space-y-2"><div className="flex items-center gap-2 px-1 text-xs text-muted-foreground">{/* Select all reports that can be packed or shared together. */}<Checkbox aria-label="全选可下载报告" title="勾选报告后可打包下载或分享" disabled={!readyKeys.length} checked={readyKeys.length > 0 && readyKeys.every(key => checked.includes(key)) ? true : checked.length ? 'indeterminate' : false} onCheckedChange={value => setChecked(value === true ? readyKeys : [])}/>全选<span className="ml-auto tabular-nums">共 {rows.length + (wholeReport ? 1 : 0)} 份</span></div>{wholeCard}<ul aria-label="逐文件报告清单" className="grid gap-2">{rows.map(row => {
     const ready = reportReady(task, row)
     const status = statusFor(row)
-    const notice = deepReviewNotice(row.deep_review)
+    const notice = deepReviewNotice(row.deep_review, row.audit?.checks)
     const statusId = `${listId}-${row.file.id}`
     const duplicates = rows.filter(file => file.file.original_filename === row.file.original_filename)
     const suffix = duplicates.length > 1 ? ` · 同名文件 ${duplicates.findIndex(file => file.file.id === row.file.id) + 1}/${duplicates.length}` : ''

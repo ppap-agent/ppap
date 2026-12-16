@@ -4,7 +4,7 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {customerName, type RegisteredCustomer} from '../audit/customer-register'
-import {clauseObservation, pendingNote} from '../audit/result-projection'
+import {clauseObservation, pendingNote, programNotice} from '../audit/result-projection'
 import {taskAddress} from '../audit/routes'
 import {checkStatusLabel, conclusionLabel} from '../audit/status-labels'
 import {submittedCount} from '../audit/task-acceptance'
@@ -447,6 +447,7 @@ function Result({task, call, host, canEdit, open, onReaudit, setPrimary, notify}
                 <li key={row.file.id + check.rule_item.id}>
                   <button type="button" className="flex w-full flex-col gap-0.5 border-b py-2 text-left hover:bg-muted" title="对照原件查看" onClick={() => setViewing({file, locator: source?.locator ?? null, label: source?.label ?? null, excerpt: source?.excerpt ?? '', clause: check.rule_item.rule_to_check})}>
                     <span className="flex min-w-0 items-center gap-2"><span className={tag(check.finding?.status === 'NG' ? 'NG' : 'UNKNOWN')}>{checkStatusLabel(check)}</span><span className="text-muted-foreground text-xs min-w-0 truncate" title={row.file.original_filename}>{row.file.original_filename}</span></span>
+                    {check.execution === 'failed' && programNotice(check) && <span className="text-warning text-xs">{programNotice(check)}</span>}
                     <span className="line-clamp-3">{check.rule_item.rule_to_check}</span>
                     <span className="text-muted-foreground text-xs">{clauseObservation(check)}</span>
                   </button>

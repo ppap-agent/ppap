@@ -71,6 +71,7 @@ from audit.proofs import (
     PlanCoverage,
     PlanStudy,
     PointOutcome,
+    ReadFailure,
     RuleGap,
     StudyCoverage,
     TargetDefect,
@@ -84,6 +85,7 @@ from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import all_of, any_of, inline_field_value, missing
 from audit.tools.scan_transcription import UNREADABLE
+from audit.tools.text import CellReadings
 
 # Exact passages of the frozen clause texts (preset_rules.json); a proof may only quote the rule it was made for.
 PLAN_FIELDS = "每一有效行的五类核心字段均不得为空"
@@ -136,9 +138,22 @@ _ACCEPTED = {
 }
 
 
-def conditions(
-    report: Report, facts: dict, read: MsaFacts | None = None, *, selection: StudyCoverage, quoted: str = "", conclusion_only: bool = False, requests: list[Statement] | None = None
-) -> Iterator[ClauseProof]:
+def _statements(report: Report, selection: StudyCoverage, *, conclusion_only: bool = False) -> Iterator[Statement]:
+    """A numeric failure cannot discharge an independent conclusion, approval or waiver."""
+    for text in report.conclusions:
+        yield "conclusion", text
+    if conclusion_only or report.kind != "GRR":
+        return
+    if report.grr is not None and selection.bound("%GRR").accepts(str(report.grr)) and not selection.bound("无需批准的%GRR").accepts(str(report.grr)):
+        for role in ("approval", "correction"):
+            for text in report.supports.get(role, ()):
+                yield role, text
+    if report.ndc is not None and not selection.bound("ndc").accepts(str(report.ndc)):
+        for text in report.supports.get("waiver", ()):
+            yield "waiver", text
+
+
+def conditions(report: Report, facts: CellReadings, read: MsaFacts | None = None, *, selection: StudyCoverage, quoted: str = "", conclusion_only: bool = False) -> Iterator[ClauseProof]:
     """Independent conditions on one original, used by both the per-file and the batch requirement.
 
     Each is a small proof: a passing witness, an open reading, or the defects with the sentence the supplier is shown.
@@ -148,8 +163,17 @@ def conditions(
     def held(summary: str, *sources: EvidenceSource) -> ClauseProof:
         return ClauseProof(outcomes=(Met(witnesses=sources or (anchor,), summary=summary),))
 
-    def unread(point: str, label: str, reason: str) -> ClauseProof:
-        return ClauseProof(outcomes=(_gap(f"{report.where}/{point}", label, reason),))
+    def unread(point: str, label: str, reason: str, *roles: str) -> ClauseProof:
+        sites: list[EvidenceSource] = []
+        failures = []
+        for role in roles:
+            for value in report.conclusions if role == "conclusion" else report.supports.get(role, ()):
+                if isinstance(problem := facts.get((role, value)), ReadFailure):
+                    failures.append(problem.reason)
+                    sites.extend(observed(role, (value,)))
+        if failures:
+            reason = f"{report.label}{label}：" + "；".join(dict.fromkeys(failures))
+        return ClauseProof(outcomes=(_gap(f"{report.where}/{point}", label, reason, tuple(sites)),))
 
     def broken(
         note: str,
@@ -206,13 +230,11 @@ def conditions(
             parts.append(check_scalar(fact, bound, point_id=f"{report.where}/{field}/{len(parts) + 1}", field=name, rule_quote=quote))
         return proof_all(*parts)
 
-    if requests is not None:
-        requests.extend(("conclusion", value) for value in report.conclusions)
     ratings = [(value, literal_rating(value) or facts.get(("conclusion", value), "unknown")) for value in report.conclusions]
     raw = "；".join(value for value, _ in ratings)
     tentative = any(state == "marginal" for _, state in ratings)
-    rejected = [value for value, state in ratings if state not in {"unknown", "accept"}]
-    accepted = all_of(None if state == "unknown" else state == "accept" for _, state in ratings)
+    rejected = [value for value, state in ratings if state in {"reject", "marginal"}]
+    accepted = all_of(None if state == "unknown" or isinstance(state, ReadFailure) else state == "accept" for _, state in ratings)
     if accepted is True:
         yield held(f"{report.label}结论“{raw}”为可接受", *observed("conclusion", report.conclusions))
     elif accepted is False:
@@ -224,15 +246,13 @@ def conditions(
             "结论写" + "、".join(f"“{value}”" for value in rejected),
             quoted or (GRR_CONCLUSION if report.kind == "GRR" else KAPPA_CONCLUSION),
         )
-    else:
-        yield unread("conclusion", "报告结论", f"{report.label}未读到结论" if not ratings else f"{report.label}结论“{raw}”不能确定是否为可接受的写法")
+    if accepted is None or any(state == "unknown" or isinstance(state, ReadFailure) for _, state in ratings):
+        yield unread("conclusion", "报告结论", f"{report.label}未读到结论" if not ratings else f"{report.label}结论“{raw}”不能确定是否为可接受的写法", "conclusion")
 
     if conclusion_only:
         return
 
     def documented(*roles: SupportRole) -> bool | None:
-        if requests is not None:
-            requests.extend((role, text) for role in roles for text in report.supports.get(role, ()))
         state = support(report, facts, *roles)
         return None if state == "unknown" else state == "documented"
 
@@ -275,7 +295,7 @@ def conditions(
                         supports=("approval", "correction"),
                     )
                 else:
-                    yield unread("%GRR/approval", "客户批准或整改说明", f"{report.label}%GRR为{grr}%，未能核实本次研究的客户批准或整改说明")
+                    yield unread("%GRR/approval", "客户批准或整改说明", f"{report.label}%GRR为{grr}%，未能核实本次研究的客户批准或整改说明", "approval", "correction")
         if ndc is None:
             yield unread("ndc", "ndc", f"{report.label}未能读出ndc，底层指标是否达标尚未核实")
         else:
@@ -294,7 +314,7 @@ def conditions(
                     supports=("waiver",),
                 )
             else:
-                yield unread("ndc/waiver", "公差带豁免说明", f"{report.label}ndc为{ndc}，未能核实本次研究的公差带豁免说明")
+                yield unread("ndc/waiver", "公差带豁免说明", f"{report.label}ndc为{ndc}，未能核实本次研究的公差带豁免说明", "waiver")
     if report.kind == "Kappa":
         values = report.overall or report.kappas
         if not values:
@@ -720,16 +740,8 @@ def study_coverage(read: MsaFacts, selection: StudyCoverage) -> ClauseProof:
     plan, main, scope = read.suite_plan(ctx)
     underlying = read.reports_of(ctx, read.target)
     own = [report for report in underlying if report.kind != "Cgk"]
-    study_results = []
-    requests: list[Statement] = []
-    for report in own:
-        required: list[Statement] = []
-        proof = proof_all(*conditions(report, {}, read, selection=selection, requests=required))
-        study_results.append((report, proof))
-        if proof.status == "UNABLE":
-            requests.extend(required)
-    if requests and (facts := read_statements(requests)):
-        study_results = [(report, proof_all(*conditions(report, facts, read, selection=selection)) if result.status == "UNABLE" else result) for report, result in study_results]
+    facts = read_statements(request for report in own for request in _statements(report, selection))
+    study_results = [(report, proof_all(*conditions(report, facts, read, selection=selection))) for report in own]
     proof = _report_plan_match(read, plan, main, scope, underlying, study_results, selection)
     return _with_study_checks(proof, (proof for _, proof in study_results))
 
@@ -1790,14 +1802,15 @@ def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
     unresolved += [(text, main) for text in plan_open]
     study_results: dict[tuple[int, bool], ClauseProof] = {}
 
-    def assessed(report: Report, counting: bool) -> ClauseProof:
+    def assessed(report: Report, counting: bool, facts: CellReadings) -> ClauseProof:
         key = id(report), counting
         if key not in study_results:
             study_results[key] = proof_all(
-                *conditions(report, {}, read if read.mine(report.item) else None, selection=selection, quoted=SC_COVERAGE if counting else SC_REPORT, conclusion_only=counting)
+                *conditions(report, facts, read if read.mine(report.item) else None, selection=selection, quoted=SC_COVERAGE if counting else SC_REPORT, conclusion_only=counting)
             )
         return study_results[key]
 
+    selected: list[tuple[Report, bool, str]] = []
     gauges: dict[str, list[str]] = {}
     keys = [(part, gauge_family(gauge) or _c(gauge)) for _where, _name, _requirement, gauge, part in items]
     names = Counter((key, _c(item[1])) for key, item in zip(keys, items))
@@ -1898,14 +1911,17 @@ def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
                 read.cite_report(r)
                 if plans:
                     read.feature_witness(where, name, requirement, gauge)
-            # The conclusion is checked against the report's data: "可以接受" with %GRR 35% is not a qualified report.
-            result = assessed(r, kind == "counting")
-            if result.status == "NG":
-                shown_by: list[Violated | Undetermined] = [outcome for outcome in result.outcomes if isinstance(outcome, Violated)] if read.mine(r.item) else []
-                reasons = "；".join(result.notes)
-                defects.append((f"{desc}对应的报告不合格" + (f"：{reasons}" if reasons else ""), r.item, shown_by))
-            elif result.status != "PASS":
-                unresolved.append((f"{desc}对应的{r.label}未能确定合格结论", r.item))
+            selected.append((r, kind == "counting", desc))
+    # Defer reading until the whole suite is paired. Only matched reports are applicable.
+    facts = read_statements(request for report, counting, _ in selected for request in _statements(report, selection, conclusion_only=counting))
+    for r, counting, desc in selected:
+        result = assessed(r, counting, facts)
+        if result.status == "NG":
+            shown_by: list[Violated | Undetermined] = [outcome for outcome in result.outcomes if isinstance(outcome, (Violated, Undetermined))] if read.mine(r.item) else []
+            reasons = "；".join(result.notes)
+            defects.append((f"{desc}对应的报告不合格" + (f"：{reasons}" if reasons else ""), r.item, shown_by))
+        elif result.status != "PASS":
+            unresolved.append((f"{desc}对应的{r.label}未能确定合格结论", r.item))
     own = [(text, shown) for text, landing, shown in defects if read.mine(landing)]
     elsewhere = sorted({original_name(landing) for _text, landing, _shown in defects if not read.mine(landing)})
     pending = [text for text, landing in unresolved if landing is None or read.mine(landing)]
@@ -1931,7 +1947,11 @@ def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
             read.cite_report(report)
         where = "》《".join(sorted(set(elsewhere) | set(pending_elsewhere)))
         applicable = [report for report in mine if report.kind != "Cgk"]
-        if applicable and all(proof_all(*conditions(r, {}, selection=selection, conclusion_only=r.kind in {"Kappa", "Attr"})).status == "PASS" for r in applicable):
+        unassessed = [r for r in applicable if (id(r), r.kind in {"Kappa", "Attr"}) not in study_results]
+        if unassessed:
+            facts.update(read_statements(request for report in unassessed for request in _statements(report, selection, conclusion_only=report.kind in {"Kappa", "Attr"}) if request not in facts))
+        own_results = [proof_all(*conditions(r, facts, selection=selection, conclusion_only=r.kind in {"Kappa", "Attr"})) for r in applicable]
+        if own_results and all(result.status == "PASS" for result in own_results):
             result = table_met(read, f"本文件的报告自身合格，与本套件特殊特性量具的缺陷或待复核项无关；这些问题落在《{where}》，不在本文件重复计入。")
         else:
             result = table_unread(read, "own-reports-unconfirmed", "本文件的报告", f"套件缺陷或待复核项落在《{where}》，不在本文件重复计入；尚不能确认本文件的报告自身合格，需人工复核。")

@@ -1,6 +1,7 @@
 """Scanned table pages read by the vision model into a readable copy; model answers are injected, never called."""
 
 import copy
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -134,6 +135,50 @@ def test_identical_values_under_disputed_headings_do_not_establish_a_score_role(
     assert list(header_rows(grid, roles, require=("编号",), alternatives=lambda _: alternatives)) == [(1, {"编号": 1})]
 
 
+@pytest.mark.parametrize("initial_header", ["探测度 Detect", st.UNREADABLE])
+def test_action_result_scores_never_supply_a_missing_initial_score(initial_header):
+    from audit.checker_lib.uaes.resources import pfmea
+    from audit.engine.rule_engine import RuleContext
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "PFMEA"
+    sheet.append(
+        [
+            "Potential Failure Mode",
+            "Potential Cause(s)/Mechanism(s) of Failure",
+            "Sev",
+            "Occur",
+            "Current Process Controls Detection",
+            initial_header,
+            "RPN",
+            "Action Taken",
+            "严重度",
+            "频度",
+            "探测度",
+            "RPN",
+        ]
+    )
+    sheet.append(["A", "B", "9", "6", "C", "4", "216", "D", "8", "4", "2", "64"])
+    context = RuleContext(None, book, combine(pfmea.DOCUMENT))
+    section = context.section(sheet, "PFMEA失效区")
+    assert context.column(section, "严重度").header_col == 3
+    assert context.column(section, "频度").header_col == 4
+    score = context.optional_column(section, "探测度")
+    assert (score.header_col if score else None) == (None if initial_header == st.UNREADABLE else 6)
+
+
+def test_checked_unchecked_and_filled_squares_are_distinguishable_in_readable_copy(tmp_path):
+    source, output = scanned_pdf(tmp_path / "scan.pdf"), tmp_path / "copy.pdf"
+    answer = changed(r1c2="☑ 不合格 ☐ 合格 ■")
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={150: answer, 200: answer}))
+    with fitz.open(output) as document:
+        text = "".join(document[0].get_text().split())
+    assert "✓不合格□合格■" in text
+    assert manifest.transcribed[0].pair.readings[0].tables[0].rows[0][1] == "☑ 不合格 ☐ 合格 ■"
+
+
 def test_different_row_counts_keep_an_independent_match_but_do_not_prove_coverage(tmp_path):
     source = scanned_pdf(tmp_path / "scan.pdf")
     short, wide = copy.deepcopy(READING), copy.deepcopy(READING)
@@ -160,7 +205,9 @@ def test_incompatible_tables_are_not_combined_into_a_readable_page(tmp_path):
     other = copy.deepcopy(READING)
     other["tables"][0].update(columns=["名称", "编号"], rows=[["卡尺", "G-02"]])
     output = tmp_path / "copy.pdf"
-    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={200: other, 250: RuntimeError()}))
+    third = copy.deepcopy(READING)
+    third["tables"][0].update(columns=["使用地点", "名称"], rows=[["车间A", "塞规"]])
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={200: other, 250: third}))
     assert manifest.transcribed == ()
     assert manifest.failed == (st.FailedPage(1, "table_shape_mismatch"),)
     assert not output.exists()
@@ -264,11 +311,245 @@ def test_default_reader_keeps_diagnostic_scope_and_rejects_unconfirmed_fields(tm
     assert {call["scan_dpi"] for call in observed if call["scan_stage"] == "transcription"} == {"150", "200", "250"}
 
 
+def test_only_complete_keyed_rows_can_be_reordered_before_freezing(monkeypatch):
+    from audit.tools import visual
+    from documents.ai import AIError
+
+    raw = copy.deepcopy(READING)
+    table = raw["tables"][0]
+    row = dict(zip(table["columns"][::-1], table["rows"][0][::-1], strict=True))
+    table["rows"][0] = row
+    monkeypatch.setattr(visual, "_request_image", lambda *_: raw)
+    assert st._default_read([], "", st.TRANSCRIPTION_SCHEMA, "scanned_table") == READING
+    assert st._Reading.of(raw) is None
+    for bad in [{**row, "verdict": "PASS"}, {"名称": "塞规"}, {**row, "编号": 1}]:
+        table["rows"][0] = bad
+        with pytest.raises(AIError):
+            st._default_read([], "", st.TRANSCRIPTION_SCHEMA, "scanned_table")
+    table.update(columns=["编号", "编号"], rows=[{"编号": "1"}])
+    with pytest.raises(AIError):
+        st._default_read([], "", st.TRANSCRIPTION_SCHEMA, "scanned_table")
+
+
 def test_a_failed_reading_keeps_the_scan_with_a_code_not_model_text(tmp_path):
     source = scanned_pdf(tmp_path / "scan.pdf")
     failure = RuntimeError("provider said something")
     manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=reader(source, readings={150: failure, 200: failure, 250: failure}))
     assert manifest.failed == (st.FailedPage(1, "model_failed:RuntimeError"),)
+
+
+def test_heading_role_and_row_membership_do_not_require_identical_ocr_of_an_unrelated_value(tmp_path):
+    from audit.kernel.tooling import confirmation_rows
+    from audit.tools.carrier_proofs import CarrierWorkbook
+    from documents.contracts import ConversionArtifact
+    from documents.pdf.scan_grid import ScanGrid
+    from openpyxl import Workbook
+
+    path = scanned_pdf(tmp_path / "scan.pdf")
+    readings = []
+    for text in ("左件", "右件"):
+        rows = [["压制", text, "有"], ["", text, "" if text == "左件" else "无"], ["焊接", text, "无"]]
+        table = dict(title=None, columns=["工艺类型", text, "实物确认"], rows=rows)
+        readings.append(st._Reading.model_validate(dict(title=None, header=[], tables=[table])))
+    grid = ScanGrid((10, 70, 130, 190), (10, 40, 70, 100, 130), tuple((r, c, r + 1, c + 1) for r in range(4) for c in range(3)))
+    pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=tuple(readings), grids=(grid,))
+    page = st.TranscribedPage(1, pair, (), ())
+    labels = iter([["工艺类型", "零件号", "实物确认"], ["工艺类型", "供应商", "实物确认"]])
+
+    def observe(**kwargs):
+        return {"cells": [{"index": n, "text": label} for n, label in enumerate(next(labels), 1)]}
+
+    roles = ("工艺类型", "零件号", "供应商", "实物确认")
+    with bind_runtime(SimpleNamespace(read_ocr_visual_facts=observe)):
+        assert page.read_headings(path, "tool", {1}, roles) == {(1, 1): "工艺类型", (1, 3): "实物确认"}
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["工艺类型", st.UNREADABLE, "实物确认"])
+    sheet.append(["压制", st.UNREADABLE, "有"])
+    sheet.append(["", st.UNREADABLE, st.UNREADABLE])
+    sheet.append(["焊接", st.UNREADABLE, "无"])
+    artifact = ConversionArtifact(success=True, cell_regions={0: {c.coordinate: (1, (10, 10, 80, 30)) for row in sheet.rows for c in row}})
+    carrier = CarrierWorkbook(Original("tool", path), book, "pdf", conversion_artifact=artifact, scans=st.Manifest((page,)))
+    result = confirmation_rows(carrier, sheet, 2, 1, 3)
+    assert [key.split("!")[1] for key, _ in result.entries] == ["R2", "R4"]
+    assert len(result.layout) == 1 and "R3" in result.layout[0].gap.point_id
+
+
+@pytest.mark.parametrize("detail", ["written", "disagree", "outside", "timeout"])
+def test_tooling_scanned_scope_uses_common_headings_and_keeps_rows_after_an_uncertain_one(tmp_path, detail):
+    from audit.checker_lib.li.proof_shard_b import Cells, tooling_header
+    from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
+    from audit.kernel.summary_reports import tooling_items
+    from audit.kernel.tooling import confirmation_rows
+    from audit.models import PdfPage
+    from audit.proofs import EachRow, NonEmptyExpect, ReadFailure
+    from audit.tools.audit_ir import Read, Unread
+    from audit.tools.carrier_proofs import CarrierWorkbook
+    from documents.ai import AIError
+    from documents.contracts import ConversionArtifact
+    from documents.pdf.scan_grid import ScanGrid
+    from openpyxl import Workbook
+
+    path = scanned_pdf(tmp_path / "scan.pdf")
+    group = "零件质量评估"
+    headings = ["工艺类型", "一级分总成零件名称", "模具制造供应商", "实物确认", group, "模具制造供应商"]
+    table = ["", "", "", "", group, ""]
+    readings = []
+    for process in ("压制", "冲压"):
+        rows = [headings, [process, process + "件", "乙", "有", "", "要求"], ["", None, "丙", "", "", ""], ["焊接", "丁", "戊", "无", "", ""]]
+        readings.append(st._Reading.model_validate(dict(title=None, header=[], tables=[dict(title=None, columns=table, rows=rows)])))
+    spans = tuple((r, c, r + 1, 6 if (r, c) == (0, 4) else c + 1) for r in range(5) for c in range(6) if (r, c) != (0, 5))
+    grid = ScanGrid(tuple(range(10, 371, 60)), tuple(range(10, 161, 30)), spans)
+    pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=tuple(readings), grids=(grid,))
+    page = st.TranscribedPage(1, pair, (), ())
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "模具验收报告"
+    for row in [table, headings, [st.UNREADABLE, st.UNREADABLE, "乙", "有", "", "要求"], ["", st.UNREADABLE, "丙", "", "", ""], ["焊接", "丁", "戊", "无", "", ""]]:
+        sheet.append(row)
+    sheet.merge_cells("E1:F1")
+    artifact = ConversionArtifact(success=True, cell_regions={0: {c.coordinate: (1, (10, 10, 80, 30)) for row in sheet.rows for c in row}})
+    carrier = CarrierWorkbook(Original("tool", path), book, "pdf", conversion_artifact=artifact, scans=st.Manifest((page,)))
+    replies = iter([[2, 3], {"disagree": [3], "outside": [2, 3, 5]}.get(detail, [2, 3])])
+    labels = iter([[None, None, None, None, group, *headings], [None, None, None, None, group, *headings[:2], "实物确认", *headings[3:]]] * 2)
+
+    def observe(**kwargs):
+        if "indices" in kwargs["response_schema"]["schema"]["properties"]:
+            if detail == "timeout":
+                raise AIError("timeout")
+            return {"indices": next(replies)}
+        return {"cells": [{"index": n, "text": label} for n, label in enumerate(next(labels), 1)]}
+
+    run = ClauseExecution("test", None, target="tool", collect_images=True)
+    token = active_clause.set(run)
+    try:
+        with bind_runtime(SimpleNamespace(read_ocr_visual_facts=observe)):
+            header = tooling_header(Cells(carrier, sheet))
+            assert header.cells[group] == (1, 5) and header.cells["实物确认"] == (2, 4)
+            assert "模具制造供应商" not in header.columns
+            role = "一级分总成零件名称"
+            selected = tooling_items(carrier, "须填写", EachRow("理想", "工艺类型", (role, group, "模具制造供应商"), NonEmptyExpect()))
+            ((_, row),) = selected.rows
+            assert isinstance(row.fields["工艺类型"], Read) and row.fields["工艺类型"].raw is True
+            assert isinstance(row.fields[role], Read) and row.fields[role].raw is True
+            assert isinstance(header.field(3, role, presence_only=False), Unread)
+            assert isinstance(header.field(4, role, presence_only=True), Unread)
+            assert isinstance(row.fields[group], Unread)
+            assert isinstance(row.fields["模具制造供应商"].source.locator, PdfPage)
+            run.image_readings.clear()
+            result = confirmation_rows(carrier, sheet, 3, 1, 4)
+    finally:
+        active_clause.reset(token)
+    assert [key.split("!")[1] for key, _ in result.entries] == (["R3", "R4", "R5"] if detail == "written" else ["R3", "R5"])
+    assert bool(result.layout) == (detail != "written")
+    if detail == "timeout":
+        assert run.image_readings[0].failure is ReadFailure.TIMEOUT
+    replay = ClauseExecution("test", None, target="tool", supplied=FrozenObservations((), tuple(run.image_readings)), collect_images=True)
+    token = active_clause.set(replay)
+    try:
+        with bind_runtime(SimpleNamespace()):
+            assert confirmation_rows(carrier, sheet, 3, 1, 4) == result
+    finally:
+        active_clause.reset(token)
+
+
+def test_scanned_form_requires_its_own_marks_and_complete_search_for_absence(tmp_path):
+    from audit.checker_lib.li.proof_shard_b import Cells, tooling_photos, tooling_signatures
+    from audit.checker_lib.tooling import signatures
+    from audit.proofs import FormFields, PictureColumn, Undetermined
+    from audit.tools.carrier_proofs import CarrierWorkbook, prove_form, violated_scope
+    from documents.contracts import ConversionArtifact
+    from openpyxl import Workbook
+
+    path = scanned_pdf(tmp_path / "scan.pdf")
+    manifest = st.transcribe_scanned_pages(path, tmp_path / "readable.pdf", read=reader(path))
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "模具验收报告"
+    sheet.append(["实物照片", st.UNREADABLE])
+    artifact = ConversionArtifact(success=True, cell_regions={0: {"A1": (1, (10, 10, 80, 30)), "B1": (1, (80, 10, 160, 30))}})
+    carrier = CarrierWorkbook(Original("tool", path), book, "pdf", conversion_artifact=artifact, scans=manifest)
+    grid = Cells(carrier, sheet)
+    for last, expected in [(1, Violated), (2, Undetermined)]:
+        scope = ReadScope(total=1, checked=1, searched_sources=(grid.region(1, 1, 1, last),))
+        outcome = violated_scope(carrier, point_id="header", requirement="须有日期栏", observation="未找到日期栏", rule_text="须有日期栏", scope=scope)
+        assert isinstance(outcome, expected)
+    replies = iter([{"photograph": False}, {"photograph": False}, {"editor": True, "reviewer": False}, {"editor": True, "reviewer": True}])
+    with bind_runtime(SimpleNamespace(read_ocr_visual_facts=lambda **kwargs: next(replies))):
+        photos = tooling_photos(carrier, ("实物照片",))
+        boxes = tooling_signatures(carrier, ("编制", "审核"))
+    picture = prove_form(carrier, "实物照片列须有照片", FormFields("理想", {"实物照片": PictureColumn("all")}), photos)
+    assert picture.status == "NG" and "图片" in picture.outcomes[0].defect.observation
+    signed = prove_form(carrier, "编制、审核均须有签名", signatures("理想", picture_alone=True), boxes)
+    assert signed.status == "UNABLE" and isinstance(signed.outcomes[0], Met)
+    assert isinstance(signed.outcomes[1], Undetermined)
+
+
+@pytest.mark.parametrize(("recovered", "foreign"), [(True, False), (False, False), (True, True)])
+def test_stacked_scan_preserves_each_original_slot_despite_conflicting_and_missing_tags(tmp_path, recovered, foreign):
+    from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
+    from audit.proofs import ReadFailure
+    from documents.model_calls import current_scope
+
+    source, output = tmp_path / "scan.pdf", tmp_path / "copy.pdf"
+    with fitz.open() as native, fitz.open() as scan:
+        panel = native.new_page(width=420, height=340)
+        for x in range(30, 391, 60):
+            panel.draw_line((x, 60 if x == 90 else 20), (x, 300))
+        for y in range(20, 301, 40):
+            panel.draw_line((30, y), (390, y))
+        for y in range(50, 301, 40):
+            panel.insert_text((40, y), "A")
+        picture = panel.get_pixmap(dpi=150).tobytes("png")
+        page = scan.new_page(width=420, height=690)
+        for y in (0, 350):
+            page.insert_image((0, y, 420, y + 340), stream=picture)
+        scan.save(source)
+    orient = reader(source)
+    requested = []
+
+    def read(images, prompt, schema, name):
+        if name == "page_orientation":
+            return orient(images, prompt, schema, name)
+        size = int(re.search(r"本图共 (\d+) 格", prompt)[1])
+        if current_scope()["scan_stage"] == "reread":
+            requested.append(size)
+            return {"cells": [{"index": i, "text": "✓"} for i in range(1, size + 1)] if recovered else []}
+        if foreign:
+            return {"cells": [{"index": i, "text": "shifted"} for i in range(1, size + 2)]}
+        cells = [{"index": i, "text": "A"} for i in range(size, 0, -1) if i != 3]
+        cells += [{"index": 2, "text": "conflict"}]
+        return {"cells": cells}
+
+    manifest = st.transcribe_scanned_pages(source, output, read=read)
+    (page,) = manifest.transcribed
+    assert page.page == 1 and len(page.pair.grids) == 2
+    assert page.pair.grids[0].ys[-1] <= page.pair.grids[1].ys[0]
+    visible, _ = st.compare(*page.pair.readings)
+    assert requested
+    disputed = "✓" if recovered else st.UNREADABLE
+    original = "✓" if foreign else "A"
+    assert visible.tables[0][2][0] == (disputed, "", disputed, original, original, original)
+    assert original in visible.tables[1][2][-2]
+    run = ClauseExecution("test", None, target="gauge", collect_images=True)
+    token = active_clause.set(run)
+    try:
+        with bind_runtime(SimpleNamespace(readable_pdf=lambda _: (str(output), manifest))):
+            st.readable_pdf(source, version="gauge")
+    finally:
+        active_clause.reset(token)
+    (receipt,) = run.image_readings
+    assert receipt.failure == (None if recovered else ReadFailure.INVALID_OUTPUT)
+    frozen = FrozenObservations((), (receipt,))
+    replay = ClauseExecution("test", None, target="gauge", supplied=frozen, collect_images=True)
+    token = active_clause.set(replay)
+    try:
+        with replay.resources, bind_runtime(SimpleNamespace()):
+            _, rebuilt = st.readable_pdf(source, version="gauge")
+            assert rebuilt.transcribed[0].pair == page.pair
+            assert tuple(entry.failure for entry in rebuilt.failed) == (() if recovered else (ReadFailure.INVALID_OUTPUT,))
+    finally:
+        active_clause.reset(token)
 
 
 def test_a_sideways_scan_is_turned_upright_before_it_is_read(tmp_path):

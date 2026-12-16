@@ -8,7 +8,8 @@ import pytest
 from audit.checker_lib.uaes.msa import read_statements
 from audit.checker_lib.uaes.score_descriptions import DETECT, EFFECT, PREVENT, _read_descriptions
 from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
-from audit.engine.runtime import bind_runtime
+from audit.engine.runtime import bind_clause_deadline, bind_runtime
+from audit.proofs import ReadFailure
 
 
 def _studies(texts):
@@ -55,7 +56,7 @@ def test_only_the_state_of_the_requested_role_can_be_supplied(monkeypatch, bad):
     texts = {(EFFECT, "并非安全风险"): None}
     with bind_runtime(SimpleNamespace(allow_model_tools=True)):
         _read_descriptions(texts)
-    assert list(texts.values()) == [None]
+    assert list(texts.values()) == [None if bad == "unknown" else ReadFailure.INVALID_OUTPUT]
 
 
 @pytest.mark.parametrize(
@@ -63,6 +64,10 @@ def test_only_the_state_of_the_requested_role_can_be_supplied(monkeypatch, bad):
     [
         (PREVENT, "instruction_only", "操作员经培训上岗", "Operators follow WI for assembly"),
         (PREVENT, "instruction_only", "作业指导书及员工培训", "按作业指导书装配"),
+        (PREVENT, "instruction_only", "作业指导书和设备联锁", "员工按操作指导书调节"),
+        (PREVENT, "instruction_only", "检验作业指导书及管理规定", "按装配作业指导书调节间隙"),
+        (PREVENT, "instruction_only", "assembly WI\n按工艺卡设定参数", "assembly WI"),
+        (PREVENT, "instruction_only", "依据保养指导书做定期维护", "装配操作指导书"),
         (PREVENT, "instruction_only", "不依靠作业指导书，装有物理防错", "人员依照操作指导书执行"),
         (EFFECT, "safety", "并非安全风险", "存在安全风险"),
         (PREVENT, "physical", "作业员自行检查", "机械防错"),
@@ -93,19 +98,21 @@ def test_missing_or_wrong_role_does_not_discard_an_independent_reading(monkeypat
         return SimpleNamespace(output={first: {"state": "present"}, second: {"state": "present"}})
 
     monkeypatch.setattr(ai, "run_json", respond)
-    present, method, missing = (DETECT, "自动和人工复核"), (DETECT, "操作员抽检"), (EFFECT, "后果未说明")
+    present, method, missing = ("有无探测", "自动和人工复核"), (DETECT, "自动和人工复核"), (EFFECT, "后果未说明")
     readings = dict.fromkeys((present, method, missing))
     run = ClauseExecution("PFMEA:2", None)
     token = active_clause.set(run)
     try:
         with bind_runtime(SimpleNamespace(allow_model_tools=True)):
-            _read_descriptions(readings, {present})
-        assert readings == {present: "present", method: None, missing: None}
+            _read_descriptions(readings)
+        assert readings == {present: "present", method: ReadFailure.INVALID_OUTPUT, missing: ReadFailure.INVALID_OUTPUT}
         (receipt,) = run.text_readings
+        assert receipt.failure is ReadFailure.INVALID_OUTPUT
+        assert tuple(receipt.spans)[1:] == receipt.invalid_fields
         assert [x["state"] for x in receipt.facts.values()] == ["present", "unknown", "unknown"]
         active_clause.set(ClauseExecution("PFMEA:2", None, supplied=FrozenObservations((receipt,), ())))
         verified = dict.fromkeys(readings)
-        _read_descriptions(verified, {present})
+        _read_descriptions(verified)
         assert verified == readings
     finally:
         active_clause.reset(token)
@@ -140,12 +147,10 @@ def test_an_oversized_cell_does_not_hide_the_next_field(monkeypatch):
 
     monkeypatch.setattr(ai, "run_json", respond)
     with bind_runtime(SimpleNamespace(allow_model_tools=True)):
-        assert _studies(["长" * 6001, "已审核通过"]) == {("conclusion", "已审核通过"): "accept"}
+        assert _studies(["长" * 6001, "已审核通过"]) == {("conclusion", "长" * 6001): ReadFailure.OVERSIZE, ("conclusion", "已审核通过"): "accept"}
 
 
 def test_whitespace_equivalent_cells_deduplicate_and_partial_batch_timeout_isolates_unknowns(monkeypatch):
-    from audit.engine.rule_engine import Decision, ReadAbort
-
     calls = []
 
     def respond(task, *, prompt, **kwargs):
@@ -156,7 +161,7 @@ def test_whitespace_equivalent_cells_deduplicate_and_partial_batch_timeout_isola
         return SimpleNamespace(output={k: {"state": "accept"} for k in fields})
 
     monkeypatch.setattr(ai, "run_json", respond)
-    # 2 whitespace variants of item 0 + 34 other distinct items -> 35 unique items across 3 batches of <=16; batch 2 times out!
+    # Three batches. The middle one times out.
     raw_texts = ["客户有条件\n已批准通过", "客户有条件  已批准通过", *[f"第{i}项 研究结论" for i in range(1, 35)]]
     initial = ClauseExecution("MSA:2", None)
     token = active_clause.set(initial)
@@ -168,28 +173,45 @@ def test_whitespace_equivalent_cells_deduplicate_and_partial_batch_timeout_isola
         assert sent_values.count("客户有条件\n已批准通过") == 1 and "客户有条件  已批准通过" not in sent_values
         assert observed[("conclusion", "客户有条件\n已批准通过")] == "accept"
         assert observed[("conclusion", "客户有条件  已批准通过")] == "accept"
-        # Batch 1 and Batch 3 succeeded; Batch 2 (containing 第18项) timed out and stayed isolated as omitted/unknown!
-        assert ("conclusion", "第1项 研究结论") in observed
-        assert ("conclusion", "第34项 研究结论") in observed
-        assert ("conclusion", "第18项 研究结论") not in observed
-        # Deterministic host replay without model access produces the exact same partial map!
+        assert len(observed) == len(raw_texts)
+        assert observed[("conclusion", "第1项 研究结论")] == observed[("conclusion", "第34项 研究结论")] == "accept"
+        assert observed[("conclusion", "第18项 研究结论")] is ReadFailure.TIMEOUT
+        assert [receipt.failure for receipt in initial.text_readings] == [None, ReadFailure.TIMEOUT, None]
         receipts = FrozenObservations(tuple(initial.text_readings), ())
-        active_clause.set(ClauseExecution("MSA:2", None, supplied=receipts))
+        verified = ClauseExecution("MSA:2", None, supplied=receipts)
+        active_clause.set(verified)
         assert _studies(raw_texts) == observed
+        assert verified.text_readings == initial.text_readings
     finally:
         active_clause.reset(token)
 
-    # By contrast, a non-timeout provider error when zero batches succeed still surfaces as ERR.
+
+@pytest.mark.parametrize(
+    ("deadline", "code", "failure"),
+    [(20, "timeout", ReadFailure.NOT_STARTED), (100, "provider_status", ReadFailure.FAILED), (100, "queue_timeout", ReadFailure.QUEUE_TIMEOUT), (100, "receipt_unknown", ReadFailure.RECEIPT_UNKNOWN)],
+)
+def test_absolute_deadline_prevents_sending_but_retains_each_request(monkeypatch, deadline, code, failure):
+    calls = []
+
     def broken(task, *, prompt, **kwargs):
-        raise ai.AIError("provider_status", "gateway 502")
+        calls.append(task)
+        raise ai.AIError(code)
 
     monkeypatch.setattr(ai, "run_json", broken)
-    with bind_runtime(SimpleNamespace(allow_model_tools=True)), pytest.raises(ReadAbort) as exc_info:
-        _studies(["需要模型判读的复杂结论A", "需要模型判读的复杂结论B"])
-    assert exc_info.value.decision == Decision.ERR
+    run = ClauseExecution("MSA:2", None)
+    token = active_clause.set(run)
+    try:
+        texts = [f"需要模型判读的复杂结论{i}" for i in range(35)]
+        with bind_runtime(SimpleNamespace(allow_model_tools=True)), bind_clause_deadline(deadline):
+            assert _studies(texts) == {("conclusion", text): failure for text in texts}
+        assert len(calls) == (0 if failure is ReadFailure.NOT_STARTED else 3)
+        assert [receipt.failure for receipt in run.text_readings] == [failure] * 3
+        assert [source for event in run.text_readings for source in event.spans.values()] == texts
+    finally:
+        active_clause.reset(token)
 
 
-@pytest.mark.parametrize(("batches", "seconds"), [(1, 65), (4, 40), (5, 40), (20, 40), (21, 40)])
+@pytest.mark.parametrize(("batches", "seconds"), [(1, 65), (4, 40), (5, 100), (20, 40), (21, 40)])
 def test_slow_independent_reads_complete_all_waves(monkeypatch, batches, seconds):
     """Advance a deterministic clock by one provider latency per four concurrent reads."""
     import threading
@@ -213,9 +235,27 @@ def test_slow_independent_reads_complete_all_waves(monkeypatch, batches, seconds
     texts = [f"第{i}项 研究结论" for i in range(16 * batches)]
     token = active_clause.set(ClauseExecution("MSA:2", None))
     try:
-        with bind_runtime(SimpleNamespace(allow_model_tools=True)), runtime.bind_clause_deadline(120):
+        with bind_runtime(SimpleNamespace(allow_model_tools=True)), runtime.bind_clause_deadline(120, local_work=True):
             assert _studies(texts) == {("conclusion", text): "accept" for text in texts}
             assert runtime.clause_seconds_left() > 0
         assert len(calls) == batches
     finally:
         active_clause.reset(token)
+
+
+def test_batch_projection_updates_with_observed_pace_and_partial_last_wave(monkeypatch):
+    from audit.engine import runtime
+
+    clock = SimpleNamespace(now=0)
+    estimates = []
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    with bind_runtime(SimpleNamespace(on_read_estimate=estimates.append)):
+        pace = runtime.ReadPace(17, 4)
+        clock.now = 40
+        pace.completed(4)
+        clock.now = 100
+        pace.completed(8)
+        clock.now = 180
+        pace.completed(16)
+        pace.completed(17)
+    assert estimates == [160, 150, 45]

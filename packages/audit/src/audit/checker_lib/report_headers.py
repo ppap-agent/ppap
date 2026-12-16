@@ -6,11 +6,14 @@ from typing import Any
 
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.contracts import EvidenceSource
 from audit.kinds import PpapDocumentType
+from audit.models import PdfPage
 from audit.proofs import CellSearch, FormFields, HistoryDate, NonEmptyExpect, ReadScope, WrittenValue
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import CarrierWorkbook, CellValues, open_carrier_workbook
 from audit.tools.layout_extractors import WorksheetFacts
+from audit.tools.scan_transcription import same_text
 
 TEST_REPORT = partial(open_carrier_workbook, doc_type=PpapDocumentType.DPVR)
 NUMBER_LABELS = ("试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号", "Report No", "Report No.", "Report Number")
@@ -35,8 +38,52 @@ def absent_header(carrier: CarrierWorkbook, roles: tuple[str, ...], scope: ReadS
 FIXTURE_REPORT = partial(open_carrier_workbook, doc_type=PpapDocumentType.CHECKING_FIXTURE_APPROVAL_REPORT)
 
 
+FIXTURE_REPORT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("零件号", ("零件号",)),
+    ("零件名", ("零件名",)),
+    ("G.D&T图号", ("g.d&t图号",)),
+    ("产品图纸更改级别", ("产品图纸更改级别",)),
+    ("总成号", ("总成号",)),
+    ("年型", ("年型",)),
+    ("设计方", ("设计方",)),
+    ("制造方", ("制造方",)),
+    ("检具号", ("检具号",)),
+    ("三坐标检测机构", ("三坐标检测机构",)),
+)
+
+
 def fixture_title(customer: str) -> CellSearch:
     return CellSearch(customer, "检具清单标题", "“项目检具清单”前须紧接车型代号（1至5个英文字母加1至4位数字）", re.compile(r"[A-Za-z]{1,5}[0-9]{1,4}项目检具清单"))
+
+
+def _scanned_title(carrier: CarrierWorkbook, area: EvidenceSource) -> Read[str] | None:
+    """A form reference and a title can trade reading order inside one printed cell."""
+    sources = carrier.located_sources((area,))
+    if len(sources) != 1 or not isinstance(sources[0].locator, PdfPage):
+        return None
+    page = carrier.scans.page(sources[0].locator.page)
+    if not page or len(page.pair.grids) != 1:
+        return None
+
+    def title(rows) -> tuple[int, int, str, str] | None:
+        found = []
+        for r, row in enumerate(rows):
+            for c, value in enumerate(row[:12]):
+                text = "".join((value or "").split())
+                # Keep the entire adjacent alphanumeric code. Only the rule
+                # decides whether the number of letters and digits is valid.
+                for match in re.finditer(r"(?:[a-zA-Z]+[0-9]+)?项目检具清单", text):
+                    found.append((r, c, match.group(), text[: match.start()] + text[match.end() :]))
+        return found[0] if len(found) == 1 else None
+
+    a, b = ((table.columns, *table.rows[:11]) for reading in page.pair.readings for table in reading.tables)
+    left, right = title(a), title(b)
+    if left is None or left != right:
+        return None
+    row, col, text, _ = left
+    if same_text(a[row][col], b[row][col]):
+        return None  # The unread slot was elsewhere. It cannot be closed by this title.
+    return Read(text, sources[0].model_copy(update={"excerpt": text}))
 
 
 def fixture_titles(carrier: CarrierWorkbook, sheets: tuple[Worksheet, ...], *, prefix_at_left: bool) -> CellValues:
@@ -73,6 +120,9 @@ def fixture_titles(carrier: CarrierWorkbook, sheets: tuple[Worksheet, ...], *, p
         else:
             continue
         break
+    if not prefix_at_left and carrier.scans.transcribed and len(cells) == 1 and isinstance(cells[0], Unread):
+        if title := _scanned_title(carrier, area):
+            return CellValues(ReadScope(total=1, checked=1, searched_sources=(title.source,)), (title,))
     return CellValues(ReadScope(total=1, checked=1, searched_sources=(area,)), tuple(cells))
 
 

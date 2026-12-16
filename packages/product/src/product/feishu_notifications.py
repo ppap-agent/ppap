@@ -7,6 +7,7 @@ import uuid
 from urllib.parse import quote, urlencode
 
 from documents.audit_pdf import deep_review_notice
+from documents.diagnostic_actions import unfinished_reviews
 
 from product.customers import customer_name
 from product.feishu_drive import OPEN_API
@@ -132,7 +133,8 @@ def task_notification_card(task: dict, stage: str, web_url: str, report_package:
             if audit.get("counts"):
                 detail += " " + _counts_text(audit["counts"])
             block = "**" + _markdown(row["file"]["original_filename"]) + "**<br>" + detail
-            if notice := deep_review_notice(row.get("deep_review")):
+            review = row.get("deep_review") or {}
+            if notice := deep_review_notice({**review, "unfinished": unfinished_reviews(audit)}):
                 block += "<br>" + notice
                 review_notices[block] = notice
             blocks.append(block)

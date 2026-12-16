@@ -15,7 +15,9 @@ DOCUMENT = (
             header_hit=2,
             header_search_max_row=WHOLE_SHEET_ROWS,
             header_search_max_col=WHOLE_SHEET_COLS,
-            row_anchors=("U08过程描述",),
+            # A single merged operation can own several independently marked characteristics.
+            row_anchors=("U08过程描述", "U08流程产品特性", "U08流程过程特性", "U08流程特殊特性"),
+            row_anchor_match="any",
             row_stop_on_first_blank=False,
             row_max_blank_streak=WHOLE_SHEET_ROWS,
             row_stop_markers=("注释Notes", "备注："),

@@ -14,6 +14,7 @@ class Progress(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     phase: Literal["reading", "planning", "checking", "validating"]
+    read_seconds_left: int | None = Field(default=None, ge=0, strict=True)
     total_clauses: int | None = Field(default=None, ge=0, le=16384, strict=True)
     verified_clauses: int | None = Field(default=None, ge=0, le=16384, strict=True)
     # Tasks of the round: one per file checked, and one more per file reviewed in deep mode.

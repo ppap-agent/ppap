@@ -503,7 +503,9 @@ def test_an_unrequested_key_is_dropped_without_a_correction(monkeypatch, extra):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("first", [{"type": "object", "properties": {}, "required": ["checked"]}, {}, "checked"], ids=["schema-echo", "missing", "not-object"])
+@pytest.mark.parametrize(
+    "first", [{"type": "object", "properties": {}, "required": ["checked"]}, {}, "checked", {"checked": "20261214"}], ids=["schema-echo", "missing", "not-object", "text-for-flag"]
+)
 def test_an_answer_outside_the_schema_gets_one_correction(monkeypatch, first):
     prompts = []
 

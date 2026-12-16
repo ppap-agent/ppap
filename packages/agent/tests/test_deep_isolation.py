@@ -25,9 +25,24 @@ from audit.protocol import ControllerFault
 
 
 class GatewayGrantTests(unittest.TestCase):
+    def test_only_a_completed_call_keeps_a_live_grant_available_for_the_next_poll(self) -> None:
+        with patch("agent.execution.gateway.time") as clock:
+            clock.monotonic.return_value = 0
+            grants = Grants("test-model", ttl=120)
+            tokens = [grants.issue(uuid4()) for _ in range(3)]
+            complete, pending, late = [grants.authorize(token, {"model": "test-model"}, 10)[0] for token in tokens]
+            clock.monotonic.return_value = 119
+            grants.record_usage(complete, None)
+            clock.monotonic.return_value = 121
+            grants.record_usage(late, None)
+            self.assertTrue(grants.active(complete))
+            self.assertFalse(grants.active(pending))
+            self.assertFalse(grants.active(late))
+
     def test_real_chunked_stream_distinguishes_termination_from_missing_usage(self) -> None:
         delta = ("data: " + json.dumps({"type": "response.output_text.delta", "delta": "x" * 70_000}) + "\n\n").encode()
         terminal = b'data: {"type":"response.completed","response":{"usage":{"input_tokens":13,"output_tokens":7}}}\n\n'
+        endings = {"complete": terminal, "after_usage": terminal, "missing_usage": b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'}
         dispatched: list[str] = []
         received_ids: list[str] = []
         spoofed_client_id = "7a597aa9-7349-48aa-936d-1676a534e260"
@@ -52,7 +67,7 @@ class GatewayGrantTests(unittest.TestCase):
                 self.send_header("Connection", "close")
                 self.send_header("X-Request-Id", "provider-response-id-must-not-be-retained")
                 self.end_headers()
-                payload = delta + (terminal if mode in {"complete", "after_usage"} else b"")
+                payload = delta + endings.get(mode, b"")
                 # Split across an SSE line and the gateway's 64 KiB read size.
                 if mode != "before_chunk":
                     for gate, chunk in ((release_first, payload[:37]), (release_second, payload[37:])):
@@ -108,7 +123,7 @@ class GatewayGrantTests(unittest.TestCase):
                                 gate.clear()
                             # A finished response completes the request; only its receipt may be missing.
                             finished = mode in {"complete", "missing_usage"}
-                            expected = b"" if mode == "before_chunk" else delta + (terminal if mode in {"complete", "after_usage"} else b"")
+                            expected = b"" if mode == "before_chunk" else delta + endings.get(mode, b"")
                             execution_id = uuid4()
                             token = grant_request(str(gateway.socket_path), "issue", execution_id)["token"]
                             connection = http.client.HTTPConnection("127.0.0.1", gateway.http.server_address[1], timeout=2)
@@ -167,6 +182,14 @@ class GatewayGrantTests(unittest.TestCase):
                                         "provider_status": 200,
                                         "client_request_id": caller_id,
                                         "elapsed_ms": 31_000,
+                                        "queue_ms": 0,
+                                        "prepare_ms": 0,
+                                        "connect_ms": 0,
+                                        "dispatch_ms": 0,
+                                        "write_ms": 0,
+                                        "wait_headers_ms": 2_000,
+                                        "wait_body_ms": 3_000 if expected else 29_000,
+                                        **({"read_ms": 26_000} if expected else {}),
                                         "headers_ms": 2_000,
                                         "first_chunk_ms": 5_000 if expected else None,
                                         "last_chunk_ms": 12_000 if expected else None,
@@ -853,21 +876,29 @@ def test_long_running_guest_renews_only_for_distinct_work(tmp_path, monkeypatch)
     monkeypatch.setattr(container, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=advance))
     monkeypatch.setattr(container, "TASK_SECONDS", 120)
     monkeypatch.setattr(container, "_kill_tree", lambda proc: None)
-    for reason in ("clauses", "models", "repeated"):
+    for reason in ("clauses", "models", "repeated", "late_model", "previous_clause"):
         clock.now = 0
         events = []
         (work / PROGRESS_FILE).write_bytes(b"")
 
         def poll():
-            if clock.now >= 440:
+            if clock.now >= (140 if reason == "late_model" else 440):
                 return 0
             clauses = 1 + clock.now // 80 if reason == "clauses" else 1
+            if reason == "previous_clause" and clock.now >= 40:
+                clauses = 2
             event = Progress(phase="checking", stage="check", target="file", completed_count=0, total_count=1, completed_clauses=clauses)
             with (work / PROGRESS_FILE).open("a") as stream:
                 stream.write(event.model_dump_json() + "\n")
+                if reason == "repeated":
+                    stream.write(Progress(phase="checking", read_seconds_left=clock.now).model_dump_json() + "\n")
             return None
 
         def usage(*args):
+            if reason == "late_model":
+                return {"completed_requests": int(clock.now >= 110)}
+            if reason == "previous_clause":
+                return {"completed_requests": int(clock.now >= 20), "in_flight": True}
             return {"completed_requests": clock.now // 40 if reason == "models" else 0}
 
         monkeypatch.setattr(container, "grant_request", usage)
@@ -876,7 +907,7 @@ def test_long_running_guest_renews_only_for_distinct_work(tmp_path, monkeypatch)
         try:
             end = runtime._execute(tmp_path, 120, threading.Event(), events.append, uuid4(), tasks=1, clauses={"file": 6}, renew=lambda: None)
         except ControllerFault as error:
-            assert reason == "repeated" and error.code == "MODEL_TIMEOUT" and clock.now == 120
+            assert error.code == "MODEL_TIMEOUT" and clock.now == {"repeated": 120, "previous_clause": 160}[reason]
         else:
-            assert reason != "repeated" and end > clock.now >= 440
+            assert reason not in ("repeated", "previous_clause") and end > clock.now >= (140 if reason == "late_model" else 440)
             assert len(events) > 1

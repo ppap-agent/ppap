@@ -218,9 +218,7 @@ class AuditCheckerVerification(TypedDict):
 
 
 class AuditDeepReview(TypedDict):
-    """One target of a deep-mode round: every clause result was reviewed against the
-    originals ("completed"), or the review did not complete and the program results
-    stand unreviewed ("degraded"). Either way the file is billed 500."""
+    """A degraded review retains verified corrections and the original verdicts for unfinished checks."""
 
     state: Literal["completed", "degraded"]
     reason: NotRequired[Literal["deep_timeout", "deep_review_failed", "deep_review_invalid", "deep_input_missing", "deep_runtime_failed"]]
@@ -240,6 +238,7 @@ class DeepClauseReview(TypedDict):
     status: NotRequired[Literal["PASS", "NG", "NA", "UNABLE"]]
     proposed_status: NotRequired[Literal["PASS", "NG", "NA", "UNABLE"] | None]
     rejection: NotRequired[str]
+    interruption: NotRequired[Literal["inspection_failed", "inspection_timeout"]]
 
 
 class AuditDeepModeOption(TypedDict):
@@ -952,7 +951,7 @@ class AuditFactConfirmation(TypedDict):
 
 
 class AuditResultCounts(TypedDict):
-    """Terminal checks only: failed/ERR, uncovered, unknown, then verified PASS/NG.
+    """A proven NG counts once, even when another required observation failed.
 
     Categories are exclusive; queued/running checks do not add counts.
     Older saved projections can omit the verified NA count.

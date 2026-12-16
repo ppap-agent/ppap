@@ -7,6 +7,7 @@ import json
 import socket
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,7 +19,8 @@ from agent.execution.gateway import grant_request, local_gateway
 
 
 @pytest.mark.parametrize("stage", ["headers", "body", "terminal"])
-def test_revocation_interrupts_silent_provider_and_releases_next_execution(stage: str) -> None:
+@pytest.mark.parametrize("stop", ["revoke", "deadline"])
+def test_silent_provider_is_interrupted_and_releases_next_execution(stage: str, stop: str) -> None:
     entered = threading.Event()
     streaming = threading.Event()
     disconnected = threading.Event()
@@ -74,7 +76,10 @@ def test_revocation_interrupts_silent_provider_and_releases_next_execution(stage
     def post(gateway, token, text):
         connection = http.client.HTTPConnection("127.0.0.1", gateway.http.server_address[1], timeout=5)
         try:
-            connection.request("POST", "/v1/responses", body=json.dumps({"model": "test-model", "input": text, "stream": True}), headers={"Authorization": "Bearer " + token})
+            headers = {"Authorization": "Bearer " + token}
+            if text == "first" and stop == "deadline":
+                headers["X-PPAP-Deadline"] = str(time.monotonic() + 0.75)
+            connection.request("POST", "/v1/responses", body=json.dumps({"model": "test-model", "input": text, "stream": True}), headers=headers)
             response = connection.getresponse()
             prefix = b""
             if text == "first" and stage != "headers":
@@ -90,8 +95,13 @@ def test_revocation_interrupts_silent_provider_and_releases_next_execution(stage
             connection.close()
 
     try:
-        with tempfile.TemporaryDirectory(prefix="pd-c-", dir="/tmp") as directory, patch("agent.execution.gateway.http.client.HTTPSConnection", upstream):
+        with (
+            tempfile.TemporaryDirectory(prefix="pd-c-", dir="/tmp") as directory,
+            patch("agent.execution.gateway.http.client.HTTPSConnection", upstream),
+            patch("agent.execution.gateway.RECEIPT_GRACE_SECONDS", 0.25),
+        ):
             with local_gateway(Path(directory) / "g.sock", upstream="https://provider.example/v1", model="test-model", provider_key="test-only") as gateway:
+                gateway.http.inference_slots = threading.BoundedSemaphore(1)
                 first_id, next_id = uuid4(), uuid4()
                 first_token = grant_request(str(gateway.socket_path), "issue", first_id)["token"]
                 next_token = grant_request(str(gateway.socket_path), "issue", next_id)["token"]
@@ -104,17 +114,22 @@ def test_revocation_interrupts_silent_provider_and_releases_next_execution(stage
                         pending = grant_request(str(gateway.socket_path), "usage", first_id)
                         # A request is finished only when its response ends, even after a terminal event.
                         assert pending["in_flight"] and not pending["usage_known"]
-                        assert grant_request(str(gateway.socket_path), "revoke", first_id) == {"ok": True}
+                        # Progress on another task renews a grant but cannot renew an individual POST.
+                        assert grant_request(str(gateway.socket_path), "revoke" if stop == "revoke" else "renew", first_id) == {"ok": True}
                         following = executor.submit(post, gateway, next_token, "next")
-                        assert disconnected.wait(2), "revocation did not interrupt the silent provider"
-                        assert next_dispatched.wait(2), "revoked provider retained the inference slot"
+                        assert disconnected.wait(2), "silent provider stayed connected"
+                        assert next_dispatched.wait(2), "silent provider retained the inference slot"
                         assert following.result(timeout=2) == (200, terminal)
                         first_result = first.result(timeout=2)
                         if stage == "headers":
-                            assert first_result[0] == 403
+                            assert first_result[0] == (403 if stop == "revoke" else 502)
                         else:
                             assert first_result == (200, terminal if stage == "terminal" else created)
                         assert inputs == ["first", "next"]
+                        if stop == "deadline":
+                            expired = grant_request(str(gateway.socket_path), "usage", first_id)
+                            assert expired["completed_requests"] == 0 and not expired["in_flight"] and not expired["usage_known"]
+                            assert expired["transport_failure"]["client_request_id"]
                         usage = grant_request(str(gateway.socket_path), "usage", next_id)
                         assert usage == {"completed_requests": 1, "input_tokens": 3, "output_tokens": 2, "usage_known": True, "in_flight": False}
                     finally:
@@ -190,10 +205,52 @@ def test_files_reviewed_side_by_side_share_a_grant_and_revocation_interrupts_eve
         provider.server_close()
 
 
+@pytest.mark.parametrize("phase", ["connect", "draining", "missing_terminal", "invalid_json", "in_progress"])
+def test_only_a_request_that_could_have_reached_the_provider_has_uncertain_usage(phase):
+    with tempfile.TemporaryDirectory(prefix="pd-c-", dir="/tmp") as directory, patch("agent.execution.gateway.http.client.HTTPSConnection") as provider:
+        upstream = provider.return_value
+        now = time.monotonic()
+        if phase == "connect":
+            upstream.connect.side_effect = TimeoutError()
+        else:
+            response = upstream.getresponse.return_value
+            response.status = 200
+            response.length = 0
+
+            def drip(_size):
+                clock.monotonic.return_value += 20
+                return b" "
+
+            incomplete = {"missing_terminal": b'data: {"type":"response.created"}\n\n', "invalid_json": b"{", "in_progress": b'{"status":"in_progress"}'}
+            response.read1.side_effect = drip if phase == "draining" else [incomplete[phase], b""]
+        with local_gateway(Path(directory) / "g.sock", upstream="https://provider.example/v1", model="test-model", provider_key="test-only") as gateway:
+            execution = uuid4()
+            token = grant_request(str(gateway.socket_path), "issue", execution)["token"]
+            conn = http.client.HTTPConnection("127.0.0.1", gateway.http.server_address[1], timeout=3)
+            with patch("agent.execution.gateway.time", wraps=time) as clock:
+                clock.monotonic.return_value = now
+                body = {"model": "test-model", "input": "read", "stream": phase == "missing_terminal"}
+                conn.request("POST", "/v1/responses", json.dumps(body), {"Authorization": "Bearer " + token, "X-PPAP-Deadline": str(now + 5)})
+                reply = conn.getresponse()
+                if phase == "connect":
+                    assert reply.status == 502
+                    reply.read()
+                    upstream.request.assert_not_called()
+                else:
+                    if phase == "missing_terminal":
+                        with pytest.raises(http.client.IncompleteRead):
+                            reply.read()
+                    else:
+                        assert reply.status == 502 and reply.getheader("X-PPAP-Receipt") == "unknown"
+                    upstream.request.assert_called_once()
+                    assert clock.monotonic.return_value < now + 60
+            conn.close()
+            usage = grant_request(str(gateway.socket_path), "usage", execution)
+            assert not usage["in_flight"] and not usage["completed_requests"] and usage["usage_known"] == (phase == "connect")
+
+
 @pytest.mark.parametrize("reason", ["expired", "disconnected", "revoked"])
 def test_requests_that_stop_while_queued_never_reach_provider(reason):
-    import time
-
     waiting = threading.Event()
     available = threading.BoundedSemaphore(1)
     available.acquire()

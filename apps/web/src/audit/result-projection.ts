@@ -1,4 +1,5 @@
 import type {components} from '../generated/openapi'
+import {effectiveOutcome, machineOutcome} from './status-labels.ts'
 
 type Task = components['schemas']['AuditTask']
 export function reconcileTaskNotification(previous: Task | null | undefined, next: Task): Task {
@@ -26,8 +27,8 @@ export function taskResultCounts(task: Task) {
     const audit = row.audit!
     total.items += audit.progress.total
     for (const check of audit.checks) {
-      const key = check.outcome && check.outcome in outcomeCount ? outcomeCount[check.outcome as keyof typeof outcomeCount] : null
-      if (key) total[key] += 1
+      const outcome = effectiveOutcome(check)
+      if (outcome !== 'running' && outcome !== 'NA') total[outcomeCount[outcome]] += 1
     }
     return total
   }, {items: 0, pass_count: 0, ng_count: 0, unknown_count: 0, not_covered_count: 0, error_count: 0})
@@ -190,13 +191,9 @@ export function frozenResultError(roundId: string | null, row: ReviewFile, froze
   const counts = {pass_count: 0, ng_count: 0, unknown_count: 0, not_covered_count: 0, error_count: 0}
   let notApplicable = 0
   for (const item of audit.checks) {
-    if (['queued', 'running'].includes(item.execution)) continue
-    if (item.execution === 'failed' || item.finding?.status === 'ERR') counts.error_count += 1
-    else if (item.coverage !== 'executed') counts.not_covered_count += 1
-    else if (!item.finding || item.finding.status === 'UNABLE') counts.unknown_count += 1
-    else if (item.finding.status === 'PASS') counts.pass_count += 1
-    else if (item.finding.status === 'NG') counts.ng_count += 1
-    else if (item.finding.status === 'NA') notApplicable += 1
+    const outcome = machineOutcome(item)
+    if (outcome === 'NA') notApplicable += 1
+    else if (outcome !== 'running') counts[outcomeCount[outcome]] += 1
   }
   const {na_count, ...observedCounts} = audit.counts
   if (!sameSnapshot(counts, observedCounts) || na_count !== undefined && na_count !== notApplicable) return '审核项数量与明细不一致，请刷新。'
@@ -206,7 +203,7 @@ export function frozenResultError(roundId: string | null, row: ReviewFile, froze
   if (audit.progress.completed !== audit.checks.filter(item => ['completed', 'failed'].includes(item.execution)).length) return '审核进度与审核项状态不一致，请刷新。'
   // The file label aggregates the reviewed clauses (PRD IL-12.08): PASS needs a reviewed PASS and no NG; 待审核 clauses are named beside it.
   if (audit.conclusion === 'PASS' && (!reportable || !valid.some(item => item.finding?.status === 'PASS') || valid.some(item => item.finding?.status === 'NG'))) return '结论为“符合”，但审核项结果不完整，请刷新。'
-  if (audit.conclusion === 'NG' && !valid.some(item => item.finding?.status === 'NG')) return '结论为“不符合”，但找不到不符合的审核项，请刷新。'
+  if (audit.conclusion === 'NG' && !counts.ng_count) return '结论为“不符合”，但找不到不符合的审核项，请刷新。'
   if (audit.report.state !== 'not_eligible' && (!reportable || !['PASS', 'NG', 'UNKNOWN'].includes(audit.conclusion || ''))) return '还有审核项没有结果，暂不生成正式报告。'
   return ''
 }

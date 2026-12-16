@@ -19,7 +19,7 @@ from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.rule_engine.context import unable as unread_field
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.models import ExcelRange, FileSpan, Locator, ModelObservation, PdfPage, public_locator
-from audit.proofs import ClauseProof, ImageReading, OpticalField, ReadScope, ScopeDefect, Undetermined, UnreadGap
+from audit.proofs import ClauseProof, ImageReading, OpticalField, ReadFailure, ReadScope, ScopeDefect, Undetermined, UnreadGap
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.read import evidence_source, retain_source
 
@@ -249,6 +249,25 @@ def transcribe(
         return observe_image(prompt + "\n" + output_correction)
 
 
+def read_detail(image: bytes, prompt: str, schema: type[_Reading], frame: EvidenceSource) -> _Reading | ReadFailure:
+    """Keep the other observations when a local follow-up fails."""
+    from documents.ai import AIError
+
+    run = active_clause.get()
+    if run and run.supplied is not None and len(run.image_readings) < len(run.supplied.image_readings):
+        stored = run.supplied.image_readings[len(run.image_readings)]
+        if stored.failure and stored.operation == schema.__name__ and stored.frames == (frame,) and not stored.facts:
+            run.image_readings.append(stored)
+            return stored.failure
+    try:
+        return transcribe([image], prompt, schema, frames=(frame,))
+    except AIError as exc:
+        failure = ReadFailure.from_code(exc.code)
+        if run:
+            run.image_readings.append(ImageReading(operation=schema.__name__, frames=(frame,), facts={}, failure=failure))
+        return failure
+
+
 class VisualReadError(RuntimeError):
     """A technical failure after inspecting zero or more source locations."""
 
@@ -348,6 +367,23 @@ class OpticalReads:
         self.version = version
         self.supplied = supplied
         self.used: list[OpticalField] = []
+
+    def page_flags(self, name: str, pages: Collection[int], reading: VisualReading | None) -> dict[int, Read[bool]]:
+        """Bind each page's agreed Boolean before the caller joins fields by page."""
+        observations: dict[int, dict[bool, EvidenceSource]] = {}
+        if reading is not None:
+            for value in (True, False):
+                for source in reading.witnesses(name, value):
+                    if source.file_version_id == self.version and isinstance(source.locator, PdfPage):
+                        observations.setdefault(source.locator.page, {}).setdefault(value, source)
+        flags: dict[int, Read[bool]] = {}
+        for page in pages:
+            candidates = observations.get(page, {})
+            observed = Read(*next(iter(candidates.items()))) if len(candidates) == 1 else None
+            fact = self.bind(name, lambda loc: isinstance(loc, PdfPage) and loc.page == page, observed)
+            if isinstance(fact, Read) and isinstance(fact.raw, bool):
+                flags[page] = fact
+        return flags
 
     def page_flag(self, name: str, pages: int, reading: VisualReading | None, *, include_unread: bool = False) -> Read[bool] | Unread | None:
         """Bind a Boolean or a uniquely located unread page for this field."""

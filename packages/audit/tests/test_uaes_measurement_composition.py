@@ -346,17 +346,17 @@ def test_cgk_missing_measurement_survives_independent_threshold_conflict(tmp_pat
         assert result.evidence and any(e.excerpt == "Cgk" for e in result.evidence.sources)
 
 
-@pytest.mark.parametrize(("grr", "expected", "requests"), [(45, "NG", 0), (4.5, "ERR", 1)])
-def test_no_statement_model_call_when_original_metric_already_proves_failure(tmp_path, monkeypatch, grr, expected, requests):
-    from audit.engine.rule_engine import Decision, ReadAbort
+@pytest.mark.parametrize(("grr", "expected"), [(45, "NG"), (4.5, "UNABLE")])
+def test_statement_timeout_is_not_a_supplier_defect_or_a_reason_to_drop_other_findings(tmp_path, monkeypatch, grr, expected):
+    from types import SimpleNamespace
 
-    requested = []
+    import documents.ai as ai
+    from audit.proofs import ReadFailure
 
     def fail_read(task, **_kwargs):
-        requested.append(task)
-        raise ReadAbort(Decision.ERR, "原文读取请求失败。")
+        raise ai.AIError("timeout", "timed out")
 
-    monkeypatch.setattr("audit.tools.text.read_facts", fail_read)
+    monkeypatch.setattr(ai, "run_json", fail_read)
     target = source(
         tmp_path,
         "measurement",
@@ -365,9 +365,12 @@ def test_no_statement_model_call_when_original_metric_already_proves_failure(tmp
             ("统计", [["重复性与再现性"], ["零件号", "R-7"], ["量具名称", "卡尺"], ["测量参数", "步距"], ["结论", "本次综合评估结果需结合附件理解"], ["%GRR", grr], ["ndc", 6]]),
         ],
     )
+    monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
     result = clause_2(target)
     assert result.status == expected
-    assert len(requested) == requests
+    (receipt,) = result.proof.text_readings
+    assert receipt.failure is ReadFailure.TIMEOUT
+    assert [s.locator.cell for gap in found(result, UnreadGap) if "超时" in gap.reason for s in gap.sources] == ["B5"]
     if expected == "NG":
         assert "大于30%" in result.suggestions
         assert result.evidence and any(src.excerpt == "45" for src in result.evidence.sources)
@@ -1466,6 +1469,29 @@ def test_passed_kappa_operand_survives_an_independent_failure(tmp_path):
     assert result.status == "NG"
     assert {point.source.locator.cell for point in found(result, TargetDefect)} == {"C6"}
     assert any(isinstance(outcome, Met) and any(getattr(source.locator, "cell", None) == "B6" and source.excerpt == "0.8" for source in outcome.witnesses) for outcome in result.proof.outcomes)
+
+
+@pytest.mark.parametrize(("state", "expected"), [("accept", "PASS"), ("reject", "NG"), ("unknown", "UNABLE")])
+def test_msa_suite_reads_the_matching_reports_original_conclusion(tmp_path, monkeypatch, state, expected):
+    import json
+    from types import SimpleNamespace
+
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    text = "本次综合评估结果需结合附件理解"
+    study = source(tmp_path, "study", [("GRR", [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", text], ["%GRR", 5], ["ndc", 6]])])
+    pgqp1 = source(tmp_path, "pg", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", "卡尺"]])])
+
+    def read(task, *, prompt, **kwargs):
+        fields = json.loads(prompt)
+        assert list(fields.values()) == [text]
+        return SimpleNamespace(output={key: {"state": state} for key in fields})
+
+    monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
+    monkeypatch.setattr("documents.ai.run_json", read)
+    result = clause_6(study, group(("测量系统分析评价", [study]), ("E12", [pgqp1])))
+    assert result.status == expected, result.suggestions
+    assert len(result.proof.text_readings) == 1
 
 
 def test_a_special_characteristic_report_that_fails_its_data_is_a_defect_of_the_suite_clause(tmp_path):

@@ -206,7 +206,7 @@ def build_package_input(
     registered = by_key(customer)
     audits = round_file_audits(round, {item["file_version_id"] for item in inputs}, for_report=True)
     projection = project_round(number=round_number, audits=audits, files=files, round_inputs=inputs, customer=customer, execution=round["execution"])
-    incomplete = projection.conclusion == "INCOMPLETE"
+    incomplete = round["execution"] == "failed"
     sheet = projection.sheet
     drafted = [row for row in files if isinstance(row.get("file"), dict)]
     raw = {**{item["file_version_id"]: item.get("original_filename") for item in inputs}, **{row["file"]["id"]: row["file"].get("original_filename") for row in drafted}}

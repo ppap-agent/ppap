@@ -18,18 +18,21 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import dataclass
-from itertools import batched, combinations
+from itertools import accumulate, batched, combinations
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal, Self
 
 import fitz
 from documents.model_calls import model_call_scope
-from pydantic import ValidationError, model_validator
+from documents.pdf.scan_grid import ScanGrid, indexed_images, ruled_grids
+from pydantic import Field, ValidationError, model_validator
 
 from audit.clause_execution import ClauseExecution, active_clause
-from audit.engine.runtime import get_runtime
+from audit.contracts import EvidenceSource
+from audit.engine.runtime import ReadPace, get_runtime
 from audit.models import Artifact, ModelObservation, PdfPage
+from audit.proofs import ReadFailure
 from audit.tools.compare import compact
 
 UNREADABLE = "〔看不清〕"
@@ -63,7 +66,8 @@ TRANSCRIPTION_PROMPT = (
     "标签后没有值的 value 写空字符串；不带标签的文字（例如表单编号、公司名称）label 写原文，value 写空字符串。"
     "tables 是页面上的每一张表格，按从上到下的顺序：title 是表格自己的标题，没有写 null；"
     "columns 是列头，多行表头用“/”连接上下层；rows 是每一数据行，按 columns 的顺序给每一格的原文，"
-    "每行的格数与 columns 相同；空格写空字符串，看不清的格写 null；合并格的值只写在它的第一格，其余格写空字符串。只返回 JSON。"
+    "每行的格数与 columns 相同；空格写空字符串，看不清的格写 null；合并格的值只写在它的第一格，其余格写空字符串。"
+    "非表格图形如流程图不要改编成表格，按图中原文转写到 header，不推测连线。只返回 JSON。"
 )
 
 
@@ -117,12 +121,41 @@ class _Reading(ModelObservation):
 TRANSCRIPTION_SCHEMA = _Reading.model_json_schema()
 
 
+class _CellText(ModelObservation):
+    text: str | None
+
+
+class _PrintedCell(ModelObservation):
+    index: int
+    text: str | None
+
+
+class _Cells(ModelObservation):
+    cells: list[_PrintedCell]
+
+    def confirmed_positions(self, indices: list[int]) -> dict[int, str | None]:
+        counts = Counter(cell.index for cell in self.cells)
+        # A foreign address casts doubt on the whole tile's numbering.
+        if any(not 1 <= index <= len(indices) for index in counts):
+            return {}
+        return {indices[c.index - 1]: c.text for c in self.cells if counts[c.index] == 1}
+
+
+CELL_PROMPT = (
+    "图中每个蓝底白字序号的右侧是一格独立的扫描原文。按蓝色序号逐格填写 index 和 text，不能跳号、换格或串行。"
+    "保留原文、符号和换行，竖排文字顺读。勾选框如实抄作✓或□，实心方块写■，保留选项文字与顺序。确实空白写空字符串。"
+    "遇到遮挡、截字、不可辨认、格内还有多个独立单元格或图形无法转写时写 null。不要猜测、补写、计算或给出判定。"
+)
+CELL_SCHEMA = _Cells.model_json_schema()
+
+
 class ScanPair(Artifact):
     """Two independent readings of the same upright page, before resolving any disputed cell."""
 
     rotation: Rotation
     dpis: tuple[int, int]
     readings: tuple[_Reading, _Reading]
+    grids: tuple[ScanGrid, ...] = Field(default=(), exclude_if=lambda grids: not grids)
 
     def disputed_headings(self, printed: Mapping[int, str]) -> dict[int, tuple[str, str]]:
         """Recover competing labels for one uniquely identifiable table. The printed cell stays unread."""
@@ -158,6 +191,13 @@ class ScanPair(Artifact):
         first, second = self.readings
         if not set(self.dpis) <= set(READING_DPIS) or self.dpis[0] >= self.dpis[1] or (first.empty and second.empty) or not _compatible(first, second):
             raise ValueError("incompatible_scan_readings")
+        if self.grids:
+            for reading in self.readings:
+                if reading.title or reading.header or len(reading.tables) != len(self.grids):
+                    raise ValueError("incompatible_scan_grid")
+                for grid, table in zip(self.grids, reading.tables, strict=True):
+                    if table.title or len(table.rows) + 2 != len(grid.ys) or any(len(row) + 1 != len(grid.xs) for row in (table.columns, *table.rows)):
+                        raise ValueError("incompatible_scan_grid")
         return self
 
 
@@ -168,12 +208,74 @@ class TranscribedPage:
     unreadable: tuple[str, ...]
     seconds: tuple[float, ...]
 
+    def row_pair(self, row: int) -> tuple[tuple[str | None, ...], ...]:
+        """One-based physical row of a single ruled table, before resolving disagreements."""
+        return tuple(tuple(table.columns if row == 1 else table.rows[row - 2]) for observation in self.pair.readings for table in observation.tables)
+
+    def cell_sites(self, page: fitz.Page, grid: ScanGrid) -> dict[tuple[int, int], PdfPage]:
+        """Map each one-based printed cell anchor back to the original page, including both rotations."""
+        matrix = render_matrix(page, self.pair.dpis[0], self.pair.rotation)
+        bounds = (page.rect * matrix).irect
+        to_original = fitz.Matrix(1, 0, 0, 1, bounds.x0, bounds.y0) * ~matrix * page.derotation_matrix
+        sites = {}
+        for span in grid.spans:
+            rect = fitz.Rect(grid.box(span)) * to_original & (page.rect * page.derotation_matrix)
+            sites[span[0] + 1, span[1] + 1] = PdfPage(page=self.page, region=(rect.x0, rect.y0, rect.x1, rect.y1))
+        return sites
+
+    def confirms_cell(self, original: Path, source: EvidenceSource) -> bool:
+        """Re-read just the original cell without disclosing its proposed value or the threshold."""
+        from audit.tools.visual import read_detail, visual_frame
+
+        site = source.locator
+        if not isinstance(site, PdfPage) or site.page != self.page or not site.region:
+            return False
+        with fitz.open(original) as pdf:
+            page = pdf[self.page - 1]
+            clip = fitz.Rect(site.region) * page.rotation_matrix
+            zoom = min(12, 1600 / max(clip.width, clip.height))
+            crop = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom).prerotate(self.pair.rotation), clip=clip).tobytes("png")
+        prompt = "只逐字抄录这一格的完整原文。忽略表格线和水印。笔画模糊、被遮挡或有多种可能时返回 null，不猜测。"
+        result = read_detail(crop, prompt, _CellText, visual_frame(site, version=source.file_version_id))
+        return isinstance(result, _CellText) and result.text is not None and result.text.strip() == source.excerpt.strip()
+
+    def read_headings(self, original: Path, version: str, rows: set[int], roles: Sequence[str]) -> dict[tuple[int, int], str]:
+        """Read labelled crops at both resolutions. Reconcile roles without replacing the original readings."""
+        from audit.tools.visual import read_detail, visual_frame
+
+        (grid,) = self.pair.grids
+        indices = {i for i, (r, _, _, _) in enumerate(grid.spans) if r + 1 in rows}
+        frame = visual_frame(PdfPage(page=self.page), version=version)
+        request = "图中每个蓝色序号右边是一格独立表头。按序号填写 index。根据实际可见的中英文，text 只填写以下同义的完整列名之一，其他列或不清楚时填 null。不要根据列顺序推测。列名：" + "、".join(
+            roles
+        )
+        reads = []
+        with fitz.open(original) as document:
+            for dpi in self.pair.dpis:
+                raster = _render(document, self.page - 1, dpi, self.pair.rotation)
+                labels = {}
+                for keys, tile in indexed_images(raster, self.pair.grids, dpi / READING_DPIS[0], limit=12, selected=indices, enlarge=True):
+                    observed = read_detail(tile, request + f"本图共 {len(keys)} 格。", _Cells, frame)
+                    if not isinstance(observed, ReadFailure):
+                        labels.update(observed.confirmed_positions(keys))
+                reads.append(labels)
+        first, second = reads
+        # A group heading and a leaf can share a name. The layout binds
+        # unique roles only after identifying the level of each agreed cell.
+        return {(grid.spans[i][0] + 1, grid.spans[i][1] + 1): role for i, role in first.items() if role and role in roles and second.get(i) == role}
+
 
 @dataclass(frozen=True)
 class FailedPage:
     page: int
     # A code, never model output: orientation_disputed, table_shape_mismatch, no_text, model_failed:<code>, ...
     code: str
+
+    @property
+    def failure(self) -> ReadFailure | None:
+        if self.code in {"no_text", "no_scan_text", "table_shape_mismatch", "orientation_disputed"}:
+            return None
+        return ReadFailure.from_code(self.code.removeprefix("model_failed:"))
 
 
 @dataclass(frozen=True)
@@ -193,10 +295,10 @@ class Manifest:
     @property
     def partial_pages(self) -> tuple[int, ...]:
         """These pages have confirmed cells but an incomplete table inventory."""
-        return tuple(page.page for page in self.transcribed if not page.pair.readings[0].same_grid(page.pair.readings[1]))
+        return tuple(page.page for page in self.transcribed if not page.pair.readings[0].tables or not page.pair.readings[0].same_grid(page.pair.readings[1]))
 
 
-def readable_pdf(path: str | Path, *, version: str | None = None) -> tuple[str, Manifest]:
+def readable_pdf(path: str | Path, *, version: str | None = None, bind_tables: bool = False) -> tuple[str, Manifest]:
     """Use the original version and page as the identity, never the temporary copy's path."""
     from audit.proofs import ImageReading
     from audit.tools.visual import visual_frame
@@ -206,7 +308,7 @@ def readable_pdf(path: str | Path, *, version: str | None = None) -> tuple[str, 
     prepare = getattr(runtime, "readable_pdf", None)
     if Path(path).suffix.lower() != ".pdf":
         return str(path), Manifest()
-    if not (run and run.collect_images and version):
+    if not (run and (run.collect_images or bind_tables) and version):
         return prepare(path) if callable(prepare) else (str(path), Manifest())
     if version not in run.scans:
         if run.supplied is not None:
@@ -218,9 +320,13 @@ def readable_pdf(path: str | Path, *, version: str | None = None) -> tuple[str, 
         else:
             result = prepare(path) if callable(prepare) else (str(path), Manifest())
         run.scans[version] = result
-        for page in result[1].transcribed:
-            frame = visual_frame(PdfPage(page=page.page), version=version)
-            run.image_readings.append(ImageReading(operation="scanned_table", frames=(frame,), facts=page.pair.model_dump(mode="json")))
+        manifest = result[1]
+        failures = {entry.page: entry.failure for entry in manifest.failed if entry.failure}
+        for number in sorted(set(manifest.pages).union(failures)):
+            frame = visual_frame(PdfPage(page=number), version=version)
+            page = manifest.page(number)
+            facts = page.pair.model_dump(mode="json") if page else {}
+            run.image_readings.append(ImageReading(operation="scanned_table", frames=(frame,), facts=facts, failure=failures.get(number)))
     return run.scans[version]
 
 
@@ -229,6 +335,7 @@ def _reconstruct(path: Path, version: str, run: ClauseExecution, resources: Exit
 
     assert run.supplied is not None
     scans = {}
+    failed = {}
     for reading in run.supplied.image_readings[len(run.image_readings) :]:
         frame = reading.frames[0]
         if reading.operation != "scanned_table" or frame.file_version_id != version:
@@ -236,16 +343,22 @@ def _reconstruct(path: Path, version: str, run: ClauseExecution, resources: Exit
         if not isinstance(frame.locator, PdfPage):
             break
         try:
-            scans[frame.locator.page] = ScanPair.model_validate(reading.facts)
+            if reading.facts:
+                scans[frame.locator.page] = ScanPair.model_validate(reading.facts)
+            if reading.failure:
+                failed[frame.locator.page] = "model_failed:" + reading.failure.value
         except ValidationError:
             break
-    if not scans:
+    if not scans and not failed:
         return str(path), Manifest()
     with fitz.open(path) as doc:
-        if any(number > len(doc) or not page_scanned(doc[number - 1]) for number in scans):
+        if any(number > len(doc) or not page_scanned(doc[number - 1]) for number in scans.keys() | failed.keys()):
             return str(path), Manifest()
+        for number, pair in scans.items():
+            if pair.grids and pair.grids != ruled_grids(doc[number - 1], pair.rotation, _render(doc, number - 1, READING_DPIS[0], pair.rotation)):
+                return str(path), Manifest()
         output = resources.enter_context(NamedTemporaryFile(suffix=".pdf"))
-        manifest = _draw_scans(doc, Path(output.name), scans, {}, {})
+        manifest = _draw_scans(doc, Path(output.name), scans, failed, {})
         return (output.name if manifest.transcribed else str(path)), manifest
 
 
@@ -270,6 +383,23 @@ def unread_scan_pages(path: str | Path, manifest: Manifest) -> list[int]:
     return sorted(gaps)
 
 
+def _ordered_rows(raw: dict) -> dict:
+    """Only a complete, unique label-to-value bijection can replace a positional row in a fresh answer."""
+    if not isinstance(raw.get("tables"), list):
+        return raw
+    tables = []
+    for table in raw["tables"]:
+        if not isinstance(table, dict) or not isinstance(table.get("columns"), list) or not isinstance(table.get("rows"), list):
+            return raw
+        columns = table["columns"]
+        if not columns or not all(isinstance(name, str) and name.strip() for name in columns) or len({compact(name) for name in columns}) != len(columns):
+            tables.append(table)
+            continue
+        rows = [[row[name] for name in columns] if isinstance(row, dict) and row.keys() == set(columns) else row for row in table["rows"]]
+        tables.append({**table, "rows": rows})
+    return {**raw, "tables": tables}
+
+
 def _default_read(images: list[bytes], prompt: str, schema: dict, name: str) -> dict:
     from documents.ai import AIError
     from jsonschema import Draft202012Validator
@@ -278,9 +408,11 @@ def _default_read(images: list[bytes], prompt: str, schema: dict, name: str) -> 
 
     # The receipt is the pair of readings bound to this page, not an individual orientation vote.
     raw = _request_image(images, prompt, {"name": name, "schema": schema})
-    if name == "scanned_table":
+    if name in {"scanned_table", "scanned_cells"}:
         try:
-            return normalize_observation(_Reading, raw).model_dump(mode="json")
+            if name == "scanned_cells":
+                return normalize_observation(_Cells, raw).model_dump(mode="json")
+            return normalize_observation(_Reading, _ordered_rows(raw)).model_dump(mode="json")
         except ValidationError:
             raise AIError("invalid_output") from None
     if not Draft202012Validator(schema).is_valid(raw):
@@ -315,12 +447,16 @@ class _Pool:
         self.executor.shutdown(wait=True)
 
 
+def render_matrix(page: fitz.Page, dpi: int, rotation: int) -> fitz.Matrix:
+    # Keep two distinct scales even on oversized engineering drawings.
+    scale = dpi * min(1 / 72, 4000 / (max(READING_DPIS) * max(1, page.rect.width, page.rect.height)))
+    return fitz.Matrix(scale, scale).prerotate(rotation)
+
+
 def _render(document: fitz.Document, index: int, dpi: int, rotation: int) -> bytes:
     """The page as the model sees it: rendered, then turned clockwise by `rotation` degrees."""
     page = document[index]
-    # Keep two distinct scales even on oversized engineering drawings.
-    scale = dpi * min(1 / 72, 4000 / (max(READING_DPIS) * max(1, page.rect.width, page.rect.height)))
-    return page.get_pixmap(matrix=fitz.Matrix(scale, scale).prerotate(rotation)).tobytes("png")
+    return page.get_pixmap(matrix=render_matrix(page, dpi, rotation)).tobytes("png")
 
 
 def _vote(answer: Any, order: tuple[Rotation, ...]) -> Rotation | None:
@@ -517,7 +653,7 @@ def _wrap(font: fitz.Font, text: str, width: float, size: float) -> list[str]:
     return lines
 
 
-def _draw(original: fitz.Rect, page: _Page, landscape: bool) -> fitz.Document:
+def _draw(original: fitz.Rect, page: _Page, landscape: bool, grids: tuple[ScanGrid, ...] = ()) -> fitz.Document:
     """A one-page document that draws the transcribed tables and writes their text, at least the original's size."""
     font = fitz.Font("cjk")
     width, height = (original.height, original.width) if landscape else (original.width, original.height)
@@ -551,7 +687,9 @@ def _draw(original: fitz.Rect, page: _Page, landscape: bool) -> fitz.Document:
     vector.insert_font(fontname=_FONT_NAME, fontbuffer=font.buffer)
 
     def write(rect: fitz.Rect, lines: list[str], size: float) -> None:
-        text = "\n".join(lines)
+        # The CJK PDF font lacks the ballot-box glyphs. Preserve an actual
+        # check separately from a filled square, which is a different mark.
+        text = "\n".join(lines).replace("☑", "✓").replace("☐", "□")
         while vector.insert_textbox(rect, text, fontname=_FONT_NAME, fontsize=size, lineheight=_LEADING) < 0 and size > 2:
             size -= 0.5
 
@@ -560,20 +698,24 @@ def _draw(original: fitz.Rect, page: _Page, landscape: bool) -> fitz.Document:
         step = len(lines) * size * _LEADING
         write(fitz.Rect(_MARGIN, y, width - _MARGIN, y + step + size), lines, size)
         y += step + 2
-    for caption, grid, widths, heights in laid:
+    for i, (caption, grid, widths, heights) in enumerate(laid):
         if caption:
             step = len(caption) * _SIZE * _LEADING
             write(fitz.Rect(_MARGIN, y, width - _MARGIN, y + step + _SIZE), caption, _SIZE)
             y += step
-        for row, row_height in zip(grid, heights, strict=True):
-            x = _MARGIN
-            for cell, cell_width in zip(row, widths, strict=True):
-                box = fitz.Rect(x, y, x + cell_width, y + row_height)
+        xs = list(accumulate(widths, initial=_MARGIN))
+        ys = list(accumulate(heights, initial=y))
+        spans = {(a, b): (c, d) for a, b, c, d in grids[i].spans} if grids else {}
+        for r, row in enumerate(grid):
+            for col, cell in enumerate(row):
+                if grids and (r, col) not in spans and cell != UNREADABLE:
+                    continue  # Covered by a merged cell. An unresolved slot stays visible.
+                bottom, right = spans.get((r, col), (r + 1, col + 1))
+                box = fitz.Rect(xs[col], ys[r], xs[right], ys[bottom])
                 vector.draw_rect(box, color=(0, 0, 0), width=0.5)
                 if cell:
-                    write(box + (_PAD, _PAD, -_PAD, _PAD), _wrap(font, cell, cell_width - 2 * _PAD, _SIZE), _SIZE)
-                x += cell_width
-            y += row_height
+                    write(box + (_PAD, _PAD, -_PAD, _PAD), _wrap(font, cell, box.width - 2 * _PAD, _SIZE), _SIZE)
+        y = ys[-1]
         y += _SIZE
     return drawn
 
@@ -600,9 +742,12 @@ def transcribe_scanned_pages(source: Path, output: Path, *, pages: Sequence[int]
         readings: dict[int, ScanPair] = {}
         try:
             # The executor bounds active requests only. Bound queued bitmaps as well.
-            for batch in batched(wanted, max(1, min(workers, WORKERS) // 2)):
+            width = max(1, min(workers, WORKERS) // 2)
+            pace = ReadPace(len(wanted), width)
+            for wave, batch in enumerate(batched(wanted, width), 1):
                 rotation = _orient(document, list(batch), pool, failed, seconds)
                 readings.update(_transcribe(document, rotation, pool, failed, seconds))
+                pace.completed(wave * width)
         finally:
             pool.close()
         return _draw_scans(document, output, readings, failed, seconds)
@@ -621,7 +766,7 @@ def _draw_scans(document: fitz.Document, output: Path, readings: dict[int, ScanP
                 if native and all(value == UNREADABLE or compact(value) in native for value in fields):
                     failed[number] = "no_scan_text"
                     continue
-            drawn = _draw(document[number - 1].rect, page, pair.rotation in (90, 270))
+            drawn = _draw(document[number - 1].rect, page, pair.rotation in (90, 270), pair.grids)
         except Exception:
             failed[number] = "draw_failed"
             continue
@@ -678,9 +823,87 @@ def _orient(document: fitz.Document, pages: list[int], pool: _Pool, failed: dict
     return turns
 
 
+def _project(grids: tuple[ScanGrid, ...], observed: dict[int, str | None]) -> _Reading:
+    """Freeze both readings on the original grid. Unresolved shapes and missing tags are never blanks."""
+    tables = []
+    index = 0
+    for grid in grids:
+        rows: list[list[str | None]] = [[None] * (len(grid.xs) - 1) for _ in grid.ys[:-1]]
+        for top, left, bottom, right in grid.spans:
+            for row in rows[top:bottom]:
+                row[left:right] = [""] * (right - left)
+            rows[top][left] = observed.get(index)
+            index += 1
+        tables.append(_Table(title=None, columns=rows[0], rows=rows[1:]))
+    return _Reading(title=None, header=[], tables=tables)
+
+
+def _read_grid(document: fitz.Document, number: int, turn: Rotation, pool: _Pool, failed: dict[int, str], seconds: list[float]) -> ScanPair | None:
+    """For ruled scans the reader owns every coordinate. OCR returns only addressed text."""
+    image = _render(document, number - 1, READING_DPIS[0], turn)
+    grids = ruled_grids(document[number - 1], turn, image)
+    if not grids:
+        return None
+    dpis = (READING_DPIS[0], READING_DPIS[1])
+    observations: list[_Reading] = []
+    for dpi in dpis:
+        if dpi != dpis[0]:
+            image = _render(document, number - 1, dpi, turn)
+        observed: dict[int, str | None] = {}
+        selected: set[int] | None = None
+        # A malformed reply may affect just one quoted passage. Subdivide only its unresolved cells.
+        for limit in (80, 16, 4):
+            retry: set[int] = set()
+            with model_call_scope(scan_page=str(number), scan_dpi=str(dpi), scan_stage="transcription" if selected is None else "reread"):
+                tiles = indexed_images(image, grids, dpi / dpis[0], limit=limit, selected=selected)
+                for batch in batched(tiles, WORKERS):
+                    futures = [(indices, pool.submit([tile], CELL_PROMPT + f"本图共 {len(indices)} 格，序号从 1 到 {len(indices)}。", CELL_SCHEMA, "scanned_cells")) for indices, tile in batch]
+                    for indices, future in futures:
+                        elapsed, answer = future.result()
+                        seconds.append(elapsed)
+                        if isinstance(answer, BaseException):
+                            reason = _failure(answer)
+                        else:
+                            try:
+                                result = _Cells.model_validate(answer)
+                            except ValidationError:
+                                reason = "model_failed:invalid_output"
+                            else:
+                                values = result.confirmed_positions(indices)
+                                observed.update(values)
+                                retry.update(set(indices) - values.keys())
+                                continue
+                        # Never resubmit a timeout or a request with unknown completion.
+                        if reason in {"model_failed:invalid_output", "model_failed:token_limit"}:
+                            retry.update(indices)
+                        else:
+                            failed.setdefault(number, reason)
+            if not retry:
+                break
+            selected = retry
+        else:
+            failed.setdefault(number, "model_failed:incomplete_cells")
+        observations.append(_project(grids, observed))
+    if not any(not observation.empty for observation in observations):
+        failed.setdefault(number, "no_text")
+        return None
+    return ScanPair(rotation=turn, dpis=dpis, readings=(observations[0], observations[1]), grids=grids)
+
+
 def _transcribe(document: fitz.Document, rotation: dict[int, Rotation], pool: _Pool, failed: dict[int, str], seconds: dict[int, list[float]]):
     """Prefer a complete pair. Only after the last read can a partial alignment be used."""
-    readings: dict[int, list[tuple[int, _Reading | str]]] = {number: [] for number in rotation}
+    out: dict[int, ScanPair] = {}
+    readings: dict[int, list[tuple[int, _Reading | str]]] = {}
+    for number, turn in rotation.items():
+        try:
+            grid = _read_grid(document, number, turn, pool, failed, seconds[number])
+        except (RuntimeError, ValueError, OSError):
+            failed[number] = "render_failed"
+            continue
+        if grid:
+            out[number] = grid
+        elif number not in failed:
+            readings[number] = []
 
     def collect(number: int, dpi: int, future) -> None:
         spent, answer = future.result()
@@ -697,23 +920,21 @@ def _transcribe(document: fitz.Document, rotation: dict[int, Rotation], pool: _P
         with model_call_scope(scan_page=str(number), scan_dpi=str(dpi), scan_stage="transcription"):
             return pool.submit([image], TRANSCRIPTION_PROMPT, TRANSCRIPTION_SCHEMA, "scanned_table")
 
-    first = {number: [(dpi, ask(number, dpi)) for dpi in READING_DPIS[:2]] for number in rotation}
+    first = {number: [(dpi, ask(number, dpi)) for dpi in READING_DPIS[:2]] for number in readings}
     for number, futures in first.items():
         for dpi, future in futures:
             if future is not None:
                 collect(number, dpi, future)
-    third = {number: ask(number, READING_DPIS[2]) for number in rotation if number not in failed and _pair(readings[number]) is None}
+    third = {number: ask(number, READING_DPIS[2]) for number in readings if number not in failed and _pair(readings[number]) is None}
     for number, future in third.items():
         if future is not None:
             collect(number, READING_DPIS[2], future)
-    out = {}
-    for number in rotation:
+    for number in readings:
         if number in failed:
             continue
         pair = _pair(readings[number])
         if pair is None:
-            done = [reading for _dpi, reading in readings[number] if isinstance(reading, _Reading)]
-            failed[number] = "table_shape_mismatch" if len(done) >= 2 else next(reading for _dpi, reading in readings[number] if isinstance(reading, str))
+            failed[number] = next((reading for _dpi, reading in readings[number] if isinstance(reading, str)), "table_shape_mismatch")
         elif all(reading.empty for _dpi, reading in pair):
             failed[number] = "no_text"
         else:

@@ -221,7 +221,11 @@ def _value_schema(field: str) -> dict[str, Any]:
 
 
 def _correction(fields: dict[str, str]) -> str:
-    return "\n上一次回答不符合给定的JSON Schema。只返回按该Schema填写的JSON对象本身，不要返回Schema、说明或Markdown；对象只含这些字段：" + "、".join(fields) + "。"
+    return (
+        "\n上一次回答不符合给定的JSON Schema。回看原图，布尔字段只返回 true、false 或 null，不要抄写该栏文字。只返回 JSON 对象，不要返回 Schema、说明或 Markdown。对象只含这些字段："
+        + "、".join(fields)
+        + "。"
+    )
 
 
 def _schema(fields: dict[str, str], field_scopes: dict[str, list[str]], image_count: int | None = None) -> dict:
@@ -584,7 +588,7 @@ def _observe_ocr_scope(
 
         try:
             raw, answer = ask(prompt)
-            if answer is None:
+            if answer is None or any(item.value is not None and optical_value_error(field, item.value) for field, item in answer.items()):
                 request_info["corrected"] = True
                 raw, answer = ask(prompt + _correction(fields))
         except ReadAbort as stop:

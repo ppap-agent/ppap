@@ -28,7 +28,7 @@ from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.fact_questions import PROMPT_LIMIT, FactQuestion
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, ModelObservation
-from audit.proofs import ReadScope, UnreadGap
+from audit.proofs import ReadFailure, ReadScope, UnreadGap
 from audit.tools import survey
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -36,7 +36,7 @@ from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
 from audit.tools.read import evidence_source
 from audit.tools.row_fields import header_rows, split_unit_header
 from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, page_span
-from audit.tools.text import CellState, read_cells
+from audit.tools.text import CellReadings, CellState, read_cells
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
 
@@ -593,7 +593,7 @@ SupportRole = Literal["approval", "correction", "waiver"]
 Statement = tuple[Literal["conclusion"] | SupportRole, str]
 
 
-def read_statements(requests: Iterable[Statement]) -> dict[tuple[str, str], str]:
+def read_statements(requests: Iterable[Statement]) -> CellReadings:
     """Only transcribe the exact fields requested by the metric obligations."""
     candidates: dict[tuple[str, str], type[CellState]] = {}
     for role, value in requests:
@@ -611,12 +611,13 @@ def read_statements(requests: Iterable[Statement]) -> dict[tuple[str, str], str]
     )
 
 
-def support(report: Report, facts: dict, *roles: str) -> str:
+def support(report: Report, facts: CellReadings, *roles: str) -> str:
     outcomes = []
     for role in roles:
         values = {literal_support(role, value) or facts.get((role, value), "unknown") for value in report.supports.get(role, [])}
         if values:
-            outcomes.append(next(iter(values)) if len(values) == 1 else "unknown")
+            state = next(iter(values)) if len(values) == 1 else "unknown"
+            outcomes.append("unknown" if isinstance(state, ReadFailure) else state)
     if "documented" in outcomes:
         return "documented"
     if "unknown" in outcomes or (len(outcomes) < len(roles) and str(report.item.file_url).lower().endswith(".pdf")):

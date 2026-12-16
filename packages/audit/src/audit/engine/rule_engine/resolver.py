@@ -241,12 +241,22 @@ def find_columns_near_header(
     max_col: int,
     compact_match: bool = False,
     require_unique: bool = False,
+    stop_headers: tuple[str, ...] = (),
 ) -> tuple[dict[str, tuple[int, int]], set[str]]:
     """Return resolved positions and missing roles. A tie under a uniqueness constraint is neither."""
     row_start = max(1, header_row - max(0, band))
     row_end = min(ws.max_row, header_row + max(0, band))
     col_end = min(ws.max_column, max(1, int(max_col)))
     normalized_aliases = {name: _header_aliases(aliases) for name, aliases in keyword_map.items()}
+    # A neighbouring group can repeat all the same headings (e.g. scores
+    # after an action). Its labels cannot identify a column in this group.
+    if stop_headers:
+        markers = _normalize_compact_aliases(stop_headers)
+        for col in range(1, col_end + 1):
+            cells = (_read_compact_cell_text(ops, ws, row, col) for row in range(row_start, header_row + 1))
+            if any(marker in text for text in cells for marker in markers):
+                col_end = col - 1
+                break
 
     scores: dict[str, tuple[int, int]] = {}
     mapping: dict[str, tuple[int, int]] = {}

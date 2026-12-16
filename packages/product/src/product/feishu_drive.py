@@ -219,6 +219,13 @@ class DriveMeta:
 
 
 @dataclass(frozen=True)
+class ExportCheckpoint:
+    doc_type: str | None
+    ticket: str | None
+    save: Callable[[str | None, str | None], None]
+
+
+@dataclass(frozen=True)
 class ImportedMaterial:
     data: bytes
     filename: str
@@ -398,23 +405,19 @@ def _choose_filename(header_name: str | None, meta_name: str, doc_type: str, fal
         return original_filename(fallback)
 
 
-def _download_attempt(http, url: str, access_token: str, attempt: int) -> Attempt:
-    del attempt
-    try:
+def _download(http, url: str, access_token: str, sleeper: Sleeper | None, sleep_ms: int, max_attempts: int) -> tuple[bytes, str | None, str]:
+    """Retry the same read. An exported file already has a token and must never be exported again here."""
+
+    def fetch(_attempt: int) -> Attempt:
         response = http.get(url, headers={"Authorization": "Bearer " + access_token}, timeout=20)
-    except Exception as exc:
-        return Attempt.io(str(exc) or None)
-    status = int(getattr(response, "status_code", 0) or 0)
-    if 200 <= status < 300:
-        data = _response_bytes(response)
-        if len(data) > MAX_UPLOAD_BYTES:
-            return Attempt.http(413, "too_large")
-        headers = _response_headers(response)
-        name = filename_from_content_disposition(headers.get("content-disposition"))
-        content_type = safe_content_type(headers.get("content-type"))
-        return Attempt.ok((data, name, content_type))
-    _require_grant(_response_json(response))
-    return Attempt.http(status, _response_text(response))
+        status = int(getattr(response, "status_code", 0) or 0)
+        if 200 <= status < 300:
+            headers = _response_headers(response)
+            return Attempt.ok((_response_bytes(response), filename_from_content_disposition(headers.get("content-disposition")), safe_content_type(headers.get("content-type"))))
+        _require_grant(_response_json(response))
+        return Attempt.http(status, _response_text(response))
+
+    return retry(fetch, max_attempts, sleep_ms, sleeper)
 
 
 def download_drive_file(
@@ -426,12 +429,10 @@ def download_drive_file(
     sleep_ms: int = RETRY_SLEEP_MS,
     max_attempts: int = MAX_DOWNLOAD_ATTEMPTS,
 ) -> tuple[bytes, str | None, str]:
-    return retry(
-        lambda attempt: _download_attempt(http, files_download_url(file_token), access_token, attempt),
-        max_attempts,
-        sleep_ms,
-        sleeper,
-    )
+    result = _download(http, files_download_url(file_token), access_token, sleeper, sleep_ms, max_attempts)
+    if len(result[0]) > MAX_UPLOAD_BYTES:
+        raise PermanentFailure(format_failure(413, "too_large"))
+    return result
 
 
 def create_export_task(http, access_token: str, file_token: str, doc_type: str) -> str:
@@ -481,6 +482,9 @@ def poll_export_task(
         status = int(getattr(response, "status_code", 0) or 0)
         body = _response_json(response)
         _require_grant(body)
+        if retryable_status(status):
+            sleep(sleep_ms)
+            continue
         if status < 200 or status >= 300:
             raise FeishuExportError("查询导出任务失败:fileToken: " + file_token + "  HTTP " + str(status))
         if body.get("code") not in (0, None):
@@ -507,24 +511,14 @@ def poll_export_task(
     raise FeishuExportError("导出任务超时，请稍后重试")
 
 
-def download_exported_file(http, access_token: str, exported_file_token: str) -> tuple[bytes, str | None, str]:
+def download_exported_file(http, access_token: str, exported_file_token: str, *, sleeper: Sleeper | None = None, sleep_ms: int = RETRY_SLEEP_MS) -> tuple[bytes, str | None, str]:
     try:
-        response = http.get(
-            export_file_download_url(exported_file_token),
-            headers={"Authorization": "Bearer " + access_token},
-            timeout=20,
-        )
-    except Exception as exc:
-        raise FeishuExportError("无法下载导出文件, exportedFileToken=" + exported_file_token) from exc
-    status = int(getattr(response, "status_code", 0) or 0)
-    if status < 200 or status >= 300:
-        _require_grant(_response_json(response))
-        raise FeishuExportError("无法下载导出文件, exportedFileToken=" + exported_file_token)
-    data = _response_bytes(response)
-    if len(data) > MAX_UPLOAD_BYTES:
+        result = _download(http, export_file_download_url(exported_file_token), access_token, sleeper, sleep_ms, MAX_DOWNLOAD_ATTEMPTS)
+    except PermanentFailure:
+        raise FeishuExportError("无法下载导出文件") from None
+    if len(result[0]) > MAX_UPLOAD_BYTES:
         raise ValueError("too_large")
-    headers = _response_headers(response)
-    return data, filename_from_content_disposition(headers.get("content-disposition")), safe_content_type(headers.get("content-type"))
+    return result
 
 
 def import_drive_material(
@@ -533,6 +527,7 @@ def import_drive_material(
     file_token: str,
     doc_type: str | None = None,
     *,
+    checkpoint: ExportCheckpoint | None = None,
     sleeper: Sleeper | None = None,
     sleep_ms: int = RETRY_SLEEP_MS,
     export_polls: int = EXPORT_POLL_ATTEMPTS,
@@ -543,10 +538,27 @@ def import_drive_material(
         raise ValueError("invalid_file_token")
     meta = get_file_meta(http, access_token, token, doc_type)
     plan = FetchPlan.for_doc_type(meta.doc_type)
+    if checkpoint and (meta.token != token or doc_type and doc_type != plan.doc_type or checkpoint.doc_type and checkpoint.doc_type != plan.doc_type):
+        raise ValueError("upload_request_conflict")
     if plan.downloads_drive_file():
         data, header_name, content_type = download_drive_file(http, access_token, meta.token, sleeper=sleeper, sleep_ms=sleep_ms)
     else:
-        ticket = create_export_task(http, access_token, meta.token, plan.doc_type)
+        if checkpoint and checkpoint.doc_type:
+            if not checkpoint.ticket:
+                raise FeishuExportError("尚未确认飞书导出任务的创建结果")
+            ticket = checkpoint.ticket
+        else:
+            # A lost creation response cannot be reconciled by submitting another export.
+            if checkpoint:
+                checkpoint.save(plan.doc_type, None)
+            try:
+                ticket = create_export_task(http, access_token, meta.token, plan.doc_type)
+            except FeishuGrantMissing:
+                if checkpoint:
+                    checkpoint.save(None, None)
+                raise
+            if checkpoint:
+                checkpoint.save(plan.doc_type, ticket)
         exported = poll_export_task(
             http,
             access_token,
@@ -556,9 +568,7 @@ def import_drive_material(
             sleep_ms=export_sleep_ms,
             max_attempts=export_polls,
         )
-        data, header_name, content_type = download_exported_file(http, access_token, exported)
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise ValueError("too_large")
+        data, header_name, content_type = download_exported_file(http, access_token, exported, sleeper=sleeper, sleep_ms=sleep_ms)
     filename = _choose_filename(header_name, meta.name, plan.doc_type, "drive_" + meta.token)
     return ImportedMaterial(data, filename, content_type, plan.doc_type, meta.token)
 

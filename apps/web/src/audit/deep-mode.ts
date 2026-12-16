@@ -2,10 +2,10 @@ import type {components} from '../generated/openapi.ts'
 
 type Task = components['schemas']['AuditTask']
 type DeepReview = components['schemas']['AuditDeepReview']
+type Check = components['schemas']['AuditClauseEvaluation']
 
 export const deepModeTitle = '深度模式'
 export const deepModeDescription = '规则范围与标准审核相同，另逐条复核每条结论，并核对同批文件之间是否一致，审核时长约增加 2 倍。'
-export const deepReviewDegraded = '深度复核未完成，已保留标准审核结果'
 const backgroundNote = '审核在后台进行，可关闭页面，完成后飞书通知你'
 
 /** Files the estimate counts: the confirmation scope when the server gave one, else the matched files. */
@@ -33,6 +33,13 @@ export function deepModeControl(task: Pick<Task, 'state' | 'round_id' | 'deep_mo
   return {disabled: busy, reason: null}
 }
 
-export function deepReviewNotice(review: DeepReview | null | undefined): string | null {
-  return review?.state === 'degraded' ? deepReviewDegraded : null
+export function interruptedReview(check: Check) {
+  const record = check.finding?.locator?.semantic?.deep_review
+  return Boolean(record?.interruption || record?.rejection === 'inspection_timeout' || record?.rejection === 'inspection_failed')
+}
+
+export function deepReviewNotice(review: DeepReview | null | undefined, checks: readonly Check[] = []): string | null {
+  if (review?.state !== 'degraded') return null
+  const unfinished = checks.flatMap((check, index) => interruptedReview(check) ? [index + 1] : [])
+  return unfinished.length ? `第 ${unfinished.join('、')} 条深度复核未完成，未核实部分保留标准审核结果` : '深度复核未完成，已保留标准审核结果'
 }

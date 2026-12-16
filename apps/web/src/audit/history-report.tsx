@@ -16,7 +16,7 @@ import {deepReviewNotice} from './deep-mode'
 
 export function HistoryReport({detail, adapter, sharingAdapter, onChange, onBack, onRead}: {detail: HistoryDetail; adapter: AuditReportAdapter; sharingAdapter: AuditSharingAdapter; onChange: (detail: HistoryDetail) => void; onBack: () => void; onRead: () => void}) {
   const entry = detail.entry
-  const notice = deepReviewNotice(detail.file.deep_review)
+  const notice = deepReviewNotice(detail.file.deep_review, detail.file.audit?.checks)
   const issue = frozenResultError(entry.reference.round_id, detail.file, detail.frozen_file_version_ids)
   const current = useRef(detail); current.current = detail
   const reference = historyReportReference(entry), report = detail.file.audit?.report

@@ -11,14 +11,14 @@ import json
 import ssl
 from contextlib import contextmanager
 from io import BytesIO
-from threading import Thread
+from threading import BoundedSemaphore, Thread
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from agent.execution.gateway import Gateway, Grants
 from agent.execution.guest_model import GatewayCallLog, ModelProtocolError
-from documents.ai import run_json
+from documents.ai import AIError, run_json
 from documents.model_access import ModelAccess, model_access_scope
 from documents.model_calls import CALL_HEADER, model_call_recorder
 from pydantic import SecretStr
@@ -62,13 +62,15 @@ class Log:
 
 
 @contextmanager
-def gateway(log, *, grants=None):
+def gateway(log, *, grants=None, occupied=False):
     access = ModelAccess(api_key=SecretStr(PROVIDER_KEY), model="text-m", base_url="https://text.example.test/v1", revision="a" * 64, reasoning_effort="medium")
     with patch("agent.execution.gateway.http.client.HTTPSConnection") as upstream:
         upstream.return_value.getresponse.side_effect = lambda: type("R", (), {"status": 200, "read1": BytesIO(json.dumps(REPLY).encode()).read1})()
         if grants is None:
             grants = Grants("unconfigured", require_binding=True)
         server = Gateway(("127.0.0.1", 0), grants, "https://unconfigured.invalid", lambda: "")
+        if occupied:
+            server.inference_slots = BoundedSemaphore(0)
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -82,11 +84,11 @@ def gateway(log, *, grants=None):
             server.server_close()
 
 
-def guest_call(base_url, token):
+def guest_call(base_url, token, *, timeout=10):
     """A checker's text call in the guest: the grant is its only credential, the gateway its only recorder."""
     grant = ModelAccess(api_key=SecretStr(token), model="text-m", base_url=base_url, source="grant", revision="r" * 64, reasoning_effort="low")
     with model_access_scope(lambda purpose: grant), model_call_recorder(GatewayCallLog(base_url, token)):
-        return run_json("rule_text_evidence", instructions="judge", prompt="原文片段", max_tokens=50, timeout=10)
+        return run_json("rule_text_evidence", instructions="judge", prompt="原文片段", max_tokens=50, timeout=timeout)
 
 
 def agent_request(base_url, token):
@@ -113,6 +115,22 @@ def test_direct_call_recovers_before_post_without_repeating_the_model_request():
     assert len(log.records) == 1
 
 
+def test_queued_call_and_missing_post_receipt_have_distinct_outcomes():
+    log = Log()
+    with gateway(log, occupied=True) as (base_url, token, upstream):
+        with pytest.raises(AIError, match="queue_timeout"):
+            guest_call(base_url, token, timeout=2)
+        upstream.assert_not_called()
+    with gateway(log) as (base_url, token, upstream):
+        upstream.return_value.getresponse.side_effect = http.client.RemoteDisconnected
+        with pytest.raises(AIError, match="receipt_unknown"):
+            guest_call(base_url, token)
+        upstream.return_value.request.assert_called_once()
+    [(record, _, _)] = log.records
+    assert record["code"] == "receipt_unknown"
+    assert {"queue_ms", "connect_ms", "write_ms"} <= record["gateway_ms"][0].keys()
+
+
 def test_each_model_call_is_recorded_once_without_key_or_grant():
     log = Log()
     with gateway(log) as (base_url, token, upstream):
@@ -131,6 +149,10 @@ def test_each_model_call_is_recorded_once_without_key_or_grant():
     assert sent["request"]["input"][0]["content"][1]["image_url"] == f"<image sha256:{digest}>"
     assert sent["request"]["store"] is False and sent["response"] == REPLY and sent["code"] == "ok"
     assert sent["identity"]["host"] == "text.example.test"
+    for call in (direct, sent):
+        (timings,) = call["gateway_ms"]
+        assert {"queue_ms", "connect_ms", "wait_headers_ms", "wait_body_ms", "read_ms"} <= timings.keys()
+        assert all(type(value) is int and value >= 0 for value in timings.values())
     # The call's name never leaves the gateway, and no record holds the provider key or the grant.
     assert all(set(call.args[3]) == {"Authorization", "Content-Type", "User-Agent", "X-Client-Request-Id"} for call in upstream.return_value.request.call_args_list)
     assert CALL_HEADER not in json.dumps([call.args[3] for call in upstream.return_value.request.call_args_list])

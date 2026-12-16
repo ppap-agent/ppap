@@ -89,6 +89,8 @@ def conclusion_line(package: dict) -> str:
     items, missing, checks = counts["fixes"] + counts["missing"], counts["missing"], counts["checks"]
     match package["conclusion"]:
         case "INCOMPLETE":
+            if package.get("execution") == "completed":
+                return "审核取证未完成，本轮不给整包结论。已证实的问题见问题简表，未完成的检查见待核对项。"
             return f"审核未完成，本轮不给整包结论，请重新提交。{len(package['missing']['no_result'])} 份送审文件没有取得结果，见「已送审但无法判断的文件」。"
         case "NG":
             return f"整包结论：不符合。需供应商整改 {items} 项" + (f"（含补交文件 {missing} 份）" if missing else "") + (f"，另有 {checks} 项待核对。" if checks else "。")
@@ -240,7 +242,7 @@ def check_cells(package: dict) -> list[tuple[str, ...]]:
 
 
 def counts_line(package: dict) -> str:
-    if package["conclusion"] == "INCOMPLETE":
+    if package["conclusion"] == "INCOMPLETE" and package.get("execution") != "completed":
         return "本轮审核未完成，没有问题简表和待核对项；请按第一章重新提交。"
     counts = package["counts"]
     missing = f"（含补交文件 {counts['missing']} 份）" if counts["missing"] else ""
@@ -291,7 +293,7 @@ def _files(package: dict) -> list:
 
 
 def _problems(package: dict) -> list:
-    if package["conclusion"] == "INCOMPLETE":
+    if package["conclusion"] == "INCOMPLETE" and package.get("execution") != "completed":
         return [f"<p>{text(counts_line(package))}</p>"]
     rows = [
         (text(level), breakable(name), text(clause), text(problem), _stacked(fixes), _stacked(asked), _stacked(who, width=0))
@@ -326,7 +328,7 @@ def _clause_table(detail: dict, clause: dict, said: dict[str, str]) -> Table:
 
 
 def _details(package: dict) -> list:
-    if package["conclusion"] == "INCOMPLETE":
+    if package["conclusion"] == "INCOMPLETE" and package.get("execution") != "completed":
         return ["<p>本轮审核未完成，没有问题明细。</p>"]
     blocks: list = []
     said: dict[str, str] = {}

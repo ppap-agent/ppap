@@ -12,7 +12,7 @@
 | 读取 | `audit.tools.form_fields` | `selected(observation, "选项", exactly_one=True)` | 保留原件可核实的勾选、是否满足数量要求和原始摘录，也可用 `presence`、`filled` 核对必需栏。 |
 | 读取 | `audit.tools.read` | `worksheets(ctx)` | 按原件顺序读取所有工作表，共用本条款的单元格依据。 |
 | 读取 | `audit.tools.read` | `with table_view(doc, layout) as (book, evidence, gap): ...` | 当前原件可读的工作簿、PDF 转换依据和读取限制。退出时释放本次打开的工作簿。 |
-| 读取 | `audit.tools.scan_transcription` | `path, manifest = readable_pdf(doc.path)` | PDF 的可读副本：扫描的表格页由视觉模型在两种分辨率下各转写一次、逐格比对后写成文字层，两次不一致的格写 `〔看不清〕`。`manifest` 列出转写页、各页看不清的格和失败页。没有扫描页、不是 PDF 或本次不允许调用模型时返回原件本身。`table_view` 已读副本；只认原页图形或签章的读取仍打开原件。 |
+| 读取 | `audit.tools.scan_transcription` | `path, manifest = readable_pdf(doc.path, version=doc.file_version_id)` | 有明确格线时按原页分区、合并格和固定格位读取。两种分辨率独立转写，逐格比对，不一致的格写 `〔看不清〕`。失败页可保留部分证据，核对时从原件重建网格。`table_view` 读取文字层副本，原页图形和签章仍读原件。 |
 | 读取 | `audit.tools.read` | `labelled_values(sheet, ("截止日期",), rows=rows, columns=cols)` | 给定范围内标签右侧或冒号后的值，并记录读过的单元格。 |
 | 读取 | `audit.tools.read` | `decimal_value("12.5%")` | `Decimal("0.125")`。布尔值、非数和无穷值返回 `None`。 |
 | 读取 | `audit.tools.read` | `blank(0)` | `False`。空值和纯空白文本返回 `True`。 |
@@ -23,7 +23,7 @@
 | 读取 | `audit.tools.read` | `evidence_source(doc.file_version_id, locator, value)` | 带文件版本、原件位置和摘录的一条依据。 |
 | 读取 | `audit.tools.read` | `retain_source(sources, receipt)` | 去重并保留每份被引原件的位置。超过预算时优先移除同一原件较早的位置。 |
 | 读取 | `audit.tools.text` | `read_facts(task, sources=rows, instructions=prompt, result=Reading)` | 用声明的 Pydantic 类型读取原文。只发送所需的原文范围，按调用方保存的行标识和完整原文核对返回的引用。 |
-| 读取 | `audit.tools.text` | `read_cells(task, cells, instructions=prompt)` | 仅用于互相独立的字段。宿主按角色和原文全文绑定每个字段，按 `CellState` 只接收该角色的状态。模型不能替换引文或提供判定。漏项和未知值不能用于确认事实。 |
+| 读取 | `audit.tools.text` | `read_cells(task, cells, instructions=prompt)` | 仅用于独立字段。按角色、全文和 `CellState` 类型合并等价读取，分批后逐位置回填。模型只能报告事实。宿主用 `ReadFailure` 区分未发起、排队过期、已发未明、超时、调用失败、无效响应和超长输入。技术中断不能证明原件缺项。 |
 | 目视 | `audit.tools.visual` | `observe(item, fields, operation="uaes_original_visual_facts")` | 字段值、无法辨识的字段、读取失败原因和实际查看的位置。只有明确的 `False` 才表示确认不存在。 |
 | 目视 | `audit.tools.visual` | `reading.state("issuer_seal")` | `present`、`absent`、`unreadable`、`unknown`。最后两项分别表示原件无法辨识和事实尚未核实。 |
 | 目视 | `audit.tools.visual` | `is_present(state, unreadable=False)` | 原件确认存在或缺失时返回真或假。条款用 `False` 或 `None` 指定看不清的处理方式。尚未读取始终返回 `None`。 |

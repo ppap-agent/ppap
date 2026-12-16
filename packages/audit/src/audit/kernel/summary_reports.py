@@ -23,7 +23,6 @@ from audit.checker_lib.li.proof_shard_b import (
     FIXTURE_CONCLUSION_MISSING,
     FIXTURE_DATE,
     FIXTURE_LIST_COLUMNS,
-    FIXTURE_REPORT_FIELDS,
     FIXTURE_RESPONSIBLE,
     TOOLING_HEADER_MAX_COL,
     TOOLING_HEADER_MAX_ROW,
@@ -33,7 +32,6 @@ from audit.checker_lib.li.proof_shard_b import (
     Dpvr,
     PicturesUnreadable,
     ToolingHeader,
-    _read_fact,
     _region_scope,
     _report_fact,
     _report_known,
@@ -61,11 +59,12 @@ from audit.checker_lib.li.proof_shard_b import phase_report as phase_report
 from audit.checker_lib.li.proof_shard_b import tooling_header_fields as tooling_header_fields
 from audit.checker_lib.li.proof_shard_b import tooling_photos as tooling_photos
 from audit.checker_lib.li.proof_shard_b import tooling_signatures as tooling_signatures
+from audit.checker_lib.report_headers import FIXTURE_REPORT_FIELDS
 from audit.clauses import PreparedProof
 from audit.contracts import EvidenceSource
 from audit.kernel.tooling import confirmation_rows
 from audit.models import ExcelCell, ExcelSheet, PdfPage
-from audit.proofs import AttachmentConclusion, ClauseProof, ClosedSearch, FixtureList, PointOutcome, ReadScope, SearchFacts, SearchHit, StructuralPrerequisite, UnreadGap
+from audit.proofs import AttachmentConclusion, ClauseProof, ClosedSearch, EachRow, FixtureList, NonEmptyExpect, PointOutcome, ReadScope, SearchFacts, SearchHit, StructuralPrerequisite, UnreadGap
 from audit.tools.audit_ir import NUMBERED_ROWS, MissingSlot, RawFact, Read, RowFilter, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
@@ -385,7 +384,7 @@ def _tooling_header_defect(
             f"header:{sheet.title}",
             f"模具验收报告须包含{'、'.join(f'“{role}”' for role in roles)}列",
             f"工作表“{sheet.title}”表头缺少{names}列",
-            (grid.source(header.row, 1),) + scope.searched_sources,
+            scope.searched_sources,
             quotes=quotes,
             scope=scope,
         )
@@ -415,22 +414,38 @@ def _missing_tooling_sheet(builder: Builder, prerequisite: StructuralPrerequisit
         block_matching_scope(builder.outcomes, builder.outcomes[-1:], prerequisite.sheet_clause_id)
 
 
-def tooling_items(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...], prerequisite: StructuralPrerequisite | None = None) -> SelectedRows:
+def tooling_items(carrier: CarrierWorkbook, rule: str, each: EachRow, prerequisite: StructuralPrerequisite | None = None) -> SelectedRows:
     builder = Builder(carrier, rule)
+    columns = each.columns
+    presence_only = each.predicate == NonEmptyExpect() and each.when is None
     entries: list[tuple[str, DetailRow]] = []
     sheets = tooling_sheets(carrier)
     if not sheets:
         _missing_tooling_sheet(builder, prerequisite)
     for sheet in sheets:
         grid = Cells(carrier, sheet)
-        header = _tooling_header_defect(builder, sheet, grid, tooling_header(grid), columns, (), prerequisite)
+        located = tooling_header(grid)
+        header = _tooling_header_defect(builder, sheet, grid, located, columns, (), prerequisite)
+        if not header and located and "工艺类型" in located.columns and carrier.scan_table(sheet):
+            header = located
         if not header:
             continue
-        rows = tooling_data_rows(header)
-        if not rows:
+        rows, stop = tooling_data_rows(header)
+        if stop:
+            col = header.columns["工艺类型"]
+            builder.gap(f"{sheet.title}!R{stop}", "工艺类型", "该行工艺类型未能读清，无法确定后续应查范围。", (grid.region(stop, col, stop, col),))
+        elif not rows:
             _no_process_rows(builder, sheet, grid, header, ())
         for item in rows:
-            facts = {role: _read_fact(grid, item.index, header.columns[role]) for role in columns}
+            facts: dict[str, RawFact[Any]] = {"工艺类型": item.process}
+            for role in columns:
+                if role == "工艺类型":
+                    continue
+                if role in header.columns:
+                    facts[role] = header.field(item.index, role, presence_only=presence_only)
+                else:
+                    site = carrier.translate_source(grid.region(header.row, 1, header.row, grid.max_col), unread=True)
+                    facts[role] = Unread(f"未定位{role}列", site)
             entries.append((f"{sheet.title}!R{item.index}", DetailRow(item.index, facts, {})))
     return SelectedRows(tuple(entries), tuple(builder.outcomes))
 

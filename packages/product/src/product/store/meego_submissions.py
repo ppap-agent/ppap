@@ -10,11 +10,13 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
+from time import monotonic
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from product import runtime_config
 from product.customers import CUSTOMERS, find, input_type
 from product.feishu_usage import audit_usage_points
 from product.files import FileVersion
@@ -36,8 +38,9 @@ from product.store.meego_writebacks import (
 
 KIND = "meego_submission"
 OUTPUT_KEYS = ("conclusion", "opinion", "checks", "feedback")
-# A submission still preparing after this long is ended: something it waits for is not coming.
+# Only time spent on preparation consumes its budget. Registration still uses the original submission time.
 PREPARATION_LIMIT = timedelta(hours=6)
+PREPARATION_LEASE = timedelta(minutes=10)
 # What a submission keeps of each file it read (``meego_submissions.materials``).
 MATERIAL_KEYS = ("field_key", "field_name", "uid", "name", "type_code", "reference")
 
@@ -565,8 +568,12 @@ def close_draft(conn, tenant_id: str, task_id: str) -> None:
     )
 
 
-def overdue(row: dict) -> bool:
-    return datetime.now(timezone.utc) - row["created_at"] > PREPARATION_LIMIT
+def _processing_seconds(claimed: dict) -> float:
+    return claimed.get("processing_seconds", 0) + (monotonic() - claimed["started"])
+
+
+def overdue(claimed: dict) -> bool:
+    return _processing_seconds(claimed) >= PREPARATION_LIMIT.total_seconds()
 
 
 # The preparing job ---------------------------------------------------------------
@@ -579,22 +586,25 @@ def claim(product, worker_ident: str) -> dict | None:
             f"""SELECT id, tenant_id, payload, attempt FROM engine.jobs WHERE kind = '{KIND}' AND status IN ('queued', 'leased')
                AND (lease_until IS NULL OR lease_until < now()) ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1""",
         ).fetchone()
-        if row is None:
+        if row is None or runtime_config.intake_paused(conn):
             return None
+        # Reserve one lease until release records the measured duration. A lost
+        # worker consumes at most its lease, never the time waiting for a successor.
+        reserved = row[2].get("processing_seconds", 0) + PREPARATION_LEASE.total_seconds()
         conn.execute(
-            """UPDATE engine.jobs SET status = 'leased', attempt = attempt + 1, lease_owner = %s, lease_until = now() + interval '10 minutes',
+            """UPDATE engine.jobs SET status = 'leased', attempt = attempt + 1, lease_owner = %s, lease_until = now() + %s, payload = payload || %s,
                result = '{"state":"preparing","reason":null}'::jsonb, updated_at = now() WHERE id = %s""",
-            (worker_ident, row[0]),
+            (worker_ident, PREPARATION_LEASE, Jsonb({"processing_seconds": reserved}), row[0]),
         )
-        return {"id": str(row[0]), "tenant_id": str(row[1]), "worker": worker_ident, "attempt": row[3] + 1, **row[2]}
+        return {"id": str(row[0]), "tenant_id": str(row[1]), "worker": worker_ident, "attempt": row[3] + 1, **row[2], "started": monotonic()}
 
 
 def note(product, claimed: dict, patch: dict) -> None:
     """Keep what a preparation decided on its job at once, while this worker holds it: taken up again, it decides the same."""
     with product._conn() as conn, conn.transaction():
         conn.execute(
-            f"UPDATE engine.jobs SET payload = payload || %s, updated_at = now() WHERE id = %s AND kind = '{KIND}' AND lease_owner = %s AND status = 'leased'",
-            (Jsonb(patch), claimed["id"], claimed["worker"]),
+            f"UPDATE engine.jobs SET payload = payload || %s, updated_at = now() WHERE id = %s AND kind = '{KIND}' AND lease_owner = %s AND attempt = %s AND status = 'leased'",
+            (Jsonb(patch), claimed["id"], claimed["worker"], claimed["attempt"]),
         )
     claimed.update(patch)
 
@@ -604,14 +614,15 @@ def release(product, claimed: dict, *, done: bool = False, delay: timedelta = ti
     with product._conn() as conn, conn.transaction():
         conn.execute(
             f"""UPDATE engine.jobs SET status = %s, lease_owner = NULL, lease_until = {"NULL" if done else "now() + %s"}, payload = payload || %s,
-               result = %s, updated_at = now() WHERE id = %s AND kind = '{KIND}' AND lease_owner = %s AND status = 'leased'""",
+               result = %s, updated_at = now() WHERE id = %s AND kind = '{KIND}' AND lease_owner = %s AND attempt = %s AND status = 'leased'""",
             (
                 "succeeded" if done else "queued",
                 *([] if done else [delay]),
-                Jsonb(payload or {}),
+                Jsonb({**(payload or {}), "processing_seconds": _processing_seconds(claimed)}),
                 Jsonb({"state": "done" if done else "preparing", "reason": None}),
                 claimed["id"],
                 claimed["worker"],
+                claimed["attempt"],
             ),
         )
 

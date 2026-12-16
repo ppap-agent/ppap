@@ -28,14 +28,16 @@ from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import DrawnDimension, dimension_text, read_dimension, shown_number, transcribe_field
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
-from audit.engine.rule_engine.context import unable
+from audit.engine.rule_engine import ReadAbort, RuleContext, Section, Sheet, Table
+from audit.engine.rule_engine.context import ResolvedColumn, unable
 from audit.models import ModelObservation, PdfCell, PdfPage
 from audit.proofs import RelationCriterion, UnreadGap, ValueComparison
 from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, original_name, related_files, version_of
 from audit.tools.compare import compact, part_number_in_excerpt, same_unique
 from audit.tools.part_consensus import has_batch_part_consensus
+from audit.tools.read import evidence_source
+from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, TranscribedPage, compare
 from audit.tools.text import read_facts
 from audit.tools.visual import VisualReading, read_visual_fields
 
@@ -58,7 +60,7 @@ _MARKS = "■☑✓√✔□☐"
 _UNCHECKED = "□☐"
 
 
-_COLUMNS = ("CP工序号", "CP特性编号", "CP产品特性", "CP过程特性", "CP特殊特性", "CP规格公差", "评价测量技术", "CP频率", "CP控制方法")
+_COLUMNS = ("CP工序号", "CP特性编号", "CP产品特性", "CP过程特性", "CP特殊特性", "CP规格公差", "评价测量技术", "CP频率", "CP控制方法", "CP设备工装")
 
 
 # U08:6 (customer ruling 2026-11-13): a race-track dimension is a dimension registered in the plan, not the word 跑道.
@@ -144,6 +146,8 @@ class PlanRow:
     candidates: tuple[str, ...] = ()
     # The operation number cell that owns the row ("10", or "1.物料检验" when it also names the operation).
     step: str = ""
+    # Physical rows needed to read a single label continued on the next original page.
+    operation_rows: tuple[int, ...] = ()
 
     def text(self, *names: str) -> str:
         return " ".join(self.cells.get(name, "") for name in names)
@@ -267,6 +271,24 @@ def _without_documents(text):
     return " ".join(_DOCUMENT_REFERENCE.sub(" ", text or "").split())
 
 
+class FlowFeature(NamedTuple):
+    name: str
+    specification: str
+
+
+def flow_features(text: str) -> tuple[FlowFeature, ...]:
+    """An explicit enumeration creates one operand per name. Keep ratios, units and ranges intact."""
+    value = _without_documents(text)
+    numbered = re.split(r"(?:^|\s+)\d+[.、](?!\d)", value)
+    if len(numbered) > 2 and not numbered[0]:
+        items = numbered[1:]
+    else:
+        items = re.split(r"[/／]", value)
+        if not all(re.match(r"\s*[一-鿿A-Za-z]*[一-鿿]{2}", item) for item in items):
+            items = [value]
+    return tuple(FlowFeature(item.strip(), _tolerance(item)) for item in items if item.strip())
+
+
 _OOXML = {
     "main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
     "rel": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -318,9 +340,9 @@ def anchored_pictures(path, title):
 # Only storage movements, not storage and picking alone, belong to both obligations.
 _STAGES = (
     ("出货", ("出货", "发货", "发运", "出荷", "交付", "delivery", "shipping", "outgoing")),
-    ("出入库", ("入库", "出库")),
+    ("出入库", ("入库", "出库", "warehousereceipt", "warehouseissue")),
     ("仓储或领用", ("仓", "库存", "储存", "存储", "存放", "领用", "领料", "发料", "storage", "stock", "warehouse")),
-    ("进料", ("进料", "来料", "收货", "原材料", "原料", "物料检验", "iqc", "incoming")),
+    ("进料", ("进料", "来料", "收货", "原材料", "原料", "物料检验", "iqc", "incoming", "receiving")),
 )
 
 
@@ -453,8 +475,11 @@ class OrderReading(Reading):
     facts: list[Order]
 
 
+AuditKind = Literal["type_test", "annual_material", "dimension_only_excluded", "other_annual", "other", "unknown"]
+
+
 class AuditItem(Statement):
-    kind: Literal["type_test", "annual_material", "dimension_only_excluded", "other_annual", "other", "unknown"]
+    kind: AuditKind
     name: str
     translation: str | None
 
@@ -495,9 +520,8 @@ def _read_rows(task, rows, instruction, model):
                 raise unable("不能把读取的事实对应到指定原行的完整文字。")
             i, k, _ = keys[f.source]
             output[i].append(f.model_copy(update={"source": k}))
-    except ReadAbort as exc:
-        if not exc.unread:
-            raise
+    except ReadAbort:
+        # A failed read is frozen with these rows. Continue checking independent native evidence.
         return [None] * len(rows)
     return [output[indices[tuple(row.items())]] for row in rows]
 
@@ -534,7 +558,8 @@ _ORDER_PROMPT = (
 
 _AUDIT_PROMPT = (
     "这是同一条产品审核项目及描述。分别摘每一项实际定义的型式试验(type_test)、年度材质检测(annual_material)、仅年度复核尺寸且明确排除型式试验和年度材质检测"
-    "(dimension_only_excluded)、另有年度确认但性质未定(other_annual)、其他事项(other)。否定或举例不是实际定义，不用相邻行补义。"
+    "(dimension_only_excluded)、另有年度确认但性质未定(other_annual)、其他事项(other)、性质有歧义(unknown)。"
+    "项目名称、检测手段或合格限值本身不能说明是型式试验。否定或举例不是实际定义，不用相邻行补义。"
     "有多个事项须分开列。name逐字抄本行标识该事项的完整项目名称，不用‘年度’‘试验’等上位词代替具体名称。若同一原行并列写出同一事项的另一语言名称，translation填该原文名称，否则null。quote须出自给出该性质或限定的字段。"
 )
 
@@ -673,8 +698,8 @@ FORMATS = frozenset({".docx", ".pdf", ".xls", ".xlsm", ".xlsx"})
 
 
 @contextmanager
-def read_plan(doc: Original, batch: GroupContextInput) -> Iterator[PlanFacts]:
-    with open_tables(doc, PLAN_LAYOUT, resources.PDF_SPECS, ("控制计划",)) as tables:
+def read_plan(doc: Original, batch: GroupContextInput, *, rows_only: bool = False) -> Iterator[PlanFacts]:
+    with open_tables(doc, PLAN_LAYOUT, resources.PDF_SPECS, ("控制计划",), rows_only=rows_only) as tables:
         read = PlanFacts(doc, batch, tables)
         try:
             yield read
@@ -694,6 +719,32 @@ class PlanTableSearch(NamedTuple):
     quote: str
     total: int
     regions: tuple[EvidenceSource, ...]
+
+
+def _scanned_plan_headings(page: TranscribedPage, op_col: int, labels: frozenset[str]) -> tuple[str, ...]:
+    """A missing column requires every physical leaf heading, including those outside the selected roles."""
+    if len(page.pair.grids) != 1:
+        return ()
+    (grid,) = page.pair.grids
+    ((_, first, rows),) = compare(*page.pair.readings)[0].tables
+    cells = (first, *rows)
+    names = {_key(label) for label in PLAN_LAYOUT.columns["工序名称"].aliases}
+    anchors = [(top, bottom) for top, left, bottom, right in grid.spans if left + 1 == right == op_col and _key(cells[top][left]) in names]
+    if len(anchors) != 1:
+        return ()
+    ((start, end),) = anchors
+    leaves = {}
+    for top, left, bottom, right in grid.spans:
+        if not start <= top < end:
+            continue
+        text = cells[top][left]
+        if any(_key(row[left]).rstrip(".") in labels for row in page.row_pair(top + 1)):
+            return ()
+        if bottom == end and right == left + 1 and text.strip() and text != UNREADABLE:
+            leaves[left] = text
+    if len(leaves) != len(grid.xs) - 1:
+        return ()
+    return tuple(leaves[col] for col in range(len(leaves)))
 
 
 class PlanFacts(TableRead):
@@ -719,6 +770,15 @@ class PlanFacts(TableRead):
     def missing_resource_heading(self, sheet, top: int, bottom: int, width: int, first_operation: int, op_col: int, labels: frozenset[str]) -> tuple[EvidenceSource, ...]:
         if self.doc.path.suffix.lower() != ".pdf":
             return self.window(sheet, top, 1, bottom, width)
+        version = self.doc.file_version_id
+        page = self.facts.page_of(sheet.ws, first_operation, op_col)
+        if page and (scan := self.facts.transcribed_page(version, page)):
+            headings = _scanned_plan_headings(scan, op_col, labels)
+            if not headings:
+                return ()
+            source = evidence_source(version, PdfPage(page=page), TRANSCRIBED + " | ".join(headings), visual=True)
+            self.facts.reads.include((source,))
+            return (source,)
         # The converted grid identifies the band. Only the original table can prove it has no such column.
         start = self.window(sheet, top, 1, top, 1)
         end = self.window(sheet, first_operation, op_col, first_operation, op_col)
@@ -737,7 +797,7 @@ class PlanFacts(TableRead):
             for col in range(1, table["cols"] + 1):
                 cell = reader.cell(row, col)
                 box = (cell.get("source") or {}).get("bbox")
-                if cell["state"] != "known" or not box or _cjk(str(cell["value"] or "")) in labels:
+                if cell["state"] != "known" or not box or _key(cell["value"]).rstrip(".") in labels:
                     return ()
                 boxes.append(box)
         left, upper, right, lower = zip(*boxes, strict=True)
@@ -804,28 +864,81 @@ class PlanFacts(TableRead):
             raise unable("未能在原件中找到控制计划工作表（工序名称/操作描述与评价/测量技术表头），检查程序未能读取，需人工复核。")
         return sheets
 
+    @staticmethod
+    def plan_columns(sheet: Sheet, section: Section) -> dict[str, ResolvedColumn]:
+        columns = section.columns("工序名称", optional=_COLUMNS)
+        heading = section.resolved.header_row
+        op = columns["工序名称"].header_col
+        merge = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, heading, op)
+        first = merge.min_row if merge else heading
+        start = max(col.data_start_row for col in columns.values())
+        heads = {(cell.row_index, cell.col_index): _fold(cell.value()) for cell in sheet.scan_non_empty(row_min=first, row_max=start - 1, col_min=1, col_max=sheet_extent(sheet)[1])}
+        aliases = {_fold(label): role for role in _COLUMNS for label in sheet.ctx.resource.columns[role].aliases}
+        for (row, col), text in heads.items():
+            role = resources.CHARACTERISTIC_HEADINGS.get(text)
+            # A horizontal ruling can split a single heading. Join only adjacent
+            # cells in that column, inside the heading band, to form a full alias.
+            if below := heads.get((row + 1, col)):
+                joined = aliases.get(text + below) or aliases.get(text + "/" + below)
+                if joined:
+                    role = joined
+            if role:
+                if role in columns and columns[role].header_col != col:
+                    raise unable(f"“{sheet.title}”有多列同名表头，需按原件核实。")
+                columns[role] = ResolvedColumn(role, col, start)
+        # The two "No." headings are distinguished by their immediate neighbours.
+        for role, neighbour in (("CP工序号", "工序名称"), ("CP特性编号", "CP产品特性")):
+            if role in columns or neighbour not in columns:
+                continue
+            col = columns[neighbour].header_col - 1
+            if col > 0 and any(_fold(sheet.cell(row, col).value()) in {"no.", "no"} for row in range(first, columns[neighbour].data_start_row)):
+                columns[role] = ResolvedColumn(role, col, columns[neighbour].data_start_row)
+        return columns
+
     def plan(self, ctx: RuleContext) -> list[PlanRow]:
         """Every characteristic row of the control plan; repeated page headers of a PDF are not rows."""
-        rows = []
+        rows: list[PlanRow] = []
         for sheet in self.plan_sheets(ctx):
             section = self.section(sheet, "控制计划区")
-            columns = section.columns("工序名称", optional=_COLUMNS)
+            columns = self.plan_columns(sheet, section)
+            controls = {columns[k].header_col for k in ("工序名称", "CP规格公差") if k in columns}
+            for role in ("CP产品特性", "CP过程特性"):
+                if role in columns and columns[role].header_col in controls:
+                    raise unable(f"“{sheet.title}”的特性栏与工序或规格栏未能区分，需按原件核实。")
             start = max(column.data_start_row for column in columns.values())
-            _rows, width = sheet_extent(sheet)
+            last_row, width = sheet_extent(sheet)
             header = [self._cells(sheet, row, width) for row in range(1, start)]
             kept, repeated = [], set()
+            seam = {}
+            op = columns["工序名称"].header_col
+            number = columns["CP工序号"].header_col if "CP工序号" in columns else None
+            printed = self.doc.path.suffix.lower() == ".pdf" and number is not None
+            titles = {col: compact(sheet.cell(section.resolved.header_row, col).value()) for col in (op, number) if col is not None}
             for row in section.rows_from(columns):
+                # A page footer spanning all columns has no separate operation or characteristic.
+                # A partial merge still has its own fields and must remain in the plan.
+                if row.row_index == last_row:
+                    footer = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, last_row, 1)
+                    if footer and footer.min_row == footer.max_row and footer.max_col == width:
+                        continue
                 cells = self._cells(sheet, row.row_index, width)
                 # A PDF page repeats the title block and column headings: each such row is one of the first page's.
                 if cells and any(cells <= block for block in header if block):
                     repeated.add(row.row_index)
+                elif printed and all(title and dict(cells).get(col, "").startswith(title) for col, title in titles.items()):
+                    # A page break can put the following step number and a repeated name fragment
+                    # in the bottoms of the heading cells. They are not another operation.
+                    repeated.add(row.row_index)
+                    if number is not None:
+                        seam[row.row_index] = (dict(cells)[number].removeprefix(titles[number]), dict(cells)[op].removeprefix(titles[op]))
                 else:
                     kept.append(row)
             if not kept:
                 continue
             span = range(kept[0].row_index, kept[-1].row_index + 1)
-            owners = operation_owners(sheet, columns["工序名称"].header_col, span, repeated)
-            steps = operation_owners(sheet, columns["CP工序号"].header_col, span, repeated) if "CP工序号" in columns else {}
+            owners = operation_owners(sheet, op, span, repeated)
+            steps = operation_owners(sheet, number, span, repeated) if number is not None else {}
+            first = len(rows)
             for row in kept:
                 names = owners.get(row.row_index, ())
                 values = {name: str(row.value(name) or "").strip() for name in columns if name != "工序名称"}
@@ -834,7 +947,42 @@ class PlanFacts(TableRead):
                 numbers = steps.get(row.row_index, ())
                 step = numbers[0] if len(numbers) == 1 else ""
                 rows.append(PlanRow(row.row_index, where, operation, values, sheet, {name: column.header_col for name, column in columns.items()}, between, step))
+            if printed:
+                self._join_operations(rows[first:], op, seam)
+        # The selected sheets are a subset of the original. A scanned table with
+        # an unresolved header can disappear before the row iterator even starts.
+        if self.doc.file_version_id in self.facts._transcribed:
+            manifest = self.facts._readable[self.doc.file_version_id][1]
+            tables = {page.page for page in manifest.transcribed if any(reading.tables for reading in page.pair.readings)}
+            covered = {self.facts.page_of(row.sheet.ws, row.row, row.columns["工序名称"]) for row in rows}
+            if omitted := tables - covered:
+                pages = "、".join(map(str, sorted(omitted)))
+                self.facts.limitation += f"第{pages}页扫描表格未能绑定控制计划行，无法确认核对范围完整。"
         return rows
+
+    def _join_operations(self, rows: list[PlanRow], op: int, seam: dict[int, tuple[str, str]]) -> None:
+        """Join an explicit parenthetical continuation only at a page boundary within one numbered operation."""
+        for i, right in enumerate(rows[1:], 1):
+            left = rows[i - 1]
+            if not left.operation or not left.step or not re.fullmatch(r"\([^)]+\)", _fold(right.operation)):
+                continue
+            page = self.facts.page_of(left.sheet.ws, left.row, op)
+            if not page or self.facts.page_of(right.sheet.ws, right.row, op) != page + 1:
+                continue
+            links = [r for r in seam if left.row < r < right.row]
+            if any(number and number != compact(left.step) or not compact(left.operation).endswith(fragment) for number, fragment in (seam[r] for r in links)):
+                continue
+            if (compact(right.step) or next((seam[r][0] for r in links if seam[r][0]), "")) != compact(left.step):
+                continue
+            start, end = i - 1, i + 1
+            while start and (rows[start - 1].step, rows[start - 1].operation) == (left.step, left.operation):
+                start -= 1
+            while end < len(rows) and (rows[end].step, rows[end].operation) == (right.step, right.operation):
+                end += 1
+            name = left.operation + right.operation
+            for row in rows[start:end]:
+                row.operation, row.step = name, left.step
+                row.operation_rows = (left.row, *links, right.row)
 
     @staticmethod
     def _cells(sheet: Sheet, row: int, width: int) -> frozenset[tuple[int, str]]:
@@ -857,7 +1005,8 @@ class PlanFacts(TableRead):
         """The row's place for a basis; its cells in `names` become this clause's evidence."""
         for name in names:
             if row.sheet is not None and name in row.columns:
-                self.cite(row.sheet, row.row, row.columns[name])
+                for r in row.operation_rows if name in ("工序名称", "CP工序号") and row.operation_rows else (row.row,):
+                    self.cite(row.sheet, r, row.columns[name])
         return row.where
 
     def graphic_in_blank(self, rows: list[PlanRow], name: str) -> str | None:
@@ -869,7 +1018,7 @@ class PlanFacts(TableRead):
 
     def plan_column(self, ctx: RuleContext, name: str) -> bool:
         """Whether every control plan sheet heads the column `name`."""
-        return all(ctx.optional_column(self.section(sheet, "控制计划区").resolved, name) is not None for sheet in self.plan_sheets(ctx))
+        return all(name in self.plan_columns(sheet, self.section(sheet, "控制计划区")) for sheet in self.plan_sheets(ctx))
 
     def header_texts(self, ctx: RuleContext) -> list[str]:
         """Heading cells around each control plan header row."""
@@ -1105,6 +1254,20 @@ class PlanFacts(TableRead):
             yield sheet, matching[0]
         if not found and not optional:
             raise unable(f"PGQP1中未能定位{names[0]}的表头，检查程序未能读取，需人工复核。")
+
+    def pg_process_rows(self, sheet: Sheet, section):
+        """A merged title repeated at a page boundary can cross the process-name column."""
+        name = "U08PGQP1工艺"
+        col = section.column(name).header_col
+        header = section.resolved.header_row
+        for row in section.rows(name, "U08PGQP1工艺描述"):
+            merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row.row_index, col)
+            if merged and merged.min_col < col and merged.min_row > header:
+                first = merged.min_row
+                page = self.facts.page_of(sheet.ws, first, col)
+                if page and self.facts.page_of(sheet.ws, first - 1, col) != page and any(compact(sheet.cell(r, col).value()) == compact(row.value(name)) for r in range(1, header)):
+                    continue
+            yield row
 
     def important(self, ctx, plan, *, opened=None):
         items = []

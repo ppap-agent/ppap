@@ -267,6 +267,8 @@ def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rul
             try:
                 result = _derive(plan, doc, batch, rule)
             except ReadAbort as exc:
+                if any(reading.failure for reading in run.text_readings) or any(reading.failure for reading in run.image_readings):
+                    return _with_observations(_read_gap(exc.message), run)
                 if exc.failed:
                     raise ClauseReadError(exc.message, None) from exc
                 # Stopping a read cannot establish that a supplier omitted a document.

@@ -213,6 +213,8 @@ def checker_response(
             semantic["diagnostic_schema_version"] = "2"
             if matched_result and matched_result.proof is not None and matched_result.proof.status == status:
                 proof = matched_result.proof
+                if gap := proof.execution_gap:
+                    coverage_row["execution_gap"] = gap
                 semantic["clause_proof"] = proof.model_dump(mode="json")
                 semantic["proof_points"] = [point.model_dump(mode="json") for point in proof.proof_points()]
             # Level and its override are report facts; the verdict is unchanged.

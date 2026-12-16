@@ -7,7 +7,7 @@ from copy import deepcopy
 from audit.contracts import reviewed_finding_reason
 from audit.models import public_locator
 from audit.proofs import ClauseProof
-from documents.diagnostic_actions import project_diagnostic_actions, resolve_diagnostic_dependencies
+from documents.diagnostic_actions import interrupted_review, project_diagnostic_actions, resolve_diagnostic_dependencies, unfinished_reviews
 from documents.location import location_label
 
 
@@ -18,6 +18,8 @@ def has_execution_error(execution: str, coverage: dict, findings: list[dict]) ->
     if any(finding.get("status") == "ERR" for finding in findings):
         return True
     for item in coverage.get("rule_items", []):
+        if isinstance(item, dict) and item.get("execution_gap"):
+            return True
         if isinstance(item, dict) and item.get("coverage") == "execution_error":
             resolved, finding, _notice = _clause_result({"coverage": coverage, "findings": findings}, str(item.get("file_version_id")), str(item.get("id")))
             if resolved and resolved.get("coverage") == "execution_error" and not finding:
@@ -134,6 +136,7 @@ def _check(round: dict, version_id: str, rule_id: str, rule: dict, file_failed: 
     finished = round["execution"] == "completed"
     coverage, original, notice = _clause_result(round, version_id, str(rule["id"])) if finished else (None, None, None)
     finding = deepcopy(original)
+    gap = (coverage or {}).get("execution_gap")
     if finding:
         finding["item_key"] = rule["id"]
     evidence, scope, evidence_notice = _evidence(round, finding, version_id, rule_id, str(rule["id"]))
@@ -154,10 +157,12 @@ def _check(round: dict, version_id: str, rule_id: str, rule: dict, file_failed: 
             messages.append(basis)
         messages = [message.rstrip("。") for message in dict.fromkeys(messages) if message and message not in suggestions]
         checker_notice = "；".join(messages) + "。" if messages else None
+    if interrupted_review(finding):
+        notice = _join_notices(notice, "本条深度补查未完成，未核实部分保留标准审核结果。")
     return {
         "rule_item": rule,
         "execution": "failed"
-        if finished and not finding and (file_failed or (coverage or {}).get("coverage") == "execution_error") or round["execution"] == "failed" or finding and finding["status"] == "ERR"
+        if gap or finished and not finding and (file_failed or (coverage or {}).get("coverage") == "execution_error") or round["execution"] == "failed" or finding and finding["status"] == "ERR"
         else "completed"
         if finished
         else round["execution"],
@@ -165,7 +170,7 @@ def _check(round: dict, version_id: str, rule_id: str, rule: dict, file_failed: 
         "finding": finding,
         "verification_scope": verification_scope if isinstance(verification_scope, str) else None,
         "scope": scope,
-        "scope_notice": _join_notices(notice, evidence_notice, scope_gap, checker_notice) or ((coverage or {}).get("reason") if not finding else None),
+        "scope_notice": _join_notices(f"审核未完成，{gap}。" if gap else None, notice, evidence_notice, scope_gap, checker_notice) or ((coverage or {}).get("reason") if not finding else None),
         "evidence": evidence,
         **({"review_item_key": original["item_key"] if original else f"coverage:{version_id}:{rule['id']}"} if original or coverage and coverage.get("coverage") != "executed" else {}),
         "review": deepcopy((original or coverage or {}).get("review")),
@@ -188,7 +193,7 @@ def _counts(checks: list[dict]) -> dict:
         if check["execution"] in {"queued", "running"}:
             continue
         finding = check["finding"]
-        if check["execution"] == "failed" or finding and finding["status"] == "ERR":
+        if _outcome(check, None) == "ERR":
             counts["error_count"] += 1
         elif check["coverage"] != "executed":
             counts["not_covered_count"] += 1
@@ -211,6 +216,8 @@ def _outcome(check: dict, confirmation: dict | None) -> str:
     finding = check["finding"] or {}
     if check["execution"] in {"queued", "running"}:
         return "running"
+    if finding.get("status") == "NG":
+        return "NG"
     if check["execution"] == "failed" or finding.get("status") == "ERR":
         return "ERR"
     if check["coverage"] != "executed":
@@ -289,7 +296,8 @@ def round_file_audits(round: dict, visible_file_ids: set[str], *, for_report: bo
     if for_report:
         for version, review in deep_reviews(round.get("coverage") or {}).items():
             if version in audits and review.get("state") == "degraded":
-                audits[version]["deep_review"] = {"state": "degraded"}
+                unfinished = unfinished_reviews(audits[version])
+                audits[version]["deep_review"] = {"state": "degraded", **({"unfinished": unfinished} if unfinished else {})}
     resolve_diagnostic_dependencies(check for audit in audits.values() for check in audit["checks"])
     return audits
 
@@ -297,7 +305,7 @@ def round_file_audits(round: dict, visible_file_ids: set[str], *, for_report: bo
 def _project_clause(check: dict, confirmation: dict | None, version_id: str, rule_id: str, visible: set[str], *, for_report: bool, full_round: bool) -> None:
     finding = check["finding"] or {}
     machine_status = finding.get("status")
-    if check["coverage"] != "executed" or machine_status != "UNABLE" and not (machine_status == "NG" and confirmation and confirmation.get("status") == "NG"):
+    if check["execution"] != "completed" or check["coverage"] != "executed" or machine_status != "UNABLE" and not (machine_status == "NG" and confirmation and confirmation.get("status") == "NG"):
         confirmation = None
     check["outcome"] = _outcome(check, confirmation)
     check["evidence"] = [source for source in check["evidence"] if source["file_version_id"] in visible]

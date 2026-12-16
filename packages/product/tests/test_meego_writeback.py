@@ -246,6 +246,21 @@ def test_a_round_that_did_not_run_to_its_end_writes_no_conclusion_and_asks_for_a
     assert Steps(host, ITEM, ROUND, "result", CONTRACT).text("admin", opinion.markdown, 2)["state"] == "unchanged"
 
 
+def test_interrupted_read_keeps_the_verified_opinion_through_late_open_and_conflicting_retries():
+    finding = {"item_key": "item", "status": "NG", "suggestions": "件号为空", "locator": {"file_version_id": "plan", "rule_item_id": "CP:1"}}
+    round = frozen_round(findings=[finding])
+    round["coverage"]["rule_items"] = [{"file_version_id": "plan", "id": "CP:1", "coverage": "executed", "item_key": "item", "execution_gap": "第二页读取超时"}]
+    opinion = opinion_of(round)
+    host = WorkItem()
+    receipts: dict = {}
+    run(result_steps(host, opinion, 2, lambda _: None), ["approver"], receipts, lambda _: None)
+    assert receipts["conclusion"]["state"] == "withheld"
+    assert "件号为空" in host.values["f_opinion"]
+    assert Steps(host, ITEM, ROUND, "open", CONTRACT).text("admin", open_text(2), 2)["state"] == "kept"
+    assert Steps(host, ITEM, ROUND, "result", CONTRACT).text("admin", opinion.markdown + "另一条意见", 2)["state"] == "unknown"
+    assert host.values["f_opinion"] == opinion.markdown
+
+
 def test_a_missing_delivery_field_cannot_be_replaced_by_a_field_with_the_same_name():
     host = WorkItem([dict(field, field_key="new") if field["field_key"] == "f_conclusion" else field for field in DEFINITIONS])
     receipts: dict = {}

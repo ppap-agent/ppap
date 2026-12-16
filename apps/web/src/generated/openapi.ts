@@ -2685,9 +2685,7 @@ export interface components {
         };
         /**
          * AuditDeepReview
-         * @description One target of a deep-mode round: every clause result was reviewed against the
-         *     originals ("completed"), or the review did not complete and the program results
-         *     stand unreviewed ("degraded"). Either way the file is billed 500.
+         * @description A degraded review retains verified corrections and the original verdicts for unfinished checks.
          */
         AuditDeepReview: {
             /**
@@ -3278,7 +3276,7 @@ export interface components {
         };
         /**
          * AuditResultCounts
-         * @description Terminal checks only: failed/ERR, uncovered, unknown, then verified PASS/NG.
+         * @description A proven NG counts once, even when another required observation failed.
          *
          *     Categories are exclusive; queued/running checks do not add counts.
          *     Older saved projections can omit the verified NA count.
@@ -4035,6 +4033,11 @@ export interface components {
              * @enum {string}
              */
             decision: "confirmed" | "corrected" | "amended" | "rejected";
+            /**
+             * Interruption
+             * @enum {string}
+             */
+            interruption?: "inspection_failed" | "inspection_timeout";
             /**
              * Program Status
              * @enum {string}

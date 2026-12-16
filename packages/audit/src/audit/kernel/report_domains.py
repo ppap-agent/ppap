@@ -102,7 +102,7 @@ def _rows(domain: Domain, each: ir.RowCriterion, book: tables.CarrierWorkbook, r
         case Domain.TEST_RESULTS | Domain.TEST_TYPES, ir.EachRow():
             return numbered_reports.selected_test_rows(book, rule, columns, numbered_reports.DPVR_SPEC, "N07:2" if domain is Domain.TEST_RESULTS else "N07:3")
         case Domain.TOOLING, ir.EachRow():
-            return (summary_reports if matrix else numbered_reports).tooling_items(book, rule, columns, prerequisite)
+            return summary_reports.tooling_items(book, rule, each, prerequisite) if matrix else numbered_reports.tooling_items(book, rule, columns, prerequisite)
         case Domain.RISKS, ir.RowDimensions():
             return risk_matrix.dimensions(book, rule, columns) if matrix else risk_register.dimensions(book, rule, each)
         case Domain.RISKS, ir.RowRating():

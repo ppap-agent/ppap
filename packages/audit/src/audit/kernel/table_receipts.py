@@ -136,6 +136,20 @@ def pending_outcomes(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ..
     return tuple(item for item in items if isinstance(item, (Violated, Undetermined))) or items
 
 
+def with_confirmed(proof: ClauseProof, points: Iterable[Met]) -> ClauseProof:
+    """Keep individually confirmed operands beside the open points of a table."""
+    confirmed = tuple(points)
+    if not confirmed:
+        return proof
+    return ClauseProof.from_points(
+        (*proof.outcomes, *confirmed),
+        proof.scope.searched_sources if proof.scope else (),
+        notes=proof.notes,
+        target_checks=proof.target_checks,
+        relation_checks=proof.relation_checks,
+    )
+
+
 def unread_point(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = ()) -> Undetermined:
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 

@@ -59,6 +59,26 @@ def header_roles(
         yield row, found
 
 
+def agreed_header_roles(
+    readings: Mapping[tuple[int, int], tuple[str, str]],
+    aliases: Mapping[str, Sequence[str]],
+    *,
+    normalize: Callable[[str], str] = compact,
+    exclude: Mapping[str, Sequence[str]] | None = None,
+) -> Iterator[tuple[int, int, tuple[str, ...]]]:
+    """Two readings of one physical slot may agree on its role without agreeing on its wording."""
+
+    def inventory(index: int) -> dict[tuple[int, int], tuple[str, ...]]:
+        cells = {position: pair[index] for position, pair in readings.items()}
+        matches = header_roles(cells, aliases, normalize=normalize, exclude=exclude)
+        return {(row, col): roles for row, columns in matches for col, roles in columns.items()}
+
+    left, right = inventory(0), inventory(1)
+    for (row, column), roles in left.items():
+        if roles == right.get((row, column)):
+            yield row, column, roles
+
+
 def header_rows(
     cells: Mapping[tuple[int, int], str],
     aliases: Mapping[str, Sequence[str]],

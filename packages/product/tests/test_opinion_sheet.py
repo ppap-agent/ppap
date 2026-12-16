@@ -225,13 +225,14 @@ def test_a_check_ppap_could_not_finish_is_for_the_sqe_and_a_round_that_did_not_r
     partial = frozen([target("plan", "控制计划", clauses)], [result("plan", "CP:1", "PASS"), result("plan", "CP:2", "ERR")])
     sheet = opinion(partial, [file_row("plan", "控制计划.xlsx", "控制计划")])
     # One check that did not finish in a round that ran to its end: never a pass, never the supplier's.
-    assert (sheet.conclusion, items(sheet)) == ("UNKNOWN", [])
+    assert (sheet.conclusion, items(sheet)) == ("INCOMPLETE", [])
     assert [(check.number, check.document, check.file, check.location, check.check) for check in sheet.sheet.checks] == [("1-S1", "控制计划", "控制计划.xlsx", "", "核对《控制计划》第 2 条")]
     assert sheet.checks_markdown.endswith("\n\n1-S1）控制计划（控制计划.xlsx）：核对《控制计划》第 2 条\n")
     assert sheet.counts["technical"] == 1
 
     with_ng = frozen([target("plan", "控制计划", clauses)], [result("plan", "CP:1", "NG", suggestions="件号为空"), result("plan", "CP:2", "ERR")])
-    assert opinion(with_ng, [file_row("plan", "控制计划.xlsx", "控制计划")]).conclusion == "NG"
+    interrupted = opinion(with_ng, [file_row("plan", "控制计划.xlsx", "控制计划")])
+    assert interrupted.conclusion == "INCOMPLETE" and interrupted.counts["supplier"] == 1
 
     # A round that did not run to its end has no conclusion and no items, whatever it found: the supplier submits again.
     for findings in ([], [result("plan", "CP:1", "NG", suggestions="件号为空")]):

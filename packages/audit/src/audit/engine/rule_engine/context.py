@@ -710,6 +710,7 @@ class RuleContext:
             max_col=section_spec.header_search_max_col,
             compact_match=section_spec.header_compact_match,
             require_unique=section_spec.require_unique_columns,
+            stop_headers=section_spec.column_stop_headers,
         )
         self._column_cache[cache_key] = resolved
         return resolved

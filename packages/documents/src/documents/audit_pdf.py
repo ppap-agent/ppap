@@ -240,6 +240,8 @@ def _cover(source: dict, checked_on: str) -> str:
 
 
 def deep_review_notice(review: dict | None) -> str:
+    if review and review.get("unfinished"):
+        return "深度补查未完成（" + "、".join(review["unfinished"]) + "），未核实部分保留标准审核结果"
     return "深度复核未完成，已保留标准审核结果" if review and review.get("state") == "degraded" else ""
 
 

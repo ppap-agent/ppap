@@ -1189,10 +1189,11 @@ def test_an_unavailable_audited_field_stops_partial_audits_without_charging(auth
         assert client.get(ITEM + "/summary", headers=supplier).json()["can_submit"]
 
 
-def test_a_submission_waits_while_the_back_office_pauses_intake_and_goes_on_after(auth_store_factory, monkeypatch):
+@pytest.mark.parametrize("paused", [False, True])
+def test_an_intake_queue_or_pause_does_not_consume_preparation_time(auth_store_factory, monkeypatch, paused):
     from product import runtime_config as rc
 
-    def paused(store, value: str) -> None:
+    def pause(store, value: str) -> None:
         with store._conn() as conn:
             found = rc.current(conn) or rc.import_environ(conn, {}, rc.encryption_key({}))
             rc.write(conn, found, {**found.values, rc.INTAKE_PAUSED: value}, found.secrets, author=("运营人员", "isolated-dev-a", "ou_alice"))
@@ -1200,16 +1201,66 @@ def test_a_submission_waits_while_the_back_office_pauses_intake_and_goes_on_afte
     with NativeSpace(auth_store_factory, monkeypatch) as space:
         supplier = space.enter(space.supplier_key)
         space.configure()
-        paused(space.seed, "true")
+        if paused:
+            pause(space.seed, "true")
         request_id = str(uuid.uuid4())
         assert space.submit(supplier, request_id).status_code == 202
-        # A pause can outlast the usual retry budget.
-        for _ in range(7):
-            assert space.next_preparation()
+        with space.seed._conn() as conn:
+            conn.execute("UPDATE product.meego_submissions SET created_at = now() - interval '7 hours' WHERE id = %s", (request_id,))
+        if paused:
+            # A pause can outlast both the six-hour preparation window and the retry budget.
+            for _ in range(7):
+                space.next_preparation()
+            assert not space.downloaded
+            pause(space.seed, "false")
         assert space.submission(request_id)[:2] == ("preparing", None)
-        paused(space.seed, "false")
         space.prepare()
         assert space.submission(request_id)[0] == "accepted"
+        assert space.charged()[0] == 1 and space.downloaded == [FILE_UID]
+
+
+@pytest.mark.parametrize(("change", "reason"), [("replacement", "meego_material_changed"), ("hidden", "audit_fields_unavailable")])
+def test_resuming_preparation_rechecks_the_source_before_reusing_a_receipt(auth_store_factory, monkeypatch, change, reason):
+    with NativeSpace(auth_store_factory, monkeypatch) as space:
+        space.configure()
+        request_id = str(uuid.uuid4())
+        assert space.submit(space.enter(space.supplier_key), request_id).status_code == 202
+        assert space.next_preparation() and space.preparing_jobs()
+        if change == "replacement":
+            space.host.files[0]["uid"] = "different-version"
+        else:
+            space.host.hidden[space.supplier_key] = {"field_files"}
+        # No worker result yet. The previous attachment list cannot authorize another step.
+        assert space.next_preparation()
+        assert space.submission(request_id) == ("blocked", reason, None)
+        assert space.charged() == (0, []) and space.downloaded == [FILE_UID]
+
+
+def test_preparation_time_accumulates_across_attempts_without_counting_queue_delays(auth_store_factory, monkeypatch):
+    from product.store import meego_submissions
+
+    with NativeSpace(auth_store_factory, monkeypatch) as space:
+        space.configure()
+        request_id = str(uuid.uuid4())
+        assert space.submit(space.enter(space.supplier_key), request_id).status_code == 202
+        clock = 0
+        original = meego_submissions.read_bound
+
+        def read(*args, **kwargs):
+            nonlocal clock
+            clock += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(meego_submissions, "PREPARATION_LIMIT", timedelta(seconds=3))
+        monkeypatch.setattr(meego_submissions, "monotonic", lambda: clock)
+        monkeypatch.setattr(meego_submissions, "read_bound", read)
+        for _ in range(2):
+            clock += 3600
+            assert space.next_preparation()
+            assert space.submission(request_id)[:2] == ("preparing", None)
+        assert space.next_preparation()
+        assert space.submission(request_id)[:2] == ("blocked", "preparation_timeout")
+        assert not space.next_preparation() and space.charged() == (0, [])
 
 
 def test_a_submission_whose_materials_changed_before_acceptance_is_not_accepted_and_charges_nothing(auth_store_factory, monkeypatch):

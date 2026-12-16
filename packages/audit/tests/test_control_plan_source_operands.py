@@ -126,6 +126,187 @@ def test_equipment_exception_covers_whole_operation(tmp_path, name, expected):
     assert cp.clause_1(p).status == expected
 
 
+@pytest.mark.parametrize(("name", "mark", "expected"), [("整备", "—", "UNABLE"), ("整备", "——", "UNABLE"), ("自动清洗", "——", "NG"), ("整备", "机组—2", "PASS")])
+def test_dash_length_cannot_establish_an_equipment_name(tmp_path, name, mark, expected):
+    p = plan(tmp_path, (OP, MEASURE, "设备/工装"), (name, "目检", mark))
+    assert cp.clause_1(p).status == expected
+
+
+def test_one_unread_machine_keeps_other_operation_coverage(tmp_path):
+    from audit.tools.scan_transcription import UNREADABLE
+
+    p = plan(tmp_path, (OP, MEASURE, "设备/工装"), ("清洗", "目检", "清洗机"), ("抛光", "目检", UNREADABLE), ("烘干", "目检", "烘箱"))
+    result = cp.clause_1(p)
+    assert result.status == "UNABLE"
+    assert (result.proof.scope.checked, result.proof.scope.total) == (2, 3)
+    assert any("抛光" in gap.reason for gap in result.proof.scope.unread)
+
+
+def test_repeated_number_headings_keep_operation_and_characteristic_separate(tmp_path):
+    p = plan(
+        tmp_path,
+        ("No.", "Process Name", "Machine For Mfg.", "No.", "Characteristics", "", "Methods"),
+        ("", "", "", "", "Product", "Process", "Evaluation Measurement Technique"),
+        ("10", "Cutting", "Saw", "1", "Length", "", "Gauge"),
+        ("", "", "", "2", "Width", "", "Gauge"),
+    )
+    with contextlib.closing(load_workbook(p)) as wb:
+        for merge in ("A1:A2", "B1:B2", "C1:C2", "D1:D2", "E1:F1", "A3:A4", "B3:B4", "C3:C4"):
+            wb.active.merge_cells(merge)
+        wb.save(p)
+        item = cp.clause_1(p)
+        assert item.status == "PASS" and item.proof.scope.total == 1
+        # A numbered operation with no characteristic cells is still due a resource.
+        wb.active.append(("20", "Washing"))
+        wb.save(p)
+        item = cp.clause_1(p)
+        assert item.status == "NG" and item.proof.scope.total == 2
+        assert "Washing" in defects(item.proof)[0].observation
+
+
+@pytest.mark.parametrize(("destination", "expected"), [("Deliver products to warehouse", "PASS"), ("Deliver products to next process", "NG"), ("", "UNABLE")])
+def test_shipment_and_stock_movements_need_the_delivery_destination(tmp_path, destination, expected):
+    p = plan(
+        tmp_path,
+        ("No.", "Process Name", "Machine For Mfg.", MEASURE, "规格/描述", "控制方法"),
+        ("1", "Incoming inspection", "", "Gauge", "Lot Number", ""),
+        ("2", "Delivery", "Deliver material to next process", "Gauge", "-", ""),
+        ("3", "Outgoing inspection (dimensions)", "", "Gauge", "20±0.1", ""),
+        ("4", "Delivery", destination, "Gauge", "Lot Number", "FIFO"),
+        ("5", "Storage", "", "Gauge", "-", "FIFO"),
+        ("6", "Shipping", "", "Gauge", "Lot Number", "FIFO"),
+    )
+    item = cp.clause_2(p)
+    assert item.status == expected, item.suggestions
+    assert [d.point_id for d in defects(item.proof)] == (["stage:出入库"] if expected == "NG" else [])
+
+
+@pytest.mark.parametrize(("span", "expected"), [("A5:D5", "PASS"), ("A5:B5", "NG")])
+def test_full_width_footer_is_not_another_shipping_row(tmp_path, span, expected):
+    p = plan(tmp_path, (OP, MEASURE, "规格/描述", "控制方法"), ("进料", "核查", "批号"), ("入库", "核查", "批号", "FIFO"), ("发运", "核查", "批号", "FIFO"), ("产品发运", "", "外观", "FIFO"))
+    with contextlib.closing(load_workbook(p)) as wb:
+        wb.active.merge_cells(span)
+        wb.save(p)
+    assert cp.clause_2(p).status == expected
+
+
+@pytest.mark.parametrize(("continuation", "tail", "expected"), [("to w", "arehouse", "PASS"), ("to", "warehouse", "UNABLE"), ("to w", "arehouse?", "UNABLE")])
+def test_split_destination_needs_one_complete_word_across_the_same_row(tmp_path, continuation, tail, expected):
+    p = plan(
+        tmp_path,
+        ("No.", "Process Name", "Machine For Mfg.", "No.", "Product", MEASURE, "规格/描述", "控制方法"),
+        ("1", "Incoming inspection", "", "", "", "Gauge", "Lot number", ""),
+        ("2", "Delivery", "Deliver finished products", continuation, tail, "Gauge", "Lot number", "FIFO"),
+        ("3", "Shipping", "", "", "", "Gauge", "Lot number", "FIFO"),
+    )
+    assert cp.clause_2(p).status == expected
+
+
+@pytest.mark.parametrize(("same_column", "expected"), [(True, "PASS"), (False, "UNABLE")])
+def test_split_specification_heading_only_binds_its_own_column(tmp_path, same_column, expected):
+    label = "Specification / Tolerance"
+    p = plan(
+        tmp_path,
+        (OP, MEASURE, "Product / Process", "", "控制方法", "产品特性", "特殊特性"),
+        ("", "", label if same_column else "", "" if same_column else label, "", "", ""),
+        ("进料", "量规", "批号", "", "", "", ""),
+        ("清洗", "量规", "12±0.1", "", "SPC", "厚度", "SC"),
+        ("出入库", "量规", "批号", "", "FIFO", "", ""),
+        ("发运", "量规", "批号", "", "FIFO", "", ""),
+    )
+    with contextlib.closing(load_workbook(p)) as wb:
+        for merge in ("A1:A2", "B1:B2"):
+            wb.active.merge_cells(merge)
+        wb.save(p)
+    assert cp.clause_2(p).status == expected
+    if same_column:
+        assert cp.clause_5(p).status == "PASS"
+
+
+@contextlib.contextmanager
+def scanned_plan(tmp_path, pairs, *, ruled=False):
+    import fitz
+    from audit.engine.runtime import bind_runtime
+    from audit.tools import scan_transcription as scan
+    from documents.conversion import convert_pdf_to_excel_auto
+
+    path, copy = tmp_path / "plan.pdf", tmp_path / "copy.pdf"
+    with fitz.open() as pdf:
+        for index, pair in pairs.items():
+            page = pdf.new_page(width=440, height=540)
+            with fitz.open() as original:
+                sheet = original.new_page(width=440, height=540)
+                if ruled and index == 1:
+                    for x in range(20, 421, 100):
+                        sheet.draw_line((x, 20), (x, 520))
+                    for y in range(20, 521, 50):
+                        sheet.draw_line((20, y), (420, y))
+                    for r, row in enumerate(pair.readings[0].tables[0].rows[:2]):
+                        for c, text in enumerate(row):
+                            sheet.insert_text((23 + c * 100, 46 + r * 50), text, fontname="china-s", fontsize=9)
+                elif pair.readings[0].title:
+                    sheet.insert_text((20, 40), pair.readings[0].title, fontname="china-s")
+                page.insert_image(page.rect, stream=sheet.get_pixmap(dpi=150).tobytes("png"))
+        pdf.save(path)
+    with fitz.open(path) as pdf:
+        if ruled:
+            grids = scan.ruled_grids(pdf[0], 0, scan._render(pdf, 0, 150, 0))
+            pairs[1] = scan.ScanPair(rotation=0, dpis=(150, 200), readings=pairs[1].readings, grids=grids)
+        manifest = scan._draw_scans(pdf, copy, pairs, {}, {})
+    with bind_runtime(SimpleNamespace(readable_pdf=lambda _: (str(copy), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto)):
+        yield path
+
+
+@pytest.mark.parametrize(
+    ("label", "diagram", "equipment", "expected"),
+    [
+        ("规格", "Process flow chart", "清洗机", "PASS"),
+        ("规格", "控制计划", "清洗机", "UNABLE"),
+        ("规格", "Process flow chart", "—", "NG"),
+        (None, "Process flow chart", "—", "UNABLE"),
+        ("生产资源", "Process flow chart", "—", "UNABLE"),
+    ],
+)
+def test_scanned_resources_need_all_leaf_headings_but_not_flowchart_nodes(tmp_path, label, diagram, equipment, expected):
+    from audit.tools.scan_transcription import ScanPair
+
+    def page(last):
+        blank = [""] * 4
+        rows = [[OP, MEASURE, "设备/工装", last], ["自动清洗", "量规", equipment, "Ra 0.1"], *[blank] * 9]
+        table = {"title": None, "columns": blank, "rows": rows}
+        return {"title": None, "header": [], "tables": [table]}
+
+    chart = {"title": diagram, "header": [{"label": "进料", "value": ""}], "tables": []}
+    pairs = {
+        1: ScanPair(rotation=0, dpis=(150, 200), readings=(page("规格"), page(label))),
+        2: ScanPair(rotation=0, dpis=(150, 200), readings=(chart, chart)),
+    }
+    with scanned_plan(tmp_path, pairs, ruled=True) as path:
+        item = cp.clause_1(path)
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        assert any(source.kind == "visual" and source.locator.page == 1 and "规格" in source.excerpt for source in defects(item.proof)[0].sources)
+
+
+@pytest.mark.parametrize("missing_carrier", [False, True])
+def test_unbound_scan_cannot_prove_a_missing_stage_but_a_read_carrier_is_checked(tmp_path, missing_carrier):
+    from audit.tools import scan_transcription as scan
+
+    pairs = {}
+    tables = [
+        ([OP, MEASURE, "规格/描述", "控制方法"], [["进料", "目检", "外观" if missing_carrier else "批次号", ""], ["出货", "目检", "批次号", "FIFO"]]),
+        (["编号", "操作"], [["2", "入库"]]),
+    ]
+    for i, (columns, rows) in enumerate(tables, 1):
+        reading = {"title": "控制计划", "header": [], "tables": [{"title": None, "columns": columns, "rows": rows}]}
+        pairs[i] = scan.ScanPair(rotation=0, dpis=(150, 200), readings=(reading, reading))
+    with scanned_plan(tmp_path, pairs) as path:
+        item = cp.clause_2(path)
+    assert item.status == ("NG" if missing_carrier else "UNABLE"), item.suggestions
+    assert [d.point_id.split(":")[0] for d in defects(item.proof)] == (["carrier"] if missing_carrier else [])
+    assert any(isinstance(p, Undetermined) and "第2页" in p.gap.reason for p in item.proof.outcomes)
+
+
 @pytest.mark.parametrize(("carrier", "expected"), [("炉号", "PASS"), ("外观合格", "NG")])
 def test_each_receiving_row_needs_own_carrier(tmp_path, carrier, expected):
     p = plan(tmp_path, (OP, MEASURE, "规格/描述", "控制方法"), ("进料", "", "批次号", ""), ("来料", "", carrier, ""), ("出库", "", "批号", "FIFO"), ("发运", "", "批号", "FIFO"))
@@ -606,6 +787,21 @@ def test_a_mark_in_a_flow_chart_only_applies_to_the_feature_in_its_lane(tmp_path
     assert marked in missing.requirement
 
 
+@pytest.mark.parametrize(("detail", "expected"), [("10.粗磨", "PASS"), ("10.精磨", "NG")])
+def test_full_width_process_group_title_does_not_replace_its_numbered_steps(tmp_path, grinding, detail, expected):
+    risk = book(tmp_path / "risk.xlsx", "PFMEA", [PART, ("过程功能要求", "级别", "失效模式"), ("联线加工与检验",), (detail, None, "超差")])
+    wb = load_workbook(risk)
+    wb.active.merge_cells("A3:C3")
+    wb.save(risk)
+    wb.close()
+    target = plan(tmp_path, PART, (OP, MEASURE), ("粗磨", "量规"))
+    item = cp.clause_7(target, grinding)
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        (point,) = defects(item.proof)
+        assert detail in point.requirement
+
+
 def test_first_page_with_wrapped_heading_may_be_the_only_match(tmp_path, grinding):
     header = ("工序名称\n／操作描述", MEASURE, "产品特性", "规格/描述", "特殊特性")
     page1 = PART, header, ("粗磨", "量规", "外径", "Φ10±0.1", "B")
@@ -614,6 +810,103 @@ def test_first_page_with_wrapped_heading_may_be_the_only_match(tmp_path, grindin
     for clause in (cp.clause_7, cp.clause_8):
         result = clause(p, grinding)
         assert result.status == "PASS", result.suggestions
+
+
+@pytest.mark.parametrize(("next_step", "expected"), [("42", "PASS"), ("43", "NG"), ("", "NG")])
+def test_continued_operation_needs_the_same_step_on_the_next_page(tmp_path, next_step, expected):
+    heading = ("零件/过程编号", OP, MEASURE, "产品特性", "规格/描述")
+    pages = [(PART, heading, ("42", "下料入库", "目视", "批次", "按批")), (PART, heading, (next_step, "（卷料）", "时钟", "时间", "24h"))]
+    target = _pdf_plan(tmp_path / "continuation.pdf", pages)
+    item = cp.clause_7(target, related(tmp_path, "下料入库（卷料）", []))
+    assert item.status == expected, item.suggestions
+    if expected == "PASS":
+        assert {s.locator.page for s in item.proof.cited_sources() if s.file_version_id == target.name} == {1, 2}
+
+
+@pytest.mark.parametrize(("written", "mark", "expected"), [("100nm", "Y", "PASS"), ("1000nm", "Y", "NG"), ("100nm", "X", "NG")])
+def test_compound_feature_keeps_every_named_limit_and_its_mark(tmp_path, grinding, written, mark, expected):
+    compound = "镀镍1-2μm 镀银30-100nm"
+    book(tmp_path / "flow.xlsx", "流程图", [PART, ("过程描述", "产品特性", "特殊特性"), ("表面处理", compound, "Y")])
+    p = plan(
+        tmp_path,
+        PART,
+        (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"),
+        ("粗磨", "量规", "外径", "Φ10±0.1", "B"),
+        ("表面处理", "测厚仪", "涂层", f"镀镍1-2μm\n镀银30-\n{written}.\n长度按图纸。", mark),
+    )
+    item = cp.clause_8(p, grinding)
+    assert item.status == expected, item.suggestions
+    if mark == "X":
+        (point,) = defects(item.proof)
+        assert point.rule_quote == plan_proofs.CP8_MARK_QUOTE
+
+
+@pytest.mark.parametrize(
+    ("operation", "pressure", "mark", "expected"),
+    [
+        ("成型", "5±1", "X", "PASS"),
+        ("成型", "", "", "NG"),
+        ("成型", "5±2", "X", "NG"),
+        ("成型", "5±1", "Y", "NG"),
+        ("冷却", "5±1", "X", "UNABLE"),
+    ],
+)
+def test_marked_parameters_match_individually_under_a_merged_operation(tmp_path, grinding, operation, pressure, mark, expected):
+    chart = book(tmp_path / "flow.xlsx", "流程图", [PART, ("过程描述", "过程特性", "特殊特性"), ("成型", "内径", None), ("", "温度（100±2）/\n压力（5±1）", "X")])
+    wb = load_workbook(chart)
+    wb.active.merge_cells("A3:A4")
+    wb.save(chart)
+    wb.close()
+    p = plan(
+        tmp_path,
+        PART,
+        (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"),
+        ("粗磨", "量规", "外径", "Φ10±0.1", "B"),
+        ("成型", "温度计", "温度", "100±2", "X"),
+        (operation, "压力计", "压力" if pressure else "内径", pressure, mark),
+    )
+    item = cp.clause_8(p, grinding)
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        (point,) = defects(item.proof)
+        assert any(s.file_version_id == chart.stem and s.locator.cell == "B4" for s in point.sources)
+        assert "温度" not in point.requirement
+        matched = [o for o in item.proof.outcomes if o.kind == "met" and o.point_id and "温度" in o.point_id]
+        assert len(matched) == 1
+        assert {s.file_version_id for s in matched[0].witnesses} == {chart.stem, p.name}
+
+
+def test_name_list_without_acceptance_values_keeps_each_pair_open(tmp_path, grinding):
+    book(tmp_path / "flow.xlsx", "流程图", [PART, ("过程描述", "过程特性", "特殊特性"), ("成型", "烘料温度/烘料时间", "X")])
+    p = plan(
+        tmp_path,
+        PART,
+        (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"),
+        ("粗磨", "量规", "外径", "Φ10±0.1", "B"),
+        ("成型", "测温仪", "烘料温度℃", "120±2℃", "X"),
+        ("成型", "时钟", "烘料时间 h", "4h", "X"),
+    )
+    item = cp.clause_8(p, grinding)
+    assert item.status == "UNABLE" and not defects(item.proof), item.suggestions
+    assert len(item.proof.proof_points()) == 2
+    assert all({s.file_version_id for s in gap.sources} == {"flow", p.name} for gap in item.proof.proof_points())
+
+
+def test_numbered_reference_and_sampling_instruction_have_separate_target_evidence(tmp_path, grinding):
+    book(tmp_path / "flow.xlsx", "流程图", [PART, ("过程描述", "产品特性", "特殊特性"), ("试验", "1. 安装尺寸：详见控制计划\n2. 水密性抽检", "X")])
+    p = plan(
+        tmp_path,
+        PART,
+        (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"),
+        ("粗磨", "量规", "外径", "Φ10±0.1", "B"),
+        ("试验", "量规", "安装尺寸", "10±0.1", "X"),
+        ("试验", "测试仪", "水密检测", "无泄漏", "X"),
+    )
+    item = cp.clause_8(p, grinding)
+    assert item.status == "UNABLE" and not defects(item.proof), item.suggestions
+    points = item.proof.proof_points()
+    assert len({point.point_id for point in points}) == 2
+    assert {s.locator.cell for point in points for s in point.sources if s.file_version_id == p.name and s.locator.cell.startswith("C")} == {"C4", "C5"}
 
 
 def test_a_pdf_picture_in_the_characteristic_column_prevents_proving_absence(tmp_path, grinding):
@@ -707,6 +1000,19 @@ def test_purchase_process_description_needs_its_own_analysis(tmp_path, same_row,
     assert item.status == expected, item.suggestions
     if same_row:
         assert {"B3", "C3", "D3"} <= cells_of(item)
+
+
+@pytest.mark.parametrize(("process", "expected"), [("抛光", "UNABLE"), ("热处理", "NG")])
+def test_purchase_process_abbreviation_requires_the_scope_of_work(tmp_path, process, expected):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性"), ("粗磨", "量规", "孔径"), ("面板抛光工位", "粗糙度仪", "表面粗糙度"))
+    group = related(tmp_path, "粗磨", [])
+    purchase(tmp_path, PART, ("Process/工艺", "Description/描述"), (process, f"{process}后核对粗糙度"))
+    item = cp.clause_7(p, group)
+    assert item.status == expected, item.suggestions
+    if expected == "UNABLE":
+        (gap,) = item.proof.proof_points()
+        assert {s.locator.cell for s in gap.sources if s.file_version_id == "notes"} == {"A3", "B3"}
+        assert any(s.file_version_id == p.name and s.locator.cell == "A4" for s in gap.sources)
 
 
 @pytest.mark.parametrize(("add_qualitative", "expected"), [(False, "PASS"), (True, "NG")])
@@ -815,6 +1121,8 @@ def test_annual_modifier_and_method_are_one_row_not_one_string(tmp_path, row_rea
         ("不要求每年进行光谱分析", "mention", "UNABLE"),
         ("不再每年进行光谱分析", "mention", "UNABLE"),
         ("每年校准光谱仪", "mention", "UNABLE"),
+        ("每年校准光谱仪", "test_period_annual", "UNABLE"),
+        ("不要求每年进行光谱分析", "test_period_annual", "UNABLE"),
     ],
 )
 def test_annual_period_uses_the_same_test_in_its_own_analysis_field(tmp_path, row_reader, role, cell, statement, reading, expected):
@@ -875,9 +1183,11 @@ def test_an_open_kind_decides_nothing_once_the_plan_covers_the_item(tmp_path, ro
     p = plan(tmp_path, PART, PLAN_TEST, ("年度IS样件认可", "CMM、第三方实验室", *named, "1次/每年", "全尺寸报告、第三方实验报告"))
     item = cp.clause_10(p, batch(E12=pg))
     assert sent == ["Roughness 粗糙度"]
-    expected = "PASS" if covered or kind == "other" else "NG" if kind == "type_test" else "UNABLE"
+    # Neither a claimed exemption nor a claimed type test can settle an annual item
+    # whose original only says what was measured and how often.
+    expected = "PASS" if covered else "UNABLE"
     assert item.status == expected, item.suggestions
-    if covered and kind in ("other_annual", "unknown"):
+    if covered:
         assert "类别未明确，控制计划同一行已列出并分析" in item.suggestions
 
 
@@ -903,8 +1213,61 @@ def test_product_audit_rows_settled_by_their_own_words_are_not_read(tmp_path, ro
     )
     p = plan(tmp_path, PART, PLAN_TEST, ("年度试验", "第三方实验室", "材料 盐雾", "材料三方检验 盐雾96h", "1次/年", "试验报告"))
     item = cp.clause_10(p, batch(E12=pg))
-    assert sent == ["X-ray", "材质", "型式试验"]
-    assert item.status == "PASS" and "「清洁度」" in item.suggestions, item.suggestions
+    assert sent == ["材质", "型式试验"]
+    # The stub mislabels the list of required tests as 'other'. It cannot erase that obligation.
+    assert item.status == "UNABLE" and "盐雾、振动" in item.suggestions and "「清洁度」" in item.suggestions, item.suggestions
+
+
+@pytest.mark.parametrize("name", ["工业射线检测", "超声探伤"])
+@pytest.mark.parametrize(
+    ("requirement", "named", "period", "expected"),
+    [
+        ("孔隙率不大于 10%", False, None, "NA"),
+        ("型式试验，孔隙率≤10%，每年", False, "每年", "NG"),
+        ("型式试验，孔隙率≤10%，每年", True, "每半年", "PASS"),
+        ("型式试验，孔隙率≤10%，每年", True, None, "NG"),
+        ("型式试验，孔隙率≤10%，每年", True, "每两年", "NG"),
+        ("型式试验，孔隙率≤10%，每年", True, "每批", "UNABLE"),
+    ],
+)
+def test_audit_scope_follows_the_definition_not_the_measurement_method(tmp_path, name, requirement, named, period, expected):
+    pg = purchase(tmp_path, *PG_AUDIT, (name, requirement))
+    p = plan(tmp_path, PART, PLAN_TEST, ("抽检", name, name if named else "内部质量", "孔隙率", period, "记录结果"))
+    item = cp.clause_10(p, batch(E12=pg))
+    assert item.status == expected, item.suggestions
+    if expected == "NG":
+        (point,) = defects(item.proof)
+        assert {"A4", "B4"} <= {s.locator.cell for s in point.sources if s.file_version_id == pg.stem}
+
+
+@pytest.mark.parametrize("statement", ["非型式试验", "例如型式试验", "未确定是否采用型式试验"])
+def test_a_quote_is_not_a_definition_of_an_audit_test(tmp_path, row_reader, statement):
+    row_reader(lambda _, fields: AuditItem(name=fields["项目"], source="内容", quote=fields["内容"], kind="type_test", translation=None))
+    pg = purchase(tmp_path, *PG_AUDIT, ("探伤", statement))
+    p = plan(tmp_path, PART, PLAN_TEST, ("抽检", "放大镜", "外观", "无裂纹", "每年", "记录结果"))
+    item = cp.clause_10(p, batch(E12=pg))
+    assert item.status in ("NA", "UNABLE") and not defects(item.proof), item.suggestions
+
+
+def test_named_audit_item_cannot_borrow_analysis_from_the_next_row(tmp_path):
+    pg = purchase(tmp_path, *PG_AUDIT, ("探伤", "型式试验，每年"))
+    p = plan(tmp_path, PART, PLAN_TEST, ("抽检", "", "探伤", "", "", ""), ("抽检", "探伤仪", "外观", "", "每年", "记录结果"))
+    item = cp.clause_10(p, batch(E12=pg))
+    assert item.status == "NG" and len(defects(item.proof)) == 1, item.suggestions
+
+
+@pytest.mark.parametrize("mention", ["探伤仪校准", "例如探伤", "取消探伤"])
+def test_related_term_is_not_execution_of_the_test(tmp_path, mention):
+    pg = purchase(tmp_path, *PG_AUDIT, ("探伤", "型式试验，每年"))
+    p = plan(tmp_path, PART, PLAN_TEST, ("抽检", "探伤仪", mention, "", "每年", "记录结果"))
+    item = cp.clause_10(p, batch(E12=pg))
+    assert item.status == "UNABLE" and not defects(item.proof), item.suggestions
+
+
+def test_annual_dimension_review_excludes_both_kinds(tmp_path):
+    pg = purchase(tmp_path, *PG_AUDIT, ("年度尺寸复核", "非型式试验，不含年度材质检测"))
+    p = plan(tmp_path, PART, PLAN_TEST, ("抽检", "探伤仪", "外观", "", "每年", "记录结果"))
+    assert cp.clause_10(p, batch(E12=pg)).status == "PASS"
 
 
 @pytest.mark.parametrize(("left", "timeout"), [(None, 90), (60, 55), (20, None)])
@@ -1347,14 +1710,22 @@ def test_an_unpaired_characteristic_does_not_hide_later_counterparts(tmp_path, m
     assert seen[0] == "flow" and len(set(seen)) >= 2
 
 
-def test_a_test_item_proved_absent_sends_no_frequency_to_the_reader(tmp_path, row_reader):
-    row_reader(lambda task, fields: pytest.fail(f"unexpected model read {task}"))
+@pytest.mark.parametrize("kind", ["test_period_annual", "unknown"])
+def test_a_missing_item_does_not_short_circuit_another_items_period(tmp_path, row_reader, kind):
+    def read(task, fields):
+        assert task == "cp_test_application"
+        return Application(name=fields["PG项目名"], kind=kind, source="CP控制方法", quote=fields["CP控制方法"])
+
+    row_reader(read)
     pg = purchase(tmp_path, *PG_AUDIT, ("盐雾", "型式试验 96h"), ("材料", "材料三方检验/年"))
-    p = plan(tmp_path, PART, PLAN_TEST, ("年度试验", "第三方实验室", "材料", "材料三方检验", "按订单约定", "试验报告"))
+    p = plan(tmp_path, PART, PLAN_TEST, ("年度试验", "第三方实验室", "材料", "材料三方检验", "按订单约定", "每年进行光谱分析"))
     item = cp.clause_10(p, batch(E12=pg))
     proof = item.proof
-    assert item.status == "NG" and not complete(proof), item.suggestions
+    assert item.status == "NG" and complete(proof) == (kind == "test_period_annual"), item.suggestions
     assert [point.point_id for point in defects(proof)] == ["product-test:0"]
+    if kind == "unknown":
+        (gap,) = [p for p in proof.proof_points() if isinstance(p, UnreadGap)]
+        assert {"B5", "F3"} <= {s.locator.cell for s in gap.sources}
 
 
 @pytest.mark.parametrize("header", [("零件号", "F01R20V040"), ("产品名称/描述", "F01R20V040磁性罩")])

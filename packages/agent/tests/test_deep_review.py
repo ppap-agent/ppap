@@ -2297,14 +2297,23 @@ def test_interrupted_survey_retains_only_verified_sheet_coverage(tmp_path, monke
     monkeypatch.setattr("audit.tools.survey.render_xlsx_pdf", render)
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **kw: {"statistics": first, "characteristic_rows": [], "unread": []})
     raw = review_targets(snapshot, sources, programs, initial["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60)
-    checked, _, decisions = merge_reviews(snapshot, initial, raw, OriginalReader(snapshot, sources, tmp_path, audit_at=now), criteria=_host_criteria(snapshot, programs, now))
+    checked, states, decisions = merge_reviews(snapshot, initial, raw, OriginalReader(snapshot, sources, tmp_path, audit_at=now), criteria=_host_criteria(snapshot, programs, now))
     decision = decisions["file-a", "PCE:3"]
+    assert states["file-a"] == {"state": "degraded", "reason": "deep_timeout"}
     proof = ClauseProof.model_validate(checked["findings"][0]["proof"])
     assert proof.status == "UNABLE"
     if first == "one_characteristic":
         assert decision["interruption"] == "inspection_timeout"
         assert [p.point_id for p in proof.proof_points()] == ["summary-sheet:Width"]
         assert proof.image_readings[0].frames[0].locator.sheet == "Length"
+        # Reject the first sheet's unlocated evidence without losing the second sheet's timeout.
+        raw["file-a"]["reviews"][0]["survey"][0]["frames"] = []
+        retained, states, decisions = merge_reviews(snapshot, initial, raw, OriginalReader(snapshot, sources, tmp_path, audit_at=now), criteria=_host_criteria(snapshot, programs, now))
+        assert retained["findings"] == initial["findings"]
+        rejected = decisions["file-a", "PCE:3"]
+        assert rejected["rejection"] == "invalid_proof"
+        assert states["file-a"] == {"state": "degraded", "reason": "deep_timeout"}
+        assert rejected["interruption"] == "inspection_timeout"
     else:
         assert decision["rejection"] == "inspection_timeout"
         assert checked["findings"] == initial["findings"]
@@ -2497,8 +2506,9 @@ def test_unreadable_discovery_preserves_a_sibling_correction(tmp_path, monkeypat
 
     monkeypatch.setattr(OriginalReader, "inspect", interrupt)
     raw = review_targets(snapshot, sources, programs, result["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60)
-    after, _, decisions = merge_reviews(snapshot, result, raw, reader, criteria=_host_criteria(snapshot, programs, now))
+    after, states, decisions = merge_reviews(snapshot, result, raw, reader, criteria=_host_criteria(snapshot, programs, now))
     final = {f["clause_id"]: f for f in after["findings"]}
+    assert states["file-a"] == {"state": "degraded", "reason": "deep_timeout"}
     assert decisions["file-a", "L04:3"]["rejection"] == "inspection_timeout"
     assert final["L04:3"] == prior["L04:3"]
     assert final["L04:1"]["status"] == "PASS"

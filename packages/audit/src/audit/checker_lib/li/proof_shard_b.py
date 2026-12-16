@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import struct
+from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,12 +17,12 @@ from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.checker_lib.report_headers import absent_header
+from audit.checker_lib.report_headers import FIXTURE_REPORT_FIELDS, absent_header
 from audit.clauses import UnreadableOriginal
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.evidence import native_pdf_cells
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange, FileSpan, PdfCell, PdfPage
+from audit.models import ExcelCell, ExcelRange, FileSpan, ModelObservation, PdfCell, PdfPage
 from audit.proofs import InSetExpect, ReadScope
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, serial_is_data
 from audit.tools.carrier_proofs import (
@@ -33,7 +34,8 @@ from audit.tools.carrier_proofs import (
 )
 from audit.tools.compare import FieldLabel, FollowingLine, compact, inline_field_value
 from audit.tools.layout_extractors import ColumnBindSpec
-from audit.tools.scan_transcription import UNREADABLE
+from audit.tools.scan_transcription import UNREADABLE, render_matrix
+from audit.tools.visual import transcribe
 
 
 def written(value: object) -> str:
@@ -166,15 +168,22 @@ def sheet_cells(carrier: CarrierWorkbook) -> list[Worksheet]:
 def pick_sheets(carrier: CarrierWorkbook, terms: Sequence[str], *, exclude: Sequence[str] = (), identity: Sequence[str] = (), rows: int = 30, cols: int = 20) -> list[Worksheet]:
     """Worksheets named for a document part (a guide sheet never counts); when no name fits, the ones whose header holds every identity text."""
     keys, banned = [compact(term) for term in terms], [compact(word) for word in exclude]
-    eligible = [sheet for sheet in sheet_cells(carrier) if not any(word in compact(sheet.title) for word in banned)]
-    named = [sheet for sheet in eligible if any(key in compact(sheet.title) for key in keys)]
-    if named or not identity:
-        return named
+    eligible = sheet_cells(carrier)
+    # PDF conversion can carry a preceding page's worksheet name onto an
+    # entirely different form. Only the printed header identifies that form.
+    if carrier.source_format != "pdf":
+        eligible = [sheet for sheet in eligible if not any(word in compact(sheet.title) for word in banned)]
+        named = [sheet for sheet in eligible if any(key in compact(sheet.title) for key in keys)]
+        if named or not identity:
+            return named
     wanted = [compact(item) for item in identity]
     found = []
     for sheet in eligible:
         grid = Cells(carrier, sheet)
-        head = "".join(compact(grid.text(row, col)) for row in range(1, min(grid.max_row, rows) + 1) for col in range(1, min(grid.max_col, cols) + 1))
+        labels = [compact(grid.text(r, c)) for r in range(1, min(grid.max_row, rows) + 1) for c in range(1, min(grid.max_col, cols) + 1)]
+        if carrier.source_format == "pdf" and any(key in label and word in label for label in labels for key in keys for word in banned):
+            continue
+        head = "".join(labels)
         if all(item in head for item in wanted):
             found.append(sheet)
     return found
@@ -189,19 +198,6 @@ FIXTURE_GUIDE = ("指南",)
 FIXTURE_LIST_IDENTITY = ("序号", "零件号", "检具号", "检具名称")
 
 FIXTURE_REPORT_IDENTITY = ("检具认可报告", "所附文件")
-
-FIXTURE_REPORT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("零件号", ("零件号",)),
-    ("零件名", ("零件名",)),
-    ("G.D&T图号", ("g.d&t图号",)),
-    ("产品图纸更改级别", ("产品图纸更改级别",)),
-    ("总成号", ("总成号",)),
-    ("年型", ("年型",)),
-    ("设计方", ("设计方",)),
-    ("制造方", ("制造方",)),
-    ("检具号", ("检具号",)),
-    ("三坐标检测机构", ("三坐标检测机构",)),
-)
 
 FIXTURE_RESPONSIBLE = ("检具认可负责人：verifiedbytpm", "检具认可负责人", "verifiedbytpm")
 
@@ -402,16 +398,14 @@ TOOLING_ROLES: dict[str, tuple[str, ...]] = {
     "实物确认": ("实物确认(有/无)", "实物确认"),
 }
 
-TOOLING_REQUIRED_FILLED = (
-    "一级分总成零件名称",
-    "分总成组件或分序模具名称",
-    "模具制造供应商",
-    "模具存放地点",
+_ASSESSMENTS = (
     "零件质量评估",
     "模具分供方及实物VS数据&标准验收",
     "模具量产性能评估",
     "模具维保评估",
 )
+
+TOOLING_REQUIRED_FILLED = ("一级分总成零件名称", "分总成组件或分序模具名称", "模具制造供应商", "模具存放地点", *_ASSESSMENTS)
 
 TOOLING_HEADER_BAND = 2
 
@@ -471,6 +465,25 @@ class ToolingHeader:
     def source(self, role: str) -> EvidenceSource:
         return self.grid.source(*self.cells[role])
 
+    def field(self, row: int, role: str, *, presence_only: bool) -> Read[bool] | Read[str] | Unread:
+        grid = self.grid
+        col = self.columns[role]
+        scan = grid.carrier.scan_table(grid.sheet)
+        if role in _ASSESSMENTS and scan:
+            last = grid.bounds(*self.cells[role])[3]
+            if last > col:
+                # The criterion names the whole group. One child alone cannot
+                # establish either complete absence or complete presence.
+                states = {None if grid.unread_reason(row, c) else grid.filled(row, c) for c in range(col, last + 1)}
+                if None in states or len(states) != 1:
+                    return Unread(f"{role}各子列的填写情况未能一致确认", grid.carrier.translate_source(grid.region(row, col, row, last), unread=True))
+        fact = _read_fact(grid, row, col)
+        if presence_only and scan and role not in _ASSESSMENTS and isinstance(fact, Unread):
+            r, c, _, end = grid.bounds(row, col)
+            if c == end and UNREADABLE in grid.text(r, c) and all(compact(line[c - 1]) not in ("", UNREADABLE) for line in scan.row_pair(r)):
+                return Read(True, grid.carrier.translate_source(grid.region(r, c, r, c)))
+        return fact
+
 
 def tooling_header(grid: Cells) -> ToolingHeader | None:
     """The header row (at least three of the four anchor columns) and, for each role, the nearest best-ranked header cell within two rows."""
@@ -490,6 +503,27 @@ def tooling_header(grid: Cells) -> ToolingHeader | None:
         candidate = (hits, score, -row)
         if best is None or candidate > best:
             best, header_row = candidate, row
+    if scan := grid.carrier.scan_table(grid.sheet):
+        # A compact bilingual heading can be lost when OCR disagrees about its English line.
+        # Use the first readings only to locate the band. Both enlarged views must name the same column.
+        bands = []
+        for r in range(1, last_row + 1):
+            headings = [text for row in scan.row_pair(r) for text in row if text]
+            matched = [role for role, labels in TOOLING_ROLES.items() if any(header_rank(text, labels) for text in headings)]
+            if "工艺类型" in matched and len(matched) >= TOOLING_HEADER_HIT:
+                bands.append(r)
+        if bands:
+            row = bands[0]
+            labels = scan.read_headings(grid.carrier.doc.path, grid.carrier.file_version_id, {r for r in (row - 1, row) if r > 0}, tuple(TOOLING_ROLES))
+            # A leaf under an assessment heading describes that group. It
+            # cannot supply a second top-level role elsewhere on the form.
+            groups = {pos: role for pos, role in labels.items() if pos[0] < row and role in _ASSESSMENTS and grid.bounds(*pos)[3] > pos[1]}
+            children = {c for pos in groups for c in range(pos[1], grid.bounds(*pos)[3] + 1)}
+            top = groups | {pos: role for pos, role in labels.items() if pos[0] == row and pos[1] not in children}
+            counts = Counter(top.values())
+            positions = {role: pos for pos, role in top.items() if counts[role] == 1}
+            if positions.get("工艺类型", (0, 0))[0] == row and len(positions) >= TOOLING_HEADER_HIT:
+                return ToolingHeader(grid, row, {role: c for role, (_, c) in positions.items()}, positions)
     if header_row is None:
         return None
     found: dict[str, tuple[int, int, int, int, int, int]] = {}
@@ -524,7 +558,7 @@ def tooling_sheets(carrier: CarrierWorkbook) -> list[Worksheet]:
 @dataclass(frozen=True)
 class ToolRow:
     index: int
-    process: str
+    process: Read[bool] | Read[str] | Unread
 
 
 def _is_blank_merged_subrow(grid: Cells, row: int, process_col: int) -> bool:
@@ -542,11 +576,12 @@ def _is_repeated_header(header: ToolingHeader, row: int) -> bool:
     return hits >= 2
 
 
-def tooling_data_rows(header: ToolingHeader) -> list[ToolRow]:
+def tooling_data_rows(header: ToolingHeader) -> tuple[list[ToolRow], int | None]:
     """Rows from the header down while the process type is written; a merged type covers its rows, a template prompt row is not checked."""
     grid = header.grid
     process_col = header.columns["工艺类型"]
     rows: list[ToolRow] = []
+    scan = grid.carrier.scan_table(grid.sheet)
     stops = [compact(marker) for marker in TOOLING_STOP]
     for row in range(header.row + 1, grid.max_row + 1):
         if any(any(stop in compact(grid.text(row, col)) for stop in stops) for col in range(1, grid.max_col + 1) if grid.anchor(row, col) == (row, col) and grid.filled(row, col)):
@@ -558,8 +593,15 @@ def tooling_data_rows(header: ToolingHeader) -> list[ToolRow]:
             continue
         if "请填写" in process or _is_blank_merged_subrow(grid, row, process_col):
             continue
-        rows.append(ToolRow(row, process))
-    return rows
+        if scan and UNREADABLE in process:
+            r, c = grid.anchor(row, process_col)
+            values = [compact(line[c - 1]) for line in scan.row_pair(r)]
+            if not all(value and not any(word in value for word in ("请填写", "工艺类型", "编制", UNREADABLE)) for value in values):
+                return rows, row
+            rows.append(ToolRow(row, Read(True, grid.carrier.translate_source(grid.region(r, c, r, c)))))
+        else:
+            rows.append(ToolRow(row, _read_fact(grid, row, process_col)))
+    return rows, None
 
 
 def _row_scope(grid: Cells, header: ToolingHeader, rows: Sequence[ToolRow]) -> ReadScope:
@@ -742,11 +784,83 @@ def _picture_area(carrier: CarrierWorkbook, sheet: Worksheet, label: EvidenceSou
     return PictureArea(label, image, error)
 
 
+class _PhotoColumn(ModelObservation):
+    photograph: bool | None
+
+
+class _SignatureMarks(ModelObservation):
+    editor: bool | None
+    reviewer: bool | None
+
+
+def _scanned_marks(grid: Cells, *, photo: bool) -> dict[str, PictureArea]:
+    """A raster page is neither a picture in the photo column nor a signature in either box."""
+    if not grid.carrier.scans.transcribed:
+        return {}
+    pages = grid.carrier.located_sources((grid.region(1, 1, grid.max_row, grid.max_col),))
+    if len(pages) != 1 or not isinstance(pages[0].locator, PdfPage):
+        return {}
+    site = pages[0]
+    number = pages[0].locator.page
+    scan = grid.carrier.scans.page(number)
+    if scan is None:
+        return {}
+    prompt = (
+        "定位实物照片列。该列标题下的数据区域是否有实物照片？表格线、底色、文字、扫描页本身均不是照片。"
+        if photo
+        else "分别定位编制(editor)、审核(reviewer)，只看各自标签右侧到下一个标签之前。分别是否有手写签名笔迹或签名图片？不得互借，印刷提示和其他栏签字不算。"
+    )
+    observations = []
+    table = grid.carrier.scan_table(grid.sheet)
+    box = None
+    if table is not None:
+        layout = table.pair.grids[0]
+        if photo:
+            header = tooling_header(grid)
+            if header and "实物照片" in header.cells:
+                r, c = header.cells["实物照片"]
+                box = layout.box((r - 1, c - 1, grid.max_row, c))
+        else:
+            rows = [r for r in range(1, grid.max_row + 1) if any("编制" in (v or "") for row in table.row_pair(r) for v in row)]
+            if len(rows) == 1:
+                r = rows[0]
+                # Include both signing boxes and the next printed boundary when visible.
+                ends = {c for row in table.row_pair(r) for c, value in enumerate(row, 1) if "批准" in (value or "")}
+                end = ends.pop() if len(ends) == 1 else grid.max_col
+                box = layout.box((r - 1, 0, r, end))
+    with fitz.open(grid.carrier.doc.path) as original:
+        page = original[number - 1]
+        for dpi in scan.pair.dpis:
+            matrix = render_matrix(page, dpi, scan.pair.rotation)
+            pixels = page.get_pixmap(matrix=matrix)
+            if box:
+                # The footprint belongs to the upright raster, including rotated scans.
+                factor = dpi / scan.pair.dpis[0]
+                rect = fitz.IRect(*(round(v * factor) for v in box))
+                rect += (pixels.x, pixels.y, pixels.x, pixels.y)
+                crop = fitz.Pixmap(pixels.colorspace, rect, False)
+                crop.copy(pixels, rect)
+                pixels = fitz.Pixmap(crop, crop.width * 2, crop.height * 2)
+            image = pixels.tobytes("png")
+            request = prompt + "只能确认完整可见的区域。无标签、被挡、模糊或位置不确定时给 null。"
+            if photo:
+                column = transcribe([image], request, _PhotoColumn, frames=(site,))
+                observations.append({"实物照片": column.photograph})
+            else:
+                marks = transcribe([image], request, _SignatureMarks, frames=(site,))
+                observations.append({"编制": marks.editor, "审核": marks.reviewer})
+    first, second = observations
+    return {role: PictureArea(site, site if seen and second[role] else None, None if seen is not None and seen == second[role] else f"原页上的{role}区域未能一致读清") for role, seen in first.items()}
+
+
 def tooling_photos(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, FormValue]:
     (role,) = roles
     areas: list[PictureArea | MissingSlot] = []
     for sheet in tooling_sheets(carrier):
         grid = Cells(carrier, sheet)
+        if scanned := _scanned_marks(grid, photo=True):
+            areas.append(scanned[role])
+            continue
         header = tooling_header(grid)
         if not header or role not in header.columns:
             areas.append(MissingSlot(_region_scope(grid, min(grid.max_row, TOOLING_HEADER_MAX_ROW), min(grid.max_col, TOOLING_HEADER_MAX_COL))))
@@ -772,6 +886,7 @@ def tooling_signatures(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict
         return dict.fromkeys(roles, MissingSlot(carrier.select_sheets()[1]))
     sheet = sheets[0]
     grid = Cells(carrier, sheet)
+    scanned = _scanned_marks(grid, photo=False)
     rows, cols = min(grid.max_row, 120), min(grid.max_col, 40)
     aliases = {"编制": ("编制Edit", "编制"), "审核": ("审核Check", "审核"), "批准": ("批准Approve", "批准")}
     labels = {role: cells[0] for role, names in aliases.items() if (cells := grid.labelled(names, rows=rows, cols=cols, lines=True))}
@@ -787,13 +902,13 @@ def tooling_signatures(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict
     result: dict[str, FormValue] = {}
     for role in roles:
         if role not in labels:
-            result[role] = MissingSlot(_region_scope(grid, rows, cols))
+            result[role] = SignatureBox(scanned[role], Unread(f"未能确认{role}的文字签名", scanned[role].label)) if role in scanned else MissingSlot(_region_scope(grid, rows, cols))
             continue
         row, col = labels[role]
         right = grid.bounds(row, col)[3]
         stop = min((c - 1 for r, c in labels.values() if r == row and c > right), default=right + 8)
         hits = [box for box in anchors if box[0] <= row <= box[2] and right < box[1] <= min(stop, right + 8)]
-        area = _picture_area(carrier, sheet, grid.source(row, col), hits, pages.get(role, ()), error)
+        area = scanned.get(role) or _picture_area(carrier, sheet, grid.source(row, col), hits, pages.get(role, ()), error)
         value = grid.inline_value(row, col, aliases[role])
         text = value or (_value_right_of(grid, (row, col), min(stop - right, 8), frozenset()) if stop > right and right < grid.max_col else None)
         result[role] = SignatureBox(area, text)

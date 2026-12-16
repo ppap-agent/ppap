@@ -22,12 +22,12 @@ from audit.engine.rule_engine import Cell, ReadAbort, RuleContext, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.evidence import native_pdf_cells
-from audit.models import PdfCell
+from audit.models import PdfCell, PdfPage
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, table_view
-from audit.tools.scan_transcription import TRANSCRIBED, Manifest, TranscribedPage, readable_pdf
+from audit.tools.scan_transcription import TRANSCRIBED, Manifest, TranscribedPage, compare, readable_pdf
 
 
 def sheet_extent(sheet: Sheet) -> tuple[int, int]:
@@ -89,6 +89,15 @@ def cited_cell(ctx: RuleContext, ws, row: int, column: int) -> tuple[dict, objec
     return {"kind": "xlsx_cell", "sheet": ws.title, "cell": ref(cell.row, cell.column)}, cell.value
 
 
+@dataclass(frozen=True, slots=True)
+class ScanSheet(Sheet):
+    """One physical table. The alternate readings can identify a role but never supply a disputed value."""
+
+    page: int
+    sites: dict[tuple[int, int], PdfPage]
+    alternatives: dict[tuple[int, int], tuple[str, str]]
+
+
 @dataclass
 class TableFacts:
     """Track original versions and page/cell addresses across the tables used by one clause."""
@@ -143,6 +152,45 @@ class TableFacts:
 
     def transcribed_page(self, version: str, page: int) -> TranscribedPage | None:
         return self._readable[version][1].page(page) if version in self._readable else None
+
+    def scan_sheets(self) -> tuple[ScanSheet, ...]:
+        """For fully ruled scans retain the original panel boundaries instead of stitching repeated headers."""
+        import fitz
+        from openpyxl import Workbook
+
+        doc = self.reads.doc
+        if doc.path.suffix.lower() != ".pdf":
+            return ()
+        manifest = self._copy_of(doc)[1]
+        if not manifest.transcribed or any(not p.pair.grids for p in manifest.transcribed):
+            return ()
+        result = []
+        with fitz.open(doc.path) as original:
+            if set(manifest.pages).union(p.page for p in manifest.failed) != set(range(1, len(original) + 1)):
+                return ()
+            book = Workbook()
+            book.remove(book.active)
+            self.scope.bind_workbook(book, doc.file_version_id)
+            for p in manifest.transcribed:
+                page = original[p.page - 1]
+                visible, _ = compare(*p.pair.readings)
+                for index, grid in enumerate(p.pair.grids):
+                    ws = book.create_sheet(f"第{p.page}页表{index + 1}")
+                    _, columns, body = visible.tables[index]
+                    for row in (columns, *body):
+                        ws.append(row)
+                    readings = [reading.tables[index] for reading in p.pair.readings]
+                    sites = p.cell_sites(page, grid)
+                    alternatives = {}
+                    for top, left, bottom, right in grid.spans:
+                        anchor = top + 1, left + 1
+                        if bottom > top + 1 or right > left + 1:
+                            ws.merge_cells(start_row=top + 1, start_column=left + 1, end_row=bottom, end_column=right)
+                        a, b = ((table.rows[top - 1] if top else table.columns)[left] for table in readings)
+                        if a and b:
+                            alternatives[anchor] = a, b
+                    result.append(ScanSheet(self.scope, ws, p.page, sites, alternatives))
+        return tuple(result)
 
     def _copy_cell(self, ws: Any, row: int, column: int) -> tuple[tuple[int, list[float]] | None, float]:
         """The cell's page and area in the PDF the workbook was converted from (the readable copy)."""
@@ -231,6 +279,15 @@ class TableFacts:
         version = self.scope.version_for_worksheet(ws)
         doc, _ = self.originals[version]
         locator, value = cited_cell(self.scope, ws, row, column)
+        if isinstance(sheet, ScanSheet):
+            merged = self.scope.ops.get_detailed_merge_info(ws, row, column)
+            anchor = (merged.min_row, merged.min_col) if merged else (row, column)
+            location = sheet.sites.get(anchor)
+            if location is None:
+                raise unable("不能确认扫描格在 PDF 原页的位置。")
+            source = evidence_source(version, location, value, visual=True)
+            self.reads.include((source,))
+            return source
         if doc.path.suffix.lower() == ".pdf":
             mapped, _tolerance = self._copy_cell(ws, row, column)
             if mapped is None:
@@ -266,13 +323,13 @@ class TableFacts:
 
 
 @contextmanager
-def open_tables(doc: Original, resource: RuleResource, layouts: tuple[PdfSpec, ...], names: tuple[str, ...] = ()) -> Iterator[TableFacts]:
+def open_tables(doc: Original, resource: RuleResource, layouts: tuple[PdfSpec, ...], names: tuple[str, ...] = (), *, rows_only: bool = False) -> Iterator[TableFacts]:
     """Use the first readable layout containing a requested sheet and keep the selected source open."""
     with ExitStack() as opened:
         facts = None
         try:
             for layout in layouts:
-                workbook, conversion, gap = opened.enter_context(table_view(doc, layout))
+                workbook, conversion, gap = opened.enter_context(table_view(doc, layout, rows_only))
                 if workbook is None and facts is None:
                     scope = RuleContext(None, None, resource, str(doc.path), file_version_id=doc.file_version_id)
                     facts = TableFacts(scope, OriginalReads(doc), gap or "原件未能读出表格。", conversion, {doc.file_version_id: (doc, layout)})

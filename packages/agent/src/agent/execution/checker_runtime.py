@@ -4,25 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import shutil
 import tempfile
-import time
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.rule_engine.contracts import Decision
-from audit.engine.runtime import bind_runtime
+from audit.engine.runtime import bind_runtime, model_request_time
 from documents.contracts import ConversionArtifact, FileRef
 from documents.conversion import convert_pdf_to_excel_auto
 from documents.excel import load_excel_workbook
+from documents.model_calls import model_call_scope
 
 if TYPE_CHECKING:
     from audit.tools.scan_transcription import Manifest
-
-logger = logging.getLogger(__name__)
 
 
 class CheckerRuntime:
@@ -32,8 +29,16 @@ class CheckerRuntime:
     callers explicitly enable tools inside the initiating user's model scope.
     """
 
-    def __init__(self, *, allow_model_tools: bool = False, vision_wait: Callable[[], AbstractContextManager[None]] = nullcontext, inference_slots: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        allow_model_tools: bool = False,
+        vision_wait: Callable[[], AbstractContextManager[None]] = nullcontext,
+        inference_slots: int | None = None,
+        on_read_estimate: Callable[[int], None] | None = None,
+    ) -> None:
         self.allow_model_tools = allow_model_tools
+        self.on_read_estimate = on_read_estimate
         self.inference_slots = inference_slots
         self._vision_wait = vision_wait
         self._cache: dict[Any, Any] = {}
@@ -41,8 +46,6 @@ class CheckerRuntime:
         self._closeables: list[Any] = []
         self._scan_files = ExitStack()
         self._scratch: Path | None = None
-        # Seconds spent preparing readable copies, which no clause or file time limit counts.
-        self.paused_seconds = 0.0
 
     def _once(self, key: Any, operation: Callable[[], Any]) -> Any:
         if key in self._failed:
@@ -84,7 +87,7 @@ class CheckerRuntime:
         key = ("ocr", current_ocr_observation(), tuple(hashlib.sha256(image).hexdigest() for image in images), prompt, json.dumps(response_schema, sort_keys=True))
 
         def request() -> dict[str, Any]:
-            with self._vision_wait():
+            with self._vision_wait(), model_request_time():
                 return request_ocr_visual_facts(images=images, prompt=prompt, response_schema=response_schema)
 
         return self._once(key, request)
@@ -92,10 +95,8 @@ class CheckerRuntime:
     def readable_pdf(self, path: str | Path) -> tuple[str, Manifest]:
         """The copy of a PDF whose scanned table pages the vision model transcribed, once per content in this run.
 
-        No model tools, not a PDF, or no page transcribed: the original itself. The transcription stops the
-        clause's clock; its seconds are added to `paused_seconds` for the file's own limit.
+        The original is returned if no page was transcribed. Standard preparation can span several bounded reads.
         """
-        from audit.engine.runtime import paused_clause_clock
         from audit.tools.scan_transcription import Manifest, transcribe_scanned_pages
 
         source = Path(path)
@@ -107,16 +108,8 @@ class CheckerRuntime:
             if self._scratch is None:
                 self._scratch = Path(tempfile.mkdtemp(prefix="ppap-readable-"))
             output = self._scratch / f"{digest}.pdf"
-            started = time.monotonic()
-            try:
-                with paused_clause_clock():
-                    manifest = transcribe_scanned_pages(source, output)
-            except Exception as exc:
-                # Without a copy the scanned pages stay unread, as before; the readers report them.
-                logger.warning("readable_pdf_failed %s", type(exc).__name__)
-                return None, Manifest()
-            finally:
-                self.paused_seconds += time.monotonic() - started
+            with model_request_time(), model_call_scope(scan_source=digest):
+                manifest = transcribe_scanned_pages(source, output)
             return (output if manifest.transcribed else None), manifest
 
         copy, manifest = self._once(("readable_pdf", digest), prepare)

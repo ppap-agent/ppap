@@ -230,13 +230,14 @@ def test_a_stream_only_model_answers_a_non_streaming_guest_request_only_with_a_c
             try:
                 client.request("POST", "/v1/responses", json.dumps({"input": "x", "model": "m"}), {"Authorization": "Bearer " + token})
                 response = client.getresponse()
-                assert response.status == 200 and response.getheader("Content-Type") == "application/json"
                 if terminal == "completed" and not remaining:
+                    assert response.status == 200 and response.getheader("Content-Type") == "application/json"
                     assert json.loads(response.read()) == completed
                 else:
-                    with pytest.raises(http.client.IncompleteRead):
-                        response.read()
-                    assert grants.usage(execution)["completed_requests"] == 0
+                    assert response.status == 502
+                    assert response.getheader("X-PPAP-Receipt") == ("unknown" if remaining else None)
+                    assert grants.usage(execution)["completed_requests"] == int(not remaining)
+                    assert grants.usage(execution)["input_tokens"] == (0 if remaining else 3)
                     upstream.return_value.request.assert_called_once()
                     return
             finally:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from functools import cache
 from math import prod
 from typing import Any
 
@@ -12,6 +13,7 @@ from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.fmea import (
     _DATE,
     _KNOWN,
+    Characteristic,
     Item,
     PdfStepItem,
     Rows,
@@ -39,7 +41,7 @@ from audit.checker_lib.uaes.tables import sheet_extent
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
-from audit.kernel.table_receipts import supply_defects, table_gap, table_met, table_proof
+from audit.kernel.table_receipts import supply_defects, table_gap, table_met, table_proof, with_confirmed
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, FileSpan, PdfCell, PdfPage, WordCell
 from audit.proofs import (
@@ -69,6 +71,7 @@ from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.batch import original_name, registered_counterparts
 from audit.tools.compare import contains_match, normalized_text_key, same_unique
 from audit.tools.relations import matching_rows
+from audit.tools.scan_transcription import UNREADABLE
 
 _SCORED = "均为 1～10 的整数且不得为空"
 _CAUSE_SCORES = "每一失效原因行的初始 S、O、D 三列均须有取值，空白或占位词均不通过"
@@ -141,6 +144,8 @@ def _absent_action(name: str, label: str | None, raw: object) -> str:
     text = "" if raw is None else str(raw).strip()
     if label is None:
         return f"没有{name}栏"
+    if raw == UNREADABLE:
+        return f"“{label}”栏两次识读均为无措施，标点或写法不一致"
     return f"“{label}”栏写的是“{text}”" if text else f"“{label}”栏空着"
 
 
@@ -149,11 +154,11 @@ def _risk_actions(labels: Mapping[str, str], combined: bool, present: Mapping[st
     their own names: a combined owner/date column is one column, a fact already written is not asked for again."""
     shown: list[str] = []
     asks: list[str] = []
-    if not present["建议措施"]:
+    if present.get("建议措施") is False:
         label = labels.get("建议措施")
         shown.append(_absent_action("建议措施", label, written["建议措施"]))
         asks.append(f"在“{label}”栏写明措施" if label else "写明建议措施")
-    missing = [name for name in ("责任人", "目标完成日期") if not present[name]]
+    missing = [name for name in ("责任人", "目标完成日期") if present.get(name) is False]
     if combined and missing:
         label, text = labels["责任人"], str(written["责任人"] or "").strip()
         lacking = "和".join(missing)
@@ -346,11 +351,9 @@ def _action_priority(s: int, o: int, d: int) -> str:
 
 
 def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
-    ctx = read.scope
     # A row may prove a numeric defect without successfully reading what its scoring describes.
-    items = read.items(ctx, allow_unresolved=(EFFECT, PREVENT, DETECT))
+    items, gaps = read.score_items()
     constraints = []
-    gaps: list[str] = []
     pending: list[Undetermined] = []
     low_detection: list[str] = []
     middle_occurrence: list[str] = []
@@ -359,16 +362,55 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
     score_proofs: list[ClauseProof] = []
     fully_scored = 0
 
+    @cache  # Rows in a merged cell share one physical reading.
+    def confirmed_cell(source: EvidenceSource | None) -> bool:
+        if source is None:
+            return False
+        if source.kind != "visual" or not isinstance(source.locator, PdfPage):
+            return True
+        scan = read.facts.transcribed_page(source.file_version_id, source.locator.page)
+        return not scan or not scan.pair.grids or scan.confirms_cell(read.doc.path, source)
+
+    def score_fact(source: EvidenceSource) -> Read[str] | Unread:
+        text = source.excerpt
+        if source.kind == "visual" and text == UNREADABLE:
+            return Unread("原件评分未读清", source)
+        if text.strip() and selection.bounds.evaluate(text) is False and not confirmed_cell(source):
+            return Unread("扫描评分与原格放大读数未能相互印证", source)
+        return Read(text, source)
+
     def check_score(source: EvidenceSource, label: str, where: str, quote: str) -> bool:
-        check = check_scalar(Read(source.excerpt, source), selection.bounds, point_id=f"{where}/score-{label}", field=f"初始{label}", rule_quote=quote)
+        check = check_scalar(score_fact(source), selection.bounds, point_id=f"{where}/score-{label}", field=f"初始{label}", rule_quote=quote)
         score_proofs.append(check)
         points.extend(outcome.defect for outcome in check.outcomes if isinstance(outcome, Violated))
+        pending.extend(outcome for outcome in check.outcomes if isinstance(outcome, Undetermined))
         return check.status == "PASS"
+
+    def unread(item: Item, role: str, col: int | None) -> None:
+        where = item.where()
+        pending.append(table_gap(f"{where}/{role}", role, f"{where}的{role}未读清。", (cell_site(read, item.sheet, item.row, col),)))
 
     def fail(kind: str, code: str, requirement: str, observation: str, *sources: EvidenceSource | None) -> None:
         points.append(_failed_at(read, code, _SCORE_RULES[kind], requirement, observation, *sources))
 
-    def check_actions(item: Item, extra: dict[str, int], why: str, roles: tuple[str, ...]) -> None:
+    def risk_cell(item: Item, col: int, expected: int | str | None = None) -> Any:
+        sheet = item.sheet
+        raw = read.raw(sheet, item.row, col)
+        if item.scan_layout:
+            span = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, item.row, col)
+            # One OCR number cannot be attributed to two independently scored
+            # rows when the dividing line of the result column was lost.
+            if span and any(role not in item.columns or read.anchored_here(sheet, row, item.columns[role]) for row in range(span.min_row + 1, span.max_row + 1) for role in selection.roles):
+                return UNREADABLE
+            # A partial glyph can contradict a correct product. Re-read the
+            # original operands without using the calculation as an OCR hint.
+            actual = read.integer(raw) if isinstance(expected, int) else _norm(raw).upper()
+            if expected is not None and raw != UNREADABLE and meaningful(raw) and actual != expected:
+                if not confirmed_cell(cell_site(read, sheet, item.row, col)) or not all(confirmed_cell(_record_site(read, item, role)) for role in selection.roles):
+                    return UNREADABLE
+        return raw
+
+    def check_actions(item: Item, extra: dict[str, int], why: str, *basis: EvidenceSource | None) -> None:
         sheet = item.sheet
         # A high-risk item requires all three facts in the same row. A combined owner/date column
         # must actually contain each; its mere non-emptiness cannot supply the absent fact.
@@ -380,11 +422,22 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
             "责任人": substantive(owner) and (not combined or bool(re.search(r"[一-鿿a-zA-Z]", _DATE.sub("", text)))),
             "目标完成日期": bool(_DATE.search(text)) if combined else substantive(date),
         }
+        absence: tuple[EvidenceSource, ...] = ()
+        if item.scan_layout:
+            for name, raw in zip(action_fields, (action, owner, date), strict=True):
+                if name == "建议措施" and raw == UNREADABLE:
+                    absence = read.agreed_absence(sheet, item.row, extra[name])
+                    if absence:
+                        present[name] = False
+                        continue
+                if name not in extra or raw == UNREADABLE:
+                    unread(item, name, extra.get(name))
+                    del present["目标完成日期" if name == "目标日期" else name]
         if not all(present.values()):
             for name in action_fields:
-                if name in extra:
+                if name in extra and not (absence and name == "建议措施"):
                     read.cite(sheet, item.row, extra[name])
-            header = read.section(sheet, "PFMEA失效区").resolved.header_row
+            header = item.scan_layout.header if item.scan_layout else read.section(sheet, "PFMEA失效区").resolved.header_row
             headings = {"建议措施": ("建议措施", "recommend"), "责任人": ("责任", "responsib"), "目标日期": ("完成日期", "targetcompletion", "targetdate")}
             labels = {name: _column_label(sheet, header, extra[name], headings[name], "责任人及目标完成日期" if combined and name != "建议措施" else name) for name in action_fields if name in extra}
             shown, needs = _risk_actions(labels, combined, present, {"建议措施": action, "责任人": owner, "目标完成日期": owner if combined else date})
@@ -393,8 +446,9 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
                 "risk-action",
                 needs,
                 f"{why}，属高风险项，{shown}",
-                *(_record_site(read, item, role) for role in roles),
-                *(cell_site(read, sheet, item.row, extra.get("目标日期" if name == "目标完成日期" else name)) for name, seen in present.items() if not seen),
+                *basis,
+                *absence,
+                *(cell_site(read, sheet, item.row, extra.get("目标日期" if name == "目标完成日期" else name)) for name, seen in present.items() if not seen and not (absence and name == "建议措施")),
             )
 
     columns_by_sheet: dict[str, dict[str, int]] = {}
@@ -403,16 +457,30 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
     action_fields = ("建议措施", "责任人", "目标日期")
     for item in items:
         sheet = item.sheet
-        if sheet.title not in columns_by_sheet:
-            columns_by_sheet[sheet.title] = read.header_columns(sheet)
-        extra = columns_by_sheet[sheet.title]
+        if item.scan_layout:
+            extra = item.scan_layout.actions
+            columns_by_sheet.setdefault(sheet.title, {}).update(extra)
+        else:
+            if sheet.title not in columns_by_sheet:
+                columns_by_sheet[sheet.title] = read.header_columns(sheet)
+            extra = columns_by_sheet[sheet.title]
         where = item.where()
         # 6. Each failure-cause row writes its own initial S, O and D; blank and placeholder are separate problems.
         cause_column = item.columns.get("失效起因")
         cause_row = cause_column is not None and read.anchored_here(sheet, item.row, cause_column) and meaningful(read.raw(sheet, item.row, cause_column))
+        if item.scan_layout and item.values.get("失效模式") == UNREADABLE:
+            unread(item, "失效模式", item.columns.get("失效模式"))
+        if item.scan_layout and item.values.get("失效起因") == UNREADABLE:
+            cause_row = False
+            unread(item, "失效起因", cause_column)
         scores: dict[str, int] = {}
         for name, letter in selection.roles.items():
+            if name not in item.columns:
+                continue
             column = item.columns[name]
+            if not read.score_slot(sheet, item.row, column):
+                unread(item, name, column)
+                continue
             raw = read.raw(sheet, item.row, column)
             value = item.values.get(name, "")
             if cause_row and (raw is None or not str(raw).strip()):
@@ -441,6 +509,9 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
                 continue
             if raw is not None and str(raw).strip():
                 if str(read.doc.path).lower().endswith(".pdf") and re.fullmatch(r"\d+(\s+\d+)+", value):
+                    if item.scan_layout:
+                        unread(item, name, column)
+                        continue
                     site = read.score_in_row(item, name, extra.get("RPN", extra.get("AP")))
                     if site is None:
                         gaps.append(f"{where}{letter}读出“{' '.join(value.split())}”，一格中有多个数字，未能确定本行评分")
@@ -465,14 +536,21 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
         if o is not None and 4 <= o <= 7 and PREVENT not in item.unresolved and written_absent(read, item, PREVENT):
             middle_occurrence.append(f"{where}O={o}")
         if s is not None and s >= 9:
-            check_actions(item, extra, f"S={s}", ("严重度",))
+            check_actions(item, extra, f"S={s}", _record_site(read, item, "严重度"))
         if s is None or o is None or d is None:
+            # An explicit high risk triggers the action obligation even when
+            # its arithmetic cannot be checked. Never infer a missing score.
+            if (s is None or s < 9) and ("RPN" in extra or "AP" in extra):
+                field = "RPN" if "RPN" in extra else "AP"
+                raw = risk_cell(item, extra[field])
+                if (field == "RPN" and (read.integer(raw) or 0) > 100) or (field == "AP" and _norm(raw) == "h"):
+                    check_actions(item, extra, f"原表{field}={str(raw).strip()}", read.facts.cite(sheet, item.row, extra[field]))
             continue
         fully_scored += 1
         initial = s, o, d
         # 5. Same failure mode and same controls, same scores.
         same_fields = ("失效模式", "失效起因", "预防控制", "探测控制")
-        if not item.unresolved.intersection(same_fields):
+        if not item.unresolved.intersection(same_fields) and (not item.scan_layout or all(item.values.get(name) not in (None, UNREADABLE) for name in same_fields)):
             condition = tuple(_norm(item.values.get(name, "")) for name in same_fields)
             if condition in by_condition and by_condition[condition][1] != initial:
                 first, earlier = by_condition[condition]
@@ -493,9 +571,11 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
         use_rpn, use_ap = "RPN" in extra, "AP" in extra and "RPN" not in extra
         ap = _action_priority(*initial) if use_ap else None
         if use_rpn:
-            raw = read.raw(sheet, item.row, extra["RPN"])
+            raw = risk_cell(item, extra["RPN"], risk_value)
             rpn = read.integer(raw) if meaningful(raw) else None
-            if rpn is None and read.uncomputed(sheet, item.row, extra["RPN"]):
+            if item.scan_layout and raw == UNREADABLE:
+                unread(item, "RPN", extra["RPN"])
+            elif rpn is None and read.uncomputed(sheet, item.row, extra["RPN"]):
                 gaps.append(f"{where}RPN是没有计算结果的公式")
             elif (rpn is None and cause_row) or (rpn is not None and rpn != risk_value):
                 read.cite(sheet, item.row, extra["RPN"])
@@ -507,11 +587,13 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
                     cell_site(read, sheet, item.row, extra["RPN"]),
                     *(_record_site(read, item, role) for role in selection.roles),
                 )
-        elif use_ap:
-            written = read.raw(sheet, item.row, extra["AP"])
+        elif ap is not None:
+            written = risk_cell(item, extra["AP"], ap)
             raw = _norm(written).upper()
             shown = "" if written is None else " ".join(str(written).split())
-            if raw != ap:
+            if item.scan_layout and written == UNREADABLE:
+                unread(item, "AP", extra["AP"])
+            elif raw != ap:
                 read.cite(sheet, item.row, extra["AP"])
                 fail(
                     "7",
@@ -524,15 +606,25 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
 
         if s < 9 and ((use_rpn and risk_value > 100) or ap == "H"):
             why = f"S×O×D={s}×{o}×{d}={risk_value}>100" if use_rpn else f"按S/O/D={s}/{o}/{d}查表AP=H"
-            check_actions(item, extra, why, tuple(selection.roles))
+            check_actions(item, extra, why, *(_record_site(read, item, role) for role in selection.roles))
         # Step 6 actions taken: complete revised scores, no higher risk, S' below S only on a design change.
         taken = read.raw(sheet, item.row, extra["采取的措施"]) if "采取的措施" in extra else None
+        if item.scan_layout and taken == UNREADABLE:
+            unread(item, "采取的措施", extra["采取的措施"])
+            continue
         if substantive(taken):
             revised = {}
             for name in ("S'", "O'", "D'"):
                 value = read.raw(sheet, item.row, extra[name]) if name in extra else None  # type: ignore[assignment]
+                if item.scan_layout and (name not in extra or value == UNREADABLE):
+                    unread(item, name, extra.get(name))
+                    continue
                 number = read.integer(value) if meaningful(value) else None
-                if number is None or not 1 <= number <= 10:
+                if number is None or not selection.bounds.accepts(str(number)):
+                    site = cell_site(read, sheet, item.row, extra.get(name))
+                    if site and isinstance(score_fact(site), Unread):
+                        unread(item, name, extra.get(name))
+                        continue
                     read.cite(sheet, item.row, extra.get(name, extra["采取的措施"]))
                     shown = "" if value is None else str(value).strip()
                     observed = (
@@ -544,7 +636,7 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
                         "已填采取的措施的行，改进后 S′、O′、D′ 都填 1～10 的整数",
                         observed,
                         cell_site(read, sheet, item.row, extra["采取的措施"]),
-                        cell_site(read, sheet, item.row, extra.get(name)),
+                        site,
                     )
                 else:
                     revised[name] = number
@@ -591,27 +683,38 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
     for title, columns in columns_by_sheet.items():
         if not {"AP", "RPN"}.intersection(columns):
             gaps.append(f"工作表“{title}”未定位用于核对风险值的RPN或AP列")
+    confirmed: list[Met] = []
     if constraints:
         lookup = read_categories(
             read,
             ((item, dict.fromkeys(field for field, *_ in conditions), any(field == DETECT and forbidden != {"absent"} for field, forbidden, *_ in conditions)) for item, conditions in constraints),
         )
+        verified = {check.point_id: outcome.witnesses[0] for proof in score_proofs for check in proof.target_checks for outcome in proof.outcomes if isinstance(outcome, Met)}
         for item, conditions in constraints:
+            ratings = {name: source for name, letter in selection.roles.items() if (source := verified.get(f"{item.where()}/score-{letter}")) is not None}
             for field in dict.fromkeys((*sorted(item.unresolved), *(field for field, *_ in conditions))):
                 description = lookup(item, field)
                 if isinstance(description, Unread):
                     pending.append(table_gap(f"{item.where()}/{field}", field, f"{item.where()}的{field}{description.reason}。", (description.source,)))
                     continue
                 quote = description.source.excerpt.strip()
-                for role, forbidden, explanation, target, scores in conditions:
-                    if role == field and description.raw in forbidden:
+                applicable = [condition for condition in conditions if condition[0] == field]
+                names = dict.fromkeys(name for *_, operands in applicable for name in operands)
+                point_id = f"{item.where()}/{field}"
+                if not names or not all(name in ratings for name in names):
+                    pending.append(table_gap(point_id, field, f"{item.where()}的{field}未能定位对应原件评分。", (description.source,)))
+                elif all(description.raw not in forbidden for _, forbidden, *_ in applicable):
+                    confirmed.append(Met(point_id=point_id, witnesses=(description.source, *(ratings[name] for name in names))))
+                    continue
+                for _, forbidden, explanation, target, operands in applicable:
+                    if description.raw in forbidden and all(name in ratings for name in operands):
                         fail(
                             {EFFECT: "2", PREVENT: "3", DETECT: "4"}[field],
                             f"description-{field}-{'-'.join(sorted(forbidden))}",
                             target,
                             f"{field}写的是“{quote}”，{explanation}" if quote else f"{field}空着，{explanation}",
                             description.source,
-                            *(_record_site(read, item, score) for score in scores),
+                            *(ratings[name] for name in operands),
                         )
     # Each sheet is checked by the column it has: RPN where present, otherwise AP.
     basis = "、".join(
@@ -633,7 +736,7 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
         reminders += f"提醒：{'、'.join(middle_occurrence[:3])}{f'等{len(middle_occurrence)}处' if len(middle_occurrence) > 3 else ''}的预防控制格空着或写“无”，无预防控制时O应为高值。"
     if low_detection:
         reminders += f"提醒：{'、'.join(low_detection[:3])}{f'等{len(low_detection)}处' if len(low_detection) > 3 else ''}的D低于3，请复核探测度评分。"
-    if points:
+    if points or any(item.scan_layout for item in items):
         if fully_scored < len(items):
             gaps.append("S/O/D 未齐或无效的行未核对需三项评分的风险值及评分一致性。")
         if untaken:
@@ -646,7 +749,8 @@ def compare_row_values(read: Rows, selection: RiskScores) -> ClauseProof:
     )
     proof = _proof(read, defects=points, gaps=gaps, pending=pending, summary=summary, notes=(reminders,))
     witnesses = tuple(outcome for item in score_proofs for outcome in item.outcomes if isinstance(outcome, Met))
-    return proof.model_copy(update={"target_checks": tuple(check for item in score_proofs for check in item.target_checks), "outcomes": (*proof.outcomes, *witnesses)})
+    proof = with_confirmed(proof, (*witnesses, *confirmed))
+    return proof.model_copy(update={"target_checks": tuple(check for item in score_proofs for check in item.target_checks)})
 
 
 def cover_by_identity_and_keys(read: Rows, selection: FeatureLists) -> ClauseProof:
@@ -705,7 +809,10 @@ def _list_comparison(read: Rows, selection: FeatureLists, items: list[Item]) -> 
     points: list[ScopeDefect] = []
     pending: list[str] = []
     notes: list[str] = []
-    for label, number, name, spec, mark, cell, operation, row_operation in data:
+    for entry in data:
+        label, number, name, spec, mark = entry.label, entry.row, entry.name, entry.spec, entry.mark
+        cell = name.cell
+        operation = entry.operation if entry.role == "process" else ""
         local = legends.get(id(cell[0].ws), {})
         if resolved_class(mark, local) is None:
             other_codes = unknown_marks(mark) or [mark]
@@ -734,21 +841,19 @@ def _list_comparison(read: Rows, selection: FeatureLists, items: list[Item]) -> 
             else:
                 pending.append(f"{where}缺少足以唯一核对的过程特性依据")
         elif not name and not spec:
-            visual_input.append((label, number, name, spec, mark, {"mark": cell, "name": cell}))
+            visual_input.append(entry)
         else:
-            rows.append((f"{label}第{number}行", name, spec, mark, cell, row_operation))
-    compare_columns(read, rows, items, points, notes, pending, strict_keys=True, legends=legends, named=len(lists) > 1)
+            rows.append(entry)
     drawings: list[Any] = []
     if visual_input:
         not_placed, drawings = read.with_drawn_rows(visual_input)
-        placed = [(f"{label}第{number}行", name, spec, mark, cells["mark"], "") for label, number, name, spec, mark, cells in not_placed]
-        rows.extend(placed)
-        compare_columns(read, placed, items, points, notes, pending, strict_keys=True, legends=legends, named=len(lists) > 1)
+        rows.extend(not_placed)
+    compare_columns(read, rows, items, points, notes, pending, legends=legends, named=len(lists) > 1)
     if drawings:
         image_facts = read.item_dimensions(items) if any(name and spec for _, name, spec, _, _ in drawings) else {}
         compare_pictured_values(read, drawings, items, image_facts, points, notes, pending)
     pending.extend(unresolved)
-    skipped = sum(history_row(row[1], row[3]) for row in rows)
+    skipped = sum(history_row(row.name, row.mark) for row in rows)
     count = len(rows) - skipped + len(drawings) + qualitative
     if skipped:
         pending.append(f"另有{skipped}行按修改记录行未比对。")
@@ -805,12 +910,13 @@ def cover_by_keys(read: Rows, selection: PlanFeatures) -> ClauseProof:
                     if declared_spec:
                         read.cite(sheet, row.row_index, row.columns["公差规格"].header_col)
                     mark = written if written and (declared_spec or is_mark) else None
-                    where = f"PGQP1“{sheet.title}”第{row.row_index}行"
                     name_cell = sheet, row.row_index, row.columns["特性项目"].header_col
                     value_cell = sheet, row.row_index, row.columns["公差规格" if declared_spec else "特殊特性"].header_col
                     if mark is not None:
                         mark = Place.of(mark, sheet, row.row_index, row.columns["特殊特性"].header_col)
-                    rows.append((where, Place.of(str(name).strip(), *name_cell), Place.of(value, *value_cell), mark, name_cell, "", not written))
+                    rows.append(
+                        Characteristic(f"PGQP1“{sheet.title}”", row.row_index, Place.of(str(name).strip(), *name_cell), Place.of(value, *value_cell), mark, "plan", uncertain_scope=not written)
+                    )
     if not has_table and unresolved_parts:
         raise incomplete("；".join(unresolved_parts) + "；尚不能确认是否含 PGQP1 表。")
     if not has_table:
@@ -828,11 +934,11 @@ def cover_by_keys(read: Rows, selection: PlanFeatures) -> ClauseProof:
     points: list[ScopeDefect] = []
     notes: list[str] = []
     pending = [f"PGQP1“{name}”未能确定零件号及覆盖范围。" for name in unresolved_parts]
-    compare_columns(read, rows, items, points, notes, pending, strict_keys=False)
-    unmarked = sum(1 for row in rows if row[3] is None)
+    compare_columns(read, rows, items, points, notes, pending)
+    unmarked = sum(1 for row in rows if row.mark is None)
     if unmarked:
         notes.append(f"其中{unmarked}项PGQP1未写特殊特性符号，只核对名称与公差。")
-    if skipped := sum(history_row(row[1], row[3]) for row in rows):
+    if skipped := sum(history_row(row.name, row.mark) for row in rows):
         pending.append(f"另有{skipped}行按修改记录行未比对。")
     return _proof(read, defects=points, gaps=pending, notes=notes, summary=f"PGQP1零件号{part}的{len(rows) - skipped}项特性均按“公差值＋特性名”在PFMEA中出现。")
 
@@ -1186,28 +1292,29 @@ def history_row(name: Any, mark: Any) -> bool:
 
 def compare_columns(
     read: Rows,
-    rows: list[tuple[Any, ...]],
+    rows: list[Characteristic],
     items: list[Item],
     points: list[ScopeDefect],
     notes: list[str],
     pending: list[str],
     *,
-    strict_keys: bool,
     legends=None,
     named: bool = False,
 ) -> None:
     """Compare marked characteristics by both keys, naming the source file when there are several lists."""
     table = read.pfmea_characteristics(items)
-    rule_quote = _LIST_KEYS if strict_keys else _PLAN_KEYS
     descriptors: dict[str, tuple[int | None, int | None]] = {}
     # The counterpart's rows by name and specification: two rows alike but marked differently leave open which PFMEA
     # row is whose counterpart.
     keyed: dict[tuple[str, str], list[tuple[str, str, Any]]] = {}
-    for where, name, value, mark, *_ in rows:
+    for row in rows:
+        where, name, value, mark = row.where, row.name, row.spec, row.mark
         if mark is not None and not history_row(name, mark):
             keyed.setdefault((characteristic_name(name), tolerance(value)), []).append((where, f"{name} {value}", mark))
-    rest: list[str]
-    for where, name, value, mark, cells, *rest in rows:
+    for row in rows:
+        where, name, value, mark, cells = row.where, row.name, row.spec, row.mark, row.name.cell
+        strict_keys = row.role != "plan"
+        rule_quote = _LIST_KEYS if strict_keys else _PLAN_KEYS
         if history_row(name, mark):
             continue
         key_name, key_tolerance = characteristic_name(name), tolerance(value)
@@ -1227,6 +1334,7 @@ def compare_columns(
                         _place_site(read, name),
                         _place_site(read, value),
                         _place_site(read, mark),
+                        row.owner,
                     )
                 )
             else:
@@ -1234,13 +1342,14 @@ def compare_columns(
             continue
         required = [(key_tolerance, lambda entry: entry[2])] if key_tolerance else []
         paired = [entry[0] for entry in matching_rows(table, (key_name, lambda entry: entry[1]), *required)]
+        eligible = ("失效模式",) if row.role == "product" else ("失效模式", "失效起因")
         if not paired and key_name:
-            paired = [item for item, _, tolerances in table if key_tolerance in tolerances and any(key_name == characteristic_name(item.values.get(field)) for field in ("失效模式", "失效起因"))]
+            paired = [item for item, _, tolerances in table if key_tolerance in tolerances and any(key_name == characteristic_name(item.values.get(field)) for field in eligible)]
         if not paired:
             if cells:
                 read.cite(*cells)
-            observation = f"PFMEA 的功能、要求、失效模式、失效起因中没有特性“{name} {value}”"
-            if len(rest) > 1 and rest[1]:
+            observation = f"PFMEA 的功能、要求、{'、'.join(eligible)}中没有特性“{name} {value}”"
+            if row.uncertain_scope:
                 pending.append(f"{where}未见特殊特性符号，{observation}，需核实是否应纳入比对。")
                 continue
             requirement = (
@@ -1251,8 +1360,8 @@ def compare_columns(
                 + ("名称与公差/规格两项都写出并与 PGQP1 相同" if mark is None else "名称、公差/规格与特殊特性符号三项都写出并与 PGQP1 相同")
             )
             left, right = _place_site(read, name), _place_site(read, value)
-            scope = _ranges(read, items, "功能", "要求", "失效模式", "失效起因")
-            points.append(_failed_at(read, f"characteristic-coverage:{where}", rule_quote, requirement, observation, left, right, *scope))
+            scope = _ranges(read, items, "功能", "要求", *eligible)
+            points.append(_failed_at(read, f"characteristic-coverage:{where}", rule_quote, requirement, observation, left, right, row.owner, *scope))
             if not left or not right or not any(scope):
                 pending.append(f"{where}的比对项或 PFMEA 查找范围未能同时定位。")
             continue
@@ -1262,10 +1371,13 @@ def compare_columns(
         if mark is None:
             continue
         # One counterpart row paired with several PFMEA rows: map them one to one by the operation first.
-        operation = rest[0] if rest else ""
+        operation = row.operation
         if operation and len(paired) > 1:
             same_step = [item for item in paired if same_operation(operation, analysed_operation(read, item, descriptors))]
-            paired = same_step or paired
+            if not same_step:
+                pending.append(f"{where}同名同规格对应多行，工序“{operation}”尚未与其中一行配对")
+                continue
+            paired = same_step
         # Every row alike by name and specification, of this counterpart document or another (a PFMEA row is measured
         # against each), this one included.
         kin = keyed.get((key_name, key_tolerance), ())

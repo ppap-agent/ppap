@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -43,6 +45,21 @@ def get_runtime() -> AuditRuntime | None:
     return _RUNTIME_VAR.get()
 
 
+class ReadPace:
+    """Estimate one stage, using actual throughput at the current model and concurrency."""
+
+    def __init__(self, total: int, slots: int) -> None:
+        self.waves = math.ceil(total / slots)
+        self.started = time.monotonic()
+        self.slots = slots
+
+    def completed(self, count: int) -> None:
+        report = getattr(get_runtime(), "on_read_estimate", None)
+        done, partial = divmod(count, self.slots)
+        if report and not partial and 0 < done < self.waves:
+            report(math.ceil((time.monotonic() - self.started) * (self.waves - done) / done))
+
+
 @contextmanager
 def bind_runtime(runtime: AuditRuntime | None) -> Iterator[None]:
     token = _RUNTIME_VAR.set(runtime)
@@ -53,6 +70,7 @@ def bind_runtime(runtime: AuditRuntime | None) -> Iterator[None]:
 
 
 _CLAUSE_DEADLINE: ContextVar[float | None] = ContextVar("ppap_clause_deadline", default=None)
+_LOCAL_WORK: ContextVar[bool] = ContextVar("ppap_local_work", default=False)
 
 
 def clause_seconds_left() -> float | None:
@@ -62,35 +80,34 @@ def clause_seconds_left() -> float | None:
 
 
 @contextmanager
-def bind_clause_deadline(seconds: float) -> Iterator[None]:
-    """Let model reads inside a clause size their own time limit to what the clause has left."""
+def bind_clause_deadline(seconds: float, *, local_work: bool = False) -> Iterator[None]:
+    """Deep has an absolute deadline. Standard clauses budget local work and bounded reads separately."""
     token = _CLAUSE_DEADLINE.set(time.monotonic() + seconds)
+    mode = _LOCAL_WORK.set(local_work)
     try:
         yield
     finally:
+        _LOCAL_WORK.reset(mode)
         _CLAUSE_DEADLINE.reset(token)
 
 
 @contextmanager
-def paused_clause_clock() -> Iterator[None]:
-    """Stop the running clause's time limit for work that is not the clause's own (a round's shared preparation).
-
-    The guest arms ``ITIMER_REAL`` for each clause; what was left is re-armed afterwards, and the clause's readable
-    deadline moves on by the time spent inside. Outside a time-limited clause this changes nothing.
-    """
+def model_request_time() -> Iterator[None]:
+    """Budget bounded model work once per batch. Only the main guest owns the local signal timer."""
     import signal
 
+    deadline = _CLAUSE_DEADLINE.get()
+    if not _LOCAL_WORK.get() or deadline is None or threading.current_thread() is not threading.main_thread():
+        yield
+        return
     started = time.monotonic()
     left, _interval = signal.setitimer(signal.ITIMER_REAL, 0)
-    deadline = _CLAUSE_DEADLINE.get()
     # Work inside (and the threads it starts with a copy of this context) has no clause limit to size itself to.
     token = _CLAUSE_DEADLINE.set(None)
     try:
         yield
     finally:
         _CLAUSE_DEADLINE.reset(token)
-        if deadline is not None:
-            # The enclosing bind_clause_deadline still resets to its own value when the clause ends.
-            _CLAUSE_DEADLINE.set(deadline + time.monotonic() - started)
+        _CLAUSE_DEADLINE.set(deadline + time.monotonic() - started)
         if left > 0:
             signal.setitimer(signal.ITIMER_REAL, left)
