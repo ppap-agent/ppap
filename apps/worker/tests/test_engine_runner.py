@@ -115,7 +115,7 @@ class CoreRoundTests(unittest.TestCase):
             self.suites[revision] = SimpleNamespace(revision=SimpleNamespace(resolved_digest="a" * 64), files=programs)
         return identity
 
-    def execute(self, *, source=None, authorize=None, payload=None):
+    def execute(self, *, source=None, authorize=None, payload=None, attempt=1, expect_completion=True):
         self.snapshot = ExecutionSnapshot(
             "tenant", "initiator", tuple(self.frozen_inputs), tuple(self.targets), self.revision, library_revision(), {"provider": "responses-compatible", "model": "test-model"}, round_id="round"
         )
@@ -125,7 +125,7 @@ class CoreRoundTests(unittest.TestCase):
             kind="audit",
             round_id=work.round_id,
             tenant_id=work.tenant_id,
-            attempt=1,
+            attempt=attempt,
             payload={
                 "executor": "ppap-checker-core",
                 "executor_revision": self.revision,
@@ -141,7 +141,7 @@ class CoreRoundTests(unittest.TestCase):
 
         def allowed(spec):
             self.events.append("authorize")
-            self.assertEqual((spec.tenant_id, spec.round_id, spec.initiating_user_id, spec.job_id, spec.attempt), ("tenant", "round", "initiator", "job", 1))
+            self.assertEqual((spec.tenant_id, spec.round_id, spec.initiating_user_id, spec.job_id, spec.attempt), ("tenant", "round", "initiator", "job", attempt))
             self.assertEqual(spec.checker_snapshot_digest, self.snapshot.input_digest)
             if authorize:
                 authorize(spec)
@@ -181,8 +181,11 @@ class CoreRoundTests(unittest.TestCase):
         ):
             client.return_value.execute.side_effect = transport
             result = process_claimed(store, claimed, "test-worker")
-        self.assertEqual(len(self.completed), 1)
-        self.assertIs(self.completed[0][2], result)
+        if expect_completion:
+            self.assertEqual(len(self.completed), 1)
+            self.assertIs(self.completed[0][2], result)
+        else:
+            self.assertEqual(self.completed, [])
         self.assertNotIn("controlled-local-capability", str(result))
         return result
 
@@ -218,31 +221,45 @@ class CoreRoundTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["checked"], [])
         self.assertTrue(result["coverage"]["locator_gap"])
 
-    def test_shared_manifest_write_failure_fails_closed_and_cleans_temporary_files(self):
-        # Core stages one whole-audit manifest. A shared disk failure is not an
-        # authorized missing object and cannot be downgraded to partial success.
-        self.add_input("first.xlsx")
-        self.add_input("last.xlsx")
+    def fail_staging(self, identity, attempt, *, terminal=False):
+        # Fail while writing a known original, independent of its private staging name.
         created = []
         write = Path.write_bytes
 
         def fail_write(path, data):
-            if path.name == "source-0.bin":
+            if data == self.bodies[identity]:
                 write(path, data[:1])
                 created.append(path)
                 raise OSError("private disk failure")
             return write(path, data)
 
         with patch.object(Path, "write_bytes", fail_write):
-            result = self.execute()
-        self.assertEqual(self.completed[0][3], "failed")
-        self.assertEqual(result["findings"], [])
-        self.assertEqual(result["coverage"]["checked"], [])
-        self.assertEqual(self.guest.calls, 0)
+            result = self.execute(attempt=attempt, expect_completion=terminal)
         self.assertEqual(len(created), 1)
         self.assertFalse(created[0].exists())
-        self.assertFalse(created[0].parent.parent.exists())
+        self.assertFalse(created[0].parent.exists())
+        self.assertEqual(self.guest.calls, 0)
+        self.assertEqual(result["note"], "deep_staging_unavailable")
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["coverage"]["checked"], [])
         self.assertNotIn("private disk failure", str(result))
+
+    def test_shared_manifest_write_failure_fails_closed_and_cleans_temporary_files(self):
+        first = self.add_input("first.xlsx")
+        self.add_input("last.xlsx")
+        self.fail_staging(first, 1)
+        self.fail_staging(first, 2)
+        self.fail_staging(first, 3, terminal=True)
+        self.assertEqual(self.completed[0][3], "failed")
+
+    def test_recovered_staging_checks_the_entire_round_once(self):
+        self.add_input("first.xlsx")
+        last = self.add_input("last.xlsx")
+        self.fail_staging(last, 1)
+        result = self.execute(attempt=2)
+        self.assertEqual(result["coverage"]["checked"], ["first.xlsx", "last.xlsx"])
+        self.assertEqual(self.guest.calls, 1)
+        self.assertEqual(self.completed[0][3], "succeeded")
 
     def test_one_missing_target_does_not_discard_other_frozen_file_results(self):
         missing = self.add_input("broken.xlsx", missing=True)

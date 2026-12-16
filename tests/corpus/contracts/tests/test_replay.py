@@ -181,7 +181,10 @@ def test_peer_visual_observations_record_and_replay_two_distinct_answers(tmp_pat
         assert observe_ocr_images(frames, {"seal": "actual seal"}, witness) == {"seal": None}
         witness.assert_not_called()
     assert len(calls) == 2 and len(recorder.pending) == 2
-    assert calls[0] == calls[1]
+    # Each call has its own absolute deadline. The timeout budget and model inputs must still match.
+    inputs = [{key: value for key, value in call.items() if key != "deadline"} for call in calls]
+    assert inputs[0] == inputs[1]
+    assert all("deadline" not in entry["request"] for entry in recorder.pending)
     assert [entry["request"]["observation"] for entry in recorder.pending] == [1, 2]
     requests = [{key: value for key, value in entry["request"].items() if key != "observation"} for entry in recorder.pending]
     assert requests[0] == requests[1]
