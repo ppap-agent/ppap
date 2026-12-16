@@ -6,6 +6,8 @@ the historical, read-only ``diagnostic_points`` of schema 1. Web, Feishu, MCP, P
 never put their own words on a point.
 """
 
+import hashlib
+import json
 import re
 from collections.abc import Collection, Iterable
 
@@ -398,6 +400,13 @@ def _project_proof(point: dict, evidence: list[dict], target: str, status: str, 
             return None
     if not projected or status != "NG" and projected[0]["action_kind"] not in SQE_ACTIONS:
         return None
+    if point["kind"] == "unread_gap" and point.get("merge_scope") == "file":
+        # A reused point id alone cannot establish that two clauses need the same reading.
+        # Bind the whole authorized gap without exposing a second copy of its excerpts in the key.
+        if projected[0]["sources"]:
+            key = ["unread_gap", target, hashlib.sha256(json.dumps(point, sort_keys=True).encode()).hexdigest()]
+        else:
+            key = ["diagnostic", target, clause, point["point_id"]]
     if key is None:
         key = ["diagnostic", target, point["point_id"]] if point.get("merge_scope", "clause") in {"file", "batch"} else ["diagnostic", target, clause, point["point_id"]]
     return dict(point_id=point["point_id"], kind=point["kind"], **projected[0], obligation_key=key)

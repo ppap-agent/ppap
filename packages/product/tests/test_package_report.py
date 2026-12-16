@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 
 import pymupdf
+import pytest
 from documents.audit_pdf import file_summary, render_audit_pdf
 from documents.package_pdf import file_cells, files_note, problem_cells, render_package_report_pdf
 from product.opinion_sheet import Row, SeeAlso, build_opinion
@@ -588,6 +589,71 @@ def test_dimension_comparison_only_shows_the_cited_row_with_its_original_verdict
     assert report["counts"]["findings"] == 1
 
 
+@pytest.mark.parametrize(("fifth", "status"), [(None, "NG"), (10, "PASS"), ("待读", "UNABLE")])
+def test_comparison_report_keeps_measurement_differences_separate_from_fixes(tmp_path, monkeypatch, fifth, status):
+    from audit.checker_lib.uaes.measurement_comparison import comparison_tables
+    from audit.checkers.uaes.U02.checker import clause_1
+    from audit.kernel.measurement_comparison import prove_comparison
+    from documents.original import Original
+    from openpyxl import Workbook
+    from product.feishu_writeback import report_blocks
+
+    monkeypatch.setitem(CODES, PLAN, "E02")
+    monkeypatch.setitem(TYPES, PLAN, "测量比较报告")
+    monkeypatch.setitem(NAMES, PLAN, "对标.xlsx")
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "双方读数"
+    sheet.append(["序号", "公差带", *(["UAES"] * 5), *(["供应商"] * 5), "双方测量差异 最大20%"])
+    sheet.append([None, None, *range(1, 6), *range(1, 6)])
+    for serial in range(1, 26):
+        sheet.append([serial, 0.14, 10.028 if serial <= 5 else 10, 10, 10, 10, fifth, 10, 10, 10, 10, 10, "0%"])
+    sheet["E6"], sheet["K6"], sheet["I7"] = 10.03, 9.97, 10.03
+    path = tmp_path / NAMES[PLAN]
+    book.save(path)
+    book.close()
+    proof = prove_comparison(comparison_tables(Original(PLAN, path)), clause_1.obligations.criterion)
+    assert proof.status == status
+    sources = [dict(s.model_dump(mode="json"), role="target", filename=NAMES[PLAN]) for s in proof.cited_sources()]
+    saved = frozen([target(PLAN, [("MCMP:1", "测量对标")])], [result(PLAN, "MCMP:1", status, sources=sources)])
+    semantic = saved["findings"][0]["locator"]["semantic"]
+    saved["inputs"][0]["rule_version_id"] = semantic["rule_version_id"]
+    semantic.update(
+        verification_scope="checker_execution",
+        diagnostic_schema_version="2",
+        clause_proof=proof.model_dump(mode="json"),
+        proof_points=[p.model_dump(mode="json") for p in proof.proof_points()],
+    )
+    report = package(saved)
+    assert report["counts"]["findings"] == int(status == "NG")
+    assert report["counts"]["fixes"] == (25 if status == "NG" else 0)
+    [table] = report["comparisons"]
+    body = " ".join(" ".join(row) for row in table["rows"])
+    assert body.count("超限") == body.count("共同查因") == body.count("21.43%") == 3
+    assert body.count("偏差率 20%") == 5
+    if status == "PASS":
+        # A value at the same address in another file cannot authorize the missing side.
+        original = next(s for s in sources if s["locator"].get("cell") == "E6")
+        original["file_version_id"] = DRAWING
+        filtered = json.dumps(package(saved)["comparisons"], ensure_ascii=False)
+        assert "E6=10.03" not in filtered and "I7=10.03" in filtered
+    elif status == "NG":
+        with pymupdf.open(stream=render_package_report_pdf({**report, "generated_at": "2026-12-15T10:00:00+08:00"}), filetype="pdf") as pdf:
+            pages = "".join(page.get_text() for page in pdf).replace("\u200b", "")
+        document = report_blocks(saved, customer="UAES", package=report)
+        blocks = "".join(part["text_run"]["content"] for block in document for value in block.values() if isinstance(value, dict) for part in value["elements"])
+        for text in (pages, blocks):
+            output = "".join(text.split())
+            assert output.count("21.43%") == 3
+            assert all(t in output for t in ("100对", "25对缺测", "E6=10.03", "J6=10", "第3件", "绝对差0.03", "共同查因"))
+
+        key, answer = fact(PLAN, "MCMP:1", "NG", "已核实签章")
+        saved["fact_results"] = {key: {**answer, "clause_proof": semantic.pop("clause_proof")}}
+        assert package(saved)["comparisons"] == [table]
+        public = round_file_audits(saved, {PLAN})[PLAN]["checks"][0]
+        assert "clause_proof" not in public["confirmation"]
+
+
 def test_capability_comparison_includes_both_the_failing_directory_and_the_passing_study(monkeypatch):
     monkeypatch.setitem(CODES, PLAN, "T08")
     monkeypatch.setitem(TYPES, PLAN, "过程能力研究")
@@ -639,6 +705,12 @@ def test_comparison_does_not_invent_locations_in_old_rounds_or_change_a_passing_
     [table] = package(frozen(inputs, [result(MSA, "MSA:6", "NG")]))["comparisons"]
     assert table["rows"] == [] and "没有可展示的定位摘录" in table["note"]
     assert not package(frozen(inputs, [result(MSA, "MSA:6", "PASS")]))["comparisons"]
+
+
+def test_legacy_measurement_text_is_not_reinterpreted_as_verified_pairs(monkeypatch):
+    monkeypatch.setitem(CODES, PLAN, "E02")
+    saved = frozen([target(PLAN, [("MCMP:1", "测量对标")])], [result(PLAN, "MCMP:1", "NG", suggestions="偏差率 21.43%，超限，请双方共同查因")])
+    assert not package(saved)["comparisons"]
 
 
 def test_dimension_comparison_only_cites_exact_pdf_cells_on_the_affected_row(monkeypatch):

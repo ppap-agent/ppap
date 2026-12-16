@@ -619,7 +619,7 @@ def proof_text_reader(paths: Mapping[str, Path], *, group: GroupContextInput | N
     return _ProofTextReader(paths, group, cache_originals=cache_originals)
 
 
-def _scalar_location(locator: Locator) -> bool:
+def scalar_location(locator: Locator) -> bool:
     return isinstance(locator, (ExcelCell, PdfCell, WordCell)) or isinstance(locator, PdfPage) and locator.region is not None and None not in locator.region
 
 
@@ -627,10 +627,19 @@ def _field_value(original: str, inline_label: FieldLabel | None) -> str | None:
     return inline_field_value(original, inline_label) if inline_label is not None else original
 
 
+def _checkpoint_readable(check: TargetCheckpoint, original: str) -> bool:
+    value = _field_value(original, check.inline_label)
+    if value is None:
+        return False
+    if isinstance(check.expect, InSetExpect) and check.expect.exempts(value):
+        return True
+    return not isinstance(check.expect, (BoundsCriterion, InSetExpect)) or check.expect.evaluate(value) is not None
+
+
 def _relation_operand_matches(comparison: ValueComparison, value: str, source: EvidenceSource, label: FieldLabel | None, originals: Mapping[EvidenceSource, str]) -> bool:
     # A specification and a containment test both take complete field readings as operands.
     if label is not None or comparison in (ValueComparison.SPECIFICATION, ValueComparison.NORMALIZED_CONTAINMENT):
-        text = originals.get(source, source.excerpt) if _scalar_location(source.locator) or isinstance(source.locator, WordParagraph) else source.excerpt
+        text = originals.get(source, source.excerpt) if scalar_location(source.locator) or isinstance(source.locator, WordParagraph) else source.excerpt
         reading = _field_value(text, label)
         return reading is not None and reading.strip() == value.strip()
     return source.kind != "structure" or _contains_excerpt(value, source.excerpt)
@@ -641,7 +650,7 @@ def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
         return _field_value(original if original is not None else point.source.excerpt, point.inline_label) == point.actual.strip()
     actual = point.actual.strip()
     excerpt = point.source.excerpt.strip()
-    if excerpt and original is not None and _scalar_location(point.source.locator):
+    if excerpt and original is not None and scalar_location(point.source.locator):
         excerpt = original.strip()
     if actual == excerpt:
         return True
@@ -719,7 +728,7 @@ def _review_gap_errors(
     # it reopens only the branches whose evidence the question cites.
     clarifications = [gap for gap in gaps if isinstance(gap, RuleGap) and gap.mode == "clarify" and baseline.branch_proof()]
     locations: dict[tuple[str, str, Locator], tuple[UnreadGap | RuleGap, str | None]] = {
-        s.location_key: (gap, originals.get(s, "").strip() if s.location_key not in checkpoint_slots and s.kind == "structure" and _scalar_location(s.locator) else None)
+        s.location_key: (gap, originals.get(s, "").strip() if s.location_key not in checkpoint_slots and s.kind == "structure" and scalar_location(s.locator) else None)
         for gap in gaps
         if isinstance(gap, UnreadGap) and gap not in frozen_points
         for s in gap.sources
@@ -765,7 +774,7 @@ def _review_gap_errors(
                     for cid in covered:
                         check = targets[cid]
                         version, kind, locator = check.location_key
-                        if kind != "structure" or not _scalar_location(locator):
+                        if kind != "structure" or not scalar_location(locator):
                             continue
                         original = originals.get(EvidenceSource(file_version_id=version, kind="structure", locator=locator))
                         if original is None and read is not None:
@@ -773,11 +782,7 @@ def _review_gap_errors(
                                 original = read(version, locator)
                             except (OSError, ValueError):
                                 original = None
-                        if (
-                            original is not None
-                            and (value := _field_value(original, check.inline_label)) is not None
-                            and (not isinstance(check.expect, BoundsCriterion) or check.expect.evaluate(value) is not None)
-                        ):
+                        if original is not None and _checkpoint_readable(check, original):
                             errors.append("checkpoint_readable")
                     continue
                 sites = {s.location_key for s in gap.sources}
@@ -799,10 +804,7 @@ def _review_gap_errors(
                 break
             if source.location_key == target_slots.get(key):
                 check = targets[key]
-                if not _scalar_location(check.locator):
-                    break
-                value = _field_value(original, check.inline_label)
-                if value is None or isinstance(check.expect, BoundsCriterion) and check.expect.evaluate(value) is None:
+                if not scalar_location(check.locator) or not _checkpoint_readable(check, original):
                     break
             else:
                 expected = inputs[key][source.location_key]
@@ -930,6 +932,16 @@ class PairObservation(Artifact):
     right_excerpt: str
 
 
+def review_checkpoints(baseline: ClauseProof) -> tuple[dict[str, TargetCheckpoint], dict[str, RelationCheckpoint]]:
+    """The same frozen operands drive the reviewer's instructions and host verification."""
+    targets = {c.point_id: c for c in baseline.required_target_checks()}
+    relations = {c.point_id: c for c in baseline.relation_checks}
+    for point in baseline.proof_points():
+        if isinstance(point, ConflictDefect):
+            relations.setdefault(point.point_id, point.checkpoint())
+    return targets, relations
+
+
 def review_observations(
     baseline: ClauseProof,
     observations: Sequence[ScalarObservation | PairObservation],
@@ -938,18 +950,14 @@ def review_observations(
     """Only the frozen checkpoint supplies the site, roles and comparison."""
     from audit.tools.audit_ir import Read, check_scalar
 
-    targets = {c.point_id: c for c in baseline.required_target_checks()}
-    relations = {c.point_id: c for c in baseline.relation_checks}
-    for point in baseline.proof_points():
-        if isinstance(point, ConflictDefect):
-            relations.setdefault(point.point_id, point.checkpoint())
+    targets, relations = review_checkpoints(baseline)
     changed = {o.point_id for o in observations}
     if not changed or len(changed) != len(observations):
         raise ValueError("invalid_observation_set")
 
     def original(site: tuple[str, str, Locator], excerpt: str) -> EvidenceSource:
         version, kind, locator = site
-        if kind != "structure" or not _scalar_location(locator):
+        if kind != "structure" or not scalar_location(locator):
             raise ValueError("unbound_review_obligation")
         value = read(version, locator)
         if value is None and isinstance(locator, ExcelCell) and (error := getattr(read, "excel_error", None)):
@@ -1301,7 +1309,7 @@ class ProofChecker:
             any_met = False
             for check in positive_checks:
                 witnesses = witnesses_by_slot.get(check.location_key, ())
-                scalar = check.source_kind == "structure" and _scalar_location(check.locator)
+                scalar = check.source_kind == "structure" and scalar_location(check.locator)
                 if proof.status == "NA" and not (isinstance(check.expect, InSetExpect) and check.expect.exempt_tokens):
                     errors.append("mandatory_checkpoint_not_applicable")
                     continue
@@ -1330,7 +1338,7 @@ class ProofChecker:
                 if (declared or frozen_target_checks is not None or registered is not None) and registered != TargetCheckpoint.from_defect(point):
                     errors.append("target_checkpoint_mismatch")
                 original = originals_by_source.get(point.source)
-                if registered is not None and _scalar_location(point.source.locator) and original is not None:
+                if registered is not None and scalar_location(point.source.locator) and original is not None:
                     value = _field_value(original, registered.inline_label)
                     if value is None or not point.expect.is_violated_by(value):
                         errors.append("checkpoint_not_violated")

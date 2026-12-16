@@ -317,6 +317,9 @@ def _project_clause(check: dict, confirmation: dict | None, version_id: str, rul
                         check["evidence"].append(row)
             if for_report:
                 check["confirmation"].update(scope=saved.get("scope"), fact_questions=saved.get("fact_questions", []), fact_evaluation=saved.get("fact_evaluation"))
+                if check["rule_item"]["id"] == "MCMP:1":
+                    # Sign-off can change the verdict independently of the measured pairs.
+                    check["confirmation"]["clause_proof"] = {"outcomes": [o for o in saved.get("outcomes", ()) if o["kind"] == "met"]}
         if for_report and points is not None:
             check["confirmation"]["proof_points"] = points
         if points is not None or confirmation["status"] != "UNABLE":

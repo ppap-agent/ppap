@@ -18,17 +18,17 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from audit.checker_core import ExecutionSnapshot, FrozenTarget, PairObservation, ProofChecker, ScalarObservation, proof_text_reader, review_observations
+from audit.checker_core import ExecutionSnapshot, FrozenTarget, PairObservation, ProofChecker, ScalarObservation, proof_text_reader, review_checkpoints, review_observations, scalar_location
 from audit.clauses import ClauseReadError, UnreadableOriginal, inspect_original, inspection_kind
 from audit.models import Artifact, EvidenceSource, ExcelCell, ExcelRange, Locator, coerce_locator, public_locator
 from audit.proofs import (
     BlockedGap,
     BoundObligation,
     ClauseProof,
-    ConflictDefect,
     ImageReading,
     RuleGap,
     TableHeader,
@@ -132,6 +132,8 @@ class OriginalReader:
         self._sources, self._directory = sources, directory
         self._paths: dict[str, Path] = {}
         self._read = proof_text_reader(self._paths)
+        # One cache per frozen input set. Guest and host always read independently.
+        self._cell_text = lru_cache(maxsize=4096)(self._read)
         self._lock = threading.Lock()
 
     def _stage(self, version: str) -> None:
@@ -192,6 +194,8 @@ class OriginalReader:
         with self._lock:
             self._stage(version)
             try:
+                if isinstance(locator, ExcelCell):
+                    return self._cell_text(version, locator)
                 return self._read(version, locator)
             except ValueError:
                 return None
@@ -435,10 +439,8 @@ def _protected_reason(finding: Mapping[str, Any], observations: Sequence[ScalarO
         if any(isinstance(point, (RuleGap, BlockedGap)) for point in points):
             return "unresolved_obligations"
         if len(points) >= 2:
-            registered = {c.point_id for c in proof.required_target_checks()} | {c.point_id for c in proof.relation_checks}
-            for point in points:
-                if isinstance(point, ConflictDefect):
-                    registered.add(point.point_id)
+            targets, relations = review_checkpoints(proof)
+            registered = targets.keys() ^ relations.keys()
             obs_ids = {obs.point_id for obs in observations}
             if not obs_ids or not (obs_ids <= registered):
                 return "independent_points_require_scoped_review"
@@ -651,6 +653,8 @@ def stage_review(
     program: Mapping[str, Mapping[str, Any]],
     unavailable: frozenset[str],
     feedback: str | None = None,
+    *,
+    criteria: Mapping[str, BoundObligation],
 ) -> str:
     """Write Pi's read-only inputs and return the prompt."""
     files = stage / "files"
@@ -681,44 +685,91 @@ def stage_review(
     (stage / "files.json").write_text(json.dumps(listed, ensure_ascii=False, indent=1), encoding="utf-8")
     (stage / "rules.json").write_text(json.dumps({"rules": rules["rules"].get("rules", []), "appendix": rules["appendix"]}, ensure_ascii=False, indent=1), encoding="utf-8")
     snapshot_digest = snapshot.input_digest
-    views = [_program_view(clause, finding, snapshot_digest) for clause, finding in program.items()]
-    (stage / "program-results.json").write_text(json.dumps(views, ensure_ascii=False, indent=1), encoding="utf-8")
     target_entry = next(item for item in listed if item["file_version_id"] == target.file_version_id)
+    views = []
+    options: dict[str, dict[str, Any]] = {}
+    shared: dict[UnreadGap, list[str]] = {}
+    for clause, finding in program.items():
+        view, actions, gaps = _program_view(clause, finding, snapshot_digest, criteria.get(clause), target_entry["filename"], unavailable)
+        views.append(view)
+        options[clause] = actions
+        for gap in gaps:
+            if gap.merge_scope != "clause" and gap.sources:
+                shared.setdefault(gap, []).append(clause)
+    # A common fact can be read once, but each clause still has its own predicate and receipt.
+    plan = {
+        "clauses": options,
+        "shared_reads": [{"clauses": ids, "point_id": gap.point_id} for gap, ids in shared.items() if len(ids) > 1],
+    }
+    (stage / "review-plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    (stage / "program-results.json").write_text(json.dumps(views, ensure_ascii=False), encoding="utf-8")
     lines = [
         "本次任务：深度复核。按 AGENTS.md 逐条复核程序结论，结果写入 execution.json。",
         f"目标文件：{target_entry['filename']}（file_version_id={target.file_version_id}，路径 {target_entry['path']}）。",
-        "输入：files.json（同批全部文件与路径）、rules.json（本次冻结条款与已确认附录）、program-results.json（程序对每条的结论、证据、诊断）。",
-        f"program-results.json 共 {len(program)} 条，execution.json 的 reviews 必须恰好覆盖这些 clause_id，每条一项。",
+        "先读 review-plan.json。每条均可 confirmed。仅使用该条列出的补证方式和检查点。shared_reads 的同一事实只读一次，逐条按各自要求复核。",
+        "files.json 是同批原件清单，rules.json 是冻结条文与附录。按 clause_id 提取 program-results.json 的说明和所需证据，勿反复输出整份证明。",
+        f"execution.json 的 reviews 必须恰好覆盖所有 {len(program)} 个 clause_id，每条一项。每条最多提交 {MAX_EVIDENCE} 个已登记读数。",
     ]
-    ng_with_unread = [row["clause_id"] for row in views if row.get("status") == "NG" and row.get("pending_unread_points")]
-    if ng_with_unread:
-        lines.append(
-            f"注意：以下条款虽已判 NG，但仍含未读子义务（pending_unread_points）：{', '.join(ng_with_unread)}。"
-            "请一并核查其中已登记的未读检查点（observations）或遗漏的 Excel 明细表（discovery），在保留已证实缺陷的同时闭合剩余子项。"
-        )
     if feedback:
         lines.append("上一次提交没有通过宿主校验：" + feedback + "。请修正后重新写入完整的 execution.json。")
     return "\n".join(lines)
 
 
-def _program_view(clause: str, finding: Mapping[str, Any], snapshot_digest: str) -> dict[str, Any]:
+def _program_view(
+    clause: str, finding: Mapping[str, Any], snapshot_digest: str, plan: BoundObligation | None, filename: str, unavailable: frozenset[str]
+) -> tuple[dict[str, Any], dict[str, Any], tuple[UnreadGap, ...]]:
+    """Expose the frozen program as evidence, with a much smaller index of permitted actions."""
     keep = ("status", "suggestions", "evidence", "checks_performed", "assertions_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "severity", "proof")
     view = {"clause_id": clause, **{key: finding[key] for key in keep if finding.get(key) not in (None, "", [], {})}}
-    if (raw_proof := finding.get("proof")) is not None:
-        with_receipt = False
-        unread_ids: list[str] = []
-        try:
-            parsed_proof = ClauseProof.model_validate(raw_proof)
-            points = parsed_proof.proof_points()
-            with_receipt = bool(points)
-            unread_ids = list(dict.fromkeys([p.point_id for p in points if isinstance(p, UnreadGap)] + [g.point_id for g in (parsed_proof.scope.unread if parsed_proof.scope else ())]))
-        except ValidationError:
-            with_receipt = False
-        if with_receipt:
-            view["base_receipt"] = _receipt(finding, snapshot_digest)
-        if unread_ids and finding.get("status") == "NG":
-            view["pending_unread_points"] = unread_ids
-    return view
+    actions: dict[str, Any] = {"status": finding["status"]}
+    if not finding.get("proof"):
+        return view, actions, ()
+    try:
+        proof = ClauseProof.model_validate(finding["proof"])
+    except ValidationError:
+        return view, actions, ()
+    points = proof.proof_points()
+    gaps = tuple(dict.fromkeys([p for p in points if isinstance(p, UnreadGap)] + list(proof.scope.unread if proof.scope else ())))
+    if gaps:
+        view["pending_unread_points"] = list(dict.fromkeys(g.point_id for g in gaps))
+        actions["unread"] = len(gaps)
+    if plan is not None and inspection_kind(plan, proof, filename) == "table":
+        actions["discovery"] = True
+    if not any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")) and not any(isinstance(p, (RuleGap, BlockedGap)) for p in points):
+        scalar, pairs = review_checkpoints(proof)
+        # A partial correction must not drop an unrelated defect. Do not offer
+        # individual replacements for a set that needs to be reviewed together.
+        defects = {p.point_id for p in points if not isinstance(p, UnreadGap)}
+        singles = {key for key, c in scalar.items() if c.source_kind == "structure" and scalar_location(c.locator) and c.file_version_id not in unavailable}
+        double = {key for key, c in pairs.items() if all(site.kind == "structure" and site.file_version_id not in unavailable for _, site, _ in c.operands())}
+        allowed = (singles - pairs.keys()) | (double - scalar.keys())
+        if len(points) > 1 and (not defects <= allowed or len(defects) > MAX_EVIDENCE):
+            allowed -= defects
+        if allowed:
+            actions["observations"] = {key: ("scalar" if key in singles else "pair") for key in sorted(allowed)}
+            if len(defects) > 1 and defects <= allowed:
+                actions["together"] = sorted(defects)
+    # Empty signature areas and other structural ranges do not have a quote
+    # to extend. Only a fixed comparison operand permits a narrower location.
+    cited = {json.dumps(site, sort_keys=True) for site in (finding.get("evidence") or {}).get("sources") or ()}
+    editable: dict[str, list[int]] = {}
+    for point in points:
+        data = point.model_dump(mode="json")
+        indices = [
+            i
+            for i, site in enumerate(_point_sources(data))
+            if site["kind"] == "structure"
+            and site["file_version_id"] not in unavailable
+            and _typed_locator(site["locator"]) is not None
+            and (site["excerpt"].strip() or (site["locator"]["kind"] in {"xlsx_cell", "xlsx_range"} and _point_operand(data, i)))
+            and json.dumps(site, sort_keys=True) in cited
+        ]
+        if indices:
+            editable[point.point_id] = indices
+    if editable:
+        actions["amend_evidence"] = editable
+        view["base_receipt"] = _receipt(finding, snapshot_digest)
+    return view, actions, gaps
 
 
 def review_targets(
@@ -897,7 +948,7 @@ def _review_target(
             break
         stage = work / f"review-{index}-{attempt}"
         stage.mkdir(parents=True)
-        prompt = stage_review(stage, snapshot, sources, target, program, unavailable, feedback)
+        prompt = stage_review(stage, snapshot, sources, target, program, unavailable, feedback, criteria=criteria)
         try:
             review = runner.run(stage, prompt, DeepReview, deadline)
             records = _inspect_originals(review, program, reader, target, criteria, unavailable, runner, deadline)

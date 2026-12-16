@@ -358,6 +358,27 @@ def test_v2_merge_scope_decides_whether_the_clause_is_part_of_the_identity():
     assert keys("CP:1", "clause", {"kind": "non_empty"}) != keys("CP:2", "clause", {"kind": "non_empty"})
 
 
+def test_shared_reread_requires_the_same_located_fact_and_obligation():
+    gap = {"kind": "unread_gap", "point_id": "read", "merge_scope": "file", "scope_label": "测量记录", "reason": "数值模糊", "sources": [src("a", "C4", "10")]}
+
+    def key(clause, target="a", **changes):
+        point = {**gap, **changes}
+        row = proof_check(point, clause=clause, sources=point["sources"])
+        return project_v2(row, visible=("a", "b"), target=target)[0]["obligation_key"]
+
+    shared = key("IR:1")
+    assert key("IR:2") == shared
+    assert key("IR:2", target="b") != shared
+    assert key("IR:2", sources=[src("a", "C5", "10")]) != shared
+    assert key("IR:2", sources=[src("b", "C4", "10")]) != shared
+    assert key("IR:2", sources=[src("a", "C4", "11")]) != shared
+    assert key("IR:2", reason="单位不明") != shared
+    assert key("IR:2", scope_label="要求") != shared
+    assert key("IR:2", point_id="other") != shared
+    assert key("IR:1", sources=[]) != key("IR:2", sources=[])
+    assert key("IR:1", merge_scope="clause") != key("IR:2", merge_scope="clause")
+
+
 def test_v2_blocked_gap_is_resolved_only_by_the_one_matching_prerequisite_and_says_so_in_its_fix_too():
     a, b = src("a", "A2"), src("b", "A2")
     owner = proof_check(target_point(a, {"kind": "non_empty"}, point_id="part"), clause="MSA:1", sources=[a])

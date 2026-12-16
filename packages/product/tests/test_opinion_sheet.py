@@ -1067,6 +1067,46 @@ def proof_source(fid, ref, excerpt=""):
     return {**cell(fid, ref, excerpt), "kind": "structure"}
 
 
+def test_inspection_rereads_each_measurement_once_and_links_both_applicable_clauses(tmp_path):
+    from audit.checkers.uaes.U01.checker import clause_1, clause_2
+    from audit.presets import preset_clause_text
+    from documents.original import Original
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    for index, name in enumerate(("尺寸报告", "材料报告", "功能报告", "可靠性报告")):
+        sheet = workbook.active if index == 0 else workbook.create_sheet()
+        sheet.title = name
+        sheet.append(["零件号：A1", "零件名称：壳体"])
+        sheet.append(["No.", "Requirements/要求", "Actual-Value Supplier/供应商实测值", None, None, "Evaluation"])
+        sheet.merge_cells("C2:E2")
+        sheet.append([1, "10±0.2", 10.5 if index == 0 else 10, 10, 10, "OK"])
+        if index == 0:
+            for serial in range(2, 27):
+                sheet.append([serial, "10", 10.1, 10, 10, "OK"])
+        sheet.append(["Supplier responsible signature", None, None, "Customer"])
+    path = tmp_path / "IR.xlsx"
+    workbook.save(path)
+    workbook.close()
+
+    rules, results = [], []
+    for clause in (clause_1, clause_2):
+        rules.append((clause.identifier, preset_clause_text("UAES", clause.identifier)))
+        item = clause(Original("ir", path))
+        assert item.status == "NG" and item.proof is not None
+        sources = [s.model_dump(mode="json") for s in item.proof.cited_sources()]
+        points = [p.model_dump(mode="json") for p in item.proof.proof_points()]
+        results.append(result("ir", clause.identifier, item.status, sources=sources, points=points))
+
+    round = proved(frozen([target("ir", "E01", rules)], results))
+    projection = project_round(number=1, customer="UAES", **bundle(round, [file_row("ir", path.name, "E01")]))
+    assert projection.conclusion == "NG"
+    assert projection.counts["customer"] == len(projection.sheet.checks) == 25
+    for row, check in enumerate(projection.sheet.checks, 4):
+        assert "尺寸报告" in check.location and f"B{row}" in check.location and f"C{row}" in check.location
+        assert set(projection.findings[check.number]) == {("ir", "IR:1"), ("ir", "IR:2")}
+
+
 def test_contiguous_uncomputed_formulas_have_one_sqe_check(tmp_path):
     from audit.checkers.li.L02.checker import clause_6
     from audit.presets import preset_clause_text

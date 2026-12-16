@@ -4,7 +4,7 @@ from pathlib import Path
 
 import fitz
 import pytest
-from audit.checker_core import ProofChecker
+from audit.checker_core import ProofChecker, ScalarObservation, review_observations
 from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
 from audit.contracts import AuditInput, GroupContextInput
@@ -241,7 +241,7 @@ def test_a_missing_report_and_a_measured_defect_are_both_reported(tmp_path):
     rejected = points(proof, "evaluation-not-ok")
     assert len(rejected) == 3
     assert all(isinstance(point, TargetDefect) and point.actual == "NG" and point.source.locator.cell == "F3" for point in rejected)
-    assert all(point.expect == InSetExpect(allowed=("OK",), case_insensitive=True) for point in rejected)
+    assert all(isinstance(point.expect, InSetExpect) and point.expect.evaluate("ok") and point.expect.evaluate("待确认") is None for point in rejected)
 
 
 def test_bubble_drawing_absent_unavailable_and_present_but_unread(tmp_path):
@@ -469,8 +469,50 @@ def test_yield_strength_requires_every_reading_to_exceed_the_printed_limit_despi
     requirement = "屈服强度(Rp0.2)〉130Mpa"
     proof = measurement_proof(tmp_path, "功能报告", requirement, (105, 153, 151))
     assert proof.status == "NG", "Rp0.2 是强度标识，限值是 130 MPa。其余两次合格不能抵消 105。"
-    (outside,) = proof.proof_points()
+    (outside,) = points(proof, "measurement-outside")
     assert {(s.locator.sheet, s.locator.cell, s.excerpt) for s in outside.sources} == {("功能报告", "B3", requirement), ("功能报告", "C3", "105")}
+    (conflict,) = points(proof, "measurement-ok-conflict")
+    assert {(s.locator.sheet, s.locator.cell) for s in conflict.sources} == {("功能报告", "B3"), ("功能报告", "C3"), ("功能报告", "F3")}
+
+
+@pytest.mark.parametrize("negative", [None, "√", "NG", "待核"])
+def test_reliability_conflict_requires_an_unambiguous_acceptance(tmp_path, negative):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book["可靠性报告"]
+    sheet.insert_rows(3)
+    sheet.merge_cells("F2:G2")
+    sheet["F3"], sheet["G3"] = "合格", "不合格"
+    sheet["B4"], sheet["C4"], sheet["D4"], sheet["E4"] = "上限 10", 11, 12, 10
+    sheet["F4"], sheet["G4"] = "√", negative
+    book.save(path)
+    book.close()
+    proof = sound(clause_2(path), path)
+    assert len(points(proof, "measurement-outside")) == 2
+    conflicts = points(proof, "measurement-ok-conflict")
+    if negative is None:
+        (conflict,) = conflicts
+        assert {s.locator.cell for s in conflict.sources} == {"B4", "C4", "D4", "F3", "F4"}
+    else:
+        assert not conflicts
+        assert not proof.required_target_checks()
+        if negative != "待核":
+            (rejected,) = points(proof, "evaluation-not-ok")
+            assert {s.locator.cell for s in rejected.sources} == {"G3", "G4"}
+
+
+def test_nominal_without_tolerance_keeps_each_reading_and_its_own_requirement_pending(tmp_path):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    book.active["B3"] = 10
+    book.save(path)
+    book.close()
+    for clause in (clause_1, clause_2):
+        proof = sound(clause(path), path)
+        assert proof.status == "UNABLE" and not proof.target_checks
+        readings = points(proof, "measurement-unread")
+        assert {tuple(s.locator.cell for s in g.sources) for g in readings} == {("D3", "B3"), ("E3", "B3")}
+        assert all(g.merge_scope == "file" for g in readings)
 
 
 @pytest.mark.parametrize("suffix", [" / μm", " μm"])
@@ -578,6 +620,8 @@ def test_checked_dimension_without_readings_needs_an_actual_measurement(tmp_path
     assert {"B3", "F3"} <= {getattr(s.locator, "cell", None) for s in point.sources}
     assert any(getattr(s.locator, "start", None) == "C3" and s.locator.end == "E3" for s in point.sources)
     assert not points(proof, "measurement-outside")
+    assert {s.locator.sheet for s in point.sources} == {"尺寸报告"}
+    assert {g.sources[0].locator.sheet for g in points(proof, "measurement-unread")} == set(TITLES[1:])
 
 
 def cavity_report(tmp_path):
@@ -684,8 +728,10 @@ def test_material_percentage_uses_excel_scale_and_the_printed_open_bound(tmp_pat
     proof = measurement_proof(tmp_path, "材料报告", "Mg〈0.05%", (0.0001, "〈0.01%", last), percent=True)
     assert proof.status == expected, "0.05% 超差，≤0.05% 同时包含合格和超差的可能值。"
     if expected == "NG":
-        (outside,) = proof.proof_points()
+        (outside,) = points(proof, "measurement-outside")
         assert {(s.locator.cell, s.excerpt) for s in outside.sources} == {("B3", "Mg〈0.05%"), ("E3", str(last))}
+        (conflict,) = points(proof, "measurement-ok-conflict")
+        assert {s.locator.cell for s in conflict.sources} == {"B3", "E3", "F3"}
 
 
 @pytest.mark.parametrize(
@@ -698,6 +744,9 @@ def test_material_percentage_uses_excel_scale_and_the_printed_open_bound(tmp_pat
         ("压力〉130MPa", ("151 MPa", 153, 151), "PASS"),
         ("压力〉130MPa", ("151 mPa", 153, 151), "NG"),
         ("压力〉130MPa", ("151 mm", 153, 151), "UNABLE"),
+        ("下限 >130 MPa", (130, 153, 151), "NG"),
+        ("下限 130 MPa", (130, 153, 151), "PASS"),
+        ("30 min", (29, 30, 30), "UNABLE"),
         ("压力〉130MPa，温度〈60℃", (151, 153, 151), "UNABLE"),
         ("≥8且<10或≤2", (8, 9, 1), "UNABLE"),
     ],
@@ -769,9 +818,47 @@ def test_unrecognized_rejection_mark_points_to_nok_not_ok(tmp_path):
     book.close()
     result = clause_2(path)
     assert result.status == "UNABLE", result.suggestions
-    (gap,) = sound(result, path).proof_points()
+    proof = sound(result, path)
+    assert not proof.target_checks
+    (gap,) = proof.proof_points()
     assert isinstance(gap, UnreadGap) and gap.point_id.startswith("measurement-unread")
+    assert gap.merge_scope == "clause"
     assert [(source.locator.cell, source.excerpt) for source in gap.sources] == [("G4", "不知道是否签核")]
+
+
+@pytest.mark.parametrize("value", [None, "待确认"])
+def test_single_evaluation_reread_requires_an_explicit_result_in_the_original(tmp_path, value):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    book["功能报告"]["F3"] = value
+    book.save(path)
+    book.close()
+    proof = sound(clause_2(path), path)
+    assert proof.status == "UNABLE"
+    (gap,) = proof.proof_points()
+    (check,) = proof.target_checks
+    assert gap.point_id == check.point_id and gap.merge_scope == "clause"
+    assert (check.locator.sheet, check.locator.cell) == ("功能报告", "F3")
+    assert check.expect.evaluate("OK") is True
+    assert all(check.expect.evaluate(s) is False for s in ("NG", "NOK", "Not OK"))
+    reader = _proof_text_reader({path.name: path}, group=GroupContextInput())
+    reviewed = review_observations(proof, [ScalarObservation(point_id=check.point_id, excerpt=value or "")], reader)
+    assert reviewed.status == "UNABLE"
+    assert [g.point_id for g in reviewed.scope.unread] == [gap.point_id]
+
+
+def test_unknown_evaluation_cannot_be_reviewed_independently_of_an_out_of_range_reading(tmp_path):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book["材料报告"]
+    sheet["E3"], sheet["F3"] = 12, "待确认"
+    book.save(path)
+    book.close()
+    proof = sound(clause_2(path), path)
+    assert len(points(proof, "measurement-outside")) == 1
+    assert not points(proof, "measurement-ok-conflict")
+    (gap,) = points(proof, "measurement-unread")
+    assert gap.sources[0].locator.cell == "F3" and not proof.required_target_checks()
 
 
 def drawing_comparison(tmp_path, monkeypatch, inscription, report, *additional, revision=...):

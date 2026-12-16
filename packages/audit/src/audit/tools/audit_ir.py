@@ -211,9 +211,10 @@ def check_scalar(
     if isinstance(expect, InSetExpect) and expect.exempts(actual):
         outcome = NotApplicable(basis=f"{field}的原件值「{actual}」属于本条豁免范围", witnesses=(fact.source,))
         return ClauseProof(outcomes=(outcome,), target_checks=checks)
-    satisfied = expect.evaluate(actual) if isinstance(expect, BoundsCriterion) else not expect.is_violated_by(actual)
+    satisfied = expect.evaluate(actual) if isinstance(expect, (InSetExpect, BoundsCriterion)) else not expect.is_violated_by(actual)
     if satisfied is None:
-        gap = UnreadGap(point_id=point_id, scope_label=field, reason="无法从原件读取可比较的数值", sources=(fact.source,), merge_scope=merge_scope)
+        reason = "原件未明确标示可识别的结果" if isinstance(expect, InSetExpect) else "无法从原件读取可比较的数值"
+        gap = UnreadGap(point_id=point_id, scope_label=field, reason=reason, sources=(fact.source,), merge_scope=merge_scope)
         return ClauseProof(outcomes=(Undetermined(gap=gap),), target_checks=checks)
     if satisfied:
         witnesses = (fact.source, fact.label_source) if fact.label_source else (fact.source,)

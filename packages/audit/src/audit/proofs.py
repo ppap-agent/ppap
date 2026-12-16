@@ -108,6 +108,9 @@ class NonEmptyExpect(Artifact):
 class InSetExpect(Artifact):
     kind: Literal["in_set"] = "in_set"
     allowed: tuple[_Text, ...] = Field(min_length=1)
+    # A disposition column can have a closed set of explicit negative marks.
+    # Anything outside both sets still needs reading, including an empty field.
+    rejected_tokens: tuple[_Text, ...] = Field(default=(), exclude_if=lambda tokens: not tokens)
     exempt_tokens: tuple[_Text, ...] = ()
     blank_tokens: tuple[str, ...] = ()
     case_insensitive: bool = False
@@ -124,11 +127,18 @@ class InSetExpect(Artifact):
     def exempts(self, actual: str) -> bool:
         return self._matches(actual, self.exempt_tokens)
 
-    def is_violated_by(self, actual: str) -> bool:
+    def evaluate(self, actual: str) -> bool | None:
         if self.exempts(actual):
-            return False
+            return None
         tokens = split_tokens(actual) if self.each_token else (actual,)
-        return not tokens or any(not self._matches(token, self.allowed) for token in tokens)
+        if tokens and all(self._matches(token, self.allowed) for token in tokens):
+            return True
+        if self.rejected_tokens and not any(self._matches(token, self.rejected_tokens) for token in tokens):
+            return None
+        return False
+
+    def is_violated_by(self, actual: str) -> bool:
+        return self.evaluate(actual) is False
 
 
 def bound_value(actual: str, unit: str) -> Decimal | None:
@@ -364,10 +374,8 @@ class TargetCheckpoint(Artifact):
         return self.unit_sources
 
     def accepts(self, actual: str) -> bool:
-        if isinstance(self.expect, InSetExpect) and self.expect.exempts(actual):
-            return False
-        if isinstance(self.expect, BoundsCriterion):
-            return self.expect.accepts(actual)
+        if isinstance(self.expect, (InSetExpect, BoundsCriterion)):
+            return self.expect.evaluate(actual) is True
         return not self.expect.is_violated_by(actual)
 
     @classmethod
@@ -818,6 +826,7 @@ class ClauseProof(Artifact):
         *,
         notes: Iterable[str] = (),
         questions: tuple[FactQuestion, ...] = (),
+        target_checks: tuple[TargetCheckpoint, ...] = (),
         relation_checks: tuple[RelationCheckpoint, ...] = (),
     ) -> Self:
         """One check per enumerated point. Several citations can support the same check."""
@@ -828,6 +837,7 @@ class ClauseProof(Artifact):
             notes=tuple(dict.fromkeys(note for note in notes if note)),
             fact_questions=questions,
             scope=ReadScope(total=len(points), checked=checked, searched_sources=tuple(sources)),
+            target_checks=target_checks,
             relation_checks=relation_checks,
         )
 

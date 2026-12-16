@@ -2,7 +2,7 @@ from decimal import Decimal
 from fractions import Fraction
 
 import pytest
-from audit.checker_core import PairObservation, ProofChecker, review_observations, verify_fact_answer_proof
+from audit.checker_core import PairObservation, ProofChecker, ScalarObservation, review_observations, verify_fact_answer_proof
 from audit.contracts import EvidenceSource, proof_result_fields
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
 from audit.models import ExcelCell
@@ -52,6 +52,50 @@ def cell(excerpt, *, version="target", address="A1", kind="structure"):
 
 def check_proof(proof, text_reader=None):
     return ProofChecker.check_evidence(proof, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=text_reader)
+
+
+@pytest.mark.parametrize(("mark", "status"), [("OK", "PASS"), ("n g", "NG"), ("", "UNABLE"), ("待签", "UNABLE")])
+def test_review_disposition_requires_an_explicit_mark(mark, status):
+    criterion = InSetExpect(allowed=("OK",), rejected_tokens=("NG", "NOK"), case_insensitive=True)
+    original = cell(mark)
+    baseline = check_scalar(Unread("待核签署结果", original), criterion, point_id="result", field="结果", rule_quote=RULE)
+    observation = ScalarObservation(point_id="result", excerpt=mark)
+    proof = review_observations(baseline, (observation,), lambda *_: mark)
+    assert proof.status == status
+    assert criterion.is_violated_by(mark) == (status == "NG")
+    assert baseline.target_checks[0].accepts(mark) == (status == "PASS")
+    with pytest.raises(ValueError, match="excerpt_mismatch"):
+        review_observations(baseline, (observation,), lambda *_: "未提交的其他值")
+
+
+@pytest.mark.parametrize("pending", ["待签", ""])
+def test_review_accepts_one_confirmed_result_and_keeps_the_other_unresolved(pending):
+    criterion = InSetExpect(allowed=("OK",), rejected_tokens=("NG", "NOK"), case_insensitive=True)
+    originals = {"F3": "OK", "F4": pending}
+    sources = tuple(cell(value, address=address) for address, value in originals.items())
+    checks = [check_scalar(Unread("待核签署结果", source), criterion, point_id=source.locator.cell, field="结果", rule_quote=RULE) for source in sources]
+    frozen = proof_all(*checks, scope=ReadScope(total=2, checked=0, searched_sources=sources))
+
+    def read(version, locator):
+        return originals[locator.cell]
+
+    observed = [ScalarObservation(point_id=address, excerpt=value) for address, value in originals.items()]
+    reviewed = review_observations(frozen, observed, read)
+    checked = ProofChecker.check_evidence(reviewed, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=read, review_of=frozen)
+    assert checked.ok, checked.errors
+    assert reviewed.status == "UNABLE" and reviewed.scope.checked == 1
+    assert [g.point_id for g in reviewed.scope.unread] == ["F4"]
+    assert any(isinstance(o, Met) and sources[0] in o.witnesses for o in reviewed.outcomes)
+
+
+@pytest.mark.parametrize("mark", ["OK", "NG", "免检"])
+def test_review_cannot_create_a_new_read_gap_for_an_explicit_disposition(mark):
+    criterion = InSetExpect(allowed=("OK",), rejected_tokens=("NG",), exempt_tokens=("免检",))
+    source = cell(mark)
+    frozen = check_scalar(Unread("待核签署结果", source), criterion, point_id="result", field="结果", rule_quote=RULE)
+    proposed = check_scalar(Unread("结果无法识别", source), criterion, point_id="result", field="结果", rule_quote=RULE)
+    checked = ProofChecker.check_evidence(proposed, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=lambda *_: mark, review_of=frozen)
+    assert not checked.ok
 
 
 def test_a_formula_without_a_cached_value_locates_a_gap_but_cannot_witness_a_conclusion(tmp_path):

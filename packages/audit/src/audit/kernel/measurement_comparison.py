@@ -81,7 +81,7 @@ def prove_comparison(tables: tuple[ComparisonTable | Unread, ...], rule: SignedF
         return None
     outcomes: list[PointOutcome] = []
     sources: list[EvidenceSource] = []
-    details: list[str] = []
+    details: list[Met] = []
     valid = exceeded = boundary = missing = 0
 
     def gap(scope: str, reason: str, witnesses: tuple[EvidenceSource, ...] = ()) -> None:
@@ -147,9 +147,10 @@ def prove_comparison(tables: tuple[ComparisonTable | Unread, ...], rule: SignedF
                 exceeded += over
                 boundary += delta * 100 == width * rule.maximum_percent
                 if delta:
-                    sources.extend((*witnesses, *limits))
                     mark = "，超限，请双方共同查因" if over else ""
-                    details.append(f"{place}，{result}，公差带宽度 {width}，偏差率 {_percentage(delta, width, rule.maximum_percent)}{mark}")
+                    detail = f"{place}，{result}，公差带宽度 {width}，偏差率 {_percentage(delta, width, rule.maximum_percent)}{mark}"
+                    # The comparison is complete even if the difference requires investigation.
+                    details.append(Met(point_id=f"measurement-difference:{valid}", witnesses=(*witnesses, *limits), summary=detail))
                 else:
                     equal_cells.update((left, right))
             sources.extend(row.features)
@@ -163,4 +164,5 @@ def prove_comparison(tables: tuple[ComparisonTable | Unread, ...], rule: SignedF
         summary += f"，另有 {missing} 对缺测"
     if valid:
         outcomes.append(Met(point_id="measurement-pairs", witnesses=tuple(dict.fromkeys(sources)), summary=summary))
-    return ClauseProof.from_points(outcomes, dict.fromkeys(sources), notes=(summary, *details))
+        outcomes.extend(details)
+    return ClauseProof.from_points(outcomes, dict.fromkeys(sources), notes=(summary, *(item.summary for item in details)))

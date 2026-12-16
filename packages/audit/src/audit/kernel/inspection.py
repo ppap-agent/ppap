@@ -35,6 +35,7 @@ from audit.proofs import (
     ReportSignatures,
     SampleColumns,
     SupplyDefect,
+    TargetCheckpoint,
     TargetDefect,
     Undetermined,
     UnreadGap,
@@ -42,7 +43,7 @@ from audit.proofs import (
     observed_defect,
     outcome_sources,
 )
-from audit.tools.audit_ir import Read, Unread
+from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
 from audit.tools.compare import any_of, compact, same_unique
 
@@ -73,20 +74,25 @@ def gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, .
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
-def unread_gaps(inspection: InspectionReports, places, label: str = "测量记录") -> list[Undetermined]:
-    gaps = []
-    for place in places:
-        source = None
-        if isinstance(place, Place):
-            source = cell_site(inspection.tables, *place.cell) if place.cell is not None else place.source
-        found = (source,) if source is not None else ()
-        gaps.append(gap(occurrence("measurement-unread", found), label, f"{place}，需人工复核", found))
-    return gaps
+def measurement_gap(reason: str, source: EvidenceSource | None, *support: EvidenceSource | None) -> Undetermined:
+    """Keep the unresolved cell first. Its own specification can explain the gap but cannot replace the reading."""
+    found = (sites(source, *support) or (source,)) if source is not None else ()
+    locator = source.locator if source is not None else None
+    precise = locator is not None and (locator.kind in {"xlsx_cell", "pdf_cell"} or (locator.kind == "pdf_page" and locator.region is not None and None not in locator.region))
+    return Undetermined(
+        gap=UnreadGap(
+            point_id=occurrence("measurement-unread", found),
+            merge_scope="file" if precise else "clause",
+            scope_label="测量记录",
+            reason=f"{reason}，需人工复核",
+            sources=found,
+        )
+    )
 
 
-def proof(inspection: InspectionReports, outcomes, notes=()) -> ClauseProof:
+def proof(inspection: InspectionReports, outcomes, notes=(), *, target_checks: tuple[TargetCheckpoint, ...] = ()) -> ClauseProof:
     """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
-    return ClauseProof.from_points(outcomes, inspection.tables.reads.sources, notes=notes)
+    return ClauseProof.from_points(outcomes, inspection.tables.reads.sources, notes=notes, target_checks=target_checks)
 
 
 def met(inspection: InspectionReports, summary: str, notes=()) -> ClauseProof:
@@ -107,14 +113,14 @@ def readings(inspection: InspectionReports, report: Report, row: int):
         yield column, original, number_format
 
 
-def measured_rows(inspection: InspectionReports, report: Report, unknown: list[Place]) -> list[Row]:
+def measured_rows(inspection: InspectionReports, report: Report, unknown: list[Undetermined]) -> list[Row]:
     """A sample without a requirement cannot inherit a tolerance from its neighbour."""
     rows = []
     if report.shared:
         unassigned = sum(row.row_index not in report.groups and any(inspection.measurement_cells(report, row.row_index)) for row in report.rows)
         if unassigned:
             reason = f"“{report.sheet.title}”共用实测区有{unassigned}行缺少明确的分行或填写说明，无法区分供应商与客户读数。不能凭列数推断件数或穴号"
-            unknown.append(Place.of(reason, report.sheet, report.header, report.band.start))
+            unknown.append(measurement_gap(reason, cell_site(inspection.tables, report.sheet, report.header, report.band.start)))
     for position, row in enumerate(report.rows):
         if report.group_heading(position):
             continue
@@ -122,7 +128,8 @@ def measured_rows(inspection: InspectionReports, report: Report, unknown: list[P
             rows.append(row)
         elif samples := list(readings(inspection, report, row.row_index)):
             cell_site(inspection.tables, report.sheet, row.row_index, row.columns[f"{report.title}要求"].header_col)
-            unknown.append(Place.of(f"“{report.sheet.title}”第{row.row_index}行有实测值，未确定对应要求", report.sheet, row.row_index, samples[0][0]))
+            first = cell_site(inspection.tables, report.sheet, row.row_index, samples[0][0])
+            unknown.append(measurement_gap(f"“{report.sheet.title}”第{row.row_index}行有实测值，未确定对应要求", first))
     return rows
 
 
@@ -134,14 +141,17 @@ class Exceedance:
     difference: str
 
 
-def compare_measurements(inspection: InspectionReports, report: Report, row: Row, requirement, interval: NumericInterval | Nominal | None) -> tuple[list[Exceedance], list[Place]]:
+def compare_measurements(inspection: InspectionReports, report: Report, row: Row, requirement, interval: NumericInterval | Nominal | None) -> tuple[list[Exceedance], list[Undetermined]]:
     where = f"“{report.sheet.title}”第{row.row_index}行"
-    cells = report.requirement_cells(row)
-    for line, col in cells:
-        cell_site(inspection.tables, report.sheet, line, col)
+    expected = tuple(cell_site(inspection.tables, report.sheet, *cell) for cell in report.requirement_cells(row))
     if interval is None:
         unread = re.search(r"\d", numeric_text(requirement))
-        return [], [Place.of(f"{where}要求“{requirement}”的范围或单位未能确定", report.sheet, *cells[0])] if unread else []
+        return [], [measurement_gap(f"{where}要求“{requirement}”的范围或单位未能确定", *expected)] if unread else []
+
+    def unread_value(column: int, reason: str) -> Undetermined:
+        measured = cell_site(inspection.tables, report.sheet, row.row_index, column)
+        headers = [unit.source for unit in (report.requirement_unit, report.measurement_unit(column)) if unit]
+        return measurement_gap(reason, measured, *expected, *headers)
 
     outside, unknown = [], []
     samples = list(readings(inspection, report, row.row_index))
@@ -149,18 +159,18 @@ def compare_measurements(inspection: InspectionReports, report: Report, row: Row
     if report.conflicting_cavity or (cavity and not report.cavity(row)):
         source = report.cavity_source if not cavity else cell_site(inspection.tables, report.sheet, row.row_index, cavity.header_col)
         reason = f"{where}穴号不明确，无法将读数归到具体模穴"
-        unknown.append(Place.at(reason, source) if source else Place(reason))
+        unknown.append(measurement_gap(reason, source))
     if row.row_index in report.groups and len(samples) != len(report.band):
         missing = [c for c in report.band if not any(column == c for column, _, _ in samples)]
-        unknown.append(Place.of(f"{where}共用实测区有{len(missing)}个位置未填读数，请核实缺测或免测依据", report.sheet, row.row_index, missing[0]))
+        unknown.append(unread_value(missing[0], f"{where}共用实测区有{len(missing)}个位置未填读数，请核实缺测或免测依据"))
     elif not any(column in report.band for column, _, _ in samples):
-        unknown.append(Place.of(f"{where}要求“{requirement}”没有供应商实测值", report.sheet, row.row_index, report.band[0]))
+        unknown.append(unread_value(report.band[0], f"{where}要求“{requirement}”没有供应商实测值"))
     for column, original, number_format in samples:
         unit = report.measurement_unit(column)
         measured = reading(original, number_format, interval.unit, unit.raw if unit else "")
         if isinstance(interval, Nominal):
             if measured is None or measured.lower != interval.value or measured.upper != interval.value:
-                unknown.append(Place.of(f"{where}要求“{requirement}”只写名义值、没有公差，实测值“{original}”是否超差未能判定", report.sheet, row.row_index, column))
+                unknown.append(unread_value(column, f"{where}要求“{requirement}”只写名义值、没有公差，实测值“{original}”是否超差未能判定"))
             continue
         held = interval.holds(measured) if measured is not None else None
         if held is False:
@@ -176,12 +186,12 @@ def compare_measurements(inspection: InspectionReports, report: Report, row: Row
             outside.append(Exceedance(str(original), column, interval, difference))
         elif held is None:
             reason = "读数或单位未能与要求对应" if measured is None else "读数范围跨越要求边界"
-            unknown.append(Place.of(f"{where}实测值“{original}”与要求“{requirement}”无法比较，{reason}", report.sheet, row.row_index, column))
+            unknown.append(unread_value(column, f"{where}实测值“{original}”与要求“{requirement}”无法比较，{reason}"))
     return outside, unknown
 
 
 def accepted_result(inspection: InspectionReports, report: Report, row: Row) -> EvidenceSource | None:
-    if report.title != "尺寸报告" or report.evaluation_gap or not report.ok_column:
+    if report.evaluation_gap or not report.ok_column:
         return None
     selected, rejected = inspection.evaluation_marks(report, row.row_index)
     if not rejected and (selected in {"ok", "合格"} or rejected is not None and selected in CHECKMARKS):
@@ -279,7 +289,7 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
             point_id="missing-dimension-report", requirement="文件中有尺寸报告", observation="文件缺少尺寸报告", rule_quote=DIMENSION_REPORT, sources=inspection.report_inventory()
         )
         return proof(inspection, [missing])
-    unknown: list[Place] = []
+    unknown: list[Undetermined] = []
     notes, skipped = [], 0
     deviations: list[Deviation] = []
     items: list[tuple[str, str]] = []
@@ -330,7 +340,7 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
                     )
                 )
             unknown += open_
-    outcomes = [*count_defects, *unread_gaps(inspection, unknown)]
+    outcomes = [*count_defects, *unknown]
     if deviations:
         listed = "；".join(inspection.tables.named(d.description) for d in deviations)
         approvals = list(
@@ -453,15 +463,21 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
 def report_results(inspection: InspectionReports, selection: ReportResults) -> ClauseProof:
     inspection.readable()
     reports, missing = inspection.by_titles(selection.reports)
-    unknown: list[Place] = []
-    reminders, evaluation_gaps, checked = [], [], 0
+    unknown: list[Undetermined] = []
+    target_checks: list[TargetCheckpoint] = []
+    result_criterion = InSetExpect(
+        allowed=tuple(value.upper() for value in sorted(selection.accepted)),
+        rejected_tokens=tuple(value.upper() for value in sorted(selection.rejected)),
+        case_insensitive=True,
+    )
+    reminders, checked = [], 0
     inventory = inspection.report_inventory() if missing else ()
     outcomes: list = [
         observed_defect(point_id=f"missing-report:{title}", requirement=f"文件中有{title}", observation=f"文件缺少{title}", rule_quote=FOUR_REPORTS_2, sources=inventory) for title in missing
     ]
     for report in reports:
         if report.evaluation_gap:
-            evaluation_gaps.append(report.evaluation_gap)
+            unknown.append(gap("measurement-unread", "结果栏", f"{report.evaluation_gap}，需人工复核"))
         rows = measured_rows(inspection, report, unknown)
         exempt_text = {compact(mark) for mark in selection.exemptions}
         only_markers = bool(rows) and all(compact(report.requirement(row)) in exempt_text for row in rows)
@@ -485,7 +501,7 @@ def report_results(inspection: InspectionReports, selection: ReportResults) -> C
             checked += 1
             verdict = None
             evaluation_column = report.ok_column
-            cell_site(inspection.tables, report.sheet, row.row_index, report.ok_column)
+            ok_site = cell_site(inspection.tables, report.sheet, row.row_index, report.ok_column)
             if not report.evaluation_gap:
                 chosen, rejected = inspection.evaluation_marks(report, row.row_index)
                 if rejected is None:
@@ -524,26 +540,47 @@ def report_results(inspection: InspectionReports, selection: ReportResults) -> C
             if verdict is False:
                 source = cell_site(inspection.tables, report.sheet, row.row_index, report.nok_column or report.ok_column)
                 area = sites(source)
-                allowed = InSetExpect(allowed=tuple(value.upper() for value in sorted(selection.accepted)), case_insensitive=True)
-                if source is not None and source.file_version_id == inspection.doc.file_version_id and source.excerpt.strip() and allowed.is_violated_by(source.excerpt):
+                if report.nok_column is None and source is not None and source.file_version_id == inspection.doc.file_version_id and result_criterion.is_violated_by(source.excerpt):
                     defect: Violated | Undetermined = Violated(
-                        defect=TargetDefect(point_id=occurrence("evaluation-not-ok", area), field="结果", source=source, actual=source.excerpt.strip(), expect=allowed, rule_quote=RESULT_OK)
+                        defect=TargetDefect(point_id=occurrence("evaluation-not-ok", area), field="结果", source=source, actual=source.excerpt.strip(), expect=result_criterion, rule_quote=RESULT_OK)
                     )
                 else:
+                    observation = f"“结果”栏写的是“{source.excerpt}”" if source else "“结果”不是“OK”"
+                    if report.nok_column and report.result_labels:
+                        area = sites(source, cell_site(inspection.tables, report.sheet, report.result_labels, report.nok_column))
+                        observation = f"“不合格”栏标记为“{source.excerpt}”" if source else "同行标记为不合格"
                     defect = observed_defect(
                         point_id=occurrence("evaluation-not-ok", area),
                         requirement="同行“结果”为“OK”",
-                        observation=f"“结果”栏写的是“{source.excerpt}”" if source else "“结果”不是“OK”",
+                        observation=observation,
                         rule_quote=RESULT_OK,
                         sources=area,
                     )
                 outcomes.append(defect)
             elif verdict is None and not report.evaluation_gap:
-                unknown.append(Place.of(f"“{report.sheet.title}”第{row.row_index}行结果栏没有可确认的OK", report.sheet, row.row_index, evaluation_column or 1))
+                reason = f"“{report.sheet.title}”第{row.row_index}行结果栏没有可确认的OK，需人工复核"
+                source = ok_site if evaluation_column == report.ok_column else cell_site(inspection.tables, report.sheet, row.row_index, evaluation_column)
+                area = sites(source)
+                point_id = occurrence("measurement-unread", area)
+                # Split marks and the conflict with an out-of-range value need the whole row to be re-evaluated.
+                if (
+                    not over
+                    and report.nok_column is None
+                    and evaluation_column is not None
+                    and source is not None
+                    and source.file_version_id == inspection.doc.file_version_id
+                    and source.kind == "structure"
+                    and source.locator.kind == "xlsx_cell"
+                    and source.locator.cell == ref(row.row_index, evaluation_column)
+                ):
+                    review = check_scalar(Unread(reason, source), result_criterion, point_id=point_id, field="结果", rule_quote=RESULT_OK)
+                    outcomes.extend(review.outcomes)
+                    target_checks.extend(review.target_checks)
+                else:
+                    unknown.append(gap(point_id, "结果栏", reason, area))
             unknown += open_
-    gaps = [*unread_gaps(inspection, evaluation_gaps, "结果栏"), *unread_gaps(inspection, unknown)]
-    if outcomes or gaps:
-        return proof(inspection, [*outcomes, *gaps], tuple(reminders))
+    if outcomes or unknown:
+        return proof(inspection, [*outcomes, *unknown], tuple(reminders), target_checks=tuple(target_checks))
     return met(inspection, f"四份报告共{checked}项要求的实测值均在要求范围内且结果为OK", tuple(reminders))
 
 

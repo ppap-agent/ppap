@@ -99,7 +99,9 @@ def limits(requirement: Any, heading: str = "", *, dimension: bool = True) -> Nu
     text = numeric_text(requirement).strip()
     # A trailing chamfer angle is not the unit of the length tolerance.
     text = re.sub(r"\s*\*\s*\d+(?:\.\d+)?\s*°\s*$", "", text).strip()
-    body, written = quantity_unit(_named_limit(text) if dimension else text)
+    # In a test duration a trailing "min" can denote minutes, not a lower bound.
+    minutes = not dimension and re.fullmatch(rf"{_NUMBER}\s*min\.?", text, re.I)
+    body, written = quantity_unit(text if minutes else _named_limit(text))
     # A single capital letter after a geometric tolerance may identify a datum.
     if written and written not in {"mm", "μm", "um", "毫米", "微米"} and (_ZONE.fullmatch(text) or _ROUGHNESS.fullmatch(text)):
         body, written = text, ""

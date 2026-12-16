@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 from agent.client import DeepError
 from agent.core_program import CoreRuntime, run_audit_manifest
-from agent.deep_review import DeepReview, OriginalReader
+from agent.deep_review import DeepReview, OriginalReader, stage_review
 from agent.protocol import ExecuteRequest, FrozenFile
 from agent.run import Controller
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest, freeze_published_finding
@@ -162,6 +162,10 @@ def confirm(target, rows, stage):
     return [{"clause_id": row["clause_id"], "decision": "confirmed", "reason": "原件与程序结论相符"} for row in rows]
 
 
+def review_plan(stage):
+    return json.loads((stage / "review-plan.json").read_text())
+
+
 def source(locator, excerpt, version="file-a"):
     return {"file_version_id": version, "kind": "structure", "locator": locator, "excerpt": excerpt}
 
@@ -271,6 +275,54 @@ def pending_scalar_checker(stage_reads, field, address, predicate, *, single_row
     return code
 
 
+@pytest.mark.parametrize(("scope", "second_cell", "second_reading", "share"), [("file", "A2", "OP10", True), ("file", "C2", "12", False), ("clause", "A2", "OP10", False)])
+def test_review_shares_only_identical_readings_and_applies_each_clause_independently(stage_reads, tmp_path, monkeypatch, scope, second_cell, second_reading, share):
+    from audit.tools.audit_ir import Unread
+
+    def pending(doc, batch, requirement):
+        cell, predicate = ("A2", NonEmptyExpect()) if requirement == "A" else (second_cell, InSetExpect(allowed=("OP20",)))
+        site = EvidenceSource.model_validate(cell_source(cell, "")) if doc.file_version_id == "file-a" else None
+        return check_scalar(Unread("待核实", site), predicate, point_id="operation", field="工序", rule_quote=requirement, merge_scope=scope)
+
+    def review(target, rows, stage):
+        reviews = confirm(target, rows, stage)
+        plan = review_plan(stage)
+        shared = [(read["point_id"], set(read["clauses"])) for read in plan["shared_reads"]]
+        assert shared == ([("operation", {"A", "B"})] if target == "file-a" and share else [])
+        if target == "file-a":
+            for item in reviews:
+                clause = item["clause_id"]
+                assert plan["clauses"][clause]["observations"] == {"operation": "scalar"}
+                item.update(decision="corrected", observations=[scalar("OP10" if clause == "A" else second_reading, "operation")])
+        return reviews
+
+    controlled_pi(monkeypatch, review)
+    findings = by_clause(run(tmp_path, *build(checker_code=stage_reads(pending))))
+    assert findings["file-a", "A"].status == "PASS"
+    assert findings["file-a", "B"].status == "NG"
+    for clause in ("A", "B"):
+        assert findings["file-a", clause].locator["semantic"]["deep_review"]["decision"] == "corrected"
+        assert findings["file-b", clause].locator["semantic"]["deep_review"]["decision"] == "confirmed"
+
+
+def test_review_keeps_an_unread_range_and_blank_signature_without_offering_single_values_or_edits(tmp_path):
+    from audit.proofs import ReportSignatures
+    from audit.tools.audit_ir import Read, Unread
+
+    snapshot, sources, *_ = build()
+    area = EvidenceSource.model_validate(source({"kind": "xlsx_range", "sheet": "CP", "start": "A3", "end": "E3"}, ""))
+    program = {}
+    for clause, fact in (("A", Unread("签署区未读清", area)), ("B", Read("", area))):
+        proof = check_scalar(fact, NonEmptyExpect(), point_id="sign", field="签署区", rule_quote=clause)
+        program[clause] = {"status": proof.status, "proof": proof.model_dump(mode="json"), "evidence": {"sources": [area.model_dump(mode="json")]}}
+    criteria = dict.fromkeys(program, ReportSignatures(reports=("CP",), exemptible=(), exemptions=()))
+    stage_review(tmp_path, snapshot, sources, snapshot.targets[0], program, frozenset(), criteria=criteria)
+    options = review_plan(tmp_path)["clauses"]
+    assert options["A"]["unread"] == 1 and options["B"]["status"] == "NG"
+    for item in options.values():
+        assert not item.get("observations") and not item.get("amend_evidence") and not item.get("discovery")
+
+
 def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(stage_reads, tmp_path, monkeypatch):
     snapshot, sources, spec, suite = signer_round(stage_reads, agree=True)
     reason = "两份冻结原件的签字人一致"
@@ -341,6 +393,20 @@ def signer_round(stage_reads, *, agree=False):
 
     code = stage_reads(check)
     return build(target_bytes=out.getvalue(), checker_code=code, rule_a=rule)
+
+
+@pytest.mark.parametrize("reference_available", [True, False])
+def test_review_plan_only_offers_a_comparison_with_both_originals(stage_reads, tmp_path, reference_available):
+    from agent.execution.audit_runtime import run_audit
+
+    snapshot, sources, _, suite = signer_round(stage_reads)
+    findings = run_audit(snapshot, sources, {checker_digest(suite.files): suite.files})["findings"]
+    program = {f["clause_id"]: f for f in findings if f["file_version_id"] == "file-a"}
+    unavailable = frozenset() if reference_available else frozenset({"reference"})
+    stage_review(tmp_path, snapshot, sources, snapshot.targets[0], program, unavailable, criteria={})
+    options = review_plan(tmp_path)["clauses"]
+    for clause in ("A", "B"):
+        assert options[clause].get("observations", {}) == ({"signer": "pair"} if reference_available else {})
 
 
 @pytest.mark.parametrize(
@@ -1169,6 +1235,11 @@ def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_
         reviews = confirm(target, rows, stage)
         if target == "file-a":
             assert "proof" in rows[0] and "base_receipt" in rows[0]
+            actions = review_plan(stage)["clauses"]["A"]
+            assert patches[0]["source_index"] in actions["amend_evidence"]["part"]
+            assert "date" not in actions["amend_evidence"]
+            if actions.get("observations"):
+                assert set(actions["together"]) == {"part", "date"}
             reviews[0].update(decision="amend_evidence", base_receipt=rows[0]["base_receipt"], reason="仅核实件号定位摘录", patches=patches)
         return reviews
 
@@ -2368,7 +2439,12 @@ def test_deep_independent_table_inventory_reaches_a_late_header(tmp_path, monkey
     elif main:
         # A real cell outside the table is irrelevant. The independently found second table still counts.
         review.update(decision="corrected", discovery={"file_version_id": "file-a", "locator": {"kind": "xlsx_cell", "sheet": other.title, "cell": "A1"}, "excerpt": "零件号说明"})
-    runner = SimpleNamespace(input_tokens=0, output_tokens=0, run=lambda *_: DeepReview.model_validate({"file_version_id": "file-a", "reviews": [review]}))
+
+    def inspect_table(stage, *_):
+        assert review_plan(stage)["clauses"]["L04:1"]["discovery"]
+        return DeepReview.model_validate({"file_version_id": "file-a", "reviews": [review]})
+
+    runner = SimpleNamespace(input_tokens=0, output_tokens=0, run=inspect_table)
     raw = review_targets(snapshot, sources, programs, original["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60)
     record = raw["file-a"]["reviews"][0]
     assert record["decision"] == "corrected"
@@ -2573,8 +2649,10 @@ def test_deep_review_symmetrically_closes_unread_checkpoints_on_already_ng_claus
         reviews = confirm(target, rows, stage)
         if target == "file-a":
             assert rows[0]["pending_unread_points"] == ["row5"]
-            prompt_text = (stage / "prompt.txt").read_text() if (stage / "prompt.txt").exists() else ""
-            _ = prompt_text
+            actions = review_plan(stage)["clauses"]["A"]
+            assert actions["status"] == "NG" and actions["unread"] == 1
+            assert actions["observations"]["row5"] == "scalar"
+            assert "row5" not in actions.get("together", ())
             reviews[0].update(
                 decision="corrected",
                 reason="补读第5行编制日期检查点",

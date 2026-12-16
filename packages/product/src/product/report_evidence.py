@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 
 from documents.diagnostic_actions import reviewer_actions
-from documents.location import cell_key
+from documents.location import cell_key, file_places
 
 # Reading order: the directory before the study and the gauge requirements before the statistics.
 _SCENES = {
@@ -71,8 +72,44 @@ def _readings(check: dict) -> dict[tuple[_Site, str], tuple[str, str]]:
     return readings
 
 
+def _measurement_table(check: dict, fid: str, name: str) -> dict | None:
+    """Quote completed comparisons independently of the sign-off verdict and supplier actions."""
+    origin = check.get("confirmation") or ((check.get("finding") or {}).get("locator") or {}).get("semantic") or {}
+    proof = origin.get("clause_proof") or {}
+    if not isinstance(proof, dict):
+        return None
+
+    def key(source: dict) -> tuple[str, str, str]:
+        return source.get("file_version_id", ""), json.dumps(source.get("locator"), sort_keys=True), source.get("excerpt") or ""
+
+    visible = {key(s) for s in check["evidence"] if s.get("file_version_id") == fid and s.get("locator")}
+    label = "MCMP:1 " + ("待审核" if check["outcome"] == "UNABLE" else check["outcome"])
+    rows = []
+    for outcome in proof.get("outcomes") or ():
+        if not isinstance(outcome, dict) or outcome.get("kind") != "met":
+            continue
+        point = outcome.get("point_id")
+        if not isinstance(point, str) or not (point == "measurement-pairs" or point.startswith("measurement-difference:")):
+            continue
+        witnesses = outcome.get("witnesses")
+        if not witnesses or not all(isinstance(s, dict) and key(s) in visible for s in witnesses):
+            continue
+        place = "测量对标汇总" if point == "measurement-pairs" else file_places(s["locator"] for s in witnesses)
+        if place and outcome.get("summary"):
+            rows.append([label, place, outcome["summary"]])
+    if not rows:
+        return None
+    return {"title": f"{name} · 测量对标", "rows": rows, "note": "判定针对整条要求。双方测量差异不等于尺寸超公差，查因提示不单独计入不符合项。"}
+
+
 def comparison(code: str | None, audit: dict, names: dict[str, str]) -> dict | None:
-    """One bounded table per affected file, shared by PDF and Feishu. The full action list stays intact."""
+    """One table per affected file, shared by PDF and Feishu. The full action list stays intact."""
+    if code == "E02":
+        fid = audit["file_version_id"]
+        for check in audit["checks"]:
+            if fid in names and check["rule_item"]["id"] == "MCMP:1" and check.get("outcome") in {"PASS", "NG", "UNABLE"}:
+                return _measurement_table(check, fid, names[fid])
+        return None
     if not code or code not in _SCENES:
         return None
     title, clauses, note = _SCENES[code]
