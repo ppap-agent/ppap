@@ -119,9 +119,9 @@ body:has(.ppap-reading) { overflow: visible; }
 .ppap-section-title a, .ppap-location a { font-size: 13px; flex: none; }
 .ppap-node a { color: var(--semi-color-primary-active); text-underline-offset: 3px; }
 .ppap-node a:hover { text-decoration-thickness: 2px; }
-.ppap-node :is(.ppap-item, .ppap-related a, section, #ppap-summary) { scroll-margin-block-start: 12px; }
-.ppap-reading :is(.ppap-item, .ppap-related a) { scroll-margin-block-start: 6em; }
-.ppap-item:target, .ppap-related a:target { background: var(--semi-color-primary-light-default); }
-.ppap-item:target { box-shadow: -3px 0 var(--semi-color-primary); }
+.ppap-node :is(.ppap-number, .ppap-related a, h3, #ppap-summary) { scroll-margin-block-start: 12px; }
+.ppap-reading :is(.ppap-number, .ppap-related a) { scroll-margin-block-start: 6em; }
+.ppap-item:has(.ppap-number:target), .ppap-related a:target { background: var(--semi-color-primary-light-default); }
+.ppap-item:has(.ppap-number:target) { box-shadow: -3px 0 var(--semi-color-primary); }
 .ppap-location { flex-wrap: wrap; }
 .ppap-location a { margin-inline-start: auto; }

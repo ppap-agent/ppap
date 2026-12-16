@@ -856,7 +856,7 @@ def test_a_round_to_fix_lists_items_by_file_in_the_work_item(browser, dist, widt
             expect(problem).to_contain_text(value)
         link = box.get_by_role("link", name="2-2", exact=True)
         link.press("Enter")
-        expect(problem).to_be_focused()
+        expect(problem.get_by_text("2-2", exact=True)).to_be_focused()
         expect(problem.get_by_text("2-2", exact=True)).to_be_in_viewport()
         problem.get_by_role("link", name="返回引用处").click()
         expect(link).to_be_focused()
@@ -927,6 +927,46 @@ def test_reader_distinguishes_identical_file_names_in_different_fields(browser, 
         page.close()
 
 
+@pytest.mark.parametrize("entry,width", [("tab", 1237), ("control", 760), ("mobile", 375)])
+def test_long_checks_start_at_the_first_item_and_keep_the_reading_position_when_refreshed(browser, dist, entry, width):
+    page = host_page(browser, width)
+    try:
+        case = Host(page, dist)
+        checks = [
+            {
+                "key": f"check-{i}",
+                "kind": "check",
+                "document": "追溯说明",
+                "file": f"资料{i}.pdf",
+                "count": 1,
+                "rows": [{"kind": "check", "number": f"2-S{i}", "location": "第 3 页", "check": f"请核对第 {i} 份资料。" + "签章信息。" * 20}],
+            }
+            for i in range(1, 25)
+        ]
+        case.summary.update(pending=len(checks), round=completed_round(supplier_items=9), audited_count=9)
+        case.items = dict(large_items(), checks_state="shown", check_groups=checks)
+        case.open(entry)
+        card = control(page)
+        audit_summary(card).get_by_role("link", name="24 项需人工判断").click()
+        region = card.get_by_role("region", name="PPAP 核对项")
+        expect(region.get_by_text("2-S1", exact=True)).to_be_in_viewport()
+        marker = region.get_by_text("2-S17", exact=True)
+        marker.scroll_into_view_if_needed()
+        held = []
+        page.route("**/items?*", lambda route: held.append(route), times=1)
+        page.evaluate("window.contextListeners.forEach(cb=>cb({colorScheme:'light'}))")
+        expect(card.get_by_role("status", name="读取核对项")).to_be_visible()
+        expect(marker).to_have_count(0)
+        eventually(page, lambda: len(held) == 1)
+        held[0].fallback()
+        expect(marker).to_be_in_viewport()
+        expect(region.get_by_role("heading", name="核对项")).to_be_focused()
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_same_round_refresh_rechecks_native_text_without_losing_the_current_fixes(browser, dist):
     page = host_page(browser, 900)
     try:
@@ -940,7 +980,7 @@ def test_same_round_refresh_rechecks_native_text_without_losing_the_current_fixe
         expect(checks).to_contain_text("请核对原件日期。")
         audit_summary(card).get_by_role("link", name="1 项需人工判断").press("Enter")
         expect(checks).to_be_in_viewport()
-        expect(checks).to_be_focused()
+        expect(checks.get_by_role("heading", name="核对项")).to_be_focused()
         checks.get_by_role("link", name="返回摘要").click()
         expect(audit_summary(card)).to_be_in_viewport()
         audit_summary(card).get_by_role("link", name="需修改 9 处").click()

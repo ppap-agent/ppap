@@ -29,9 +29,9 @@ function Heading({ group }: { group: ItemGroup }) {
 }
 
 function Entry({ row, id, origin }: { row: Opinion; id: string; origin?: string }) {
-  return <li className="ppap-item" id={id} tabIndex={-1}>
+  return <li className="ppap-item">
     <div className="ppap-location">
-      <span className="ppap-number">{row.number}</span>
+      <span className="ppap-number" id={id} tabIndex={-1}>{row.number}</span>
       {row.location && <span>{row.location}</span>}
       {origin && <a href={`#${origin}`}>返回引用处</a>}
     </div>
@@ -165,14 +165,15 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
           </li>)}</ul>
         </div>)}
       </nav>}
-      {hasOpinions && <section id="ppap-fixes" tabIndex={-1} aria-label="整改意见">
-        <div className="ppap-section-title"><h3>整改意见</h3>{back}</div>
+      {hasOpinions && <section aria-label="整改意见">
+        <div className="ppap-section-title"><h3 id="ppap-fixes" tabIndex={-1}>整改意见</h3>{back}</div>
         {list(groups)}
       </section>}
-      {refreshing ? !!summary.pending && <div role="status" aria-label="读取核对项"><Spin size="small" /></div>
-        : (hasChecks || (!waiting && checks_state === 'unavailable')) && <section id="ppap-checks" tabIndex={-1} aria-label="PPAP 核对项">
-        <div className="ppap-section-title"><h3>核对项</h3>{back}</div>
-        {structured.length ? list(structured) : native ? <div className="ppap-native-note">{native}</div>
+      {(hasChecks || (refreshing && !!summary.pending) || (!waiting && checks_state === 'unavailable')) &&
+        <section aria-label="PPAP 核对项">
+        <div className="ppap-section-title"><h3 id="ppap-checks" tabIndex={-1}>核对项</h3>{back}</div>
+        {refreshing ? <div role="status" aria-label="读取核对项"><Spin size="small" /></div>
+          : structured.length ? list(structured) : native ? <div className="ppap-native-note">{native}</div>
           : <Text type="secondary">当前无法查看核对项。</Text>}
       </section>}
     </div>}
