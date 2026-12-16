@@ -64,7 +64,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
         refuse(say(error));
         return;
       }
-      // Keep the last readable state during a transient refresh failure.
+      // Only a failed reread without an intervening host change may keep the previous summary.
       if (shown.current) setBehind('failed');
       else setScreen({ kind: 'error', text: say(error), retry: !refused(error) });
     }
@@ -72,8 +72,9 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
 
   const queued = useRef<ReturnType<typeof setTimeout>>();
   const soon = useCallback(() => {
-    // Drop the previous quote as soon as the host reports a change, including during an older read.
+    // Neither the quote nor the result can describe the changed selection until it is read back.
     turn.current++;
+    shown.current = false;
     setBehind('changing');
     if (queued.current !== undefined) return;
     queued.current = setTimeout(() => {

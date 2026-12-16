@@ -1137,8 +1137,21 @@ def test_a_refreshed_control_drops_historical_evidence_and_reads_it_again_after_
         expect(items_box(card)).to_be_visible()
         page.clock.run_for(6000)
         case.summary.update(evidence_limited=True, round=None, items_round=None, audit_conclusion=None, can_submit=False)
+        pending = []
+        page.route("**/summary", lambda route: pending.append(route), times=1)
         change_field(page, field)
         page.clock.run_for(1000)
+        eventually(page, lambda: bool(pending))
+        expect(card.get_by_role("region", name="整改意见")).to_have_count(0)
+        expect(card.get_by_text("2-1", exact=True)).to_have_count(0)
+        if field == "field_trace":
+            pending.pop().abort()
+            expect(card.get_by_role("alert")).to_be_visible()
+            expect(card.get_by_text("不符合", exact=True)).to_have_count(0)
+            expect(submit_button(card)).to_have_count(0)
+            card.get_by_role("button", name="刷新").click()
+        else:
+            pending.pop().fallback()
         expect(audit_summary(card)).to_contain_text("无法核对")
         expect(card.get_by_text("2-1", exact=True)).to_have_count(0)
         case.summary = original

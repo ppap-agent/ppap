@@ -110,9 +110,9 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
   const outside = behind ? undefined : summary.unaudited_fields;
   const data = typeof read === 'string' ? null : read;
   const refreshing = !!data && (behind === 'changing' || data.checksRevision !== checksRevision);
-  const { groups = [], checks_state, checks, check_groups } = data?.items ?? {};
-  const structured = !behind && !refreshing && checks_state === 'shown' ? check_groups ?? [] : [];
-  const native = !behind && !refreshing && checks_state === 'native' && checks;
+  const { groups = [], checks_state, checks, check_groups } = behind || refreshing ? {} : data?.items ?? {};
+  const structured = checks_state === 'shown' ? check_groups ?? [] : [];
+  const native = checks_state === 'native' && checks;
   const hasChecks = !!(structured.length || native);
   const hasOpinions = groups.length > 0;
   const { ref: area, minHeight } = useReadingHeight<HTMLDivElement>(refreshing, round);

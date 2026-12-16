@@ -106,7 +106,7 @@ export default function Submit({ at, fullScreen, revision, summary, behind, relo
     }
   }
 
-  const action = behind && !doubt ? null : shown.action;
+  const action = behind === 'changing' || (behind && !doubt) ? null : shown.action;
   const refresh = !action && behind === 'failed';
   const chargeId = useId();
   const button = action ? <Button theme={action.primary ? 'solid' : 'light'} type={action.primary ? 'primary' : 'tertiary'}
