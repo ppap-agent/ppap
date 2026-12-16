@@ -53,6 +53,9 @@
 .ppap-node .ppap-orange { color: var(--semi-color-warning); }
 .ppap-node .ppap-blue { color: var(--semi-color-primary); }
 .ppap-actions:empty { display: none; }
+[theme-mode="dark"] .ppap-node .semi-button-primary.semi-button-solid:enabled {
+  color: var(--semi-color-bg-0);
+}
 .ppap-actions .ppap-read { padding-inline: 12px; min-height: 34px; height: auto; white-space: normal; }
 .ppap-actions .ppap-report-error { flex-basis: 100%; order: 1; }
 .ppap-full-action {

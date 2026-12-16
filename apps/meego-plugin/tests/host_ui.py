@@ -1914,12 +1914,19 @@ def test_tab_keeps_every_saved_file_with_its_source_and_use_until_replacement(br
             assert ("仅比对" if entry["reference"] else "送审") in text
         report = card.get_by_role("button", name=re.compile("整包报告"))
         expect(report).to_be_visible()
-        case.fresh_audit(materials={"count": 1, "changed": True, "entries": originals[:1]}, submission_basis="replacement")
+        case.fresh_audit(
+            materials={"count": 1, "changed": True, "entries": originals[:1]},
+            submission_basis="replacement",
+            voided={"cause": "materials"},
+            evidence_limited=True,
+            unaudited_fields=[{"name": "本次附加文件", "count": 1}],
+        )
         change_field(page, "field_trace")
         expect(submit_button(card)).to_be_visible()
         expect(report).to_have_count(0)
         expect(rows).to_have_count(1)
         expect(rows.first).to_contain_text(originals[0]["name"])
+        expect(card.get_by_role("region", name="未纳入审核的附件")).to_contain_text("本次附加文件")
         assert not case.posts
         case.checked()
     finally:

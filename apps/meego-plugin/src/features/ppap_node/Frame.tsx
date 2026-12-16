@@ -1,6 +1,6 @@
 import { IconAlertCircle, IconAlertTriangle, IconChecklistStroked, IconHelpCircle, IconInfoCircle, IconTickCircle } from '@douyinfe/semi-icons';
 import { Spin } from '@douyinfe/semi-ui';
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import type { Entry } from '../../shared/channel';
 import type { Summary, View } from './status';
 
@@ -16,8 +16,23 @@ export type Face = {
   onRefused: (text: string, retry?: boolean) => void;
 };
 
-export function Frame({ at, children, action }: { at: Layout; children: ReactNode; action?: ReactNode }) {
-  return <section className={`ppap-node ppap-${at}`} aria-label="PPAP 审核">
+// Keep the scroll range while hiding stale data, including the host page around the iframe.
+export function useReadingHeight<T extends HTMLElement>(refreshing: boolean | undefined, content?: string | null) {
+  const ref = useRef<T>(null);
+  const height = useRef(0);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node || refreshing !== false) return;
+    const observer = new ResizeObserver(() => { height.current = Math.ceil(node.getBoundingClientRect().height); });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [refreshing, content]);
+  return { ref, minHeight: refreshing ? height.current : undefined };
+}
+
+export function Frame({ at, children, action, refreshing }: { at: Layout; children: ReactNode; action?: ReactNode; refreshing?: boolean }) {
+  const { ref, minHeight } = useReadingHeight<HTMLElement>(refreshing);
+  return <section ref={ref} className={`ppap-node ppap-${at}`} aria-label="PPAP 审核" style={{ minHeight }}>
     {children}
     {action && <div className="ppap-full-action">{action}</div>}
   </section>;

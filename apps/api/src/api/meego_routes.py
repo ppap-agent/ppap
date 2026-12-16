@@ -434,6 +434,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     "references": len(files) - count,
                     "changed": None if limited else facts["changed"],
                 },
+                "unaudited_fields": [{"name": f["name"] or "未命名附件栏", "count": f["count"]} for f in listed["others"]],
                 "submission": submission,
                 "submission_basis": hashlib.sha256(json.dumps(request_basis, separators=(",", ":")).encode()).hexdigest(),
                 "audit_points": sum(entry["max_points"] for entry in entries),
@@ -452,7 +453,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 estimate = audit_duration_estimate(conn, tenant)
                 if estimate and estimate["per_file_seconds"]:
                     result["estimate"] = estimate
-            result["unaudited_fields"] = [{"name": f["name"] or f["field_key"], "count": f["count"]} for f in listed["others"]]
             if current and opinion and latest and frozen:
                 counts = opinion["counts"]
                 result.update(

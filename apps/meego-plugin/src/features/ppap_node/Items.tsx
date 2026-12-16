@@ -1,9 +1,9 @@
 import { IconArrowUp } from '@douyinfe/semi-icons';
 import { Button, Spin, Typography } from '@douyinfe/semi-ui';
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { request } from '../../hosted/client';
 import { evidenceUnavailable, lostAccess, PpapError, say } from '../../shared/ppap';
-import { Head, type Face } from './Frame';
+import { Head, useReadingHeight, type Face } from './Frame';
 import { groupRows, type ItemGroup, type RoundItems, type Opinion, type View } from './status';
 import './items.css';
 
@@ -107,7 +107,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
     return () => { live = false; };
   }, [round, retries, onRefused, hasFixes, checksRevision]);
 
-  const outside = !behind && !summary.evidence_limited && !summary.checking_materials ? summary.unaudited_fields : undefined;
+  const outside = behind ? undefined : summary.unaudited_fields;
   const data = typeof read === 'string' ? null : read;
   const refreshing = !!data && (behind === 'changing' || data.checksRevision !== checksRevision);
   const { groups = [], checks_state, checks, check_groups } = data?.items ?? {};
@@ -115,16 +115,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
   const native = !behind && !refreshing && checks_state === 'native' && checks;
   const hasChecks = !!(structured.length || native);
   const hasOpinions = groups.length > 0;
-  // Keep the scroll range while replacing native text, without leaving stale text in the document.
-  const area = useRef<HTMLDivElement>(null);
-  const height = useRef(0);
-  useLayoutEffect(() => {
-    const node = area.current;
-    if (!node || refreshing) return;
-    const observer = new ResizeObserver(() => { height.current = node.offsetHeight; });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [refreshing, round]);
+  const { ref: area, minHeight } = useReadingHeight<HTMLDivElement>(refreshing, round);
   const reader = at === 'reader';
   const indexed = reader && groups.length + structured.length > 1 && large(groups.concat(structured));
   const titles = new Map<string, number>();
@@ -142,7 +133,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
       {children}
     </Head>
     {(round || !!outside?.length) && <div className="ppap-items-area" ref={area}
-      style={refreshing ? { minHeight: height.current, alignContent: 'start' } : undefined}>
+      style={refreshing ? { minHeight, alignContent: 'start' } : undefined}>
       {!!outside?.length && <section className="ppap-excluded" aria-label="未纳入审核的附件">
         <h3>未纳入审核的附件</h3>
         <ul className="ppap-outside">

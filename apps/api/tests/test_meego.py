@@ -2363,6 +2363,13 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
         changed = space.summary()
         assert changed["evidence_limited"] and changed["voided"] == {"cause": "materials"}
         assert changed.get("audit_conclusion") is None and changed.get("checks") is None
+        assert changed["round"] is None and changed["items_round"] is None
+        assert changed["unaudited_fields"] == [{"name": "会议纪要", "count": 3}]
+        host.hidden[space.supplier_key] = {"field_other"}
+        assert space.summary()["unaudited_fields"] == []
+        next(field for field in host.definitions if field["field_key"] == "field_other")["field_name"] = ""
+        [unnamed] = space.summary(who=space.admin_key, headers=space.admin)["unaudited_fields"]
+        assert unnamed["count"] == 3 and unnamed["name"] and "field_other" not in unnamed["name"]
         assert space.charged() == charged and host.values["field_ppap"] is None
 
 

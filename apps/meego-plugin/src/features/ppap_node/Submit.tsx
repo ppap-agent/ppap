@@ -121,7 +121,7 @@ export default function Submit({ at, fullScreen, revision, summary, behind, relo
     {action && shown.charge && <span className="ppap-cost" id={chargeId}>{shown.charge}</span>}
     {button}
   </>;
-  return <Frame at={at} action={mobile && command}>
+  return <Frame at={at} action={mobile && command} refreshing={behind === 'changing'}>
     <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={behind} onRefused={onRefused}>
       {read && summary.round ? <ReadButton disabled={!!behind} key={'read/' + summary.round.id} round={summary.round.id} /> : null}
       {!behind && current && summary.report_available && summary.round &&
