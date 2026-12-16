@@ -2132,6 +2132,26 @@ def test_file_report_generation_and_loss_of_access(browser, dist):
         page.close()
 
 
+@pytest.mark.parametrize("disposition", ['attachment; filename="PPAP-2.pdf"', "attachment; filename*=UTF-8''PPAP-2.pdf"])
+def test_a_package_pdf_cannot_be_saved_as_a_single_file_report(browser, dist, disposition):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        file_reports(case)
+        downloads = []
+        headers = CORS | {"Access-Control-Expose-Headers": "Content-Disposition", "Content-Disposition": disposition}
+        page.route("**/report?*", lambda route: route.fulfill(body=b"%PDF-1.6 package", content_type="application/pdf", headers=headers))
+        page.on("download", lambda file: downloads.append(file))
+        case.open("tab")
+        card = control(page)
+        card.get_by_role("button", name=re.compile("PDF")).first.click()
+        expect(card.get_by_role("alert")).to_be_visible()
+        assert not downloads and not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("refusal", ["summary", "items", "report"])
 def test_a_late_download_is_discarded_after_loss_of_access(browser, dist, refusal):
     page = host_page(browser, 900)
@@ -2152,7 +2172,8 @@ def test_a_late_download_is_discarded_after_loss_of_access(browser, dist, refusa
         else:
             page.evaluate("for (const listener of window.contextListeners) listener({colorScheme:'light'});")
         expect(card.get_by_role("alert")).to_be_visible()
-        held[0].fulfill(body=b"%PDF-1.6 original", content_type="application/pdf", headers=CORS)
+        headers = CORS | {"Access-Control-Expose-Headers": "Content-Disposition", "Content-Disposition": "attachment; filename*=UTF-8''single.pdf"}
+        held[0].fulfill(body=b"%PDF-1.6 original", content_type="application/pdf", headers=headers)
         page.wait_for_load_state("networkidle")
         assert not downloads and not case.posts
         case.checked()

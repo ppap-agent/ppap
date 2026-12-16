@@ -157,8 +157,11 @@ export function mount(entry: Entry) {
           if (!allowed()) throw changed;
           const prefix = 'PPAP-' + item.work_item_id + '-第' + round.number + '轮';
           if (!target) return save(file, prefix + '整包报告.pdf');
-          const ext = archive ? '.zip' : '.pdf';
-          return save(file, name.toLowerCase().endsWith(ext) ? name : prefix + (archive ? '报告集' : '单件报告') + ext);
+          // A package-only endpoint can ignore report_id and still return HTTP 200 and a PDF.
+          if (!name.toLowerCase().endsWith(archive ? '.zip' : '.pdf') || name === 'PPAP-' + round.number + '.pdf') {
+            throw new PpapError('report_unavailable', 0);
+          }
+          return save(file, name);
         }
         case 'reader': {
           if (readerRound || reader || !latest?.round || request.value !== latest.round.id) throw changed;
