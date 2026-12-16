@@ -428,7 +428,7 @@ def until(client, token, task, *phases):
     raise AssertionError(seen)
 
 
-def prepared_folder(client, store, token, core_system, worker):
+def prepared_folder(client, store, token, core_system, worker, *, interrupt_precheck=False):
     """prepare_audit on the folder, with the worker doing the checking and recognising it asks for."""
     ask = str(uuid4())
     seen = call(client, token, "prepare_audit", request_id=ask, source=FOLDER, customer="理想")
@@ -444,7 +444,30 @@ def prepared_folder(client, store, token, core_system, worker):
     core_system.release_presence(store)
     work(worker, "mcp-check")
     work(worker, "mcp-match", rule_ai=MetadataAI())
+    preparing = call(client, token, "get_task", task_id=task)
+    assert preparing["result"]["phase"] == "preparing" and "quote" not in preparing["result"]
+    if interrupt_precheck:
+        job = worker.claim_job("mcp-interrupted")
+        assert job.kind == "precheck" and worker.complete_job(job, "mcp-interrupted", {"error": "timeout"}, "failed")
+        seen = call(client, token, "get_task", task_id=task)
+        assert "quote" not in seen["result"]
+        issue = next(i for i in seen["issues"] if i["code"] == "PRECHECK_FAILED")
+        decision = {"task_id": task, "issue_id": issue["id"], "action_id": "retry_precheck", "expected_revision": seen["task_revision"], "request_id": str(uuid4())}
+        for _ in range(2):
+            retried = call(client, token, "resolve_issue", **decision)
+            assert retried["result"]["phase"] == "preparing" and "quote" not in retried["result"]
+    assert work(worker, "mcp-precheck").kind == "precheck"
     return task, ask, versions[0]
+
+
+def test_precheck_retry_through_the_mcp_gateway_restores_the_quote(mcp_app, core_system):
+    _, store = mcp_app
+    worker = build_product_store(store.settings, objects=store.objects, role="worker")
+    with folder_client(store, Drive(plan=("control-plan.xlsx", book("控制计划", "测试客户", "零件号 P-1")))) as (_, client, token, _):
+        task, _, _ = prepared_folder(client, store, token, core_system, worker, interrupt_precheck=True)
+        ready = until(client, token, task, "ready_to_confirm")
+        assert ready["result"]["quote"]["files_to_audit"] == 1
+        assert worker.claim_job("no-extra-precheck") is None
 
 
 def confirmed(client, token, task, quote_id):

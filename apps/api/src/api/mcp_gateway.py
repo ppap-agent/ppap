@@ -115,11 +115,13 @@ class BusinessGateway:
             if not response.is_success:
                 raise McpError("access_denied", 403)
 
-    async def write(self, delegation: Delegation, scope: str, tool: str, request_id: str, method: str, path: str, body: dict | None, *, probes: list[str], result_path=None) -> Reply:
+    async def write(self, delegation: Delegation, scope: str, tool: str, request_id: str, method: str, path: str, body: dict | None, *, probes: list[str], params=None, result_path=None) -> Reply:
         """A write the grant itself allows (never a signing one, #348), carried out once under its request_id."""
         delegation.require(scope)
         await self.require_probes(delegation, probes)
         arguments = {"method": method, "path": path, "body": body, "probes": probes}
+        if params:
+            arguments["params"] = params
         operation = await asyncio.to_thread(self.store.prepare_operation, delegation, request_id, tool, arguments, scope)
         if operation["state"] != "ready":
             return await self.operation_reply(delegation, operation)
@@ -136,7 +138,7 @@ class BusinessGateway:
         emit("mcp_write_claimed", **correlation)
         # Disconnect/cancellation never restores the right to issue this write.
         try:
-            response = await self.request(delegation, method, path, body=body, operation_id=operation["id"])
+            response = await self.request(delegation, method, path, body=body, params=params, operation_id=operation["id"])
             value = response.json()
             checks = list(probes)
             if response.is_success and result_path is not None:

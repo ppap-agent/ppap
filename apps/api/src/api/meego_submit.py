@@ -352,7 +352,7 @@ class SubmissionPreparer:
         failed = any(f["selection"] == "selected" and (f.get("match") or {}).get("state") == "failed" for f in task["files"])
         if failed or task["state"] != "pending_confirm" or not targets or not task.get("confirmation_basis_digest"):
             self._end(sid, "recognition_failed")
-        if holds := self._precheck_holds(who, task, targets):
+        if holds := self._precheck_holds(task, targets):
             self._end(sid, "precheck_blocked", precheck_reason(holds))
 
         try:
@@ -377,19 +377,13 @@ class SubmissionPreparer:
             self._end(sid, str(exc))
         return None
 
-    def _precheck_holds(self, who, task: dict, targets: set[str]) -> list[str]:
+    @staticmethod
+    def _precheck_holds(task: dict, targets: set[str]) -> list[str]:
         """Check the file admission gates for the files to be audited."""
-        from product.precheck_snapshot import current_precheck
+        from product.precheck import precheck_task
 
-        try:
-            report = current_precheck(self.store, who, task, include_content=False)
-        except Exception:  # noqa: BLE001 - the free precheck never decides by failing
-            return []
-        return [
-            f"《{block.get('filename') or '文件'}》{block.get('problem') or block.get('title') or ''}".strip()
-            for block in (report.get("precheck") or {}).get("blocks") or []
-            if block.get("file_version_id") in targets
-        ]
+        report = precheck_task(task)
+        return [f"《{block.get('filename') or '文件'}》{block.get('problem') or block.get('title') or ''}".strip() for block in report["blocks"] if block.get("file_version_id") in targets]
 
 
 def run_meego_submissions(preparer: SubmissionPreparer, stop: threading.Event, settings=None) -> None:

@@ -4,8 +4,12 @@ from io import BytesIO
 import pymupdf
 import pytest
 from audit.checker_core import ProofChecker, ProofCheckResult
-from audit.checkers.li.L16 import checker as annual_checks
+from audit.checkers.li.L16.checker import clause_5 as li_requirements
+from audit.checkers.nio.N16.checker import test_requirement_columns_filled as nio_requirements
+from audit.clauses import Clause
 from audit.fast_precheck import PrecheckInput, run_zero_model_precheck
+from documents.office_conversion import convert_office
+from documents.word.legacy import LegacyDocConversionError
 from openpyxl import Workbook
 
 
@@ -29,7 +33,8 @@ def criteria(result):
 
 
 @pytest.mark.parametrize("value", ["/", None])
-def test_annual_check_uses_the_formal_slash_rule_and_proven_remediation(tmp_path, value):
+@pytest.mark.parametrize(("customer", "entry", "check_requirements"), [("理想", "L16", li_requirements), ("蔚来", "N16", nio_requirements)])
+def test_annual_check_uses_the_formal_slash_rule_and_proven_remediation(tmp_path, customer, entry, check_requirements, value):
     body = excel(
         [
             ["供应商代码-全称", None, "零件/总成名称", "零件/总成编号", "质量等级", None, "车型"],
@@ -43,23 +48,24 @@ def test_annual_check_uses_the_formal_slash_rule_and_proven_remediation(tmp_path
     )
     source = tmp_path / "年度试验.xlsx"
     source.write_bytes(body)
-    target = fixture("理想", "L16", source.name, "T16", body)
-    result = run_zero_model_precheck([target], {"target": body})["target"]
-    check = annual_checks.clause_5(source)
-    item = criteria(result)["L16:5"]
+    target = fixture(customer, entry, source.name, "T16", body)
+    result = run_zero_model_precheck([target], {"target": source})["target"]
+    check = check_requirements(source)
+    code = f"{entry}:5"
+    item = criteria(result)[code]
     assert item["unread"] is False
     if value == "/":
         assert check.status == "PASS" and item["result"] == "满足"
         assert not result["warnings"]
     else:
         assert check.status == "NG" and item["result"] == "不满足"
-        (warning,) = [row for row in result["warnings"] if row["code"] == "L16:5"]
+        (warning,) = [row for row in result["warnings"] if row["code"] == code]
         assert warning["location"] == "工作表「年度试验」C5"
         assert warning["problem"] == "“试验要求”没有填写"
         assert warning["action"] == "需要：“试验要求”填写实际内容。"
         assert warning["action_kind"] == "complete_field"
         assert "mismatch_file_version_id" not in warning
-        assert {row["code"] for row in result["warnings"]} == {"L16:5"}
+        assert {row["code"] for row in result["warnings"]} == {code}
 
 
 def test_unverified_proof_cannot_produce_a_precheck_warning(monkeypatch):
@@ -149,3 +155,92 @@ def test_verified_wrong_part_reports_the_actual_peer_and_missing_bytes_do_not_pr
     assert unread["statuses"] == []
     assert criteria(unread)["MSL:3"]["result"] == "待正式审核"
     assert all("mismatch_file_version_id" not in item for item in unread["warnings"])
+
+
+def test_native_precheck_runs_only_selected_clauses_and_reports_even_fully_deferred_targets(tmp_path, monkeypatch):
+    body = excel([["零件号", "P1"]], "资料")
+    source = tmp_path / "source.xlsx"
+    source.write_bytes(body)
+    originals = [fixture("UAES", entry, f"{entry}.xlsx", None, body, identity=entry) for entry in ("U05", "U06", "U08", "U16")]
+    originals.append(fixture("UAES", None, "图纸.xlsx", "图纸", body, identity="drawing", role="reference"))
+    calls, progress = [], []
+    invoke = Clause.__call__
+
+    def trace(self, doc, *args, **kwargs):
+        calls.append((self.identifier, doc.path))
+        return invoke(self, doc, *args, **kwargs)
+
+    monkeypatch.setattr(Clause, "__call__", trace)
+    results = run_zero_model_precheck(originals, {item.file_version_id: source for item in originals}, progress=lambda *counts: progress.append(counts))
+    assert progress == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    assert set(calls) == {(code, source) for code in ("MSA:5", "CP:1", "CP:2", "CP:4", "CP:5")}
+    assert source.read_bytes() == body
+    for entry in ("U06", "U16"):
+        result = results[entry]
+        assert result["warnings"] == [] and result["statuses"] == []
+        assert result["criteria"] and all(row["unread"] and row["result"] == "待正式审核" and row["reason"] and not row["code"] for row in result["criteria"])
+    assert criteria(results["U05"])["MSA:3"]["unread"]
+    assert criteria(results["U08"])["CP:7"]["unread"]
+
+
+@pytest.mark.parametrize("peers", [("图纸.pdf",), ("图纸.xlsx", "另一份图纸.xlsx")])
+def test_material_list_defers_complex_comparisons_without_opening_peers(peers, monkeypatch):
+    body = excel([["零件号", "P1"]], "材料清单")
+    target = fixture("UAES", "U04", "清单.xlsx", "T04", body)
+    references = [fixture("UAES", None, name, "图纸", body, identity=name, role="reference") for name in peers]
+    invoke = Clause.__call__
+
+    def forbid_comparison(self, *args, **kwargs):
+        if self.identifier == "MSL:3":
+            pytest.fail("complex drawing comparison executed in precheck")
+        return invoke(self, *args, **kwargs)
+
+    monkeypatch.setattr(Clause, "__call__", forbid_comparison)
+    result = run_zero_model_precheck([target, *references], {"target": body, **dict.fromkeys(peers, body)})["target"]
+    assert criteria(result)["MSL:3"]["result"] == "待正式审核"
+    assert not result["statuses"] and not any(row["code"] == "MSL:3" for row in result["warnings"])
+
+
+def test_implicit_office_fallback_is_disabled_only_in_precheck_and_clause_failure_is_visible(monkeypatch):
+    body = excel([["控制计划"]], "资料")
+    target = fixture("UAES", "U08", "计划.xlsx", "T11", body)
+    failures = []
+    invoke = Clause.__call__
+
+    def conversion():
+        convert_office(body, source_suffix="xlsx", target_suffix="pdf", output_filter="pdf", label="Excel")
+
+    def fallback(self, *args, **kwargs):
+        if self.identifier == "CP:1":
+            try:
+                conversion()
+            except LegacyDocConversionError as exc:
+                failures.append(exc.code)
+                raise RuntimeError("private checker context") from exc
+        return invoke(self, *args, **kwargs)
+
+    monkeypatch.setattr("shutil.which", lambda *_: None)
+    monkeypatch.delenv("LEGACY_DOC_CONVERTER_EXECUTABLE", raising=False)
+    monkeypatch.setattr(Clause, "__call__", fallback)
+    result = run_zero_model_precheck([target], {"target": body})["target"]
+    assert failures == ["conversion_disabled"]
+    item = criteria(result)["CP:1"]
+    assert item["unread"] and item["result"] == "待正式审核" and "异常" in item["reason"]
+    assert "private checker context" not in str(result)
+    assert not any(row["code"] == "CP:1" for row in result["warnings"])
+    with pytest.raises(LegacyDocConversionError) as normal:
+        conversion()
+    assert normal.value.code == "converter_unavailable"
+
+
+def test_memory_exhaustion_reaches_worker_without_completing_target(monkeypatch):
+    def exhausted(*args, **kwargs):
+        raise MemoryError
+
+    body = excel([["控制计划"]], "资料")
+    target = fixture("理想", "L08", "计划.xlsx", "T11", body)
+    progress = []
+    monkeypatch.setattr(Clause, "__call__", exhausted)
+    with pytest.raises(MemoryError):
+        run_zero_model_precheck([target], {"target": body}, progress=lambda *counts: progress.append(counts))
+    assert not progress

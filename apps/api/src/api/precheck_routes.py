@@ -1,14 +1,15 @@
-"""Read-only file admission checks and zero-model clause results for an audit task."""
+"""Submit or read the free precheck without running a checker in the API."""
 
 from __future__ import annotations
 
-from typing import Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
+from uuid import UUID
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 from product.files import attachment_content_disposition
-from product.precheck_snapshot import current_precheck
 from product.store import AuthStore
+from product.store.prechecks import active_progress, request_precheck
 
 PrecheckLevel = Literal["ok", "warn", "block", "unmatched", "reference", "pending"]
 
@@ -52,6 +53,7 @@ class PrecheckStatus(TypedDict):
 
 
 class PrecheckCriterion(TypedDict):
+    unread: NotRequired[bool]
     criterion_id: str
     criterion: str
     result: str
@@ -96,38 +98,64 @@ class AuditTaskPrecheck(TypedDict):
     generated_at: str
 
 
+class PrecheckProgress(TypedDict):
+    job_id: NotRequired[str]
+    state: Literal["queued", "running", "failed"]
+    attempt: int
+    completed: int
+    total: int
+    error: NotRequired[Literal["resource_exhausted", "timeout", "checker_failed", "source_unavailable", "worker_lost"]]
+
+
 HEADERS = {"Cache-Control": "private, no-store"}
+PROGRESS: dict[int | str, dict[str, Any]] = {202: {"model": PrecheckProgress}}
 
 
 def register_precheck_routes(app: FastAPI, store: AuthStore, principal_of) -> None:
-    def read(request: Request, task_id: str):
+    def read(request: Request, task_id: str, revision: int | None, basis: str | None, *, progress: bool, job_id: UUID | None = None, retry: int | None = None):
         principal = principal_of(request)
         if not principal:
             return None, JSONResponse({"error": "unauthenticated"}, status_code=401)
         try:
-            # The task read applies tenant and object authorization.
+            if progress and job_id and (pending := active_progress(store, principal, task_id, job_id, revision)):
+                return None, JSONResponse(pending, status_code=202, headers=HEADERS)
             task = store.get_audit_task(principal, task_id)
         except (KeyError, ValueError):
             return None, JSONResponse({"error": "access_denied"}, status_code=403)
-        if task.get("pending_upload_revision"):
+        if task.get("pending_upload_revision") or (revision is not None and task["input_revision"] != revision) or (basis is not None and task.get("confirmation_basis_digest") != basis):
             return None, JSONResponse({"error": "task_revision_conflict"}, status_code=409, headers=HEADERS)
-        # An accepted task reads the precheck frozen with its acceptance; before that, and for Rounds accepted
-        # before snapshots existed, the task as it stands.
+        # A historical round may predate frozen prechecks. Never overwrite its acceptance.
         frozen = store.round_precheck(principal, task["round_id"]) if task.get("round_id") else None
-        return {"task": task, **(frozen or current_precheck(store, principal, task))}, None
+        if frozen:
+            return {"task": task, **frozen}, None
+        job = request_precheck(store, principal, task, retry_attempt=retry)
+        if job["state"] != "ready":
+            # Tabs opened before the rollout assume every 2xx is a complete report or PDF.
+            if not progress:
+                return None, JSONResponse({"error": "precheck_not_ready"}, status_code=503, headers={**HEADERS, "Retry-After": "3"})
+            return None, JSONResponse(job, status_code=202, headers=HEADERS)
+        return {"task": task, **job["snapshot"]}, None
 
-    @app.get("/audit-tasks/{task_id}/precheck", response_model=AuditTaskPrecheck)
-    def audit_task_precheck(task_id: str, request: Request) -> JSONResponse:
-        source, denied = read(request, task_id)
-        if denied:
-            return denied
+    def result(source, response) -> JSONResponse:
+        if response:
+            return response
         return JSONResponse({**source["precheck"], "generated_at": source["generated_at"]}, headers=HEADERS)
 
-    @app.get("/audit-tasks/{task_id}/precheck/report", response_class=Response, responses={200: {"content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}}}})
-    def audit_task_precheck_report(task_id: str, request: Request) -> Response:
-        source, denied = read(request, task_id)
-        if denied:
-            return denied
+    @app.get("/audit-tasks/{task_id}/precheck", response_model=AuditTaskPrecheck, responses=PROGRESS)
+    def audit_task_precheck(
+        task_id: str, request: Request, progress: bool = False, job_id: UUID | None = None, input_revision: int | None = None, confirmation_basis_digest: str | None = None
+    ) -> JSONResponse:
+        return result(*read(request, task_id, input_revision, confirmation_basis_digest, progress=progress, job_id=job_id))
+
+    @app.post("/audit-tasks/{task_id}/precheck/retry", response_model=AuditTaskPrecheck, responses=PROGRESS)
+    def retry_precheck(task_id: str, request: Request, attempt: int = Query(ge=1), input_revision: int | None = None, confirmation_basis_digest: str | None = None) -> JSONResponse:
+        return result(*read(request, task_id, input_revision, confirmation_basis_digest, progress=True, retry=attempt))
+
+    @app.get("/audit-tasks/{task_id}/precheck/report", response_class=Response, responses={**PROGRESS, 200: {"content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}}}})
+    def audit_task_precheck_report(task_id: str, request: Request, progress: bool = False, input_revision: int | None = None, confirmation_basis_digest: str | None = None) -> Response:
+        source, response = read(request, task_id, input_revision, confirmation_basis_digest, progress=progress)
+        if response:
+            return response
         from documents.precheck_pdf import render_precheck_pdf
         from product.customers import type_names
 

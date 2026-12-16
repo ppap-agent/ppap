@@ -596,6 +596,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/audit-tasks/{task_id}/precheck/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry Precheck */
+        post: operations["retry_precheck_audit_tasks__task_id__precheck_retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/audit-tasks/{task_id}/recognitions/{request_id}": {
         parameters: {
             query?: never;
@@ -5536,6 +5553,8 @@ export interface components {
             result: string;
             /** Source */
             source: string;
+            /** Unread */
+            unread?: boolean;
         };
         /** PrecheckFile */
         PrecheckFile: {
@@ -5596,6 +5615,27 @@ export interface components {
             scope: "file" | "content";
             /** Title */
             title: string;
+        };
+        /** PrecheckProgress */
+        PrecheckProgress: {
+            /** Attempt */
+            attempt: number;
+            /** Completed */
+            completed: number;
+            /**
+             * Error
+             * @enum {string}
+             */
+            error?: "resource_exhausted" | "timeout" | "checker_failed" | "source_unavailable" | "worker_lost";
+            /** Job Id */
+            job_id?: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "queued" | "running" | "failed";
+            /** Total */
+            total: number;
         };
         /**
          * PrecheckSourceMismatch
@@ -8396,7 +8436,12 @@ export interface operations {
     };
     audit_task_precheck_audit_tasks__task_id__precheck_get: {
         parameters: {
-            query?: never;
+            query?: {
+                confirmation_basis_digest?: string | null;
+                input_revision?: number | null;
+                job_id?: string | null;
+                progress?: boolean;
+            };
             header?: never;
             path: {
                 task_id: string;
@@ -8414,6 +8459,15 @@ export interface operations {
                     "application/json": components["schemas"]["AuditTaskPrecheck"];
                 };
             };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PrecheckProgress"];
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -8427,7 +8481,11 @@ export interface operations {
     };
     audit_task_precheck_report_audit_tasks__task_id__precheck_report_get: {
         parameters: {
-            query?: never;
+            query?: {
+                confirmation_basis_digest?: string | null;
+                input_revision?: number | null;
+                progress?: boolean;
+            };
             header?: never;
             path: {
                 task_id: string;
@@ -8443,6 +8501,59 @@ export interface operations {
                 };
                 content: {
                     "application/pdf": string;
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PrecheckProgress"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_precheck_audit_tasks__task_id__precheck_retry_post: {
+        parameters: {
+            query: {
+                attempt: number;
+                confirmation_basis_digest?: string | null;
+                input_revision?: number | null;
+            };
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditTaskPrecheck"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PrecheckProgress"];
                 };
             };
             /** @description Validation Error */

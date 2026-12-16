@@ -638,14 +638,35 @@ def warned_task(task_system, core_system, auth_store_factory):
     return client, worker, migrator, f"/audit-tasks/{task['id']}", file["file_version_id"]
 
 
+def finish_precheck(client, worker, path):
+    submitted = client.get(path + "/precheck?progress=true")
+    assert submitted.status_code == 202 and submitted.json()["state"] == "queued"
+    job = worker.claim_job("precheck")
+    assert job.kind == "precheck"
+    process_claimed(worker, job, "precheck")
+    shown = client.get(path + "/precheck")
+    assert shown.status_code == 200, shown.json().get("error")
+    return shown.json()
+
+
 def frozen_precheck(migrator, task_path):
     with migrator._conn() as conn:
         return conn.execute("SELECT id, tenant_id, precheck FROM product.audit_rounds WHERE source_draft_id = %s", (task_path.rsplit("/", 1)[1],)).fetchall()
 
 
+def test_stale_precheck_views_cannot_schedule_or_export_another_revision(warned_task):
+    client, worker, _, path, _ = warned_task
+    current = client.get(path).json()
+    for params in ({"input_revision": current["input_revision"] + 1}, {"confirmation_basis_digest": "obsolete"}):
+        for suffix in ("/precheck", "/precheck/report"):
+            assert client.get(path + suffix, params=params).status_code == 409
+        assert client.post(path + "/precheck/retry", params={**params, "attempt": 1}).status_code == 409
+    assert worker.claim_job("no-stale-precheck") is None
+
+
 def test_acceptance_freezes_the_precheck_and_every_later_read_uses_it(warned_task):
     client, worker, migrator, path, version = warned_task
-    shown = client.get(path + "/precheck").json()
+    shown = finish_precheck(client, worker, path)
     assert shown["outline_version"] == "clause-precheck v1"
     assert any(item["file_version_id"] == version and item["code"] == "L08:1" for item in shown["warnings"])
     command = confirmation_command(client, path, 0)
@@ -693,9 +714,10 @@ def test_a_round_without_a_precheck_snapshot_still_gets_its_report(warned_task):
     report_job = worker.claim_job("legacy-pdf")
     assert report_job.kind == "report_pdf" and "precheck_warnings" not in report_job.payload["report_input"]
     process_claimed(worker, report_job, "legacy-pdf")
+    finish_package_report(worker)
     assert client.get(path).json()["files"][0]["audit"]["report"]["state"] == "ready"
     # Its precheck page still reads the task as it stands, including when an older outline row is stored.
-    assert client.get(path + "/precheck").status_code == 200
+    assert finish_precheck(client, worker, path)["outline_version"] == "clause-precheck v1"
     with migrator._conn() as conn:
         conn.execute(
             "UPDATE product.audit_rounds SET precheck = %s::jsonb WHERE source_draft_id = %s",
@@ -1192,7 +1214,7 @@ def test_direct_confirmation_rejects_same_part_versions_and_charges_once_after_r
         assert refused.status_code == 409 and refused.json() == {"error": "duplicate_target_name"}
         receipt = charged.get(path, params={"request_id": command["request_id"]}).json()["acceptance"]
         assert receipt["state"] == "rejected" and "同名" in receipt["reason"]
-        blocks = charged.get(path + "/precheck").json()["blocks"]
+        blocks = finish_precheck(charged, worker, path)["blocks"]
         assert {(block["code"], block["file_version_id"]) for block in blocks} == {("B02", file["file_version_id"]) for file in files[:2]}
         assert charged.post(path + "/confirm", json={**command, "request_id": str(uuid.uuid4())}).status_code == 409
         assert rounds_of(worker, charged) == [] and usage_of(worker, charged) == []
@@ -2394,7 +2416,7 @@ def test_user_can_end_after_unselecting_all_matched_targets(task_system, release
     assert ended.json()["files"][0]["selection"] == "unselected"
     assert ended.json()["round_id"] is None
     assert ended.json()["estimated_points"] == 0
-    report = client.get(path + "/precheck").json()
+    report = finish_precheck(client, worker, path)
     assert report["conclusion"] == "not_run" and "未勾选" in report["no_target_reason"]
     import pymupdf
 
@@ -2691,3 +2713,193 @@ def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task,
     check = client.get(path).json()["files"][0]["audit"]["checks"][0]
     assert check["execution"] == "failed" and check["evidence"] == []
     assert [row["action_kind"] for row in check["diagnostic_actions"]] == ["reread"]
+
+
+def test_old_tabs_cannot_confuse_progress_with_a_report_and_polls_skip_object_storage(warned_task, monkeypatch):
+    client, worker, _, path, _ = warned_task
+    url = path + "/precheck"
+    for suffix in ("", "/report"):
+        response = client.get(url + suffix)
+        assert response.status_code == 503 and response.headers["Retry-After"]
+    queued = client.get(url, params={"progress": True}).json()
+    poll = {"progress": True, "job_id": queued["job_id"], "input_revision": 0}
+
+    def unavailable(*args, **kwargs):
+        raise AssertionError("progress reads must not fetch any rule or original")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.objects, "get", unavailable)
+        assert client.get(url, params=poll).json() == queued
+        job = worker.claim_job("one-job")
+        assert job.kind == "precheck" and client.get(url, params=poll).json()["state"] == "running"
+        assert client.post("/isolated-dev/sessions", json={"subject": "carol"}).status_code == 200
+        assert client.get(url, params=poll).status_code == 403
+    assert client.post("/isolated-dev/sessions", json={"subject": "alice"}).status_code == 200
+    process_claimed(worker, job, "one-job")
+    assert client.get(url, params=poll).json()["conclusion"] == "pass"
+    assert client.get(url + "/report").headers["Content-Type"].startswith("application/pdf")
+
+
+def test_precheck_is_shared_across_readers_and_worker_restarts(warned_task):
+    client, worker, migrator, path, version = warned_task
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        reads = list(pool.map(lambda _: client.get(path + "/precheck?progress=true"), range(4)))
+    assert [read.status_code for read in reads] == [202] * 4
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(worker.claim_job, ("worker-a", "worker-b")))
+    [(owner, first)] = [(owner, job) for owner, job in zip(("worker-a", "worker-b"), claims) if job is not None]
+    assert first.kind == "precheck"
+    assert client.post("/isolated-dev/sessions", json={"subject": "carol"}).status_code == 200
+    assert client.get(path + "/precheck/report?progress=true").status_code == 403
+    assert client.post("/isolated-dev/sessions", json={"subject": "bob"}).status_code == 200
+    assert client.get(path + "/precheck/report?progress=true").json()["state"] == "running"
+    with migrator._conn() as conn:
+        conn.execute("UPDATE engine.jobs SET lease_until = now() - interval '1 minute' WHERE id = %s", (first.id,))
+    assert not worker.renew_job_lease(first, owner)
+    assert not worker.complete_job(first, owner, {"error": "timeout"}, "failed")
+    recovered = worker.claim_job("replacement")
+    assert recovered and recovered.id == first.id and recovered.attempt > first.attempt
+    assert not worker.audit_progress(first, owner, {"completed": 1, "total": 1})
+    process_claimed(worker, recovered, "replacement")
+    shown = client.get(path + "/precheck?progress=true")
+    assert shown.status_code == 200, shown.text
+    assert any(item["file_version_id"] == version and item["code"] == "L08:1" for item in shown.json()["warnings"])
+    with migrator._conn() as conn:
+        progress = conn.execute("SELECT diagnostic->'progress' FROM engine.attempts WHERE job_id = %s AND attempt = %s", (recovered.id, recovered.attempt)).fetchone()[0]
+        assert progress["completed"] == progress["total"] == 1
+    assert worker.claim_job("other-reader") is None
+    assert rounds_of(worker, client) == usage_of(worker, client) == []
+
+
+def test_one_precheck_slot_across_workers_still_allows_ordinary_jobs(warned_task):
+    client, worker, _, path, _version = warned_task
+    other = checked_file(client, worker)
+    second = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [other]}).json()
+    process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
+    for target in (path, f"/audit-tasks/{second['id']}"):
+        assert client.get(target + "/precheck?progress=true").json()["state"] == "queued"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claimed = list(pool.map(worker.claim_job, ("first", "second")))
+    [job] = [row for row in claimed if row]
+    assert job.kind == "precheck"
+    assert worker.claim_job("another-worker") is None
+    # A validation, submitted after the second precheck, must be able to proceed immediately.
+    validation = checked_file(client, worker)["validation_id"]
+    assert client.get(f"/file-validations/{validation}").json()["status"] == "succeeded"
+
+
+def test_stalled_precheck_download_releases_the_slot_and_can_be_retried(warned_task, monkeypatch):
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from types import SimpleNamespace
+
+    from worker import precheck
+
+    client, worker, _, path, _ = warned_task
+    url = path + "/precheck"
+    assert client.get(url, params={"progress": True}).json()["state"] == "queued"
+    started, closed = threading.Event(), threading.Event()
+
+    class Stalled(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"x")
+            started.set()
+            self.connection.settimeout(10)
+            if not self.connection.recv(1):
+                closed.set()
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Stalled) as server, monkeypatch.context() as patch:
+        server.timeout = 20
+        serving = threading.Thread(target=server.handle_request, daemon=True)
+        serving.start()
+        remote = build_product_store(worker.settings.model_copy(update={"s3_endpoint": f"http://127.0.0.1:{server.server_port}"}), role="worker")
+        # Advance the worker's clock only once the real object client is blocked mid-body.
+        patch.setattr(precheck, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + (precheck.MAX_SECONDS + 1 if started.is_set() else 0)))
+        job = remote.claim_job("stalled")
+        assert process_claimed(remote, job, "stalled") == {"error": "timeout"}
+        assert started.is_set() and closed.wait(3)
+        serving.join(timeout=3)
+    assert client.post(url + "/retry", params={"attempt": job.attempt}).json()["state"] == "queued"
+    process_claimed(worker, worker.claim_job("retry"), "retry")
+    assert client.get(url).json()["conclusion"] == "pass"
+
+
+def test_precheck_retries_only_the_seen_failure(warned_task):
+    client, worker, _migrator, path, version = warned_task
+    source = next(key for key in worker.objects.data if key.endswith("/versions/" + version))
+    worker.objects.delete(source)
+    url = path + "/precheck"
+    assert client.get(url, params={"progress": True}).json()["state"] == "queued"
+    first = worker.claim_job("first")
+    process_claimed(worker, first, "first")
+    failed = client.get(url, params={"progress": True}).json()
+    assert failed["state"] == "failed" and failed["error"] == "source_unavailable"
+    assert client.get(url + "/report?progress=true").json() == failed
+    assert worker.claim_job("no-implicit-retry") is None
+    retry = url + f"/retry?attempt={failed['attempt']}"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retries = list(pool.map(lambda _: client.post(retry), range(2)))
+    assert all(response.json()["state"] == "queued" for response in retries)
+    second = worker.claim_job("second")
+    assert second.id == first.id and second.attempt > first.attempt
+    process_claimed(worker, second, "second")
+    assert client.post(retry).json()["state"] == "failed"
+    assert worker.claim_job("no-third-attempt") is None
+    assert rounds_of(worker, client) == usage_of(worker, client) == []
+
+
+def test_precheck_repeated_worker_loss_stops_and_can_be_retried(warned_task):
+    client, worker, migrator, path, _version = warned_task
+    url = path + "/precheck"
+    assert client.get(url, params={"progress": True}).json()["state"] == "queued"
+    for attempt in (1, 2, 3):
+        job = worker.claim_job("interrupted")
+        assert job and job.attempt == attempt
+        with migrator._conn() as conn:
+            conn.execute("UPDATE engine.jobs SET lease_until = now() - interval '1 minute' WHERE id = %s", (job.id,))
+    assert worker.claim_job("no-infinite-restart") is None
+    failed = client.get(url, params={"progress": True}).json()
+    assert failed["state"] == "failed" and failed["error"] == "worker_lost"
+    assert client.post(url + "/retry", params={"attempt": failed["attempt"]}).json()["state"] == "queued"
+    retry = worker.claim_job("manual")
+    assert retry and retry.id == job.id and retry.attempt > job.attempt
+
+
+def test_precheck_is_bound_to_the_worker_release_and_the_current_inputs(warned_task):
+    client, worker, _, path, version = warned_task
+    url = path + "/precheck"
+    assert client.get(url, params={"progress": True}).json()["state"] == "queued"
+    previous = build_product_store(worker.settings.model_copy(update={"git_sha": "b" * 40}), objects=worker.objects, role="worker")
+    assert previous.claim_job("previous-release") is None
+    old = worker.claim_job("original")
+    task = client.get(path).json()
+    file = {"file_version_id": version, "validation_id": task["files"][0]["validation_id"], "selection": "selected", "reference_only": True}
+    revised = {"request_id": str(uuid.uuid4()), "task_id": task["id"], "expected_revision": 0, "customer_preference": "理想", "files": [file]}
+    assert client.post("/audit-tasks", json=revised).status_code == 202
+    process_claimed(worker, worker.claim_job("recheck"), "recheck", rule_ai=MetadataAI())
+    # Even a late completion from a still-valid lease must not become the revised task's precheck.
+    assert worker.complete_job(old, "original", {"precheck": {"conclusion": "pass"}, "generated_at": "earlier"})
+    current = client.get(url, params={"progress": True})
+    assert current.status_code == 202 and current.json()["total"] == 0
+    assert worker.claim_job("current").id != old.id
+
+
+def test_retired_prechecks_do_not_wait_forever_or_block_a_rollback(warned_task):
+    client, worker, migrator, path, _version = warned_task
+    url = path + "/precheck"
+    assert client.get(url, params={"progress": True}).json()["state"] == "queued"
+    newer = build_product_store(worker.settings.model_copy(update={"git_sha": "f" * 40}), objects=worker.objects, role="worker")
+    with migrator._conn() as conn:
+        conn.execute("UPDATE engine.jobs SET updated_at = now() - interval '1 day' WHERE kind = 'precheck'")
+    assert newer.claim_job("newer-release") is None
+    # Rollback alone must not execute obsolete work. Reopening the matching task can request it again.
+    assert worker.claim_job("rolled-back") is None
+    assert client.get(url, params={"progress": True}).json()["state"] == "queued"
+    assert worker.claim_job("rolled-back").kind == "precheck"

@@ -8,17 +8,30 @@ import shutil
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
-from typing import BinaryIO, Callable, Mapping, Sequence
+from typing import BinaryIO, Callable, Iterator, Mapping, Sequence
 
 import olefile
 
 from .parser import extract_docx_structure
 
 OLE_COMPOUND_FILE_MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
+_conversion_disabled = ContextVar("office_conversion_disabled", default=False)
+
+
+@contextmanager
+def disable_office_conversion() -> Iterator[None]:
+    """Disallow LibreOffice in this execution, including implicit reader fallbacks."""
+    token = _conversion_disabled.set(True)
+    try:
+        yield
+    finally:
+        _conversion_disabled.reset(token)
 
 
 class LegacyDocConversionError(ValueError):
@@ -55,6 +68,8 @@ def is_legacy_word_doc(file_content: bytes, source_name: str) -> bool:
 
 
 def _resolve_executable(explicit: str | None) -> str:
+    if _conversion_disabled.get():
+        raise LegacyDocConversionError("conversion_disabled", "本次执行不允许启动外部格式转换。")
     candidate = explicit or os.environ.get("LEGACY_DOC_CONVERTER_EXECUTABLE")
     if candidate:
         resolved = shutil.which(candidate)

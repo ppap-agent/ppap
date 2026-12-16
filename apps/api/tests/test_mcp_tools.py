@@ -104,6 +104,8 @@ class Product:
                 "creator": {"mine": True},
             }
             return response(202, self.audit)
+        if method == "GET" and self.audit and path == f"/audit-tasks/{self.audit['id']}/precheck":
+            return response(200, {"conclusion": "pass", "warnings": [], "blocks": []})
         if method == "GET" and self.audit and path == "/audit-tasks/" + self.audit["id"]:
             return response(200, self.audit)
         if method == "GET" and path == "/rounds/round-1":
@@ -120,8 +122,10 @@ class Product:
             raise McpError(found.json().get("error", "business_request_failed"), found.status_code)
         return found.json()
 
-    async def write(self, actor, scope, tool, rid, method, path, body, *, probes, result_path=None):
+    async def write(self, actor, scope, tool, rid, method, path, body, *, probes, params=None, result_path=None):
         arguments = {"method": method, "path": path, "body": body, "probes": probes}
+        if params:
+            arguments["params"] = params
         recorded = self.operations.setdefault(rid, {"tool": tool, "state": "ready", "arguments": arguments, "required_scope": scope, "request_id": rid})
         if recorded["arguments"] != arguments:
             raise McpError("request_conflict", 409)
@@ -229,7 +233,7 @@ def test_a_folder_link_becomes_a_priced_audit_without_the_client_sequencing_anyt
     task = task_id_for("u", ask)
     out = world.call("prepare_audit", request_id=ask, source="https://x.feishu.cn/drive/folder/fld1", customer="UAES")
     assert out["task_id"] == task and out["result"]["phase"] == "ready_to_confirm"
-    assert [stage["state"] for stage in out["result"]["stages"]] == ["completed"] * 4 + ["pending", "completed"]
+    assert [stage["state"] for stage in out["result"]["stages"]] == ["completed"] * 6
     assert out["result"]["files"]["total"] == 2 and out["result"]["quote"]["points"] == 2
     assert out["next"]["kind"] == "user_action" and out["next"]["then"]["tool"] == "confirm_audit"
     # The same request again is the same task, with nothing imported twice; another request under its ID is refused.
@@ -570,7 +574,7 @@ def test_a_review_on_a_signed_round_says_to_withdraw_the_signoff_first():
     world.call("prepare_audit", request_id=ask, source="fld1", customer="UAES")
     world.product.audit.update(state="completed", round_id="round-1", conclusion="NG")
 
-    async def refused(actor, scope, tool, rid, method, path, body, *, probes, result_path=None):
+    async def refused(actor, scope, tool, rid, method, path, body, *, probes, params=None, result_path=None):
         return Reply(status="error", error="round_signed", request_id=rid)
 
     world.product.write = refused
@@ -699,8 +703,12 @@ def _exercise_tools():
         "/audit-rounds/round-1/fact-answers": {"questions": [question], "revision": 1},
     }
 
+    precheck_failed = False
+
     async def record(actor, method, path, **kwargs):
         calls.add((method, path, False))
+        if method == "GET" and path.endswith("/precheck") and precheck_failed:
+            return response(202, {"state": "failed", "attempt": 1, "error": "timeout", "completed": 0, "total": 1})
         if method == "GET" and path in replies:
             return response(200, replies[path])
         if method == "PUT" and path.endswith("/notification"):
@@ -728,6 +736,9 @@ def _exercise_tools():
         issue = next(i for i in task_view["issues"] if any(a["id"] == action for a in i["allowed_actions"]))
         world.call("resolve_issue", task_id=task, issue_id=issue["id"], action_id=action, expected_revision=task_view["task_revision"], request_id=str(uuid4()), value=value)
 
+    precheck_failed = True
+    decide(task, "retry_precheck")
+    precheck_failed = False
     product.audit.update(state="completed", round_id="round-1", conclusion="NG")
     product.audit["files"][0]["audit"] = {"report": {"state": "failed", "regenerate_allowed": True, "report_id": "r"}}
     product.round["findings"][0]["review_hint"] = "hint"

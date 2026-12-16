@@ -1,22 +1,7 @@
 from hashlib import sha256
-from types import SimpleNamespace
 
 import pytest
 from product import precheck, precheck_snapshot
-
-
-class Store:
-    """Reads an original only through the caller's principal, as AuthStore does."""
-
-    def __init__(self, bodies):
-        self.bodies, self.reads = bodies, []
-
-    def read_file_version(self, principal, file_id, version_id):
-        self.reads.append((principal, file_id, version_id))
-        return SimpleNamespace(id=version_id, sha256="same", original_filename=f"{version_id}.xlsx")
-
-    def version_bytes(self, version):
-        return self.bodies[version.id]
 
 
 def row(version_id):
@@ -33,63 +18,37 @@ def row(version_id):
     }
 
 
-def test_precheck_cache_follows_peer_role_and_bound_leaf_and_always_checks_access(monkeypatch):
+def test_precheck_reads_only_authorized_selected_inputs_with_their_roles_and_bound_rules(tmp_path, monkeypatch):
+    target, peer, removed = row("a"), row("b"), row("c")
+    peer["reference_only"] = True
+    removed["selection"] = "removed"
+    task = {"customer_preference": "理想", "files": [target, peer, removed]}
     calls = []
 
-    def run(inputs, sources):
-        calls.append(([(item.file_version_id, item.role, item.entry_key) for item in inputs], set(sources)))
+    def run(inputs, sources, *, progress):
+        calls.append([(item.file_version_id, item.role, item.entry_key, sources[item.file_version_id]) for item in inputs])
+        progress(1, 1)
         return {}
 
     monkeypatch.setattr(precheck, "run_zero_model_precheck", run)
-    precheck._CONTENT_CACHE.clear()
-    store = Store({"a": b"x", "b": b"x"})
-    target, peer = row("a"), row("b")
-    peer["reference_only"] = True
-    task = {"customer_preference": "理想", "files": [target, peer]}
-    precheck_snapshot.current_precheck(store, "alice", task)
-    precheck_snapshot.current_precheck(store, "bob", task)
-    target["match"]["rule"]["body"].update(preset_key="L11", suite_key="理想:L11")
-    precheck_snapshot.current_precheck(store, "alice", task)
-    peer["selection"] = "unselected"
-    precheck_snapshot.current_precheck(store, "alice", task)
-    assert calls == [
-        ([("a", "target", "L08"), ("b", "reference", None)], {"a", "b"}),
-        ([("a", "target", "L11"), ("b", "reference", None)], {"a", "b"}),
-        ([("a", "target", "L11")], {"a"}),
-    ]
-    assert [(principal, fid) for principal, _, fid in store.reads if principal == "bob"] == [("bob", "a"), ("bob", "b")]
-
-
-def test_precheck_reads_same_name_copies_through_the_principal(monkeypatch):
-    seen = {}
-
-    def precheck_task(task, content, read):
-        seen["bytes"] = [read(item) for item in task["files"]]
-        return {"warnings": []}
-
-    monkeypatch.setattr(precheck_snapshot, "precheck_task", precheck_task)
-    monkeypatch.setattr(precheck_snapshot, "run_task_content_precheck", lambda task, read: {})
-    store = Store({"a": b"first", "b": b"second"})
-    snapshot = precheck_snapshot.current_precheck(store, "alice", {"files": [row("a"), row("b")]})
-    assert seen["bytes"] == [b"first", b"second"]
-    assert store.reads == [("alice", "f-a", "a"), ("alice", "f-b", "b")]
-    assert snapshot["precheck"] == {"warnings": []} and snapshot["generated_at"]
+    progress = []
+    paths = {key: tmp_path / key for key in ("a", "b")}
+    snapshot = precheck_snapshot.compute_precheck(task, lambda item: paths[item["file"]["id"]], progress=lambda *counts: progress.append(counts))
+    assert calls == [[("a", "target", "L08", paths["a"]), ("b", "reference", None, paths["b"])]]
+    assert progress == [(1, 1)] and snapshot["generated_at"] and snapshot["recognition"]["part_number"] == "P1"
 
 
 def test_file_only_precheck_runs_admission_gates_without_running_content_checks(monkeypatch):
-    def run(*_args):
+    def run(*args, **kwargs):
         pytest.fail("file-only precheck ran clause checks")
 
     monkeypatch.setattr(precheck, "run_zero_model_precheck", run)
-    precheck._CONTENT_CACHE.clear()
     valid, invalid = row("a"), row("b")
     invalid["file"]["original_filename"] = "损坏.xlsx"
     invalid["validation"] = {"state": "invalid", "reasons": ["文件损坏"]}
-    store = Store({"a": b"x"})
-    task = {"customer_preference": "理想", "files": [valid, invalid]}
-    snapshot = precheck_snapshot.current_precheck(store, "alice", task, include_content=False)
-    assert [(block["code"], block["file_version_id"]) for block in snapshot["precheck"]["blocks"]] == [("B01", "b")]
-    assert not snapshot["precheck"]["warnings"] and store.reads == []
+    report = precheck.precheck_task({"customer_preference": "理想", "files": [valid, invalid]})
+    assert [(block["code"], block["file_version_id"]) for block in report["blocks"]] == [("B01", "b")]
+    assert not report["warnings"]
 
 
 def test_the_cover_customer_is_the_one_the_files_write_never_the_chosen_rule_set():

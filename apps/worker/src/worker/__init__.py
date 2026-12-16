@@ -127,6 +127,20 @@ def _process_claimed(store: AuthStore, claimed, ident: str, *, rule_ai=None) -> 
     )
     emit("job_claimed", kind=claimed.kind)
     try:
+        if claimed.kind == "precheck":
+            from worker.precheck import execute
+
+            with audit_lease(store, claimed, ident) as cancelled:
+                try:
+                    result = execute(store, claimed, ident, cancelled)
+                except MemoryError:
+                    result = {"error": "resource_exhausted"}
+                except Exception:
+                    result = {"error": "checker_failed"}
+                outcome = "failed" if result.get("error") else "succeeded"
+                accepted = not cancelled.is_set() and store.complete_job(claimed, ident, result, outcome)
+            emit("job_completed" if accepted else "job_result_discarded", outcome=outcome, note=result.get("error") or "precheck")
+            return result
         if claimed.kind in {"report_pdf", "package_report_pdf", "report_zip"}:
             return process_report_job(store, claimed, ident)
         if claimed.kind in FILE_PREPARATION_KINDS:
@@ -134,7 +148,7 @@ def _process_claimed(store: AuthStore, claimed, ident: str, *, rule_ai=None) -> 
         if claimed.kind != "audit" or not claimed.round_id:
             # An unknown kind, or an audit without a frozen round, fails; nothing runs.
             error = "unsupported_job_kind" if claimed.kind != "audit" else "checker_snapshot_required"
-            result: dict = {"error": error, "note": error}
+            result = {"error": error, "note": error}
             accepted = store.complete_job(claimed, ident, result, "failed")
             emit("job_completed" if accepted else "job_result_discarded", outcome="failed", note=error)
             return result

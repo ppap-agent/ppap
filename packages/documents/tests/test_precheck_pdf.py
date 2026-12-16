@@ -69,6 +69,16 @@ def test_clean_precheck_has_a_cover_linked_contents_and_four_chapters():
         assert all("internal-plan-id" not in page for page in pages)
 
 
+def test_deferred_clauses_are_not_passes_even_without_a_warning():
+    reason = "此条款不在快速预检范围内，待正式审核核实"
+    clause = {"criterion_id": "CP:7", "criterion": "工序覆盖", "result": "待正式审核", "location": "", "reason": reason, "unread": True}
+    with pymupdf.open(stream=render(files=[{**TARGET, "criteria": [clause]}], unreviewed=1), filetype="pdf") as document:
+        cover, summary, _, _, remaining = chapters_of(document)
+    assert "总评：通过" not in cover + summary
+    assert "可以进入正式审核" in cover and "待正式审核核实1条" in summary
+    assert "CP:7" in remaining and reason in remaining
+
+
 def test_content_warnings_include_the_full_mismatch_card_and_file_notices_go_with_deferred_checks():
     content = finding(
         "W-01", "CP:1", "控制计划类型", scope="content", location="工作表「控制计划」A1", evidence="类型栏为空", problem="控制计划类型缺失", action="填写控制计划类型", action_kind="complete_field"
@@ -91,7 +101,7 @@ def test_content_warnings_include_the_full_mismatch_card_and_file_notices_go_wit
     criteria = [{"criterion_id": "CP:3", "criterion": "签字", "result": "待正式审核", "location": "", "reason": "需正式审核调用模型核实原件事实"}]
     with pymupdf.open(stream=render(files=[{**TARGET, "level": "warn", "criteria": criteria}], warnings=[content, mismatch, scan, read], statuses=[status], unreviewed=1), filetype="pdf") as document:
         cover, summary, blocks, problems, remaining = chapters_of(document)
-    assert "总评：有条件通过·发现预审问题2项" in cover and "能否进入正式审核：是" in summary
+    assert "总评：发现预审问题2项，可以进入正式审核" in cover and "能否进入正式审核：是" in summary
     assert "文件级阻断0项快速预审问题2项待正式审核核实1条" in summary and "无文件级受理阻断" in blocks
     assert all(value in problems for value in ("W-01｜CP:1", "位置：工作表「控制计划」A1", "证据：类型栏为空", "整改方法：填写控制计划类型"))
     assert all(value in problems for value in ("W-02｜CP:2", "位置：图纸.xlsx›工作表「原图」B3", "证据：B75-X", "整改方法：提供零件号b75-X的图纸", status["note"]))

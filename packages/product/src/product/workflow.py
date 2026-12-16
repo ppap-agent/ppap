@@ -603,6 +603,27 @@ def _audit_issues(task_id: str, state: dict, facts: dict, add: list[dict]) -> li
                     [_act("standard_mode", "改用标准模式")] if editable else [],
                 )
             )
+        progress = facts.get("precheck_progress") or {}
+        if progress.get("state") == "failed":
+            reason = {
+                "resource_exhausted": "预检资源不足",
+                "timeout": "预检超时",
+                "source_unavailable": "原件暂时无法读取",
+                "worker_lost": "预检执行中断",
+            }.get(progress.get("error") or "", "预检程序异常")
+            found.append(
+                _issue(
+                    task_id,
+                    "PRECHECK_FAILED",
+                    "precheck",
+                    "blocking",
+                    "precheck",
+                    f"{reason}，请重新预检。",
+                    "尚未送审或扣点。",
+                    [_act("retry_precheck", "重新预检")],
+                    key=f"{audit.get('input_revision')}:{progress['attempt']}",
+                )
+            )
         precheck = facts.get("precheck") or {}
         for item in precheck.get("blocks") or []:
             found.append(_precheck_issue(task_id, item, by_version, editable, add, blocking=True))
@@ -732,7 +753,7 @@ def find_issue(found: list[dict], issue_id: str, action_id: str | None = None) -
 def quote(facts: dict) -> dict | None:
     """What confirming would start and cost. Its ID changes whenever the files, rules, mode or price basis change."""
     audit = facts.get("audit") or {}
-    if audit.get("state") != "pending_confirm" or not audit.get("confirmation_basis_digest"):
+    if facts.get("precheck_progress") or audit.get("state") != "pending_confirm" or not audit.get("confirmation_basis_digest"):
         return None
     scope = audit.get("confirmation_scope") or {}
     return {
@@ -759,7 +780,8 @@ def project(task_id: str, state: dict, facts: dict) -> dict:
     imported = [t for t in kept if files[t]["version"]]
     failed = [t for t in kept if files[t]["error"]]
     checking = [t for t in imported if _check(files[t], facts) not in SETTLED_CHECKS]
-    running = bool(todo) or bool(checking) or audit.get("state") == "matching"
+    progress = facts.get("precheck_progress") or {}
+    running = bool(todo) or bool(checking) or audit.get("state") == "matching" or progress.get("state") in {"queued", "running"}
     blocking = [row for row in found if row["blocking"]]
     price = quote(facts)
 
@@ -782,11 +804,13 @@ def project(task_id: str, state: dict, facts: dict) -> dict:
         return any(row["stage"] == name for row in blocking)
 
     if state.get("external"):
-        stages = []
+        stages = [{"stage": "precheck", "conclusion": None, **progress}] if progress else []
     else:
         ingest = "pending" if state["manifest"] is None else "running" if len(imported) + len(failed) < len(kept) or checking else "partial" if failed else "completed"
         precheck_stage = _stage("precheck", "pending", conclusion=None)
-        if precheck_data := facts.get("precheck"):
+        if progress:
+            precheck_stage = {"stage": "precheck", "conclusion": None, **progress}
+        elif precheck_data := facts.get("precheck"):
             precheck_stage = _stage(
                 "precheck",
                 "completed",
@@ -834,6 +858,9 @@ def summary(phase: str, result: dict, found: list[dict], *, signed: bool) -> str
     if phase == "closed":
         return "这次审核已结束，没有开始审核，也没有扣点。"
     if phase == "preparing":
+        for stage in result["stages"]:
+            if stage["stage"] == "precheck" and stage["state"] in {"queued", "running"}:
+                return "预检正在排队。" if stage["state"] == "queued" else f"预检已处理 {stage['completed']}/{stage['total']} 份文件。"
         ready = sum(1 for line in kept if line["state"] in {"ready", "checking"})
         if not kept:
             return "正在读取飞书文件夹。"

@@ -13,15 +13,14 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Literal, TypedDict, TypeVar
+from typing import Any, Literal, TypedDict
 
-import pymupdf
 from documents.contracts import ConversionArtifact, FileRef
-from documents.conversion import convert_pdf_to_excel_auto
 from documents.diagnostic_actions import project_diagnostic_actions, resolve_diagnostic_dependencies
 from documents.excel import load_excel_workbook
 from documents.location import place_label
 from documents.model_access import model_access_scope
+from documents.word.legacy import disable_office_conversion
 from openpyxl import Workbook
 
 from audit import standard_suites
@@ -33,8 +32,9 @@ from audit.engine.rule_engine.contracts import Decision
 from audit.engine.runtime import bind_runtime
 from audit.kinds import PpapDocumentType
 from audit.presets import customer_presets, preset_document_type
-from audit.proofs import ClauseProof, FileFormat, SupplyDefect
+from audit.proofs import ClauseProof, DrawingIdentity, FileFormat, SupplyDefect, UnsupportedCarrier
 from audit.standard_suites import StandardSuite
+from audit.tools.batch import counterpart_kind_matches
 from audit.tools.scan_transcription import Manifest
 
 IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp", ".heic"})
@@ -47,6 +47,41 @@ _DEFERRED = "待正式审核"
 _NO_TEXT = "无文字层或图像原件需正式审核取证"
 _UNREADABLE = "原件暂不可读，需正式审核核实"
 _NEEDS_ENVIRONMENT = "需正式审核完整环境核实"
+_FORMAL_ONLY = "此条款不在快速预检范围内，待正式审核核实"
+_PDF = "PDF 内容需正式审核取证"
+_NATIVE_EXCEL = frozenset({".xls", ".xlsx", ".xlsm"})
+
+# Opt in by customer and formal clause ID. A new clause never inherits precheck
+# eligibility from its document type, obligation class or neighboring clauses.
+_PRECHECK_CLAUSES = {
+    "UAES": frozenset("IR:2 MSL:1 MSL:3 MSA:5 PFMEA:2 CP:1 CP:2 CP:4 CP:5 SSH:1 SSH:2 PHOTO:1".split()),
+    "理想": frozenset(
+        """L01:1 L01:8
+           L02:1 L02:2 L02:3 L02:4 L02:5 L02:6 L02:7
+           L03:1 L03:2 L03:3 L03:6
+           L07:1 L07:2
+           L08:1 L08:2 L08:3 L08:4 L08:5 L08:6
+           L10:1 L10:2 L10:3
+           L11:1 L11:2 L11:3 L11:4
+           L12:1 L12:2 L12:3
+           L14:1 L14:2
+           L15:1
+           L16:1 L16:2 L16:3 L16:4 L16:5 L16:6""".split()
+    ),
+    "蔚来": frozenset(
+        """N01:1 N01:2 N01:3 N01:5
+           N02:1 N02:2
+           N03:2 N03:3 N03:4 N03:5
+           N04:1 N04:2
+           N05:1 N05:2 N05:3 N05:4
+           N06:1 N06:2 N06:3 N06:4 N06:5 N06:6 N06:7
+           N07:1 N07:2 N07:3 N07:6
+           N12:1 N12:2 N12:3
+           N14:1 N14:2
+           N15:1
+           N16:1 N16:2 N16:3 N16:4 N16:5 N16:6""".split()
+    ),
+}
 
 
 @cache
@@ -102,62 +137,32 @@ class TargetFastPrecheck(TypedDict):
     statuses: list[dict]
 
 
-_T = TypeVar("_T")
-
-
 class _ZeroModelRuntime:
     def __init__(self, resources: ExitStack) -> None:
         self._resources = resources
-        self._cache: dict[tuple, Any] = {}
-        self._failures: dict[tuple, Exception] = {}
-
-    def _once(self, key: tuple, load: Callable[[], _T]) -> _T:
-        if key in self._failures:
-            raise self._failures[key]
-        if key not in self._cache:
-            try:
-                self._cache[key] = load()
-            except Exception as exc:
-                self._failures[key] = exc
-                raise
-        return self._cache[key]
-
-    def pdf_gap(self, path: Path) -> str:
-        def inspect() -> str:
-            try:
-                with pymupdf.open(path) as pdf:
-                    if pdf.needs_pass or not pdf.page_count:
-                        return _UNREADABLE
-                    return "" if any(page.get_text().strip() for page in pdf) else _NO_TEXT
-            except (OSError, RuntimeError, ValueError):
-                return _UNREADABLE
-
-        return self._once(("pdf", path), inspect)
+        self._books: dict[Path, Workbook] = {}
+        self._failures: dict[Path, Exception] = {}
 
     def load_workbook_auto(self, file_ref: FileRef) -> Workbook:
         path = Path(file_ref.location).resolve()
-        if path.suffix.lower() == ".pdf":
-            raise ReadAbort(Decision.UNABLE, "PDF 必须提供本次文件的 PdfSpec")
-
-        def load() -> Workbook:
-            workbook = load_excel_workbook(str(path))
+        if path.suffix.lower() not in _NATIVE_EXCEL:
+            raise ReadAbort(Decision.UNABLE, _NEEDS_ENVIRONMENT)
+        if path in self._failures:
+            raise self._failures[path]
+        if path not in self._books:
+            try:
+                workbook = load_excel_workbook(str(path))
+            except MemoryError:
+                raise
+            except Exception as exc:
+                self._failures[path] = exc
+                raise
             self._resources.callback(workbook.close)
-            return workbook
-
-        return self._once(("excel", path), load)
+            self._books[path] = workbook
+        return self._books[path]
 
     def convert_pdf_to_excel(self, file_ref: FileRef, *, enable_cache: bool = True, spec: Any = None, doc_type: object | None = None) -> ConversionArtifact:
-        path = Path(file_ref.location).resolve()
-        if gap := self.pdf_gap(path):
-            raise ReadAbort(Decision.UNABLE, gap)
-        spec_key = spec.model_dump_json() if hasattr(spec, "model_dump_json") else repr(spec)
-
-        def convert() -> ConversionArtifact:
-            artifact = convert_pdf_to_excel_auto(file_ref, enable_cache=enable_cache, spec=spec, doc_type=doc_type)
-            self._resources.callback(artifact.close)
-            return artifact.model_copy(update={"temp_files": []})
-
-        return self._once(("conversion", path, spec_key, str(doc_type)), convert)
+        raise ReadAbort(Decision.UNABLE, _PDF)
 
     def read_ocr_visual_facts(self, *, images: list[bytes], prompt: str, response_schema: dict[str, Any]) -> dict[str, Any]:
         raise ReadAbort(Decision.UNABLE, "快速预检不调用视觉模型，移交正式审核")
@@ -179,12 +184,24 @@ def _suffix(filename: str) -> str:
     return suffix if re.fullmatch(r"\.[a-z0-9]+", suffix) else ""
 
 
-def _deferred_source(path: Path, runtime: _ZeroModelRuntime) -> str:
-    if path.suffix == ".doc":
+def _deferred_source(suffix: str) -> str:
+    if suffix == ".doc":
         return "旧版 DOC 格式需正式审核转换取证"
-    if path.suffix in IMAGE_SUFFIXES:
+    if suffix in IMAGE_SUFFIXES:
         return _NO_TEXT
-    return runtime.pdf_gap(path) if path.suffix == ".pdf" else ""
+    if suffix == ".pdf":
+        return _PDF
+    return "" if suffix in _NATIVE_EXCEL else _NEEDS_ENVIRONMENT
+
+
+def _one_native_drawing(plan: DrawingIdentity, originals: Sequence[FrozenInput], paths: Mapping[str, Path]) -> bool:
+    return len(originals) == 2 and any(
+        item.role == "reference"
+        and item.file_version_id in paths
+        and paths[item.file_version_id].suffix.lower() in _NATIVE_EXCEL
+        and counterpart_kind_matches(item.document_type, plan.drawings, customer="UAES")
+        for item in originals
+    )
 
 
 def _reason(finding: dict) -> str:
@@ -304,7 +321,7 @@ def _warning(target: PrecheckInput, item: dict, action: dict, inputs: Mapping[st
 
 
 def _project(outputs: dict[str, TargetFastPrecheck], verified: list[dict], inputs: Mapping[str, PrecheckInput], available: set[str]) -> None:
-    checks = [_diagnostic_check(finding, available) for finding in verified if finding["status"] == "NG"]
+    checks = [_diagnostic_check(finding, available) for finding in verified]
     resolve_diagnostic_dependencies(checks)
     criteria = {(fid, row["criterion_id"]): row for fid, result in outputs.items() for row in result["criteria"]}
     warnings_seen: set[tuple] = set()
@@ -339,11 +356,15 @@ def _execute(
     originals: Sequence[FrozenInput],
     paths: Mapping[str, Path],
     text_reader: _ProofTextReader,
-    source_gap: str,
 ) -> tuple[list[dict], list[dict]]:
     path = paths.get(target.file_version_id)
     if path is None:
         return _criteria(target, {}, {row["id"]: _UNREADABLE for row in target.rules["rules"]}), []
+    suffix = path.suffix.lower()
+    source_gap = _deferred_source(suffix)
+    selected = _PRECHECK_CLAUSES.get(suite.customer, frozenset())
+    if not selected.intersection(suite.entrypoints) or (source_gap and "PHOTO:1" not in suite.entrypoints):
+        return _criteria(target, {}, {row["id"]: source_gap or _FORMAL_ONLY for row in target.rules["rules"]}), []
     module = importlib.import_module(f"audit.checkers.{suite.source_path.replace('/', '.')}.checker")
     entrypoints: dict[str, Clause] = {clause: getattr(module, value.split(":", 1)[1]) for clause, value in suite.entrypoints.items()}
     original = text_reader.original(target.file_version_id)
@@ -353,87 +374,112 @@ def _execute(
     for row in target.rules["rules"]:
         clause = row["id"]
         check = entrypoints.get(clause)
-        if check is None:
+        if check is None or clause not in selected:
+            deferred[clause] = _FORMAL_ONLY
             continue
-        if source_gap and (path.suffix == ".doc" or not isinstance(plans[clause], FileFormat)):
-            deferred[clause] = source_gap
+        plan = plans[clause]
+        if clause == "PHOTO:1":
+            if not isinstance(plan, FileFormat) or suffix == ".doc":
+                deferred[clause] = source_gap or _FORMAL_ONLY
+                continue
+        elif source_gap or isinstance(plan, UnsupportedCarrier):
+            deferred[clause] = source_gap or _NEEDS_ENVIRONMENT
+            continue
+        if clause == "MSL:3" and not (isinstance(plan, DrawingIdentity) and _one_native_drawing(plan, originals, paths)):
+            deferred[clause] = "快速预检仅比对一份 Excel 清单与一份 Excel 图纸，其他情况待正式审核核实"
             continue
         try:
             result = check(original, group, category=row.get("category") or "规则审核", priority=row.get("priority") or "P0")
-        except Exception as exc:
-            result = AuditResultItem(
-                clause_id=clause,
-                classification=row.get("category") or "规则审核",
-                item=clause,
-                priority=row.get("priority") or "P0",
-                status="ERR",
-                suggestions=f"checker_failure:{type(exc).__name__}",
-            )
+        except MemoryError:
+            raise
+        except Exception:
+            deferred[clause] = "预检程序执行异常，需正式审核核实"
+            continue
         if result.proof is None and result.evidence is not None:
             versions = {target.file_version_id, *(source.file_version_id for source in result.evidence.sources)}
             results.append({**result.model_dump(mode="json"), "evidence_file_version_ids": sorted(versions)})
         else:
             results.append(result)
+    if not results:
+        return _criteria(target, {}, deferred), []
     checked = validate_results(results, target=target, inputs=originals, text_reader=text_reader, clause_field_criteria=plans)
     findings = [finding for finding in checked["findings"] if finding["clause_id"] not in deferred]
-    return _criteria(target, {finding["clause_id"]: finding for finding in findings}, deferred), findings
+    return _criteria(target, {finding["clause_id"]: finding for finding in findings}, deferred), [item for item in findings if item["status"] == "NG"]
 
 
-def run_zero_model_precheck(inputs: Sequence[PrecheckInput], sources: Mapping[str, bytes]) -> dict[str, TargetFastPrecheck]:
-    """Run and verify each matched target against the same batch of authorized originals."""
+def _digest(source: bytes | Path | None) -> str:
+    if source is None:
+        return "0" * 64
+    if isinstance(source, Path):
+        with source.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashlib.sha256(source).hexdigest()
+
+
+def run_zero_model_precheck(
+    inputs: Sequence[PrecheckInput],
+    sources: Mapping[str, bytes | Path],
+    *,
+    progress: Callable[[int, int], None] | None = None,
+) -> dict[str, TargetFastPrecheck]:
+    """Verify opted-in clauses. Paths are validated originals in the worker's private directory."""
     targets = _target_suites(inputs)
     if not targets:
         return {}
     outputs: dict[str, TargetFastPrecheck] = {}
     verified: list[dict] = []
-    with TemporaryDirectory(prefix="ppap-fast-precheck-") as directory, ExitStack() as resources, model_access_scope(None):
-        paths, source_gaps, by_id, unavailable, rules_by_id = {}, {}, {}, {}, {}
+    with ExitStack() as stack, model_access_scope(None), disable_office_conversion():
+        directory = None
+        paths, by_id, unavailable, rules_by_id = {}, {}, {}, {}
         by_type: dict[str, list[AuditInput]] = defaultdict(list)
         originals = []
-        runtime = _ZeroModelRuntime(resources)
-        with bind_runtime(runtime):
-            for index, item in enumerate(inputs):
-                fid = item.file_version_id
-                suite = targets.get(fid)
-                kind = suite.document_type if suite else _canonical_type(item.document_type)
-                body = sources.get(fid)
-                digest = item.sha256 or (hashlib.sha256(body).hexdigest() if body is not None else "0" * 64)
-                originals.append(FrozenInput(fid, digest, item.role, item.filename, kind))
-                if body is None:
-                    unavailable[fid] = kind
-                    continue
-                path = Path(directory) / f"source-{index}{_suffix(item.filename)}"
-                path.write_bytes(body)
+        for index, item in enumerate(inputs):
+            fid = item.file_version_id
+            suite = targets.get(fid)
+            kind = suite.document_type if suite else _canonical_type(item.document_type)
+            source = sources.get(fid)
+            digest = item.sha256 or _digest(source)
+            originals.append(FrozenInput(fid, digest, item.role, item.filename, kind))
+            if source is None:
+                unavailable[fid] = kind
+                continue
+            if isinstance(source, Path):
+                path = source
+            else:
+                if directory is None:
+                    directory = Path(stack.enter_context(TemporaryDirectory(prefix="ppap-fast-precheck-")))
+                path = directory / f"source-{index}{_suffix(item.filename)}"
+                path.write_bytes(source)
                 path.chmod(0o400)
-                paths[fid] = path
-                source_gaps[fid] = _deferred_source(path, runtime)
-                if path.suffix == ".doc" or path.suffix == ".pdf" and source_gaps[fid]:
-                    unavailable[fid] = kind
-                    continue
-                audit = AuditInput(
-                    audit_id=fid,
-                    file_url=str(path),
-                    customer=item.recognized_customer,
-                    project_id=item.project_id or "default",
-                    model=item.model,
-                    part=item.part,
-                    file_metadata={"original_filename": item.filename, "file_version_id": fid, "sha256": digest, "role": item.role},
-                )
-                by_id[fid] = audit
-                if kind:
-                    by_type[kind].append(audit)
-            frozen = []
-            for fid, suite in targets.items():
-                rules, appendix = json.loads(suite.files["rules.json"]), json.loads(suite.files.get("appendix.json", b"[]"))
-                binding = RuleBinding(suite.suite_key, checker_digest(suite.program_files), suite.entrypoints)
-                frozen.append(FrozenTarget(fid, suite.revision_digest, suite.suite_key, suite.revision_digest, rules, binding, tuple(appendix)))
-                rules_by_id[fid] = RuleInput.of(rules, rule_id=suite.revision_digest, appendix=appendix)
-            group = GroupContextInput(by_audit_id=by_id, by_doc_type=by_type, rules_by_id=rules_by_id, unavailable_files=unavailable)
-            reader = proof_text_reader(paths, group=group, cache_originals=True)
-            for target in frozen:
-                fid = target.file_version_id
-                criteria, findings = _execute(target, targets[fid], group, originals, paths, reader, source_gaps.get(fid, ""))
-                outputs[fid] = {"criteria": criteria, "warnings": [], "statuses": []}
-                verified.extend(findings)
-            _project(outputs, verified, {item.file_version_id: item for item in inputs}, set(paths))
+            paths[fid] = path
+            audit = AuditInput(
+                audit_id=fid,
+                file_url=str(path),
+                customer=item.recognized_customer,
+                project_id=item.project_id or "default",
+                model=item.model,
+                part=item.part,
+                file_metadata={"original_filename": item.filename, "file_version_id": fid, "sha256": digest, "role": item.role},
+            )
+            by_id[fid] = audit
+            if kind:
+                by_type[kind].append(audit)
+        frozen = []
+        for fid, suite in targets.items():
+            rules, appendix = json.loads(suite.files["rules.json"]), json.loads(suite.files.get("appendix.json", b"[]"))
+            binding = RuleBinding(suite.suite_key, checker_digest(suite.program_files), suite.entrypoints)
+            frozen.append(FrozenTarget(fid, suite.revision_digest, suite.suite_key, suite.revision_digest, rules, binding, tuple(appendix)))
+            rules_by_id[fid] = RuleInput.of(rules, rule_id=suite.revision_digest, appendix=appendix)
+        group = GroupContextInput(by_audit_id=by_id, by_doc_type=by_type, rules_by_id=rules_by_id, unavailable_files=unavailable)
+        for completed, target in enumerate(frozen, 1):
+            fid = target.file_version_id
+            # Workbooks, decoded structures and proof caches live for just one target.
+            with ExitStack() as resources, bind_runtime(_ZeroModelRuntime(resources)):
+                reader = proof_text_reader(paths, group=group, cache_originals=True)
+                criteria, findings = _execute(target, targets[fid], group, originals, paths, reader)
+            outputs[fid] = {"criteria": criteria, "warnings": [], "statuses": []}
+            verified.extend(findings)
+            if progress is not None:
+                progress(completed, len(frozen))
+        _project(outputs, verified, {item.file_version_id: item for item in inputs}, set(paths))
     return outputs

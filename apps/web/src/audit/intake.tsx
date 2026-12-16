@@ -57,7 +57,7 @@ import {TaskRecovery, type TaskRecoveryState} from './task-recovery'
 import {TaskRail, taskStateLabel, taskStateTone} from './task-switcher'
 import {deepModeControl, deepModeDescription, deepModeTitle, pointsBasis} from './deep-mode'
 import {TemplateLibraryPage, type TemplateLibraryAdapter} from './template-library'
-import {PrecheckNotes, PrecheckReport, usePrecheck} from './precheck'
+import {PrecheckNotes, PrecheckReport, PrecheckStatus, usePrecheck, type PrecheckAdapter} from './precheck'
 import {taskListStatus} from './task-list-status'
 import {createUploadPreparation, describeUploads, preparationFiles, restoreUploads, type PreparationAdapter, type UploadPreparation} from './upload-preparation'
 
@@ -83,8 +83,7 @@ export type AuditIntakeAdapter = AuditAcceptanceAdapter & AuditRecognitionAdapte
   notifications?: AuditNotificationAdapter
   /** Saves the task's deep-mode choice before acceptance; the server freezes it on the Round. */
   deepMode?: (task: AuditTask, deepMode: boolean) => Promise<AuditTask>
-  /** Free file-level precheck, outside the checker flow; it never changes what is accepted. */
-  precheck?: {read: (taskId: string, signal?: AbortSignal) => Promise<components['schemas']['AuditTaskPrecheck']>; report: (taskId: string) => Promise<Blob>}
+  precheck?: PrecheckAdapter
   autoValidate?: boolean
   /** The newest version of every rule, for choosing one by hand when recognition picked the wrong one. */
   /** Newest rules a person may pick; `type` and `template` let one template choice set every file's rule. */
@@ -424,7 +423,10 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   const canConfirm = !scope?.capacity_error && Boolean(task?.customer_preference) && Boolean(scope?.target_file_version_ids.length) && !basisNeedsRefresh && Boolean(task?.confirmation_basis_digest) && task?.state === 'pending_confirm' && matched.length > 0 && matchingFiles.every(row => row.match?.state === 'unmatched' || row.match?.state === 'reference' || row.match?.state === 'matched' && row.match.rule) && !confirmationLocked && !recognitionLocked && !recognitionDirty && recognitionState?.phase !== 'conflict'
   const submitted = canEnd ? 0 : task ? submittedCount(task, recognitionDirty) : null
   // The precheck is read on the confirm page, and again when a task with nothing to submit has completed there (its report stays available).
-  const precheck = usePrecheck(adapter.precheck, task, (step === 'match' && !recognitionDirty && task?.state === 'pending_confirm') || (task?.state === 'completed' && !task.round_id))
+  const showingPrecheck = surface === 'audit' && (
+    step === 'match' && !recognitionDirty && task?.state === 'pending_confirm' || task?.state === 'completed' && !task.round_id
+  )
+  const precheck = usePrecheck(adapter.precheck, showingPrecheck ? task : null)
   // A block is file-level (unreadable, several versions); on a file that would enter the audit it holds the start, and other files are already excluded.
   const waitingForPrecheck = Boolean(adapter.precheck && canConfirm && !precheck.result)
   const precheckHolds = precheck.result?.blocks.filter(item => scope?.target_file_version_ids.includes(item.file_version_id)) ?? []
@@ -443,7 +445,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     return level === 'warn' ? 'warn' : 'ok'
   }
   const sectionSpec = [
-    {key: 'ok', title: precheck.result ? '可送审' : '已匹配', note: precheck.result ? '快速预审未见问题' : waitingForPrecheck ? '预检尚未确认' : recognitionDirty && !canEnd ? '待重新识别' : '', selectable: true, card: 'ok', tone: 'text-success'},
+    {key: 'ok', title: precheck.result ? '可送审' : '已匹配', note: precheck.result ? '未发现文件级阻断' : recognitionDirty && !canEnd ? '待重新识别' : '', selectable: true, card: 'ok', tone: 'text-success'},
     {key: 'warn', title: '有预审提示', note: '仍可勾选送审', selectable: true, card: 'warn', tone: 'text-warning'},
     {key: 'block', title: '文件级阻断', note: '移除后才能开始审核', selectable: false, card: 'block', tone: 'text-destructive'},
     {key: 'handle', title: '需要处理', note: '', selectable: false, card: 'soft', tone: 'text-warning'},
@@ -1282,7 +1284,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
           <Icon icon={iconCheck} aria-hidden="true" className="size-8 text-success"/><h1 id="zero-target-title" className="text-xl font-semibold">本次任务无送审文件</h1>
           <p>{zeroTargetNote(task.files)}未开始审核，未扣费，也没有生成审核报告。</p>
           <AuditExcludedFiles files={task.files}/>
-          {precheck.result && adapter.precheck && <PrecheckReport adapter={adapter.precheck} taskId={task.id} result={precheck.result}/>}
+          {precheck.result ? <PrecheckReport reading={precheck}/> : <PrecheckStatus reading={precheck} onRefresh={() => void recover(task.id)}/>}
           <div className="flex flex-wrap items-center gap-2"><Button onClick={newTask}>返回上传新文件<Icon icon={iconArrowRight}/></Button></div>
         </section> : <>
         {preparationPhase === 'reading' && <section role="status" aria-label="正在恢复上传准备" className="space-y-4"><h1 className="sr-only">上传准备</h1><ReadSkeleton label="正在恢复上传的文件…" kind="list" rows={3}/></section>}
@@ -1334,8 +1336,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
           <div className="flex flex-wrap items-center justify-between gap-3">{task.state === 'pending_confirm' && templates.length > 0 ? <div className="flex flex-wrap items-center gap-3"><Label htmlFor="rule-template">客户规则</Label><Select value={templateChoice || undefined} disabled={recognitionLocked || confirmationLocked || Boolean(blocked)} onValueChange={chooseTemplate}><SelectTrigger id="rule-template" aria-describedby="rule-template-note" className="w-64 max-w-full"><SelectValue placeholder="按文件自动匹配"/></SelectTrigger><SelectContent>{templates.map(key => <SelectItem key={key} value={key} description={key === lastTemplate() ? '上次使用' : undefined}>{templateName(key, coverageSource?.customers)}</SelectItem>)}</SelectContent></Select><span id="rule-template-note" className="text-xs text-muted-foreground">改选后将按新规则重新识别本批全部文件</span></div> : <span/>}{stepper}</div></> : <div className="flex justify-end">{stepper}</div>}
         </>} bottom={task && <>
                     <>{noMatches && <p className="text-muted-foreground">本批无送审文件。{zeroTargetNote(files)}点击【开始审核】后任务直接完成，不扣费、不生成审核报告。</p>}
-            {waitingForPrecheck && !precheck.error && <p role="status" className="text-muted-foreground">正在核对送审文件…</p>}
-            {precheck.error && <div role="alert" className="flex flex-wrap items-center gap-2"><span>{precheck.error}</span><Button size="sm" variant="outline" onClick={precheck.retry}>重新读取预检</Button></div>}
+            {!precheck.result && <PrecheckStatus reading={precheck} onRefresh={() => void recover(task.id)}/>}
             {scope?.capacity_error && !recognitionDirty && <p role="status" className="text-destructive">{scope.capacity_error}</p>}
             {precheckHolds.length > 0 && !recognitionDirty && <p role="status" className="text-destructive">预检发现 {precheckHolds.length} 项阻断（{[...new Set(precheckHolds.map(item => item.title))].join('、')}），请先处理：{precheckHolds[0].action}</p>}
             {task.state === 'pending_confirm' && scope && !recognitionDirty && !noMatches && !scope.target_file_version_ids.length && !matchingFiles.some(row => row.match?.state === 'failed') && <p role="status" className="text-muted-foreground">没有可接收的待审文件。请先处理排除原因，再核对审核依据。</p>}
@@ -1364,7 +1365,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
           </section> : matchRow(batch[0], true, section.card, Boolean(section.selectable)))}
             </section>)}
           </div>}
-          {precheck.result && adapter.precheck && !recognitionDirty && <PrecheckReport adapter={adapter.precheck} taskId={task.id} result={precheck.result}/>}
+          {precheck.result && <PrecheckReport reading={precheck}/>}
           {removedList}
         </>}
         </PageLayout>}

@@ -18,7 +18,7 @@ docker compose -f deploy/isolated-dev/compose.yaml -f deploy/isolated-dev/deep-l
 
 Standard 和 Deep 审核都通过 `deep-live.yaml` 中的同一个 Checker Core Controller。基础 Compose 可单独用于数据库、存储和 API 生命周期测试，但没有 Controller 时不能执行审核。
 
-`deep-live.yaml` 使用 Compose project 隔离的 `deep-socket` named volume，在 API、Worker 与 Controller 之间共享 `/run/ppap-deep/controller.sock`。API 和 Worker 等待 Controller readiness；不挂载 Docker socket，不在 Worker 内直接执行 Checker。Controller 在专用 `ppap-deep` 镜像的低权限 guest 中执行冻结代码。Silo 仍不向宿主机发布端口。
+`deep-live.yaml` 使用 Compose project 隔离的 `deep-socket` named volume，在 API、Worker 与 Controller 之间共享 `/run/ppap-deep/controller.sock`。API 和 Worker 等待 Controller readiness，不挂载 Docker socket。正式审核的冻结代码只由 Controller 在专用 `ppap-deep` 镜像的低权限 guest 中执行。免费预检由 [Worker 的限额子进程](../../apps/worker/README.md#免费预检)执行镜像内置检查程序。Silo 仍不向宿主机发布端口。
 
 浏览器 E2E 使用这套真实拓扑，不调用付费模型；它证明产品执行和冻结/复核路径，不证明 PPAP 规则质量。结束时用相同的两个 Compose 文件执行 `down -v --remove-orphans`，同时清理该 project 的 socket volume。
 

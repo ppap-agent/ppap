@@ -203,6 +203,22 @@ def test_file_precheck_blocks_hold_the_start_and_offer_actions_for_their_cause(c
     assert issue["subject"]["key"] == "t-a"
 
 
+def test_precheck_in_progress_or_failed_never_invites_confirmation():
+    state = w.apply(prepared("a"), {"type": "audit_created"})
+    progress = {"state": "running", "completed": 0, "total": 1, "attempt": 1}
+    facts = {**checks(a="valid"), "audit": audit(audit_row("a")), "precheck_progress": progress}
+    view = w.project(TASK, state, facts)
+    assert view["phase"] == "preparing" and view["next"]["kind"] == "wait" and "quote" not in view["result"]
+    assert "预检" in view["result"]["summary"] and "0/1" in view["result"]["summary"]
+    progress.update(state="failed", error="resource_exhausted")
+    failed = w.project(TASK, state, facts)
+    assert failed["phase"] == "awaiting_decision" and "quote" not in failed["result"]
+    assert "资源不足" in failed["next"]["prompt"]
+    assert [a["id"] for a in failed["issues"][0]["allowed_actions"]] == ["retry_precheck"]
+    progress.update(attempt=2)
+    assert w.project(TASK, state, facts)["next"]["issue_id"] != failed["next"]["issue_id"]
+
+
 def test_precheck_issues_offer_input_actions_and_the_stage_counts_other_clause_warnings():
     state = w.apply(prepared("a"), {"type": "audit_created"})
     warning = {"level": "warn", "problem": "需要核对", "filename": "a", "file_version_id": "v-a"}

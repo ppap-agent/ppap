@@ -97,6 +97,10 @@ class MemoryObjects:
     def __init__(self) -> None:
         self.data: dict[str, bytes] = {}
 
+    def __reduce__(self):
+        # A spawned reader needs only get(key) on the snapshot, without importing this pytest module.
+        return dict, (self.data,)
+
     def put_exclusive(self, key: str, body: bytes, content_type: str) -> None:
         from product.files import ObjectExists
 

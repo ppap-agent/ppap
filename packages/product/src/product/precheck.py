@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import unicodedata
-from collections import Counter, OrderedDict, defaultdict
-from copy import deepcopy
-from datetime import date
+from collections import Counter, defaultdict
 from io import BytesIO
 from pathlib import Path
-from threading import Lock
 from typing import Any, Callable, Mapping
 
 import pymupdf
@@ -98,12 +95,11 @@ def _entry(customer: str | None, match: Mapping[str, Any]) -> str | None:
     return entry if body.get("suite_key") == f"{customer}:{entry}" else None
 
 
-_CONTENT_CACHE: OrderedDict[tuple[date, tuple[PrecheckInput, ...]], dict[str, TargetFastPrecheck]] = OrderedDict()
-_CONTENT_LOCK = Lock()
+OriginalReader = Callable[[dict], bytes | Path]
 
 
-def run_task_content_precheck(task: Mapping[str, Any], read: Callable[[dict], bytes]) -> dict[str, TargetFastPrecheck]:
-    """Read selected originals through the caller's authorized reader before using a cached result."""
+def content_inputs(task: Mapping[str, Any]) -> list[tuple[dict, PrecheckInput]]:
+    """Keep the exact scope used both to schedule and execute the precheck."""
     selected = [row for row in task.get("files", []) if row.get("selection") == "selected"]
     replaced = {row.get("replacement_of_file_version_id") for row in selected} - {None}
     customer = task.get("customer_preference")
@@ -133,29 +129,16 @@ def run_task_content_precheck(task: Mapping[str, Any], read: Callable[[dict], by
                 ),
             )
         )
+    return rows
+
+
+def run_task_content_precheck(task: Mapping[str, Any], read: OriginalReader, *, progress: Callable[[int, int], None] | None = None) -> dict[str, TargetFastPrecheck]:
+    rows = content_inputs(task)
     if not any(item.entry_key for _, item in rows):
         return {}
     inputs = tuple(item for _, item in rows)
-    sources = {}
-    for row, item in rows:
-        try:
-            sources[item.file_version_id] = read(row)
-        except Exception:  # noqa: BLE001 - an unreadable original stays in scope but cannot establish a missing peer
-            continue
-    if len(sources) != len(inputs) or any(not item.sha256 for item in inputs):
-        return run_zero_model_precheck(inputs, sources)
-    key = (date.today(), inputs)
-    with _CONTENT_LOCK:
-        cached = _CONTENT_CACHE.get(key)
-        if cached is not None:
-            _CONTENT_CACHE.move_to_end(key)
-            return deepcopy(cached)
-    result = run_zero_model_precheck(inputs, sources)
-    with _CONTENT_LOCK:
-        _CONTENT_CACHE[key] = deepcopy(result)
-        while len(_CONTENT_CACHE) > 64:
-            _CONTENT_CACHE.popitem(last=False)
-    return result
+    sources = {item.file_version_id: read(row) for row, item in rows}
+    return run_zero_model_precheck(inputs, sources, progress=progress)
 
 
 def _page_ranges(pages: list[int]) -> str:
@@ -168,25 +151,28 @@ def _page_ranges(pages: list[int]) -> str:
     return "、".join(f"{run[0]}~{run[-1]}" if len(run) > 1 else str(run[0]) for run in runs)
 
 
-def _scanned_pages(row: dict, read: Callable[[dict], bytes] | None) -> tuple[list[int], bool]:
+def _scanned_pages(row: dict, read: OriginalReader | None) -> tuple[list[int], bool]:
     """Scan pages without OCR. An unreadable PDF is a file-validation concern."""
     if read is None or Path(row["file"]["original_filename"]).suffix.lower() != ".pdf":
         return [], False
     try:
-        with pymupdf.open(stream=read(row), filetype="pdf") as pdf:
+        source = read(row)
+        with pymupdf.open(source) if isinstance(source, Path) else pymupdf.open(stream=source, filetype="pdf") as pdf:
             if pdf.needs_pass or not pdf.page_count:
                 return [], False
             scanned = [index for index, page in enumerate(pdf, 1) if page_scanned(page)]
             return scanned, len(scanned) == pdf.page_count
+    except MemoryError:
+        raise
     except Exception:  # noqa: BLE001 - an unreadable file cannot establish that pages are scans
         return [], False
 
 
-def _grids(content: bytes, filename: str) -> dict[str, list[list[str]]] | None:
+def _grids(content: bytes | Path, filename: str) -> dict[str, list[list[str]]] | None:
     """Each worksheet's cell values by sheet name; None for a non-spreadsheet."""
     if Path(filename).suffix.lower() not in {".xlsx", ".xlsm", ".xls"}:
         return None
-    workbook = ExcelLoader.load_workbook(BytesIO(content))
+    workbook = ExcelLoader.load_workbook(str(content) if isinstance(content, Path) else BytesIO(content))
     try:
         return {sheet.title: [["" if value is None else str(value) for value in row] for row in sheet.iter_rows(values_only=True)] for sheet in workbook.worksheets}
     finally:
@@ -211,7 +197,7 @@ def _cell_differences(first: dict[str, list[list[str]]], other: dict[str, list[l
     return found
 
 
-def _duplicate_evidence(rows: list[dict], read: Callable[[dict], bytes] | None) -> str:
+def _duplicate_evidence(rows: list[dict], read: OriginalReader | None) -> str:
     """附件 R-03: whether the copies agree only decides how the evidence reads, never the B02 itself."""
     count, name = len(rows), rows[0]["file"]["original_filename"]
     digests = [row["file"].get("sha256") for row in rows]
@@ -219,6 +205,8 @@ def _duplicate_evidence(rows: list[dict], read: Callable[[dict], bytes] | None) 
         return f"{count} 份同名文件「{name}」逐字节相同"
     try:
         grids = [_grids(read(row), name) for row in rows] if read else None
+    except MemoryError:
+        raise
     except Exception:  # noqa: BLE001 - an unreadable copy leaves the content uncompared, never guessed
         grids = None
     sheets = [grid for grid in grids or [] if grid is not None]
@@ -231,7 +219,7 @@ def _duplicate_evidence(rows: list[dict], read: Callable[[dict], bytes] | None) 
     return f"{count} 份同名文件「{name}」为同一对象的{'两' if count == 2 else f' {count} '}个版本，" + "；".join(parts)
 
 
-def precheck_task(task: dict[str, Any], content: Mapping[str, TargetFastPrecheck] | None = None, read: Callable[[dict], bytes] | None = None) -> dict[str, Any]:
+def precheck_task(task: dict[str, Any], content: Mapping[str, TargetFastPrecheck] | None = None, read: OriginalReader | None = None) -> dict[str, Any]:
     """Combine the task's file admission checks with verified, advisory clause findings."""
     files = [row for row in task.get("files", []) if row.get("selection") == "selected"]
     findings: list[dict] = []

@@ -89,7 +89,17 @@ class TaskRuntime:
         for ident, job in zip(missing, await asyncio.gather(*(self.read(actor, f"/file-validations/{ident}") for ident in missing))):
             facts["validations"][ident] = check_state(job)
         if audit and audit.get("state") == "pending_confirm":
-            facts["precheck"] = await self.read(actor, f"/audit-tasks/{task_id}/precheck")
+            params = {"progress": True, "input_revision": audit["input_revision"]}
+            if basis := audit.get("confirmation_basis_digest"):
+                params["confirmation_basis_digest"] = basis
+            status, value = await self.api(actor, "GET", f"/audit-tasks/{task_id}/precheck", params=params)
+            if status == 200:
+                facts["precheck"] = value
+            elif status == 202:
+                facts["precheck_progress"] = {k: v for k, v in value.items() if k != "job_id"}
+            else:
+                raise McpError(value.get("error", "precheck_unavailable"), status)
+
             facts["estimate"] = await self.read(actor, "/audit-duration-estimate")
             if not audit.get("customer_preference"):
                 facts["customers"] = await self.read(actor, "/audit-customers")
@@ -339,6 +349,12 @@ class TaskRuntime:
         issue, _ = workflow.find_issue(workflow.issues(task_id, state, facts), issue_id, action_id)
         audit = facts.get("audit") or {}
         round_id = audit.get("round_id")
+        if action_id == "retry_precheck":
+            query = {"attempt": facts["precheck_progress"]["attempt"], "input_revision": audit["input_revision"]}
+            if basis := audit.get("confirmation_basis_digest"):
+                query["confirmation_basis_digest"] = basis
+            path = f"/audit-tasks/{task_id}/precheck/retry"
+            return await self.gateway.write(actor, "audits:write", "resolve_issue", request_id, "POST", path, None, params=query, probes=[f"/audit-tasks/{task_id}"])
         if action_id == "answer":
             return await self._answer(actor, round_id, issue, facts, request_id, value)
         if action_id in {"accept", "ignore"}:

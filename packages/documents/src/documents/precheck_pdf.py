@@ -12,17 +12,17 @@ READER_FIELDS = ("供应商名称", "PPAP 版本", "SQE 工程师")
 
 
 def rating(result: dict) -> str | None:
-    """PRD §2.11 四: 不通过 with any block; 有条件通过 with warnings only, always named with their count;
-    通过 with neither. 未执行 is a conclusion without an overall rating (None)."""
+    """Separate admission from clause outcomes, including explicitly deferred work."""
     if result["conclusion"] == "not_run":
         return None
     if result["conclusion"] == "fail":
         return "不通过"
     count = len(result["warnings"])
     if not count:
-        return "通过"
+        return "可以进入正式审核" if result["unreviewed"] else "通过"
     content_count = sum(item.get("scope") == "content" for item in result["warnings"])
-    return f"有条件通过 · 发现预审问题 {content_count} 项" if content_count else f"有条件通过 · 含文件提示 {count} 项"
+    detail = f"发现预审问题 {content_count} 项" if content_count else f"含文件提示 {count} 项"
+    return f"{detail}，可以进入正式审核" if result["unreviewed"] else f"有条件通过 · {detail}"
 
 
 def _rows(rows: list[tuple]) -> list[tuple[str, ...]]:
@@ -79,7 +79,7 @@ def render_precheck_pdf(source: dict) -> bytes:
     summary.extend(
         [
             f"<p>文件级阻断 {len(blocks)} 项　快速预审问题 {len(content)} 项　待正式审核核实 {result['unreviewed']} 条</p>",
-            "<p>预检运行文件级受理门禁和客户条款快检。预检免费，不使用模型或消耗点数。「通过」表示可以进入正式审核。</p>",
+            "<p>预检检查文件能否送审，并核对部分轻量条款。预检免费，不调用模型。可送审仅表示满足受理条件。</p>",
             Table(
                 "表 1-1 文件集",
                 ("序号", "文件", "客户", "类型", "状态"),
@@ -94,7 +94,7 @@ def render_precheck_pdf(source: dict) -> bytes:
         *(f"<p>{text(item['filename'])}：{text(item['note'])}</p>" for item in statuses if item["code"] == "S07"),
     ]
     remaining: list[str | Table] = [
-        f"<p><b>待正式审核核实 {result['unreviewed']} 条。</b>签字、印章、扫描件、需要语义模型或多步核对的内容，由正式审核取证。预检结论不替代正式审核结论。</p>",
+        f"<p><b>待正式审核核实 {result['unreviewed']} 条。</b>未纳入预检的条款、签字、印章、扫描页和复杂比对均留到正式审核核实。预检结论不替代正式审核结论。</p>",
         *(_quick_card(item) for item in notices),
     ]
     for row in result["files"]:

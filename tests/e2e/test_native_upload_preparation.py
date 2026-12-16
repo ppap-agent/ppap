@@ -3,7 +3,7 @@
 import copy
 import re
 from io import BytesIO
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pymupdf
 import pytest
@@ -12,7 +12,7 @@ from openpyxl import Workbook
 from playwright.sync_api import expect, sync_playwright
 from product.precheck import precheck_task, run_task_content_precheck
 
-from .conftest import TASK, WEB, pick_audit_files, route_api_address
+from .conftest import TASK, WEB, frozen_pdf, pick_audit_files, route_api_address
 
 # Recognition progress on the confirm-rules page.
 RECOGNIZING = re.compile(r"^识别中 \d+/\d+$")
@@ -984,26 +984,7 @@ def test_a_draft_revision_conflict_can_preserve_local_and_remote_selections_with
         browser.close()
 
 
-@pytest.mark.parametrize(
-    "width, mode",
-    [
-        (1366, "mixed"),
-        (390, "mixed"),
-        (1366, "reference"),
-        (390, "unmatched"),
-        (1366, "cancel"),
-        (390, "cancel"),
-        (1366, "cancel_on_upload"),
-        (390, "failed"),
-        (1366, "failed"),
-        (1366, "quick"),
-        (390, "quick"),
-        (1366, "mismatch"),
-        (1366, "conflict"),
-        (390, "conflict"),
-    ],
-)
-def test_precheck_reports_readiness_and_supports_preview_and_download(width, mode):
+def precheck_input(mode):
     def item(version, name, state, kind):
         return {
             "file": {"id": version, "file_id": "file-" + version, "original_filename": name, "status": "ready", "byte_size": 1024, "content_type": "application/pdf", "sha256": None},
@@ -1090,6 +1071,31 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
         },
         "files": files,
     }
+    return http, bodies
+
+
+@pytest.mark.parametrize(
+    "width, mode",
+    [
+        (1366, "mixed"),
+        (390, "mixed"),
+        (1366, "reference"),
+        (390, "unmatched"),
+        (1366, "cancel"),
+        (390, "cancel"),
+        (1366, "cancel_on_upload"),
+        (390, "failed"),
+        (1366, "failed"),
+        (1366, "quick"),
+        (390, "quick"),
+        (1366, "mismatch"),
+        (1366, "conflict"),
+        (390, "conflict"),
+    ],
+)
+def test_precheck_reports_readiness_and_supports_preview_and_download(width, mode):
+    http, bodies = precheck_input(mode)
+    files = http.task["files"]
     generated = "2026-12-14 08:00"
     posts = []
     quick = run_task_content_precheck(http.task, lambda row: bodies[row["file"]["id"]]) if mode in {"quick", "mismatch"} else None
@@ -1119,11 +1125,12 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
         page.on("request", lambda request: posts.append(request.url) if request.method == "POST" and "/audit-tasks/" in request.url else None)
         path = f"{WEB}/api/audit-tasks/{TASK}"
         page.route(path + "/end", end)
-        page.route(path + "/precheck", lambda route: route.fulfill(json={**precheck_task(http.task, quick), "generated_at": generated}))
-        page.route(path + "/precheck/report", report_pdf)
+        precheck_path = re.compile(re.escape(path) + r"/precheck(?:\?.*)?$")
+        page.route(precheck_path, lambda route: route.fulfill(json={**precheck_task(http.task, quick), "generated_at": generated}))
+        page.route(re.compile(re.escape(path) + r"/precheck/report(?:\?.*)?$"), report_pdf)
         if mode == "conflict":
             held = []
-            page.route(path + "/precheck", lambda route: held.append(route), times=1)
+            page.route(precheck_path, lambda route: held.append(route), times=1)
         page.goto(f"{WEB}/tasks/{TASK}")
         report = page.get_by_role("region", name="预检报告", exact=True)
         if mode == "conflict":
@@ -1189,6 +1196,8 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
             expect(page.get_by_role("list", name="预检发现").first).to_contain_text("L08:1")
             expect(page.get_by_role("list", name="预检发现").first).to_contain_text("填写控制计划类型")
             expect(report).to_contain_text("待正式审核核实")
+            expect(report.get_by_role("heading")).not_to_contain_text("通过")
+            expect(page.get_by_role("region", name="可送审", exact=True)).to_contain_text("待正式审核核实")
             expect(report.get_by_role("list", name="预检报告目录").get_by_role("button")).to_have_text(chapters)
             report.get_by_role("button", name=chapters[3]).click()
             dialog = page.get_by_role("dialog")
@@ -1269,4 +1278,90 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
             page.get_by_role("button", name="返回上传新文件").click()
             expect(page).to_have_url(WEB + "/tasks/new")
             assert posts == [path + "/end"]
+        browser.close()
+
+
+def test_long_precheck_resumes_after_reopen_and_retries_only_the_failed_attempt():
+    http, _ = precheck_input("quick")
+    path = f"{WEB}/api/audit-tasks/{TASK}/precheck"
+    pending = {"state": "queued", "attempt": 0, "completed": 0, "total": 2, "job_id": "original-job"}
+    retries, downloads, reads = [], [], []
+    preparing_report, changed = True, False
+
+    def serve(route):
+        nonlocal preparing_report
+        url = urlsplit(route.request.url)
+        query = parse_qs(url.query)
+        assert query["input_revision"] == ["0"] and query["confirmation_basis_digest"] == ["a" * 64]
+        if route.request.method == "GET":
+            assert query["progress"] == ["true"]
+            if url.path.endswith("/report"):
+                assert "job_id" not in query
+            else:
+                reads.append(query.get("job_id"))
+        if changed:
+            route.fulfill(status=409, json={"error": "task_revision_conflict"})
+        elif url.path.endswith("/retry"):
+            assert route.request.method == "POST" and "job_id" not in query and "progress" not in query
+            retries.append(query["attempt"])
+            pending.update(state="queued", completed=0, job_id="retried-job")
+            pending.pop("error")
+            # A missing reply leaves only a status read safe, never a second automatic retry.
+            route.abort("failed")
+        elif url.path.endswith("/report"):
+            if preparing_report:
+                preparing_report = False
+                route.fulfill(status=202, json={"state": "running", "attempt": 2, "completed": 2, "total": 2, "job_id": "report-job"})
+            else:
+                route.fulfill(body=frozen_pdf("Current precheck"), content_type="application/pdf")
+        elif pending:
+            route.fulfill(status=202, json=pending)
+        else:
+            route.fulfill(json={**precheck_task(http.task), "generated_at": "2026-12-14 08:00"})
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page.clock.install()
+        http.install(page)
+        page.route(path + "**", serve)
+        page.on("download", lambda download: downloads.append(download))
+        page.goto(f"{WEB}/tasks/{TASK}")
+        start = page.get_by_role("button", name="开始审核", exact=True)
+        report = page.get_by_role("region", name="预检报告", exact=True)
+        expect(page.get_by_text("预检排队中", exact=False)).to_be_visible()
+        expect(start).to_be_disabled()
+        pending.update(state="running", attempt=1, completed=1)
+        page.clock.fast_forward(60_000)
+        expect(page.get_by_text("1 / 2 份", exact=False)).to_be_visible()
+        assert reads[0] is None and ["original-job"] in reads
+        reads.clear()
+        page.reload()
+        expect(page.get_by_text("1 / 2 份", exact=False)).to_be_visible()
+        assert reads[0] is None
+        expect(start).to_be_disabled()
+        expect(report).to_have_count(0)
+        pending.update(state="failed", error="resource_exhausted")
+        expect(page.get_by_role("alert")).to_contain_text("计算资源不足")
+        expect(start).to_be_disabled()
+        assert retries == []
+        page.get_by_role("button", name="重新预检").click()
+        expect(page.get_by_role("alert")).to_contain_text("网络")
+        page.get_by_role("button", name="重新读取预检").click()
+        expect(page.get_by_text("预检排队中", exact=False)).to_be_visible()
+        pending.clear()
+        expect(start).to_be_enabled()
+        report.get_by_role("button", name="预览预检报告").click()
+        expect(page.get_by_text("2 / 2 份", exact=False)).to_be_visible()
+        expect(start).to_be_disabled()
+        expect(page.get_by_role("dialog").get_by_role("textbox", name="查找内容")).to_be_visible()
+        page.keyboard.press("Escape")
+        # Another tab changes the file selection after preview. The cached PDF is now stale.
+        changed = True
+        report.get_by_role("button", name="下载预检报告(PDF)").click()
+        expect(page.get_by_role("button", name="读取当前任务")).to_be_visible()
+        expect(start).to_be_disabled()
+        expect(report).to_have_count(0)
+        assert ["retried-job"] in reads and ["report-job"] in reads
+        assert retries == [["1"]] and downloads == []
         browser.close()

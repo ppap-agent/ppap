@@ -1,6 +1,7 @@
 import {apiUrl, readLocalUpload, request, uploadLocalVersion, withResponseTrace, type FeishuFileImportRequest} from '../api.ts'
 import {nativeTaskEvents} from './task-events.ts'
 import type {components, operations} from '../generated/openapi.ts'
+import type {PrecheckRead, PrecheckTarget} from './precheck'
 import type {AuditIntakeAdapter, AuditTask, AuditTaskFile} from './intake.tsx'
 import type {AuditReviewAdapter} from './review-editor'
 import type {AuditDisplayAdapter} from './display-info-editor'
@@ -248,6 +249,19 @@ export const nativeDisplayAdapter: AuditDisplayAdapter = {
 }
 const encoded = encodeURIComponent
 const taskPath = (id: string) => `/audit-tasks/${encoded(id)}`
+function precheckPath(task: PrecheckTarget, {retryAttempt, jobId, report}: PrecheckRead & {report?: boolean}) {
+  const query = new URLSearchParams()
+  if (task.input_revision != null) query.set('input_revision', String(task.input_revision))
+  if (task.confirmation_basis_digest) query.set('confirmation_basis_digest', task.confirmation_basis_digest)
+  const path = taskPath(task.id) + '/precheck'
+  if (retryAttempt != null) {
+    query.set('attempt', String(retryAttempt))
+    return `${path}/retry?${query}`
+  }
+  query.set('progress', 'true')
+  if (jobId) query.set('job_id', jobId)
+  return `${path}${report ? '/report' : ''}?${query}`
+}
 const removals = (task: AuditTask) => task.files.filter(row => row.selection === 'removed').map(row => ({file_version_id: row.file.id, removal_reason: row.removal_reason || ''}))
 const confirmationRefusals: Record<string, string> = {
   audit_input_count_exceeded: '送审件和比对件的总数超过单轮上限，审核没有开始。请核对送审范围。',
@@ -302,16 +316,19 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
   return {
     events: nativeTaskEvents,
     precheck: {
-      read: (id, signal) => readWithDeadline(deadline => request(`${taskPath(id)}/precheck`, 'GET', undefined, signal ? AbortSignal.any([deadline, signal]) : deadline), '预检超时，请重新读取。'),
-      report: id => readWithDeadline(async signal => {
-        const response = await fetch(`${apiUrl}${taskPath(id)}/precheck/report`, {method: 'GET', credentials: 'include', signal})
-        if (!response.ok) {
+      // Only the individual HTTP exchange has a deadline. The job outlives this page.
+      read: (task, signal, options) => request(precheckPath(task, options), options.retryAttempt == null ? 'GET' : 'POST', undefined, AbortSignal.any([signal, AbortSignal.timeout(30_000)])),
+      async report(task, signal) {
+        const response = await fetch(apiUrl + precheckPath(task, {report: true}), {credentials: 'include', signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)])})
+        if (response.status === 202) return response.json()
+        if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/pdf')) {
           if (response.status === 401 && typeof window !== 'undefined') window.dispatchEvent(new Event('ppap-session-expired'))
-          throw withResponseTrace(new Error('预检报告暂时无法生成。'), response)
+          throw withResponseTrace(Object.assign(new Error('预检报告暂时无法生成。'), {status: response.status}), response)
         }
-        // XL-26: the delivered name is the server's 「{任务编号}-预检报告.pdf」.
-        return new File([await response.blob()], dispositionName(response) || '预检报告.pdf', {type: 'application/pdf'})
-      }, '生成预检报告超时，请重试。'),
+        const blob = await response.blob()
+        if (!blob.size) throw new Error('预检报告为空。')
+        return new File([blob], dispositionName(response) || '预检报告.pdf', {type: 'application/pdf'})
+      },
     },
     notifications: {
       read: id => request(`${taskPath(id)}/notification`),

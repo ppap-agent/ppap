@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from product.precheck import precheck_task, run_task_content_precheck
+from product.precheck import OriginalReader, precheck_task, run_task_content_precheck
 
 COVER_FIELDS = ("customer", "project", "model", "part_number", "part")
 
@@ -25,26 +26,11 @@ def cover_recognition(task: dict) -> dict[str, str | None]:
     return cover
 
 
-def _original(store, principal):
-    """Bytes of a task row's original, read through the tenant and object authorization of ``principal``."""
-
-    originals: dict[str, bytes] = {}
-
-    def read(row: dict) -> bytes:
-        file = row["file"]
-        if file["id"] not in originals:
-            originals[file["id"]] = store.version_bytes(store.read_file_version(principal, file["file_id"], file["id"]))
-        return originals[file["id"]]
-
-    return read
-
-
-def current_precheck(store, principal, task: dict, *, include_content: bool = True) -> dict[str, Any]:
-    """Current precheck with its generation time and cover recognition, optionally limited to file checks."""
-    read = _original(store, principal)
+def compute_precheck(task: dict, read: OriginalReader, *, progress: Callable[[int, int], None] | None = None) -> dict[str, Any]:
+    """Run against immutable originals already authorized and staged by the worker."""
+    content = run_task_content_precheck(task, read, progress=progress)
     return {
         "generated_at": datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M"),
         "recognition": cover_recognition(task),
-        # Same-name copies are compared cell by cell from their originals (R-03 evidence).
-        "precheck": precheck_task(task, run_task_content_precheck(task, read) if include_content else None, read=read),
+        "precheck": precheck_task(task, content, read=read),
     }

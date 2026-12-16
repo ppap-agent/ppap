@@ -94,7 +94,7 @@ from product.rules import (
 from product.runtime_config import ensure_intake_open
 from product.settings import Settings
 from product.storage import S3Objects
-from product.store import meego_submissions
+from product.store import meego_submissions, prechecks
 from product.store.meego_submissions import KIND as MEEGO_SUBMISSION
 from product.store.meego_writebacks import KIND as MEEGO_WRITEBACK
 from product.store.meego_writebacks import queue as queue_meego_writeback
@@ -183,6 +183,8 @@ def _executor_public(payload) -> dict:
 
 
 def _attempt_diagnostic(claimed: ClaimedJob, result: dict, findings: list) -> dict:
+    if claimed.kind == prechecks.KIND:
+        return {"note": result.get("error") or prechecks.KIND}
     diagnostic = {
         "note": result.get("note") or "round_audit",
         "finding_count": len(findings),
@@ -3753,20 +3755,21 @@ class AuthStore:
         self._fail_exhausted_reports()
         with self._conn() as conn:
             with conn.transaction():
+                # API-only jobs require Feishu credentials. Heavy prechecks share one slot across replicas.
+                excluded = ["feishu_notification", "task_confirmation", "rule_answers_notification", MEEGO_SUBMISSION, MEEGO_WRITEBACK, prechecks.KIND]
+                precheck_runtime = prechecks.claimable_runtime(conn, self)
                 row = conn.execute(
                     """
                     SELECT id, kind, payload, tenant_id FROM engine.jobs j
-                    WHERE kind <> ALL(%s)
-                    AND (
+                    WHERE (kind <> ALL(%s) AND (
                         (status = 'queued' AND (lease_until IS NULL OR lease_until < now()))
                         OR (status = 'leased' AND kind <> ALL(%s) AND lease_until IS NOT NULL AND lease_until < now())
-                    )
+                    )) OR (kind = 'precheck' AND payload->>'runtime' = %s AND status = 'queued' AND (lease_until = 'infinity' OR lease_until < now()))
                     ORDER BY created_at
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                     """,
-                    # Notices and work-item writebacks and submissions are the API process's alone; a Worker holds no Feishu credentials.
-                    (["feishu_notification", "task_confirmation", "rule_answers_notification", MEEGO_SUBMISSION, MEEGO_WRITEBACK], list(FILE_PREPARATION_KINDS)),
+                    (excluded, list(FILE_PREPARATION_KINDS), precheck_runtime),
                 ).fetchone()
                 if not row:
                     return None
@@ -3819,7 +3822,7 @@ class AuthStore:
             row = conn.execute(
                 """UPDATE engine.jobs SET lease_until = now() + interval '30 seconds', updated_at = now()
                 WHERE id = %s AND attempt = %s AND lease_owner = %s AND status = 'leased'
-                  AND (kind <> 'audit' OR lease_until > clock_timestamp()) RETURNING id""",
+                  AND (kind NOT IN ('audit', 'precheck') OR lease_until > clock_timestamp()) RETURNING id""",
                 (claimed.id, claimed.attempt, worker_ident),
             ).fetchone()
             return row is not None
@@ -3869,13 +3872,13 @@ class AuthStore:
                     SET status = %s, lease_until = NULL, updated_at = now(),
                         result = CASE WHEN kind = ANY(%s) THEN %s ELSE result END
                     WHERE id = %s AND attempt = %s AND lease_owner = %s AND status = 'leased'
-                      AND (kind <> 'audit' OR lease_until > clock_timestamp())
+                      AND (kind NOT IN ('audit', 'precheck') OR lease_until > clock_timestamp())
                     RETURNING id
                     """,
                     (
                         "succeeded" if outcome == "succeeded" else "failed",
-                        [*FILE_PREPARATION_KINDS, *REPORT_KINDS, "report_zip"],
-                        Jsonb(result) if claimed.kind in {*FILE_PREPARATION_KINDS, *REPORT_KINDS, "report_zip"} else None,
+                        [*FILE_PREPARATION_KINDS, *REPORT_KINDS, "report_zip", prechecks.KIND],
+                        Jsonb(result) if claimed.kind in {*FILE_PREPARATION_KINDS, *REPORT_KINDS, "report_zip", prechecks.KIND} else None,
                         claimed.id,
                         claimed.attempt,
                         worker_ident,
@@ -4754,7 +4757,7 @@ class AuthStore:
             execution_payload["analysis_mode"] = "deep"
         remaining = self._check_usage_policy(conn, principal, usage_policy, audit_usage_points(target_count))
         # The task as confirmed, read before unmatched files left the audit.
-        precheck = self._freeze_precheck(principal, task)
+        precheck = prechecks.ready_precheck(conn, self, principal, task)
         job_id = str(uuid.uuid4())
         conn.execute(
             "INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s, %s, 'audit_round')",
@@ -4834,15 +4837,6 @@ class AuthStore:
                 meego_submissions.accept(conn, meego_space, principal, key, task_id, task_revision, str(basis), work_item, target_count, round_id)
         self._queue_task_notification(conn, task_id, "started", round_id)
         return cast(dict, self._round_public(conn, round_id))
-
-    def _freeze_precheck(self, principal: Principal, task: dict) -> dict | None:
-        """Freeze the optional report after the file admission checks have passed."""
-        from product.precheck_snapshot import current_precheck
-
-        try:
-            return current_precheck(self, principal, task)
-        except Exception:  # noqa: BLE001 - a missing report does not prevent acceptance
-            return None
 
     def round_precheck(self, principal: Principal, round_id: str) -> dict | None:
         """The precheck frozen with an accepted Round of the caller's tenant; the caller already authorized the task."""

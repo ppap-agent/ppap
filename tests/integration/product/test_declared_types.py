@@ -12,7 +12,7 @@ from openpyxl import Workbook
 from PIL import Image
 from product import build_product_store
 from product.feishu_usage import audit_usage_points
-from product.precheck_snapshot import current_precheck
+from product.precheck import precheck_task
 from product.settings import Settings
 from product.store.suites import SuiteStore
 from worker import process_claimed
@@ -229,7 +229,7 @@ def test_a_scan_checked_under_its_declared_type_is_audited_and_a_scanned_compari
     assert not any("validation_scope" in row for row in task["files"])
     assert task["confirmation_basis_digest"] and task["estimated_points"] == audit_usage_points(1)
     # Nothing at file level holds the scan back before the audit reads it.
-    blocks = current_precheck(store, principal, task)["precheck"]["blocks"]
+    blocks = precheck_task(task)["blocks"]
     assert [block for block in blocks if block.get("scope") == "file"] == []
     inputs, targets = confirm(system, task)
     assert targets == [target["file_version_id"]]
