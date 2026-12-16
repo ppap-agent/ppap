@@ -2914,23 +2914,26 @@ class AuthStore:
         order = "ORDER BY created_at DESC, id DESC"
         active = f"SELECT * FROM visible WHERE state IN ('matching', 'pending_confirm', 'reviewing') {order} LIMIT 1"
         latest_result = f"SELECT * FROM visible WHERE round_id IS NOT NULL AND state = 'completed' {order} LIMIT 1"
-        # Only the Web list orders by activity. Do not scan jobs and reviews for a work item's candidate rows.
-        activity = (
-            """GREATEST(d.updated_at, r.created_at,
+        # Only the list orders by activity. Group once so sorting does not inspect job payloads for every draft.
+        activity_params: tuple[str, ...] = ()
+        params: tuple
+        if api_list:
+            activity_join = """LEFT JOIN (
+                    SELECT audit_round_id, max(updated_at) FILTER (WHERE NOT (payload ? 'backfill_request_id')) AS updated_at
+                    FROM engine.jobs
+                    WHERE tenant_id = %s AND audit_round_id IS NOT NULL AND kind IN ('audit', 'report_pdf', 'package_report_pdf')
+                    GROUP BY audit_round_id
+                ) work ON work.audit_round_id = r.id"""
+            activity_params = (principal.tenant_id,)
+            activity = """GREATEST(d.updated_at, r.created_at, work.updated_at,
                     (SELECT max(j.updated_at) FROM product.draft_items i JOIN engine.jobs j ON j.id = i.analysis_job_id WHERE i.draft_id = d.id),
-                    (SELECT max(j.updated_at) FROM engine.jobs j WHERE j.audit_round_id = r.id AND j.kind IN ('audit', 'report_pdf', 'package_report_pdf')
-                       AND NOT (j.payload ? 'backfill_request_id')),
                     (SELECT max(v.updated_at) FROM product.reviews v WHERE v.round_id = r.id),
                     (SELECT max(x.created_at) FROM product.audit_display_requests x WHERE x.task_id = d.id AND x.state = 'saved'))"""
-            if api_list
-            else "d.updated_at"
-        )
-        params: tuple = ()
-        if api_list:
             # A task replaced before it was accepted is kept, closed, and not listed.
             selector = "SELECT * FROM visible WHERE task_completion_reason IS DISTINCT FROM 'replaced' AND (%s = '' OR state = %s) ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s"
             params = (state, state, limit, offset)
         elif target and projection == "item_head":
+            activity, activity_join = "d.updated_at", ""
             selector, params = f"SELECT * FROM (({active}) UNION ALL ({latest_result})) candidates {order}", ()
         else:
             raise ValueError("invalid_task_projection")
@@ -2950,6 +2953,7 @@ class AuthStore:
                 FROM product.audit_drafts d
                 JOIN product.resources resource ON resource.id = d.id AND resource.tenant_id = d.tenant_id AND resource.kind = 'audit_draft'
                 LEFT JOIN product.audit_rounds r ON r.source_draft_id = d.id AND r.tenant_id = d.tenant_id
+                {activity_join}
                 LEFT JOIN product.draft_writeback_targets w ON w.draft_id = d.id
                 LEFT JOIN product.round_writeback_targets inherited
                     ON inherited.round_id = COALESCE(r.id, d.predecessor_id) AND inherited.provider = 'meego' AND inherited.object_kind = 'work_item'
@@ -2959,7 +2963,7 @@ class AuthStore:
                     COALESCE(w.object_ref, inherited.object_ref)) = (%s, %s, %s))
                 ) """
                 + selector,
-                (principal.tenant_id, q, needle, *target_filter, *params),
+                (*activity_params, principal.tenant_id, q, needle, *target_filter, *params),
             ).fetchall()
             if not rows:
                 return []
