@@ -173,6 +173,19 @@ def _excluded_file(item: dict) -> dict:
     return {"name": str(item.get("name") or ""), "reason": str(item.get("reason") or ""), "stage": stage}
 
 
+def target_figures(audit: dict | None, *, incomplete: bool) -> dict:
+    """Figures for one target in the package report and the native work item opinion."""
+    if incomplete:
+        return {"conclusion": INCOMPLETE, "rating": None, "ng": None, "pending": None}
+    if not audit:
+        return {"conclusion": None, "rating": None, "ng": 0, "pending": 0}
+    figures = file_summary({"audit": audit})
+    # A technical failure alone supplies neither a business verdict nor a count of pending clauses.
+    if audit["execution"] == "review_failed" and not figures["ng"]:
+        figures.update(conclusion=FAILED, rating=FAILED, ng=None, pending=None)
+    return figures
+
+
 def build_package_input(
     *,
     round: dict,
@@ -224,17 +237,8 @@ def build_package_input(
     no_result: list[dict] = []
     for fid in targets:
         audit = audits.get(fid)
-        facts = False
-        if incomplete:
-            figures: dict = {"conclusion": INCOMPLETE, "rating": None, "ng": None, "pending": None}
-        elif audit:
-            figures = file_summary({"audit": audit})
-            facts = _settled_by_facts(audit)
-            # As a round that did not run to its end: no 待审核 without the clauses it could not run (#385 content3-2).
-            if audit["execution"] == "review_failed" and not figures["ng"]:
-                figures.update(conclusion=FAILED, rating=FAILED, ng=None, pending=None)
-        else:
-            figures = {"conclusion": None, "rating": None, "ng": 0, "pending": 0}
+        figures = target_figures(audit, incomplete=incomplete)
+        facts = not incomplete and bool(audit and _settled_by_facts(audit))
         # The report the round made, never one today's rules would make (#385 content3-1).
         made = file_reports.get(fid)
         if made is not None:

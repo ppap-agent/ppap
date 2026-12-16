@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from product.customers import RegisteredCustomer, input_type
 from product.feishu_usage import AUDIT_COST_PER_FILE
@@ -119,21 +119,80 @@ def identify_originals(materials: list[dict], versions: Mapping[str, FileVersion
             file["display_name"] = label if len(matches) == 1 else f"{label} · {when}{field}第 {position} 份"
 
 
-def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | None, standard: RegisteredCustomer) -> list[dict]:
+_FILE_TOTALS = {"passed": "通过", "conditional": "有条件通过", "failed": "不通过", "pending": "待审核", "incomplete": "未取得完整结果"}
+_GRADE = {label: key for key, label in _FILE_TOTALS.items()}
+
+
+def file_results(package_files: Iterable[Mapping]) -> dict[str, dict]:
+    """Public figures of each audited version. Report internals and reference files stay out."""
+    from product.package_report import FAILED, INCOMPLETE
+
+    results = {}
+    for file in package_files:
+        if file["role"] != "target":
+            continue
+        conclusion = file.get("conclusion")
+        if conclusion in ("PASS", "NG", "待审核"):
+            result = {"conclusion": conclusion}
+            if file.get("rating") in _GRADE:
+                result["rating"] = file["rating"]
+            for key in ("ng", "pending"):
+                value = file.get(key)
+                if type(value) is int and value >= 0:
+                    result[key] = value
+        else:
+            result = {"conclusion": INCOMPLETE if conclusion == INCOMPLETE else FAILED}
+            if file.get("rating") == FAILED:
+                result["rating"] = FAILED
+        results[file["file_version_id"]] = {"result": result}
+    return results
+
+
+def file_counts(per_version: Mapping[str, dict]) -> dict[str, int]:
+    """Count each audited version once. A PASS with undecided clauses cannot settle the file."""
+    counts = dict.fromkeys(_FILE_TOTALS, 0)
+    for entry in per_version.values():
+        if result := entry.get("result"):
+            grade = _GRADE.get(result.get("rating"), "incomplete")
+            if grade == "passed" and result.get("pending"):
+                grade = "pending"
+            counts[grade] += 1
+    return counts
+
+
+def opinion_summary(title: str, counts: Mapping[str, int], per_version: Mapping[str, dict]) -> str:
+    """Keep the same totals in the full opinion and both compact notices."""
+    totals = file_counts(per_version)
+    parts = [title]
+    if total := sum(totals.values()):
+        grades = "、".join(f"{label} {totals[key]} 份" for key, label in _FILE_TOTALS.items() if totals[key])
+        parts.append(f"送审 {total} 份（{grades}）")
+    if counts["customer"]:
+        parts.append(f"待客户裁决 {counts['customer']} 项")
+    if counts["technical"]:
+        parts.append(f"技术原因未完成 {counts['technical']} 项")
+    return " · ".join(parts)
+
+
+def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | None, standard: RegisteredCustomer, *, per_version: Mapping[str, dict] | None = None) -> list[dict]:
     """Keep the viewer's order and field names, but match submitted labels by native identity."""
-    labels = {}
+    sources: dict[tuple[str, str], Mapping | None] = {}
     for submitted in accepted or ():
         source = submitted["field_key"], submitted["uid"]
-        labels[source] = None if source in labels else submitted.get("display_name")
+        sources[source] = None if source in sources else submitted
     visible = [dict(file) for file in files]
     identify_originals(visible, None)
     entries = []
     for file in visible:
+        original = sources.get((file["field_key"], file["uid"])) or {}
         entry = {key: file[key] for key in ("name", "field_name", "reference")}
         entry["purpose"] = input_type(standard, file["type_code"])["name"]
         entry["max_points"] = 0 if file["reference"] else AUDIT_COST_PER_FILE
         if "display_name" in file:
-            entry["display_name"] = labels.get((file["field_key"], file["uid"])) or file["display_name"]
+            entry["display_name"] = original.get("display_name") or file["display_name"]
+        if per_version and not file["reference"] and not original.get("reference") and (version := original.get("file_version_id")):
+            data = per_version.get(version, {})
+            entry.update({key: data[key] for key in ("result", "report_id", "report_state") if key in data})
         entries.append(entry)
     return entries
 

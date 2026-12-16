@@ -261,6 +261,81 @@ def test_interrupted_read_keeps_the_verified_opinion_through_late_open_and_confl
     assert host.values["f_opinion"] == opinion.markdown
 
 
+def test_native_opinion_and_package_agree_on_files_with_pending_and_interrupted_checks():
+    from product.meego_feedback import file_counts, file_results, opinion_notices
+    from product.opinion_sheet import render
+    from product.package_report import build_package_input
+    from product.store.meego_writebacks import round_opinion
+
+    audit = frozen_round()
+    audit["source_draft_id"] = "task"
+    [plan] = audit["inputs"]
+    audit["inputs"] = []
+    audit["coverage"]["rule_items"] = []
+    for version, status in (("ready", "PASS"), ("defect", "NG"), ("uncertain", "UNABLE"), ("interrupted", "ERR")):
+        audit["inputs"].append({**plan, "file_version_id": version})
+        audit["coverage"]["rule_items"].append({"file_version_id": version, "id": "CP:1", "coverage": "executed", "item_key": version})
+        audit["findings"].append({"item_key": version, "status": status, "suggestions": "件号为空" if status == "NG" else "", "locator": {"file_version_id": version, "rule_item_id": "CP:1"}})
+    audit["inputs"].append({"role": "reference", "file_version_id": "drawing", "rule": None})
+    files = [{"file": {"id": row["file_version_id"], "original_filename": f"附件{index}.xlsx"}} for index, row in enumerate(audit["inputs"])]
+    store = SimpleNamespace(get_round=lambda rid: audit, get_audit_task=lambda reader, task_id: {"files": files})
+    opinion, frozen = round_opinion(store, ROUND, {"reader": None, "contract": CONTRACT, "materials": []}, 2)
+    report = build_package_input(
+        round=audit,
+        files=files,
+        customer="UAES",
+        task_number="task",
+        round_number=2,
+        audited_at="",
+        excluded_files=[],
+        recognition={},
+        type_codes={},
+        previous=None,
+        file_reports={},
+        meego=True,
+        backfilled=False,
+    )
+    results = file_results(report["files"])
+    assert file_counts(results) == {"passed": 1, "failed": 1, "conditional": 0, "pending": 1, "incomplete": 1}
+    assert results["interrupted"]["result"] == {"conclusion": "未取得完整结果", "rating": "未取得完整结果"}
+    assert "drawing" not in results and frozen["conclusion"] == "INCOMPLETE"
+    assert frozen["counts"]["supplier"] == 1
+    for text in (render(opinion.sheet, frozen["summary"]), *opinion_notices(frozen["summary"], opinion.sheet)):
+        assert all(word in text for word in ("送审 4 份", "通过 1 份", "不通过 1 份", "待审核 1 份", "未取得完整结果 1 份", "待客户裁决 1 项", "技术原因未完成 1 项"))
+
+
+def test_attachment_results_follow_the_frozen_source_and_do_not_disclose_report_internals():
+    from product.customers import find
+    from product.meego_feedback import attachment_entries, file_counts, file_results
+
+    standard = find("uaes")
+    file = {"field_key": "primary", "field_name": "资料", "uid": "first", "reference": False, "name": "原件.xlsx", "type_code": "T11"}
+    other = {**file, "uid": "second"}
+    reference = {**file, "field_key": "other", "reference": True}
+    accepted = [{**file, "file_version_id": "one"}, {**other, "file_version_id": "two"}, {**reference, "file_version_id": "ref"}]
+    verified = {"conclusion": "PASS", "rating": "通过", "ng": 0, "pending": 1}
+    conditional = {"conclusion": "NG", "rating": "有条件通过", "ng": 2, "pending": 3}
+    results = file_results(
+        [
+            {"role": "target", "file_version_id": "one", **verified, "report": {"reason": "internal"}},
+            {"role": "target", "file_version_id": "two", **conditional, "deep_review": {"diagnostic": "internal"}},
+            {"role": "reference", "file_version_id": "ref", "conclusion": None},
+        ]
+    )
+    results["one"].update(report_state="pending", object_key="internal")
+    results["two"].update(report_state="ready", report_id="second-report")
+    results["removed"] = {"report_state": "unavailable"}
+    assert file_counts(results) == {"passed": 0, "failed": 0, "conditional": 1, "pending": 1, "incomplete": 0}
+    shown = attachment_entries([other, reference, file], accepted, standard, per_version=results)
+    assert [entry.get("result") for entry in shown] == [conditional, None, verified]
+    assert [entry.get("report_state") for entry in shown] == ["ready", None, "pending"]
+    assert [entry.get("report_id") for entry in shown] == ["second-report", None, None]
+    assert "internal" not in str(shown) and all("file_version_id" not in entry and "uid" not in entry for entry in shown)
+    for hidden in (None, accepted + [accepted[0]], [{**accepted[0], "field_key": "other"}]):
+        [unmatched] = attachment_entries([file], hidden, standard, per_version=results)
+        assert not {"result", "report_id", "report_state"}.intersection(unmatched)
+
+
 def test_a_missing_delivery_field_cannot_be_replaced_by_a_field_with_the_same_name():
     host = WorkItem([dict(field, field_key="new") if field["field_key"] == "f_conclusion" else field for field in DEFINITIONS])
     receipts: dict = {}

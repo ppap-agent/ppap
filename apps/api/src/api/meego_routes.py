@@ -11,17 +11,17 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Literal
 
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from product.customers import find, input_type
+from product.files import ObjectMissing
 from product.identity import Principal, Session
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
 from product.meego_configuration import MeegoConfiguration
-from product.meego_feedback import attachment_entries, attachment_notes, attachment_notices, check_groups, checks_notices, opinion_notices, text_digest
+from product.meego_feedback import attachment_entries, attachment_notes, attachment_notices, check_groups, checks_notices, file_counts, opinion_notices, text_digest
 from product.meego_spaces import Registration, record_removal, registrations
 from product.meego_writeback import (
     Steps,
@@ -36,7 +36,9 @@ from product.store.durations import audit_duration_estimate
 from product.store.meego import MeegoStore
 from product.store.meego_submissions import Space, in_flight
 from product.store.store import _as_uuid
+from psycopg.rows import dict_row
 
+from api import meego_reports
 from api.meego_submit import SubmissionPreparer, unsupported_attachments
 
 # A Feishu Project host session is good for these routes only.
@@ -422,11 +424,15 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             request_basis = [ref, seen.user_key, basis, (seen.settings or {}).get("revision"), (latest or {}).get("id"), (submission or {}).get("request_id")]
             frozen = latest.pop("materials") if latest else None
             submitted = accepted["materials"] if accepted and not (limited or voided or facts["changed"]) else None
-            entries = attachment_entries(files, submitted, standard) if standard else []
+            recorded = bool(latest and latest["state"] == "completed" and submitted and opinion and (current or facts["has_sheet"]))
+            reports = current_reports(conn, seen, latest, facts) if recorded and latest else None
+            entries = attachment_entries(files, submitted, standard, per_version=reports.per_version if reports else None) if standard else []
             result = {
                 "standard": standard.name if standard else None,
                 "watch_field_keys": listed["watch_field_keys"],
-                "report_available": False,
+                "report_available": bool(reports and reports.package),
+                "report_pending": bool(reports and reports.pending),
+                "bundle_available": bool(reports and reports.bundle_available),
                 "work_item": {"ended": listed["ended"]},
                 "materials": {
                     "entries": entries,
@@ -453,18 +459,20 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 estimate = audit_duration_estimate(conn, tenant)
                 if estimate and estimate["per_file_seconds"]:
                     result["estimate"] = estimate
-            if current and opinion and latest and frozen:
+            if recorded and opinion and latest and frozen:
                 counts = opinion["counts"]
+                customer_pending, technical_pending = int(counts.get("customer", 0)), int(counts.get("technical", 0))
                 result.update(
                     audit_conclusion=CONCLUSION_LABELS.get(opinion["conclusion"]),
-                    pending=int(counts.get("customer", 0)) + int(counts.get("technical", 0)),
+                    pending=customer_pending + technical_pending,
+                    customer_pending=customer_pending,
+                    technical_pending=technical_pending,
                     audited_count=frozen["count"],
                     reference_count=frozen["references"],
                     items_round=latest["id"] if facts["has_sheet"] else None,
                 )
-                report = package_pdf(conn, seen, latest["id"], facts, accepted)
-                result["report_pending"] = report == "pending"
-                result["report_available"] = isinstance(report, tuple)
+                if reports:
+                    result["file_counts"] = file_counts(reports.per_version)
             return result, (latest or {}).get("id")
 
     def visible_checks(seen: Seen, standing: dict) -> str:
@@ -479,31 +487,33 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         except MeegoError:
             return ""
 
-    def package_pdf(conn, seen: Seen, round_id: str, facts: dict, accepted: dict | None) -> tuple[dict, str] | Literal["pending"] | None:
-        """Resolve only this task's frozen package and current attempt. A report can contain internal checks."""
-        row = conn.execute(
-            """SELECT r.source_draft_id::text, r.result_attempt, j.id::text, j.result #>> '{artifact,artifact_id}',
-                      jsonb_array_length(COALESCE(j.payload #> '{package_input,checks}', '[]'::jsonb)) > 0, j.status
-               FROM product.audit_rounds r JOIN engine.jobs j ON j.audit_round_id=r.id AND j.tenant_id=r.tenant_id
-               JOIN product.meego_submissions s ON s.round_id=r.id AND s.tenant_id=r.tenant_id
-               WHERE r.tenant_id=%s AND r.id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND s.object_ref=%s AND s.voided_at IS NULL
-                 AND j.kind='package_report_pdf' AND j.status IN ('queued','leased','succeeded') AND j.payload->>'task_id'=r.source_draft_id::text
-                 AND j.payload->>'result_attempt'=r.result_attempt::text""",
-            (seen.principal.tenant_id, round_id, seen.space.plugin_id, seen.space.meego_tenant_key, seen.item.object_ref()),
-        ).fetchone()
-        if not row or not seen.settings or not seen.listed["audit_fields_available"]:
+    def current_reports(conn, seen: Seen, latest: dict, facts: dict) -> meego_reports.Reports | None:
+        """The summary and every download use the same authorized round and result attempt."""
+        accepted = facts["accepted"]
+        if not accepted or accepted["voided"] or not seen.settings or not seen.listed["audit_fields_available"]:
             return None
-        if not accepted or accepted["voided"] or (facts["delivery_outputs"] or accepted["contract"]["outputs"]) != seen.settings["outputs"]:
+        if (facts["delivery_outputs"] or accepted["contract"]["outputs"]) != seen.settings["outputs"]:
             return None
-        if row[4]:
+        with conn.cursor(row_factory=dict_row) as cur:
+            jobs = cur.execute(
+                """SELECT r.source_draft_id::text AS task_id, r.result_attempt, j.id::text AS report_id, j.kind, j.status,
+                          j.result #>> '{artifact,artifact_id}' AS artifact_id, j.payload->>'source_file_version_id' AS version,
+                          j.payload #> '{package_input,files}' AS files, jsonb_array_length(j.payload #> '{package_input,checks}') > 0 AS has_checks
+                   FROM product.audit_rounds r JOIN engine.jobs j ON j.audit_round_id=r.id AND j.tenant_id=r.tenant_id
+                   JOIN product.meego_submissions s ON s.round_id=r.id AND s.tenant_id=r.tenant_id
+                   WHERE r.tenant_id=%s AND r.id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND s.object_ref=%s AND s.voided_at IS NULL
+                     AND j.kind IN ('package_report_pdf','report_pdf') AND j.payload->>'task_id'=r.source_draft_id::text
+                     AND j.payload->>'source_round_id'=r.id::text AND j.payload->>'result_attempt'=r.result_attempt::text""",
+                (seen.principal.tenant_id, latest["id"], seen.space.plugin_id, seen.space.meego_tenant_key, seen.item.object_ref()),
+            ).fetchall()
+        package = next((job for job in jobs if job["kind"] == "package_report_pdf"), None)
+        if not package or not package["files"]:
+            return None
+        if package["has_checks"]:
             native = visible_checks(seen, facts)
             if not native or text_digest(native) != facts["checks_digest"]:
                 return None
-        if row[5] != "succeeded":
-            return "pending"
-        if not row[3]:
-            return None
-        return {"scope": "package", "task_id": row[0], "round_id": round_id, "result_attempt": row[1], "report_id": row[2]}, row[3]
+        return meego_reports.reports_for(latest, accepted["materials"], package, jobs)
 
     def admin_guidance(seen: Seen, result: dict) -> None:
         block = result["block"] or {}
@@ -620,7 +630,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 yield refuse("work_item_busy", 409, "这个工作项正在写入，请稍后再试。")
 
     @app.get(item_base + "/report", include_in_schema=False)
-    def meego_report(project_key: str, work_item_type_key: str, work_item_id: str, request: Request, round_id: str) -> Response:
+    def meego_report(project_key: str, work_item_type_key: str, work_item_id: str, request: Request, round_id: str, report_id: str | None = None) -> Response:
         with submission_item(request, project_key, work_item_type_key, work_item_id) as seen:
             if isinstance(seen, JSONResponse):
                 return seen
@@ -634,14 +644,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     return refuse("submission_changed", 409, "请刷新后查看当前轮次。")
                 if facts["changed"] or not facts["sources_visible"]:
                     return refuse("report_unavailable", 403, "当前资料或访问权限已变更。")
-                report = package_pdf(conn, seen, round_id, facts, facts["accepted"])
-            if not isinstance(report, tuple):
-                return refuse("report_unavailable", 403, "报告尚未生成，或当前账号无法读取完整核对项。")
+                reports = current_reports(conn, seen, latest, facts)
             try:
-                _, pdf = store.audit_report_pdf(seen.principal, *report)
-            except (ValueError, KeyError):
+                response = meego_reports.download(store, seen.principal, reports, report_id) if reports else None
+            except (ValueError, KeyError, ObjectMissing, OSError):
                 return refuse("report_unavailable", 409, "报告不可用，请刷新后查看。")
-            return Response(pdf, media_type="application/pdf", headers={"Cache-Control": "private, no-store", "Content-Disposition": f'attachment; filename="PPAP-{latest["number"]}.pdf"'})
+            if response is None:
+                return refuse("report_unavailable", 403, "报告尚未生成，或当前账号无法读取完整核对项。")
+            return response
 
     @app.post(item_base + "/submissions", include_in_schema=False)
     def meego_submit(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:

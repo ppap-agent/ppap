@@ -467,7 +467,9 @@ def submitted_materials(conn, tenant_id: str, round_id: str) -> list[dict] | Non
 
 def round_opinion(store, round_id: str, head: dict, number: int):
     """Compute once. Retries use the stored sheet, even if a fact was later answered elsewhere."""
+    from product.meego_feedback import file_results, opinion_summary
     from product.opinion_sheet import build_opinion
+    from product.package_report import target_figures
 
     current = _bundle(store, head["reader"], round_id)
     if current is None:
@@ -476,5 +478,9 @@ def round_opinion(store, round_id: str, head: dict, number: int):
     customer = head["contract"]["customer"]
     bundle["files"] = labeled_files(bundle["files"], head["materials"])
     opinion = build_opinion(number=number, customer=customer, execution=round["execution"], **bundle)
-    facts = {"number": number, "conclusion": opinion.conclusion, "counts": opinion.counts, "summary": opinion.summary}
+    summary = opinion.summary
+    if opinion.sheet is not None:
+        results = file_results({**item, **target_figures(bundle["audits"].get(item["file_version_id"]), incomplete=False)} for item in round["inputs"] if item["role"] == "target")
+        summary = opinion_summary(summary, opinion.counts, results)
+    facts = {"number": number, "conclusion": opinion.conclusion, "counts": opinion.counts, "summary": summary}
     return opinion, facts

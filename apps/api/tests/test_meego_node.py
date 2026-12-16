@@ -1,9 +1,13 @@
 """Audit inputs and results in the selected native attachment node."""
 
+from io import BytesIO
+from urllib.parse import unquote
+from zipfile import ZipFile
+
 import httpx
 import pytest
 
-from apps.api.tests.test_meego import ITEM, WrittenSpace
+from apps.api.tests.test_meego import ITEM, WrittenSpace, workbook_bytes
 
 
 class NodeSpace(WrittenSpace):
@@ -49,8 +53,6 @@ def test_audit_uses_node_attachments_without_needing_a_completed_form(auth_store
 
 
 def test_same_named_node_attachments_match_the_opinion_even_after_reordering(auth_store_factory, monkeypatch):
-    from apps.api.tests.test_meego import workbook_bytes
-
     with NodeSpace(auth_store_factory, monkeypatch) as space:
         files = space.host.files
         name = files[0]["name"]
@@ -69,6 +71,8 @@ def test_same_named_node_attachments_match_the_opinion_even_after_reordering(aut
         entries = space.summary()["materials"]["entries"]
         first, second = [entry["display_name"] for entry in entries]
         assert first != second and all(entry["name"] == name for entry in entries)
+        assert entries[0]["result"]["ng"] == 1 and entries[0]["report_state"] == "failed"
+        assert "result" not in entries[1] and entries[1]["report_state"] == "unavailable"
         assert {group["file"] for group in space.items()["groups"] if group["kind"] == "file"} == {first}
         files.reverse()
         assert space.summary()["materials"]["entries"] == entries[::-1]
@@ -105,18 +109,30 @@ def test_identical_attachment_and_field_names_use_the_same_field_keys_as_configu
 def test_node_report_is_bound_to_the_work_item_inputs_and_native_checks(auth_store_factory, monkeypatch):
     with NodeSpace(auth_store_factory, monkeypatch) as space:
         rid = space.written_round(ng=1, unable=1, reports=True)
-        assert space.summary()["report_available"]
+        shown = space.summary()
+        assert shown["report_available"] and shown["bundle_available"]
+        assert (shown["customer_pending"], shown["technical_pending"]) == (1, 0)
+        [entry] = shown["materials"]["entries"]
+        assert entry["result"]["conclusion"] == "NG" and entry["result"]["pending"] == 1
         path = ITEM + "/report?round_id=" + rid
+        downloads = (path, path + "&report_id=" + entry["report_id"], path + "&report_id=bundle")
         received = space.client.get(path, headers=space.supplier)
         assert received.status_code == 200 and received.content.startswith(b"%PDF-")
         assert "no-store" in received.headers["cache-control"]
         assert space.client.get(path + "3", headers=space.supplier).status_code == 409
+        assert space.client.get(path + "&report_id=" + rid, headers=space.supplier).status_code == 403
         space.unread_fields.add("field_checks")
-        assert not space.summary()["report_available"]
-        assert space.client.get(path, headers=space.supplier).status_code == 403
+        hidden = space.summary()
+        assert not hidden["report_available"] and not hidden["bundle_available"]
+        assert "report_id" not in hidden["materials"]["entries"][0]
+        for url in downloads:
+            assert space.client.get(url, headers=space.supplier).status_code == 403
         space.unread_fields.clear()
         space.host.files[0]["uid"] = "replacement"
-        assert space.client.get(path, headers=space.supplier).status_code == 403
+        changed = space.summary()
+        assert "file_counts" not in changed and "result" not in changed["materials"]["entries"][0]
+        for url in downloads:
+            assert space.client.get(url, headers=space.supplier).status_code == 403
 
 
 def test_report_can_finish_after_delivery_only_for_the_authorized_round(auth_store_factory, monkeypatch):
@@ -125,6 +141,7 @@ def test_report_can_finish_after_delivery_only_for_the_authorized_round(auth_sto
         charged = space.charged()
         shown = space.summary()
         assert shown["writeback"] == "done" and not shown["report_available"] and shown.get("report_pending")
+        assert shown["materials"]["entries"][0]["report_state"] == "pending" and not shown["bundle_available"]
         path = ITEM + "/report?round_id=" + rid
         assert space.client.get(path, headers=space.supplier).status_code == 403
         space.unread_fields.add("field_checks")
@@ -133,8 +150,60 @@ def test_report_can_finish_after_delivery_only_for_the_authorized_round(auth_sto
         space.finish_reports(render=True)
         shown = space.summary()
         assert shown["report_available"] and not shown.get("report_pending")
+        report_id = shown["materials"]["entries"][0]["report_id"]
+        assert shown["bundle_available"]
         assert space.client.get(path, headers=space.supplier).content.startswith(b"%PDF-")
+        # A valid artifact for the same file and task is insufficient when it belongs to a different attempt.
+        with space.seed._conn() as conn:
+            conn.execute("UPDATE engine.jobs SET payload=jsonb_set(payload,'{result_attempt}',to_jsonb((payload->>'result_attempt')::int + 1)) WHERE id=%s", (report_id,))
+        stale = space.summary()
+        assert stale["report_available"] and not stale["bundle_available"]
+        assert stale["materials"]["entries"][0]["report_state"] == "unavailable"
+        for requested in (report_id, "bundle"):
+            assert space.client.get(path + "&report_id=" + requested, headers=space.supplier).status_code == 403
         assert space.charged() == charged
+
+
+def test_bundle_waits_for_every_expected_pdf_and_keeps_a_failed_one_out_of_downloads(auth_store_factory, monkeypatch):
+    with NodeSpace(auth_store_factory, monkeypatch) as space:
+        rid = space.written_round(passed=True, reports=None)
+        single = space.worker.claim_job("test-worker")
+        assert single and single.kind == "report_pdf"
+        space.finish_reports(render=True)
+        path = ITEM + "/report?round_id=" + rid
+        for state in ("pending", "failed"):
+            shown = space.summary()
+            assert shown["report_available"] and not shown["bundle_available"]
+            assert shown["report_pending"] == (state == "pending")
+            [entry] = shown["materials"]["entries"]
+            assert entry["report_state"] == state and "report_id" not in entry
+            assert space.client.get(path + "&report_id=bundle", headers=space.supplier).status_code == 403
+            if state == "pending":
+                assert space.worker.complete_job(single, "test-worker", {"error": "report_pdf_failed"}, "failed")
+
+
+def test_incomplete_round_keeps_verified_file_results_but_offers_no_download(auth_store_factory, monkeypatch):
+    with NodeSpace(auth_store_factory, monkeypatch) as space:
+        files = space.host.files
+        files.append({**files[0], "uid": "other", "name": "另一份计划.xlsx"})
+        space.contents["other"] = workbook_bytes(part="P-2")
+        complete = space.worker.complete_job
+
+        def interrupted(claimed, worker_ident, result, outcome="succeeded"):
+            if claimed.kind == "audit":
+                result["coverage"]["rule_items"][0]["execution_gap"] = "第二页读取超时"
+            return complete(claimed, worker_ident, result, outcome)
+
+        monkeypatch.setattr(space.worker, "complete_job", interrupted)
+        rid = space.written_round(passed=True, reports=True)
+        shown = space.summary()
+        assert shown["round"]["outcome"] == "incomplete" and not shown.get("audit_conclusion")
+        assert shown["can_submit"] and shown["items_round"] == rid and shown["technical_pending"] == 1
+        assert shown["file_counts"] == {"passed": 1, "failed": 0, "conditional": 0, "pending": 0, "incomplete": 1}
+        assert {entry["result"]["conclusion"] for entry in shown["materials"]["entries"]} == {"PASS", "未取得完整结果"}
+        assert not shown["report_available"] and not shown["bundle_available"] and not shown["report_pending"]
+        assert all("report_id" not in entry for entry in shown["materials"]["entries"])
+        assert space.client.get(ITEM + "/report?round_id=" + rid + "&report_id=bundle", headers=space.supplier).status_code == 409
 
 
 def test_archive_feedback_is_scoped_to_visible_audit_inputs(auth_store_factory, monkeypatch):
@@ -208,6 +277,55 @@ class EnterpriseSpace(NodeSpace):
                 {"field_key": "field_drawing", "type_code": "图纸", "reference": True},
             ]
         )
+
+
+def test_report_bundle_delivers_the_frozen_pdfs_for_same_named_targets_only(auth_store_factory, monkeypatch):
+    with EnterpriseSpace(auth_store_factory, monkeypatch) as space:
+        files = space.host.files
+        files.append({**files[0], "uid": "second"})
+        space.contents["second"] = workbook_bytes(part="P-2")
+        space.host.attachments["field_drawing"] = [{"uid": "drawing", "name": "技术图纸.xlsx"}]
+        space.contents["drawing"] = workbook_bytes("技术图纸")
+        rid = space.written_round(passed=True, reports=True)
+        charged = space.charged()
+        files.reverse()
+        shown = space.summary()
+        assert shown["file_counts"]["passed"] == 2 and sum(shown["file_counts"].values()) == 2
+        entries = shown["materials"]["entries"]
+        [reference] = [entry for entry in entries if entry["reference"]]
+        assert not {"result", "report_id", "report_state"}.intersection(reference)
+        targets = [entry for entry in entries if not entry["reference"]]
+        assert len({entry["report_id"] for entry in targets}) == 2
+        path = ITEM + "/report?round_id=" + rid
+        with space.seed._conn() as conn:
+            materials = conn.execute("SELECT materials FROM product.meego_submissions WHERE round_id=%s", (rid,)).fetchone()[0]
+            keys = dict(conn.execute("SELECT payload->>'source_file_version_id', result->>'object_key' FROM engine.jobs WHERE kind='report_pdf' AND audit_round_id=%s", (rid,)))
+        versions = {file["uid"]: file["file_version_id"] for file in materials}
+        pdfs = {}
+        for file, entry in zip(files, targets, strict=True):
+            single = space.client.get(path + "&report_id=" + entry["report_id"], headers=space.supplier)
+            assert single.headers["content-type"] == "application/pdf" and single.content.startswith(b"%PDF-")
+            assert single.content == space.seed.objects.get(keys[versions[file["uid"]]])
+            name = unquote(single.headers["content-disposition"].split("filename*=UTF-8''")[1])
+            assert entry["display_name"] in name
+            pdfs[name] = single.content
+        assert len(pdfs) == 2
+        package = space.client.get(path, headers=space.supplier)
+        bundle = space.client.get(path + "&report_id=bundle", headers=space.supplier)
+        assert bundle.headers["content-type"] == "application/zip" and "no-store" in bundle.headers["cache-control"]
+        with ZipFile(BytesIO(bundle.content)) as archive:
+            assert len(archive.namelist()) == 3
+            [whole] = set(archive.namelist()) - pdfs.keys()
+            assert archive.read(whole) == package.content
+            assert all(archive.read(name) == pdf for name, pdf in pdfs.items())
+        space.host.hidden[space.supplier_key] = {"field_drawing"}
+        assert space.summary()["evidence_limited"]
+        for requested in (targets[0]["report_id"], "bundle"):
+            assert space.client.get(path + "&report_id=" + requested, headers=space.supplier).status_code == 403
+        space.host.hidden.clear()
+        space.seed.objects.delete(keys[versions["second"]])
+        assert space.client.get(path + "&report_id=bundle", headers=space.supplier).status_code == 409
+        assert space.charged() == charged
 
 
 def test_same_named_target_and_reference_show_only_the_current_readers_visible_files(auth_store_factory, monkeypatch):

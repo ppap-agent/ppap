@@ -36,10 +36,10 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 ### 插件接口
 
 - `POST /integrations/meego/configuration` 每次用新授权码核验空间管理员身份。响应中的 `space.points` 给出企业总额、已用和可用点数，未知值为 `null`。用 `operation` 区分 `read`、`save` 和 `disable`。管理员明确选择工作项表单或流程模板中的资料节点，绑定标准、送审及比对原件、结论选项、意见、核对项和可选的逐栏反馈。该接口仅读取飞书字段目录。保存和停用改变 PPAP 绑定，不修改飞书字段定义。保存与停用须带 `expected_revision`，首次为 0。完整定义见[插件契约](../meego-plugin/README.md)。
-- 工作项接口位于 `/integrations/meego/work-items/{空间}/{类型}/{工作项}/`。`GET …/summary` 返回当前附件范围、用点上限、提交、轮次、写回及可用操作。`materials.entries` 逐件列出本人可见的原件、来源附件栏、绑定用途 `purpose` 和点数上限 `max_points`。仅比对为 0 点。`unaudited_fields` 说明未纳入审核的附件，`block` 单独说明不能提交的原因。送审栏不可读时，仅向已核实的空间管理员列出受影响的用途。`report_pending` 仅在本人可读的本轮整包报告仍生成时为真，下载入口以 `report_available` 为准。当前结论来自本轮审核内核。摘要返回标准和可监听的字段键，不含核对项原文。
+- 工作项接口位于 `/integrations/meego/work-items/{空间}/{类型}/{工作项}/`。`GET …/summary` 返回当前附件范围、用点上限、提交、轮次、写回及可用操作。`materials.entries` 逐件列出本人可见的原件、来源附件栏、绑定用途 `purpose` 和点数上限 `max_points`。仅比对为 0 点。`unaudited_fields` 说明未纳入审核的附件，`block` 单独说明不能提交的原因。送审栏不可读时，仅向已核实的空间管理员列出受影响的用途。本轮可见的逐件结果在 `materials.entries[].result`，`file_counts` 按被审文件版本计数，另列客户判断项和技术核对项。待核对条款不算通过，比对件不计入文件总评。`report_pending` 表示仍有报告在生成。整包、单件和完整报告集分别按 `report_available`、逐件 `report_id`、`bundle_available` 开放。当前结论来自本轮审核内核。摘要返回标准和可监听的字段键，不含核对项原文。
 - `POST …/submissions` 接收 `request_id` 和 `expected_basis`，后者使用摘要返回的 `submission_basis`。依据变化返回 409。回执不明时用 `GET …/submissions/{request_id}` 读回原请求。摘要的 `audit_points` 是按所列被审附件数计算的上限，正式受理按同栏去重后的被审文件数计点。
 - `GET …/items?round_id=…` 从当前轮次的有效投影返回按原件分组的整改明细，保留编号、依据、定位和交叉引用。轮次以摘要的 `items_round` 为准。无法核实本人仍可读取原件和比对资料时，隐藏结论、计数及明细。核对项要求本人可读本轮已写入的原生栏，内容吻合时返回结构化分组，人工修改后只返回可见原文。
-- `GET …/report?round_id=…` 仅交付本工作项、当前依据及结果对应的冻结整包 PDF。报告包含核对项时重新验证本人能读取本轮写回内容。报告不含后续复核，不能作为原生流转许可。
+- `GET …/report?round_id=…` 交付本工作项当前轮冻结的整包 PDF。可加 `report_id` 选择摘要中对应原件的单件 PDF，或指定 `bundle` 下载整包和本轮应有的全部单件报告 ZIP。每次下载都核实资料、轮次、结果版本及本人读取权限。报告包含核对项时重新验证本人能读取本轮写回内容。报告不含后续复核，不能作为原生流转许可。
 - 同一付点企业的两个入口共用账本。Web 通过 `GET /audit-usage` 读取 `summary.free_remaining.value`，插件配置读取 `space.points.remaining`。各入口按自身权限读取。飞书用量上报见[用量与计费](../../docs/audit.md#用量与计费)。
 
 ### 写回和作废
