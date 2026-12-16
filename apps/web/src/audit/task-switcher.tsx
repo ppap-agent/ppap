@@ -56,7 +56,7 @@ function TaskRailItem({task, current, labels, onOpen}: {task: TaskSummary; curre
   // One line: what was audited (its subject, else its first file), who started it when not me, how many files, when.
   const detail = [subject || files[0]?.file.original_filename, task.creator.mine ? '' : `${task.creator.name || '同事'} 发起`, `共 ${files.length} 份文件`, displayTime(task.created_at)].filter(Boolean).join(' · ')
   return <li><button type="button" aria-current={current ? 'page' : undefined} aria-labelledby={`${id}-title`} aria-describedby={`${id}-state ${id}-detail`} onClick={() => onOpen(task.id)} className={`grid w-full gap-1.5 rounded-md border p-3 text-left transition-colors ${current ? 'border-primary-line bg-primary-soft' : 'border-transparent hover:border-border hover:bg-header'}`}>
-    <span className="flex items-center justify-between gap-2"><span id={`${id}-title`} className={`truncate text-xs ${current ? 'font-semibold text-foreground' : 'font-medium'}`}>{task.number}</span><Badge id={`${id}-state`} variant={hasExecutionError(task) ? 'destructive' : taskStateTone(task)}>{hasExecutionError(task) ? '审核异常' : taskStateLabel(task, labels)}</Badge></span>
-    <span id={`${id}-detail`} className="truncate text-xs text-muted-foreground" title={detail}>{detail}</span>
+    <span className="flex items-center justify-between gap-2"><span id={`${id}-title`} className={`whitespace-normal [overflow-wrap:anywhere] text-xs ${current ? 'font-semibold text-foreground' : 'font-medium'}`}>{task.number}</span><Badge id={`${id}-state`} variant={hasExecutionError(task) ? 'destructive' : taskStateTone(task)}>{hasExecutionError(task) ? '审核异常' : taskStateLabel(task, labels)}</Badge></span>
+    <span id={`${id}-detail`} className="whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground" title={detail}>{detail}</span>
   </button></li>
 }

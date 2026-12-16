@@ -29,7 +29,7 @@ function StepLine({row, current, age}: {row: StepRow; current: boolean; age: num
   const text = subject ? `${label}《${subject}》` : label
   return <li className={`flex h-7 min-w-0 items-center gap-2 motion-safe:animate-fade-up ${fade}`}>
     <Icon icon={icon} aria-hidden="true" className={`size-3.5 shrink-0 ${current ? 'text-primary' : 'text-muted-foreground'}`}/>
-    <span className="min-w-0 truncate text-xs" title={text}>{text}</span>
+    <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-xs" title={text}>{text}</span>
     {current && <PixelLoader/>}
   </li>
 }
@@ -56,8 +56,7 @@ export function RunStatus({run, completed, deep, name, steps}: {completed: numbe
       <div className="flex min-w-0 items-center gap-2.5">
         <Badge shape="square" variant={preparing ? 'outline' : 'info'}>{preparing ? '准备' : '审核'}</Badge>
         {preparing && <PixelLoader/>}
-        {/* One sentence that truncates as a whole; the full sentence, file name included, is its hover text. */}
-        <p role="status" className="min-w-0 truncate text-sm" title={`${before}《${name}》${after}`}>{before}《<span className="font-medium">{name}</span>》{after}</p>
+        <p role="status" className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-sm" title={`${before}《${name}》${after}`}>{before}《<span className="font-medium">{name}</span>》{after}</p>
       </div>
       <p className="shrink-0 text-sm tabular-nums text-muted-foreground">{preparing ? '已准备' : '已处理'} <span className="font-semibold text-foreground">{completed}</span>/{run.total}</p>
     </div>

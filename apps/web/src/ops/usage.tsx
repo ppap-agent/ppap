@@ -147,7 +147,7 @@ export const unnamedHint = (key: string, hint?: string | null) => hint || `æ ‡è¯
 export function TenantName({tenant, href, hint}: {tenant: Pick<Tenant, 'tenant_key' | 'name'>; href?: string; hint?: string | null}) {
   const name = tenantName(tenant)
   return <span className="inline-flex min-w-0 flex-wrap items-center gap-0.5">
-    {href ? <a href={href} title={name} className="min-w-0 truncate text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go(href)}}}>{name}</a> : <span title={name} className="min-w-0 truncate">{name}</span>}
+    {href ? <a href={href} title={name} className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-primary hover:underline" onClick={event => {if (plainClick(event)) {event.preventDefault(); go(href)}}}>{name}</a> : <span title={name} className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{name}</span>}
     <TenantKey tenant={tenant}/>
     {!tenant.name && <span className="text-xs text-muted-foreground">{unnamedHint(tenant.tenant_key, hint)}</span>}
   </span>

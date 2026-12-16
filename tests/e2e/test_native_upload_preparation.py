@@ -543,13 +543,9 @@ def test_prepared_ordinary_task_resolves_an_explicit_candidate_in_the_same_task(
         expect(page.get_by_text("规则 B", exact=True)).to_be_visible()
         expect(page.get_by_text("部分零件号或名称未能确认", exact=False)).to_be_visible()
         for label, values in (("零件号", numbers), ("零件名称", names)):
-            toggle = page.get_by_role("button", name=label, exact=True)
-            expect(toggle).to_have_accessible_description(f"{len(values)} 项")
-            toggle.press("Enter")
             items = page.get_by_role("list", name=label + "清单")
             expect(items.get_by_role("listitem")).to_have_text(values)
-            toggle.click()
-            expect(items).to_be_hidden()
+            expect(items.get_by_role("listitem").last).to_be_visible()
         page.get_by_role("button", name="开始审核", exact=True).click()
         expect(page.get_by_role("button", name="开始审核", exact=True)).to_have_count(0)
         assert http.task["id"] == original_id and len(confirms) == 1

@@ -50,7 +50,7 @@ export function groupFactQuestions(questions: FactQuestion[]) {
   }
   return Array.from(groups, ([fileVersionId, rows]) => {
     const sorted = [...rows].sort((a, b) => new Set(b.item_keys).size - new Set(a.item_keys).size || a.field.localeCompare(b.field))
-    return {fileVersionId, visible: sorted.slice(0, 3), folded: sorted.slice(3)}
+    return {fileVersionId, questions: sorted}
   })
 }
 

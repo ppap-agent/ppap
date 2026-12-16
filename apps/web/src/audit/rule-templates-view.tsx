@@ -57,7 +57,7 @@ export function CustomerRulesBrowser({entries, selectedId, loading, questions}: 
         const {customer} = item, href = rulesAddress({template: customer.customer_id}), current = customer.customer_id === entry?.customer.customer_id, ratio = ruleCoverage(customer), described = `rules-customer-${customer.customer_id}`
         return <li key={customer.customer_id}><a aria-current={current ? 'page' : undefined} aria-describedby={described} href={href} onClick={event => followRulesLink(event, href)} className={`flex min-w-0 items-center gap-3 rounded-md px-3 py-2 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50 ${current ? 'bg-primary-soft text-primary' : 'hover:bg-muted'}`}>
           <CustomerAvatar name={customer.name}/>
-          <span className="min-w-0 flex-1 space-y-0.5"><span className="block truncate text-sm" title={customer.name}>{customer.name}</span><span id={described} className="block text-xs tabular-nums text-muted-foreground">{ratio ? `${ratio.covered} / ${ratio.total} 类有生效规则` : '文件类型范围未配置'}</span></span>
+          <span className="min-w-0 flex-1 space-y-0.5"><span className="block whitespace-normal [overflow-wrap:anywhere] text-sm" title={customer.name}>{customer.name}</span><span id={described} className="block text-xs tabular-nums text-muted-foreground">{ratio ? `${ratio.covered} / ${ratio.total} 类有生效规则` : '文件类型范围未配置'}</span></span>
         </a></li>
       })}
       {!shown.length && <li className="grid justify-items-center gap-3 py-12 text-center"><p className="text-sm text-muted-foreground">{query ? '没有匹配的客户' : '还没有客户规则'}</p>{query && <Button variant="outline" size="sm" onClick={() => setQuery('')}>清除搜索</Button>}</li>}

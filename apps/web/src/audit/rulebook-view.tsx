@@ -40,7 +40,7 @@ export function CustomerRulebook({customerId, questionnaires}: {customerId: stri
         const facts = [`${row.clause_count} 条`, row.clarified ? '已澄清' : '', changeSummary(row), `检查程序 ${row.checker_count} / ${row.clause_count}`, questionnaire ? progress(questionnaire) : ''].filter(Boolean).join(' · ')
         return <Item key={id} variant="outline" size="sm" asChild>
           <a href={href} aria-labelledby={`${id}-title`} aria-describedby={`${id}-facts`} onClick={event => followRulesLink(event, href)}>
-            <ItemContent><ItemTitle id={`${id}-title`} wrap>规则 {revisionLabel(row)}</ItemTitle><ItemDescription id={`${id}-facts`}>{facts}</ItemDescription></ItemContent>
+            <ItemContent><ItemTitle id={`${id}-title`}>规则 {revisionLabel(row)}</ItemTitle><ItemDescription id={`${id}-facts`}>{facts}</ItemDescription></ItemContent>
             <ItemActions aria-hidden="true"><span className="flex items-center gap-1 text-sm text-primary">查看<Icon icon={iconChevronRight} className="size-3.5"/></span></ItemActions>
           </a>
         </Item>

@@ -3,12 +3,9 @@
 // moments, confirmed on one screen with the content as the server has it now.
 import {useCallback, useEffect, useId, useRef, useState, type ReactNode} from 'react'
 import {apiUrl, request} from '../api'
-import {iconChevronRight} from '../components/icons'
 import {Badge} from '../components/ui/badge'
 import {Button} from '../components/ui/button'
-import {Collapsible, CollapsibleContent, CollapsibleTrigger} from '../components/ui/collapsible'
 import {Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle} from '../components/ui/dialog'
-import {Icon} from '../components/ui/icon'
 import {Label} from '../components/ui/label'
 import {Table, TableBody, TableCell, TableHead, TableHeader, TableRow} from '../components/ui/table'
 import {Textarea} from '../components/ui/textarea'
@@ -61,11 +58,10 @@ const packageReportNotMade = (unavailable: {code: string}) => unavailable.code =
 export function RoundSignoffStrip({roundId, signoff, packageReport, children}: {roundId: string; signoff: SignoffRead; packageReport?: {href: string; open: () => void}; children: ReactNode}) {
   const {value, error} = signoff
   const [dialog, setDialog] = useState<'sign' | 'withdraw' | null>(null)
-  const [historyOpen, setHistoryOpen] = useState(false)
   const history = value?.history ?? []
   const status = value && signoffStatus(value)
-  const statusId = useId(), countId = useId()
-  return <div className="shrink-0 border-b bg-card px-6 py-2"><Collapsible open={historyOpen} onOpenChange={setHistoryOpen}>
+  const statusId = useId()
+  return <div className="shrink-0 border-b bg-card px-6 py-2">
     <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
       {children}
       <section aria-label="签发" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -73,21 +69,18 @@ export function RoundSignoffStrip({roundId, signoff, packageReport, children}: {
         {!value ? <p role="status" className="text-muted-foreground">{error || '正在读取签发状态…'}</p> : <>
           <p id={statusId} role="status" className="flex items-center gap-1.5"><Badge shape="square" variant={value.state === 'signed' ? 'success' : 'outline'}>{status!.label}</Badge>{status!.detail && <span className="tabular-nums text-foreground" title="北京时间">{status!.detail}</span>}</p>
           {value.state === 'unsigned' && value.unavailable && <p className="text-muted-foreground">{value.unavailable.message}{packageReport && packageReportNotMade(value.unavailable) && <> <a href={packageReport.href} className="text-primary underline-offset-4 hover:underline" onClick={event => {if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); packageReport.open()}}>打开审核报告</a></>}</p>}
-          {history.length > 0 && <CollapsibleTrigger asChild><Button variant="quiet" size="xs" className="group" aria-label="签发记录" aria-describedby={countId}><Icon icon={iconChevronRight} aria-hidden="true" className="transition-transform group-data-[state=open]:rotate-90"/>签发记录 <span id={countId} className="tabular-nums">{history.length} 次</span></Button></CollapsibleTrigger>}
           {value.can_sign && <Button variant="soft" size="sm" aria-describedby={statusId} onClick={() => setDialog('sign')}>签发这一轮</Button>}
           {value.can_withdraw && <Button variant="outline" size="sm" aria-describedby={statusId} onClick={() => setDialog('withdraw')}>撤回签发</Button>}
         </>}
       </section>
     </div>
-    <CollapsibleContent>
-      <ol aria-label="签发记录" className="mt-2 space-y-1 border-t pt-2 text-xs">{[...history].reverse().map((event, index) => {
+    {history.length > 0 && <ol aria-label="签发记录" className="mt-2 max-h-32 space-y-1 overflow-y-auto border-t pt-2 text-xs [overflow-wrap:anywhere]">{[...history].reverse().map((event, index) => {
         const line = signoffEventText(event)
         return <li key={`${event.at}-${index}`} className="flex flex-wrap gap-x-2"><span className="font-medium">{line.action}</span><span className="text-muted-foreground">{line.who}</span><span className="tabular-nums text-muted-foreground" title="北京时间">{line.when}</span>{line.reason && <span className="min-w-0 break-words">原因：{line.reason}</span>}</li>
-      })}</ol>
-    </CollapsibleContent>
+      })}</ol>}
     <SignDialog open={dialog === 'sign'} roundId={roundId} signoff={signoff} onClose={() => setDialog(null)}/>
     <WithdrawDialog open={dialog === 'withdraw'} roundId={roundId} signoff={signoff} onClose={() => setDialog(null)}/>
-  </Collapsible></div>
+  </div>
 }
 
 function SignContent({content}: {content: SignoffContent}) {
@@ -99,7 +92,7 @@ function SignContent({content}: {content: SignoffContent}) {
       <TableBody>{content.files.map(file => {
         const conclusion = fileConclusion(file)
         return <TableRow key={file.file_version_id} interactive={false}>
-          <TableCell lead className="w-full max-w-0"><FileName truncate name={file.filename}/></TableCell>
+          <TableCell lead className="w-full max-w-0"><FileName name={file.filename}/></TableCell>
           <TableCell label="结论"><Badge shape="square" variant={tone(conclusion)}>{conclusionText(conclusion)}</Badge></TableCell>
           <TableCell label="人工确认" className="text-right"><span className="tabular-nums">{file.reviewed_count}</span></TableCell>
           <TableCell label="按机器结论接受" className="text-right"><span className="tabular-nums">{file.accepted_count}</span></TableCell>

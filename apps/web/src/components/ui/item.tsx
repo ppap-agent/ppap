@@ -41,12 +41,12 @@ function ItemContent({className, ...props}: React.ComponentProps<"div">) {
   return <div data-slot="item-content" className={cn("flex flex-1 flex-col gap-1 group-data-[size=xs]/item:gap-0 [&+[data-slot=item-content]]:flex-none", className)} {...props} />
 }
 
-function ItemTitle({className, wrap = false, ...props}: React.ComponentProps<"div"> & {wrap?: boolean}) {
-  return <div data-slot="item-title" className={cn("flex w-fit items-center gap-2 text-sm leading-snug font-medium underline-offset-4", wrap ? "w-full [overflow-wrap:anywhere]" : "line-clamp-1", className)} {...props} />
+function ItemTitle({className, ...props}: React.ComponentProps<"div">) {
+  return <div data-slot="item-title" className={cn("flex w-full items-center gap-2 text-sm leading-snug font-medium underline-offset-4 [overflow-wrap:anywhere]", className)} {...props} />
 }
 
-function ItemDescription({className, wrap = false, ...props}: React.ComponentProps<"p"> & {wrap?: boolean}) {
-  return <p data-slot="item-description" className={cn("text-left text-sm leading-normal font-normal text-muted-foreground group-data-[size=xs]/item:text-xs [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-primary", wrap ? "[overflow-wrap:anywhere]" : "line-clamp-2", className)} {...props} />
+function ItemDescription({className, ...props}: React.ComponentProps<"p">) {
+  return <p data-slot="item-description" className={cn("text-left text-sm leading-normal font-normal text-muted-foreground group-data-[size=xs]/item:text-xs [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-primary [overflow-wrap:anywhere]", className)} {...props} />
 }
 
 function ItemActions({className, ...props}: React.ComponentProps<"div">) {

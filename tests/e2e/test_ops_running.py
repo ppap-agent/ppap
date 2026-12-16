@@ -95,10 +95,17 @@ def test_each_row_shows_the_enterprise_work_person_entrance_state_and_times():
         expect(page.get_by_text("共 3 项")).to_be_visible()
 
         named, unnamed, unknown = rows.nth(1), rows.nth(2), rows.nth(3)
-        # A named enterprise links to its page; the work's kind, deep mode, first three files and the rest by count.
+        # A named enterprise links to its page; the work's kind, deep mode, all associated files.
         expect(named.get_by_role("link", name="甲方零部件有限公司")).to_have_attribute("href", f"/ops/{NAMED}")
         _cells(
-            named, "甲方零部件有限公司 甲方零部件有限公司的飞书企业标识", "审核 深度模式 PFMEA.xlsx 控制计划.xlsx 尺寸报告.xlsx 另 2 份", "王工", "飞书项目", "执行中", "2026-12-15 15:30", "30 分钟"
+            named,
+            "甲方零部件有限公司 甲方零部件有限公司的飞书企业标识",
+            "审核 深度模式 PFMEA.xlsx 控制计划.xlsx 尺寸报告.xlsx 材料报告.pdf 外观报告.pdf",
+            "王工",
+            "飞书项目",
+            "执行中",
+            "2026-12-15 15:30",
+            "30 分钟",
         )
         # An enterprise without a name: told apart as the API says, still linking to its page.
         expect(unnamed.get_by_role("link", name="未取得名称")).to_have_attribute("href", f"/ops/{UNNAMED}")

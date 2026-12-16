@@ -27,7 +27,7 @@ export function QuestionnaireEntries({list, customerId, shown = new Set()}: {lis
       const href = rulesAddress({template: customerId, ruleQuestions: row.id})
       return <Item key={row.id} variant="outline" size="sm" asChild>
         <a href={href} aria-labelledby={`rq-${row.id}-title`} aria-describedby={`rq-${row.id}-progress`} onClick={event => followRulesLink(event, href)}>
-          <ItemContent><ItemTitle id={`rq-${row.id}-title`} wrap>{questionnaireVersionLabel(row)} 待确认问题</ItemTitle><ItemDescription id={`rq-${row.id}-progress`}>{row.closed ? `已关闭 · ${progress(row)}` : progress(row)}</ItemDescription></ItemContent>
+          <ItemContent><ItemTitle id={`rq-${row.id}-title`}>{questionnaireVersionLabel(row)} 待确认问题</ItemTitle><ItemDescription id={`rq-${row.id}-progress`}>{row.closed ? `已关闭 · ${progress(row)}` : progress(row)}</ItemDescription></ItemContent>
           <ItemActions aria-hidden="true"><span className="flex items-center gap-1 text-sm text-primary">{row.closed ? '查看' : '去作答'}<Icon icon={iconChevronRight} className="size-3.5"/></span></ItemActions>
         </a>
       </Item>

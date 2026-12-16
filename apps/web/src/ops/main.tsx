@@ -50,7 +50,7 @@ function AccountMenu({principal, onLogout}: {principal: PrincipalPublic; onLogou
   return <DropdownMenu>
     <DropdownMenuTrigger asChild><Button variant="ghost" aria-label={`${name}，账号菜单`}>
       <span aria-hidden="true" className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary-soft text-xs text-primary">{name.slice(0, 1)}</span>
-      <span className="max-w-40 min-w-0 truncate max-xl:sr-only">{name}</span><Icon icon={iconChevronDown}/>
+      <span className="max-w-40 min-w-0 whitespace-normal [overflow-wrap:anywhere] max-xl:sr-only">{name}</span><Icon icon={iconChevronDown}/>
     </Button></DropdownMenuTrigger>
     <DropdownMenuContent align="end"><DropdownMenuLabel>{name}</DropdownMenuLabel><DropdownMenuSeparator/>
       <DropdownMenuItem onSelect={onLogout}><Icon icon={iconRightFromBracket}/>退出登录</DropdownMenuItem>

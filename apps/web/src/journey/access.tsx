@@ -27,7 +27,7 @@ export function AccountMenu({compact = false, className}: {compact?: boolean; cl
   return <DropdownMenu>
     <DropdownMenuTrigger asChild><Button variant="ghost" className={className} size={compact ? 'profile-icon' : 'profile'} aria-label={`${name}，账号菜单`}>
       <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-sm text-foreground">{name.slice(0, 1)}</span>
-      {!compact && <><span className={"min-w-0 flex-1 truncate text-left"}>{name}</span><Icon icon={iconChevronDown}/></>}
+      {!compact && <><span className={"min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere] text-left"}>{name}</span><Icon icon={iconChevronDown}/></>}
     </Button></DropdownMenuTrigger>
     <DropdownMenuContent align="end"><DropdownMenuLabel>{name}</DropdownMenuLabel><DropdownMenuSeparator/>
       <DropdownMenuItem asChild><a href={receiptsAddress()} onClick={openInPlace}><Icon icon={iconReceipt}/>我的回执</a></DropdownMenuItem>

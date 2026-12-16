@@ -170,7 +170,7 @@ export function PrecheckReport({reading}: {reading: Reading}) {
         {host.browserDownload && <Button variant="outline" size="sm" disabled={busy} onClick={() => show('download')}><Icon icon={iconDownload}/>下载预检报告(PDF)</Button>}
       </div></div>
     {result.unreviewed > 0 && <p className="text-xs text-muted-foreground">待正式审核核实 {result.unreviewed} 条</p>}
-    <ol aria-label="预检报告目录" className="flex flex-wrap gap-1.5">{precheckReportChapters.map((title, index) => <li key={title} className="min-w-0"><button type="button" disabled={busy} title={title} className="max-w-full truncate rounded-md border bg-header px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-ring disabled:opacity-60" onClick={() => show(index)}>{title}</button></li>)}</ol>
+    <ol aria-label="预检报告目录" className="flex flex-wrap gap-1.5">{precheckReportChapters.map((title, index) => <li key={title} className="min-w-0"><button type="button" disabled={busy} title={title} className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded-md border bg-header px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-ring disabled:opacity-60" onClick={() => show(index)}>{title}</button></li>)}</ol>
     <PrecheckStatus reading={reading}/>
     <p className="text-xs text-muted-foreground">预览和下载不会开始审核，也不收费。</p>
     <Dialog open={Boolean(target && pdf)} onOpenChange={value => {if (!value) close()}}>

@@ -30,7 +30,7 @@ export function TransferItem({row, onRead, onResume, onRetry, onRemove, onCheckD
   return <li className="grid gap-1">
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
       <FileTypeBadge name={name}/>
-      <span className="min-w-0 flex-1 basis-40 truncate text-sm" title={name}>{name}</span>
+      <span className="min-w-0 flex-1 basis-40 whitespace-normal [overflow-wrap:anywhere] text-sm" title={name}>{name}</span>
       {state && !row.removed && <Badge variant={transferTone[state]}>{row.failureStage === 'selection' ? '未传输' : state === 'uploading' && !row.busy ? '等待恢复' : transferLabel[state]}</Badge>}
       {state && (!row.removed || row.failureStage === 'receipt') && ['unknown', 'uploading'].includes(state) && <Button size="sm" variant="outline" disabled={row.busy} aria-label={`读取传输 ${name}`} onClick={() => onRead(row.id)}>{row.busy ? '传输处理中…' : '读取结果'}</Button>}
       {onAttach && row.failureStage !== 'selection' && !row.removed && row.input.kind === 'local' && (!(row.input.file instanceof File) || Boolean(row.inputIssue)) && <Button size="sm" variant="outline" disabled={row.busy} aria-label={`重新选择原件 ${name}`} onClick={() => onAttach(row.id)}>重新选择原件</Button>}
@@ -50,10 +50,10 @@ export function SkippedItem({row, onDismiss}: {row: SkippedUpload; onDismiss: (i
   return <li className="grid gap-1">
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
       <FileTypeBadge name={row.name}/>
-      <span className="min-w-0 flex-1 basis-40 truncate text-sm text-muted-foreground" title={row.name}>{row.name}</span>
+      <span className="min-w-0 flex-1 basis-40 whitespace-normal [overflow-wrap:anywhere] text-sm text-muted-foreground" title={row.name}>{row.name}</span>
       <Badge variant="outline">已跳过（重复）</Badge>
       <Button variant="ghost" size="icon-sm" aria-label={`关闭 ${row.name}`} onClick={() => onDismiss(row.id)}><Icon icon={iconXmark}/></Button>
     </div>
-    <p className="text-xs text-muted-foreground"><span className="inline-block max-w-full truncate align-bottom" title={row.twin}>与「{row.twin}」内容相同</span>，未重复添加。</p>
+    <p className="text-xs text-muted-foreground"><span className="inline-block max-w-full whitespace-normal [overflow-wrap:anywhere] align-bottom" title={row.twin}>与「{row.twin}」内容相同</span>，未重复添加。</p>
   </li>
 }

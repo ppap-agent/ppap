@@ -111,7 +111,7 @@ export function TemplateLibraryPage({adapter}: {adapter: TemplateLibraryAdapter}
         {/* Template coverage N_t/M as the backend counted it; without a configured M no ratio is shown. */}
         {shownCustomers.map(row => {const value = row.coverage, current = row.id === customer?.id, described = `template-customer-${row.id}`; return <Button key={row.id} type="button" variant={current ? 'soft' : 'ghost'} aria-pressed={current} aria-describedby={described} onClick={() => choose(row.id)} className="h-auto w-full justify-start whitespace-normal text-left max-xl:w-auto max-xl:shrink-0"><span className="flex min-w-0 flex-1 items-center gap-3 py-2">
           <CustomerAvatar name={row.name}/>
-          <span className="min-w-0 flex-1 font-normal"><span className="block truncate text-sm" title={row.name}>{row.name}</span><span id={described} className="block text-xs text-muted-foreground tabular-nums">{value ? `${value.covered} / ${value.total} 类` : '文件类型范围未配置'}</span></span>
+          <span className="min-w-0 flex-1 font-normal"><span className="block whitespace-normal [overflow-wrap:anywhere] text-sm" title={row.name}>{row.name}</span><span id={described} className="block text-xs text-muted-foreground tabular-nums">{value ? `${value.covered} / ${value.total} 类` : '文件类型范围未配置'}</span></span>
         </span></Button>})}
         {!shownCustomers.length && <p className="py-12 text-center text-sm text-muted-foreground">没有匹配的客户。</p>}
       </nav>
@@ -192,7 +192,7 @@ function TemplateSubmissionDialog({adapter, customer = null, onClose}: {adapter:
     {rejected.length > 0 && <p role="status" className="text-sm text-destructive">未添加不支持的文件：{rejected.join('、')}</p>}
     {files.length > 0 && <ul aria-label="已选材料" className="grid gap-0.5">{files.map((file, index) => <li key={`${file.name}-${file.size}-${file.lastModified}`} className="flex items-center gap-3 py-1.5 text-sm">
       <FileTypeBadge name={file.name}/>
-      <span className="min-w-0 flex-1 truncate text-primary" title={file.name}>{file.name}</span>
+      <span className="min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere] text-primary" title={file.name}>{file.name}</span>
       <Button variant="ghost" size="icon-sm" aria-label={`下载 ${file.name}`} disabled={sending} onClick={() => keep(file)}><Icon icon={iconDownload}/></Button>
       <Button variant="ghost" size="icon-sm" aria-label={`移除 ${file.name}`} disabled={sending} onClick={() => remove(index)}><Icon icon={iconTrashCan}/></Button>
     </li>)}</ul>}

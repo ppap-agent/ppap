@@ -29,8 +29,7 @@ function elapsed(from: string, to: string) {
 function Files({files}: {files: string[]}) {
   if (!files.length) return <span className="text-muted-foreground">没有关联的文件</span>
   return <span className="grid gap-1">
-    {files.slice(0, 3).map((name, index) => <FileName key={index} name={name} truncate/>)}
-    {files.length > 3 && <span className="text-xs text-muted-foreground">另 {files.length - 3} 份</span>}
+    {files.map((name, index) => <FileName key={index} name={name}/>)}
   </span>
 }
 

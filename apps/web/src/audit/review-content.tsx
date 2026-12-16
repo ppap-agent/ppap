@@ -5,7 +5,6 @@ import type {components} from '../generated/openapi'
 import {Alert, AlertDescription, AlertTitle} from '../components/ui/alert'
 import {Badge} from '../components/ui/badge'
 import {Button} from '../components/ui/button'
-import {Disclosure} from '../components/disclosure'
 import {Input} from '../components/ui/input'
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../components/ui/select'
 import {Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle} from '../components/ui/sheet'
@@ -14,6 +13,7 @@ import {Table, TableBody, TableCell, TableHead, TableHeader, TableRow} from '../
 import {Tabs, TabsContent, TabsList, TabsTrigger} from '../components/ui/tabs'
 import {HighlightText} from '../components/highlight-text'
 import {FileName} from '../journey/file-name'
+import {displayTime} from '../helpers'
 import {clauseLabel, clauseObservation, frozenResultError, pendingNote, programNotice, sameSnapshot, type ReviewFile} from './result-projection'
 import {interruptedReview} from './deep-mode'
 import {displayFields, fileDisplayValues, validDisplayInfo} from './display-info-contract'
@@ -41,19 +41,27 @@ function checkTone(check: Evaluation): ResultTone {
   const outcome = effectiveOutcome(check)
   return outcome === 'running' ? 'outline' : resultTone(outcome)
 }
-function scopeNote(check: Evaluation, expanded: boolean) {
+function scopeNote(check: Evaluation) {
   const notice = programNotice(check)
   if (notice && (check.execution === 'failed' || interruptedReview(check))) return <p className="whitespace-pre-wrap break-words text-xs text-warning">{notice}</p>
   const scope = !confirmedBy(check) && check.scope
   return <>
     {scope && (scope.unknown > 0 || scope.checked < scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {scope.checked}/{scope.total}，未知 {scope.unknown}。</p>}
-    {expanded && notice && <Disclosure summary="程序执行说明"><p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">{notice}</p></Disclosure>}
+    {notice && <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">{notice}</p>}
   </>
 }
 /** A clause settled by confirmed original facts: its standing is the confirmation's, the machine result stays on record. */
 const confirmedBy = (check: Evaluation) => check.confirmation && check.confirmation.status !== 'UNABLE' ? check.confirmation : null
 
 const verdictAccent: Partial<Record<ResultTone, string>> = {destructive: 'border-l-destructive', warning: 'border-l-warning', success: 'border-l-success'}
+
+function ConfirmationByline({check}: {check: Evaluation}) {
+  const confirmation = confirmedBy(check)
+  if (!confirmation) return null
+  return <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+    回答人：{confirmation.confirmed_by.join('、') || '未提供'} · <time dateTime={confirmation.confirmed_at}>{displayTime(confirmation.confirmed_at)}</time>
+  </p>
+}
 
 export function useMinWidth(width: number) {
   const [matches, setMatches] = useState(() => window.matchMedia(`(min-width: ${width}px)`).matches)
@@ -162,7 +170,10 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
     return () => {window.removeEventListener('popstate', restore); window.removeEventListener(auditAddressChanged, follow)}
   }, [taskId, file.file.id])
   // A link to one clause (from the overview or a review suggestion) brings its row into view once.
-  useEffect(() => {linkedRow.current?.scrollIntoView({block: 'start'})}, [])
+  useEffect(() => {
+    linkedRow.current?.focus({preventScroll: true})
+    linkedRow.current?.scrollIntoView({block: 'start'})
+  }, [])
   /** Opens the frozen original at one evidence location, or the file itself when there is none. */
   function openOriginal(row: Evaluation | null, evidence: AuditEvidence | null) {
     if (!originalOpen) trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -214,8 +225,9 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
     const machine = clauseObservation(row), confirmation = confirmedBy(row)
     const observation = confirmation?.suggestions || machine
     return <div className="space-y-1.5">
-      {scopeNote(row, false)}
+      {scopeNote(row)}
       <p className="whitespace-pre-wrap break-words"><HighlightText text={observation} query={query}/></p>
+      <ConfirmationByline check={row}/>
       {confirmation && <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">原机器结果：{row.finding ? resultLabel[row.finding.status] : resultLabel.UNABLE}{machine !== observation && ` · ${machine}`}</p>}
       {nextSteps(row)}
       {/* Places the checker program read from the original are its own reading; only other evidence asks to be checked. */}
@@ -229,7 +241,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
           {!item.label ? <span className="text-muted-foreground">无法定位：{item.location_gap || '未提供具体位置，请对照原件。'}</span> : target ? <Button variant="link" size="xs" className="h-auto whitespace-normal text-left" onClick={() => openOriginal(row, item)}>{item.label}</Button> : <span>{item.label}<span className="text-muted-foreground">（原件不在本次审核中，无法打开）</span></span>}
           {item.locator && item.rendition === 'derived' && <span className="text-muted-foreground">（位置来自转换后的内容，请对照原件确认）</span>}
           {item.locator && item.location_gap && <span className="text-muted-foreground">（{item.location_gap}）</span>}
-          {excerpt && excerpt !== observation && <span className="mt-0.5 line-clamp-3 whitespace-pre-wrap text-muted-foreground" title={excerpt}>{excerpt}</span>}
+          {excerpt && excerpt !== observation && <span className="mt-1 block leading-relaxed [overflow-wrap:anywhere] whitespace-pre-wrap text-muted-foreground" title={excerpt}>{excerpt}</span>}
         </li>
       })}</ul>}
       {/* A checker finding without a place is one about something absent: it leaves the line blank. Other findings ask to be checked. */}
@@ -238,7 +250,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   }
   const basis = check && <article key={check.rule_item.id} aria-label="条款判定依据" className="flex flex-col gap-6 animate-in fade-in-0 duration-200 motion-reduce:animate-none">
     {/* The verdict and its reason lead; everything else supports them. */}
-    <section className={`space-y-2 rounded-lg border-l-4 bg-muted/40 p-4 ${verdictAccent[checkTone(check)] ?? 'border-l-border'}`}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-xs font-medium text-muted-foreground">判定理由</h3><div className="flex flex-wrap items-center gap-1.5">{confirmedBy(check) && <Badge shape="square" variant="outline">人工确认</Badge>}<Badge shape="square" variant={checkTone(check)}>{checkStatusLabel(check)}</Badge></div></div>{scopeNote(check, true)}<p className="whitespace-pre-wrap text-base leading-relaxed">{confirmedBy(check)?.suggestions || clauseObservation(check)}</p>{confirmedBy(check) && <p className="whitespace-pre-wrap text-xs text-muted-foreground">原机器结果：{check.finding ? resultLabel[check.finding.status] : resultLabel.UNABLE}，{clauseObservation(check)}</p>}</section>
+    <section className={`space-y-2 rounded-lg border-l-4 bg-muted/40 p-4 ${verdictAccent[checkTone(check)] ?? 'border-l-border'}`}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-xs font-medium text-muted-foreground">判定理由</h3><div className="flex flex-wrap items-center gap-1.5">{confirmedBy(check) && <Badge shape="square" variant="outline">人工确认</Badge>}<Badge shape="square" variant={checkTone(check)}>{checkStatusLabel(check)}</Badge></div></div>{scopeNote(check)}<p className="whitespace-pre-wrap text-base leading-relaxed">{confirmedBy(check)?.suggestions || clauseObservation(check)}</p><ConfirmationByline check={check}/>{confirmedBy(check) && <p className="whitespace-pre-wrap text-xs text-muted-foreground">原机器结果：{check.finding ? resultLabel[check.finding.status] : resultLabel.UNABLE}，{clauseObservation(check)}</p>}</section>
     {nextSteps(check)}
     {check.finding?.review_hint && <ReviewHintDetails key={`${roundId}:${check.finding.item_key}`} roundId={roundId} hint={check.finding.review_hint} onHandled={() => setHandledHints(hints => [...hints, check.finding!.review_hint!])}/>}
     {/* A rule that only repeats the title says nothing new. */}
@@ -285,8 +297,8 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
       {/* The file's facts in one compact grid, as on the prototype's detail panel; the pencil is the one place to correct the displayed values. */}
       {overview && <section aria-label="文件信息概览" className="flex items-start gap-2 py-0.5">
         <h3 className="sr-only">文件信息</h3>
-        <dl className={`grid min-w-0 flex-1 ${originalOpen ? 'grid-cols-2' : 'grid-cols-4 max-xl:grid-cols-2 max-sm:grid-cols-1'} gap-x-5 gap-y-1 text-xs [&>div]:flex [&>div]:min-w-0 [&>div]:items-baseline [&>div]:gap-1.5 [&_dd]:min-w-0 [&_dd]:truncate [&_dt]:shrink-0 [&_dt]:text-muted-foreground`}>
-          {([['匹配规则', rule?.title || ''], ['文件类型', file.match?.document_type && !file.file.original_filename.includes(documentTypeName(catalog?.type_names, file.match.document_type)) ? documentTypeName(catalog?.type_names, file.match.document_type) : ''], ['客户名称', displayValues.customer || ''], ['车型', displayValues.model || ''], ['项目名称', displayValues.project || ''], ['零件号', displayValues.part_number || ''], ['零件名称', displayValues.part || ''], ...facts.map(fact => [fact.label, fact.value] as [string, string])].filter(([, value]) => value).map(([label, value]) => <div key={label}><dt>{label}</dt><dd title={value}>{label === '匹配规则' && rule ? <Button variant="link" size="xs" className="h-auto max-w-full" title={rule.title} onClick={() => setInfoOpen(true)}><span className="truncate">{rule.title}</span></Button> : value}</dd></div>))}
+        <dl className={`grid min-w-0 flex-1 ${originalOpen ? 'grid-cols-2 max-sm:grid-cols-1' : 'grid-cols-4 max-xl:grid-cols-2 max-sm:grid-cols-1'} gap-x-5 gap-y-1 text-xs [&>div]:flex [&>div]:min-w-0 [&>div]:items-baseline [&>div]:gap-1.5 [&_dd]:min-w-0 [&_dd]:[overflow-wrap:anywhere] [&_dt]:shrink-0 [&_dt]:text-muted-foreground`}>
+          {([['匹配规则', rule?.title || ''], ['文件类型', file.match?.document_type && !file.file.original_filename.includes(documentTypeName(catalog?.type_names, file.match.document_type)) ? documentTypeName(catalog?.type_names, file.match.document_type) : ''], ['客户名称', displayValues.customer || ''], ['车型', displayValues.model || ''], ['项目名称', displayValues.project || ''], ['零件号', displayValues.part_number || ''], ['零件名称', displayValues.part || ''], ...facts.map(fact => [fact.label, fact.value] as [string, string])].filter(([, value]) => value).map(([label, value]) => <div key={label}><dt>{label}</dt><dd title={value}>{label === '匹配规则' && rule ? <Button variant="link" size="xs" className="h-auto max-w-full text-left whitespace-normal" title={rule.title} onClick={() => setInfoOpen(true)}><span className="whitespace-normal [overflow-wrap:anywhere]">{rule.title}</span></Button> : value}</dd></div>))}
         </dl>
         {onEditDisplay && <Button variant="ghost" size="icon-xs" aria-label="更正显示信息" title="更正显示信息" disabled={!validDisplayInfo(file.display_info)} onClick={onEditDisplay}><Icon icon={iconPen}/></Button>}
       </section>}
@@ -303,12 +315,12 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
           {diff ? <section aria-label="与上次审核对比" className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             {diff.previousOnly.length > 0 ? <>
               <span>本轮未覆盖{previous!.label}的 {diff.previousOnly.length} 项条款，无法对比。</span>
-              <Disclosure className="min-w-0 max-w-full text-foreground" summary="查看上轮条款">
+              <div className="min-w-0 basis-full text-foreground">
                 <ul className="space-y-2 break-words">{diff.previousOnly.map(row => <li key={row.rule_item.id}>
                   <span className="font-medium">{row.rule_item.category} · 上轮{checkStatusLabel(row)}</span>
                   <p className="text-muted-foreground">{row.rule_item.rule_to_check}</p>
                 </li>)}</ul>
-              </Disclosure>
+              </div>
             </> : <span>与{previous!.label}相比，{diff.resolved.length || diff.added.length || diff.ruleChanged.length ? '有变化' : diff.persisted.length || diff.uncomparable ? '可对比项相同' : '结果相同'}。</span>}
             {diff.uncomparable > 0 && <span>{diff.uncomparable} 项待决无法对比。</span>}
             {reconciliationKeys.filter(key => diff[key].length > 0).map(key => <Button key={key} variant={effectiveFilter === key ? 'soft' : 'outline'} size="xs" aria-pressed={effectiveFilter === key} onClick={() => chooseFilter(effectiveFilter === key ? 'all' : key)}>{key === 'resolved' && <Icon icon={iconArrowTrendDown} aria-hidden="true"/>}{key === 'added' && <Icon icon={iconArrowTrendUp} aria-hidden="true"/>}<span className={`tabular-nums ${key === 'resolved' ? 'text-success' : key === 'ruleChanged' ? 'text-muted-foreground' : 'text-destructive'}`}>{reconciliationLabel[key]} {diff[key].length}</span></Button>)}
@@ -320,9 +332,9 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
             <TableHeader variant="muted"><TableRow><TableHead className="w-14">序号</TableHead><TableHead className="w-[30%]">审核项</TableHead><TableHead className={originalOpen ? 'w-20' : 'w-24'}>审核结果</TableHead><TableHead>判定依据</TableHead></TableRow></TableHeader>
             <TableBody>{filtered.map(row => {
               const linked = clause === row.rule_item.id
-              return <TableRow key={row.rule_item.id} ref={linked ? linkedRow : undefined} data-state={linked ? 'selected' : undefined}>
+              return <TableRow key={row.rule_item.id} ref={linked ? linkedRow : undefined} tabIndex={linked ? -1 : undefined} data-state={linked ? 'selected' : undefined}>
                 <TableCell label="序号" className="align-top"><span className="text-xs tabular-nums text-muted-foreground" title={`来源编号 ${row.rule_item.id}`}>{audit.checks.indexOf(row) + 1}</span></TableCell>
-                <TableCell lead className="whitespace-normal align-top"><p className="break-words font-medium" title={row.rule_item.category}><HighlightText text={row.rule_item.category} query={query}/></p>{query.trim() && row.rule_item.rule_to_check.toLowerCase().includes(query.trim().toLowerCase()) && <p className="mt-1 line-clamp-2 break-words text-xs text-muted-foreground"><HighlightText text={row.rule_item.rule_to_check} query={query}/></p>}</TableCell>
+                <TableCell lead className="whitespace-normal align-top"><p className="break-words font-medium" title={row.rule_item.category}><HighlightText text={row.rule_item.category} query={query}/></p>{row.rule_item.rule_to_check && row.rule_item.rule_to_check !== row.rule_item.category && <p className="mt-1 leading-relaxed [overflow-wrap:anywhere] text-muted-foreground"><HighlightText text={row.rule_item.rule_to_check} query={query}/></p>}</TableCell>
                 <TableCell className="align-top"><div className="flex flex-col items-start gap-1 max-xl:flex-row max-xl:flex-wrap"><Badge shape="square" variant={checkTone(row)}>{checkStatusLabel(row)}</Badge>{confirmedBy(row) && <Badge shape="square" variant="outline">人工确认</Badge>}{reconciliationKeys.filter(key => diff?.[key].includes(row)).map(key => <Badge key={key} shape="square" variant="outline">{reconciliationLabel[key]}</Badge>)}</div></TableCell>
                 <TableCell label="判定依据" className="whitespace-normal align-top">{basisCell(row)}</TableCell>
               </TableRow>

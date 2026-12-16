@@ -64,9 +64,9 @@ export function OfficeView({evidence, roundId, call, onClose, onOpenWeb}: {evide
     <section className="flex h-full flex-col gap-2" aria-label="对照原件">
       <header className="flex items-center gap-3">
         <button type="button" className="text-primary underline-offset-4 hover:underline disabled:opacity-50" onClick={onClose}>返回审核结果</button>
-        <span className="min-w-0 truncate" title={evidence.file.original_filename}>{evidence.file.original_filename}</span>
+        <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]" title={evidence.file.original_filename}>{evidence.file.original_filename}</span>
       </header>
-      <p className="line-clamp-3">{evidence.clause}</p>
+      <p className="whitespace-normal [overflow-wrap:anywhere]">{evidence.clause}</p>
       {(where || evidence.excerpt) && <p className="text-muted-foreground text-xs">{where}{where && evidence.excerpt ? '：' : ''}{evidence.excerpt}</p>}
       {state === 'loading' && <p role="status" className="text-muted-foreground">正在打开原件…</p>}
       {state === 'unavailable' && <p className="mb-2 rounded-md bg-warning/10 px-3 py-2 text-warning">{notice}<button type="button" className="text-primary underline-offset-4 hover:underline disabled:opacity-50" onClick={onOpenWeb}>在 PPAP 中查看</button></p>}

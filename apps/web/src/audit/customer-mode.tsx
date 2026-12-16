@@ -16,7 +16,7 @@ export type CustomerDefaultAdapter = {
 /** One customer in the picker: avatar and name (its accessible name, shown in the trigger), plus how many standard file types its rules cover as its description. */
 export function CustomerItem({value, label, coverage, typeSetMissing = false}: {value: string; label: string; coverage?: Coverage | null; typeSetMissing?: boolean}) {
   const description = typeSetMissing ? '文件类型范围未配置' : coverage ? `已支持 ${coverage.covered} / ${coverage.total} 类 PPAP 文件` : undefined
-  return <SelectItem value={value} description={description && <span className="-mt-1 block pl-10 tabular-nums">{description}</span>}><span className="flex min-w-0 items-center gap-3"><CustomerAvatar name={label} className="size-7 text-xs"/><span className="truncate">{label}</span></span></SelectItem>
+  return <SelectItem value={value} description={description && <span className="-mt-1 block pl-10 tabular-nums">{description}</span>}><span className="flex min-w-0 items-center gap-3"><CustomerAvatar name={label} className="size-7 text-xs"/><span className="whitespace-normal [overflow-wrap:anywhere]">{label}</span></span></SelectItem>
 }
 export const CustomerListNote = ({count}: {count: number}) => <p className="px-2 pt-1.5 pb-1 text-xs text-muted-foreground">已开通 {count} 家客户的模板与规则</p>
 

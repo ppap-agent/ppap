@@ -14,12 +14,11 @@ test('human confirmation resolves the original machine result by its canonical r
   assert.equal(finding.item_key, 'R1')
 })
 
-test('questions group by frozen file and surface three with the most dependent clauses', () => {
+test('questions group by frozen file and prioritize those with the most dependent clauses', () => {
   const rows = [question('one', ['1']), question('four', ['1', '2', '3', '4']), question('two', ['1', '2']), question('three', ['1', '2', '3']), question('other', ['5'], 'file-2'), question('answered', ['1', '2', '3', '4', '5'], 'file-1', true)]
   const groups = groupFactQuestions(rows)
   assert.deepEqual(groups.map(group => group.fileVersionId), ['file-1', 'file-2'])
-  assert.deepEqual(groups[0].visible.map(row => row.field), ['four', 'three', 'two'])
-  assert.deepEqual(groups[0].folded.map(row => row.field), ['one'])
+  assert.deepEqual(groups[0].questions.map(row => row.field), ['four', 'three', 'two', 'one'])
   assert.equal(rows[0].field, 'one')
   assert.equal(factValueLabel(null), '看不清')
   assert.equal(factValueLabel(false), '否')

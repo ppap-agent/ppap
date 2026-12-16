@@ -620,7 +620,6 @@ def test_reaudit_reconciliation_distinguishes_an_omitted_nonconformity_from_iden
             expect(comparison).to_contain_text("1 项条款")
             expect(comparison).not_to_contain_text("结果相同")
             expect(comparison).not_to_contain_text("已解决")
-            comparison.get_by_role("button", name="查看上轮条款").click()
             expect(comparison.get_by_text("特殊特性控制方法", exact=False)).to_be_visible()
             expect(comparison).to_contain_text("上轮不符合")
             current = page.get_by_role("region", name="审核项", exact=True)

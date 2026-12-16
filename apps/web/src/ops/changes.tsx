@@ -2,7 +2,7 @@
 // (admission, free points, people, settings), Feishu Project space registrations and enterprises' own models. Secrets
 // show only as fingerprints. Only a platform revision can be reverted: the configuration becomes what it was then,
 // saved as a new revision. On an enterprise's page the same timeline shows only what changed for that enterprise.
-import {useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react'
+import {useEffect, useMemo, useRef, useState, type ReactNode} from 'react'
 import type {components} from '../generated/openapi'
 import {Alert, AlertDescription, AlertTitle} from '../components/ui/alert'
 import {Badge} from '../components/ui/badge'
@@ -33,22 +33,8 @@ function categoriesOf(change: Change): Set<Category> {
   return new Set((change.items || []).map(item => item.type === 'admission' ? 'admission' : item.type === 'quota' ? 'quota' : item.type === 'people' ? 'people' : 'platform'))
 }
 
-/** A value shows four lines; when that cuts it off, a button opens the rest. */
 function LongValue({value}: {value: string}) {
-  const [open, setOpen] = useState(false), [clipped, setClipped] = useState(false)
-  const text = useRef<HTMLSpanElement>(null)
-  useLayoutEffect(() => {
-    const node = text.current
-    if (!node || open) return
-    const measure = () => setClipped(node.scrollHeight > node.clientHeight + 1)
-    measure()
-    const observer = new ResizeObserver(measure); observer.observe(node)
-    return () => observer.disconnect()
-  }, [open, value])
-  return <span className="grid justify-items-start gap-1">
-    <span ref={text} className={`text-xs break-all whitespace-pre-wrap ${open ? '' : 'line-clamp-4'}`}>{value}</span>
-    {(clipped || open) && <Button size="inline" variant="link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? '收起' : '展开全文'}</Button>}
-  </span>
+  return <span className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{value}</span>
 }
 
 const unset = <span className="text-muted-foreground">未设置</span>

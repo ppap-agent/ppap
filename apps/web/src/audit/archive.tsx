@@ -154,7 +154,7 @@ export function AuditArchive({adapter, renderOriginal, onOpenTask, reportAdapter
   const current = page && sameSnapshot(page.query, query) ? page : null
   // Customers lead the tree; the vehicle and part levels open under the chosen customer and vehicle.
   // A count shows only once the read has said it; no placeholder stands in for it.
-  const node = (label: string, count: number | undefined, current: boolean, update: Partial<ArchiveQuery>, depth = 0) => <div className={cn(depth === 1 && 'pl-3', depth === 2 && 'pl-6')}><Button variant={current ? 'soft' : 'ghost'} size="sm" className="w-full justify-between" aria-current={current || undefined} onClick={() => filter(update)}><span className="truncate" title={label}>{label}</span>{count !== undefined && <span className="text-xs tabular-nums opacity-70">{count}</span>}</Button></div>
+  const node = (label: string, count: number | undefined, current: boolean, update: Partial<ArchiveQuery>, depth = 0) => <div className={cn(depth === 1 && 'pl-3', depth === 2 && 'pl-6')}><Button variant={current ? 'soft' : 'ghost'} size="sm" className="h-auto min-h-8 w-full justify-between text-left" aria-current={current || undefined} onClick={() => filter(update)}><span className="whitespace-normal [overflow-wrap:anywhere]" title={label}>{label}</span>{count !== undefined && <span className="text-xs tabular-nums opacity-70">{count}</span>}</Button></div>
   const tree = <nav className="grid gap-0.5" aria-label="客户与车型">
     {node('全部文件', page?.document_count, !query.customer && !query.category_id, {customer: null, category_id: null})}
     {/* One node per customer the files write, named as written. */}
@@ -212,7 +212,7 @@ export function AuditArchive({adapter, renderOriginal, onOpenTask, reportAdapter
         <TableCell label="文件类型">{document.document_type ? documentTypeLabel(document.document_type) : unset}</TableCell>
         <TableCell label="发起人">{initiator || unset}</TableCell>
         <TableCell label="发起时间">{at ? <time className="text-muted-foreground tabular-nums" dateTime={at}>{displayTime(at)}</time> : unset}</TableCell>
-        <TableCell label="客户名称">{customer ? <div className="max-w-40 truncate max-xl:inline max-xl:whitespace-normal" title={customer}>{customer}</div> : unset}</TableCell>
+        <TableCell label="客户名称">{customer ? <div className="max-w-40 whitespace-normal [overflow-wrap:anywhere] max-xl:inline max-xl:whitespace-normal" title={customer}>{customer}</div> : unset}</TableCell>
         <TableCell label="车型">{document.metadata.model || unset}</TableCell>
         <TableCell label="零件号">{document.metadata.part_number ? <span className="tabular-nums">{document.metadata.part_number}</span> : unset}</TableCell>
         <TableCell label="零件名称">{document.metadata.part || unset}</TableCell>

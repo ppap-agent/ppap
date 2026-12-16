@@ -165,7 +165,7 @@ function AddonApp() {
     <div className="flex h-dvh flex-col bg-background text-sm text-foreground">
       <header className="flex shrink-0 items-center justify-between gap-3 border-b px-4 py-2.5">
         <strong>PPAP Audit</strong>
-        {name && <span className="text-muted-foreground min-w-0 truncate" title={name} data-testid="addon-user">{name}</span>}
+        {name && <span className="text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]" title={name} data-testid="addon-user">{name}</span>}
       </header>
       <main className="min-h-0 flex-1 overflow-auto px-4 py-3">
         {stage.kind === 'loading' && <p role="status" className="text-muted-foreground" data-testid="addon-status">{stage.text}</p>}
@@ -294,7 +294,7 @@ function Intake({call, doc, host, predecessor, onStarted, onCancel, setPrimary, 
             <li key={item.token}>
               <label title={item.name}>
                 <input type="checkbox" checked={chosen.has(item.token)} disabled={Boolean(progress)} onChange={event => setChosen(previous => { const next = new Set(previous); if (event.target.checked) next.add(item.token); else next.delete(item.token); return next })} />
-                <span className="min-w-0 truncate">{item.name}</span>
+                <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{item.name}</span>
                 <span className="text-muted-foreground text-xs">{kindLabel[String(item.doc_type || item.type)]}</span>
               </label>
             </li>
@@ -340,7 +340,7 @@ function Confirm({task, call, open, onReselect, onConfirmed, setPrimary, notify}
       <ul className="mb-2 divide-y border-b [&>li]:flex [&>li]:items-center [&>li]:justify-between [&>li]:gap-3 [&>li]:py-2 [&_label]:flex [&_label]:w-full [&_label]:min-w-0 [&_label]:cursor-pointer [&_label]:items-center [&_label]:gap-2">
         {task.files.map(row => (
           <li key={row.file.id}>
-            <span className="min-w-0 truncate" title={row.file.original_filename}>{row.file.original_filename}</span>
+            <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]" title={row.file.original_filename}>{row.file.original_filename}</span>
             <span className="text-muted-foreground text-xs">{row.selection === 'removed' ? `不审核：${row.removal_reason ?? ''}` : row.match?.rule ? row.match.rule.title : matchLabel[row.match?.state ?? ''] ?? '识别中'}</span>
           </li>
         ))}
@@ -366,7 +366,7 @@ function Running({task, setPrimary}: {task: Task} & Shared) {
       <ul className="mb-2 divide-y border-b [&>li]:flex [&>li]:items-center [&>li]:justify-between [&>li]:gap-3 [&>li]:py-2 [&_label]:flex [&_label]:w-full [&_label]:min-w-0 [&_label]:cursor-pointer [&_label]:items-center [&_label]:gap-2">
         {rows.map(row => (
           <li key={row.file.id}>
-            <span className="min-w-0 truncate" title={row.file.original_filename}>{row.file.original_filename}</span>
+            <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]" title={row.file.original_filename}>{row.file.original_filename}</span>
             <span className="text-muted-foreground text-xs">{!row.audit ? matchLabel[row.match?.state ?? 'reference'] ?? '作为参考资料' : row.audit.execution === 'completed' ? '已审完' : row.audit.execution === 'review_failed' ? '审核异常' : '审核中'}</span>
           </li>
         ))}
@@ -379,7 +379,6 @@ function Result({task, call, host, canEdit, open, onReaudit, setPrimary, notify}
   const overall = verdict(task)
   const sum = totals(task)
   const issues = useMemo(() => attention(task), [task])
-  const [all, setAll] = useState(false)
   const [written, setWritten] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
   const [viewing, setViewing] = useState<Evidence | null>(null)
@@ -415,7 +414,6 @@ function Result({task, call, host, canEdit, open, onReaudit, setPrimary, notify}
     else setPrimary({label: '写入文档', disabled: !canEdit, busy, run: () => void write()})
   }, [busy, canEdit, host, mark, notify, onReaudit, setPrimary, writable, write, written])
 
-  const shown = all ? issues : issues.slice(0, 8)
   const fileOf = (id: string): TaskFile | undefined => task.files.find(row => row.file.id === id)
   if (viewing) return <OfficeView evidence={viewing} roundId={task.round_id!} call={call} onClose={() => setViewing(null)} onOpenWeb={() => open(taskAddress(task.id))} />
   return (
@@ -428,7 +426,7 @@ function Result({task, call, host, canEdit, open, onReaudit, setPrimary, notify}
       <ul className="mb-2 divide-y border-b [&>li]:flex [&>li]:items-center [&>li]:justify-between [&>li]:gap-3 [&>li]:py-2 [&_label]:flex [&_label]:w-full [&_label]:min-w-0 [&_label]:cursor-pointer [&_label]:items-center [&_label]:gap-2">
         {audited(task).map(row => (
           <li key={row.file.id}>
-            <span className="min-w-0 truncate" title={row.file.original_filename}>{row.file.original_filename}</span>
+            <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]" title={row.file.original_filename}>{row.file.original_filename}</span>
             <span className="flex shrink-0 items-center gap-2">
               {row.audit!.execution === 'completed' && pendingNote(row.audit!, true) && <span className="text-xs tabular-nums">{pendingNote(row.audit!, true)}</span>}
               <span className={tag(row.audit!.execution === 'review_failed' ? 'ERROR' : row.audit!.conclusion ?? 'UNKNOWN')}>{row.audit!.execution === 'review_failed' ? '审核异常' : conclusionLabel[row.audit!.conclusion ?? ''] ?? '待审核'}</span>
@@ -440,22 +438,21 @@ function Result({task, call, host, canEdit, open, onReaudit, setPrimary, notify}
         <>
           <h3 className="mt-4 mb-1.5 text-xs font-medium text-muted-foreground">待处理项</h3>
           <ul className="mb-2" data-testid="addon-findings">
-            {shown.map(({row, check}) => {
+            {issues.map(({row, check}) => {
               const source = check.evidence.find(item => fileOf(item.file_version_id))
               const file = source ? fileOf(source.file_version_id)!.file : row.file
               return (
                 <li key={row.file.id + check.rule_item.id}>
                   <button type="button" className="flex w-full flex-col gap-0.5 border-b py-2 text-left hover:bg-muted" title="对照原件查看" onClick={() => setViewing({file, locator: source?.locator ?? null, label: source?.label ?? null, excerpt: source?.excerpt ?? '', clause: check.rule_item.rule_to_check})}>
-                    <span className="flex min-w-0 items-center gap-2"><span className={tag(check.finding?.status === 'NG' ? 'NG' : 'UNKNOWN')}>{checkStatusLabel(check)}</span><span className="text-muted-foreground text-xs min-w-0 truncate" title={row.file.original_filename}>{row.file.original_filename}</span></span>
+                    <span className="flex min-w-0 items-center gap-2"><span className={tag(check.finding?.status === 'NG' ? 'NG' : 'UNKNOWN')}>{checkStatusLabel(check)}</span><span className="text-muted-foreground text-xs min-w-0 whitespace-normal [overflow-wrap:anywhere]" title={row.file.original_filename}>{row.file.original_filename}</span></span>
                     {check.execution === 'failed' && programNotice(check) && <span className="text-warning text-xs">{programNotice(check)}</span>}
-                    <span className="line-clamp-3">{check.rule_item.rule_to_check}</span>
+                    <span className="whitespace-normal [overflow-wrap:anywhere]">{check.rule_item.rule_to_check}</span>
                     <span className="text-muted-foreground text-xs">{clauseObservation(check)}</span>
                   </button>
                 </li>
               )
             })}
           </ul>
-          {issues.length > 8 && <button type="button" className="text-primary underline-offset-4 hover:underline disabled:opacity-50" aria-expanded={all} onClick={() => setAll(!all)}>{all ? '收起' : `展开其余 ${issues.length - 8} 项`}</button>}
         </>
       )}
       <div className="mt-3 flex flex-wrap gap-4">
