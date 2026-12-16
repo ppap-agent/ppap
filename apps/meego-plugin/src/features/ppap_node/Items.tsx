@@ -1,20 +1,21 @@
-import { Button, Collapse, Spin, Typography } from '@douyinfe/semi-ui';
-import { useEffect, useState } from 'react';
+import { IconAlertTriangle, IconArrowUp } from '@douyinfe/semi-icons';
+import { Button, Spin, Typography } from '@douyinfe/semi-ui';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { request } from '../../hosted/client';
 import { evidenceUnavailable, lostAccess, PpapError, say } from '../../shared/ppap';
-import { shownRows, type ItemGroup, type RoundItems, type ShownRow, type Summary } from './status';
+import { Head, type Face } from './Frame';
+import { groupRows, type ItemGroup, type RoundItems, type Opinion, type View } from './status';
+import './items.css';
 
 const { Text } = Typography;
 
-// A round this large starts with its groups closed, so their titles read as a contents list of the files.
-const MANY_GROUPS = 8;
-const MANY_ITEMS = 30;
-const large = (groups: ItemGroup[]) => groups.length > MANY_GROUPS || groups.reduce((sum, group) => sum + group.count, 0) > MANY_ITEMS;
+const large = (groups: ItemGroup[]) => groups.length > 5 || groups.reduce((sum, group) => sum + group.count, 0) > 30;
+const fileTitle = (group: ItemGroup) => group.kind === 'missing' ? '缺少的文件' : group.file || group.document;
+const groupId = (group: ItemGroup, index: number) => (group.kind === 'check' ? 'checks-' : 'fixes-') + index;
 
-function Heading({ group, compact = false }: { group: ItemGroup; compact?: boolean }) {
-  const missing = group.kind === 'missing';
-  const unit = missing ? '份' : group.kind === 'check' ? '项' : '处';
-  const title = missing ? '缺少的文件' : group.file || group.document;
+function Heading({ group }: { group: ItemGroup }) {
+  const unit = group.kind === 'missing' ? '份' : group.kind === 'check' ? '项' : '处';
+  const title = fileTitle(group);
   const category = group.document;
   const showCategory = category && category !== group.field_name && title !== category && !title.startsWith(`${category}.`);
   return <span className="ppap-file">
@@ -23,19 +24,16 @@ function Heading({ group, compact = false }: { group: ItemGroup; compact?: boole
       {showCategory && <span className="ppap-file-meta">{category}</span>}
       {group.field_name && <span className="ppap-file-meta">附件栏「{group.field_name}」</span>}
     </span>
-    {!compact && group.count > 0 && <span className="ppap-count">{group.count} {unit}</span>}
+    {group.count > 0 && <span className="ppap-count">{group.count} {unit}</span>}
   </span>;
 }
 
-function Entry({ row, file }: { row: ShownRow; file?: ItemGroup }) {
-  if (row.kind === 'see_also') return <li className="ppap-related">{row.line}</li>;
-  return <li className="ppap-item">
-    <div className="ppap-source">
-      {file && <Heading group={file} compact />}
-      <span className="ppap-location">
-        <span className="ppap-number">{row.number}</span>
-        {row.location && <span>{row.location}</span>}
-      </span>
+function Entry({ row, id, origin }: { row: Opinion; id: string; origin?: string }) {
+  return <li className="ppap-item" id={id} tabIndex={-1}>
+    <div className="ppap-location">
+      <span className="ppap-number">{row.number}</span>
+      {row.location && <span>{row.location}</span>}
+      {origin && <a href={`#${origin}`}>返回引用处</a>}
     </div>
     {row.kind === 'check' ? <div className="ppap-check-text">{row.check}</div> : <dl className="ppap-opinion">
       {row.problem && <><dt>问题</dt><dd>{row.problem}</dd></>}
@@ -45,101 +43,144 @@ function Entry({ row, file }: { row: ShownRow; file?: ItemGroup }) {
   </li>;
 }
 
-/** The original attachments stay in the native work-item form. */
-function ItemList({ groups, round }: { groups: ItemGroup[]; round: number }) {
-  const first = groups[0];
-  const single = groups.length === 1 && first.rows.length === 1 ? first.rows[0] : null;
-  const entries = (group: ItemGroup) => <ul className="ppap-entries">
-    {shownRows(group).map((row, index) => <Entry row={row} key={index} />)}
-  </ul>;
-  return <div className="ppap-item-list" aria-label={`第 ${round} 轮${groups[0]?.kind === 'check' ? '核对项' : '要改的地方'}`} role="group">
-    {single && single.kind !== 'see_also' ? <ul className="ppap-single">
-      <Entry row={single} file={first} />
-    </ul> : groups.length === 1 ? <>
-      <Heading group={first} />
-      {entries(first)}
-    </> : <Collapse defaultActiveKey={!large(groups) ? groups.map(group => group.key) : []}>
-      {groups.map(group => <Collapse.Panel key={group.key} itemKey={group.key} header={<Heading group={group} />}>
-        {entries(group)}
-      </Collapse.Panel>)}
-    </Collapse>}
+function ItemList({ groups, round, indexed }: { groups: ItemGroup[]; round: number; indexed: boolean }) {
+  const [jump, setJump] = useState<{ from: string; to: string }>();
+  const title = groups[0].kind === 'check' ? '核对项' : '要改的地方';
+  const files = groups.map((group, i) => ({ group, id: groupId(group, i), ...groupRows(group) }));
+  const targets = new Map(files.map(({ group, id, items }) => [
+    group.key, new Map(items.map((row, i) => [row.number, `${id}-row-${i}`])),
+  ]));
+  return <div className="ppap-item-list" aria-label={`第 ${round} 轮${title}`} role="group">
+    {files.map(({ group, id, items, references }) => <div className="ppap-file-group" key={group.key}>
+      <h4 id={id} tabIndex={-1}>
+        <Heading group={group} />
+        {indexed && <a href="#ppap-contents" aria-label="返回文件目录"><IconArrowUp /></a>}
+      </h4>
+      <ul className="ppap-entries">
+        {items.map((row, i) => {
+          const rowId = `${id}-row-${i}`;
+          return <Entry row={row} key={row.number} id={rowId} origin={jump?.to === rowId ? jump.from : undefined} />;
+        })}
+        {Array.from(references, ([key, { numbers, document }], i) =>
+          <li className="ppap-related" key={key}>另见 {numbers.map((number, j) => {
+            const to = targets.get(key)?.get(number);
+            const from = `${id}-ref-${i}-${j}`;
+            return <span key={number}>{j > 0 && '、'}{to
+              ? <a id={from} href={`#${to}`} onClick={() => setJump({ from, to })}>{number}</a>
+              : number}</span>;
+          })}（{document}）</li>)}
+      </ul>
+    </div>)}
   </div>;
 }
 
-type Refuse = (text: string, retry?: boolean) => void;
-type Read = 'reading' | 'failed' | 'stale' | RoundItems;
+type Details = Pick<Face, 'at' | 'revision' | 'summary' | 'behind' | 'onRefused'> & {
+  shown: View; children?: ReactNode;
+};
+type Read = 'reading' | 'failed' | { items: RoundItems; checksRevision: number };
 
-function RoundDetails({ round, summary, reload, onRefused }: {
-  round: string; summary: Summary; reload: () => Promise<void>; onRefused: Refuse;
-}) {
+function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, children }: Details & { round?: string | null }) {
   const [read, setRead] = useState<Read>('reading');
   const [retries, setRetries] = useState(0);
   const hasFixes = (summary.round?.supplier_items ?? 0) > 0;
+  const waiting = summary.writeback === 'pending';
+  const checksRevision = summary.pending ? revision : 0;
 
   useEffect(() => {
+    if (!round) return;
     let live = true;
-    setRead('reading');
+    setRead(previous => typeof previous === 'string' ? 'reading' : previous);
     request('items', round).then(items => {
       if (!live) return;
       if (items.state === 'unavailable') {
         onRefused('当前账号无法核对历史意见所依据的全部资料。', true);
         return;
       }
-      if (items.state === 'shown' && items.round?.id === round && (!hasFixes || items.groups.length)) setRead(items);
-      else setRead('stale');
+      if (items.state === 'shown' && items.round?.id === round && (!hasFixes || items.groups.length)) setRead({ items, checksRevision });
+      else onRefused('无法确认本轮审核明细。', true);
     }).catch(error => {
       if (!live) return;
       if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) onRefused(say(error), evidenceUnavailable(error));
-      else setRead(error instanceof PpapError && error.status === 409 ? 'stale' : 'failed');
+      else if (error instanceof PpapError && error.status === 409) onRefused('无法确认本轮审核明细。', true);
+      else setRead('failed');
     });
     return () => { live = false; };
-  }, [round, retries, onRefused, hasFixes]);
+  }, [round, retries, onRefused, hasFixes, checksRevision]);
 
-  if (read === 'reading') return <div role="status" aria-label="读取审核明细"><Spin size="small" /></div>;
-  if (typeof read === 'string') return <div className="ppap-items-failed" role="alert">
-    <Text type="secondary">{read === 'stale' ? '无法确认本轮审核明细。' : '暂时无法读取审核明细。'}</Text>
-    <Button type="tertiary" size="small" onClick={async () => {
-      if (read === 'stale') await reload();
-      setRetries(value => value + 1);
-    }}>{read === 'stale' ? '刷新' : '重试'}</Button>
-  </div>;
-
-  const { groups, checks_state, checks, check_groups } = read;
-  const number = read.round!.number;
-  const structured = checks_state === 'shown' && check_groups?.length ? check_groups : null;
-  const native = checks_state === 'native' && checks;
-  const waiting = summary.writeback === 'pending';
-  const checkText = structured ? <ItemList groups={structured} round={number} />
-    : native ? <div className="ppap-native-note">{native}</div> : null;
+  const outside = !summary.evidence_limited && !summary.checking_materials ? summary.unaudited_fields : undefined;
+  const data = typeof read === 'string' ? null : read;
+  const refreshing = !!data && (behind === 'changing' || data.checksRevision !== checksRevision);
+  const { groups = [], checks_state, checks, check_groups } = data?.items ?? {};
+  const structured = !behind && !refreshing && checks_state === 'shown' ? check_groups ?? [] : [];
+  const native = !behind && !refreshing && checks_state === 'native' && checks;
+  const hasChecks = !!(structured.length || native);
+  const hasOpinions = groups.length > 0;
+  // Keep the scroll range while replacing native text, without leaving stale text in the document.
+  const area = useRef<HTMLDivElement>(null);
+  const height = useRef(0);
+  useLayoutEffect(() => {
+    const node = area.current;
+    if (!node || refreshing) return;
+    const observer = new ResizeObserver(() => { height.current = node.offsetHeight; });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [refreshing, round]);
+  const reader = at === 'reader';
+  const indexed = reader && groups.length + structured.length > 1 && large(groups.concat(structured));
+  const titles = new Map<string, number>();
+  if (indexed) {
+    for (const group of [...groups, ...structured]) {
+      const title = fileTitle(group);
+      titles.set(title, (titles.get(title) ?? 0) + 1);
+    }
+  }
+  const list = (files: ItemGroup[]) => data?.items.round && <ItemList groups={files} round={data.items.round.number} indexed={indexed} />;
+  const back = (indexed || (hasChecks && hasOpinions) || large([...groups, ...structured])) &&
+    <a href="#ppap-summary">返回摘要</a>;
   return <>
-    {groups.length > 0 && <section aria-label="整改意见">
-      <h3>整改意见</h3>
-      <ItemList groups={groups} round={number} />
-    </section>}
-    {(checkText || (!waiting && checks_state === 'unavailable')) && <section aria-label="PPAP 核对项">
-      {(!!groups.length || (structured && structured.length > 1)) && <h3>核对项</h3>}
-      {checkText ?? <Text type="secondary">当前无法查看核对项。</Text>}
-    </section>}
+    <Head shown={shown} standard={summary.standard} behind={behind} targets={{ fixes: hasOpinions, checks: hasChecks }}>
+      {children}
+    </Head>
+    {(round || !!outside?.length) && <div className="ppap-items-area" ref={area}
+      style={refreshing ? { minHeight: height.current, alignContent: 'start' } : undefined}>
+      {!!outside?.length && <section className="ppap-excluded" aria-label="未纳入审核的附件">
+        <h3><IconAlertTriangle />未纳入审核的附件</h3>
+        <ul className="ppap-outside">
+          {outside.map(({ name, count }, index) => <li key={index}><span>{name}</span><span className="ppap-count">{count} 份</span></li>)}
+        </ul>
+      </section>}
+      {round && read === 'reading' && <div role="status" aria-label="读取审核明细"><Spin size="small" /></div>}
+      {read === 'failed' && <div className="ppap-items-failed" role="alert">
+        <Text type="secondary">暂时无法读取审核明细。</Text>
+        <Button type="tertiary" size="small" onClick={() => setRetries(value => value + 1)}>重试</Button>
+      </div>}
+      {indexed && <nav id="ppap-contents" aria-label="文件目录" tabIndex={-1}>
+        {[groups, structured].map((files, kind) => files.length > 0 && <div key={kind}>
+          <strong>{!groups.length || !structured.length ? '文件目录' : kind === 0 ? '整改意见' : '核对项'}</strong>
+          <ul>{files.map((group, index) => <li key={group.key}>
+            <a href={`#${groupId(group, index)}`}>
+              {fileTitle(group)}
+              {(titles.get(fileTitle(group)) ?? 0) > 1 && <span> · {group.field_name || group.document}（第 {index + 1} 组）</span>}
+            </a>
+          </li>)}</ul>
+        </div>)}
+      </nav>}
+      {hasOpinions && <section id="ppap-fixes" tabIndex={-1} aria-label="整改意见">
+        <div className="ppap-section-title"><h3>整改意见</h3>{back}</div>
+        {list(groups)}
+      </section>}
+      {refreshing ? !!summary.pending && <div role="status" aria-label="读取核对项"><Spin size="small" /></div>
+        : (hasChecks || (!waiting && checks_state === 'unavailable')) && <section id="ppap-checks" tabIndex={-1} aria-label="PPAP 核对项">
+        <div className="ppap-section-title"><h3>核对项</h3>{back}</div>
+        {structured.length ? list(structured) : native ? <div className="ppap-native-note">{native}</div>
+          : <Text type="secondary">当前无法查看核对项。</Text>}
+      </section>}
+    </div>}
   </>;
 }
 
-export function AuditDetails({ summary, showItems, reload, onRefused }: {
-  summary: Summary; showItems: boolean; reload: () => Promise<void>; onRefused: Refuse;
-}) {
-  if (summary.evidence_limited || summary.checking_materials) return null;
-  const outside = summary.unaudited_fields;
-  const round = showItems ? summary.items_round : null;
-  if (!round && !outside?.length) return null;
-  // Native checks become readable only after writeback. Keep supplier-only groups open across polls.
-  const waiting = (summary.pending ?? 0) > 0 && summary.writeback === 'pending';
-  return <div className="ppap-items-area">
-    {!!outside?.length && <section className="ppap-excluded" aria-label="未纳入审核的附件">
-      <h3>未纳入审核的附件</h3>
-      <ul className="ppap-outside">
-        {outside.map(({ name, count }, index) => <li key={index}><span>{name}</span><span className="ppap-count">{count} 份</span></li>)}
-      </ul>
-    </section>}
-    {round && <RoundDetails key={round + '/' + waiting} round={round} summary={summary}
-      reload={reload} onRefused={onRefused} />}
-  </div>;
+export function AuditDetails(props: Details) {
+  const { shown, summary } = props;
+  const round = shown.showItems && !summary.evidence_limited && !summary.checking_materials ? summary.items_round : null;
+  return <RoundDetails key={round} {...props} round={round} />;
 }

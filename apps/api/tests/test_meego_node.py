@@ -48,6 +48,57 @@ def test_audit_uses_node_attachments_without_needing_a_completed_form(auth_store
         assert space.charged()[0] == 1
 
 
+def test_same_named_node_attachments_match_the_opinion_even_after_reordering(auth_store_factory, monkeypatch):
+    from apps.api.tests.test_meego import workbook_bytes
+
+    with NodeSpace(auth_store_factory, monkeypatch) as space:
+        files = space.host.files
+        name = files[0]["name"]
+        files.append({**files[0], "uid": "copy"})
+        files.insert(0, {"uid": "other", "name": "补充资料.xlsx"})
+        before = space.summary()["materials"]["entries"]
+        assert before[0]["name"] == "补充资料.xlsx" and "display_name" not in before[0]
+        assert len({entry["display_name"] for entry in before[1:]}) == 2
+        assert all(entry["name"] == name and "提交时" not in entry["display_name"] for entry in before[1:])
+        assert not space.downloaded
+
+        # Both originals have the same size and content. Only the first gets an opinion.
+        files.pop(0)
+        space.contents[files[0]["uid"]] = space.contents["copy"] = workbook_bytes()
+        space.written_round(ng=1)
+        entries = space.summary()["materials"]["entries"]
+        first, second = [entry["display_name"] for entry in entries]
+        assert first != second and all(entry["name"] == name for entry in entries)
+        assert {group["file"] for group in space.items()["groups"] if group["kind"] == "file"} == {first}
+        files.reverse()
+        assert space.summary()["materials"]["entries"] == entries[::-1]
+        files[0]["uid"] = "replacement"
+        changed = space.summary()
+        assert not changed["items_round"]
+        assert all(entry["display_name"] not in (first, second) for entry in changed["materials"]["entries"])
+        rounds, charges = space.charged()
+        assert rounds == 1 and [charge[1] for charge in charges] == [500]
+
+
+@pytest.mark.parametrize("size", ["", "2048"])
+def test_identical_attachment_and_field_names_use_the_same_field_keys_as_configuration(size):
+    from product.files import FileVersion
+    from product.meego_feedback import attachment_entries, identify_originals
+
+    fields = {"field_plan": "T11", "field_material": "T04"}
+    files = [{"name": "原件.xlsx", "size": size, "uid": f"private-{code}", "field_name": "资料", "field_key": key, "type_code": code, "reference": False} for key, code in fields.items()]
+    visible = attachment_entries(files, None)
+    frozen = [dict(file) for file in files]
+    versions = {file["uid"]: FileVersion(file["type_code"], "file", "tenant", file["name"], "", 2048, "object", "ready") for file in files}
+    identify_originals(frozen, versions)
+    for entries in (visible, frozen):
+        labels = [entry["display_name"] for entry in entries]
+        assert len(set(labels)) == 2
+        assert all(key in label and "private-" not in label for key, label in zip(fields, labels, strict=True))
+    after = attachment_entries(files[::-1], frozen)
+    assert [entry["display_name"] for entry in after] == [file["display_name"] for file in frozen[::-1]]
+
+
 def test_node_report_is_bound_to_the_work_item_inputs_and_native_checks(auth_store_factory, monkeypatch):
     with NodeSpace(auth_store_factory, monkeypatch) as space:
         rid = space.written_round(ng=1, unable=1, reports=True)
@@ -154,6 +205,20 @@ class EnterpriseSpace(NodeSpace):
                 {"field_key": "field_drawing", "type_code": "图纸", "reference": True},
             ]
         )
+
+
+def test_same_named_target_and_reference_show_only_the_current_readers_visible_files(auth_store_factory, monkeypatch):
+    with EnterpriseSpace(auth_store_factory, monkeypatch) as space:
+        target = space.host.files[0]
+        target["size"] = 768
+        space.host.attachments["field_drawing"] = [{"uid": "drawing", "name": target["name"], "size": "12KB"}]
+        entries = space.summary()["materials"]["entries"]
+        labels = {entry["reference"]: entry["display_name"] for entry in entries}
+        assert "768" in labels[False] and "12" in labels[True] and "KB" in labels[True]
+        space.host.hidden[space.supplier_key] = {"field_drawing"}
+        [visible] = space.summary()["materials"]["entries"]
+        assert visible["name"] == target["name"] and "display_name" not in visible
+        assert not space.downloaded and space.charged() == (0, [])
 
 
 def test_enterprise_points_use_the_actual_applicant_and_only_charge_accepted_targets(auth_store_factory, monkeypatch):

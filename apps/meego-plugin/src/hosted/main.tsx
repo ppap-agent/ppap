@@ -6,10 +6,9 @@ import { connect, request } from './client';
 
 connect(view => {
   const root = document.getElementById('root')!;
-  const layout = view.entry === 'reader' ? 'reader' : view.entry === 'mobile' ? 'full' : 'web';
   createRoot(root).render(view.entry === 'configuration' ? <Configuration /> :
-    <Control layout={layout} fullScreen={view.fullScreen} readerRound={view.readerRound} />);
-  if (layout === 'web') {
+    <Control layout={view.entry} fullScreen={view.fullScreen} readerRound={view.readerRound} />);
+  if (view.entry === 'control' || view.entry === 'tab') {
     new ResizeObserver(() => {
       void request('height', Math.ceil(root.getBoundingClientRect().height));
     }).observe(root);

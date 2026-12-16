@@ -1,9 +1,9 @@
 import { Button } from '@douyinfe/semi-ui';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { toast } from '../../shared/feedback';
 import { request } from '../../hosted/client';
 import { evidenceUnavailable, explain, lostAccess, PpapError, refused, say } from '../../shared/ppap';
-import { Frame, Head, type Face } from './Frame';
+import { Frame, type Face } from './Frame';
 import { ReadButton } from './Reader';
 import { AuditDetails } from './Items';
 import { Report, SavedFiles } from './NodeInfo';
@@ -26,7 +26,7 @@ async function readBack(id: string): Promise<Receipt | null> {
   }
 }
 
-export default function Submit({ at, fullScreen, summary, behind, reload, patch, onRefused }: Props) {
+export default function Submit({ at, fullScreen, revision, summary, behind, reload, patch, onRefused }: Props) {
   const [busy, setBusy] = useState(false);
   const [doubt, setDoubt] = useState(false);
   // Check a missing receipt by its original request id. A newer submission or changed selection supersedes it.
@@ -107,23 +107,29 @@ export default function Submit({ at, fullScreen, summary, behind, reload, patch,
   }
 
   const action = behind && !doubt ? null : shown.action;
-  const refresh = !action && behind;
+  const refresh = !action && behind === 'failed';
+  const chargeId = useId();
   const button = action ? <Button theme={action.primary ? 'solid' : 'light'} type={action.primary ? 'primary' : 'tertiary'}
-    block={at === 'full'} disabled={busy} loading={busy}
+    aria-describedby={shown.charge ? chargeId : undefined} block={at === 'mobile'} disabled={busy} loading={busy}
     onClick={() => void (action.reload ? reload() : submit())}>{action.label}</Button>
-    : refresh ? <Button type="tertiary" block={at === 'full'} onClick={() => void reload()}>{REFRESH}</Button> : null;
-  const read = at === 'web' && !behind && shown.tag && summary.round && !summary.evidence_limited
-    && !summary.checking_materials && shown.showItems && ((summary.pending ?? 0) > 0 || summary.round.supplier_items !== 0)
-    && fullScreen;
-  return <Frame at={at} action={at === 'full' ? button : null}>
-    <Head shown={shown} standard={summary.standard} behind={behind}>
-      {read && summary.round ? <ReadButton key={'read/' + summary.round.id} round={summary.round.id} /> : null}
-      {!behind && shown.tag && summary.report_available && summary.round && !summary.evidence_limited && !summary.checking_materials &&
+    : refresh ? <Button type="tertiary" block={at === 'mobile'} onClick={() => void reload()}>{REFRESH}</Button> : null;
+  const mobile = at === 'mobile';
+  const current = shown.tag && summary.round && !summary.evidence_limited && !summary.checking_materials;
+  const read = behind !== 'failed' && !mobile && current && shown.showItems && fullScreen
+    && ((summary.pending ?? 0) > 0 || summary.round?.supplier_items !== 0);
+  const command = button && <>
+    {action && shown.charge && <span className="ppap-cost" id={chargeId}>{shown.charge}</span>}
+    {button}
+  </>;
+  return <Frame at={at} action={mobile && command}>
+    <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={behind} onRefused={onRefused}>
+      {read && summary.round ? <ReadButton disabled={!!behind} key={'read/' + summary.round.id} round={summary.round.id} /> : null}
+      {!behind && current && summary.report_available && summary.round &&
         <Report key={summary.round.id} round={summary.round}
           onRefused={onRefused} reload={reload} />}
-      {at !== 'full' && button}
-    </Head>
-    {!behind && !!summary.materials?.entries?.length && <SavedFiles entries={summary.materials.entries} />}
-    <AuditDetails summary={summary} showItems={shown.showItems} reload={reload} onRefused={onRefused} />
+      {!mobile && command}
+    </AuditDetails>
+    {behind !== 'failed' && !!summary.materials?.entries?.length &&
+      <SavedFiles key={summary.submission_basis} entries={summary.materials.entries} refreshing={!!behind} />}
   </Frame>;
 }

@@ -1,3 +1,4 @@
+import { IconPlus } from '@douyinfe/semi-icons';
 import { Button } from '@douyinfe/semi-ui';
 import { useId } from 'react';
 import { Select } from './Select';
@@ -25,7 +26,7 @@ export function Choice({ label, options, selected, busy, readOnly, optional, onC
   const missing = selected + '（已不可用）';
   return <div className="configuration-cell">
     <span id={id}>{label}</span>
-    {readOnly ? <strong>{current ? title(current, options) : unavailable ? missing : '未设置'}</strong> :
+    {readOnly ? <strong className={unavailable ? 'configuration-warning' : undefined}>{current ? title(current, options) : unavailable ? missing : '未设置'}</strong> :
       <Select aria-labelledby={id} placeholder={optional ? '不单独写入' : '请选择'} value={selected || undefined}
         disabled={busy} filter showClear={optional} invalid={unavailable}
         optionList={options.map(o => ({ value: o.key, label: title(o, options) }))}
@@ -53,6 +54,7 @@ export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
   const texts = plan.output_catalog.filter(f => f.type === 'multi_text').map(column);
   const shared = { busy, readOnly };
   const remaining = purposes.filter(t => t.reference || !rows.some(row => purposeKey(row) === t.key));
+  const showFeedback = !readOnly || rows.some(row => outputs.feedback[row.field_key]);
 
   function update(index: number, next?: Mapping) {
     const feedback = { ...outputs.feedback };
@@ -66,14 +68,19 @@ export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
 
   return <section>
     <h2>送审资料</h2>
-    {!readOnly && (fields.length ? <p>仅接入已选附件栏。每栏可上传多份同类原件。{standard?.reference_kinds.length ? '仅比对的资料不单独计点。' : ''}</p> :
+    {!readOnly && (fields.length ? <p>每个附件栏对应一种资料，可上传多份同类原件。{standard?.reference_kinds.length ? '仅比对的资料不计点。' : ''}</p> :
       <p role="alert">当前范围没有可用的附件栏。请先在飞书项目表单中添加附件字段。</p>)}
-    {rows.map((row, index) => {
-      const purpose = purposes.find(t => t.key === purposeKey(row));
-      const choices = purposes.filter(t => t === purpose || remaining.includes(t));
-      const target = outputs.feedback[row.field_key];
-      return <div className="configuration-source" key={index}>
-        <div className="configuration-grid">
+    {!!rows.length && <div className="configuration-sources" data-feedback={showFeedback} data-edit={!readOnly}>
+      <div className="configuration-columns" aria-hidden="true">
+        <span>原生附件栏</span><span>资料用途</span>
+        {showFeedback && <span>附件旁反馈{!readOnly && '（可选）'}</span>}
+      </div>
+      {rows.map((row, index) => {
+        const purpose = purposes.find(t => t.key === purposeKey(row));
+        const choices = purposes.filter(t => t === purpose || remaining.includes(t));
+        const target = outputs.feedback[row.field_key];
+        const source = fields.find(f => f.key === row.field_key)?.name;
+        return <div className="configuration-source" role="group" aria-label={source || '新资料'} key={index}>
           <Choice {...shared} label="原生附件栏" selected={row.field_key}
             options={fields.filter(f => f.key === row.field_key || available.includes(f))}
             onChange={field_key => update(index, { ...row, field_key })} />
@@ -82,31 +89,28 @@ export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
               const chosen = choices.find(t => t.key === key);
               if (chosen) update(index, { ...row, type_code: chosen.code, reference: chosen.reference });
             }} />
-          {row.field_key && !row.reference && (!readOnly || target) &&
-            <Choice {...shared} label="附件旁反馈（可选）" selected={target} options={texts} optional
+          {showFeedback && row.field_key && !row.reference && (!readOnly || target) ?
+            <Choice {...shared} label={readOnly ? '附件旁反馈' : '附件旁反馈（可选）'} selected={target} options={texts} optional
               onChange={key => {
                 const feedback = { ...outputs.feedback };
                 if (key) feedback[row.field_key] = key;
                 else delete feedback[row.field_key];
                 change({ ...draft, outputs: { ...outputs, feedback } });
-              }} />}
-        </div>
-        {!readOnly && <div className="ppap-row">
-          <p>{purpose?.detail}</p>
-          <Button theme="borderless" type="tertiary" disabled={busy} onClick={() => update(index)}>移除</Button>
-        </div>}
-      </div>;
-    })}
-    {!readOnly && remaining.length > 0 && available.length > 0 && <div>
-      <Button disabled={busy || rows.some(row => !row.field_key || !row.type_code)}
+              }} /> : showFeedback && <span className="configuration-feedback">{row.reference ? '不适用' : '未设置'}</span>}
+          {!readOnly && <Button theme="borderless" type="tertiary" disabled={busy} aria-label={'移除' + (source || '此行')} onClick={() => update(index)}>移除</Button>}
+          {!readOnly && purpose?.detail && <p>{purpose.detail}</p>}
+        </div>;
+      })}
+    </div>}
+    {!readOnly && remaining.length > 0 && available.length > 0 &&
+      <Button className="configuration-add" icon={<IconPlus />} disabled={busy || rows.some(row => !row.field_key || !row.type_code)}
         onClick={() => change({ ...draft, type_fields: [...rows, { field_key: '', type_code: '', reference: false }] })}>
         添加资料
-      </Button>
-    </div>}
-    {available.length > 0 && <details>
-      <summary>未接入的附件栏（{available.length}）</summary>
+      </Button>}
+    {available.length > 0 && <section className="configuration-unused" aria-label="未接入的附件栏">
+      <h3>未接入的附件栏（{available.length}）</h3>
       <ul className="configuration-excluded">{available.map(field => <li key={field.key}>{field.name}</li>)}</ul>
-    </details>}
+    </section>}
   </section>;
 }
 
@@ -118,9 +122,9 @@ export function Destinations({ plan, draft, busy, readOnly, change }: Props) {
   const options = selects.find(f => f.field_key === conclusion.field_key)?.options ?? [];
   const shared = { busy, readOnly };
   const set = (values: Partial<Outputs>) => change({ ...draft, outputs: { ...outputs, ...values } });
-  return <section>
-    <h2>审核结果</h2>
-    {!readOnly && <p>请选择已有的单选字段和两个富文本字段。缺少字段或选项时，请在飞书项目的字段管理中设置，并限制核对项的可见范围。</p>}
+  return <section className="configuration-destinations">
+    <h2>审核结果写回</h2>
+    {!readOnly && <p>审核结论写入单选字段，审核意见和核对项分别写入两个富文本字段。请在飞书项目的字段管理中补齐字段和选项，并限制核对项的可见范围。</p>}
     <div className="configuration-grid">
       <Choice {...shared} label="审核结论" selected={conclusion.field_key} options={selects.map(column)}
         onChange={key => { if (key !== conclusion.field_key) set({ conclusion: { field_key: key, options: { PASS: '', NG: '', UNKNOWN: '' } } }); }} />

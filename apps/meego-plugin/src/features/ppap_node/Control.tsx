@@ -1,18 +1,17 @@
-import { Button, Spin, Typography } from '@douyinfe/semi-ui';
+import { IconAlertCircle, IconInfoCircle } from '@douyinfe/semi-icons';
+import { Button, Spin } from '@douyinfe/semi-ui';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onHost, request } from '../../hosted/client';
 import { lostAccess, PpapError, refused, say } from '../../shared/ppap';
 import { AuditDetails } from './Items';
-import { Frame, Head, type Layout } from './Frame';
+import { Frame, type Face, type Layout } from './Frame';
 import Submit from './Submit';
 import { moving, view, type Summary } from './status';
 import './style.css';
 
-const { Text } = Typography;
-
 type Props = { layout: Layout; readerRound?: string; fullScreen: boolean };
-type Screen = { kind: 'loading' } | { kind: 'error'; text: string; retry: boolean } | { kind: 'new' } | { kind: 'ready'; summary: Summary };
+type Screen = { kind: 'loading' } | { kind: 'error'; text: string; retry: boolean } | { kind: 'new' } | { kind: 'ready'; summary: Summary; revision: number };
 
 const POLL_MS = 5000;
 
@@ -20,17 +19,17 @@ export default function Control(props: Props) {
   // A host may reuse the iframe. Mount a fresh form, including a new session and empty inputs.
   const [visit, setVisit] = useState(0);
   const reopen = useCallback(() => setVisit(previous => previous + 1), []);
-  const panel = useVisiblePanel<HTMLDivElement>(props.layout === 'web');
+  const panel = useVisiblePanel<HTMLDivElement>(props.layout === 'control' || props.layout === 'tab');
   const form = <AuditForm key={visit} {...props} reopen={reopen} />;
   if (props.layout === 'reader') return <main className="ppap-reading">
     {form}
   </main>;
-  return props.layout === 'full' ? form : <div ref={panel}>{form}</div>;
+  return props.layout === 'mobile' ? form : <div ref={panel}>{form}</div>;
 }
 
 function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { reopen: () => void }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
-  const [behind, setBehind] = useState(false);
+  const [behind, setBehind] = useState<Face['behind']>(false);
   const shown = useRef(false);
   // Something of the work item was refused to this person: the refusal stays until the control is opened again.
   const denied = useRef(false);
@@ -41,7 +40,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     setScreen({ kind: 'error', text, retry });
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (poll = false) => {
     if (denied.current) return;
     const current = ++turn.current;
     try {
@@ -53,7 +52,12 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
       }
       shown.current = true;
       setBehind(false);
-      setScreen({ kind: 'ready', summary });
+      // Reread native checks on explicit refresh and on changes to delivery or report visibility.
+      setScreen(previous => {
+        const unchanged = poll && previous.kind === 'ready'
+          && previous.summary.writeback === summary.writeback && previous.summary.report_pending === summary.report_pending;
+        return { kind: 'ready', summary, revision: unchanged ? previous.revision : current };
+      });
     } catch (error) {
       if (denied.current || current !== turn.current) return;
       if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) {
@@ -61,7 +65,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
         return;
       }
       // Keep the last readable state during a transient refresh failure.
-      if (shown.current) setBehind(true);
+      if (shown.current) setBehind('failed');
       else setScreen({ kind: 'error', text: say(error), retry: !refused(error) });
     }
   }, [refuse]);
@@ -70,7 +74,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
   const soon = useCallback(() => {
     // Drop the previous quote as soon as the host reports a change, including during an older read.
     turn.current++;
-    setBehind(true);
+    setBehind('changing');
     if (queued.current !== undefined) return;
     queued.current = setTimeout(() => {
       queued.current = undefined;
@@ -97,7 +101,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
-      if (document.visibilityState === 'visible') await load();
+      if (document.visibilityState === 'visible') await load(true);
       if (live) timer = setTimeout(() => void tick(), POLL_MS);
     };
     timer = setTimeout(() => void tick(), POLL_MS);
@@ -113,28 +117,26 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
 
   if (screen.kind !== 'ready') {
     const retry = screen.kind === 'error' && screen.retry &&
-      <Button type="tertiary" block={at === 'full'} onClick={reopen}>刷新</Button>;
-    return <Frame at={at} action={at === 'full' && retry}>
+      <Button type="tertiary" block={at === 'mobile'} onClick={reopen}>刷新</Button>;
+    return <Frame at={at} action={at === 'mobile' && retry}>
       <div className="ppap-submit">
-        {screen.kind === 'loading' ? <div className="ppap-status" role="status" aria-label="正在读取"><Spin size="small" /></div>
-          : screen.kind === 'new' ? <Text type="secondary">工作项创建后才能发起审核。</Text>
-          : <Text className="ppap-status" role="alert">{screen.text}</Text>}
-        {at !== 'full' && retry}
+        {screen.kind === 'loading' ? <div className="ppap-status" role="status" aria-label="正在读取"><Spin />正在读取审核信息…</div>
+          : screen.kind === 'new' ? <div className="ppap-status"><IconInfoCircle className="ppap-symbol" />工作项创建后才能发起审核。</div>
+          : <div className="ppap-status" role="alert"><IconAlertCircle className="ppap-symbol ppap-red" />{screen.text}</div>}
+        {at !== 'mobile' && retry}
       </div>
     </Frame>;
   }
 
-  const { summary } = screen;
+  const { summary, revision } = screen;
   if (at === 'reader') {
     const shown = view(summary);
     if (!shown.tag || !readerRound || summary.round?.id !== readerRound || behind)
       return <p role="alert">无法确认本轮结果，请关闭后在工作项中刷新。</p>;
     return <Frame at={at}>
-      <h1>{summary.standard || 'PPAP'} · 审核结果与依据</h1>
-      <Head shown={shown} standard={null} behind={false} />
-      <AuditDetails summary={summary} showItems={shown.showItems} reload={load} onRefused={refuse} />
+      <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={false} onRefused={refuse} />
     </Frame>;
   }
-  return <Submit at={at} summary={summary} behind={behind} reload={load}
+  return <Submit at={at} revision={revision} summary={summary} behind={behind} reload={load}
     fullScreen={fullScreen} patch={patch} onRefused={refuse} />;
 }

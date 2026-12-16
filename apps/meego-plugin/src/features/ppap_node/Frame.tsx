@@ -1,53 +1,67 @@
-import { Spin, Tag, Typography } from '@douyinfe/semi-ui';
+import { IconAlertCircle, IconAlertTriangle, IconChecklistStroked, IconHelpCircle, IconInfoCircle, IconTickCircle } from '@douyinfe/semi-icons';
+import { Spin } from '@douyinfe/semi-ui';
 import type { ReactNode } from 'react';
-import type { Summary, Tone, View } from './status';
+import type { Entry } from '../../shared/channel';
+import type { Summary, View } from './status';
 
-const { Text } = Typography;
-
-/** Desktop form, mobile detail page, or the desktop read-only modal. */
-export type Layout = 'web' | 'full' | 'reader';
-/** What the entry hands each face: where it is, the server's latest summary, and how to read it again. */
+export type Layout = Exclude<Entry, 'configuration'>;
 export type Face = {
   at: Layout;
   fullScreen: boolean;
   summary: Summary;
-  /** The summary could not be read again: what is shown may be out of date. */
-  behind: boolean;
+  revision: number;
+  behind: false | 'changing' | 'failed';
   reload: () => Promise<void>;
   /** Access to the work item's result was refused. Clear the control before offering a refresh. */
   onRefused: (text: string, retry?: boolean) => void;
 };
 
-const toneType: Record<Tone, 'secondary' | 'warning' | 'danger' | undefined> = { normal: undefined, muted: 'secondary', warning: 'warning', danger: 'danger' };
-
-/** The control's box. The phone's page keeps its margins, and its action in the bar at the bottom of the screen, in
- * every state. */
-export function Frame({ at, children, action = null }: { at: Layout; children: ReactNode; action?: ReactNode }) {
-  if (at === 'full') {
-    return <section className="ppap-node ppap-full" aria-label="PPAP 审核">
-      {children}
-      {action && <div className="ppap-full-action">{action}</div>}
-    </section>;
-  }
-  return <section className="ppap-node" aria-label="PPAP 审核">{children}</section>;
+export function Frame({ at, children, action }: { at: Layout; children: ReactNode; action?: ReactNode }) {
+  return <section className={`ppap-node ppap-${at}`} aria-label="PPAP 审核">
+    {children}
+    {action && <div className="ppap-full-action">{action}</div>}
+  </section>;
 }
 
-export function Head({ shown, standard, behind, children = null }: { shown: View; standard: string | null; behind: boolean; children?: ReactNode }) {
-  const { tag } = shown;
-  return <div className="ppap-submit">
+const outcomeIcons = { green: IconTickCircle, orange: IconHelpCircle, red: IconAlertCircle };
+
+function StatusIcon({ shown, behind }: { shown: View; behind: boolean }) {
+  if (behind) return <IconAlertTriangle className="ppap-symbol ppap-orange" />;
+  if (shown.tag) {
+    const Icon = outcomeIcons[shown.tag.color];
+    return <Icon className={`ppap-symbol ppap-${shown.tag.color}`} />;
+  }
+  if (shown.spinning) return <Spin />;
+  if (shown.tone === 'danger') return <IconAlertCircle className="ppap-symbol ppap-red" />;
+  if (shown.tone === 'warning') return <IconAlertTriangle className="ppap-symbol ppap-orange" />;
+  if (shown.action?.primary) return <IconChecklistStroked className="ppap-symbol ppap-blue" />;
+  return <IconInfoCircle className="ppap-symbol" />;
+}
+
+export function Head({ shown, standard, behind, targets, children }: {
+  targets: { fixes: boolean; checks: boolean };
+  shown: View; standard: string | null; behind: Face['behind']; children?: ReactNode;
+}) {
+  const { tag, phrases, tone } = shown;
+  return <div className="ppap-submit" id="ppap-summary" tabIndex={-1}>
     <div className="ppap-status" role="status" aria-label="审核摘要">
-      {tag && <Tag color={tag.color} type="light">{tag.text}</Tag>}
-      {shown.spinning && <Spin size="small" />}
+      <StatusIcon shown={shown} behind={!!behind} />
       <div className="ppap-message">
-        {shown.phrases?.map(({ text, emphasis }, index) =>
-          <Text key={index} className={emphasis && `ppap-${emphasis}`}
-            type={emphasis === 'meta' ? 'secondary' : emphasis === 'note' ? toneType[shown.tone] : undefined}
-            strong={emphasis === 'cost' || emphasis === 'decision'}>{text}</Text>
-        ) ?? <Text type={toneType[shown.tone]}>{shown.text}</Text>}
-        {standard && <Text className="ppap-meta" type="secondary">{standard}</Text>}
-        {behind && <Text type="warning">暂未刷新，显示的是上次读取的内容。</Text>}
+        {behind === 'changing' && <span className="ppap-note"><Spin size="small" />正在更新资料…</span>}
+        {behind === 'failed' && <span className="ppap-warning">暂未刷新，显示的是上次读取的内容。</span>}
+        {tag && <h2>{tag.text}</h2>}
+        {phrases?.map(({ text, emphasis, target }, index) =>
+          target && targets[target] && !behind
+          ? <a className="ppap-decision" key={target} href={`#ppap-${target}`}>{text}</a>
+          : <span key={index} className={emphasis === 'note' ? `ppap-note ppap-${tone}` : `ppap-${emphasis}`}>
+            {tag && shown.spinning && emphasis === 'note' && <Spin size="small" />}
+            {Array.isArray(text) ? text.map(fact => <span key={fact}>{fact}</span>) : text}
+            {emphasis === 'meta' && standard && <span>{standard}</span>}
+          </span>
+        ) ?? <span className={`ppap-primary-text ppap-${tone}`}>{shown.text}</span>}
+        {!tag && standard && <span className="ppap-meta">{standard}</span>}
       </div>
     </div>
-    {children}
+    <div className="ppap-actions">{children}</div>
   </div>;
 }

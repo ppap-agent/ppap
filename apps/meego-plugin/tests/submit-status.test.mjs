@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { duration, moving, shownRows, view } from '../src/features/ppap_node/status.ts';
+import { duration, moving, groupRows, view } from '../src/features/ppap_node/status.ts';
 
 const round = { id: 'r', number: 2, state: 'completed', outcome: 'complete', supplier_items: 3, settled: true };
 const submission = (state, extra = {}) => ({ request_id: 'q', state, reason: null, ...extra });
@@ -121,13 +121,16 @@ test('an incomplete round offers an authorized retry without a conclusion', () =
   assert.equal(failed.action.label, '发起审核');
 });
 
-test("a group's 「另见」 are one line at its end, each group pointed to once, as the record writes them", () => {
+test("each cross-reference keeps its own target and number", () => {
   const see = (number, target, target_document) => ({ kind: 'see_also', number, target, target_document });
   const item = { kind: 'item', number: '1-40', location: 'B5', problem: '缺编号', fix: '写明编号。', basis: '《清单》第 1 条' };
   const rows = [item, ...['1-18', '1-19', '1-20', '1-21', '1-22', '1-29'].map(number => see(number, 'g5', '潜在过程失效模式及后果分析')), see('1-121', 'g8', '过程特殊特性清单 · SCL.xlsx'), see('1-122', 'g8', '过程特殊特性清单 · SCL.xlsx')];
-  const shown = shownRows({ key: 'g9', kind: 'file', document: '过程特殊特性清单', file: 'SCL-2.xlsx', count: 1, rows });
-  assert.deepEqual(shown, [item, { kind: 'see_also', number: '1-18', line: '另见 1-18～1-22、1-29（潜在过程失效模式及后果分析）、1-121、1-122（过程特殊特性清单 · SCL.xlsx）' }]);
-  assert.deepEqual(shownRows({ key: 'g1', kind: 'file', document: '控制计划', file: 'CP.xlsx', count: 1, rows: [item] }), [item]);
+  const shown = groupRows({ key: 'g9', kind: 'file', document: '过程特殊特性清单', file: 'SCL-2.xlsx', count: 1, rows });
+  assert.deepEqual(shown.items, [item]);
+  assert.deepEqual([...shown.references], [
+    ['g5', { document: '潜在过程失效模式及后果分析', numbers: ['1-18', '1-19', '1-20', '1-21', '1-22', '1-29'] }],
+    ['g8', { document: '过程特殊特性清单 · SCL.xlsx', numbers: ['1-121', '1-122'] }],
+  ]);
 });
 
 test('an unreadable selection offers refresh without a submission or an old result', () => {

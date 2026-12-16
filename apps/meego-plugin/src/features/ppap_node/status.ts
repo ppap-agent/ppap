@@ -15,7 +15,7 @@ export type Round = {
   settled?: boolean;
 };
 
-export type SavedFile = { field_name: string; name: string; reference: boolean };
+export type SavedFile = { field_name: string; name: string; display_name?: string; reference: boolean };
 export type Summary = {
   report_available?: boolean;
   report_pending?: boolean;
@@ -50,38 +50,24 @@ export type ItemRow =
   | { kind: 'item'; number: string; location: string; problem: string; fix: string; basis: string }
   | { kind: 'see_also'; number: string; target: string; target_document: string };
 export type ItemGroup = { field_name?: string; key: string; kind: 'file' | 'missing' | 'check'; document: string; file: string | null; count: number; rows: ItemRow[] };
-type SeeAlso = Extract<ItemRow, { kind: 'see_also' }>;
-/** A group's row as the control draws it: its items, then its 「另见」 as one line. */
-export type ShownRow = Exclude<ItemRow, SeeAlso> | { kind: 'see_also'; number: string; line: string };
+export type Opinion = Exclude<ItemRow, { kind: 'see_also' }>;
 
-/** 「1-21～1-25、1-32」: three or more numbers in a row as a span. */
-function spans(numbers: string[]): string {
-  const value = (number: string) => Number(number.slice(number.lastIndexOf('-') + 1));
-  const parts: string[] = [];
-  let start = 0;
-  numbers.forEach((number, index) => {
-    if (index + 1 < numbers.length && value(numbers[index + 1]) === value(number) + 1) return;
-    const run = numbers.slice(start, index + 1);
-    parts.push(...(run.length >= 3 ? [`${run[0]}～${run[run.length - 1]}`] : run));
-    start = index + 1;
-  });
-  return parts.join('、');
+/** Keep the target for each number, including consecutive numbers in the same document. */
+export function groupRows(group: ItemGroup) {
+  const items: Opinion[] = [];
+  const references = new Map<string, { document: string; numbers: string[] }>();
+  for (const row of group.rows) {
+    if (row.kind !== 'see_also') {
+      items.push(row);
+      continue;
+    }
+    const target = references.get(row.target) ?? { document: row.target_document, numbers: [] };
+    target.numbers.push(row.number);
+    references.set(row.target, target);
+  }
+  return { items, references };
 }
 
-/** A group's 「另见」 as one line, each group pointed to once after its numbers, as the record writes it:
- * 「另见 1-21～1-25（潜在过程失效模式及后果分析）、1-123（控制计划）」. */
-export function seeAlsoLine(rows: SeeAlso[]): string {
-  const targets = new Map<string, SeeAlso[]>();
-  for (const row of rows) targets.set(row.target, [...(targets.get(row.target) ?? []), row]);
-  return `另见 ${[...targets.values()].map(same => `${spans(same.map(row => row.number))}（${same[0].target_document}）`).join('、')}`;
-}
-
-/** A group's items, then its 「另见」 as one line at the group's end. */
-export function shownRows(group: ItemGroup): ShownRow[] {
-  const items = group.rows.filter((row): row is Exclude<ItemRow, SeeAlso> => row.kind !== 'see_also');
-  const seen = group.rows.filter((row): row is SeeAlso => row.kind === 'see_also');
-  return seen.length ? [...items, { kind: 'see_also', number: seen[0].number, line: seeAlsoLine(seen) }] : items;
-}
 /** Only one round of authorized detail, including any changes to the native checks field. */
 export type RoundItems = { state: 'shown' | 'none' | 'unavailable'; round: { id: string; number: number } | null; groups: ItemGroup[];
   checks_state: 'none' | 'shown' | 'native' | 'unavailable';
@@ -92,9 +78,10 @@ export type RoundItems = { state: 'shown' | 'none' | 'unavailable'; round: { id:
 export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
 export type Action = { label: string; primary: boolean; reload?: boolean };
 export const REFRESH = '刷新';
-type Phrase = { text: string; emphasis?: 'cost' | 'note' | 'scope' | 'decision' | 'meta' };
+type Phrase = { target?: 'fixes' | 'checks'; text: string | string[]; emphasis: 'note' | 'scope' | 'decision' | 'meta' };
 export type View = {
   phrases?: Phrase[];
+  charge?: string;
   tag: { text: string; color: 'green' | 'red' | 'orange' } | null;
   text: string;
   tone: Tone;
@@ -135,7 +122,8 @@ function submissionScope(materials: Summary['materials']): string {
 }
 
 function describe(shown: View, ...phrases: Phrase[]): View {
-  return { ...shown, text: phrases.map(part => part.text).join(''), phrases: phrases.filter(part => part.text) };
+  const text = phrases.map(part => Array.isArray(part.text) ? part.text.join(' · ') : part.text).join('');
+  return { ...shown, text: text + (shown.charge ?? ''), phrases: phrases.filter(part => part.text.length) };
 }
 
 const syncing = () => line('正在同步审核结果，无需重新提交。', { tone: 'muted', spinning: true });
@@ -174,7 +162,6 @@ function auditStatus(summary: Summary): View {
     const pending = summary.pending ?? 0;
     const context = [`第 ${round.number} 轮`, audited_count == null ? '' : `已检查 ${audited_count} 份文件`,
       reference_count ? `${reference_count} 份仅用于比对` : ''];
-    const decision = [fixes ? `需修改 ${fixes} 处` : '', pending ? `${pending} 项需人工判断` : ''];
     const written = writeback === 'pending' ? '正在将结果写入飞书。' : writeback === 'failed' ? '结果未写入飞书，请联系空间管理员。' : '';
     const report = summary.report_pending ? '正在生成整包报告。' : '';
     const detailsUnavailable = (fixes > 0 || pending > 0) && summary.items_round !== round.id;
@@ -183,8 +170,10 @@ function auditStatus(summary: Summary): View {
       tag, spinning: writeback === 'pending', tone: writeback === 'failed' ? 'warning' : 'normal',
       showItems: summary.items_round === round.id,
       action: detailsUnavailable ? again : null,
-    }), { text: decision.filter(Boolean).join(' · '), emphasis: 'decision' },
-    { text: context.filter(Boolean).join(' · '), emphasis: 'meta' },
+    }),
+    { text: fixes ? `需修改 ${fixes} 处` : '', emphasis: 'decision', target: 'fixes' },
+    { text: pending ? `${pending} 项需人工判断` : '', emphasis: 'decision', target: 'checks' },
+    { text: context.filter(Boolean), emphasis: 'meta' },
     { text: written + details + report, emphasis: 'note' });
   }
 
@@ -215,10 +204,10 @@ export function view(summary: Summary, { unconfirmed = false } = {}): View {
     const outside = !summary.evidence_limited && !summary.checking_materials
       ? summary.unaudited_fields?.reduce((total, field) => total + field.count, 0) : 0;
     const cost = summary.audit_points;
-    return describe(shown, { text: shown.text, emphasis: 'note' },
+    const charge = cost == null ? undefined : `受理时最多扣除企业余额 ${cost.toLocaleString('zh-CN')} 点。`;
+    return describe({ ...shown, charge }, { text: shown.text, emphasis: 'note' },
       { text: submissionScope(summary.materials), emphasis: 'scope' },
-      { text: outside ? `${outside} 份附件未纳入审核。` : '', emphasis: 'scope' },
-      { text: cost == null ? '' : `受理时最多扣除企业余额 ${cost.toLocaleString('zh-CN')} 点。`, emphasis: 'cost' });
+      { text: outside ? `${outside} 份附件未纳入审核。` : '', emphasis: 'scope' });
   }
   return shown;
 }

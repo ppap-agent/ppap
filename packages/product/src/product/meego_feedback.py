@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 
@@ -73,30 +74,64 @@ def check_groups(
     return list(groups.values())
 
 
-def identify_originals(materials: list[dict], versions: Mapping[str, FileVersion]) -> None:
-    """Freeze a visible distinction for homonyms while the native UID and imported version are both known."""
+def _size_label(size: int | str) -> str:
+    if isinstance(size, str):
+        size = size.strip()
+        if not re.fullmatch(r"[0-9]{1,20}", size):
+            return size if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?\s*[KMGT]?B", size, re.I) else ""
+        size = int(size)
+    if size < 1024:
+        return f"{size} B"
+    return f"{size / 1024:.1f} KB" if size < 1024**2 else f"{size / 1024**2:.1f} MB"
+
+
+def identify_originals(materials: list[dict], versions: Mapping[str, FileVersion] | None) -> None:
+    """Only imported versions establish submission sizes and positions. A preview uses the visible listing."""
     names = Counter(_clean(file["name"]) for file in materials)
     positions: Counter[str] = Counter()
     same: dict[str, list[tuple[dict, int]]] = {}
     for file in materials:
         positions[file["field_key"]] += 1
         name = _clean(file["name"])
-        version = versions.get(file["uid"])
-        if version is None:
-            continue
-        file["file_version_id"] = version.id
+        if versions is None:
+            size = file.get("size") or ""
+        else:
+            version = versions.get(file["uid"])
+            if version is None:
+                continue
+            file["file_version_id"] = version.id
+            size = version.byte_size
         if names[name] < 2:
             continue
-        size = version.byte_size
-        amount = f"{size / 1024:.1f} KB" if size < 1024**2 else f"{size / 1024**2:.1f} MB"
-        if size < 1024:
-            amount = f"{size} B"
-        same.setdefault(f"{name} · {amount}", []).append((file, positions[file["field_key"]]))
+        amount = _size_label(size)
+        same.setdefault(f"{name} · {amount}" if amount else name, []).append((file, positions[file["field_key"]]))
+    when = "提交时" if versions is not None else "当前"
     for label, matches in same.items():
-        fields = {file["field_key"] for file, _ in matches}
+        fields = {file["field_key"]: _clean(file["field_name"]) for file, _ in matches}
+        slots = Counter((fields[file["field_key"]], position) for file, position in matches)
         for file, position in matches:
-            field = f"「{_clean(file['field_name'])}」" if len(fields) > 1 else "栏内"
-            file["display_name"] = label if len(matches) == 1 else f"{label} · 提交时{field}第 {position} 份"
+            name = fields[file["field_key"]]
+            if slots[name, position] > 1:
+                name += f" · {file['field_key']}"
+            field = f"「{name}」" if len(fields) > 1 else "栏内"
+            file["display_name"] = label if len(matches) == 1 else f"{label} · {when}{field}第 {position} 份"
+
+
+def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | None) -> list[dict]:
+    """Keep the viewer's order and field names, but match submitted labels by native identity."""
+    labels = {}
+    for submitted in accepted or ():
+        source = submitted["field_key"], submitted["uid"]
+        labels[source] = None if source in labels else submitted.get("display_name")
+    visible = [dict(file) for file in files]
+    identify_originals(visible, None)
+    entries = []
+    for file in visible:
+        entry = {key: file[key] for key in ("name", "field_name", "reference")}
+        if "display_name" in file:
+            entry["display_name"] = labels.get((file["field_key"], file["uid"])) or file["display_name"]
+        entries.append(entry)
+    return entries
 
 
 def attachment_targets(materials: Sequence[Mapping] | None) -> dict[str, str]:

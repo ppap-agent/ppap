@@ -22,7 +22,7 @@ from product.identity import Principal, Session
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
 from product.meego_configuration import MeegoConfiguration
-from product.meego_feedback import attachment_notes, attachment_notices, check_groups, checks_notices, opinion_notices, text_digest
+from product.meego_feedback import attachment_entries, attachment_notes, attachment_notices, check_groups, checks_notices, opinion_notices, text_digest
 from product.meego_spaces import Registration, record_removal, registrations
 from product.meego_writeback import (
     Steps,
@@ -428,7 +428,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "report_available": False,
                 "work_item": {"ended": listed["ended"]},
                 "materials": {
-                    "entries": [{k: f[k] for k in ("name", "field_name", "reference")} for f in files],
+                    "entries": attachment_entries(files, accepted["materials"] if accepted and not (limited or voided or facts["changed"]) else None),
                     "count": count,
                     "references": len(files) - count,
                     "changed": None if limited else facts["changed"],

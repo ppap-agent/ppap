@@ -1,5 +1,5 @@
 // Configuration uses a fresh auth code per request and never creates a host session.
-import { Button, Checkbox, Spin, Tag } from '@douyinfe/semi-ui';
+import { Button, Checkbox, ConfigProvider, Spin, Tag } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState } from 'react';
 import { request as host } from '../../hosted/client';
 import { useVisiblePanel } from '../../shared/visible-panel';
@@ -132,34 +132,38 @@ export default function Configuration() {
   const reset = () => change(null);
   const props = plan && selected ? { plan, draft: selected, busy: locked, readOnly, change } : null;
   return <main ref={panel} className="ppap-page ppap-configuration">
-    <div className="ppap-row">
-      <h1>PPAP 审核配置</h1>
-      {locked && <span role="status" aria-label="正在处理"><Spin /></span>}
-      {draft ? <Tag color="blue">编辑中</Tag> : saved && <Tag color={issue ? 'orange' : 'green'}>{issue ? '需要修改' : '已启用'}</Tag>}
-    </div>
-    {plan && <>
-      <p className="ppap-row configuration-context">
-        <span>{plan.space.name}</span>
-        <span>企业余额 <strong>{remaining == null ? '待确认' : remaining.toLocaleString('zh-CN') + ' 点'}</strong></span>
-      </p>
+    <header className="configuration-context">
+      <div>
+        <div className="ppap-row">
+          <h1>PPAP 审核配置</h1>
+          {draft ? <Tag color="blue">编辑中</Tag> : saved && <Tag color={issue ? 'orange' : 'green'}>{issue ? '需要修改' : '已启用'}</Tag>}
+          {locked && <span role="status" aria-label="正在处理"><Spin size="small" /></span>}
+        </div>
+        {plan && <p>{plan.space.name}</p>}
+      </div>
+      {plan && <p className="configuration-balance">企业余额 <strong>
+        {remaining == null ? '待确认' : remaining.toLocaleString('zh-CN') + ' 点'}
+      </strong></p>}
+    </header>
+    {plan && <ConfigProvider getPopupContainer={() => panel.current ?? document.body}>
       <section>
         <h2>送审范围与审核标准</h2>
-        {!plan.work_item_types.length && <p>这个空间没有可用的工作项类型。</p>}
-        <div className="configuration-grid">
-          <Choice label="工作项类型" busy={locked} options={plan.work_item_types} selected={type}
-            onChange={key => { if (key !== type) void run({ work_item_type_key: key }); }} />
-          {type && <Choice label="资料范围" busy={locked} selected={scope?.kind} options={[
-            { key: 'work_item', name: '工作项' }, { key: 'node', name: '指定节点' },
-          ]} onChange={kind => { if (scope?.kind !== kind) chooseScope(kind === 'node' ? { kind } : { kind: 'work_item' }); }} />}
-          {scope?.kind === 'node' && <Choice label="流程模板" busy={locked} options={plan.templates} selected={template}
-            onChange={template_id => { if (template !== template_id) chooseScope({ kind: 'node', template_id }); }} />}
-          {template && <Choice label="资料节点" busy={locked} options={plan.nodes} selected={node}
-            onChange={node_id => { if (node !== node_id) chooseScope({ kind: 'node', template_id: template, node_id }); }} />}
-          {complete && !incompatible && <Choice label="审核标准" busy={locked} readOnly={!!saved && readOnly} selected={selected?.customer}
-            options={plan.customers.map(c => ({ key: c.code, name: c.name }))}
-            onChange={key => { if (key !== selected?.customer) change(key === saved?.customer ? edit(saved) : emptySettings(key)); }} />}
-        </div>
-        {incompatible && <p>工作项与指定节点不能同时启用。如需切换，请先打开并停用下列配置。</p>}
+        {!plan.work_item_types.length ? <p>这个空间没有可用的工作项类型。</p> :
+          <div className="configuration-grid configuration-target">
+            <Choice label="工作项类型" busy={locked} options={plan.work_item_types} selected={type}
+              onChange={key => { if (key !== type) void run({ work_item_type_key: key }); }} />
+            {type && <Choice label="资料范围" busy={locked} selected={scope?.kind} options={[
+              { key: 'work_item', name: '工作项' }, { key: 'node', name: '指定节点' },
+            ]} onChange={kind => { if (scope?.kind !== kind) chooseScope(kind === 'node' ? { kind } : { kind: 'work_item' }); }} />}
+            {scope?.kind === 'node' && <Choice label="流程模板" busy={locked} options={plan.templates} selected={template}
+              onChange={template_id => { if (template !== template_id) chooseScope({ kind: 'node', template_id }); }} />}
+            {template && <Choice label="资料节点" busy={locked} options={plan.nodes} selected={node}
+              onChange={node_id => { if (node !== node_id) chooseScope({ kind: 'node', template_id: template, node_id }); }} />}
+            {complete && !incompatible && <Choice label="审核标准" busy={locked} readOnly={!!saved && readOnly} selected={selected?.customer}
+              options={plan.customers.map(c => ({ key: c.code, name: c.name }))}
+              onChange={key => { if (key !== selected?.customer) change(key === saved?.customer ? edit(saved) : emptySettings(key)); }} />}
+          </div>}
+        {incompatible && <p className="configuration-warning">工作项与指定节点不能同时启用。如需切换，请先打开并停用下列配置。</p>}
         {type && (!complete || incompatible) && !!plan.configured_scopes.length && <div className="ppap-row">
           <p>已启用</p>
           {plan.configured_scopes.map(({ scope, customer }) => {
@@ -169,39 +173,43 @@ export default function Configuration() {
             </Button>;
           })}
         </div>}
-        {complete && activeNode && !saved && <p>
+        {complete && activeNode && !saved && <p className="configuration-warning">
           保存后将替换此模板的资料节点「{plan.nodes.find(n => n.key === activeNode)?.name ?? activeNode}」。
         </p>}
-        {!!draft && <p>修改仅在保存后生效。切换范围或标准会重置当前编辑。</p>}
+        {draft && <p>保存后生效。切换范围或标准会清除未保存的修改。</p>}
       </section>
       {props && <>
         <Mappings {...props} />
         <Destinations {...props} />
       </>}
-    </>}
-    <div className="configuration-actions">
-      {notice && <p role="status">{notice}</p>}
+    </ConfigProvider>}
+    <footer className="configuration-actions">
+      {notice && <p role="status" className="configuration-warning">{notice}</p>}
       {failure && <p role="alert">{failure}</p>}
       {failure && !final && <Button disabled={locked} onClick={() => void run(target)}>重新读取</Button>}
       {plan && selected && <>
-        {issue && <p role="status">{issue}</p>}
-        {confirmDisable ? <div className="ppap-row">
-          <span>停用后，此范围将不能发起新审核。</span>
-          <Button disabled={locked} type="danger" onClick={() => void run(target, 'disable')}>确认停用</Button>
-          <Button disabled={locked} type="tertiary" onClick={() => setConfirmDisable(false)}>取消</Button>
-        </div> : <div className="ppap-row">
-          {draft ? <>
-            {canDeliver && <Checkbox checked={deliver} disabled={locked} onChange={event => setDeliver(!!event.target.checked)}>
-              将此范围内各工作项最新有效的审核结果补写到所选字段
-            </Checkbox>}
-            <Button theme="solid" disabled={locked || !!issue || (!!saved && same(saved, draft) && !deliver)} onClick={() => void run(target, 'save')}>保存并启用</Button>
-            <Button disabled={locked} type="tertiary" onClick={reset}>取消</Button>
-          </> : saved && <>
-            <Button disabled={locked} onClick={() => change(edit(saved))}>修改配置</Button>
-            <Button disabled={locked} theme="borderless" type="danger" onClick={() => setConfirmDisable(true)}>停用</Button>
-          </>}
-        </div>}
+        {confirmDisable ? <>
+          <p className="configuration-warning">停用后，此范围将不能发起新审核。</p>
+          <div className="ppap-row">
+            <Button disabled={locked} type="tertiary" onClick={() => setConfirmDisable(false)}>取消</Button>
+            <Button disabled={locked} type="danger" theme="solid" onClick={() => void run(target, 'disable')}>确认停用</Button>
+          </div>
+        </> : <>
+          {issue && <p role="status" className="configuration-warning">{issue}</p>}
+          {canDeliver && <Checkbox checked={deliver} disabled={locked} onChange={event => setDeliver(!!event.target.checked)}>
+            将此范围内各工作项最新有效的审核结果补写到所选字段
+          </Checkbox>}
+          <div className="ppap-row">
+            {draft ? <>
+              <Button disabled={locked} type="tertiary" onClick={reset}>取消</Button>
+              <Button loading={busy === 'save'} theme="solid" disabled={locked || !!issue || (!!saved && same(saved, draft) && !deliver)} onClick={() => void run(target, 'save')}>保存并启用</Button>
+            </> : saved && <>
+              <Button loading={busy === 'disable'} disabled={locked} theme="borderless" type="danger" onClick={() => setConfirmDisable(true)}>停用</Button>
+              <Button disabled={locked} theme="solid" onClick={() => change(edit(saved))}>修改配置</Button>
+            </>}
+          </div>
+        </>}
       </>}
-    </div>
+    </footer>
   </main>;
 }
