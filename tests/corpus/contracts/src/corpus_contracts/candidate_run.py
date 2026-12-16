@@ -3,7 +3,7 @@
 A candidate is a checker leaf not installed yet. It is kept outside the installed tree, so nothing seeds it as an
 official Suite or lets it near a customer's audit:
 
-    assets/<customer>/rulebook/<version>/candidates/m<revision>/<customer>/<leaf>/checker.py
+    .local/candidates/<customer>/<leaf>/checker.py
 
 Its clauses are the installed leaf's: the customer's rule mainline as compiled into preset_rules.json.
 

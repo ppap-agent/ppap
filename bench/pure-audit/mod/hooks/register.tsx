@@ -843,10 +843,10 @@ export const register: Register = on => {
             ? '还没有评测'
             : list.runs.some(r => r.full && r.revision === offer.revision)
               ? '规则主线在上次评测之后改过'
-              : `修订 ${offer.revision.slice(1)} 的基准还没评测过`}
+              : `基准 ${offer.revision} 还没评测过`}
         </Text>
         <Text size="caption" dimColor>
-          审规则主线 · 修订 {offer.revision.slice(1)} 基准 {offer.total} 条 ·{' '}
+          审规则主线 · 基准 {offer.revision} 共 {offer.total} 条 ·{' '}
           {offer.seconds !== null ? `约 ${clock(offer.seconds)}` : '约 5 到 10 小时'}
           {flight.length > 0 ? ` · 已有 ${flight.length} 轮在跑，同时开始会互相拖慢` : ''}
         </Text>

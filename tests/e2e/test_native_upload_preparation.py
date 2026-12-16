@@ -1028,10 +1028,10 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
     bodies = {}
     if mode == "quick":
         plan = item("plan", "控制计划.xlsx", "matched", "控制计划")
-        plan["match"]["rule"] = {"id": "R1", "title": "控制计划", "body": {"kind": "engine", "rules": [], "customers": ["理想"], "preset_key": "L08"}}
+        plan["match"]["rule"] = {"id": "R1", "title": "控制计划", "body": {"kind": "engine", "rules": [], "customers": ["理想"], "preset_key": "L08", "suite_key": "理想:L08"}}
         plan["file"]["content_type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         warrant = item("psw", "零件提交保证书.pdf", "matched", "零件提交保证书")
-        warrant["match"]["rule"] = {"id": "R2", "title": "零件提交保证书", "body": {"kind": "engine", "rules": [], "customers": ["理想"], "preset_key": "L17"}}
+        warrant["match"]["rule"] = {"id": "R2", "title": "零件提交保证书", "body": {"kind": "engine", "rules": [], "customers": ["理想"], "preset_key": "L17", "suite_key": "理想:L17"}}
         files.extend((plan, warrant))
         bodies["plan"] = excel_bytes([["控制计划", "零件号 P-1"]], "Sheet")
         with pymupdf.open() as document:
@@ -1039,7 +1039,7 @@ def test_precheck_reports_readiness_and_supports_preview_and_download(width, mod
             bodies["psw"] = document.tobytes()
     if mode == "mismatch":
         msl = item("msl", "分供清单.xlsx", "matched", "T04")
-        msl["match"]["rule"] = {"id": "R-U04", "title": "装配件材料及分供方清单", "body": {"kind": "engine", "rules": [], "customers": ["UAES"], "preset_key": "U04"}}
+        msl["match"]["rule"] = {"id": "R-U04", "title": "装配件材料及分供方清单", "body": {"kind": "engine", "rules": [], "customers": ["UAES"], "preset_key": "U04", "suite_key": "UAES:U04"}}
         msl["file"]["content_type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         drawing = item("drawing", "图纸.xlsx", "reference", "图纸")
         drawing["file"]["content_type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

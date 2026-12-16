@@ -5,7 +5,7 @@ import pymupdf
 import pytest
 from audit.checker_core import ProofChecker, ProofCheckResult
 from audit.checkers.li.L16 import checker as annual_checks
-from audit.fast_precheck import PrecheckInput, resolve_precheck_entry, run_zero_model_precheck
+from audit.fast_precheck import PrecheckInput, run_zero_model_precheck
 from openpyxl import Workbook
 
 
@@ -26,27 +26,6 @@ def fixture(customer, entry, name, kind, body, *, identity="target", role="targe
 
 def criteria(result):
     return {row["criterion_id"]: row for row in result["criteria"]}
-
-
-@pytest.mark.parametrize(
-    ("customer", "document_type", "body", "entry"),
-    [
-        ("UAES", "E07", None, "U13"),
-        ("UAES", "Control plan", {"preset_key": "L08", "customers": ["理想"]}, "U08"),
-        ("理想", "测量报告", None, "L01"),
-        ("蔚来", "全功能检验报告", None, "N01"),
-        ("蔚来", "T01a", None, "N01"),
-        ("蔚来", "特殊特性清单", None, "N04"),
-        ("蔚来", "T17", {"preset_key": "N17", "customers": ["蔚来"]}, None),
-        ("理想", "零部件设计验证报告", None, "L03"),
-        ("理想", "DV报告_PV报告_试验报告", None, "L03"),
-        ("理想", "APQP项目问题清单", None, "L15"),
-        ("理想", "T11", {"preset_key": "L11", "customers": ["理想"]}, "L11"),
-        (None, "T11", {"preset_key": "U08", "customers": ["UAES"]}, None),
-    ],
-)
-def test_routes_from_the_task_customer_and_uses_only_enabled_leaves(customer, document_type, body, entry):
-    assert resolve_precheck_entry(customer, document_type, body) == entry
 
 
 @pytest.mark.parametrize("value", ["/", None])
@@ -127,23 +106,18 @@ def test_model_and_subprocess_budget_defers_visual_and_legacy_originals(monkeypa
     assert checked["old"]["warnings"] == []
 
 
-def test_scan_and_long_pdf_are_deferred_while_image_format_clause_still_runs():
+def test_scans_are_deferred_while_image_format_clause_still_runs():
     with pymupdf.open() as pdf:
         pdf.new_page()
         scan = pdf.tobytes()
-        for _ in range(40):
-            pdf.new_page()
-        long = pdf.tobytes()
     png = b"\x89PNG\r\n\x1a\n"
     items = [
         fixture("UAES", "U17", "扫描件.pdf", "T17", scan, identity="scan"),
-        fixture("UAES", "U17", "长版.pdf", "T17", long, identity="long"),
         fixture("UAES", "U13", "../照片.png", "E07", png, identity="photo"),
     ]
-    out = run_zero_model_precheck(items, {"scan": scan, "long": long, "photo": png})
-    for identity in ("scan", "long"):
-        assert out[identity]["criteria"] and all(row["unread"] for row in out[identity]["criteria"])
-        assert out[identity]["warnings"] == []
+    out = run_zero_model_precheck(items, {"scan": scan, "photo": png})
+    assert out["scan"]["criteria"] and all(row["unread"] for row in out["scan"]["criteria"])
+    assert out["scan"]["warnings"] == []
     assert criteria(out["photo"])["PHOTO:1"]["result"] == "满足"
 
 

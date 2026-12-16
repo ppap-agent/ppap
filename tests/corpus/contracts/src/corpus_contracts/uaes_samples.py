@@ -110,7 +110,7 @@ def precheck_actual(precheck: dict[str, Any], metadata: dict[str, Any], file_ver
 def run_batch(batch: Batch, suites: dict[str, Any] | None = None, *, allow_partial_trial: bool = False) -> list[dict[str, Any]]:
     """按产品路径提交一批，返回报告行：每份提交文件一行识别；本批 ``files`` 每份一行预检、一行检查用时，每个条款一行审核结论。
 
-    ``suites`` 按目录叶子路径给出要运行的检查程序；不给时用人工真值所对应的冻结版本。
+    ``suites`` 按目录叶子路径给出要运行的检查程序。默认使用当前安装的程序，预检与正式审核使用同一匹配结果。
     识别未齐备时仅返回识别和预检。基准可显式试跑已匹配文件，结果只记为 ``checker_trial``。"""
     from agent.execution.audit_runtime import run_audit
     from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
@@ -120,6 +120,8 @@ def run_batch(batch: Batch, suites: dict[str, Any] | None = None, *, allow_parti
     from worker.intake.file_validation import validate_file
 
     rules = customer_rules("UAES")
+    suites = suites if suites is not None else suite_sources()
+    matched = {}
     submitted = [(path, False) for path in (*batch.others, *batch.files)] + [(path, True) for path in batch.references]
     rows: list[dict[str, Any]] = []
     blobs: dict[str, bytes] = {}
@@ -139,8 +141,11 @@ def run_batch(batch: Batch, suites: dict[str, Any] | None = None, *, allow_parti
                 "metadata": result.get("metadata") or {},
                 "document_type": result.get("document_type"),
                 "gaps": result.get("notices") or (["rule_matching_failed"] if state == "failed" else []),
-                "matched_rule_id": result.get("matched_rule_id"),
             }
+            if state == "matched":
+                suite = suites[f"uaes/{result['matched_rule_id']}"]
+                matched[identity] = suite
+                match["rule"] = {"body": {**json.loads(suite.files["rules.json"]), "suite_key": suite.suite_key}}
         row: dict[str, Any] = {
             "file": {"id": identity, "file_id": identity, "original_filename": path.name, "sha256": hashlib.sha256(data).hexdigest()},
             "selection": "selected",
@@ -178,13 +183,12 @@ def run_batch(batch: Batch, suites: dict[str, Any] | None = None, *, allow_parti
     if trial and not allow_partial_trial:
         return report
 
-    suites = suites if suites is not None else suite_sources()
     inputs: list[FrozenInput] = []
     targets: list[FrozenTarget] = []
     for row in rows:
         recognized: dict[str, Any] = row["match"] or {}
         identity = row["file"]["id"]
-        suite = suites.get(f"uaes/{recognized.get('matched_rule_id')}") if recognized.get("state") == "matched" else None
+        suite = matched.get(identity)
         if suite is not None:
             role, document_type = "target", suite.document_type
             body = json.loads(suite.files["rules.json"])

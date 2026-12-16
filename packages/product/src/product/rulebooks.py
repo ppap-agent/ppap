@@ -1,12 +1,7 @@
-"""Rulebook revisions shipped with the product, read only.
+"""Read an offline revision bundle and validate immutable revision data.
 
-A customer's rulebook lives under ``<template_root>/<customer>/rulebook/<version>/m<revision>/`` (see
-assets/uaes/AGENTS.md): ``rules/*.json`` holds one document type's clauses each. A version directory may carry the
-comparison table that leads into one of its revisions (``<from> 到 <version>-m<revision> 对照.md``), whose rows say per
-clause whether its meaning changed. A clause is named by its document type and number as the customer's rulebook has
-them (``CP:5`` in ``rules/CP.json``); every revision of a version has the same clause names, so a changed name means a
-new version (``problems`` checks this). Nothing here is customer specific, writes anything or says which revision audits
-use.
+See docs/rules.md for the import format. A comparison table can describe the changes from the previous
+revision. Within a version the clause names are stable. Audit rules come from the compiled presets.
 """
 
 from __future__ import annotations

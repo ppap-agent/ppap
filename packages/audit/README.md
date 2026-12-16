@@ -4,7 +4,7 @@
 
 ## 条文、登记处与叶子
 
-- **条文**只有一个来源：客户的规则主线（`assets/<客户>/rulebook/` 最高版本最高的 `m<N>`，有 `工作稿/条文/` 用它，否则用 `m<N>/条文/`；解析只在 `scripts/compile_preset_rules.py` 的 `rulebook_source`）。每条的 `id`、`category`、`rule_to_check`、`priority`、`type_of_rule` 都在条文文件里；`severity` 仅在有定级时填写。`python -m scripts.compile_preset_rules` 把它们编译进随包发布的 `src/audit/preset_rules.json`，CI 用 `--check` 防漂移。
+- **条文**只有一个来源：客户规则主线 `assets/<客户>/rulebook/HEAD/条文/`。每条的 `id`、`category`、`rule_to_check`、`priority`、`type_of_rule` 都在条文文件里；`severity` 仅在有定级时填写。`python -m scripts.compile_preset_rules` 把它们编译进随包发布的 `src/audit/preset_rules.json`，CI 用 `--check` 防漂移。
 - **登记处** [`src/audit/customer_leaves.py`](src/audit/customer_leaves.py)：每个客户有哪些叶子、每个叶子的文件类型代码、层级、标题、读哪个条文文件、关联哪些叶子（`related`），以及还没有程序的条款（`unchecked`）。
 - **叶子**统一只有单文件 `src/audit/checkers/<公司>/<叶子>/checker.py`。程序检查哪几条只由它自己通过 `@clause("<条款ID>", obligations=...)` 登记。加载时由登记处和编译产物合成 Suite 的 `rules.json`，再附上程序登记得出的 `checker_binding`（所有客户统一直接绑定 `Clause` 入口，禁止 `resources.py` 或工厂入口）。
 - 同步由加载器守住：程序不能登记条文里没有的条款号；条文里的每条要么有 `@clause` 程序，要么在登记处列为 `unchecked`（审核里显示暂未检查）。正式发布的主线另须通过 `Audit Type System Gate`，每条均须有绑定，不能用 `unchecked` 代替程序。改条文时同步核对程序是否仍适用；从仓库到实际生效须按[部署标准](../../docs/rules.md#部署标准)读回，不能用加载成功代替。
@@ -45,7 +45,7 @@
 - **同一行的判准与证据。** `RowDimensions` 逐格核对要求的维度名称或前缀。`RowRating` 从同一行的说明取齐分值，再核对最大值或最小值。理想检查有说明的行，蔚来还检查只填评分的行。
 - **关联工序。** `OperationCoverage` 在冻结的关联资料中核对工序号和名称。两边都有编号时编号必须相符。名称不能用编号代替。要求双向核对特殊特性时，按两张表各自的标记集合逐项找对应行。对侧未读全时，找不到对应行只能待核。
 - **逐行条款先验证应查哪些行。** `KeyedColumn` 声明行键、检查列、终止条件和豁免值。理想 L06 和蔚来 N10 的阶段列只提供表名与列名，框架从原件枚举合并区域中的每一行。控制图用 `EachCriterion` 声明必查对象。`DetailRows` 用表头定位和续行规则界定物理行，再按 `EachRow` 的条件和判准检查同行各列。`InspectionRows` 按原件的分区和数据列边界逐格取样。不可读的行键、条件或样本保留未决。只有条文允许且范围完整时，才能由空集证明通过。宿主从原件核对每个检查点、证据位置和结构性结论。PDF 转换结果按本轮原件和文件类型复用，并核验回指原件的位置。当任一明细行能触发表头要求时，`RowSummary` 把触发列、总体结论和后续措施绑定在同一份原件上。同行计算用 `RowCalculation` 声明结果列、操作数和精度策略。比值按声明的容差比较，乘积按条文规定的向下和向上取整值核对。只有明确允许百分号的列才换算百分数。同行起止日期用 `RowDateOrder` 指定两列及是否允许同日。两端都要读到有效日期，才能比较先后。理想 L17:1 和蔚来 N17:1 共用项目行选择器，整格匹配豁免值，项目名未读时保留缺口。明细表先识别重复表头、分段和数据行，再确认结束锚点或物理末行。结束锚点下方的同表表头继续扫描，表尾后的未读明细保留结构性缺口。条文声明的 `stop_after_empty` 仍生效，未读行不计为空行。选择器本身的适用条件仍需用冻结条文与反例检验。理想 L04:4 的注册回归覆盖合法零件号含 `PARTNO`、供应商名称含“备注：”和同一工作簿有第二张主表三种输入。三者都须检查对应行的“完成 PPAP”格。[条款与行选择](src/audit/checkers/li/L04/checker.py) · [回归样本](tests/test_li_proofs_shard_a.py)
-- **维护一条真实规则。** 理想 L06:1 的 [P 阶段条文](../../assets/li/rulebook/v0.0/m1/条文/L06.json) 接受原值 NA，数值须严格大于 1.33。[检查程序](src/audit/checkers/li/L06/checker.py) 为每个适用工序绑定结果格。[边界样本](tests/test_li_proofs_shard_a.py) 验证 1.50 通过、1.33 不符合、“待定”产生带原值的整改点、未读清保留缺口。客户更改要求时，按[规则 SOP](../../docs/rules.md) 发布新修订及其配套程序。
+- **维护一条真实规则。** 理想 L06:1 的 [P 阶段条文](../../assets/li/rulebook/HEAD/条文/L06.json) 接受原值 NA，数值须严格大于 1.33。[检查程序](src/audit/checkers/li/L06/checker.py) 为每个适用工序绑定结果格。[边界样本](tests/test_li_proofs_shard_a.py) 验证 1.50 通过、1.33 不符合、“待定”产生带原值的整改点、未读清保留缺口。客户更改要求时，按[规则 SOP](../../docs/rules.md) 发布新修订及其配套程序。
 - **同一字段在不同客户条款下可以有不同含义。** 保证书签字栏里只键入姓名时，理想 L17:5 接受该栏的签字内容，蔚来 N17:5 要求手写签名或签名图片。两条规则都单独核对章的位置。修改这条要求时，在客户程序里改保证书的条款配置，用同一份仅含键入姓名和公司章的原件分别验证两家结果。
 - **跨来源的相等由条款定义。** 文本标识保留原文差别。理想 L07:2 和蔚来 N02:2 用 `EqualsExpect(comparison="calendar_day")` 比较日历日，权威值取自变更履历，证明保留两端原件的日期写法。`RelationCriterion` 声明两端的角色、受审侧、比较方法和可选的基准侧 `authority_side`。条款义务按左端角色提供同一声明，用它的 `checkpoint` 绑定两端原值和位置。条款返回时，已执行的比较都要出现在证明树中。UAES `IR:4` 用 `quantity_ir` 比较同号气泡和报告中的完整尺寸与公差，`left_inline_label` 从图纸转写中取该气泡号的完整标注。蔚来 `N03:10` 取控制计划与特殊特性清单两端的完整字段，按条文忽略指定的书写差异，再判断一端是否包含另一端。同一特性出现多次时逐行比较。UAES `MSPEC:1` 分别比较材料牌号与执行标准。查到一项冲突时，其他已发现的冲突与未读项仍须各自交代。深度复核沿用普通审核冻结的操作数、比较方法和基准侧。
 - **核验的范围。** 字段与关系检查点让宿主独立核对已声明的谓词、来源和操作数。其余业务条件仍由冻结的 Python 条款求值，宿主核对证明结构、引文与原件证据。检查程序是否忠实表达了客户原文，须用能区分正确与错误判法的冻结样本验证。
@@ -102,7 +102,7 @@ print(result.status, result.suggestions, result.proof)
 
 ## 候选与转正
 
-- 候选叶子放在 `assets/<客户>/rulebook/<版本>/candidates/m<修订>/<公司>/<叶子>/checker.py`，和对应正式叶子同形，条文同样取规则主线。用 `corpus_contracts.candidate_run` 试跑，见 [检查程序试跑与参考](../../docs/rules.md#检查程序试跑与参考)。
+- 候选叶子放在 `.local/candidates/<公司>/<叶子>/checker.py`，和对应正式叶子同形，条文同样取规则主线。用 `corpus_contracts.candidate_run` 试跑，见 [检查程序试跑与参考](../../docs/rules.md#检查程序试跑与参考)。
 - 候选需要新增或修改共享库逻辑时，放在单独的模块里，不破坏正式叶子正在使用的函数。
 - 转正：把验证过的候选替换进对应客户正式目录并清理临时模块。仓库变更不是上线回执，部署以[仓库标准和读回](../../docs/rules.md#部署标准)为准。
 

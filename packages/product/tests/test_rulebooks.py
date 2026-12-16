@@ -5,8 +5,6 @@ from pathlib import Path
 
 from product.rulebooks import list_revisions, problems, read_revision
 
-ROOT = Path(__file__).resolve().parents[3] / "assets"
-
 
 def write(root: Path, customer: str, version: str, revision: str, rules: dict[str, list[tuple[str, str]]], table: str | None = None) -> None:
     for code, clauses in rules.items():
@@ -40,18 +38,6 @@ def test_unknown_customers_and_revisions_read_nothing(tmp_path):
     assert list_revisions(tmp_path, "nobody") == [] and list_revisions(tmp_path / "missing", "acme") == []
     for customer, version, revision in (("acme", "v1.0", 1), ("acme", "v9.0", 0), ("../acme", "v1.0", 0), ("acme", "../v1.0", 0)):
         assert read_revision(tmp_path, customer, version, revision) is None
-
-
-def test_every_shipped_rulebook_names_its_clauses_and_explains_each_change():
-    customers = [path.name for path in ROOT.iterdir() if (path / "rulebook").is_dir()]
-    assert customers
-    assert {customer: problems(ROOT, customer) for customer in customers} == {customer: [] for customer in customers}
-    for customer in customers:
-        for row in list_revisions(ROOT, customer):
-            clauses = [clause for document in read_revision(ROOT, customer, row["version"], row["revision"])["documents"] for clause in document["clauses"]]
-            assert len(clauses) == row["clause_count"] > 0
-            # A revision with a comparison table says for every clause how it changed.
-            assert row["changes"] is None or all(clause["change"] for clause in clauses)
 
 
 def test_a_name_off_its_file_repeated_or_changed_within_a_version_is_found(tmp_path):

@@ -1,4 +1,4 @@
-"""Run the auditor over a rulebook revision's benchmark and read its verdicts against the reference.
+"""Run the auditor over a benchmark and read its verdicts against the reference.
 
     eval.py run --revision m6 --batch NAME [--batch NAME ...] [--name RUN] [--repeat 3]
     eval.py run --corpus li --all
@@ -16,7 +16,7 @@ A run is one container named after it, so it can be left alone and steered from 
     eval.py resume RUN --concurrency 12     take it up again with more (or fewer) auditors at once
     eval.py finish RUN                      after it ended on its own: keep its log, write the report
 
-A revision's benchmark is audited against the clauses audits use, UAES's rule mainline; its reference judgments are a
+A UAES benchmark is audited against the rule mainline; its reference judgments are a
 model's, so the report shows differences, not accuracy.
 A corpus (``assets/corpus/<customer>-oracle.csv``) carries a person's judgments on that customer's samples.
 """
@@ -45,7 +45,7 @@ from dotenv import dotenv_values
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-RULEBOOK = ROOT / "assets" / "uaes" / "rulebook" / "v1.0"
+BENCHMARKS = ROOT / "assets/uaes/benchmarks"
 CORPUS = ROOT / "assets" / "corpus"
 PRICES = ROOT / "bench" / "deep-audit" / "prices.json"
 STATUS = {"PASS": "通过", "NG": "不通过", "NA": "不适用", "UNABLE": "待确认"}
@@ -62,12 +62,12 @@ def _main_checkout() -> Path:
 
 
 def _revision(revision: str) -> dict[str, Any]:
-    """A rulebook revision's benchmark (its batches of originals, a model's reference judgments) and the clauses to
+    """A benchmark (its batches of originals, a model's reference judgments) and the clauses to
     audit them by: the ones audits use, UAES's rule mainline (docs/rules.md「规则主线」). A clause is its whole text,
     the rule and its judging details (「判定细则」); nothing is given beside it."""
-    base = RULEBOOK / "candidates" / revision / "benchmark"
+    base = BENCHMARKS / revision
     if not (base / "expected-rows.jsonl").is_file():
-        sys.exit(f"修订 {revision} 没有基准")
+        sys.exit(f"基准 {revision} 缺少预期行清单")
     # The clause files audits are given: where the compiled presets say UAES's mainline is (scripts/compile_preset_rules.py).
     clauses = (ROOT / next(preset.source_path for preset in customer_presets() if preset.customer == "UAES")).parent
     rules = {}
@@ -84,7 +84,7 @@ def _revision(revision: str) -> dict[str, Any]:
         target = targets.setdefault((row["batch"], row["file"]), {"document_type": row["document_type"], "title": rule["title"], "rules": []})
         target["rules"].append({key: rule[key] for key in ("id", "category", "rule_to_check")})
     return {
-        "label": f"修订 {revision} 的基准，按规则主线（{clauses.relative_to(ROOT)}）",
+        "label": f"基准 {revision}，按规则主线（{clauses.relative_to(ROOT)}）",
         # Which wording the auditors were given: the mainline moves with every new fact, so a run names it.
         "clauses": hashlib.sha256(json.dumps(rules, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12],
         "human": False,
@@ -594,8 +594,8 @@ def status(args: argparse.Namespace) -> None:
 
 
 def _latest_revision() -> str | None:
-    """The newest rulebook revision that has a benchmark: what a new full run audits by default."""
-    found = [path.parents[1].name for path in (RULEBOOK / "candidates").glob("m*/benchmark/expected-rows.jsonl")]
+    """The latest benchmark with expected rows for a new full run."""
+    found = [path.parent.name for path in BENCHMARKS.glob("m*/expected-rows.jsonl")]
     numbered = [name for name in found if re.fullmatch(r"m\d+", name)]
     return max(numbered, key=lambda name: int(name[1:])) if numbered else None
 
@@ -611,7 +611,7 @@ def _what(meta: dict[str, Any], every: int | None) -> str:
         scope = f"{len(meta['batches'])} 个批次"
     else:
         scope = "全量"
-    words = [scope, f"修订 {meta['revision'][1:]}" if meta.get("revision") else f"{meta.get('corpus')} 人工判定"]
+    words = [scope, f"基准 {meta['revision']}" if meta.get("revision") else f"{meta.get('corpus')} 人工判定"]
     words += [
         said
         for said, on in (
@@ -981,7 +981,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     sub = commands.add_parser("run")
-    sub.add_argument("--revision", help="UAES 基准所在的修订，如 m6：对照它的参考判定；审的始终是规则主线")
+    sub.add_argument("--revision", help="UAES 评测基准编号，例如 m6。审核条文始终取规则主线。")
     sub.add_argument("--corpus", help="客户，如 li、nio：对照 assets/corpus 里它的人工判定表")
     sub.add_argument("--batch", action="append", default=[], help="批次名（基准的 batches.jsonl，或人工判定表的组合ID）；可重复")
     sub.add_argument("--only", action="append", default=[], help="只审这条条款（如 PCE:2）；可重复。同一文件的其他条款不审也不对照")

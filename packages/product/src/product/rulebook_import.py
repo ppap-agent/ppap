@@ -1,7 +1,7 @@
 """Operator command: bring a rulebook revision prepared offline into an enterprise.
 
-The customer's rulebook arrives offline. The platform splits it into clauses as a revision directory
-(``<customer>/rulebook/<version>/m<revision>/rules/<type>.json``, see assets/uaes/AGENTS.md). Then:
+The customer's rulebook arrives offline. The platform splits it into clauses in a temporary import directory
+(``<customer>/rulebook/<version>/m<revision>/rules/<type>.json``, see docs/rules.md). Then:
 
     python -m product.rulebook_import check  <revision dir> --original <customer's file>
     python -m product.rulebook_import bundle <revision dir> --original <customer's file> > revision.json

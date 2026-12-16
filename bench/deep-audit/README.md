@@ -4,8 +4,8 @@
 
 ## 跑什么、对照什么
 
-- **检查程序**：永远是已安装的 UAES 叶子（`packages/audit/src/audit/checkers/uaes`），不换候选、不用旧版本；是否和线上实际执行一致须另行读回。
-- **对照的修订**：每次运行必须用 `--revision` 指定，例如 `m6`。只用该修订的基准 `assets/uaes/rulebook/v1.0/candidates/<修订>/benchmark`（批次、原件、模型参考判定）；参考随规则主线的条文优化同步改判。修订没有基准就报错，不退回别的修订。
+- **审核依据**取镜像内编译自 [UAES 规则主线](../../assets/uaes/rulebook/HEAD/条文/) 的条文和[正式检查程序](../../packages/audit/src/audit/checkers/uaes/)。与线上版本是否一致须另行读回。
+- **评测基准**由 `--revision` 指定。例如 `--revision m6` 选择 [UAES 基准 m6](../../assets/uaes/benchmarks/m6/) 的批次、原件和模型参考判定。基准编号不参与审核规则选择。指定基准没有预期行清单时停止运行。
 - **参考判定**是带原件证据的独立模型参考；报告一致率和差异，不称准确率。
 
 ## 走的是哪条路径
@@ -62,4 +62,4 @@ uv run --no-sync python bench/deep-audit/deep_eval.py report bench/deep-audit/ru
 
 ## 比较两种做法
 
-每种做法是一个提交。分别在各自提交上对同一修订运行，再比较两份 `summary.md`。模型调用有随机性，比较前在同一提交上重复几次，看波动范围。结论写进对应的 Issue 或 PR，不在仓库里另建实验台账。
+每种做法是一个提交。分别在各自提交上对同一基准运行，再比较两份 `summary.md`。模型调用有随机性，比较前在同一提交上重复几次，看波动范围。结论写进对应的 Issue 或 PR，不在仓库里另建实验台账。

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BENCHMARK = ROOT / "assets/uaes/rulebook/v1.0/candidates/m4/benchmark"
+BENCHMARK = ROOT / "assets/uaes/benchmarks/m4"
 
 
 def _lines(name: str) -> list[dict]:
@@ -93,14 +93,14 @@ def test_partial_round_cannot_confirm_a_pass_even_when_the_review_reported_succe
     assert summary["batch_errors"][batch]["error"] == "批次文件识别受阻"
 
 
-def test_summary_names_the_run_and_the_revision_it_is_read_against(tmp_path):
+def test_summary_names_the_run_and_comparison_dataset(tmp_path):
     batch, _rows, ng = _ng_rows()
     meta = {"name": "trial", "revision": "m4", "commit": "abc"}
     _report(tmp_path, [*_receipts(batch), _finding(ng[0], "NG", "NG"), {"kind": "deep", "batch": batch, "seconds": 3, "targets": [], "requests": []}], meta)
     text = (tmp_path / "summary.md").read_text(encoding="utf-8")
-    assert "深度审核评估 trial" in text and "commit：abc" in text and "对照修订 m4 的基准" in text
+    assert "深度审核评估 trial" in text and "commit：abc" in text and "基准 m4" in text
 
 
-def test_a_revision_without_a_benchmark_is_refused(tmp_path):
+def test_a_dataset_without_expected_rows_is_refused(tmp_path):
     done = _report(tmp_path, [], {"revision": "m99"}, check=False)
-    assert done.returncode != 0 and "修订 m99 没有基准" in done.stderr
+    assert done.returncode != 0 and "基准 m99 缺少预期行清单" in done.stderr

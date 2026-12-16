@@ -5,7 +5,7 @@
     "source_type": "E01",
     "level": "L1",
     "title": "初始样品检验报告审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/IR.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/IR.json",
     "clauses": [
       {
         "id": "IR:1",
@@ -55,7 +55,7 @@
     "source_type": "E02",
     "level": "L1",
     "title": "测量比较报告审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/MCMP.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/MCMP.json",
     "clauses": [
       {
         "id": "MCMP:1",
@@ -75,7 +75,7 @@
     "source_type": "E04",
     "level": "L1",
     "title": "实验室资质证书审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/LAB.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/LAB.json",
     "clauses": [
       {
         "id": "LAB:1",
@@ -95,7 +95,7 @@
     "source_type": "T04",
     "level": "L1",
     "title": "材料产品及分供清单审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/MSL.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/MSL.json",
     "clauses": [
       {
         "id": "MSL:1",
@@ -145,7 +145,7 @@
     "source_type": "T07",
     "level": "L1",
     "title": "测量系统分析评价审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/MSA.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/MSA.json",
     "clauses": [
       {
         "id": "MSA:1",
@@ -215,7 +215,7 @@
     "source_type": "T08",
     "level": "L1",
     "title": "过程能力研究审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/PCE.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/PCE.json",
     "clauses": [
       {
         "id": "PCE:1",
@@ -285,7 +285,7 @@
     "source_type": "T10",
     "level": "L1",
     "title": "潜在过程失效模式及后果分析（PFMEA）审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/PFMEA.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/PFMEA.json",
     "clauses": [
       {
         "id": "PFMEA:1",
@@ -345,7 +345,7 @@
     "source_type": "T11",
     "level": "L1",
     "title": "控制计划（CP）审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/CP.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/CP.json",
     "clauses": [
       {
         "id": "CP:1",
@@ -485,7 +485,7 @@
     "source_type": "E03",
     "level": "L2",
     "title": "包装方案审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/PKG.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/PKG.json",
     "clauses": [
       {
         "id": "PKG:1",
@@ -505,7 +505,7 @@
     "source_type": "E05",
     "level": "L2",
     "title": "材料规范审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/MSPEC.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/MSPEC.json",
     "clauses": [
       {
         "id": "MSPEC:1",
@@ -525,7 +525,7 @@
     "source_type": "E06",
     "level": "L2",
     "title": "样品阶段履历审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/SSH.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/SSH.json",
     "clauses": [
       {
         "id": "SSH:1",
@@ -555,7 +555,7 @@
     "source_type": "T12",
     "level": "L2",
     "title": "特殊特性清单审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/SCL.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/SCL.json",
     "clauses": [
       {
         "id": "SCL:1",
@@ -595,7 +595,7 @@
     "source_type": "E07",
     "level": "L2",
     "title": "生产件样品照片审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/PHOTO.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/PHOTO.json",
     "clauses": [
       {
         "id": "PHOTO:1",
@@ -615,7 +615,7 @@
     "source_type": "E08",
     "level": "L2",
     "title": "订货规范审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/ORD.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/ORD.json",
     "clauses": [
       {
         "id": "ORD:1",
@@ -635,7 +635,7 @@
     "source_type": "E09",
     "level": "L2",
     "title": "试装单审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/TA.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/TA.json",
     "clauses": [
       {
         "id": "TA:1",
@@ -655,7 +655,7 @@
     "source_type": "T09",
     "level": "L2",
     "title": "过程流程图（PFD）审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/PFD.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/PFD.json",
     "clauses": [
       {
         "id": "PFD:1",
@@ -705,7 +705,7 @@
     "source_type": "T17",
     "level": "L2",
     "title": "零件提交保证书（PSW）审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/PSW.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/PSW.json",
     "clauses": [
       {
         "id": "PSW:1",
@@ -785,7 +785,7 @@
     "source_type": "E10",
     "level": "L2",
     "title": "零件追溯说明审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/TRACE.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/TRACE.json",
     "clauses": [
       {
         "id": "TRACE:1",
@@ -805,7 +805,7 @@
     "source_type": "E11",
     "level": "L2",
     "title": "顾客工程批准审核规则",
-    "source_path": "assets/uaes/rulebook/v1.0/m6/工作稿/条文/CEA.json",
+    "source_path": "assets/uaes/rulebook/HEAD/条文/CEA.json",
     "clauses": [
       {
         "id": "CEA:1",
@@ -825,7 +825,7 @@
     "source_type": "T01",
     "level": "L1",
     "title": "01 全功能检验报告",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L01.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L01.json",
     "clauses": [
       {
         "id": "L01:1",
@@ -915,7 +915,7 @@
     "source_type": "T02",
     "level": "L1",
     "title": "02 零部件设计验证计划和报告",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L02.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L02.json",
     "clauses": [
       {
         "id": "L02:1",
@@ -995,7 +995,7 @@
     "source_type": "T03",
     "level": "L1",
     "title": "02 零部件设计验证报告（DV报告_PV报告_试验报告）",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L03.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L03.json",
     "clauses": [
       {
         "id": "L03:1",
@@ -1065,7 +1065,7 @@
     "source_type": "T04",
     "level": "L1",
     "title": "03 材料产品及分供清单",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L04.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L04.json",
     "clauses": [
       {
         "id": "L04:1",
@@ -1115,7 +1115,7 @@
     "source_type": "T07",
     "level": "L1",
     "title": "06 测量系统分析评价",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L05.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L05.json",
     "clauses": [
       {
         "id": "L05:1",
@@ -1165,7 +1165,7 @@
     "source_type": "T08",
     "level": "L1",
     "title": "07 过程能力研究",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L06.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L06.json",
     "clauses": [
       {
         "id": "L06:1",
@@ -1205,7 +1205,7 @@
     "source_type": "T10",
     "level": "L1",
     "title": "09 潜在过程失效模式及后果分析",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L07.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L07.json",
     "clauses": [
       {
         "id": "L07:1",
@@ -1285,7 +1285,7 @@
     "source_type": "T11",
     "level": "L1",
     "title": "10 控制计划",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L08.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L08.json",
     "clauses": [
       {
         "id": "L08:1",
@@ -1355,7 +1355,7 @@
     "source_type": "T05",
     "level": "L2",
     "title": "04 检具验收报告",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L09.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L09.json",
     "clauses": [
       {
         "id": "L09:1",
@@ -1395,7 +1395,7 @@
     "source_type": "T06",
     "level": "L2",
     "title": "05 模具验收报告",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L10.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L10.json",
     "clauses": [
       {
         "id": "L10:1",
@@ -1465,7 +1465,7 @@
     "source_type": "T09",
     "level": "L2",
     "title": "08 过程流程图",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L11.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L11.json",
     "clauses": [
       {
         "id": "L11:1",
@@ -1535,7 +1535,7 @@
     "source_type": "T12",
     "level": "L2",
     "title": "11 过程特殊特性清单",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L12.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L12.json",
     "clauses": [
       {
         "id": "L12:1",
@@ -1575,7 +1575,7 @@
     "source_type": "T13",
     "level": "L2",
     "title": "12 设备清单",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L13.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L13.json",
     "clauses": [
       {
         "id": "L13:1",
@@ -1605,7 +1605,7 @@
     "source_type": "T14",
     "level": "L2",
     "title": "13 生产系统产能评估报告",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L14.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L14.json",
     "clauses": [
       {
         "id": "L14:1",
@@ -1675,7 +1675,7 @@
     "source_type": "T15",
     "level": "L2",
     "title": "14 APQP项目问题清单",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L15.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L15.json",
     "clauses": [
       {
         "id": "L15:1",
@@ -1725,7 +1725,7 @@
     "source_type": "T16",
     "level": "L2",
     "title": "15 零部件年度试验要求",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L16.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L16.json",
     "clauses": [
       {
         "id": "L16:1",
@@ -1795,7 +1795,7 @@
     "source_type": "T17",
     "level": "L2",
     "title": "16 零件提交保证书",
-    "source_path": "assets/li/rulebook/v0.0/m1/条文/L17.json",
+    "source_path": "assets/li/rulebook/HEAD/条文/L17.json",
     "clauses": [
       {
         "id": "L17:1",
@@ -1905,7 +1905,7 @@
     "source_type": "T01a",
     "level": "L1",
     "title": "1-2规则-测量报告",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N01.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N01.json",
     "clauses": [
       {
         "id": "N01:1",
@@ -2025,7 +2025,7 @@
     "source_type": "T10",
     "level": "L1",
     "title": "9规则-潜在过程失效模式及后果分析（PFMEA）",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N02.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N02.json",
     "clauses": [
       {
         "id": "N02:1",
@@ -2105,7 +2105,7 @@
     "source_type": "T11",
     "level": "L1",
     "title": "10规则-控制计划",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N03.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N03.json",
     "clauses": [
       {
         "id": "N03:1",
@@ -2215,7 +2215,7 @@
     "source_type": "T12",
     "level": "L2",
     "title": "11规则-特殊特性清单",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N04.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N04.json",
     "clauses": [
       {
         "id": "N04:1",
@@ -2245,7 +2245,7 @@
     "source_type": "T09",
     "level": "L2",
     "title": "8规则-过程流程图",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N05.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N05.json",
     "clauses": [
       {
         "id": "N05:1",
@@ -2345,7 +2345,7 @@
     "source_type": "T02",
     "level": "L1",
     "title": "02规则-零部件设计验证计划和报告",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N06.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N06.json",
     "clauses": [
       {
         "id": "N06:1",
@@ -2418,7 +2418,7 @@
     "source_type": "T03",
     "level": "L1",
     "title": "02规则-零部件设计验证报告（DV报告_PV报告_试验报告）",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N07.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N07.json",
     "clauses": [
       {
         "id": "N07:1",
@@ -2482,7 +2482,7 @@
     "source_type": "T04",
     "level": "L1",
     "title": "03规则-材料产品及分供清单",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N08.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N08.json",
     "clauses": [
       {
         "id": "N08:1",
@@ -2528,7 +2528,7 @@
     "source_type": "T07",
     "level": "L1",
     "title": "06规则-测量系统分析评价",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N09.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N09.json",
     "clauses": [
       {
         "id": "N09:1",
@@ -2574,7 +2574,7 @@
     "source_type": "T08",
     "level": "L1",
     "title": "07规则-过程能力研究",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N10.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N10.json",
     "clauses": [
       {
         "id": "N10:1",
@@ -2611,7 +2611,7 @@
     "source_type": "T05",
     "level": "L2",
     "title": "04规则-检具验收报告",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N11.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N11.json",
     "clauses": [
       {
         "id": "N11:1",
@@ -2648,7 +2648,7 @@
     "source_type": "T06",
     "level": "L2",
     "title": "05规则-模具验收报告",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N12.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N12.json",
     "clauses": [
       {
         "id": "N12:1",
@@ -2712,7 +2712,7 @@
     "source_type": "T13",
     "level": "L2",
     "title": "12规则-设备清单",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N13.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N13.json",
     "clauses": [
       {
         "id": "N13:1",
@@ -2740,7 +2740,7 @@
     "source_type": "T14",
     "level": "L2",
     "title": "13规则-生产系统产能评估报告",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N14.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N14.json",
     "clauses": [
       {
         "id": "N14:1",
@@ -2804,7 +2804,7 @@
     "source_type": "T15",
     "level": "L2",
     "title": "14规则-APQP项目问题清单",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N15.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N15.json",
     "clauses": [
       {
         "id": "N15:1",
@@ -2850,7 +2850,7 @@
     "source_type": "T16",
     "level": "L2",
     "title": "15规则-零部件年度试验要求",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N16.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N16.json",
     "clauses": [
       {
         "id": "N16:1",
@@ -2914,7 +2914,7 @@
     "source_type": "T17",
     "level": "L2",
     "title": "16规则-零件提交保证书",
-    "source_path": "assets/nio/rulebook/v0.0/m1/条文/N17.json",
+    "source_path": "assets/nio/rulebook/HEAD/条文/N17.json",
     "clauses": [
       {
         "id": "N17:1",

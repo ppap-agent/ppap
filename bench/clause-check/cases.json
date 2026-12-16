@@ -11,7 +11,7 @@
   "cases": [
     {
       "id": "L05:1",
-      "rules": "assets/li/rulebook/v0.0/m1/条文/L05.json",
+      "rules": "assets/li/rulebook/HEAD/条文/L05.json",
       "files": [],
       "reference": [
         "同一个任务项标签出现多次时读哪一个",

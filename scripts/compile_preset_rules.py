@@ -1,10 +1,7 @@
 """Compile the customer rule presets shipped with the audit package (packages/audit/src/audit/preset_rules.json).
 
-Clause text, category, priority, rule type and severity have one source: each customer's rule mainline,
-``assets/<customer>/rulebook/<version>/m<N>/工作稿/条文/`` of its highest version and revision, or that revision's
-``条文/`` when it has no working draft (``rulebook_source``, the only place this is decided). Which leaves a customer
-has and what each one is comes from the register ``audit.customer_leaves``. Each leaf reads one clause file
-(``<clauses>.json``), and every clause file of the source belongs to a leaf.
+Each customer's rulebook/HEAD/条文 is the only source for clause text and metadata.
+The register audit.customer_leaves maps each checker to one clause file.
 This neither generates Checker code nor claims that a clause is implemented: the leaf's own ``@clause`` (or factory
 ``methods``) does, and the loader requires each source clause to be bound or registered as unchecked.
 CI runs --check in the Repository job; it exits nonzero when preset_rules.json drifts from its sources.
@@ -14,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from pathlib import Path
 
 from audit.customer_leaves import LEAVES
@@ -23,26 +19,6 @@ from audit.standard_suites import customer_directory
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets"
 OUTPUT = ROOT / "packages/audit/src/audit/preset_rules.json"
-_VERSION = re.compile(r"v(\d+)\.(\d+)")
-_REVISION = re.compile(r"m(\d+)")
-
-
-def rulebook_source(customer: str, assets: Path = ASSETS) -> Path:
-    """The clause directory a customer's audits use: the highest ``m<N>`` of its highest version, its working draft
-    ``工作稿/条文/`` when there is one, otherwise its ``条文/``."""
-    rulebook = assets / customer_directory(customer) / "rulebook"
-    versions = [path for path in rulebook.iterdir() if path.is_dir() and _VERSION.fullmatch(path.name)] if rulebook.is_dir() else []
-    if not versions:
-        raise ValueError(f"No rulebook version: {rulebook.relative_to(assets.parent)}")
-    version = max(versions, key=lambda path: tuple(int(part) for part in _VERSION.fullmatch(path.name).groups()))  # type: ignore[union-attr]
-    revisions = [path for path in version.iterdir() if path.is_dir() and _REVISION.fullmatch(path.name)]
-    if not revisions:
-        raise ValueError(f"No revision: {version.relative_to(assets.parent)}")
-    revision = max(revisions, key=lambda path: int(_REVISION.fullmatch(path.name).group(1)))  # type: ignore[union-attr]
-    for directory in (revision / "工作稿" / "条文", revision / "条文"):
-        if directory.is_dir():
-            return directory
-    raise ValueError(f"No clause directory: {revision.relative_to(assets.parent)}")
 
 
 def source_clauses(path: Path, stem: str) -> list[dict]:
@@ -74,7 +50,7 @@ def source_clauses(path: Path, stem: str) -> list[dict]:
 def compile_presets() -> str:
     result = []
     for customer, leaves in LEAVES.items():
-        directory = rulebook_source(customer)
+        directory = ASSETS / customer_directory(customer) / "rulebook" / "HEAD" / "条文"
         used = set()
         for leaf in leaves:
             path = directory / f"{leaf.clauses}.json"

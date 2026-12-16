@@ -27,7 +27,7 @@ def row(version_id):
         "match": {
             "state": "matched",
             "document_type": "控制计划",
-            "rule": {"id": "rule-1", "body": {"customers": ["理想"]}},
+            "rule": {"id": "rule-1", "body": {"customers": ["理想"], "preset_key": "L08", "suite_key": "理想:L08"}},
             "metadata": {"customer": "LI", "part_number": "P1", "part": "壳体"},
         },
     }
@@ -48,7 +48,7 @@ def test_precheck_cache_follows_peer_role_and_bound_leaf_and_always_checks_acces
     task = {"customer_preference": "理想", "files": [target, peer]}
     precheck_snapshot.current_precheck(store, "alice", task)
     precheck_snapshot.current_precheck(store, "bob", task)
-    target["match"]["rule"]["body"]["preset_key"] = "L11"
+    target["match"]["rule"]["body"].update(preset_key="L11", suite_key="理想:L11")
     precheck_snapshot.current_precheck(store, "alice", task)
     peer["selection"] = "unselected"
     precheck_snapshot.current_precheck(store, "alice", task)

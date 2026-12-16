@@ -12,7 +12,8 @@ from corpus_contracts.benchmark_diff import BLOCKED, INCOMPLETE, NO_TARGET, READ
 from corpus_contracts.candidate_run import benchmark_batches
 from corpus_contracts.uaes_samples import Batch
 
-BENCHMARK = Path(__file__).resolve().parents[4] / "assets/uaes/rulebook/v1.0/candidates/m4/benchmark"
+ROOT = Path(__file__).resolve().parents[4]
+BENCHMARK = ROOT / "assets/uaes/benchmarks/m4"
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -51,10 +52,9 @@ def test_benchmark_batches_submit_every_file_by_its_submission_role_under_an_opa
     assert [name for name, _ in runs] == [json.loads(line)["batch"] for line in (BENCHMARK / "batches.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     for name, batch in runs:
         rows = [row for row in inventory if row["batch"] == name]
-        root = BENCHMARK.parents[6]
         # Every submitted file reports, a defect batch's carried-over files included; nothing is carried silently.
-        assert sorted(batch.files) == sorted(root / row["file"] for row in rows if row["submission_role"] == "submitted")
-        assert sorted(batch.references) == sorted(root / row["file"] for row in rows if row["submission_role"] == "reference")
+        assert sorted(batch.files) == sorted(ROOT / row["file"] for row in rows if row["submission_role"] == "submitted")
+        assert sorted(batch.references) == sorted(ROOT / row["file"] for row in rows if row["submission_role"] == "reference")
         assert not batch.others
         # The directory-derived name, which carries part numbers, never becomes the run's name.
         assert batch.part.startswith("benchmark-") and name not in batch.id
@@ -161,7 +161,7 @@ def test_a_failed_comparison_file_does_not_turn_a_trial_into_an_accepted_supply_
 
         monkeypatch.setattr("agent.execution.audit_runtime.run_audit", run_trial)
         monkeypatch.setattr(candidate_run, "benchmark_batches", lambda _: [("submitted", batch)])
-        leaf = BENCHMARK.parents[6] / "packages/audit/src/audit/checkers/uaes/U08"
+        leaf = ROOT / "packages/audit/src/audit/checkers/uaes/U08"
         assert candidate_run.main([str(leaf), "--benchmark", str(tmp_path), "--json"]) == 0
         captured = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         assert {row["kind"] for row in captured} == {"recognition", "timing", "checker_trial"}

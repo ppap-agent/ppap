@@ -58,7 +58,6 @@ def test_catalog_lists_clean_names_and_only_present_files(tmp_path):
     approval = next(row for row in customers["uaes"]["templates"] if row["id"] == "uaes-sample-approval")
     size = len("模板:uaes-sample-approval".encode())
     # The part number and " (1)" copy suffix stay in the original only.
-    # The sample approval report is the U19 顾客工程批准 template (PPAP-00-A §4.4.1); its type is named by the register.
     expected = {"id": "uaes-sample-approval", "name": "样品认可报告", "document_type": "顾客工程批准", "extension": ".xls", "filename": "样品认可报告.xls", "byte_size": size}
     assert approval == {**expected, "type_code": "E11"}
     pgqp = next(row for row in customers["uaes"]["templates"] if row["id"] == "uaes-pgqp")

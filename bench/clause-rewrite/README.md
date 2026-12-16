@@ -14,10 +14,7 @@
 - `answers.json`：问卷导出快照，28 张卡片及全部答复（导出时间见文件；权威数据在产品库）；
 - `rulings.md`：产品负责人裁定原话，每节一个依据编号 `ruling:…`。
 
-另外两份输入不复制：
-
-- 底稿条款原文直接读 `assets/uaes/rulebook/v1.0/m0/rules/`；
-- 已删除的通用判定说明在运行时从 git 历史取出（见 `cases.json` 的 `notes_source`），按节拆成依据 `ref:…`。
+`cases.json` 的 `base` 固定了这次改写使用的 Git 提交和目录。底稿条款 `rules/*.json` 和 `通用判定说明.md` 均从该目录读取，说明按节拆成依据 `ref:…`。本地缺少对应 Git 对象时停止运行，不能用现行条文替代。
 
 ## 检查
 

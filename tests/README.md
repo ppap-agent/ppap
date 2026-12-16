@@ -96,7 +96,7 @@ uv run --no-sync pytest tests/integration/product
 
 `assets/corpus/` 保存样本索引、组合、固定回归标签和对应规则含义：
 
-- 原件放在各公司目录 `assets/<公司>/samples/…`（`uaes`、`li`、`nio`），保留原测试分组，用提交时的文件名；每家客户的语料各占一组表，数据集名就是公司目录名，也是表名前缀。每家公司下另有 `rules`（客户规则原文）、`templates`（空白模板）和必要时的 `history`；UAES 的预检规则在 `uaes/prechecks`。
+- 原件放在各公司目录 `assets/<公司>/samples/…`（`uaes`、`li`、`nio`），保留原测试分组和提交时的文件名。数据集名就是公司目录名，也是表名前缀。`templates` 保存空白模板。审核条文只从 `rulebook/HEAD/条文/` 编译。预检和正式审核的条款来源见[规则 SOP](../docs/rules.md#部署标准)。
 - 各家客户的材料分开存放，不混在一张表里；每家一组三个文件，表内只能出现本家数据集。目前只有 `li` 和 `nio` 有这组表；UAES 按各修订的独立模型参考做差异分析（见 [assets/uaes/AGENTS.md](../assets/uaes/AGENTS.md)）。
 - `<客户>-cases.csv`：一次提交包含的文件。列为数据集、组合ID、文件ID、原件、提交文件名、角色、Suite版本、Checker组、Binding。Suite版本是检查程序目录路径，例如 `li/L08` 或 `uaes/U05`；必须恰好对应一个 Suite 来源，没有 latest 或回退。Checker组是 Suite key，Binding 是显式条款 ID 集合。原 PDF、Excel、DOCX 使用同一来源的 Suite；完整内容摘要在构建执行快照时计算，仍写入不可变 Suite revision、程序和输入身份。缺失、歧义、组别或 Binding 不一致在加载完整表时失败。表驱动 runner 调用正式 guest 的 `run_audit` 函数，进程/授权/Worker 路径由 Runtime 集成测试覆盖。
 - `<客户>-oracle.csv`：历史人工标注，用作固定回归期望，不是现实正确性的权威。为兼容现有格式，列为数据集、组合ID、文件ID、条款ID、人工真值、条款说明、人工判定依据、判定人、判定日期、已知差距。

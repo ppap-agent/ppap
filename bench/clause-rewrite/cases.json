@@ -1,8 +1,7 @@
 {
   "note": "UAES v1.0 修订 0 → 修订 3 的改写检查项。来自 2026-11-23 产品负责人在人工改写过程中逐条指出的错误；它们是已知会犯的错，不是全部标准。checks 由脚本按字面判；judge 交给看不到来源的评判会话，对照依据原文判。",
-  "base": "assets/uaes/rulebook/v1.0/m0/rules",
+  "base": "056d46ad80aa2030ed88c37d3a34fbe82cb7283e:assets/uaes/rulebook/v1.0/m0",
   "inputs": "bench/clause-rewrite/inputs/uaes-v1.0-m0",
-  "notes_source": "da1282a3^:assets/uaes/rulebook/v1.0/m0/通用判定说明.md",
   "checks": [
     {"id": "P1", "clause": "*", "type": "absent", "text": "通用判定说明", "why": "通用判定说明已删除，条文不得再引用它"},
     {"id": "P2", "clause": "*", "type": "absent", "text": "编译侧", "why": "来历字眼应删"},

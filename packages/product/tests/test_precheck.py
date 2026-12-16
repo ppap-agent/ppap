@@ -1,7 +1,7 @@
 from product.precheck import precheck_task
 
 
-def file(id_, name, *, validation="valid", reasons=(), state="matched", gaps=(), doc_type="控制计划", part_number="P1", part="壳体", selection="selected", **extra):
+def file(id_, name, *, validation="valid", reasons=(), state="matched", gaps=(), doc_type="控制计划", entry="U08", part_number="P1", part="壳体", selection="selected", **extra):
     return {
         "file": {"id": id_, "original_filename": name},
         "selection": selection,
@@ -11,7 +11,7 @@ def file(id_, name, *, validation="valid", reasons=(), state="matched", gaps=(),
             "gaps": list(gaps),
             "document_type": doc_type,
             "metadata": {"customer": "UAES", "part_number": part_number, "part": part},
-            "rule": {"id": "r", "title": "规则", "body": {"customers": ["UAES"]}},
+            "rule": {"id": "r", "title": "规则", "body": {"customers": ["UAES"], "preset_key": entry, "suite_key": f"UAES:{entry}"}} if state == "matched" else None,
         },
         **extra,
     }
@@ -21,11 +21,11 @@ def test_each_file_gets_one_level_and_blocks_fail_the_batch():
     task = {
         "customer_preference": "UAES",
         "files": [
-            file("ok", "PSW.xlsx", doc_type="零件提交保证书"),
+            file("ok", "PSW.xlsx", doc_type="零件提交保证书", entry="U17"),
             file("locked", "加密.xlsx", validation="invalid", reasons=["文件加密或异常，无法识别"], state=None),
             file("who", "未知.pdf", state="unmatched", gaps=["matching_document_type_required"], doc_type=None),
             file("norule", "8D.pdf", state="unmatched", gaps=["matching_document_type_rules_missing"]),
-            file("scan", "流程图.pdf", doc_type="过程流程图", gaps=["empty_document_text", "metadata_blank_part_number"], part_number=""),
+            file("scan", "流程图.pdf", doc_type="过程流程图", entry="U16", gaps=["empty_document_text", "metadata_blank_part_number"], part_number=""),
             file("ref", "图纸.pdf", state="reference", reference_only=True),
             file("off", "旧.xlsx", selection="removed"),
         ],
@@ -187,10 +187,9 @@ def test_unknown_type_and_classifier_failure_never_assign_a_material_defect():
 
 def test_rules_are_found_by_the_task_customer_and_the_customer_a_file_writes_is_only_shown():
     """裁定 R-12: GEELY / 吉利 / UEAS written in a file never route rules; the task's chosen customer does."""
-    rows = [file("cp", "控制计划-776.xlsx"), file("pfd", "流程图776.xlsx", doc_type="过程流程图")]
+    rows = [file("cp", "控制计划-776.xlsx"), file("pfd", "流程图776.xlsx", doc_type="过程流程图", entry="U16")]
     for row, written in zip(rows, ("GEELY", None)):
         row["match"]["metadata"]["customer"] = written
-        row["match"]["rule"]["body"] = {}
     result = precheck_task({"customer_preference": "UAES", "files": rows})
     assert "S02" not in [item["code"] for item in result["statuses"]]
     assert {row["file_version_id"]: (row["entry_key"], row["customer"]) for row in result["files"]} == {"cp": ("U08", "GEELY"), "pfd": ("U16", None)}

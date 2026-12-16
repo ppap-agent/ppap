@@ -12,7 +12,7 @@ from threading import Lock
 from typing import Any, Callable, Mapping
 
 import pymupdf
-from audit.fast_precheck import IMAGE_SUFFIXES, PrecheckInput, TargetFastPrecheck, precheck_type_code, resolve_precheck_entry, run_zero_model_precheck
+from audit.fast_precheck import IMAGE_SUFFIXES, PrecheckInput, TargetFastPrecheck, precheck_type_code, run_zero_model_precheck
 from documents.excel import ExcelLoader
 from documents.files.text_rows import page_scanned
 
@@ -65,7 +65,7 @@ def _finding(code: str, level: str, file: dict, problem: str, evidence: str, act
 
 
 def customer_types(customer: str | None) -> frozenset[str] | None:
-    """M: the registered customer's type set; None when the customer is not registered or has no M configured."""
+    """Registered file types for explaining unmatched files."""
     from product.customers import by_key
 
     registered = by_key(customer)
@@ -90,7 +90,12 @@ def duplicate_target_groups(selected: list[dict]) -> list[list[dict]]:
 
 
 def _entry(customer: str | None, match: Mapping[str, Any]) -> str | None:
-    return resolve_precheck_entry(customer, match.get("document_type"), (match.get("rule") or {}).get("body"))
+    """Use the task's bound checker. A document type alone cannot select a program."""
+    body = (match.get("rule") or {}).get("body") or {}
+    entry = body.get("preset_key")
+    if not customer or body.get("customers") != [customer] or not isinstance(entry, str) or not entry:
+        return None
+    return entry if body.get("suite_key") == f"{customer}:{entry}" else None
 
 
 _CONTENT_CACHE: OrderedDict[tuple[date, tuple[PrecheckInput, ...]], dict[str, TargetFastPrecheck]] = OrderedDict()
@@ -294,7 +299,7 @@ def precheck_task(task: dict[str, Any], content: Mapping[str, TargetFastPrecheck
             continue
         entries[fid] = entry = _entry(customer, match)
         if entry is None:
-            note = "该文件类型不在本客户的预检范围内。" if outside else "该客户与文件类型暂无可运行的预检条款。"
+            note = "该文件类型不在本客户的审核范围内。" if outside else "此文件未绑定可执行的审核规则，未检查条款。"
             statuses.append({"code": "S01" if outside else "S02", "scope": "content", "file_version_id": fid, "filename": name, "note": note})
         elif result := contents.get(fid):
             statuses.extend(result["statuses"])

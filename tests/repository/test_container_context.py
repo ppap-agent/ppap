@@ -27,7 +27,6 @@ def test_production_context_keeps_runtime_files_and_excludes_research():
             "assets/li/templates/APQP-过程流程图.xlsx",
             "assets/nio/templates/10 控制计划.xlsx",
             "assets/uaes/templates/零件追溯检查单-模板 20250609.xlsx",
-            "assets/uaes/rulebook/v1.0/m0/rules/CP.json",
             ".agents/skills/audit-context/clause-check/scripts/check.py",
         ]
         excluded = [
@@ -36,9 +35,7 @@ def test_production_context_keeps_runtime_files_and_excludes_research():
             "apps/api/tests/test_api.py",
             "apps/web/tests/test_web.ts",
             ".env",
-            "assets/li/rules/08 过程流程图.docx",
             "assets/corpus/oracle.json",
-            "assets/uaes/prechecks/rule.json",
         ]
         for name in kept + excluded:
             path = context / name

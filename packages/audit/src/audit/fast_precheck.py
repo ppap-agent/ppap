@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
 from typing import Any, Literal, TypedDict, TypeVar
 
 import pymupdf
@@ -29,7 +28,6 @@ from audit import standard_suites
 from audit.checker_core import FrozenInput, FrozenTarget, RuleBinding, _ProofTextReader, checker_digest, proof_text_reader, validate_results
 from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
-from audit.customer_leaves import LEAVES
 from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.rule_engine.contracts import Decision
 from audit.engine.runtime import bind_runtime
@@ -40,7 +38,6 @@ from audit.standard_suites import StandardSuite
 from audit.tools.scan_transcription import Manifest
 
 IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp", ".heic"})
-_ACTIVE_COUNTS = {"UAES": 19, "理想": 17, "蔚来": 5}
 _TYPE_CODE = re.compile(r"(?:T\d{2}a?|E\d{2}A?)")
 _TYPE_ALIASES = {
     "零部件设计验证报告": PpapDocumentType.DPVR,
@@ -48,10 +45,8 @@ _TYPE_ALIASES = {
 }
 _DEFERRED = "待正式审核"
 _NO_TEXT = "无文字层或图像原件需正式审核取证"
-_LONG_PDF = "扫描件或长版 PDF 将在正式审核中完整取证"
 _UNREADABLE = "原件暂不可读，需正式审核核实"
 _NEEDS_ENVIRONMENT = "需正式审核完整环境核实"
-_MAX_PDF_PAGES = 40
 
 
 @cache
@@ -84,19 +79,6 @@ def precheck_type_code(document_type: str | None, customer: str | None) -> str |
         return None
     own = codes.get((customer, kind)) if customer is not None else None
     return own or next((code for code, name in names.items() if len(code) == 3 and name == kind), None)
-
-
-def resolve_precheck_entry(customer: str | None, document_type: str | None, rule_body: Mapping[str, Any] | None = None) -> str | None:
-    if customer is None or customer not in _ACTIVE_COUNTS:
-        return None
-    leaves = LEAVES[customer][: _ACTIVE_COUNTS[customer]]
-    if isinstance(rule_body, Mapping) and rule_body.get("customers") == [customer]:
-        preset = rule_body.get("preset_key")
-        for leaf in leaves:
-            if leaf.entry == preset:
-                return leaf.entry
-    code = precheck_type_code(document_type, customer)
-    return next((leaf.entry for leaf in leaves if leaf.source_type == code), None)
 
 
 @dataclass(frozen=True)
@@ -146,8 +128,6 @@ class _ZeroModelRuntime:
                 with pymupdf.open(path) as pdf:
                     if pdf.needs_pass or not pdf.page_count:
                         return _UNREADABLE
-                    if pdf.page_count > _MAX_PDF_PAGES:
-                        return _LONG_PDF
                     return "" if any(page.get_text().strip() for page in pdf) else _NO_TEXT
             except (OSError, RuntimeError, ValueError):
                 return _UNREADABLE
@@ -168,8 +148,8 @@ class _ZeroModelRuntime:
 
     def convert_pdf_to_excel(self, file_ref: FileRef, *, enable_cache: bool = True, spec: Any = None, doc_type: object | None = None) -> ConversionArtifact:
         path = Path(file_ref.location).resolve()
-        if self.pdf_gap(path):
-            raise ReadAbort(Decision.UNABLE, _LONG_PDF)
+        if gap := self.pdf_gap(path):
+            raise ReadAbort(Decision.UNABLE, gap)
         spec_key = spec.model_dump_json() if hasattr(spec, "model_dump_json") else repr(spec)
 
         def convert() -> ConversionArtifact:
@@ -187,12 +167,11 @@ class _ZeroModelRuntime:
 
 
 def _target_suites(inputs: Sequence[PrecheckInput]) -> dict[str, StandardSuite]:
-    active = {(customer, leaf.entry) for customer, count in _ACTIVE_COUNTS.items() for leaf in LEAVES[customer][:count]}
-    targets = [item for item in inputs if item.role == "target" and (item.customer, item.entry_key) in active]
+    targets = {item.file_version_id: (item.customer, item.entry_key) for item in inputs if item.role == "target" and item.customer and item.entry_key}
     if not targets:
         return {}
     installed = {(suite.customer, suite.source_entry): suite for suite in standard_suites.predefined_directory_suites()}
-    return {item.file_version_id: installed[item.customer, item.entry_key] for item in targets if item.customer is not None and item.entry_key is not None}
+    return {fid: installed[key] for fid, key in targets.items()}
 
 
 def _suffix(filename: str) -> str:
@@ -371,7 +350,6 @@ def _execute(
     plans = {clause: check.criteria_at(group.audit_at, path.suffix) for clause, check in entrypoints.items()}
     results: list[AuditResultItem | dict] = []
     deferred: dict[str, str] = {}
-    deadline = monotonic() + 15
     for row in target.rules["rules"]:
         clause = row["id"]
         check = entrypoints.get(clause)
@@ -379,9 +357,6 @@ def _execute(
             continue
         if source_gap and (path.suffix == ".doc" or not isinstance(plans[clause], FileFormat)):
             deferred[clause] = source_gap
-            continue
-        if path.suffix == ".pdf" and monotonic() >= deadline:
-            deferred[clause] = "原生 PDF 预检时间已用完，需正式审核核实"
             continue
         try:
             result = check(original, group, category=row.get("category") or "规则审核", priority=row.get("priority") or "P0")

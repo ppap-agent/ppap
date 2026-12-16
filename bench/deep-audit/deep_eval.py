@@ -1,11 +1,10 @@
-"""Deep mode on a UAES rulebook revision's benchmark, with the installed checkers, through the production deep path.
+"""Deep mode on a UAES benchmark, with the installed checkers, through the production deep path.
 
     run     inside the deep image, as root (bench/deep-audit/run.sh starts it); JSON lines per batch
     report  anywhere; summarizes one run directory into summary.json and summary.md
 
 The checkers are always the installed leaves (packages/audit/src/audit/checkers/uaes), what customers run. The revision
-names only the benchmark they are read against (candidates/m<N>/benchmark: its batches, originals and model reference
-judgments, which follow the rule mainline); nothing falls back to another revision.
+names only the benchmark (assets/uaes/benchmarks/m<N>): its batches, originals and model reference judgments.
 
 Each benchmark batch is resubmitted from its originals and submission roles alone, through the product path
 (recognition, precheck) as a sample batch is; only the audit runs the way the Controller does: the bound local gateway,
@@ -31,15 +30,15 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-RULEBOOK = ROOT / "assets/uaes/rulebook/v1.0"
+BENCHMARKS = ROOT / "assets/uaes/benchmarks"
 PRICES = Path(__file__).with_name("prices.json")
 
 
 def benchmark_path(revision: str) -> Path:
-    """The revision's benchmark: its fixed comparison scope; a revision without one (such as m3's archived reference) cannot be benched."""
-    benchmark = RULEBOOK / "candidates" / revision / "benchmark"
+    """Only a dataset with a fixed list of expected rows can be evaluated."""
+    benchmark = BENCHMARKS / revision
     if not (benchmark / "expected-rows.jsonl").exists():
-        raise SystemExit(f"修订 {revision} 没有基准：{benchmark.relative_to(ROOT)}")
+        raise SystemExit(f"基准 {revision} 缺少预期行清单（{benchmark.relative_to(ROOT)}）")
     return benchmark
 
 
@@ -518,7 +517,7 @@ def render(summary: dict, meta: dict) -> str:
     lines += [f"- {key}：{value}" for key, value in meta.items() if key not in {"name", "clauses"}]
     lines += [
         "",
-        f"检查程序：已安装的 UAES 叶子。对照修订 {meta.get('revision', '?')} 的基准；参考判定是模型判定，不是人工真值，只看差异。",
+        f"使用已安装的 UAES 检查程序，对照基准 {meta.get('revision', '?')}。模型参考判定仅用于分析差异。",
     ]
     rows = summary["rows"] or 1
     check, review, batch = summary["check_seconds_per_file"], summary["review_seconds_per_file"], summary["seconds_per_batch"]
@@ -651,7 +650,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="execute benchmark batches inside the deep image")
-    run.add_argument("--revision", required=True, help="the rulebook revision whose benchmark is read against, e.g. m6")
+    run.add_argument("--revision", required=True, help="UAES benchmark ID, e.g. m6")
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--shard", default="0/1", help="k/n: run batches whose position modulo n is k")
     run.add_argument("--batch", action="append", default=[], help="only this benchmark batch (repeatable)")

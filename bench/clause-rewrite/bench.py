@@ -42,12 +42,24 @@ def cases() -> dict:
     return json.loads(CASES.read_text(encoding="utf-8"))
 
 
+def read_git(*args: str) -> str:
+    result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+    if result.returncode:
+        sys.exit(f"无法读取基准的历史输入 {args[-1]}。请检查本地 Git 对象。{result.stderr.strip()}")
+    return result.stdout
+
+
 def base_clauses() -> list[dict]:
     """The base revision's clauses, in file and rule order."""
+    source = cases()["base"] + "/rules"
     out = []
-    for path in sorted((ROOT / cases()["base"]).glob("*.json")):
-        for rule in json.loads(path.read_text(encoding="utf-8"))["rules"]:
+    for name in sorted(read_git("ls-tree", "--name-only", source).splitlines()):
+        if not name.endswith(".json"):
+            continue
+        for rule in json.loads(read_git("show", f"{source}/{name}"))["rules"]:
             out.append({"id": rule["id"], "text": rule["rule_to_check"]})
+    if not out:
+        sys.exit(f"基准底稿没有条款，检查 {source}")
     return out
 
 
@@ -59,8 +71,8 @@ def rulings() -> list[dict]:
 
 
 def notes() -> list[dict]:
-    """The deleted 通用判定说明, read from git history, one source per section."""
-    text = subprocess.run(["git", "show", cases()["notes_source"]], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    """The base revision's 通用判定说明, one source per section."""
+    text = read_git("show", cases()["base"] + "/通用判定说明.md")
     head, *sections = re.split(r"^### ", text, flags=re.M)
     out = [{"id": "ref:总则", "text": head.replace("## 通用判定说明", "").strip()}]
     for section in sections:
@@ -130,7 +142,7 @@ def read_only(folder: Path) -> None:
 
 def workspace(folder: Path) -> dict:
     """The shared layout: inputs/<组>/<序号>.md, inputs/cards, inputs/rulings, inputs/refs, AGENTS.md, draft/, out/."""
-    clauses = base_clauses()
+    clauses, references = base_clauses(), notes()
     known = {c["id"] for c in clauses}
     for clause in clauses:
         write(folder / "inputs" / clause_file(clause["id"]), f"# {clause['id']}\n\n{clause['text']}\n")
@@ -144,7 +156,7 @@ def workspace(folder: Path) -> dict:
     for ruling in rulings():
         write(folder / "inputs" / "rulings" / (ruling["id"].split(":", 1)[1] + ".md"), f"# {ruling['id']}\n\n{ruling['text']}\n")
         sources.append(ruling["id"])
-    for ref in notes():
+    for ref in references:
         write(folder / "inputs" / "refs" / (ref["id"].split(":", 1)[1] + ".md"), f"# {ref['id']}\n\n{ref['text']}\n")
         sources.append(ref["id"])
     shutil.copy(COMMAND / "workspace" / "AGENTS.md", folder / "AGENTS.md")

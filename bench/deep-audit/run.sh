@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run deep mode with the installed UAES checkers over a rulebook revision's benchmark, in the deep image built from HEAD.
+# Run deep mode with the installed UAES checkers over a chosen benchmark in the deep image built from HEAD.
 #
 #   bench/deep-audit/run.sh --revision m6 [--name NAME] [--jobs N] [--effort low|medium|high|xhigh] [--concurrency N] [--limits deep] [-- --batch NAME ...]
 #
-# --revision is required: the run is read against that revision's benchmark, whose reference follows the rule mainline.
+# --revision selects the benchmark. The image supplies the rules and checkers.
 #
 # Deep limits come from deploy/tke/current.yaml. Model settings come from the environment
 # or the repository-root .env. The models are the configured ones; only the
@@ -46,7 +46,7 @@ if [[ -n "$(git status --porcelain --untracked-files=no -- packages apps/api app
   exit 2
 fi
 # Fails when the revision has no benchmark; never falls back to another revision.
-[[ -f "assets/uaes/rulebook/v1.0/candidates/$REVISION/benchmark/expected-rows.jsonl" ]] || { echo "修订 $REVISION 没有基准" >&2; exit 2; }
+[[ -f "assets/uaes/benchmarks/$REVISION/expected-rows.jsonl" ]] || { echo "基准 $REVISION 缺少预期行清单" >&2; exit 2; }
 ENV_FILE=$(mktemp)
 trap 'rm -f "$ENV_FILE"' EXIT
 uv run --no-sync python - "$EFFORT" "$CONCURRENCY" >"$ENV_FILE" <<'PY'

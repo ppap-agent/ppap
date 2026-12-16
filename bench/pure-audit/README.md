@@ -2,7 +2,7 @@
 
 让 [auditor](../../packages/auditor/README.md) 只凭冻结条款和原件独立盲审，从结论、原件证据定位与下一步动作反推是否忠实履行条文本身，以及重复运行结论稳不稳、花多少时间和费用（评估原则见[审核细则](../../docs/audit.md#证据读取与评估)）。对照有两种来源：
 
-- `--revision m6`：UAES 规则库一个修订的基准批次，按审核用的条文审，也就是 UAES 的规则主线（最高修订的 `工作稿/条文`，没有工作稿时是它的 `条文/`，见 [docs/rules.md](../../docs/rules.md)「规则主线」；由 `scripts/compile_preset_rules.py` 的 `rulebook_source` 决定，评测按编译进 `preset_rules.json` 的来源位置去读）。参考判定是模型判定，按当时的条文判出，汇总只列差异，不算准确率。主线改过的条款，参考可能还没跟上：这些条款上的差异先对照最新修订的 `变更记录.jsonl` 看是不是条文变了。基准由 main 维护。
+- `--revision m6` 选择 [UAES 评测基准 m6](../../assets/uaes/benchmarks/m6/)。审核条文取 [UAES 规则主线](../../assets/uaes/rulebook/HEAD/条文/)，按编译产物 `preset_rules.json` 中的来源路径读取。基准编号只指定批次、原件和模型参考判定。主线更新后，参考判定可能仍沿用当时的条文。发现差异时先核对条文与原件，汇总只列差异，不计算准确率。
 - `--corpus li`、`--corpus nio`：`assets/corpus` 里该客户的人工判定表和已审条款。审核代理没有针对这两家调过，用来看换一家客户、不写任何程序时能做到什么程度。
 
 对照的另一边是 [deep-audit](../deep-audit/README.md)（检查程序先判、模型再订正）。
@@ -10,7 +10,7 @@
 ## 给它什么、不给什么
 
 - 给：条款原文（UAES 规则主线，或人工判定表旁的 `<客户>-reviewed-rules.json`）和批次的原件。条款原文之外不另给什么：判定细则就写在条文里。条文的摘要记在运行的 `meta.json`（`clauses`）；主线改过就不能接着跑同一次运行。
-- 两层各有来源（见 [docs/rules.md](../../docs/rules.md)「条文与判定细则」）：条文来自客户，判定细则来自客户答复或产品负责人同意的裁定；通用读法写在审核代理的固定要求 [AUDITOR.md](../../packages/auditor/src/auditor/agent/AUDITOR.md) 里，只放对所有客户的所有条款都成立的读法。看了这里的差异想补什么，只能补成要人裁定的问题；裁定后某一条专属的写进规则主线工作稿的判定细则，不把参考判定或运行结果直接写进条文或固定要求。
+- 两层各有来源（见 [docs/rules.md](../../docs/rules.md)「条文与判定细则」）：条文来自客户，判定细则来自客户答复或产品负责人同意的裁定；通用读法写在审核代理的固定要求 [AUDITOR.md](../../packages/auditor/src/auditor/agent/AUDITOR.md) 里，只放对所有客户的所有条款都成立的读法。看了这里的差异想补什么，只能补成要人裁定的问题；裁定后将单条专属要求写进规则主线的判定细则，不把参考判定或运行结果直接写进条文或固定要求。
 - 沿用别的运行的阅卷（`--reading-from`）时，那部分的时间和新增审核费用不混入本次运行的新发生汇总；复用阶段的视觉转写用量在 `summary.json` / `summary.md` 中以 `reused_vision_usage` 单独列出。
 - 不给：检查程序及其结论、表头线索、参考判定、人工判定、期望角色。
 - 文档类型取自基准，宿主仅用它选条款和展示结果，不把类型或角色提示交给模型。评测不计文件识别。
@@ -93,7 +93,7 @@ uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --all --name 
 
 ### 进度面板
 
-[mod/](mod/) 是一个 Claude Code mod：在会话旁自动显示正在跑的运行（几轮同时在跑时各占一行，点开看哪一轮），没有在跑的就显示最近的一次。每个批次下逐份文件、逐条条款显示状态，按本轮各类条款的实测用时估完成时间，带「继续」「审完手上的再停」「立即停止」按钮；规则主线在开跑后改过的运行会注明，暂停了也不能接着跑。还没有一次全量运行审的是当前主线时，面板提议开始新一轮（`--revision` 取有基准的最高修订、`--all`，并发沿用上次全量），点两下才开始。以前的运行折在底下。按钮只调用上面的命令；运行列表取自 `runs`，进度取自 `status --detail`，只读不写。关掉会话不影响运行。
+[mod/](mod/) 是一个 Claude Code mod：在会话旁自动显示正在跑的运行（几轮同时在跑时各占一行，点开看哪一轮），没有在跑的就显示最近的一次。每个批次下逐份文件、逐条条款显示状态，按本轮各类条款的实测用时估完成时间，带「继续」「审完手上的再停」「立即停止」按钮；规则主线在开跑后改过的运行会注明，暂停了也不能接着跑。还没有一次全量运行审的是当前主线时，面板提议开始新一轮（`--revision` 取有预期行清单的最高基准编号、`--all`，并发沿用上次全量），点两下才开始。以前的运行折在底下。按钮只调用上面的命令；运行列表取自 `runs`，进度取自 `status --detail`，只读不写。关掉会话不影响运行。
 
 ```bash
 claude --plugin-dir bench/pure-audit/mod
@@ -106,7 +106,7 @@ claude --plugin-dir bench/pure-audit/mod
 每次出汇总时，运行目录里另写一份 `candidate-run.jsonl`，格式与 `corpus_contracts.candidate_run --benchmark --json` 的输出相同。用仓库对齐检查程序的同一个工具读它，纯审核代理和检查程序就落在同样的八类里（一致、程序通过而参考不通过、参考待确认而程序给了结论等）：
 
 ```bash
-uv run --no-sync python -m corpus_contracts.benchmark_diff assets/uaes/rulebook/v1.0/candidates/m6/benchmark bench/pure-audit/runs/m6/candidate-run.jsonl --out bench/pure-audit/runs/m6/diff
+uv run --no-sync python -m corpus_contracts.benchmark_diff assets/uaes/benchmarks/m6 bench/pure-audit/runs/m6/candidate-run.jsonl --out bench/pure-audit/runs/m6/diff
 ```
 
 没审出结论的条款在这份文件里没有行，工具把它算作“没有输出”。纯审核代理不做文件识别，文件类型和角色取自基准，所以工具里“文件识别”那张表对它没有意义。只跑了部分条款的运行（`--only`、`--rows`）也能读，但没跑的行会全部落在“没有输出”里，这张表只对全量运行有意义。
