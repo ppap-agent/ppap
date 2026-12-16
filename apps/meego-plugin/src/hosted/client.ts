@@ -2,6 +2,8 @@ import { protocol, type Action, type Input, type Output, type Presentation, type
 import { PpapError } from '../shared/ppap';
 
 let port: MessagePort;
+let downloads = false;
+export const supportsDownloads = () => downloads;
 let sequence = 0;
 const waiting = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void }>();
 const events = new EventTarget();
@@ -29,6 +31,7 @@ export function connect(render: (view: Presentation) => void) {
     if (message.origin !== 'https://projectplg.feishupkg.com' || message.source !== window.parent || message.data?.protocol !== protocol || !message.ports[0]) return;
     window.removeEventListener('message', receive);
     port = message.ports[0];
+    downloads = message.data.downloads === true;
     port.onmessage = ({ data }: MessageEvent<Reply>) => {
       if ('event' in data) return events.dispatchEvent(new Event(data.event));
       if ('dark' in data) return theme(data.dark);

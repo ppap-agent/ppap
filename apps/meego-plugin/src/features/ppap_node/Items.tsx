@@ -75,11 +75,11 @@ function ItemList({ groups, round, indexed }: { groups: ItemGroup[]; round: numb
 }
 
 type Details = Pick<Face, 'at' | 'revision' | 'summary' | 'behind' | 'onRefused'> & {
-  shown: View; children?: ReactNode;
+  shown: View; children?: ReactNode; files?: ReactNode;
 };
 type Read = 'reading' | 'failed' | { items: RoundItems; checksRevision: number };
 
-function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, children }: Details & { round?: string | null }) {
+function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, children, files }: Details & { round?: string | null }) {
   const [read, setRead] = useState<Read>('reading');
   const [retries, setRetries] = useState(0);
   const hasFixes = (summary.round?.supplier_items ?? 0) > 0;
@@ -132,6 +132,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
     <Head shown={shown} standard={summary.standard} behind={behind} targets={{ fixes: hasOpinions, checks: hasChecks }}>
       {children}
     </Head>
+    {files}
     {(round || !!outside?.length) && <div className="ppap-items-area" ref={area}
       style={refreshing ? { minHeight, alignContent: 'start' } : undefined}>
       {!!outside?.length && <section className="ppap-excluded" aria-label="未纳入审核的附件">

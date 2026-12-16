@@ -37,7 +37,7 @@ const errorText: Record<string, string> = {
   meego_unavailable: '暂时读不到飞书项目，请稍后再点。',
   work_item_context_changed: '当前工作项或账号已变更，请刷新后再发起审核。',
   meego_work_item_not_found: '找不到这个工作项，可能已被删除，或者你看不到它。',
-  report_unavailable: '尚未取得整包报告，请稍后重试。',
+  report_unavailable: '尚未取得报告，请稍后重试。',
   invalid_submission_request: '这次提交没有发出去，请刷新页面后再发起审核。',
 };
 

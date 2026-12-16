@@ -1,7 +1,7 @@
 import { Button } from '@douyinfe/semi-ui';
 import { useEffect, useId, useRef, useState } from 'react';
 import { toast } from '../../shared/feedback';
-import { request } from '../../hosted/client';
+import { request, supportsDownloads } from '../../hosted/client';
 import { evidenceUnavailable, explain, lostAccess, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, type Face } from './Frame';
 import { ReadButton } from './Reader';
@@ -114,22 +114,27 @@ export default function Submit({ at, fullScreen, revision, summary, behind, relo
     onClick={() => void (action.reload ? reload() : submit())}>{action.label}</Button>
     : refresh ? <Button type="tertiary" block={at === 'mobile'} onClick={() => void reload()}>{REFRESH}</Button> : null;
   const mobile = at === 'mobile';
-  const current = shown.tag && summary.round && !summary.evidence_limited && !summary.checking_materials;
+  const current = shown.tag && !summary.evidence_limited && !summary.checking_materials ? summary.round : null;
+  const downloads = at === 'tab' && supportsDownloads();
+  const report = !behind && current ? { round: current, onRefused, reload, packageAvailable: summary.report_available } : null;
   const read = behind !== 'failed' && !mobile && current && shown.showItems && fullScreen
     && ((summary.pending ?? 0) > 0 || summary.round?.supplier_items !== 0);
+  const filesFirst = at === 'tab' && !!shown.ratings;
+  const files = behind !== 'failed' && !!summary.materials?.entries?.length &&
+    <SavedFiles key={summary.submission_basis} entries={summary.materials.entries} refreshing={!!behind}
+      completed={!!current} results={!behind && !!shown.ratings} download={downloads ? report : null} />;
   const command = button && <>
     {action && shown.charge && <span className="ppap-cost" id={chargeId}>{shown.charge}</span>}
     {button}
   </>;
   return <Frame at={at} action={mobile && command} refreshing={behind === 'changing'}>
-    <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={behind} onRefused={onRefused}>
-      {read && summary.round ? <ReadButton disabled={!!behind} key={'read/' + summary.round.id} round={summary.round.id} /> : null}
-      {!behind && current && summary.report_available && summary.round &&
-        <Report key={summary.round.id} round={summary.round}
-          onRefused={onRefused} reload={reload} />}
+    <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={behind} onRefused={onRefused}
+      files={filesFirst && files}>
+      {read && current && <ReadButton disabled={!!behind} key={'read/' + current.id} round={current.id} />}
+      {report?.packageAvailable && <Report key={report.round.id} {...report} />}
+      {downloads && report && summary.bundle_available && <Report key={'bundle/' + report.round.id} {...report} reportId="bundle" />}
       {!mobile && command}
     </AuditDetails>
-    {behind !== 'failed' && !!summary.materials?.entries?.length &&
-      <SavedFiles key={summary.submission_basis} entries={summary.materials.entries} refreshing={!!behind} />}
+    {!filesFirst && files}
   </Frame>;
 }

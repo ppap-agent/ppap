@@ -54,11 +54,14 @@ export async function call<T>(path: string, init: RequestOptions = {}): Promise<
   return (await response.json().catch(() => ({}))) as T;
 }
 
-export async function reportPdf(path: string, beforeWrite: () => Promise<void>): Promise<Blob> {
+export async function reportFile(path: string, beforeWrite: () => Promise<void>, archive: boolean) {
   const response = await send(path, { beforeWrite });
-  const pdf = await response.blob();
-  if (!pdf.size || !pdf.type.startsWith('application/pdf')) throw new PpapError('report_unavailable', 0);
-  return pdf;
+  const file = await response.blob();
+  const media = archive ? 'application/zip' : 'application/pdf';
+  if (!file.size || file.type.split(';')[0] !== media) throw new PpapError('report_unavailable', 0);
+  const encoded = response.headers.get('Content-Disposition')?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  const name = encoded ? decodeURIComponent(encoded) : '';
+  return { file, name };
 }
 
 export async function configure(space: string, change: import('../shared/channel').Configuration, check: () => Promise<void>) {

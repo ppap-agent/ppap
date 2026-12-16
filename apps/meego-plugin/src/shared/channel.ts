@@ -5,7 +5,7 @@ import type { RoundItems, Submission, Summary } from '../features/ppap_node/stat
 
 export const protocol = 'ppap.meego/1';
 export type Entry = 'control' | 'mobile' | 'tab' | 'reader' | 'configuration';
-export type Presentation = { entry: Entry; readerRound?: string; fullScreen: boolean; dark: boolean };
+export type Presentation = { entry: Entry; readerRound?: string; fullScreen: boolean; dark: boolean; downloads?: boolean };
 export type Configuration = {
   work_item_type_key?: string; scope?: Scope; operation: 'read' | 'save' | 'disable';
   expected_revision?: number; settings?: Settings; confirm_delivery?: true;
@@ -18,6 +18,7 @@ type Actions = {
   submit: [{ request_id: string; expected_basis: string }, Receipt];
   receipt: [string, Receipt];
   report: [string, void];
+  download: [{ round_id: string; report_id: string }, void];
   reader: [string, void];
   closeReader: [undefined, void];
   toast: [{ kind: 'success' | 'warning' | 'error'; text: string }, void];

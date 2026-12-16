@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from collections import Counter
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
@@ -1941,6 +1941,220 @@ def test_tab_keeps_every_saved_file_with_its_source_and_use_until_replacement(br
         expect(rows.first).to_contain_text(originals[0]["name"])
         expect(card.get_by_role("region", name="未纳入审核的附件")).to_contain_text("本次附加文件")
         assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+def file_reports(case):
+    source = {"field_name": "过程控制", "name": "控制计划.xlsx", "reference": False, "purpose": "控制计划", "max_points": 500}
+    reports = [
+        source
+        | {
+            "display_name": "控制计划.xlsx · 提交时栏内第 1 份",
+            "result": {"conclusion": "NG", "rating": "有条件通过", "ng": 2, "pending": 1},
+            "report_id": "82eece55-76f4-4d18-80f9-38671ef88885",
+        },
+        source
+        | {
+            "display_name": "控制计划.xlsx · 提交时栏内第 2 份",
+            "result": {"conclusion": "PASS", "rating": "通过", "ng": 0, "pending": 0},
+            "report_id": "180fcb3b-680e-4323-bf77-f8a3c22cd1d9",
+        },
+    ]
+    drawing = {"name": "图纸-A100.pdf", "field_name": "技术图纸", "reference": True, "max_points": 0}
+    case.summary.update(
+        materials={"count": 2, "references": 1, "entries": [*reports, drawing]},
+        audited_count=2,
+        reference_count=1,
+        pending=2,
+        customer_pending=1,
+        technical_pending=1,
+        file_counts={"passed": 1, "conditional": 1, "failed": 0, "pending": 0, "incomplete": 0},
+        report_available=True,
+        bundle_available=True,
+    )
+    case.items.update(checks_state="native", checks="请核对原件日期。")
+    return reports
+
+
+@pytest.mark.parametrize("entry,width,legacy", [("tab", 320, False), ("tab", 1200, False), ("tab", 800, True), ("control", 800, False)])
+def test_file_results_and_downloads_belong_to_the_displayed_version(browser, dist, entry, width, legacy):
+    page = host_page(browser, width)
+    try:
+        case = Host(page, dist)
+        if legacy:
+            # The original shell sent the same handshake without the downloads capability.
+            page.add_init_script("window.addEventListener('message', e => { if (e.data?.protocol && e.ports.length) delete e.data.downloads; });")
+        reports = file_reports(case)
+        documents = {row["report_id"]: (f"第{i}份.pdf", f"%PDF-1.6 original {i}".encode()) for i, row in enumerate(reports, 1)}
+        documents.update({"bundle": ("本轮报告集.zip", b"PK\x03\x04reports"), None: ("整包报告.pdf", b"%PDF-1.6 package")})
+
+        def respond(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            assert route.request.method == "GET" and query["round_id"] == ["round-2"]
+            report_id = query.get("report_id", [None])[0]
+            name, content = documents[report_id]
+            headers = CORS | {"Access-Control-Expose-Headers": "Content-Disposition", "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"}
+            route.fulfill(body=content, content_type="application/zip" if report_id == "bundle" else "application/pdf", headers=headers)
+
+        page.route("**/report?*", respond)
+        case.open(entry)
+        card = control(page)
+        summary = audit_summary(card)
+        for value in ("有条件通过 1 份", "待客户裁决 1 项", "技术原因未完成 1 项"):
+            expect(summary).to_contain_text(value)
+        files = card.get_by_role("region", name="已保存的资料")
+        expect(files).not_to_contain_text("用点上限")
+        rows = files.get_by_role("listitem")
+        for value in ("有条件通过", "NG", "不符合 2 条", "待审核 1 条"):
+            expect(rows.first).to_contain_text(value)
+        expect(rows.nth(1).get_by_text("通过", exact=True)).to_be_visible()
+        expect(rows.last).to_contain_text("仅比对")
+        expect(rows.last.get_by_role("button")).to_have_count(0)
+        summary.get_by_role("link", name=re.compile("需修改")).press("Enter")
+        expect(card.get_by_role("heading", name="整改意见")).to_be_focused()
+        archive = card.get_by_role("button", name=re.compile("ZIP"))
+        if legacy or entry != "tab":
+            expect(archive).to_have_count(0)
+            expect(files.get_by_role("button")).to_have_count(0)
+        else:
+            first = rows.filter(has_text=reports[0]["display_name"]).get_by_role("button", name=re.compile("PDF"))
+            first.focus()
+            case.summary["materials"]["entries"][:2] = reversed(reports)
+            with page.expect_response("**/summary"):
+                change_field(page, "field_trace")
+            expect(first).to_be_focused()
+            for row in reports:
+                button = rows.filter(has_text=row["display_name"]).get_by_role("button", name=re.compile("PDF"))
+                with page.expect_download() as downloaded:
+                    button.press("Enter")
+                name, content = documents[row["report_id"]]
+                assert downloaded.value.suggested_filename == name and downloaded.value.path().read_bytes() == content
+            with page.expect_download() as downloaded:
+                archive.click()
+            assert downloaded.value.suggested_filename.endswith(".zip") and downloaded.value.path().read_bytes() == documents["bundle"][1]
+        with page.expect_download() as downloaded:
+            card.get_by_role("button", name=re.compile("整包报告")).click()
+        assert downloaded.value.path().read_bytes() == documents[None][1]
+        case.fits()
+        case.summary["materials"]["changed"] = True
+        case.summary.update(block=None, can_submit=True)
+        change_field(page, "field_trace")
+        expect(submit_button(card)).to_be_visible()
+        expect(card.get_by_role("button", name=re.compile("下载"))).to_have_count(0)
+        expect(card).not_to_contain_text("有条件通过")
+        expect(files).not_to_contain_text("NG")
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_incomplete_round_keeps_partial_results_and_quote_but_no_reports(browser, dist):
+    page = host_page(browser, 375)
+    try:
+        case = Host(page, dist)
+        first, second = file_reports(case)
+        second.update(result={"conclusion": "审核未完成"})
+        case.summary.update(
+            round=completed_round(outcome="incomplete"),
+            audit_conclusion=None,
+            block=None,
+            can_submit=True,
+            audit_points=1000,
+            file_counts={"passed": 0, "conditional": 1, "failed": 0, "pending": 0, "incomplete": 1},
+        )
+        case.open("tab")
+        card = control(page)
+        expect(audit_summary(card)).to_contain_text("未审完")
+        expect(audit_summary(card)).to_contain_text("未取得完整结果 1 份")
+        expect(card.get_by_text(re.compile(r"最多.*1,?000\s*点"))).to_be_visible()
+        expect(submit_button(card)).to_be_enabled()
+        expect(card.get_by_role("button", name=re.compile("下载"))).to_have_count(0)
+        files = card.get_by_role("region", name="已保存的资料")
+        expect(files.get_by_role("listitem").filter(has_text=first["display_name"])).to_contain_text("有条件通过")
+        incomplete = files.get_by_role("listitem").filter(has_text=second["display_name"])
+        expect(incomplete).to_contain_text("审核未完成")
+        expect(incomplete).not_to_contain_text(re.compile("通过|不符合|NG"))
+        expect(incomplete).to_contain_text("500 点")
+        expect(items_box(card)).to_be_visible()
+        case.fits()
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_file_report_generation_and_loss_of_access(browser, dist):
+    page = host_page(browser, 820)
+    try:
+        page.clock.install()
+        case = Host(page, dist)
+        first, second = file_reports(case)
+        first_id = first.pop("report_id")
+        second.pop("report_id")
+        first.update(report_state="pending")
+        second.update(report_state="failed")
+        second["result"]["pending"] = 1
+        case.summary["file_counts"].update(passed=0, pending=1)
+        # A third, duplicate attachment has no separate result in the frozen round.
+        duplicate = {"name": first["name"], "field_name": first["field_name"], "display_name": "控制计划.xlsx · 提交时栏内第 3 份", "reference": False}
+        case.summary["materials"]["entries"].insert(2, duplicate)
+        case.summary["materials"]["count"] = 3
+        case.summary.update(report_pending=True, bundle_available=False)
+        case.open("tab")
+        card = control(page)
+        rows = card.get_by_role("region", name="已保存的资料").get_by_role("listitem")
+        expect(rows.first).to_contain_text("生成中")
+        expect(rows.nth(1)).to_contain_text("生成失败")
+        expect(rows.nth(1)).to_contain_text("计入待审核")
+        expect(audit_summary(card)).to_contain_text("待审核 1 份")
+        expect(rows.nth(2)).to_contain_text("未单列结果")
+        expect(rows.get_by_role("button")).to_have_count(0)
+        expect(card.get_by_role("button", name=re.compile("ZIP"))).to_have_count(0)
+        first.pop("report_state")
+        first.update(report_id=first_id)
+        second.update(report_state="unavailable")
+        case.summary.update(report_pending=False)
+        page.clock.run_for(10000)
+        expect(rows.nth(1)).to_contain_text("本轮无可下载的单件报告")
+        rows.nth(1).get_by_role("link", name=re.compile("整包")).press("Enter")
+        expect(card.get_by_role("button", name=re.compile("整包报告"))).to_be_focused()
+        case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == ITEM + "/report" else None)
+        rows.first.get_by_role("button", name=re.compile("PDF")).click()
+        expect(card.get_by_role("alert")).to_be_visible()
+        expect(card).not_to_contain_text("有条件通过")
+        expect(card.get_by_role("button", name=re.compile("下载"))).to_have_count(0)
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("refusal", ["summary", "items", "report"])
+def test_a_late_download_is_discarded_after_loss_of_access(browser, dist, refusal):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        file_reports(case)
+        held, downloads = [], []
+        page.route("**/report?*", lambda route: held.append(route), times=1)
+        page.on("download", lambda file: downloads.append(file))
+        case.open("tab")
+        card = control(page)
+        expect(card.get_by_text(case.items["checks"])).to_be_visible()
+        card.get_by_role("button", name=re.compile("PDF")).first.click()
+        eventually(page, lambda: len(held) == 1)
+        case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == f"{ITEM}/{refusal}" else None)
+        if refusal == "report":
+            card.get_by_role("button", name=re.compile("整包报告")).click()
+        else:
+            page.evaluate("for (const listener of window.contextListeners) listener({colorScheme:'light'});")
+        expect(card.get_by_role("alert")).to_be_visible()
+        held[0].fulfill(body=b"%PDF-1.6 original", content_type="application/pdf", headers=CORS)
+        page.wait_for_load_state("networkidle")
+        assert not downloads and not case.posts
         case.checked()
     finally:
         page.close()

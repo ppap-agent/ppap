@@ -1,15 +1,15 @@
 import { protocol, type Command, type Entry, type Presentation, type Reply } from '../shared/channel';
 import { itemPath } from '../shared/host';
 import { PpapError } from '../shared/ppap';
-import type { Summary } from '../features/ppap_node/status';
+import type { RoundItems, Summary } from '../features/ppap_node/status';
 import { current, watchFields, type Reading } from './context';
-import { call, configure, reportPdf, startSession } from './api';
+import { call, configure, reportFile, startSession } from './api';
 
 const ui = new URL('https://ppap.icoastline.com/meego-ui/');
 
-function save(pdf: Blob, name: string) {
+function save(file: Blob, name: string) {
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(pdf);
+  link.href = URL.createObjectURL(file);
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 60000);
@@ -39,6 +39,11 @@ export function mount(entry: Entry) {
     let fields = '';
     let session: Promise<void> | undefined;
     let latest: Summary | undefined;
+    let accessEpoch = 0;
+    function invalidate() {
+      ++accessEpoch;
+      latest = undefined;
+    }
     let read = 0;
     const here = current(entry);
     const host = sdk.Context.load();
@@ -102,6 +107,7 @@ export function mount(entry: Entry) {
           await (session ??= startSession().catch(error => { session = undefined; throw error; }));
           const result = await call<Summary>(path + '/summary', { beforeWrite: guard });
           if (id !== read || !live) throw changed;
+          if (latest?.round?.id !== result.round?.id || !result.report_available && latest?.report_available) ++accessEpoch;
           latest = result;
           const keys = result.watch_field_keys ?? [];
           if (!readerRound && fields !== JSON.stringify(keys)) {
@@ -109,15 +115,18 @@ export function mount(entry: Entry) {
             fields = JSON.stringify(keys);
             cancelFields = watchFields(entry, keys, open, () => {
               ++read;
-              latest = undefined;
+              invalidate();
               notify({ event: 'change' });
             });
           }
           return result;
         }
-        case 'items':
+        case 'items': {
           if (request.value !== latest?.items_round || (readerRound && request.value !== readerRound)) throw changed;
-          return call(path + '/items?round_id=' + encodeURIComponent(request.value), { beforeWrite: guard });
+          const items = await call<RoundItems>(path + '/items?round_id=' + encodeURIComponent(request.value), { beforeWrite: guard });
+          if (request.value === latest?.items_round && (items.state !== 'shown' || items.round?.id !== request.value)) invalidate();
+          return items;
+        }
         case 'submit': {
           const { request_id, expected_basis } = request.value;
           if (readerRound || pending || !latest?.can_submit || !expected_basis || latest.submission_basis !== expected_basis) throw changed;
@@ -127,12 +136,29 @@ export function mount(entry: Entry) {
         case 'receipt':
           if (readerRound || !/^[a-zA-Z0-9_-]+$/.test(request.value)) throw changed;
           return call(path + '/submissions/' + request.value, { beforeWrite: guard });
-        case 'report': {
+        case 'report':
+        case 'download': {
+          const epoch = accessEpoch;
           const round = latest?.round;
-          if (readerRound || !round || round.id !== request.value || !latest?.report_available) throw changed;
-          const pdf = await reportPdf(path + '/report?round_id=' + encodeURIComponent(round.id), guard);
+          const id = request.op === 'report' ? request.value : request.value.round_id;
+          const target = request.op === 'download' ? request.value.report_id : null;
+          const allowed = () => {
+            if (epoch !== accessEpoch || readerRound || !round || round.id !== id || latest?.round?.id !== id) return false;
+            if (request.op === 'report') return latest.report_available;
+            if (target === 'bundle') return latest.bundle_available;
+            return typeof target === 'string' && target.length > 0 && latest.materials?.entries?.some(f => !f.reference && f.report_id === target);
+          };
+          if (!round || !allowed()) throw changed;
+          const query = new URLSearchParams({ round_id: round.id });
+          if (target) query.set('report_id', target);
+          const archive = target === 'bundle';
+          const { file, name } = await reportFile(path + '/report?' + query, guard, archive);
           await guard();
-          return save(pdf, 'PPAP-' + item.work_item_id + '-第' + round.number + '轮整包报告.pdf');
+          if (!allowed()) throw changed;
+          const prefix = 'PPAP-' + item.work_item_id + '-第' + round.number + '轮';
+          if (!target) return save(file, prefix + '整包报告.pdf');
+          const ext = archive ? '.zip' : '.pdf';
+          return save(file, name.toLowerCase().endsWith(ext) ? name : prefix + (archive ? '报告集' : '单件报告') + ext);
         }
         case 'reader': {
           if (readerRound || reader || !latest?.round || request.value !== latest.round.id) throw changed;
@@ -168,10 +194,12 @@ export function mount(entry: Entry) {
           port1.postMessage({ id: data.id, result });
         } catch (error) {
           const { code, status, text } = error instanceof PpapError ? error : new PpapError('unavailable', 0);
+          if (port1 === channel && error !== changed && ['summary', 'items', 'report', 'download'].includes(data.op)
+            && [401, 403, 404, 409].includes(status)) invalidate();
           port1.postMessage({ id: data.id, error: { code, status, text } });
         }
       };
-      const view: Presentation = { entry, readerRound: target.readerRound,
+      const view: Presentation = { entry, readerRound: target.readerRound, downloads: true,
         fullScreen: typeof sdk.modal?.open === 'function', dark: context.colorScheme === 'dark' };
       child.postMessage({ protocol, ...view }, ui.origin, [port2]);
     };

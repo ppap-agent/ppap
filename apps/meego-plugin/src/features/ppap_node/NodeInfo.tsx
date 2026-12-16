@@ -2,7 +2,7 @@ import { IconDownloadStroked, IconExcel, IconFile, IconPdf, IconWord } from '@do
 import { Button, Pagination } from '@douyinfe/semi-ui';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { toast } from '../../shared/feedback';
-import { request } from '../../hosted/client';
+import { onHost, request } from '../../hosted/client';
 import { evidenceUnavailable, lostAccess, refused, say } from '../../shared/ppap';
 import type { Face } from './Frame';
 import type { Round, SavedFile } from './status';
@@ -16,20 +16,65 @@ function FileIcon({ name }: { name: string }) {
 
 const PAGE_SIZE = 8;
 
-export function SavedFiles({ entries, refreshing }: { entries: SavedFile[]; refreshing: boolean }) {
+type Download = Pick<Face, 'onRefused' | 'reload'> & { round: Round; packageAvailable?: boolean };
+
+function FileResult({ file, download }: { file: SavedFile; download: Download | null }) {
+  const { result, reference, report_id, report_state } = file;
+  if (reference) return null;
+  if (!result) return <span className="ppap-no-result">本轮未单列结果</span>;
+  const { rating, conclusion, ng, pending } = result;
+  const same = rating === conclusion || (rating === '通过' && conclusion === 'PASS') || (rating === '不通过' && conclusion === 'NG');
+  const verdict = conclusion === 'NG' ? '不符合（NG）' : conclusion === 'PASS' ? '符合（PASS）' : conclusion;
+  const clauses = [ng ? `不符合 ${ng} 条` : '', pending ? `待审核 ${pending} 条` : ''].filter(Boolean);
+  const progress = report_state === 'pending' ? '生成中' : report_state === 'failed' ? '生成失败' : '';
+  return <>
+    <span className="ppap-file-result">
+      <span><span className="ppap-file-label">{rating ? '总评' : '结论'} </span><strong>{rating || verdict}</strong></span>
+      {rating && !same && <span className="ppap-muted"><span>结论 </span>{verdict}</span>}
+      {rating === '通过' && !!pending && <span className="ppap-muted">计入待审核</span>}
+    </span>
+    <span className="ppap-file-clauses"><span className="ppap-file-label">需处理条款 </span>
+      <span className="ppap-clause-counts">
+        {clauses.length ? clauses.map(text => <span key={text}>{text}</span>) : ng === 0 && pending === 0 ? '无' : '未取得条款数'}
+      </span>
+    </span>
+    {download && <div className="ppap-file-report">
+      {report_id ? <Report {...download} key={report_id} reportId={report_id} file={file} /> : progress ?
+        <span className="ppap-muted"><span className="ppap-file-label">单件报告 </span>{progress}</span> :
+        <div className="ppap-muted">本轮无可下载的单件报告。{download.packageAvailable && <a href="#ppap-package">前往整包下载</a>}</div>}
+    </div>}
+  </>;
+}
+
+type Files = {
+  entries: SavedFile[];
+  refreshing: boolean;
+  completed: boolean;
+  results: boolean;
+  download: Download | null;
+};
+
+export function SavedFiles({ entries, refreshing, completed, results, download }: Files) {
   const [page, setPage] = useState(1);
   const list = useRef<HTMLElement>(null);
   const resume = useRef<HTMLElement | null>(null);
-  useLayoutEffect(() => {
+  // Capture before the change removes the old result and its download controls.
+  useEffect(() => onHost('change', () => {
     const region = list.current;
     const active = document.activeElement;
-    if (refreshing && document.hasFocus() && active instanceof HTMLElement && region?.contains(active)) {
+    if (document.hasFocus() && active !== region && active instanceof HTMLElement && region?.contains(active)) {
       resume.current = active;
       region.focus({ preventScroll: true });
-    } else if (!refreshing) {
-      if (active === region && document.hasFocus()) resume.current?.focus({ preventScroll: true });
-      resume.current = null;
     }
+  }), []);
+  useLayoutEffect(() => {
+    if (refreshing) return;
+    const previous = resume.current;
+    if (previous && document.activeElement === list.current && document.hasFocus()) {
+      const next = previous.id ? document.getElementById(previous.id) : previous;
+      if (next && list.current?.contains(next)) next.focus({ preventScroll: true });
+    }
+    resume.current = null;
   }, [refreshing]);
   const current = Math.min(page, Math.ceil(entries.length / PAGE_SIZE));
   const start = (current - 1) * PAGE_SIZE;
@@ -41,36 +86,46 @@ export function SavedFiles({ entries, refreshing }: { entries: SavedFile[]; refr
   }
   const references = entries.filter(file => file.reference).length;
   const label = references === entries.length ? '仅比对文件' : references ? '送审与比对文件' : '送审文件';
-  const priced = entries.some(file => file.max_points != null);
-  return <section ref={list} tabIndex={-1} className="ppap-scope-files" aria-label="已保存的资料" aria-busy={refreshing}>
+  const priced = !completed && entries.some(file => file.max_points != null);
+  return <section ref={list} tabIndex={-1} className={`ppap-scope-files${results ? ' ppap-results' : ''}`}
+    aria-label="已保存的资料" aria-busy={refreshing}>
     {entries.length > PAGE_SIZE && <div className="ppap-file-pages">
       <span aria-live="polite">第 {start + 1}{end > start + 1 && `–${end}`} 份，共 {entries.length} 份</span>
       <Pagination size="small" total={entries.length} currentPage={current} pageSize={PAGE_SIZE}
         hoverShowPageSelect={false} onPageChange={turn} />
     </div>}
     <div className="ppap-file-columns" aria-hidden="true">
-      <span>{label}</span><span>来源附件栏</span><span>资料用途</span>
+      <span>{label}</span>
+      {results ? <>
+        <span>文件总评</span><span>需处理条款</span>
+        {download && <span className="ppap-file-report">单件报告</span>}
+      </> : <><span>来源附件栏</span><span>资料用途</span></>}
       {priced && <span className="ppap-file-limit">用点上限</span>}
     </div>
-    <ul aria-label={label}>{entries.slice(start, end).map(({ name, display_name, reference, field_name, purpose, max_points }, i) => <li key={i}>
-      <span className="ppap-original"><FileIcon name={name} /><span>{display_name || name}</span></span>
-      <span className="ppap-file-origin"><span className="ppap-file-label">附件栏 </span><span>{field_name}</span></span>
-      <span className="ppap-file-use">
-        <span className={reference || !purpose ? 'ppap-file-role' : 'ppap-file-label'}>{reference ? '仅比对' : '送审'}</span>
-        {purpose && <span>{purpose}</span>}
-      </span>
-      {priced && <span className="ppap-file-limit">
-        <span className="ppap-file-label">上限 </span>{max_points == null ? '待确认' : `${max_points.toLocaleString('zh-CN')} 点`}
-      </span>}
-    </li>)}</ul>
+    <ul aria-label={label}>{entries.slice(start, end).map((file, i) => {
+      const { name, display_name, reference, field_name, purpose, max_points } = file;
+      return <li key={start + i}>
+        <div className="ppap-source">
+          <span className="ppap-original"><FileIcon name={name} /><span>{display_name || name}</span></span>
+          <span className="ppap-file-origin"><span className="ppap-file-label">附件栏 </span><span>{field_name}</span></span>
+          <span className="ppap-file-use">
+            <span className={reference || !purpose ? 'ppap-file-role' : 'ppap-file-label'}>{reference ? '仅比对' : '送审'}</span>
+            {purpose && <span>{purpose}</span>}
+          </span>
+        </div>
+        {results && <FileResult file={file} download={download} />}
+        {priced && <span className="ppap-file-limit">
+          <span className="ppap-file-label">上限 </span>{max_points == null ? '待确认' : `${max_points.toLocaleString('zh-CN')} 点`}
+        </span>}
+      </li>;
+    })}</ul>
     {end < entries.length && <Button theme="borderless" block onClick={() => turn(current + 1)}>
       继续查看后 {Math.min(PAGE_SIZE, entries.length - end)} 份资料
     </Button>}
   </section>;
 }
 
-/** Download only the authorized PDF, without opening a PPAP account session or sharing a link. */
-export function Report({ round, onRefused, reload }: Pick<Face, 'onRefused' | 'reload'> & { round: Round }) {
+export function Report({ round, onRefused, reload, reportId, file }: Download & { reportId?: string; file?: SavedFile }) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState('');
   const live = useRef(true);
@@ -83,7 +138,8 @@ export function Report({ round, onRefused, reload }: Pick<Face, 'onRefused' | 'r
     setBusy(true);
     setFailure('');
     try {
-      await request('report', round.id);
+      if (reportId) await request('download', { round_id: round.id, report_id: reportId });
+      else await request('report', round.id);
     } catch (error) {
       if (!live.current) return;
       if (lostAccess(error)) onRefused(say(error), evidenceUnavailable(error));
@@ -97,8 +153,10 @@ export function Report({ round, onRefused, reload }: Pick<Face, 'onRefused' | 'r
   }
 
   return <>
-    <Button className="ppap-read" theme="light" icon={<IconDownloadStroked />} loading={busy} disabled={busy}
-      onClick={download}>下载第 {round.number} 轮整包报告</Button>
+    <Button className="ppap-read" theme={file ? 'borderless' : 'light'} icon={<IconDownloadStroked />} loading={busy} disabled={busy}
+      id={reportId ? `ppap-report-${reportId}` : 'ppap-package'}
+      aria-label={file ? `下载 PDF，${file.display_name || file.name}，附件栏${file.field_name}` : undefined}
+      onClick={download}>{file ? '下载 PDF' : reportId === 'bundle' ? '下载全部报告（ZIP）' : `下载第 ${round.number} 轮整包报告`}</Button>
     {failure && <div className="ppap-report-error" role="alert">{failure}</div>}
   </>;
 }

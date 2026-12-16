@@ -121,6 +121,24 @@ test('an incomplete round offers an authorized retry without a conclusion', () =
   assert.equal(failed.action.label, '发起审核');
 });
 
+test('only an authorized result sheet exposes partial findings and a retry quote together', () => {
+  const partial = summary({
+    round: { ...round, outcome: 'incomplete' }, items_round: 'r', audit_points: 1500,
+    file_counts: { passed: 0, conditional: 1, failed: 0, pending: 1, incomplete: 1 },
+    customer_pending: 2, technical_pending: 1, pending: 3,
+  });
+  const shown = view(partial);
+  assert.equal(shown.tag, null);
+  assert.equal(shown.showItems, true);
+  assert.ok(shown.action?.primary);
+  assert.match(shown.text, /未审完.*客户.*2 项.*技术.*1 项.*最多.*1,?500\s*点/);
+  for (const change of [{ items_round: 'earlier' }, { checking_materials: true }, { evidence_limited: true }, { voided: { cause: 'materials' } }]) {
+    const hidden = view({ ...partial, ...change });
+    assert.equal(hidden.showItems, false);
+    assert.doesNotMatch(hidden.text, /技术|客户/);
+  }
+});
+
 test("each cross-reference keeps its own target and number", () => {
   const see = (number, target, target_document) => ({ kind: 'see_also', number, target, target_document });
   const item = { kind: 'item', number: '1-40', location: 'B5', problem: '缺编号', fix: '写明编号。', basis: '《清单》第 1 条' };

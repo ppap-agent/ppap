@@ -74,7 +74,10 @@ export function Head({ shown, standard, behind, targets, children }: {
               {emphasis === 'meta' && standard && <span>{standard}</span>}
             </span>
           ) ?? <span className={`ppap-primary-text ppap-${tone}`}>{shown.text}</span>}
-          {!tag && standard && <span className="ppap-meta">{standard}</span>}
+          {!behind && !!shown.ratings?.length && <span className="ppap-meta">
+            <strong>文件总评</strong>{shown.ratings.map(label => <span key={label}>{label}</span>)}
+          </span>}
+          {!tag && !shown.showItems && standard && <span className="ppap-meta">{standard}</span>}
         </div>
       </>}
     </div>
